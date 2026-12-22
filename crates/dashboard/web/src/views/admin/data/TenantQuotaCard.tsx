@@ -128,7 +128,7 @@ export function TenantQuotaCard({
                 pagedQuotas.rows.map((q) => (
                   <TableRow key={q.tenant_id}>
                     <TableCell className="font-code font-medium">{q.tenant_id}</TableCell>
-                    <TableCell className="tabular-nums text-xs">
+                    <TableCell className="tabular-nums text-sm">
                       {byteText(q.soft_bytes)} / {byteText(q.hard_bytes)}
                     </TableCell>
                     <TableCell className="tabular-nums">{number(q.max_iops)}</TableCell>

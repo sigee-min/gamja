@@ -46,7 +46,7 @@ export function FunctionSelect({
   );
 }
 
-export const rowStyle = 'flex flex-wrap items-center gap-3 border-b border-line px-3 py-3 text-xs';
+export const rowStyle = 'flex flex-wrap items-center gap-3 border-b border-line px-3 py-3 text-sm';
 
 export { Pager } from '@/components/shared/CursorPager';
 
@@ -64,7 +64,7 @@ export function Detail({
   });
   return (
     <section
-      className="rounded-lg border border-line bg-soft p-3"
+      className="rounded-lg border border-line bg-sunk p-3"
       aria-label={t('functions.details')}
     >
       <header className="flex items-center justify-between gap-2">
@@ -74,10 +74,10 @@ export function Detail({
       <ResourceView resource={result} subject={t('functions.invocation')}>
         {(record) =>
           record ? (
-            <dl className="mt-2 grid gap-2 text-xs sm:grid-cols-2">
+            <dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2">
               {Object.entries(record).map(([field, value]) => (
                 <div key={field}>
-                  <dt className="text-muted">{field.replaceAll('_', ' ')}</dt>
+                  <dt className="text-ink3">{field.replaceAll('_', ' ')}</dt>
                   <dd className="break-all font-code">
                     {typeof value === 'object' ? JSON.stringify(value) : value}
                   </dd>

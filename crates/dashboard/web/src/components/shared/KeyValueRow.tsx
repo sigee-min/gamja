@@ -18,12 +18,12 @@ export function KeyValueRow({
   return (
     <div
       className={cn(
-        'flex items-baseline justify-between gap-4 border-b border-line-soft py-2 text-xs last:border-b-0',
+        'flex items-baseline justify-between gap-4 border-b border-line py-2 text-sm last:border-b-0',
         className,
       )}
     >
-      <span className="text-muted">{label}</span>
-      <span className={cn('text-right text-ink', mono && 'font-code', valueClassName)}>
+      <span className="shrink-0 text-ink3">{label}</span>
+      <span className={cn('min-w-0 text-right break-words text-ink', mono && 'font-code', valueClassName)}>
         {value}
       </span>
     </div>

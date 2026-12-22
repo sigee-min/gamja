@@ -11,31 +11,31 @@ const MAX_VISIBLE_ISSUES = 5;
 const LEVEL_STYLE: Record<HealthLevel, { icon: typeof CheckCircle2; className: string; label: (n: number) => string }> = {
   healthy: {
     icon: CheckCircle2,
-    className: 'text-success-strong',
+    className: 'text-ok',
     label: () => t('overview.health.healthy'),
   },
   warning: {
     icon: AlertTriangle,
-    className: 'text-warn-strong',
+    className: 'text-warn',
     label: (n) => t(n === 1 ? 'overview.health.issues_one' : 'overview.health.issues_many', { n }),
   },
   critical: {
     icon: AlertOctagon,
-    className: 'text-danger-strong',
+    className: 'text-bad',
     label: (n) => t(n === 1 ? 'overview.health.issues_one' : 'overview.health.issues_many', { n }),
   },
 };
 
 const SEVERITY_STYLE: Record<HealthSeverity, { icon: typeof Info; className: string }> = {
-  critical: { icon: AlertOctagon, className: 'text-danger' },
+  critical: { icon: AlertOctagon, className: 'text-bad' },
   warning: { icon: AlertTriangle, className: 'text-warn' },
-  info: { icon: Info, className: 'text-subtle' },
+  info: { icon: Info, className: 'text-ink3' },
 };
 
 const PANEL_TONE: Record<HealthLevel, string> = {
-  healthy: 'border-success-line',
-  warning: 'border-warn-line',
-  critical: 'border-danger-line',
+  healthy: 'border-ok',
+  warning: 'border-warn',
+  critical: 'border-bad',
 };
 
 export interface ClusterHealthPanelProps {
@@ -47,8 +47,8 @@ export interface ClusterHealthPanelProps {
 function Stat({ label, value, bad }: { label: string; value: string; bad?: boolean }) {
   return (
     <div className="min-w-0">
-      <div className="text-2xs font-medium text-muted">{label}</div>
-      <div className={cn('text-sm font-semibold tabular-nums', bad ? 'text-danger-strong' : 'text-ink')}>
+      <div className="text-xs font-medium text-ink3">{label}</div>
+      <div className={cn('text-sm font-semibold tabular-nums', bad ? 'text-bad' : 'text-ink')}>
         {value}
       </div>
     </div>
@@ -62,14 +62,14 @@ function IssueRow({ issue, onSelect }: { issue: HealthIssue; onSelect: () => voi
       <button
         type="button"
         onClick={onSelect}
-        className="flex w-full items-start gap-2.5 rounded-md px-2 py-1.5 text-left transition-gamja-fast hover:bg-soft"
+        className="flex w-full items-start gap-3 rounded-md px-2 py-2 text-left transition hover:bg-sunk"
       >
         <Icon className={cn('mt-0.5 h-3.5 w-3.5 shrink-0', className)} aria-label={issue.severity} />
         <span className="min-w-0 flex-1">
-          <span className="block text-xs font-medium text-ink">{issue.title}</span>
-          <span className="block text-2xs text-muted">{issue.detail}</span>
+          <span className="block text-sm font-medium text-ink">{issue.title}</span>
+          <span className="block text-xs text-ink3">{issue.detail}</span>
         </span>
-        <ChevronRight className="mt-0.5 h-3.5 w-3.5 shrink-0 text-subtle" />
+        <ChevronRight className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink3" />
       </button>
     </li>
   );
@@ -122,7 +122,7 @@ export function ClusterHealthPanel({ health, onOpenDetail, onNavigate }: Cluster
 
         <div className="min-w-0 flex-1">
           {issues.length === 0 ? (
-            <p className="py-1 text-xs text-muted">{t('overview.health.all_healthy')}</p>
+            <p className="py-1 text-sm text-ink3">{t('overview.health.all_healthy')}</p>
           ) : (
             <ul className="space-y-0.5" aria-label={t('overview.health.issues_label')}>
               {visible.map((issue) => (
@@ -133,7 +133,7 @@ export function ClusterHealthPanel({ health, onOpenDetail, onNavigate }: Cluster
                   <button
                     type="button"
                     onClick={() => onNavigate('topology')}
-                    className="px-2 py-1 text-xs font-medium text-muted hover:text-ink"
+                    className="px-2 py-1 text-sm font-medium text-ink3 hover:text-ink"
                   >
                     {t('overview.health.more_in_topology', { n: hidden })}
                   </button>

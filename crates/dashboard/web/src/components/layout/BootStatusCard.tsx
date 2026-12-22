@@ -5,7 +5,7 @@ import { brandAsset } from '@/lib/brandAssets';
 
 export function BootStatusCard({ title, onRetry }: { title: string; onRetry?: () => void }) {
   return (
-    <div className="flex min-h-screen items-center justify-center bg-canvas p-6 text-ink">
+    <div className="flex min-h-screen items-center justify-center bg-bg p-6 text-ink">
       <Card className="w-full max-w-sm">
         <CardContent className="flex flex-col items-center gap-4 p-8 text-center">
           <img src={brandAsset('mark.svg')} alt="Gamja" className="h-8 w-8" />

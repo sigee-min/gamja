@@ -65,7 +65,7 @@ export function VolumeListView({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <Card>
           <CardContent className="p-4">
-            <div className="text-2xs font-medium text-muted">{t('volumes.csi_volumes', undefined, locale)}</div>
+            <div className="text-xs font-medium text-ink3">{t('volumes.csi_volumes', undefined, locale)}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums">
               {hasData ? number(volumeList.length) : '-'}
             </div>
@@ -73,7 +73,7 @@ export function VolumeListView({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-2xs font-medium text-muted">{t('volumes.total_provisioned', undefined, locale)}</div>
+            <div className="text-xs font-medium text-ink3">{t('volumes.total_provisioned', undefined, locale)}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums">
               {hasData ? byteText(volumeList.reduce((acc, v) => acc + (v.capacity_bytes || 0), 0)) : '-'}
             </div>
@@ -81,7 +81,7 @@ export function VolumeListView({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-2xs font-medium text-muted">{t('volumes.mounted', undefined, locale)}</div>
+            <div className="text-xs font-medium text-ink3">{t('volumes.mounted', undefined, locale)}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums">
               {hasData ? number(mountedCount) : '-'}
             </div>
@@ -94,7 +94,7 @@ export function VolumeListView({
           <CardTitle>{subject}</CardTitle>
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative w-56">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-ink3" />
               <Input
                 value={filter}
                 onChange={(e) => {
@@ -103,7 +103,7 @@ export function VolumeListView({
                 }}
                 placeholder={t('filter.search', undefined, locale)}
                 aria-label={t('volumes.filter_aria', undefined, locale)}
-                className="pl-8 text-xs"
+                className="pl-8 text-sm"
               />
             </div>
             <Button
@@ -145,23 +145,23 @@ export function VolumeListView({
                     <button
                       type="button"
                       onClick={() => onSelectVolumeId(vol.id)}
-                      className="inline-flex items-center gap-2 font-code text-xs font-medium text-ink hover:underline"
+                      className="inline-flex items-center gap-2 font-code text-sm font-medium text-ink hover:underline"
                     >
-                      <Disc className="h-3.5 w-3.5 text-muted" />
+                      <Disc className="h-3.5 w-3.5 text-ink3" />
                       <span>{vol.pvc_name || vol.id}</span>
-                      <ChevronRight className="h-3.5 w-3.5 text-muted" />
+                      <ChevronRight className="h-3.5 w-3.5 text-ink3" />
                     </button>
                   </TableCell>
-                  <TableCell className="text-xs tabular-nums">
+                  <TableCell className="text-sm tabular-nums">
                     {byteText(vol.capacity_bytes)}
                   </TableCell>
-                  <TableCell className="font-code text-xs uppercase text-muted">
+                  <TableCell className="font-code text-sm uppercase text-ink3">
                     {vol.tier || '-'}
                   </TableCell>
                   <TableCell>
                     <StatusLabel state={(vol.mount_state ?? '').toLowerCase()} label={vol.mount_state || '-'} />
                   </TableCell>
-                  <TableCell className="font-code text-xs text-muted">
+                  <TableCell className="font-code text-sm text-ink3">
                     {vol.attached_node || '-'}
                   </TableCell>
                 </TableRow>

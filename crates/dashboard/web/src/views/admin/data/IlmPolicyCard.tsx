@@ -152,8 +152,8 @@ export function IlmPolicyCard({
                   return (
                     <TableRow key={pol.policy_id}>
                       <TableCell className="font-code font-medium">{pol.policy_id}</TableCell>
-                      <TableCell className="font-code text-xs">{pol.dataset}</TableCell>
-                      <TableCell className="tabular-nums text-xs">
+                      <TableCell className="font-code text-sm">{pol.dataset}</TableCell>
+                      <TableCell className="tabular-nums text-sm">
                         {actionLabel} ({rules.length})
                       </TableCell>
                       <TableCell>

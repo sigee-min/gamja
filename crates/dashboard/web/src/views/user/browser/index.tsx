@@ -21,11 +21,11 @@ type TreeProps = {
   select: (s: Selection) => void;
 };
 
-const node = 'flex items-center gap-1 text-left w-full rounded px-2 py-1.5 hover:bg-soft break-all aria-current:bg-soft aria-current:font-semibold';
+const node = 'flex items-center gap-1 text-left w-full rounded-md px-2 py-2 hover:bg-sunk break-all aria-current:bg-sunk aria-current:font-semibold';
 const label = (c: Collection) => (c.namespace ? `${c.namespace}.${c.name}` : c.name);
 const Disclosure = ({ open }: { open: boolean }) => {
   const Icon = open ? ChevronDown : ChevronRight;
-  return <Icon aria-hidden className="h-3.5 w-3.5 shrink-0 text-muted" />;
+  return <Icon aria-hidden className="h-3.5 w-3.5 shrink-0 text-ink3" />;
 };
 
 // Keep list calls bounded when search expands many containers.
@@ -106,14 +106,14 @@ function ServiceTree(props: TreeProps) {
             ?.filter((c) => !picker || !search || c.name.toLowerCase().includes(search))
             .map((c) =>
               source.service === 'RDB' && c.kind === 'cluster' ? (
-                <p className="pl-4 text-muted" key={c.id}>{c.name}</p>
+                <p className="pl-4 text-ink3" key={c.id}>{c.name}</p>
               ) : picker ? (
                 <label key={c.id} className={node}><input type="checkbox" {...picker(source.service, c.id)} />{c.name}</label>
               ) : (
                 <Branch load={load} key={c.id} {...props} container={c} />
               ),
             )}
-          {!list.refreshing && !list.error && !list.data?.length && <p className="pl-4 text-muted">No accessible resources</p>}
+          {!list.refreshing && !list.error && !list.data?.length && <p className="pl-4 text-ink3">No accessible resources</p>}
         </>
       )}
     </div>
@@ -130,7 +130,7 @@ function Sources({ csrf, bucket, table, selection, select, picker }: Omit<Props,
   const [rdbOpen, setRdbOpen] = useState(false);
   const [connection, reconnect] = useState(0);
   return (
-    <nav aria-label="Data sources" className="space-y-2 rounded-xl border border-line bg-surface p-3">
+    <nav aria-label="Data sources" className="space-y-2 rounded-lg border border-line bg-card p-3">
       <form className="flex gap-1" onSubmit={(e) => { e.preventDefault(); setSearch(String(new FormData(e.currentTarget).get('search')).trim().toLowerCase()); }}>
         <Input name="search" aria-label="Resource name" placeholder="Resource name" type="search" onChange={(e) => { if (!e.target.value) setSearch(''); }} />
         <Button size="sm" type="submit">Search</Button>
@@ -208,7 +208,7 @@ export default function DataBrowser({ locale, csrf, bucket, table }: Props) {
               {grid}
             </BucketTools>
           ) : (
-            grid ?? <div className="rounded-xl border border-line bg-surface p-8 text-muted">Select a collection to browse its rows.</div>
+            grid ?? <div className="rounded-lg border border-line bg-card p-8 text-ink3">Select a collection to browse its rows.</div>
           )}
         </section>
       )}

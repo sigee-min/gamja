@@ -101,14 +101,14 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
             data-sync-status={syncError ? 'error' : autopilotSync?.status}
             className={cn(
               DOCK_CLASS.launcherTrigger,
-              'inline-flex items-center gap-2 rounded-full border border-rail-border bg-rail px-4 text-xs font-medium text-rail-ink shadow-lg transition-gamja hover:-translate-y-px hover:bg-rail-surface active:scale-95',
+              'inline-flex items-center gap-2 rounded-full border border-line bg-nav px-4 text-sm font-medium text-ink transition hover:-translate-y-px hover:bg-line active:scale-95',
             )}
           >
             <img src="/console/assets/brand/mark-inverse.svg" alt="" className="h-4 w-4 shrink-0" />
             <span>Pilot</span>
             {syncError && <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warn" aria-hidden />}
             {session.pendingCount > 0 && (
-              <span className="text-rail-muted tabular-nums">{session.pendingCount}</span>
+              <span className="text-ink2 tabular-nums">{session.pendingCount}</span>
             )}
           </button>
         </div>
@@ -125,7 +125,7 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
         className={cn(
           'panel-pop',
           DOCK_CLASS.panel,
-          'flex flex-col overflow-hidden rounded-xl border border-line bg-surface text-ink shadow-2xl',
+          'flex flex-col overflow-hidden rounded-lg border border-line bg-card text-ink',
         )}
       >
         <Header

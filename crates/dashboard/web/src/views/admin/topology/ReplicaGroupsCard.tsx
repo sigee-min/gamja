@@ -57,7 +57,7 @@ export function ReplicaGroupsCard({
               paged.rows.map((grp) => (
                 <TableRow key={grp.group_id}>
                   <TableCell className="font-code font-medium">{grp.group_id}</TableCell>
-                  <TableCell className="font-code text-xs">
+                  <TableCell className="font-code text-sm">
                     {grp.leader_node_id || grp.leader_replica || '-'}
                   </TableCell>
                   <TableCell className="tabular-nums">
@@ -66,7 +66,7 @@ export function ReplicaGroupsCard({
                   <TableCell className="tabular-nums">
                     {grp.members.filter((m) => m.reachable).length} / {number(grp.quorum_size)}
                   </TableCell>
-                  <TableCell className="font-code text-xs">
+                  <TableCell className="font-code text-sm">
                     {grp.erasure || t('state.unavailable', { subject: t('topology.col_erasure_scheme') })}
                   </TableCell>
                   <TableCell>
@@ -77,7 +77,7 @@ export function ReplicaGroupsCard({
                   <TableCell className="text-right">
                     <Button
                       size="sm"
-                      variant="outline"
+                      variant="secondary"
                       disabled={!canOperate || !grp.leader_node_id}
                       onClick={() =>
                         grp.leader_node_id &&

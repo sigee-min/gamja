@@ -34,7 +34,7 @@ export function VectorWorkbench({
       <CardHeader className="flex-wrap">
         <CardTitle>{t('vector.wb_title')}</CardTitle>
         <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2 text-xs text-muted">
+          <div className="flex items-center gap-2 text-sm text-ink3">
             <span>{t('vector.explain')}</span>
             <Switch
               checked={state.explain}
@@ -63,7 +63,7 @@ export function VectorWorkbench({
         <VectorQueryForm tables={tables} state={state} />
 
         {state.error && (
-          <div className="rounded-lg border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong">
+          <div className="rounded-lg border border-bad bg-bad-soft px-3 py-2 text-sm text-bad">
             {state.error}
           </div>
         )}

@@ -147,43 +147,43 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
       <AlertDialogContent>
         <AlertDialogHeader>
           <div className="flex items-center gap-2">
-            <ShieldAlert className="h-4 w-4 text-danger" />
+            <ShieldAlert className="h-4 w-4 text-bad" />
             <AlertDialogTitle>{t('op.confirm')}: <span className="font-code">{actionLabel}</span></AlertDialogTitle>
           </div>
           <AlertDialogDescription>{impactText}</AlertDialogDescription>
         </AlertDialogHeader>
 
         <div className="space-y-3">
-          <div className={isServer ? 'rounded-lg border border-line bg-soft px-3 py-2 text-xs text-ink' : 'rounded-lg border border-warn-line bg-warn-bg px-3 py-2 text-xs text-warn-strong'}>
+          <div className={isServer ? 'rounded-lg border border-line bg-sunk px-3 py-2 text-sm text-ink' : 'rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn'}>
             {t(isServer ? 'op.assurance_server' : 'op.assurance_local')}
           </div>
-          <div className="rounded-lg border border-line bg-canvas px-3.5 py-2.5 text-xs">
-            <div className="flex items-center justify-between border-b border-line-soft py-1.5">
-              <span className="text-muted">{t('op.target')}</span>
+          <div className="rounded-lg border border-line bg-bg px-4 py-3 text-sm">
+            <div className="flex items-center justify-between border-b border-line py-2">
+              <span className="text-ink3">{t('op.target')}</span>
               <span className="font-code font-semibold text-ink">{targetLabel}</span>
             </div>
             {props.kind === 'server_confirmation' && (
-              <div className="flex items-center justify-between border-b border-line-soft py-1.5">
-                <span className="text-muted">{t('op.digest')}</span>
+              <div className="flex items-center justify-between border-b border-line py-2">
+                <span className="text-ink3">{t('op.digest')}</span>
                 <span className="font-code text-ink">{props.preview.confirmation_digest.slice(0, 16)}...</span>
               </div>
             )}
-            <div className="flex items-center justify-between py-1.5">
-              <span className="flex items-center gap-1 text-muted">
+            <div className="flex items-center justify-between py-2">
+              <span className="flex items-center gap-1 text-ink3">
                 <Clock className="h-3.5 w-3.5" />
                 <span>{t(isServer ? 'op.token_ttl' : 'op.local_timeout')}</span>
               </span>
-              <span className={expired ? 'tabular-nums font-semibold text-danger' : 'tabular-nums font-semibold text-ink'}>{remainingSecs}s</span>
+              <span className={expired ? 'tabular-nums font-semibold text-bad' : 'tabular-nums font-semibold text-ink'}>{remainingSecs}s</span>
             </div>
           </div>
-          <div className="space-y-1.5">
-            <label htmlFor="guarded-admin-confirm-input" className="block text-xs font-medium text-ink">
-              {t('op.type_target')}: <code className="rounded bg-soft px-1.5 py-0.5 font-code text-ink">{expected}</code>
+          <div className="space-y-2">
+            <label htmlFor="guarded-admin-confirm-input" className="block text-sm font-medium text-ink">
+              {t('op.type_target')}: <code className="rounded-md bg-sunk px-2 py-0.5 font-code text-ink">{expected}</code>
             </label>
             <Input id="guarded-admin-confirm-input" value={confirmText} onChange={(e) => setConfirmText(e.target.value)} placeholder={expected} autoComplete="off" spellCheck={false} disabled={busy} />
           </div>
           {(expired || error) && (
-            <div role="alert" className={requiresReconciliation ? 'flex items-start gap-2 rounded-lg border border-warn-line bg-warn-bg px-3 py-2 text-xs text-warn-strong' : 'flex items-start gap-2 rounded-lg border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong'}>
+            <div role="alert" className={requiresReconciliation ? 'flex items-start gap-2 rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn' : 'flex items-start gap-2 rounded-lg border border-bad bg-bad-soft px-3 py-2 text-sm text-bad'}>
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>{requiresReconciliation ? error : expired ? t(isServer ? 'op.token_expired' : 'op.local_timeout_expired') : error}</span>
             </div>

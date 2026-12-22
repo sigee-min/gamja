@@ -12,7 +12,7 @@ const RIPPLE_DELAYS = ['[animation-delay:0s]', '[animation-delay:1.6s]', '[anima
  */
 export function LoginBrandPanel({ locale }: { locale: Locale }) {
   return (
-    <aside className="login-brand relative m-3 hidden overflow-hidden rounded-3xl bg-rail p-8 text-rail-ink lg:flex lg:flex-col">
+    <aside className="login-brand relative m-3 hidden overflow-hidden rounded-lg bg-nav p-8 text-ink lg:flex lg:flex-col">
       <img
         src={brandAsset('logo-inverse.svg')}
         alt="Gamja"
@@ -24,17 +24,17 @@ export function LoginBrandPanel({ locale }: { locale: Locale }) {
           <span
             key={delay}
             aria-hidden
-            className={`brand-ripple absolute h-52 w-52 rounded-full border border-rail-border ${delay}`}
+            className={`brand-ripple absolute h-52 w-52 rounded-full border border-line ${delay}`}
           />
         ))}
         <div className="brand-pop">
           <div className="brand-float">
-            <GamjaMark liveEyes eyeClassName="fill-rail-muted" className="h-28 w-auto text-rail-ink drop-shadow-2xl" />
+            <GamjaMark liveEyes eyeClassName="fill-ink" className="h-28 w-auto text-ink drop-shadow-2xl" />
           </div>
         </div>
       </div>
 
-      <p className="login-enter relative text-lg leading-snug font-semibold tracking-tight [animation-delay:360ms]">
+      <p className="login-enter relative text-xl leading-snug font-semibold tracking-tight [animation-delay:360ms]">
         {t('login.brand_headline', undefined, locale)}
       </p>
     </aside>

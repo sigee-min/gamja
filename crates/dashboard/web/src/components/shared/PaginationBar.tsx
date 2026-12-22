@@ -73,13 +73,13 @@ export function PaginationBar({
     <nav
       aria-label={ariaLabel}
       className={cn(
-        'flex flex-wrap items-center justify-between gap-3 border-t border-line-soft bg-canvas px-4 py-2.5 text-xs text-muted',
+        'flex flex-wrap items-center justify-between gap-3 border-t border-line bg-bg px-4 py-3 text-sm text-ink3',
         className,
       )}
     >
       <div className="flex items-center gap-3">
         <span className="font-code tabular-nums text-ink">{rangeLabel}</span>
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-2">
           <span>{t('pagination.rows')}</span>
           <Select
             tone="light"
@@ -110,7 +110,7 @@ export function PaginationBar({
         </div>
       </div>
 
-      <div className="flex items-center gap-1.5">
+      <div className="flex items-center gap-2">
         <IconButton
           icon={ChevronsLeft}
           label={t('pagination.first')}
@@ -161,7 +161,7 @@ export function CursorPaginationBar({
   return (
     <nav
       aria-label={ariaLabel}
-      className="flex flex-wrap items-center justify-end gap-1.5 border-t border-line-soft bg-canvas px-4 py-2.5 text-xs text-muted"
+      className="flex flex-wrap items-center justify-end gap-2 border-t border-line bg-bg px-4 py-3 text-sm text-ink3"
     >
       <IconButton
         icon={ChevronsLeft}

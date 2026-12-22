@@ -16,22 +16,22 @@ export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElemen
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   primary:
-    'bg-ink text-on-ink border border-ink hover:bg-ink-hover hover:border-ink-hover',
+    'bg-ink text-onaction border border-ink hover:bg-ink hover:border-ink',
   secondary:
-    'bg-surface text-ink border border-line hover:bg-soft hover:border-line-strong',
+    'bg-card text-ink border border-line hover:bg-sunk hover:border-control',
   outline:
-    'bg-transparent text-ink border border-control hover:bg-soft',
+    'bg-transparent text-ink border border-control hover:bg-sunk',
   ghost:
-    'bg-transparent text-muted border border-transparent hover:bg-soft hover:text-ink',
+    'bg-transparent text-ink3 border border-transparent hover:bg-sunk hover:text-ink',
   danger:
-    'bg-danger text-on-solid border border-danger hover:bg-danger-strong hover:border-danger-strong',
+    'bg-bad text-onaction border border-bad hover:bg-bad hover:border-bad',
   rail:
-    'bg-rail-surface text-rail-ink border border-rail-border hover:bg-rail-hover',
+    'bg-line text-ink border border-line hover:bg-line',
 };
 
 const SIZE_CLASSES: Record<ButtonSize, string> = {
-  sm: 'h-7 px-2.5 text-xs rounded-md',
-  md: 'h-8 px-3 text-xs font-medium rounded-lg',
+  sm: 'h-7 px-3 text-sm rounded-md',
+  md: 'h-8 px-3 text-sm font-medium rounded-lg',
   lg: 'h-9 px-4 text-sm font-medium rounded-lg',
   icon: 'h-8 w-8 p-0 rounded-lg',
   'icon-sm': 'h-7 w-7 p-0 rounded-md',
@@ -66,7 +66,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
       disabled={disabled || loading}
       aria-busy={loading || undefined}
       className={cn(
-        'inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap font-medium transition-gamja disabled:pointer-events-none disabled:opacity-50',
+        'inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap font-medium transition disabled:pointer-events-none disabled:opacity-50',
         VARIANT_CLASSES[variant],
         SIZE_CLASSES[size],
         className,

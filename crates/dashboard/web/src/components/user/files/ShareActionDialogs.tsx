@@ -104,23 +104,23 @@ export function ShareActionDialogs({ createOpen, onCreateOpenChange, deleteTarge
           </DialogHeader>
           <form onSubmit={handleCreateShare} className="space-y-3">
             <div className="space-y-1">
-              <label className="text-xs font-medium text-ink">{t('user.col_name', undefined, locale)}</label>
+              <label className="text-sm font-medium text-ink">{t('user.col_name', undefined, locale)}</label>
               <Input value={form.name} onChange={(e) => patch({ name: e.target.value })} placeholder="team-files" minLength={3} maxLength={63} required />
             </div>
             <div className="grid grid-cols-3 gap-2">
               {posixFields.map(([key, label, className]) => (
                 <div key={key} className="space-y-1">
-                  <label htmlFor={`${posixId}-${key}`} className="text-xs font-medium text-ink">{label}</label>
+                  <label htmlFor={`${posixId}-${key}`} className="text-sm font-medium text-ink">{label}</label>
                   <Input id={`${posixId}-${key}`} inputMode="numeric" value={form[key]} onChange={(e) => patch({ [key]: e.target.value })} className={className} />
                 </div>
               ))}
             </div>
-            <div className="flex items-center justify-between rounded-lg border border-line-soft px-3 py-2">
-              <span className="text-xs font-medium text-ink">{t('files.read_only', undefined, locale)}</span>
+            <div className="flex items-center justify-between rounded-lg border border-line px-3 py-2">
+              <span className="text-sm font-medium text-ink">{t('files.read_only', undefined, locale)}</span>
               <Switch checked={form.readOnly} onCheckedChange={(readOnly) => patch({ readOnly })} />
             </div>
             {createShare.error && (
-              <div role="alert" className="rounded-md border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong">
+              <div role="alert" className="rounded-md border border-bad bg-bad-soft px-3 py-2 text-sm text-bad">
                 {createShare.error}
               </div>
             )}

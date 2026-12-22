@@ -50,7 +50,7 @@ export function IdentityAndRbacCards({ session }: IdentityAndRbacCardsProps) {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <UserCheck className="h-4 w-4 text-muted" />
+            <UserCheck className="h-4 w-4 text-ink3" />
             <span>{t('credentials.principal_identity')}</span>
           </CardTitle>
         </CardHeader>
@@ -60,13 +60,13 @@ export function IdentityAndRbacCards({ session }: IdentityAndRbacCardsProps) {
             value={session.principal || '-'}
             mono
             valueClassName="font-semibold"
-            className="items-center py-2.5"
+            className="items-center py-3"
           />
           {vr?.display_name && (
             <KeyValueRow
               label={t('credentials.display_name')}
               value={vr.display_name}
-              className="items-center py-2.5"
+              className="items-center py-3"
             />
           )}
           {vr?.email && (
@@ -74,7 +74,7 @@ export function IdentityAndRbacCards({ session }: IdentityAndRbacCardsProps) {
               label={t('credentials.email')}
               value={vr.email}
               mono
-              className="items-center py-2.5"
+              className="items-center py-3"
             />
           )}
           <KeyValueRow
@@ -82,18 +82,18 @@ export function IdentityAndRbacCards({ session }: IdentityAndRbacCardsProps) {
             value={vr?.provider || session.provider || 'local'}
             mono
             valueClassName="uppercase"
-            className="items-center py-2.5"
+            className="items-center py-3"
           />
           <KeyValueRow
             label={t('credentials.directory')}
             value={directoryState}
-            className="items-center py-2.5"
+            className="items-center py-3"
           />
           <KeyValueRow
             label={t('credentials.session_expires')}
             value={utcTimestamp(session.expires_at * 1000)}
             mono
-            className="items-center py-2.5"
+            className="items-center py-3"
           />
         </CardContent>
       </Card>
@@ -101,7 +101,7 @@ export function IdentityAndRbacCards({ session }: IdentityAndRbacCardsProps) {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <Shield className="h-4 w-4 text-muted" />
+            <Shield className="h-4 w-4 text-ink3" />
             <span>{t('credentials.rbac_scopes')}</span>
           </CardTitle>
         </CardHeader>
@@ -111,27 +111,27 @@ export function IdentityAndRbacCards({ session }: IdentityAndRbacCardsProps) {
             value={vr?.access_level || (session.is_admin ? 'full_admin' : 'user')}
             mono
             valueClassName="font-semibold"
-            className="items-center py-2.5"
+            className="items-center py-3"
           />
-          <KeyValueRow label={t('credentials.roles')} value={roles} mono className="items-center py-2.5" />
-          <KeyValueRow label={t('credentials.groups')} value={groups} mono className="items-center py-2.5" />
+          <KeyValueRow label={t('credentials.roles')} value={roles} mono className="items-center py-3" />
+          <KeyValueRow label={t('credentials.groups')} value={groups} mono className="items-center py-3" />
           <KeyValueRow
             label={t('credentials.buckets_scope')}
             value={bucketsScope}
             mono
-            className="items-center py-2.5"
+            className="items-center py-3"
           />
           <KeyValueRow
             label={t('credentials.shares_scope')}
             value={filesScope}
             mono
-            className="items-center py-2.5"
+            className="items-center py-3"
           />
           <KeyValueRow
             label={t('credentials.registry_scope')}
             value={registryScope}
             mono
-            className="items-center py-2.5"
+            className="items-center py-3"
           />
         </CardContent>
       </Card>

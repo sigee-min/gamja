@@ -83,7 +83,7 @@ export function DeadLetters({
                 {row.failure && (
                   <>
                     <span>{t('functions.attempts', { count: row.failure.attempts })}</span>
-                    <span className="text-danger">{row.failure.last_error_type}</span>
+                    <span className="text-bad">{row.failure.last_error_type}</span>
                     <span className="break-all">{row.failure.last_error_message}</span>
                   </>
                 )}

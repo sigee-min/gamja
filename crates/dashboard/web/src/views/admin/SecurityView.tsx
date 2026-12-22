@@ -85,11 +85,11 @@ function ExternalAuthEditor({ csrfToken }: { csrfToken: string }) {
               {refresh}
             </CardHeader>
             {issuers.length === 0 && <p className="px-4 pb-3 text-sm">{t('security.no_issuers')}</p>}
-            <ul className="divide-y divide-line-soft">
+            <ul className="divide-y divide-line">
               {issuers.map(issuer => (
                 <li key={issuer.name} className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
                   <span>{issuer.name}</span>
-                  <span className="break-all font-code text-xs">{issuer.issuer_url}</span>
+                  <span className="break-all font-code text-sm">{issuer.issuer_url}</span>
                   <span>{issuer.enabled ? t('security.enabled') : t('security.disabled')}</span>
                 </li>
               ))}
@@ -108,11 +108,11 @@ function ExternalAuthEditor({ csrfToken }: { csrfToken: string }) {
                     {resource.refreshing && <p role="status">{t('state.loading')}</p>}
                     {resource.error && <p role="alert">{resource.error.message}</p>}
                     {conflict && ready && (
-                      <div className="space-y-2 rounded-lg bg-warn-bg p-3 text-sm text-warn-strong">
+                      <div className="space-y-2 rounded-lg bg-warn-soft p-3 text-sm text-warn">
                         <p role="alert">{t('security.settings_conflict')}</p>
                         <details>
                           <summary>{t('security.current_settings')}</summary>
-                          <pre className="max-h-48 overflow-auto text-xs">
+                          <pre className="max-h-48 overflow-auto text-sm">
                             {JSON.stringify(settings[draft.section], null, 2)}
                           </pre>
                         </details>

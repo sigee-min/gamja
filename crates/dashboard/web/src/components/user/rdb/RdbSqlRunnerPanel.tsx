@@ -28,12 +28,12 @@ export function RdbSqlRunnerPanel({
 }: RdbSqlRunnerPanelProps) {
   return (
     <div className="space-y-4">
-      <div className="rounded-lg border border-line bg-surface p-4 space-y-3">
+      <div className="rounded-lg border border-line bg-card p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-xs font-medium text-ink">
+          <div className="text-sm font-medium text-ink">
             Read-only SQL runner · Database: <span className="font-code">{database}</span>
           </div>
-          <div className="text-2xs text-ink-3">
+          <div className="text-xs text-ink3">
             READ ONLY · 30 s timeout · max 1,000 rows or 1 MiB
           </div>
         </div>
@@ -46,7 +46,7 @@ export function RdbSqlRunnerPanel({
             value={sql}
             onChange={(e) => onChangeSql(e.target.value)}
             placeholder="SELECT count(*) FROM public.items;"
-            className="w-full rounded border border-line bg-canvas p-2.5 font-code text-xs text-ink focus:outline-none"
+            className="w-full rounded-md border border-line bg-bg p-3 font-code text-sm text-ink"
           />
         </label>
 
@@ -69,7 +69,7 @@ export function RdbSqlRunnerPanel({
       {result?.truncated && (
         <div
           role="status"
-          className="flex items-center gap-2 rounded-lg border border-warn-line bg-warn-bg px-3.5 py-2.5 text-xs text-warn-strong"
+          className="flex items-center gap-2 rounded-lg border border-warn bg-warn-soft px-4 py-3 text-sm text-warn"
         >
           <AlertTriangle className="h-4 w-4 shrink-0" />
           <span>
@@ -80,12 +80,12 @@ export function RdbSqlRunnerPanel({
       )}
 
       {result && (
-        <div className="rounded-lg border border-line bg-surface overflow-x-auto">
-          <div className="border-b border-line px-4 py-2 text-xs text-ink-2">
+        <div className="rounded-lg border border-line bg-card overflow-x-auto">
+          <div className="border-b border-line px-4 py-2 text-sm text-ink2">
             {result.row_count} {result.row_count === 1 ? 'row' : 'rows'} returned
           </div>
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-line bg-canvas text-2xs uppercase text-ink-3">
+          <table className="w-full text-left text-sm">
+            <thead className="border-b border-line bg-bg text-xs text-ink3">
               <tr>
                 {result.columns.map((c) => (
                   <th key={c.name} className="px-3 py-2 font-code">
@@ -97,9 +97,9 @@ export function RdbSqlRunnerPanel({
             <tbody className="divide-y divide-line">
               {result.rows.length > 0 ? (
                 result.rows.map((row, rowIdx) => (
-                  <tr key={rowIdx} className="hover:bg-canvas">
+                  <tr key={rowIdx} className="hover:bg-bg">
                     {row.map((cell, colIdx) => (
-                      <td key={colIdx} className="px-3 py-1.5">
+                      <td key={colIdx} className="px-3 py-2">
                         <CellValue value={cell} />
                       </td>
                     ))}

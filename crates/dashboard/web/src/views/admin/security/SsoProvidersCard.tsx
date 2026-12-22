@@ -49,15 +49,15 @@ export function SsoProvidersCard({ state, onEdit }: SsoProvidersCardProps) {
       <CardHeader>
         <CardTitle>{t('security.providers_title')}</CardTitle>
       </CardHeader>
-      <ul className="divide-y divide-line-soft border-t border-line-soft">
+      <ul className="divide-y divide-line border-t border-line">
         {rows(state).map((row) => (
           <li key={row.id} className="flex items-center gap-4 px-4 py-3">
             <div className="min-w-0 flex-1">
               <div className="text-sm font-medium text-ink">{row.name}</div>
               {row.detail ? (
-                <div className="break-all font-code text-2xs text-muted">{row.detail}</div>
+                <div className="break-all font-code text-xs text-ink3">{row.detail}</div>
               ) : (
-                <div className="text-2xs text-subtle">{t('security.not_configured')}</div>
+                <div className="text-xs text-ink3">{t('security.not_configured')}</div>
               )}
             </div>
             <StatusLabel

@@ -67,10 +67,10 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
   return (
     <Card>
       <CardHeader className="flex-wrap">
-        <div className="flex items-center gap-2.5">
-          <ShieldCheck className="h-4 w-4 text-accent" />
+        <div className="flex items-center gap-3">
+          <ShieldCheck className="h-4 w-4 text-ink3" />
           <CardTitle>{t('audit.title')}</CardTitle>
-          <span className="font-code text-xs text-muted">
+          <span className="font-code text-sm text-ink3">
             {t('audit.head', {
               seq: number(auditHeadSeq),
               hash: auditHeadHash ? `${auditHeadHash.slice(0, 16)}...` : '-',
@@ -80,7 +80,7 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative w-52">
-            <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-subtle" />
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-ink3" />
             <Input
               value={auditQuery}
               onChange={(e) => {
@@ -156,18 +156,18 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
                 pagedAudit.rows.map((entry) => (
                   <TableRow key={entry.seq}>
                     <TableCell className="tabular-nums">#{entry.seq}</TableCell>
-                    <TableCell className="tabular-nums text-xs">
+                    <TableCell className="tabular-nums text-sm">
                       {utcTimestamp(entry.timestamp_ms)}
                     </TableCell>
-                    <TableCell className="font-code text-xs">
+                    <TableCell className="font-code text-sm">
                       {entry.actor ?? '-'} ({entry.actor_role ?? '-'})
                     </TableCell>
-                    <TableCell className="font-code text-xs">{entry.action ?? '-'}</TableCell>
-                    <TableCell className="font-code text-xs">{entry.target ?? '-'}</TableCell>
+                    <TableCell className="font-code text-sm">{entry.action ?? '-'}</TableCell>
+                    <TableCell className="font-code text-sm">{entry.target ?? '-'}</TableCell>
                     <TableCell>
                       <StatusLabel state={(entry.outcome ?? '').toLowerCase()} />
                     </TableCell>
-                    <TableCell className="font-code text-xs text-muted">
+                    <TableCell className="font-code text-sm text-ink3">
                       {entry.entry_hash ? `${entry.entry_hash.slice(0, 16)}...` : '-'}
                     </TableCell>
                   </TableRow>

@@ -52,15 +52,15 @@ export function buildHeatmapSlots(
 
 function cellColorClass(cell: MicroStoreCell): string {
   if (cell.pressure_pct >= 85 || cell.latency_ms >= 20) {
-    return 'bg-danger border-danger-strong text-on-solid';
+    return 'bg-bad border-bad text-onaction';
   }
   if (cell.pressure_pct >= 65 || cell.in_flight_maintenance.length > 0) {
-    return 'bg-warn border-warn-ink text-on-solid';
+    return 'bg-warn border-warn text-onaction';
   }
   if (cell.pressure_pct >= 30) {
-    return 'bg-ink border-ink text-on-solid';
+    return 'bg-control border-control text-onaction';
   }
-  return 'bg-series-3 border-series-2 text-on-solid';
+  return 'bg-line border-control text-ink';
 }
 
 export function MicroStoreHeatmap({
@@ -73,31 +73,31 @@ export function MicroStoreHeatmap({
   const activeCount = slots.filter((s) => s.kind !== 'empty').length;
 
   return (
-    <div className="space-y-2.5">
-      <div className="flex items-center justify-between text-xs">
-        <span className="tabular-nums text-muted">
+    <div className="space-y-3">
+      <div className="flex items-center justify-between text-sm">
+        <span className="tabular-nums text-ink3">
           {t('telemetry.micro_stores_active', { active: activeCount })}
         </span>
-        <div className="flex items-center gap-2.5 text-2xs text-muted">
+        <div className="flex items-center gap-3 text-xs text-ink3">
           <span className="inline-flex items-center gap-1">
-            <span className="h-2.5 w-2.5 rounded-xs bg-ink" /> {t('telemetry.normal')}
+            <span className="h-2.5 w-2.5 bg-control" /> {t('telemetry.normal')}
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="h-2.5 w-2.5 rounded-xs bg-warn" /> {t('telemetry.warm')}
+            <span className="h-2.5 w-2.5 bg-warn" /> {t('telemetry.warm')}
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="h-2.5 w-2.5 rounded-xs bg-danger" /> {t('telemetry.hot')}
+            <span className="h-2.5 w-2.5 bg-bad" /> {t('telemetry.hot')}
           </span>
         </div>
       </div>
 
-      <div className="grid grid-cols-8 gap-1.5" role="grid" aria-label={t('telemetry.heatmap')}>
+      <div className="grid grid-cols-8 gap-2" role="grid" aria-label={t('telemetry.heatmap')}>
         {slots.map((slot) => {
           if (slot.kind === 'empty') {
             return (
               <div
                 key={slot.slotIndex}
-                className="aspect-square rounded-md border border-line-soft bg-wash"
+                className="aspect-square rounded-md border border-line bg-sunk"
                 aria-hidden="true"
               />
             );
@@ -118,7 +118,7 @@ export function MicroStoreHeatmap({
                     slot.kind === 'device' ? t('telemetry.inspect', { id: cell.id }) : cell.id
                   }
                   className={cn(
-                    'aspect-square w-full rounded-md border transition-gamja-fast focus-visible:outline-2 focus-visible:outline-ink',
+                    'aspect-square w-full rounded-md border transition focus-visible:outline-2',
                     slot.kind === 'device' ? 'hover:scale-105' : 'cursor-default border-dashed',
                     cellColorClass(cell),
                   )}

@@ -69,10 +69,10 @@ export function AdminQuickOpenDialog({
                     onSelect={() => runAndClose(() => onSelectNav(page.id))}
                   >
                     <span className="flex items-center gap-2">
-                      <Icon className="h-3.5 w-3.5 text-muted" />
+                      <Icon className="h-3.5 w-3.5 text-ink3" />
                       <span>{pageLabel(page)}</span>
                     </span>
-                    <span className="font-code text-2xs text-subtle">{t('space.admin_short')}</span>
+                    <span className="font-code text-xs text-ink3">{t('space.admin_short')}</span>
                   </CommandItem>
                 );
               })}
@@ -85,17 +85,17 @@ export function AdminQuickOpenDialog({
                 onSelect={() => runAndClose(onOpenDoctor)}
               >
                 <span className="flex items-center gap-2">
-                  <Stethoscope className="h-3.5 w-3.5 text-muted" />
+                  <Stethoscope className="h-3.5 w-3.5 text-ink3" />
                   <span>{t('quick_open.doctor')}</span>
                 </span>
-                <span className="font-code text-2xs text-subtle">{t('quick_open.tag_ops')}</span>
+                <span className="font-code text-xs text-ink3">{t('quick_open.tag_ops')}</span>
               </CommandItem>
               <CommandItem value="refresh reload state" onSelect={() => runAndClose(onRefresh)}>
                 <span className="flex items-center gap-2">
-                  <RefreshCw className="h-3.5 w-3.5 text-muted" />
+                  <RefreshCw className="h-3.5 w-3.5 text-ink3" />
                   <span>{t('quick_open.refresh')}</span>
                 </span>
-                <span className="font-code text-2xs text-subtle">{t('quick_open.tag_action')}</span>
+                <span className="font-code text-xs text-ink3">{t('quick_open.tag_action')}</span>
               </CommandItem>
             </CommandGroup>
 
@@ -110,10 +110,10 @@ export function AdminQuickOpenDialog({
                       onSelect={() => runAndClose(() => onSelectNode(agent))}
                     >
                       <span className="flex items-center gap-2">
-                        <Cpu className="h-3.5 w-3.5 text-muted" />
+                        <Cpu className="h-3.5 w-3.5 text-ink3" />
                         <span className="font-code">{agent.node_id}</span>
                       </span>
-                      <span className="font-code text-2xs text-subtle">{agent.node_state}</span>
+                      <span className="font-code text-xs text-ink3">{agent.node_state}</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
@@ -131,10 +131,10 @@ export function AdminQuickOpenDialog({
                       onSelect={() => runAndClose(() => onSelectTable(table))}
                     >
                       <span className="flex items-center gap-2">
-                        <Layers className="h-3.5 w-3.5 text-muted" />
+                        <Layers className="h-3.5 w-3.5 text-ink3" />
                         <span className="font-code">{table.name}</span>
                       </span>
-                      <span className="tabular-nums text-2xs text-subtle">
+                      <span className="tabular-nums text-xs text-ink3">
                         {t('quick_open.parts', { n: table.partition_count })}
                       </span>
                     </CommandItem>

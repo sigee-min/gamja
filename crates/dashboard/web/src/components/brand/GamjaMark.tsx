@@ -18,7 +18,7 @@ export interface GamjaMarkProps {
   className?: string;
   /** Light the eyes one after another on a slow loop. */
   liveEyes?: boolean;
-  /** Fill class for the lit eyes, e.g. `fill-rail-secondary`. */
+  /** Fill class for the lit eyes, e.g. `fill-ink`. */
   eyeClassName?: string;
 }
 

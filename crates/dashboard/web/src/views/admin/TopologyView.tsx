@@ -42,7 +42,7 @@ function SourceStatus<T>({ subject, source }: { subject: string; source: SourceS
   }
 
   return (
-    <div role="status" className="text-xs text-muted">
+    <div role="status" className="text-sm text-ink3">
       {subject} ·{' '}
       {source.updatedAt === null
         ? t('state.loading')

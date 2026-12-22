@@ -314,13 +314,13 @@ export function BucketAutoIndex({
       <CardHeader className="flex-wrap">
         <div className="space-y-1">
           <CardTitle className="flex items-center gap-2">
-            <Sparkles className="h-4 w-4 text-muted" />
+            <Sparkles className="h-4 w-4 text-ink3" />
             <span>{t('bucket_auto_index.title', undefined, locale)}</span>
             {status && (
               <StatusLabel state={statusToneState(status.state)} label={labelPhase(status.state)} />
             )}
           </CardTitle>
-          <p className="text-xs text-muted">
+          <p className="text-sm text-ink3">
             {t('bucket_auto_index.description', undefined, locale)}
           </p>
         </div>
@@ -329,7 +329,7 @@ export function BucketAutoIndex({
             {t('nav.refresh', undefined, locale)}
           </Button>
           {status?.enabled && !unsupported && (
-            <Button size="sm" variant="outline" disabled={isBusy} onClick={() => void handleReconcile()}>
+            <Button size="sm" variant="secondary" disabled={isBusy} onClick={() => void handleReconcile()}>
               {t('bucket_auto_index.reconcile', undefined, locale)}
             </Button>
           )}
@@ -338,7 +338,7 @@ export function BucketAutoIndex({
 
       <CardContent className="space-y-4">
         {isBusy && pending && (
-          <div role="status" className="text-sm text-muted">
+          <div role="status" className="text-sm text-ink3">
             {t(`bucket_auto_index.${pending.op}`, undefined, locale)}
           </div>
         )}
@@ -346,7 +346,7 @@ export function BucketAutoIndex({
         {error && (
           <div
             role="alert"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-danger-line bg-danger-bg px-3 py-2 text-sm text-danger-strong"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-bad bg-bad-soft px-3 py-2 text-sm text-bad"
           >
             <div className="space-y-0.5">
               {unsupported && (
@@ -356,7 +356,7 @@ export function BucketAutoIndex({
               )}
               <div>{error}</div>
             </div>
-            <Button size="sm" variant="outline" disabled={isBusy} onClick={() => void loadBucket()}>
+            <Button size="sm" variant="secondary" disabled={isBusy} onClick={() => void loadBucket()}>
               {t('state.retry', undefined, locale)}
             </Button>
           </div>
@@ -364,15 +364,15 @@ export function BucketAutoIndex({
 
         {status && (
           <>
-            <dl className="grid grid-cols-2 gap-3 rounded-md border border-line-soft bg-surface-2/50 p-3 text-sm sm:grid-cols-5">
+            <dl className="grid grid-cols-2 gap-3 rounded-md border border-line bg-sunk/50 p-3 text-sm sm:grid-cols-5">
               {stats.map(([labelKey, value, mono]) => (
                 <div key={labelKey}>
-                  <dt className="text-xs text-muted">{t(labelKey, undefined, locale)}</dt>
+                  <dt className="text-sm text-ink3">{t(labelKey, undefined, locale)}</dt>
                   <dd className={mono ? 'font-mono font-medium' : 'font-medium'}>{value}</dd>
                 </div>
               ))}
             </dl>
-            <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-muted">
+            <div className="flex flex-wrap gap-x-6 gap-y-1 text-sm text-ink3">
               <span>
                 {t('bucket_auto_index.target_table', undefined, locale)}:{' '}
                 <code className="break-all text-ink">{status.target_table}</code>
@@ -389,7 +389,7 @@ export function BucketAutoIndex({
               </span>
             </div>
             {report && report.bucket === bucket && (
-              <div className="rounded-md border border-line-soft bg-surface-2/50 px-3 py-2 text-xs text-ink">
+              <div className="rounded-md border border-line bg-sunk/50 px-3 py-2 text-sm text-ink">
                 {t(
                   'bucket_auto_index.reconcile_summary',
                   {
@@ -402,7 +402,7 @@ export function BucketAutoIndex({
               </div>
             )}
             {status.other_policies && status.other_policies.length > 0 && (
-              <div className="text-xs text-muted">
+              <div className="text-sm text-ink3">
                 {t('bucket_auto_index.other_policies', { ids: status.other_policies.join(', ') }, locale)}
               </div>
             )}
@@ -451,7 +451,7 @@ export function BucketAutoIndex({
               )}
             </FormField>
             {status && !unsupported && providerCatalog.kind === 'loading' && (
-              <p role="status" className="text-xs text-muted">
+              <p role="status" className="text-sm text-ink3">
                 {t('bucket_auto_index.providers_loading', undefined, locale)}
               </p>
             )}
@@ -459,7 +459,7 @@ export function BucketAutoIndex({
               !unsupported &&
               providerCatalog.kind === 'ready' &&
               providerCatalog.providers.length === 0 && (
-                <p className="text-xs text-muted">
+                <p className="text-sm text-ink3">
                   {t('bucket_auto_index.providers_empty', undefined, locale)}
                 </p>
               )}
@@ -468,7 +468,7 @@ export function BucketAutoIndex({
               (providerCatalog.kind === 'failed' || providerCatalog.kind === 'invalid') && (
                 <div
                   role="alert"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-bad bg-bad-soft px-3 py-2 text-sm text-bad"
                 >
                   <span>
                     {t(
@@ -482,7 +482,7 @@ export function BucketAutoIndex({
                   <Button
                     type="button"
                     size="sm"
-                    variant="outline"
+                    variant="secondary"
                     onClick={() => void fetchProviders(bucket)}
                   >
                     {t('state.retry', undefined, locale)}
@@ -499,10 +499,10 @@ export function BucketAutoIndex({
               ] as const).map(([key, rules, setRules, addKey, allowEmpty]) => {
                 const fieldLabel = t(`bucket_auto_index.${key}`, undefined, locale);
                 return (
-                  <fieldset key={key} className="min-w-0 space-y-2 rounded-md border border-line-soft p-3">
-                    <legend className="px-1 text-xs font-medium text-ink">{fieldLabel}</legend>
+                  <fieldset key={key} className="min-w-0 space-y-2 rounded-md border border-line p-3">
+                    <legend className="px-1 text-sm font-medium text-ink">{fieldLabel}</legend>
                     {rules.length === 0 ? (
-                      <p className="text-xs text-muted">
+                      <p className="text-sm text-ink3">
                         {t('bucket_auto_index.empty_rules', undefined, locale)}
                       </p>
                     ) : (
@@ -545,7 +545,7 @@ export function BucketAutoIndex({
                       </div>
                     )}
                     {!allowEmpty && hasEmptySuffix && (
-                      <p role="alert" className="text-[11px] text-danger-strong">
+                      <p role="alert" className="text-xs text-bad">
                         {t('bucket_auto_index.suffix_required', undefined, locale)}
                       </p>
                     )}
@@ -553,7 +553,7 @@ export function BucketAutoIndex({
                       <Button
                         type="button"
                         size="sm"
-                        variant="outline"
+                        variant="secondary"
                         icon={Plus}
                         disabled={formDisabled || rules.length >= MAX_FILTER_RULES}
                         onClick={() =>
@@ -577,17 +577,17 @@ export function BucketAutoIndex({
                 );
               })}
             </div>
-            <p className="text-[11px] text-muted">{t('bucket_auto_index.list_hint', undefined, locale)}</p>
+            <p className="text-xs text-ink3">{t('bucket_auto_index.list_hint', undefined, locale)}</p>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs text-muted">
+            <span className="text-sm text-ink3">
               {t('bucket_auto_index.disable_hint', undefined, locale)}
             </span>
             <div className="flex flex-wrap items-center gap-2">
               {status?.enabled ? (
                 <>
-                  <Button type="button" size="sm" variant="outline" disabled={isBusy || unsupported} onClick={() => void submitUpdate(false, false)}>
+                  <Button type="button" size="sm" variant="secondary" disabled={isBusy || unsupported} onClick={() => void submitUpdate(false, false)}>
                     {t('bucket_auto_index.disable', undefined, locale)}
                   </Button>
                   <Button type="submit" size="sm" variant="primary" disabled={isBusy || unsupported || hasEmptySuffix}>

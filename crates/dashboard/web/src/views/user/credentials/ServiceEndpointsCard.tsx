@@ -22,11 +22,11 @@ export function ServiceEndpointsCard({ endpoints, locale }: ServiceEndpointsCard
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
-          <Globe className="h-4 w-4 text-muted" />
+          <Globe className="h-4 w-4 text-ink3" />
           <span>{subject}</span>
         </CardTitle>
       </CardHeader>
-      <CardContent className="py-2 text-xs">
+      <CardContent className="py-2 text-sm">
         <ResourceView
           resource={endpoints}
           subject={subject}
@@ -41,10 +41,10 @@ export function ServiceEndpointsCard({ endpoints, locale }: ServiceEndpointsCard
               { key: 'NFS', value: data.nfs || '-' },
             ];
             return (
-              <div className="divide-y divide-line-soft">
+              <div className="divide-y divide-line">
                 {endpointRows.map((ep) => (
                   <div key={ep.key} className="flex items-center justify-between gap-3 py-2">
-                    <span className="w-20 shrink-0 font-medium text-muted">{ep.key}</span>
+                    <span className="w-20 shrink-0 font-medium text-ink3">{ep.key}</span>
                     <span className="min-w-0 flex-1 truncate font-code text-ink">
                       {ep.value}
                     </span>

@@ -9,14 +9,14 @@ export const Switch = React.forwardRef<
   <SwitchPrimitive.Root
     ref={ref}
     className={cn(
-      'peer inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent bg-line-strong transition-gamja-fast data-[state=checked]:bg-ink disabled:cursor-not-allowed disabled:opacity-50',
+      'peer relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent bg-control transition data-[state=checked]:bg-accent disabled:cursor-not-allowed disabled:opacity-50 after:absolute after:-inset-0.5 phone:after:-inset-x-1 phone:after:-inset-y-3',
       className,
     )}
     {...props}
   >
     <SwitchPrimitive.Thumb
       className={cn(
-        'pointer-events-none block h-4 w-4 rounded-full bg-surface shadow-xs transition-gamja-fast data-[state=checked]:translate-x-4 data-[state=unchecked]:translate-x-0.5',
+        'pointer-events-none block h-4 w-4 rounded-full bg-card transition data-[state=checked]:translate-x-4 data-[state=unchecked]:translate-x-0.5',
       )}
     />
   </SwitchPrimitive.Root>

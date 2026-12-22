@@ -71,7 +71,7 @@ export function NodesTableCard({
         <CardTitle>{t('topology.nodes_title')}</CardTitle>
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative w-52">
-            <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-subtle" />
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-ink3" />
             <Input
               value={query}
               onChange={(e) => {
@@ -158,28 +158,28 @@ export function NodesTableCard({
                       <div className="font-code font-semibold text-ink">
                         {agent.node_id}
                       </div>
-                      <div className="font-code text-2xs text-muted">
+                      <div className="font-code text-xs text-ink3">
                         {agent.rpc_addr}
                       </div>
                     </TableCell>
-                    <TableCell className="font-code text-xs">
+                    <TableCell className="font-code text-sm">
                       {agent.rack || '-'} / {agent.pool_id || '-'}
                     </TableCell>
                     <TableCell>
                       <StatusLabel state={agent.node_state} />
                     </TableCell>
-                    <TableCell className="tabular-nums text-xs">
+                    <TableCell className="tabular-nums text-sm">
                       {byteText(agent.disk.committed_bytes)} ({number(diskPct, 0)}%)
                     </TableCell>
-                    <TableCell className="tabular-nums text-xs">
+                    <TableCell className="tabular-nums text-sm">
                       {byteText(agent.memory.used_bytes)} ({number(memPct, 0)}%)
                     </TableCell>
-                    <TableCell className="tabular-nums text-xs">
+                    <TableCell className="tabular-nums text-sm">
                       {agent.p99_ms != null ? `${latency(agent.p99_ms)} ms` : '-'}
                     </TableCell>
                     <TableCell className="text-right">
                       <div
-                        className="inline-flex items-center gap-1.5"
+                        className="inline-flex items-center gap-2"
                         onClick={(e) => e.stopPropagation()}
                       >
                         <RowActions

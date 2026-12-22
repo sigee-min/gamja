@@ -76,7 +76,7 @@ export function ProjectionMountDialog({
                 value={projectionId}
                 onChange={(e) => onProjectionIdChange(e.target.value)}
                 placeholder="proj-s3-lake"
-                className="font-code text-xs"
+                className="font-code text-sm"
                 required
               />
             )}
@@ -97,7 +97,7 @@ export function ProjectionMountDialog({
                   value={targetName}
                   onChange={(e) => onTargetNameChange(e.target.value)}
                   placeholder={sourceKind === 's3_bucket' ? 'ml-data' : 'team-a/app'}
-                  className="font-code text-xs"
+                  className="font-code text-sm"
                   required
                 />
               )}
@@ -116,7 +116,7 @@ export function ProjectionMountDialog({
                   value={prefixOrRef}
                   onChange={(e) => onPrefixOrRefChange(e.target.value)}
                   placeholder={sourceKind === 's3_bucket' ? 'parquet/' : 'latest'}
-                  className="font-code text-xs"
+                  className="font-code text-sm"
                   required={sourceKind === 'oci_repository_tag'}
                 />
               )}
@@ -130,7 +130,7 @@ export function ProjectionMountDialog({
                 value={exportPath}
                 onChange={(e) => onExportPathChange(e.target.value)}
                 placeholder="/s3/ml-data"
-                className="font-code text-xs"
+                className="font-code text-sm"
                 required
               />
             )}
@@ -167,7 +167,7 @@ export function ProjectionMountDialog({
                   value={branchId}
                   onChange={(e) => onBranchIdChange(e.target.value)}
                   placeholder="exp/mount-overlay"
-                  className="font-code text-xs"
+                  className="font-code text-sm"
                   required
                 />
               )}

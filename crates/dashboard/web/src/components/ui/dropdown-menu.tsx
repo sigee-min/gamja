@@ -28,8 +28,8 @@ export const DropdownMenuContent = React.forwardRef<
       className={cn(
         'menu-pop z-50 min-w-48 overflow-hidden rounded-xl border p-1 shadow-xl focus:outline-none',
         tone === 'obsidian'
-          ? 'border-rail-border bg-rail-surface text-rail-ink'
-          : 'border-line bg-surface text-ink',
+          ? 'border-line bg-line text-ink'
+          : 'border-line bg-card text-ink',
         className,
       )}
       {...props}

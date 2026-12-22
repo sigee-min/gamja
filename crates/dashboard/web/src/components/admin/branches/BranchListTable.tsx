@@ -82,13 +82,13 @@ export function BranchListTable({
             paged.rows.map((b) => (
               <TableRow key={b.branch_id}>
                 <TableCell className="font-code font-semibold">{b.branch_id}</TableCell>
-                <TableCell className="font-code text-xs">
+                <TableCell className="font-code text-sm">
                   {b.scope.kind}:{b.scope.target}
                 </TableCell>
-                <TableCell className="tabular-nums text-xs">
+                <TableCell className="tabular-nums text-sm">
                   g{number(b.base_generation)}
                 </TableCell>
-                <TableCell className="tabular-nums text-xs">
+                <TableCell className="tabular-nums text-sm">
                   {number(b.overlay_key_count)}
                 </TableCell>
                 <TableCell>

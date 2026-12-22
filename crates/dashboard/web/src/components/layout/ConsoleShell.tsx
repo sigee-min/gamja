@@ -83,10 +83,10 @@ export function ConsoleShell({
   }, [onOpenCredentials]);
 
   return (
-    <div className="min-h-screen bg-canvas text-ink">
+    <div className="min-h-screen bg-bg text-ink">
       <aside
         aria-label={t('nav.sidebar', undefined, locale)}
-        className="hidden lg:fixed lg:inset-y-0 lg:left-0 lg:z-30 lg:flex lg:w-[248px] lg:flex-col lg:border-r lg:border-rail-hover lg:bg-rail"
+        className="hidden lg:fixed lg:inset-y-0 lg:left-0 lg:z-30 lg:flex lg:w-[248px] lg:flex-col lg:border-r lg:border-line lg:bg-nav"
       >
         <ConsoleSidebar
           session={session}
@@ -109,7 +109,7 @@ export function ConsoleShell({
         <SheetContent
           side="left"
           onCloseAutoFocus={() => mobileTriggerRef.current?.focus()}
-          className="w-[248px] max-w-[248px] border-r border-rail-hover bg-rail p-0 text-rail-ink [&>button]:top-3.5 [&>button]:right-3 [&>button]:text-rail-muted [&>button:hover]:bg-rail-surface [&>button:hover]:text-rail-ink"
+          className="w-[248px] max-w-[248px] border-r border-line bg-nav p-0 text-ink [&>button]:top-3.5 [&>button]:right-3 [&>button]:text-ink2 [&>button:hover]:bg-line [&>button:hover]:text-ink"
         >
           <SheetTitle className="sr-only">{t('nav.navigation', undefined, locale)}</SheetTitle>
           <ConsoleSidebar
@@ -131,8 +131,8 @@ export function ConsoleShell({
       </Sheet>
 
       <div className="flex min-h-screen flex-col lg:pl-[248px]">
-        <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-line bg-surface px-4 lg:px-6">
-          <div className="flex min-w-0 items-center gap-2.5">
+        <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-line bg-card px-4 lg:px-6">
+          <div className="flex min-w-0 items-center gap-3">
             <IconButton
               ref={mobileTriggerRef}
               icon={Menu}
@@ -165,7 +165,7 @@ export function ConsoleShell({
               icon={Search}
             >
               <span className="hidden sm:inline">{t('quick_open.title', undefined, locale)}</span>
-              <kbd className="rounded border border-line bg-canvas px-1.5 py-0.5 font-code text-2xs text-muted">
+              <kbd className="rounded-md border border-line bg-bg px-2 py-0.5 font-code text-xs text-ink3">
                 ⌘K
               </kbd>
             </Button>

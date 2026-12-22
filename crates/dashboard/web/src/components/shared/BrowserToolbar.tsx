@@ -40,7 +40,7 @@ export function BrowserToolbar({
   return (
     <>
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5 text-xs">{children}</div>
+        <div className="flex flex-wrap items-center gap-2 text-sm">{children}</div>
         <div className="flex flex-wrap items-center gap-2">
           {canMkdir && (
             <Button variant="secondary" size="sm" onClick={onOpenMkdir} icon={FolderPlus}>
@@ -86,10 +86,10 @@ export function BrowserToolbar({
       {uploadProgress !== null && (
         <Card>
           <CardContent className="space-y-2 p-4">
-            <div className="flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center justify-between gap-2 text-sm">
               <span className="font-medium text-ink">{uploadStatusText}</span>
               <div className="flex items-center gap-2">
-                <span className="tabular-nums text-muted">{uploadProgress}%</span>
+                <span className="tabular-nums text-ink3">{uploadProgress}%</span>
                 <Button variant="ghost" size="sm" onClick={onCancelUpload}>
                   {t('op.cancel', undefined, locale)}
                 </Button>

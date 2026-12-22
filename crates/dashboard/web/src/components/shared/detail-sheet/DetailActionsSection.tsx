@@ -7,8 +7,8 @@ import type { DetailNodeAction, DetailTarget } from './detailTypes';
 
 function ActionBox({ children }: { children: React.ReactNode }) {
   return (
-    <div className="space-y-2 rounded-lg border border-line bg-surface p-3">
-      <div className="text-2xs font-semibold tracking-wider text-muted uppercase">
+    <div className="space-y-2 rounded-lg border border-line bg-card p-3">
+      <div className="text-xs font-semibold text-ink3">
         {t('detail.actions')}
       </div>
       <div className="flex flex-wrap gap-2">{children}</div>
@@ -55,7 +55,7 @@ export function DetailActionsSection({
           {t('cluster.scrub')}
         </Button>
         <Button
-          variant="outline"
+          variant="secondary"
           size="sm"
           onClick={() =>
             onNodeAction(

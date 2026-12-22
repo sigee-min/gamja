@@ -54,7 +54,7 @@ export function SnapshotsDrTab({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-muted">{t('schedules.kpi_count')}</div>
+            <div className="text-sm text-ink3">{t('schedules.kpi_count')}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums">
               {number(data?.length)}
             </div>
@@ -62,7 +62,7 @@ export function SnapshotsDrTab({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-muted">{t('schedules.kpi_chain_mode')}</div>
+            <div className="text-sm text-ink3">{t('schedules.kpi_chain_mode')}</div>
             <div className="mt-1 text-sm font-semibold text-ink">
               BLAKE3 Chunk Delta + PITR
             </div>
@@ -70,7 +70,7 @@ export function SnapshotsDrTab({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-muted">{t('schedules.kpi_pin_ttl')}</div>
+            <div className="text-sm text-ink3">{t('schedules.kpi_pin_ttl')}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums">
               {oldestPinTtlSecs != null ? duration(oldestPinTtlSecs) : '-'}
             </div>
@@ -119,17 +119,17 @@ export function SnapshotsDrTab({
                       <TableCell className="font-code font-medium">
                         {s.schedule_id}
                       </TableCell>
-                      <TableCell className="font-code text-xs">{s.dataset}</TableCell>
-                      <TableCell className="tabular-nums text-xs">
+                      <TableCell className="font-code text-sm">{s.dataset}</TableCell>
+                      <TableCell className="tabular-nums text-sm">
                         {t('schedules.every', { interval: duration(s.interval_secs) })}
                       </TableCell>
-                      <TableCell className="tabular-nums text-xs">
+                      <TableCell className="tabular-nums text-sm">
                         {t('schedules.retention_value', {
                           keep: number(s.keep_last),
                           max: duration(s.max_age_secs),
                         })}
                       </TableCell>
-                      <TableCell className="tabular-nums text-xs">
+                      <TableCell className="tabular-nums text-sm">
                         {utcTimestamp(s.last_run_ms)}
                       </TableCell>
                       <TableCell>

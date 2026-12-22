@@ -4,24 +4,24 @@ import { cn } from '@/lib/utils';
 import type { NotificationItem, NotifyTone } from './model';
 
 const TONE_CLASSES: Record<NotifyTone, string> = {
-  info: 'border-rail-border bg-rail text-rail-ink',
-  success: 'border-rail-hover bg-rail text-rail-ink',
-  warning: 'border-warn/40 bg-warn-bg text-warn-strong',
-  error: 'border-danger-vivid/40 bg-danger-bg text-danger-strong',
+  info: 'border-line bg-nav text-ink',
+  success: 'border-line bg-nav text-ink',
+  warning: 'border-warn/40 bg-warn-soft text-warn',
+  error: 'border-bad/40 bg-bad-soft text-bad',
 };
 
 const DETAIL_CLASSES: Record<NotifyTone, string> = {
-  info: 'text-rail-secondary',
-  success: 'text-rail-secondary',
-  warning: 'text-warn-strong/80',
-  error: 'text-danger-strong/80',
+  info: 'text-ink2',
+  success: 'text-ink2',
+  warning: 'text-warn/80',
+  error: 'text-bad/80',
 };
 
 const BAR_CLASSES: Record<NotifyTone, string> = {
-  info: 'bg-rail-secondary',
-  success: 'bg-success-vivid',
+  info: 'bg-ink',
+  success: 'bg-ok',
   warning: 'bg-warn',
-  error: 'bg-danger-vivid',
+  error: 'bg-bad',
 };
 
 /**
@@ -36,10 +36,10 @@ const DURATION_CLASSES: Record<NotifyTone, string> = {
 };
 
 function ToneIcon({ tone }: { tone: NotifyTone }) {
-  if (tone === 'success') return <CheckCircle2 className="h-4 w-4 shrink-0 text-success-vivid" />;
-  if (tone === 'error') return <AlertCircle className="h-4 w-4 shrink-0 text-danger-vivid" />;
+  if (tone === 'success') return <CheckCircle2 className="h-4 w-4 shrink-0 text-ok" />;
+  if (tone === 'error') return <AlertCircle className="h-4 w-4 shrink-0 text-bad" />;
   if (tone === 'warning') return <AlertTriangle className="h-4 w-4 shrink-0 text-warn" />;
-  return <Info className="h-4 w-4 shrink-0 text-rail-secondary" />;
+  return <Info className="h-4 w-4 shrink-0 text-ink2" />;
 }
 
 export interface NotificationCardProps {
@@ -65,17 +65,17 @@ export function NotificationCard({ item, visible = true, onDismiss }: Notificati
         TONE_CLASSES[tone],
       )}
     >
-      <div className="flex items-start gap-2.5 px-3.5 py-2.5">
+      <div className="flex items-start gap-3 px-4 py-3">
         <span className="mt-0.5">
           <ToneIcon tone={tone} />
         </span>
         <div className="min-w-0 flex-1">
-          <div className="flex items-start gap-1.5">
-            <span className="line-clamp-2 min-w-0 text-xs font-medium" title={item.title}>
+          <div className="flex items-start gap-2">
+            <span className="line-clamp-2 min-w-0 text-sm font-medium" title={item.title}>
               {item.title}
             </span>
             {item.count > 1 && (
-              <span className="shrink-0 text-2xs tabular-nums opacity-70">×{item.count}</span>
+              <span className="shrink-0 text-xs tabular-nums opacity-70">×{item.count}</span>
             )}
           </div>
           {item.detail && (
@@ -88,7 +88,7 @@ export function NotificationCard({ item, visible = true, onDismiss }: Notificati
           <button
             type="button"
             onClick={runAction}
-            className="shrink-0 rounded-md px-1.5 py-0.5 text-xs font-semibold underline-offset-2 transition-gamja-fast hover:underline"
+            className="shrink-0 rounded-md px-2 py-0.5 text-sm font-semibold underline-offset-2 transition hover:underline"
           >
             {item.action.label}
           </button>
@@ -97,7 +97,7 @@ export function NotificationCard({ item, visible = true, onDismiss }: Notificati
           type="button"
           onClick={() => onDismiss(item.id)}
           aria-label={t('notify.dismiss')}
-          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded opacity-75 transition-gamja-fast hover:opacity-100"
+          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md opacity-75 transition hover:opacity-100"
         >
           <X className="h-3.5 w-3.5" />
         </button>

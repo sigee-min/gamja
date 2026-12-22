@@ -25,7 +25,7 @@ export const TableHeader = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <thead
     ref={ref}
-    className={cn('border-b border-line bg-canvas text-muted', className)}
+    className={cn('border-b border-line bg-bg text-ink3', className)}
     {...props}
   />
 ));
@@ -37,7 +37,7 @@ export const TableBody = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <tbody
     ref={ref}
-    className={cn('divide-y divide-line-soft bg-surface', className)}
+    className={cn('divide-y divide-line bg-card', className)}
     {...props}
   />
 ));
@@ -50,7 +50,7 @@ export const TableRow = React.forwardRef<
   <tr
     ref={ref}
     className={cn(
-      'transition-gamja-fast hover:bg-canvas data-[selected=true]:bg-soft',
+      'transition hover:bg-bg data-[selected=true]:bg-sunk',
       className,
     )}
     {...props}
@@ -65,7 +65,7 @@ export const TableHead = React.forwardRef<
   <th
     ref={ref}
     className={cn(
-      'h-9 px-3.5 text-left align-middle text-2xs font-semibold tracking-wider text-muted uppercase',
+      'h-9 px-4 text-left align-middle text-xs font-semibold text-ink3',
       className,
     )}
     {...props}
@@ -79,7 +79,7 @@ export const TableCell = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <td
     ref={ref}
-    className={cn('px-3.5 py-2.5 align-middle text-ink', className)}
+    className={cn('px-4 py-3 align-middle text-ink', className)}
     {...props}
   />
 ));

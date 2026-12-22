@@ -56,7 +56,7 @@ export function Grid({ selection }: { selection: Selection }) {
   const rows = data?.rows.filter((row) => !needle || row.some((cell) => formatCellValue(cell).toLowerCase().includes(needle)));
   const keyLabel = service === 'KV' ? 'MATCH pattern' : 'Partition key';
   return (
-    <div className="min-w-0 space-y-3 rounded-xl border border-line bg-surface p-4">
+    <div className="min-w-0 space-y-3 rounded-lg border border-line bg-card p-4">
       <h2 id={titleId} className="break-all font-semibold">{[service, c.container_id, c.namespace, c.name].filter(Boolean).join(' / ')}</h2>
       {service === 'RDB' && <Sql selection={selection} />}
       {['Table', 'Vector', 'KV'].includes(service) && (
@@ -80,7 +80,7 @@ export function Grid({ selection }: { selection: Selection }) {
         <Input className="min-w-32 flex-1" aria-label="Filter this page" placeholder="Filter this page" value={filter} onChange={(e) => setFilter(e.target.value)} />
         <details className="relative">
           <summary className="cursor-pointer">Columns</summary>
-          <div className="absolute right-0 z-10 max-h-60 overflow-auto rounded border border-line bg-surface p-3 shadow-md">
+          <div className="absolute right-0 z-10 max-h-60 overflow-auto rounded-md border border-line bg-card p-3">
             {fields.map((f) => (
               <label className="block whitespace-nowrap" key={f.name}>
                 <input
@@ -101,18 +101,18 @@ export function Grid({ selection }: { selection: Selection }) {
       {data?.truncated && <p>Response truncated.</p>}
       {data && (
         <div role="region" aria-labelledby={titleId} tabIndex={0} className="overflow-x-auto">
-          <table aria-label="Collection rows" className="w-full text-left text-xs">
-            <thead className="bg-canvas">
+          <table aria-label="Collection rows" className="w-full text-left text-sm">
+            <thead className="bg-bg">
               <tr>
                 <th className="p-2">Item</th>
                 {visible.map((f) => (
-                  <th key={f.name} className="p-2">{f.name}<span className="block font-normal text-muted">{f.data_type}</span></th>
+                  <th key={f.name} className="p-2">{f.name}<span className="block font-normal text-ink3">{f.data_type}</span></th>
                 ))}
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
               {rows?.map((row, i) => (
-                <tr key={i} className="hover:bg-soft">
+                <tr key={i} className="hover:bg-sunk">
                   <td><Button size="sm" variant="ghost" onClick={() => select(row)}>View</Button></td>
                   {visible.map(({ name, i }) => (
                     <td key={name} className="max-w-72 truncate p-2"><CellValue value={row[i]} /></td>
@@ -121,7 +121,7 @@ export function Grid({ selection }: { selection: Selection }) {
               ))}
             </tbody>
           </table>
-          {!rows?.length && data.schema.paging_supported && <p className="p-4 text-muted">No matching rows on this page.</p>}
+          {!rows?.length && data.schema.paging_supported && <p className="p-4 text-ink3">No matching rows on this page.</p>}
         </div>
       )}
       <div className="flex items-center justify-end gap-2">
@@ -183,7 +183,7 @@ function Detail({ selection, row, fields, close, saved }: {
                 <Button onClick={() => void copy(cli)}>Copy CLI request</Button>
               </div>
               <p role="status">{message}</p>
-              <pre className="whitespace-pre-wrap break-all rounded bg-canvas p-3 text-xs">{json}</pre>
+              <pre className="whitespace-pre-wrap break-all rounded-md bg-bg p-3 text-sm">{json}</pre>
               {selection.source.branchName && !!item.item && <BranchEditor selection={selection} value={item.item} saved={saved} />}
               {next && next.type === 'string' && <Button onClick={() => setCursor(next.value)}>More values</Button>}
             </>
@@ -216,7 +216,7 @@ function BranchEditor({ selection, value, saved }: { selection: Selection; value
     >
       <label>
         Branch item (DynamoDB JSON)
-        <textarea className="w-full rounded border border-line bg-canvas p-2 font-mono text-xs" name="item" rows={12} required defaultValue={JSON.stringify(value, null, 2)} />
+        <textarea className="w-full rounded-md border border-line bg-bg p-2 font-mono text-sm" name="item" rows={12} required defaultValue={JSON.stringify(value, null, 2)} />
       </label>
       {error && <BrowserError error={error} />}
       <Button type="submit" disabled={busy}>Save to branch</Button>

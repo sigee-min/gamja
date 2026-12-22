@@ -90,7 +90,7 @@ export function OverviewChartsGrid({ metrics, quorumSize, onOpenDetail }: Overvi
               detailText={
                 m.memPct !== null ? `${byteText(m.memUsed)} / ${byteText(m.memBudget)}` : notReported
               }
-              strokeClass={m.memPct !== null && m.memPct >= 85 ? 'stroke-danger' : 'stroke-ink'}
+              strokeClass={m.memPct !== null && m.memPct >= 85 ? 'stroke-bad' : 'stroke-ink'}
             />
             <DonutRingGauge
               label={t('overview.chart.overlay_pressure')}
@@ -98,7 +98,7 @@ export function OverviewChartsGrid({ metrics, quorumSize, onOpenDetail }: Overvi
               centerText={m.deltaOverlayPct !== null ? `${number(m.deltaOverlayPct, 1)}%` : MISSING_VALUE}
               detailText={m.deltaOverlayPct !== null ? t('overview.chart.compaction_backlog') : notReported}
               strokeClass={
-                m.deltaOverlayPct !== null && m.deltaOverlayPct >= 80 ? 'stroke-warn' : 'stroke-accent'
+                m.deltaOverlayPct !== null && m.deltaOverlayPct >= 80 ? 'stroke-warn' : 'stroke-read'
               }
             />
             <DonutRingGauge
@@ -106,7 +106,7 @@ export function OverviewChartsGrid({ metrics, quorumSize, onOpenDetail }: Overvi
               percentValue={m.scrubPct ?? 0}
               centerText={m.scrubPct !== null ? `${number(m.scrubPct, 0)}%` : MISSING_VALUE}
               detailText={m.scrubPct !== null ? t('overview.chart.quorum_n', { n: quorumSize }) : notReported}
-              strokeClass="stroke-accent"
+              strokeClass="stroke-read"
             />
           </div>
         </ChartCard>

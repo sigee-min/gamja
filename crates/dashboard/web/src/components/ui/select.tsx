@@ -37,11 +37,11 @@ export const SelectTrigger = React.forwardRef<
     <SelectPrimitive.Trigger
       ref={ref}
       className={cn(
-        'inline-flex w-full items-center justify-between gap-2 rounded-lg border px-3 text-left text-xs font-medium transition-gamja-fast disabled:cursor-not-allowed disabled:opacity-50',
-        size === 'sm' ? 'h-7 px-2.5' : 'h-8 px-3',
+        'inline-flex w-full items-center justify-between gap-2 rounded-lg border px-3 text-left text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-50',
+        size === 'sm' ? 'h-7 px-3' : 'h-8 px-3',
         isObsidian
-          ? 'border-rail-border bg-rail text-rail-ink hover:bg-rail-surface focus-visible:outline-rail-ink'
-          : 'border-line bg-surface text-ink hover:bg-canvas focus-visible:outline-ink',
+          ? 'border-line bg-nav text-ink hover:bg-line'
+          : 'border-line bg-card text-ink hover:bg-bg',
         className,
       )}
       {...props}
@@ -51,7 +51,7 @@ export const SelectTrigger = React.forwardRef<
         <ChevronDown
           className={cn(
             'h-3.5 w-3.5 shrink-0',
-            isObsidian ? 'text-rail-muted' : 'text-muted',
+            isObsidian ? 'text-ink2' : 'text-ink3',
           )}
         />
       </SelectPrimitive.Icon>
@@ -75,10 +75,10 @@ export const SelectContent = React.forwardRef<
         position={position}
         sideOffset={4}
         className={cn(
-          'menu-pop z-50 max-h-64 min-w-[8rem] overflow-hidden rounded-lg border shadow-lg',
+          'menu-pop z-50 max-h-64 min-w-[8rem] overflow-hidden rounded-lg border',
           isObsidian
-            ? 'border-rail-border bg-rail-surface text-rail-ink'
-            : 'border-line bg-surface text-ink',
+            ? 'border-line bg-line text-ink'
+            : 'border-line bg-card text-ink',
           className,
         )}
         {...props}
@@ -107,10 +107,10 @@ export const SelectItem = React.forwardRef<
     <SelectPrimitive.Item
       ref={ref}
       className={cn(
-        'relative flex w-full cursor-pointer select-none items-center rounded-md py-1.5 pr-7 pl-2.5 text-xs outline-none transition-gamja-fast data-[disabled]:pointer-events-none data-[disabled]:opacity-40',
+        'relative flex w-full cursor-pointer select-none items-center rounded-md py-2 pr-8 pl-3 text-sm outline-none transition data-[disabled]:pointer-events-none data-[disabled]:opacity-40',
         isObsidian
-          ? 'text-rail-ink focus:bg-rail-hover data-[highlighted]:bg-rail-hover'
-          : 'text-ink focus:bg-soft data-[highlighted]:bg-soft',
+          ? 'text-ink focus:bg-line data-[highlighted]:bg-line'
+          : 'text-ink focus:bg-sunk data-[highlighted]:bg-sunk',
         className,
       )}
       {...props}

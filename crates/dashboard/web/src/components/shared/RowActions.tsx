@@ -46,7 +46,7 @@ export function RowActions({ inline = [], menu = [], rowLabel, className }: RowA
           aria-label={action.ariaLabel ?? action.label}
           disabled={action.disabled}
           onClick={action.onClick}
-          className={action.danger ? 'hover:bg-danger-bg hover:text-danger-strong' : undefined}
+          className={action.danger ? 'hover:bg-bad-soft hover:text-bad' : undefined}
         />
       ))}
       {visibleMenu.length > 0 && (
@@ -67,9 +67,9 @@ export function RowActions({ inline = [], menu = [], rowLabel, className }: RowA
                   disabled={action.disabled}
                   aria-label={action.ariaLabel}
                   onSelect={action.onClick}
-                  className={action.danger ? 'text-danger-strong' : undefined}
+                  className={action.danger ? 'text-bad' : undefined}
                 >
-                  <Icon aria-hidden className="h-3.5 w-3.5 shrink-0" />
+                  <Icon aria-hidden className="h-4 w-4 shrink-0" />
                   {action.label}
                 </DropdownMenuItem>
               );

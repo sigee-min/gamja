@@ -42,24 +42,24 @@ export function PrescriptionsSection({
   onInspect,
 }: PrescriptionsSectionProps) {
   return (
-    <div className={cn(DOCK_CLASS.panelPrescriptionsSection, 'border-b border-line bg-canvas')}>
+    <div className={cn(DOCK_CLASS.panelPrescriptionsSection, 'border-b border-line bg-bg')}>
       <button
         type="button"
         onClick={onToggleOpen}
         aria-expanded={open}
         className={cn(
           DOCK_CLASS.panelPrescriptionsToggle,
-          'flex w-full shrink-0 items-center justify-between px-3 py-1.5 text-left text-2xs font-semibold text-ink transition-gamja-fast hover:bg-soft',
+          'flex w-full shrink-0 items-center justify-between px-3 py-2 text-left text-xs font-semibold text-ink transition hover:bg-sunk',
         )}
       >
-        <span className="flex items-center gap-1.5">
+        <span className="flex items-center gap-2">
           <span>{t('autopilot.prescriptions', undefined, locale)}</span>
-          <span className="font-normal text-muted tabular-nums">{totalCount}</span>
+          <span className="font-normal text-ink3 tabular-nums">{totalCount}</span>
         </span>
         {open ? (
-          <ChevronUp className="h-3.5 w-3.5 text-muted" />
+          <ChevronUp className="h-3.5 w-3.5 text-ink3" />
         ) : (
-          <ChevronDown className="h-3.5 w-3.5 text-muted" />
+          <ChevronDown className="h-3.5 w-3.5 text-ink3" />
         )}
       </button>
 
@@ -67,11 +67,11 @@ export function PrescriptionsSection({
         <div
           className={cn(
             DOCK_CLASS.panelPrescriptions,
-            'divide-y divide-line-soft px-3 pb-2',
+            'divide-y divide-line px-3 pb-2',
           )}
         >
           {visiblePrescriptions.length === 0 && extraCards.length === 0 ? (
-            <p className="py-1 text-2xs text-muted">
+            <p className="py-1 text-xs text-ink3">
               {t('autopilot.no_prescriptions', undefined, locale)}
             </p>
           ) : (
@@ -84,8 +84,8 @@ export function PrescriptionsSection({
                 return (
                   <article key={rx.prescription_id} className="py-2 first:pt-0.5">
                     <div className="flex items-baseline justify-between gap-2">
-                      <span className="min-w-0 truncate text-xs font-medium text-ink">{rx.title}</span>
-                      <span className="shrink-0 text-2xs text-muted tabular-nums">
+                      <span className="min-w-0 truncate text-sm font-medium text-ink">{rx.title}</span>
+                      <span className="shrink-0 text-xs text-ink3 tabular-nums">
                         {rx.confidence_pct}%
                       </span>
                     </div>
@@ -98,7 +98,7 @@ export function PrescriptionsSection({
                       ]}
                     />
                     {presentation.review?.fallback_reason && (
-                      <p className="mt-0.5 text-2xs text-warn-strong">
+                      <p className="mt-0.5 text-xs text-warn">
                         {presentation.review.fallback_reason}
                       </p>
                     )}
@@ -141,7 +141,7 @@ export function PrescriptionsSection({
                 const presentation = resolveDecisionPresentation(card, matchedRx);
                 return (
                   <article key={card.card_id} className="py-2 first:pt-0.5">
-                    <span className="block truncate text-xs font-medium text-ink">
+                    <span className="block truncate text-sm font-medium text-ink">
                       {card.action_name}
                     </span>
                     <MetaLine
@@ -152,7 +152,7 @@ export function PrescriptionsSection({
                       ]}
                     />
                     {presentation.review?.fallback_reason && (
-                      <p className="mt-0.5 text-2xs text-warn-strong">
+                      <p className="mt-0.5 text-xs text-warn">
                         {presentation.review.fallback_reason}
                       </p>
                     )}
@@ -183,9 +183,9 @@ export function PrescriptionsSection({
 function MetaLine({ parts }: { parts: React.ReactNode[] }) {
   const shown = parts.filter(Boolean);
   return (
-    <p className="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 text-2xs text-muted">
+    <p className="mt-0.5 flex flex-wrap items-baseline gap-x-2 text-xs text-ink3">
       {shown.map((part, i) => (
-        <span key={i} className="inline-flex items-baseline gap-1.5">
+        <span key={i} className="inline-flex items-baseline gap-2">
           {i > 0 && <span aria-hidden>·</span>}
           {part}
         </span>
@@ -204,8 +204,8 @@ function TextAction({
       type="button"
       {...props}
       className={cn(
-        'text-2xs font-medium underline-offset-2 transition-gamja-fast hover:underline disabled:opacity-50',
-        strong ? 'text-ink' : 'text-muted hover:text-ink',
+        'text-xs font-medium underline-offset-2 transition hover:underline disabled:opacity-50',
+        strong ? 'text-ink' : 'text-ink3 hover:text-ink',
         className,
       )}
     />

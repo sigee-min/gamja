@@ -19,19 +19,19 @@ export function ShieldSummaryCards({
       key: 'alerts',
       label: t('shield.alerts_total'),
       value: alertsTotal,
-      icon: <ShieldAlert className="h-3.5 w-3.5 text-danger" />,
+      icon: <ShieldAlert className="h-3.5 w-3.5 text-bad" />,
     },
     {
       key: 'locks',
       label: t('shield.active_locks'),
       value: activeLocksCount,
-      icon: <Lock className="h-3.5 w-3.5 text-accent" />,
+      icon: <Lock className="h-3.5 w-3.5 text-ink3" />,
     },
     {
       key: 'quarantined',
       label: t('shield.quarantined_count'),
       value: quarantinedCount,
-      icon: <UserX className="h-3.5 w-3.5 text-danger" />,
+      icon: <UserX className="h-3.5 w-3.5 text-bad" />,
     },
   ];
 
@@ -40,7 +40,7 @@ export function ShieldSummaryCards({
       {stats.map((stat) => (
         <Card key={stat.key}>
           <CardContent className="p-4">
-            <div className="flex items-center gap-2 text-xs text-muted">
+            <div className="flex items-center gap-2 text-sm text-ink3">
               {stat.icon}
               <span>{stat.label}</span>
             </div>

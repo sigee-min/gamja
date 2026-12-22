@@ -23,16 +23,16 @@ export function formatCellValue(cell: DataSourceValue): string {
 
 export function CellValue({ value }: { value: DataSourceValue }) {
   if (value.type === 'null') {
-    return <span className="font-code text-xs italic text-ink-3">NULL</span>;
+    return <span className="font-code text-sm italic text-ink3">NULL</span>;
   }
   if (value.type === 'bool') {
-    return <span className="font-code text-xs text-ink">{value.value ? 'true' : 'false'}</span>;
+    return <span className="font-code text-sm text-ink">{value.value ? 'true' : 'false'}</span>;
   }
   if (value.type === 'int') {
-    return <span className="font-code text-xs tabular-nums text-ink">{value.value}</span>;
+    return <span className="font-code text-sm tabular-nums text-ink">{value.value}</span>;
   }
   if (value.type === 'float') {
-    return <span className="font-code text-xs tabular-nums text-ink">{String(value.value)}</span>;
+    return <span className="font-code text-sm tabular-nums text-ink">{String(value.value)}</span>;
   }
-  return <span className="font-code text-xs text-ink break-all">{formatCellValue(value)}</span>;
+  return <span className="font-code text-sm text-ink break-all">{formatCellValue(value)}</span>;
 }

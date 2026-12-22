@@ -90,7 +90,7 @@ export function ShareListPanel({
           <CardTitle>{t('user.shares', undefined, locale)}</CardTitle>
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative w-56">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-ink3" />
               <Input
                 value={shareFilter}
                 onChange={(e) => {
@@ -99,7 +99,7 @@ export function ShareListPanel({
                 }}
                 placeholder={t('filter.search', undefined, locale)}
                 aria-label={t('files.filter_aria', undefined, locale)}
-                className="pl-8 text-xs"
+                className="pl-8 text-sm"
               />
             </div>
             {canCreateShare && (
@@ -154,24 +154,24 @@ export function ShareListPanel({
                       <button
                         type="button"
                         onClick={() => onSelectShareId(share.id)}
-                        className="inline-flex items-center gap-2 text-xs font-medium text-ink hover:underline"
+                        className="inline-flex items-center gap-2 text-sm font-medium text-ink hover:underline"
                       >
-                        <FolderOpen className="h-3.5 w-3.5 text-muted" />
+                        <FolderOpen className="h-3.5 w-3.5 text-ink3" />
                         <span>{share.name}</span>
-                        <ChevronRight className="h-3.5 w-3.5 text-muted" />
+                        <ChevronRight className="h-3.5 w-3.5 text-ink3" />
                       </button>
                     </TableCell>
-                    <TableCell className="font-code text-xs text-muted">
+                    <TableCell className="font-code text-sm text-ink3">
                       {share.host}:{share.port}
                     </TableCell>
                     <TableCell>
-                      <span className="text-xs text-ink-2">
+                      <span className="text-sm text-ink2">
                         {share.read_only
                           ? t('files.read_only', undefined, locale)
                           : t('files.read_write', undefined, locale)}
                       </span>
                     </TableCell>
-                    <TableCell className="text-xs tabular-nums">
+                    <TableCell className="text-sm tabular-nums">
                       {formatUsageBytes(sp?.logical_bytes ?? null, sp?.truncated)}
                     </TableCell>
                     <TableCell className="text-right">
@@ -181,7 +181,7 @@ export function ShareListPanel({
                           label={t('user.delete', undefined, locale)}
                           aria-label={t('files.delete_share_aria', { name: share.name }, locale)}
                           onClick={() => setDeleteShareTarget(rec)}
-                          className="hover:bg-danger-bg hover:text-danger-strong"
+                          className="hover:bg-bad-soft hover:text-bad"
                         />
                       )}
                     </TableCell>

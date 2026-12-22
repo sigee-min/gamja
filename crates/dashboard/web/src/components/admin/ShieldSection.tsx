@@ -86,7 +86,7 @@ export function ShieldSection({ csrfToken, signal }: ShieldSectionProps) {
         />
       )}
       {unreconciledTargets.length > 0 && (
-        <div role="alert" className="rounded-lg border border-warn-line bg-warn-bg px-3 py-2 text-xs text-warn-strong">
+        <div role="alert" className="rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn">
           <ul className="my-2 list-inside list-disc">
             {unreconciledTargets.map(({ action, target, outcome }) => (
               <li key={JSON.stringify([action, target])}>
@@ -111,7 +111,7 @@ export function ShieldSection({ csrfToken, signal }: ShieldSectionProps) {
       />
 
       {policyConflict && (
-        <div role="alert" className="space-y-2 text-sm text-warn-strong">
+        <div role="alert" className="space-y-2 text-sm text-warn">
           <p>{t('shield.conflict')}</p>
           <Button disabled={refreshingStatus || savingPolicy} onClick={() => void refreshStatus(true)}>
             {t('shield.discard')}

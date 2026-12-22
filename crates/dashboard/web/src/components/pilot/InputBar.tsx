@@ -71,7 +71,7 @@ export const InputBar = React.memo(function InputBar({
     <div
       className={cn(
         DOCK_CLASS.panelInput,
-        'flex min-w-0 shrink-0 flex-col gap-2 border-t border-line-soft bg-surface p-3',
+        'flex min-w-0 shrink-0 flex-col gap-2 border-t border-line bg-card p-3',
       )}
     >
       {suggestedChips.length > 0 && (
@@ -82,9 +82,9 @@ export const InputBar = React.memo(function InputBar({
               type="button"
               disabled={disabled}
               onClick={() => handleChipClick(chip)}
-              className="group inline-flex items-center gap-1.5 rounded-md px-1 py-0.5 text-xs text-muted transition-gamja-fast hover:text-ink disabled:opacity-50"
+              className="group inline-flex items-center gap-2 rounded-md px-1 py-0.5 text-sm text-ink3 transition hover:text-ink disabled:opacity-50"
             >
-              <CornerDownRight className="h-3 w-3 text-subtle transition-gamja-fast group-hover:translate-x-0.5 group-hover:text-ink" />
+              <CornerDownRight className="h-3 w-3 text-ink3 transition group-hover:translate-x-0.5 group-hover:text-ink" />
               {chip}
             </button>
           ))}
@@ -98,7 +98,7 @@ export const InputBar = React.memo(function InputBar({
           placeholder={t('autopilot.ask_placeholder', undefined, locale)}
           aria-label={t('autopilot.ask_submit', undefined, locale)}
           disabled={disabled}
-          className="min-w-0 flex-1 text-xs"
+          className="min-w-0 flex-1 text-sm"
         />
         <IconButton
           icon={Send}

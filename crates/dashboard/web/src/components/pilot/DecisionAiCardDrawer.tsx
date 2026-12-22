@@ -143,7 +143,7 @@ export function DecisionAiCardDrawer({
             <SheetTitle>{t('decision_ai.drawer_title', undefined, locale)}</SheetTitle>
             <StatusLabel state={status} />
             {cardId && (
-              <span className="font-code text-2xs text-muted">{cardId}</span>
+              <span className="font-code text-xs text-ink3">{cardId}</span>
             )}
           </div>
           <SheetDescription>
@@ -166,15 +166,15 @@ export function DecisionAiCardDrawer({
               role="alert"
               className={
                 outcomeUncertain
-                  ? 'mb-3 rounded-lg border border-warn-line bg-warn-bg px-3 py-2 text-xs text-warn-strong'
-                  : 'mb-3 rounded-lg border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong'
+                  ? 'mb-3 rounded-lg border border-warn bg-warn-soft px-3 py-2 text-xs text-warn'
+                  : 'mb-3 rounded-lg border border-bad bg-bad-soft px-3 py-2 text-xs text-bad'
               }
             >
               {errorMsg}
               {unresolvedMessage && onAfterDecision && (
                 <Button
                   type="button"
-                  variant="outline"
+                  variant="secondary"
                   size="sm"
                   className="mt-2"
                   onClick={onAfterDecision}
@@ -187,14 +187,14 @@ export function DecisionAiCardDrawer({
 
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <section aria-label={t('decision_ai.dossier_section', undefined, locale)} className="space-y-2">
-              <h3 className="text-xs font-semibold tracking-wide text-muted uppercase">
+              <h3 className="text-sm font-semibold text-ink3">
                 {t('decision_ai.dossier_section', undefined, locale)}
               </h3>
               <DossierPanel dossier={dossier} locale={locale} />
             </section>
 
             <section aria-label={t('decision_ai.review_section', undefined, locale)} className="space-y-2">
-              <h3 className="text-xs font-semibold tracking-wide text-muted uppercase">
+              <h3 className="text-sm font-semibold text-ink3">
                 {t('decision_ai.review_section', undefined, locale)}
               </h3>
               <ReviewPanel review={review} card={card} locale={locale} />
@@ -206,7 +206,7 @@ export function DecisionAiCardDrawer({
           <SheetFooter>
             <Button
               type="button"
-              variant="outline"
+              variant="secondary"
               size="sm"
               disabled={!canSubmit}
               onClick={() => void handleDecision('reject')}

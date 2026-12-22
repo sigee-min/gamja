@@ -21,22 +21,22 @@ export function ErrorState({ error, subject, onRetry, retrying, className }: Err
     <div
       role="alert"
       className={cn(
-        'flex flex-col items-center gap-2 rounded-lg border border-danger-line bg-danger-bg px-4 py-6 text-center',
+        'flex flex-col items-center gap-2 rounded-lg border border-bad bg-bad-soft px-4 py-6 text-center',
         className,
       )}
     >
-      <AlertCircle className="h-5 w-5 text-danger" />
-      <div className="text-sm font-medium text-danger-strong">
+      <AlertCircle className="h-5 w-5 text-bad" />
+      <div className="text-sm font-medium text-bad">
         {subject ? t('state.load_failed', { subject }) : t('state.load_failed_generic')}
       </div>
-      <div className="max-w-md text-xs text-danger-strong">
+      <div className="max-w-md text-sm text-bad">
         {loadErrorDetail(error)}
         {error instanceof ApiError && (
-          <span className="ml-1 tabular-nums text-2xs">(HTTP {error.status})</span>
+          <span className="ml-1 tabular-nums text-xs">(HTTP {error.status})</span>
         )}
       </div>
       {error instanceof ApiError && error.denialId && (
-        <a className="break-all text-xs underline" href={denialRoute(error.denialId)}>
+        <a className="break-all text-sm underline" href={denialRoute(error.denialId)}>
           Request ID: {error.denialId}
         </a>
       )}

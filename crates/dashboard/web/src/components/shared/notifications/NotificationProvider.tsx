@@ -189,7 +189,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
             <button
               type="button"
               onClick={dismissAll}
-              className="pointer-events-auto shrink-0 self-end rounded-full bg-rail/80 px-2.5 py-0.5 text-2xs font-medium text-rail-ink shadow transition-gamja-fast hover:bg-rail"
+              className="pointer-events-auto shrink-0 self-end rounded-full bg-nav/80 px-3 py-0.5 text-xs font-medium text-ink transition hover:bg-nav"
             >
               {t('notify.dismiss_all')}
             </button>

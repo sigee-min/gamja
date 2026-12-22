@@ -10,7 +10,7 @@ export const Command = React.forwardRef<
   <CommandPrimitive
     ref={ref}
     className={cn(
-      'flex h-full w-full flex-col overflow-hidden rounded-xl border border-line bg-surface text-ink',
+      'flex h-full w-full flex-col overflow-hidden rounded-lg border border-line bg-card text-ink',
       className,
     )}
     {...props}
@@ -22,12 +22,12 @@ export const CommandInput = React.forwardRef<
   React.ElementRef<typeof CommandPrimitive.Input>,
   React.ComponentPropsWithoutRef<typeof CommandPrimitive.Input>
 >(({ className, ...props }, ref) => (
-  <div className="flex items-center gap-2 border-b border-line-soft px-3">
-    <Search className="h-4 w-4 shrink-0 text-muted" />
+  <div className="flex items-center gap-2 border-b border-line px-3">
+    <Search className="h-4 w-4 shrink-0 text-ink3" />
     <CommandPrimitive.Input
       ref={ref}
       className={cn(
-        'flex h-10 w-full bg-transparent text-sm text-ink placeholder:text-subtle focus:outline-none disabled:cursor-not-allowed disabled:opacity-50',
+        'flex h-10 w-full bg-transparent text-sm text-ink placeholder:text-ink3 disabled:cursor-not-allowed disabled:opacity-50',
         className,
       )}
       {...props}
@@ -42,7 +42,7 @@ export const CommandList = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <CommandPrimitive.List
     ref={ref}
-    className={cn('max-h-72 overflow-y-auto p-1.5', className)}
+    className={cn('max-h-72 overflow-y-auto p-2', className)}
     {...props}
   />
 ));
@@ -54,7 +54,7 @@ export const CommandEmpty = React.forwardRef<
 >((props, ref) => (
   <CommandPrimitive.Empty
     ref={ref}
-    className="py-6 text-center text-xs text-muted"
+    className="py-6 text-center text-sm text-ink3"
     {...props}
   />
 ));
@@ -67,7 +67,7 @@ export const CommandGroup = React.forwardRef<
   <CommandPrimitive.Group
     ref={ref}
     className={cn(
-      'overflow-hidden py-1 text-ink [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-2xs [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:tracking-wider [&_[cmdk-group-heading]]:text-muted [&_[cmdk-group-heading]]:uppercase',
+      'overflow-hidden py-1 text-ink [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:text-ink3',
       className,
     )}
     {...props}
@@ -82,7 +82,7 @@ export const CommandItem = React.forwardRef<
   <CommandPrimitive.Item
     ref={ref}
     className={cn(
-      'flex cursor-pointer select-none items-center justify-between gap-2 rounded-md px-2.5 py-2 text-xs text-ink outline-none transition-gamja-fast data-[selected=true]:bg-soft data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-40',
+      'flex cursor-pointer select-none items-center justify-between gap-2 rounded-md px-3 py-2 text-sm text-ink outline-none transition data-[selected=true]:bg-sunk data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-40',
       className,
     )}
     {...props}
@@ -96,7 +96,7 @@ export const CommandSeparator = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <CommandPrimitive.Separator
     ref={ref}
-    className={cn('-mx-1 my-1 h-px bg-line-soft', className)}
+    className={cn('-mx-1 my-1 h-px bg-line', className)}
     {...props}
   />
 ));

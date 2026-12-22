@@ -98,16 +98,16 @@ export function HookDlqTable({
           ) : (
             paged.rows.map((entry) => (
               <TableRow key={entry.entry_id}>
-                <TableCell className="font-code text-xs">{entry.entry_id}</TableCell>
-                <TableCell className="font-code text-xs">{entry.hook_id}</TableCell>
-                <TableCell className="font-code text-xs">
+                <TableCell className="font-code text-sm">{entry.entry_id}</TableCell>
+                <TableCell className="font-code text-sm">{entry.hook_id}</TableCell>
+                <TableCell className="font-code text-sm">
                   {entry.event?.type || entry.event?.event_type || '-'}
                 </TableCell>
-                <TableCell className="text-xs tabular-nums">
+                <TableCell className="text-sm tabular-nums">
                   {number(entry.attempts)}
                 </TableCell>
                 <TableCell
-                  className="max-w-xs truncate text-xs text-danger-strong"
+                  className="max-w-xs truncate text-sm text-bad"
                   title={entry.last_error || undefined}
                 >
                   {entry.last_error || '-'}

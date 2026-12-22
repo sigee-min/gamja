@@ -13,7 +13,7 @@ const SheetOverlay = React.forwardRef<
   <DialogPrimitive.Overlay
     ref={ref}
     className={cn(
-      'overlay-fade fixed inset-0 z-50 bg-rail/40 backdrop-blur-[1px]',
+      'overlay-fade fixed inset-0 z-50 bg-nav/40 backdrop-blur-[1px]',
       className,
     )}
     {...props}
@@ -49,7 +49,7 @@ export const SheetContent = React.forwardRef<
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        'fixed z-50 flex h-full flex-col border-line bg-surface text-ink shadow-2xl focus:outline-none',
+        'fixed z-50 flex h-full flex-col border-line bg-card text-ink',
         SIDE_CLASSES[side],
         SIZE_CLASSES[size],
         className,
@@ -59,7 +59,7 @@ export const SheetContent = React.forwardRef<
       {children}
       <DialogPrimitive.Close
         aria-label="Close"
-        className="absolute top-4 right-4 inline-flex h-7 w-7 items-center justify-center rounded-md text-muted transition-gamja-fast hover:bg-soft hover:text-ink"
+        className="absolute top-4 right-4 inline-flex h-7 w-7 items-center justify-center rounded-md text-ink3 transition hover:bg-sunk hover:text-ink"
       >
         <X className="h-4 w-4" />
       </DialogPrimitive.Close>
@@ -71,21 +71,21 @@ SheetContent.displayName = 'SheetContent';
 export function SheetHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
   return (
     <div
-      className={cn('flex flex-col gap-1 border-b border-line-soft px-5 py-4 pr-12', className)}
+      className={cn('flex flex-col gap-1 border-b border-line px-4 py-4 pr-12', className)}
       {...props}
     />
   );
 }
 
 export function SheetBody({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn('flex-1 overflow-y-auto px-5 py-4', className)} {...props} />;
+  return <div className={cn('flex-1 overflow-y-auto px-4 py-4', className)} {...props} />;
 }
 
 export function SheetFooter({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
   return (
     <div
       className={cn(
-        'flex items-center justify-end gap-2 border-t border-line-soft bg-canvas px-5 py-3',
+        'flex items-center justify-end gap-2 border-t border-line bg-bg px-4 py-3',
         className,
       )}
       {...props}
@@ -111,7 +111,7 @@ export const SheetDescription = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <DialogPrimitive.Description
     ref={ref}
-    className={cn('text-xs text-muted', className)}
+    className={cn('text-sm text-ink3', className)}
     {...props}
   />
 ));

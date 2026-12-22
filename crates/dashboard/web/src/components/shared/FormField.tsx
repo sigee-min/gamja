@@ -18,11 +18,11 @@ export function FormField({ label, children, className, labelClassName }: FormFi
   const labelId = `${id}-label`;
 
   return (
-    <div className={cn('space-y-1.5', className)}>
+    <div className={cn('space-y-2', className)}>
       <label
         id={labelId}
         htmlFor={id}
-        className={cn('block text-xs font-medium text-ink', labelClassName)}
+        className={cn('block text-sm font-medium text-ink', labelClassName)}
       >
         {label}
       </label>

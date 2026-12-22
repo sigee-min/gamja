@@ -38,7 +38,7 @@ export function SyncIndicator({ sync, onRetry }: SyncIndicatorProps) {
       <div
         role="status"
         title={sync.error ? loadErrorDetail(sync.error) : undefined}
-        className="flex items-center gap-1.5 px-1 text-xs text-warn-strong"
+        className="flex items-center gap-2 px-1 text-sm text-warn"
       >
         <span aria-hidden className="h-2 w-2 shrink-0 rounded-full bg-warn" />
         <span className="hidden truncate sm:inline">{label}</span>
@@ -50,7 +50,7 @@ export function SyncIndicator({ sync, onRetry }: SyncIndicatorProps) {
             setRetrying(true);
             Promise.resolve(onRetry()).finally(() => setRetrying(false));
           }}
-          className="h-6 px-1.5 text-warn-strong hover:bg-warn-bg hover:text-warn-strong"
+          className="h-6 px-2 text-warn hover:bg-warn-soft hover:text-warn"
           aria-label={t('state.try_again')}
           icon={RotateCw}
           loading={retrying}
@@ -63,10 +63,10 @@ export function SyncIndicator({ sync, onRetry }: SyncIndicatorProps) {
 
   const live = sync.status === 'live' && sync.updatedAt !== null;
   return (
-    <div role="status" className="flex items-center gap-1.5 px-1 text-xs text-muted">
+    <div role="status" className="flex items-center gap-2 px-1 text-sm text-ink3">
       <span
         aria-hidden
-        className={cn('h-2 w-2 shrink-0 rounded-full', live ? 'bg-success' : 'animate-pulse bg-line-strong')}
+        className={cn('h-2 w-2 shrink-0 rounded-full', live ? 'bg-ok' : 'animate-pulse bg-control')}
       />
       <span className="hidden sm:inline">
         {live && sync.updatedAt !== null

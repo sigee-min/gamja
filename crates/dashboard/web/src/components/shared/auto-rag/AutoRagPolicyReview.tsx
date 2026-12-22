@@ -65,13 +65,13 @@ function WarnNotice({ id, role = 'alert', title, body, action, children }: {
   children?: ReactNode;
 }) {
   return (
-    <div id={id} role={role} className="space-y-2.5 rounded-lg border border-warn-line bg-warn-bg p-3 text-xs">
+    <div id={id} role={role} className="space-y-3 rounded-lg border border-warn bg-warn-soft p-3 text-sm">
       <div className="flex items-start justify-between gap-2">
         <div className="flex items-start gap-2">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warn-strong" />
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warn" />
           <div className="space-y-1">
-            <p className="font-medium text-warn-strong">{title}</p>
-            <p className="text-ink-2">{body}</p>
+            <p className="font-medium text-warn">{title}</p>
+            <p className="text-ink2">{body}</p>
           </div>
         </div>
         {action}
@@ -92,10 +92,10 @@ function PolicySettingsSummary({ policy, locale }: { policy: AutoRagPolicy; loca
     ...(policy.provider_id ? [['autorag.provider_id', policy.provider_id, 'truncate font-code text-ink'] as [string, string, string]] : []),
   ];
   return (
-    <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+    <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
       {rows.map(([key, val, cls]) => (
         <div key={key} className="contents">
-          <dt className="text-muted">{t(key, undefined, locale)}</dt>
+          <dt className="text-ink3">{t(key, undefined, locale)}</dt>
           <dd className={cls}>{val}</dd>
         </div>
       ))}
@@ -117,15 +117,15 @@ export function AutoRagCollisionNotice({ id, policy, suggestedPolicyId, locale, 
       title={t('autorag.collision_title', { id: policy.policy_id }, locale)}
       body={t('autorag.collision_body', undefined, locale)}
     >
-      <div className="rounded-md border border-line bg-surface p-2.5">
-        <p className="mb-1.5 text-2xs font-semibold uppercase tracking-wide text-muted">{t('autorag.prior_settings', undefined, locale)}</p>
+      <div className="rounded-md border border-line bg-card p-3">
+        <p className="mb-2 text-xs font-semibold text-ink3">{t('autorag.prior_settings', undefined, locale)}</p>
         <PolicySettingsSummary policy={policy} locale={locale} />
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <Button type="button" size="sm" variant="secondary" onClick={onUseSuggestedId}>
           {t('autorag.use_suggested_id', { id: suggestedPolicyId }, locale)}
         </Button>
-        <Button type="button" size="sm" variant="outline" onClick={() => onLoadExistingPolicy(policy)}>
+        <Button type="button" size="sm" variant="secondary" onClick={() => onLoadExistingPolicy(policy)}>
           {t('autorag.load_existing', undefined, locale)}
         </Button>
       </div>
@@ -157,7 +157,7 @@ export function AutoRagCatalogWarning({ catalogStatus, mode, locale, allowUnveri
       {mode === 'create' && (
         <FormField
           label={t('autorag.allow_unverified_save', undefined, locale)}
-          className="flex items-center justify-between gap-3 space-y-0 border-t border-warn-line pt-2"
+          className="flex items-center justify-between gap-3 space-y-0 border-t border-warn pt-2"
           labelClassName="font-normal text-ink"
         >
           {(control) => <Switch {...control} checked={allowUnverifiedSave} onCheckedChange={onAllowUnverifiedSaveChange} />}
@@ -195,22 +195,22 @@ export function AutoRagUpdateReview({ existingPolicy, changes, locale }: {
   locale: Locale;
 }) {
   return (
-    <section aria-label={t('autorag.review_region', undefined, locale)} className="space-y-2.5 rounded-lg border border-line bg-canvas p-3 text-xs">
+    <section aria-label={t('autorag.review_region', undefined, locale)} className="space-y-3 rounded-lg border border-line bg-bg p-3 text-sm">
       <div>
-        <p className="mb-1.5 text-2xs font-semibold uppercase tracking-wide text-muted">{t('autorag.prior_settings', undefined, locale)}</p>
+        <p className="mb-2 text-xs font-semibold text-ink3">{t('autorag.prior_settings', undefined, locale)}</p>
         <PolicySettingsSummary policy={existingPolicy} locale={locale} />
       </div>
-      <div className="border-t border-line pt-2.5">
-        <p className="mb-1.5 text-2xs font-semibold uppercase tracking-wide text-muted">{t('autorag.pending_changes', undefined, locale)}</p>
+      <div className="border-t border-line pt-3">
+        <p className="mb-2 text-xs font-semibold text-ink3">{t('autorag.pending_changes', undefined, locale)}</p>
         {changes.length === 0 ? (
-          <p className="text-muted">{t('autorag.no_changes', undefined, locale)}</p>
+          <p className="text-ink3">{t('autorag.no_changes', undefined, locale)}</p>
         ) : (
-          <ul className="space-y-1.5">
+          <ul className="space-y-2">
             {changes.map((c) => (
-              <li key={c.field} className="flex flex-wrap items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-1">
+              <li key={c.field} className="flex flex-wrap items-center gap-2 rounded-md border border-line bg-card px-2 py-1">
                 <span className="font-medium text-ink">{t(FIELD_KEYS[c.field], undefined, locale)}:</span>
-                <span className="font-code text-muted">{formatFieldValue(c.field, c.before, locale)}</span>
-                <ArrowRight className="h-3 w-3 shrink-0 text-muted" aria-hidden="true" />
+                <span className="font-code text-ink3">{formatFieldValue(c.field, c.before, locale)}</span>
+                <ArrowRight className="h-3 w-3 shrink-0 text-ink3" aria-hidden="true" />
                 <span className="font-code font-medium text-ink">{formatFieldValue(c.field, c.after, locale)}</span>
               </li>
             ))}

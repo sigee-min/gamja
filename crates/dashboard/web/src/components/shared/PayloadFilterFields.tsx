@@ -49,7 +49,7 @@ export function PayloadFilterFields({
       }
     >
       <div className="space-y-1">
-        <label className="block text-xs font-medium text-muted">
+        <label className="block text-sm font-medium text-ink3">
           {t('vector.payload_filter')}
         </label>
         <Select value={payloadOp} onValueChange={(v) => onChangeOp(v as PayloadOpKind)}>
@@ -71,7 +71,7 @@ export function PayloadFilterFields({
           {attributeControl}
 
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-muted">
+            <label className="block text-sm font-medium text-ink3">
               {payloadOp === 'range' ? t('vector.min_value') : t('vector.filter_value')}
             </label>
             <Input
@@ -83,7 +83,7 @@ export function PayloadFilterFields({
           </div>
 
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-muted">
+            <label className="block text-sm font-medium text-ink3">
               {t('vector.max_value')}
             </label>
             <Input

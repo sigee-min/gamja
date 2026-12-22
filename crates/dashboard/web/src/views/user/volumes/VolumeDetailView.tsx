@@ -84,11 +84,11 @@ export function VolumeDetailView({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 text-xs">
+        <div className="flex items-center gap-2 text-sm">
           <Button variant="secondary" size="sm" onClick={onBack} icon={ArrowLeft}>
             {t('user.volumes', undefined, locale)}
           </Button>
-          <span className="text-muted">/</span>
+          <span className="text-ink3">/</span>
           <span className="font-code font-semibold text-ink">{pvcName}</span>
         </div>
 
@@ -124,33 +124,33 @@ export function VolumeDetailView({
           volume ? (
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               <Card>
-                <CardContent className="p-3.5">
-                  <div className="text-2xs font-medium text-muted">{t('volumes.capacity', undefined, locale)}</div>
+                <CardContent className="p-4">
+                  <div className="text-xs font-medium text-ink3">{t('volumes.capacity', undefined, locale)}</div>
                   <div className="mt-1 text-base font-semibold tabular-nums">
                     {byteText(volume.capacity_bytes)}
                   </div>
                 </CardContent>
               </Card>
               <Card>
-                <CardContent className="p-3.5">
-                  <div className="text-2xs font-medium text-muted">{t('volumes.tier', undefined, locale)}</div>
+                <CardContent className="p-4">
+                  <div className="text-xs font-medium text-ink3">{t('volumes.tier', undefined, locale)}</div>
                   <div className="mt-1 font-code text-base font-semibold uppercase">
                     {volume.tier || '-'}
                   </div>
                 </CardContent>
               </Card>
               <Card>
-                <CardContent className="p-3.5">
-                  <div className="text-2xs font-medium text-muted">{t('volumes.mount_state', undefined, locale)}</div>
+                <CardContent className="p-4">
+                  <div className="text-xs font-medium text-ink3">{t('volumes.mount_state', undefined, locale)}</div>
                   <div className="mt-1">
                     <StatusLabel state={(volume.mount_state ?? '').toLowerCase()} label={volume.mount_state || '-'} />
                   </div>
                 </CardContent>
               </Card>
               <Card>
-                <CardContent className="p-3.5">
-                  <div className="text-2xs font-medium text-muted">{t('volumes.attached_node', undefined, locale)}</div>
-                  <div className="mt-1 truncate font-code text-xs font-medium">
+                <CardContent className="p-4">
+                  <div className="text-xs font-medium text-ink3">{t('volumes.attached_node', undefined, locale)}</div>
+                  <div className="mt-1 truncate font-code text-sm font-medium">
                     {volume.attached_node || '-'}
                   </div>
                 </CardContent>
@@ -188,7 +188,7 @@ export function VolumeDetailView({
       <Card className="overflow-hidden">
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <Camera className="h-4 w-4 text-muted" />
+            <Camera className="h-4 w-4 text-ink3" />
             <span>{snapshotsSubject}</span>
           </CardTitle>
         </CardHeader>
@@ -215,14 +215,14 @@ export function VolumeDetailView({
             ) : (
               pagedSnaps.rows.map((snap) => (
                 <TableRow key={snap.snap_id}>
-                  <TableCell className="font-code text-xs font-medium">
+                  <TableCell className="font-code text-sm font-medium">
                     {snap.snap_id}
                   </TableCell>
-                  <TableCell className="text-xs">{snap.name || '-'}</TableCell>
-                  <TableCell className="text-xs tabular-nums">
+                  <TableCell className="text-sm">{snap.name || '-'}</TableCell>
+                  <TableCell className="text-sm tabular-nums">
                     {byteText(snap.size_bytes)}
                   </TableCell>
-                  <TableCell className="tabular-nums text-xs text-muted">
+                  <TableCell className="tabular-nums text-sm text-ink3">
                     {utcTimestamp(snap.created_at_ms)}
                   </TableCell>
                   <TableCell className="text-right">

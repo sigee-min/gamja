@@ -77,10 +77,10 @@ export function UserQuickOpenDialog({
                     onSelect={() => runAndClose(() => onSelectNav(page.id))}
                   >
                     <span className="flex items-center gap-2">
-                      <Icon className="h-3.5 w-3.5 text-muted" />
+                      <Icon className="h-3.5 w-3.5 text-ink3" />
                       <span>{pageLabel(page)}</span>
                     </span>
-                    <span className="font-code text-2xs text-subtle">{t('space.user_short')}</span>
+                    <span className="font-code text-xs text-ink3">{t('space.user_short')}</span>
                   </CommandItem>
                 );
               })}
@@ -97,10 +97,10 @@ export function UserQuickOpenDialog({
                       onSelect={() => runAndClose(() => onSelectBucket(bucket))}
                     >
                       <span className="flex items-center gap-2">
-                        <HardDrive className="h-3.5 w-3.5 text-muted" />
+                        <HardDrive className="h-3.5 w-3.5 text-ink3" />
                         <span className="font-code">{bucket}</span>
                       </span>
-                      <span className="font-code text-2xs text-subtle">S3</span>
+                      <span className="font-code text-xs text-ink3">S3</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
@@ -118,10 +118,10 @@ export function UserQuickOpenDialog({
                       onSelect={() => runAndClose(() => onSelectShare(share.id))}
                     >
                       <span className="flex items-center gap-2">
-                        <FolderOpen className="h-3.5 w-3.5 text-muted" />
+                        <FolderOpen className="h-3.5 w-3.5 text-ink3" />
                         <span>{share.name}</span>
                       </span>
-                      <span className="font-code text-2xs text-subtle">NFS</span>
+                      <span className="font-code text-xs text-ink3">NFS</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
@@ -139,10 +139,10 @@ export function UserQuickOpenDialog({
                       onSelect={() => runAndClose(() => onSelectRepo(repo))}
                     >
                       <span className="flex items-center gap-2">
-                        <Package className="h-3.5 w-3.5 text-muted" />
+                        <Package className="h-3.5 w-3.5 text-ink3" />
                         <span className="font-code">{repo}</span>
                       </span>
-                      <span className="font-code text-2xs text-subtle">OCI</span>
+                      <span className="font-code text-xs text-ink3">OCI</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
@@ -160,10 +160,10 @@ export function UserQuickOpenDialog({
                       onSelect={() => runAndClose(() => onSelectUserTable(tbl.name))}
                     >
                       <span className="flex items-center gap-2">
-                        <Database className="h-3.5 w-3.5 text-muted" />
+                        <Database className="h-3.5 w-3.5 text-ink3" />
                         <span className="font-code">{tbl.name}</span>
                       </span>
-                      <span className="font-code text-2xs text-subtle">
+                      <span className="font-code text-xs text-ink3">
                         {t('quick_open.tag_table')}
                       </span>
                     </CommandItem>
@@ -183,10 +183,10 @@ export function UserQuickOpenDialog({
                       onSelect={() => runAndClose(() => onSelectVolume(vol.id))}
                     >
                       <span className="flex items-center gap-2">
-                        <Disc className="h-3.5 w-3.5 text-muted" />
+                        <Disc className="h-3.5 w-3.5 text-ink3" />
                         <span className="font-code">{vol.pvc_name || vol.id}</span>
                       </span>
-                      <span className="font-code text-2xs text-subtle">CSI</span>
+                      <span className="font-code text-xs text-ink3">CSI</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
