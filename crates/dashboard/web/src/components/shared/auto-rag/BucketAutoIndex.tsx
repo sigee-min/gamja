@@ -375,7 +375,7 @@ export function BucketAutoIndex({
             <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-muted">
               <span>
                 {t('bucket_auto_index.target_table', undefined, locale)}:{' '}
-                <code className="text-ink">{status.target_table}</code>
+                <code className="break-all text-ink">{status.target_table}</code>
               </span>
               <span>
                 {t('bucket_auto_index.revision', undefined, locale)}:{' '}

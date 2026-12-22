@@ -55,7 +55,7 @@ export function SsoProvidersCard({ state, onEdit }: SsoProvidersCardProps) {
             <div className="min-w-0 flex-1">
               <div className="text-sm font-medium text-ink">{row.name}</div>
               {row.detail ? (
-                <div className="truncate font-code text-2xs text-muted">{row.detail}</div>
+                <div className="break-all font-code text-2xs text-muted">{row.detail}</div>
               ) : (
                 <div className="text-2xs text-subtle">{t('security.not_configured')}</div>
               )}

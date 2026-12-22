@@ -1,6 +1,8 @@
 import { render, screen, within, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, it, expect, vi } from 'vitest';
+import { NotificationProvider } from '@/components/shared/notifications';
+import { TooltipProvider } from '@/components/ui/tooltip';
 import DataBrowser from '@/views/user/browser';
 import { services, type Service } from '@/views/user/browser/source';
 
@@ -60,7 +62,11 @@ function mount() {
   });
   vi.stubGlobal('fetch', requests);
   const user = userEvent.setup();
-  render(<DataBrowser locale="en" csrf="session-1495" bucket={null} table={null} />);
+  render(<DataBrowser locale="en" csrf="session-1495" bucket={null} table={null} />, {
+    wrapper: ({ children }) => (
+      <TooltipProvider><NotificationProvider>{children}</NotificationProvider></TooltipProvider>
+    ),
+  });
   async function browse(service: Service) {
     await user.click(screen.getByRole('button', { name: new RegExp('^' + service + '$') }));
     if (service === 'RDB') {
@@ -99,6 +105,21 @@ it('uses one lazy tree, session and typed grid across all five stores', async ()
     expect(init.credentials).toBe('same-origin');
     if (init.method === 'POST')
       expect(new Headers(init.headers).get('X-CSRF-Token')).toBe('session-1495');
+  }
+});
+
+it('puts each wide bucket table in a named region that the keyboard can scroll', async () => {
+  const { user, browse } = mount();
+  const grid = await browse('S3');
+  grid.getByText('View').focus();
+  await user.tab({ shift: true });
+  expect(screen.getByRole('region', { name: 'S3 / S3-resource / S3-rows' })).toHaveFocus();
+  for (const [tab, name] of [['Projections', 'Unified Projections'], ['Auto-RAG', 'RAG Playground']]) {
+    await user.click(screen.getByRole('tab', { name: tab }));
+    const region = await screen.findByRole('region', { name });
+    expect(within(region).getByRole('table', { name })).toBeVisible();
+    region.focus();
+    expect(region).toHaveFocus();
   }
 });
 

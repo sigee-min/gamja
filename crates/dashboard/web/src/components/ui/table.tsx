@@ -4,10 +4,14 @@ import { cn } from '@/lib/utils';
 export const Table = React.forwardRef<
   HTMLTableElement,
   React.TableHTMLAttributes<HTMLTableElement>
->(({ className, ...props }, ref) => (
-  <div className="w-full overflow-x-auto">
+>(({ className, 'aria-label': label, ...props }, ref) => (
+  <div
+    className="w-full overflow-x-auto"
+    {...(label && { role: 'region', 'aria-label': label, tabIndex: 0 })}
+  >
     <table
       ref={ref}
+      aria-label={label}
       className={cn('w-full border-collapse text-left text-sm', className)}
       {...props}
     />

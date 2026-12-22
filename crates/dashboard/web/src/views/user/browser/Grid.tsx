@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { RdbSqlRunnerPanel } from '@/components/user/rdb/RdbSqlRunnerPanel';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -40,6 +40,7 @@ function Sql({ selection: { source, collection } }: { selection: Selection }) {
 
 export function Grid({ selection }: { selection: Selection }) {
   const { source: { service }, collection: c } = selection;
+  const titleId = useId();
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('');
   const [hidden, hide] = useState<string[]>([]);
@@ -56,7 +57,7 @@ export function Grid({ selection }: { selection: Selection }) {
   const keyLabel = service === 'KV' ? 'MATCH pattern' : 'Partition key';
   return (
     <div className="min-w-0 space-y-3 rounded-xl border border-line bg-surface p-4">
-      <h2 className="break-all font-semibold">{[service, c.container_id, c.namespace, c.name].filter(Boolean).join(' / ')}</h2>
+      <h2 id={titleId} className="break-all font-semibold">{[service, c.container_id, c.namespace, c.name].filter(Boolean).join(' / ')}</h2>
       {service === 'RDB' && <Sql selection={selection} />}
       {['Table', 'Vector', 'KV'].includes(service) && (
         <form
@@ -99,7 +100,7 @@ export function Grid({ selection }: { selection: Selection }) {
       {data?.schema.notice && <p>{data.schema.notice}</p>}
       {data?.truncated && <p>Response truncated.</p>}
       {data && (
-        <div className="overflow-x-auto">
+        <div role="region" aria-labelledby={titleId} tabIndex={0} className="overflow-x-auto">
           <table aria-label="Collection rows" className="w-full text-left text-xs">
             <thead className="bg-canvas">
               <tr>
