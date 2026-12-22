@@ -55,6 +55,7 @@ pub(super) fn validate_detach(
                 .map(|key| ((key.0, &key.1), key))
                 .collect::<BTreeMap<_, _>>()
         });
+        // Every Replace root is Live::Present with its live id in existing, so old_edges holds its key.
         if let Some(&key) = keys.get(&(root.kind, &root_item.id)) {
             // Even a conflicting live observation can have multiple logical
             // roots. Preserve diagnostics for every address in that case.
