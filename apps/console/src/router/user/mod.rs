@@ -5,7 +5,6 @@ pub(super) mod catalogs;
 mod events_stream;
 pub(super) mod functions;
 mod rdb;
-mod stack_branches;
 pub(super) mod tables;
 pub(super) mod volumes_webhooks;
 
@@ -105,7 +104,7 @@ impl UserRouterState {
         let Some((route, seg)) = match_user_route(&method, &path) else {
             return Err(Error::NotFound.into());
         };
-        if route.action == Delegated {
+        if matches!(route.action, Delegated) {
             return Err(Error::NotFound.into());
         }
         let resolved = resolve_policy(route.policy, route.path, &path, &query);
@@ -130,7 +129,7 @@ impl UserRouterState {
                 .await?;
         }
 
-        if route.action == EventsStream {
+        if matches!(route.action, EventsStream) {
             return self
                 .handle_user_events_stream(
                     &auth,
@@ -163,8 +162,11 @@ impl UserRouterState {
         if !matches!(route.action, Table(_)) {
             ctx.reject_unsupported_branch()?;
         }
-        if let StackBranch(op) = route.action {
-            return self.handle_user_stack_branches(ctx, op).await;
+        if let StackBranch(decode) = route.action {
+            return self
+                .user_ops
+                .console_branch(ctx.auth, decode(ctx.query, ctx.body_bytes)?)
+                .await;
         }
 
         let (auth, body) = (ctx.auth, ctx.body_bytes);
