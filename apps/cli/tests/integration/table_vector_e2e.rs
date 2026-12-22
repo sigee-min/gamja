@@ -225,7 +225,10 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
         let ct: Value = serde_json::from_str(r#"{"TableName":"orders_tbl","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"},{"AttributeName":"score","AttributeType":"N"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}],"LocalSecondaryIndexes":[{"IndexName":"by_score","KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"score","KeyType":"RANGE"}],"Projection":{"ProjectionType":"ALL"}}],"TimeToLiveSpecification":{"AttributeName":"ttl","Enabled":true}}"#).unwrap();
         dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.CreateTable", &ct).await;
         assert!(cli_tbl("list", &co, &pki)["tables"].as_array().unwrap().iter().any(|t| t["name"] == "orders_tbl"));
-        assert_eq!(cli_tbl("describe orders_tbl", &co, &pki)["schema"]["name"], "orders_tbl");
+        let ord_id = cli_tbl("describe orders_tbl", &co, &pki)["schema"]["id"].as_u64().unwrap();
+        assert_eq!(cli_tbl(&format!("describe {ord_id}"), &co, &pki)["schema"]["name"], "orders_tbl");
+        assert_eq!(cli_tbl("vector describe orders_tbl", &co, &pki)["table_id"], ord_id);
+        assert!(!std::process::Command::new(env!("CARGO_BIN_EXE_gamja")).args(["table", "describe", "missing_tbl", "--controller", &co, "--pki-dir", pki.to_str().unwrap()]).output().unwrap().status.success());
 
         let now = model::time::now_secs();
         for (pk, sk_v, sc, cnt, ttl) in [("u1", 1, 50, 1, None), ("u1", 2, 90, 2, None), ("u1", 3, 20, 3, None), ("u2", 1, 70, 5, None), ("u1", 999, 99, 1, Some(now - 60))] {
@@ -604,7 +607,8 @@ fn table_vector_cli_direct_directory_fail_closed() {
             Err(model::Error::NotFound)
         }
         fn compact_vectors(&self, _: &CompactVectorsReq) -> model::Result<CompactVectorsResp> {
-            Err(model::Error::NotFound)
+            self.3.lock().0 += 1;
+            Ok(serde_json::from_str(r#"{"compacted_vectors":7,"segment_bytes":0}"#).unwrap())
         }
         fn hybrid_query(&self, req: &HybridQueryReq) -> model::Result<HybridQueryResp> {
             let mut s = self.3.lock();
@@ -634,9 +638,13 @@ fn table_vector_cli_direct_directory_fail_closed() {
             self.3.lock().0 += 1;
             Ok(self.0.clone())
         }
-        fn get_table_schema_by_name(&self, _: &TableName) -> model::Result<TableSchema> {
+        fn get_table_schema_by_name(&self, n: &TableName) -> model::Result<TableSchema> {
             self.3.lock().0 += 1;
-            Ok(self.0.clone())
+            match n.as_str() {
+                "missing" | "100" => Err(model::Error::NotFound),
+                "err_tbl" => Err(model::Error::conflict("boom")),
+                _ => Ok(self.0.clone()),
+            }
         }
         fn get_directory(&self, _: TableId) -> model::Result<PartitionDirectorySnapshot> {
             self.3.lock().0 += 1;
@@ -756,6 +764,31 @@ fn table_vector_cli_direct_directory_fail_closed() {
             "{cmd}: {} (q={})",
             String::from_utf8_lossy(&o.stderr),
             m.3.lock().0
+        );
+    }
+    let dr = run_v("create tbl --namespace root --dry-run");
+    assert!(dr.status.success() && m.3.lock().0 == 0);
+    for (cmd, want, needle) in [
+        ("describe vec_tbl", 2, "\"id\": 42"),
+        ("describe 42", 2, "\"name\": \"vec_tbl\""),
+        ("describe 100", 3, "\"name\": \"vec_tbl\""),
+        ("vector describe 777", 1, "\"table_id\": 42"),
+        ("compact-vectors vec_tbl idx", 2, "\"compacted_vectors\": 7"),
+        ("compact-vectors vec_tbl idx --x", 0, "unknown compact"),
+        ("vector describe missing", 1, "not found"),
+        ("vector describe err_tbl", 1, "boom"),
+        ("vector describe bad!name", 0, "table name"),
+    ] {
+        m.3.lock().0 = 0;
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_gamja"))
+            .args(format!("table {cmd} {af}").split_whitespace())
+            .output()
+            .unwrap();
+        let ok = needle.starts_with('"');
+        let s = String::from_utf8_lossy(if ok { &o.stdout } else { &o.stderr });
+        assert!(
+            o.status.success() == ok && m.3.lock().0 == want && s.contains(needle),
+            "{cmd} {s}"
         );
     }
 }

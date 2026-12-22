@@ -3,16 +3,12 @@
 
 mod vector;
 
-use crate::{
-    ArgCursor, decode_hex, number,
-    output::OutputFormat,
-    remote::{ConnectionFlags, RemoteTarget},
-    text,
-};
+use crate::remote::{ConnectionFlags, RemoteTarget};
+use crate::{ArgCursor, decode_hex, number, output::OutputFormat, text};
 use contracts::table::{
-    AttributeType, CompactVectorsReq, KeyScalar, PartitionDirectoryPort, PartitionId,
-    PartitionRange, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
-    VectorSearchPort,
+    AttributeType, CompactVectorsReq, KeyScalar, PartitionDirectoryPort,
+    PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId, TableMetricsSnapshot,
+    TableName, TablePort, TableSchema, VectorSearchPort,
 };
 use model::{Error, Result};
 use std::{collections::BTreeSet, ffi::OsString};
@@ -79,29 +75,28 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
 }
 
 fn cmd_describe(conn: &ConnectionFlags, table: &str, format: OutputFormat) -> Result<()> {
-    match conn.connect_target()? {
-        RemoteTarget::Controller(ctrl) => {
-            let desc = resolve_controller_table(&ctrl, table)?;
-            let metrics = collect_controller_table_metrics(conn, &ctrl, &desc);
-            format.present(&serde_json::json!({
-                "schema": desc.schema,
-                "directory": desc.directory,
-                "metrics": metrics,
-            }))
+    let (schema, backend) = resolve_table(conn, table)?;
+    let (directory, metrics) = match backend {
+        TableBackend::Controller(ctrl, dir) => {
+            let metrics = (!dir.partitions.is_empty())
+                .then(|| conn.build_controller_agent_pool(&ctrl).ok())
+                .flatten()
+                .and_then(|pool| aggregate_group_metrics(&pool, schema.id, &dir.partitions));
+            (dir, metrics)
         }
-        RemoteTarget::Agent(_) => {
-            let pool = build_direct_pool(conn)?;
+        TableBackend::Agent(pool) => {
             let client = pool.table_client()?;
-            let schema = resolve_agent_schema(&client, table)?;
-            let directory = client.get_directory(schema.id)?;
-            let metrics = client.table_metrics(schema.id).ok();
-            format.present(&serde_json::json!({
-                "schema": schema,
-                "directory": directory,
-                "metrics": metrics,
-            }))
+            (
+                client.get_directory(schema.id)?,
+                client.table_metrics(schema.id).ok(),
+            )
         }
-    }
+    };
+    format.present(&serde_json::json!({
+        "schema": schema,
+        "directory": directory,
+        "metrics": metrics,
+    }))
 }
 
 fn cmd_split_partition(
@@ -141,28 +136,17 @@ fn cmd_compact_vectors(
     format: OutputFormat,
 ) -> Result<()> {
     let partition_id = parse_compact_flags(args)?;
-    match conn.connect_target()? {
-        RemoteTarget::Controller(ctrl) => {
-            let desc = resolve_controller_table(&ctrl, table)?;
-            let req = CompactVectorsReq {
-                table_id: desc.schema.id,
-                index_name: index_name.to_owned(),
-                partition_id,
-            };
-            format.present(&ctrl.compact_table_vectors(&req)?)
-        }
-        RemoteTarget::Agent(_) => {
-            let pool = build_direct_pool(conn)?;
-            let client = pool.table_client()?;
-            let schema = resolve_agent_schema(&client, table)?;
-            let req = CompactVectorsReq {
-                table_id: schema.id,
-                index_name: index_name.to_owned(),
-                partition_id,
-            };
-            format.present(&client.compact_vectors(&req)?)
-        }
-    }
+    let (schema, backend) = resolve_table(conn, table)?;
+    let req = CompactVectorsReq {
+        table_id: schema.id,
+        index_name: index_name.to_owned(),
+        partition_id,
+    };
+    let resp = match backend {
+        TableBackend::Controller(ctrl, _) => ctrl.compact_table_vectors(&req)?,
+        TableBackend::Agent(pool) => pool.table_client()?.compact_vectors(&req)?,
+    };
+    format.present(&resp)
 }
 
 pub(super) fn parse_split_flags(
@@ -226,25 +210,38 @@ fn resolve_by_name_or_id<T>(
     Err(Error::NotFound)
 }
 
-pub(super) fn resolve_controller_table(
-    ctrl: &ControllerClient,
+pub(super) enum TableBackend {
+    Controller(ControllerClient, PartitionDirectorySnapshot),
+    Agent(AgentPool),
+}
+
+pub(super) fn resolve_table(
+    conn: &ConnectionFlags,
     table: &str,
-) -> Result<DescribeTableReply> {
+) -> Result<(TableSchema, TableBackend)> {
+    match conn.connect_target()? {
+        RemoteTarget::Controller(ctrl) => {
+            let desc = resolve_controller_table(&ctrl, table)?;
+            Ok((desc.schema, TableBackend::Controller(ctrl, desc.directory)))
+        }
+        RemoteTarget::Agent(_) => {
+            let pool = conn.build_direct_agent_pool()?;
+            let client = pool.table_client()?;
+            let schema = resolve_by_name_or_id(
+                table,
+                |name| client.get_table_schema_by_name(&TableName::parse(name)?),
+                |id| client.get_table_schema(id),
+            )?;
+            Ok((schema, TableBackend::Agent(pool)))
+        }
+    }
+}
+
+fn resolve_controller_table(ctrl: &ControllerClient, table: &str) -> Result<DescribeTableReply> {
     resolve_by_name_or_id(
         table,
         |name| ctrl.describe_table(&DescribeTableRequest::by_name(name)),
         |id| ctrl.describe_table(&DescribeTableRequest::by_id(id)),
-    )
-}
-
-pub(super) fn resolve_agent_schema(
-    client: &impl PartitionDirectoryPort,
-    table: &str,
-) -> Result<TableSchema> {
-    resolve_by_name_or_id(
-        table,
-        |name| client.get_table_schema_by_name(&TableName::parse(name)?),
-        |id| client.get_table_schema(id),
     )
 }
 
@@ -275,26 +272,6 @@ pub(super) fn decode_variable_hex(input: &str) -> Result<Vec<u8>> {
         out.push(byte);
     }
     Ok(out)
-}
-
-pub(super) fn build_controller_agent_pool(
-    conn: &ConnectionFlags,
-    ctrl: &ControllerClient,
-) -> Result<AgentPool> {
-    conn.build_controller_agent_pool(ctrl)
-}
-
-pub(super) fn build_direct_pool(conn: &ConnectionFlags) -> Result<AgentPool> {
-    conn.build_direct_agent_pool()
-}
-
-fn collect_controller_table_metrics(
-    conn: &ConnectionFlags,
-    ctrl: &ControllerClient,
-    desc: &DescribeTableReply,
-) -> Option<TableMetricsSnapshot> {
-    let pool = build_controller_agent_pool(conn, ctrl).ok()?;
-    aggregate_group_metrics(&pool, desc.schema.id, &desc.directory.partitions)
 }
 
 fn aggregate_group_metrics(
