@@ -342,6 +342,11 @@ impl TaggedPayload {
         Ok(Self(out))
     }
 
+    /// Hash the canonical body while keeping the leading inline tag private.
+    pub(crate) fn body_digest(&self) -> [u8; 32] {
+        *blake3::hash(&self.0[1..]).as_bytes()
+    }
+
     pub(crate) fn store_tx(self, tx: &mut TableWriteTx, old_raw: Option<&[u8]>) -> Result<Vec<u8>> {
         let Self(out) = self;
         if out.len() - 1 < SLAB_SPILL_THRESHOLD_BYTES {

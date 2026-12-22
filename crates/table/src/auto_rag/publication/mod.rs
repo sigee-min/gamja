@@ -11,7 +11,11 @@ use super::{
     store::*,
     worker::{WORKER_RMW_LOCKS, policy_rmw_shard},
 };
-use crate::engine::{TableEngine, codec::release_slab_blob_tx, write_tx::TableWriteTx};
+use crate::engine::{
+    TableEngine,
+    codec::{TaggedPayload, release_slab_blob_tx},
+    write_tx::TableWriteTx,
+};
 pub use bucket::IndexImage;
 pub(super) use bucket::{guard_attempt, guard_bucket_stage, stage_key};
 use contracts::{
@@ -240,6 +244,10 @@ impl Publication<'_> {
             hash.update(&(bytes.len() as u64).to_be_bytes());
             hash.update(&bytes);
         }
+        let candidate = plan
+            .record
+            .map(|record| encode_tagged_index(&record))
+            .transpose()?;
         let intent = Intent {
             policy: self.policy.policy_id.clone(),
             bucket: self.bucket.into(),
@@ -253,13 +261,7 @@ impl Publication<'_> {
             prior: seen.prior,
             policy_revision: digest(&encode_policy_inline(self.policy)?),
             plan: *hash.finalize().as_bytes(),
-            index: plan
-                .record
-                .as_ref()
-                .map(encode_chunk_index)
-                .transpose()?
-                .as_deref()
-                .map(digest),
+            index: candidate.as_ref().map(TaggedPayload::body_digest),
             indexed: plan.indexed,
             skipped: plan.skipped,
             timestamp: plan.timestamp,
@@ -301,8 +303,7 @@ impl Publication<'_> {
         })?;
         drop(guard);
         let result = (|| {
-            if let Some(record) = plan.record {
-                let payload = encode_tagged_index(&record)?;
+            if let Some(payload) = candidate {
                 self.owner.commit_auto_rag_tx(|tx| {
                     intent.guard(tx, &encoded)?;
                     tx.journal_publication(pins::Journal::new(
