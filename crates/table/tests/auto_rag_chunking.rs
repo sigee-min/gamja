@@ -979,6 +979,70 @@ fn deterministic_index_and_retrieval() {
                 && get(&pk(k), 255) == Some(lr)
         );
     }
+    let base_rec = run(&ix, &pol, "r256", true, &cr, None).unwrap().record;
+    let max_rec = DocChunkIndexRecord {
+        policy_id: "p".repeat(MAX_AUTO_RAG_ID_BYTES),
+        bucket: "b".repeat(256),
+        object_key: "k".repeat(4096),
+        source_etag: Some("e".repeat(1024)),
+        source_chunk_hashes: vec!["h".repeat(512)],
+        chunk_item_keys: vec![("p".repeat(4096), "s".repeat(4096))],
+        ..base_rec.clone()
+    };
+    let utf8_rec = DocChunkIndexRecord {
+        object_key: "한글🚀".into(),
+        source_etag: None,
+        source_chunk_hashes: vec!["é".repeat(10)],
+        chunk_item_keys: vec![("키🚀".into(), chunk_sort_key(0))],
+        ..base_rec.clone()
+    };
+    let empty_rec = DocChunkIndexRecord {
+        source_etag: None,
+        source_chunk_hashes: vec![],
+        chunk_item_keys: vec![],
+        ..base_rec.clone()
+    };
+    let pfx = b"\x01idx";
+    use contracts::auto_rag::codec;
+    for rec in [&base_rec, &max_rec, &utf8_rec, &empty_rec] {
+        let raw = codec::encode_chunk_index(rec).unwrap();
+        let tag = codec::encode_chunk_index_with_prefix(rec, pfx).unwrap();
+        assert!(raw.capacity() == raw.len() && tag.capacity() == tag.len());
+        assert!(tag.starts_with(pfx) && &tag[pfx.len()..] == raw.as_slice());
+        assert_eq!(codec::decode_chunk_index(&raw).unwrap(), *rec);
+    }
+    type Mut = fn(&mut DocChunkIndexRecord);
+    let cases: [(&str, Mut); 7] = [
+        ("policy_id", |r| {
+            (r.policy_id.push('x'), r.bucket.push('x')).0
+        }),
+        ("bucket", |r| r.bucket.push('x')),
+        ("object_key", |r| r.object_key.push('x')),
+        ("source_etag", |r| r.source_etag = Some("e".repeat(1025))),
+        ("source_chunk_hash", |r| r.source_chunk_hashes[0].push('x')),
+        ("chunk_item_pk", |r| r.chunk_item_keys[0].0.push('x')),
+        ("chunk_item_sk", |r| r.chunk_item_keys[0].1.push('x')),
+    ];
+    for (field, mutate) in cases {
+        let mut bad = max_rec.clone();
+        mutate(&mut bad);
+        let err = codec::encode_chunk_index(&bad).unwrap_err();
+        assert!(err.to_string().contains(field), "{field}: {err}");
+    }
+    let long_etag = "e".repeat(1025);
+    let ovf = IndexObjectRequest {
+        policy: &pol,
+        bucket: "docs",
+        object_key: "ovf",
+        etag: Some(&long_etag),
+        content_type: Some("text/plain"),
+        payload: b"alpha",
+        exact_source_chunks: None,
+        prev_record: None,
+        now_ms: 9,
+    };
+    let ovf_err = ix.index_object(ovf).unwrap_err();
+    assert!(ovf_err.to_string().contains("source_etag") && get(&pk("ovf"), 0).is_none());
 }
 
 #[test]
