@@ -1,13 +1,13 @@
 import * as React from 'react';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import { ageText, StaleNotice } from '@/components/shared/state';
-import { Button } from '@/components/ui/button';
 import type { AdminPage } from '@/components/layout/consoleNav';
 import type { Resource } from '@/hooks/useResource';
 import { getErasureStatus, getOpsPreflight, toError } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import { createPollingController, createPollingGroup } from '@/lib/polling';
 import type { ErasureStatus, PreflightReport } from '@/lib/types';
+import { ControllersCard } from './topology/ControllersCard';
 import { ErasureAndTiersSection } from './topology/ErasureAndTiersSection';
 import { JoinTokensCard } from './topology/JoinTokensCard';
 import { NodesTableCard } from './topology/NodesTableCard';
@@ -34,17 +34,13 @@ function createTopologySource<T>(
   });
 }
 
-function SourceStatus<T>({ subject, source }: { subject: string; source: SourceState<T> }) {
-  if (source.error) {
-    return <StaleNotice error={source.error} subject={subject} updatedAt={source.updatedAt} />;
-  }
-
+function SourceAge({ subject, updatedAt }: { subject: string; updatedAt: number | null }) {
   return (
-    <div role="status" className="text-sm text-ink3">
+    <div role="status">
       {subject} ·{' '}
-      {source.updatedAt === null
+      {updatedAt === null
         ? t('state.loading')
-        : t('sync.live', { age: ageText(source.updatedAt) })}
+        : t('sync.live', { age: ageText(updatedAt) })}
     </div>
   );
 }
@@ -58,28 +54,19 @@ export function TopologyView({
 
 function NodesPage({ snapshot, onOpenDetail, onTriggerAdminOp }: AdminViewsSharedProps) {
   return (
-    <div className="space-y-4">
-      <div className="flex justify-end">
-        <Button
-          variant="primary"
-          onClick={() =>
-            onTriggerAdminOp({
-              action: 'join_token_issue',
-              role: 'agent',
-              ttl_secs: 3600,
-              max_uses: 1,
-            })
-          }
-        >
-          {t('topology.join_token')}
-        </Button>
-      </div>
+    <div className="space-y-6">
       <NodesTableCard
         agents={snapshot.agents}
+        capturedAtMs={snapshot.captured_at_ms}
         onOpenDetail={onOpenDetail}
         onTriggerAdminOp={onTriggerAdminOp}
       />
-      <JoinTokensCard tokens={snapshot.join_tokens} onTriggerAdminOp={onTriggerAdminOp} />
+      <ControllersCard controllers={snapshot.controllers} quorumSize={snapshot.quorum_size} />
+      <JoinTokensCard
+        tokens={snapshot.join_tokens}
+        capturedAtMs={snapshot.captured_at_ms}
+        onTriggerAdminOp={onTriggerAdminOp}
+      />
     </div>
   );
 }
@@ -110,22 +97,44 @@ function PlacementPage({ snapshot, onTriggerAdminOp }: AdminViewsSharedProps) {
   const canOperate = Boolean(
     erasure.data && !erasure.error && preflight.data?.ready && !preflight.error,
   );
+  const sources = [
+    { subject: t('opsView.placement.protection'), source: erasure },
+    { subject: t('opsView.placement.preflight'), source: preflight },
+  ];
   return (
-    <div className="space-y-4">
-      <SourceStatus subject={t('topology.parity_layout')} source={erasure} />
-      <SourceStatus subject={t('topology.zero_knob_preflight')} source={preflight} />
-      <ErasureAndTiersSection
-        agents={snapshot.agents}
-        resolvedErasure={erasure.data}
-        canOperate={canOperate}
-        preflight={preflight.data ?? null}
-        onTriggerAdminOp={onTriggerAdminOp}
-      />
+    <div className="space-y-6">
+      {sources.map(
+        ({ subject, source }) =>
+          source.error && (
+            <StaleNotice
+              key={subject}
+              error={source.error}
+              subject={subject}
+              updatedAt={source.updatedAt}
+            />
+          ),
+      )}
       <ReplicaGroupsCard
         groups={snapshot.replica_groups}
         canOperate={canOperate}
         onTriggerAdminOp={onTriggerAdminOp}
       />
+      <ErasureAndTiersSection
+        agents={snapshot.agents}
+        resolvedErasure={erasure.data}
+        erasureFailed={Boolean(erasure.error)}
+        canOperate={canOperate}
+        preflight={preflight.data ?? null}
+        onTriggerAdminOp={onTriggerAdminOp}
+      />
+      <div className="text-xs text-ink3">
+        {sources.map(
+          ({ subject, source }) =>
+            !source.error && (
+              <SourceAge key={subject} subject={subject} updatedAt={source.updatedAt} />
+            ),
+        )}
+      </div>
     </div>
   );
 }

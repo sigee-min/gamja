@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { AgentCardView, ClusterSnapshot } from '@/lib/types';
 import { ClusterHealthPanel } from '@/views/admin/overview/ClusterHealthPanel';
 import { computeClusterHealth, STALE_HEARTBEAT_MS } from '@/views/admin/overview/clusterHealth';
+import { ControllersCard } from '@/views/admin/topology/ControllersCard';
 import { FULL_CLUSTER_SNAPSHOT, SAMPLE_AGENT } from './fixtures';
 
 function agent(overrides: Partial<AgentCardView>): AgentCardView {
@@ -195,4 +196,14 @@ describe('ClusterHealthPanel', () => {
     );
     expect(onNavigate).not.toHaveBeenCalled();
   });
+});
+
+it.each([
+  { name: 'a reachable leader', up: [true, true, false], expected: ['0', '2', 'Unknown'] },
+  { name: 'no reachable leader', up: [false, true, false], expected: Array(3).fill('Unknown') },
+])('shows the durable orders behind with $name', ({ up, expected }) => {
+  const peers = THREE_CONTROLLERS.map((c, i) => ({ ...c, reachable: up[i], durable_order: 10 - i * 2 }));
+  render(<ControllersCard controllers={peers} quorumSize={2} />);
+  const rows = screen.getAllByRole('row').slice(1);
+  expect(rows.map((row) => within(row).getAllByRole('cell')[3].textContent)).toEqual(expected);
 });

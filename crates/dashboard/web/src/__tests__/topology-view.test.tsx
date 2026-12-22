@@ -11,8 +11,8 @@ const ERASURE = wire.erasure_summary_reply;
 const PREFLIGHT = wire.preflight_report;
 
 const SOURCES = {
-  erasure: { subject: 'Parity Layout', report: ERASURE, text: ERASURE.parity_layout },
-  preflight: { subject: 'Zero-Knob Preflight', report: PREFLIGHT, text: 'Ready' },
+  erasure: { subject: 'Protection', report: ERASURE, text: ERASURE.parity_layout },
+  preflight: { subject: 'Readiness check', report: PREFLIGHT, text: 'Ready' },
 } as const;
 
 interface PendingRequest {
@@ -102,11 +102,11 @@ describe('Topology secondary resources', () => {
         requests.preflight[0].respondStatus(status);
       }
     });
-    expect(screen.getByText('Parity Layout is unavailable.')).toBeInTheDocument();
-    expect(screen.getByText('Zero-Knob Preflight is unavailable.')).toBeInTheDocument();
-    expect(screen.queryByText(/node\(s\) · Tier 1/)).not.toBeInTheDocument();
+    expect(screen.getByText('Protection is unavailable.')).toBeInTheDocument();
+    expect(screen.getByText('Readiness check is unavailable.')).toBeInTheDocument();
+    expect(screen.queryByText(/node\(s\); new data is kept/)).not.toBeInTheDocument();
     expect(screen.queryByText('Ready')).not.toBeInTheDocument();
-    for (const name of ['Trigger Scrub & Reconcile', 'Trigger GC', 'Step Down']) {
+    for (const name of ['Scrub and repair', 'Free unused space', 'Change leader of group grp-1']) {
       expect(screen.getByRole('button', { name })).toBeDisabled();
     }
   });
@@ -114,14 +114,14 @@ describe('Topology secondary resources', () => {
   it('renders controller zeros and requires fresh readiness for actions', async () => {
     const requests = trackRequests();
     renderTopology();
-    const scrub = screen.getByRole('button', { name: 'Trigger Scrub & Reconcile' });
+    const scrub = screen.getByRole('button', { name: 'Scrub and repair' });
     expect(scrub).toBeDisabled();
     await act(async () => {
       requests.erasure[0].respond(wire.zero_node_erasure);
       requests.preflight[0].respond({ generated_at_ms: 0, ready: false, checks: [] });
     });
     expect(screen.getByText('0 replicas (no parity)')).toBeInTheDocument();
-    expect(screen.getByText('0 node(s) · Tier 1 0x')).toBeInTheDocument();
+    expect(screen.getByText('0 node(s); new data is kept 0 times')).toBeInTheDocument();
     expect(scrub).toBeDisabled();
     await advance(5000);
     await act(async () => requests.preflight[1].respond(PREFLIGHT));
@@ -176,7 +176,7 @@ describe('Topology secondary resources', () => {
       requests.preflight[0].respondStatus(503);
     });
     expect(screen.getByText(ERASURE.parity_layout)).toBeInTheDocument();
-    expect(screen.getByText('Zero-Knob Preflight is unavailable.')).toBeInTheDocument();
+    expect(screen.getByText('Readiness check is unavailable.')).toBeInTheDocument();
     expect(screen.queryByText('Ready')).not.toBeInTheDocument();
 
     await advance(5000);
@@ -184,10 +184,10 @@ describe('Topology secondary resources', () => {
       requests.erasure[1].respondStatus(503);
       requests.preflight[1].respond(PREFLIGHT);
     });
-    expect(screen.getByText('Parity Layout could not be refreshed. Showing data from 5 s ago.')).toBeInTheDocument();
+    expect(screen.getByText('Protection could not be refreshed. Showing data from 5 s ago.')).toBeInTheDocument();
     expect(screen.getByText(ERASURE.parity_layout)).toBeInTheDocument();
     expect(screen.getByText('Ready')).toBeInTheDocument();
-    expect(screen.queryByText('Zero-Knob Preflight is unavailable.')).not.toBeInTheDocument();
+    expect(screen.queryByText('Readiness check is unavailable.')).not.toBeInTheDocument();
 
     await advance(5000);
     const updatedErasure = { ...ERASURE, parity_layout: 'LRC(12+2+2)' };
@@ -196,16 +196,16 @@ describe('Topology secondary resources', () => {
       // A report-less 204 must not mark the retained preflight result live.
       requests.preflight[2].respondStatus(204);
     });
-    expect(screen.queryByText(/Parity Layout could not be refreshed/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Protection could not be refreshed/)).not.toBeInTheDocument();
     expect(screen.getByText(updatedErasure.parity_layout)).toBeInTheDocument();
     expect(screen.queryByText(ERASURE.parity_layout)).not.toBeInTheDocument();
-    expect(screen.getByText('Zero-Knob Preflight could not be refreshed. Showing data from 5 s ago.')).toBeInTheDocument();
+    expect(screen.getByText('Readiness check could not be refreshed. Showing data from 5 s ago.')).toBeInTheDocument();
     expect(screen.getByText('Ready')).toBeInTheDocument();
 
     await advance(5000);
     await act(async () => requests.preflight[3].respond({ ...PREFLIGHT, ready: false }));
-    expect(screen.queryByText(/Zero-Knob Preflight could not be refreshed/)).not.toBeInTheDocument();
-    expect(screen.getByText('Zero-Knob Preflight · Live, updated just now')).toBeInTheDocument();
+    expect(screen.queryByText(/Readiness check could not be refreshed/)).not.toBeInTheDocument();
+    expect(screen.getByText('Readiness check · Live, updated just now')).toBeInTheDocument();
     expect(screen.queryByText('Ready')).not.toBeInTheDocument();
   });
 
@@ -216,13 +216,13 @@ describe('Topology secondary resources', () => {
     await advance(11_999);
     expect(requests.erasure).toHaveLength(1);
     expect(requests.preflight).toHaveLength(1);
-    expect(screen.getByText('Parity Layout · Loading')).toBeInTheDocument();
+    expect(screen.getByText('Protection · Loading')).toBeInTheDocument();
 
     await advance(1);
     expect(requests.erasure[0].signal.aborted).toBe(true);
     expect(requests.preflight[0].signal.aborted).toBe(true);
-    expect(screen.getByText('Parity Layout is unavailable.')).toBeInTheDocument();
-    expect(screen.getByText('Zero-Knob Preflight is unavailable.')).toBeInTheDocument();
+    expect(screen.getByText('Protection is unavailable.')).toBeInTheDocument();
+    expect(screen.getByText('Readiness check is unavailable.')).toBeInTheDocument();
 
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
     await advance(3000);
