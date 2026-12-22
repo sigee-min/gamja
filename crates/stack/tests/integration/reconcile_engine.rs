@@ -638,6 +638,99 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
         ));
         assert_eq!((f.record().await, f.cluster.total_mutations()), before);
     }
+
+    // 3. Borrowed ownership conflicts, existing-over-retiring precedence, and detach cycle.
+    let (f, t, opts) = (RecoveryFixture::new(), target(), PlanOptions::default());
+    let (ta, qa) = (
+        |n: &str| ResourceAddr::new(ResourceKind::Trigger, n),
+        old.addr.clone(),
+    );
+    let mut dup = node(ResourceKind::Queue, "b", json!({}), vec![], Delete);
+    dup.physical = "phys-a".into();
+    let g_dup = graph_from(vec![
+        node(ResourceKind::Queue, "a", json!({}), vec![], Delete),
+        dup,
+    ]);
+    assert!(f.plan(&g_dup).await.errors.iter().any(|e| matches!(e, PlanError::PhysicalConflict { addr, other } if addr.logical == "b" && other.logical == "a")));
+
+    let f = RecoveryFixture::new();
+    let mut live_ret = node(
+        ResourceKind::Trigger,
+        "live",
+        json!({}),
+        vec![qa.clone()],
+        Retain,
+    );
+    assert!(
+        f.apply(&graph_from(vec![old, mid.clone(), live_ret.clone()]))
+            .await
+            .is_success()
+    );
+    let rec = f.record().await;
+    let l = f
+        .state
+        .acquire_lease(&t, "t", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await
+        .unwrap();
+    let shared = rec.inventory()[&live_ret.addr].clone();
+    let entries = [
+        JournalEntry::Removed {
+            addr: live_ret.addr.clone(),
+        },
+        JournalEntry::ReplacementCreated {
+            addr: mid.addr.clone(),
+            item: rec.inventory()[&mid.addr].clone(),
+            old: shared,
+        },
+    ];
+    for e in entries {
+        f.state.journal(&t, &l, e).await.unwrap();
+    }
+    f.state.release_lease(&t, &l).await.unwrap();
+    (live_ret.deps, live_ret.adopt) = (vec![], true);
+    let p_prec = f.plan(&graph_from(vec![new.clone(), live_ret])).await;
+    assert!(p_prec.errors.iter().any(|e| matches!(e, PlanError::RetainedDependentDetach { addr, dependent } if addr == &qa && dependent.logical == "live")));
+    assert!(p_prec.errors.iter().any(|e| matches!(e, PlanError::PhysicalConflict { addr, other } if addr == &mid.addr && other.logical == "live")));
+
+    let f = RecoveryFixture::new();
+    let l = f
+        .state
+        .acquire_lease(&t, "t", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await
+        .unwrap();
+    f.cluster.seed_live(
+        ResourceKind::Queue,
+        "phys-parent",
+        "rq",
+        json!({"fifo": false}),
+    );
+    for (addr, id, phys, deps) in [
+        (qa.clone(), "rq", "phys-parent", vec![]),
+        (ta("c1"), "c1", "phys-c1", vec![qa.clone(), ta("c2")]),
+        (ta("c2"), "c2", "phys-c2", vec![ta("c1")]),
+    ] {
+        if addr != qa {
+            f.cluster
+                .seed_live(ResourceKind::Trigger, phys, id, json!({}));
+        }
+        let e = json!({"entry":"committed","addr":addr,"id":id,"digest":"","physical":phys,"deletion":"delete","deps":deps,"bindings":[]});
+        f.state
+            .journal(&t, &l, serde_json::from_value(e).unwrap())
+            .await
+            .unwrap();
+    }
+    f.state.release_lease(&t, &l).await.unwrap();
+    let cyc = plan(
+        &t,
+        &graph_from(vec![new]),
+        f.state.as_ref(),
+        &f.drivers,
+        &opts,
+    )
+    .await;
+    assert!(
+        matches!(cyc, Err(EngineError::Graph(stack::engine::GraphError::Cycle(addrs))) if addrs == vec![ta("c1"), ta("c2")])
+    );
 }
 
 #[tokio::test]
