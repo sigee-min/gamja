@@ -167,21 +167,27 @@ fn fill_gap_units(
     gap_buf.len()
 }
 
-/// Split UTF-8 `text` into format-aware overlapping chunks strictly on UTF-8 char boundaries.
-pub fn chunk_text(
-    text: &str,
+/// Walk UTF-8 `text` in format-aware overlapping chunks strictly on UTF-8 char boundaries,
+/// emitting borrowed slices as `on_chunk(index, slice, byte_start, byte_end)`.
+pub(crate) fn for_each_chunk<'a>(
+    text: &'a str,
     format: ContentFormat,
     chunk_tokens: usize,
     chunk_overlap: usize,
-) -> Vec<TextChunk> {
+    mut on_chunk: impl FnMut(usize, &'a str, usize, usize),
+) {
     if text.trim().is_empty() || chunk_tokens == 0 {
-        return Vec::new();
+        return;
     }
     let overlap = chunk_overlap.min(chunk_tokens.saturating_sub(1));
-    let mut chunks: Vec<TextChunk> = Vec::new();
+    let mut last_range = None;
+    let mut next_index = 0usize;
     let mut cur_units: Vec<TokenUnit> = Vec::with_capacity(chunk_tokens.min(4096));
     let mut seg_buf: Vec<TokenUnit> = Vec::with_capacity(chunk_tokens.saturating_add(1).min(4096));
     let mut gap_buf: Vec<TokenUnit> = Vec::new();
+    let mut emit = |units: &[TokenUnit]| {
+        flush_unit_window(text, units, &mut last_range, &mut next_index, &mut on_chunk);
+    };
 
     for_each_segment(text, format, &mut |seg_start, seg_end| {
         let mut seg_iter = token_units(&text[seg_start..seg_end], seg_start);
@@ -200,7 +206,7 @@ pub fn chunk_text(
 
         if oversized {
             if !cur_units.is_empty() {
-                flush_unit_window(text, &cur_units, &mut chunks);
+                emit(&cur_units);
                 let first_unit = seg_buf[0];
                 let gap_toks = fill_gap_units(
                     text,
@@ -217,7 +223,7 @@ pub fn chunk_text(
             }
             for unit in seg_buf.drain(..).chain(seg_iter) {
                 if cur_units.len() >= chunk_tokens && !cur_units.is_empty() {
-                    flush_unit_window(text, &cur_units, &mut chunks);
+                    emit(&cur_units);
                     retain_overlap_units(&mut cur_units, overlap, chunk_tokens.saturating_sub(1));
                 }
                 cur_units.push(unit);
@@ -239,7 +245,7 @@ pub fn chunk_text(
             > chunk_tokens
             && !cur_units.is_empty()
         {
-            flush_unit_window(text, &cur_units, &mut chunks);
+            emit(&cur_units);
             let max_retained = chunk_tokens.saturating_sub(seg_buf.len().saturating_add(gap_toks));
             retain_overlap_units(&mut cur_units, overlap, max_retained);
         }
@@ -250,8 +256,31 @@ pub fn chunk_text(
     });
 
     if !cur_units.is_empty() {
-        flush_unit_window(text, &cur_units, &mut chunks);
+        emit(&cur_units);
     }
+}
 
+/// Split UTF-8 `text` into format-aware overlapping chunks strictly on UTF-8 char boundaries.
+pub fn chunk_text(
+    text: &str,
+    format: ContentFormat,
+    chunk_tokens: usize,
+    chunk_overlap: usize,
+) -> Vec<TextChunk> {
+    let mut chunks = Vec::new();
+    for_each_chunk(
+        text,
+        format,
+        chunk_tokens,
+        chunk_overlap,
+        |index, slice, byte_start, byte_end| {
+            chunks.push(TextChunk {
+                index,
+                text: slice.to_owned(),
+                byte_start,
+                byte_end,
+            });
+        },
+    );
     chunks
 }
