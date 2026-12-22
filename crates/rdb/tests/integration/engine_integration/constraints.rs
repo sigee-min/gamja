@@ -567,6 +567,12 @@ async fn inbound_foreign_keys_enforced_on_delete_update_and_concurrency() {
     }
     let eq = (cv.sqlstate(), RdbErrorCode::from_sqlstate(cs));
     assert_eq!(eq, (cs, Some(cv)));
+    for bad in [
+        "", "2350", "235050", " 23505", "23505 ", "42p01", "xx000", "2bp01", "2201w", "2201x",
+        "25p02", "0a000", "00000", "99999", "42P99",
+    ] {
+        assert_eq!(RdbErrorCode::from_sqlstate(bad), None, "{bad:?}");
+    }
     let uq = format!("{di} (2,10,2) {du}");
     h.assert_err_state(&s, &uq, RdbErrorCode::UniqueViolation, "23505")
         .await;
