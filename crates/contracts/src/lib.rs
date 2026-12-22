@@ -43,6 +43,8 @@ pub mod delegate;
 pub mod directory;
 #[cfg(feature = "table")]
 pub mod embedding;
+#[cfg(any(feature = "object", feature = "control"))]
+mod enum_names;
 #[cfg(feature = "control")]
 pub mod events;
 #[cfg(feature = "files")]

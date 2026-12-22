@@ -36,39 +36,9 @@ pub const MAX_STACK_PAGE_LIMIT: u32 = 500;
 /// Lease duration (ms) after which a stuck `Creating` or `Deleting` stack saga is resumable.
 pub const STACK_SAGA_LEASE_MS: u64 = 15_000;
 
-macro_rules! string_enum {
-    ($(#[$meta:meta])* pub enum $name:ident ($err:ident, $msg:literal) {
-        $($variant:ident => $text:literal,)+
-    }) => {
-        $(#[$meta])*
-        pub enum $name {
-            $(#[serde(rename = $text)] $variant,)+
-        }
-        impl $name {
-            /// Canonical string representation matching the Serde name.
-            #[inline]
-            pub const fn as_str(self) -> &'static str {
-                match self { $(Self::$variant => $text,)+ }
-            }
-            /// Parses a canonical string representation (case-sensitive).
-            pub fn parse(raw: &str) -> StackBranchResult<Self> {
-                match raw {
-                    $($text => Ok(Self::$variant),)+
-                    _ => Err(StackBranchError::$err(format!(concat!($msg, " '{0}'"), raw))),
-                }
-            }
-        }
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(self.as_str())
-            }
-        }
-    };
-}
-
-string_enum! {
+crate::enum_names::wire_enum! {
     /// Resource service kind participating in a stack branch.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[derive(PartialOrd, Ord)]
     pub enum MemberService(InvalidArgument, "unknown stack member service") {
         S3 => "s3",
         Table => "table",
@@ -78,9 +48,8 @@ string_enum! {
     }
 }
 
-string_enum! {
+crate::enum_names::wire_enum! {
     /// Lifecycle state of a stack branch row in `_gamja.branch.stacks`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
     pub enum StackState(Internal, "corrupt stack state") {
         Creating => "Creating",
         Merging => "Merging",

@@ -100,27 +100,9 @@ const fn default_outbox_replay_limit() -> usize {
     128
 }
 
-macro_rules! wire_enum {
-    ($(#[$meta:meta])* pub enum $name:ident {
-        $($(#[$vmeta:meta])* $var:ident => $text:literal,)+
-    }) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-        pub enum $name {
-            $($(#[$vmeta])* #[serde(rename = $text)] $var,)+
-        }
-        impl $name {
-            pub const fn as_str(self) -> &'static str { match self { $(Self::$var => $text,)+ } }
-        }
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
-        }
-    };
-}
-
-wire_enum! {
+crate::enum_names::wire_enum! {
     /// Severity level attached to a Gamja control-plane [`CloudEvent`].
-    #[derive(PartialOrd, Ord)]
+    #[derive(Default, PartialOrd, Ord)]
     pub enum EventSeverity {
         #[default] Info => "info",
         Warning => "warning",
@@ -220,8 +202,9 @@ impl CloudEvent {
     }
 }
 
-wire_enum! {
+crate::enum_names::wire_enum! {
     /// Supported webhook delivery target formatting presets.
+    #[derive(Default)]
     pub enum HookTargetPreset {
         #[default] Webhook => "webhook",
         Slack => "slack",
@@ -322,8 +305,9 @@ impl HookUpsertRequest {
     }
 }
 
-wire_enum! {
+crate::enum_names::wire_enum! {
     /// Delivery lifecycle state for an individual webhook dispatch.
+    #[derive(Default)]
     pub enum HookDeliveryStatus {
         #[default] Pending => "pending",
         Delivered => "delivered",
