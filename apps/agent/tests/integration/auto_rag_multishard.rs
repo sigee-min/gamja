@@ -515,11 +515,68 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         wr(&pr(ij, "b-own"), Some(&oj))?;
         assert_eq!(put("b-own", "own_tbl")?.other_policies, ["a-sib", "z-sib"]);
         saved = serde_json::to_vec(&rag.get_bucket_auto_index("b-own")?).unwrap();
+        let w = table::auto_rag::AutoRagWorker::zero_egress(auth_rt.engine().clone());
+        let (all_p, all_j) = (w.list_policies()?, w.list_bucket_jobs()?);
+        let p_ids: Vec<_> = all_p.iter().map(|x| x.policy_id.as_str()).collect();
+        let j_ids: Vec<_> = all_j.iter().map(|x| x.bucket.as_str()).collect();
+        assert_eq!(
+            p_ids,
+            ["a-sib", "bucket.b-own", "pol-precreate", "z-sib", "zz-pol"]
+        );
+        assert_eq!(j_ids, ["b-own", "zz-job"]);
+        let ms = volume::tree::MAX_SCAN;
+        for lim in [0, 1, 16, ms, ms + 5] {
+            if lim == 0 {
+                let p0 = w.list_policies_page(Some(b"cur"), 0)?;
+                let j0 = w.list_bucket_jobs_page(Some(b"cur"), 0)?;
+                assert_eq!((p0.raw_scanned, p0.next_after), (0, Some(b"cur".to_vec())));
+                assert_eq!((j0.raw_scanned, j0.next_after), (0, Some(b"cur".to_vec())));
+                continue;
+            }
+            let (mut ap, mut aj, mut gp, mut gj) = (None, None, vec![], vec![]);
+            while {
+                let pg = w.list_policies_page(ap.as_deref(), lim)?;
+                assert!(pg.raw_scanned <= lim.min(ms));
+                gp.extend(pg.entries.into_iter().map(|(_, v)| v));
+                ap = pg.next_after;
+                ap.is_some()
+            } {}
+            while {
+                let pg = w.list_bucket_jobs_page(aj.as_deref(), lim)?;
+                assert!(pg.raw_scanned <= lim.min(ms));
+                gj.extend(pg.entries.into_iter().map(|(_, v)| v));
+                aj = pg.next_after;
+                aj.is_some()
+            } {}
+            assert_eq!((gp, gj), (all_p.clone(), all_j.clone()));
+        }
+        let hp = w.list_policies_page(Some(&pr(ip, "bucket.b-own")), 16)?;
+        let hj = w.list_bucket_jobs_page(Some(&pr(ij, "b-own")), 16)?;
+        assert_eq!((hp.entries, hp.raw_scanned), (vec![], 16));
+        assert_eq!(hp.next_after, Some(pr(ip, "bucket.s15")));
+        assert_eq!((hj.entries, hj.raw_scanned), (vec![], 16));
+        assert_eq!(hj.next_after, Some(pr(ij, "s15")));
         for bad in [pr(ip, "zzz-bad"), pr(ij, "zzz-bad")] {
             wr(&bad, Some(b"bad"))?;
-            let get = || rag.get_bucket_auto_index("b-own");
-            let r = bad.starts_with(ip).then(get);
-            assert!(r.is_none_or(|x| matches!(x, Err(Error::Corruption(_)))));
+            let st_k = pr(pub_pfx, "policy/bucket.zzz-bad/stack");
+            wr(&st_k, Some(b"1"))?;
+            let (r, e1, e2) = if bad.starts_with(ip) {
+                (
+                    rag.get_bucket_auto_index("b-own").err(),
+                    w.list_policies().err(),
+                    w.list_policies_page(None, 64).err(),
+                )
+            } else {
+                (
+                    None,
+                    w.list_bucket_jobs().err(),
+                    w.list_bucket_jobs_page(None, 64).err(),
+                )
+            };
+            assert!(r.is_none_or(|x| matches!(x, Error::Corruption(_))));
+            assert!(matches!(e1, Some(Error::Corruption(_))));
+            assert!(matches!(e2, Some(Error::Corruption(_))));
+            wr(&st_k, None)?;
             assert!(matches!(put("b-chk", "ok_tbl"), Err(Error::Corruption(_))));
             wr(&bad, None)?;
         }
@@ -539,6 +596,16 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
             }
         });
         assert!((0..400).all(|_| put("b-flip", "flip_tbl").as_ref().is_err_and(tc)));
+        assert!(
+            w.list_policies()?
+                .iter()
+                .all(|x| !x.policy_id.starts_with("bucket.s"))
+        );
+        assert!(
+            w.list_bucket_jobs()?
+                .iter()
+                .all(|x| !x.bucket.starts_with('s'))
+        );
         stop.store(true, Relaxed);
         fl.join().unwrap();
         let _ = (wr(&pk, None)?, wr(&jk, None)?);
