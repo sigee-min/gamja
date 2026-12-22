@@ -78,33 +78,15 @@ impl WorkloadOidcIssuerConfig {
     }
 }
 
-/// Supported OIDC provider presets for console configuration.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OidcPreset {
-    #[default]
-    Custom,
-    Okta,
-    Google,
-    Entra,
-    Keycloak,
-}
-
-impl OidcPreset {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Custom => "custom",
-            Self::Okta => "okta",
-            Self::Google => "google",
-            Self::Entra => "entra",
-            Self::Keycloak => "keycloak",
-        }
-    }
-}
-
-impl fmt::Display for OidcPreset {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+crate::enum_names::wire_enum! {
+    /// Supported OIDC provider presets for console configuration.
+    #[derive(Default)]
+    pub enum OidcPreset {
+        #[default] Custom => "custom",
+        Okta => "okta",
+        Google => "google",
+        Entra => "entra",
+        Keycloak => "keycloak",
     }
 }
 

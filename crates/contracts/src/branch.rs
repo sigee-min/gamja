@@ -330,31 +330,14 @@ fn reject_control_chars(value: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-/// Lifecycle state of a branch record in the branch catalog.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BranchStatus {
-    #[default]
-    Active,
-    Merging,
-    Merged,
-    Deleted,
-}
-
-impl BranchStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Merging => "merging",
-            Self::Merged => "merged",
-            Self::Deleted => "deleted",
-        }
-    }
-}
-
-impl fmt::Display for BranchStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+crate::enum_names::wire_enum! {
+    /// Lifecycle state of a branch record in the branch catalog.
+    #[derive(Default)]
+    pub enum BranchStatus {
+        #[default] Active => "active",
+        Merging => "merging",
+        Merged => "merged",
+        Deleted => "deleted",
     }
 }
 
