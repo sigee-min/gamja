@@ -482,7 +482,14 @@ fn cli_dx_context_output_completions_diag_backup_ask_mtls_and_sse() {
             && !cstr.contains("tok-secret-value-4321")
             && cstr.contains("****4321")
     );
-    assert!(cli("--output yaml context list", env).contains("current_context: lab"));
+    for fmt in ["yaml", "yml"] {
+        let y = cli(&format!("--output {fmt} context list"), env);
+        assert!(
+            !y.contains("tok-secret-value-4321") && y.contains("****4321"),
+            "{fmt}: {y}"
+        );
+        assert_eq!(serde_yaml_ng::from_str::<Value>(&y).unwrap(), cj, "{fmt}");
+    }
     let tbl = cli("--output table context list", env);
     assert!(tbl.contains("current_context  lab\n\n[contexts]\n") && tbl.ends_with("  ****4321\n"));
     cli(
@@ -491,6 +498,10 @@ fn cli_dx_context_output_completions_diag_backup_ask_mtls_and_sse() {
             pki_dir.display()
         ),
         env,
+    );
+    assert_eq!(
+        serde_yaml_ng::from_str::<Value>(&cli("--output yaml context list", env)).unwrap(),
+        clij("--output json context list", env)
     );
     let tbl = cli("--output table context list", env);
     assert!(tbl.contains("  kr    한글        -       ") && tbl.contains("  -\n"));
@@ -658,13 +669,22 @@ fn cli_dx_context_output_completions_diag_backup_ask_mtls_and_sse() {
     }
 
     // `gamja ask` strictly over :8082 HTTPS mTLS (PeerRole::CliAdmin).
-    let (ap_addr, ap_srv) = mock_mtls_http(2, ap_cert, ap_key, pki.ca_pem.clone(), |req, _| {
-        assert!(req.contains("POST /v1/autopilot/ask HTTP/1.1"), "{req}");
-        (
-            "application/json",
-            r#"{"configured":true,"mode":"enabled","model_used":"google/gemini-2.5-flash","escalated_to_deep":false,"steps_taken":1,"answer":"Direct gamja-autopilot mTLS verified.","blocked_cards":[]}"#.into(),
-        )
-    });
+    let rt_json = r#"{"nested":[[1,2],[3]],"map":{"inner":{"k":"v"}},"empty_arr":[],"empty_map":{},"colon":"a:","hex":"0xFF","sci":"1e3","yes":"yes","no":"no","bools":[true,false,null,"true","false","null","~"],"keys":{"null":"n","1":"one","true":"t","yes":"y","0xFF":"h","1e3":"s","a:":"c"}}"#;
+    let (ap_addr, ap_srv) = mock_mtls_http(
+        5,
+        ap_cert,
+        ap_key,
+        pki.ca_pem.clone(),
+        move |req, body| {
+            assert!(req.contains("POST /v1/autopilot/ask HTTP/1.1"), "{req}");
+            let payload = if body.contains("yaml-roundtrip") {
+                rt_json
+            } else {
+                r#"{"configured":true,"mode":"enabled","model_used":"google/gemini-2.5-flash","escalated_to_deep":false,"steps_taken":1,"answer":"Direct gamja-autopilot mTLS verified.","blocked_cards":[]}"#
+            };
+            ("application/json", payload.into())
+        },
+    );
     let ap_url = format!("https://{ap_addr}");
     assert_eq!(
         clij(
@@ -678,6 +698,15 @@ fn cli_dx_context_output_completions_diag_backup_ask_mtls_and_sse() {
     );
     cli(&format!("context set lab --autopilot-url {ap_url}"), env);
     assert_eq!(clij("--output json ask ctx", env)["mode"], "enabled");
+    let rt_expected = clij("--output json ask yaml-roundtrip", env);
+    for fmt in ["yaml", "yml"] {
+        let y = cli(&format!("--output {fmt} ask yaml-roundtrip"), env);
+        assert_eq!(
+            serde_yaml_ng::from_str::<Value>(&y).unwrap(),
+            rt_expected,
+            "{fmt}"
+        );
+    }
     ap_srv.join().unwrap();
 
     // `gamja events watch --sse` over HTTP SSE stream.

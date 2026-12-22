@@ -20,6 +20,7 @@ transport = { path = "../../crates/transport", features = ["public-client", "fil
 volume = { path = "../../crates/volume" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
 toml.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 zeroize.workspace = true
@@ -36,7 +37,6 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 jsonschema.workspace = true
-serde_yaml_ng.workspace = true
 contracts = { path = "../../crates/contracts", features = ["object", "files", "table", "rdb", "control"] }
 pool = { path = "../../crates/pool", features = ["test-raw-store"] }
 replication = { path = "../../crates/replication" }
