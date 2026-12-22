@@ -10,6 +10,7 @@ use async_trait::async_trait;
 pub use contracts::stack_rpc::{Lease, LeaseIntent, StackTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -338,6 +339,40 @@ pub(super) fn binding_names(items: &BTreeMap<ResourceAddr, InventoryItem>) -> Bi
         .collect()
 }
 
+pub(super) fn validate_pending_create<'a>(
+    name: &str,
+    creation_token: &str,
+    as_of: contracts::branch::AsOfPoint,
+    mut members: Cow<'a, [contracts::branch_stack::MemberSpec]>,
+) -> Result<Cow<'a, [contracts::branch_stack::MemberSpec]>, StateError> {
+    if name.is_empty() || creation_token.is_empty() {
+        return Err(StateError::Storage(
+            "empty stack branch name or creation token".into(),
+        ));
+    }
+    if matches!(as_of, contracts::branch::AsOfPoint::Generation(_)) {
+        return Err(StateError::Storage(
+            "stack branch create intent requires Latest or TimestampMs as_of".into(),
+        ));
+    }
+    if members.is_empty() || members.len() > contracts::branch_stack::MAX_STACK_MEMBERS {
+        return Err(StateError::Storage(
+            "stack branch create intent requires between 1 and MAX_STACK_MEMBERS members".into(),
+        ));
+    }
+    for member in members.iter() {
+        member
+            .validate()
+            .map_err(|err| StateError::Storage(err.to_string()))?;
+    }
+    if !members.is_sorted_by(|a, b| a < b) {
+        let canonical = members.to_mut();
+        canonical.sort();
+        canonical.dedup();
+    }
+    Ok(members)
+}
+
 impl DeploymentRecord {
     /// Rebuild the same checked identity index as a serialized record reload.
     pub fn from_rows(
@@ -509,32 +544,11 @@ impl DeploymentRecord {
                 name,
                 creation_token,
                 as_of,
-                mut members,
+                members,
             } => {
-                if name.is_empty() || creation_token.is_empty() {
-                    return Err(StateError::Storage(
-                        "empty stack branch name or creation token".into(),
-                    ));
-                }
-                if matches!(as_of, contracts::branch::AsOfPoint::Generation(_)) {
-                    return Err(StateError::Storage(
-                        "stack branch create intent requires Latest or TimestampMs as_of".into(),
-                    ));
-                }
-                if members.is_empty() || members.len() > contracts::branch_stack::MAX_STACK_MEMBERS
-                {
-                    return Err(StateError::Storage(
-                        "stack branch create intent requires between 1 and MAX_STACK_MEMBERS members"
-                            .into(),
-                    ));
-                }
-                for member in &members {
-                    member
-                        .validate()
-                        .map_err(|err| StateError::Storage(err.to_string()))?;
-                }
-                members.sort();
-                members.dedup();
+                let members =
+                    validate_pending_create(&name, &creation_token, as_of, Cow::Owned(members))?
+                        .into_owned();
                 if matches!(self.stack_branch, Some(StackBranchBinding::Owned { .. })) {
                     return Err(StateError::Storage(
                         "cannot record create intent while stack branch is already owned".into(),

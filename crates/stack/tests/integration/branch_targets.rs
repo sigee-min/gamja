@@ -1651,6 +1651,82 @@ trust = { kubernetesServiceAccount = { namespace = "shop", name = "worker" } }
             }
             let got = cl.recorded_binding(&bt2).await.unwrap();
             assert_eq!(got.stack_id(), Some(sd));
+            let (lt, bm) = (AsOfPoint::Latest, lr.branch_members().to_vec());
+            let mut over: Vec<_> = (0..64)
+                .map(|i| MemberSpec::new(MemberService::S3, format!("b{i}")))
+                .collect();
+            over.push(over[0].clone());
+            let (shuf, dup) = (
+                vec![ms[2].clone(), ms[0].clone(), ms[1].clone()],
+                vec![ms[2].clone(), ms[0].clone(), ms[1].clone(), ms[0].clone()],
+            );
+            let bad_m = vec![MemberSpec::new(MemberService::S3, "bad/name")];
+            let mut want = None;
+            for (tok, as_of, members, valid) in [
+                ("t", lt, ms.clone(), true),
+                ("t", lt, shuf, true),
+                ("t", lt, dup, true),
+                ("", lt, ms.clone(), false),
+                ("t", AsOfPoint::Generation(1), ms.clone(), false),
+                ("t", lt, vec![], false),
+                ("t", lt, over, false),
+                ("t", lt, bad_m, false),
+            ] {
+                let (name, creation_token) = (bn.clone(), tok.to_owned());
+                let ent = JournalEntry::StackBranchPendingCreate {
+                    name: name.clone(),
+                    creation_token: creation_token.clone(),
+                    as_of,
+                    members: members.clone(),
+                };
+                let mut rec = DeploymentRecord::default();
+                let jr = rec.apply_journal(ent);
+                let raw = StackBranchBinding::PendingCreate {
+                    name,
+                    creation_token,
+                    as_of,
+                    members,
+                };
+                let tr = OwnedBranchTransition::new(Some(raw), bn.clone(), sd.into())
+                    .and_then(|t| t.with_receipt(&rf, REGION, bm.clone()));
+                let ctx = BranchApplyContext {
+                    plan: bpc.clone(),
+                    transition: tr,
+                };
+                if valid {
+                    jr.unwrap();
+                    assert_eq!(rec.stack_branch(), pb.as_ref());
+                    let fc = InMemoryDeployClient::new();
+                    let own = JournalEntry::StackBranchOwned {
+                        name: bn.clone(),
+                        stack_id: sd.into(),
+                    };
+                    fc.journal_entry(&bt2, own).await;
+                    let rep = apb(&bt2, &lg, &fc.state, &fc.drivers, &ao, Some(&ctx))
+                        .await
+                        .unwrap();
+                    assert_eq!(&rep, want.get_or_insert_with(|| rep.clone()));
+                } else {
+                    assert!(matches!(jr, Err(StateError::Storage(_))));
+                    let err = apb(&bt2, &lg, s2, d2, &ao, Some(&ctx)).await;
+                    assert!(matches!(err, Err(EngineError::PlanStale { .. })));
+                }
+            }
+            let conf = JournalEntry::StackBranchPendingCreate {
+                name: bn.clone(),
+                creation_token: "other".into(),
+                as_of: lt,
+                members: ms.clone(),
+            };
+            for b in [pb.clone(), Some(got)] {
+                let mut r =
+                    DeploymentRecord::from_rows_with_branch(BTreeMap::new(), vec![], vec![], b)
+                        .unwrap();
+                assert!(matches!(
+                    r.apply_journal(conf.clone()),
+                    Err(StateError::Storage(_))
+                ));
+            }
         }
         let ok = apb(&bt2, &lg, s2, d2, &ao, Some(&bc)).await.unwrap();
         assert_eq!(ok.applied.len(), ops);

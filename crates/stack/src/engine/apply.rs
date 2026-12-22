@@ -10,7 +10,7 @@ use crate::engine::execute::{
 use crate::engine::graph::ResourceGraph;
 use crate::engine::plan::{BranchPlanContext, Cleanup, EvaluatedPlan, PriorView, plan_with_record};
 use crate::engine::state::{
-    DeploymentRecord, JournalEntry, StackBranchBinding, StackStatePort, StackTarget,
+    DeploymentRecord, StackBranchBinding, StackStatePort, StackTarget, validate_pending_create,
 };
 use crate::engine::types::{
     AppliedChange, ApplyOptions, ApplyReport, DependencyBinding, FailedChange, FieldDiff,
@@ -122,22 +122,25 @@ impl OwnedBranchTransition {
         }
         let prior_branch = match &self.before {
             None => None,
-            Some(StackBranchBinding::PendingCreate {
-                name,
-                creation_token,
-                as_of,
-                members,
-            }) => {
-                let mut probe = DeploymentRecord::default();
-                probe
-                    .apply_journal(JournalEntry::StackBranchPendingCreate {
+            Some(
+                binding @ StackBranchBinding::PendingCreate {
+                    name,
+                    creation_token,
+                    as_of,
+                    members,
+                },
+            ) => {
+                match validate_pending_create(name, creation_token, *as_of, Cow::Borrowed(members))
+                    .ok()?
+                {
+                    Cow::Borrowed(_) => Some(Cow::Borrowed(binding)),
+                    Cow::Owned(members) => Some(Cow::Owned(StackBranchBinding::PendingCreate {
                         name: name.clone(),
                         creation_token: creation_token.clone(),
                         as_of: *as_of,
-                        members: members.clone(),
-                    })
-                    .ok()?;
-                probe.stack_branch().cloned()
+                        members,
+                    })),
+                }
             }
             Some(StackBranchBinding::Owned { .. }) => return None,
         };
@@ -192,7 +195,7 @@ impl OwnedBranchTransition {
                     branch_plan,
                     graph.nodes(),
                     Some(PriorView {
-                        stack_branch: prior_branch.as_ref(),
+                        stack_branch: prior_branch.as_deref(),
                         policies,
                     }),
                 )
