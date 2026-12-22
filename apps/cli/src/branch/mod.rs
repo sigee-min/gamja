@@ -88,11 +88,11 @@ pub(crate) fn run(
 
 async fn call<T: serde::de::DeserializeOwned>(
     client: &PublicClient,
-    req: BranchRequest,
+    req: &BranchRequest,
 ) -> Result<T> {
     let response = client
         .branch_call(Bytes::from(
-            serde_json::to_vec(&req).map_err(Error::backend)?,
+            serde_json::to_vec(req).map_err(Error::backend)?,
         ))
         .await
         .map_err(Error::backend)?;
@@ -107,37 +107,39 @@ async fn call<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&response.body).map_err(Error::backend)
 }
 
-async fn points(client: &PublicClient, members: &[MemberSpec]) -> Result<Vec<RestorePoint>> {
-    let mut all = Vec::new();
-    let mut cursor = None;
+async fn pages<T: serde::de::DeserializeOwned>(
+    client: &PublicClient,
+    mut req: BranchRequest,
+    mut on_page: impl FnMut(Vec<T>),
+) -> Result<()> {
     loop {
-        let page: Page<RestorePoint> = call(
-            client,
-            BranchRequest::ListRestorePoints {
-                members: members.to_vec(),
-                request: ListRestorePoints {
-                    page: PageReq {
-                        cursor,
-                        limit: None,
-                    },
-                },
-            },
-        )
-        .await?;
-        all.extend(page.items);
-        cursor = page.next_cursor;
-        if cursor.is_none() {
-            return Ok(all);
+        let page: Page<T> = call(client, &req).await?;
+        on_page(page.items);
+        match (&mut req, page.next_cursor) {
+            (_, None) => return Ok(()),
+            (BranchRequest::ListBranches(r), next) => r.page.cursor = next,
+            (BranchRequest::ListRestorePoints { request, .. }, next) => request.page.cursor = next,
+            _ => unreachable!("pages only supports list requests"),
         }
     }
 }
-async fn point_id(client: &PublicClient, members: &[MemberSpec], name: &str) -> Result<String> {
-    points(client, members)
-        .await?
-        .into_iter()
-        .find(|p| p.name == name)
-        .map(|p| p.stack_id)
-        .ok_or(Error::NotFound)
+fn points_req(members: Vec<MemberSpec>) -> BranchRequest {
+    let request = ListRestorePoints {
+        page: PageReq::default(),
+    };
+    BranchRequest::ListRestorePoints { members, request }
+}
+async fn find_point(client: &PublicClient, members: &[MemberSpec], name: &str) -> Result<String> {
+    let mut hit = None;
+    let req = points_req(members.to_vec());
+    pages(client, req, |items: Vec<RestorePoint>| {
+        if hit.is_none() {
+            let p = items.into_iter().find(|p| p.name == name);
+            hit = p.map(|p| p.stack_id);
+        }
+    })
+    .await?;
+    hit.ok_or(Error::NotFound)
 }
 
 fn members(args: &[&str]) -> Result<Vec<MemberSpec>> {
@@ -171,34 +173,30 @@ async fn execute(client: &PublicClient, args: &[&str], format: OutputFormat) -> 
             };
             let members = members(include)?;
             let name = (*name).to_owned();
-            let request = match at {
-                "now" => B::CreateBranch(CreateStackReq {
+            let as_of = match at {
+                "now" => Some(AsOfPoint::Latest),
+                _ => timestamp(at)?.map(AsOfPoint::TimestampMs),
+            };
+            let request = match as_of {
+                Some(as_of) => B::CreateBranch(CreateStackReq {
                     name,
                     members,
-                    as_of: AsOfPoint::Latest,
+                    as_of,
                     creation_token: None,
                 }),
-                _ => match timestamp(at)? {
-                    Some(ms) => B::CreateBranch(CreateStackReq {
-                        name,
+                None => {
+                    let stack_id = find_point(client, &members, at).await?;
+                    B::CreateBranchFromPoint {
                         members,
-                        as_of: AsOfPoint::TimestampMs(ms),
-                        creation_token: None,
-                    }),
-                    None => {
-                        let stack_id = point_id(client, &members, at).await?;
-                        B::CreateBranchFromPoint {
-                            members,
-                            request: ForkRestorePoint {
-                                destination: name,
-                                point: at.into(),
-                                stack_id,
-                            },
-                        }
+                        request: ForkRestorePoint {
+                            destination: name,
+                            point: at.into(),
+                            stack_id,
+                        },
                     }
-                },
+                }
             };
-            let stack: StackRef = call(client, request).await?;
+            let stack: StackRef = call(client, &request).await?;
             progress(&stack);
             for m in &stack.members {
                 let key = match m.service {
@@ -215,33 +213,21 @@ async fn execute(client: &PublicClient, args: &[&str], format: OutputFormat) -> 
             format.present(&stack)
         }
         ["get", name] => {
-            let stack: StackRef = call(client, B::GetBranch((*name).into())).await?;
+            let stack: StackRef = call(client, &B::GetBranch((*name).into())).await?;
             progress(&stack);
             format.present(&stack)
         }
         ["list"] | ["list", "--prefix", _] => {
-            let mut cursor = None;
+            let prefix = args.get(2).map(|s| (*s).to_owned());
             let mut all = Vec::new();
-            loop {
-                let page: Page<StackRef> = call(
-                    client,
-                    B::ListBranches(ListStackReq {
-                        prefix: args.get(2).map(|s| s.to_string()),
-                        page: PageReq {
-                            limit: None,
-                            cursor,
-                        },
-                    }),
-                )
-                .await?;
-                all.extend(page.items);
-                cursor = page.next_cursor;
-                if cursor.is_none() {
-                    return format.present(&all);
-                }
-            }
+            let req = B::ListBranches(ListStackReq {
+                prefix,
+                ..Default::default()
+            });
+            pages(client, req, |p: Vec<StackRef>| all.extend(p)).await?;
+            format.present(&all)
         }
-        ["delete", name] => call(client, B::DeleteBranch(DeleteStackReq::by_name(*name))).await,
+        ["delete", name] => call(client, &B::DeleteBranch(DeleteStackReq::by_name(*name))).await,
         ["rollback", specs @ .., "--to", to] => {
             let request = match timestamp(to)? {
                 Some(ms) => RollbackReq::AsOfMs(ms),
@@ -250,7 +236,7 @@ async fn execute(client: &PublicClient, args: &[&str], format: OutputFormat) -> 
             format.present(
                 &call::<RollbackReport>(
                     client,
-                    B::RollbackBranch {
+                    &B::RollbackBranch {
                         members: members(specs)?,
                         request,
                     },
@@ -261,7 +247,7 @@ async fn execute(client: &PublicClient, args: &[&str], format: OutputFormat) -> 
         ["restore-point", "create", name, "--include", rest @ ..] => format.present(
             &call::<RestorePoint>(
                 client,
-                B::CreateRestorePoint {
+                &B::CreateRestorePoint {
                     members: members(rest)?,
                     request: CreateRestorePoint {
                         name: (*name).into(),
@@ -272,14 +258,17 @@ async fn execute(client: &PublicClient, args: &[&str], format: OutputFormat) -> 
             .await?,
         ),
         ["restore-point", "list", "--include", rest @ ..] => {
-            format.present(&points(client, &members(rest)?).await?)
+            let mut all = Vec::new();
+            let req = points_req(members(rest)?);
+            pages(client, req, |p: Vec<RestorePoint>| all.extend(p)).await?;
+            format.present(&all)
         }
         ["restore-point", "delete", name, "--include", rest @ ..] => {
             let members = members(rest)?;
-            let stack_id = point_id(client, &members, name).await?;
+            let stack_id = find_point(client, &members, name).await?;
             call(
                 client,
-                B::DeleteRestorePoint {
+                &B::DeleteRestorePoint {
                     members,
                     request: DeleteRestorePoint {
                         name: (*name).into(),
@@ -290,11 +279,11 @@ async fn execute(client: &PublicClient, args: &[&str], format: OutputFormat) -> 
             .await
         }
         [cmd @ ("merge" | "diff" | "promote"), name, opts @ ..] => {
-            let stack: StackRef = call(client, B::GetBranch((*name).into())).await?;
+            let stack: StackRef = call(client, &B::GetBranch((*name).into())).await?;
             progress(&stack);
             let scope = StackScope::from_stack(&stack);
             match (*cmd, opts) {
-                ("promote", []) => call(client, B::PromoteBranch(scope)).await,
+                ("promote", []) => call(client, &B::PromoteBranch(scope)).await,
                 ("merge", [] | ["--strategy", _]) => {
                     let strategy = match opts.get(1).copied().unwrap_or("fail") {
                         "fail" => MergeStrategy::FailOnConflict,
@@ -304,7 +293,7 @@ async fn execute(client: &PublicClient, args: &[&str], format: OutputFormat) -> 
                     };
                     let merged: StackRef = call(
                         client,
-                        B::MergeBranch(
+                        &B::MergeBranch(
                             scope,
                             MergeReq {
                                 merge_id: stack.stack_id,
@@ -326,22 +315,23 @@ async fn execute(client: &PublicClient, args: &[&str], format: OutputFormat) -> 
                             .ok_or(Error::NotFound)?,
                         None => 0,
                     };
-                    let mut req = StackDiffReq {
+                    let first = StackDiffReq {
                         detail: false,
                         member: index as u32,
                         cursor: None,
                         limit: None,
                     };
+                    let mut req = B::DiffBranch(scope, first);
                     let mut entries = Vec::new();
                     loop {
-                        let page: StackDiffPage =
-                            call(client, B::DiffBranch(scope.clone(), req)).await?;
+                        let page: StackDiffPage = call(client, &req).await?;
                         entries.extend(page.page.entries);
-                        match page.next {
-                            Some(next) if selected.is_none() || next.member as usize == index => {
-                                req = next
-                            }
-                            _ => return format.present(&entries),
+                        if let (B::DiffBranch(_, cur), Some(next)) = (&mut req, page.next)
+                            && (selected.is_none() || next.member as usize == index)
+                        {
+                            *cur = next;
+                        } else {
+                            return format.present(&entries);
                         }
                     }
                 }
