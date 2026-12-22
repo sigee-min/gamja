@@ -322,8 +322,6 @@ fn plan_chunks<'src>(
         if body_index.entries.is_empty() && !chunks.is_empty() {
             let cap = source_chunks.len();
             planned.reserve(cap);
-            body_index.by_text.reserve(cap);
-            body_index.entries.reserve(cap);
             body_index.occurrence_ids.reserve(cap);
         }
         for tc in chunks {
