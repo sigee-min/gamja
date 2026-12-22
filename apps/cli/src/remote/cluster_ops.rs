@@ -135,7 +135,13 @@ fn cmd_repl_status(conn: &ConnectionFlags, args: &[OsString], format: OutputForm
                 "agents": agents,
             }))
         }
-        RemoteTarget::Agent(agent) => format.present(&agent.replication_status()?),
+        RemoteTarget::Agent(agent) => match args.first() {
+            Some(node_os) => {
+                let target = parse_node_target(node_os)?;
+                format.present(&agent.call_for_node(&target, |c| c.replication_status())?)
+            }
+            None => format.present(&agent.replication_status()?),
+        },
     }
 }
 
@@ -157,21 +163,31 @@ fn execute_mutation(conn: &ConnectionFlags, op: AdminOpKind, format: OutputForma
                 target_node_id,
                 request,
             } => {
-                let node_state = agent.set_node_state(request)?;
+                let node_state =
+                    agent.call_for_node(&target_node_id, |c| c.set_node_state(request))?;
                 format.present(&serde_json::json!({
                     "node_id": target_node_id,
                     "node_state": node_state,
                 }))
             }
-            AdminOpKind::TriggerOnlineGc { request, .. } => {
-                format.present(&agent.trigger_online_gc(request)?)
+            AdminOpKind::TriggerOnlineGc {
+                target_node_id,
+                request,
+            } => format
+                .present(&agent.call_for_node(&target_node_id, |c| c.trigger_online_gc(request))?),
+            AdminOpKind::TriggerReconcile { target_node_id } => {
+                format.present(&agent.call_for_node(&target_node_id, |c| c.trigger_reconcile())?)
             }
-            AdminOpKind::TriggerReconcile { .. } => format.present(&agent.trigger_reconcile()?),
-            AdminOpKind::PlannedStepDown { request, .. } => {
-                format.present(&agent.planned_step_down(request)?)
-            }
-            AdminOpKind::PromoteTerm { request, .. } => {
-                format.present(&agent.promote_term(request)?)
+            AdminOpKind::PlannedStepDown {
+                target_node_id,
+                request,
+            } => format
+                .present(&agent.call_for_node(&target_node_id, |c| c.planned_step_down(request))?),
+            AdminOpKind::PromoteTerm {
+                target_node_id,
+                request,
+            } => {
+                format.present(&agent.call_for_node(&target_node_id, |c| c.promote_term(request))?)
             }
             _ => unreachable!("execute_mutation only accepts cluster mutation ops"),
         },

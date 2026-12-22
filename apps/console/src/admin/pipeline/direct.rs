@@ -7,7 +7,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use serde::Serialize;
-use transport::{AgentClient, AgentPool};
+use transport::AgentPool;
 
 pub(super) fn execute_direct_agent(pool: &AgentPool, op: AdminOpKind) -> Result<ExecutionOutcome> {
     let (ok, outcome, detail, payload_json) = match op {
@@ -117,11 +117,16 @@ pub(super) fn execute_direct_agent(pool: &AgentPool, op: AdminOpKind) -> Result<
 fn run_agent_op<T: Serialize>(
     pool: &AgentPool,
     target_node_id: &str,
-    call: impl FnOnce(AgentClient) -> Result<T>,
+    call: impl FnOnce(&dyn AgentAdmin) -> Result<T>,
     ok_detail: impl FnOnce(&T) -> String,
 ) -> Result<(bool, String, String, Option<String>)> {
-    let client = direct_agent_client(pool, target_node_id)?;
-    Ok(match call(client) {
+    validate_node_id(target_node_id)?;
+    let client = match pool.agent_client_for(target_node_id) {
+        Ok(client) => client,
+        Err(Error::NotFound) => pool.agent_client()?,
+        Err(err) => return Err(err),
+    };
+    Ok(match client.call_for_node(target_node_id, call) {
         Ok(val) => (
             true,
             "ok".to_owned(),
@@ -130,21 +135,4 @@ fn run_agent_op<T: Serialize>(
         ),
         Err(err) => (false, "failed".to_owned(), err.to_string(), None),
     })
-}
-
-fn direct_agent_client(pool: &AgentPool, target_node_id: &str) -> Result<AgentClient> {
-    validate_node_id(target_node_id)?;
-    match pool.agent_client_for(target_node_id) {
-        Ok(client) => Ok(client),
-        Err(Error::NotFound) => {
-            let client = pool.agent_client()?;
-            let status = client.status()?;
-            if status.node_id == target_node_id {
-                Ok(client)
-            } else {
-                Err(Error::NotFound)
-            }
-        }
-        Err(err) => Err(err),
-    }
 }

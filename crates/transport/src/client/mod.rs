@@ -24,7 +24,7 @@ crate::cfg_items! {
 }
 
 use crate::{
-    rpc::{RpcClient, RpcRequestBody, RpcResponse},
+    rpc::{PinnedSession, RpcClient, RpcRequestBody, RpcResponse},
     server::auth,
     wire::{self, Decoder, Encoder},
 };
@@ -314,9 +314,13 @@ impl Connection {
         self.rpc.shares_transport(&other.rpc)
     }
 
+    pub(crate) fn pin_session(&self) -> Result<PinnedSession> {
+        self.rpc.pin_session(None)
+    }
+
     pub(crate) fn post(&self, path: &str, body: impl AsRef<[u8]>) -> Result<RpcResponse> {
         let slice = body.as_ref();
-        self.send(path, RpcRequestBody::Bytes(slice), Some(slice.len()))
+        self.send_on(None, path, RpcRequestBody::Bytes(slice), Some(slice.len()))
     }
 
     pub(crate) fn post_reader(
@@ -325,23 +329,26 @@ impl Connection {
         body: &mut dyn Read,
         length: Option<usize>,
     ) -> Result<RpcResponse> {
-        self.send(path, RpcRequestBody::Reader(body), length)
+        self.send_on(None, path, RpcRequestBody::Reader(body), length)
     }
 
-    fn send(
+    fn send_on(
         &self,
+        pinned: Option<&PinnedSession>,
         path: &str,
         body: RpcRequestBody<'_>,
         length: Option<usize>,
     ) -> Result<RpcResponse> {
         let headers = self.build_headers()?;
-        let response =
-            self.rpc
-                .send_with_timeout(path, &headers, body, length.map(|n| n as u64), None)?;
-        if response.status == 401 || response.status == 403 {
+        let len = length.map(|n| n as u64);
+        let resp = match pinned {
+            Some(p) => self.rpc.send_on_session(p, path, &headers, body, len, None)?,
+            None => self.rpc.send_with_timeout(path, &headers, body, len, None)?,
+        };
+        if resp.status == 401 || resp.status == 403 {
             return Err(Error::Unauthorized);
         }
-        Ok(response)
+        Ok(resp)
     }
 
     fn build_headers(&self) -> Result<HeaderMap> {
@@ -394,7 +401,18 @@ impl Connection {
         encoder: Encoder,
         parse: impl FnOnce(&mut Decoder<'_>) -> Result<T>,
     ) -> Result<T> {
-        let response = self.post(path, encoder.finish()?)?;
+        self.message_on(None, path, encoder, parse)
+    }
+
+    pub(crate) fn message_on<T>(
+        &self,
+        pinned: Option<&PinnedSession>,
+        path: &str,
+        encoder: Encoder,
+        parse: impl FnOnce(&mut Decoder<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let bytes = encoder.finish()?;
+        let response = self.send_on(pinned, path, RpcRequestBody::Bytes(&bytes), Some(bytes.len()))?;
         self.decode(response, parse)
     }
 

@@ -41,6 +41,11 @@ crate::cfg_items! {
         time::Duration,
     };
 
+    pub(crate) struct PinnedSession {
+        lane_idx: usize,
+        session: Arc<TcpMuxClient>,
+    }
+
     struct SendSpec {
         lane_idx: usize,
         session: Arc<TcpMuxClient>,
@@ -181,6 +186,13 @@ crate::cfg_items! {
             })
         }
 
+        pub(crate) fn pin_session(&self, timeout_override: Option<Duration>) -> Result<PinnedSession> {
+            let timeout = timeout_override.unwrap_or(self.inner.timeout);
+            let lane_idx = self.select_lane();
+            let session = self.get_or_connect(lane_idx, timeout)?;
+            Ok(PinnedSession { lane_idx, session })
+        }
+
         pub(crate) fn send_with_timeout(
             &self,
             path: &str,
@@ -189,41 +201,38 @@ crate::cfg_items! {
             declared_len: Option<u64>,
             timeout_override: Option<Duration>,
         ) -> Result<RpcResponse> {
+            let pinned = self.pin_session(timeout_override)?;
+            self.send_on_session(&pinned, path, headers, body, declared_len, timeout_override)
+        }
+
+        pub(crate) fn send_on_session(
+            &self,
+            pinned: &PinnedSession,
+            path: &str,
+            headers: &HeaderMap,
+            body: RpcRequestBody<'_>,
+            declared_len: Option<u64>,
+            timeout_override: Option<Duration>,
+        ) -> Result<RpcResponse> {
             let timeout = timeout_override.unwrap_or(self.inner.timeout);
-            let lane_idx = self.select_lane();
-            let session = self.get_or_connect(lane_idx, timeout)?;
             let head_bytes = RequestHead::encode_parts(path, declared_len, headers)?;
             let opcode = opcode_for_route(path);
+            let spec = |qos| SendSpec {
+                lane_idx: pinned.lane_idx,
+                session: Arc::clone(&pinned.session),
+                opcode,
+                qos,
+                head_bytes,
+                timeout,
+            };
 
             match body {
                 RpcRequestBody::Bytes(slice) => {
                     let qos = tier_for_request(path, slice);
-                    let inline = Bytes::copy_from_slice(slice);
-                    self.send_inline(
-                        SendSpec {
-                            lane_idx,
-                            session,
-                            opcode,
-                            qos,
-                            head_bytes,
-                            timeout,
-                        },
-                        inline,
-                    )
+                    self.send_inline(spec(qos), Bytes::copy_from_slice(slice))
                 }
                 RpcRequestBody::Reader(reader) => {
-                    let qos = qos::tier_for_route(path);
-                    self.send_reader(
-                        SendSpec {
-                            lane_idx,
-                            session,
-                            opcode,
-                            qos,
-                            head_bytes,
-                            timeout,
-                        },
-                        reader,
-                    )
+                    self.send_reader(spec(qos::tier_for_route(path)), reader)
                 }
             }
         }

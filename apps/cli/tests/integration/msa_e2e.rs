@@ -1882,7 +1882,23 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         assert_eq!(dn, json!({"node_id": snode, "node_state": "cordoned"}));
         let cn: Value = serde_json::from_slice(&run_bin_ok(SiblingBin::Cli, &["node", "uncordon", &snode, "--controller", &co, "--pki-dir", ps], &[]).stdout).unwrap();
         assert_eq!(cn["ok"], true);
-        for args in [vec!["gc", &snode, "--dry-run"], vec!["repl", "reconcile", &snode], vec!["repl", "status"]] {
+        let wrong = if snode == "agent-2" { "agent-3" } else { "agent-2" };
+        let st0 = ag_cli(ag_a[sidx]).status().unwrap();
+        for mut cmd in [
+            vec!["node", "cordon", wrong, "bad"],
+            vec!["gc", wrong, "--dry-run"],
+            vec!["repl", "reconcile", wrong],
+            vec!["repl", "step-down", wrong, &bad_g, "2"],
+            vec!["repl", "promote", wrong, &bad_g, "3", "9"],
+            vec!["repl", "status", wrong],
+        ] {
+            cmd.extend(["--agent", &saddr, "--pki-dir", ps]);
+            let out = cli_raw(&cmd);
+            assert!(!out.status.success() && out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains("mismatch"), "{cmd:?}: {out:?}");
+        }
+        let st1 = ag_cli(ag_a[sidx]).status().unwrap();
+        assert_eq!((st1.node_state, st1.disk.gc_runs_total), (st0.node_state, st0.disk.gc_runs_total));
+        for args in [vec!["repl", "status", &snode], vec!["gc", &snode, "--dry-run"], vec!["repl", "reconcile", &snode], vec!["repl", "status"]] {
             let (mut d, mut c) = (args.clone(), args);
             d.extend(["--agent", &saddr, "--pki-dir", ps]);
             c.extend(["--controller", &co, "--pki-dir", ps]);
