@@ -2,290 +2,196 @@
 //! calling the Gamja native `/v1/kvstore/clusters` JSON API.
 
 use crate::{
+    ArgCursor,
+    command_spec::{CliCommandSpec, CommandCategory, CommandHandler},
     http_client::{HttpResponse, http_post_json, http_request},
     output::{OutputFormat, print_output},
     text,
 };
-use model::{Error, Result};
-use serde_json::{Value, json};
-use std::{collections::BTreeMap, env, ffi::OsString, time::Duration};
+use model::{Error, Result, encoding::uri_encode};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::BTreeMap, env, ffi::OsString, fmt::Write as _, process::ExitCode, time::Duration,
+};
 
-const DEFAULT_KVSTORE_API_ADDR: &str = "https://localhost";
+const BASE_PATH: &str = "/v1/kvstore/clusters";
+const DEFAULT_ADDR: &str = "https://localhost";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
+pub(crate) const SPEC: CliCommandSpec = CliCommandSpec {
+    name: "kvstore",
+    category: CommandCategory::ClusterAdmin,
+    summary: "Manage KVStore clusters (RESP sessions namespace-scoped until #1452)",
+    usage_lines: &[
+        "kvstore create <cluster-id> [--engine <kvstore|valkey>] [--tls <true|false>] [--tag <k=v>...] [--addr <url>] [--token <tok>]",
+        "kvstore list [--limit <1..100>] [--next-token <token>] [--addr <url>] [--token <tok>]",
+        "kvstore get <cluster-id> [--addr <url>] [--token <tok>]",
+        "kvstore delete <cluster-id> [--addr <url>] [--token <tok>]",
+    ],
+    subcommands: &["create", "list", "get", "delete"],
+    default_output: OutputFormat::Json,
+    handler: CommandHandler::Direct(|c| {
+        run(c.args, c.format)?;
+        Ok(ExitCode::SUCCESS)
+    }),
+};
+
+enum Op<'a> {
+    Create(
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<bool>,
+        BTreeMap<&'a str, &'a str>,
+    ),
+    List(Option<usize>, Option<&'a str>),
+    Id(&'static str, Option<&'a str>),
+}
+
+type Parsed<'a> = (Option<&'a str>, Option<&'a str>, Op<'a>);
+
 pub fn run(args: &[OsString], format: OutputFormat) -> Result<()> {
-    let [sub_os, rest @ ..] = args else {
-        return Err(Error::InvalidArgument(usage().into()));
+    let Some(cmd) = parse(args)? else {
+        println!("{}", usage());
+        return Ok(());
     };
-    match text(sub_os)? {
-        "create" => cmd_create(rest, format),
-        "list" => cmd_list(rest, format),
-        "get" => cmd_get(rest, format),
-        "delete" => cmd_delete(rest, format),
-        "-h" | "--help" | "help" => {
-            println!("{}", usage());
-            Ok(())
+    dispatch(cmd, format)
+}
+
+fn invalid(msg: impl Into<String>) -> Error {
+    Error::InvalidArgument(msg.into().into())
+}
+
+fn usage() -> String {
+    format!(
+        "Usage:\n  gamja {}\nRESP uses the configured shared Edge endpoint and sessions are namespace-scoped until per-cluster binding lands (https://github.com/sigee-hub/gamja/issues/1452). Use the returned next_token for the next list page.",
+        SPEC.usage_lines.join("\n  gamja ")
+    )
+}
+
+fn parse(args: &[OsString]) -> Result<Option<Parsed<'_>>> {
+    let [sub_os, rest @ ..] = args else {
+        return Err(invalid(usage()));
+    };
+    let sub = text(sub_os)?;
+    if matches!(sub, "-h" | "--help" | "help") {
+        return Ok(None);
+    }
+    let Some(idx) = SPEC.subcommands.iter().position(|&v| v == sub) else {
+        return Err(invalid(format!(
+            "unknown kvstore subcommand `{sub}`\n{}",
+            usage()
+        )));
+    };
+    let mut op = match idx {
+        0 => Op::Create(None, None, None, BTreeMap::new()),
+        1 => Op::List(None, None),
+        2 => Op::Id("GET", None),
+        _ => Op::Id("DELETE", None),
+    };
+    let (mut addr, mut token, mut c) = (None, None, ArgCursor::new(rest));
+    while let Some(arg) = c.next_flag()? {
+        match (arg, &mut op) {
+            ("--addr", _) => addr = Some(c.next_str("--addr requires a value")?),
+            ("--token", _) => token = Some(c.next_str("--token requires a value")?),
+            ("--engine", Op::Create(_, e, _, _)) => {
+                *e = Some(c.next_str("--engine requires a value")?);
+            }
+            ("--tls", Op::Create(_, _, t, _)) => {
+                *t = Some(match c.next_str("--tls requires a value")? {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => return Err(invalid("--tls must be 'true' or 'false'")),
+                });
+            }
+            ("--tag", Op::Create(_, _, _, tags)) => {
+                let raw = c.next_str("--tag requires a value")?;
+                let (k, v) = raw
+                    .split_once('=')
+                    .ok_or_else(|| invalid("--tag must be formatted as k=v"))?;
+                tags.insert(k, v);
+            }
+            ("--limit", Op::List(l, _)) if l.is_none() => {
+                *l = Some(
+                    c.next_str("--limit requires a value")?
+                        .parse()
+                        .map_err(|_| invalid("invalid --limit"))?,
+                );
+            }
+            ("--next-token", Op::List(_, t)) if t.is_none() => {
+                *t = Some(c.next_str("--next-token requires a value")?);
+            }
+            (s, Op::Create(id, ..) | Op::Id(_, id)) if !s.starts_with('-') && id.is_none() => {
+                *id = Some(s);
+            }
+            (other, _) => return Err(invalid(format!("unexpected argument `{other}`"))),
         }
-        other => Err(Error::InvalidArgument(
-            format!("unknown kvstore subcommand `{other}`\n{}", usage()).into(),
-        )),
     }
+    match &op {
+        Op::Create(None, ..) | Op::Id(_, None) => {
+            return Err(invalid(format!("kvstore {sub} requires <cluster-id>")));
+        }
+        Op::Id(_, Some(id)) if id.contains('/') || id.contains("..") => {
+            return Err(invalid("invalid cluster-id"));
+        }
+        _ => {}
+    }
+    Ok(Some((addr, token, op)))
 }
 
-fn usage() -> &'static str {
-    "Usage:\n  gamja kvstore create <cluster-id> [--engine <kvstore|valkey>] [--tls <true|false>] [--tag <k=v>...] [--addr <url>] [--token <tok>]\n  gamja kvstore list [--limit <1..100>] [--next-token <token>] [--addr <url>] [--token <tok>]\n  gamja kvstore get <cluster-id> [--addr <url>] [--token <tok>]\n  gamja kvstore delete <cluster-id> [--addr <url>] [--token <tok>]\nRESP uses the configured shared Edge endpoint and sessions are namespace-scoped until per-cluster binding lands (https://github.com/sigee-hub/gamja/issues/1452). Use the returned next_token for the next list page."
-}
-
-#[derive(Default)]
-struct KvstoreOpts {
-    addr: Option<String>,
-    token: Option<String>,
-}
-
-impl KvstoreOpts {
-    fn resolve_addr(&self) -> String {
-        self.addr
-            .clone()
-            .or_else(|| env::var("GAMJA_KVSTORE_API_URL").ok())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_KVSTORE_API_ADDR.to_owned())
-            .trim_end_matches('/')
-            .to_owned()
-    }
-
-    fn resolve_token(&self) -> Option<String> {
-        self.token
-            .clone()
-            .or_else(|| env::var("GAMJA_KVSTORE_TOKEN").ok())
-            .or_else(|| env::var("GAMJA_TOKEN").ok())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    }
-
-    fn auth_header(&self) -> Option<String> {
-        self.resolve_token().map(|tok| {
+fn dispatch((addr, token, op): Parsed<'_>, format: OutputFormat) -> Result<()> {
+    let base = addr
+        .map(str::to_owned)
+        .or_else(|| env::var("GAMJA_KVSTORE_API_URL").ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_ADDR.to_owned());
+    let auth = token
+        .map(str::to_owned)
+        .or_else(|| env::var("GAMJA_KVSTORE_TOKEN").ok())
+        .or_else(|| env::var("GAMJA_TOKEN").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(|tok| {
             if tok.starts_with("Bearer ") || tok.starts_with("bearer ") {
                 tok
             } else {
                 format!("Bearer {tok}")
             }
-        })
-    }
-}
-
-fn consume_common_opt(
-    flag: &str,
-    args: &[OsString],
-    idx: &mut usize,
-    opts: &mut KvstoreOpts,
-) -> Result<bool> {
-    match flag {
-        "--addr" => {
-            *idx += 1;
-            let val = args
-                .get(*idx)
-                .ok_or_else(|| Error::InvalidArgument("--addr requires a value".into()))?;
-            opts.addr = Some(text(val)?.to_owned());
-            Ok(true)
+        });
+    let auth_hdr = auth.as_deref().map(|v| [("Authorization", v)]);
+    let headers = auth_hdr.as_ref().map_or(&[][..], |h| &h[..]);
+    let mut url = format!("{}{BASE_PATH}", base.trim_end_matches('/'));
+    let resp = match op {
+        Op::Create(Some(id), engine, tls, tags) => {
+            let mut payload = Map::from_iter([("cluster_id".into(), json!(id))]);
+            if let Some(v) = engine {
+                payload.insert("engine".into(), json!(v));
+            }
+            if let Some(v) = tls {
+                payload.insert("tls_enabled".into(), json!(v));
+            }
+            if !tags.is_empty() {
+                payload.insert("tags".into(), json!(tags));
+            }
+            http_post_json(&url, headers, &Value::Object(payload), HTTP_TIMEOUT)?
         }
-        "--token" => {
-            *idx += 1;
-            let val = args
-                .get(*idx)
-                .ok_or_else(|| Error::InvalidArgument("--token requires a value".into()))?;
-            opts.token = Some(text(val)?.to_owned());
-            Ok(true)
+        Op::List(limit, next_token) => {
+            let mut sep = '?';
+            if let Some(n) = limit {
+                let _ = write!(url, "{sep}limit={n}");
+                sep = '&';
+            }
+            if let Some(t) = next_token {
+                let _ = write!(url, "{sep}next_token={}", uri_encode(t.as_bytes()));
+            }
+            http_request("GET", &url, headers, &[], HTTP_TIMEOUT)?
         }
-        _ => Ok(false),
-    }
-}
-
-fn cmd_create(args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut opts = KvstoreOpts::default();
-    let mut cluster_id: Option<String> = None;
-    let mut engine: Option<String> = None;
-    let mut tls_enabled: Option<bool> = None;
-    let mut tags = BTreeMap::new();
-
-    let mut i = 0;
-    while i < args.len() {
-        let s = text(&args[i])?;
-        if consume_common_opt(s, args, &mut i, &mut opts)? {
-            i += 1;
-            continue;
+        Op::Id(method, Some(id)) => {
+            let _ = write!(url, "/{id}");
+            http_request(method, &url, headers, &[], HTTP_TIMEOUT)?
         }
-        match s {
-            "--engine" => {
-                i += 1;
-                engine = Some(next_str(args, i, "--engine")?.to_owned());
-            }
-            "--tls" => {
-                i += 1;
-                let raw = next_str(args, i, "--tls")?;
-                tls_enabled = Some(match raw {
-                    "true" | "1" => true,
-                    "false" | "0" => false,
-                    _ => {
-                        return Err(Error::InvalidArgument(
-                            "--tls must be 'true' or 'false'".into(),
-                        ));
-                    }
-                });
-            }
-            "--tag" => {
-                i += 1;
-                let raw = next_str(args, i, "--tag")?;
-                let Some((k, v)) = raw.split_once('=') else {
-                    return Err(Error::InvalidArgument(
-                        "--tag must be formatted as k=v".into(),
-                    ));
-                };
-                tags.insert(k.to_owned(), v.to_owned());
-            }
-            other if !other.starts_with('-') && cluster_id.is_none() => {
-                cluster_id = Some(other.to_owned());
-            }
-            other => {
-                return Err(Error::InvalidArgument(
-                    format!("unexpected argument `{other}`").into(),
-                ));
-            }
-        }
-        i += 1;
-    }
-
-    let cluster_id = cluster_id
-        .ok_or_else(|| Error::InvalidArgument("kvstore create requires <cluster-id>".into()))?;
-    let mut payload = serde_json::Map::new();
-    payload.insert("cluster_id".into(), json!(cluster_id));
-    if let Some(eng) = engine {
-        payload.insert("engine".into(), json!(eng));
-    }
-    if let Some(tls) = tls_enabled {
-        payload.insert("tls_enabled".into(), json!(tls));
-    }
-    if !tags.is_empty() {
-        payload.insert("tags".into(), json!(tags));
-    }
-
-    let url = format!("{}/v1/kvstore/clusters", opts.resolve_addr());
-    let auth = opts.auth_header();
-    let headers = auth_headers(auth.as_deref());
-    let resp = http_post_json(&url, &headers, &Value::Object(payload), HTTP_TIMEOUT)?;
+        _ => return Err(invalid("kvstore requires <cluster-id>")),
+    };
     render_api_response(resp, format)
-}
-
-fn cmd_list(args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut opts = KvstoreOpts::default();
-    let mut limit = None;
-    let mut next_token = None;
-    let mut i = 0;
-    while i < args.len() {
-        let s = text(&args[i])?;
-        if consume_common_opt(s, args, &mut i, &mut opts)? {
-            i += 1;
-            continue;
-        }
-        match s {
-            "--limit" if limit.is_none() => {
-                i += 1;
-                let raw = next_str(args, i, "--limit")?;
-                let n = raw
-                    .parse::<usize>()
-                    .map_err(|_| Error::InvalidArgument("invalid --limit".into()))?;
-                limit = Some(n);
-            }
-            "--next-token" if next_token.is_none() => {
-                i += 1;
-                next_token = Some(next_str(args, i, "--next-token")?.to_owned());
-            }
-            _ => {
-                return Err(Error::InvalidArgument(
-                    format!("unexpected argument `{s}`").into(),
-                ));
-            }
-        }
-        i += 1;
-    }
-    let mut params = Vec::new();
-    if let Some(n) = limit {
-        params.push(format!("limit={n}"));
-    }
-    if let Some(token) = next_token {
-        params.push(format!(
-            "next_token={}",
-            model::encoding::uri_encode(token.as_bytes())
-        ));
-    }
-    let mut url = format!("{}/v1/kvstore/clusters", opts.resolve_addr());
-    if !params.is_empty() {
-        url.push('?');
-        url.push_str(&params.join("&"));
-    }
-    let auth = opts.auth_header();
-    let headers = auth_headers(auth.as_deref());
-    let resp = http_request("GET", &url, &headers, &[], HTTP_TIMEOUT)?;
-    render_api_response(resp, format)
-}
-
-fn cmd_get(args: &[OsString], format: OutputFormat) -> Result<()> {
-    let (cluster_id, opts) = parse_id_and_opts(args, "get")?;
-    let url = format!("{}/v1/kvstore/clusters/{cluster_id}", opts.resolve_addr());
-    let auth = opts.auth_header();
-    let headers = auth_headers(auth.as_deref());
-    let resp = http_request("GET", &url, &headers, &[], HTTP_TIMEOUT)?;
-    render_api_response(resp, format)
-}
-
-fn cmd_delete(args: &[OsString], format: OutputFormat) -> Result<()> {
-    let (cluster_id, opts) = parse_id_and_opts(args, "delete")?;
-    let url = format!("{}/v1/kvstore/clusters/{cluster_id}", opts.resolve_addr());
-    let auth = opts.auth_header();
-    let headers = auth_headers(auth.as_deref());
-    let resp = http_request("DELETE", &url, &headers, &[], HTTP_TIMEOUT)?;
-    render_api_response(resp, format)
-}
-
-fn parse_id_and_opts(args: &[OsString], sub: &str) -> Result<(String, KvstoreOpts)> {
-    let mut opts = KvstoreOpts::default();
-    let mut cluster_id: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let s = text(&args[i])?;
-        if consume_common_opt(s, args, &mut i, &mut opts)? {
-            i += 1;
-            continue;
-        }
-        if !s.starts_with('-') && cluster_id.is_none() {
-            cluster_id = Some(s.to_owned());
-        } else {
-            return Err(Error::InvalidArgument(
-                format!("unexpected argument `{s}`").into(),
-            ));
-        }
-        i += 1;
-    }
-    let id = cluster_id.ok_or_else(|| {
-        Error::InvalidArgument(format!("kvstore {sub} requires <cluster-id>").into())
-    })?;
-    if id.contains('/') || id.contains("..") {
-        return Err(Error::InvalidArgument("invalid cluster-id".into()));
-    }
-    Ok((id, opts))
-}
-
-fn next_str<'a>(args: &'a [OsString], idx: usize, flag: &str) -> Result<&'a str> {
-    let raw = args
-        .get(idx)
-        .ok_or_else(|| Error::InvalidArgument(format!("{flag} requires a value").into()))?;
-    text(raw)
-}
-
-fn auth_headers(auth: Option<&str>) -> Vec<(&'static str, &str)> {
-    match auth {
-        Some(v) => vec![("Authorization", v)],
-        None => Vec::new(),
-    }
 }
 
 fn render_api_response(resp: HttpResponse, format: OutputFormat) -> Result<()> {
@@ -293,17 +199,15 @@ fn render_api_response(resp: HttpResponse, format: OutputFormat) -> Result<()> {
         |_| json!({ "status": resp.status, "body": String::from_utf8_lossy(&resp.body) }),
     );
     if resp.status >= 400 {
-        let msg = parsed
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(Value::as_str)
+        let msg = parsed["error"]["message"]
+            .as_str()
             .unwrap_or("kvstore API request failed")
             .to_owned();
         return match resp.status {
             401 | 403 => Err(Error::Unauthorized),
             404 => Err(Error::NotFound),
             409 => Err(Error::Conflict(msg.into())),
-            400 => Err(Error::InvalidArgument(msg.into())),
+            400 => Err(invalid(msg)),
             _ => Err(Error::backend_message(format!(
                 "kvstore API returned HTTP {}: {msg}",
                 resp.status
