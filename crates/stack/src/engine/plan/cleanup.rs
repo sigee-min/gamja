@@ -3,7 +3,9 @@
 use super::classify::Changes;
 use crate::engine::driver::DriverRegistry;
 use crate::engine::error::{EngineError, GraphError, PlanError};
-use crate::engine::graph::{PhysicalKey, ResourceGraph, reachable, reverse_edges, reverse_waves};
+use crate::engine::graph::{
+    PhysicalKey, ResourceGraph, for_each_upstream_pair, reachable, reverse_edges, reverse_waves,
+};
 use crate::engine::state::{DeploymentRecord, InventoryItem};
 use crate::engine::types::{
     ChangeAction, ChangeReason, DeletionPolicy, ReplaceStrategy, ResourceAddr,
@@ -222,32 +224,24 @@ pub(super) fn cleanup_waves(
         ))
     };
     let mut ordered = reverse_waves(&edges).ok_or_else(cycle)?;
-    if tasks
-        .values()
-        .any(|task| task.prune == Some(ChangeAction::Orphan))
-    {
-        // Restrict blocker searches to orphans downstream of a retirement.
-        // An orphan-only chain must not trigger one traversal per node.
-        let retiring = tasks
-            .iter()
-            .filter(|(_, task)| task.prune.is_none())
-            .map(|(key, _)| key);
-        let reverse = reverse_edges(&edges);
-        for key in reachable(retiring, |id| reverse.get(id).into_iter().flatten()) {
-            let retained = &tasks[key];
-            if retained.prune != Some(ChangeAction::Orphan) {
-                continue;
-            }
-            for ancestor in reachable([key], |id| edges.get(id).into_iter().flatten()) {
-                if let Some(task) = tasks.get(ancestor)
-                    && task.prune.is_none()
-                {
-                    errors.push(PlanError::RetainedDependentDetach {
-                        addr: task.addr.clone(),
-                        dependent: retained.addr.clone(),
-                    });
-                }
-            }
+    let (mut retiring, mut orphans) = (Vec::new(), Vec::new());
+    for (key, task) in &tasks {
+        match task.prune {
+            None => retiring.push((key, &task.addr)),
+            Some(ChangeAction::Orphan) => orphans.push((key, &task.addr)),
+            _ => {}
+        }
+    }
+    if !orphans.is_empty() {
+        if !retiring.is_empty() {
+            let src_keys: Vec<_> = retiring.iter().map(|&(k, _)| k).collect();
+            let tgt_keys: Vec<_> = orphans.iter().map(|&(k, _)| k).collect();
+            for_each_upstream_pair(&edges, &ordered, &src_keys, &tgt_keys, |si, ti| {
+                errors.push(PlanError::RetainedDependentDetach {
+                    addr: retiring[si].1.clone(),
+                    dependent: orphans[ti].1.clone(),
+                });
+            });
         }
         // Keep retained inventory until every delete has succeeded. Removing
         // orphan vertices can change the grouping of the remaining waves.

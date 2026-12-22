@@ -1116,3 +1116,100 @@ fn graph_ordering_errors_and_bounded_cycle_reporting() {
         Err(E::Cycle(vec![q("n09998"), q("n09999"), q("n09998")]))
     );
 }
+
+#[tokio::test]
+async fn cleanup_orphan_blockers_bounded_and_exact() {
+    use stack::engine::DeletionPolicy::{Delete as D, Retain as R};
+    let fa = |n: &str| ResourceAddr::new(ResourceKind::Function, n);
+    let f = |n: &str, v, d: &[&str], p| {
+        node(
+            ResourceKind::Function,
+            n,
+            json!({"runtime": v}),
+            d.iter().map(|s| fa(s)).collect(),
+            p,
+        )
+    };
+    let blk = |a: &str, d: &str| PlanError::RetainedDependentDetach {
+        addr: fa(a),
+        dependent: fa(d),
+    };
+    // 1. Shared chain at N=32/128/512: exact N blockers and linear edge visits.
+    for n in [32usize, 128, 512] {
+        let (fx, mut nodes, mut prev) = (
+            RecoveryFixture::new(),
+            vec![f("r", 1, &[], D)],
+            "r".to_owned(),
+        );
+        for i in 0..n {
+            let c = format!("c{i:03}");
+            nodes.push(f(&c, 1, &[&prev], D));
+            prev = c;
+        }
+        let exp: Vec<_> = (0..n)
+            .map(|i| {
+                let o = format!("o{i:03}");
+                nodes.push(f(&o, 1, &[&prev], R));
+                blk("r", &o)
+            })
+            .collect();
+        assert!(fx.apply(&graph_from(nodes)).await.is_success());
+        #[cfg(debug_assertions)]
+        stack::engine::work::take();
+        let p = fx.plan(&graph_from(vec![f("r", 2, &[], D)])).await;
+        #[cfg(debug_assertions)]
+        assert!(stack::engine::work::take().edges <= 6 * n, "n={n}");
+        assert_eq!(p.errors, exp);
+    }
+    // 2. Diamond, multi-retirement, orphan-on-orphan, retiring-on-retiring, unrelated orphan.
+    let (fx, empty) = (RecoveryFixture::new(), graph_from(vec![]));
+    let s1 = [
+        ("r0", &[][..], D),
+        ("r1", &["r0"], D),
+        ("a", &["r1"], D),
+        ("b", &["r1"], D),
+        ("o0", &["a", "b"], R),
+        ("o1", &["o0"], R),
+        ("u", &[], R),
+    ];
+    let g1 = graph_from(s1.map(|(n, d, p)| f(n, 1, d, p)).into());
+    assert!(fx.apply(&g1).await.is_success());
+    let g2 = graph_from(vec![f("r0", 2, &[], D), f("r1", 2, &["r0"], D)]);
+    assert_eq!(
+        fx.plan(&g2).await.errors,
+        [("r0", "o0"), ("r0", "o1"), ("r1", "o0"), ("r1", "o1")].map(|(a, d)| blk(a, d))
+    );
+    // 3. Wave regrouping with orphan removed (d2 -> o -> d1).
+    let (fx, s2) = (
+        RecoveryFixture::new(),
+        [("d1", &[][..], D), ("o", &["d1"], R), ("d2", &["o"], D)],
+    );
+    let g3 = graph_from(s2.map(|(n, d, p)| f(n, 1, d, p)).into());
+    assert!(fx.apply(&g3).await.is_success());
+    let o_id = fx.record().await.inventory()[&fa("o")].id.clone();
+    fx.apply_pinned(&empty).await;
+    assert!(
+        fx.cluster.live_resources().contains_key(&o_id) && fx.record().await.inventory().is_empty()
+    );
+    // 4. Orphan-only cycle is rejected before filtering orphans.
+    let (fx, t, l_opt) = (RecoveryFixture::new(), target(), PlanOptions::default());
+    let l = fx
+        .state
+        .acquire_lease(&t, "t", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await
+        .unwrap();
+    for (a, i, da, di) in [("ca", "a", "cb", "b"), ("cb", "b", "ca", "a")] {
+        fx.cluster
+            .seed_live(ResourceKind::Function, i, i, json!({}));
+        let e = json!({"entry":"committed","addr":fa(a),"id":i,"digest":"","physical":i,"deletion":"retain","deps":[fa(da)],"bindings":[{"addr":fa(da),"id":di}]});
+        fx.state
+            .journal(&t, &l, serde_json::from_value(e).unwrap())
+            .await
+            .unwrap();
+    }
+    fx.state.release_lease(&t, &l).await.unwrap();
+    assert!(matches!(
+        plan(&t, &empty, fx.state.as_ref(), &fx.drivers, &l_opt).await,
+        Err(EngineError::Graph(stack::engine::GraphError::Cycle(_)))
+    ));
+}
