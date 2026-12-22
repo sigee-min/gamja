@@ -138,30 +138,41 @@ impl AutoRagWorker {
         }
     }
 
-    /// Resolve the target schema once per page for the same derivation check as indexing.
+    /// Resolve the target schema once per page and cache derivations per observed format.
     pub fn backfill_can_skip<'a>(
         &self,
         policy: &'a AutoRagPolicy,
         target_table_id: TableId,
-    ) -> Result<impl Fn(&DocChunkIndexRecord, Option<&str>, &str, &str, u64) -> bool + 'a> {
+    ) -> Result<impl FnMut(&DocChunkIndexRecord, Option<&str>, &str, &str, u64) -> bool + 'a> {
+        use super::chunker::ContentFormat as F;
         let schema = self.table_target.get_table_schema_by_id(target_table_id)?;
         let cdc = self.fastcdc;
+        let mut derivations = [None; 4];
         Ok(
             move |record: &DocChunkIndexRecord,
                   content_type: Option<&str>,
                   key: &str,
                   etag: &str,
                   size: u64| {
-                let format = super::chunker::ContentFormat::detect(content_type, key);
-                let derivation = contracts::auto_rag::DerivationFingerprint::new(
-                    policy,
-                    &schema,
-                    format as u8,
-                    Some(cdc),
-                );
+                if size > policy.max_object_bytes || record.source_etag.as_deref() != Some(etag) {
+                    return false;
+                }
+                let format = F::detect(content_type, key);
+                let slot = match format {
+                    F::Markdown => &mut derivations[0],
+                    F::Json => &mut derivations[1],
+                    F::Code => &mut derivations[2],
+                    F::PlainText => &mut derivations[3],
+                };
+                let derivation = *slot.get_or_insert_with(|| {
+                    contracts::auto_rag::DerivationFingerprint::new(
+                        policy,
+                        &schema,
+                        format as u8,
+                        Some(cdc),
+                    )
+                });
                 record.permits_reuse(&policy.policy_id, &policy.source_bucket, key, derivation)
-                    && size <= policy.max_object_bytes
-                    && record.source_etag.as_deref() == Some(etag)
             },
         )
     }
@@ -226,7 +237,7 @@ impl AutoRagWorker {
     pub fn stage_backfill_chunk_for_generation(
         &self,
         policy: &AutoRagPolicy,
-        items: Vec<(AutoRagObjectEvent, Option<DocChunkIndexRecord>)>,
+        items: Vec<AutoRagObjectEvent>,
         target_table_id: TableId,
         generation: u64,
         record_dlq_on_error: bool,
@@ -236,7 +247,7 @@ impl AutoRagWorker {
                 committed: Vec::with_capacity(items.len()),
                 failed: 0,
             };
-            for (event, _) in items {
+            for event in items {
                 event.validate()?;
                 match self.execute_policy_event_for_generation(
                     policy,

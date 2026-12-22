@@ -498,7 +498,7 @@ impl AutoRagRuntime {
             return Ok((0, 0));
         }
 
-        let can_skip = worker.backfill_can_skip(policy, target_table_id)?;
+        let mut can_skip = worker.backfill_can_skip(policy, target_table_id)?;
         let mut ok_total = 0u64;
         let mut fail_total = 0u64;
         let mut pending: Vec<(AutoRagListedObject, bool)> = Vec::new();
@@ -659,7 +659,7 @@ fn stage_backfill_sub_batch(
             )?;
             read_fail = read_fail.saturating_add(u64::from(!outcome.succeeded));
         } else {
-            events.push((evt, None));
+            events.push(evt);
         }
     }
     worker

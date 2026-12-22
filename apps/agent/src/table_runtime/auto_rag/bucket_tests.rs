@@ -1514,6 +1514,58 @@ mod scale {
         let pd = j.pending_generation.unwrap();
         assert_eq!((j.active_generation, pd.failed), (0, 1));
         assert!(pd.cursor_after_key.is_none());
+        let (schema, cdc) = (
+            fx.tr.engine().get_table_schema(j.active_table_id)?,
+            model::cdc::FastCdcParams::default(),
+        );
+        let (mut alt_schema, mut alt_ver, mut alt_policy) =
+            ((*schema).clone(), (*schema).clone(), p2.clone());
+        (alt_schema.incarnation, alt_ver.schema_version) =
+            (schema.incarnation + 1, schema.schema_version + 1);
+        alt_policy.chunk_tokens += 1;
+        let alt_cdc = model::cdc::FastCdcParams::new(64, 128, 256);
+        let fp = contracts::auto_rag::DerivationFingerprint::new;
+        let base_rec = g("a.txt")?.unwrap();
+        let rec = |k: &str, d| contracts::auto_rag::DocChunkIndexRecord {
+            object_key: k.into(),
+            derivation: d,
+            ..base_rec.clone()
+        };
+        let (f0, f1, f2, f3) = (
+            fp(&p2, &schema, 0, Some(cdc)),
+            fp(&p2, &schema, 1, Some(cdc)),
+            fp(&p2, &schema, 2, Some(cdc)),
+            fp(&p2, &schema, 3, Some(cdc)),
+        );
+        let (fs, fv, fpol, fc) = (
+            fp(&p2, &alt_schema, 3, Some(cdc)),
+            fp(&p2, &alt_ver, 3, Some(cdc)),
+            fp(&alt_policy, &schema, 3, Some(cdc)),
+            fp(&p2, &schema, 3, Some(alt_cdc)),
+        );
+        let mut skip = w.backfill_can_skip(&p2, j.active_table_id)?;
+        let over = p2.max_object_bytes + 1;
+        for (ct, key, rk, et, sz, d, want) in [
+            (Some("text/markdown"), "x.rs", "x.rs", "e1", 2, f0, true),
+            (Some("application/json"), "x.md", "x.md", "e1", 2, f1, true),
+            (Some("application/json"), "x.md", "x.md", "e1", 2, f0, false),
+            (Some("text/x-rust"), "x.json", "x.json", "e1", 2, f2, true),
+            (Some("text/plain"), "x.md", "x.md", "e1", 2, f0, true),
+            (None, "x.txt", "x.txt", "e1", 2, f3, true),
+            (None, "x.txt", "x.txt", "e1", 2, fs, false),
+            (None, "x.txt", "x.txt", "e1", 2, fv, false),
+            (None, "x.txt", "x.txt", "e1", 2, fpol, false),
+            (None, "x.txt", "x.txt", "e1", 2, fc, false),
+            (None, "x.txt", "miss.txt", "e1", 2, f3, false),
+            (None, "x.txt", "x.txt", "bad", 2, f3, false),
+            (None, "x.txt", "x.txt", "e1", over, f3, false),
+        ] {
+            assert_eq!(skip(&rec(rk, d), ct, key, et, sz), want, "{ct:?}/{key}");
+        }
+        let w_cdc = w.clone().with_fastcdc_params(alt_cdc);
+        let mut skip_cdc = w_cdc.backfill_can_skip(&p2, j.active_table_id)?;
+        assert!(skip_cdc(&rec("x.txt", fc), None, "x.txt", "e1", 2));
+        assert!(!skip_cdc(&rec("x.txt", f3), None, "x.txt", "e1", 2));
         Ok(())
     }
 }
