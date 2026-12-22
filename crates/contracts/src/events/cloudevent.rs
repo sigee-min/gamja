@@ -30,82 +30,34 @@ pub const MAX_TRACE_ERROR_TYPE_BYTES: usize = 128;
 /// Required byte length of lowercase hexadecimal SHA-256 payload digests.
 pub const SHA256_HEX_LEN: usize = 64;
 
-/// Canonical CloudEvents 1.0 `type` values emitted by functions, ESMs, S3 events, and schedules.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum TraceEventType {
-    #[serde(rename = "gamja.function.invocation.started")]
-    FunctionInvocationStarted,
-    #[serde(rename = "gamja.function.invocation.succeeded")]
-    FunctionInvocationSucceeded,
-    #[serde(rename = "gamja.function.invocation.failed")]
-    FunctionInvocationFailed,
-    #[serde(rename = "gamja.function.invocation.retrying")]
-    FunctionInvocationRetrying,
-    #[serde(rename = "gamja.function.invocation.dead_lettered")]
-    FunctionInvocationDeadLettered,
-    #[serde(rename = "gamja.esm.batch.polled")]
-    EsmBatchPolled,
-    #[serde(rename = "gamja.esm.batch.settled")]
-    EsmBatchSettled,
-    #[serde(rename = "gamja.esm.batch.failed")]
-    EsmBatchFailed,
-    #[serde(rename = "gamja.esm.checkpoint.advanced")]
-    EsmCheckpointAdvanced,
-    #[serde(rename = "gamja.s3.event.dispatched")]
-    S3EventDispatched,
-    #[serde(rename = "gamja.schedule.fired")]
-    ScheduleFired,
+macro_rules! trace_event_types {
+    ($($var:ident => $wire:literal, $status:literal,)+) => {
+        crate::enum_names::wire_enum! {
+            /// Canonical CloudEvents 1.0 `type` values emitted by functions, ESMs, S3 events, and schedules.
+            pub enum TraceEventType { $($var => $wire,)+ }
+        }
+        impl TraceEventType {
+            /// Complete registry of canonical live trace CloudEvent types.
+            pub const ALL: &'static [Self] = &[$(Self::$var,)+];
+            /// Default status string associated with this lifecycle transition.
+            pub const fn default_status(self) -> &'static str {
+                match self { $(Self::$var => $status,)+ }
+            }
+        }
+    };
 }
-
-impl TraceEventType {
-    /// Complete registry of canonical live trace CloudEvent types.
-    pub const ALL: &'static [Self] = &[
-        Self::FunctionInvocationStarted,
-        Self::FunctionInvocationSucceeded,
-        Self::FunctionInvocationFailed,
-        Self::FunctionInvocationRetrying,
-        Self::FunctionInvocationDeadLettered,
-        Self::EsmBatchPolled,
-        Self::EsmBatchSettled,
-        Self::EsmBatchFailed,
-        Self::EsmCheckpointAdvanced,
-        Self::S3EventDispatched,
-        Self::ScheduleFired,
-    ];
-
-    /// Canonical wire string for the CloudEvents `type` attribute.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::FunctionInvocationStarted => "gamja.function.invocation.started",
-            Self::FunctionInvocationSucceeded => "gamja.function.invocation.succeeded",
-            Self::FunctionInvocationFailed => "gamja.function.invocation.failed",
-            Self::FunctionInvocationRetrying => "gamja.function.invocation.retrying",
-            Self::FunctionInvocationDeadLettered => "gamja.function.invocation.dead_lettered",
-            Self::EsmBatchPolled => "gamja.esm.batch.polled",
-            Self::EsmBatchSettled => "gamja.esm.batch.settled",
-            Self::EsmBatchFailed => "gamja.esm.batch.failed",
-            Self::EsmCheckpointAdvanced => "gamja.esm.checkpoint.advanced",
-            Self::S3EventDispatched => "gamja.s3.event.dispatched",
-            Self::ScheduleFired => "gamja.schedule.fired",
-        }
-    }
-
-    /// Default status string associated with this lifecycle transition.
-    pub const fn default_status(self) -> &'static str {
-        match self {
-            Self::FunctionInvocationStarted => "started",
-            Self::FunctionInvocationSucceeded => "succeeded",
-            Self::FunctionInvocationFailed => "failed",
-            Self::FunctionInvocationRetrying => "retrying",
-            Self::FunctionInvocationDeadLettered => "dead_lettered",
-            Self::EsmBatchPolled => "polled",
-            Self::EsmBatchSettled => "settled",
-            Self::EsmBatchFailed => "failed",
-            Self::EsmCheckpointAdvanced => "advanced",
-            Self::S3EventDispatched => "dispatched",
-            Self::ScheduleFired => "fired",
-        }
-    }
+trace_event_types! {
+    FunctionInvocationStarted => "gamja.function.invocation.started", "started",
+    FunctionInvocationSucceeded => "gamja.function.invocation.succeeded", "succeeded",
+    FunctionInvocationFailed => "gamja.function.invocation.failed", "failed",
+    FunctionInvocationRetrying => "gamja.function.invocation.retrying", "retrying",
+    FunctionInvocationDeadLettered => "gamja.function.invocation.dead_lettered", "dead_lettered",
+    EsmBatchPolled => "gamja.esm.batch.polled", "polled",
+    EsmBatchSettled => "gamja.esm.batch.settled", "settled",
+    EsmBatchFailed => "gamja.esm.batch.failed", "failed",
+    EsmCheckpointAdvanced => "gamja.esm.checkpoint.advanced", "advanced",
+    S3EventDispatched => "gamja.s3.event.dispatched", "dispatched",
+    ScheduleFired => "gamja.schedule.fired", "fired",
 }
 
 /// Strictly typed, non-sensitive metadata payload for [`TraceCloudEvent`].
@@ -466,4 +418,37 @@ fn validate_opt_field(field: &str, value: Option<&str>) -> Result<()> {
         validate_required_field(field, v)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn trace_event_type_contract() {
+    for (i, &v) in TraceEventType::ALL.iter().enumerate() {
+        let wire = v.as_str();
+        let json = format!("\"{wire}\"");
+        assert_eq!(v as usize, i);
+        assert_eq!(v.to_string(), wire);
+        assert_eq!(serde_json::to_string(&v).ok(), Some(json.clone()));
+        assert_eq!(serde_json::from_str::<TraceEventType>(&json).ok(), Some(v));
+        assert!(wire.starts_with("gamja.") && !v.default_status().is_empty());
+    }
+    assert_eq!(TraceEventType::ALL.len(), 11);
+    assert_eq!(
+        TraceEventType::FunctionInvocationDeadLettered.default_status(),
+        "dead_lettered"
+    );
+    for bad in [
+        r#""""#,
+        r#""GAMJA.SCHEDULE.FIRED""#,
+        r#""gamja.schedule.Fired""#,
+        r#""gamja.function.invocation.dead-lettered""#,
+        r#""gamja.schedule.fired ""#,
+    ] {
+        assert!(serde_json::from_str::<TraceEventType>(bad).is_err());
+    }
+    let ev = TraceCloudEvent::schedule_fired("acct", "ns", "us-east-1", "fn", "s1", None);
+    assert_eq!(ev.event_type, TraceEventType::ScheduleFired);
+    assert_eq!(ev.data.status, "fired");
+    assert!(ev.validate().is_ok());
+    assert!(ev.matches_filter("acct", "ns", Some("gamja.schedule.*"), Some("fn")));
 }
