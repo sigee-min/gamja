@@ -1,4 +1,4 @@
-use super::{AgentPool, ClientConfig, Connection, Target};
+use super::{AgentPool, ClientConfig, Connection, Target, impl_peer_client};
 use crate::{
     server::rbac,
     wire::{self, Decoder, ObjectRoute, objects},
@@ -37,27 +37,13 @@ enum UploadInput<'a> {
 }
 
 impl ObjectClient {
-    pub fn with_config(config: ClientConfig, epoch: u64) -> Result<Self> {
-        let epoch = wire::object_owner_epoch(epoch)?;
-        Self::from_connection(Connection::peer(config, None)?, Some(epoch), None)
-    }
-
-    pub fn with_tls(
-        config: ClientConfig,
-        epoch: u64,
-        server_ca_pem: &[u8],
-        client_certificate_pem: &[u8],
-        client_key_pem: &[u8],
-    ) -> Result<Self> {
-        let epoch = wire::object_owner_epoch(epoch)?;
-        let conn = Connection::peer_tls(
-            config,
-            server_ca_pem,
-            client_certificate_pem,
-            client_key_pem,
-        )?;
-        Self::from_connection(conn, Some(epoch), None)
-    }
+    impl_peer_client!(
+        ObjectClient,
+        peer(epoch: u64) | c | {
+            let epoch = wire::object_owner_epoch(epoch)?;
+            Self::from_connection(c()?, Some(epoch), None)
+        }
+    );
 
     /// Attach an `x-gamja-object-scope` header (e.g. `"user"`, `"tenant:s3-parts"`,
     /// `"protocol:registry"`, `"tenant:web-multipart-parts"`).

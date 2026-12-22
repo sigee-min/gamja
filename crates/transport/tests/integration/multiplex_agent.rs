@@ -569,6 +569,45 @@ fn mtls_live_tls_reload_dual_auth_endpoint_replacement_and_invalid_server_config
         ),
         Err(Error::InvalidArgument(_))
     ));
+    let remote = ClientConfig::new("203.0.113.1:7000".parse().unwrap(), BEARER);
+    assert!(matches!(
+        (
+            ObjectClient::with_config(remote.clone(), 0),
+            ObjectClient::with_tls(remote.clone(), 0, b"bad", b"bad", b"bad"),
+        ),
+        (Err(Error::InvalidArgument(a)), Err(Error::InvalidArgument(b)))
+            if a.contains("epoch") && b.contains("epoch")
+    ));
+    let non_tls = [
+        transport::CatalogClient::with_config(remote.clone()).is_err(),
+        FilesClient::with_config(remote.clone(), Some(DatasetId(10))).is_err(),
+        ObjectClient::with_config(remote.clone(), 1).is_err(),
+        transport::BlockClient::with_config(remote.clone()).is_err(),
+    ];
+    let bad_tls = [
+        transport::CatalogClient::with_tls(remote.clone(), b"x", b"x", b"x").is_err(),
+        FilesClient::with_tls(remote.clone(), None, b"x", b"x", b"x").is_err(),
+        ObjectClient::with_tls(remote.clone(), 1, b"x", b"x", b"x").is_err(),
+        transport::BlockClient::with_tls(remote.clone(), b"x", b"x", b"x").is_err(),
+        transport::BlockAdminClient::with_tls(remote, fx.sid, fx.bo.pool_id(), b"x", b"x", b"x")
+            .is_err(),
+    ];
+    assert!(non_tls.into_iter().chain(bad_tls).all(|e| e));
+    let ds = DatasetId(10);
+    let _ = (
+        transport::CatalogClient::with_tls(
+            ClientConfig::mtls(a),
+            &ctrl2.ca_pem,
+            &ctrl2.cert_pem,
+            &ctrl2.key_pem,
+        )?,
+        ap.catalog_client()?,
+        ap.pooled_catalog(),
+        ap.files_client(Some(ds))?,
+        ap.pooled_files(Some(ds)),
+        ap.pooled_objects(NonZeroU64::new(1), Some("user"))?,
+    );
+    assert!(ap.agent_client()?.shares_connection(&ap.pooled_agent()));
     fx.shutdown()?;
     Ok(())
 }
