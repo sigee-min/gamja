@@ -16,7 +16,7 @@ import { t } from '@/lib/i18n';
 import type { RdbSqlRunnerResult } from '@/lib/types/rdb';
 import { BrowserError } from './BrowserError';
 import { CellValue, formatCellValue } from './Cell';
-import { itemRequest, page, type Cell, type Page, type Selection } from './source';
+import { collectionName, itemRequest, page, type Cell, type Page, type Selection } from './source';
 
 const summary =
   'inline-flex min-h-9 cursor-pointer items-center rounded-md border border-control px-3 font-medium hover:bg-sunk phone:min-h-11';
@@ -61,7 +61,7 @@ export function Grid({ selection }: { selection: Selection }) {
   const visible = fields.map((f, i) => ({ ...f, i })).filter((f) => !hidden.includes(f.name));
   const needle = filter.toLowerCase();
   const rows = data?.rows.filter((row) => !needle || row.some((cell) => formatCellValue(cell).toLowerCase().includes(needle)));
-  const path = [service, c.container_id, c.namespace, c.name].filter(Boolean).join(' / ');
+  const path = [service, c.container_id, c.namespace, collectionName(c)].filter(Boolean).join(' / ');
   const keyLabel = t(service === 'KV' ? 'userView.match_pattern' : 'userView.partition_key');
   return (
     <div className="min-w-0 space-y-3 rounded-lg border border-line bg-card py-4 *:mx-4">
@@ -181,7 +181,7 @@ function Detail({ selection, row, fields, close, saved }: {
       <SheetContent>
         <SheetHeader>
           <SheetTitle className="wrap-anywhere">{formatCellValue(row[0])}</SheetTitle>
-          <SheetDescription>{t('userView.item_in', { name: `${selection.collection.container_id} / ${selection.collection.name}` })}</SheetDescription>
+          <SheetDescription>{t('userView.item_in', { name: `${selection.collection.container_id} / ${collectionName(selection.collection)}` })}</SheetDescription>
         </SheetHeader>
         <SheetBody className="space-y-4 text-sm">
           {refreshing && !item && <SkeletonLines lines={6} />}

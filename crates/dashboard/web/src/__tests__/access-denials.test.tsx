@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
+import { utcTimestamp } from '@/lib/format';
 import AccessDenialsView from '@/views/user/AccessDenialsView';
 
 const api = vi.fn();
@@ -237,6 +238,9 @@ it('keeps filters scoped to the owner and starts a fresh cursor when submitted',
   fireEvent.change(screen.getByLabelText('Since (local time)'), {
     target: { value: '2026-01-01T09:00' },
   });
+  expect(screen.getByLabelText('Since (local time)')).toHaveAccessibleDescription(
+    utcTimestamp(Date.parse('2026-01-01T09:00')),
+  );
   fireEvent.click(screen.getByText('Apply filters'));
   await screen.findByText('body-id');
   expect(

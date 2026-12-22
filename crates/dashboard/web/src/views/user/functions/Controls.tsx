@@ -6,8 +6,7 @@ import { Button } from '@/components/ui/button';
 import { EmptyState, ResourceView } from '@/components/shared/state';
 import { useResource } from '@/hooks/useResource';
 import type { FunctionClient, InvocationKey } from '@/lib/api/functions';
-import { number } from '@/lib/format';
-import { localTime } from '../localTime';
+import { number, utcTimestamp } from '@/lib/format';
 import {
   Select,
   SelectTrigger,
@@ -107,7 +106,7 @@ export function Detail({
               <Facts
                 items={[
                   [t('functions.function'), record.function_name],
-                  [t('userView.started'), localTime(record.started_ms)],
+                  [t('userView.started'), utcTimestamp(record.started_ms)],
                   [
                     t('userView.duration'),
                     `${t('functions.duration', { ms: number(record.duration_ms) })} · ${t('functions.attempts', { count: record.attempts })}`,

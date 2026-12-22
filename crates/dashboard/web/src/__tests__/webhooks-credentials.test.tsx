@@ -267,6 +267,10 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
       ),
     );
     expect(await screen.findByText(/GJAS9999/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/works until 2030-03-17 17:46:40 UTC; signing out does not end it earlier/),
+    ).toBeVisible();
+    expect(screen.queryByText(/CSRF_TOKEN|CONSOLE_COOKIE/)).toBeNull();
 
     await user.click(screen.getByRole('button', { name: 'Copy variables' }));
     expect(writeTextSpy).toHaveBeenCalledWith(

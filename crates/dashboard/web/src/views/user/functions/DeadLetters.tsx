@@ -1,3 +1,4 @@
+import { utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
@@ -6,7 +7,6 @@ import { EmptyState, ResourceView } from '@/components/shared/state';
 import { useResource } from '@/hooks/useResource';
 import type { useRedrive } from './useRedrive';
 import { redriveAction, type FunctionClient } from '@/lib/api/functions';
-import { localTime } from '../localTime';
 import { Pager } from './Controls';
 
 export function DeadLetters({
@@ -103,7 +103,7 @@ export function DeadLetters({
                           '-'
                         )}
                       </TableCell>
-                      <TableCell className="tabular-nums">{localTime(row.enqueued_at_ms)}</TableCell>
+                      <TableCell className="tabular-nums">{utcTimestamp(row.enqueued_at_ms)}</TableCell>
                       <TableCell className="font-code wrap-anywhere">{row.request_id}</TableCell>
                     </TableRow>
                   ))}

@@ -1,3 +1,4 @@
+import { utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
@@ -10,7 +11,6 @@ import {
   type FunctionClient,
   type InvocationKey,
 } from '@/lib/api/functions';
-import { localTime } from '../localTime';
 import { Detail, FunctionSelect, Outcome, outcomeWord } from './Controls';
 
 const traceLimit = 250;
@@ -122,7 +122,7 @@ export function LiveTrace({ name, api }: { name: string; api: FunctionClient }) 
                     </TableCell>
                     <TableCell className="wrap-break-word">{function_name}</TableCell>
                     <TableCell className="tabular-nums">
-                      {Number.isNaN(Date.parse(time)) ? time : localTime(Date.parse(time))}
+                      {Number.isNaN(Date.parse(time)) ? time : utcTimestamp(Date.parse(time))}
                     </TableCell>
                     <TableCell className="text-right">
                       {request_id && started_ms !== undefined ? (

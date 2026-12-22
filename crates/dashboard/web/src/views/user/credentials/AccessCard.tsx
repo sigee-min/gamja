@@ -4,10 +4,9 @@ import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar'
 import { Facts } from '@/components/user/Facts';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { number } from '@/lib/format';
+import { number, utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Session, ViewerSpace } from '@/lib/types';
-import { localTime } from '../localTime';
 
 const spaceWord = (space?: ViewerSpace) =>
   !space ? '-' : space.accessible ? number(space.count) : t('userView.no_access');
@@ -51,7 +50,7 @@ export function AccessCard({ session }: { session: Session }) {
                         : 'userView.pull_only',
                   ),
             ],
-            [t('userView.session_ends'), localTime(session.expires_at * 1000)],
+            [t('userView.session_ends'), utcTimestamp(session.expires_at * 1000)],
             [t('credentials.principal_id'), session.principal || '-'],
             [t('credentials.email'), vr?.email || '-'],
             [t('userView.signed_in_with'), vr?.provider || session.provider || 'local'],

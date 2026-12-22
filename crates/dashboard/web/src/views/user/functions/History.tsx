@@ -1,7 +1,7 @@
 import { t } from '@/lib/i18n';
 import { useState } from 'react';
+import { LocalTimeField } from '@/components/user/LocalTimeField';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { EmptyState, ResourceView } from '@/components/shared/state';
 import { useResource } from '@/hooks/useResource';
@@ -11,8 +11,7 @@ import {
   type HistoryFilter,
   type InvocationKey,
 } from '@/lib/api/functions';
-import { number } from '@/lib/format';
-import { localTime } from '../localTime';
+import { number, utcTimestamp } from '@/lib/format';
 import { Detail, FunctionSelect, Outcome, outcomeWord, Pager } from './Controls';
 
 export function History({ name, api }: { name: string; api: FunctionClient }) {
@@ -29,25 +28,15 @@ export function History({ name, api }: { name: string; api: FunctionClient }) {
   }
   return (
     <div className="space-y-3">
-      <div className="flex flex-wrap items-end gap-3 text-sm">
-        <label className="space-y-1">
-          <span className="block">{t('functions.from')}</span>
-          <Input
-            type="datetime-local"
-            onChange={(e) =>
-              apply({ since_ms: e.target.value ? Date.parse(e.target.value) : undefined })
-            }
-          />
-        </label>
-        <label className="space-y-1">
-          <span className="block">{t('functions.until')}</span>
-          <Input
-            type="datetime-local"
-            onChange={(e) =>
-              apply({ until_ms: e.target.value ? Date.parse(e.target.value) : undefined })
-            }
-          />
-        </label>
+      <div className="flex flex-wrap items-end gap-x-3 gap-y-7 pb-5 phone:gap-y-3 phone:pb-0 text-sm">
+        <LocalTimeField
+          label={t('functions.from')}
+          onChange={(value) => apply({ since_ms: value ? Date.parse(value) : undefined })}
+        />
+        <LocalTimeField
+          label={t('functions.until')}
+          onChange={(value) => apply({ until_ms: value ? Date.parse(value) : undefined })}
+        />
         <FunctionSelect
           label={t('functions.invocation_status')}
           value={filter.status ?? ''}
@@ -80,7 +69,7 @@ export function History({ name, api }: { name: string; api: FunctionClient }) {
                 <TableBody>
                   {invocations.map((row) => (
                     <TableRow key={row.request_id + ':' + row.started_ms}>
-                      <TableCell className="tabular-nums">{localTime(row.started_ms)}</TableCell>
+                      <TableCell className="tabular-nums">{utcTimestamp(row.started_ms)}</TableCell>
                       <TableCell>
                         <Outcome status={row.status} />
                       </TableCell>

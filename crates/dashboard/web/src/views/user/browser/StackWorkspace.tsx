@@ -3,6 +3,8 @@ import { ArrowLeft, Plus } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { FormField } from '@/components/shared/FormField';
 import { EmptyState, SkeletonLines } from '@/components/shared/state';
+import { LocalTimeField } from '@/components/user/LocalTimeField';
+import { TimeCell } from '@/components/user/TimeCell';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
@@ -19,10 +21,9 @@ import { CursorPaginationBar, cursorEmptyMessage } from '@/components/shared/Pag
 import { useCursorPage } from '@/hooks/useCursorPage';
 import { useResource } from '@/hooks/useResource';
 import { ApiError, toError } from '@/lib/api/client';
-import { byteText } from '@/lib/format';
+import { byteText, utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
-import { localTime } from '../localTime';
 import { BrowserError } from './BrowserError';
 import { Grid } from './Grid';
 import { collections, services, type Service } from './source';
@@ -194,7 +195,7 @@ function Points({ csrf, locale, members, point, choose }: {
       >
         <SelectItem value="none">{t('userView.choose_restore_point')}</SelectItem>
         {points.data.items.map((p) => (
-          <SelectItem key={p.stack_id} value={p.stack_id}>{p.name} · {localTime(p.as_of_ms)}</SelectItem>
+          <SelectItem key={p.stack_id} value={p.stack_id}>{p.name} · {utcTimestamp(p.as_of_ms)}</SelectItem>
         ))}
       </PickerSelect>
       {!points.data.items.length && <p className="text-ink2">{cursorEmptyMessage(points.navigation, t('userView.no_restore_points'), locale)}</p>}
@@ -278,7 +279,7 @@ export function StackWorkspace(props: Props) {
                           {s.error && <span className="block text-ink2">{s.error}</span>}
                         </TableCell>
                         <TableCell className="wrap-anywhere">{memberNames(s.members)}</TableCell>
-                        <TableCell className="tabular-nums">{localTime(s.as_of_ms)}</TableCell>
+                        <TimeCell ms={s.as_of_ms} />
                         <TableCell className="wrap-break-word">{s.owner_principal}</TableCell>
                       </TableRow>
                     ))}
@@ -363,7 +364,11 @@ function Create({ resources, csrf, locale, done, close }: Props & { done: (s: St
           <PickerSelect label={t('userView.create_from')} value={mode} onValueChange={(v) => { setMode(v); choose(undefined); }}>
             {['now', 'time', 'point'].map((m) => <SelectItem key={m} value={m}>{t(`userView.from_${m}`)}</SelectItem>)}
           </PickerSelect>
-          {mode === 'time' && <Input aria-label={t('userView.local_time')} type="datetime-local" value={time} onChange={(e) => setTime(e.target.value)} />}
+          {mode === 'time' && (
+            <div className="pb-4 phone:pb-0">
+              <LocalTimeField label={t('userView.local_time')} defaultValue={time} onChange={setTime} />
+            </div>
+          )}
           {mode === 'point' && (members.length > 0
             ? <Points key={JSON.stringify(members)} {...{ members, csrf, locale, point, choose }} />
             : <p className="text-ink2">{t('userView.none_selected')}</p>)}
@@ -412,7 +417,7 @@ function StackDetail(props: DetailProps & { refreshing: boolean; loadedAt: numbe
             <BranchState {...stack} />
           </div>
           <p className="text-ink2">
-            {t('userView.branch_origin', { time: localTime(stack.as_of_ms), name: stack.owner_principal })}
+            {t('userView.branch_origin', { time: utcTimestamp(stack.as_of_ms), name: stack.owner_principal })}
           </p>
         </div>
         <div className={controls}>

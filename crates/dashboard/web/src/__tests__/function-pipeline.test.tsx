@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
+import { utcTimestamp } from '@/lib/format';
 import { getLocale, setLocale } from '@/lib/i18n';
 import { functionClient } from '@/lib/api/functions';
 import FunctionsView from '@/views/user/functions';
@@ -156,6 +157,9 @@ it('creates a schedule, retains its events, retries late detail and pages throug
   await choose(user, 'Invocation status', 'Succeeded');
   const since = '2026-01-01T12:00';
   fireEvent.change(screen.getByLabelText('From (local)'), { target: { value: since } });
+  expect(screen.getByLabelText('From (local)')).toHaveAccessibleDescription(
+    utcTimestamp(Date.parse(since)),
+  );
   await user.click(await screen.findByText('Next page'));
   expect(await screen.findByText('Attempts 2')).toBeVisible();
   expect(screen.getByText('18 ms')).toBeVisible();

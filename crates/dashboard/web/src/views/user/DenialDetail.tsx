@@ -8,8 +8,8 @@ import { Facts } from '@/components/user/Facts';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { toError } from '@/lib/api/client';
 import { replayDenial, type Denial, type Replay, type Trace, type Source } from '@/lib/api/denials';
+import { utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
-import { localTime } from './localTime';
 
 function visible(source: Source) {
   return source.hidden ? [] : (source.statements ?? []);
@@ -245,7 +245,7 @@ export function DenialDetail({
             [t('common.action'), record.action, true],
             [t('credentials.col_resource'), record.resource, true],
             [t('userView.who'), record.principal_arn, true],
-            [t('userView.time'), localTime(record.at_ms)],
+            [t('userView.time'), utcTimestamp(record.at_ms)],
           ]}
         />
       </header>

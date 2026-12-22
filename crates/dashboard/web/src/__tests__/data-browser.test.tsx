@@ -4,7 +4,8 @@ import { afterEach, it, expect, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import DataBrowser from '@/views/user/browser';
-import { services, type Service } from '@/views/user/browser/source';
+import { setLocale } from '@/lib/i18n';
+import { collectionName, services, type Service } from '@/views/user/browser/source';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -105,6 +106,17 @@ it('uses one lazy tree, session and typed grid across all five stores', async ()
     expect(init.credentials).toBe('same-origin');
     if (init.method === 'POST')
       expect(new Headers(init.headers).get('X-CSRF-Token')).toBe('session-1495');
+  }
+});
+
+it('names the rows of a bucket or a table in the chosen language and keeps names from the server', () => {
+  const name = (kind: string, name: string) => collectionName({ id: name, container_id: 'c', kind, name });
+  setLocale('ko');
+  try {
+    expect([name('objects', 'Objects'), name('items', 'Items')]).toEqual(['오브젝트', '항목']);
+    expect(name('table', 'Items')).toBe('Items');
+  } finally {
+    setLocale('en');
   }
 });
 

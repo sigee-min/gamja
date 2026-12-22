@@ -2,6 +2,8 @@ import { useState, useSyncExternalStore } from 'react';
 import { FormField } from '@/components/shared/FormField';
 import { Pager } from '@/components/shared/CursorPager';
 import { EmptyState, ResourceView } from '@/components/shared/state';
+import { LocalTimeField } from '@/components/user/LocalTimeField';
+import { TimeCell } from '@/components/user/TimeCell';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -11,7 +13,6 @@ import { getDenial, listDenials } from '@/lib/api/denials';
 import { denialRoute } from '@/lib/denialRoute';
 import { t } from '@/lib/i18n';
 import { DenialDetail, reasonWord } from './DenialDetail';
-import { localTime } from './localTime';
 
 function subscribe(onChange: () => void) {
   window.addEventListener('hashchange', onChange);
@@ -90,7 +91,7 @@ function Recent() {
   return (
     <>
       <form
-        className="flex flex-wrap items-end gap-3"
+        className="flex flex-wrap items-end gap-x-3 gap-y-7 pb-5 phone:gap-y-3 phone:pb-0"
         onSubmit={(event) => {
           event.preventDefault();
           const values = new FormData(event.currentTarget);
@@ -114,9 +115,7 @@ function Recent() {
         <FormField label={t('userView.principal_arn')}>
           {(field) => <Input {...field} name="principal_arn" />}
         </FormField>
-        <FormField label={t('userView.since')}>
-          {(field) => <Input {...field} type="datetime-local" name="since_ms" />}
-        </FormField>
+        <LocalTimeField label={t('userView.since')} name="since_ms" />
         <Button type="submit">{t('userView.apply_filters')}</Button>
         <label className="flex min-h-9 items-center gap-2 phone:min-h-11">
           <input
@@ -157,7 +156,7 @@ function Recent() {
                       <TableCell className="font-code wrap-anywhere">{item.resource}</TableCell>
                       <TableCell>{reasonWord(item.deny_reason)}</TableCell>
                       <TableCell className="font-code wrap-anywhere">{item.principal_arn}</TableCell>
-                      <TableCell className="tabular-nums">{localTime(item.at_ms)}</TableCell>
+                      <TimeCell ms={item.at_ms} />
                       <TableCell>
                         <a
                           href={denialRoute(item.request_id)}

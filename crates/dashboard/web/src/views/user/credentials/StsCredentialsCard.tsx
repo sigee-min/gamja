@@ -8,10 +8,10 @@ import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { ApiError, issueUserStsCredentials } from '@/lib/api';
 import { toError } from '@/lib/api/client';
+import { utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, StsCredentialsResponse, UserEndpointsResponse } from '@/lib/types';
 import { BrowserError } from '../browser/BrowserError';
-import { localTime } from '../localTime';
 
 type Scope = 'all' | 's3' | 'dynamodb';
 
@@ -150,11 +150,9 @@ function IssuedKey({
   ]
     .filter(Boolean)
     .join('\n');
-  const until = localTime(
+  const until = utcTimestamp(
     typeof credentials.expiration === 'number' ? credentials.expiration * 1000 : Date.parse(credentials.expiration),
   );
-  // The shell that has the key fills in its ID, so the command also works after this page is gone.
-  const revoke = `curl -X POST '${window.location.origin}/auth/revoke' -H 'Origin: ${window.location.origin}' --cookie "$CONSOLE_COOKIE" -H "X-CSRF-Token: $CSRF_TOKEN" --json "{\\"access_key_id\\":\\"$AWS_ACCESS_KEY_ID\\"}"`;
 
   return (
     <section className="space-y-4 border-t border-line pt-4">
@@ -170,18 +168,13 @@ function IssuedKey({
         copyLabel={t('userView.copy_env', undefined, locale)}
         text={env}
       />
+      <p className="text-ink2">{t('userView.key_expiry', { time: until }, locale)}</p>
       {!s3 && !table && <p className="text-warn">{t('userView.key_no_endpoint', undefined, locale)}</p>}
       <CommandBlock
         label={t('userView.key_try', undefined, locale)}
         copyLabel={t('userView.copy_try', undefined, locale)}
         text={scope === 'dynamodb' ? 'aws dynamodb list-tables' : 'aws s3 ls'}
       />
-      <CommandBlock
-        label={t('userView.key_revoke', undefined, locale)}
-        copyLabel={t('userView.copy_revoke', undefined, locale)}
-        text={revoke}
-      />
-      <p className="text-ink2">{t('userView.key_revoke_hint', { time: until }, locale)}</p>
     </section>
   );
 }

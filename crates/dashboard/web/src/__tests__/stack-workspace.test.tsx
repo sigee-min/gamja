@@ -1,6 +1,7 @@
 import { render, screen, within, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, it, expect, vi } from 'vitest';
+import { utcTimestamp } from '@/lib/format';
 import DataBrowser from '@/views/user/browser';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -211,6 +212,11 @@ it('binds fork to the restore point identity and exact resources', async () => {
   await user.type(screen.getByLabelText('Branch name'), 'trial');
   await click('Table');
   await user.click(await screen.findByLabelText('orders'));
+  await select('Data from', 'A time');
+  fireEvent.change(screen.getByLabelText('Local time'), { target: { value: '2026-01-01T09:00' } });
+  expect(screen.getByLabelText('Local time')).toHaveAccessibleDescription(
+    utcTimestamp(Date.parse('2026-01-01T09:00')),
+  );
   await select('Data from', 'A restore point');
   await select('Restore point', /^yesterday/);
   await click('Create branch');

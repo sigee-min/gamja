@@ -12,7 +12,7 @@ import { BrowserError } from './BrowserError';
 import { BucketTools } from './BucketTools';
 import { Grid } from './Grid';
 import { StackWorkspace, type Picker } from './StackWorkspace';
-import { collections, containers, services, type Collection, type Container, type Selection, type Source } from './source';
+import { collectionName, collections, containers, services, type Collection, type Container, type Selection, type Source } from './source';
 
 type Props = { locale: Locale; csrf: string; bucket: string | null; table: string | null; stacks: boolean };
 type TreeProps = {
@@ -28,7 +28,7 @@ const node =
   'flex min-h-8 w-full items-center gap-2 rounded-md px-2 py-1 text-left wrap-anywhere hover:bg-sunk aria-[current=true]:bg-accent-soft aria-[current=true]:font-semibold phone:min-h-11';
 const note = 'px-2 py-1 text-ink3';
 const Loading = () => <p role="status" className={note}>{t('state.loading')}</p>;
-const label = (c: Collection) => (c.namespace ? `${c.namespace}.${c.name}` : c.name);
+const label = (c: Collection) => (c.namespace ? `${c.namespace}.${c.name}` : collectionName(c));
 const Disclosure = ({ open }: { open: boolean }) => {
   const Icon = open ? ChevronDown : ChevronRight;
   return <Icon aria-hidden className="h-4 w-4 text-ink3" />;

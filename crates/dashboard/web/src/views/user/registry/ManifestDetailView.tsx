@@ -16,7 +16,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import type { Resource } from '@/hooks/useResource';
-import { byteText } from '@/lib/format';
+import { byteText, utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, RegistryImage, RegistryQueryResponse } from '@/lib/types';
 import { imageName } from './docker';
@@ -128,7 +128,7 @@ export function ManifestDetailView({
             items={[
               [t('userView.image_size', undefined, locale), m.image_bytes == null ? '-' : byteText(m.image_bytes)],
               [t('userView.platforms', undefined, locale), m.platforms.map((p) => `${p.os}/${p.architecture}`).join(', ') || '-'],
-              [t('user.col_created', undefined, locale), m.created || '-'],
+              [t('user.col_created', undefined, locale), utcTimestamp(Date.parse(m.created ?? ''))],
               [t('registry.col_manifest_size', undefined, locale), byteText(m.image.manifest_bytes)],
               [t('registry.media_type', undefined, locale), m.image.media_type, true],
               [t('registry.digest', undefined, locale), m.image.digest, true],

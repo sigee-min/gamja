@@ -53,7 +53,7 @@ function Notifications({ api, fn, buckets }: Props) {
         />
         <span className="text-ink2">{t('functions.manage')}</span>
       </div>
-      {buckets.error && <ErrorState error={buckets.error} subject={t('nav.buckets')} />}
+      {buckets.error && <ErrorState error={buckets.error} subject={t('usage.buckets_logical')} />}
       {bucket && (
         <ResourceView
           resource={rules}
