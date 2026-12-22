@@ -235,22 +235,18 @@ impl HierarchicalTree {
         let idx = usize::try_from(primary_stripe_seed % (node_disks.len() as u64)).unwrap_or(0);
         Ok(node_disks[idx])
     }
-}
 
-#[inline]
-pub(super) fn record_leaf(
-    state: &mut SelectionState,
-    leaf_idx: u32,
-    leaf: &LeafEntry,
-    devices: &[u32],
-) {
-    state.excluded.insert(leaf_idx);
-    state.nodes.insert(leaf.node_id);
-    for &dev in devices {
-        state.devices.insert(dev);
+    #[inline]
+    pub(super) fn record_leaf(&self, state: &mut SelectionState, leaf_idx: usize) {
+        let leaf = &self.leaves[leaf_idx];
+        state.excluded.insert(leaf_idx as u32);
+        let dev_start = leaf.dev_start as usize;
+        for &dev in &self.leaf_devices[dev_start..dev_start + usize::from(leaf.dev_len)] {
+            state.devices.insert(dev);
+        }
+        state.zones.bump(leaf.zone_id);
+        state.racks.bump(leaf.rack_id);
     }
-    state.zones.bump(leaf.zone_id);
-    state.racks.bump(leaf.rack_id);
 }
 
 pub(super) fn validate_override_member<'a>(
