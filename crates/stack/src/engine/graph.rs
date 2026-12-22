@@ -4,27 +4,31 @@ use crate::engine::digest::canonical_json_digest;
 use crate::engine::error::GraphError;
 use crate::engine::state::{InventoryItem, Retirement};
 use crate::engine::types::{Digest, Live, PhysicalId, ResourceAddr, ResourceKind, ResourceNode};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) type PhysicalKey = (ResourceKind, PhysicalId);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NodeMeta {
+    addr: ResourceAddr,
+    dependents: Vec<ResourceAddr>,
+    level: usize,
+}
 
 /// Validated, acyclic dependency graph of desired [`ResourceNode`]s.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceGraph {
     nodes: BTreeMap<ResourceAddr, ResourceNode>,
-    dependents: BTreeMap<ResourceAddr, Vec<ResourceAddr>>,
+    meta: Vec<NodeMeta>,
     levels: Vec<Vec<ResourceAddr>>,
-    level_of: BTreeMap<ResourceAddr, usize>,
     spec_digest: Digest,
 }
 
 impl ResourceGraph {
     /// Builds a [`ResourceGraph`], rejecting duplicate addresses, dangling dependencies, and cycles.
     pub fn new(nodes: Vec<ResourceNode>) -> Result<Self, GraphError> {
-        let mut graph = Self::build(nodes, None)?;
-        let ordered: Vec<&ResourceNode> = graph.nodes.values().collect();
-        graph.spec_digest = canonical_json_digest(&ordered).unwrap_or_default();
-        Ok(graph)
+        Self::build(nodes, None)
     }
 
     /// Builds a [`ResourceGraph`] carrying an explicit upstream `spec_digest` (e.g. from lowering).
@@ -41,96 +45,107 @@ impl ResourceGraph {
     ) -> Result<Self, GraphError> {
         let mut nodes: BTreeMap<ResourceAddr, ResourceNode> = BTreeMap::new();
         for mut node in raw_nodes {
-            if nodes.contains_key(&node.addr) {
-                return Err(GraphError::DuplicateNode(node.addr));
+            match nodes.entry(node.addr.clone()) {
+                Entry::Occupied(_) => return Err(GraphError::DuplicateNode(node.addr)),
+                Entry::Vacant(slot) => {
+                    // Deduplicate and sort dependencies for canonical determinism.
+                    node.deps.sort_unstable();
+                    node.deps.dedup();
+                    slot.insert(node);
+                }
             }
-            // Deduplicate and sort dependencies for canonical determinism.
-            let unique_deps: BTreeSet<ResourceAddr> = node.deps.into_iter().collect();
-            node.deps = unique_deps.into_iter().collect();
-            nodes.insert(node.addr.clone(), node);
         }
+
+        let ordered: Vec<&ResourceNode> = nodes.values().collect();
+        let n = ordered.len();
 
         // Validate dependencies exist and build reverse adjacency + in-degree counts.
-        let mut in_degree: BTreeMap<ResourceAddr, usize> = BTreeMap::new();
-        let mut dependents: BTreeMap<ResourceAddr, Vec<ResourceAddr>> = BTreeMap::new();
-        for addr in nodes.keys() {
-            in_degree.insert(addr.clone(), 0);
-            dependents.insert(addr.clone(), Vec::new());
-        }
-
-        for (addr, node) in &nodes {
+        // Iterating `ordered` in ascending address order keeps every reverse list sorted.
+        let mut in_degree = Vec::with_capacity(n);
+        let mut dependents: Vec<Vec<usize>> = (0..n).map(|_| Vec::new()).collect();
+        for (idx, node) in ordered.iter().enumerate() {
+            in_degree.push(node.deps.len());
             for dep in &node.deps {
-                if dep == addr {
-                    return Err(GraphError::Cycle(vec![addr.clone(), addr.clone()]));
+                if dep == &node.addr {
+                    return Err(GraphError::Cycle(vec![
+                        node.addr.clone(),
+                        node.addr.clone(),
+                    ]));
                 }
-                if !nodes.contains_key(dep) {
+                let Ok(dep_idx) = ordered.binary_search_by(|candidate| candidate.addr.cmp(dep))
+                else {
                     return Err(GraphError::DanglingDep {
-                        from: addr.clone(),
+                        from: node.addr.clone(),
                         missing: dep.clone(),
                     });
-                }
-                if let Some(deg) = in_degree.get_mut(addr) {
-                    *deg += 1;
-                }
-                if let Some(rev) = dependents.get_mut(dep) {
-                    rev.push(addr.clone());
-                }
+                };
+                dependents[dep_idx].push(idx);
             }
         }
-        for rev in dependents.values_mut() {
-            rev.sort();
-        }
 
-        // Kahn's algorithm grouped by topological level (sorted deterministically per level).
-        let mut current: BTreeSet<ResourceAddr> = in_degree
-            .iter()
-            .filter(|&(_, &deg)| deg == 0)
-            .map(|(addr, _)| addr.clone())
-            .collect();
-
-        let mut levels: Vec<Vec<ResourceAddr>> = Vec::new();
-        let mut level_of: BTreeMap<ResourceAddr, usize> = BTreeMap::new();
+        // Kahn's algorithm grouped by topological level over sorted node indices.
+        let mut current: Vec<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
+        let mut next: Vec<usize> = Vec::new();
+        let mut level_of: Vec<usize> = vec![0; n];
+        let mut level_sizes: Vec<usize> = Vec::new();
         let mut placed = 0usize;
 
         while !current.is_empty() {
-            let level_idx = levels.len();
-            let level: Vec<ResourceAddr> = current.iter().cloned().collect();
-            let mut next: BTreeSet<ResourceAddr> = BTreeSet::new();
+            let level_idx = level_sizes.len();
+            level_sizes.push(current.len());
 
-            for addr in &level {
+            for &idx in &current {
                 placed += 1;
-                level_of.insert(addr.clone(), level_idx);
-                if let Some(revs) = dependents.get(addr) {
-                    for dep_addr in revs {
-                        if let Some(deg) = in_degree.get_mut(dep_addr) {
-                            *deg -= 1;
-                            if *deg == 0 {
-                                next.insert(dep_addr.clone());
-                            }
-                        }
+                level_of[idx] = level_idx;
+                for &rev_idx in &dependents[idx] {
+                    in_degree[rev_idx] -= 1;
+                    if in_degree[rev_idx] == 0 {
+                        next.push(rev_idx);
                     }
                 }
             }
 
-            levels.push(level);
-            current = next;
+            next.sort_unstable();
+            std::mem::swap(&mut current, &mut next);
+            next.clear();
         }
 
-        if placed != nodes.len() {
-            let remaining: BTreeSet<ResourceAddr> = in_degree
-                .into_iter()
-                .filter_map(|(addr, deg)| (deg > 0).then_some(addr))
-                .collect();
-            return Err(GraphError::Cycle(extract_cycle(&nodes, &remaining)));
+        if placed != n {
+            return Err(GraphError::Cycle(extract_cycle(&ordered, &in_degree)));
         }
+
+        let mut levels: Vec<Vec<ResourceAddr>> =
+            level_sizes.into_iter().map(Vec::with_capacity).collect();
+        for (idx, node) in ordered.iter().enumerate() {
+            levels[level_of[idx]].push(node.addr.clone());
+        }
+        let meta = ordered
+            .iter()
+            .zip(dependents)
+            .zip(level_of)
+            .map(|((node, rev), level)| NodeMeta {
+                addr: node.addr.clone(),
+                dependents: rev
+                    .into_iter()
+                    .map(|rev_idx| ordered[rev_idx].addr.clone())
+                    .collect(),
+                level,
+            })
+            .collect();
+        let spec_digest =
+            spec_digest.unwrap_or_else(|| canonical_json_digest(&ordered).unwrap_or_default());
 
         Ok(Self {
             nodes,
-            dependents,
+            meta,
             levels,
-            level_of,
-            spec_digest: spec_digest.unwrap_or_default(),
+            spec_digest,
         })
+    }
+
+    fn meta_of(&self, addr: &ResourceAddr) -> Option<&NodeMeta> {
+        let idx = self.meta.binary_search_by(|m| m.addr.cmp(addr)).ok()?;
+        self.meta.get(idx)
     }
 
     /// Returns the topological levels (`levels()[0]` has no dependencies; each subsequent level
@@ -151,7 +166,8 @@ impl ResourceGraph {
 
     /// Returns direct dependents of `addr` in deterministic address order.
     pub fn dependents(&self, addr: &ResourceAddr) -> &[ResourceAddr] {
-        self.dependents.get(addr).map_or(&[], Vec::as_slice)
+        self.meta_of(addr)
+            .map_or(&[], |meta| meta.dependents.as_slice())
     }
 
     /// Returns all nodes that transitively depend on `addr`.
@@ -164,7 +180,7 @@ impl ResourceGraph {
 
     /// Returns the topological level index of `addr`, if present in the graph.
     pub fn level_of(&self, addr: &ResourceAddr) -> Option<usize> {
-        self.level_of.get(addr).copied()
+        self.meta_of(addr).map(|meta| meta.level)
     }
 
     /// Canonical digest representing the desired graph/spec.
@@ -297,59 +313,59 @@ pub(crate) fn reachable<'a, K: Ord + 'a, I: IntoIterator<Item = &'a K>>(
     found
 }
 
-/// Deterministic cycle extraction over nodes that remained unplaced after Kahn's algorithm.
-fn extract_cycle(
-    nodes: &BTreeMap<ResourceAddr, ResourceNode>,
-    remaining: &BTreeSet<ResourceAddr>,
-) -> Vec<ResourceAddr> {
-    // 0 = unvisited, 1 = on active stack, 2 = fully explored
-    let mut color: BTreeMap<&ResourceAddr, u8> = BTreeMap::new();
-    let mut stack: Vec<ResourceAddr> = Vec::new();
+/// Deterministic iterative cycle extraction over nodes unplaced after Kahn's algorithm.
+fn extract_cycle(ordered: &[&ResourceNode], in_degree: &[usize]) -> Vec<ResourceAddr> {
+    let n = ordered.len();
+    // 0 = unvisited, 1 = active on `frames`, 2 = fully explored.
+    let mut state = vec![0u8; n];
+    let mut active_pos = vec![0usize; n];
+    let mut frames: Vec<(usize, usize)> = Vec::new();
 
-    fn dfs<'a>(
-        curr: &'a ResourceAddr,
-        nodes: &'a BTreeMap<ResourceAddr, ResourceNode>,
-        remaining: &BTreeSet<ResourceAddr>,
-        color: &mut BTreeMap<&'a ResourceAddr, u8>,
-        stack: &mut Vec<ResourceAddr>,
-    ) -> Option<Vec<ResourceAddr>> {
-        color.insert(curr, 1);
-        stack.push(curr.clone());
+    for start in 0..n {
+        if in_degree[start] == 0 || state[start] != 0 {
+            continue;
+        }
+        state[start] = 1;
+        active_pos[start] = 0;
+        frames.push((start, 0));
 
-        if let Some(node) = nodes.get(curr) {
-            for dep in &node.deps {
-                if !remaining.contains(dep) {
-                    continue;
+        while let Some((curr, next_dep)) = frames.last_mut() {
+            let curr = *curr;
+            let dep_idx = *next_dep;
+            let Some(dep) = ordered[curr].deps.get(dep_idx) else {
+                state[curr] = 2;
+                frames.pop();
+                continue;
+            };
+            *next_dep = dep_idx + 1;
+
+            let Ok(target) = ordered.binary_search_by(|candidate| candidate.addr.cmp(dep)) else {
+                continue;
+            };
+            if in_degree[target] == 0 {
+                continue;
+            }
+            match state[target] {
+                1 => {
+                    let start_pos = active_pos[target];
+                    return frames[start_pos..]
+                        .iter()
+                        .map(|&(idx, _)| ordered[idx].addr.clone())
+                        .chain(std::iter::once(ordered[target].addr.clone()))
+                        .collect();
                 }
-                match color.get(dep).copied().unwrap_or(0) {
-                    1 => {
-                        let start = stack.iter().position(|a| a == dep).unwrap_or(0);
-                        let mut cycle = stack[start..].to_vec();
-                        cycle.push(dep.clone());
-                        return Some(cycle);
-                    }
-                    0 => {
-                        if let Some(cycle) = dfs(dep, nodes, remaining, color, stack) {
-                            return Some(cycle);
-                        }
-                    }
-                    _ => {}
+                0 => {
+                    state[target] = 1;
+                    active_pos[target] = frames.len();
+                    frames.push((target, 0));
                 }
+                _ => {}
             }
         }
-
-        stack.pop();
-        color.insert(curr, 2);
-        None
     }
 
-    for start in remaining {
-        if color.get(start).copied().unwrap_or(0) == 0
-            && let Some(cycle) = dfs(start, nodes, remaining, &mut color, &mut stack)
-        {
-            return cycle;
-        }
-    }
-
-    remaining.iter().cloned().collect()
+    (0..n)
+        .filter(|&i| in_degree[i] > 0)
+        .map(|i| ordered[i].addr.clone())
+        .collect()
 }

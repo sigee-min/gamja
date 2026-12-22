@@ -1031,3 +1031,88 @@ async fn fenced_observation_and_cancelled_or_expired_plan_release() {
         );
     }
 }
+
+#[test]
+fn graph_ordering_errors_and_bounded_cycle_reporting() {
+    use stack::engine::{DeletionPolicy::Delete, Digest, GraphError as E};
+    let q = |n: &str| ResourceAddr::new(ResourceKind::Queue, n);
+    let qn = |n: &str, d: &[&str]| {
+        node(
+            ResourceKind::Queue,
+            n,
+            json!({}),
+            d.iter().map(|s| q(s)).collect(),
+            Delete,
+        )
+    };
+    let fwd = vec![
+        qn("a", &[]),
+        qn("b", &["a", "a"]),
+        qn("c", &["a"]),
+        qn("d", &["c", "b", "c"]),
+    ];
+    let g1 = ResourceGraph::new(fwd.clone()).unwrap();
+    let g2 = ResourceGraph::new(fwd.iter().rev().cloned().collect()).unwrap();
+    let explicit = Digest("deadbeef".into());
+    let g3 = ResourceGraph::with_spec_digest(fwd, explicit.clone()).unwrap();
+    assert_eq!((&g1, g3.spec_digest()), (&g2, &explicit));
+    assert_eq!(
+        g1.levels(),
+        &[vec![q("a")], vec![q("b"), q("c")], vec![q("d")]]
+    );
+    assert_eq!(g1.node(&q("d")).unwrap().deps, vec![q("b"), q("c")]);
+    assert_eq!(
+        (g1.dependents(&q("a")), g1.dependents(&q("x"))),
+        (&[q("b"), q("c")][..], &[][..])
+    );
+    assert_eq!(
+        (g1.level_of(&q("d")), g1.level_of(&q("x"))),
+        (Some(2), None)
+    );
+    assert_eq!(
+        g1.transitive_dependents(&q("a")),
+        BTreeSet::from([q("b"), q("c"), q("d")])
+    );
+    for (input, expected) in [
+        (vec![qn("a", &[]), qn("a", &[])], E::DuplicateNode(q("a"))),
+        (
+            vec![qn("a", &["z"])],
+            E::DanglingDep {
+                from: q("a"),
+                missing: q("z"),
+            },
+        ),
+        (vec![qn("a", &["a", "a"])], E::Cycle(vec![q("a"), q("a")])),
+        (
+            vec![
+                qn("y1", &["y2"]),
+                qn("y2", &["y1"]),
+                qn("x2", &["x1"]),
+                qn("x1", &["x2"]),
+            ],
+            E::Cycle(vec![q("x1"), q("x2"), q("x1")]),
+        ),
+    ] {
+        assert_eq!(ResourceGraph::new(input), Err(expected));
+    }
+    let names: Vec<_> = (0..10_000).map(|i| format!("n{i:05}")).collect();
+    let tail: Vec<_> = (0..10_000)
+        .rev()
+        .map(|i| {
+            qn(
+                &names[i],
+                &[&names[if i + 1 < 10_000 { i + 1 } else { i - 1 }]],
+            )
+        })
+        .collect();
+    let err = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || ResourceGraph::new(tail))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(
+        err,
+        Err(E::Cycle(vec![q("n09998"), q("n09999"), q("n09998")]))
+    );
+}
