@@ -1,22 +1,23 @@
 #![forbid(unsafe_code)]
 //! Canonical token-unit iterator, window flushing, and budget-aware overlap retention.
 
+use super::TextChunk;
 use std::str::CharIndices;
 use vector::sparse::is_cjk;
 
 const WORD_CHARS_PER_TOKEN: usize = 4;
 
 /// Single canonical token unit spanning a non-empty UTF-8 byte range in the source text.
+/// Every yielded unit carries weight 1, so window token counts equal slice length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TokenUnit {
     pub(super) start: usize,
     pub(super) end: usize,
-    pub(super) tokens: usize,
 }
 
 /// Canonical token-unit iterator governing both token estimation and chunk splitting.
 ///
-/// Every yielded [`TokenUnit`] carries `tokens == 1` and covers:
+/// Every yielded [`TokenUnit`] counts as one token and covers:
 /// - one CJK character,
 /// - up to 4 contiguous non-CJK alphanumeric/underscore characters, or
 /// - one punctuation/symbol/emoji character.
@@ -74,11 +75,7 @@ impl Iterator for TokenUnits<'_> {
             }
         }
 
-        Some(TokenUnit {
-            start,
-            end,
-            tokens: 1,
-        })
+        Some(TokenUnit { start, end })
     }
 }
 
@@ -86,11 +83,7 @@ pub(super) fn token_units(text: &str, base_offset: usize) -> TokenUnits<'_> {
     TokenUnits::new(text, base_offset)
 }
 
-pub(super) fn flush_unit_window(
-    text: &str,
-    units: &[TokenUnit],
-    out: &mut Vec<(usize, usize, String)>,
-) {
+pub(super) fn flush_unit_window(text: &str, units: &[TokenUnit], out: &mut Vec<TextChunk>) {
     let (Some(first), Some(last)) = (units.first(), units.last()) else {
         return;
     };
@@ -103,41 +96,27 @@ pub(super) fn flush_unit_window(
     let byte_start = first.start + (window.len() - left_trimmed.len());
     let byte_end = byte_start + slice.len();
     if let Some(prev) = out.last()
-        && prev.0 == byte_start
-        && prev.1 == byte_end
+        && prev.byte_start == byte_start
+        && prev.byte_end == byte_end
     {
         return;
     }
-    out.push((byte_start, byte_end, slice.to_owned()));
+    out.push(TextChunk {
+        index: out.len(),
+        text: slice.to_owned(),
+        byte_start,
+        byte_end,
+    });
 }
 
 /// Retain trailing units from a flushed window in place without exceeding either `overlap`
-/// or `max_retained_tokens` (the remaining budget after incoming units and any gap).
-///
-/// Returns the total token count of the retained units.
+/// or `max_retained` (the remaining budget after incoming units and any gap).
 pub(super) fn retain_overlap_units(
     units: &mut Vec<TokenUnit>,
     overlap: usize,
-    max_retained_tokens: usize,
-) -> usize {
-    let budget = overlap.min(max_retained_tokens);
-    if budget == 0 || units.is_empty() {
-        units.clear();
-        return 0;
-    }
-    let mut kept_tokens = 0usize;
-    let mut keep_from = units.len();
-    for idx in (0..units.len()).rev() {
-        let t = units[idx].tokens;
-        if kept_tokens.saturating_add(t) > budget {
-            break;
-        }
-        kept_tokens = kept_tokens.saturating_add(t);
-        keep_from = idx;
-        if kept_tokens >= budget {
-            break;
-        }
-    }
+    max_retained: usize,
+) {
+    let keep = overlap.min(max_retained);
+    let keep_from = units.len().saturating_sub(keep);
     units.drain(..keep_from);
-    kept_tokens
 }

@@ -5,7 +5,7 @@ mod markdown;
 mod split;
 
 use contracts::auto_rag::AutoRagPolicy;
-use markdown::segment_text;
+use markdown::for_each_segment;
 use model::{Error, Result};
 use split::{TokenUnit, flush_unit_window, retain_overlap_units, token_units};
 
@@ -100,7 +100,7 @@ pub struct TextChunk {
 
 /// Estimate approximate token count for English, CJK/Korean, code, and emoji text.
 pub fn approx_token_count(text: &str) -> usize {
-    token_units(text, 0).map(|unit| unit.tokens).sum()
+    token_units(text, 0).count()
 }
 
 /// Check if raw bytes look like binary (NUL bytes or invalid UTF-8) rather than indexable text.
@@ -156,16 +156,15 @@ fn fill_gap_units(
     if next_start <= last.end {
         return 0;
     }
-    let mut gap_toks = 0usize;
     for unit in token_units(&text[last.end..next_start], last.end) {
-        gap_toks = gap_toks.saturating_add(unit.tokens);
         gap_buf.push(unit);
-        if gap_toks > chunk_tokens {
+        if gap_buf.len() > chunk_tokens {
+            let overflow = gap_buf.len();
             gap_buf.clear();
-            return gap_toks;
+            return overflow;
         }
     }
-    gap_toks
+    gap_buf.len()
 }
 
 /// Split UTF-8 `text` into format-aware overlapping chunks strictly on UTF-8 char boundaries.
@@ -179,34 +178,29 @@ pub fn chunk_text(
         return Vec::new();
     }
     let overlap = chunk_overlap.min(chunk_tokens.saturating_sub(1));
-    let spans = segment_text(text, format);
-    let mut raw_windows: Vec<(usize, usize, String)> = Vec::new();
+    let mut chunks: Vec<TextChunk> = Vec::new();
     let mut cur_units: Vec<TokenUnit> = Vec::with_capacity(chunk_tokens.min(4096));
-    let mut cur_tokens = 0usize;
     let mut seg_buf: Vec<TokenUnit> = Vec::with_capacity(chunk_tokens.saturating_add(1).min(4096));
     let mut gap_buf: Vec<TokenUnit> = Vec::new();
 
-    for (seg_start, seg_end) in spans {
-        let seg = &text[seg_start..seg_end];
-        let mut seg_iter = token_units(seg, seg_start);
+    for_each_segment(text, format, &mut |seg_start, seg_end| {
+        let mut seg_iter = token_units(&text[seg_start..seg_end], seg_start);
         seg_buf.clear();
-        let mut seg_toks = 0usize;
         let mut oversized = false;
         for unit in seg_iter.by_ref() {
-            seg_toks = seg_toks.saturating_add(unit.tokens);
             seg_buf.push(unit);
-            if seg_toks > chunk_tokens {
+            if seg_buf.len() > chunk_tokens {
                 oversized = true;
                 break;
             }
         }
         if seg_buf.is_empty() {
-            continue;
+            return;
         }
 
         if oversized {
             if !cur_units.is_empty() {
-                flush_unit_window(text, &cur_units, &mut raw_windows);
+                flush_unit_window(text, &cur_units, &mut chunks);
                 let first_unit = seg_buf[0];
                 let gap_toks = fill_gap_units(
                     text,
@@ -215,24 +209,20 @@ pub fn chunk_text(
                     chunk_tokens,
                     &mut gap_buf,
                 );
-                let max_retained =
-                    chunk_tokens.saturating_sub(first_unit.tokens.saturating_add(gap_toks));
-                cur_tokens = retain_overlap_units(&mut cur_units, overlap, max_retained);
+                let max_retained = chunk_tokens.saturating_sub(1usize.saturating_add(gap_toks));
+                retain_overlap_units(&mut cur_units, overlap, max_retained);
                 if !cur_units.is_empty() && !gap_buf.is_empty() {
-                    cur_tokens = cur_tokens.saturating_add(gap_toks);
                     cur_units.append(&mut gap_buf);
                 }
             }
             for unit in seg_buf.drain(..).chain(seg_iter) {
-                if cur_tokens.saturating_add(unit.tokens) > chunk_tokens && !cur_units.is_empty() {
-                    flush_unit_window(text, &cur_units, &mut raw_windows);
-                    let max_retained = chunk_tokens.saturating_sub(unit.tokens);
-                    cur_tokens = retain_overlap_units(&mut cur_units, overlap, max_retained);
+                if cur_units.len() >= chunk_tokens && !cur_units.is_empty() {
+                    flush_unit_window(text, &cur_units, &mut chunks);
+                    retain_overlap_units(&mut cur_units, overlap, chunk_tokens.saturating_sub(1));
                 }
-                cur_tokens = cur_tokens.saturating_add(unit.tokens);
                 cur_units.push(unit);
             }
-            continue;
+            return;
         }
 
         let gap_toks = fill_gap_units(
@@ -242,33 +232,26 @@ pub fn chunk_text(
             chunk_tokens,
             &mut gap_buf,
         );
-        if cur_tokens.saturating_add(gap_toks).saturating_add(seg_toks) > chunk_tokens
+        if cur_units
+            .len()
+            .saturating_add(gap_toks)
+            .saturating_add(seg_buf.len())
+            > chunk_tokens
             && !cur_units.is_empty()
         {
-            flush_unit_window(text, &cur_units, &mut raw_windows);
-            let max_retained = chunk_tokens.saturating_sub(seg_toks.saturating_add(gap_toks));
-            cur_tokens = retain_overlap_units(&mut cur_units, overlap, max_retained);
+            flush_unit_window(text, &cur_units, &mut chunks);
+            let max_retained = chunk_tokens.saturating_sub(seg_buf.len().saturating_add(gap_toks));
+            retain_overlap_units(&mut cur_units, overlap, max_retained);
         }
         if !cur_units.is_empty() && !gap_buf.is_empty() {
-            cur_tokens = cur_tokens.saturating_add(gap_toks);
             cur_units.append(&mut gap_buf);
         }
-        cur_tokens = cur_tokens.saturating_add(seg_toks);
         cur_units.append(&mut seg_buf);
-    }
+    });
 
     if !cur_units.is_empty() {
-        flush_unit_window(text, &cur_units, &mut raw_windows);
+        flush_unit_window(text, &cur_units, &mut chunks);
     }
 
-    raw_windows
-        .into_iter()
-        .enumerate()
-        .map(|(index, (byte_start, byte_end, chunk_str))| TextChunk {
-            index,
-            text: chunk_str,
-            byte_start,
-            byte_end,
-        })
-        .collect()
+    chunks
 }
