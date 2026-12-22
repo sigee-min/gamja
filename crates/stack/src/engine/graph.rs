@@ -175,13 +175,19 @@ pub(crate) fn build_deps<K: Ord, I: IntoIterator<Item = K>>(
 /// Reverse topological waves over compact indices `0..deps.len()` (in canonical key order),
 /// restricted to vertices where `include(idx)` is true. Edges outside the included set do
 /// not affect the order. Never execute a cycle as a wave.
+///
+/// Returns `(order, ends)` where wave `i` is `order[start..ends[i]]` (`start` = `0` for
+/// `i == 0`, else `ends[i - 1]`).
 pub(crate) fn reverse_waves(
     deps: &[Vec<usize>],
     include: impl Fn(usize) -> bool,
-) -> Option<Vec<Vec<usize>>> {
+) -> Option<(Vec<usize>, Vec<usize>)> {
     let n = deps.len();
     let active: Vec<bool> = (0..n).map(include).collect();
     let selected = active.iter().filter(|&&on| on).count();
+    if selected == 0 {
+        return Some((Vec::new(), Vec::new()));
+    }
     let mut waiting = vec![0usize; n];
     for (idx, adj) in deps.iter().enumerate() {
         if active[idx] {
@@ -192,27 +198,38 @@ pub(crate) fn reverse_waves(
             }
         }
     }
-    let mut current: Vec<usize> = (0..n).filter(|&i| active[i] && waiting[i] == 0).collect();
-    let mut next = Vec::new();
-    let mut waves = Vec::new();
-    let mut placed = 0usize;
-    while !current.is_empty() {
-        placed += current.len();
-        for &idx in &current {
+    let mut order = Vec::with_capacity(selected);
+    order.extend(
+        active
+            .iter()
+            .zip(&waiting)
+            .enumerate()
+            .filter_map(|(i, (&on, &w))| (on && w == 0).then_some(i)),
+    );
+    let mut ends = Vec::new();
+    let mut start = 0;
+    let mut end = order.len();
+    while start < end {
+        ends.push(end);
+        for pos in start..end {
+            let idx = order[pos];
             for &dep in &deps[idx] {
                 if active[dep] {
                     waiting[dep] -= 1;
                     if waiting[dep] == 0 {
-                        next.push(dep);
+                        order.push(dep);
                     }
                 }
             }
         }
-        next.sort_unstable();
-        waves.push(std::mem::take(&mut current));
-        std::mem::swap(&mut current, &mut next);
+        let next_end = order.len();
+        if next_end - end > 1 {
+            order[end..next_end].sort_unstable();
+        }
+        start = end;
+        end = next_end;
     }
-    (placed == selected).then_some(waves)
+    (end == selected).then_some((order, ends))
 }
 
 /// Old physical dependency edges across both current live/unobserved inventory items and
@@ -295,7 +312,7 @@ pub(crate) fn reachable<'a, K: Ord + 'a, I: IntoIterator<Item = &'a K>>(
 /// once its last relevant dependent has consumed it.
 pub(crate) fn for_each_upstream_pair(
     deps: &[Vec<usize>],
-    ordered: &[Vec<usize>],
+    ordered: &[usize],
     sources: &[usize],
     targets: &[usize],
     mut on_pair: impl FnMut(usize, usize),
@@ -360,32 +377,30 @@ pub(crate) fn for_each_upstream_pair(
         }
     }
     let mut anc: Vec<SourceSet> = (0..n).map(|_| SourceSet::Empty).collect();
-    for wave in ordered.iter().rev() {
+    for &idx in ordered.iter().rev() {
         if pending == 0 {
             break;
         }
-        for &idx in wave {
-            if flags[idx] & UPSTREAM == 0 {
-                continue;
+        if flags[idx] & UPSTREAM == 0 {
+            continue;
+        }
+        pending -= 1;
+        let remove_now = remaining[idx] == 0;
+        if deps[idx].is_empty() {
+            if !remove_now && let Some(si) = source_of[idx] {
+                anc[idx] = SourceSet::One(si);
             }
-            pending -= 1;
-            let remove_now = remaining[idx] == 0;
-            if deps[idx].is_empty() {
-                if !remove_now && let Some(si) = source_of[idx] {
-                    anc[idx] = SourceSet::One(si);
-                }
-                continue;
+            continue;
+        }
+        let mut node_anc = consume_deps(&deps[idx], &mut remaining, &mut anc);
+        if let Some(ti) = target_of[idx] {
+            node_anc.for_each(|si| on_pair(si, ti));
+        }
+        if !remove_now {
+            if let Some(si) = source_of[idx] {
+                node_anc.insert(si);
             }
-            let mut node_anc = consume_deps(&deps[idx], &mut remaining, &mut anc);
-            if let Some(ti) = target_of[idx] {
-                node_anc.for_each(|si| on_pair(si, ti));
-            }
-            if !remove_now {
-                if let Some(si) = source_of[idx] {
-                    node_anc.insert(si);
-                }
-                anc[idx] = node_anc;
-            }
+            anc[idx] = node_anc;
         }
     }
     for (ti, idx) in leaf_targets {
