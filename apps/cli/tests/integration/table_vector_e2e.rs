@@ -259,7 +259,21 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
         // 1b. Index dialect contract: CLI vs DynamoDB vs User API defaults, BM25, boundaries, errors, round-trip.
         let cs = cli_tbl("vector create cli_idx_tbl --namespace root --dense d_idx:emb:16 --sparse s_idx:body:bm25:unicode:1500:700 --payload p_idx:tags:tagset --multivec mv_idx:tok:8 --dry-run", &co, &pki)["request"]["spec"].clone();
         assert!(cs["vector_indexes"][0]["quantization"] == "Int8Scalar" && cs["vector_indexes"][0]["metric"] == "Cosine" && cs["vector_indexes"][0]["nlist"] == 16 && cs["sparse_indexes"][0]["metric"]["Bm25"] == json!({"k1_millis":1500,"b_millis":700}) && cs["sparse_indexes"][0]["tokenizer"] == "UnicodeWordCjk2Gram" && cs["payload_indexes"][0]["field_type"] == "TagSet" && cs["multi_vector_indexes"][0]["metric"] == "Dot" && cs["multi_vector_indexes"][0]["compression"] == "RaBitQ4");
-        for (extra, needle) in [("--dense bad:emb:16:cosine:bogus", "unsupported vector quantization"), ("--sparse bad:body:bm25:bogus", "invalid sparse tokenizer"), ("--payload bad:t:bogus", "invalid payload field type"), ("--dense bad:emb:0", "vector dimension must be within 1..=16384"), ("--dense dup:emb:16 --payload dup:t:keyword", "duplicate index name in table"), ("--top-k 5", "unknown vector create flag"), ("--dense bad:emb:abc", "dense spec dimension must be u16"), ("--sparse bad:body:bm25:unicode:abc:500", "invalid k1_millis"), ("--pk", "--pk requires")] {
+        for (extra, needle) in [
+            ("--dense bad:emb:16:cosine:bogus", "unsupported vector quantization"),
+            ("--sparse bad:body:bm25:bogus", "invalid sparse tokenizer"),
+            ("--payload bad:t:bogus", "invalid payload field type"),
+            ("--dense bad:emb:0", "vector dimension must be within 1..=16384"),
+            ("--dense dup:emb:16 --payload dup:t:keyword", "duplicate index name in table"),
+            ("--top-k 5", "unknown vector create flag"),
+            ("--dense bad:emb:abc", "dense spec dimension must be u16"),
+            ("--sparse bad:body:bm25:unicode:abc:500", "invalid k1_millis"),
+            ("--sparse s_dot:tok:dot:pretokenized:bad:bad", "dot metric does not accept"),
+            ("--sparse s_dot:tok:dot:pretokenized:1500:700", "dot metric does not accept"),
+            ("--sparse s_dot:tok:dot:unicode:1500", "dot metric does not accept"),
+            ("--sparse s_dot:tok:SPLADE:pretokenized:1200:750", "dot metric does not accept"),
+            ("--pk", "--pk requires"),
+        ] {
             let out = std::process::Command::new(env!("CARGO_BIN_EXE_gamja")).args(format!("table vector create bad_tbl --namespace root --dry-run {extra}").split_whitespace()).output().unwrap();
             assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(needle), "{extra}: {}", String::from_utf8_lossy(&out.stderr));
         }
@@ -617,17 +631,21 @@ fn table_vector_cli_direct_directory_fail_closed() {
     }
     impl PartitionDirectoryPort for M {
         fn get_table_schema(&self, _: TableId) -> model::Result<TableSchema> {
+            self.3.lock().0 += 1;
             Ok(self.0.clone())
         }
         fn get_table_schema_by_name(&self, _: &TableName) -> model::Result<TableSchema> {
+            self.3.lock().0 += 1;
             Ok(self.0.clone())
         }
         fn get_directory(&self, _: TableId) -> model::Result<PartitionDirectorySnapshot> {
+            self.3.lock().0 += 1;
             (!self.2.load(Ordering::Acquire))
                 .then(|| self.1.clone())
                 .ok_or(model::Error::NotFound)
         }
         fn route_key(&self, _: TableId, pk: &[u8]) -> model::Result<PartitionRange> {
+            self.3.lock().0 += 1;
             self.1.locate(pk).cloned()
         }
     }
@@ -688,7 +706,15 @@ fn table_vector_cli_direct_directory_fail_closed() {
             .output()
             .unwrap()
     };
-    for row in format!("hybrid --no-item --consistent-read --filter {flt} --ef-search 32 --nprobe 4 --sparse-weight 0.25 --dense-weight 0.75 --fusion WEIGHTED_LINEAR --text-query hello --sparse-vector [[1,0.5],[2,1.5]] --sparse-index s_idx --dense-vector [1,0] --dense-index d_idx|{{\"fusion\":{{\"WeightedLinear\":{{\"dense_weight\":0.75,\"sparse_weight\":0.25}}}},\"top_k\":64,\"consistent_read\":true,\"include_item\":false,\"explain\":false,\"nprobe\":4,\"ef_search\":32,\"text_query\":\"hello\",\"dense_index\":\"d_idx\",\"dense_vector\":[1.0,0.0],\"sparse_index\":\"s_idx\",\"sparse_vector\":[[1,0.5],[2,1.5]],\"payload_filter\":{flt}}}\nhybrid --fusion bogus --fusion rrf --dense-index d_idx --dense-vector 1,0|{{\"fusion\":{{\"Rrf\":{{\"k\":60}}}},\"top_k\":10,\"consistent_read\":false,\"include_item\":true,\"explain\":false}}\nmultivec --consistent-read --no-item --filter {flt} --vectors [[1,0],[0,1]] --index mv_idx|{{\"index_name\":\"mv_idx\",\"query_vectors\":[[1.0,0.0],[0.0,1.0]],\"top_k\":10,\"consistent_read\":true,\"include_item\":false,\"explain\":false,\"payload_filter\":{flt}}}").lines() {
+    for row in [
+        format!("hybrid --no-item --consistent-read --filter {flt} --ef-search 32 --nprobe 4 --sparse-weight 0.25 --dense-weight 0.75 --fusion WEIGHTED_LINEAR --text-query hello --sparse-vector [[1,0.5],[2,1.5]] --sparse-index s_idx --dense-vector [1,0] --dense-index d_idx|{{\"fusion\":{{\"WeightedLinear\":{{\"dense_weight\":0.75,\"sparse_weight\":0.25}}}},\"top_k\":64,\"consistent_read\":true,\"include_item\":false,\"explain\":false,\"nprobe\":4,\"ef_search\":32,\"text_query\":\"hello\",\"dense_index\":\"d_idx\",\"dense_vector\":[1.0,0.0],\"sparse_index\":\"s_idx\",\"sparse_vector\":[[1,0.5],[2,1.5]],\"payload_filter\":{flt}}}"),
+        "hybrid --fusion bogus --fusion rrf --dense-index d_idx --dense-vector 1,0|{\"fusion\":{\"Rrf\":{\"k\":60}},\"top_k\":10,\"consistent_read\":false,\"include_item\":true,\"explain\":false}".into(),
+        format!("multivec --consistent-read --no-item --filter {flt} --vectors [[1,0],[0,1]] --index mv_idx|{{\"index_name\":\"mv_idx\",\"query_vectors\":[[1.0,0.0],[0.0,1.0]],\"top_k\":10,\"consistent_read\":true,\"include_item\":false,\"explain\":false,\"payload_filter\":{flt}}}"),
+        "hybrid --fusion linear --dense-weight 0.75 --sparse-weight 0.25 --dense-index d_idx --dense-vector 1,0|{\"fusion\":{\"WeightedLinear\":{\"dense_weight\":0.75,\"sparse_weight\":0.25}}}".into(),
+        "hybrid --rrf-k 42 --fusion rrf --dense-index d_idx --dense-vector 1,0|{\"fusion\":{\"Rrf\":{\"k\":42}}}".into(),
+        "hybrid --rrf-k 42 --dense-index d_idx --dense-vector 1,0|{\"fusion\":{\"Rrf\":{\"k\":42}}}".into(),
+        "hybrid --fusion linear --rrf-k 42 --fusion rrf --dense-index d_idx --dense-vector 1,0|{\"fusion\":{\"Rrf\":{\"k\":42}}}".into(),
+    ] {
         let (cmd, want) = row.split_once('|').unwrap();
         let (sub, rest) = cmd.split_once(' ').unwrap();
         m.3.lock().1 = None;
@@ -698,11 +724,38 @@ fn table_vector_cli_direct_directory_fail_closed() {
         assert!(o.status.success() && w.as_object().unwrap().iter().all(|(k, v)| &got[k] == v), "{cmd}: {got} {}", String::from_utf8_lossy(&o.stderr));
     }
     m.3.lock().0 = 0;
-    for line in "multivec --vectors 1,0|requires --index\nmultivec --index mv_idx|requires --vectors\nmultivec --index mv_idx --vectors [[1,\"x\"]]|must be numbers\nmultivec --index mv_idx --vectors 1,0 --dense-index d_idx|unknown multivec query flag\nhybrid --dense-index d_idx --dense-vector 1,0 --top-k|missing flag argument value\nhybrid --dense-index d_idx --dense-vector 1,0 --top-k 0|top_k\nhybrid --dense-index d_idx --dense-vector 1,0 --fusion bogus|invalid --fusion strategy\nhybrid --sparse-index s_idx --sparse-vector bad|id:weight\nhybrid --dense-index d_idx --dense-vector 1,0 --filter {|PayloadPredicate JSON\nhybrid --namespace root|unknown hybrid query flag".lines() {
+    for line in [
+        "multivec --vectors 1,0|requires --index",
+        "multivec --index mv_idx|requires --vectors",
+        "multivec --index mv_idx --vectors [[1,\"x\"]]|must be numbers",
+        "multivec --index mv_idx --vectors 1,0 --dense-index d_idx|unknown multivec query flag",
+        "hybrid --dense-index d_idx --dense-vector 1,0 --top-k|missing flag argument value",
+        "hybrid --dense-index d_idx --dense-vector 1,0 --top-k 0|top_k",
+        "hybrid --dense-index d_idx --dense-vector 1,0 --fusion bogus|invalid --fusion strategy",
+        "hybrid --sparse-index s_idx --sparse-vector bad|id:weight",
+        "hybrid --dense-index d_idx --dense-vector 1,0 --filter {|PayloadPredicate JSON",
+        "hybrid --namespace root|unknown hybrid query flag",
+        "hybrid --dense-index d_idx --dense-vector 1,0 --dense-weight 0.25|apply only to --fusion linear",
+        "hybrid --dense-index d_idx --dense-vector 1,0 --sparse-weight 0.25|apply only to --fusion linear",
+        "hybrid --dense-index d_idx --dense-vector 1,0 --fusion rrf --dense-weight 0.25|apply only to --fusion linear",
+        "hybrid --sparse-weight 0.25 --fusion RRF --dense-index d_idx --dense-vector 1,0|apply only to --fusion linear",
+        "hybrid --dense-index d_idx --dense-vector 1,0 --fusion linear --rrf-k 42|applies only to --fusion rrf",
+        "hybrid --rrf-k 42 --fusion linear --dense-index d_idx --dense-vector 1,0|applies only to --fusion rrf",
+        "hybrid --dense-index d_idx --dense-vector 1,0 --fusion weighted_linear --rrf-k 42|applies only to --fusion rrf",
+        "hybrid --rrf-k 42 --fusion WEIGHTED_LINEAR --dense-index d_idx --dense-vector 1,0|applies only to --fusion rrf",
+        "hybrid --fusion bogus --fusion linear --rrf-k 42 --dense-index d_idx --dense-vector 1,0|applies only to --fusion rrf",
+    ] {
         let (cmd, needle) = line.split_once('|').unwrap();
         let (sub, rest) = cmd.split_once(' ').unwrap();
         m.3.lock().1 = None;
         let o = run_v(&format!("{sub} vec_tbl {af} {rest}"));
-        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(needle) && m.3.lock().0 == 0, "{cmd}: {} (q={})", String::from_utf8_lossy(&o.stderr), m.3.lock().0);
+        assert!(
+            !o.status.success()
+                && String::from_utf8_lossy(&o.stderr).contains(needle)
+                && m.3.lock().0 == 0,
+            "{cmd}: {} (q={})",
+            String::from_utf8_lossy(&o.stderr),
+            m.3.lock().0
+        );
     }
 }

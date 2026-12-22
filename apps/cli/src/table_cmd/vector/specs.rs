@@ -66,16 +66,23 @@ pub(super) fn parse_dense_spec(raw: &str) -> Result<VectorIndexSpec> {
 }
 
 pub(super) fn parse_sparse_spec(raw: &str) -> Result<SparseIndexSpec> {
-    let usage =
-        "sparse spec must be <name:attr[:bm25|dot][:unicode|pretokenized][:k1_millis:b_millis]>";
+    let usage = "sparse spec must be <name:attr[:bm25[:unicode|pretokenized][:k1_millis:b_millis]|:dot[:unicode|pretokenized]]>";
     let (name, attr, [metric, tok, k1, b]) = split_spec(raw, 0, usage)?;
-    let metric = match metric
-        .map(SparseMetric::parse_tag)
-        .transpose()
-        .map_err(|_| invalid("invalid sparse metric (expected bm25 or dot)"))?
-    {
-        Some(SparseMetric::DotProduct) => SparseMetric::DotProduct,
-        _ => SparseMetric::bm25(
+    let metric = match (
+        metric
+            .map(SparseMetric::parse_tag)
+            .transpose()
+            .map_err(|_| invalid("invalid sparse metric (expected bm25 or dot)"))?,
+        k1,
+        b,
+    ) {
+        (Some(SparseMetric::DotProduct), None, None) => SparseMetric::DotProduct,
+        (Some(SparseMetric::DotProduct), _, _) => {
+            return Err(invalid(
+                "sparse dot metric does not accept BM25 k1_millis/b_millis parameters",
+            ));
+        }
+        (_, k1, b) => SparseMetric::bm25(
             parse_opt_u16(k1, "invalid k1_millis")?,
             parse_opt_u16(b, "invalid b_millis")?,
         ),

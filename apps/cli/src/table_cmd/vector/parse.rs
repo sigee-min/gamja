@@ -112,7 +112,7 @@ pub(super) fn parse_vector_cmd(
                 parse_dense_spec,
             )?),
             (C, "--sparse") => p.sparse.push(c.next_parsed(
-                "--sparse requires <name:attr[:metric][:tokenizer]>",
+                "--sparse requires <name:attr[:bm25[:unicode|pretokenized][:k1_millis:b_millis]|:dot[:unicode|pretokenized]]>",
                 parse_sparse_spec,
             )?),
             (C, "--payload") => p.payload.push(c.next_parsed(
@@ -199,15 +199,26 @@ pub(super) fn parse_vector_cmd(
             Ok(VectorCmd::Create(req, p.dry_run))
         }
         H => {
-            let fusion = match p.fusion_is_rrf.unwrap_or(Ok(true)) {
-                Ok(true) => FusionStrategy::Rrf {
-                    k: p.rrf_k.unwrap_or(60),
+            let fusion = match (
+                p.fusion_is_rrf.unwrap_or(Ok(true)),
+                p.rrf_k,
+                p.dense_weight,
+                p.sparse_weight,
+            ) {
+                (Ok(true), k, None, None) => FusionStrategy::Rrf { k: k.unwrap_or(60) },
+                (Ok(true), _, _, _) => {
+                    return Err(invalid(
+                        "--dense-weight and --sparse-weight apply only to --fusion linear",
+                    ));
+                }
+                (Ok(false), None, dense_weight, sparse_weight) => FusionStrategy::WeightedLinear {
+                    dense_weight: dense_weight.unwrap_or(0.7),
+                    sparse_weight: sparse_weight.unwrap_or(0.3),
                 },
-                Ok(false) => FusionStrategy::WeightedLinear {
-                    dense_weight: p.dense_weight.unwrap_or(0.7),
-                    sparse_weight: p.sparse_weight.unwrap_or(0.3),
-                },
-                Err(()) => {
+                (Ok(false), Some(_), _, _) => {
+                    return Err(invalid("--rrf-k applies only to --fusion rrf"));
+                }
+                (Err(()), _, _, _) => {
                     return Err(invalid(
                         "invalid --fusion strategy (expected rrf or linear)",
                     ));
