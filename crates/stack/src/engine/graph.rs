@@ -53,58 +53,94 @@ impl ResourceGraph {
         let ordered: Vec<&ResourceNode> = nodes.values().collect();
         let n = ordered.len();
 
-        // Validate dependencies exist and build reverse adjacency + in-degree counts.
-        // Iterating `ordered` in ascending address order keeps every reverse list sorted.
-        let mut in_degree = Vec::with_capacity(n);
-        let mut dependents: Vec<Vec<usize>> = (0..n).map(|_| Vec::new()).collect();
-        for (idx, node) in ordered.iter().enumerate() {
-            in_degree.push(node.deps.len());
-            for dep in &node.deps {
-                if dep == &node.addr {
-                    return Err(GraphError::Cycle(vec![
-                        node.addr.clone(),
-                        node.addr.clone(),
-                    ]));
-                }
-                let Ok(dep_idx) = ordered.binary_search_by(|candidate| candidate.addr.cmp(dep))
-                else {
-                    return Err(GraphError::DanglingDep {
-                        from: node.addr.clone(),
-                        missing: dep.clone(),
-                    });
+        // Validate dependencies exist and build compact reverse adjacency (CSR)
+        // plus in-degree counts without per-node Vec headers or repeated searches.
+        // Release all construction scratch before computing the spec digest.
+        let (levels, dependent_counts) = {
+            let edge_count: usize = ordered.iter().map(|node| node.deps.len()).sum();
+            if edge_count == 0 {
+                let levels = if n == 0 {
+                    Vec::new()
+                } else {
+                    vec![ordered.iter().map(|node| node.addr.clone()).collect()]
                 };
-                dependents[dep_idx].push(idx);
-            }
-        }
-
-        // Kahn's algorithm grouped by topological level over sorted node indices.
-        let mut current: Vec<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
-        let mut next: Vec<usize> = Vec::new();
-        let mut levels: Vec<Vec<ResourceAddr>> = Vec::new();
-        let mut dependent_counts: Vec<usize> = Vec::with_capacity(n);
-
-        while !current.is_empty() {
-            let mut level = Vec::with_capacity(current.len());
-            for &idx in &current {
-                level.push(ordered[idx].addr.clone());
-                dependent_counts.push(dependents[idx].len());
-                for &rev_idx in &dependents[idx] {
-                    in_degree[rev_idx] -= 1;
-                    if in_degree[rev_idx] == 0 {
-                        next.push(rev_idx);
+                (levels, vec![0; n])
+            } else {
+                let mut in_degree = Vec::with_capacity(n);
+                let mut offsets = vec![0usize; n + 1];
+                let mut resolved = Vec::with_capacity(edge_count);
+                for node in &ordered {
+                    in_degree.push(node.deps.len());
+                    for dep in &node.deps {
+                        if dep == &node.addr {
+                            return Err(GraphError::Cycle(vec![
+                                node.addr.clone(),
+                                node.addr.clone(),
+                            ]));
+                        }
+                        let Ok(dep_idx) =
+                            ordered.binary_search_by(|candidate| candidate.addr.cmp(dep))
+                        else {
+                            return Err(GraphError::DanglingDep {
+                                from: node.addr.clone(),
+                                missing: dep.clone(),
+                            });
+                        };
+                        resolved.push(dep_idx);
+                        offsets[dep_idx + 1] += 1;
                     }
                 }
+
+                for i in 0..n {
+                    offsets[i + 1] += offsets[i];
+                }
+                let mut edges = vec![0usize; edge_count];
+                let mut pos = 0;
+                for (idx, &deg) in in_degree.iter().enumerate() {
+                    for &dep_idx in &resolved[pos..pos + deg] {
+                        let slot = offsets[dep_idx];
+                        offsets[dep_idx] = slot + 1;
+                        edges[slot] = idx;
+                    }
+                    pos += deg;
+                }
+                // Release resolved indices before allocating output levels.
+                drop(resolved);
+
+                // Kahn's algorithm grouped by topological level over sorted node indices.
+                let mut current: Vec<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
+                let mut next: Vec<usize> = Vec::new();
+                let mut levels: Vec<Vec<ResourceAddr>> = Vec::new();
+                let mut dependent_counts: Vec<usize> = Vec::with_capacity(n);
+
+                while !current.is_empty() {
+                    let mut level = Vec::with_capacity(current.len());
+                    for &idx in &current {
+                        level.push(ordered[idx].addr.clone());
+                        let start = if idx == 0 { 0 } else { offsets[idx - 1] };
+                        let rev = &edges[start..offsets[idx]];
+                        dependent_counts.push(rev.len());
+                        for &rev_idx in rev {
+                            in_degree[rev_idx] -= 1;
+                            if in_degree[rev_idx] == 0 {
+                                next.push(rev_idx);
+                            }
+                        }
+                    }
+
+                    levels.push(level);
+                    next.sort_unstable();
+                    std::mem::swap(&mut current, &mut next);
+                    next.clear();
+                }
+
+                if dependent_counts.len() != n {
+                    return Err(GraphError::Cycle(extract_cycle(&ordered, &in_degree)));
+                }
+
+                (levels, dependent_counts)
             }
-
-            levels.push(level);
-            next.sort_unstable();
-            std::mem::swap(&mut current, &mut next);
-            next.clear();
-        }
-
-        if dependent_counts.len() != n {
-            return Err(GraphError::Cycle(extract_cycle(&ordered, &in_degree)));
-        }
+        };
 
         let spec_digest =
             spec_digest.unwrap_or_else(|| canonical_json_digest(&ordered).unwrap_or_default());
