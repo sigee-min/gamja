@@ -1,28 +1,21 @@
-import { WebsiteMark } from "../components/WebsiteMark";
 import type { ReactNode } from "react";
 import { DocsLayout } from "fumadocs-ui/layouts/docs";
+import { RootProvider } from "fumadocs-ui/provider/next";
 import { source } from "../../lib/source";
-
-function GamjaDocsBrand() {
-  return (
-    <span className="inline-flex items-center gap-2 font-semibold tracking-tight">
-      <WebsiteMark className="size-4.5" />
-      <span>Gamja</span>
-    </span>
-  );
-}
+import { Brand } from "../components/Brand";
+import { ThemeChoice } from "../components/ThemeChoice";
 
 export default function Layout({ children }: { children: ReactNode }) {
   return (
-    <DocsLayout
-      tree={source.getPageTree()}
-      nav={{ title: <GamjaDocsBrand />, url: "/" }}
-      links={[
-        { text: "Overview", url: "/" },
-        { text: "Documentation", url: "/docs/" },
-      ]}
-    >
-      {children}
-    </DocsLayout>
+    <RootProvider theme={{ enabled: false }} search={{ options: { type: "static" } }}>
+      <DocsLayout
+        tree={source.getPageTree()}
+        nav={{ title: <Brand />, url: "/" }}
+        themeSwitch={{ enabled: false }}
+        sidebar={{ footer: <ThemeChoice /> }}
+      >
+        {children}
+      </DocsLayout>
+    </RootProvider>
   );
 }

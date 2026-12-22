@@ -12,6 +12,7 @@ import {
   StoragePlatformOverviewDiagram,
   ZoneTopologyDiagram,
 } from "../../components/docs/DocDiagrams";
+import { DocTable } from "../../components/docs/DocTable";
 import { InstallTabs } from "../../components/docs/InstallTabs";
 import {
   AutoRagHybridCycle,
@@ -34,6 +35,7 @@ export async function generateMetadata({ params }: Props) {
 const docsComponents = {
   RetrievalMetric,
   ...defaultComponents,
+  table: DocTable,
   StoragePlatformOverviewDiagram,
   ZoneTopologyDiagram,
   S3GpuMountDiagram,
@@ -53,11 +55,7 @@ export default async function Page({ params }: Props) {
   if (!page) notFound();
   const MDX = page.data.body;
   return (
-    <DocsPage
-      toc={page.data.toc}
-      breadcrumb={{ enabled: true }}
-      footer={{ enabled: true }}
-    >
+    <DocsPage toc={page.data.toc}>
       <DocsTitle>{page.data.title}</DocsTitle>
       <DocsDescription>{page.data.description}</DocsDescription>
       <DocsBody>

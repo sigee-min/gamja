@@ -1,6 +1,7 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useState, type KeyboardEvent } from "react";
+import { CopyButton } from "../CopyButton";
 
 type InstallTarget = { id: string; label: string; title: string; code: string };
 
@@ -112,70 +113,45 @@ export function InstallTabs({
   const current = targets.find(({ id }) => id === active) ?? targets[0];
   if (!current) return null;
 
-  return (
-    <div className="my-6 not-prose">
-      <div
-        role="tablist"
-        aria-label="Deployment target"
-        className="mb-3 inline-flex flex-wrap gap-1 rounded-xl border border-fd-border bg-fd-muted p-1"
-      >
-        {targets.map(({ id, label }) => {
-          const isSelected = current.id === id;
-          return (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={isSelected}
-              onClick={() => setActive(id)}
-              className={`rounded-lg px-3 py-1.5 text-sm font-medium transition-colors duration-200 ${
-                isSelected
-                  ? "bg-fd-background text-fd-foreground shadow-sm"
-                  : "text-fd-muted-foreground hover:text-fd-foreground"
-              }`}
-            >
-              {label}
-            </button>
-          );
-        })}
-      </div>
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+    if (!step) return;
+    const { id } = targets[(targets.indexOf(current) + step + targets.length) % targets.length];
+    setActive(id);
+    event.currentTarget.querySelector<HTMLElement>(`#install-${id}`)?.focus();
+  };
 
+  return (
+    <div className="install not-prose">
+      <div role="tablist" aria-label="Deployment target" onKeyDown={onKeyDown}>
+        {targets.map(({ id, label }) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            id={`install-${id}`}
+            aria-selected={current.id === id}
+            aria-controls="install-panel"
+            tabIndex={current.id === id ? 0 : -1}
+            onClick={() => setActive(id)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
       <CommandPanel key={current.id} current={current} />
     </div>
   );
 }
 
 function CommandPanel({ current }: { current: InstallTarget }) {
-  const request = useRef(0);
-  const [status, setStatus] = useState("Copy");
-
-  async function handleCopy() {
-    const id = ++request.current;
-    setStatus("Copying…");
-    try {
-      await navigator.clipboard.writeText(current.code);
-      if (request.current === id) setStatus("Copied");
-    } catch {
-      if (request.current === id)
-        setStatus("Copy failed. Select the command below and copy manually.");
-    }
-  }
-
   return (
-    <div className="overflow-hidden rounded-2xl border border-fd-border bg-[#16171a] text-[#f5f5f7]">
-      <div className="flex items-center justify-between border-b border-white/10 px-4 py-2.5 text-xs text-[#9a9aa2]">
-        <span className="font-mono">{current.title}</span>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="rounded-full bg-white/10 px-3 py-1 text-xs font-medium text-white transition-colors duration-200 hover:bg-white/20"
-        >
-          <span aria-live="polite">{status}</span>
-        </button>
+    <div id="install-panel" role="tabpanel" aria-labelledby={`install-${current.id}`}>
+      <div className="install-head">
+        <span>{current.title}</span>
+        <CopyButton text={current.code} failure="Copy failed. Select the command below and copy manually." />
       </div>
-      <pre className="overflow-x-auto p-4 font-mono text-[13px] leading-relaxed text-[#e5e5ea]">
-        <code className="select-all">{current.code}</code>
-      </pre>
+      <pre tabIndex={0}><code>{current.code}</code></pre>
     </div>
   );
 }
