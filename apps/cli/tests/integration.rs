@@ -951,6 +951,94 @@ fn cli_branch_mount_rag_authz_shield_and_hook_pure_mtls_and_console_purge() {
         json!(true)
     );
 
+    // OCI/S3 mount source contract rows over a recording :7000 mTLS mock.
+    {
+        use contracts::projection_rpc::{ProjectionRpcReq as PReq, ProjectionRpcResp as PResp};
+        use contracts::unified_view::{ProjectionRef, ProjectionSource as Src};
+        struct MockProj(Arc<Mutex<Vec<Src>>>);
+        impl transport::ProjectionRpcHandler for MockProj {
+            fn handle(&self, req: PReq) -> model::Result<PResp> {
+                let PReq::Create(r) = req else {
+                    panic!("unexpected {req:?}")
+                };
+                self.0.lock().push(r.spec.source.clone());
+                let s = r.spec;
+                Ok(PResp::Create(ProjectionRef {
+                    projection_id: s.projection_id,
+                    export_path: s.export_path,
+                    source: s.source,
+                    mode: s.mode,
+                    rbac: s.rbac,
+                    file_count: 0,
+                    dir_count: 0,
+                    total_bytes: 0,
+                    copied_bytes: 0,
+                    created_at_ms: 0,
+                }))
+            }
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let ext = transport::ProjectionRpcExtension::new(Arc::new(MockProj(log.clone())));
+        let svc = MultiplexServices::default().with_extension(&ext).unwrap();
+        let addr = ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        let mock = start_multiplex_tls(addr, svc, &agent_cert, &agent_key, &pki.ca_pem).unwrap();
+        let mf = format!("--agent {} --tls-dir {}", mock.address(), pki_dir.display());
+        let zero = TcpListener::bind("127.0.0.1:0").unwrap();
+        zero.set_nonblocking(true).unwrap();
+        let zf = format!(
+            "--agent {} --tls-dir {}",
+            zero.local_addr().unwrap(),
+            pki_dir.display()
+        );
+        let bad = "registry.example:5000/team/image|team/image|registry.example:5000/team/image:|team/image:|registry.example:5000/team/image@|team/image@|registry.example:5000/:v1|registry.example:5000/@sha256:abcd|team/:v1|:v1|registry.example:5000/team@sha256:abcd/image|registry.example:5000/team@sha256:abcd/image:v1|registry.example:5000/team:v1/image|registry.example:5000/team:v1/image:v2|registry.example:5000/team/image:v1@sha256:abcd|team/image:v1@sha256:abcd|registry.example:5000/team/image@sha256:abcd@sha256:efgh|team/image@sha256:abcd@sha256:efgh";
+        for b in bad.split('|') {
+            let e = cli_err(&format!(
+                "mount create --id bad --source oci://{b} --export /bad {zf} --json"
+            ));
+            assert!(
+                e.contains("invalid argument:") && (e.contains("oci://") || e.contains("OCI")),
+                "{b}: {e}"
+            );
+        }
+        assert!(zero.accept().unwrap_err().kind() == std::io::ErrorKind::WouldBlock);
+        let oci = |r: &str, f: &str| Src::OciRepositoryTag {
+            repository: r.into(),
+            reference: f.into(),
+        };
+        let ok = [
+            (
+                "oci://registry.example:5000/team/sub/image:v1",
+                oci("registry.example:5000/team/sub/image", "v1"),
+            ),
+            (
+                "oci://registry.example:5000/team/sub/image@sha256:abcd",
+                oci("registry.example:5000/team/sub/image", "sha256:abcd"),
+            ),
+            ("oci://team/sub/image:v1", oci("team/sub/image", "v1")),
+            (
+                "oci://team/sub/image@sha256:abcd",
+                oci("team/sub/image", "sha256:abcd"),
+            ),
+            (
+                "s3://bucket-a/sub/prefix",
+                Src::S3Bucket {
+                    bucket: "bucket-a".into(),
+                    prefix: "sub/prefix".into(),
+                },
+            ),
+        ];
+        for (src, _) in &ok {
+            clij(
+                &format!("mount create --id ok --source {src} --export /ok {mf} --json"),
+                None,
+            );
+        }
+        assert_eq!(
+            *log.lock(),
+            ok.into_iter().map(|(_, s)| s).collect::<Vec<_>>()
+        );
+    }
+
     // Auto-RAG over :7000 mTLS
     assert_eq!(
         clij(
