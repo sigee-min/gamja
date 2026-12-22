@@ -2031,6 +2031,9 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         let (cm_tx, cm_rx) = mpsc::unbounded_channel::<Response<KubeBody>>();
         let cm_sib = cm_tx.clone();
         let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<&'static str>();
+        let (prim_state_tx, mut prim_state_rx) = watch::channel((0usize, String::new()));
+        let uid_by_path = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+        let rec_log = Arc::new(Mutex::new(Vec::<(String, String, usize, String)>::new()));
         let (prim_rx, sec_rx, cm_rx) = (
             Arc::new(tokio::sync::Mutex::new(prim_rx)),
             Arc::new(tokio::sync::Mutex::new(sec_rx)),
@@ -2057,10 +2060,12 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         let (ol, sl, gs) = (once_list.clone(), sec_list.clone(), gap_secs.clone());
         let (ef, hf) = (err_next.clone(), hold_next.clone());
         let (pg, lmt) = (p2_gate.clone(), lm.clone());
+        let (pst, up, rl) = (prim_state_tx.clone(), uid_by_path.clone(), rec_log.clone());
         let cp = cr_prefix.clone();
         let service = tower::service_fn(move |req: Request<KubeBody>| {
             let (st, ac, cl, ol, sl) = (st.clone(), ac.clone(), cl.clone(), ol.clone(), sl.clone());
             let (gs, ef, hf, pg, lm) = (gs.clone(), ef.clone(), hf.clone(), pg.clone(), lm.clone());
+            let (pst, up, rl) = (pst.clone(), up.clone(), rl.clone());
             let (mut lhr, mut gcr) = (list_hold_rx.clone(), gap_cm_rx.clone());
             let (prx, srx, crx, rtx, etx) = (
                 prim_rx.clone(),
@@ -2080,6 +2085,15 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                         *st.lock().entry(path.clone()).or_default() += 1;
                         *ac.lock().entry(path.clone()).or_default() += 1;
                         let _g = WatchGuard(ac, path);
+                        let rv = query
+                            .split('&')
+                            .find_map(|p| p.strip_prefix("resourceVersion="))
+                            .unwrap_or_default()
+                            .to_owned();
+                        pst.send_modify(|(g, cur_rv)| {
+                            *g += 1;
+                            *cur_rv = rv;
+                        });
                         let _ = etx.send("prim");
                         return Ok::<_, std::convert::Infallible>(
                             prx.lock().await.recv().await.unwrap_or_else(|| {
@@ -2165,6 +2179,9 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                 let gap = path.contains("/namespaces/gap-");
                 let nf = gap || (path.starts_with(&cp) && !path.contains("/shop"));
                 if req.method() == Method::GET && (path.starts_with(&cp) || gap) {
+                    let (g, rv) = pst.borrow().clone();
+                    let uid = up.lock().get(&path).cloned().unwrap_or_default();
+                    rl.lock().push((path.clone(), uid, g, rv));
                     let _ = rtx.send(path);
                     let (st, r) = if nf {
                         (StatusCode::NOT_FOUND, "NotFound")
@@ -2208,6 +2225,16 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                 }
             }
             panic!("{kind} timed out waiting for {want}");
+        };
+        let mut wait_prim = async |want_rv: &str, after_gen: usize| {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                prim_state_rx.wait_for(|(g, rv)| *g > after_gen && rv == want_rv),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{kind} timed out waiting for prim rv={want_rv}"))
+            .expect("prim watch state closed")
+            .0
         };
         let expect_rec = async |rx: &mut mpsc::UnboundedReceiver<String>, ms: u64, msg: &str| {
             assert_eq!(
@@ -2754,6 +2781,16 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             assert_eq!(g, w, "{kind} {t} {}", b - a);
         };
         let rel = |rv: u32, it: Vec<Value>| {
+            let mut m = uid_by_path.lock();
+            for obj in &it {
+                if let (Some(n), Some(u)) = (
+                    obj["metadata"]["name"].as_str(),
+                    obj["metadata"]["uid"].as_str(),
+                ) {
+                    m.insert(format!("{cr_prefix}{n}"), u.to_owned());
+                }
+            }
+            drop(m);
             *cur_list.lock() = list_json(&rv.to_string(), it);
             prim_tx.send(expired()).expect("rel");
         };
@@ -2765,8 +2802,9 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             let mut base = p_of("pm", 0, n, "hot");
             base.push(make_cr("tenant-a", "shop-keep", "k1", "ks1"));
             base.push(make_cr("tenant-a", "shop-rep", "r1", "hot"));
+            let g0 = prim_state_tx.borrow().0;
             rel(rv, base.clone());
-            wait_ev("prim").await;
+            wait_prim(&rv.to_string(), g0).await;
             dr(&mut rec_rx, "pm", 0, n, true).await;
             wait_a((1, 1)).await;
             yield_n(32).await;
@@ -2774,8 +2812,9 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             tokio::time::advance(Duration::from_millis(1100)).await;
             dr(&mut rec_rx, "", 0, 0, true).await;
             let sc = counts(&starts);
+            let g1 = prim_state_tx.borrow().0;
             rel(rv + 1, base);
-            wait_ev("prim").await;
+            wait_prim(&(rv + 1).to_string(), g1).await;
             tokio::time::advance(Duration::from_millis(1000)).await;
             assert!(rec_rx.try_recv().is_err() && counts(&starts) == sc);
             tokio::time::advance(Duration::from_millis(1200)).await;
@@ -2784,6 +2823,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             ov.extend(p_of("qm", n / 2, n, "hot"));
             ov.push(make_cr("tenant-a", "shop-keep", "k1", "ks2"));
             ov.push(make_cr("tenant-a", "shop-rep", "r2", "hot"));
+            let g2 = prim_state_tx.borrow().0;
             if n == 10_000 {
                 hold_next.store(1, Ordering::SeqCst);
                 pg(rv + 2, p_of("pm", 0, 1, "hot"));
@@ -2795,7 +2835,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             } else {
                 rel(rv + 2, ov);
             }
-            wait_ev("prim").await;
+            wait_prim(&(rv + 2).to_string(), g2).await;
             dr(&mut rec_rx, "qm", n / 2, n, true).await;
             sec_ev("MODIFIED", "ks1", "91", false);
             tokio::time::advance(Duration::from_millis(100)).await;
@@ -2804,13 +2844,14 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             assert_eq!(next(&mut rec_rx, 500, "new").await, kp);
             tokio::time::advance(Duration::from_millis(1100)).await;
             assert!(next(&mut rec_rx, 500, "r2").await == rp && rec_rx.try_recv().is_err());
+            let g3 = prim_state_tx.borrow().0;
             err_next.store(1, Ordering::SeqCst);
             let bad = make_cr("tenant-bad", "rogue", "bx", "hot");
             let rep = make_cr("tenant-a", "shop-rep", "r3", "hot");
             pg(rv + 3, vec![bad, rep]);
             prim_tx.send(expired()).expect("err");
             wait_ev("p2-err").await;
-            wait_ev("prim").await;
+            wait_prim(&(rv + 2).to_string(), g3).await;
             let mut sr = std::iter::from_fn(|| rec_rx.try_recv().ok()).any(|p| p == rp);
             sec_ev("MODIFIED", "ks2", "93", false);
             while next(&mut rec_rx, 500, "post-err").await != kp {
@@ -2819,9 +2860,34 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             assert!(sr || next(&mut rec_rx, 2500, "r2+2s").await == rp);
             let t = tokio::time::timeout(r_ms(1500), rec_rx.recv()).await;
             assert!(t.is_err() && !starts.lock().keys().any(|p| p.contains("tenant-bad")));
+            // Force r2's pre-commit retry before rv+4 commits, then verify only dm-* starts post-commit.
+            let (g_pre, pre_len) = (prim_state_tx.borrow().0, rec_log.lock().len());
+            let (old_rv, dm_rv) = ((rv + 2).to_string(), (rv + 4).to_string());
+            hold_next.store(1, Ordering::SeqCst);
+            pg(rv + 4, p_of("dm", 0, 1, "ds"));
             rel(rv + 4, p_of("dm", 0, n, "ds"));
-            wait_ev("prim").await;
+            wait_ev("p2-hold").await;
+            assert_eq!(next(&mut rec_rx, 6500, "pre-commit r2").await, rp);
+            assert_eq!(
+                rec_log.lock()[pre_len..],
+                [(rp.clone(), "r2".into(), g_pre, old_rv)],
+                "{kind} pre-commit r2 marker"
+            );
+            let rel_idx = rec_log.lock().len();
+            p2_gate.notify_one();
+            let commit_gen = wait_prim(&dm_rv, g_pre).await;
             dr(&mut rec_rx, "dm", 0, n, false).await;
+            tokio::time::advance(Duration::from_millis(8500)).await;
+            assert!(rec_rx.try_recv().is_err(), "{kind} stale post-commit start");
+            let dm_pfx = format!("{cr_prefix}dm-");
+            assert!(
+                rec_log.lock()[rel_idx..].iter().all(|(p, u, g, r)| {
+                    p.starts_with(&dm_pfx)
+                        && u.starts_with("dm")
+                        && (*g < commit_gen || r == &dm_rv)
+                }),
+                "{kind} post-commit start log"
+            );
             sec_ev("MODIFIED", "ks2", "94", false);
             sec_ev("MODIFIED", "hot", "95", false);
             yield_n(64).await;
@@ -2830,8 +2896,9 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             tokio::time::advance(Duration::from_millis(50)).await;
             assert!(rec_rx.try_recv().is_err() && counts(&starts) == si);
         }
+        let g99 = prim_state_tx.borrow().0;
         rel(99, vec![]);
-        wait_ev("prim").await;
+        wait_prim("99", g99).await;
         wait_a((0, 0)).await;
         // Queued cancellation after same-name recreation leaves no active watches or stale starts.
         send_cr("ADDED", "shop-q", "uq1", "source", None);
