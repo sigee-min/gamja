@@ -519,33 +519,27 @@ pub struct StackEndpoints {
 /// Derive the printed User Console URL, Admin Console URL, S3 endpoint, and admin password path
 /// from `.env` (never reading or exposing the secret password content).
 pub fn derive_endpoints(env_file: &EnvFile, admin_password_file: &Path) -> StackEndpoints {
-    let get = |key: &str, default: &str| {
-        env_file
-            .get(key)
+    let resolved = env_file.resolve_all().unwrap_or_default();
+    let get = |k: &str| {
+        resolved
+            .get(k)
+            .map(String::as_str)
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| default.to_owned())
     };
-    let public_host = get("GAMJA_PUBLIC_HOST", "localhost");
-    let https_port = get("GAMJA_HTTPS_PORT", "443");
-    let configured_public_origin = env_file
-        .get("GAMJA_PUBLIC_ORIGIN")
-        .filter(|v| !v.is_empty());
-
-    let s3_endpoint = match configured_public_origin {
-        Some(origin) if https_port == "443" || origin_has_explicit_port(&origin) => {
+    let https_port = get("GAMJA_HTTPS_PORT").unwrap_or("443");
+    let s3_endpoint = match get("GAMJA_PUBLIC_ORIGIN") {
+        Some(origin) if https_port == "443" || origin_has_explicit_port(origin) => {
             origin.trim_end_matches('/').to_owned()
         }
-        _ => format_https_origin(&public_host, &https_port),
+        _ => format_https_origin(get("GAMJA_PUBLIC_HOST").unwrap_or("localhost"), https_port),
     };
-
-    let admin_host = get("GAMJA_ADMIN_HOST", "admin.localhost");
-    let admin_port = get(model::env::EDGE_CONTROL_HTTPS_PORT, "8445");
-    let admin_origin = env_file
-        .get("GAMJA_ADMIN_ORIGIN")
-        .filter(|v| !v.is_empty())
-        .map(|v| v.trim_end_matches('/').to_owned())
-        .unwrap_or_else(|| format_https_origin(&admin_host, &admin_port));
-
+    let admin_origin = match get("GAMJA_ADMIN_ORIGIN") {
+        Some(origin) => origin.trim_end_matches('/').to_owned(),
+        None => format_https_origin(
+            get("GAMJA_ADMIN_HOST").unwrap_or("admin.localhost"),
+            get(model::env::EDGE_CONTROL_HTTPS_PORT).unwrap_or("8445"),
+        ),
+    };
     StackEndpoints {
         user_console_url: format!("{s3_endpoint}/console/"),
         admin_console_url: format!("{admin_origin}/console/"),
@@ -569,4 +563,36 @@ fn origin_has_explicit_port(origin: &str) -> bool {
         .or_else(|| origin.strip_prefix("http://"))
         .unwrap_or(origin);
     rest.split('/').next().unwrap_or("").contains(':')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dotenv_and_endpoints_contract() {
+        let mut ef = EnvFile::parse("# c\nA=1\nexport A : \"${A:-x}:${M-y}\" # q\nB='z#1'\n");
+        let r = ef.resolve_all().unwrap();
+        assert_eq!((r["A"].as_str(), r["B"].as_str()), ("1:y", "z#1"));
+        assert!(ef.set("A", "2") && !ef.set("A", "2") && ef.set("C", "3"));
+        assert_eq!(ef.render(), "# c\nA=1\nA=2\nB='z#1'\nC=3\n");
+        let err = |s| EnvFile::parse(s).resolve_all().unwrap_err().to_string();
+        assert!(err("A=1\n =x").ends_with("line 2: empty variable name"));
+        for bad in ["A='u", "A=\"u", "A='x' y", "A=\"x\\", "A=$(x)", "A=`x`"] {
+            assert!(err(bad).contains("line 1:"));
+        }
+        let d = ("https://localhost", "https://admin.localhost:8445");
+        let a = "GAMJA_PUBLIC_HOST=[::1]\nGAMJA_HTTPS_PORT=8443\nGAMJA_PUBLIC_ORIGIN=https://o/\nGAMJA_ADMIN_ORIGIN=https://a///";
+        let b = "GAMJA_HTTPS_PORT=8443\nGAMJA_PUBLIC_ORIGIN=https://o:9/\nGAMJA_ADMIN_HOST=[::1]\nGAMJA_EDGE_CONTROL_HTTPS_PORT=443";
+        for (raw, s3, adm) in [
+            ("BAD='u", d.0, d.1),
+            ("GAMJA_PUBLIC_HOST=\nGAMJA_ADMIN_ORIGIN=", d.0, d.1),
+            (a, "https://[::1]:8443", "https://a"),
+            (b, "https://o:9", "https://[::1]"),
+        ] {
+            let ep = derive_endpoints(&EnvFile::parse(raw), Path::new("/p"));
+            assert_eq!(ep.s3_endpoint, s3);
+            assert_eq!(ep.user_console_url, format!("{s3}/console/"));
+            assert_eq!(ep.admin_console_url, format!("{adm}/console/"));
+        }
+    }
 }
