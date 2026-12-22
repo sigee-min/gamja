@@ -922,71 +922,167 @@ roles:
     drop(agent);
 
     // 2. Shield, Hook & StorageProfile test strictly over Controller :7443 mTLS.
+    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::SeqCst};
     let prof = r#"{"profile_id":"cold1","revision":1,"disk_class":"hdd","required_tags":{},"strict_tier":true,"tier_role":"cold","protection":{"kind":"replicated","factor":1,"write_quorum":1},"rf1_risk_ack":{"acknowledged":true,"accepted_by":"ops","accepted_at_ms":1},"min_distinct_nodes":null,"updated_at_ms":1}"#;
-    let mut upserts = 0usize;
-    let (ctrl_addr, ctrl_srv) = mock_mtls_http(
-        9,
-        ctrl_cert,
-        ctrl_key,
-        pki.ca_pem.clone(),
-        move |req, body| {
-            let reply = if req.contains("POST /v1/ctrl/ops/shield/status") {
-                r#"{"policy_revision":37,"policy":{"enabled":true,"compression_ratio_floor":0.96,"min_burst_ops":32,"min_burst_bytes":1048576,"window_secs":30,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":86400,"exempt_principals":["svc:backup"],"exempt_buckets":["cold-archive"]},"active_worm_locks":[],"quarantined_principals":[],"suspected_alerts_total":2}"#.into()
-            } else if req.contains("POST /v1/ctrl/ops/shield/policy") {
-                let update: contracts::security_shield::ShieldPolicyUpdate =
-                    serde_json::from_str(body).unwrap();
-                assert_eq!(update.expected_policy_revision, 37);
-                json!({"policy_revision": 39, "policy": update.policy}).to_string()
-            } else if req.contains("POST /v1/ctrl/ops/shield/quarantine") {
-                r#"{"principal_id":"user:mallory","reason":"remote","incident_id":"inc-1","quarantined_at_ms":1700000000000,"quarantined_by":"gamja-cli"}"#.into()
-            } else if req.contains("POST /v1/ctrl/ops/shield/unquarantine") {
-                r#"{"unquarantined":true,"principal":{"principal_id":"user:mallory","reason":"remote","incident_id":"inc-1","quarantined_at_ms":1700000000000,"quarantined_by":"gamja-cli"}}"#.into()
-            } else if req.contains("POST /v1/ctrl/hooks/test") {
-                r#"{"delivery_id":"del-1","hook_id":"hook-1","event_id":"evt-test","event_type":"io.gamja.hook.test","status":"delivered","attempt":1,"http_status":200,"error":null,"updated_at_ms":1700000000000}"#.into()
-            } else if req.contains("/storage-profiles/") {
-                assert!(!req.contains("/upsert") || upserts == 0);
-                upserts += usize::from(req.contains("/upsert"));
-                if req.contains("/list") {
-                    format!("[{prof}]")
-                } else {
-                    prof.into()
-                }
-            } else {
-                panic!("unexpected controller mTLS request: {req}");
-            };
-            ("application/json", reply)
-        },
+    let lock_json = r#"{"lock_id":"lock-1","scope":"bucket:ml","snapshot_id":"snap-1","base_generation":4,"principal_id":"user:mallory","reason":"seal","retain_until_ms":1700086400000,"sealed_at_ms":1700000000000,"sealed_by":"gamja-cli"}"#;
+    let (seen, code, upserts) = (
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(AtomicU16::new(200)),
+        Arc::new(AtomicUsize::new(0)),
     );
+    let (seen_h, code_h, up_h) = (Arc::clone(&seen), Arc::clone(&code), Arc::clone(&upserts));
+    let handler: Arc<transport::ControllerHandler> = Arc::new(move |req| {
+        let (seen_h, code_h, up_h) = (Arc::clone(&seen_h), Arc::clone(&code_h), Arc::clone(&up_h));
+        Box::pin(async move {
+            let body = String::from_utf8_lossy(&req.body).into_owned();
+            if let Some(op) = req.path.strip_prefix("/v1/ctrl/ops/shield/") {
+                seen_h.lock().push((op.to_owned(), body.clone()));
+            }
+            let (st, reply) = match req.path.as_str() {
+                "/v1/ctrl/ops/shield/status" => (200, format!(r#"{{"policy_revision":37,"policy":{{"enabled":true,"compression_ratio_floor":0.96,"min_burst_ops":32,"min_burst_bytes":1048576,"window_secs":30,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":86400,"exempt_principals":["svc:backup"],"exempt_buckets":["cold-archive"]}},"active_worm_locks":[{lock_json}],"quarantined_principals":[],"suspected_alerts_total":2}}"#)),
+                "/v1/ctrl/ops/shield/policy" => {
+                    let st = code_h.swap(200, SeqCst);
+                    let u: contracts::security_shield::ShieldPolicyUpdate = serde_json::from_str(&body).unwrap();
+                    assert_eq!(u.expected_policy_revision, 37);
+                    (st, if st == 200 { json!({"policy_revision": 39, "policy": u.policy}) } else { json!({"error": st}) }.to_string())
+                }
+                "/v1/ctrl/ops/shield/quarantine" => (200, r#"{"principal_id":"user:mallory","reason":"remote","incident_id":"inc-1","quarantined_at_ms":1700000000000,"quarantined_by":"gamja-cli"}"#.into()),
+                "/v1/ctrl/ops/shield/unquarantine" => (200, r#"{"unquarantined":true,"principal":{"principal_id":"user:mallory","reason":"remote","incident_id":"inc-1","quarantined_at_ms":1700000000000,"quarantined_by":"gamja-cli"}}"#.into()),
+                "/v1/ctrl/ops/shield/worm/seal" => (200, lock_json.into()),
+                "/v1/ctrl/ops/shield/worm/restore" => (200, format!(r#"{{"restored":true,"lock":{lock_json},"target_scope":"bucket:ml","target_generation":4,"restored_at_ms":1700000000001}}"#)),
+                "/v1/ctrl/hooks/test" => (200, r#"{"delivery_id":"del-1","hook_id":"hook-1","event_id":"evt-test","event_type":"io.gamja.hook.test","status":"delivered","attempt":1,"http_status":200,"error":null,"updated_at_ms":1700000000000}"#.into()),
+                p if p.starts_with("/v1/ctrl/ops/storage-profiles/") => {
+                    assert!(!p.ends_with("/upsert") || up_h.fetch_add(1, SeqCst) == 0);
+                    (200, if p.ends_with("/list") { format!("[{prof}]") } else { prof.into() })
+                }
+                other => panic!("unexpected controller mTLS request: {other}"),
+            };
+            transport::ControllerHttpResponse::json(st, reply.into_bytes())
+        })
+    });
+    let ctrl_srv = transport::start_controller_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        MultiplexServices::default().with_controller_api(handler),
+        &ctrl_cert,
+        &ctrl_key,
+        &pki.ca_pem,
+    )
+    .unwrap();
     let cflags = format!(
-        "--controller https://{ctrl_addr} --pki-dir {}",
+        "--controller https://{} --pki-dir {}",
+        ctrl_srv.address(),
         pki_dir.display()
     );
+    let take_ops = |want: &[&str]| -> Vec<String> {
+        let got = std::mem::take(&mut *seen.lock());
+        assert_eq!(
+            got.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            want
+        );
+        got.into_iter().map(|(_, b)| b).collect()
+    };
+    for bad in [
+        "unknown",
+        "status --bad",
+        "policy --enabled bogus",
+        "policy --min-ops nope",
+        "worm-seal",
+        "worm-restore",
+    ] {
+        cli_err(&format!("shield {bad} {cflags}"));
+    }
+    assert!(
+        !Command::new(env!("CARGO_BIN_EXE_gamja"))
+            .args(["shield", "status", "--json"])
+            .env("GAMJA_CONSOLE", "http://127.0.0.1:8080")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    take_ops(&[]);
     assert_eq!(
         clij(&format!("shield status {cflags} --json"), None)["suspected_alerts_total"],
         json!(2)
     );
+    assert!(cli(&format!("shield status {cflags}"), None).contains("[active_worm_locks]"));
+    take_ops(&["status", "status"]);
     assert_eq!(
-        clij(
-            &format!(
-                "shield policy --exempt-principals svc:backup,svc:etl --add-exempt-bucket staging-tmp {cflags} --json"
-            ),
-            None
-        )["exempt_buckets"],
-        json!(["cold-archive", "staging-tmp"])
+        clij(&format!("shield policy {cflags} --json"), None)["exempt_principals"],
+        json!(["svc:backup"])
+    );
+    take_ops(&["status"]);
+    assert!(
+        cli_err(&format!("shield policy --ratio-floor 2.0 {cflags}"))
+            .contains("compression_ratio_floor")
+    );
+    take_ops(&["status"]);
+    let patched = clij(
+        &format!(
+            "shield policy --remove-exempt-principal svc:etl --add-exempt-principal svc:etl --add-exempt-principal svc:ops --exempt-principals svc:backup,svc:etl --add-exempt-bucket staging-tmp --enabled false --auto-worm false --auto-quarantine false {cflags} --json"
+        ),
+        None,
     );
     assert_eq!(
-        clij(
-            &format!("shield quarantine --principal user:mallory --reason remote {cflags} --json"),
-            None
-        )["principal_id"],
-        json!("user:mallory")
+        [
+            "exempt_principals",
+            "exempt_buckets",
+            "enabled",
+            "auto_worm_freeze",
+            "auto_quarantine_principal"
+        ]
+        .map(|k| &patched[k]),
+        [
+            &json!(["svc:backup", "svc:ops"]),
+            &json!(["cold-archive", "staging-tmp"]),
+            &json!(false),
+            &json!(false),
+            &json!(false)
+        ]
+    );
+    take_ops(&["status", "policy"]);
+    for st in [403u16, 409u16] {
+        code.store(st, SeqCst);
+        cli_err(&format!("shield policy --enabled false {cflags}"));
+        take_ops(&["status", "policy"]);
+    }
+    let chk = |c: &str, k: &str, w: Value, op: &str| {
+        assert_eq!(clij(&format!("shield {c} {cflags} --json"), None)[k], w);
+        take_ops(&[op]).pop().unwrap()
+    };
+    chk(
+        "worm-list",
+        "active_worm_locks",
+        json!([serde_json::from_str::<Value>(lock_json).unwrap()]),
+        "status",
+    );
+    chk(
+        "quarantine --principal user:mallory --reason remote",
+        "principal_id",
+        json!("user:mallory"),
+        "quarantine",
+    );
+    chk(
+        "unquarantine user:mallory",
+        "unquarantined",
+        json!(true),
+        "unquarantine",
+    );
+    chk(
+        "worm-seal --lock-id lock-1 --scope bucket:ml --snapshot-id snap-1 --generation 4 --retain-secs 86400 --reason seal",
+        "lock_id",
+        json!("lock-1"),
+        "worm/seal",
+    );
+    let rb = chk(
+        "worm-restore lock-1 --scope bucket:ml --generation 4 --reason recover",
+        "restored",
+        json!(true),
+        "worm/restore",
     );
     assert_eq!(
-        clij(
-            &format!("shield unquarantine user:mallory {cflags} --json"),
-            None
-        )["unquarantined"],
-        json!(true)
+        serde_json::from_str::<Value>(&rb).unwrap(),
+        json!({"lock_id":"lock-1","target_scope":"bucket:ml","target_generation":4,"reason":"recover"})
     );
     assert_eq!(
         clij(&format!("--output json hook test hook-1 {cflags}"), None)["status"],
@@ -999,7 +1095,7 @@ roles:
     let vp = sp(&format!("{rf} --accepted-by ops"));
     assert!(lp[0]["rf1_warning"].is_string() && lp[0] == gp && gp == vp);
     assert_eq!(vp["durability_at_ack_node_losses"], 0);
-    ctrl_srv.join().unwrap();
+    ctrl_srv.shutdown().unwrap();
 }
 
 #[test]
