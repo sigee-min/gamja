@@ -842,7 +842,7 @@ fn cli_branch_mount_rag_authz_shield_and_hook_pure_mtls_and_console_purge() {
     assert_eq!(
         clij(
             &format!(
-                "rag create --id remote-rag --bucket bucket-a --table t_rag --prefix kb/ {aflags} --json"
+                "rag create --id remote-rag --bucket bucket-a --table tbl_rag --prefix kb/ {aflags} --json"
             ),
             None
         )
@@ -863,6 +863,105 @@ fn cli_branch_mount_rag_authz_shield_and_hook_pure_mtls_and_console_purge() {
         clij(&format!("rag delete remote-rag {aflags} --json"), None)["deleted"],
         json!(true)
     );
+    // Typed Auto-RAG CLI contract rows over a recording mTLS mock.
+    {
+        use contracts::auto_rag::rpc::{AutoRagRpcReq as Req, AutoRagRpcResp as Resp};
+        fn j<T: serde::de::DeserializeOwned>(v: Value) -> T {
+            serde_json::from_value(v).unwrap()
+        }
+        struct MockRag(Arc<Mutex<Vec<Req>>>, Arc<Mutex<u8>>);
+        impl transport::AutoRagRpcHandler for MockRag {
+            fn handle(&self, req: Req) -> model::Result<Resp> {
+                self.0.lock().push(req.clone());
+                let m = *self.1.lock();
+                if m == 2 {
+                    return Ok(Resp::Drained(0));
+                }
+                let pol = |id: &str, b: &str| {
+                    j::<contracts::auto_rag::CreateAutoRagPolicyReq>(
+                        json!({"policy_id":id,"source_bucket":b,"target_table":"tbl"}),
+                    )
+                    .into_policy(1)
+                    .unwrap()
+                };
+                let bs = |b: String, en: bool| {
+                    Resp::BucketAutoIndexStatus(j(
+                        json!({"bucket":b,"policy_id":"bucket.a","enabled":en,"target_table":"tbl","max_object_bytes":0,"state":"ready","indexed":0,"pending":0,"failed":0,"generation":1,"provider_fingerprint":""}),
+                    ))
+                };
+                Ok(match req {
+                    Req::UpsertPolicy(_)
+                    | Req::DeletePolicy { .. }
+                    | Req::DeleteBucketAutoIndex { .. } => Resp::Unit,
+                    Req::ListPolicies => {
+                        Resp::Policies(vec![pol("p1", "bucket-a"), pol("p2", "bucket-b")])
+                    }
+                    Req::GetStatus { .. } if m == 1 => Resp::Status(None),
+                    Req::GetStatus { policy_id } => Resp::Status(Some(j(
+                        json!({"policy":pol(&policy_id,"bucket-a"),"stats":{"policy_id":policy_id,"indexed_objects":0,"indexed_chunks":0,"skipped_unchanged_chunks":0,"deleted_objects":0,"failed_events":0,"dlq_count":0,"last_sync_ms":0,"last_error":null}}),
+                    ))),
+                    Req::PutBucketAutoIndex(r) => bs(r.bucket, r.enabled),
+                    Req::GetBucketAutoIndex { bucket } => bs(bucket, true),
+                    Req::ReconcileBucketAutoIndex { bucket } => Resp::ReconcileBucketAutoIndex(j(
+                        json!({"bucket":bucket,"policy_id":"bucket.a","generation":0,"enqueued_missing_or_stale":0,"deleted_orphans":0,"reconciled_at_ms":0}),
+                    )),
+                    r => panic!("unexpected {r:?}"),
+                })
+            }
+        }
+        let (log, mode) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(0u8)));
+        let ext = transport::AutoRagRpcExtension::new(Arc::new(MockRag(log.clone(), mode.clone())));
+        let svc = MultiplexServices::default().with_extension(&ext).unwrap();
+        let addr = ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        let mock = start_multiplex_tls(addr, svc, &agent_cert, &agent_key, &pki.ca_pem).unwrap();
+        let mf = format!("--agent {} --tls-dir {}", mock.address(), pki_dir.display());
+        let ok = |c: &str| clij(&format!("{c} {mf} --json"), None);
+        assert!(
+            cli(
+                &format!("--output table rag bucket status bucket-a {mf}"),
+                None
+            )
+            .contains("FIELD")
+        );
+        for row in "--output table rag --json bucket --json status bucket-a|/bucket|bucket-a;rag list --bucket bucket-a|/policies/0/policy/policy_id|p1;rag status --id p1|/policy/policy_id|p1;rag delete --id p1|/deleted|true;rag bucket enable bucket-a --table tbl --provider-id off --include-prefix docs/ --include-suffix .md --max-object-bytes 4096 --no-bm25|/enabled|true;rag bucket disable bucket-a|/enabled|false;rag bucket reconcile bucket-a|/bucket|bucket-a;rag bucket delete --bucket bucket-a|/deleted|true".split(';') {
+            let mut it = row.split('|');
+            let (c, ptr, want) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+            assert_eq!(ok(c).pointer(ptr), Some(&serde_json::from_str::<Value>(want).unwrap_or_else(|_| json!(want))), "{c}");
+        }
+        let g = log.lock();
+        assert_eq!(g.len(), 10);
+        assert!(
+            matches!(&g[6], Req::PutBucketAutoIndex(r) if r.enabled && r.provider_id.as_deref() == Some("off") && r.sparse_bm25 == Some(false) && r.include_prefixes.as_deref() == Some(&["docs/".into()][..]) && r.include_suffixes.as_deref() == Some(&[".md".into()][..]) && r.max_object_bytes == Some(4096))
+        );
+        assert!(
+            matches!(&g[7], Req::PutBucketAutoIndex(r) if !r.enabled && r.target_table.is_none() && r.provider_id.is_none() && r.include_prefixes.is_none())
+        );
+        drop(g);
+        *mode.lock() = 1;
+        assert_eq!(
+            ok("rag create --id p3 --bucket bucket-a --table tbl")["policy"]["policy_id"],
+            json!("p3")
+        );
+        assert_eq!(ok("rag list")["policies"].as_array().unwrap().len(), 2);
+        cli_err(&format!("rag status p1 {mf}"));
+        *mode.lock() = 2;
+        for b in "status p1|delete p1|list|create --id p1 --bucket bucket-a --table tbl|bucket enable bucket-a|bucket disable bucket-a|bucket status bucket-a|bucket reconcile bucket-a|bucket delete bucket-a".split('|') { cli_err(&format!("rag {b} {mf}")); }
+        for b in "status|delete|bucket|bucket status|bucket enable|list --bucket|status bad/id|bucket status BAD_BKT|provider get bad/id|provider create --spec not-json|create --id p --bucket b|status p1|provider list|create --id p --bucket b --table tbl --provider-id off".split('|') { cli_err(&format!("rag {b}")); }
+        let envs = [
+            ("GAMJA_CONSOLE_URL", "http://127.0.0.1:8080"),
+            ("GAMJA_CONSOLE_SESSION", "s"),
+            ("GAMJA_CONSOLE_CSRF", "c"),
+        ];
+        assert!(
+            !Command::new(env!("CARGO_BIN_EXE_gamja"))
+                .args(["rag", "provider", "list"])
+                .envs(envs)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
 
     // Authz apply & explain over :7000 mTLS PlatformTableClient (AuthzStore + Authorizer)
     let manifest_path = dir.path().join("authz.yaml");
