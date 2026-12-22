@@ -555,6 +555,54 @@ fn deterministic_index_and_retrieval() {
             "{bad}"
         );
     }
+    let mut mp = pol.clone();
+    (mp.policy_id, mp.chunk_tokens, mp.chunk_overlap) = ("mw".into(), 16, 4);
+    assert_eq!(
+        run(&no_e, &mp, "bin", true, &[b"\0bin".into()], None)
+            .unwrap()
+            .indexed_chunks,
+        0
+    );
+    let ms: [Vec<u8>; 3] = [
+        b"".into(),
+        format!("# 안녕 🚀\n\n{}", "a b c d ".repeat(15)).into(),
+        format!("{}\n", "a b c d ".repeat(4)).into(),
+    ];
+    let want: Vec<_> = ms[1..]
+        .iter()
+        .flat_map(|s| chunk_text(std::str::from_utf8(s).unwrap(), F::PlainText, 16, 4))
+        .collect();
+    let (mut uniq, mut seen) = (Vec::new(), std::collections::HashSet::new());
+    for c in &want {
+        if seen.insert(c.text.as_str()) {
+            uniq.push(c.text.clone());
+        }
+    }
+    ce.2.lock().clear();
+    ce.1.store(0, Ordering::SeqCst);
+    let mo = run(&ix, &mp, "mw", true, &ms, None).unwrap();
+    let mpk = object_partition_key("docs", "mw");
+    assert!(uniq.len() + 2 < want.len());
+    assert_eq!(
+        (mo.indexed_chunks, std::mem::take(&mut *ce.2.lock())),
+        (want.len() as u64, uniq)
+    );
+    for (i, c) in want.iter().enumerate() {
+        assert_eq!(get(&mpk, i).unwrap()["body"], S(c.text.clone()));
+    }
+    let last = want.len() - 1;
+    let dup_i = want[..last]
+        .iter()
+        .position(|c| c.text == want[last].text)
+        .unwrap();
+    let (da, db) = (get(&mpk, dup_i).unwrap(), get(&mpk, last).unwrap());
+    assert!(da["body"] == db["body"] && da["chunk_hash"] == db["chunk_hash"]);
+    assert!(da["emb"] == db["emb"] && da["source_chunk_hash"] != db["source_chunk_hash"]);
+    let mr = run(&no_e, &mp, "mw", true, &ms, Some(&mo.record)).unwrap();
+    assert_eq!(
+        (mr.indexed_chunks, mr.skipped_unchanged_chunks),
+        (0, want.len() as u64)
+    );
 }
 
 #[test]

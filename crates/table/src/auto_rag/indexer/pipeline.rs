@@ -290,8 +290,19 @@ struct BodyEntry {
     cached_emb: OnceCell<Rc<Vec<f32>>>,
 }
 
+/// Allows probing `HashMap<BodyKey, usize>` with `&str` while sharing `Rc<String>` with
+/// `PlannedChunk::text` (`Rc<String>` does not implement `Borrow<str>`).
+#[derive(PartialEq, Eq, Hash)]
+struct BodyKey(Rc<String>);
+
+impl std::borrow::Borrow<str> for BodyKey {
+    fn borrow(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
 struct BodyIndex {
-    by_text: HashMap<Rc<String>, usize>,
+    by_text: HashMap<BodyKey, usize>,
     entries: Vec<BodyEntry>,
     occurrence_ids: Vec<usize>,
 }
@@ -313,52 +324,52 @@ fn plan_chunks<'src>(
             continue;
         };
         let src_hash = src.blake3_hex.as_str();
-        let chunks = chunker::chunk_text(
+        chunker::for_each_chunk(
             text,
             format,
             req.policy.chunk_tokens,
             req.policy.chunk_overlap,
+            |_, slice, _, _| {
+                if body_index.entries.is_empty() {
+                    let cap = source_chunks.len();
+                    planned.reserve(cap);
+                    body_index.occurrence_ids.reserve(cap);
+                }
+                let (id, text, chunk_hash) = match body_index.by_text.get(slice) {
+                    Some(&id) => {
+                        let entry = &body_index.entries[id];
+                        (id, Rc::clone(&entry.text), Rc::clone(&entry.chunk_hash))
+                    }
+                    None => {
+                        let text = Rc::new(slice.to_owned());
+                        // Bind dense rows to the same derivation even if a direct caller
+                        // retries with an in-memory record from before a partial write.
+                        let chunk_hash = Rc::new(match dense {
+                            Some(proof) => blake3::keyed_hash(proof.as_bytes(), text.as_bytes())
+                                .to_hex()
+                                .to_string(),
+                            None => diff::blake3_hex(text.as_bytes()),
+                        });
+                        let id = body_index.entries.len();
+                        body_index.by_text.insert(BodyKey(Rc::clone(&text)), id);
+                        body_index.entries.push(BodyEntry {
+                            text: Rc::clone(&text),
+                            chunk_hash: Rc::clone(&chunk_hash),
+                            cache: CacheState::Miss,
+                            cached_emb: OnceCell::new(),
+                        });
+                        (id, text, chunk_hash)
+                    }
+                };
+                body_index.occurrence_ids.push(id);
+                planned.push(PlannedChunk {
+                    text,
+                    chunk_hash,
+                    source_chunk_hash: src_hash,
+                    cached_emb: None,
+                });
+            },
         );
-        if body_index.entries.is_empty() && !chunks.is_empty() {
-            let cap = source_chunks.len();
-            planned.reserve(cap);
-            body_index.occurrence_ids.reserve(cap);
-        }
-        for tc in chunks {
-            let (id, text, chunk_hash) = match body_index.by_text.get(&tc.text) {
-                Some(&id) => {
-                    let entry = &body_index.entries[id];
-                    (id, Rc::clone(&entry.text), Rc::clone(&entry.chunk_hash))
-                }
-                None => {
-                    let text = Rc::new(tc.text);
-                    // Bind dense rows to the same derivation even if a direct caller
-                    // retries with an in-memory record from before a partial write.
-                    let chunk_hash = Rc::new(match dense {
-                        Some(proof) => blake3::keyed_hash(proof.as_bytes(), text.as_bytes())
-                            .to_hex()
-                            .to_string(),
-                        None => diff::blake3_hex(text.as_bytes()),
-                    });
-                    let id = body_index.entries.len();
-                    body_index.by_text.insert(Rc::clone(&text), id);
-                    body_index.entries.push(BodyEntry {
-                        text: Rc::clone(&text),
-                        chunk_hash: Rc::clone(&chunk_hash),
-                        cache: CacheState::Miss,
-                        cached_emb: OnceCell::new(),
-                    });
-                    (id, text, chunk_hash)
-                }
-            };
-            body_index.occurrence_ids.push(id);
-            planned.push(PlannedChunk {
-                text,
-                chunk_hash,
-                source_chunk_hash: src_hash,
-                cached_emb: None,
-            });
-        }
     }
     (planned, body_index)
 }
@@ -631,11 +642,11 @@ fn index_existing_item(
     let matched_body = req
         .prev_record
         .and_then(|_| match item.get(&attrs.body_attr) {
-            Some(AttributeValue::S(body)) => {
-                body_index.by_text.get(body).copied().filter(|&id| {
-                    verify_chunk_hash(&item, attrs, &body_index.entries[id].chunk_hash)
-                })
-            }
+            Some(AttributeValue::S(body)) => body_index
+                .by_text
+                .get(body.as_str())
+                .copied()
+                .filter(|&id| verify_chunk_hash(&item, attrs, &body_index.entries[id].chunk_hash)),
             _ => None,
         });
     let existing = ExistingItem::new(item, &attrs.body_attr, vec_attr_dim);

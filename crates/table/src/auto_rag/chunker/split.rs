@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 //! Canonical token-unit iterator, window flushing, and budget-aware overlap retention.
 
-use super::TextChunk;
 use std::str::CharIndices;
 use vector::sparse::is_cjk;
 
@@ -83,7 +82,13 @@ pub(super) fn token_units(text: &str, base_offset: usize) -> TokenUnits<'_> {
     TokenUnits::new(text, base_offset)
 }
 
-pub(super) fn flush_unit_window(text: &str, units: &[TokenUnit], out: &mut Vec<TextChunk>) {
+pub(super) fn flush_unit_window<'a>(
+    text: &'a str,
+    units: &[TokenUnit],
+    last_range: &mut Option<(usize, usize)>,
+    next_index: &mut usize,
+    on_chunk: &mut impl FnMut(usize, &'a str, usize, usize),
+) {
     let (Some(first), Some(last)) = (units.first(), units.last()) else {
         return;
     };
@@ -95,18 +100,13 @@ pub(super) fn flush_unit_window(text: &str, units: &[TokenUnit], out: &mut Vec<T
     }
     let byte_start = first.start + (window.len() - left_trimmed.len());
     let byte_end = byte_start + slice.len();
-    if let Some(prev) = out.last()
-        && prev.byte_start == byte_start
-        && prev.byte_end == byte_end
-    {
+    if *last_range == Some((byte_start, byte_end)) {
         return;
     }
-    out.push(TextChunk {
-        index: out.len(),
-        text: slice.to_owned(),
-        byte_start,
-        byte_end,
-    });
+    let index = *next_index;
+    *last_range = Some((byte_start, byte_end));
+    *next_index += 1;
+    on_chunk(index, slice, byte_start, byte_end);
 }
 
 /// Retain trailing units from a flushed window in place without exceeding either `overlap`
