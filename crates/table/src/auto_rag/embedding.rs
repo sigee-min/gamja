@@ -3,7 +3,70 @@
 use super::{Embedder, approx_token_count};
 use contracts::embedding::{DeterministicVersion, EmbeddingProviderKind, EmbeddingProviderSpec};
 use model::{Error, Result};
-use unicode_normalization::UnicodeNormalization;
+use std::borrow::Cow;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfkc_quick};
+
+struct Scratch {
+    bins: Vec<i64>,
+    nfkc: String,
+    lower: String,
+}
+
+impl Scratch {
+    fn new(dims: usize) -> Self {
+        Self {
+            bins: vec![0i64; dims],
+            nfkc: String::new(),
+            lower: String::new(),
+        }
+    }
+}
+
+fn needs_lowercase(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_uppercase();
+    }
+    let mut l = c.to_lowercase();
+    l.next() != Some(c) || l.next().is_some()
+}
+
+/// Exact equivalent of `input.nfkc().collect::<String>().to_lowercase()`, reusing scratch buffers
+/// when normalization or lowercasing modifies the input. Only U+03A3 (`Σ`) has locale-independent
+/// contextual lowercasing in Unicode SpecialCasing, so inputs containing it after NFKC delegate
+/// directly to `str::to_lowercase` without holding the previous `lower` buffer live.
+fn normalize<'a>(input: &'a str, nfkc: &'a mut String, lower: &'a mut String) -> Cow<'a, str> {
+    if input.is_ascii() {
+        if !input.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Cow::Borrowed(input);
+        }
+        lower.clear();
+        lower.reserve(input.len());
+        lower.push_str(input);
+        lower.make_ascii_lowercase();
+        return Cow::Borrowed(lower);
+    }
+    let normalized = if is_nfkc_quick(input.chars()) == IsNormalized::Yes {
+        input
+    } else {
+        nfkc.clear();
+        nfkc.reserve(input.len());
+        nfkc.extend(input.nfkc());
+        nfkc.as_str()
+    };
+    if normalized.contains('Σ') {
+        return Cow::Owned(normalized.to_lowercase());
+    }
+    let Some((i, _)) = normalized.char_indices().find(|&(_, c)| needs_lowercase(c)) else {
+        return Cow::Borrowed(normalized);
+    };
+    lower.clear();
+    lower.reserve(normalized.len());
+    lower.push_str(&normalized[..i]);
+    for c in normalized[i..].chars() {
+        lower.extend(c.to_lowercase());
+    }
+    Cow::Borrowed(lower)
+}
 
 pub struct DeterministicV1 {
     spec: EmbeddingProviderSpec,
@@ -22,9 +85,12 @@ impl DeterministicV1 {
         Ok(Self { spec, seed })
     }
 
-    fn vector(&self, input: &str) -> Vec<f32> {
-        let text = input.nfkc().collect::<String>().to_lowercase();
-        let mut bins = vec![0i64; self.spec.dims];
+    fn vector(&self, input: &str, scratch: &mut Scratch, reset_bins: bool) -> Vec<f32> {
+        if reset_bins {
+            scratch.bins.fill(0);
+        }
+        let text = normalize(input, &mut scratch.nfkc, &mut scratch.lower);
+        let bins = &mut scratch.bins;
         // Domain-separated word and Unicode scalar trigram features. Explicit
         // little-endian decoding and modulo before narrowing also cover 32-bit.
         let mut add = |tag: u8, bytes: &[u8]| {
@@ -53,7 +119,7 @@ impl DeterministicV1 {
             .sum::<f64>()
             .sqrt()
             .max(1.);
-        bins.into_iter().map(|v| (v as f64 / norm) as f32).collect()
+        bins.iter().map(|&v| (v as f64 / norm) as f32).collect()
     }
 }
 impl Embedder for DeterministicV1 {
@@ -69,6 +135,14 @@ impl Embedder for DeterministicV1 {
                 "embedding input exceeds provider token limit".into(),
             ));
         }
-        Ok(inputs.iter().map(|s| self.vector(s)).collect())
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut scratch = Scratch::new(self.spec.dims);
+        Ok(inputs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| self.vector(s, &mut scratch, i > 0))
+            .collect())
     }
 }
