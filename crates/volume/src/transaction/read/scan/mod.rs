@@ -92,10 +92,26 @@ impl fmt::Debug for Value {
     }
 }
 
-/// Borrow fields through Deref; ownership cannot be extracted while releasing its budget lease.
+/// Borrow fields through Deref, or consume entries by ownership via `into_entries`;
+/// the returned iterator holds the budget lease until dropped and frees unread buffers first.
 pub struct Scan {
     pub(in crate::transaction) page: tree::ScanPage,
     pub(in crate::transaction) _lease: Lease,
+}
+struct ScanEntries {
+    // Field order is load-bearing: Rust drops fields in declaration order, so unread
+    // entry buffers are freed before `_lease` releases the memory budget reservation.
+    entries: std::vec::IntoIter<(Vec<u8>, Vec<u8>)>,
+    _lease: Lease,
+}
+impl Iterator for ScanEntries {
+    type Item = (Vec<u8>, Vec<u8>);
+    fn next(&mut self) -> Option<Self::Item> {
+        self.entries.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.entries.size_hint()
+    }
 }
 impl Deref for Scan {
     type Target = tree::ScanPage;
@@ -104,6 +120,14 @@ impl Deref for Scan {
     }
 }
 impl Scan {
+    /// Consume scanned entries by ownership while retaining the budget lease until
+    /// the returned iterator is dropped.
+    pub fn into_entries(self) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
+        ScanEntries {
+            entries: self.page.entries.into_iter(),
+            _lease: self._lease,
+        }
+    }
     pub(crate) fn truncate_to_prefix_boundary(&mut self, len: usize) {
         self.page.entries.truncate(len);
         self.page.next_cursor = None;
