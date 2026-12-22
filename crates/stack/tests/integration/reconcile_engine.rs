@@ -313,6 +313,54 @@ async fn plan_rules_drift_and_expected_plan_digest() {
     d.plan.recovery_entries = 1;
     let pd = DriftReport::from_plan(d.plan);
     assert!(pd.has_drift && pd.drifted.is_empty());
+
+    // Canonical plan-digest goldens frozen at bb07d7c27 prove streamed projections emit identical bytes.
+    use stack::engine::plan::{BranchPlanContext, plan_with_branch};
+    let (fx, bt) = (
+        RecoveryFixture::new(),
+        StackTarget::new("123456789012", "s32", "main"),
+    );
+    let (opts, empty_g) = (PlanOptions::default(), graph_from(vec![]));
+    let bctx = BranchPlanContext {
+        target: bt.clone(),
+        main_generation: 0,
+        members: vec![],
+    };
+    let p_e = plan_with_branch(&bt, &empty_g, fx.state.as_ref(), &fx.drivers, &opts, None)
+        .await
+        .unwrap();
+    let p_eb = plan_with_branch(
+        &bt,
+        &empty_g,
+        fx.state.as_ref(),
+        &fx.drivers,
+        &opts,
+        Some(&bctx),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        p_e.plan_digest.0,
+        "d997ae2604ba67de8e0a6ab308a086bf5a17aecd246828e77706d107fe214fae"
+    );
+    assert_eq!(
+        p_eb.plan_digest.0,
+        "7e369ae08ea810b96d053c27c8809a11b0a77d7f99dd3c168815e293f34bf3eb"
+    );
+    let p_br = plan_with_branch(
+        &bt,
+        &g_adopt,
+        fx.state.as_ref(),
+        &fx.drivers,
+        &opts,
+        Some(&bctx),
+    )
+    .await
+    .unwrap();
+    let p_bn = plan_with_branch(&bt, &g_adopt, fx.state.as_ref(), &fx.drivers, &opts, None)
+        .await
+        .unwrap();
+    assert_ne!(p_br.plan_digest, p_bn.plan_digest);
 }
 
 #[tokio::test]
@@ -514,6 +562,10 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
     assert_eq!(
         p.detach,
         vec![vec![leaf.addr.clone()], vec![mid.addr.clone()]]
+    );
+    assert_eq!(
+        p.plan_digest.0,
+        "84e84fe634cf2ab365cc76b7d8e93018b7252a96daffc962f02e13606abcdb12"
     );
     let proj = p.redacted_review();
     let raw = serde_json::to_value(&proj).unwrap();

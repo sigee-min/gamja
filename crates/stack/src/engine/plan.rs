@@ -15,13 +15,13 @@ use crate::engine::state::{
     DeploymentRecord, InventoryItem, JournalEntry, StackStatePort, StackTarget,
 };
 use crate::engine::types::{
-    Change, ChangeAction, Digest, DriftReport, Live, PLAN_FORMAT_V1, PhysicalId, Plan, PlanOptions,
+    Change, ChangeAction, Digest, DriftReport, Live, PLAN_FORMAT_V1, Plan, PlanOptions,
     ResourceAddr,
 };
 use classify::{classify, validate_unique_ownership};
 use cleanup::{cleanup_waves, validate_detach};
 use observe::{observe_initial, verify_retained_bindings};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct EvaluatedPlan {
@@ -44,51 +44,98 @@ pub struct BranchPlanContext {
     pub members: Vec<contracts::branch_stack::MemberSpec>,
 }
 
-type CleanupDigestKey<'a> = (&'a ResourceAddr, &'a PhysicalId, Option<ChangeAction>);
+pub(crate) type DigestOverride<'a, 'd> = dyn Fn(&ResourceAddr) -> Option<&'d Digest> + 'a;
+
+pub(crate) struct BranchNodes<'a, 'd> {
+    pub(crate) nodes: &'a BTreeMap<ResourceAddr, super::ResourceNode>,
+    pub(crate) override_digest: Option<&'a DigestOverride<'a, 'd>>,
+}
+
+impl Serialize for BranchNodes<'_, '_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.nodes.iter().map(|(addr, node)| {
+            let digest = self
+                .override_digest
+                .and_then(|f| f(addr))
+                .unwrap_or(&node.desired_digest);
+            (addr, digest)
+        }))
+    }
+}
+
+fn ser_values<K, V: Serialize, S: Serializer>(
+    map: &BTreeMap<K, V>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.collect_seq(map.values())
+}
+
+fn ser_entries<K: Serialize, V: Serialize, S: Serializer>(
+    map: &BTreeMap<K, V>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.collect_seq(map.iter())
+}
+
+fn ser_cleanup_waves<S: Serializer>(waves: &[Vec<Cleanup>], s: S) -> Result<S::Ok, S::Error> {
+    struct Wave<'a>(&'a [Cleanup]);
+    impl Serialize for Wave<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.collect_seq(self.0.iter().map(|t| (&t.addr, &t.item.id, t.prune)))
+        }
+    }
+    s.collect_seq(waves.iter().map(|w| Wave(w)))
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PlanDigestInput<'a> {
+struct PlanDigestInput<'a, 'd> {
     original: &'a DeploymentRecord,
     recovered: &'a DeploymentRecord,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    prepared: Vec<&'a super::ResourceNode>,
-    observations: Vec<(&'a ResourceAddr, &'a Live)>,
+    #[serde(
+        skip_serializing_if = "BTreeMap::is_empty",
+        serialize_with = "ser_values"
+    )]
+    prepared: &'a BTreeMap<ResourceAddr, super::ResourceNode>,
+    #[serde(serialize_with = "ser_entries")]
+    observations: &'a BTreeMap<ResourceAddr, Live>,
     changes: &'a [Change],
     errors: &'a [PlanError],
     detach: &'a [Vec<ResourceAddr>],
-    detach_tasks: Vec<Vec<CleanupDigestKey<'a>>>,
-    cleanup_tasks: Vec<Vec<CleanupDigestKey<'a>>>,
+    #[serde(serialize_with = "ser_cleanup_waves")]
+    detach_tasks: &'a [Vec<Cleanup>],
+    #[serde(serialize_with = "ser_cleanup_waves")]
+    cleanup_tasks: &'a [Vec<Cleanup>],
     spec_digest: &'a Digest,
     #[serde(skip_serializing_if = "Option::is_none")]
     branch: Option<&'a BranchPlanContext>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    branch_nodes: &'a [(&'a ResourceAddr, &'a Digest)],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch_nodes: Option<BranchNodes<'a, 'd>>,
 }
 
 impl EvaluatedPlan {
-    pub(crate) fn digest_for(
+    pub(crate) fn digest_for<'a, 'd>(
         &self,
         original: &DeploymentRecord,
         recovered: &DeploymentRecord,
         prepared: &BTreeMap<ResourceAddr, super::ResourceNode>,
         changes: &[Change],
         branch: Option<&BranchPlanContext>,
-        branch_nodes: &[(&ResourceAddr, &Digest)],
+        branch_nodes: Option<BranchNodes<'a, 'd>>,
     ) -> Result<Digest, EngineError> {
         canonical_json_digest(&PlanDigestInput {
             original,
             recovered,
-            prepared: prepared.values().collect(),
-            observations: self.observations.iter().collect(),
+            prepared,
+            observations: &self.observations,
             changes,
             errors: &self.plan.errors,
             detach: &self.plan.detach,
-            detach_tasks: digest_keys(&self.detach),
-            cleanup_tasks: digest_keys(&self.cleanup),
+            detach_tasks: &self.detach,
+            cleanup_tasks: &self.cleanup,
             spec_digest: &self.plan.spec_digest,
             branch,
-            branch_nodes,
+            branch_nodes: branch.and(branch_nodes).filter(|bn| !bn.nodes.is_empty()),
         })
     }
 }
@@ -251,35 +298,18 @@ pub(crate) async fn plan_with_record(
         detach: detach_waves,
         cleanup,
     };
-    let branch_nodes: Vec<_> = if branch.is_some() {
-        graph
-            .nodes()
-            .iter()
-            .map(|(a, n)| (a, &n.desired_digest))
-            .collect()
-    } else {
-        Vec::new()
-    };
     evaluated.plan.plan_digest = evaluated.digest_for(
         original,
         &evaluated.record,
         &evaluated.prepared,
         &evaluated.plan.changes,
         branch,
-        &branch_nodes,
+        branch.map(|_| BranchNodes {
+            nodes: graph.nodes(),
+            override_digest: None,
+        }),
     )?;
     Ok(evaluated)
-}
-
-fn digest_keys(waves: &[Vec<Cleanup>]) -> Vec<Vec<CleanupDigestKey<'_>>> {
-    waves
-        .iter()
-        .map(|wave| {
-            wave.iter()
-                .map(|task| (&task.addr, &task.item.id, task.prune))
-                .collect()
-        })
-        .collect()
 }
 
 // Own acquisition and release in the same task. Dropping the caller closes
