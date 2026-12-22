@@ -3,33 +3,14 @@
 
 use super::limits::ZeroKnobLimits;
 use serde::{Deserialize, Serialize};
-use std::fmt;
 
-/// Outcome of a single doctor or preflight diagnostic check.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum DoctorCheckStatus {
-    #[default]
-    Pass,
-    Warn,
-    Fail,
-}
-
-impl DoctorCheckStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pass => "pass",
-            Self::Warn => "warn",
-            Self::Fail => "fail",
-        }
-    }
-}
-
-impl fmt::Display for DoctorCheckStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+crate::enum_names::wire_enum! {
+    /// Outcome of a single doctor or preflight diagnostic check.
+    #[derive(Default, PartialOrd, Ord)]
+    pub enum DoctorCheckStatus {
+        #[default] Pass => "pass",
+        Warn => "warn",
+        Fail => "fail",
     }
 }
 

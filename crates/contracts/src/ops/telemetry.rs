@@ -3,7 +3,7 @@
 
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt};
+use std::collections::BTreeMap;
 
 /// Maximum number of Micro-Store cells emitted in overview telemetry.
 pub const MAX_MICRO_STORE_CELLS: usize = 64;
@@ -15,41 +15,23 @@ pub fn default_latency_histogram() -> Vec<u64> {
     vec![0u64; LATENCY_HISTOGRAM_BUCKETS]
 }
 
-/// Telemetry rollup aggregation window and retention tier.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-pub enum RollupWindow {
-    #[default]
-    #[serde(rename = "1m")]
-    OneMin,
-    #[serde(rename = "5m")]
-    FiveMin,
-    #[serde(rename = "1h")]
-    OneHour,
+crate::enum_names::wire_enum! {
+    /// Telemetry rollup aggregation window and retention tier.
+    #[derive(Default, PartialOrd, Ord)]
+    pub enum RollupWindow {
+        #[default] OneMin => "1m",
+        FiveMin => "5m",
+        OneHour => "1h",
+    }
 }
 
 impl RollupWindow {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::OneMin => "1m",
-            Self::FiveMin => "5m",
-            Self::OneHour => "1h",
-        }
-    }
-
     pub const fn ttl_secs(self) -> u64 {
         match self {
             Self::OneMin => 86_400,
             Self::FiveMin => 604_800,
             Self::OneHour => 2_592_000,
         }
-    }
-}
-
-impl fmt::Display for RollupWindow {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
