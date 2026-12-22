@@ -35,10 +35,21 @@ use transport::{
 
 const BEARER: &str = "multiplex-5a-test-bearer-token-32bytes";
 
-struct MockAdmin(Mutex<NodeState>, AtomicU64);
+type Conns = Arc<Mutex<Vec<std::net::TcpStream>>>;
+type Peer = (&'static str, AtomicUsize, Mutex<Option<Conns>>);
+fn drop_all(cs: &Conns) {
+    let f = |s: std::net::TcpStream| drop(s.shutdown(std::net::Shutdown::Both));
+    cs.lock().unwrap().drain(..).for_each(f);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+}
+struct MockAdmin(Mutex<NodeState>, AtomicU64, Peer);
 impl MockAdmin {
     fn new() -> Self {
-        Self(Mutex::new(NodeState::Active), AtomicU64::new(0))
+        Self::id("agent-1")
+    }
+    fn id(id: &'static str) -> Self {
+        let p = (id, 0.into(), Mutex::new(None));
+        Self(Mutex::new(NodeState::Active), 0.into(), p)
     }
     fn sample(&self) -> AgentTelemetry {
         let st = *self.0.lock().unwrap();
@@ -47,7 +58,7 @@ impl MockAdmin {
             status: AgentStatus {
                 replica_id: ReplicaId(id16(1)),
                 pool_id: "pool-01".into(),
-                node_id: "agent-1".into(),
+                node_id: self.2.0.into(),
                 rack: "rack-a".into(),
                 node_state: st,
                 role: ReplicaRole::Primary,
@@ -144,6 +155,10 @@ impl AgentAdmin for MockAdmin {
     }
     fn set_node_state(&self, r: NodeStateRequest) -> Result<NodeState> {
         r.validate()?;
+        self.2.1.fetch_add(1, Ordering::SeqCst);
+        if let Some(cs) = self.2.2.lock().unwrap().take() {
+            drop_all(&cs);
+        }
         *self.0.lock().unwrap() = r.state;
         Ok(r.state)
     }
@@ -939,4 +954,69 @@ fn table_telemetry_field_contract_reduction_json_and_prometheus() {
             .all(|(_, n, _)| prom.contains(n))
     );
     assert!(prom.contains("gamja_table_op_errors_total{op=\"vector\"} 1"));
+}
+
+#[test]
+fn call_for_node_pins_session_and_fails_closed() -> Result<()> {
+    use std::{collections::BTreeSet, io::copy, net::*, thread::spawn};
+    let pki = TestCerts::new("Pin-CA")?;
+    let srv = pki.issue(PeerRole::Agent, "a")?;
+    let ctrl = pki.issue(PeerRole::Controller, "c")?;
+    let mk = |id| -> Result<_> {
+        let a = Arc::new(MockAdmin::id(id));
+        let svc = MultiplexServices::default().with_agent_admin(a.clone());
+        Ok((a, srv.serve(ServerConfig::mtls(mtls_addr()), svc)?))
+    };
+    let ((a1, s1), (a2, s2)) = (mk("agent-1")?, mk("agent-2")?);
+    let ln = TcpListener::bind("127.0.0.1:0")?;
+    let (acc, conns) = (Arc::new(AtomicUsize::new(0)), Conns::default());
+    let (relay, ts) = (ln.local_addr()?, [s1.address(), s2.address()]);
+    let (ab, cb) = (acc.clone(), conns.clone());
+    spawn(move || {
+        for (i, mut c) in ln.incoming().flatten().enumerate() {
+            ab.fetch_add(1, Ordering::SeqCst);
+            let mut b = TcpStream::connect(ts[i % 2]).unwrap();
+            let (mut cw, mut br) = (c.try_clone().unwrap(), b.try_clone().unwrap());
+            cb.lock().unwrap().push(c.try_clone().unwrap());
+            spawn(move || copy(&mut c, &mut b));
+            spawn(move || copy(&mut br, &mut cw));
+        }
+    });
+    let req = |state| NodeStateRequest {
+        state,
+        reason: String::new(),
+    };
+    let cli = ctrl.agent(relay)?;
+    let seen: BTreeSet<_> = (0..8).map(|_| cli.status().unwrap().node_id).collect();
+    assert_eq!(seen.len(), 2);
+    assert!(cli.call_for_node("!", |c| c.trigger_reconcile()).is_err());
+    let oks = std::thread::scope(|sc| {
+        let f = || cli.call_for_node("agent-1", |a| a.set_node_state(req(NodeState::Cordoned)));
+        let hs: Vec<_> = (0..8).map(|_| sc.spawn(f)).collect();
+        hs.into_iter()
+            .filter_map(|h| h.join().unwrap().ok())
+            .count()
+    });
+    let m = |a: &MockAdmin| a.2.1.load(Ordering::SeqCst);
+    assert!(oks > 0 && oks < 8 && m(&a1) == oks && m(&a2) == 0);
+    for (post, want) in [(false, 0), (true, 1)] {
+        let c = ctrl.agent(relay)?;
+        (0..8).for_each(|_| drop(c.status()));
+        let (a0, m0, mut hit) = (acc.load(Ordering::SeqCst), m(&a1), false);
+        *a1.2.2.lock().unwrap() = post.then(|| conns.clone());
+        for _ in 0..8 {
+            let r = c.call_for_node("agent-1", |a| {
+                let _ = (!post).then(|| drop_all(&conns));
+                hit = true;
+                a.set_node_state(req(NodeState::Draining))
+            });
+            if hit {
+                assert!(matches!(r, Err(Error::OutcomeUnknown(_))));
+                break;
+            }
+        }
+        assert!(hit && m(&a1) == m0 + want && m(&a2) == 0 && acc.load(Ordering::SeqCst) == a0);
+    }
+    s1.shutdown()?;
+    s2.shutdown()
 }
