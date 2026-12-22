@@ -8,7 +8,9 @@ use crate::engine::execute::{
     ExecContext, NodeExecInput, execute_node_change, execute_prune_item, execute_retirement,
 };
 use crate::engine::graph::ResourceGraph;
-use crate::engine::plan::{BranchPlanContext, Cleanup, EvaluatedPlan, plan_with_record};
+use crate::engine::plan::{
+    BranchNodes, BranchPlanContext, Cleanup, DigestOverride, EvaluatedPlan, plan_with_record,
+};
 use crate::engine::state::{
     DeploymentRecord, JournalEntry, StackBranchBinding, StackStatePort, StackTarget,
 };
@@ -200,24 +202,20 @@ impl OwnedBranchTransition {
             (&prepared, &changes)
         };
         let digest_eq = |prep, chg, use_prior: bool| -> Result<bool, EngineError> {
-            let nodes: Vec<_> = if branch_plan.is_some() {
-                graph
-                    .nodes()
-                    .iter()
-                    .map(|(a, n)| {
-                        let d = if use_prior {
-                            prior_policies.get(a).map_or(&n.desired_digest, |(_, d)| d)
-                        } else {
-                            &n.desired_digest
-                        };
-                        (a, d)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let prior = |a: &super::ResourceAddr| prior_policies.get(a).map(|(_, d)| d);
+            let override_digest: Option<&DigestOverride<'_, '_>> = use_prior.then_some(&prior);
             evaluated
-                .digest_for(&orig_prior, &rec_prior, prep, chg, branch_plan, &nodes)
+                .digest_for(
+                    &orig_prior,
+                    &rec_prior,
+                    prep,
+                    chg,
+                    branch_plan,
+                    branch_plan.map(|_| BranchNodes {
+                        nodes: graph.nodes(),
+                        override_digest,
+                    }),
+                )
                 .map(|d| d == *expected)
         };
         // A recovery plan computed after `PendingCreate` when the live branch already existed
