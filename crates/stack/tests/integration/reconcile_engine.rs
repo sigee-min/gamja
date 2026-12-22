@@ -1324,17 +1324,63 @@ async fn cleanup_orphan_blockers_bounded_and_exact() {
         fx.plan(&g2).await.errors,
         [("r0", "o0"), ("r0", "o1"), ("r1", "o0"), ("r1", "o1")].map(|(a, d)| blk(a, d))
     );
-    // 3. Wave regrouping with orphan removed (d2 -> o -> d1).
-    let (fx, s2) = (
-        RecoveryFixture::new(),
-        [("d1", &[][..], D), ("o", &["d1"], R), ("d2", &["o"], D)],
-    );
-    let g3 = graph_from(s2.map(|(n, d, p)| f(n, 1, d, p)).into());
+    // 3. Wave regrouping with orphan removed (d2 -> o -> d1), repeated bindings, external
+    //    edge, retiring at same addr, and canonical key order ("p-10" < "p-2" < "p-9").
+    let (fx, t) = (RecoveryFixture::new(), target());
+    let p_fn = |n: &str, phys: &str, d: &[&str], p| {
+        let mut r = f(n, 1, d, p);
+        r.physical = phys.into();
+        r
+    };
+    let ext = p_fn("ext", "ext", &[], D);
+    let g3 = graph_from(vec![
+        ext.clone(),
+        p_fn("b", "p-10", &["ext"], D),
+        p_fn("o", "o", &["b"], R),
+        p_fn("a", "p-2", &["o", "ext"], D),
+    ]);
     assert!(fx.apply(&g3).await.is_success());
-    let o_id = fx.record().await.inventory()[&fa("o")].id.clone();
-    fx.apply_pinned(&empty).await;
+    let rec = fx.record().await;
+    let inv = rec.inventory();
+    let (d1_id, o_id, d2_id, ext_id) = (
+        inv[&fa("b")].id.clone(),
+        inv[&fa("o")].id.clone(),
+        inv[&fa("a")].id.clone(),
+        inv[&fa("ext")].id.clone(),
+    );
+    let l = fx
+        .state
+        .acquire_lease(&t, "t", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await
+        .unwrap();
+    let ret_id = "function:p-9";
+    let ret_item = json!({"id":ret_id,"digest":"","physical":"p-9","deletion":"delete","deps":[],"bindings":[{"addr":fa("o"),"id":o_id},{"addr":fa("o"),"id":o_id},{"addr":fa("ext"),"id":ext_id}]});
+    let ret_e =
+        json!({"entry":"replacementCreated","addr":fa("a"),"item":inv[&fa("a")],"old":ret_item});
+    fx.state
+        .journal(&t, &l, serde_json::from_value(ret_e).unwrap())
+        .await
+        .unwrap();
+    fx.state.release_lease(&t, &l).await.unwrap();
+    fx.cluster
+        .seed_live(ResourceKind::Function, "p-9", ret_id, json!({}));
+    fx.cluster.clear_events();
+    let opts = ApplyOptions {
+        concurrency: 1,
+        ..Default::default()
+    };
+    let rep = fx.apply_opts(&graph_from(vec![ext]), &opts).await.unwrap();
+    assert!(rep.is_success());
+    let dels: Vec<_> = fx
+        .cluster
+        .events()
+        .into_iter()
+        .filter(|e| e.op == FakeOp::Delete)
+        .map(|e| e.id.0)
+        .collect();
+    assert_eq!(dels, vec![d1_id.0, d2_id.0, ret_id.to_owned()]);
     assert!(
-        fx.cluster.live_resources().contains_key(&o_id) && fx.record().await.inventory().is_empty()
+        fx.cluster.live_resources().contains_key(&o_id) && fx.record().await.inventory().len() == 1
     );
     // 4. Orphan-only cycle is rejected before filtering orphans.
     let (fx, t, l_opt) = (RecoveryFixture::new(), target(), PlanOptions::default());

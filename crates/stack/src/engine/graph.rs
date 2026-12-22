@@ -8,6 +8,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) type PhysicalKey = (ResourceKind, PhysicalId);
+pub(crate) type PhysicalKeyRef<'a> = (ResourceKind, &'a PhysicalId);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NodeMeta {
@@ -197,43 +198,67 @@ impl ResourceGraph {
     }
 }
 
-/// Reverse topological waves for a selected set of live dependency edges. Edges to
-/// resources outside the set do not affect the order. Never execute a cycle as a wave.
-pub(crate) fn reverse_waves<K: Clone + Ord>(
-    edges: &BTreeMap<K, BTreeSet<K>>,
-) -> Option<Vec<Vec<K>>> {
-    let mut waiting: BTreeMap<K, usize> = edges.keys().cloned().map(|key| (key, 0)).collect();
-    for deps in edges.values() {
-        for dep in deps {
-            if let Some(count) = waiting.get_mut(dep) {
-                *count += 1;
+/// Builds deduplicated, sorted compact adjacency lists over sorted, unique `keys`.
+/// Edges outside `keys` are ignored.
+pub(crate) fn build_deps<K: Ord, I: IntoIterator<Item = K>>(
+    keys: &[K],
+    mut raw_deps: impl FnMut(usize) -> I,
+) -> Vec<Vec<usize>> {
+    debug_assert!(keys.windows(2).all(|w| w[0] < w[1]));
+    (0..keys.len())
+        .map(|i| {
+            let mut list: Vec<usize> = raw_deps(i)
+                .into_iter()
+                .filter_map(|dep| keys.binary_search(&dep).ok())
+                .collect();
+            list.sort_unstable();
+            list.dedup();
+            list
+        })
+        .collect()
+}
+
+/// Reverse topological waves over compact indices `0..deps.len()` (in canonical key order),
+/// restricted to vertices where `include(idx)` is true. Edges outside the included set do
+/// not affect the order. Never execute a cycle as a wave.
+pub(crate) fn reverse_waves(
+    deps: &[Vec<usize>],
+    include: impl Fn(usize) -> bool,
+) -> Option<Vec<Vec<usize>>> {
+    let n = deps.len();
+    let active: Vec<bool> = (0..n).map(include).collect();
+    let selected = active.iter().filter(|&&on| on).count();
+    let mut waiting = vec![0usize; n];
+    for (idx, adj) in deps.iter().enumerate() {
+        if active[idx] {
+            for &dep in adj {
+                if active[dep] {
+                    waiting[dep] += 1;
+                }
             }
         }
     }
-    let mut ready: BTreeSet<K> = waiting
-        .iter()
-        .filter(|&(_, &count)| count == 0)
-        .map(|(key, _)| key.clone())
-        .collect();
+    let mut current: Vec<usize> = (0..n).filter(|&i| active[i] && waiting[i] == 0).collect();
+    let mut next = Vec::new();
     let mut waves = Vec::new();
-    let mut placed = 0;
-    while !ready.is_empty() {
-        let wave: Vec<_> = ready.into_iter().collect();
-        ready = BTreeSet::new();
-        placed += wave.len();
-        for key in &wave {
-            for dep in &edges[key] {
-                if let Some(count) = waiting.get_mut(dep) {
-                    *count -= 1;
-                    if *count == 0 {
-                        ready.insert(dep.clone());
+    let mut placed = 0usize;
+    while !current.is_empty() {
+        placed += current.len();
+        for &idx in &current {
+            for &dep in &deps[idx] {
+                if active[dep] {
+                    waiting[dep] -= 1;
+                    if waiting[dep] == 0 {
+                        next.push(dep);
                     }
                 }
             }
         }
-        waves.push(wave);
+        next.sort_unstable();
+        waves.push(std::mem::take(&mut current));
+        std::mem::swap(&mut current, &mut next);
     }
-    (placed == edges.len()).then_some(waves)
+    (placed == selected).then_some(waves)
 }
 
 /// Old physical dependency edges across both current live/unobserved inventory items and
@@ -278,18 +303,6 @@ pub(crate) fn old_dependency_edges<'a>(
     edges
 }
 
-pub(crate) fn reverse_edges<K: Clone + Ord>(
-    edges: &BTreeMap<K, BTreeSet<K>>,
-) -> BTreeMap<K, BTreeSet<K>> {
-    let mut reverse = BTreeMap::<K, BTreeSet<K>>::new();
-    for (addr, deps) in edges {
-        for dep in deps {
-            reverse.entry(dep.clone()).or_default().insert(addr.clone());
-        }
-    }
-    reverse
-}
-
 /// Non-empty paths from any root. A root is itself reachable only if
 /// another root leads to it or it participates in a cycle.
 pub(crate) fn reachable<'a, K: Ord + 'a, I: IntoIterator<Item = &'a K>>(
@@ -313,142 +326,125 @@ pub(crate) fn reachable<'a, K: Ord + 'a, I: IntoIterator<Item = &'a K>>(
     found
 }
 
-struct NodeState<'a, K> {
-    remaining: usize,
-    source: Option<usize>,
-    target: Option<usize>,
-    deps: &'a BTreeSet<K>,
-    anc: SourceSet,
-}
-
-impl<'a, K> NodeState<'a, K> {
-    fn new(source: Option<usize>, deps: &'a BTreeSet<K>) -> Self {
-        Self {
-            remaining: 0,
-            source,
-            target: None,
-            deps,
-            anc: SourceSet::Empty,
-        }
-    }
-}
-
 /// Calls `on_pair(source_idx, target_idx)` for every `(sources[source_idx], targets[target_idx])`
-/// pair where the target transitively depends on the source along `edges` (acyclic, ordered by
-/// `reverse_waves`). `sources` must be sorted ascending.
+/// pair where the target transitively depends on the source along `deps` (acyclic, ordered by
+/// `reverse_waves`). `sources` and `targets` must contain unique indices in `0..deps.len()`.
 ///
 /// Only nodes upstream of `targets` participate, and each node's ancestor set is freed
 /// once its last relevant dependent has consumed it.
-pub(crate) fn for_each_upstream_pair<'a, K: Ord + 'a>(
-    edges: &'a BTreeMap<K, BTreeSet<K>>,
-    ordered: &'a [Vec<K>],
-    sources: &[&'a K],
-    targets: &[&'a K],
+pub(crate) fn for_each_upstream_pair(
+    deps: &[Vec<usize>],
+    ordered: &[Vec<usize>],
+    sources: &[usize],
+    targets: &[usize],
     mut on_pair: impl FnMut(usize, usize),
 ) {
     if sources.is_empty() || targets.is_empty() {
         return;
     }
-    let upstream = reachable(targets.iter().copied(), |id| {
-        edges.get(id).into_iter().flatten()
-    });
-    let mut live: BTreeMap<&K, NodeState<'a, K>> = BTreeMap::new();
-    let mut any_source = false;
-    for &key in &upstream {
-        if let Some(deps) = edges.get(key) {
-            let source = sources.binary_search(&key).ok();
-            any_source |= source.is_some();
-            live.insert(key, NodeState::new(source, deps));
+    const UPSTREAM: u8 = 1;
+    const EXPANDED: u8 = 2;
+    let n = deps.len();
+    let mut flags = vec![0u8; n];
+    let mut todo = Vec::with_capacity(targets.len());
+    for &t in targets {
+        flags[t] |= EXPANDED;
+        todo.push(t);
+    }
+    while let Some(idx) = todo.pop() {
+        for &dep in &deps[idx] {
+            #[cfg(debug_assertions)]
+            super::work::count(|counts| counts.edges += 1);
+            if flags[dep] & UPSTREAM == 0 {
+                flags[dep] |= UPSTREAM;
+                if flags[dep] & EXPANDED == 0 {
+                    flags[dep] |= EXPANDED;
+                    todo.push(dep);
+                }
+            }
         }
     }
-    if !any_source {
+    if sources.iter().all(|&s| flags[s] & UPSTREAM == 0) {
         return;
     }
-    let mut leaf_targets: Vec<(usize, &'a BTreeSet<K>)> = Vec::new();
-    for (ti, &key) in targets.iter().enumerate() {
-        if let Some(state) = live.get_mut(key) {
-            state.target = Some(ti);
-        } else if let Some(deps) = edges.get(key) {
-            leaf_targets.push((ti, deps));
+
+    let mut source_of = vec![None; n];
+    for (si, &s) in sources.iter().enumerate() {
+        if flags[s] & UPSTREAM != 0 {
+            source_of[s] = Some(si);
         }
     }
-    drop(upstream);
-    let keys: Vec<&K> = live.keys().copied().collect();
-    for key in keys {
-        for dep in live[key].deps {
-            if let Some(slot) = live.get_mut(dep) {
-                slot.remaining += 1;
+    let mut target_of = vec![None; n];
+    let mut leaf_targets = Vec::new();
+    for (ti, &t) in targets.iter().enumerate() {
+        if flags[t] & UPSTREAM != 0 {
+            target_of[t] = Some(ti);
+        } else {
+            leaf_targets.push((ti, t));
+        }
+    }
+    let mut remaining = vec![0usize; n];
+    let mut pending = 0usize;
+    for (idx, adj) in deps.iter().enumerate() {
+        if flags[idx] & UPSTREAM != 0 {
+            pending += 1;
+            for &dep in adj {
+                remaining[dep] += 1;
             }
         }
     }
-    for &(_, deps) in &leaf_targets {
-        for dep in deps {
-            if let Some(slot) = live.get_mut(dep) {
-                slot.remaining += 1;
-            }
+    for &(_, t) in &leaf_targets {
+        for &dep in &deps[t] {
+            remaining[dep] += 1;
         }
     }
-    let mut pending = live.len();
+    let mut anc: Vec<SourceSet> = (0..n).map(|_| SourceSet::Empty).collect();
     for wave in ordered.iter().rev() {
         if pending == 0 {
             break;
         }
-        for key in wave {
-            let Some((deps, target, source, remove_now)) = live
-                .get(key)
-                .map(|s| (s.deps, s.target, s.source, s.remaining == 0))
-            else {
+        for &idx in wave {
+            if flags[idx] & UPSTREAM == 0 {
                 continue;
-            };
+            }
             pending -= 1;
-            if deps.is_empty() {
-                if remove_now {
-                    live.remove(key);
-                } else if let Some(idx) = source
-                    && let Some(slot) = live.get_mut(key)
-                {
-                    slot.anc = SourceSet::One(idx);
+            let remove_now = remaining[idx] == 0;
+            if deps[idx].is_empty() {
+                if !remove_now && let Some(si) = source_of[idx] {
+                    anc[idx] = SourceSet::One(si);
                 }
                 continue;
             }
-            let mut anc = consume_deps(&mut live, deps);
-            if let Some(ti) = target {
-                anc.for_each(|si| on_pair(si, ti));
+            let mut node_anc = consume_deps(&deps[idx], &mut remaining, &mut anc);
+            if let Some(ti) = target_of[idx] {
+                node_anc.for_each(|si| on_pair(si, ti));
             }
-            if remove_now {
-                live.remove(key);
-            } else if let Some(slot) = live.get_mut(key) {
-                if let Some(idx) = source {
-                    anc.insert(idx);
+            if !remove_now {
+                if let Some(si) = source_of[idx] {
+                    node_anc.insert(si);
                 }
-                slot.anc = anc;
+                anc[idx] = node_anc;
             }
         }
     }
-    for (ti, deps) in leaf_targets {
-        consume_deps(&mut live, deps).for_each(|si| on_pair(si, ti));
+    for (ti, idx) in leaf_targets {
+        consume_deps(&deps[idx], &mut remaining, &mut anc).for_each(|si| on_pair(si, ti));
     }
 }
 
-fn consume_deps<'a, K: Ord>(
-    live: &mut BTreeMap<&'a K, NodeState<'a, K>>,
-    deps: &'a BTreeSet<K>,
-) -> SourceSet {
-    let mut anc = SourceSet::Empty;
-    for dep in deps {
+fn consume_deps(deps: &[usize], remaining: &mut [usize], anc: &mut [SourceSet]) -> SourceSet {
+    let mut merged = SourceSet::Empty;
+    for &dep in deps {
         #[cfg(debug_assertions)]
         super::work::count(|counts| counts.edges += 1);
-        if let Entry::Occupied(mut occ) = live.entry(dep) {
-            let entry = occ.get_mut();
-            entry.remaining -= 1;
-            if entry.remaining == 0 {
-                anc.merge_owned(occ.remove().anc);
-            } else {
-                anc.merge_ref(&entry.anc);
-            }
+        remaining[dep] -= 1;
+        if remaining[dep] == 0 {
+            merged.merge_owned(std::mem::take(&mut anc[dep]));
+        } else {
+            merged.merge_ref(&anc[dep]);
         }
     }
-    anc
+    merged
 }
 
 /// Compact sorted set of source indices: inline for a single source or `<= 64` sources,
