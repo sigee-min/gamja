@@ -1,9 +1,9 @@
 ---
 title: Install & Deploy
-description: Run a full 2-Zone Gamja cluster in under five minutes on Docker Compose, Kubernetes Helm, or Linux with zero external databases.
+description: Start Gamja on one computer with gamja up, or deploy it with Docker Compose, Kubernetes Helm or Linux binaries.
 ---
 
-Gamja deploys as 11 isolated Rust binaries (10 core services plus optional `gamja-autopilot`) and never auto-formats disks or generates unverified PKI on startup. Every deployment starts with an explicit initialization step followed by single-use Join Tokens so each service enrolls over ECDSA P-256 mTLS with a SPIFFE identity.
+Gamja deploys as 11 isolated Rust binaries (10 core services plus optional `gamja-autopilot`) and never auto-formats disks or generates unverified PKI on startup. Storage is initialized once, as a separate step. Each service then enrolls with a single-use join token and gets an ECDSA P-256 certificate with a SPIFFE identity. On one computer, `gamja up` does both for you.
 
 ## How it works
 
@@ -12,17 +12,96 @@ Traffic is strictly separated into two network zones. Client applications reach 
 <ZoneTopologyDiagram />
 
 - **Stateless rolling restarts:** Gateways (`gamja-gw-*`) and `gamja-console-{user,admin}` hold zero disk state and drain cleanly on `SIGTERM` (`GAMJA_DRAIN_TIMEOUT_SECS=30`) without interrupting `gamja-agent` block I/O or NFS leases.
-- **Optional profiles & topologies:** Enable protocol gateways selectively (`--profile nfs`, `--profile registry`, `--profile webdav`, `--profile table`), run a 3-node HA quorum lab (`compose.ha.yaml`), test controller-free single-node dev (`compose.direct.yaml`), or attach isolated Decision AI (`compose.autopilot.yaml`).
+- **Optional profiles & topologies:** With `docker compose`, enable protocol gateways selectively (`--profile nfs`, `--profile registry`, `--profile webdav`, `--profile table`), run a 3-node HA quorum lab (`compose.ha.yaml`), test controller-free single-node dev (`compose.direct.yaml`), or attach isolated Decision AI (`compose.autopilot.yaml`).
 - **io_uring seccomp on Docker 25+:** Docker 25 and later deny `io_uring` in their default seccomp profile, and the storage engine has no buffered fallback. The compose files therefore run only the storage data-plane services (`init-storage`, `init-controller`, `gamja-controller`, `gamja-agent`) under `tools/deploy/seccomp/gamja-io_uring.json`: Docker's default profile plus `io_uring_setup`, `io_uring_enter`, and `io_uring_register`. Keep `tools/deploy/seccomp/` next to `tools/deploy/docker/`.
 - **Cgroup-aware memory ceilings:** On Kubernetes, `gamja-agent` reads the Pod cgroup `memory.max` automatically to size its store budget (65% of effective limit, 20 MiB floor) and elastic S3-FIFO page cache.
 
 ## Setup & usage
 
-Select your deployment target below, then validate readiness on `:9090/readyz` and open the Web Console at `https://localhost/console/`.
+To run Gamja on one computer, use `gamja up`. For a cluster, or to run each step yourself, see [other ways to deploy](#other-ways-to-deploy).
+
+### Start on one computer
+
+You need:
+
+- Docker Engine with Compose v2, running on a Linux kernel with `io_uring`.
+- Git and [mise](https://mise.jdx.dev/). The repository uses mise to install Rust and the other build tools.
+- Ports 443, 5432, 6379 and 8445 free on `127.0.0.1`.
+
+Build the `gamja` command line tool and the seven images of the default stack from the source. The first build compiles every service, so it takes a while.
+
+```sh
+git clone https://github.com/sigee-min/gamja.git
+cd gamja
+mise install
+mise run build cli
+export PATH="$PWD/target/debug:$PATH"
+for image in cli controller agent console-user console-admin gw-s3 edge; do
+  mise run build docker "$image" || break
+done
+```
+
+Stay in the repository and start the stack:
+
+```sh
+gamja up
+```
+
+`gamja up` runs Docker Compose for you. On the first start it initializes the storage and the controller, enrolls each service and waits until all of them are healthy. There is no token to copy. If you run it again, it starts only the services that are not healthy.
+
+At the end it prints a table. These rows tell you where to go. The values are the defaults:
+
+- `admin_console_url` is the Admin Console, `https://admin.localhost:8445/console/`. Sign in as `admin`.
+- `admin_password_file` is the file with the admin password, `~/.local/state/gamja/up/secrets/admin-password`. The password itself is never printed.
+- `user_console_url` is the User Portal, `https://localhost/console/`.
+- `s3_endpoint` is the address for S3 clients, `https://localhost`.
+
+Check the stack at any time:
+
+```sh
+gamja status
+```
+
+It prints the same addresses and the state of each service as JSON. The stack is ready when `all_healthy` is `true`; the default stack has seven services. The command also succeeds when a service is down, so read the value in a script. For a table, use `gamja status -o table`.
+
+The HTTPS certificates are created on your computer, so browsers and clients do not trust them yet. From the repository root, export both and test the two consoles:
+
+```sh
+cd tools/deploy/docker
+state="${XDG_STATE_HOME:-$HOME/.local/state}/gamja/up"
+docker compose --env-file "$state/.env" cp gamja-edge-data:/run/gamja/pki/edge-tls/edge.crt ./local-data-ca.crt
+docker compose --env-file "$state/.env" cp gamja-edge-control:/run/gamja/pki/edge-tls/edge.crt ./local-control-ca.crt
+curl -fsS --cacert ./local-data-ca.crt https://localhost/console/
+curl -fsS --resolve admin.localhost:8445:127.0.0.1 --cacert ./local-control-ca.crt https://admin.localhost:8445/console/
+```
+
+`gamja down` stops the stack and keeps its data.
+
+### Add services or change the layout
+
+The default stack has one controller, one storage agent, both consoles, the S3 gateway and two HTTPS edges. Build the image of an optional service before you add it, for example `mise run build docker gw-table`.
+
+- `gamja up --with table,registry` adds services, also to a stack that already runs. You can choose `nfs`, `registry`, `webdav`, `table`, `sqs`, `function`, `rdb`, `id-vault` and `kvstore`.
+- `gamja up --profile autopilot` adds Decision AI.
+- `gamja up --profile ha` runs three controllers and three storage agents on this computer, to test the loss of a controller.
+- `gamja up --profile direct` runs without a controller. The services connect straight to the storage agent with certificates that `gamja up` creates, so there are no join tokens.
+
+The profile is fixed at the first start. To change it, first remove the stack with `gamja down --volumes --purge`. This deletes the stored data.
+
+### Other ways to deploy
+
+The first three tabs are separate ways to deploy. Do not run the Docker Compose tab on a stack from `gamja up`: that stack is already initialized and enrolled.
+
+- **Docker Compose:** choose this to run initialization, enrollment and start yourself, on a fresh checkout with empty volumes.
+- **Kubernetes Helm:** choose this if you have a Kubernetes cluster. You supply your own settings in `site.yaml`.
+- **Linux Binary:** choose this to run the services as processes on a Linux host, without containers.
+- **Optional Decision AI:** choose this to add `gamja-autopilot` to a deployment from the Docker Compose or Kubernetes Helm tab.
 
 <InstallTabs />
 
-After a fresh Compose install, verify the User Portal and Admin Console with their respective edge certificates. Run from the repository root.
+### Check a deployment from the Docker Compose tab
+
+The last command in the tab checks readiness inside the storage agent's container, because port 9090 is not published on the host. Then export the two HTTPS certificates and test the consoles. Run this from the repository root; it reads the `.env` that the tab created.
 
 ```sh
 cd tools/deploy/docker
@@ -32,7 +111,9 @@ curl -fsS --cacert ./local-data-ca.crt https://localhost/console/
 curl -fsS --resolve admin.localhost:8445:127.0.0.1 --cacert ./local-control-ca.crt https://admin.localhost:8445/console/
 ```
 
-Run day-2 diagnostics and safe staged upgrades (`ClusterFeatureGate`) with `gamja`:
+### Check and upgrade Linux binaries
+
+`preflight`, `doctor` and `diag` check the host on which you run them, so use them on the Linux host of the storage agent. `upgrade` asks the controller: set `GAMJA_CONTROLLER` and `GAMJA_PKI_DIR` first.
 
 ```sh
 gamja preflight --state-dir /var/lib/gamja/agent
