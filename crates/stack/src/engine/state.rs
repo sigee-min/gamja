@@ -585,8 +585,29 @@ mod member_specs_serde {
 
 mod inventory_serde {
     use super::{InventoryItem, ResourceAddr};
+    use crate::engine::types::ResourceKind;
+    use serde::de::{self, MapAccess, Visitor};
+    use serde::ser::SerializeMap;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::collections::BTreeMap;
+    use std::collections::btree_map::Entry;
+    use std::fmt;
+    use std::ops::Bound;
+
+    fn cmp_kind_key(a: ResourceKind, b: ResourceKind) -> std::cmp::Ordering {
+        a.as_str()
+            .bytes()
+            .chain(std::iter::once(b':'))
+            .cmp(b.as_str().bytes().chain(std::iter::once(b':')))
+    }
+
+    struct WireKey<'a>(&'a ResourceAddr);
+
+    impl Serialize for WireKey<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.collect_str(&format_args!("{}:{}", self.0.kind.as_str(), self.0.logical))
+        }
+    }
 
     pub fn serialize<S>(
         map: &BTreeMap<ResourceAddr, InventoryItem>,
@@ -595,9 +616,46 @@ mod inventory_serde {
     where
         S: Serializer,
     {
-        let keyed: BTreeMap<String, &InventoryItem> =
-            map.iter().map(|(k, v)| (k.to_key(), v)).collect();
-        keyed.serialize(serializer)
+        let mut out = serializer.serialize_map(Some(map.len()))?;
+        let mut remaining = map.len();
+        if remaining > 0 {
+            let mut kinds = ResourceKind::ALL;
+            kinds.sort_unstable_by(|a, b| cmp_kind_key(*a, *b));
+            for kind in kinds {
+                let start = ResourceAddr::new(kind, String::new());
+                for (addr, item) in map
+                    .range((Bound::Included(&start), Bound::Unbounded))
+                    .take_while(|(addr, _)| addr.kind == kind)
+                {
+                    out.serialize_entry(&WireKey(addr), item)?;
+                    remaining -= 1;
+                }
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        out.end()
+    }
+
+    struct Key(ResourceAddr);
+
+    impl<'de> Deserialize<'de> for Key {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct KeyVisitor;
+            impl Visitor<'_> for KeyVisitor {
+                type Value = Key;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("inventory resource key")
+                }
+                fn visit_str<E: de::Error>(self, raw: &str) -> Result<Self::Value, E> {
+                    ResourceAddr::parse_key(raw)
+                        .map(Key)
+                        .ok_or_else(|| E::custom(format!("invalid inventory resource key `{raw}`")))
+                }
+            }
+            deserializer.deserialize_str(KeyVisitor)
+        }
     }
 
     pub fn deserialize<'de, D>(
@@ -606,15 +664,31 @@ mod inventory_serde {
     where
         D: Deserializer<'de>,
     {
-        let keyed = BTreeMap::<String, InventoryItem>::deserialize(deserializer)?;
-        let mut out = BTreeMap::new();
-        for (raw_key, item) in keyed {
-            let addr = ResourceAddr::parse_key(&raw_key).ok_or_else(|| {
-                serde::de::Error::custom(format!("invalid inventory resource key `{raw_key}`"))
-            })?;
-            out.insert(addr, item);
+        struct InventoryVisitor;
+        impl<'de> Visitor<'de> for InventoryVisitor {
+            type Value = BTreeMap<ResourceAddr, InventoryItem>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an inventory map")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = BTreeMap::new();
+                while let Some(Key(addr)) = map.next_key()? {
+                    match out.entry(addr) {
+                        Entry::Vacant(slot) => {
+                            slot.insert(map.next_value()?);
+                        }
+                        Entry::Occupied(entry) => {
+                            return Err(de::Error::custom(format!(
+                                "duplicate inventory resource key `{}`",
+                                entry.key().to_key()
+                            )));
+                        }
+                    }
+                }
+                Ok(out)
+            }
         }
-        Ok(out)
+        deserializer.deserialize_map(InventoryVisitor)
     }
 }
 

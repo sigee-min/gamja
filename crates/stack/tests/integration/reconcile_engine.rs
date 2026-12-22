@@ -1213,3 +1213,94 @@ async fn cleanup_orphan_blockers_bounded_and_exact() {
         Err(EngineError::Graph(stack::engine::GraphError::Cycle(_)))
     ));
 }
+
+#[tokio::test]
+async fn inventory_wire_order_streaming_decode_and_reload_contracts() {
+    use stack::engine::DeletionPolicy::Delete;
+    use std::collections::BTreeMap;
+
+    let f = RecoveryFixture::new();
+    let mixed = ResourceKind::ALL
+        .into_iter()
+        .rev()
+        .enumerate()
+        .map(|(i, k)| node(k, &format!("n{i:02}"), json!({}), vec![], Delete));
+    assert!(f.apply(&graph_from(mixed.collect())).await.is_success());
+    let base_rec = f.record().await;
+    let template = base_rec.inventory().values().next().unwrap().clone();
+    let raw_base = String::from_utf8(serde_json::to_vec(&base_rec).unwrap()).unwrap();
+    let frozen = "autoIndex,bucket,bucketPolicy,function,iamPolicy,iamRole,kvCluster,queue,rdbDatabase,rdbRole,table,trigger";
+    let pos: Vec<_> = frozen
+        .split(',')
+        .map(|k| raw_base.find(&format!("\"{k}:")).unwrap())
+        .collect();
+    assert!(pos.is_sorted());
+    for n in [1usize, 128, 4096] {
+        let inv: BTreeMap<_, _> = (0..n)
+            .map(|i| {
+                let mut item = template.clone();
+                (item.id, item.physical) =
+                    (format!("id-{i:04}").into(), format!("p-{i:04}").into());
+                let kind = ResourceKind::ALL[i % ResourceKind::ALL.len()];
+                (ResourceAddr::new(kind, format!("r-{i:04}")), item)
+            })
+            .collect();
+        let rec = DeploymentRecord::from_rows(inv.clone(), vec![], vec![]).unwrap();
+        let bytes = serde_json::to_vec(&rec).unwrap();
+        let ref_inv: BTreeMap<String, _> = inv.iter().map(|(k, v)| (k.to_key(), v)).collect();
+        let exp = format!(
+            "\"inventory\":{},\"pending\":",
+            serde_json::to_string(&ref_inv).unwrap()
+        );
+        assert!(std::str::from_utf8(&bytes).unwrap().contains(&exp), "n={n}");
+        assert_eq!(
+            serde_json::from_slice::<DeploymentRecord>(&bytes).unwrap(),
+            rec
+        );
+    }
+
+    let before = (base_rec, f.cluster.total_mutations());
+    let one = serde_json::to_string(&template).unwrap();
+    let mut other = template;
+    other.id = "id-other".into();
+    let alt = serde_json::to_string(&other).unwrap();
+    let h = r#"{"generation":1,"specDigest":"","appliedDigest":"","inventory":{"#;
+    let t = r#"},"pending":[],"retiring":[]}"#;
+    let ret = format!(
+        r#"{h}"bucket:a":{one}}},"pending":[],"retiring":[{{"addr":{{"kind":"bucket","logical":"b"}},"old":{one}}}]}}"#
+    );
+    for bad in [
+        format!(r#"{h}"bucket:a":{one},"bucket:a":{one}{t}"#),
+        format!(r#"{h}"bucket:a":{one},"bucket:a":{alt}{t}"#),
+        format!(r#"{h}"bucket:a":{one},"bucket:\u0061":{alt}{t}"#),
+        format!(r#"{h}"bogus:a":{one}{t}"#),
+        format!(r#"{h}"bucket":{one}{t}"#),
+        format!(r#"{h}"bucket:a":{one},"bucket:b":{one}{t}"#),
+        ret,
+    ] {
+        assert!(
+            serde_json::from_slice::<DeploymentRecord>(bad.as_bytes()).is_err(),
+            "{bad}"
+        );
+    }
+    assert_eq!((f.record().await, f.cluster.total_mutations()), before);
+
+    let f2 = RecoveryFixture::new();
+    let (old, new, child) = replacement_pair();
+    assert!(
+        f2.apply(&graph_from(vec![old, child.clone()]))
+            .await
+            .is_success()
+    );
+    let g2 = graph_from(vec![new, child]);
+    f2.crash(&g2, 2).await;
+    let crashed = f2.record().await;
+    assert!(!crashed.pending().is_empty() && !crashed.retiring().is_empty());
+    let raw = serde_json::to_vec(&crashed).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<DeploymentRecord>(&raw).unwrap(),
+        crashed
+    );
+    f2.apply_pinned(&g2).await;
+    assert!(f2.record().await.pending().is_empty() && f2.record().await.retiring().is_empty());
+}
