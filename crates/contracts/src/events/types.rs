@@ -100,31 +100,31 @@ const fn default_outbox_replay_limit() -> usize {
     128
 }
 
-/// Severity level attached to a Gamja control-plane [`CloudEvent`].
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum EventSeverity {
-    #[default]
-    Info,
-    Warning,
-    Critical,
-}
-
-impl EventSeverity {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Info => "info",
-            Self::Warning => "warning",
-            Self::Critical => "critical",
+macro_rules! wire_enum {
+    ($(#[$meta:meta])* pub enum $name:ident {
+        $($(#[$vmeta:meta])* $var:ident => $text:literal,)+
+    }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum $name {
+            $($(#[$vmeta])* #[serde(rename = $text)] $var,)+
         }
-    }
+        impl $name {
+            pub const fn as_str(self) -> &'static str { match self { $(Self::$var => $text,)+ } }
+        }
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+        }
+    };
 }
 
-impl fmt::Display for EventSeverity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+wire_enum! {
+    /// Severity level attached to a Gamja control-plane [`CloudEvent`].
+    #[derive(PartialOrd, Ord)]
+    pub enum EventSeverity {
+        #[default] Info => "info",
+        Warning => "warning",
+        Critical => "critical",
     }
 }
 
@@ -220,35 +220,15 @@ impl CloudEvent {
     }
 }
 
-/// Supported webhook delivery target formatting presets.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HookTargetPreset {
-    #[default]
-    Webhook,
-    Slack,
-    Discord,
-    Teams,
-    PagerDuty,
-    Opsgenie,
-}
-
-impl HookTargetPreset {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Webhook => "webhook",
-            Self::Slack => "slack",
-            Self::Discord => "discord",
-            Self::Teams => "teams",
-            Self::PagerDuty => "pager_duty",
-            Self::Opsgenie => "opsgenie",
-        }
-    }
-}
-
-impl fmt::Display for HookTargetPreset {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+wire_enum! {
+    /// Supported webhook delivery target formatting presets.
+    pub enum HookTargetPreset {
+        #[default] Webhook => "webhook",
+        Slack => "slack",
+        Discord => "discord",
+        Teams => "teams",
+        PagerDuty => "pager_duty",
+        Opsgenie => "opsgenie",
     }
 }
 
@@ -342,31 +322,13 @@ impl HookUpsertRequest {
     }
 }
 
-/// Delivery lifecycle state for an individual webhook dispatch.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HookDeliveryStatus {
-    #[default]
-    Pending,
-    Delivered,
-    Retrying,
-    DeadLetter,
-}
-
-impl HookDeliveryStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Delivered => "delivered",
-            Self::Retrying => "retrying",
-            Self::DeadLetter => "dead_letter",
-        }
-    }
-}
-
-impl fmt::Display for HookDeliveryStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+wire_enum! {
+    /// Delivery lifecycle state for an individual webhook dispatch.
+    pub enum HookDeliveryStatus {
+        #[default] Pending => "pending",
+        Delivered => "delivered",
+        Retrying => "retrying",
+        DeadLetter => "dead_letter",
     }
 }
 
@@ -488,4 +450,39 @@ impl Default for OutboxReplayRequest {
             limit: default_outbox_replay_limit(),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn event_hook_vocab() {
+    use {EventSeverity as S, HookDeliveryStatus as D, HookTargetPreset as P};
+    fn ck<T: Copy + fmt::Display + PartialEq + Serialize + for<'a> Deserialize<'a>>(
+        rows: &[(T, &str, &str, usize)],
+    ) {
+        for (i, &(v, c, s, t)) in rows.iter().enumerate() {
+            let j = format!("\"{s}\"");
+            assert!(t == i && c == s && v.to_string() == s);
+            assert_eq!(serde_json::to_string(&v).ok(), Some(j.clone()));
+            assert!(serde_json::from_str::<T>(&j).ok() == Some(v));
+        }
+        for b in r#""","Info","pagerDuty","ops_genie","deadLetter"," warn""#.split(',') {
+            assert!(serde_json::from_str::<T>(b).is_err());
+        }
+    }
+    macro_rules! r {
+        ($($v:expr => $s:literal),+) => {
+            ck(&[$(($v, const { $v.as_str() }, $s, $v as usize)),+]);
+        };
+    }
+    let defs = (S::default(), P::default(), D::default());
+    assert!(
+        defs == (S::Info, P::Webhook, D::Pending)
+            && S::Info < S::Warning
+            && S::Warning < S::Critical
+    );
+    r!(S::Info => "info", S::Warning => "warning", S::Critical => "critical");
+    r!(P::Webhook => "webhook", P::Slack => "slack", P::Discord => "discord",
+        P::Teams => "teams", P::PagerDuty => "pager_duty", P::Opsgenie => "opsgenie");
+    r!(D::Pending => "pending", D::Delivered => "delivered",
+        D::Retrying => "retrying", D::DeadLetter => "dead_letter");
 }
