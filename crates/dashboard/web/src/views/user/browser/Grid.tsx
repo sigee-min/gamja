@@ -1,17 +1,25 @@
-import { useId, useState } from 'react';
+import { useState } from 'react';
+import { CommandBlock } from '@/components/user/CommandBlock';
 import { RdbSqlRunnerPanel } from '@/components/user/rdb/RdbSqlRunnerPanel';
 import { Button } from '@/components/ui/button';
+import { SkeletonLines } from '@/components/shared/state';
+import { FormField } from '@/components/shared/FormField';
 import { Input } from '@/components/ui/input';
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useCursorPage } from '@/hooks/useCursorPage';
 import { useResource } from '@/hooks/useResource';
 import { buildBranchHeaders, jsonPost, toError } from '@/lib/api/client';
 import { runRdbSqlQuery } from '@/lib/api/rdb';
 import { putUserTableItem } from '@/lib/api/tables';
+import { t } from '@/lib/i18n';
 import type { RdbSqlRunnerResult } from '@/lib/types/rdb';
 import { BrowserError } from './BrowserError';
 import { CellValue, formatCellValue } from './Cell';
 import { itemRequest, page, type Cell, type Page, type Selection } from './source';
+
+const summary =
+  'inline-flex min-h-9 cursor-pointer items-center rounded-md border border-control px-3 font-medium hover:bg-sunk phone:min-h-11';
 
 function Sql({ selection: { source, collection } }: { selection: Selection }) {
   const [sql, setSql] = useState('');
@@ -32,7 +40,7 @@ function Sql({ selection: { source, collection } }: { selection: Selection }) {
   }
   return (
     <details>
-      <summary className="cursor-pointer">Read-only SQL</summary>
+      <summary className={summary}>{t('userView.sql')}</summary>
       <RdbSqlRunnerPanel database={collection.container_id} sql={sql} result={result} running={running} error={error} onChangeSql={setSql} onRun={run} />
     </details>
   );
@@ -40,7 +48,6 @@ function Sql({ selection: { source, collection } }: { selection: Selection }) {
 
 export function Grid({ selection }: { selection: Selection }) {
   const { source: { service }, collection: c } = selection;
-  const titleId = useId();
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('');
   const [hidden, hide] = useState<string[]>([]);
@@ -54,10 +61,11 @@ export function Grid({ selection }: { selection: Selection }) {
   const visible = fields.map((f, i) => ({ ...f, i })).filter((f) => !hidden.includes(f.name));
   const needle = filter.toLowerCase();
   const rows = data?.rows.filter((row) => !needle || row.some((cell) => formatCellValue(cell).toLowerCase().includes(needle)));
-  const keyLabel = service === 'KV' ? 'MATCH pattern' : 'Partition key';
+  const path = [service, c.container_id, c.namespace, c.name].filter(Boolean).join(' / ');
+  const keyLabel = t(service === 'KV' ? 'userView.match_pattern' : 'userView.partition_key');
   return (
-    <div className="min-w-0 space-y-3 rounded-lg border border-line bg-card p-4">
-      <h2 id={titleId} className="break-all font-semibold">{[service, c.container_id, c.namespace, c.name].filter(Boolean).join(' / ')}</h2>
+    <div className="min-w-0 space-y-3 rounded-lg border border-line bg-card py-4 *:mx-4">
+      <h2 className="text-base font-semibold wrap-anywhere">{path}</h2>
       {service === 'RDB' && <Sql selection={selection} />}
       {['Table', 'Vector', 'KV'].includes(service) && (
         <form
@@ -72,62 +80,74 @@ export function Grid({ selection }: { selection: Selection }) {
             setQuery(next);
           }}
         >
-          <Input name="query" aria-label={keyLabel} placeholder={`${keyLabel} (blank to scan)`} />
-          <Button type="submit">{service === 'KV' ? 'Scan' : 'Query / Scan'}</Button>
+          <Input name="query" aria-label={keyLabel} placeholder={t('userView.blank_reads_all', { field: keyLabel })} />
+          <Button type="submit">{t(service === 'KV' ? 'userView.scan' : 'userView.query')}</Button>
         </form>
       )}
       <div className="flex flex-wrap items-center gap-2">
-        <Input className="min-w-32 flex-1" aria-label="Filter this page" placeholder="Filter this page" value={filter} onChange={(e) => setFilter(e.target.value)} />
+        <Input className="min-w-40 flex-1" aria-label={t('userView.filter_page')} placeholder={t('userView.filter_page')} value={filter} onChange={(e) => setFilter(e.target.value)} />
         <details className="relative">
-          <summary className="cursor-pointer">Columns</summary>
-          <div className="absolute right-0 z-10 max-h-60 overflow-auto rounded-md border border-line bg-card p-3">
+          <summary className={summary}>{t('userView.columns')}</summary>
+          <div className="absolute right-0 z-10 mt-1 max-h-60 overflow-auto rounded-md border border-line bg-card py-1 shadow-float">
             {fields.map((f) => (
-              <label className="block whitespace-nowrap" key={f.name}>
+              <label className="flex min-h-8 items-center gap-2 px-3 whitespace-nowrap hover:bg-sunk phone:min-h-11" key={f.name}>
                 <input
                   type="checkbox"
                   checked={!hidden.includes(f.name)}
                   disabled={visible.length === 1 && !hidden.includes(f.name)}
                   onChange={(e) => hide(e.target.checked ? hidden.filter((x) => x !== f.name) : [...hidden, f.name])}
-                />{' '}{f.name}
+                />
+                {f.name}
               </label>
             ))}
           </div>
         </details>
-        <Button size="sm" onClick={() => void reload()} loading={refreshing}>Refresh</Button>
+        <Button onClick={() => void reload()} loading={refreshing}>{t('nav.refresh')}</Button>
       </div>
       {error && <BrowserError error={error} />}
-      {error && data && <p>Showing the last successful page.</p>}
+      {error && data && <p className="font-semibold text-warn">{t('userView.last_page_shown')}</p>}
       {data?.schema.notice && <p>{data.schema.notice}</p>}
-      {data?.truncated && <p>Response truncated.</p>}
+      {data?.truncated && <p className="font-semibold text-warn">{t('userView.page_truncated')}</p>}
+      {!data && !error && <SkeletonLines lines={6} />}
       {data && (
-        <div role="region" aria-labelledby={titleId} tabIndex={0} className="overflow-x-auto">
-          <table aria-label="Collection rows" className="w-full text-left text-sm">
-            <thead className="bg-bg">
-              <tr>
-                <th className="p-2">Item</th>
+        <div className="!mx-0 border-y border-line">
+          <Table aria-label={t('userView.rows_of', { path })}>
+            <TableHeader>
+              <TableRow>
                 {visible.map((f) => (
-                  <th key={f.name} className="p-2">{f.name}<span className="block font-normal text-ink3">{f.data_type}</span></th>
+                  <TableHead key={f.name} className="h-auto py-2 text-ink">
+                    {f.name} <span className="block font-normal text-ink3">{f.data_type}</span>
+                  </TableHead>
                 ))}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-line">
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {rows?.map((row, i) => (
-                <tr key={i} className="hover:bg-sunk">
-                  <td><Button size="sm" variant="ghost" onClick={() => select(row)}>View</Button></td>
-                  {visible.map(({ name, i }) => (
-                    <td key={name} className="max-w-72 truncate p-2"><CellValue value={row[i]} /></td>
+                <TableRow key={i}>
+                  {visible.map(({ name, i }, column) => (
+                    <TableCell key={name} className="max-w-72">
+                      {column ? (
+                        <div className="line-clamp-3"><CellValue value={row[i]} /></div>
+                      ) : (
+                        <button type="button" className="text-accent underline" onClick={() => select(row)}>
+                          <CellValue value={row[i]} />
+                        </button>
+                      )}
+                    </TableCell>
                   ))}
-                </tr>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
-          {!rows?.length && data.schema.paging_supported && <p className="p-4 text-ink3">No matching rows on this page.</p>}
+            </TableBody>
+          </Table>
+          {!rows?.length && data.schema.paging_supported && (
+            <p className="p-4 text-ink3">{t(needle ? 'userView.no_match' : 'userView.no_rows')}</p>
+          )}
         </div>
       )}
-      <div className="flex items-center justify-end gap-2">
-        <Button size="sm" disabled={!nav.hasPrevious} onClick={nav.previous}>Previous</Button>
-        Page {nav.page}
-        <Button size="sm" disabled={!nav.canAdvance} onClick={nav.next}>Next</Button>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <span className="tabular-nums">{t('pagination.page', { page: nav.page })}</span>
+        <Button disabled={!nav.hasPrevious} onClick={nav.previous}>{t('pagination.prev')}</Button>
+        <Button disabled={!nav.canAdvance} onClick={nav.next}>{t('pagination.next')}</Button>
       </div>
       {selected && <Detail selection={selection} row={selected} fields={fields} saved={() => { select(undefined); void reload(); }} close={() => select(undefined)} />}
     </div>
@@ -142,7 +162,6 @@ function Detail({ selection, row, fields, close, saved }: {
   saved: () => void;
 }) {
   const [cursor, setCursor] = useState<string>();
-  const [message, setMessage] = useState('');
   const { url, body } = itemRequest(selection, fields, row, cursor);
   const { data, error, refreshing } = useResource(
     ({ signal }) => jsonPost<{ item: Cell[] | null }>(url, body, selection.source.csrf, { signal, timeoutMs: 16000, branchName: selection.source.branchName }),
@@ -157,35 +176,36 @@ function Detail({ selection, row, fields, close, saved }: {
   const json = JSON.stringify(item, null, 2);
   const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
   const cli = `curl -H ${Object.entries(buildBranchHeaders(selection.source.branchName)).map(([n, v]) => `${quote(`${n}: ${v}`)} -H `).join('')}${quote(`Origin: ${window.location.origin}`)} --cookie "$CONSOLE_COOKIE" -H "X-CSRF-Token: $CSRF_TOKEN" --json ${quote(JSON.stringify(body))} ${quote(window.location.origin + url)}`;
-  const copy = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setMessage('Copied');
-    } catch {
-      setMessage('Clipboard unavailable');
-    }
-  };
   return (
     <Sheet open onOpenChange={(open) => { if (!open) close(); }}>
       <SheetContent>
         <SheetHeader>
-          <SheetTitle>Item details</SheetTitle>
-          <SheetDescription>{selection.collection.name}</SheetDescription>
+          <SheetTitle className="wrap-anywhere">{formatCellValue(row[0])}</SheetTitle>
+          <SheetDescription>{t('userView.item_in', { name: `${selection.collection.container_id} / ${selection.collection.name}` })}</SheetDescription>
         </SheetHeader>
-        <SheetBody className="space-y-3">
-          {refreshing && <p>Loading…</p>}
+        <SheetBody className="space-y-4 text-sm">
+          {refreshing && !item && <SkeletonLines lines={6} />}
           {error && <BrowserError error={error} />}
-          {data?.item === null && <p>Item no longer exists.</p>}
+          {data?.item === null && <p>{t('userView.item_gone')}</p>}
           {item && (
             <>
-              <div className="flex gap-2">
-                <Button onClick={() => void copy(json)}>Copy JSON</Button>
-                <Button onClick={() => void copy(cli)}>Copy CLI request</Button>
-              </div>
-              <p role="status">{message}</p>
-              <pre className="whitespace-pre-wrap break-all rounded-md bg-bg p-3 text-sm">{json}</pre>
+              <CommandBlock label={t('userView.item_json')} copyLabel={t('userView.copy_json')} text={json} />
+              {next && next.type === 'string' && <Button onClick={() => setCursor(next.value)}>{t('userView.more_values')}</Button>}
               {selection.source.branchName && !!item.item && <BranchEditor selection={selection} value={item.item} saved={saved} />}
-              {next && next.type === 'string' && <Button onClick={() => setCursor(next.value)}>More values</Button>}
+              {selection.source.service === 'S3' && (
+                <CommandBlock
+                  label={t('userView.download_command')}
+                  copyLabel={t('userView.copy_download')}
+                  text={`aws s3 cp ${quote(`s3://${selection.collection.container_id}/${formatCellValue(row[0])}`)} .`}
+                />
+              )}
+              <details>
+                <summary className={summary}>{t('userView.api_request')}</summary>
+                <div className="mt-2 space-y-2">
+                  <p className="text-ink2">{t('userView.api_request_hint')}</p>
+                  <CommandBlock label={t('userView.curl')} copyLabel={t('userView.copy_cli')} text={cli} />
+                </div>
+              </details>
             </>
           )}
         </SheetBody>
@@ -214,12 +234,13 @@ function BranchEditor({ selection, value, saved }: { selection: Selection; value
         }
       }}
     >
-      <label>
-        Branch item (DynamoDB JSON)
-        <textarea className="w-full rounded-md border border-line bg-bg p-2 font-mono text-sm" name="item" rows={12} required defaultValue={JSON.stringify(value, null, 2)} />
-      </label>
+      <FormField label={t('userView.branch_item')}>
+        {(field) => (
+          <textarea {...field} className="font-code w-full rounded-md border border-control bg-card p-3 text-sm phone:text-base" name="item" rows={12} required defaultValue={JSON.stringify(value, null, 2)} />
+        )}
+      </FormField>
       {error && <BrowserError error={error} />}
-      <Button type="submit" disabled={busy}>Save to branch</Button>
+      <Button type="submit" variant="primary" loading={busy}>{t('userView.save_to_branch')}</Button>
     </form>
   );
 }

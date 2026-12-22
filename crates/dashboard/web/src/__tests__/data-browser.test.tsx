@@ -76,7 +76,7 @@ function mount() {
     }
     await user.click(await screen.findByText(new RegExp(service + '-resource$')));
     await user.click(await screen.findByText(service + '-rows'));
-    const grid = within(await screen.findByRole('table', { name: 'Collection rows' }));
+    const grid = within(await screen.findByRole('table', { name: `Rows of ${service} / ${service}-resource / ${service}-rows` }));
     expect(grid.getByText(service + '-value')).toBeVisible();
     return grid;
   }
@@ -90,10 +90,10 @@ it('uses one lazy tree, session and typed grid across all five stores', async ()
   for (const service of services) {
     const grid = await browse(service);
     expect(grid.getByText(service === 'KV' ? '\\x00ff' : '9007199254740993')).toBeVisible();
-    await user.click(grid.getByText('View'));
+    await user.click(grid.getByText(service === 'KV' ? '\\x00ff' : '9007199254740993'));
     await user.click(await screen.findByText('Copy JSON'));
     expect(await navigator.clipboard.readText()).toContain(service + '-value');
-    await user.click(screen.getByText('Copy CLI request'));
+    await user.click(screen.getByText('Copy CLI'));
     const cli = await navigator.clipboard.readText();
     expect(cli).toContain('curl ');
     expect(cli).not.toContain('session-1495');
@@ -111,9 +111,9 @@ it('uses one lazy tree, session and typed grid across all five stores', async ()
 it('puts each wide bucket table in a named region that the keyboard can scroll', async () => {
   const { user, browse } = mount();
   const grid = await browse('S3');
-  grid.getByText('View').focus();
+  grid.getByRole('button', { name: '9007199254740993' }).focus();
   await user.tab({ shift: true });
-  expect(screen.getByRole('region', { name: 'S3 / S3-resource / S3-rows' })).toHaveFocus();
+  expect(screen.getByRole('region', { name: 'Rows of S3 / S3-resource / S3-rows' })).toHaveFocus();
   for (const [tab, name] of [['Projections', 'Unified Projections'], ['Auto-RAG', 'RAG Playground']]) {
     await user.click(screen.getByRole('tab', { name: tab }));
     const region = await screen.findByRole('region', { name });
@@ -134,11 +134,11 @@ it('filters and chooses columns locally and sends only server cursors when pagin
   await user.click(screen.getByLabelText('payload'));
   expect(screen.queryByText('Table-value')).toBeNull();
   expect(requests).toHaveBeenCalledTimes(before);
-  await user.click(screen.getByText('Next'));
+  await user.click(screen.getByText('Next page'));
   await waitFor(() => expect(requests).toHaveBeenCalledTimes(before + 1));
   expect(JSON.parse(String(requests.mock.lastCall![1].body)).request.cursor).toBe('opaque/+=');
   await user.type(screen.getByLabelText('Partition key'), 'products');
-  await user.click(screen.getByText('Query / Scan'));
+  await user.click(screen.getByText('Query'));
   expect(JSON.parse(String(requests.mock.lastCall![1].body))).toMatchObject({
     partition: 'products',
     request: { cursor: null },
@@ -155,7 +155,7 @@ it('searches unexpanded resources and links a denied request to the debugger', a
   expect(await screen.findByText('Vector-rows')).toBeVisible();
   expect(screen.queryByText('KV-rows')).toBeNull();
   expect(await screen.findByText('Request ID: r-1495')).toBeVisible();
-  expect(screen.getByRole('link', { name: 'Debug denial' })).toHaveAttribute(
+  expect(screen.getByRole('link', { name: 'See why it was denied' })).toHaveAttribute(
     'href',
     '#/denials?request_id=r-1495',
   );
@@ -168,10 +168,10 @@ it('retires a failed page on refresh and keeps a stale row visible until retry s
   await user.click(screen.getByText('Refresh'));
   expect(await screen.findByText('Catalog busy')).toBeVisible();
   expect(screen.getByText('S3-value')).toBeVisible();
-  expect(screen.getByText('Next')).toBeDisabled();
+  expect(screen.getByText('Next page')).toBeDisabled();
   await user.click(screen.getByText('Refresh'));
   await waitFor(() => expect(screen.queryByText('Catalog busy')).toBeNull());
-  expect(screen.getByText('Next')).toBeEnabled();
+  expect(screen.getByText('Next page')).toBeEnabled();
 });
 
 it('keeps a binary KV key and its detail cursor separate from the scan cursor', async () => {
@@ -188,8 +188,8 @@ it('keeps a binary KV key and its detail cursor separate from the scan cursor', 
       ],
     }),
   );
-  await user.click(grid.getByText('View'));
-  await user.click(await screen.findByText('More values'));
+  await user.click(grid.getByText('\\x00ff'));
+  await user.click(await screen.findByText('Next values'));
   expect(JSON.parse(String(requests.mock.lastCall![1].body))).toEqual({
     cluster: 'KV-resource',
     db: 0,
@@ -215,7 +215,7 @@ it('uses only the confirmed RDB connection and shows the no-key notice', async (
   await user.click(screen.getByText('Refresh'));
   expect(await screen.findByText('No primary key')).toBeVisible();
   expect(JSON.parse(String(requests.mock.lastCall![1].body)).resource_arn).toBe('cluster');
-  expect(screen.getByText('Next')).toBeDisabled();
+  expect(screen.getByText('Next page')).toBeDisabled();
   await user.click(screen.getByText('Connect'));
   expect(screen.queryByRole('table')).toBeNull();
 });

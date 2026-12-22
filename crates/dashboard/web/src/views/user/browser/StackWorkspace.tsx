@@ -1,6 +1,10 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { ArrowLeft, Plus } from 'lucide-react';
+import { StatusLabel } from '@/components/admin/StatusLabel';
+import { FormField } from '@/components/shared/FormField';
+import { EmptyState, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import {
   Select,
@@ -10,14 +14,18 @@ import {
   SelectValue,
   type SelectProps,
 } from '@/components/ui/select';
-import { CursorPaginationBar } from '@/components/shared/PaginationBar';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { CursorPaginationBar, cursorEmptyMessage } from '@/components/shared/PaginationBar';
 import { useCursorPage } from '@/hooks/useCursorPage';
 import { useResource } from '@/hooks/useResource';
 import { ApiError, toError } from '@/lib/api/client';
+import { byteText } from '@/lib/format';
+import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
+import { localTime } from '../localTime';
 import { BrowserError } from './BrowserError';
 import { Grid } from './Grid';
-import { collections, type Service } from './source';
+import { collections, services, type Service } from './source';
 import {
   membersOf,
   stacks,
@@ -33,59 +41,107 @@ export type Picker = (service: Service, resource: string) => { checked: boolean;
 type Props = { initialStack?: string; locale: Locale; csrf: string; resources: (picker: Picker) => ReactNode };
 type Action = 'Merge' | 'Promote' | 'Rollback';
 
-const panel = 'space-y-3 rounded-lg border border-line bg-card p-4';
 const controls = 'flex flex-wrap items-center gap-2';
-const date = (ms: number) => new Date(ms).toLocaleString();
-const memberList = (members: readonly { service: string; resource: string }[]) =>
-  members.map((m) => `${m.service} / ${m.resource}`).join(', ');
+const STRATEGIES = ['fail_on_conflict', 'prefer_main', 'prefer_branch'] as const;
+const CHANGES = { added: '+', modified: '~', deleted: '-' } as const;
+
+const memberName = ({ service, resource }: { service: string; resource: string }) =>
+  `${services.find((name) => name.toLowerCase() === service) ?? service} / ${resource}`;
+const memberNames = (members: readonly { service: string; resource: string }[]) =>
+  members.map(memberName).join(', ');
 const keyLabel = (k: Key) =>
   k.service === 's3'
     ? [k.key, k.version_id].filter(Boolean).join(' · ')
     : k.service === 'table'
       ? JSON.stringify(k.pk)
       : [k.database, k.schema, k.table, JSON.stringify(k.pk)].join(' ');
-const imageText = (value?: Image) =>
-  !value || typeof value === 'string'
-    ? value ?? 'Unavailable'
-    : 'S3Bytes' in value
-      ? `${value.S3Bytes} bytes`
-      : JSON.stringify('Table' in value ? value.Table : value.Rdb, null, 2);
+
+/** Only a finished or a failed branch ends its work; every other state still moves. */
+const settled = (state: Stack['state']) => state === 'Ready' || state === 'Failed';
+
+function BranchState({ state, step }: Pick<Stack, 'state' | 'step'>) {
+  const word = t(`userView.branch_${state}`);
+  return (
+    <StatusLabel
+      state={settled(state) ? state.toLowerCase() : 'running'}
+      label={settled(state) ? word : t('userView.branch_step', { state: word, step })}
+    />
+  );
+}
+
+/** One side of a change: a size, the item, or why there is nothing to show. */
+function ImageValue({ value, etag }: { value?: Image; etag?: string }) {
+  if (!value || typeof value === 'string') {
+    return <span className="text-ink3">{t(`userView.image_${value ?? 'Unavailable'}`)}</span>;
+  }
+  if ('S3Bytes' in value) {
+    return (
+      <>
+        <span className="tabular-nums">{byteText(value.S3Bytes)}</span>
+        {etag && <span className="font-code block text-xs text-ink3">ETag {etag}</span>}
+      </>
+    );
+  }
+  return (
+    <pre className="font-code wrap-anywhere whitespace-pre-wrap">
+      {JSON.stringify('Table' in value ? value.Table : value.Rdb, null, 2)}
+    </pre>
+  );
+}
 
 const PickerSelect = ({ label, children, ...props }: SelectProps & { label: string }) => (
   <Select {...props}>
-    <SelectTrigger aria-label={label} className="w-auto"><SelectValue /></SelectTrigger>
+    <SelectTrigger aria-label={label} className="w-auto max-w-full"><SelectValue /></SelectTrigger>
     <SelectContent>{children}</SelectContent>
   </Select>
 );
 
 function Failure({ error, retry }: { error: Error; retry: () => void }) {
+  const status = error instanceof ApiError ? error.status : 0;
   const title =
-    error instanceof ApiError && (error.status === 401 || error.status === 403)
-      ? 'Access denied'
-      : error instanceof ApiError && error.status === 409
-        ? 'Stale result or conflict. Refresh before retrying.'
-        : 'Unavailable. Refresh before retrying.';
+    status === 401 || status === 403
+      ? 'userView.err_denied'
+      : status === 409
+        ? 'userView.err_changed'
+        : 'userView.err_unavailable';
   return (
     <div className="space-y-2">
-      <BrowserError error={error} title={title} />
-      <Button onClick={retry}>Refresh</Button>
+      <BrowserError error={error} title={t(title)} />
+      <Button onClick={retry}>{t('userView.check_again')}</Button>
     </div>
   );
 }
 
-function Modal({ busy, close, title, description, children }: {
+/** Focus starts on Cancel when the action changes main. */
+function Modal({ busy, close, title, description, children, action, cancelFirst }: {
   busy: boolean;
   close: () => void;
-  title: ReactNode;
-  description: ReactNode;
+  title: string;
+  description: string;
   children: ReactNode;
+  action: ReactNode;
+  cancelFirst?: boolean;
 }) {
+  const cancel = useRef<HTMLButtonElement>(null);
   return (
     <Dialog open onOpenChange={(v) => { if (!v && !busy) close(); }}>
-      <DialogContent className="max-h-[90vh] overflow-auto">
-        <DialogTitle>{title}</DialogTitle>
-        <DialogDescription>{description}</DialogDescription>
+      <DialogContent
+        className="text-sm"
+        onOpenAutoFocus={(event) => {
+          if (!cancelFirst) return;
+          event.preventDefault();
+          cancel.current?.focus();
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle className="wrap-anywhere">{title}</DialogTitle>
+          <DialogDescription className="wrap-anywhere">{description}</DialogDescription>
+        </DialogHeader>
         {children}
+        <DialogFooter>
+          <Button ref={cancel} disabled={busy} onClick={close}>{t('op.cancel')}</Button>
+          {action}
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );
@@ -99,7 +155,7 @@ function useStack(csrf: string, name: string, pending = false) {
   );
   const state = status.data?.state;
   useEffect(() => {
-    if (status.refreshing || (!pending && (status.error || !state || state === 'Ready' || state === 'Failed'))) return;
+    if (status.refreshing || (!pending && (status.error || !state || settled(state)))) return;
     const timer = setTimeout(() => void status.reload(), 1500);
     return () => clearTimeout(timer);
   }, [pending, state, status.error, status.refreshing, status.reload]);
@@ -109,9 +165,9 @@ function useStack(csrf: string, name: string, pending = false) {
 function Progress({ csrf, name }: { csrf: string; name: string }) {
   const s = useStack(csrf, name, true);
   return (
-    <p role="status">
-      {s.error ? 'Progress unavailable' : s.data ? `${s.data.state} · Step ${s.data.step}` : 'Loading progress…'}
-    </p>
+    <div role="status">
+      {s.error ? t('userView.progress_unknown') : s.data ? <BranchState {...s.data} /> : t('state.loading')}
+    </div>
   );
 }
 
@@ -128,22 +184,22 @@ function Points({ csrf, locale, members, point, choose }: {
     [],
   );
   if (points.error) return <Failure error={points.error} retry={points.reload} />;
-  if (!points.data) return <p>Loading restore points…</p>;
+  if (!points.data) return <SkeletonLines lines={2} />;
   return (
     <>
       <PickerSelect
-        label="Restore point"
+        label={t('userView.restore_point')}
         value={point?.stack_id ?? 'none'}
         onValueChange={(value) => choose(points.data?.items.find((p) => p.stack_id === value))}
       >
-        <SelectItem value="none">Select restore point</SelectItem>
+        <SelectItem value="none">{t('userView.choose_restore_point')}</SelectItem>
         {points.data.items.map((p) => (
-          <SelectItem key={p.stack_id} value={p.stack_id}>{p.name} · {date(p.as_of_ms)}</SelectItem>
+          <SelectItem key={p.stack_id} value={p.stack_id}>{p.name} · {localTime(p.as_of_ms)}</SelectItem>
         ))}
       </PickerSelect>
-      {!points.data.items.length && <p>No matching restore points on this page.</p>}
+      {!points.data.items.length && <p className="text-ink2">{cursorEmptyMessage(points.navigation, t('userView.no_restore_points'), locale)}</p>}
       <div onClick={() => choose(undefined)}>
-        <CursorPaginationBar navigation={points.navigation} ariaLabel="Restore point pages" locale={locale} />
+        <CursorPaginationBar navigation={points.navigation} ariaLabel={t('userView.restore_point_pages')} locale={locale} />
       </div>
     </>
   );
@@ -153,12 +209,12 @@ export function StackWorkspace(props: Props) {
   const { csrf, locale } = props;
   const [name, open] = useState(props.initialStack ?? '');
   const [creating, create] = useState(false);
-  const [notice, setNotice] = useState<{ message: string; safety: string }>({ message: '', safety: '' });
+  const [notice, setNotice] = useState<{ message: string; safety: string; pending?: boolean }>({ message: '', safety: '' });
   const list = useCursorPage('stacks', stacks(csrf).list, []);
   const detail = useStack(csrf, name);
   const stack = detail.data;
   const changed = (message: string, safety = '', pending = false) => {
-    setNotice({ message, safety });
+    setNotice({ message, safety, pending });
     if (pending) void detail.reload();
     else open('');
     void list.restart();
@@ -167,63 +223,74 @@ export function StackWorkspace(props: Props) {
   return (
     <section className="space-y-4 text-sm">
       {notice.message && (
-        <div role="status" className={panel}>
-          {notice.message}{' '}
+        <div role="status" className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-line bg-card px-4 py-3">
+          <StatusLabel state={notice.pending ? 'running' : 'ready'} label={notice.message} className="whitespace-normal" />
           {notice.safety && (
-            <a className="underline" href={`#/branches?stack=${encodeURIComponent(notice.safety)}`} target="_blank" rel="noreferrer">
-              Open safety stack {notice.safety}
+            <a className="inline-flex min-h-6 items-center text-accent underline wrap-anywhere phone:min-h-11" href={`#/branches?stack=${encodeURIComponent(notice.safety)}`} target="_blank" rel="noreferrer">
+              {t('userView.open_safety', { name: notice.safety })}
             </a>
           )}
         </div>
       )}
       {name ? (
-        <div className={panel}>
-          <div className={controls}>
-            <Button variant="ghost" onClick={() => { open(''); void list.reload(); }}>All stacks</Button>
-            <h2 className="font-semibold">{name}</h2>
-            <Button size="sm" onClick={() => void detail.reload()} loading={detail.refreshing}>Refresh stack</Button>
-          </div>
+        <>
+          <Button variant="ghost" icon={ArrowLeft} className="-ml-3" onClick={() => { open(''); void list.reload(); }}>
+            {t('userView.all_branches')}
+          </Button>
           {detail.error ? (
             <Failure error={detail.error} retry={detail.reload} />
-          ) : stack && (
-            <>
-              <p>{stack.state} · Step {stack.step} · {date(stack.as_of_ms)} · {stack.owner_principal}</p>
-              {stack.error && <p role="alert">{stack.error}</p>}
-              {stack.state === 'Ready' && !detail.refreshing && (
-                <StackDetail key={stack.stack_id} stack={stack} csrf={csrf} locale={locale} changed={changed} refreshStack={detail.reload} />
-              )}
-            </>
+          ) : !stack ? (
+            <SkeletonLines lines={4} />
+          ) : (
+            <StackDetail key={stack.stack_id} stack={stack} csrf={csrf} locale={locale} changed={changed} refreshStack={detail.reload} refreshing={detail.refreshing} loadedAt={detail.updatedAt} />
           )}
-        </div>
+        </>
       ) : (
-        <div className={panel}>
-          <div className={controls}>
-            <h2 className="mr-auto font-semibold">Branch stacks</h2>
-            <Button onClick={() => void list.reload()} loading={list.refreshing}>Refresh list</Button>
-            <Button onClick={() => create(true)}>Create stack</Button>
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="max-w-3xl text-ink2">{t('userView.branches_intro')}</p>
+            <div className={controls}>
+              <Button onClick={() => void list.reload()} loading={list.refreshing}>{t('nav.refresh')}</Button>
+              <Button variant="primary" icon={Plus} onClick={() => create(true)}>{t('userView.create_branch')}</Button>
+            </div>
           </div>
           {list.error ? (
             <Failure error={list.error} retry={list.reload} />
-          ) : list.data && (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left">
-                <thead className="bg-bg">
-                  <tr>{['Name', 'As of', 'Members', 'State', 'Creator'].map((h) => <th key={h} className="p-2">{h}</th>)}</tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {list.data.items.map((s) => (
-                    <tr key={s.stack_id}>
-                      <td className="p-2"><button className="underline" onClick={() => open(s.name)}>{s.name}</button></td>
-                      <td className="p-2">{date(s.as_of_ms)}</td>
-                      <td className="p-2">{memberList(s.members)}</td>
-                      <td className="p-2">{s.state} · Step {s.step}</td>
-                      <td className="p-2">{s.owner_principal}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              {!list.data.items.length && <p className="p-3">No stacks on this page.</p>}
-              <CursorPaginationBar navigation={list.navigation} locale={locale} ariaLabel="Stack pages" />
+          ) : !list.data ? (
+            <SkeletonLines lines={5} />
+          ) : (
+            <div className="overflow-hidden rounded-lg border border-line bg-card">
+              {list.data.items.length ? (
+                <Table aria-label={t('nav.branches')}>
+                  <TableHeader>
+                    <TableRow>
+                      {['userView.name', 'common.status', 'userView.resources', 'userView.as_of', 'userView.created_by'].map((h) => <TableHead key={h}>{t(h)}</TableHead>)}
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {list.data.items.map((s) => (
+                      <TableRow key={s.stack_id}>
+                        <TableCell className="max-w-80 font-medium">
+                          <button type="button" className="text-accent underline wrap-anywhere" onClick={() => open(s.name)}>{s.name}</button>
+                        </TableCell>
+                        <TableCell>
+                          <BranchState {...s} />
+                          {s.error && <span className="block text-ink2">{s.error}</span>}
+                        </TableCell>
+                        <TableCell className="wrap-anywhere">{memberNames(s.members)}</TableCell>
+                        <TableCell className="tabular-nums">{localTime(s.as_of_ms)}</TableCell>
+                        <TableCell className="wrap-break-word">{s.owner_principal}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              ) : (
+                <EmptyState
+                  title={cursorEmptyMessage(list.navigation, t('userView.no_branches'), locale)}
+                  description={!list.navigation.hasNext && !list.navigation.hasPrevious && t('userView.no_branches_hint')}
+                />
+              )}
+              <CursorPaginationBar navigation={list.navigation} locale={locale} ariaLabel={t('userView.branch_pages')} />
             </div>
           )}
           {creating && (
@@ -233,7 +300,7 @@ export function StackWorkspace(props: Props) {
               done={(s) => { create(false); setNotice({ message: '', safety: '' }); open(s.name); void list.restart(); }}
             />
           )}
-        </div>
+        </>
       )}
     </section>
   );
@@ -242,7 +309,7 @@ export function StackWorkspace(props: Props) {
 function Create({ resources, csrf, locale, done, close }: Props & { done: (s: Stack) => void; close: () => void }) {
   const [members, setMembers] = useState<Member[]>([]);
   const [name, setName] = useState('');
-  const [mode, setMode] = useState('Now');
+  const [mode, setMode] = useState('now');
   const [time, setTime] = useState('');
   const [point, choose] = useState<Point>();
   const [busy, setBusy] = useState(false);
@@ -262,32 +329,46 @@ function Create({ resources, csrf, locale, done, close }: Props & { done: (s: St
   async function submit() {
     setBusy(true);
     try {
-      done(await stacks(csrf).create(name.trim(), members, mode === 'Time' ? time : '', point));
+      done(await stacks(csrf).create(name.trim(), members, mode === 'time' ? time : '', point));
     } catch (e) {
       fail(toError(e));
       setBusy(false);
     }
   }
   const disabled = busy || !name.trim() || !members.length ||
-    (mode === 'Time' && !Number.isFinite(Date.parse(time))) ||
-    (mode === 'Restore point' && !point);
+    (mode === 'time' && !Number.isFinite(Date.parse(time))) ||
+    (mode === 'point' && !point);
   return (
-    <Modal busy={busy} close={close} title="Create stack" description="Select resources for a shared point in time.">
+    <Modal
+      busy={busy}
+      close={close}
+      title={t('userView.create_branch')}
+      description={t('userView.create_desc')}
+      action={!error && <Button variant="primary" disabled={disabled} onClick={submit}>{t('userView.create_branch')}</Button>}
+    >
       {busy && <Progress name={name.trim()} csrf={csrf} />}
-      <fieldset className="grid gap-3" disabled={busy}>
-        <Input aria-label="Stack name" placeholder="Stack name" value={name} onChange={(e) => setName(e.target.value)} />
-        <div key={revision}>{resources(picker)}</div>
-        <p>{memberList(members)}</p>
-        <PickerSelect label="Create from" value={mode} onValueChange={(v) => { setMode(v); choose(undefined); }}>
-          {['Now', 'Time', 'Restore point'].map((m) => <SelectItem key={m} value={m}>{m}</SelectItem>)}
-        </PickerSelect>
-        {mode === 'Time' && <Input aria-label="Local time" type="datetime-local" value={time} onChange={(e) => setTime(e.target.value)} />}
-        {mode === 'Restore point' && members.length > 0 && <Points key={JSON.stringify(members)} {...{ members, csrf, locale, point, choose }} />}
-        {error ? (
-          <Failure error={error} retry={() => { fail(undefined); choose(undefined); setMembers([]); refresh(revision + 1); }} />
-        ) : (
-          <Button disabled={disabled} onClick={submit}>Create</Button>
-        )}
+      <fieldset className="grid min-w-0 gap-4" disabled={busy}>
+        <FormField label={t('userView.branch_name')}>
+          {(field) => <Input {...field} value={name} onChange={(e) => setName(e.target.value)} />}
+        </FormField>
+        <div className="space-y-2">
+          <p className="font-medium">{t('userView.resources')}</p>
+          <div key={revision} className="max-h-72 overflow-y-auto">{resources(picker)}</div>
+          <p className="text-ink2 wrap-anywhere" role="status">
+            {members.length ? t('userView.selected', { names: memberNames(members) }) : t('userView.none_selected')}
+          </p>
+        </div>
+        <div className="space-y-2">
+          <p className="font-medium">{t('userView.create_from')}</p>
+          <PickerSelect label={t('userView.create_from')} value={mode} onValueChange={(v) => { setMode(v); choose(undefined); }}>
+            {['now', 'time', 'point'].map((m) => <SelectItem key={m} value={m}>{t(`userView.from_${m}`)}</SelectItem>)}
+          </PickerSelect>
+          {mode === 'time' && <Input aria-label={t('userView.local_time')} type="datetime-local" value={time} onChange={(e) => setTime(e.target.value)} />}
+          {mode === 'point' && (members.length > 0
+            ? <Points key={JSON.stringify(members)} {...{ members, csrf, locale, point, choose }} />
+            : <p className="text-ink2">{t('userView.none_selected')}</p>)}
+        </div>
+        {error && <Failure error={error} retry={() => { fail(undefined); choose(undefined); setMembers([]); refresh(revision + 1); }} />}
       </fieldset>
     </Modal>
   );
@@ -301,8 +382,9 @@ type DetailProps = {
   changed: (message: string, safety?: string, pending?: boolean) => void;
 };
 
-function StackDetail(props: DetailProps) {
-  const { stack, csrf } = props;
+function StackDetail(props: DetailProps & { refreshing: boolean; loadedAt: number | null }) {
+  const { stack, csrf, refreshing, loadedAt, refreshStack } = props;
+  const ready = stack.state === 'Ready';
   const [member, setMember] = useState(0);
   const [browse, setBrowse] = useState(false);
   const [action, setAction] = useState<Action>();
@@ -313,34 +395,66 @@ function StackDetail(props: DetailProps) {
     [],
     { key: browse ? m.branch_id : '' },
   );
+  const picker = (
+    <>
+      <PickerSelect label={t('userView.member')} value={String(member)} onValueChange={(v) => { setMember(Number(v)); setBrowse(false); }}>
+        {stack.members.map((item, i) => <SelectItem key={item.branch_id} value={String(i)}>{memberName(item)}</SelectItem>)}
+      </PickerSelect>
+      {m.service === 'table' && <Button onClick={() => setBrowse(!browse)}>{t(browse ? 'userView.view_changes' : 'userView.browse_branch')}</Button>}
+    </>
+  );
   return (
     <>
-      <div className={controls}>
-        <PickerSelect label="Member" value={String(member)} onValueChange={(v) => { setMember(Number(v)); setBrowse(false); }}>
-          {stack.members.map((item, i) => <SelectItem key={item.branch_id} value={String(i)}>{item.service} / {item.resource}</SelectItem>)}
-        </PickerSelect>
-        {m.service === 'table' && <Button onClick={() => setBrowse(!browse)}>{browse ? 'View diff' : 'Browse branch'}</Button>}
-        {(['Merge', 'Promote', 'Rollback'] as const).map((a) => (
-          <Button key={a} variant="secondary" onClick={() => setAction(a)}>{a}</Button>
-        ))}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <h2 className="text-base font-semibold wrap-anywhere">{stack.name}</h2>
+            <BranchState {...stack} />
+          </div>
+          <p className="text-ink2">
+            {t('userView.branch_origin', { time: localTime(stack.as_of_ms), name: stack.owner_principal })}
+          </p>
+        </div>
+        <div className={controls}>
+          <Button onClick={refreshStack} loading={refreshing}>{t('nav.refresh')}</Button>
+          {ready && (['Rollback', 'Promote', 'Merge'] as const).map((a) => (
+            <Button key={a} variant={a === 'Merge' ? 'primary' : 'secondary'} disabled={refreshing} onClick={() => setAction(a)}>{t(`userView.ask_${a}`)}</Button>
+          ))}
+        </div>
       </div>
-      {browse ? (
-        branchTables.error ? (
-          <Failure error={branchTables.error} retry={branchTables.reload} />
-        ) : branchTables.data?.[0] ? (
-          <Grid selection={{ source: branchSource, collection: branchTables.data[0] }} />
-        ) : (
-          <p>{branchTables.refreshing ? 'Loading…' : 'Table unavailable'}</p>
-        )
-      ) : (
-        <Diff key={`${stack.stack_id}:${member}`} {...props} member={member} />
+      {stack.state === 'Failed' && (
+        <div role="alert" className="space-y-1 rounded-md border border-bad bg-bad-soft px-3 py-2">
+          {stack.error && <p className="font-semibold text-bad wrap-anywhere">{stack.error}</p>}
+          <p className="text-ink2">{t('userView.branch_failed_hint')}</p>
+        </div>
+      )}
+      {!settled(stack.state) && <p className="text-ink2">{t('userView.branch_busy_hint')}</p>}
+      {ready && (
+        <div className="overflow-hidden rounded-lg border border-line bg-card">
+          {browse ? (
+            <div className="space-y-3 p-4">
+              <div className={controls}>{picker}</div>
+              {branchTables.error ? (
+                <Failure error={branchTables.error} retry={branchTables.reload} />
+              ) : branchTables.data?.[0] ? (
+                <Grid selection={{ source: branchSource, collection: branchTables.data[0] }} />
+              ) : branchTables.refreshing ? (
+                <SkeletonLines lines={5} />
+              ) : (
+                <p>{t('userView.no_collections')}</p>
+              )}
+            </div>
+          ) : (
+            <Diff key={`${member}:${loadedAt}`} {...props} member={member}>{picker}</Diff>
+          )}
+        </div>
       )}
       {action && <Confirm {...props} action={action} close={() => setAction(undefined)} />}
     </>
   );
 }
 
-function Diff({ stack, csrf, locale, member }: DetailProps & { member: number }) {
+function Diff({ stack, csrf, locale, member, children }: DetailProps & { member: number; children: ReactNode }) {
   const [filter, setFilter] = useState('all');
   const diff = useCursorPage(
     `${stack.stack_id}:${member}`,
@@ -350,40 +464,51 @@ function Diff({ stack, csrf, locale, member }: DetailProps & { member: number })
   const matches = (e: { change: string }) => filter === 'all' || e.change === filter;
   return (
     <>
-      <div className={controls}>
-        <PickerSelect label="Filter this diff page" value={filter} onValueChange={setFilter}>
-          <SelectItem value="all">All changes</SelectItem>
-          {['Added', 'Modified', 'Deleted'].map((k) => <SelectItem key={k} value={k.toLowerCase()}>{k}</SelectItem>)}
+      <div className={`${controls} px-4 py-3`}>
+        {children}
+        <PickerSelect label={t('userView.filter_changes')} value={filter} onValueChange={setFilter}>
+          <SelectItem value="all">{t('userView.change_all')}</SelectItem>
+          {Object.keys(CHANGES).map((k) => <SelectItem key={k} value={k}>{t(`userView.change_${k}`)}</SelectItem>)}
         </PickerSelect>
-        <Button onClick={() => void diff.restart()} loading={diff.refreshing}>Refresh diff</Button>
       </div>
       {diff.error ? (
-        <Failure error={diff.error} retry={diff.restart} />
-      ) : diff.data && (
+        <div className="px-4 pb-4"><Failure error={diff.error} retry={diff.restart} /></div>
+      ) : !diff.data ? (
+        <SkeletonLines lines={4} className="px-4 pb-4" />
+      ) : (
         <>
-          <div className="overflow-x-auto">
-            <table aria-label="Member changes" className="w-full text-left text-sm">
-              <thead className="bg-bg">
-                <tr>{['Change', 'Key', 'Base', 'Main', 'Branch'].map((h) => <th className="p-2" key={h}>{h}</th>)}</tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {diff.data.page.entries.map((e, i) => matches(e) ? (
-                  <tr key={i} className="align-top">
-                    <td className="p-2">{e.change}</td>
-                    <td className="p-2 break-all">{keyLabel(e.key)}</td>
+          {diff.data.page.entries.some(matches) ? (
+            <Table aria-label={t('userView.member_changes')}>
+              <TableHeader>
+                <TableRow>
+                  {['key', 'change', 'side_base', 'side_main', 'side_branch'].map((h) => <TableHead key={h}>{t(`userView.${h}`)}</TableHead>)}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {diff.data.page.entries.map((e, i) => matches(e) && (
+                  <TableRow key={i} className="align-top">
+                    <TableCell className="font-code align-top wrap-anywhere">{keyLabel(e.key)}</TableCell>
+                    <TableCell className="align-top whitespace-nowrap">
+                      <span aria-hidden className="font-code mr-2 font-semibold text-accent">{CHANGES[e.change]}</span>
+                      {t(`userView.change_${e.change}`)}
+                    </TableCell>
                     {(['base', 'main', 'branch'] as const).map((side) => (
-                      <td key={side} className="min-w-32 p-2">
-                        <pre className="whitespace-pre-wrap break-all">{imageText(diff.data?.details?.[i]?.[side])}</pre>
-                        {e.key.service === 's3' && <p>ETag {e[`${side}_etag`] ?? 'Unavailable'}</p>}
-                      </td>
+                      <TableCell key={side} className="align-top">
+                        <ImageValue value={diff.data?.details?.[i]?.[side]} etag={e[`${side}_etag`]} />
+                      </TableCell>
                     ))}
-                  </tr>
-                ) : null)}
-              </tbody>
-            </table>
-          </div>
-          {!diff.data.page.entries.some(matches) && <p>No matching changes on this page.</p>}
-          <CursorPaginationBar navigation={diff.navigation} ariaLabel="Diff pages" locale={locale} />
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          ) : (
+            <p className="px-4 pb-4 text-ink2">
+              {filter === 'all'
+                ? cursorEmptyMessage(diff.navigation, t('userView.no_changes'), locale)
+                : t('userView.no_matching_changes')}
+            </p>
+          )}
+          <CursorPaginationBar navigation={diff.navigation} ariaLabel={t('userView.change_pages')} locale={locale} />
         </>
       )}
     </>
@@ -416,50 +541,70 @@ function Confirm({ action, stack, csrf, locale, changed, refreshStack, close }: 
     try {
       if (rollback && point) {
         const result = await api.rollback(stack, point);
-        changed(`Main rolled back to ${point.name}.`, result.safety_stack);
+        changed(t('userView.rolled_back', { point: point.name }), result.safety_stack);
       } else {
         const result = await api.apply(stack, merge);
-        if (result && result.state !== 'Ready') changed(`Merge submitted for ${stack.name}.`, '', true);
-        else changed(`${stack.name}${merge ? ' merged into main.' : ' promoted to main.'}`);
+        if (result && result.state !== 'Ready') changed(t('userView.merge_started', { name: stack.name }), '', true);
+        else changed(t(merge ? 'userView.merged' : 'userView.promoted', { name: stack.name }));
       }
     } catch (e) {
       fail(toError(e));
       setBusy(false);
     }
   }
+  const names = { name: stack.name, members: memberNames(stack.members), point: point?.name ?? '' };
   return (
-    <Modal busy={busy} close={close} title={`${action} ${stack.name}`} description={rollback ? 'Restore main for these members.' : 'Apply all members to main.'}>
+    <Modal
+      busy={busy}
+      close={close}
+      cancelFirst
+      title={t(`userView.title_${action}`, names)}
+      description={t(`userView.desc_${action}`, names)}
+      action={
+        <Button variant={rollback ? 'danger' : 'primary'} disabled={!allowed || !!problem || preview.refreshing} loading={busy} onClick={apply}>
+          {t(rollback && point ? 'userView.do_Rollback_to' : `userView.do_${action}`, names)}
+        </Button>
+      }
+    >
       {busy && !rollback && <Progress name={stack.name} csrf={csrf} />}
-      <p>{stack.members.map((m) => m.resource).join(', ')}</p>
       {action === 'Merge' && (
-        <PickerSelect label="Strategy" disabled={busy} value={strategy} onValueChange={(v) => { fail(undefined); setStrategy(v as Strategy); }}>
-          {['fail_on_conflict', 'prefer_main', 'prefer_branch'].map((s) => <SelectItem key={s} value={s}>{s}</SelectItem>)}
-        </PickerSelect>
+        <div className="space-y-2">
+          <p className="font-medium">{t('userView.strategy')}</p>
+          <PickerSelect label={t('userView.strategy')} disabled={busy} value={strategy} onValueChange={(v) => { fail(undefined); setStrategy(v as Strategy); }}>
+            {STRATEGIES.map((s) => <SelectItem key={s} value={s}>{t(`userView.${s}`)}</SelectItem>)}
+          </PickerSelect>
+        </div>
       )}
       {problem ? (
         <Failure error={problem} retry={() => { fail(undefined); choose(undefined); void preview.reload(); }} />
       ) : rollback ? (
         <Points members={membersOf(stack)} {...{ csrf, locale, point, choose }} />
       ) : preview.refreshing ? (
-        <p>Checking conflicts…</p>
+        <p role="status">{t('userView.checking')}</p>
       ) : !current ? (
-        <Failure error={new Error('Preview unavailable or stale. Refresh the stack.')} retry={refreshStack} />
+        <Failure error={new Error(t('userView.preview_old'))} retry={refreshStack} />
       ) : (
         <>
-          <p>{p.conflict_count} conflicts · {p.strategy}</p>
-          {p.conflicts.map((c, i) => (
-            <div key={i}>
-              <strong>{c.service} / {c.resource} ({c.count})</strong>
-              {c.keys.map((k, j) => <pre key={j} className="whitespace-pre-wrap break-all">{keyLabel(k)}</pre>)}
-              {c.truncated && <p>Additional keys omitted</p>}
+          <StatusLabel
+            state={allowed ? 'ready' : 'warning'}
+            className="whitespace-normal"
+            label={[
+              t(p.conflict_count === 0 ? 'userView.conflicts_none' : p.conflict_count === 1 ? 'userView.conflicts_one' : 'userView.conflicts_many', { count: p.conflict_count }),
+              strategy !== 'fail_on_conflict' && t(`userView.${strategy}`),
+            ].filter(Boolean).join(' · ')}
+          />
+          {!allowed && <p role="alert" className="text-ink2">{t(p.conflict_count ? `userView.blocked_${action}` : 'userView.blocked')}</p>}
+          {p.conflicts.map((c) => (
+            <div key={memberName(c)} className="space-y-1">
+              <p className="font-medium wrap-anywhere">{t('userView.conflicts_in', { name: memberName(c), count: c.count })}</p>
+              <ul className="font-code max-h-48 space-y-1 overflow-y-auto rounded-md bg-sunk px-3 py-2 wrap-anywhere">
+                {c.keys.map((k, j) => <li key={j}>{keyLabel(k)}</li>)}
+              </ul>
+              {c.truncated && <p className="text-ink2">{t('userView.more_keys')}</p>}
             </div>
           ))}
-          {!allowed && <p role="alert">Blocked by preview</p>}
         </>
       )}
-      <Button disabled={!allowed || busy || !!problem || preview.refreshing} onClick={apply}>
-        Confirm {action.toLowerCase()}{point ? ` to ${point.name}` : ''}
-      </Button>
     </Modal>
   );
 }
