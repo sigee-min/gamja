@@ -116,16 +116,16 @@ describe('FormField accessibility', () => {
       />,
     );
     const dialog = within(screen.getByRole('dialog'));
-    await user.type(await expectNativeField(user, dialog, 'Branch ID'), 'exp/accessibility');
-    await user.type(await expectNativeField(user, dialog, 'Scope target'), 'docs');
-    await selectOption(user, dialog, 'Scope kind', 'Bucket');
-    expectLabelledControl(dialog, 'combobox', 'Parent branch');
+    await user.type(await expectNativeField(user, dialog, 'Branch name'), 'exp/accessibility');
+    await user.type(await expectNativeField(user, dialog, 'Name of the data'), 'docs');
+    await selectOption(user, dialog, 'Kind of data', 'Bucket');
+    expectLabelledControl(dialog, 'combobox', 'Start from');
 
-    const asOf = await expectNativeField(user, dialog, 'As-Of (ms)');
+    const asOf = await expectNativeField(user, dialog, 'Point in time (epoch ms)');
     await user.type(asOf, '0');
     expect(asOf).toHaveAttribute('aria-invalid', 'true');
     expect(dialog.getByRole('alert')).toHaveTextContent(/positive integer/i);
-    const submit = dialog.getByRole('button', { name: 'Create' });
+    const submit = dialog.getByRole('button', { name: 'Create branch' });
     expect(submit).toBeDisabled();
     expect(onSubmit).not.toHaveBeenCalled();
     await user.clear(asOf);
@@ -171,8 +171,8 @@ describe('FormField accessibility', () => {
     }
     render(<Merge />);
     const dialog = within(screen.getByRole('dialog'));
-    expect(await expectNativeField(user, dialog, 'Merge target branch')).toHaveAttribute('readonly');
-    await selectOption(user, dialog, 'Merge strategy', 'prefer_branch');
+    expect(await expectNativeField(user, dialog, 'Into')).toHaveAttribute('readonly');
+    await selectOption(user, dialog, 'If both sides changed a key', 'Keep the branch version');
   });
 
   it('labels Auto-RAG inputs in BM25 and hybrid modes without weakening prefix validation', async () => {

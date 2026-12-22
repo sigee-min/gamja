@@ -80,6 +80,9 @@ const OCI_PROJECTION: ProjectionRef = {
   created_at_ms: 1_700_000_000_500,
 };
 
+const EMPTY =
+  'Nothing is mounted. People mount a bucket or an image from the user console.';
+
 describe('Admin projection list resource states', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -100,17 +103,17 @@ describe('Admin projection list resource states', () => {
 
     wrap(<ProjectionPanel csrfToken="csrf-admin" />);
     expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
-    expect(screen.queryByText('No active unified projections.')).not.toBeInTheDocument();
+    expect(screen.queryByText(EMPTY)).not.toBeInTheDocument();
 
     await act(async () => rejectLoad(new api.ApiError(503, 'Unavailable')));
-    expect(screen.getByRole('alert')).toHaveTextContent('Could not load Unified Projections');
-    expect(screen.queryByText('No active unified projections.')).not.toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load Projections');
+    expect(screen.queryByText(EMPTY)).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(screen.getByRole('button', { name: 'Try again' })).toBeDisabled();
     await act(async () => resolveRetry([]));
 
-    expect(screen.getByText('No active unified projections.')).toBeInTheDocument();
+    expect(screen.getByText(EMPTY)).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.queryByRole('status', { name: 'Loading' })).not.toBeInTheDocument();
     expect(api.listAdminProjections).toHaveBeenCalledTimes(2);
@@ -130,7 +133,7 @@ describe('Admin projection list resource states', () => {
       .mockResolvedValueOnce(previous.length ? [] : [S3_PROJECTION]);
 
     const { rerender } = wrap(<ProjectionPanel csrfToken="csrf-admin" />);
-    const previousText = previous.length ? S3_PROJECTION.projection_id : 'No active unified projections.';
+    const previousText = previous.length ? S3_PROJECTION.projection_id : EMPTY;
     await screen.findByText(previousText);
     rerender(<ProjectionPanel csrfToken="csrf-admin" refreshSignal={1} />);
     expect(screen.getByText(previousText)).toBeInTheDocument();
@@ -139,23 +142,23 @@ describe('Admin projection list resource states', () => {
     }
     await act(async () => rejectRefresh(new api.ApiError(503, 'Unavailable')));
 
-    expect(screen.getByText(/Unified Projections could not be refreshed/)).toBeInTheDocument();
+    expect(screen.getByText(/Projections could not be refreshed/)).toBeInTheDocument();
     expect(screen.getByText(previousText)).toBeInTheDocument();
     if (previous.length) {
       expect(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' })).toBeDisabled();
       expect(screen.getByRole('button', { name: 'Copy export path proj-s3-ml-data' })).toBeEnabled();
-      await user.click(screen.getByRole('combobox', { name: 'Projection source filter' }));
-      await user.click(screen.getByRole('option', { name: 'OCI Registry' }));
-      expect(screen.getByText('No active unified projections.')).toBeInTheDocument();
-      expect(screen.getByText(/Unified Projections could not be refreshed/)).toBeInTheDocument();
-      await user.click(screen.getByRole('combobox', { name: 'Projection source filter' }));
-      await user.click(screen.getByRole('option', { name: 'All Sources' }));
+      await user.click(screen.getByRole('combobox', { name: 'Kind of source' }));
+      await user.click(screen.getByRole('option', { name: 'Image registry' }));
+      expect(screen.getByText('Nothing of this kind is mounted.')).toBeInTheDocument();
+      expect(screen.getByText(/Projections could not be refreshed/)).toBeInTheDocument();
+      await user.click(screen.getByRole('combobox', { name: 'Kind of source' }));
+      await user.click(screen.getByRole('option', { name: 'All sources' }));
       expect(screen.getByText(previousText)).toBeInTheDocument();
     }
 
     await user.click(screen.getByRole('button', { name: 'Try again' }));
-    await screen.findByText(previous.length ? 'No active unified projections.' : S3_PROJECTION.projection_id);
-    expect(screen.queryByText(/Unified Projections could not be refreshed/)).not.toBeInTheDocument();
+    await screen.findByText(previous.length ? EMPTY : S3_PROJECTION.projection_id);
+    expect(screen.queryByText(/Projections could not be refreshed/)).not.toBeInTheDocument();
     if (!previous.length) {
       expect(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' })).toBeEnabled();
     }
@@ -199,13 +202,13 @@ describe('Admin projection list resource states', () => {
     wrap(<ProjectionPanel csrfToken="csrf-admin" />);
     await user.click(await screen.findByRole('button', { name: 'Unmount proj-s3-ml-data' }));
     await user.click(screen.getByRole('button', { name: 'Unmount projection' }));
-    expect(await screen.findByText(/Unified Projections could not be refreshed/)).toBeInTheDocument();
+    expect(await screen.findByText(/Projections could not be refreshed/)).toBeInTheDocument();
     expect(screen.getByText(S3_PROJECTION.projection_id)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' })).toBeDisabled();
     expect(api.deleteAdminProjection).toHaveBeenCalledTimes(1);
 
     await user.click(screen.getByRole('button', { name: 'Try again' }));
-    expect(await screen.findByText('No active unified projections.')).toBeInTheDocument();
+    expect(await screen.findByText(EMPTY)).toBeInTheDocument();
     expect(screen.queryByText(S3_PROJECTION.projection_id)).not.toBeInTheDocument();
     expect(api.deleteAdminProjection).toHaveBeenCalledTimes(1);
   });
@@ -628,7 +631,7 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
       />,
     );
 
-    expect(await screen.findByText('Unified Projections')).toBeInTheDocument();
+    expect(await screen.findByText('Mounted at')).toBeInTheDocument();
     expect(await screen.findByText('proj-s3-ml-data')).toBeInTheDocument();
     expect(await screen.findByText('proj-oci-team-a-app')).toBeInTheDocument();
 

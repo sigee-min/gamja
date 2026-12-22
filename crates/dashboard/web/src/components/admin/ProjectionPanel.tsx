@@ -1,15 +1,15 @@
 import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import * as React from 'react';
-import { Copy, Layers, Trash2 } from 'lucide-react';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { Copy } from 'lucide-react';
 import { formatProjectionSource } from '@/components/shared/ProjectionMountSection';
 import { useCopyProjectionExportPath } from '@/components/shared/useProjectionMount';
+import { Name } from '@/components/shared/Name';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
-import { Card, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardHeader } from '@/components/ui/card';
 import {
   Select,
   SelectContent,
@@ -27,7 +27,7 @@ import {
 } from '@/components/ui/table';
 import { ApiError, deleteAdminProjection, listAdminProjections } from '@/lib/api';
 import { useResource } from '@/hooks/useResource';
-import { byteText } from '@/lib/format';
+import { byteText, number, utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 
 export interface ProjectionPanelProps {
@@ -35,10 +35,7 @@ export interface ProjectionPanelProps {
   refreshSignal?: number;
 }
 
-export function ProjectionPanel({
-  csrfToken,
-  refreshSignal = 0,
-}: ProjectionPanelProps) {
+export function ProjectionPanel({ csrfToken, refreshSignal = 0 }: ProjectionPanelProps) {
   const { toast } = useToast();
   const copyExportPath = useCopyProjectionExportPath();
   const { status, data, error, updatedAt, refreshing, reload } = useResource(
@@ -47,10 +44,12 @@ export function ProjectionPanel({
     { pollKey: refreshSignal },
   );
   const metadataReady = status === 'ready' && !refreshing;
-  const subject = t('projections.title');
-  const [kindFilter, setKindFilter] = React.useState<'all' | 's3_bucket' | 'oci_repository_tag'>('all');
+  const subject = t('adminDataView.projections.subject');
+  const [kindFilter, setKindFilter] = React.useState<'all' | 's3_bucket' | 'oci_repository_tag'>(
+    'all',
+  );
   const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(5);
+  const [pageSize, setPageSize] = React.useState(10);
   const [busy, setBusy] = React.useState(false);
 
   const filtered = React.useMemo(
@@ -79,12 +78,8 @@ export function ProjectionPanel({
   }
 
   return (
-    <Card>
-      <CardHeader className="flex-wrap">
-        <CardTitle className="flex items-center gap-2">
-          <Layers className="h-4 w-4 text-ink3" />
-          <span>{t('projections.title')}</span>
-        </CardTitle>
+    <Card className="overflow-hidden">
+      <CardHeader>
         <Select
           value={kindFilter}
           onValueChange={(v) => {
@@ -92,124 +87,129 @@ export function ProjectionPanel({
             setPage(1);
           }}
         >
-          <SelectTrigger size="sm" className="w-[160px]" aria-label={t('projections.source_filter')}>
+          <SelectTrigger className="w-44" aria-label={t('adminDataView.projections.filter')}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="all">{t('projections.all_sources')}</SelectItem>
-            <SelectItem value="s3_bucket">{t('projections.s3_buckets')}</SelectItem>
-            <SelectItem value="oci_repository_tag">{t('projections.oci_registry')}</SelectItem>
+            <SelectItem value="all">{t('adminDataView.projections.all')}</SelectItem>
+            <SelectItem value="s3_bucket">{t('adminDataView.kind.bucket')}</SelectItem>
+            <SelectItem value="oci_repository_tag">{t('adminDataView.kind.registry')}</SelectItem>
           </SelectContent>
         </Select>
       </CardHeader>
 
-      <div className="overflow-hidden">
-        {data !== undefined && error && (
-          <StaleNotice
-            error={error}
-            subject={subject}
-            updatedAt={updatedAt}
-            onRetry={() => void reload()}
-            retrying={refreshing}
-            className="m-3"
-          />
-        )}
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>{t('projections.id')}</TableHead>
-              <TableHead>{t('projections.source')}</TableHead>
-              <TableHead>{t('projections.export_path')}</TableHead>
-              <TableHead>{t('projections.mode')}</TableHead>
-              <TableHead>{t('projections.owner')}</TableHead>
-              <TableHead>{t('projections.copied_bytes')}</TableHead>
-              <TableHead className="text-right">{t('common.action')}</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {paged.rows.length === 0 ? (
-              <TableStateRow
-                colSpan={7}
-                subject={subject}
-                loading={data === undefined && refreshing}
-                error={data === undefined ? error : null}
-                emptyMessage={t('projections.empty')}
-                onRetry={() => void reload()}
-              />
-            ) : (
-              paged.rows.map((p) => (
-                <TableRow key={p.projection_id}>
-                  <TableCell className="font-code font-semibold">{p.projection_id}</TableCell>
-                  <TableCell className="font-code text-sm">
-                    {formatProjectionSource(p.source)}
-                  </TableCell>
-                  <TableCell>
-                    <div className="inline-flex items-center gap-2 font-code text-sm">
-                      <span>{p.export_path}</span>
-                      <IconButton
-                        icon={Copy}
-                        label={t('projections.copy_export')}
-                        aria-label={t('projections.copy_export_label', { id: p.projection_id })}
-                        onClick={() => copyExportPath(p.export_path)}
-                      />
-                    </div>
-                  </TableCell>
-                  <TableCell>
-                    <StatusLabel
-                      state={p.mode.kind === 'read_only' ? 'enabled' : 'active'}
-                      label={
-                        p.mode.kind === 'read_only'
-                          ? 'ReadOnly'
-                          : `COW (${p.mode.branch_id})`
-                      }
-                    />
-                  </TableCell>
-                  <TableCell className="font-code text-sm text-ink3">
-                    {p.rbac.owner_principal}
-                  </TableCell>
-                  <TableCell className="text-sm tabular-nums">
-                    {byteText(p.copied_bytes)}
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <ActionConfirmation
-                      action="projection"
-                      params={{
-                        id: p.projection_id,
-                        path: p.export_path,
-                        source: formatProjectionSource(p.source),
-                      }}
-                      disabled={busy || !metadataReady}
-                      onConfirm={() => void handleUnmount(p.projection_id)}
-                    >
-                      {(ask) => (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="text-ink3 hover:text-bad"
-                          onClick={ask}
-                          disabled={busy || !metadataReady}
-                          aria-label={t('projections.unmount_label', { id: p.projection_id })}
-                          icon={Trash2}
-                        >
-                          {t('projections.unmount')}
-                        </Button>
-                      )}
-                    </ActionConfirmation>
-                  </TableCell>
-                </TableRow>
-              ))
-            )}
-          </TableBody>
-        </Table>
-        <PaginationBar
-          total={filtered.length}
-          page={paged.window.page}
-          pageSize={pageSize}
-          onPageChange={setPage}
-          onPageSizeChange={setPageSize}
-          ariaLabel={t('projections.admin_pagination')}
+      {data !== undefined && error && (
+        <StaleNotice
+          error={error}
+          subject={subject}
+          updatedAt={updatedAt}
+          onRetry={() => void reload()}
+          retrying={refreshing}
+          className="m-3"
         />
-      </div>
+      )}
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>{t('adminDataView.projections.col_path')}</TableHead>
+            <TableHead>{t('adminDataView.projections.col_source')}</TableHead>
+            <TableHead>{t('adminDataView.projections.col_access')}</TableHead>
+            <TableHead>{t('adminDataView.projections.col_owner')}</TableHead>
+            <TableHead>{t('adminDataView.projections.col_size')}</TableHead>
+            <TableHead>{t('adminDataView.projections.col_mounted')}</TableHead>
+            <TableHead className="text-right">{t('common.action')}</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {paged.rows.length === 0 ? (
+            <TableStateRow
+              colSpan={7}
+              subject={subject}
+              loading={data === undefined && refreshing}
+              error={data === undefined ? error : null}
+              emptyMessage={t(
+                data?.length
+                  ? 'adminDataView.projections.empty_kind'
+                  : 'adminDataView.projections.empty',
+              )}
+              onRetry={() => void reload()}
+            />
+          ) : (
+            paged.rows.map((p) => (
+              <TableRow key={p.projection_id}>
+                <TableCell>
+                  <div className="flex items-center gap-1 font-semibold">
+                    <Name row>{p.export_path}</Name>
+                    <IconButton
+                      icon={Copy}
+                      label={t('projections.copy_export')}
+                      aria-label={t('projections.copy_export_label', { id: p.projection_id })}
+                      onClick={() => copyExportPath(p.export_path)}
+                    />
+                  </div>
+                  <div className="text-xs text-ink3">
+                    <Name>{p.projection_id}</Name>
+                  </div>
+                </TableCell>
+                <TableCell>
+                  <Name>{formatProjectionSource(p.source)}</Name>
+                </TableCell>
+                <TableCell className="wrap-anywhere">
+                  {p.mode.kind === 'read_only'
+                    ? t('adminDataView.projections.read_only')
+                    : t('adminDataView.projections.writes_to', { id: p.mode.branch_id })}
+                </TableCell>
+                <TableCell>
+                  <Name>{p.rbac.owner_principal}</Name>
+                </TableCell>
+                <TableCell>
+                  <div className="whitespace-nowrap tabular-nums">{byteText(p.total_bytes)}</div>
+                  <div className="text-xs tabular-nums text-ink3 @5xl:whitespace-nowrap">
+                    {t('adminDataView.projections.files', {
+                      n: number(p.file_count),
+                      copied: byteText(p.copied_bytes).replace(' ', '\u00a0'),
+                    })}
+                  </div>
+                </TableCell>
+                <TableCell className="min-w-26">{utcTimestamp(p.created_at_ms)}</TableCell>
+                <TableCell className="text-right">
+                  <ActionConfirmation
+                    action="projection"
+                    params={{
+                      id: p.projection_id,
+                      path: p.export_path,
+                      source: formatProjectionSource(p.source),
+                    }}
+                    disabled={busy || !metadataReady}
+                    onConfirm={() => void handleUnmount(p.projection_id)}
+                  >
+                    {(ask) => (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-ink3 hover:text-bad"
+                        onClick={ask}
+                        disabled={busy || !metadataReady}
+                        aria-label={t('projections.unmount_label', { id: p.projection_id })}
+                      >
+                        {t('projections.unmount')}
+                      </Button>
+                    )}
+                  </ActionConfirmation>
+                </TableCell>
+              </TableRow>
+            ))
+          )}
+        </TableBody>
+      </Table>
+      <PaginationBar
+        total={filtered.length}
+        page={paged.window.page}
+        pageSize={pageSize}
+        onPageChange={setPage}
+        onPageSizeChange={setPageSize}
+        ariaLabel={t('adminDataView.projections.pages')}
+      />
     </Card>
   );
 }
