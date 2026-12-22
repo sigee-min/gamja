@@ -484,9 +484,12 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
         .collect();
     let mut bound: BTreeMap<&ResourceAddr, (PhysicalId, usize)> = BTreeMap::new();
     let mut metadata_synced = false;
+    let mut dep_counts = graph.dependent_counts();
     for level in graph.levels() {
+        let (level_counts, rest) = dep_counts.split_at(level.len());
+        dep_counts = rest;
         let mut inputs = Vec::with_capacity(level.len());
-        for addr in level {
+        for (addr, &remaining) in level.iter().zip(level_counts) {
             let node = prepared.get(addr).unwrap_or(&graph.nodes()[addr]);
             let mut bindings = Vec::with_capacity(node.deps.len());
             for dep in &node.deps {
@@ -511,6 +514,7 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
                 .ok_or_else(|| StateError::Storage(format!("missing planned action for {addr}")))?;
             inputs.push((
                 addr,
+                remaining,
                 NodeExecInput {
                     ctx,
                     node,
@@ -525,10 +529,10 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
                 },
             ));
         }
-        let wave = run_wave(inputs, concurrency, |(addr, input)| async move {
+        let wave = run_wave(inputs, concurrency, |(addr, remaining, input)| async move {
             Ok(execute_node_change(input)
                 .await?
-                .map(|result| (addr, result)))
+                .map(|result| (addr, remaining, result)))
         })
         .await;
         // Only a conflicting publication gets one fresh plan. A failed read,
@@ -546,8 +550,7 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
             }
             other => other?,
         };
-        for (addr, success) in completed {
-            let remaining = graph.dependents(addr).len();
+        for (addr, remaining, success) in completed {
             if remaining > 0 {
                 bound.insert(addr, (success.id, remaining));
             }

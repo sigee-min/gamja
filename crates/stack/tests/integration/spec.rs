@@ -369,7 +369,15 @@ fn lowering_scopes_secret_grants_to_managed_roles_and_preserves_code() {
         (node(Bucket, "assets"), node(AutoIndex, "assets")),
     ] {
         assert!(child.deps.contains(&parent.addr));
-        assert!(graph.level_of(&parent.addr).unwrap() < graph.level_of(&child.addr).unwrap());
+        let parent_lvl = graph
+            .levels()
+            .iter()
+            .position(|lvl| lvl.contains(&parent.addr));
+        let child_lvl = graph
+            .levels()
+            .iter()
+            .position(|lvl| lvl.contains(&child.addr));
+        assert!(matches!((parent_lvl, child_lvl), (Some(p), Some(c)) if p < c));
     }
 }
 
