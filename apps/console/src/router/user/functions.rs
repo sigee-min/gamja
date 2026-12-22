@@ -7,7 +7,7 @@ use crate::{
         codec::{parse_json, parse_optional_json, to_val},
     },
     shared::auth_gate::{authorize_action, ensure_security_fresh, resolve_caller_namespace},
-    user_ops::{ApiResult, UserApiError},
+    user_ops::{ApiResult, UserApiError, UserEndpointsResponse},
 };
 use auth::{
     sigv4::{SigV4Credentials, sha256_hex, sign_v4},
@@ -239,14 +239,8 @@ impl UserRouterState {
         ctx: UserRouteCtx<'_>,
         op: FunctionOp,
     ) -> ApiResult<Value> {
-        let function_endpoint = self
-            .user_ops
-            .endpoints()
-            .function
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| Error::InvalidArgument("Function gateway is not configured".into()))?;
         let Some(req) = build_gateway_request(op, ctx.body_bytes)? else {
+            resolve_endpoint(self.user_ops.endpoints(), UserStsScope::FunctionConsole)?;
             // Resolve the same tenant as the trace stream even without ListFunctions.
             ensure_security_fresh(&self.cfg.security_sync)?;
             let ns = resolve_caller_namespace(&self.authority, ctx.auth).await?;
@@ -257,25 +251,15 @@ impl UserRouterState {
             let allowed = authorize_action(&self.authority, ctx.auth, action, &resource).await?;
             return Ok(json!({"resource": resource, "action": action, "allowed": allowed}));
         };
-        self.send_gateway(ctx.auth, req, function_endpoint).await
+        self.send_gateway(ctx.auth, req).await
     }
 
     async fn send_gateway(
         &self,
         auth: &super::UserHttpAuth,
         req: GatewayRequest,
-        function_endpoint: &str,
     ) -> ApiResult<Value> {
-        let (endpoint, service) = match req.scope {
-            UserStsScope::S3 => (self.user_ops.endpoints().s3.as_deref(), "s3"),
-            _ => (Some(function_endpoint), "lambda"),
-        };
-        let endpoint = endpoint
-            .ok_or_else(|| Error::InvalidArgument("S3 gateway is not configured".into()))?;
-        let parsed = parse_http_url(endpoint).map_err(|_| gateway_failure())?;
-        if !parsed.is_https || parsed.path_and_query != "/" {
-            return Err(gateway_failure());
-        }
+        let (authority, service) = resolve_endpoint(self.user_ops.endpoints(), req.scope)?;
         let lease = self
             .authority
             .lease_function_sts(&auth.cookie, &auth.csrf_token, req.scope)
@@ -288,7 +272,7 @@ impl UserRouterState {
                 .target
                 .map(|n| format!("{GAMJA_FUNCTION_TARGET_PREFIX}{n}"));
             let mut headers = vec![
-                ("host", parsed.authority.as_str()),
+                ("host", authority.as_str()),
                 (amz::DATE, date.as_str()),
                 (amz::CONTENT_SHA256, hash.as_str()),
                 (amz::SECURITY_TOKEN, creds.session_token.as_str()),
@@ -311,7 +295,7 @@ impl UserRouterState {
                 &hash,
             );
             let sep = if req.query.is_empty() { "" } else { "?" };
-            let url = format!("https://{}{}{sep}{}", parsed.authority, req.path, req.query);
+            let url = format!("https://{authority}{}{sep}{}", req.path, req.query);
             headers.push(("content-type", "application/json"));
             headers.push(("authorization", &authorization));
             let base = HttpRequest::new(req.method, url).body(req.body);
@@ -347,6 +331,24 @@ impl UserRouterState {
     }
 }
 
+fn resolve_endpoint(
+    endpoints: &UserEndpointsResponse,
+    scope: UserStsScope,
+) -> ApiResult<(String, &'static str)> {
+    let (endpoint, service, label) = match scope {
+        UserStsScope::S3 => (endpoints.s3.as_deref(), "s3", "S3"),
+        _ => (endpoints.function.as_deref(), "lambda", "Function"),
+    };
+    let endpoint = endpoint.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        Error::InvalidArgument(format!("{label} gateway is not configured").into())
+    })?;
+    let parsed = parse_http_url(endpoint).map_err(|_| gateway_failure())?;
+    if !parsed.is_https || parsed.path_and_query != "/" {
+        return Err(gateway_failure());
+    }
+    Ok((parsed.authority, service))
+}
+
 fn gateway_failure() -> UserApiError {
     UserApiError::Json {
         status: 502,
@@ -369,5 +371,73 @@ fn gateway_error(response: &HttpResponse) -> UserApiError {
         status: response.status.as_u16(),
         body,
         request_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoints(s3: Option<&str>, function: Option<&str>) -> UserEndpointsResponse {
+        UserEndpointsResponse {
+            s3: s3.map(str::to_owned),
+            table: None,
+            dynamodb: None,
+            registry: None,
+            webdav: None,
+            nfs: None,
+            rdb: None,
+            function: function.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn resolve_endpoint_selects_and_validates_only_requested_service() {
+        let (s3, fn_ep) = (Some("https://s3.test"), Some("https://fn.test"));
+        let rows = [
+            (s3, None, UserStsScope::S3, Ok(("s3.test", "s3"))),
+            (s3, Some("  "), UserStsScope::S3, Ok(("s3.test", "s3"))),
+            (s3, fn_ep, UserStsScope::S3, Ok(("s3.test", "s3"))),
+            (None, fn_ep, UserStsScope::S3, Err("S3")),
+            (Some("  "), fn_ep, UserStsScope::S3, Err("S3")),
+            (Some("://bad"), None, UserStsScope::S3, Err("502")),
+            (Some("http://s3.test"), None, UserStsScope::S3, Err("502")),
+            (
+                Some("https://s3.test/p"),
+                None,
+                UserStsScope::S3,
+                Err("502"),
+            ),
+            (s3, None, UserStsScope::FunctionConsole, Err("Function")),
+            (
+                s3,
+                fn_ep,
+                UserStsScope::FunctionConsole,
+                Ok(("fn.test", "lambda")),
+            ),
+        ];
+        for (s3_ep, fn_ep, scope, want) in rows {
+            let got = resolve_endpoint(&endpoints(s3_ep, fn_ep), scope);
+            match want {
+                Ok((host, svc)) => assert_eq!(got.unwrap(), (host.to_owned(), svc)),
+                Err("502") => assert!(matches!(got, Err(UserApiError::Json { status: 502, .. }))),
+                Err(label) => assert!(matches!(
+                    got,
+                    Err(UserApiError::Core(Error::InvalidArgument(msg)))
+                        if msg.as_ref() == format!("{label} gateway is not configured")
+                )),
+            }
+        }
+        let req = build_gateway_request(FunctionOp::TriggersS3, br#"{"bucket":"photos"}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (req.method, req.path.as_str(), req.query.as_str(), req.scope),
+            (Method::GET, "/photos", "notification=", UserStsScope::S3)
+        );
+        assert!(matches!(
+            build_gateway_request(FunctionOp::TriggersS3, br#"{"bucket":"BAD_BUCKET"}"#),
+            Err(UserApiError::Core(Error::InvalidArgument(_)))
+        ));
     }
 }
