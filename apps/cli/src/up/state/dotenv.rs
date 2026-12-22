@@ -35,23 +35,12 @@ impl EnvFile {
     pub fn resolve_all(&self) -> Result<BTreeMap<String, String>> {
         let mut resolved = BTreeMap::new();
         for (idx, line) in self.lines.iter().enumerate() {
-            let line_no = idx + 1;
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let body = trimmed
-                .strip_prefix("export ")
-                .unwrap_or(trimmed)
-                .trim_start();
-            let Some((raw_key, raw_val)) = body.split_once(['=', ':']) else {
+            let Some((key, raw_val)) = split_assignment(line) else {
                 continue;
             };
-            let key = raw_key.trim();
+            let line_no = idx + 1;
             if key.is_empty() {
-                return Err(Error::InvalidArgument(
-                    format!("invalid `.env` line {line_no}: empty variable name").into(),
-                ));
+                return Err(bad_line(line_no, "empty variable name"));
             }
             let val = parse_dotenv_value(raw_val.trim_start(), &resolved, line_no)?;
             resolved.insert(key.to_owned(), val);
@@ -66,27 +55,19 @@ impl EnvFile {
 
     /// Update `key=value` in place if present, or append it if absent. Returns true if changed.
     pub fn set(&mut self, key: &str, value: &str) -> bool {
-        let rendered = format!("{key}={value}");
-        for line in self.lines.iter_mut().rev() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
+        if let Some(line) = self
+            .lines
+            .iter_mut()
+            .rev()
+            .find(|l| split_assignment(l).is_some_and(|(k, _)| k == key))
+        {
+            if line.strip_prefix(key).and_then(|s| s.strip_prefix('=')) == Some(value) {
+                return false;
             }
-            let body = trimmed
-                .strip_prefix("export ")
-                .unwrap_or(trimmed)
-                .trim_start();
-            if let Some((k, _)) = body.split_once(['=', ':'])
-                && k.trim() == key
-            {
-                if line == &rendered {
-                    return false;
-                }
-                *line = rendered;
-                return true;
-            }
+            *line = format!("{key}={value}");
+        } else {
+            self.lines.push(format!("{key}={value}"));
         }
-        self.lines.push(rendered);
         true
     }
 
@@ -108,6 +89,34 @@ impl EnvFile {
     }
 }
 
+fn bad_line(line_no: usize, msg: &str) -> Error {
+    Error::InvalidArgument(format!("invalid `.env` line {line_no}: {msg}").into())
+}
+
+fn split_assignment(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let body = trimmed
+        .strip_prefix("export ")
+        .unwrap_or(trimmed)
+        .trim_start();
+    let idx = body.bytes().position(|b| b == b'=' || b == b':')?;
+    Some((body[..idx].trim(), &body[idx + 1..]))
+}
+
+fn check_quote_trailing(trailing: &str, line_no: usize) -> Result<()> {
+    let trailing = trailing.trim();
+    if !trailing.is_empty() && !trailing.starts_with('#') {
+        return Err(bad_line(
+            line_no,
+            "unexpected trailing characters after closing quote",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_dotenv_value(raw: &str, env: &BTreeMap<String, String>, line_no: usize) -> Result<String> {
     if raw.is_empty() {
         return Ok(String::new());
@@ -115,46 +124,37 @@ fn parse_dotenv_value(raw: &str, env: &BTreeMap<String, String>, line_no: usize)
     if let Some(rest) = raw.strip_prefix('\'') {
         // Single-quoted literal: no escape expansion, no variable interpolation.
         let Some(end) = rest.find('\'') else {
-            return Err(Error::InvalidArgument(
-                format!("invalid `.env` line {line_no}: unterminated single-quoted value").into(),
-            ));
+            return Err(bad_line(line_no, "unterminated single-quoted value"));
         };
-        let trailing = rest[end + 1..].trim();
-        if !trailing.is_empty() && !trailing.starts_with('#') {
-            return Err(Error::InvalidArgument(
-                format!("invalid `.env` line {line_no}: unexpected trailing characters after closing quote").into(),
-            ));
-        }
+        check_quote_trailing(&rest[end + 1..], line_no)?;
         return Ok(rest[..end].to_owned());
     }
     if let Some(rest) = raw.strip_prefix('"') {
         // Double-quoted value: decode escapes, then expand `${VAR}` / `$VAR`.
-        let mut unescaped = String::with_capacity(rest.len());
+        let mut unescaped = String::with_capacity(rest.len().saturating_sub(1));
         let mut chars = rest.chars();
         let mut closed = false;
         while let Some(ch) = chars.next() {
             match ch {
                 '\\' => {
                     let Some(next) = chars.next() else {
-                        return Err(Error::InvalidArgument(
-                            format!("invalid `.env` line {line_no}: trailing backslash in double-quoted value").into(),
+                        return Err(bad_line(
+                            line_no,
+                            "trailing backslash in double-quoted value",
                         ));
                     };
-                    match next {
-                        'n' => unescaped.push('\n'),
-                        'r' => unescaped.push('\r'),
-                        't' => unescaped.push('\t'),
-                        '"' => unescaped.push('"'),
-                        '\\' => unescaped.push('\\'),
-                        '$' => {
-                            unescaped.push('\\');
-                            unescaped.push('$');
-                        }
+                    let decoded = match next {
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        '"' => '"',
+                        '\\' => '\\',
                         other => {
                             unescaped.push('\\');
-                            unescaped.push(other);
+                            other
                         }
-                    }
+                    };
+                    unescaped.push(decoded);
                 }
                 '"' => {
                     closed = true;
@@ -164,18 +164,15 @@ fn parse_dotenv_value(raw: &str, env: &BTreeMap<String, String>, line_no: usize)
             }
         }
         if !closed {
-            return Err(Error::InvalidArgument(
-                format!("invalid `.env` line {line_no}: unterminated double-quoted value").into(),
-            ));
+            return Err(bad_line(line_no, "unterminated double-quoted value"));
         }
-        let trailing = chars.as_str().trim();
-        if !trailing.is_empty() && !trailing.starts_with('#') {
-            return Err(Error::InvalidArgument(
-                format!("invalid `.env` line {line_no}: unexpected trailing characters after closing quote").into(),
-            ));
-        }
+        check_quote_trailing(chars.as_str(), line_no)?;
         reject_unsupported_shell_syntax(&unescaped, line_no)?;
-        return Ok(interpolate_env_str(&unescaped, env));
+        return Ok(if unescaped.contains('$') {
+            interpolate_env_str(&unescaped, env)
+        } else {
+            unescaped
+        });
     }
 
     // Unquoted value: strip trailing `# comment` preceded by whitespace.
@@ -185,20 +182,17 @@ fn parse_dotenv_value(raw: &str, env: &BTreeMap<String, String>, line_no: usize)
 }
 
 fn strip_unquoted_comment(raw: &str) -> &str {
-    let bytes = raw.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
-            return &raw[..i];
-        }
-    }
-    raw
+    let b = raw.as_bytes();
+    (0..b.len())
+        .find(|&i| b[i] == b'#' && (i == 0 || b[i - 1].is_ascii_whitespace()))
+        .map_or(raw, |i| &raw[..i])
 }
 
 fn reject_unsupported_shell_syntax(val: &str, line_no: usize) -> Result<()> {
     if val.contains("$(") || val.contains('`') {
-        return Err(Error::InvalidArgument(
-            format!("invalid `.env` line {line_no}: shell command substitution is not supported")
-                .into(),
+        return Err(bad_line(
+            line_no,
+            "shell command substitution is not supported",
         ));
     }
     Ok(())
@@ -211,78 +205,55 @@ pub(crate) fn interpolate_env_str(input: &str, env: &BTreeMap<String, String>) -
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'$') {
             out.push('$');
             i += 2;
-            continue;
-        }
-        if bytes[i] != b'$' {
+        } else if bytes[i] != b'$' {
             let Some(ch) = input[i..].chars().next() else {
                 break;
             };
             out.push(ch);
             i += ch.len_utf8();
-            continue;
-        }
-        if i + 1 >= bytes.len() {
-            out.push('$');
-            break;
-        }
-        if bytes[i + 1] == b'$' {
+        } else if bytes.get(i + 1) == Some(&b'$') {
             out.push('$');
             i += 2;
-            continue;
-        }
-        if bytes[i + 1] == b'{' {
-            if let Some(rel_close) = input[i + 2..].find('}') {
-                let inner = &input[i + 2..i + 2 + rel_close];
-                out.push_str(&eval_braced_var(inner, env));
-                i = i + 2 + rel_close + 1;
-                continue;
-            }
-            out.push('$');
-            i += 1;
-            continue;
-        }
-        if is_var_start(bytes[i + 1]) {
-            let start = i + 1;
-            let mut end = start + 1;
-            while end < bytes.len() && is_var_continue(bytes[end]) {
+        } else if bytes.get(i + 1) == Some(&b'{')
+            && let Some(rel) = input[i + 2..].find('}')
+        {
+            out.push_str(eval_braced_var(&input[i + 2..i + 2 + rel], env));
+            i += rel + 3;
+        } else if bytes
+            .get(i + 1)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            let mut end = i + 2;
+            while bytes
+                .get(end)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
                 end += 1;
             }
-            let name = &input[start..end];
-            if let Some(val) = env.get(name) {
+            if let Some(val) = env.get(&input[i + 1..end]) {
                 out.push_str(val);
             }
             i = end;
-            continue;
+        } else {
+            out.push('$');
+            i += 1;
         }
-        out.push('$');
-        i += 1;
     }
     out
 }
 
-fn eval_braced_var(inner: &str, env: &BTreeMap<String, String>) -> String {
+fn eval_braced_var<'a>(inner: &'a str, env: &'a BTreeMap<String, String>) -> &'a str {
     if let Some((var, default)) = inner.split_once(":-") {
-        match env.get(var.trim()) {
-            Some(v) if !v.is_empty() => v.clone(),
-            _ => default.to_owned(),
-        }
+        env.get(var.trim())
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(default)
     } else if let Some((var, default)) = inner.split_once('-') {
-        match env.get(var.trim()) {
-            Some(v) => v.clone(),
-            None => default.to_owned(),
-        }
+        env.get(var.trim()).map_or(default, String::as_str)
     } else {
-        env.get(inner.trim()).cloned().unwrap_or_default()
+        env.get(inner.trim()).map_or("", String::as_str)
     }
-}
-
-fn is_var_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
-}
-
-fn is_var_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
 }
