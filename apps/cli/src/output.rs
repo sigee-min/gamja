@@ -40,7 +40,7 @@ impl OutputFormat {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GlobalFlags {
     pub output: Option<OutputFormat>,
     pub context: Option<String>,
@@ -49,79 +49,49 @@ pub struct GlobalFlags {
 
 /// Extract global `--output` (`-o`), `--context`, and `--ca-file` flags from anywhere before `--`.
 pub fn extract_global_flags(args: &[OsString]) -> Result<(GlobalFlags, Vec<OsString>)> {
-    let mut flags = GlobalFlags::default();
-    let mut rest = Vec::with_capacity(args.len());
-    let mut i = 0;
-    let mut after_double_dash = false;
-    while i < args.len() {
-        let arg = text(&args[i])?;
-        if after_double_dash {
-            rest.push(args[i].clone());
-            i += 1;
+    let (mut flags, mut rest) = (GlobalFlags::default(), Vec::with_capacity(args.len()));
+    let (mut iter, mut after_double_dash) = (args.iter(), false);
+    while let Some(raw) = iter.next() {
+        let arg = text(raw)?;
+        if after_double_dash || arg == "--" || !arg.starts_with('-') {
+            after_double_dash |= arg == "--";
+            rest.push(raw.clone());
             continue;
         }
-        if arg == "--" {
-            after_double_dash = true;
-            rest.push(args[i].clone());
-            i += 1;
-            continue;
-        }
-        if arg == "--output" || arg == "-o" {
-            let val = args.get(i + 1).ok_or(Error::InvalidArgument(
-                "--output requires table, json, or yaml".into(),
-            ))?;
-            flags.output = Some(OutputFormat::parse(text(val)?)?);
-            i += 2;
-        } else if let Some(val) = arg.strip_prefix("--output=") {
-            flags.output = Some(OutputFormat::parse(val)?);
-            i += 1;
-        } else if arg == "--context" {
-            let val = args.get(i + 1).ok_or(Error::InvalidArgument(
-                "--context requires a context name".into(),
-            ))?;
-            flags.context = Some(text(val)?.to_owned());
-            i += 2;
-        } else if let Some(val) = arg.strip_prefix("--context=") {
-            if val.is_empty() {
-                return Err(Error::InvalidArgument(
-                    "--context requires a context name".into(),
-                ));
+        let (name, inline) = match arg.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (arg, None),
+        };
+        let missing = match (name, inline) {
+            ("--output", _) | ("-o", None) => "--output requires table, json, or yaml",
+            ("--context", _) => "--context requires a context name",
+            ("--ca-file", _) => "--ca-file requires a PEM file path",
+            _ => {
+                rest.push(raw.clone());
+                continue;
             }
-            flags.context = Some(val.to_owned());
-            i += 1;
-        } else if arg == "--ca-file" {
-            let val = args.get(i + 1).ok_or(Error::InvalidArgument(
-                "--ca-file requires a PEM file path".into(),
-            ))?;
-            if val.is_empty() {
-                return Err(Error::InvalidArgument(
-                    "--ca-file requires a PEM file path".into(),
-                ));
-            }
-            flags.ca_file = Some(PathBuf::from(val));
-            i += 2;
-        } else if let Some(val) = arg.strip_prefix("--ca-file=") {
-            if val.is_empty() {
-                return Err(Error::InvalidArgument(
-                    "--ca-file requires a PEM file path".into(),
-                ));
-            }
-            flags.ca_file = Some(PathBuf::from(val));
-            i += 1;
-        } else {
-            rest.push(args[i].clone());
-            i += 1;
+        };
+        let value: &std::ffi::OsStr = match inline {
+            Some(v) => v.as_ref(),
+            None => iter.next().ok_or(Error::InvalidArgument(missing.into()))?,
+        };
+        let err = Error::InvalidArgument(missing.into());
+        match (name, value.to_str()) {
+            ("--context", _) if inline == Some("") => return Err(err),
+            ("--context", Some(v)) => flags.context = Some(v.to_owned()),
+            ("--ca-file", _) if value.is_empty() => return Err(err),
+            ("--ca-file", _) => flags.ca_file = Some(PathBuf::from(value)),
+            ("--output" | "-o", Some(v)) => flags.output = Some(OutputFormat::parse(v)?),
+            _ => return Err(Error::InvalidArgument("argument must be UTF-8".into())),
         }
     }
     if flags.output.is_none()
-        && let Some(raw) = env_non_empty("GAMJA_OUTPUT")
+        && let Some(r) = env_non_empty("GAMJA_OUTPUT")
     {
-        flags.output = Some(OutputFormat::parse(&raw)?);
+        flags.output = Some(OutputFormat::parse(&r)?);
     }
-    if flags.ca_file.is_none()
-        && let Some(raw) = env_non_empty("GAMJA_CA_FILE")
-    {
-        flags.ca_file = Some(PathBuf::from(raw));
+    if flags.ca_file.is_none() {
+        flags.ca_file = env_non_empty("GAMJA_CA_FILE").map(PathBuf::from);
     }
     Ok((flags, rest))
 }
@@ -265,13 +235,12 @@ fn write_object_table(out: &mut String, map: &serde_json::Map<String, Value>) {
     if map.is_empty() {
         return out.push_str("(empty)");
     }
-    let is_sec =
-        |v: &Value| matches!(v, Value::Array(a) if !a.is_empty() && a.iter().all(Value::is_object));
     let mut scalars = Vec::new();
     let mut sections = Vec::new();
     for (k, v) in map {
         if let Value::Array(a) = v
-            && is_sec(v)
+            && !a.is_empty()
+            && a.iter().all(Value::is_object)
         {
             sections.push((k.as_str(), a.as_slice()));
             continue;
@@ -320,6 +289,34 @@ fn cell_text(val: &Value) -> Cow<'_, str> {
         Value::Object(m) if m.is_empty() => Cow::Borrowed("{}"),
         Value::Object(_) => {
             Cow::Owned(serde_json::to_string(val).unwrap_or_else(|_| "{...}".to_owned()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OutputFormat::*, *};
+    #[test]
+    fn extract_global_flags_contract() {
+        let g = |s: &str| extract_global_flags(&s.split(' ').map(Into::into).collect::<Vec<_>>());
+        let (f, r) = g("--output json -o yaml --output=table x").unwrap();
+        assert!((f.output, &f.context, &f.ca_file) == (Some(Table), &None, &None) && r == ["x"]);
+        let (f, r) = g("--context a --context=b=c --context ").unwrap();
+        assert!((f.output, &f.context, &f.ca_file, r.len()) == (None, &Some("".into()), &None, 0));
+        let (f, r) = g("--ca-file a --ca-file=b=c -o=json -- --output y").unwrap();
+        assert!((f.output, &f.context, &f.ca_file) == (None, &None, &Some("b=c".into())));
+        assert_eq!(r, ["-o=json", "--", "--output", "y"]);
+        let (f, r) = g("--context --output --ca-file -- -o json").unwrap();
+        assert!((f.output, f.context.as_deref()) == (Some(Json), Some("--output")));
+        assert!(f.ca_file.as_deref() == Some("--".as_ref()) && r.is_empty());
+        let e = g("--context=").unwrap_err().to_string();
+        assert_eq!(e, "invalid argument: --context requires a context name");
+        #[cfg(unix)]
+        {
+            let ca = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"ca-\xff");
+            let (f, r) = extract_global_flags(&["--ca-file".into(), ca.into()]).unwrap();
+            assert!((f.output, &f.context, &f.ca_file) == (None, &None, &Some(ca.into())));
+            assert!(r.is_empty());
         }
     }
 }
