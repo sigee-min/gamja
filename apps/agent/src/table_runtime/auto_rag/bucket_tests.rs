@@ -1626,6 +1626,105 @@ mod scale {
         let mut skip_cdc = w_cdc.backfill_can_skip(&p2, j.active_table_id)?;
         assert!(skip_cdc(&rec("x.txt", fc), None, "x.txt", "e1", 2));
         assert!(!skip_cdc(&rec("x.txt", f3), None, "x.txt", "e1", 2));
+        drop((skip, skip_cdc, w_cdc));
+        // C4w: inline/4095/4096/multi-slab bytes, standalone+worker, delete, recovery.
+        use contracts::auto_rag::{self as ar, codec::encode_chunk_index as enc};
+        let (sl, tid) = (fx.tr.engine().slab_port(), j.active_table_id);
+        let chk = |p: &str, k: &str, tag, rec: &ar::DocChunkIndexRecord| -> Result<()> {
+            let h = blake3::hash(format!("{bk}\0{k}").as_bytes()).to_hex();
+            let key = [ar::AUTO_RAG_IDX_PREFIX, p.as_bytes(), b"/g0/", h.as_bytes()].concat();
+            let raw = st.snapshot()?.get(&key)?.unwrap();
+            let b = (tag != 0)
+                .then(|| table::engine::codec::decode_raw_or_slab(sl.as_ref(), &raw))
+                .transpose()?;
+            assert_eq!(
+                (raw[0], b.as_deref().unwrap_or(&raw[1..])),
+                (tag, &*enc(rec)?)
+            );
+            Ok(())
+        };
+        chk(pid, "a.txt", 0x00, &base_rec)?;
+        chk(pid, "b.txt", 0x03, &g("b.txt")?.unwrap())?;
+        let mut p3 = p2.clone();
+        (p3.policy_id, p3.target_table, p3.max_object_bytes) =
+            ("s.c4w".into(), "t_c4w".into(), 1 << 20);
+        p3.binding = Some(ar::PolicyBinding::new(ar::PolicyOwner::Operator)?);
+        rt.ensure_table(TableId(909), &p3, "local")?;
+        w.upsert_policy(&p3)?;
+        {
+            use super::super::registry::EmbedderRegistry as Reg;
+            use table::auto_rag::{AutoRagIndexer as Ix, IndexObjectRequest as Rq};
+            let emb3 = Reg {
+                runtime: &rt,
+                policy: &p3,
+            }
+            .resolve("local", "local-4d")?;
+            let ix = Ix::new(fx.tr.engine(), Some(emb3.as_ref()), cdc);
+            let put = |k: &str, et: &str, b: &[u8]| {
+                ix.index_object(Rq {
+                    policy: &p3,
+                    bucket: bk,
+                    object_key: k,
+                    etag: Some(et),
+                    content_type: Some("text/plain"),
+                    payload: b,
+                    exact_source_chunks: None,
+                    prev_record: None,
+                    now_ms: 1,
+                })
+            };
+            let th = "t0000 ".repeat(960).into_bytes();
+            let (prb, thr) = (
+                enc(&put("th0.txt", "e", &th)?.record)?.len(),
+                table::engine::codec::SLAB_SPILL_THRESHOLD_BYTES,
+            );
+            for (k, n, tag) in [("th1.txt", thr - 1, 0), ("th2.txt", thr, 3)] {
+                let rec = put(k, &"e".repeat(1 + n - prb), &th)?.record;
+                assert_eq!(enc(&rec)?.len(), n);
+                chk("s.c4w", k, tag, &rec)?;
+            }
+            let (mk, mb) = ("m".repeat(1000), "m ".repeat(4_200).into_bytes());
+            let mr = put(&mk, "em", &mb)?.record;
+            assert!(enc(&mr)?.len() > 256 * 1024);
+            chk("s.c4w", &mk, 4, &mr)?;
+        }
+        let oid = *blake3::hash(object_partition_key(bk, "a.txt").as_bytes()).as_bytes();
+        let rk = table::keys::meta_key(tid, &[b"rag/revision/".as_slice(), &oid].concat())?;
+        let rev = st
+            .snapshot()?
+            .get(&rk)?
+            .map_or([0; 32], |v| v[1..].try_into().unwrap());
+        let pr = *blake3::hash(&st.snapshot()?.get(&ik("a.txt"))?.unwrap()).as_bytes();
+        let (t0, t1, t2, z9) = (
+            tid.0.to_be_bytes(),
+            0u64.to_be_bytes(),
+            1u64.to_be_bytes(),
+            [9; 32],
+        );
+        let mut ib = b"\x00\x0bbucket.docs\x00\x04docs\x00\x05a.txt".to_vec();
+        ib.extend([t1, t0, t1, t1, t2].concat());
+        ib.extend([rev, z9, pr, [1; 32], [2; 32]].concat());
+        ib.push(0);
+        ib.extend(blake3::hash(&enc(&base_rec)?).as_bytes());
+        let (pfx, sf) = (
+            ar::AUTO_RAG_PUBLICATION_PREFIX,
+            model::binary::seal_blake3_frame,
+        );
+        st.put_kv(&[pfx, b"pending/", &t0, &oid].concat(), &sf(pfx, &ib))?;
+        st.put_kv(&[pfx, b"policy/", pid.as_bytes(), b"/", &z9].concat(), &z9)?;
+        let e1 = emb.load(Ordering::Relaxed);
+        drop((w, rt, fx));
+        let fx = SingleNodeFixture::open(&dir.path().join("c4r.img"))?;
+        let rt = fx.runtime(r);
+        rt.calls.store(Some(Arc::clone(&emb)));
+        let w = rt.zero_egress_worker();
+        let has_a = || w.get_index_record(pid, bk, "a.txt").unwrap().is_some();
+        assert!(w.has_pending_publications(tid)? && w.recover_publications(16)? == 1);
+        assert!(!w.has_pending_publications(tid)? && emb.load(Ordering::Relaxed) == e1 && has_a());
+        let del = serde_json::from_str(r#"{"event_id":"d","kind":"delete","bucket":"docs","object_key":"a.txt","timestamp_ms":2}"#).unwrap();
+        let cp = w.get_policy(pid)?.unwrap();
+        assert!(w.process_event_for_policy(&cp, &del)?.is_some() && !has_a());
+        assert_eq!(emb.load(Ordering::Relaxed), e1);
         Ok(())
     }
 }
