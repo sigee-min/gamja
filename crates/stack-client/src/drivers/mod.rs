@@ -35,30 +35,29 @@ use transport::{
 type Result<T> = std::result::Result<T, DriverError>;
 type Wire = Request<Bytes>;
 
-struct DriverSpec(Kind, ResourceKind, &'static str, DiffFn);
-type DiffFn = fn(&mut Diff<'_>, &ResourceNode, &Value);
+const LEASE: u8 = 1;
+const REPLAY: u8 = 2;
+type Spec = (Kind, ResourceKind, &'static str, u8, fn(&mut Diff<'_>));
 
-macro_rules! driver_table {
-    ($($k:ident => $prefix:literal, $diff:expr;)+) => {
-        const DRIVERS: &[DriverSpec] = &[
-            $(DriverSpec(Kind::$k, ResourceKind::$k, $prefix, $diff),)+
-        ];
+macro_rules! drivers {
+    ($($k:ident => $p:literal, $fl:expr, $f:expr;)+) => {
+        const DRIVERS: &[Spec] = &[$((Kind::$k, ResourceKind::$k, $p, $fl, $f),)+];
     };
 }
 
-driver_table! {
-    AutoIndex    => "",              |d, n, l| d.2 = auto_index::diff(n, l);
-    IamRole      => "/iam/roles",    iam::diff_role;
-    IamPolicy    => "/iam/policies", |d, n, l| d.cmp("", l, &n.desired, false);
-    Function     => "/functions",    function::diff;
-    Trigger      => "",              |d, n, l| d.2 = trigger::diff(n, l);
-    Bucket       => "/buckets",      |d, n, l| d.cmp_str("name", &l["name"], n.physical.as_str(), true);
-    BucketPolicy => "/buckets",      |d, n, l| d.cmp("policy", l, &n.desired, false);
-    Table        => "/tables",       table::diff;
-    Queue        => "/queues",       queue::diff;
-    RdbDatabase  => "/rdb",          |d, n, l| rdb::cmp_sorted(d, "extensions", l, &n.desired, true);
-    RdbRole      => "/rdb",          rdb::diff_role;
-    KvCluster    => "/kv",           kv::diff;
+drivers! {
+    AutoIndex    => "",              REPLAY,         |d| d.3 = auto_index::diff(d.1, d.2);
+    IamRole      => "/iam/roles",    LEASE,          iam::diff_role;
+    IamPolicy    => "/iam/policies", LEASE,          |d| d.cmp("", d.2, &d.1.desired, false);
+    Function     => "/functions",    LEASE,          function::diff;
+    Trigger      => "",              LEASE,          |d| d.3 = trigger::diff(d.1, d.2);
+    Bucket       => "/buckets",      0,              |d| d.name();
+    BucketPolicy => "/buckets",      0,              |d| d.cmp("policy", d.2, &d.1.desired, false);
+    Table        => "/tables",       0,              table::diff;
+    Queue        => "/queues",       0,              queue::diff;
+    RdbDatabase  => "/rdb",          LEASE | REPLAY, |d| rdb::cmp_sorted(d, "extensions", true);
+    RdbRole      => "/rdb",          LEASE | REPLAY, rdb::diff_role;
+    KvCluster    => "/kv",           REPLAY,         kv::diff;
 }
 
 pub struct DriverSet;
@@ -76,28 +75,30 @@ impl DriverSet {
 struct Data {
     client: Arc<PublicClient>,
     kind: Kind,
-    spec: &'static DriverSpec,
+    spec: &'static Spec,
 }
 
-struct Diff<'a>(&'static str, &'a str, Vec<FieldChange>);
+struct Diff<'a>(&'static str, &'a ResourceNode, &'a Value, Vec<FieldChange>);
 impl Diff<'_> {
     fn push(&mut self, key: &str, before: &Value, after: Value, immutable: bool) {
-        let mut path = String::with_capacity(self.0.len() + self.1.len() + key.len() + 2);
+        let log = self.1.addr.logical.as_str();
+        let mut path = String::with_capacity(self.0.len() + log.len() + key.len() + 2);
         path.push_str(self.0);
         path.push('/');
-        if self.0 == "/rdb" && self.1.contains(':') {
-            path.push_str(&self.1.replace(':', "/roles/"));
-        } else {
-            path.push_str(self.1);
-        }
+        path.push_str(log);
         if !key.is_empty() {
             path.push('/');
             path.push_str(key);
         }
-        if self.2.is_empty() {
-            self.2.reserve_exact(1);
+        if self.0 == "/rdb"
+            && let Some(i) = path.find(':')
+        {
+            path.replace_range(i..=i, "/roles/");
         }
-        self.2.push(FieldChange {
+        if self.3.is_empty() {
+            self.3.reserve_exact(1);
+        }
+        self.3.push(FieldChange {
             path,
             before: before.clone(),
             after,
@@ -109,14 +110,18 @@ impl Diff<'_> {
             self.push(key, before, after.clone(), immutable);
         }
     }
-    fn cmp_str(&mut self, key: &str, before: &Value, after: &str, immutable: bool) {
+    fn key(&mut self, key: &str, immutable: bool) {
+        self.cmp(key, &self.2[key], &self.1.desired[key], immutable);
+    }
+    fn name(&mut self) {
+        let (before, after) = (&self.2["name"], self.1.physical.as_str());
         if before.as_str() != Some(after) {
-            self.push(key, before, after.into(), immutable);
+            self.push("name", before, after.into(), true);
         }
     }
-    fn fields(&mut self, keys: &[&str], live: &Value, desired: &Value, immutable: bool) {
+    fn fields(&mut self, keys: &[&str], immutable: bool) {
         for k in keys {
-            self.cmp(k, &live[*k], &desired[*k], immutable);
+            self.key(k, immutable);
         }
     }
 }
@@ -219,6 +224,9 @@ type Dependencies = std::collections::BTreeMap<String, String>;
 impl Data {
     fn arn(&self, account: &str, kind: ResourceKind, physical: &str) -> Arn {
         resolve_arn(self.client.region(), account, kind, physical)
+    }
+    fn node_arn(&self, node: &ResourceNode, fence: &dyn MutationFence) -> Arn {
+        self.arn(&fence.target().account, self.kind(), node.physical.as_str())
     }
     fn is_rdb(&self) -> bool {
         matches!(self.kind, Kind::RdbRole | Kind::RdbDatabase)
@@ -524,17 +532,13 @@ impl Driver for Data {
         }
     }
     fn observation_requires_lease(&self) -> bool {
-        self.is_rdb()
-            || matches!(
-                self.kind,
-                Kind::IamPolicy | Kind::IamRole | Kind::Function | Kind::Trigger
-            )
+        self.spec.3 & LEASE != 0
     }
     fn commit_create_before_observation(&self) -> bool {
         self.kind == Kind::Function
     }
     fn replay_pending_delete(&self) -> bool {
-        self.is_rdb() || matches!(self.kind, Kind::KvCluster | Kind::AutoIndex)
+        self.spec.3 & REPLAY != 0
     }
 
     async fn describe(
@@ -561,9 +565,9 @@ impl Driver for Data {
             .map_or(Live::Absent, Observation::live))
     }
     fn diff(&self, node: &ResourceNode, live: &Value) -> FieldDiff {
-        let mut diff = Diff(self.spec.2, &node.addr.logical, Vec::new());
-        (self.spec.3)(&mut diff, node, live);
-        FieldDiff::from_changes(diff.2)
+        let mut diff = Diff(self.spec.2, node, live, Vec::new());
+        (self.spec.4)(&mut diff);
+        FieldDiff::from_changes(diff.3)
     }
     async fn recover_create(
         &self,
@@ -589,7 +593,7 @@ impl Driver for Data {
             } if self.kind == Kind::Function
                 && !incarnation.is_empty()
                 && !revision_id.is_empty()
-                && arn == function::arn(self, node, fence).to_gamja_arn()
+                && arn == self.node_arn(node, fence).to_gamja_arn()
                 && pin == node.desired["pin"] =>
             {
                 Ok(recovered(incarnation, bindings))
@@ -600,7 +604,7 @@ impl Driver for Data {
                 binding: LiveBinding::Iam { arn },
             } if matches!(self.kind, Kind::IamPolicy | Kind::IamRole)
                 && revision > 0
-                && arn == iam::arn(self, &fence.target().account, node.physical.as_str())?
+                && arn == self.node_arn(node, fence).to_gamja_arn()
                 && iam::owner(&incarnation)? == arn =>
             {
                 Ok(recovered(incarnation, bindings))
@@ -635,14 +639,7 @@ impl Driver for Data {
                         if live.fields["ownerGeneration"] == generation => {}
                     (Kind::BucketPolicy, LiveBinding::Bucket { generation }) if generation > 0 => {}
                     (Kind::KvCluster, LiveBinding::KvCluster { arn })
-                        if arn
-                            == self
-                                .arn(
-                                    &fence.target().account,
-                                    ResourceKind::KvCluster,
-                                    node.physical.as_str(),
-                                )
-                                .to_gamja_arn() => {}
+                        if arn == self.node_arn(node, fence).to_gamja_arn() => {}
                     (Kind::Table, LiveBinding::Table(schema))
                         if schema.name == node.physical.0
                             && schema.ownership
@@ -686,9 +683,7 @@ impl Driver for Data {
                 Ok(incarnation.into())
             }
             ServiceReply::Published(id) if matches!(self.kind, Kind::IamRole | Kind::IamPolicy) => {
-                if iam::owner(&id)?
-                    != iam::arn(self, &fence.target().account, node.physical.as_str())?
-                {
+                if iam::owner(&id)? != self.node_arn(node, fence).to_gamja_arn() {
                     return Err(invalid());
                 }
                 Ok(id.into())

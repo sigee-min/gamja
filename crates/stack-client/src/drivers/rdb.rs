@@ -247,50 +247,44 @@ pub(super) async fn describe(
     Ok(o.live())
 }
 
-pub(super) fn cmp_sorted(diff: &mut Diff<'_>, key: &str, live: &Value, desired: &Value, rm: bool) {
-    let (live, desired) = (&live[key], &desired[key]);
-    let (ls, ds) = (
-        live.as_array(),
-        desired.as_array().map_or(&[][..], Vec::as_slice),
-    );
-    if ls.map(Vec::as_slice) == Some(ds) {
+pub(super) fn cmp_sorted(d: &mut Diff<'_>, key: &str, rm: bool) {
+    let (live, ls) = (&d.2[key], d.2[key].as_array().map(Vec::as_slice));
+    let ds = d.1.desired[key].as_array().map_or(&[][..], Vec::as_slice);
+    if ls == Some(ds) {
         return;
     }
-    let mut refs: Vec<&Value> = ds.iter().collect();
+    let mut refs: Vec<_> = ds.iter().collect();
     refs.sort_by_key(|v| v.as_str());
-    if ls.is_some_and(|l| l.len() == refs.len() && l.iter().zip(&refs).all(|(a, b)| a == *b)) {
+    if ls.is_some_and(|l| l.iter().eq(refs.iter().copied())) {
         return;
     }
     let imm = rm && ls.is_some_and(|o| o.iter().any(|e| !refs.contains(&e)));
-    diff.push(key, live, refs.into_iter().cloned().collect(), imm);
+    d.push(key, live, refs.into_iter().cloned().collect(), imm);
 }
-pub(super) fn diff_role(diff: &mut Diff<'_>, node: &ResourceNode, live: &Value) {
-    let (d, applied) = (&node.desired, &live["applied"]);
-    diff.cmp("login", &live["login"], &d["login"], false);
-    cmp_sorted(diff, "memberOf", live, d, false);
-    let (secret, ver) = (&d["password"]["secretArn"], &live["currentVersionId"]);
-    let unbound = live["hasPassword"] == true && applied.is_null();
-    let is_null = d["password"].is_null();
-    let same = if is_null {
-        !unbound && applied.is_null()
-    } else {
-        applied.as_object().is_some_and(|o| {
-            o.len() == 2
-                && o.get("passwordSecretArn") == Some(secret)
-                && o.get("versionId") == Some(ver)
-        })
+pub(super) fn diff_role(d: &mut Diff<'_>) {
+    d.key("login", false);
+    cmp_sorted(d, "memberOf", false);
+    let (pw, applied) = (&d.1.desired["password"], &d.2["applied"]);
+    let (secret, ver) = (&pw["secretArn"], &d.2["currentVersionId"]);
+    let unbound = d.2["hasPassword"] == true && applied.is_null();
+    let after = match pw.is_null() {
+        true if !unbound && applied.is_null() => return,
+        true => Value::Null,
+        false
+            if applied.as_object().is_some_and(|o| {
+                o.len() == 2
+                    && o.get("passwordSecretArn") == Some(secret)
+                    && o.get("versionId") == Some(ver)
+            }) =>
+        {
+            return;
+        }
+        false => json!({"passwordSecretArn": secret, "versionId": ver}),
     };
-    if !same {
-        let before = if unbound {
-            json!("unbound")
-        } else {
-            applied.clone()
-        };
-        let after = if is_null {
-            Value::Null
-        } else {
-            json!({"passwordSecretArn": secret, "versionId": ver})
-        };
-        diff.push("password", &before, after, false);
-    }
+    let before = if unbound {
+        json!("unbound")
+    } else {
+        applied.clone()
+    };
+    d.push("password", &before, after, false);
 }

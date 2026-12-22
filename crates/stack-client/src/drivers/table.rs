@@ -111,9 +111,9 @@ pub(super) fn observation(
         bindings: vec![],
     })
 }
-pub(super) fn diff(diff: &mut Diff<'_>, node: &ResourceNode, live: &Value) {
-    diff.cmp_str("name", &live["name"], node.physical.as_str(), true);
-    diff.fields(
+pub(super) fn diff(d: &mut Diff<'_>) {
+    d.name();
+    d.fields(
         &[
             "partitionKey",
             "sortKey",
@@ -126,9 +126,7 @@ pub(super) fn diff(diff: &mut Diff<'_>, node: &ResourceNode, live: &Value) {
             "ttl",
             "throughput",
         ],
-        live,
-        &node.desired,
         true,
     );
-    diff.cmp("stream", &live["stream"], &node.desired["stream"], false);
+    d.key("stream", false);
 }

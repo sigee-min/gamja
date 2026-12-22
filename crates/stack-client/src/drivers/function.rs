@@ -3,19 +3,18 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use stack_rpc::function::{CODE_SHA256, INSPECT, Observation as Function, Observe};
 
 const PATH: &str = "/2015-03-31/functions";
-pub(super) fn arn(data: &Data, node: &ResourceNode, fence: &dyn MutationFence) -> Arn {
-    data.arn(
-        &fence.target().account,
-        ResourceKind::Function,
-        node.physical.as_str(),
-    )
-}
+const CFG: [(&str, &str); 5] = [
+    ("Runtime", "runtime"),
+    ("Handler", "handler"),
+    ("MemorySize", "memoryMb"),
+    ("Timeout", "timeoutS"),
+    ("Role", "role"),
+];
 fn configuration(d: &Value) -> Value {
-    json!({
-        "Runtime":d["runtime"],"Handler":d["handler"],
-        "MemorySize":d["memoryMb"],"Timeout":d["timeoutS"],
-        "Environment":{"Variables":d["env"]},"Role":d["role"]
-    })
+    let mut m: serde_json::Map<String, Value> =
+        CFG.iter().map(|&(l, k)| (l.into(), d[k].clone())).collect();
+    m.insert("Environment".into(), json!({"Variables": d["env"]}));
+    Value::Object(m)
 }
 pub(super) fn request(kind: Kind, node: &ResourceNode, action: &Action) -> Result<Wire> {
     let item = format!("{PATH}/{}", node.physical.as_str());
@@ -82,7 +81,7 @@ pub(super) async fn observe(
         format!("{PATH}/{}", read.name),
         read.encode().map_err(failed)?,
     )?;
-    let expected = arn(data, node, fence);
+    let expected = data.node_arn(node, fence);
     let response = data
         .client
         .call(ServiceId::Lambda, req)
@@ -207,31 +206,24 @@ pub(super) async fn review(
         owned_marker: None,
     })
 }
-const CFG: [(&str, &str); 5] = [
-    ("Runtime", "runtime"),
-    ("Handler", "handler"),
-    ("MemorySize", "memoryMb"),
-    ("Timeout", "timeoutS"),
-    ("Role", "role"),
-];
 fn env_eq(live: &Value, desired: &Value) -> bool {
     live.as_object()
         .is_some_and(|o| o.len() == 1 && o.get("Variables") == Some(desired))
 }
-pub(super) fn diff(diff: &mut Diff<'_>, node: &ResourceNode, live: &Value) {
-    let d = &node.desired;
+pub(super) fn diff(diff: &mut Diff<'_>) {
+    let d = &diff.1.desired;
     for (lk, dk) in CFG {
-        diff.cmp(lk, &live[lk], &d[dk], false);
+        diff.cmp(lk, &diff.2[lk], &d[dk], false);
     }
-    if !env_eq(&live["Environment"], &d["env"]) {
+    if !env_eq(&diff.2["Environment"], &d["env"]) {
         diff.push(
             "Environment",
-            &live["Environment"],
+            &diff.2["Environment"],
             json!({"Variables": d["env"]}),
             false,
         );
     }
-    diff.cmp("CodeSha256", &live["CodeSha256"], &live["pin"], false);
+    diff.cmp("CodeSha256", &diff.2["CodeSha256"], &diff.2["pin"], false);
 }
 pub(super) async fn update(
     data: &Data,

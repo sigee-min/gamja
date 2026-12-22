@@ -119,7 +119,7 @@ pub(super) async fn review(
     Ok(live.live())
 }
 
-pub(super) fn diff(diff: &mut Diff<'_>, node: &ResourceNode, live: &Value) {
-    diff.fields(&["engine", "port"], live, &node.desired, true);
-    diff.fields(&["tls", "tags"], live, &node.desired, false);
+pub(super) fn diff(d: &mut Diff<'_>) {
+    d.fields(&["engine", "port"], true);
+    d.fields(&["tls", "tags"], false);
 }

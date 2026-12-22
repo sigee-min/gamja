@@ -67,14 +67,14 @@ pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<
     }))
 }
 
-pub(super) fn diff(diff: &mut Diff<'_>, node: &ResourceNode, live: &Value) {
-    diff.cmp_str("name", &live["name"], node.physical.as_str(), true);
-    diff.cmp("fifo", &live["fifo"], &node.desired["fifo"], true);
-    if let Some(attrs) = node.desired["attributes"].as_object() {
+pub(super) fn diff(d: &mut Diff<'_>) {
+    d.name();
+    d.key("fifo", true);
+    if let Some(attrs) = d.1.desired["attributes"].as_object() {
         for (k, v) in attrs {
-            let before = &live["attributes"][k];
+            let before = &d.2["attributes"][k];
             if before != v {
-                diff.push(&format!("attributes/{k}"), before, v.clone(), false);
+                d.push(&format!("attributes/{k}"), before, v.clone(), false);
             }
         }
     }
