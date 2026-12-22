@@ -1,5 +1,7 @@
 import { t } from '@/lib/i18n';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
+import { ErrorState, StaleNotice } from '@/components/shared/state';
+import type { Resource } from '@/hooks/useResource';
 import * as React from 'react';
 import { Plus } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
@@ -19,7 +21,7 @@ import { duration, number, utcTimestamp } from '@/lib/format';
 import { ScheduleCreateSheet } from './ScheduleCreateSheet';
 
 export interface SnapshotsDrTabProps {
-  schedules: SnapshotSchedule[];
+  schedules: Resource<SnapshotSchedule[]>;
   oldestPinTtlSecs: number | null;
   csrfToken: string;
   onReload: () => Promise<void>;
@@ -34,16 +36,27 @@ export function SnapshotsDrTab({
   const [sheetOpen, setSheetOpen] = React.useState(false);
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(5);
-  const paged = paginateSlice(schedules, page, pageSize);
+  const { data, error, updatedAt, refreshing, reload } = schedules;
+  const paged = paginateSlice(data ?? [], page, pageSize);
+  const subject = t('automation.subject_schedules');
 
   return (
     <>
+      {data !== undefined && error && (
+        <StaleNotice
+          error={error}
+          subject={subject}
+          updatedAt={updatedAt}
+          onRetry={() => void reload()}
+          retrying={refreshing}
+        />
+      )}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <Card>
           <CardContent className="p-4">
             <div className="text-xs text-muted">{t('schedules.kpi_count')}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums">
-              {number(schedules.length)}
+              {number(data?.length)}
             </div>
           </CardContent>
         </Card>
@@ -72,57 +85,71 @@ export function SnapshotsDrTab({
             {t('schedules.add')}
           </Button>
         </CardHeader>
-        <div className="overflow-hidden">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t('schedules.schedule_id')}</TableHead>
-                <TableHead>{t('schedules.dataset')}</TableHead>
-                <TableHead>{t('schedules.col_cadence')}</TableHead>
-                <TableHead>{t('schedules.col_retention')}</TableHead>
-                <TableHead>{t('schedules.col_last_run')}</TableHead>
-                <TableHead>{t('common.status')}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {paged.rows.length === 0 ? (
-                <TableEmptyRow colSpan={6} message={t('empty.backup_schedules')} />
-              ) : (
-                paged.rows.map((s) => (
-                  <TableRow key={s.schedule_id}>
-                    <TableCell className="font-code font-medium">
-                      {s.schedule_id}
-                    </TableCell>
-                    <TableCell className="font-code text-xs">{s.dataset}</TableCell>
-                    <TableCell className="tabular-nums text-xs">
-                      {t('schedules.every', { interval: duration(s.interval_secs) })}
-                    </TableCell>
-                    <TableCell className="tabular-nums text-xs">
-                      {t('schedules.retention_value', {
-                        keep: number(s.keep_last),
-                        max: duration(s.max_age_secs),
-                      })}
-                    </TableCell>
-                    <TableCell className="tabular-nums text-xs">
-                      {utcTimestamp(s.last_run_ms)}
-                    </TableCell>
-                    <TableCell>
-                      <StatusLabel state={s.enabled ? 'enabled' : 'disabled'} />
-                    </TableCell>
-                  </TableRow>
-                ))
-              )}
-            </TableBody>
-          </Table>
-          <PaginationBar
-            total={schedules.length}
-            page={paged.window.page}
-            pageSize={pageSize}
-            onPageChange={setPage}
-            onPageSizeChange={setPageSize}
-            ariaLabel={t('schedules.pagination')}
+        {data === undefined && error ? (
+          <ErrorState
+            error={error}
+            subject={subject}
+            onRetry={() => void reload()}
+            retrying={refreshing}
+            className="border-0 bg-transparent"
           />
-        </div>
+        ) : (
+          <div className="overflow-hidden">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{t('schedules.schedule_id')}</TableHead>
+                  <TableHead>{t('schedules.dataset')}</TableHead>
+                  <TableHead>{t('schedules.col_cadence')}</TableHead>
+                  <TableHead>{t('schedules.col_retention')}</TableHead>
+                  <TableHead>{t('schedules.col_last_run')}</TableHead>
+                  <TableHead>{t('common.status')}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {paged.rows.length === 0 ? (
+                  <TableEmptyRow
+                    colSpan={6}
+                    message={t('empty.backup_schedules')}
+                    loading={data === undefined}
+                  />
+                ) : (
+                  paged.rows.map((s) => (
+                    <TableRow key={s.schedule_id}>
+                      <TableCell className="font-code font-medium">
+                        {s.schedule_id}
+                      </TableCell>
+                      <TableCell className="font-code text-xs">{s.dataset}</TableCell>
+                      <TableCell className="tabular-nums text-xs">
+                        {t('schedules.every', { interval: duration(s.interval_secs) })}
+                      </TableCell>
+                      <TableCell className="tabular-nums text-xs">
+                        {t('schedules.retention_value', {
+                          keep: number(s.keep_last),
+                          max: duration(s.max_age_secs),
+                        })}
+                      </TableCell>
+                      <TableCell className="tabular-nums text-xs">
+                        {utcTimestamp(s.last_run_ms)}
+                      </TableCell>
+                      <TableCell>
+                        <StatusLabel state={s.enabled ? 'enabled' : 'disabled'} />
+                      </TableCell>
+                    </TableRow>
+                  ))
+                )}
+              </TableBody>
+            </Table>
+            <PaginationBar
+              total={paged.window.total}
+              page={paged.window.page}
+              pageSize={pageSize}
+              onPageChange={setPage}
+              onPageSizeChange={setPageSize}
+              ariaLabel={t('schedules.pagination')}
+            />
+          </div>
+        )}
       </Card>
 
       <ScheduleCreateSheet

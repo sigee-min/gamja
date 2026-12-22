@@ -21,7 +21,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { StaleNotice } from '@/components/shared/state';
+import { ErrorState, StaleNotice } from '@/components/shared/state';
 import { useResource } from '@/hooks/useResource';
 import { getAuditLog } from '@/lib/api';
 import { number, utcTimestamp } from '@/lib/format';
@@ -112,7 +112,7 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
         </div>
       </CardHeader>
 
-      {audit.error && (
+      {audit.data !== undefined && audit.error && (
         <StaleNotice
           error={audit.error}
           subject={t('audit.subject')}
@@ -123,54 +123,68 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
         />
       )}
 
-      <div className="overflow-hidden">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>{t('outbox.col_seq')}</TableHead>
-              <TableHead>{t('outbox.col_timestamp')}</TableHead>
-              <TableHead>{t('audit.col_actor')}</TableHead>
-              <TableHead>{t('common.action')}</TableHead>
-              <TableHead>{t('audit.col_target')}</TableHead>
-              <TableHead>{t('audit.col_outcome')}</TableHead>
-              <TableHead>{t('audit.col_entry_hash')}</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {pagedAudit.rows.length === 0 ? (
-              <TableEmptyRow colSpan={7} message={t('empty.audit')} />
-            ) : (
-              pagedAudit.rows.map((entry) => (
-                <TableRow key={entry.seq}>
-                  <TableCell className="tabular-nums">#{entry.seq}</TableCell>
-                  <TableCell className="tabular-nums text-xs">
-                    {utcTimestamp(entry.timestamp_ms)}
-                  </TableCell>
-                  <TableCell className="font-code text-xs">
-                    {entry.actor ?? '-'} ({entry.actor_role ?? '-'})
-                  </TableCell>
-                  <TableCell className="font-code text-xs">{entry.action ?? '-'}</TableCell>
-                  <TableCell className="font-code text-xs">{entry.target ?? '-'}</TableCell>
-                  <TableCell>
-                    <StatusLabel state={(entry.outcome ?? '').toLowerCase()} />
-                  </TableCell>
-                  <TableCell className="font-code text-xs text-muted">
-                    {entry.entry_hash ? `${entry.entry_hash.slice(0, 16)}...` : '-'}
-                  </TableCell>
-                </TableRow>
-              ))
-            )}
-          </TableBody>
-        </Table>
-        <PaginationBar
-          total={filteredAudit.length}
-          page={pagedAudit.window.page}
-          pageSize={auditPageSize}
-          onPageChange={setAuditPage}
-          onPageSizeChange={setAuditPageSize}
-          ariaLabel={t('audit.pagination')}
+      {audit.data === undefined && audit.error ? (
+        <ErrorState
+          error={audit.error}
+          subject={t('audit.subject')}
+          onRetry={() => void audit.reload()}
+          retrying={audit.refreshing}
+          className="border-0 bg-transparent"
         />
-      </div>
+      ) : (
+        <div className="overflow-hidden">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t('outbox.col_seq')}</TableHead>
+                <TableHead>{t('outbox.col_timestamp')}</TableHead>
+                <TableHead>{t('audit.col_actor')}</TableHead>
+                <TableHead>{t('common.action')}</TableHead>
+                <TableHead>{t('audit.col_target')}</TableHead>
+                <TableHead>{t('audit.col_outcome')}</TableHead>
+                <TableHead>{t('audit.col_entry_hash')}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {pagedAudit.rows.length === 0 ? (
+                <TableEmptyRow
+                    colSpan={7}
+                    message={t('empty.audit')}
+                    loading={audit.data === undefined}
+                  />
+              ) : (
+                pagedAudit.rows.map((entry) => (
+                  <TableRow key={entry.seq}>
+                    <TableCell className="tabular-nums">#{entry.seq}</TableCell>
+                    <TableCell className="tabular-nums text-xs">
+                      {utcTimestamp(entry.timestamp_ms)}
+                    </TableCell>
+                    <TableCell className="font-code text-xs">
+                      {entry.actor ?? '-'} ({entry.actor_role ?? '-'})
+                    </TableCell>
+                    <TableCell className="font-code text-xs">{entry.action ?? '-'}</TableCell>
+                    <TableCell className="font-code text-xs">{entry.target ?? '-'}</TableCell>
+                    <TableCell>
+                      <StatusLabel state={(entry.outcome ?? '').toLowerCase()} />
+                    </TableCell>
+                    <TableCell className="font-code text-xs text-muted">
+                      {entry.entry_hash ? `${entry.entry_hash.slice(0, 16)}...` : '-'}
+                    </TableCell>
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
+          <PaginationBar
+            total={filteredAudit.length}
+            page={pagedAudit.window.page}
+            pageSize={auditPageSize}
+            onPageChange={setAuditPage}
+            onPageSizeChange={setAuditPageSize}
+            ariaLabel={t('audit.pagination')}
+          />
+        </div>
+      )}
     </Card>
   );
 }

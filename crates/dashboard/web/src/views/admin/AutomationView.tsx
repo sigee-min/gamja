@@ -2,10 +2,10 @@ import { Pager } from '@/components/shared/CursorPager';
 import * as React from 'react';
 import { loadBackupSchedules } from '@/components/admin/adminApi';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
-import { StaleNotice } from '@/components/shared/state';
+import { ResourceView } from '@/components/shared/state';
 import { PageTabs } from '@/components/layout/PageTabs';
 import { TabsContent } from '@/components/ui/tabs';
-import { type Resource, useResource } from '@/hooks/useResource';
+import { useResource } from '@/hooks/useResource';
 import {
   getHookDlq,
   getHooks,
@@ -38,19 +38,6 @@ export function mergeOutboxEvents(
     bySeq.set(ev.seq, ev);
   }
   return [...bySeq.values()].sort((a, b) => b.seq - a.seq).slice(0, maxEvents);
-}
-
-function ResourceNotice<T>({ subject, resource }: { subject: string; resource: Resource<T> }) {
-  if (!resource.error) return null;
-  return (
-    <StaleNotice
-      error={resource.error}
-      subject={subject}
-      updatedAt={resource.updatedAt}
-      onRetry={() => void resource.reload()}
-      retrying={resource.refreshing}
-    />
-  );
 }
 
 export function AutomationView({ snapshot, csrfToken }: AdminViewsSharedProps) {
@@ -119,14 +106,16 @@ export function AutomationView({ snapshot, csrfToken }: AdminViewsSharedProps) {
     >
 
       <TabsContent value="hooks" className="space-y-4">
-        <ResourceNotice subject={t('automation.subject_hooks')} resource={hooks} />
-        <HooksCard
-          hooks={hooks.data ?? []}
-          csrfToken={csrfToken}
-          onHooksChange={setHooks}
-          onReload={reloadAll}
-        />
-        <ResourceNotice subject={t('automation.subject_outbox')} resource={events} />
+        <ResourceView resource={hooks} subject={t('automation.subject_hooks')}>
+          {(data) => (
+            <HooksCard
+              hooks={data}
+              csrfToken={csrfToken}
+              onHooksChange={setHooks}
+              onReload={reloadAll}
+            />
+          )}
+        </ResourceView>
         {streaming && streamDown && (
           <div
             role="status"
@@ -135,23 +124,31 @@ export function AutomationView({ snapshot, csrfToken }: AdminViewsSharedProps) {
             {t('state.stream_disconnected')}
           </div>
         )}
-        <OutboxStreamCard
-          events={events.data ?? []}
-          streaming={streaming}
-          onToggleStreaming={() => setStreaming((prev) => !prev)}
-        />
+        <ResourceView resource={events} subject={t('automation.subject_outbox')}>
+          {(data) => (
+            <OutboxStreamCard
+              events={data}
+              streaming={streaming}
+              onToggleStreaming={() => setStreaming((prev) => !prev)}
+            />
+          )}
+        </ResourceView>
       </TabsContent>
 
       <TabsContent value="dlq" className="space-y-4">
-        <ResourceNotice subject={t('automation.subject_dlq')} resource={dlq} />
         <Pager page={cursor} next={dlq.data?.next_cursor ?? undefined} go={setCursor} />
-        <DlqTab dlq={dlq.data?.entries ?? []} csrfToken={csrfToken} onReload={reloadAll} />
+        <ResourceView resource={dlq} subject={t('automation.subject_dlq')}>
+          {() => null}
+        </ResourceView>
+        {/* Stays mounted while a page loads: it owns the replay-in-progress guard. */}
+        <div hidden={dlq.data === undefined}>
+          <DlqTab dlq={dlq.data?.entries ?? []} csrfToken={csrfToken} onReload={reloadAll} />
+        </div>
       </TabsContent>
 
       <TabsContent value="dr" className="space-y-4">
-        <ResourceNotice subject={t('automation.subject_schedules')} resource={schedules} />
         <SnapshotsDrTab
-          schedules={schedules.data ?? []}
+          schedules={schedules}
           oldestPinTtlSecs={snapshot.agents[0]?.snapshot_pin_ttl_secs ?? null}
           csrfToken={csrfToken}
           onReload={reloadAll}

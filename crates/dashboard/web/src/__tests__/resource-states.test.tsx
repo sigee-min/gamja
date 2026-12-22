@@ -1,10 +1,14 @@
-import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { useEffect, useState } from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AdminApp } from '@/apps/AdminApp';
 import { ResourceView, TableStateRow } from '@/components/shared/state';
 import { Table, TableBody } from '@/components/ui/table';
 import { useResource, type Resource } from '@/hooks/useResource';
 import { ApiError, classifyLoadError, settle } from '@/lib/api';
+import { setLocale, t } from '@/lib/i18n';
+import { ADMIN_SESSION, FULL_CLUSTER_SNAPSHOT } from './fixtures';
 
 function resource<T>(overrides: Partial<Resource<T>>): Resource<T> {
   return {
@@ -311,4 +315,92 @@ describe('load error helpers', () => {
     expect(failed.ok).toBe(false);
     expect(!failed.ok && failed.error).toBeInstanceOf(ApiError);
   });
+});
+
+describe('admin panels keep a failed load apart from an empty result', () => {
+  // page, tab, endpoint, subject, empty message, empty reply, reply with one row, text of that row
+  const panels = [
+    ['automation', 0, 'hooks', 'automation.subject_hooks', 'empty.hooks', { hooks: [] },
+      { hooks: [{ id: 'h1', name: 'Ops Slack', enabled: true }] }, 'Ops Slack'],
+    ['automation', 0, 'events/outbox', 'automation.subject_outbox', 'empty.outbox', { events: [] },
+      { events: [{ seq: 7 }] }, '#7'],
+    ['automation', 1, 'hooks/dlq', 'automation.subject_dlq', 'empty.dlq', { entries: [] },
+      { entries: [{ entry_id: 'dlq-1', attempts: 0 }] }, 'dlq-1'],
+    ['automation', 2, 'ops/backups/schedules', 'automation.subject_schedules',
+      'empty.backup_schedules', { schedules: [] }, { schedules: [{ schedule_id: 'hourly' }] }, 'hourly'],
+    ['data', 2, 'snapshot', 'data.subject_node_spaces', 'empty.spaces', { volume: {}, storage_usage: [] },
+      { volume: {}, storage_usage: [{ kind: 'bucket', id: 'b', name: 'logs' }] }, 'logs'],
+    ['data', 2, 'ops/quotas', 'data.subject_quotas', 'empty.quotas', { quotas: [] },
+      { quotas: [{ tenant_id: 'acme', soft_bytes: 0, hard_bytes: 0, max_iops: 0 }] }, '0 B / 0 B'],
+    ['data', 2, 'ops/ilm', 'data.subject_ilm', 'empty.ilm', { policies: [] },
+      { policies: [{ policy_id: 'expire-logs' }] }, 'expire-logs'],
+    ['security', 2, 'admin/audit', 'audit.subject', 'empty.audit', { entries: [] },
+      { entries: [{ seq: 9 }] }, '#9'],
+  ] as const;
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    setLocale('en');
+  });
+
+  it.each(panels.flatMap((panel) => [['en', ...panel] as const, ['ko', ...panel] as const]))(
+    '%s %s tab %i: %s',
+    async (locale, page, tab, endpoint, subjectKey, emptyKey, _empty, filled, rowText) => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      setLocale(locale);
+      window.location.hash = `#/admin/${page}`;
+      const replies = new Map<string, unknown>([
+        ['/auth/session', ADMIN_SESSION],
+        ...panels.map(([, , path, , , body]) => [path, body] as const),
+      ]);
+      let [status, captured] = [500, 0];
+      vi.stubGlobal('fetch', async (path: string) => {
+        const name = path.replace('/console/api/', '').split('?')[0];
+        if (name === endpoint && status !== 200) return Response.json({}, { status });
+        if (name === 'cluster/snapshot') {
+          return Response.json({ ...FULL_CLUSTER_SNAPSHOT, captured_at_ms: ++captured });
+        }
+        return Response.json(replies.get(name) ?? {}, { status: replies.has(name) ? 200 : 404 });
+      });
+      const poll = () => act(async () => vi.advanceTimersByTime(5000));
+      const retry = () => userEvent.click(screen.getByRole('button', { name: t('state.try_again') }));
+      const emptyRow = (key: typeof emptyKey) => screen.queryByRole('cell', { name: t(key) });
+      const subject = t(subjectKey);
+      const failed = t('state.load_failed', { subject });
+      const stale = () => screen.queryByText(t('state.stale', { subject, age: t('state.age.just_now') }));
+      render(<AdminApp />);
+      await userEvent.click((await screen.findAllByRole('tab', {}, { timeout: 4000 }))[tab]);
+      expect(await screen.findByText(t('state.error.server'))).toBeInTheDocument();
+      expect(emptyRow(emptyKey)).not.toBeInTheDocument();
+      expect(screen.getByText(failed)).toBeInTheDocument();
+      expect(within(screen.getByRole('tabpanel')).queryByText('0')).not.toBeInTheDocument();
+      for (const [otherPage, otherTab, other, , otherEmpty] of panels) {
+        if (otherPage === page && otherTab === tab && other !== endpoint) {
+          expect(emptyRow(otherEmpty)).toBeInTheDocument();
+        }
+      }
+
+      status = 403;
+      await retry();
+      expect(await screen.findByText(t('state.error.forbidden'))).toBeInTheDocument();
+      expect(emptyRow(emptyKey)).not.toBeInTheDocument();
+
+      status = 200;
+      await retry();
+      await waitFor(() => expect(emptyRow(emptyKey)).toBeInTheDocument());
+      expect(screen.queryByText(failed)).not.toBeInTheDocument();
+
+      replies.set(endpoint, filled);
+      await poll();
+      expect(await screen.findByText(rowText)).toBeInTheDocument();
+      status = 503;
+      await poll();
+      await waitFor(() => expect(stale()).toBeInTheDocument());
+      expect(screen.getByText(rowText)).toBeInTheDocument();
+      status = 200;
+      await poll();
+      await waitFor(() => expect(stale()).not.toBeInTheDocument());
+    },
+  );
 });
