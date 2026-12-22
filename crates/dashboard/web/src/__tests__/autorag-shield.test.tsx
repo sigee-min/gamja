@@ -312,6 +312,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
 
     // Delete 403 error toast
     await user.click(screen.getByRole('button', { name: 'Delete pol-1' }));
+    await user.click(screen.getByRole('button', { name: 'Delete policy' }));
     expect(
       await screen.findByText('Access denied for Auto-RAG policy delete.'),
     ).toBeInTheDocument();
@@ -371,6 +372,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 
       await user.click(screen.getByRole('button', { name: 'Delete policy-stale' }));
+      await user.click(screen.getByRole('button', { name: 'Delete policy' }));
       expect(
         await screen.findByText(/Auto-RAG Pipelines could not be refreshed/),
       ).toBeInTheDocument();
@@ -453,6 +455,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
       );
     const { rerender } = wrap(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket="b1" />);
     await user.click(await screen.findByRole('button', { name: 'Delete old-policy' }));
+    await user.click(screen.getByRole('button', { name: 'Delete policy' }));
     rerender(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket="b2" />);
     await screen.findByText('other-policy');
     rerender(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket="b1" />);

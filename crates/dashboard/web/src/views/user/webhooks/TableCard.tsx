@@ -1,3 +1,4 @@
+import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { RowActions } from '@/components/shared/RowActions';
 import * as React from 'react';
 import { Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
@@ -114,27 +115,36 @@ export function TableCard({
                     />
                   </TableCell>
                   <TableCell className="text-right">
-                    <RowActions
-                      rowLabel={h.name}
-                      inline={[
-                        {
-                          label: t('op.test', undefined, locale),
-                          icon: Play,
-                          disabled: busyHookId === h.id,
-                          onClick: () => onTest(h),
-                        },
-                      ]}
-                      menu={[
-                        {
-                          label: t('user.delete', undefined, locale),
-                          ariaLabel: t('webhooks.delete_aria', { name: h.name }, locale),
-                          icon: Trash2,
-                          danger: true,
-                          disabled: busyHookId === h.id,
-                          onClick: () => onDelete(h),
-                        },
-                      ]}
-                    />
+                    <ActionConfirmation
+                      action="webhook"
+                      params={{ name: h.name, id: h.id }}
+                      disabled={busyHookId === h.id}
+                      onConfirm={() => onDelete(h)}
+                    >
+                      {(ask) => (
+                        <RowActions
+                          rowLabel={h.name}
+                          inline={[
+                            {
+                              label: t('op.test', undefined, locale),
+                              icon: Play,
+                              disabled: busyHookId === h.id,
+                              onClick: () => onTest(h),
+                            },
+                          ]}
+                          menu={[
+                            {
+                              label: t('user.delete', undefined, locale),
+                              ariaLabel: t('webhooks.delete_aria', { name: h.name }, locale),
+                              icon: Trash2,
+                              danger: true,
+                              disabled: busyHookId === h.id,
+                              onClick: ask,
+                            },
+                          ]}
+                        />
+                      )}
+                    </ActionConfirmation>
                   </TableCell>
                 </TableRow>
               ))

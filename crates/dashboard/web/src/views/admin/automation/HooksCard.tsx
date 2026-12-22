@@ -1,5 +1,6 @@
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { t } from '@/lib/i18n';
+import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { RowActions } from '@/components/shared/RowActions';
 import * as React from 'react';
 import { Play, Plus, Trash2 } from 'lucide-react';
@@ -159,27 +160,36 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
                       />
                     </TableCell>
                     <TableCell className="text-right">
-                      <RowActions
-                        rowLabel={h.name}
-                        inline={[
-                          {
-                            label: t('op.test'),
-                            icon: Play,
-                            disabled: busyHookId === h.id,
-                            onClick: () => void handleTestHook(h),
-                          },
-                        ]}
-                        menu={[
-                          {
-                            label: t('user.delete'),
-                            ariaLabel: t('hooks.delete_label', { name: h.name }),
-                            icon: Trash2,
-                            danger: true,
-                            disabled: busyHookId === h.id,
-                            onClick: () => void handleDeleteHook(h),
-                          },
-                        ]}
-                      />
+                      <ActionConfirmation
+                        action="hook"
+                        params={{ name: h.name, id: h.id }}
+                        disabled={busyHookId === h.id}
+                        onConfirm={() => void handleDeleteHook(h)}
+                      >
+                        {(ask) => (
+                          <RowActions
+                            rowLabel={h.name}
+                            inline={[
+                              {
+                                label: t('op.test'),
+                                icon: Play,
+                                disabled: busyHookId === h.id,
+                                onClick: () => void handleTestHook(h),
+                              },
+                            ]}
+                            menu={[
+                              {
+                                label: t('user.delete'),
+                                ariaLabel: t('hooks.delete_label', { name: h.name }),
+                                icon: Trash2,
+                                danger: true,
+                                disabled: busyHookId === h.id,
+                                onClick: ask,
+                              },
+                            ]}
+                          />
+                        )}
+                      </ActionConfirmation>
                     </TableCell>
                   </TableRow>
                 ))

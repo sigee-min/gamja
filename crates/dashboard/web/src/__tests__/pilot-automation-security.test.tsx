@@ -6,8 +6,10 @@ import { PilotWidget } from '@/components/pilot/PilotWidget';
 import { DOCK_CLASS, NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
+import type { AutopilotStatus } from '@/lib/types';
 import { AutomationView } from '@/views/admin/AutomationView';
 import { SecurityView } from '@/views/admin/SecurityView';
+import { createDeferred } from './deferred';
 import {
   CONFIGURED_AUTOPILOT_STATUS,
   FULL_CLUSTER_SNAPSHOT,
@@ -276,6 +278,24 @@ describe('Admin-only pure conversational PilotWidget', () => {
     expect(decideBubble.querySelectorAll('button')).toHaveLength(0);
   });
 
+  function renderPilot(autopilotStatus: AutopilotStatus, onAfterAction: () => void) {
+    return render(
+      <PilotWidget
+        workspace="admin"
+        isAdmin
+        autopilotStatus={autopilotStatus}
+        activeViewLabel="Overview"
+        attachedTarget={null}
+        open
+        onOpenChange={vi.fn()}
+        onClearAttachedTarget={vi.fn()}
+        onAfterAction={onAfterAction}
+        csrfToken="csrf-admin"
+        locale="en"
+      />,
+    );
+  }
+
   it('switches Tier2ApprovalMode via Decision AI selector, shows Hourly Breaker, and inspects Tier2EvidenceDossier + OpenRouter verdict', async () => {
     const user = userEvent.setup();
     const onAfterAction = vi.fn();
@@ -289,21 +309,7 @@ describe('Admin-only pure conversational PilotWidget', () => {
       },
     });
 
-    render(
-      <PilotWidget
-        workspace="admin"
-        isAdmin
-        autopilotStatus={CONFIGURED_AUTOPILOT_STATUS}
-        activeViewLabel="Overview"
-        attachedTarget={null}
-        open
-        onOpenChange={vi.fn()}
-        onClearAttachedTarget={vi.fn()}
-        onAfterAction={onAfterAction}
-        csrfToken="csrf-admin"
-        locale="en"
-      />,
-    );
+    renderPilot(CONFIGURED_AUTOPILOT_STATUS, onAfterAction);
 
     const panel = await screen.findByRole('region', { name: 'AI Ops pilot' });
     expect(within(panel).getByText('2 / 12')).toBeInTheDocument();
@@ -336,6 +342,26 @@ describe('Admin-only pure conversational PilotWidget', () => {
     expect(
       within(drawer).getByText(/Quorum remains intact across node-1 and node-3/),
     ).toBeInTheDocument();
+  });
+
+  it('asks before Auto-Approve and keeps the committed mode until the server accepts', async () => {
+    const user = userEvent.setup();
+    const request = createDeferred<never>();
+    vi.mocked(api.setDecisionAiMode).mockReturnValueOnce(request.promise);
+    renderPilot({ ...CONFIGURED_AUTOPILOT_STATUS, tier2_approval_mode: 'advisory' }, vi.fn());
+    const mode = screen.getByRole('combobox', { name: 'Decision AI Tier-2 Mode' });
+    for (const key of ['{Escape}', '{Tab}{Enter}']) {
+      expect(api.setDecisionAiMode).not.toHaveBeenCalled();
+      await user.click(mode);
+      await user.click(await screen.findByRole('option', { name: 'Auto-Approve' }));
+      await user.keyboard(key);
+    }
+    expect(api.setDecisionAiMode).toHaveBeenCalledTimes(1);
+    expect(mode).toBeDisabled();
+    expect(mode).toHaveTextContent('Advisory');
+    await act(async () => request.reject(new api.ApiError(403)));
+    expect(screen.getByRole('alert')).toHaveTextContent('(403)');
+    expect(mode).toHaveTextContent('Advisory');
   });
 
   it('renders air-gapped PendingApproval fallback in DecisionAiCardDrawer and supports human Approve Card action', async () => {
@@ -472,7 +498,10 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
 
     await user.click(await screen.findByRole('button', { name: 'More actions: Ops Slack' }));
     await user.click(await screen.findByRole('menuitem', { name: 'Delete Ops Slack' }));
-    await waitFor(() => expect(api.deleteHook).toHaveBeenCalledWith('hook-ops', 'csrf-admin'));
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('hook-ops');
+    expect(api.deleteHook).not.toHaveBeenCalled();
+    await user.dblClick(screen.getByRole('button', { name: 'Delete hook' }));
+    expect(api.deleteHook).toHaveBeenCalledExactlyOnceWith('hook-ops', 'csrf-admin');
 
     // DLQ tab -> replay
     await user.click(screen.getByRole('tab', { name: 'DLQ' }));
@@ -737,7 +766,11 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
     await user.click(screen.getByRole('button', { name: 'Edit SCIM 2.0 provisioning' }));
     vi.mocked(api.getAdminExternalAuth).mockRejectedValueOnce(new Error('Refresh unavailable'));
     await user.click(screen.getByRole('button', { name: 'Rotate Token' }));
-    await waitFor(() => expect(api.rotateAdminScimToken).toHaveBeenCalledWith('csrf-admin'));
+    await user.keyboard('{Escape}');
+    expect(api.rotateAdminScimToken).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Rotate Token' }));
+    await user.dblClick(screen.getByRole('button', { name: 'Rotate token' }));
+    expect(api.rotateAdminScimToken).toHaveBeenCalledExactlyOnceWith('csrf-admin');
     expect(await screen.findByText('scim_new_one_time_secret_token')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Copy Token' })).toBeEnabled();

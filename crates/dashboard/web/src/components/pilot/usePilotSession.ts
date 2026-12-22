@@ -178,7 +178,6 @@ export function usePilotSession({
   async function handleTier2ModeChange(nextMode: Tier2ApprovalMode) {
     if (modeBusy || nextMode === tier2Mode) return;
     const generation = statusSnapshotRef.current.generation;
-    setTier2Mode(nextMode);
     await modeAction.run(
       (signal) => setDecisionAiMode(nextMode, csrfToken, { signal }),
       {

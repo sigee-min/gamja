@@ -90,9 +90,17 @@ describe('UserWebhooksView interactive flows, DLQ pagination, and error handling
     expect(await screen.findByText('Test queued/failed for Ingest Hook.')).toBeInTheDocument();
 
     // Delete hook
-    await user.click(await screen.findByRole('button', { name: 'More actions: Ingest Hook' }));
+    const more = await screen.findByRole('button', { name: 'More actions: Ingest Hook' });
+    await user.click(more);
     await user.click(await screen.findByRole('menuitem', { name: 'Delete Ingest Hook' }));
-    await waitFor(() => expect(api.deleteUserWebhook).toHaveBeenCalledWith('hook-1', 'csrf-user'));
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(more).toHaveFocus());
+    expect(api.deleteUserWebhook).not.toHaveBeenCalled();
+    await user.click(more);
+    await user.click(await screen.findByRole('menuitem', { name: 'Delete Ingest Hook' }));
+    await user.dblClick(screen.getByRole('button', { name: 'Delete webhook' }));
+    await waitFor(() => expect(screen.getByRole('tabpanel')).toHaveFocus());
+    expect(api.deleteUserWebhook).toHaveBeenCalledExactlyOnceWith('hook-1', 'csrf-user');
     expect(await screen.findByText('Deleted Ingest Hook.')).toBeInTheDocument();
   });
 

@@ -198,6 +198,7 @@ describe('Admin projection list resource states', () => {
 
     wrap(<ProjectionPanel csrfToken="csrf-admin" />);
     await user.click(await screen.findByRole('button', { name: 'Unmount proj-s3-ml-data' }));
+    await user.click(screen.getByRole('button', { name: 'Unmount projection' }));
     expect(await screen.findByText(/Unified Projections could not be refreshed/)).toBeInTheDocument();
     expect(screen.getByText(S3_PROJECTION.projection_id)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' })).toBeDisabled();
@@ -209,6 +210,47 @@ describe('Admin projection list resource states', () => {
     expect(api.deleteAdminProjection).toHaveBeenCalledTimes(1);
   });
 });
+
+it.each(['admin', 'user'] as const)(
+  '%s unmount asks first and drops the question together with its target',
+  async (scope) => {
+    const user = userEvent.setup();
+    const admin = scope === 'admin';
+    const list = vi.mocked(admin ? api.listAdminProjections : api.listUserProjections);
+    const remove = vi.mocked(admin ? api.deleteAdminProjection : api.deleteUserProjection);
+    list.mockReset().mockResolvedValueOnce([S3_PROJECTION]).mockResolvedValue([OCI_PROJECTION]);
+    remove.mockReset().mockRejectedValue(new api.ApiError(403));
+    const view = (step: number) =>
+      admin ? (
+        <ProjectionPanel csrfToken="csrf" refreshSignal={step} />
+      ) : (
+        <ProjectionMountSection
+          csrfToken="csrf"
+          locale="en"
+          sourceKind={step ? 'oci_repository_tag' : 's3_bucket'}
+          mountOpen={false}
+          onMountOpenChange={vi.fn()}
+        />
+      );
+    const { rerender } = wrap(view(0));
+    const unmount = await screen.findByRole('button', { name: 'Unmount proj-s3-ml-data' });
+    await user.click(unmount);
+    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(unmount).toHaveFocus());
+    await user.click(unmount);
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('/s3/ml-data');
+    rerender(view(1));
+    const next = await screen.findByRole('button', { name: 'Unmount proj-oci-team-a-app' });
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(remove).not.toHaveBeenCalled();
+    for (const attempt of [1, 2]) {
+      await user.click(next);
+      await user.dblClick(screen.getByRole('button', { name: 'Unmount projection' }));
+      expect(remove).toHaveBeenCalledTimes(attempt);
+    }
+  },
+);
 
 describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/RegistryView)', () => {
   beforeEach(() => {
@@ -247,6 +289,7 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
     expect(screen.getByText(S3_PROJECTION.projection_id)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' }));
+    await user.click(screen.getByRole('button', { name: 'Unmount projection' }));
     expect(await screen.findByText(/Unified Projections could not be refreshed/)).toBeInTheDocument();
     expect(screen.getByText(S3_PROJECTION.projection_id)).toBeInTheDocument();
     expect(screen.queryByText('No active unified projections.')).not.toBeInTheDocument();
@@ -348,6 +391,7 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
     const props = { csrfToken: 'csrf', locale: 'en' as const, mountOpen: false, onMountOpenChange: vi.fn() };
     const { rerender } = wrap(<ProjectionMountSection {...props} sourceKind="s3_bucket" defaultTarget={{ kind: 's3_bucket', bucketOrRepo: 'ml-data', prefixOrRef: '' }} />);
     await user.click(await screen.findByRole('button', { name: 'Unmount proj-s3-ml-data' }));
+    await user.click(screen.getByRole('button', { name: 'Unmount projection' }));
     await waitFor(() => expect(api.listUserProjections).toHaveBeenCalledTimes(2));
     rerender(<ProjectionMountSection {...props} sourceKind={kind} defaultTarget={{ kind, bucketOrRepo: target, prefixOrRef: '' }} />);
     expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
@@ -405,6 +449,7 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
 
       const { rerender } = wrap(section('team-a/app'));
       await user.click(await screen.findByRole('button', { name: 'Unmount proj-oci-team-a-app' }));
+      await user.click(screen.getByRole('button', { name: 'Unmount projection' }));
       expect(api.deleteUserProjection).toHaveBeenCalledTimes(1);
       rerender(section('team-b/app'));
       await screen.findByText(other.projection_id);
@@ -519,6 +564,7 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
     expect(writeText).toHaveBeenCalledExactlyOnceWith('/s3/ml-cow');
     expect(await screen.findByText('Copied /s3/ml-cow')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Unmount proj-s3-cow' }));
+    await user.click(screen.getByRole('button', { name: 'Unmount projection' }));
     await waitFor(() =>
       expect(api.deleteUserProjection).toHaveBeenCalledWith('proj-s3-cow', 'csrf-user'),
     );
@@ -587,6 +633,7 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
     expect(await screen.findByText('proj-oci-team-a-app')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' }));
+    await user.click(screen.getByRole('button', { name: 'Unmount projection' }));
     await waitFor(() =>
       expect(api.deleteAdminProjection).toHaveBeenCalledWith('proj-s3-ml-data', 'csrf-admin'),
     );

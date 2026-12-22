@@ -1,4 +1,5 @@
 import { RefreshCw, X } from 'lucide-react';
+import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { DOCK_CLASS } from '@/components/shared/notifications';
 import {
   Select,
@@ -117,6 +118,7 @@ export function PilotDecisionBar({
 }: PilotDecisionBarProps) {
   return (
     <div
+      tabIndex={-1}
       className={cn(
         DOCK_CLASS.panelDecisionBar,
         'shrink-0 border-b border-line bg-wash px-3 py-1.5',
@@ -128,30 +130,41 @@ export function PilotDecisionBar({
             {t('decision_ai.brand', undefined, locale)}
           </span>
           <div className="w-[118px]">
-            <Select
-              value={tier2Mode}
+            <ActionConfirmation
+              action="auto_approve"
+              params={{ limit: breaker.limit }}
               disabled={modeBusy}
-              onValueChange={(value) => onTier2ModeChange(value as Tier2ApprovalMode)}
+              onConfirm={() => onTier2ModeChange('auto_approve')}
             >
-              <SelectTrigger
-                size="sm"
-                aria-label={t('decision_ai.tier2_mode', undefined, locale)}
-                className="h-6 px-2 text-2xs"
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="auto_approve">
-                  {t('decision_ai.mode_auto_approve', undefined, locale)}
-                </SelectItem>
-                <SelectItem value="advisory">
-                  {t('decision_ai.mode_advisory', undefined, locale)}
-                </SelectItem>
-                <SelectItem value="manual_only">
-                  {t('decision_ai.mode_manual_only', undefined, locale)}
-                </SelectItem>
-              </SelectContent>
-            </Select>
+              {(ask) => (
+                <Select
+                  value={tier2Mode}
+                  disabled={modeBusy}
+                  onValueChange={(value) =>
+                    value === 'auto_approve' ? ask() : onTier2ModeChange(value as Tier2ApprovalMode)
+                  }
+                >
+                  <SelectTrigger
+                    size="sm"
+                    aria-label={t('decision_ai.tier2_mode', undefined, locale)}
+                    className="h-6 px-2 text-2xs"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto_approve">
+                      {t('decision_ai.mode_auto_approve', undefined, locale)}
+                    </SelectItem>
+                    <SelectItem value="advisory">
+                      {t('decision_ai.mode_advisory', undefined, locale)}
+                    </SelectItem>
+                    <SelectItem value="manual_only">
+                      {t('decision_ai.mode_manual_only', undefined, locale)}
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+              )}
+            </ActionConfirmation>
           </div>
         </div>
         <span
