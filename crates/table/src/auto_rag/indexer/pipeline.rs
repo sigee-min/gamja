@@ -424,7 +424,8 @@ struct FastPathTracker<'a> {
     expected_attr_count: usize,
     writes_body: bool,
     seen_slots: Vec<bool>,
-    matched: Vec<(usize, Option<Vec<f32>>)>,
+    seen_count: usize,
+    vectors: Option<Vec<(usize, Vec<f32>)>>,
 }
 
 impl<'a> FastPathTracker<'a> {
@@ -459,12 +460,16 @@ impl<'a> FastPathTracker<'a> {
             expected_attr_count: expected_item_attr_count(attrs),
             writes_body: attrs.writes_body(),
             seen_slots: vec![false; expected_len],
-            matched: Vec::with_capacity(expected_len),
+            seen_count: 0,
+            vectors: attrs
+                .vec_attr_dim
+                .as_ref()
+                .map(|_| Vec::with_capacity(expected_len)),
         })
     }
 
     fn is_complete(&self, expected_len: usize) -> bool {
-        self.matched.len() == expected_len
+        self.seen_count == expected_len
     }
 
     fn observe(
@@ -474,7 +479,7 @@ impl<'a> FastPathTracker<'a> {
         pk: &str,
         planned: &[PlannedChunk<'_>],
     ) -> bool {
-        if self.matched.len() == planned.len() || item.len() != self.expected_attr_count {
+        if self.seen_count == planned.len() || item.len() != self.expected_attr_count {
             return false;
         }
         let Some(AttributeValue::S(sk)) = item.get(&attrs.sk_attr) else {
@@ -522,15 +527,12 @@ impl<'a> FastPathTracker<'a> {
             return false;
         }
         self.seen_slots[idx] = true;
-        let emb =
-            attrs
-                .vec_attr_dim
-                .as_ref()
-                .and_then(|(vec_attr, _)| match item.remove(vec_attr) {
-                    Some(AttributeValue::V(v)) => Some(v),
-                    _ => None,
-                });
-        self.matched.push((idx, emb));
+        self.seen_count += 1;
+        if let (Some((vec_attr, _)), Some(vectors)) = (&attrs.vec_attr_dim, &mut self.vectors)
+            && let Some(AttributeValue::V(v)) = item.remove(vec_attr)
+        {
+            vectors.push((idx, v));
+        }
         true
     }
 
@@ -543,7 +545,18 @@ impl<'a> FastPathTracker<'a> {
         body_index: &mut BodyIndex,
         by_sk: &mut BTreeMap<String, ExistingItem>,
     ) {
-        for (idx, emb) in self.matched {
+        let sparse = self.vectors.is_none().then_some(self.seen_slots);
+        let vectors = self
+            .vectors
+            .into_iter()
+            .flatten()
+            .map(|(i, v)| (i, Some(v)));
+        let sparse = sparse
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(i, seen)| seen.then_some((i, None)));
+        for (idx, emb) in vectors.chain(sparse) {
             let sk = self.prev.chunk_item_keys[idx].1.clone();
             let chunk = &planned[idx];
             let mut fields = build_chunk_fields(req, attrs, pk, &sk, idx, chunk);
