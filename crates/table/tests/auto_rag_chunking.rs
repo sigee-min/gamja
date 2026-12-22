@@ -260,6 +260,47 @@ fn deterministic_index_and_retrieval() {
     assert_eq!(s2.skipped_unchanged_chunks + s4.skipped_unchanged_chunks, 5);
     assert!(s4.skipped_unchanged_chunks == 0 && get_t(8, &spk, 3).is_none());
     assert!(!get_t(8, &spk, 0).unwrap().contains_key("emb"));
+    let s65: Vec<_> = (0..65)
+        .map(|i| [format!("s{i:04}").as_bytes(), &[b'y'; 58], b"\n"].concat())
+        .collect();
+    let r65 = run(&no_e, &sp, "s65", true, &s65, None).unwrap();
+    let e65 = run(&no_e, &sp, "s65", true, &s65, Some(&r65.record)).unwrap();
+    assert_eq!((e65.indexed_chunks, e65.skipped_unchanged_chunks), (0, 65));
+    let mut t65 = get_t(8, &object_partition_key("docs", "s65"), 64).unwrap();
+    t65.insert("body".into(), AttributeValue::S("drift".into()));
+    let pj = serde_json::json!({"table_id":8,"item":t65,"condition":null,"return_values":"None"});
+    eng.put_item_branch(&serde_json::from_value(pj).unwrap(), None)
+        .unwrap();
+    let m65 = run(&no_e, &sp, "s65", true, &s65, Some(&r65.record)).unwrap();
+    assert_eq!((m65.indexed_chunks, m65.skipped_unchanged_chunks), (1, 64));
+    let mut ap = sp.clone();
+    (ap.policy_id, ap.target_table) = ("ap".into(), "rag.ap".into());
+    let mut aschema = default_rag_table_schema(TableId(9), &ap, "root").unwrap();
+    aschema.sparse_indexes[0].attribute = "chunk_hash".into();
+    eng.create_table(&aschema).unwrap();
+    let a1 = run(&no_e, &ap, "a", true, &mv, None).unwrap();
+    let a2 = run(&no_e, &ap, "a", true, &mv, Some(&a1.record)).unwrap();
+    assert!(
+        (
+            a1.indexed_chunks,
+            a2.indexed_chunks,
+            a2.skipped_unchanged_chunks
+        ) == (3, 0, 0)
+    );
+    let mut dp = pol.clone();
+    (dp.policy_id, dp.target_table, dp.sparse_bm25) = ("dp".into(), "rag.dp".into(), false);
+    let mut dschema = default_rag_table_schema(TableId(10), &dp, "root").unwrap();
+    dschema.vector_indexes[0].vector_attr = "body".into();
+    eng.create_table(&dschema).unwrap();
+    let d1 = run(&ix, &dp, "d", true, &mv, None).unwrap();
+    let d2 = run(&ix, &dp, "d", true, &mv, Some(&d1.record)).unwrap();
+    assert!(
+        (
+            d1.indexed_chunks,
+            d2.indexed_chunks,
+            d2.skipped_unchanged_chunks
+        ) == (3, 0, 3)
+    );
     let _ = (q(), ce.1.swap(0, Ordering::SeqCst));
     for n in [1usize, 100, 1000] {
         let rep = vec![u[0].clone(); n];
@@ -383,6 +424,32 @@ fn deterministic_index_and_retrieval() {
     let (o, s, ec, wr) = rp(pm, "m1", "pm", Some(&aa));
     assert!((o.indexed_chunks, o.skipped_unchanged_chunks, ec, wr) == (1, 2, 0, 1));
     assert!(s.len() == 2 && get(&pk_m, 1).unwrap().get("emb") == m0.get("emb"));
+    let (o, _, ec, wr) = rp(vec![r(&[&m1, &m0, &ex], None)], "m2", "pm", Some(&aa));
+    assert!((o.indexed_chunks, o.skipped_unchanged_chunks, ec, wr) == (1, 2, 0, 1));
+    assert_eq!(get(&pk_m, 0).unwrap().get("emb"), m1.get("emb"));
+    let badv = wi(m0.clone(), "emb", V(vec![f32::NAN; 8]));
+    let (o, _, ec, wr) = rp(vec![r(&[&badv, &m1], None)], "bv", "pm", Some(&aa));
+    assert!((o.indexed_chunks, o.skipped_unchanged_chunks, ec, wr) == (1, 2, 0, 1));
+    assert_eq!(get(&pk_m, 0).unwrap().get("emb"), m1.get("emb"));
+    w.upsert_policy(&sp).unwrap();
+    let (psk, ev) = (pk("ps"), |id: &str| {
+        serde_json::from_value(serde_json::json!({"event_id":id,"kind":"put","bucket":"docs","object_key":"ps","etag":"1","content_type":"text/plain","timestamp_ms":1,"source_chunks":Some(&ab[..])})).unwrap()
+    });
+    *pg.1.lock() = vec![r(&[], None)].into();
+    w.process_event_for_policy(&sp, &ev("s0")).unwrap().unwrap();
+    let (sr0, sr1) = (get_t(8, &psk, 0).unwrap(), get_t(8, &psk, 1).unwrap());
+    let ssk2 = wi(sr0.clone(), "sk", S(chunk_sort_key(2)));
+    for (id, rows, want) in [
+        ("s1", vec![&sr1, &sr0], (0, 2, 1)),
+        ("s2", vec![&sr1, &sr0, &ssk2], (0, 2, 1)),
+    ] {
+        *pg.1.lock() = vec![r(&rows, None)].into();
+        let w0 = pg.3.load(Ordering::SeqCst);
+        let o = w.process_event_for_policy(&sp, &ev(id)).unwrap().unwrap();
+        let got = (o.indexed_chunks, o.skipped_unchanged_chunks);
+        assert!((got.0, got.1, pg.3.load(Ordering::SeqCst) - w0) == want);
+    }
+    assert!(get_t(8, &psk, 2).is_none());
 }
 
 #[test]
