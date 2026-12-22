@@ -896,6 +896,44 @@ fn deterministic_index_and_retrieval() {
         (hm.indexed_chunks, hm.skipped_unchanged_chunks) == (1, 3)
             && get_t(14, &pk("h"), 2) == Some(h2)
     );
+    let hk0 = serde_json::json!({"table_id":14,"key":{"pk":{"String":pk("h")},"sk":{"String":chunk_sort_key(0)}},"condition":null,"return_values":"None"});
+    eng.delete_item_branch(&serde_json::from_value(hk0).unwrap(), None)
+        .unwrap();
+    let hrep = run(&no_e, &hp, "h", true, &hd, Some(&ho.record)).unwrap();
+    assert!(
+        (hrep.indexed_chunks, hrep.skipped_unchanged_chunks) == (1, 3)
+            && get_t(14, &pk("h"), 0) == Some(h0.clone())
+    );
+    let hsh = run(&no_e, &hp, "h", true, &hd[..1], Some(&ho.record)).unwrap();
+    assert!(
+        (hsh.indexed_chunks, hsh.skipped_unchanged_chunks) == (0, 1)
+            && get_t(14, &pk("h"), 0) == Some(h0)
+            && get_t(14, &pk("h"), 1).is_none()
+            && get_t(14, &pk("h"), 2).is_none()
+    );
+    let mva = vc(&[0, 1, 0, 1]);
+    let am0 = run(&no_e, &ap, "am", true, &mva, None).unwrap();
+    let am1 = get_t(9, &pk("am"), 1).unwrap();
+    put(
+        9,
+        serde_json::to_value(wi(am1.clone(), "extra", Bool(true))).unwrap(),
+    );
+    let amr = run(&no_e, &ap, "am", true, &mva[..3], Some(&am0.record)).unwrap();
+    assert!(
+        (amr.indexed_chunks, amr.skipped_unchanged_chunks) == (1, 0)
+            && get_t(9, &pk("am"), 1) == Some(am1)
+            && get_t(9, &pk("am"), 3).is_none()
+    );
+    let sdv = vc(&[0, 1, 2, 0]);
+    let sh0 = run(&ix, &pol, "sh", true, &sdv, None).unwrap();
+    let sr0 = get(&pk("sh"), 0).unwrap();
+    let sh1 = run(&no_e, &pol, "sh", true, &vc(&[1, 0]), Some(&sh0.record)).unwrap();
+    assert!(
+        (sh1.indexed_chunks, sh1.skipped_unchanged_chunks) == (2, 2)
+            && get(&pk("sh"), 1).unwrap()["body"] == sr0["body"]
+            && get(&pk("sh"), 2).is_none()
+            && get(&pk("sh"), 3).is_none()
+    );
     let mut ap2 = pol.clone();
     (ap2.policy_id, ap2.target_table, ap2.sparse_bm25) = ("dp".into(), "rag.dp".into(), false);
     let ao = run(&ix, &ap2, "da", true, &vc(&[0, 0, 1]), None).unwrap();

@@ -284,35 +284,49 @@ pub(super) fn build_chunk_write_ops(
         }
     }
 
-    // Drop the remaining old rows before taking ownership of changed payloads.
-    let stale_keys: Vec<_> = by_sk.into_keys().collect();
     let indexed_chunks = changed.len() as u64;
-    let mut ops = Vec::with_capacity(changed.len() + stale_keys.len());
-    if !changed.is_empty() {
-        let mut remaining = vec![0usize; entries.len()];
-        for &idx in &changed {
-            remaining[planned[idx].body_id] += 1;
-        }
-        let mut custom_fields = custom_fields.into_iter();
-        let empty = Rc::new(String::new());
-        for idx in changed {
-            let chunk = &planned[idx];
-            let entry = &mut entries[chunk.body_id];
-            remaining[chunk.body_id] -= 1;
-            let mut fields = custom_fields.next().unwrap_or_else(|| {
-                build_chunk_fields(req, attrs, pk, &chunk_item_keys[idx].1, idx, chunk, entry)
-            });
-            let is_last = remaining[chunk.body_id] == 0;
-            insert_payloads(&mut fields, attrs, entry, &empty, is_last);
-            ops.push(BatchWriteOp::Put(fields));
-        }
-    }
-    ops.extend(stale_keys.into_iter().map(|old_sk| {
+    let delete_op = |old_sk| {
         BatchWriteOp::Delete(TableKey {
             pk: KeyScalar::String(pk.to_owned()),
             sk: Some(KeyScalar::String(old_sk)),
         })
-    }));
+    };
+    if changed.is_empty() {
+        // Release unchanged bodies and occurrence scratch before assembling stale deletes.
+        drop((entries, planned, custom_fields, changed));
+        let ops = by_sk.into_keys().map(delete_op).collect();
+        return (ops, chunk_item_keys, 0, skipped);
+    }
+    let mut remaining = vec![0usize; entries.len()];
+    for &idx in &changed {
+        remaining[planned[idx].body_id] += 1;
+    }
+    let empty = Rc::new(String::new());
+    // Release unchanged-only body payloads before collecting stale keys or allocating ops.
+    for (entry, &count) in entries.iter_mut().zip(&remaining) {
+        if count == 0 {
+            entry.text = Rc::clone(&empty);
+            entry.chunk_hash = Box::default();
+            let _ = entry.cached_emb.take();
+        }
+    }
+    // Drop the remaining old rows before taking ownership of changed payloads.
+    let stale_keys: Vec<_> = by_sk.into_keys().collect();
+    let mut ops = Vec::with_capacity(changed.len() + stale_keys.len());
+    let mut custom_fields = custom_fields.into_iter();
+    for idx in changed {
+        let chunk = &planned[idx];
+        let entry = &mut entries[chunk.body_id];
+        remaining[chunk.body_id] -= 1;
+        let mut fields = custom_fields.next().unwrap_or_else(|| {
+            build_chunk_fields(req, attrs, pk, &chunk_item_keys[idx].1, idx, chunk, entry)
+        });
+        let is_last = remaining[chunk.body_id] == 0;
+        insert_payloads(&mut fields, attrs, entry, &empty, is_last);
+        ops.push(BatchWriteOp::Put(fields));
+    }
+    drop((entries, planned, remaining, empty));
+    ops.extend(stale_keys.into_iter().map(delete_op));
     (ops, chunk_item_keys, indexed_chunks, skipped)
 }
 
