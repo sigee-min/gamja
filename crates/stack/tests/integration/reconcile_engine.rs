@@ -866,6 +866,61 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
     #[cfg(debug_assertions)]
     assert!(stack::engine::work::take().edges > 0);
     assert_eq!(p_dbc.detach, vec![vec![f0.addr]]);
+
+    // 5. Retirement-only probe refreshes stale bindings without journaling a removal or mutating state.
+    let (rf, rt) = (RecoveryFixture::new(), target());
+    let rq = node(ResourceKind::Queue, "rq", json!({}), vec![], Delete);
+    let rfn = |v| {
+        node(
+            ResourceKind::Function,
+            "rf",
+            json!({"runtime": v}),
+            vec![rq.addr.clone()],
+            Delete,
+        )
+    };
+    let (rg1, rg2, addr) = (
+        graph_from(vec![rq.clone(), rfn("v1")]),
+        graph_from(vec![rfn("v2"), rq.clone()]),
+        rfn("v2").addr,
+    );
+    assert!(rf.apply(&rg1).await.is_success());
+    let mut r_old = rf.record().await.inventory()[&addr].clone();
+    let (exp_b, mut r_new) = (r_old.bindings.clone(), r_old.clone());
+    (r_old.bindings, r_new.id) = (vec![], "function:rf-new".into());
+    let rl = rf
+        .state
+        .acquire_lease(&rt, "t", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await
+        .unwrap();
+    let je = JournalEntry::ReplacementCreated {
+        addr,
+        item: r_new,
+        old: r_old,
+    };
+    rf.state.journal(&rt, &rl, je).await.unwrap();
+    rf.state.release_lease(&rt, &rl).await.unwrap();
+    rf.cluster.seed_live(
+        ResourceKind::Function,
+        "phys-rf",
+        "function:rf-new",
+        json!({"runtime": "v2"}),
+    );
+    let rp = rf.plan(&rg2).await;
+    assert_eq!((rp.recovery_entries, rp.retire.len()), (0, 1));
+    assert!(!exp_b.is_empty() && rp.retire[0].old.bindings == exp_b);
+    let rrec = rf.record().await;
+    assert!(
+        rrec.pending().is_empty() && rrec.retiring().values().all(|r| r.old.bindings.is_empty())
+    );
+    let rep = rf.apply_pinned(&rg2).await;
+    assert!(rep.resumed_pending == 0 && rf.record().await.retiring().is_empty());
+    let stale = rf
+        .apply_opts(&rg2, &ApplyOptions::with_expected_plan(&rp))
+        .await;
+    assert!(matches!(stale, Err(EngineError::PlanStale { .. })));
+    let (settled, srep) = (rf.plan(&rg2).await, rf.apply_pinned(&rg2).await);
+    assert!(!settled.has_changes() && srep.applied.is_empty() && srep.resumed_pending == 0);
 }
 
 #[tokio::test]
