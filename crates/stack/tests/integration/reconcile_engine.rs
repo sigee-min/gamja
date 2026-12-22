@@ -361,6 +361,73 @@ async fn plan_rules_drift_and_expected_plan_digest() {
         .await
         .unwrap();
     assert_ne!(p_br.plan_digest, p_bn.plan_digest);
+
+    let (fm, k, r) = (
+        RecoveryFixture::new(),
+        ResourceKind::Bucket,
+        Arc::<AtomicUsize>::default(),
+    );
+    let mut mn = node(k, "m", json!({"v": 1}), vec![], Retain);
+    fm.cluster
+        .seed_live(k, "phys-m", "bucket:m", json!({"v": 1}));
+    mn.adopt = true;
+    let (gm, o) = (graph_from(vec![mn.clone()]), ApplyOptions::default());
+    let ra = fm.apply_pinned(&gm).await;
+    assert!(ra.applied[0].action == ChangeAction::Adopt && fm.cluster.total_mutations() == 0);
+    let rn = fm.apply_pinned(&gm).await;
+    assert!(rn.applied.is_empty() && rn.generation == ra.generation);
+    mn.deletion = Delete;
+    let rs = fm.apply_pinned(&graph_from(vec![mn.clone()])).await;
+    let inv = fm.record().await.inventory()[&mn.addr].clone();
+    assert!(rs.applied.is_empty() && rs.generation == ra.generation + 1);
+    assert!(fm.cluster.total_mutations() == 0 && inv.deletion == Delete && inv.adopted);
+    mn.desired = json!({"v": 2});
+    let ru = fm.apply_pinned(&graph_from(vec![mn.clone()])).await;
+    assert!(ru.applied[0].action == ChangeAction::Update && fm.cluster.total_mutations() == 1);
+    assert!(fm.record().await.inventory()[&mn.addr].adopted);
+    let dr = DriverRegistry::new().with_driver(Arc::new(FailRead(r.clone())));
+    let res = apply(&target(), &gm, fm.state.as_ref(), &dr, &o).await;
+    assert!(matches!(res, Err(ED { addr, source: DE::Conflict }) if addr == mn.addr));
+    assert_eq!(r.load(SeqCst), 1);
+}
+
+use stack::engine::{
+    Digest as D, DriverError as DE, FieldDiff as FD, Live as L, MutationFence as MF,
+    PhysicalId as PI, ReplaceStrategy as RS, Review as Rv,
+};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use {DependencyBinding as DB, EngineError::Driver as ED, ResourceNode as RN};
+struct FailRead(Arc<AtomicUsize>);
+#[async_trait::async_trait]
+impl stack::engine::Driver for FailRead {
+    fn kind(&self) -> ResourceKind {
+        ResourceKind::Bucket
+    }
+    async fn describe(&self, _: &RN, _: Option<&PI>, _: &mut Rv<'_>) -> Result<L, DE> {
+        self.0.fetch_add(1, SeqCst);
+        Err(DE::Conflict)
+    }
+    async fn recover_create(&self, _: &RN, _: &D, _: &[DB], _: Option<&dyn MF>) -> Result<L, DE> {
+        Ok(L::Absent)
+    }
+    fn diff(&self, _: &RN, _: &Value) -> FD {
+        FD::default()
+    }
+    fn replace_strategy(&self) -> RS {
+        RS::DeleteBeforeCreate
+    }
+    fn binding_change_requires_replacement(&self, _: &RN) -> bool {
+        false
+    }
+    async fn create(&self, _: &RN, _: &[DB], _: &D, _: &dyn MF) -> Result<PI, DE> {
+        unreachable!()
+    }
+    async fn update(&self, _: &RN, _: &PI, _: &D, _: &FD, _: &[DB], _: &dyn MF) -> Result<(), DE> {
+        unreachable!()
+    }
+    async fn delete(&self, _: &RN, _: &PI, _: Option<&D>, _: &dyn MF) -> Result<(), DE> {
+        unreachable!()
+    }
 }
 
 #[tokio::test]
