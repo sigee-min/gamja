@@ -3,7 +3,7 @@
 
 use super::{
     AutoRagIndexer, Embedder, IndexObjectRequest, IndexedObjectOutcome, PlannedChunk,
-    batch::{ExistingItem, build_chunk_fields, build_chunk_write_ops, fold_owned_items},
+    batch::{ExistingItem, build_chunk_write_ops, fold_owned_items},
     object_partition_key,
 };
 use crate::auto_rag::{
@@ -116,7 +116,7 @@ impl AutoRagIndexer<'_> {
                         fast_path = Some(fp);
                         return;
                     }
-                    fp.drain_into(&req, &attrs, &pk, &planned, &mut body_index, &mut by_sk);
+                    fp.drain_into(&planned, &mut body_index, &mut by_sk);
                 }
                 index_existing_item(item, &req, &attrs, &mut body_index, &mut by_sk);
             },
@@ -131,7 +131,7 @@ impl AutoRagIndexer<'_> {
             (Vec::new(), prev.chunk_item_keys.clone(), 0, skipped)
         } else {
             if let Some(fp) = fast_path {
-                fp.drain_into(&req, &attrs, &pk, &planned, &mut body_index, &mut by_sk);
+                fp.drain_into(&planned, &mut body_index, &mut by_sk);
             }
             drop(body_index.by_text);
             if let Some((_, expected_dim)) = &attrs.vec_attr_dim {
@@ -420,7 +420,7 @@ fn parse_chunk_slot(sk: &str, expected_keys: &[(String, String)]) -> Option<usiz
     (expected_sk == sk).then_some(idx)
 }
 
-fn is_canonical_usize(raw: &str, expected: usize, min_width: usize) -> bool {
+pub(super) fn is_canonical_usize(raw: &str, expected: usize, min_width: usize) -> bool {
     raw.bytes().all(|b| b.is_ascii_digit())
         && raw.len() >= min_width
         && (raw.len() == min_width || !raw.starts_with('0'))
@@ -551,9 +551,6 @@ impl<'a> FastPathTracker<'a> {
 
     fn drain_into(
         self,
-        req: &IndexObjectRequest<'_>,
-        attrs: &ResolvedRagTableAttrs,
-        pk: &str,
         planned: &[PlannedChunk<'_>],
         body_index: &mut BodyIndex,
         by_sk: &mut BTreeMap<String, ExistingItem>,
@@ -572,10 +569,6 @@ impl<'a> FastPathTracker<'a> {
         for (idx, emb) in vectors.chain(sparse) {
             let sk = self.prev.chunk_item_keys[idx].1.clone();
             let chunk = &planned[idx];
-            let mut fields = build_chunk_fields(req, attrs, pk, &sk, idx, chunk);
-            if let Some((vec_attr, _)) = &attrs.vec_attr_dim {
-                fields.remove(vec_attr);
-            }
             let emb = emb.map(Rc::new);
             let body = self.writes_body.then(|| {
                 let valid = emb.is_some();
@@ -586,7 +579,14 @@ impl<'a> FastPathTracker<'a> {
                 );
                 Rc::clone(&chunk.text)
             });
-            by_sk.insert(sk, ExistingItem { fields, body, emb });
+            by_sk.insert(
+                sk,
+                ExistingItem {
+                    fields: Item::new(),
+                    body,
+                    emb,
+                },
+            );
         }
     }
 }

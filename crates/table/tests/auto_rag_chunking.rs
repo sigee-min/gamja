@@ -325,12 +325,23 @@ fn deterministic_index_and_retrieval() {
     eng.create_table(&aschema).unwrap();
     let a1 = run(&no_e, &ap, "a", true, &mv, None).unwrap();
     let a2 = run(&no_e, &ap, "a", true, &mv, Some(&a1.record)).unwrap();
+    let apk = object_partition_key("docs", "a");
+    let ar0 = get_t(9, &apk, 0).unwrap();
+    let mut ae = ar0.clone();
+    ae.insert("extra".into(), AttributeValue::Bool(true));
+    let pj = serde_json::json!({"table_id":9,"item":ae,"condition":null,"return_values":"None"});
+    eng.put_item_branch(&serde_json::from_value(pj).unwrap(), None)
+        .unwrap();
+    let a3 = run(&no_e, &ap, "a", true, &mv, Some(&a2.record)).unwrap();
     assert!(
         (
             a1.indexed_chunks,
             a2.indexed_chunks,
-            a2.skipped_unchanged_chunks
-        ) == (3, 0, 0)
+            a2.skipped_unchanged_chunks,
+            a3.indexed_chunks,
+            a3.skipped_unchanged_chunks,
+        ) == (3, 0, 0, 1, 0)
+            && get_t(9, &apk, 0).unwrap() == ar0
     );
     let mut dp = pol.clone();
     (dp.policy_id, dp.target_table, dp.sparse_bm25) = ("dp".into(), "rag.dp".into(), false);
@@ -486,6 +497,11 @@ fn deterministic_index_and_retrieval() {
     let ssk2 = wi(sr0.clone(), "sk", S(chunk_sort_key(2)));
     let bad_ci = wi(sr1.clone(), "chunk_index", N("01".into()));
     let bad_bd = wi(sr1.clone(), "body", S("drift".into()));
+    let ext = wi(sr1.clone(), "extra", Bool(true));
+    let mut rep_k = sr1.clone();
+    rep_k.remove("source_chunk_hash");
+    let rep_k = wi(rep_k, "extra", Bool(true));
+    let bad_ck = wi(sr1.clone(), "chunk_index", S("1".into()));
     for (id, rows, want) in [
         ("s1", vec![&sr1, &sr0], (0, 2, 1)),
         ("s2", vec![&sr1, &sr0, &ssk2], (0, 2, 1)),
@@ -493,6 +509,9 @@ fn deterministic_index_and_retrieval() {
         ("s4", vec![&sr0], (1, 1, 1)),
         ("s5", vec![&sr0, &bad_ci], (1, 2, 1)),
         ("s6", vec![&sr0, &bad_bd], (1, 1, 1)),
+        ("s7", vec![&sr0, &ext], (1, 2, 1)),
+        ("s8", vec![&sr0, &rep_k], (1, 2, 1)),
+        ("s9", vec![&sr0, &bad_ck], (1, 2, 1)),
     ] {
         *pg.1.lock() = vec![r(&rows, None)].into();
         let w0 = pg.3.load(Ordering::SeqCst);
@@ -500,7 +519,7 @@ fn deterministic_index_and_retrieval() {
         let got = (o.indexed_chunks, o.skipped_unchanged_chunks);
         assert!((got.0, got.1, pg.3.load(Ordering::SeqCst) - w0) == want);
     }
-    assert!(get_t(8, &psk, 2).is_none());
+    assert!(get_t(8, &psk, 1).unwrap() == sr1 && get_t(8, &psk, 2).is_none());
     let kp = run(&no_e, &sp, "kc", true, &vc(&[0]), None).unwrap().record;
     assert_eq!(
         [
