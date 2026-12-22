@@ -72,13 +72,57 @@ test("landing and docs components", async (t) => {
     assert.equal(await measured.getByRole("link").getAttribute("href"), "/docs/benchmarks/");
   });
 
-  await t.test("every command on the landing page is one from the documentation", async () => {
+  const guides = [...globSync("content/docs/*.mdx"), "../../tools/deploy/helm/charts/csi/README.md", "../../tools/deploy/docker/README.md"]
+    .map((file) => readFileSync(file, "utf8")).join("\n");
+
+  await t.test("every command on the landing page is one from the documentation, and none is there twice", async () => {
     await page.goto("http://website.test/");
-    const guides = [...globSync("content/docs/*.mdx"), "../../tools/deploy/helm/charts/csi/README.md", "../../tools/deploy/docker/README.md"]
-      .map((file) => readFileSync(file, "utf8")).join("\n");
-    const commands = await page.locator(".hero code:not(p code), #branch pre, dd pre").allTextContents();
-    assert.equal(commands.length, 11);
-    for (const command of commands) assert.ok(guides.includes(command), command);
+    const commands = await page.locator(".hero code, #branch pre, dd pre").allTextContents();
+    assert.equal(commands.length, 7);
+    const words = await page.getByRole("region", { name: /second name/ }).locator("li code").allTextContents();
+    assert.equal(words.length, 5);
+    for (const command of [...commands, ...words]) assert.ok(guides.includes(command), command);
+    const lines = commands.flatMap((command) => command.replaceAll("\\\n", "").split("\n"));
+    assert.equal(new Set(lines).size, lines.length);
+  });
+
+  await t.test("the console comes first, then the switch with the maps, then the four steps", async () => {
+    const [hero, branch] = [/^Storage that branches/, /second name/].map((name) => page.getByRole("region", { name }));
+    assert.equal(await hero.getByRole("radio").count(), 0);
+    assert.match(await hero.locator("figcaption").textContent(), /example data/);
+    assert.deepEqual(await branch.getByRole("radio").evaluateAll((all) => all.map((one) => one.value)), ["prod", "exp", "past"]);
+    assert.deepEqual(await branch.locator("li h3").allTextContents(), ["Fork", "Write and compare", "Merge", "Start from the past"]);
+    assert.ok(await page.evaluate(() => {
+      const order = ["#hero-title", ".hero img", "#branch-title", "#branch input", "#branch li"].map((part) => document.querySelector(part));
+      return order.every((part, at) => !at || order[at - 1].compareDocumentPosition(part) & Node.DOCUMENT_POSITION_FOLLOWING);
+    }));
+  });
+
+  await t.test("only the console picture of the active theme and size loads", async () => {
+    for (const [width, colorScheme, stored, expected] of [
+      [1440, "light", null, "desktop-light"],
+      [1440, "light", "dark", "desktop-dark"],
+      [390, "dark", null, "phone-dark"],
+      [390, "dark", "light", "phone-light"],
+    ]) {
+      const visitor = await browser.newPage({ colorScheme, viewport: { width, height: 844 } });
+      const loaded = [];
+      visitor.on("request", (request) => request.url().includes("/console/") && loaded.push(new URL(request.url()).pathname));
+      await visitor.route("http://website.test/**", (route) => {
+        const path = new URL(route.request().url()).pathname;
+        return route.fulfill({ path: join(out, path === "/" ? "index.html" : path) });
+      });
+      if (stored) await visitor.addInitScript((theme) => localStorage.setItem("theme", theme), stored);
+      await visitor.goto("http://website.test/", { waitUntil: "networkidle" });
+      assert.deepEqual(loaded, [`/console/status-${expected}.avif`]);
+      const picture = visitor.getByRole("img", { name: /admin console.*example data/ });
+      const [drawn, reserved] = await picture.evaluate((node) => {
+        const part = [...node.parentElement.children].find((one) => one === node || matchMedia(one.media).matches);
+        return [node.naturalHeight / node.naturalWidth, part.getAttribute("height") / part.getAttribute("width")];
+      });
+      assert.ok(Math.abs(drawn - reserved) < 0.001);
+      await visitor.close();
+    }
   });
 
   await t.test("a missing page has navigation, and shared links have a picture", async () => {
@@ -206,6 +250,7 @@ test("landing and docs components", async (t) => {
     const prod = await read();
     assert.match(prod.words, /no branch yet/);
     for (const view of [exp, past, prod]) {
+      assert.ok(guides.includes(view.command), view.command);
       assert.deepEqual(view.numbers, view.drawn);
       assert.ok(view.shared);
     }
