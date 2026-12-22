@@ -458,8 +458,8 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
                 ctx,
                 node,
                 action,
-                existing: existing.get(addr).cloned(),
-                inventory: record.inventory().get(addr).cloned(),
+                existing: existing.get(addr),
+                inventory: record.inventory().get(addr),
                 diff: FieldDiff {
                     changes: std::sync::Arc::unwrap_or_clone(fields),
                 },
@@ -491,7 +491,7 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
         }
         let (completed, failed) = wave?;
         for (addr, success) in completed {
-            bound.insert(addr, success.item.id);
+            bound.insert(addr, success.id);
             if let Some(change) = success.applied {
                 report.applied.push(change);
             }

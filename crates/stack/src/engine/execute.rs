@@ -7,15 +7,15 @@ use crate::engine::state::{
     InventoryItem, JournalEntry, Lease, Pending, PendingOp, StackStatePort, StackTarget,
 };
 use crate::engine::types::{
-    AppliedChange, ChangeAction, DependencyBinding, FailedChange, FieldDiff, ReplaceStrategy,
-    ResourceAddr, ResourceNode,
+    AppliedChange, ChangeAction, DependencyBinding, FailedChange, FieldDiff, PhysicalId,
+    ReplaceStrategy, ResourceAddr, ResourceNode,
 };
 use async_trait::async_trait;
 use parking_lot::Mutex;
 
 pub(crate) struct TaskSuccess {
     pub(crate) applied: Option<AppliedChange>,
-    pub(crate) item: InventoryItem,
+    pub(crate) id: PhysicalId,
     pub(crate) metadata_synced: bool,
 }
 
@@ -85,8 +85,8 @@ pub(crate) struct NodeExecInput<'a, S: StackStatePort + ?Sized> {
     pub(crate) ctx: ExecContext<'a, S>,
     pub(crate) node: &'a ResourceNode,
     pub(crate) action: ChangeAction,
-    pub(crate) existing: Option<InventoryItem>,
-    pub(crate) inventory: Option<InventoryItem>,
+    pub(crate) existing: Option<&'a InventoryItem>,
+    pub(crate) inventory: Option<&'a InventoryItem>,
     pub(crate) diff: FieldDiff,
     pub(crate) bindings: Vec<DependencyBinding>,
     pub(crate) detached: bool,
@@ -122,9 +122,7 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
         detached,
     } = input;
     let driver = ctx.drivers.get(node.addr.kind)?;
-    let binding_changed = existing
-        .as_ref()
-        .is_some_and(|item| item.bindings != bindings);
+    let binding_changed = existing.is_some_and(|item| item.bindings != bindings);
     // A pure adoption has no service mutation to recover. Claim the exact
     // observed identity with the inventory write, leaving no pending claim
     // behind if the exclusive owner comparison fails.
@@ -137,28 +135,48 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
                 "missing physical identity for no-op",
             )));
         };
-        let item = InventoryItem {
-            context: super::state::publication_context(&node.desired),
-            adopted: old.adopted,
-            id: old.id,
-            physical: node.physical.clone(),
-            digest: node.desired_digest.clone(),
-            deletion: node.deletion,
-            deps: node.deps.clone(),
-            bindings,
-        };
-        let metadata_synced = inventory.as_ref() != Some(&item);
+        let context = super::state::publication_context(&node.desired);
+        let metadata_synced = !inventory.is_some_and(|inv| {
+            let InventoryItem {
+                context: inv_context,
+                adopted,
+                id,
+                digest,
+                physical,
+                deletion,
+                deps,
+                bindings: inv_bindings,
+            } = inv;
+            *inv_context == context
+                && *adopted == old.adopted
+                && *id == old.id
+                && *digest == node.desired_digest
+                && *physical == node.physical
+                && *deletion == node.deletion
+                && *deps == node.deps
+                && *inv_bindings == bindings
+        });
+        let id = old.id.clone();
         if metadata_synced {
-            ctx.journal(item.clone().committed(node.addr.clone()))
-                .await?;
+            let item = InventoryItem {
+                context,
+                adopted: old.adopted,
+                id: id.clone(),
+                physical: node.physical.clone(),
+                digest: node.desired_digest.clone(),
+                deletion: node.deletion,
+                deps: node.deps.clone(),
+                bindings,
+            };
+            ctx.journal(item.committed(node.addr.clone())).await?;
         }
         return Ok(Ok(TaskSuccess {
             applied: (action == ChangeAction::Adopt).then(|| AppliedChange {
                 addr: node.addr.clone(),
                 action,
-                id: Some(item.id.clone()),
+                id: Some(id.clone()),
             }),
-            item,
+            id,
             metadata_synced,
         }));
     }
@@ -172,10 +190,11 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
                     "missing physical identity for update or adoption",
                 )));
             };
+            let id = old.id.clone();
             if action == ChangeAction::Update {
-                PendingOp::Update { id: old.id }
+                PendingOp::Update { id }
             } else {
-                PendingOp::Adopt { id: old.id }
+                PendingOp::Adopt { id }
             }
         }
         ChangeAction::Replace => {
@@ -186,7 +205,7 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
                 )));
             };
             PendingOp::Replace {
-                old,
+                old: old.clone(),
                 strategy: driver.replace_strategy(),
             }
         }
@@ -272,20 +291,20 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
             }
             JournalEntry::ReplacementCreated {
                 addr: node.addr.clone(),
-                item: item.clone(),
+                item,
                 old,
             }
         }
-        _ => item.clone().committed(node.addr.clone()),
+        _ => item.committed(node.addr.clone()),
     };
     ctx.journal(entry).await?;
     Ok(Ok(TaskSuccess {
         applied: Some(AppliedChange {
             addr: node.addr.clone(),
             action,
-            id: Some(id),
+            id: Some(id.clone()),
         }),
-        item,
+        id,
         metadata_synced: false,
     }))
 }
