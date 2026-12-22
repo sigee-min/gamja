@@ -3,7 +3,7 @@ title: Install & Deploy
 description: Start Gamja on one computer with gamja up, or deploy it with Docker Compose, Kubernetes Helm or Linux binaries.
 ---
 
-Gamja deploys as 11 isolated Rust binaries (10 core services plus optional `gamja-autopilot`) and never auto-formats disks or generates unverified PKI on startup. Storage is initialized once, as a separate step. Each service then enrolls with a single-use join token and gets an ECDSA P-256 certificate with a SPIFFE identity. On one computer, `gamja up` does both for you.
+Gamja deploys as separate Rust binaries; the deployment and profile you choose decide which roles run (protocol gateways share `gamja-gateway`, edge services share `gamja-edge`, and `gamja-autopilot` is optional). It never auto-formats disks or generates unverified PKI on startup. Storage is initialized once, as a separate step. Each service then enrolls with a single-use join token and gets an ECDSA P-256 certificate with a SPIFFE identity. On one computer, `gamja up` does both for you.
 
 ## How it works
 
@@ -138,7 +138,7 @@ gamja upgrade verify --target-version 0.2.0
 | Controller (`gamja-controller`) | Zone 2 | `:7443` | 1- or 3-node Raft quorum, built-in ECDSA P-256 CA, BLAKE3 audit |
 | Storage Agent (`gamja-agent`) | Zone 2 | `:7000` | TCP mTLS per-NVMe Micro-Stores, replication, LRC |
 | Decision AI (`gamja-autopilot`) | Zone 2 | `:8082` | Optional isolated AI Ops daemon (sole `GAMJA_AI_API_KEY` & LLM egress) |
-| Health & Metrics (all 10 daemons) | Zone 2 | `:9090` | Lock-free `/livez`, `/readyz`, and Prometheus `/metrics` |
+| Health & Metrics (services exposing `:9090`) | Zone 2 | `:9090` | Internal only, not published publicly; lock-free `/livez`, `/readyz`, and Prometheus `/metrics` (`gamja-operator` uses `:8080`; `gamja` CLI has none) |
 
 - **Non-root container hardening:** Every container runs as UID/GID `10001:10001` with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `pids_limit`, and bounded memory caps.
 - **Deployment verification:** Validate rendered Compose profiles and Helm charts offline against real binary `check-config` checks via `mise run check deploy`.

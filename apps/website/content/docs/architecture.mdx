@@ -1,6 +1,6 @@
 ---
 title: System Architecture & Cycles
-description: How Gamja's 11 isolated Rust binaries cooperate to deliver RPO=0 durability, zero-copy branching, hybrid vector search, and event-driven Decision AI.
+description: How Gamja's separate Rust services cooperate to deliver RPO=0 durability, zero-copy branching, hybrid vector search, and event-driven Decision AI.
 ---
 
 Traditional infrastructure splits object, block, file, container registry, NoSQL, and vector search across six separate clusters, forcing constant ETL copying and 3x disk amplification. Gamja unifies all six interfaces over one copy-on-write storage core running in isolated per-drive Rust binaries, separating stateless Zone 1 gateways from stateful Zone 2 storage agents and optional Decision AI.
