@@ -4,7 +4,9 @@ import { ArrowLeft, RefreshCw, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { EmptyState, ResourceView, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { CommandBlock } from '@/components/user/CommandBlock';
+import { Facts } from '@/components/user/Facts';
+import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
   Table,
   TableBody,
@@ -17,6 +19,7 @@ import type { Resource } from '@/hooks/useResource';
 import { byteText } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, RegistryImage, RegistryQueryResponse } from '@/lib/types';
+import { imageName } from './docker';
 import { DeleteReferenceDialog } from './DeleteReferenceDialog';
 
 interface ManifestDetailViewProps {
@@ -57,21 +60,19 @@ export function ManifestDetailView({
 
   const header = (
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <div className="flex items-center gap-2 text-sm">
-        <Button variant="secondary" size="sm" onClick={() => onSelectRepo(null)} icon={ArrowLeft}>
+      <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
+        <Button variant="ghost" size="sm" className="-ml-3" onClick={() => onSelectRepo(null)} icon={ArrowLeft}>
           {t('user.registry', undefined, locale)}
         </Button>
         <span className="text-ink3">/</span>
-        <Button variant="secondary" size="sm" onClick={onBackToRepo}>
+        <Button variant="ghost" size="sm" className="font-code shrink py-1 text-left wrap-anywhere" onClick={onBackToRepo}>
           {selectedRepo}
         </Button>
         <span className="text-ink3">/</span>
-        <span className="font-code font-semibold text-ink">{selectedRef}</span>
+        <h2 className="font-code font-semibold wrap-anywhere">{selectedRef}</h2>
       </div>
       <div className="flex items-center gap-2">
         <Button
-          variant="secondary"
-          size="sm"
           onClick={retry}
           disabled={manifestResource.refreshing}
           icon={RefreshCw}
@@ -80,8 +81,7 @@ export function ManifestDetailView({
         </Button>
         {m && canDelete && (
           <Button
-            variant="danger"
-            size="sm"
+            className="border-bad text-bad hover:bg-bad-soft"
             onClick={() => onSetDeleteTarget(m.image)}
             icon={Trash2}
           >
@@ -112,35 +112,28 @@ export function ManifestDetailView({
         {partial && (
           <div
             role="status"
-            className="rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn"
+            className="rounded-md bg-warn-soft px-3 py-2 text-sm font-semibold text-warn"
           >
             {t('registry.manifest_partial', undefined, locale)}
           </div>
         )}
-        <Card>
-          <CardHeader>
-            <CardTitle>{subject}</CardTitle>
-          </CardHeader>
-          <CardContent className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">
-            <div>
-              <div className="text-ink3">{t('registry.digest', undefined, locale)}</div>
-              <div className="mt-0.5 break-all font-code text-ink">{m.image.digest}</div>
-            </div>
-            <div>
-              <div className="text-ink3">{t('registry.media_type', undefined, locale)}</div>
-              <div className="mt-0.5 font-code text-ink">{m.image.media_type}</div>
-            </div>
-            <div>
-              <div className="text-ink3">{t('registry.image_manifest_size', undefined, locale)}</div>
-              <div className="mt-0.5 tabular-nums text-ink">
-                {m.image_bytes != null ? byteText(m.image_bytes) : '-'} / {byteText(m.image.manifest_bytes)}
-              </div>
-            </div>
-            <div>
-              <div className="text-ink3">{t('user.col_created', undefined, locale)}</div>
-              <div className="mt-0.5 tabular-nums text-ink">{m.created || '-'}</div>
-            </div>
-          </CardContent>
+        <Card className="space-y-4 p-4 text-sm">
+          {data?.endpoint && (
+            <CommandBlock
+              label={t('userView.docker_pull_exact', undefined, locale)}
+              text={`docker pull '${imageName(data.endpoint, selectedRepo, m.image.digest)}'`}
+            />
+          )}
+          <Facts
+            items={[
+              [t('userView.image_size', undefined, locale), m.image_bytes == null ? '-' : byteText(m.image_bytes)],
+              [t('userView.platforms', undefined, locale), m.platforms.map((p) => `${p.os}/${p.architecture}`).join(', ') || '-'],
+              [t('user.col_created', undefined, locale), m.created || '-'],
+              [t('registry.col_manifest_size', undefined, locale), byteText(m.image.manifest_bytes)],
+              [t('registry.media_type', undefined, locale), m.image.media_type, true],
+              [t('registry.digest', undefined, locale), m.image.digest, true],
+            ]}
+          />
         </Card>
 
         <Card className="overflow-hidden">
@@ -170,11 +163,11 @@ export function ManifestDetailView({
               ) : (
                 pagedLayers.rows.map((layer) => (
                   <TableRow key={layer.digest}>
-                    <TableCell className="font-code text-sm">{layer.digest}</TableCell>
-                    <TableCell className="text-sm tabular-nums">
+                    <TableCell className="font-code wrap-anywhere">{layer.digest}</TableCell>
+                    <TableCell className="tabular-nums">
                       {byteText(layer.size)}
                     </TableCell>
-                    <TableCell className="font-code text-sm text-ink3">
+                    <TableCell className="font-code text-ink2 wrap-anywhere">
                       {layer.media_type}
                     </TableCell>
                   </TableRow>

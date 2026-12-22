@@ -1,9 +1,10 @@
 import * as React from 'react';
-import { ArrowLeft, Camera, Plus, RefreshCw, RotateCcw } from 'lucide-react';
+import { ArrowLeft, Plus, RefreshCw, RotateCcw } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { EmptyState, ResourceView, StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Facts } from '@/components/user/Facts';
+import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
   Table,
   TableBody,
@@ -16,7 +17,7 @@ import type { Resource } from '@/hooks/useResource';
 import { byteText, utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, UserVolume, VolumeSnapshot } from '@/lib/types';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { MountState } from './MountState';
 import { VolumeK8sYamlCards } from './VolumeK8sYamlCards';
 import { VolumeSnapshotDialogs } from './VolumeSnapshotDialogs';
 
@@ -84,18 +85,25 @@ export function VolumeDetailView({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-sm">
-          <Button variant="secondary" size="sm" onClick={onBack} icon={ArrowLeft}>
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
+          <Button variant="ghost" size="sm" className="-ml-3" onClick={onBack} icon={ArrowLeft}>
             {t('user.volumes', undefined, locale)}
           </Button>
           <span className="text-ink3">/</span>
-          <span className="font-code font-semibold text-ink">{pvcName}</span>
+          <h2 className="font-code font-semibold wrap-anywhere">{pvcName}</h2>
+          {volume && <MountState state={volume.mount_state} />}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            onClick={() => void snapshots.reload()}
+            disabled={snapshots.refreshing}
+            icon={RefreshCw}
+          >
+            {t('nav.refresh', undefined, locale)}
+          </Button>
           <Button
             variant="primary"
-            size="sm"
             onClick={() => {
               setSnapName(`snap-${Date.now()}`);
               setCreateSnapOpen(true);
@@ -103,15 +111,6 @@ export function VolumeDetailView({
             icon={Plus}
           >
             {t('volumes.create_snapshot', undefined, locale)}
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => void snapshots.reload()}
-            disabled={snapshots.refreshing}
-            icon={RefreshCw}
-          >
-            {t('nav.refresh', undefined, locale)}
           </Button>
         </div>
       </div>
@@ -122,47 +121,19 @@ export function VolumeDetailView({
       >
         {() =>
           volume ? (
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <Card>
-                <CardContent className="p-4">
-                  <div className="text-xs font-medium text-ink3">{t('volumes.capacity', undefined, locale)}</div>
-                  <div className="mt-1 text-base font-semibold tabular-nums">
-                    {byteText(volume.capacity_bytes)}
-                  </div>
-                </CardContent>
-              </Card>
-              <Card>
-                <CardContent className="p-4">
-                  <div className="text-xs font-medium text-ink3">{t('volumes.tier', undefined, locale)}</div>
-                  <div className="mt-1 font-code text-base font-semibold uppercase">
-                    {volume.tier || '-'}
-                  </div>
-                </CardContent>
-              </Card>
-              <Card>
-                <CardContent className="p-4">
-                  <div className="text-xs font-medium text-ink3">{t('volumes.mount_state', undefined, locale)}</div>
-                  <div className="mt-1">
-                    <StatusLabel state={(volume.mount_state ?? '').toLowerCase()} label={volume.mount_state || '-'} />
-                  </div>
-                </CardContent>
-              </Card>
-              <Card>
-                <CardContent className="p-4">
-                  <div className="text-xs font-medium text-ink3">{t('volumes.attached_node', undefined, locale)}</div>
-                  <div className="mt-1 truncate font-code text-sm font-medium">
-                    {volume.attached_node || '-'}
-                  </div>
-                </CardContent>
-              </Card>
-            </div>
+            <Facts
+              items={[
+                [t('volumes.capacity', undefined, locale), byteText(volume.capacity_bytes)],
+                [t('volumes.attached_node', undefined, locale), volume.attached_node || '-'],
+                [t('userView.namespace', undefined, locale), volume.namespace || '-'],
+                [t('volumes.tier', undefined, locale), volume.tier || '-'],
+              ]}
+            />
           ) : (
             <EmptyState
-              title={t('volumes.selected_not_found', 'Selected volume was not found.', locale)}
+              title={t('userView.volume_missing', undefined, locale)}
               action={
                 <Button
-                  variant="secondary"
-                  size="sm"
                   onClick={() => void volumesResource.reload()}
                   disabled={volumesResource.refreshing}
                   icon={RefreshCw}
@@ -187,15 +158,11 @@ export function VolumeDetailView({
 
       <Card className="overflow-hidden">
         <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <Camera className="h-4 w-4 text-ink3" />
-            <span>{snapshotsSubject}</span>
-          </CardTitle>
+          <CardTitle>{snapshotsSubject}</CardTitle>
         </CardHeader>
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>{t('volumes.col_snapshot_id', undefined, locale)}</TableHead>
               <TableHead>{t('user.col_name', undefined, locale)}</TableHead>
               <TableHead>{t('user.col_size', undefined, locale)}</TableHead>
               <TableHead>{t('user.col_created', undefined, locale)}</TableHead>
@@ -205,7 +172,7 @@ export function VolumeDetailView({
           <TableBody>
             {pagedSnaps.rows.length === 0 ? (
               <TableStateRow
-                colSpan={5}
+                colSpan={4}
                 subject={snapshotsSubject}
                 loading={hasSnapshots ? false : snapshots.refreshing}
                 error={hasSnapshots ? null : snapshots.error}
@@ -215,20 +182,18 @@ export function VolumeDetailView({
             ) : (
               pagedSnaps.rows.map((snap) => (
                 <TableRow key={snap.snap_id}>
-                  <TableCell className="font-code text-sm font-medium">
-                    {snap.snap_id}
+                  <TableCell>
+                    {snap.name && <span className="block font-medium wrap-anywhere">{snap.name}</span>}
+                    <span className={`font-code wrap-anywhere ${snap.name ? 'text-xs text-ink3' : ''}`}>
+                      {snap.snap_id}
+                    </span>
                   </TableCell>
-                  <TableCell className="text-sm">{snap.name || '-'}</TableCell>
-                  <TableCell className="text-sm tabular-nums">
-                    {byteText(snap.size_bytes)}
-                  </TableCell>
-                  <TableCell className="tabular-nums text-sm text-ink3">
-                    {utcTimestamp(snap.created_at_ms)}
-                  </TableCell>
+                  <TableCell className="tabular-nums">{byteText(snap.size_bytes)}</TableCell>
+                  <TableCell className="tabular-nums">{utcTimestamp(snap.created_at_ms)}</TableCell>
                   <TableCell className="text-right">
                     <Button
-                      variant="secondary"
                       size="sm"
+                      aria-label={t('userView.restore_snapshot', { name: snap.name || snap.snap_id }, locale)}
                       onClick={() => setRestoreTarget(snap)}
                       disabled={busy}
                       icon={RotateCcw}
@@ -254,7 +219,7 @@ export function VolumeDetailView({
       {volume && <VolumeK8sYamlCards volume={volume} />}
 
       <VolumeSnapshotDialogs
-        volumeId={volumeId}
+        volumeId={pvcName}
         locale={locale}
         createOpen={createSnapOpen}
         snapName={snapName}

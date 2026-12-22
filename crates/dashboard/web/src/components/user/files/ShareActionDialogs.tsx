@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { FormField } from '@/components/shared/FormField';
 import { toastFailure, useToast } from '@/components/shared/notifications';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
@@ -43,7 +44,6 @@ export interface ShareActionDialogsProps {
 
 export function ShareActionDialogs({ createOpen, onCreateOpenChange, deleteTarget, onDeleteTargetChange, csrfToken, locale, onRefresh }: ShareActionDialogsProps) {
   const { toast } = useToast();
-  const posixId = React.useId();
   const [form, setForm] = React.useState({ name: '', uid: '1000', gid: '1000', mode: '0775', readOnly: false });
   const patch = (p: Partial<typeof form>) => setForm((prev) => ({ ...prev, ...p }));
   const createShare = useAsyncAction({
@@ -102,23 +102,24 @@ export function ShareActionDialogs({ createOpen, onCreateOpenChange, deleteTarge
             <DialogTitle>{t('user.new_share', undefined, locale)}</DialogTitle>
             <DialogDescription>{t('files.share_create_desc', undefined, locale)}</DialogDescription>
           </DialogHeader>
-          <form onSubmit={handleCreateShare} className="space-y-3">
-            <div className="space-y-1">
-              <label className="text-sm font-medium text-ink">{t('user.col_name', undefined, locale)}</label>
-              <Input value={form.name} onChange={(e) => patch({ name: e.target.value })} placeholder="team-files" minLength={3} maxLength={63} required />
-            </div>
-            <div className="grid grid-cols-3 gap-2">
-              {posixFields.map(([key, label, className]) => (
-                <div key={key} className="space-y-1">
-                  <label htmlFor={`${posixId}-${key}`} className="text-sm font-medium text-ink">{label}</label>
-                  <Input id={`${posixId}-${key}`} inputMode="numeric" value={form[key]} onChange={(e) => patch({ [key]: e.target.value })} className={className} />
-                </div>
-              ))}
-            </div>
-            <div className="flex items-center justify-between rounded-lg border border-line px-3 py-2">
-              <span className="text-sm font-medium text-ink">{t('files.read_only', undefined, locale)}</span>
+          <form onSubmit={handleCreateShare} className="space-y-4 text-sm">
+            <FormField label={t('user.col_name', undefined, locale)}>
+              {(field) => <Input {...field} value={form.name} onChange={(e) => patch({ name: e.target.value })} placeholder="team-files" minLength={3} maxLength={63} required />}
+            </FormField>
+            <fieldset className="space-y-2">
+              <legend className="mb-2 text-ink2">{t('userView.share_owner', undefined, locale)}</legend>
+              <div className="grid grid-cols-3 gap-2">
+                {posixFields.map(([key, label, className]) => (
+                  <FormField key={key} label={label}>
+                    {(field) => <Input {...field} inputMode="numeric" value={form[key]} onChange={(e) => patch({ [key]: e.target.value })} className={className} />}
+                  </FormField>
+                ))}
+              </div>
+            </fieldset>
+            <label className="flex min-h-9 items-center justify-between gap-3 font-medium phone:min-h-11">
+              {t('files.read_only', undefined, locale)}
               <Switch checked={form.readOnly} onCheckedChange={(readOnly) => patch({ readOnly })} />
-            </div>
+            </label>
             {createShare.error && (
               <div role="alert" className="rounded-md border border-bad bg-bad-soft px-3 py-2 text-sm text-bad">
                 {createShare.error}
@@ -136,7 +137,7 @@ export function ShareActionDialogs({ createOpen, onCreateOpenChange, deleteTarge
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t('files.delete_share_title', undefined, locale)}</AlertDialogTitle>
-            <AlertDialogDescription>{t('files.delete_share_confirm', { name: deleteTarget?.name ?? '' }, locale)}</AlertDialogDescription>
+            <AlertDialogDescription className="wrap-anywhere">{t('files.delete_share_confirm', { name: deleteTarget?.name ?? '' }, locale)}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t('op.cancel', undefined, locale)}</AlertDialogCancel>

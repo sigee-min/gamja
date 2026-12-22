@@ -1,8 +1,5 @@
-import { Copy } from 'lucide-react';
-import { useToast } from '@/components/shared/notifications';
-import { Button } from '@/components/ui/button';
+import { CommandBlock } from '@/components/user/CommandBlock';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import type { UserVolume } from '@/lib/types';
 import { t } from '@/lib/i18n';
 
@@ -113,75 +110,26 @@ ${accessModesBlock}
 }
 
 export function VolumeK8sYamlCards({ volume }: VolumeK8sYamlCardsProps) {
-  const { toast } = useToast();
-  const { copy } = useCopyToClipboard();
   const storageClassYaml = buildVolumeStorageClassYaml(volume);
   const pvcYaml = buildVolumePvcYaml(volume);
 
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-      <Card>
-        <CardHeader>
-          <CardTitle>{t('volumes.sc_yaml')}</CardTitle>
-          {storageClassYaml !== null && (
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() =>
-                void copy(storageClassYaml, {
-                  onSuccess: () => toast(t('volumes.sc_copied')),
-                })
-              }
-              icon={Copy}
-            >
-              {t('user.copy')}
-            </Button>
-          )}
-        </CardHeader>
-        <CardContent>
-          {storageClassYaml !== null ? (
-            <pre className="overflow-x-auto rounded-lg border border-line bg-bg p-3 font-code text-xs text-ink">
-              {storageClassYaml}
-            </pre>
-          ) : (
-            <p className="text-sm text-ink3">
-              {t('volumes.no_storage_class', 'This volume explicitly has no StorageClass.')}
-            </p>
-          )}
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>{t('volumes.pvc_yaml')}</CardTitle>
-          {pvcYaml !== null && (
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() =>
-                void copy(pvcYaml, { onSuccess: () => toast(t('volumes.pvc_copied')) })
-              }
-              icon={Copy}
-            >
-              {t('user.copy')}
-            </Button>
-          )}
-        </CardHeader>
-        <CardContent>
-          {pvcYaml !== null ? (
-            <pre className="overflow-x-auto rounded-lg border border-line bg-bg p-3 font-code text-xs text-ink">
-              {pvcYaml}
-            </pre>
-          ) : (
-            <p role="alert" className="text-sm text-bad">
-              {t(
-                'volumes.pvc_capacity_unrepresentable',
-                'The reported capacity cannot be represented exactly within the supported storage quantity range. PVC YAML is unavailable.',
-              )}
-            </p>
-          )}
-        </CardContent>
-      </Card>
-    </div>
+    <Card>
+      <CardHeader>
+        <CardTitle>{t('userView.k8s_title')}</CardTitle>
+      </CardHeader>
+      <CardContent className="grid gap-x-6 gap-y-4 text-sm lg:grid-cols-2">
+        {storageClassYaml !== null ? (
+          <CommandBlock label={t('volumes.sc_yaml')} text={storageClassYaml} />
+        ) : (
+          <p className="text-ink2">{t('userView.no_storage_class')}</p>
+        )}
+        {pvcYaml !== null ? (
+          <CommandBlock label={t('volumes.pvc_yaml')} text={pvcYaml} />
+        ) : (
+          <p role="alert" className="text-bad">{t('userView.pvc_capacity')}</p>
+        )}
+      </CardContent>
+    </Card>
   );
 }

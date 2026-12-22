@@ -1,11 +1,12 @@
 import * as React from 'react';
-import { Copy, KeyRound } from 'lucide-react';
+import { KeyRound } from 'lucide-react';
 import { toastFailure, useToast } from '@/components/shared/notifications';
+import { CommandBlock } from '@/components/user/CommandBlock';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { createDavCredentials } from '@/lib/api';
 import type { DavCredentialsResponse, ShareInfo } from '@/lib/types';
+import { formatUnixUtc } from '@/lib/format';
 import { t } from '@/lib/i18n';
 
 export interface ShareMountCardsProps {
@@ -14,109 +15,71 @@ export interface ShareMountCardsProps {
   csrfToken: string;
 }
 
+/** The two ways to reach the share from a computer, each as a command that works as it is. */
 export function ShareMountCards({ share, davEndpoint, csrfToken }: ShareMountCardsProps) {
   const { toast } = useToast();
-  const { copy } = useCopyToClipboard();
   const [davCreds, setDavCreds] = React.useState<DavCredentialsResponse | null>(null);
+  const [issuing, setIssuing] = React.useState(false);
 
   React.useEffect(() => {
     setDavCreds(null);
   }, [share.id]);
 
   async function handleIssueDavCredentials() {
+    setIssuing(true);
     try {
-      const creds = await createDavCredentials(csrfToken);
-      setDavCreds(creds);
+      setDavCreds(await createDavCredentials(csrfToken));
     } catch (err) {
       toastFailure(toast, t('files.dav_failed'), err);
+    } finally {
+      setIssuing(false);
     }
   }
 
   const nfsHost =
     share.host.includes(':') && !share.host.startsWith('[') ? `[${share.host}]` : share.host;
-  const mountCmd = `sudo mount -t nfs -o vers=4.0,proto=tcp,sec=sys,port=${share.port}${
+  const nfs = `sudo mount -t nfs -o vers=4.0,proto=tcp,sec=sys,port=${share.port}${
     share.read_only ? ',ro' : ''
   } '${nfsHost}:${share.export_path || '/'}' '/mnt/${share.id}'`;
-
-  const davUrl = davEndpoint
-    ? `${davEndpoint}${encodeURIComponent(share.id)}/`
-    : `${typeof window !== 'undefined' ? window.location.origin : ''}/dav/${encodeURIComponent(share.id)}/`;
+  const davUrl = `${davEndpoint ?? `${window.location.origin}/dav/`}${encodeURIComponent(share.id)}/`;
 
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-      <Card>
-        <CardHeader>
-          <CardTitle>{t('files.nfs_mount')}</CardTitle>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() =>
-              void copy(mountCmd, { onSuccess: () => toast(t('files.mount_copied')) })
-            }
-            icon={Copy}
-          >
-            {t('user.copy')}
-          </Button>
-        </CardHeader>
-        <CardContent>
-          <pre className="overflow-x-auto rounded-lg border border-line bg-bg p-3 font-code text-sm text-ink">
-            {mountCmd}
-          </pre>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>{t('files.webdav_mount')}</CardTitle>
-          <div className="flex items-center gap-2">
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                const baseUrl = davEndpoint
-                  ? `${davEndpoint}${encodeURIComponent(share.id)}/`
-                  : `${window.location.origin}/dav/${encodeURIComponent(share.id)}/`;
-                const cmd = `sudo mount -t davfs '${baseUrl}' '/mnt/${share.id}'`;
-                void copy(cmd, {
-                  onSuccess: () => toast(t('files.webdav_copied'), 'success'),
-                });
-              }}
-              icon={Copy}
-            >
-              {t('files.copy_mount')}
-            </Button>
-            <Button variant="secondary" size="sm" onClick={() => void handleIssueDavCredentials()} icon={KeyRound}>
-              {t('files.issue_password')}
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent className="space-y-2">
-          <pre className="overflow-x-auto rounded-lg border border-line bg-bg p-3 font-code text-sm text-ink">
-            {davUrl}
-          </pre>
-          {davCreds && (
-            <div className="rounded-lg border border-line bg-bg p-3 text-sm">
-              <div className="font-code">{t('files.dav_user', { name: davCreds.username })}</div>
-              <div className="mt-1 flex items-center justify-between gap-2 font-code">
-                <span className="truncate">
-                  {t('files.dav_pass', { password: davCreds.password })}
-                </span>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() =>
-                    void copy(davCreds.password, {
-                      onSuccess: () => toast(t('files.password_copied')),
-                    })
-                  }
-                 icon={Copy}>
-                  {t('user.copy')}
-                </Button>
-              </div>
+    <Card>
+      <CardHeader>
+        <CardTitle>{t('userView.mount_title')}</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-6 text-sm">
+        <CommandBlock label={t('userView.mount_nfs')} copyLabel={t('userView.copy_nfs')} text={nfs} />
+        <div className="space-y-2">
+          <CommandBlock
+            label={t('userView.mount_webdav')}
+            copyLabel={t('userView.copy_webdav')}
+            text={`sudo mount -t davfs '${davUrl}' '/mnt/${share.id}'`}
+          />
+          {davCreds ? (
+            <div className="space-y-2">
+              <p>
+                {t('userView.dav_login', {
+                  name: davCreds.username,
+                  time: `${formatUnixUtc(davCreds.expires_at)} UTC`,
+                })}
+              </p>
+              <CommandBlock
+                label={t('userView.dav_password')}
+                copyLabel={t('userView.copy_password')}
+                text={davCreds.password}
+              />
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-3">
+              <Button loading={issuing} onClick={() => void handleIssueDavCredentials()} icon={KeyRound}>
+                {t('files.issue_password')}
+              </Button>
+              <span className="text-ink2">{t('userView.dav_hint')}</span>
             </div>
           )}
-        </CardContent>
-      </Card>
-    </div>
+        </div>
+      </CardContent>
+    </Card>
   );
 }

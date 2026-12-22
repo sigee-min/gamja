@@ -9,6 +9,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
+import { FormField } from '@/components/shared/FormField';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -58,13 +59,18 @@ export function VolumeSnapshotDialogs({
             <DialogDescription>{t('volumes.snapshot_volume', { id: volumeId }, locale)}</DialogDescription>
           </DialogHeader>
           <form onSubmit={onCreateSubmit} className="space-y-3">
-            <Input
-              required
-              value={snapName}
-              onChange={(e) => onSnapNameChange(e.target.value)}
-              placeholder="snap-pre-upgrade"
-              className="font-code"
-            />
+            <FormField label={t('user.col_name', undefined, locale)}>
+              {(field) => (
+                <Input
+                  {...field}
+                  required
+                  value={snapName}
+                  onChange={(e) => onSnapNameChange(e.target.value)}
+                  placeholder="snap-pre-upgrade"
+                  className="font-code"
+                />
+              )}
+            </FormField>
             <DialogFooter>
               <Button variant="secondary" onClick={() => onCreateOpenChange(false)}>
                 {t('op.cancel', undefined, locale)}
@@ -86,10 +92,10 @@ export function VolumeSnapshotDialogs({
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t('volumes.restore_title', undefined, locale)}</AlertDialogTitle>
-            <AlertDialogDescription>
+            <AlertDialogDescription className="wrap-anywhere">
               {t(
-                'volumes.restore_confirm',
-                { volume: volumeId, snap: restoreTarget?.snap_id ?? '' },
+                'userView.restore_confirm',
+                { volume: volumeId, snap: restoreTarget?.name || (restoreTarget?.snap_id ?? '') },
                 locale,
               )}
             </AlertDialogDescription>
