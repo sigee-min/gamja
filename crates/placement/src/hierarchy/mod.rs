@@ -293,32 +293,24 @@ impl ClusterMap {
 
     pub(crate) fn select_replacement_indices(
         &self,
-        req: ReplacementRequest<'_>,
+        key: ChunkId,
+        required_bytes: u64,
+        policy: &PlacementPolicy,
+        exclude_replicas: &BTreeSet<ReplicaId>,
+        shards: &[contracts::slab::ShardLoc],
+        missing: &BTreeSet<u8>,
     ) -> Result<Vec<usize>> {
-        let ReplacementRequest {
-            key,
-            count,
-            required_bytes,
-            policy,
-            exclude_replicas,
-            surviving_nodes,
-            surviving_replicas,
-            enforce_primary_affinity,
-        } = req;
-        policy.validate()?;
         let mut state = SelectionState::new();
         for &rep in exclude_replicas {
             if let Some(l_idx) = self.state.tree.leaf_index(rep) {
                 state.excluded.insert(l_idx as u32);
             }
         }
-        for &node in surviving_nodes {
-            if let Some(&node_id) = self.state.tree.node_to_id.get(node) {
+        for shard in shards.iter().filter(|s| !missing.contains(&s.index)) {
+            if let Some(&node_id) = self.state.tree.node_to_id.get(shard.node.as_str()) {
                 state.nodes.insert(node_id);
             }
-        }
-        for &rep in surviving_replicas {
-            if let Some(l_idx) = self.state.tree.leaf_index(rep) {
+            if let Some(l_idx) = self.state.tree.leaf_index(ReplicaId(shard.replica)) {
                 state.excluded.insert(l_idx as u32);
                 let leaf = &self.state.tree.leaves[l_idx];
                 for &dev_id in &self.state.tree.leaf_devices
@@ -330,15 +322,15 @@ impl ClusterMap {
                 state.racks.bump(leaf.rack_id);
             }
         }
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(missing.len());
         self.state.tree.select_disjoint_indices_into(
             lookup::DisjointSelectRequest {
                 key,
-                count,
+                count: missing.len(),
                 required_bytes,
                 targets: &self.state.targets,
                 policy,
-                enforce_primary_affinity,
+                enforce_primary_affinity: missing.contains(&0),
             },
             &mut state,
             &mut out,
@@ -366,16 +358,4 @@ pub struct PrimarySeededRequest<'a> {
     pub policy: &'a PlacementPolicy,
     pub primary_hint: Option<ReplicaId>,
     pub primary_stripe_seed: u64,
-}
-
-/// Seeded disjoint placement request excluding surviving nodes/replicas/devices.
-pub(crate) struct ReplacementRequest<'a> {
-    pub(crate) key: ChunkId,
-    pub(crate) count: usize,
-    pub(crate) required_bytes: u64,
-    pub(crate) policy: &'a PlacementPolicy,
-    pub(crate) exclude_replicas: &'a BTreeSet<ReplicaId>,
-    pub(crate) surviving_nodes: &'a [&'a str],
-    pub(crate) surviving_replicas: &'a [ReplicaId],
-    pub(crate) enforce_primary_affinity: bool,
 }
