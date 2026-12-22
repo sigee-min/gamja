@@ -99,20 +99,18 @@ fn decode_json<T: DeserializeOwned + Serialize>(body: &[u8]) -> ApiResult<Value>
 fn decode_s3_triggers(body: &[u8]) -> ApiResult<Value> {
     let rules =
         s3::notification::decode_function_notifications(body).map_err(|_| gateway_failure())?;
-    let targets = rules
+    let targets: ApiResult<Vec<_>> = rules
         .into_iter()
         .map(|rule| {
             let arn = parse_arn(&rule.function_arn).map_err(|_| gateway_failure())?;
-            let target = parse_function_target(&rule.function_arn, &arn.region, &arn.namespace)
+            let t = parse_function_target(&rule.function_arn, &arn.region, &arn.namespace)
                 .map_err(|_| gateway_failure())?;
-            Ok(NotificationTarget {
-                catalog_arn: Arn::function(&arn.region, &arn.namespace, &target.name, None)
-                    .to_aws_arn(),
-                rule,
-            })
+            let catalog_arn =
+                Arn::function(&arn.region, &arn.namespace, &t.name, None).to_aws_arn();
+            Ok(NotificationTarget { catalog_arn, rule })
         })
-        .collect::<ApiResult<Vec<_>>>()?;
-    Ok(to_val(targets)?)
+        .collect();
+    Ok(to_val(targets?)?)
 }
 
 #[derive(Default, Deserialize)]
@@ -147,15 +145,92 @@ struct NotificationTarget {
     rule: s3::notification::FunctionNotificationRule,
 }
 
-fn push_query(query: &mut String, key: &str, value: Option<String>) {
+fn push_query(q: &mut String, key: &str, value: Option<String>) {
     if let Some(value) = value {
-        if !query.is_empty() {
-            query.push('&');
-        }
-        query.push_str(key);
-        query.push('=');
-        query.push_str(&uri_encode(value.as_bytes()));
+        q.push_str(if q.is_empty() { "" } else { "&" });
+        q.push_str(key);
+        q.push('=');
+        q.push_str(&uri_encode(value.as_bytes()));
     }
+}
+
+struct GatewayRequest {
+    method: Method,
+    path: String,
+    query: String,
+    target: Option<&'static str>,
+    body: Vec<u8>,
+    scope: UserStsScope,
+    decode: Decoder,
+}
+
+fn build_gateway_request(op: FunctionOp, raw: &[u8]) -> ApiResult<Option<GatewayRequest>> {
+    let mut query = String::new();
+    let (mut target, mut body, mut scope) = (None, Vec::new(), UserStsScope::FunctionConsole);
+    let (method, path, decode): (Method, String, Decoder) = match op {
+        FunctionOp::DeadLetterPermission => return Ok(None),
+        FunctionOp::List => {
+            let p: Page = parse_optional_json(raw)?;
+            push_query(&mut query, "Marker", p.marker);
+            push_query(&mut query, "MaxItems", p.max_items.map(|n| n.to_string()));
+            (
+                Method::GET,
+                FUNCTIONS_PREFIX.into(),
+                decode_json::<ListFunctionsResponse>,
+            )
+        }
+        FunctionOp::Post(rpc) => {
+            // Preserve omitted fields and explicit nulls in the gateway wire format.
+            (rpc.validate)(raw)?;
+            target = rpc.target;
+            body = raw.to_vec();
+            (Method::POST, rpc.path.into(), rpc.decode)
+        }
+        FunctionOp::TriggersList => {
+            let f: TriggerFilter = parse_optional_json(raw)?;
+            push_query(&mut query, "Marker", f.marker);
+            push_query(&mut query, "MaxItems", f.max_items.map(|n| n.to_string()));
+            push_query(&mut query, "FunctionName", f.function_name);
+            push_query(&mut query, "EventSourceArn", f.event_source_arn);
+            (
+                Method::GET,
+                EVENT_SOURCE_MAPPINGS_PREFIX.into(),
+                decode_json::<ListEventSourceMappingsResponse>,
+            )
+        }
+        FunctionOp::TriggerUpdate(enabled) => {
+            let TriggerId { uuid } = parse_json(raw)?;
+            validate_esm_uuid(&uuid)
+                .map_err(|_| Error::InvalidArgument("Invalid trigger UUID".into()))?;
+            let (method, payload): (_, &[u8]) = match enabled {
+                None => (Method::DELETE, b""),
+                Some(true) => (Method::PUT, br#"{"Enabled":true}"#),
+                Some(false) => (Method::PUT, br#"{"Enabled":false}"#),
+            };
+            body = payload.to_vec();
+            (
+                method,
+                format!("{EVENT_SOURCE_MAPPINGS_PREFIX}/{uuid}"),
+                decode_json::<EventSourceMappingConfiguration>,
+            )
+        }
+        FunctionOp::TriggersS3 => {
+            let Bucket { bucket } = parse_json(raw)?;
+            contracts::validation::validate_bucket_name(&bucket)?;
+            query.push_str("notification=");
+            scope = UserStsScope::S3;
+            (Method::GET, format!("/{bucket}"), decode_s3_triggers)
+        }
+    };
+    Ok(Some(GatewayRequest {
+        method,
+        path,
+        query,
+        target,
+        body,
+        scope,
+        decode,
+    }))
 }
 
 impl UserRouterState {
@@ -164,109 +239,54 @@ impl UserRouterState {
         ctx: UserRouteCtx<'_>,
         op: FunctionOp,
     ) -> ApiResult<Value> {
-        let auth = ctx.auth;
-        let body = ctx.body_bytes;
-        let endpoints = self.user_ops.endpoints();
-        let function_endpoint = endpoints
+        let function_endpoint = self
+            .user_ops
+            .endpoints()
             .function
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| Error::InvalidArgument("Function gateway is not configured".into()))?;
-        let (mut query, mut target, mut req_body, mut scope) = (
-            String::new(),
-            None,
-            Vec::new(),
-            UserStsScope::FunctionConsole,
-        );
-        let (method, path, decode): (Method, String, Decoder) = match op {
-            FunctionOp::DeadLetterPermission => {
-                // Resolve the same tenant as the trace stream even without ListFunctions.
-                ensure_security_fresh(&self.cfg.security_sync)?;
-                let namespace = resolve_caller_namespace(&self.authority, auth).await?;
-                let filter: ListDeadLettersRequest = parse_json(body)?;
-                let name = filter.function.as_deref().unwrap_or("*");
-                let resource =
-                    Arn::function(&self.function_region, &namespace, name, None).to_gamja_arn();
-                let action = lambda::REDRIVE_DEAD_LETTERS;
-                let allowed = authorize_action(&self.authority, auth, action, &resource).await?;
-                return Ok(json!({"resource": resource, "action": action, "allowed": allowed}));
-            }
-            FunctionOp::List => {
-                let p: Page = parse_optional_json(body)?;
-                push_query(&mut query, "Marker", p.marker);
-                push_query(&mut query, "MaxItems", p.max_items.map(|n| n.to_string()));
-                (
-                    Method::GET,
-                    FUNCTIONS_PREFIX.into(),
-                    decode_json::<ListFunctionsResponse>,
-                )
-            }
-            FunctionOp::Post(rpc) => {
-                // Preserve omitted fields and explicit nulls in the gateway wire format.
-                (rpc.validate)(body)?;
-                target = rpc.target;
-                req_body = body.to_vec();
-                (Method::POST, rpc.path.into(), rpc.decode)
-            }
-            FunctionOp::TriggersList => {
-                let f: TriggerFilter = parse_optional_json(body)?;
-                push_query(&mut query, "Marker", f.marker);
-                push_query(&mut query, "MaxItems", f.max_items.map(|n| n.to_string()));
-                push_query(&mut query, "FunctionName", f.function_name);
-                push_query(&mut query, "EventSourceArn", f.event_source_arn);
-                (
-                    Method::GET,
-                    EVENT_SOURCE_MAPPINGS_PREFIX.into(),
-                    decode_json::<ListEventSourceMappingsResponse>,
-                )
-            }
-            FunctionOp::TriggerUpdate(enabled) => {
-                let TriggerId { uuid } = parse_json(body)?;
-                validate_esm_uuid(&uuid)
-                    .map_err(|_| Error::InvalidArgument("Invalid trigger UUID".into()))?;
-                let (method, payload): (_, &[u8]) = match enabled {
-                    None => (Method::DELETE, b""),
-                    Some(true) => (Method::PUT, br#"{"Enabled":true}"#),
-                    Some(false) => (Method::PUT, br#"{"Enabled":false}"#),
-                };
-                req_body = payload.to_vec();
-                (
-                    method,
-                    format!("{EVENT_SOURCE_MAPPINGS_PREFIX}/{uuid}"),
-                    decode_json::<EventSourceMappingConfiguration>,
-                )
-            }
-            FunctionOp::TriggersS3 => {
-                let Bucket { bucket } = parse_json(body)?;
-                contracts::validation::validate_bucket_name(&bucket)?;
-                query.push_str("notification=");
-                scope = UserStsScope::S3;
-                (Method::GET, format!("/{bucket}"), decode_s3_triggers)
-            }
+        let Some(req) = build_gateway_request(op, ctx.body_bytes)? else {
+            // Resolve the same tenant as the trace stream even without ListFunctions.
+            ensure_security_fresh(&self.cfg.security_sync)?;
+            let ns = resolve_caller_namespace(&self.authority, ctx.auth).await?;
+            let filter: ListDeadLettersRequest = parse_json(ctx.body_bytes)?;
+            let name = filter.function.as_deref().unwrap_or("*");
+            let resource = Arn::function(&self.function_region, &ns, name, None).to_gamja_arn();
+            let action = lambda::REDRIVE_DEAD_LETTERS;
+            let allowed = authorize_action(&self.authority, ctx.auth, action, &resource).await?;
+            return Ok(json!({"resource": resource, "action": action, "allowed": allowed}));
         };
-        let (endpoint, service) = match scope {
-            UserStsScope::S3 => (
-                endpoints
-                    .s3
-                    .as_deref()
-                    .ok_or_else(|| Error::InvalidArgument("S3 gateway is not configured".into()))?,
-                "s3",
-            ),
-            _ => (function_endpoint, "lambda"),
+        self.send_gateway(ctx.auth, req, function_endpoint).await
+    }
+
+    async fn send_gateway(
+        &self,
+        auth: &super::UserHttpAuth,
+        req: GatewayRequest,
+        function_endpoint: &str,
+    ) -> ApiResult<Value> {
+        let (endpoint, service) = match req.scope {
+            UserStsScope::S3 => (self.user_ops.endpoints().s3.as_deref(), "s3"),
+            _ => (Some(function_endpoint), "lambda"),
         };
+        let endpoint = endpoint
+            .ok_or_else(|| Error::InvalidArgument("S3 gateway is not configured".into()))?;
         let parsed = parse_http_url(endpoint).map_err(|_| gateway_failure())?;
         if !parsed.is_https || parsed.path_and_query != "/" {
             return Err(gateway_failure());
         }
         let lease = self
             .authority
-            .lease_function_sts(&auth.cookie, &auth.csrf_token, scope)
+            .lease_function_sts(&auth.cookie, &auth.csrf_token, req.scope)
             .await?;
         let result = async {
             let creds = lease.credentials();
             let date = format_amz_date_utc(now_secs());
-            let hash = sha256_hex(&req_body);
-            let target_hdr = target.map(|name| format!("{GAMJA_FUNCTION_TARGET_PREFIX}{name}"));
+            let hash = sha256_hex(&req.body);
+            let target_hdr = req
+                .target
+                .map(|n| format!("{GAMJA_FUNCTION_TARGET_PREFIX}{n}"));
             let mut headers = vec![
                 ("host", parsed.authority.as_str()),
                 (amz::DATE, date.as_str()),
@@ -283,25 +303,21 @@ impl UserRouterState {
                     region: &self.function_region,
                     service,
                 },
-                method.as_str(),
-                &path,
-                &query,
+                req.method.as_str(),
+                &req.path,
+                &req.query,
                 &headers,
                 &date,
                 &hash,
             );
-            let mut url = format!("https://{}{path}", parsed.authority);
-            if !query.is_empty() {
-                url.push('?');
-                url.push_str(&query);
-            }
-            let mut http_req = HttpRequest::new(method, url).body(req_body);
-            for (key, value) in headers {
-                http_req = http_req.header(key, value).map_err(|_| gateway_failure())?;
-            }
-            let http_req = http_req
-                .header("content-type", "application/json")
-                .and_then(|r| r.header("authorization", &authorization))
+            let sep = if req.query.is_empty() { "" } else { "?" };
+            let url = format!("https://{}{}{sep}{}", parsed.authority, req.path, req.query);
+            headers.push(("content-type", "application/json"));
+            headers.push(("authorization", &authorization));
+            let base = HttpRequest::new(req.method, url).body(req.body);
+            let http_req = headers
+                .into_iter()
+                .try_fold(base, |r, (k, v)| r.header(k, v))
                 .map_err(|_| gateway_failure())?;
             let response = self
                 .user_ops
@@ -323,7 +339,7 @@ impl UserRouterState {
             if !response.status.is_success() {
                 return Err(gateway_error(&response));
             }
-            decode(&response.body)
+            (req.decode)(&response.body)
         }
         .await;
         lease.finish().await?;
@@ -340,17 +356,11 @@ fn gateway_failure() -> UserApiError {
 }
 
 fn gateway_error(response: &HttpResponse) -> UserApiError {
-    let request_id = response
-        .headers
-        .get(X_AMZN_REQUEST_ID)
-        .or_else(|| response.headers.get(amz::REQUEST_ID))
-        .and_then(|v| v.to_str().ok())
+    let hdr = |k: &str| response.headers.get(k).and_then(|v| v.to_str().ok());
+    let request_id = hdr(X_AMZN_REQUEST_ID.as_str())
+        .or_else(|| hdr(amz::REQUEST_ID))
         .map(str::to_owned);
-    let code = response
-        .headers
-        .get(X_AMZN_ERROR_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("GatewayError");
+    let code = hdr(X_AMZN_ERROR_TYPE.as_str()).unwrap_or("GatewayError");
     let mut body = json!({"error":"Gateway rejected the request","code":code});
     if let Some(id) = &request_id {
         body["request_id"] = json!(id);

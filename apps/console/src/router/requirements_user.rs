@@ -331,34 +331,33 @@ mod tests {
                 Some(AutoRag(expected))
             );
         }
-        let fn_ops = "list invocations/list invocations/get triggers/list triggers/create \
+        let base = "/console/api/user/functions";
+        let fns = "list invocations/list invocations/get triggers/list triggers/create \
             triggers/enable triggers/disable triggers/delete dead-letters/list \
             dead-letters/permission dead-letters/redrive triggers/s3";
-        let fn_count = USER_ROUTES
-            .iter()
-            .filter(|r| format!("{:?}", r.action).starts_with("Function("))
-            .count();
-        assert_eq!(fn_count, 12);
-        for suffix in fn_ops.split(' ') {
-            let path = format!("/console/api/user/functions/{suffix}");
-            let r = match_user_route(&Method::POST, &path).unwrap().0;
-            assert!(
-                format!("{:?}", r.action).starts_with("Function(")
-                    && matches!(
-                        r.policy,
-                        C::Require {
-                            resource: B::BodyScoped,
-                            ..
-                        }
-                    )
-            );
+        let mut got = Vec::new();
+        for s in fns.split(' ') {
+            let path = format!("{base}/{s}");
             for m in [Method::GET, Method::HEAD, Method::PUT, Method::DELETE] {
                 assert_eq!(resolve_user_requirement(&m, &path, ""), None);
             }
+            let r = match_user_route(&Method::POST, &path).unwrap().0;
+            let C::Require { resource, .. } = r.policy else {
+                panic!()
+            };
+            assert_eq!(resource, B::BodyScoped);
+            got.push(r.action);
         }
-        assert_eq!(
-            resolve_user_requirement(&Method::POST, "/console/api/user/functions/unknown", ""),
-            None
-        );
+        let ok = |i: usize, op| got[i] == Function(op);
+        let post = |i: usize| matches!(got[i], Function(F::Post(_)));
+        assert!(ok(0, F::List) && ok(3, F::TriggersList) && ok(5, F::TriggerUpdate(Some(true))));
+        assert!(ok(6, F::TriggerUpdate(Some(false))) && ok(7, F::TriggerUpdate(None)));
+        assert!(ok(9, F::DeadLetterPermission) && ok(11, F::TriggersS3));
+        assert!(post(1) && post(2) && post(4) && post(8) && post(10));
+        let n = USER_ROUTES
+            .iter()
+            .fold(0, |n, r| n + usize::from(matches!(r.action, Function(_))));
+        assert_eq!(n, 12);
+        assert!(resolve_user_requirement(&Method::POST, &format!("{base}/unknown"), "").is_none());
     }
 }
