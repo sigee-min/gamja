@@ -488,5 +488,30 @@ fn verify_sqs_list_coverage(
     );
     lb.projections.lock().clear();
     assert_eq!(pcli.call(&PQ::List)?, PR::List(vec![]));
+    let (g1, g2) = (ReplicaGroupId([1; 16]), ReplicaGroupId([2; 16]));
+    let p1 = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+    assert_eq!(u.group_endpoint(g1)?.address, b.address);
+    assert!(u.try_group_endpoint(g1).is_none() && u.require_group_endpoint(g1).is_err());
+    u.replace_topology(1, vec![b.clone()], &[])?;
+    assert!(u.generation() == 1 && u.group_endpoint(g1).is_err());
+    let (mut dup, mut down) = (b.clone(), b.clone());
+    (dup.address, down.ready) = (p1, false);
+    let (mut gs, mut want, mut gb) = ([g(1, 1), g(2, 2)], [a.address, b.address], g2);
+    if a.address < b.address {
+        (gs, want, gb) = ([g(1, 2), g(2, 1)], [b.address, a.address], g1);
+    }
+    u.replace_topology(2, vec![a.clone(), b.clone(), dup.clone()], &gs)?;
+    let ls = |p: &AgentPool| p.all_group_leader_endpoints().unwrap().into_iter();
+    assert!(ls(&u).map(|e| e.address).eq(want) && ls(pool).map(|e| e.address).eq([b.address]));
+    assert_eq!(u.group_endpoint(gb)?.address, b.address);
+    u.replace_endpoints(1, vec![a.clone()])?;
+    assert_eq!((u.revision(), u.generation()), (2, 2));
+    u.replace_endpoints(3, vec![a.clone(), down.clone(), dup])?;
+    assert_eq!(u.group_endpoint(gb)?.address, p1);
+    u.replace_endpoints(4, vec![a.clone(), down])?;
+    assert!(u.group_endpoint(gb).is_err() && u.group_endpoint_for_key(b"k")?.address == a.address);
+    u.replace_topology(5, vec![a, b.clone()], &[subq(1), g(1, 1), g(2, 2)])?;
+    assert!(!u.is_multi_group() && u.group_endpoint(g1).is_err());
+    assert_eq!(u.group_endpoint(g2)?.address, b.address);
     Ok(())
 }

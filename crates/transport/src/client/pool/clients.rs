@@ -3,24 +3,15 @@ use crate::client::AgentClient;
 use contracts::replication::ReplicaGroupId;
 use model::Result;
 
-impl super::PoolState {
-    fn ready_leader(&self, group: ReplicaGroupId) -> Option<&AgentEndpoint> {
-        let &leader = self.group_leaders.get(&group)?;
-        self.endpoints
-            .iter()
-            .find(|ep| ep.replica_id == Some(leader) && ep.ready)
-    }
-}
-
 impl AgentPool {
     /// Discovery contacts only. A ready leader may never have hosted the table.
     #[cfg(feature = "table")]
     pub(crate) fn platform_metadata_candidates(&self) -> Result<Vec<AgentEndpoint>> {
         let state = self.inner.state.load();
         if !state.group_topology_active {
-            return Ok(vec![super::select_primary(&state.endpoints)?.clone()]);
+            return Ok(vec![state.primary()?.clone()]);
         }
-        let candidates = super::collect_group_leader_endpoints(&state);
+        let candidates = state.group_leaders(false, Clone::clone)?;
         if candidates.is_empty() {
             return Err(model::Error::resource_exhausted(
                 "platform metadata unavailable",
@@ -34,16 +25,16 @@ impl AgentPool {
     pub(crate) fn platform_endpoint(&self, group: ReplicaGroupId) -> Result<AgentEndpoint> {
         let state = self.inner.state.load();
         if !state.group_topology_active && state.endpoints.len() == 1 {
-            return super::select_primary(&state.endpoints).cloned();
+            return state.primary().cloned();
         }
         state
-            .ready_leader(group)
+            .resolve_group(group)
             .cloned()
             .ok_or_else(|| model::Error::resource_exhausted("platform group leader unavailable"))
     }
 
     pub fn try_group_endpoint(&self, group_id: ReplicaGroupId) -> Option<AgentEndpoint> {
-        self.inner.state.load().ready_leader(group_id).cloned()
+        self.inner.state.load().resolve_group(group_id).cloned()
     }
 
     /// Use the primary only before group discovery. An unavailable mapped
@@ -51,13 +42,12 @@ impl AgentPool {
     pub fn group_endpoint(&self, group_id: ReplicaGroupId) -> Result<AgentEndpoint> {
         let state = self.inner.state.load();
         if !state.group_topology_active && state.group_leaders.is_empty() {
-            return super::select_primary(&state.endpoints).cloned();
+            return state.primary().cloned();
         }
-        state.ready_leader(group_id).cloned().ok_or_else(|| {
-            model::Error::ResourceExhausted(
-                format!("replica group leader unavailable for group {group_id}").into(),
-            )
-        })
+        state
+            .resolve_group(group_id)
+            .cloned()
+            .ok_or_else(|| super::unavailable_group(group_id))
     }
 
     /// Pin the pool to a single `GAMJA_AGENT` endpoint (no controller discovery required).
@@ -71,13 +61,13 @@ impl AgentPool {
     pub(crate) fn decision_endpoint(&self, group: Option<ReplicaGroupId>) -> Result<AgentEndpoint> {
         let state = self.inner.state.load();
         if !state.group_topology_active && state.endpoints.len() == 1 {
-            return super::select_primary(&state.endpoints).cloned();
+            return state.primary().cloned();
         }
         let home = group
             .or(state.decision_group)
             .ok_or_else(|| model::Error::outcome_unknown("no decision group"))?;
         state
-            .ready_leader(home)
+            .resolve_group(home)
             .cloned()
             .ok_or_else(|| model::Error::outcome_unknown("decision group unavailable"))
     }
@@ -86,21 +76,15 @@ impl AgentPool {
     pub(crate) fn all_ready_node_connections(
         &self,
     ) -> Result<Vec<(String, crate::client::Connection)>> {
-        let endpoints = self.endpoints();
-        let mut ready: Vec<_> = endpoints.iter().filter(|ep| ep.ready).collect();
-        if ready.is_empty() {
-            ready = endpoints.iter().collect();
-        }
-        let mut out = Vec::with_capacity(ready.len());
-        let mut seen = Vec::with_capacity(ready.len());
-        for ep in ready {
-            if seen.contains(&ep.address) {
-                continue;
-            }
-            seen.push(ep.address);
-            out.push((ep.node_id.clone(), self.peer_connection(ep.address)?));
-        }
-        Ok(out)
+        let state = self.inner.state.load();
+        let only_ready = state.endpoints.iter().any(|ep| ep.ready);
+        let mut seen = super::BTreeSet::new();
+        state
+            .endpoints
+            .iter()
+            .filter(|ep| (!only_ready || ep.ready) && seen.insert(ep.address))
+            .map(|ep| Ok((ep.node_id.clone(), self.peer_connection(ep.address)?)))
+            .collect()
     }
 
     pub fn agent_client_for(&self, node_id: &str) -> Result<AgentClient> {
@@ -111,11 +95,8 @@ impl AgentPool {
     /// Resolve the ready leader endpoint for `group_id`, always failing closed when unmapped
     /// or not ready (never falling back to the primary endpoint, even when `group_leaders` is empty).
     pub fn require_group_endpoint(&self, group_id: ReplicaGroupId) -> Result<AgentEndpoint> {
-        self.try_group_endpoint(group_id).ok_or_else(|| {
-            model::Error::ResourceExhausted(
-                format!("replica group leader unavailable for group {group_id}").into(),
-            )
-        })
+        self.try_group_endpoint(group_id)
+            .ok_or_else(|| super::unavailable_group(group_id))
     }
 
 }

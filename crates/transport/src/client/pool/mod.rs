@@ -393,8 +393,7 @@ impl AgentPool {
 
     /// Select the preferred ready Primary endpoint (falling back to any ready endpoint).
     pub fn primary_endpoint(&self) -> Result<AgentEndpoint> {
-        let state = self.inner.state.load();
-        select_primary(&state.endpoints).cloned()
+        self.inner.state.load().primary().cloned()
     }
 
     /// Returns `true` when 2 or more healthy `ReplicaGroup` leaders are active.
@@ -405,16 +404,15 @@ impl AgentPool {
     /// Deterministically select the healthy `ReplicaGroup` leader endpoint for `key`
     /// via BLAKE3 rendezvous hashing (zero-overhead primary fast-path when `<= 1` group).
     pub fn group_endpoint_for_key(&self, key: &[u8]) -> Result<AgentEndpoint> {
-        let state = self.inner.state.load();
-        select_group_leader_for_key(&state, key).cloned()
+        self.inner.state.load().group_leader_for_key(key).cloned()
     }
 
     /// Return all unique ready `ReplicaGroup` leader endpoints (falling back to primary).
     pub fn all_group_leader_endpoints(&self) -> Result<Vec<AgentEndpoint>> {
         let state = self.inner.state.load();
-        let leaders = collect_group_leader_endpoints(&state);
+        let leaders = state.group_leaders(false, Clone::clone)?;
         if leaders.is_empty() {
-            return Ok(vec![select_primary(&state.endpoints)?.clone()]);
+            return Ok(vec![state.primary()?.clone()]);
         }
         Ok(leaders)
     }
@@ -447,7 +445,12 @@ impl AgentPool {
     #[cfg(feature = "table")]
     pub(crate) fn covered_group_leader_connections(&self) -> Result<Vec<super::Connection>> {
         let state = self.inner.state.load();
-        collect_covered_group_leader_addrs(&state)?
+        if !state.group_topology_active {
+            return Ok(vec![self.peer_connection(state.primary()?.address)?]);
+        }
+        let mut addrs = state.group_leaders(true, |ep| ep.address)?;
+        addrs.sort_unstable();
+        addrs
             .into_iter()
             .map(|addr| self.peer_connection(addr))
             .collect()
@@ -493,89 +496,79 @@ impl AgentPool {
     }
 }
 
-fn select_primary(endpoints: &[AgentEndpoint]) -> Result<&AgentEndpoint> {
-    endpoints
-        .iter()
-        .find(|ep| ep.is_primary && ep.ready)
-        .or_else(|| endpoints.iter().find(|ep| ep.ready))
-        .ok_or_else(|| Error::ResourceExhausted("no gamja-agent endpoints available".into()))
+fn unavailable_group(group_id: ReplicaGroupId) -> Error {
+    Error::ResourceExhausted(
+        format!("replica group leader unavailable for group {group_id}").into(),
+    )
 }
 
-fn rendezvous_score(group_id: ReplicaGroupId, key: &[u8]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"gamja:replica-group:rendezvous:v1\0");
-    hasher.update(&group_id.0);
-    hasher.update(key);
-    *hasher.finalize().as_bytes()
-}
-
-fn ready_leader_endpoint(endpoints: &[AgentEndpoint], leader: ReplicaId) -> Option<&AgentEndpoint> {
-    endpoints
-        .iter()
-        .find(|ep| ep.replica_id == Some(leader) && ep.ready)
-}
-
-fn select_group_leader_for_key<'a>(state: &'a PoolState, key: &[u8]) -> Result<&'a AgentEndpoint> {
-    if state.group_leaders.len() <= 1 {
-        return select_primary(&state.endpoints);
+impl PoolState {
+    fn primary(&self) -> Result<&AgentEndpoint> {
+        self.endpoints
+            .iter()
+            .find(|ep| ep.is_primary && ep.ready)
+            .or_else(|| self.endpoints.iter().find(|ep| ep.ready))
+            .ok_or_else(|| Error::ResourceExhausted("no gamja-agent endpoints available".into()))
     }
-    let mut best: Option<([u8; 32], [u8; 16], &'a AgentEndpoint)> = None;
-    for (&group_id, &leader_replica) in &state.group_leaders {
-        let Some(ep) = ready_leader_endpoint(&state.endpoints, leader_replica) else {
-            continue;
-        };
-        let score = rendezvous_score(group_id, key);
-        if best.is_none_or(|(bs, bg, _)| (score, group_id.0) > (bs, bg)) {
-            best = Some((score, group_id.0, ep));
+
+    fn resolve_group(&self, group_id: ReplicaGroupId) -> Option<&AgentEndpoint> {
+        self.resolve_leader(*self.group_leaders.get(&group_id)?)
+    }
+
+    fn resolve_leader(&self, leader: ReplicaId) -> Option<&AgentEndpoint> {
+        self.endpoints
+            .iter()
+            .find(|ep| ep.replica_id == Some(leader) && ep.ready)
+    }
+
+    fn group_leader_for_key(&self, key: &[u8]) -> Result<&AgentEndpoint> {
+        if self.group_leaders.len() <= 1 {
+            return self.primary();
         }
-    }
-    match best {
-        Some((_, _, ep)) => Ok(ep),
-        None => select_primary(&state.endpoints),
-    }
-}
-
-fn collect_group_leader_endpoints(state: &PoolState) -> Vec<AgentEndpoint> {
-    let mut seen = Vec::with_capacity(state.group_leaders.len());
-    let mut out = Vec::with_capacity(state.group_leaders.len());
-    for &leader_replica in state.group_leaders.values() {
-        if let Some(ep) = ready_leader_endpoint(&state.endpoints, leader_replica)
-            && !seen.contains(&ep.address)
-        {
-            seen.push(ep.address);
-            out.push(ep.clone());
+        let mut best: Option<([u8; 32], [u8; 16], &AgentEndpoint)> = None;
+        for (&group_id, &leader) in &self.group_leaders {
+            let Some(ep) = self.resolve_leader(leader) else {
+                continue;
+            };
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"gamja:replica-group:rendezvous:v1\0");
+            hasher.update(&group_id.0);
+            hasher.update(key);
+            let score = *hasher.finalize().as_bytes();
+            if best.is_none_or(|(bs, bg, _)| (score, group_id.0) > (bs, bg)) {
+                best = Some((score, group_id.0, ep));
+            }
         }
+        best.map_or_else(|| self.primary(), |(_, _, ep)| Ok(ep))
     }
-    out
-}
 
-#[cfg(feature = "table")]
-fn collect_covered_group_leader_addrs(state: &PoolState) -> Result<Vec<SocketAddr>> {
-    if !state.group_topology_active {
-        return Ok(vec![select_primary(&state.endpoints)?.address]);
+    fn group_leaders<T>(&self, all: bool, mut f: impl FnMut(&AgentEndpoint) -> T) -> Result<Vec<T>> {
+        if all && let Some(&id) = self.sub_quorum_groups.first() {
+            return Err(unavailable_group(id));
+        }
+        if all && self.group_leaders.is_empty() {
+            return Err(Error::ResourceExhausted("no replica groups available".into()));
+        }
+        let (mut first, mut seen) = (None, BTreeSet::new());
+        let mut out = Vec::with_capacity(usize::from(!self.group_leaders.is_empty()));
+        for (&id, &leader) in &self.group_leaders {
+            let Some(ep) = self.resolve_leader(leader) else {
+                if all {
+                    return Err(unavailable_group(id));
+                }
+                continue;
+            };
+            if first.is_none() {
+                first = Some(ep.address);
+            } else if first == Some(ep.address) || !seen.insert(ep.address) {
+                continue;
+            } else if out.len() == 1 {
+                out.reserve(self.group_leaders.len().saturating_sub(1));
+            }
+            out.push(f(ep));
+        }
+        Ok(out)
     }
-    if let Some(&group_id) = state.sub_quorum_groups.first() {
-        return Err(Error::ResourceExhausted(
-            format!("replica group leader unavailable for group {group_id}").into(),
-        ));
-    }
-    if state.group_leaders.is_empty() {
-        return Err(Error::ResourceExhausted(
-            "no replica groups available".into(),
-        ));
-    }
-    let mut addrs = Vec::with_capacity(state.group_leaders.len());
-    for (&group_id, &leader_replica) in &state.group_leaders {
-        let ep = ready_leader_endpoint(&state.endpoints, leader_replica).ok_or_else(|| {
-            Error::ResourceExhausted(
-                format!("replica group leader unavailable for group {group_id}").into(),
-            )
-        })?;
-        addrs.push(ep.address);
-    }
-    addrs.sort_unstable();
-    addrs.dedup();
-    Ok(addrs)
 }
 
 fn validate_endpoints(endpoints: &[AgentEndpoint]) -> Result<()> {
