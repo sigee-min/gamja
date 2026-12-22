@@ -7,10 +7,14 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { ShareListPanel, type ShareListPanelProps } from '@/components/user/files/ShareListPanel';
 import * as api from '@/lib/api';
 import type { ContainerRecord, ShareInfo, StorageSpaceUsage } from '@/lib/types';
+import { StoragePage } from '@/views/admin/data/StoragePage';
+import { FULL_CLUSTER_SNAPSHOT, SAMPLE_AGENT } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api')>()),
   containerCommand: vi.fn(),
+  getSnapshot: vi.fn(),
+  request: vi.fn(),
 }));
 
 // Count indexed reads of source arrays, not wall-clock time or DOM implementation details.
@@ -188,4 +192,30 @@ describe('snapshot-indexed share row metadata', () => {
     expect(freshSpaces.reads()).toBe(1);
     assertIndexedOnce();
   });
+});
+
+it('counts room for new data on active nodes only and names nodes without a measurement', async () => {
+  vi.mocked(api.getSnapshot).mockResolvedValue({ volume: {}, storage_usage: [] } as never);
+  vi.mocked(api.request).mockResolvedValue({ quotas: [], policies: [] });
+  const node = (id: string, state: string, capacity: number, committed: number) => ({
+    ...SAMPLE_AGENT,
+    node_id: id,
+    node_state: state as typeof SAMPLE_AGENT.node_state,
+    disk: {
+      ...SAMPLE_AGENT.disk,
+      capacity_bytes: capacity * 1024 ** 3,
+      committed_bytes: committed * 1024 ** 3,
+    },
+  });
+  const agents = [node('a', 'active', 100, 25), node('b', 'cordoned', 100, 60), node('c', 'active', 0, 0)];
+  render(<StoragePage snapshot={{ ...FULL_CLUSTER_SNAPSHOT, agents }} csrfToken="csrf" />, {
+    wrapper: Providers,
+  });
+  const value = (label: string) => screen.getByText(label).nextElementSibling;
+  expect(value('Free')).toHaveTextContent('75.0 GiB');
+  expect(value('Free, on nodes that take no new data')).toHaveTextContent('40.0 GiB');
+  expect(value('Used')).toHaveTextContent('85.0 GiB');
+  expect(value('Fullest node')).toHaveTextContent('b 60%');
+  expect(screen.getByText(/missing for 1 of 3 nodes/)).toBeInTheDocument();
+  expect(await screen.findByText('Nothing is stored yet.')).toBeInTheDocument();
 });
