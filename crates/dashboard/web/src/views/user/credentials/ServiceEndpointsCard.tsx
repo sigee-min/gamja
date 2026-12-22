@@ -1,4 +1,4 @@
-import { Copy, Globe } from 'lucide-react';
+import { Copy } from 'lucide-react';
 import { useToast } from '@/components/shared/notifications';
 import { ResourceView, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -16,15 +16,12 @@ export interface ServiceEndpointsCardProps {
 export function ServiceEndpointsCard({ endpoints, locale }: ServiceEndpointsCardProps) {
   const { toast } = useToast();
   const { copy } = useCopyToClipboard();
-  const subject = t('credentials.service_endpoints', undefined, locale);
+  const subject = t('userView.endpoints', undefined, locale);
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <Globe className="h-4 w-4 text-ink3" />
-          <span>{subject}</span>
-        </CardTitle>
+        <CardTitle>{subject}</CardTitle>
       </CardHeader>
       <CardContent className="py-2 text-sm">
         <ResourceView
@@ -32,41 +29,39 @@ export function ServiceEndpointsCard({ endpoints, locale }: ServiceEndpointsCard
           subject={subject}
           loading={<SkeletonLines lines={5} className="py-2" />}
         >
-          {(data) => {
-            const endpointRows = [
-              { key: 'S3', value: data.s3 || '-' },
-              { key: t('credentials.ep_table', undefined, locale), value: data.table || data.dynamodb || '-' },
-              { key: t('credentials.ep_registry', undefined, locale), value: data.registry || '-' },
-              { key: 'WebDAV', value: data.webdav || '-' },
-              { key: 'NFS', value: data.nfs || '-' },
-            ];
-            return (
-              <div className="divide-y divide-line">
-                {endpointRows.map((ep) => (
-                  <div key={ep.key} className="flex items-center justify-between gap-3 py-2">
-                    <span className="w-20 shrink-0 font-medium text-ink3">{ep.key}</span>
-                    <span className="min-w-0 flex-1 truncate font-code text-ink">
-                      {ep.value}
-                    </span>
+          {(data) => (
+            <ul className="divide-y divide-line">
+              {(
+                [
+                  ['S3', data.s3],
+                  [t('credentials.ep_table', undefined, locale), data.table || data.dynamodb],
+                  [t('credentials.ep_registry', undefined, locale), data.registry],
+                  ['WebDAV', data.webdav],
+                  ['NFS', data.nfs],
+                ] as const
+              ).map(([name, address]) => (
+                <li key={name} className="flex min-h-11 items-center gap-3 py-1">
+                  <span className="w-20 shrink-0 text-ink2">{name}</span>
+                  <span className="min-w-0 flex-1 font-code wrap-anywhere">{address || '-'}</span>
+                  {address && (
                     <Button
-                      variant="secondary"
                       size="sm"
-                      disabled={ep.value === '-'}
+                      title={t('userView.copy_endpoint', { name }, locale)}
                       onClick={() =>
-                        void copy(ep.value, {
-                          onSuccess: () =>
-                            toast(t('credentials.endpoint_copied', { name: ep.key }, locale)),
+                        void copy(address, {
+                          onSuccess: () => toast(t('credentials.endpoint_copied', { name }, locale)),
+                          onError: () => toast(t('userView.copy_failed', undefined, locale), 'error'),
                         })
                       }
                       icon={Copy}
                     >
                       {t('user.copy', undefined, locale)}
                     </Button>
-                  </div>
-                ))}
-              </div>
-            );
-          }}
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
         </ResourceView>
       </CardContent>
     </Card>

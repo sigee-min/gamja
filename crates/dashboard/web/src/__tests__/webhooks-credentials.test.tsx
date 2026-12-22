@@ -174,7 +174,7 @@ describe('UserWebhooksView interactive flows, DLQ pagination, and error handling
 
     wrap(<UserWebhooksView csrfToken="csrf-user" locale="en" />);
 
-    await user.click(screen.getByRole('tab', { name: 'DLQ' }));
+    await user.click(screen.getByRole('tab', { name: 'Failed deliveries' }));
     expect(await screen.findByText('dlq-1')).toBeInTheDocument();
     expect(screen.queryByText('dlq-6')).not.toBeInTheDocument();
 
@@ -243,36 +243,36 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
 
     wrap(<CredentialsView session={USER_SESSION} locale="en" />);
 
-    await user.click(await screen.findByRole('combobox', { name: 'STS scope' }));
-    await user.click(await screen.findByRole('option', { name: 'S3 Only' }));
+    await user.click(await screen.findByRole('combobox', { name: 'Access' }));
+    await user.click(await screen.findByRole('option', { name: 'S3 only' }));
 
-    await user.click(screen.getByRole('combobox', { name: 'STS duration' }));
-    await user.click(await screen.findByRole('option', { name: '4 hours' }));
+    await user.click(screen.getByRole('combobox', { name: 'Valid for' }));
+    await user.click(await screen.findByRole('option', { name: '15 minutes' }));
 
     await user.type(
-      screen.getByPlaceholderText('Optional role session name (e.g. ci-runner)'),
+      screen.getByPlaceholderText('ci-runner'),
       'ci-runner',
     );
 
     // First attempt returns 403 error toast
-    await user.click(screen.getByRole('button', { name: 'Issue STS credentials' }));
+    await user.click(screen.getByRole('button', { name: 'Create key' }));
     expect(await screen.findByText('STS issuance failed (403).')).toBeInTheDocument();
 
     // Retry succeeds with exact payload
-    await user.click(screen.getByRole('button', { name: 'Issue STS credentials' }));
+    await user.click(screen.getByRole('button', { name: 'Create key' }));
     await waitFor(() =>
       expect(api.issueUserStsCredentials).toHaveBeenLastCalledWith(
-        { scope: 's3', duration_secs: 14400, role_session_name: 'ci-runner' },
+        { scope: 's3', duration_secs: 900, role_session_name: 'ci-runner' },
         'csrf-user-token',
       ),
     );
     expect(await screen.findByText(/GJAS9999/)).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: 'Copy Env' }));
+    await user.click(screen.getByRole('button', { name: 'Copy variables' }));
     expect(writeTextSpy).toHaveBeenCalledWith(
       expect.stringContaining('export AWS_ACCESS_KEY_ID="GJAS9999"'),
     );
-    expect(await screen.findByText('Export snippet copied.')).toBeInTheDocument();
+    expect(await screen.findByText('Copied.')).toBeInTheDocument();
   });
 
   it('paginates >5 usage spaces, displays truncated summary bytes, and degrades gracefully on usage error', async () => {
@@ -322,7 +322,7 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
     // Clicking Refresh when usage endpoint fails marks last-good data stale inline without a toast
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
     const stale = await screen.findByRole('status');
-    expect(stale).toHaveTextContent('Quota & Storage Usage Breakdown could not be refreshed.');
+    expect(stale).toHaveTextContent('Storage in use could not be refreshed.');
     expect(screen.getByText('space-6')).toBeInTheDocument();
     expect(screen.queryByText('Usage summary unavailable.')).not.toBeInTheDocument();
   });

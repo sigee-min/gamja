@@ -1,3 +1,4 @@
+import { Check, Plus } from 'lucide-react';
 import * as React from 'react';
 import { FormField } from '@/components/shared/FormField';
 import { Button } from '@/components/ui/button';
@@ -76,9 +77,10 @@ export function CreateSheet({ open, onOpenChange, saving, locale, onSubmit }: Cr
                           key={evName}
                           type="button"
                           size="sm"
-                          variant={tokens.includes(evName) ? 'primary' : 'secondary'}
+                          icon={tokens.includes(evName) ? Check : Plus}
+                          aria-pressed={tokens.includes(evName)}
                           onClick={() => patch({ eventFilter: (tokens.includes(evName) ? tokens.filter((i) => i !== evName) : [...tokens, evName]).join(', ') })}
-                          className="font-code text-xs"
+                          className={tokens.includes(evName) ? 'font-code border-accent bg-accent-soft' : 'font-code'}
                         >
                           {evName}
                         </Button>
@@ -89,7 +91,7 @@ export function CreateSheet({ open, onOpenChange, saving, locale, onSubmit }: Cr
                 )}
               </FormField>
             </fieldset>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid gap-3 sm:grid-cols-2">
               {inputField('webhooks.field_dedup', 'dedupSecs', { type: 'number', min: 0, max: 86400, className: 'font-code tabular-nums' })}
               <FormField label={t('webhooks.enabled', undefined, locale)} className="flex items-end justify-between space-y-0 rounded-lg border border-line px-3 py-2">
                 {(control) => <Switch {...control} checked={form.enabled} onCheckedChange={(enabled) => patch({ enabled })} />}

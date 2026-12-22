@@ -285,9 +285,9 @@ describe('CredentialsView persistent error, stale refresh, and optional endpoint
 
     const alerts = await screen.findAllByRole('alert');
     expect(alerts).toHaveLength(2);
-    expect(alerts[0]).toHaveTextContent('Could not load Service Endpoints');
+    expect(alerts[0]).toHaveTextContent('Could not load Service addresses');
     expect(alerts[0]).toHaveTextContent('(HTTP 502)');
-    expect(alerts[1]).toHaveTextContent('Could not load Quota & Storage Usage Breakdown');
+    expect(alerts[1]).toHaveTextContent('Could not load Storage in use');
     expect(alerts[1]).toHaveTextContent('(HTTP 500)');
     expect(screen.queryByText('No storage spaces recorded.')).not.toBeInTheDocument();
     expect(screen.queryByText('Usage summary unavailable.')).not.toBeInTheDocument();
@@ -341,8 +341,8 @@ describe('CredentialsView persistent error, stale refresh, and optional endpoint
 
     const notices = await screen.findAllByRole('status');
     expect(notices).toHaveLength(2);
-    expect(notices[0]).toHaveTextContent('Service Endpoints could not be refreshed.');
-    expect(notices[1]).toHaveTextContent('Quota & Storage Usage Breakdown could not be refreshed.');
+    expect(notices[0]).toHaveTextContent('Service addresses could not be refreshed.');
+    expect(notices[1]).toHaveTextContent('Storage in use could not be refreshed.');
     expect(screen.getByText('https://s3.gamja.local')).toBeInTheDocument();
     expect(screen.getByText('analytics')).toBeInTheDocument();
 
@@ -773,9 +773,9 @@ describe('UserWebhooksView persistent error, stale refresh, and authoritative em
 
     const { unmount } = wrap(<UserWebhooksView csrfToken="csrf-user" locale="en" />);
 
-    await user.click(screen.getByRole('tab', { name: 'DLQ' }));
+    await user.click(screen.getByRole('tab', { name: 'Failed deliveries' }));
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('Could not load Dead-Letter Queue');
+    expect(alert).toHaveTextContent('Could not load Failed deliveries');
     expect(alert).toHaveTextContent('(HTTP 500)');
     expect(screen.queryByText('Dead-letter queue is empty.')).not.toBeInTheDocument();
 
@@ -787,7 +787,7 @@ describe('UserWebhooksView persistent error, stale refresh, and authoritative em
     // Refresh fails: retains dlq-1 with stale notice
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
     const stale = await screen.findByRole('status');
-    expect(stale).toHaveTextContent('Dead-Letter Queue could not be refreshed.');
+    expect(stale).toHaveTextContent('Failed deliveries could not be refreshed.');
     expect(screen.getByText('dlq-1')).toBeInTheDocument();
 
     // Retry clears stale notice
@@ -798,7 +798,7 @@ describe('UserWebhooksView persistent error, stale refresh, and authoritative em
     // 404 on optional DLQ endpoint renders authoritative empty state without error
     vi.mocked(api.getUserWebhookDlq).mockRejectedValueOnce(new api.ApiError(404));
     wrap(<UserWebhooksView csrfToken="csrf-user" locale="en" />);
-    await user.click(screen.getByRole('tab', { name: 'DLQ' }));
+    await user.click(screen.getByRole('tab', { name: 'Failed deliveries' }));
     expect(await screen.findByText('Dead-letter queue is empty.')).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });

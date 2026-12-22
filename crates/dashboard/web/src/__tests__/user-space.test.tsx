@@ -519,7 +519,7 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
     await user.click(within(sheet).getByRole('button', { name: 'Save Webhook' }));
     await waitFor(() => expect(api.upsertUserWebhook).toHaveBeenCalled());
 
-    await user.click(screen.getByRole('tab', { name: 'DLQ' }));
+    await user.click(screen.getByRole('tab', { name: 'Failed deliveries' }));
     await user.click(await screen.findByRole('button', { name: 'Replay' }));
     await waitFor(() => expect(api.replayUserWebhookDlq).toHaveBeenCalledWith('udlq-1', 'csrf-user'));
   });
@@ -546,7 +546,7 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
     wrap(<CredentialsView session={USER_SESSION} locale="en" />);
 
     expect(await screen.findByText('https://s3.gamja.local')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Issue STS credentials' }));
+    await user.click(screen.getByRole('button', { name: 'Create key' }));
     await waitFor(() =>
       expect(api.issueUserStsCredentials).toHaveBeenCalledWith(
         { scope: 'all', duration_secs: 3600 },

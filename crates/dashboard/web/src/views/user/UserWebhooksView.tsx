@@ -44,10 +44,9 @@ export function UserWebhooksView({ csrfToken, locale }: UserWebhooksViewProps) {
       label={t('webhooks.sections', undefined, locale)}
       tabs={[
         { value: 'hooks', label: t('webhooks.tab_hooks', undefined, locale) },
-        { value: 'dlq', label: t('webhooks.tab_dlq', undefined, locale) },
+        { value: 'dlq', label: t('userView.failed_deliveries', undefined, locale) },
       ]}
     >
-
       <TabsContent value="hooks" className="space-y-4">
         <TableCard
           hooks={hooksResource}
@@ -65,11 +64,12 @@ export function UserWebhooksView({ csrfToken, locale }: UserWebhooksViewProps) {
         <Pager page={cursor} next={dlqResource.data?.next_cursor ?? undefined} go={setCursor} />
         <ResourceView
           resource={dlqResource}
-          subject={t('webhooks.dlq_title', undefined, locale)}
+          subject={t('userView.failed_deliveries', undefined, locale)}
         >
           {({ entries }) => (
             <DlqCard
               dlq={entries}
+              hooks={hooksResource.data ?? []}
               busyDlqId={busyDlqId}
               replayingAll={replayingAll}
               refreshing={dlqResource.refreshing}

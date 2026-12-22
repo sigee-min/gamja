@@ -1,26 +1,24 @@
 import { useState } from 'react';
-import { useToast } from '@/components/shared/notifications';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { EmptyState, ErrorState } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table';
-import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { CommandBlock } from '@/components/user/CommandBlock';
+import { Facts } from '@/components/user/Facts';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { toError } from '@/lib/api/client';
 import { replayDenial, type Denial, type Replay, type Trace, type Source } from '@/lib/api/denials';
+import { t } from '@/lib/i18n';
+import { localTime } from './localTime';
 
 function visible(source: Source) {
   return source.hidden ? [] : (source.statements ?? []);
 }
-function label(source: Source) {
-  return source.source === 'scp' ? 'SCP' : source.source.replaceAll('_', ' ');
-}
+/** Words for the names of the server; a name this console does not know is shown as it is. */
+const label = (source: Source) =>
+  t(`userView.policy_${source.source}`, source.source.replaceAll('_', ' '));
+export const reasonWord = (reason: string) => t(`userView.reason_${reason}`, reason.replaceAll('_', ' '));
+const resultWord = (result: string) => t(`userView.result_${result}`, result.replaceAll('_', ' '));
 
 function explain(record: Denial) {
   const { trace, action, resource, deny_reason } = record;
@@ -37,7 +35,11 @@ function explain(record: Denial) {
     );
     if (deny)
       return {
-        summary: `Explicit deny in ${label(source)} policy ${source.policy_arn}${deny.sid ? `, statement Sid ${deny.sid}` : ''}`,
+        summary: t(deny.sid ? 'userView.explicit_deny_sid' : 'userView.explicit_deny_in', {
+          source: label(source),
+          policy: source.policy_arn,
+          sid: deny.sid ?? '',
+        }),
       };
   }
   if (reason === 'authoring_boundary' || trace.deciding_stage === 'authoring_boundary') {
@@ -53,8 +55,8 @@ function explain(record: Denial) {
       candidate?.policy_arn &&
       visible(candidate).every((st) => st.effect !== 'Allow' || st.outcome === 'not_matched')
     )
-      return { summary: `Blocked by SCP ${candidate.policy_arn}` };
-    return { summary: 'Blocked by an authoring boundary' };
+      return { summary: t('userView.blocked_by', { source: 'SCP', policy: candidate.policy_arn }) };
+    return { summary: t('userView.blocked_authoring') };
   }
   const boundary = trace.sources.find(
     (s) =>
@@ -63,7 +65,10 @@ function explain(record: Denial) {
         s.source === trace.deciding_stage ||
         visible(s).some((st) => st.outcome === 'blocked')),
   );
-  if (boundary) return { summary: `Blocked by ${label(boundary)} ${boundary.policy_arn}` };
+  if (boundary)
+    return {
+      summary: t('userView.blocked_by', { source: label(boundary), policy: boundary.policy_arn }),
+    };
   if (
     reason !== 'implicit_deny' ||
     deny_reason !== reason ||
@@ -72,11 +77,14 @@ function explain(record: Denial) {
     return {
       summary:
         deny_reason === 'explicit_deny'
-          ? 'Explicit deny'
-          : `Denied at ${trace.deciding_stage.replaceAll('_', ' ')} (${deny_reason})`,
+          ? reasonWord(deny_reason)
+          : t('userView.denied_at', {
+              stage: trace.deciding_stage.replaceAll('_', ' '),
+              reason: reasonWord(deny_reason),
+            }),
     };
   }
-  const summary = `No statement allows ${action} on ${resource}`;
+  const summary = t('userView.no_allow', { action, resource });
   // Literal object names may contain glob characters or policy variables.
   // Never turn such a request, or incomplete evidence, into a broader grant.
   if (
@@ -101,14 +109,14 @@ function explain(record: Denial) {
 }
 
 function Statements({ trace }: { trace: Trace }) {
-  if (!trace.sources.length) return <EmptyState title="No policy sources recorded" />;
+  if (!trace.sources.length) return <EmptyState title={t('userView.no_policies')} />;
   return (
-    <div className="overflow-auto">
-      <Table>
+    <div className="overflow-hidden rounded-lg border border-line bg-card">
+      <Table aria-label={t('userView.checked_policies')}>
         <TableHeader>
           <TableRow>
-            {['Source', 'Statement', 'Result', 'Conditions'].map((title) => (
-              <TableHead key={title}>{title}</TableHead>
+            {['policy', 'statement', 'result', 'conditions'].map((h) => (
+              <TableHead key={h}>{t(`userView.${h}`)}</TableHead>
             ))}
           </TableRow>
         </TableHeader>
@@ -116,57 +124,58 @@ function Statements({ trace }: { trace: Trace }) {
           {trace.sources.map((source, i) => {
             const statements = visible(source);
             const name = (
-              <>
-                <strong>{label(source)}</strong>
-                <div className="break-all">{source.policy_arn}</div>
-              </>
+              <TableCell>
+                <span className="block font-semibold">{label(source)}</span>
+                <span className="font-code block wrap-anywhere">{source.policy_arn}</span>
+              </TableCell>
             );
             if (!statements.length)
               return (
                 <TableRow key={i}>
-                  <TableCell>{name}</TableCell>
-                  <TableCell colSpan={3}>
-                    {source.hidden ? 'Hidden policy' : 'No statements recorded'}
+                  {name}
+                  <TableCell colSpan={3} className="text-ink2">
+                    {source.hidden ? t('userView.hidden_policy') : t('userView.no_statements')}
                   </TableCell>
                 </TableRow>
               );
             return statements.map((s, j) => (
               <TableRow key={i + '-' + j}>
-                <TableCell>{name}</TableCell>
-                <TableCell>
+                {name}
+                <TableCell className="wrap-anywhere">
                   {s.effect} {s.sid}
                 </TableCell>
                 <TableCell>
-                  {s.outcome}
-                  {!s.action_match && <div>Action mismatch</div>}
-                  {!s.resource_match && <div>Resource mismatch</div>}
-                  {s.principal_match === false && <div>Principal mismatch</div>}
+                  <StatusLabel
+                    state={['denied', 'blocked'].includes(s.outcome) ? 'failed' : 'info'}
+                    label={resultWord(s.outcome)}
+                  />
+                  {!s.action_match && <div>{t('userView.action_mismatch')}</div>}
+                  {!s.resource_match && <div>{t('userView.resource_mismatch')}</div>}
+                  {s.principal_match === false && <div>{t('userView.principal_mismatch')}</div>}
                 </TableCell>
-                <TableCell>
-                  {s.conditions?.map((c, k) => {
-                    const actual =
-                      c.actual === undefined
-                        ? 'Missing'
-                        : c.actual === 'redacted'
-                          ? 'Redacted'
-                          : 'value' in c.actual
-                            ? c.actual.value
-                            : c.actual.same_account;
-                    return (
-                      <div
-                        key={k}
-                        className={
-                          c.result !== 'matched'
-                            ? 'rounded-md bg-bad-soft p-1 text-bad'
-                            : ''
-                        }
-                      >
-                        {c.key} {c.operator} ({c.result})
-                        <div>Expected: {c.expected.join(', ')}</div>
-                        <div>Actual: {actual}</div>
-                      </div>
-                    );
-                  })}
+                <TableCell className="space-y-1 wrap-anywhere">
+                  {s.conditions?.length
+                    ? s.conditions.map((c, k) => {
+                        const actual =
+                          c.actual === undefined
+                            ? t('userView.value_missing')
+                            : c.actual === 'redacted'
+                              ? t('userView.value_redacted')
+                              : 'value' in c.actual
+                                ? c.actual.value
+                                : c.actual.same_account;
+                        return (
+                          <div
+                            key={k}
+                            className={c.result !== 'matched' ? 'rounded-md bg-bad-soft px-2 py-1 text-bad' : ''}
+                          >
+                            {c.key} {c.operator} ({resultWord(c.result)})
+                            <div>{t('userView.expected', { value: c.expected.join(', ') })}</div>
+                            <div>{t('userView.actual', { value: actual })}</div>
+                          </div>
+                        );
+                      })
+                    : '-'}
                 </TableCell>
               </TableRow>
             ));
@@ -194,23 +203,28 @@ function Simulate({ id, csrf }: { id: string; csrf: string }) {
     );
   }
   return (
-    <div className="space-y-2">
-      <Button loading={busy} disabled={busy} onClick={run}>
-        Simulate again
+    <section className="space-y-3">
+      <h3 className="text-base font-semibold">{t('userView.simulate_title')}</h3>
+      <p className="text-ink2">{t('userView.simulate_hint')}</p>
+      <Button variant="primary" loading={busy} onClick={run}>
+        {t('userView.simulate')}
       </Button>
-      {error && <ErrorState subject="Simulation result" error={error} />}
+      {error && <ErrorState subject={t('userView.simulate_result')} error={error} />}
       {result && (
-        <section aria-live="polite">
-          <strong>{result.decision === 'allow' ? 'Allow' : 'Deny'}</strong>
+        <div aria-live="polite" className="space-y-3">
+          <StatusLabel
+            state={result.decision === 'allow' ? 'ok' : 'failed'}
+            label={result.decision === 'allow' ? t('userView.allow') : t('userView.deny')}
+          />
           {result.unreproduced.length > 0 && (
-            <p role="alert">
-              Result may differ. Unreproduced inputs: {result.unreproduced.join(', ')}
+            <p role="alert" className="rounded-md bg-warn-soft px-3 py-2 text-warn">
+              {t('userView.may_differ', { inputs: result.unreproduced.join(', ') })}
             </p>
           )}
           <Statements trace={result.trace} />
-        </section>
+        </div>
       )}
-    </div>
+    </section>
   );
 }
 
@@ -221,34 +235,40 @@ export function DenialDetail({
   record: Denial & { is_owner?: boolean };
   csrf: string;
 }) {
-  const { toast } = useToast();
-  const { copy, copied } = useCopyToClipboard({ onError: () => toast('Copy failed', 'error') });
   const { summary, suggestion } = explain(record);
   return (
-    <article className="space-y-4 break-words">
-      <header>
-        <h2 className="text-base font-semibold">{summary}</h2>
-        <p className="text-ink3">
-          {record.principal_arn} · {new Date(record.at_ms).toLocaleString()}
-        </p>
-        {record.deny_reason !== 'implicit_deny' && (
-          <p>
-            {record.action} · {record.resource}
-          </p>
-        )}
+    <article className="space-y-6">
+      <header className="space-y-4">
+        <h2 className="text-base font-semibold wrap-anywhere">{summary}</h2>
+        <Facts
+          items={[
+            [t('common.action'), record.action, true],
+            [t('credentials.col_resource'), record.resource, true],
+            [t('userView.who'), record.principal_arn, true],
+            [t('userView.time'), localTime(record.at_ms)],
+          ]}
+        />
       </header>
-      {(record.truncated || record.trace.truncated) && <p>Trace truncated</p>}
-      <Statements trace={record.trace} />
-      {suggestion && (
-        <section className="space-y-2 rounded-lg bg-sunk p-3">
-          <h3 className="font-medium">Suggested statement</h3>
-          <pre className="overflow-auto font-code text-sm">{suggestion}</pre>
-          <Button variant="secondary" onClick={() => void copy(suggestion)}>
-            {copied ? 'Copied' : 'Copy JSON'}
-          </Button>
+      {suggestion ? (
+        <section className="space-y-3">
+          <h3 className="text-base font-semibold">{t('userView.fix_title')}</h3>
+          <CommandBlock
+            label={t('userView.fix_hint')}
+            text={suggestion}
+            copyLabel={t('userView.copy_json')}
+          />
         </section>
+      ) : (
+        <p className="text-ink2">{t('userView.ask_admin')}</p>
       )}
       {record.is_owner === true && <Simulate id={record.request_id} csrf={csrf} />}
+      <section className="space-y-3">
+        <h3 className="text-base font-semibold">{t('userView.checked_policies')}</h3>
+        {(record.truncated || record.trace.truncated) && (
+          <p className="rounded-md bg-warn-soft px-3 py-2 text-warn">{t('userView.trace_truncated')}</p>
+        )}
+        <Statements trace={record.trace} />
+      </section>
     </article>
   );
 }

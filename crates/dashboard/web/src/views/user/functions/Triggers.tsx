@@ -1,6 +1,19 @@
 import { t } from '@/lib/i18n';
 import { useState } from 'react';
+import { StatusLabel } from '@/components/admin/StatusLabel';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
+import { FormField } from '@/components/shared/FormField';
 import { Button } from '@/components/ui/button';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Input } from '@/components/ui/input';
 import { EmptyState, ErrorState, ResourceView } from '@/components/shared/state';
 import { toastFailure, useToast } from '@/components/shared/notifications';
@@ -9,7 +22,7 @@ import { useLatestRequest } from '@/hooks/useLatestRequest';
 import type { UserInventoryState } from '@/hooks/useUserInventory';
 import { ApiError, toError } from '@/lib/api/client';
 import type { FunctionClient, FunctionRef } from '@/lib/api/functions';
-import { Pager, rowStyle, FunctionSelect } from './Controls';
+import { FunctionSelect, Pager } from './Controls';
 
 type Props = { api: FunctionClient; fn: FunctionRef; buckets: UserInventoryState['buckets'] };
 
@@ -26,9 +39,9 @@ function Notifications({ api, fn, buckets }: Props) {
     { key: bucket },
   );
   return (
-    <>
-      <label className="flex flex-wrap items-center gap-2 text-sm">
-        {t('functions.notifications')}
+    <section className="space-y-3 rounded-lg border border-line bg-card py-4 *:mx-4">
+      <h2 className="text-base font-semibold">{t('functions.notifications')}</h2>
+      <div className="flex flex-wrap items-center gap-3">
         <FunctionSelect
           label={t('functions.bucket')}
           value={bucket}
@@ -38,8 +51,8 @@ function Notifications({ api, fn, buckets }: Props) {
             ...buckets.items.map((value) => ({ value, label: value })),
           ]}
         />
-        <span className="text-ink3">{t('functions.manage')}</span>
-      </label>
+        <span className="text-ink2">{t('functions.manage')}</span>
+      </div>
       {buckets.error && <ErrorState error={buckets.error} subject={t('nav.buckets')} />}
       {bucket && (
         <ResourceView
@@ -48,20 +61,39 @@ function Notifications({ api, fn, buckets }: Props) {
           isEmpty={(rows) => !rows.length}
           empty={{ title: t('functions.no_notifications') }}
         >
-          {(rows) =>
-            rows.map((rule, i) => (
-              <div key={i} className={rowStyle}>
-                <strong>{bucket}</strong>
-                <span className="break-all">{rule.function_arn}</span>
-                {rule.id} · {rule.events.join(', ')}
-                {rule.prefix && <span>{t('functions.prefix', { value: rule.prefix })}</span>}
-                {rule.suffix && <span>{t('functions.suffix', { value: rule.suffix })}</span>}
-              </div>
-            ))
-          }
+          {(rows) => (
+            <Table aria-label={t('functions.notifications')}>
+              <TableHeader>
+                <TableRow>
+                  {['userView.events', 'userView.object_filter', 'functions.function'].map((h) => (
+                    <TableHead key={h}>{t(h)}</TableHead>
+                  ))}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rows.map((rule, i) => (
+                  <TableRow key={i}>
+                    <TableCell className="font-code wrap-anywhere">
+                      {rule.events.join(', ')}
+                      {rule.id && <span className="block text-xs text-ink3">{rule.id}</span>}
+                    </TableCell>
+                    <TableCell className="wrap-anywhere">
+                      {[
+                        rule.prefix && t('functions.prefix', { value: rule.prefix }),
+                        rule.suffix && t('functions.suffix', { value: rule.suffix }),
+                      ]
+                        .filter(Boolean)
+                        .join(' · ') || t('userView.all_objects')}
+                    </TableCell>
+                    <TableCell className="font-code wrap-anywhere">{rule.function_arn}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
         </ResourceView>
       )}
-    </>
+    </section>
   );
 }
 
@@ -69,6 +101,7 @@ export function Triggers({ api, fn, buckets }: Props) {
   const [page, go] = useState<string>();
   const [schedule, setSchedule] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [deleting, setDeleting] = useState<{ UUID: string; EventSourceArn: string }>();
   const { toast } = useToast();
   const mutation = useLatestRequest();
   const list = useResource(({ signal }) => api.mappings(fn.FunctionName, page, signal), [], {
@@ -93,8 +126,72 @@ export function Triggers({ api, fn, buckets }: Props) {
   }
   return (
     <div className="space-y-3">
+      <ResourceView resource={list} subject={t('functions.triggers')}>
+        {({ EventSourceMappings: rows }) =>
+          !rows.length ? (
+            <EmptyState title={t('functions.no_mappings')} description={t('userView.no_mappings_hint')} />
+          ) : (
+            <div className="overflow-hidden rounded-lg border border-line bg-card">
+              <Table aria-label={t('functions.triggers')}>
+                <TableHeader>
+                  <TableRow>
+                    {['userView.source', 'common.status', 'functions.schedule', 'userView.last_result'].map((h) => (
+                      <TableHead key={h}>{t(h)}</TableHead>
+                    ))}
+                    <TableHead className="text-right">{t('common.actions')}</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {rows.map((row) => {
+                    const enabled = row.State === 'Enabled';
+                    return (
+                      <TableRow key={row.UUID}>
+                        <TableCell className="font-code wrap-anywhere">{row.EventSourceArn}</TableCell>
+                        <TableCell>
+                          <StatusLabel
+                            state={{ Enabled: 'ok', Disabled: 'disabled' }[row.State] ?? 'info'}
+                            label={t(`userView.trigger_${row.State}`, row.State)}
+                          />
+                        </TableCell>
+                        <TableCell>
+                          {[row.ScheduleExpression, row.ScheduleExpressionTimezone].filter(Boolean).join(' ') || '-'}
+                        </TableCell>
+                        <TableCell className={/^PROBLEM/.test(row.LastProcessingResult ?? '') ? 'font-semibold text-warn wrap-anywhere' : 'wrap-anywhere'}>
+                          {row.LastProcessingResult || '-'}
+                        </TableCell>
+                        <TableCell>
+                          <div className="flex justify-end gap-2">
+                            <Button
+                              size="sm"
+                              disabled={busy}
+                              onClick={() =>
+                                change(() => api.change(enabled ? 'disable' : 'enable', row.UUID))
+                              }
+                            >
+                              {enabled ? t('functions.disable') : t('functions.enable')}
+                            </Button>
+                            <Button
+                              size="sm"
+                              className="border-bad text-bad hover:bg-bad-soft"
+                              disabled={busy}
+                              onClick={() => setDeleting(row)}
+                            >
+                              {t('user.delete')}
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </div>
+          )
+        }
+      </ResourceView>
+      {!busy && <Pager page={page} next={list.data?.NextMarker} go={go} />}
       <form
-        className="flex flex-wrap items-end gap-2 rounded-lg border border-line bg-sunk p-3 text-sm"
+        className="space-y-3 rounded-lg border border-line bg-card p-4"
         onSubmit={(e) => {
           e.preventDefault();
           const fields = new FormData(e.currentTarget);
@@ -112,6 +209,7 @@ export function Triggers({ api, fn, buckets }: Props) {
           );
         }}
       >
+        <h2 className="text-base font-semibold">{t('userView.add_trigger')}</h2>
         <FunctionSelect
           label={t('functions.source')}
           value={schedule ? 'schedule' : 'sqs'}
@@ -121,75 +219,62 @@ export function Triggers({ api, fn, buckets }: Props) {
             { value: 'sqs', label: 'SQS' },
           ]}
         />
-        <label className="min-w-0 grow">
-          {t('functions.arn')}
-          <Input
-            key={String(schedule)}
-            name="arn"
-            required
-            placeholder={
-              schedule
-                ? 'arn:gamja:scheduler:region:account:schedule/name'
-                : 'arn:aws:sqs:region:account:queue'
-            }
-          />
-        </label>
+        <FormField label={t('functions.arn')}>
+          {(field) => (
+            <Input
+              {...field}
+              key={String(schedule)}
+              name="arn"
+              required
+              placeholder={
+                schedule
+                  ? 'arn:gamja:scheduler:region:account:schedule/name'
+                  : 'arn:aws:sqs:region:account:queue'
+              }
+            />
+          )}
+        </FormField>
         {schedule && (
-          <>
-            <label>
-              {t('functions.expression')}
-              <Input name="expression" required placeholder="rate(1 minute)" />
-            </label>
-            <label>
-              {t('functions.zone')}
-              <Input name="zone" placeholder="UTC" />
-            </label>
-          </>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <FormField label={t('functions.expression')}>
+              {(field) => <Input {...field} name="expression" required placeholder="rate(1 minute)" />}
+            </FormField>
+            <FormField label={t('functions.zone')}>
+              {(field) => <Input {...field} name="zone" placeholder="UTC" />}
+            </FormField>
+          </div>
         )}
         <Button type="submit" variant="primary" loading={busy}>
           {t('functions.create')}
         </Button>
       </form>
-      <ResourceView resource={list} subject={t('functions.triggers')}>
-        {({ EventSourceMappings: rows }) => (
-          <>
-            {!rows.length && <EmptyState title={t('functions.no_mappings')} />}
-            {rows.map((row) => {
-              const enabled = row.State === 'Enabled';
-              return (
-                <div key={row.UUID} className={rowStyle}>
-                  <span className="grow break-all font-code">{row.EventSourceArn}</span>
-                  {row.ScheduleExpression} {row.ScheduleExpressionTimezone}
-                  <strong>{row.State}</strong>
-                  {row.LastProcessingResult}
-                  <Button
-                    size="sm"
-                    disabled={busy}
-                    onClick={() =>
-                      change(() => api.change(enabled ? 'disable' : 'enable', row.UUID))
-                    }
-                  >
-                    {enabled ? t('functions.disable') : t('functions.enable')}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    disabled={busy}
-                    onClick={() => {
-                      if (window.confirm(t('functions.confirm', { arn: row.EventSourceArn })))
-                        change(() => api.change('delete', row.UUID));
-                    }}
-                  >
-                    {t('user.delete')}
-                  </Button>
-                </div>
-              );
-            })}
-          </>
-        )}
-      </ResourceView>
-      {!busy && <Pager page={page} next={list.data?.NextMarker} go={go} />}
       <Notifications api={api} fn={fn} buckets={buckets} />
+      <AlertDialog
+        open={!!deleting}
+        onOpenChange={(open) => {
+          if (!open) setDeleting(undefined);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('userView.delete_trigger_title')}</AlertDialogTitle>
+            <AlertDialogDescription className="wrap-anywhere">
+              {t('userView.delete_trigger_body', { arn: deleting?.EventSourceArn ?? '', name: fn.FunctionName })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t('op.cancel')}</AlertDialogCancel>
+            <AlertDialogAction
+              variant="danger"
+              onClick={() => {
+                if (deleting) change(() => api.change('delete', deleting.UUID));
+              }}
+            >
+              {t('userView.delete_trigger')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

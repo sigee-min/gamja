@@ -5,7 +5,7 @@ import { Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
-import { Card, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card } from '@/components/ui/card';
 import { Switch } from '@/components/ui/switch';
 import {
   Table,
@@ -60,34 +60,30 @@ export function TableCard({
         />
       )}
 
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <Button onClick={onRefresh} disabled={hooks.refreshing} icon={RefreshCw}>
+          {t('nav.refresh', undefined, locale)}
+        </Button>
+        <Button variant="primary" onClick={onAddClick} icon={Plus}>
+          {t('webhooks.add', undefined, locale)}
+        </Button>
+      </div>
       <Card className="overflow-hidden">
-        <CardHeader className="flex-wrap">
-          <CardTitle>{subject}</CardTitle>
-          <div className="flex items-center gap-2">
-            <Button variant="primary" size="sm" onClick={onAddClick} icon={Plus}>
-              {t('webhooks.add', undefined, locale)}
-            </Button>
-            <Button variant="secondary" size="sm" onClick={onRefresh} disabled={hooks.refreshing} icon={RefreshCw}>
-              {t('nav.refresh', undefined, locale)}
-            </Button>
-          </div>
-        </CardHeader>
 
         <Table>
           <TableHeader>
             <TableRow>
               <TableHead>{t('user.col_name', undefined, locale)}</TableHead>
-              <TableHead>{t('webhooks.col_preset', undefined, locale)}</TableHead>
-              <TableHead>URL</TableHead>
-              <TableHead>{t('webhooks.col_events', undefined, locale)}</TableHead>
               <TableHead>{t('webhooks.enabled', undefined, locale)}</TableHead>
+              <TableHead>{t('webhooks.col_events', undefined, locale)}</TableHead>
+              <TableHead>{t('userView.sends_to', undefined, locale)}</TableHead>
               <TableHead className="text-right">{t('detail.actions', undefined, locale)}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {pagedHooks.rows.length === 0 ? (
               <TableStateRow
-                colSpan={6}
+                colSpan={5}
                 subject={subject}
                 loading={hasData ? false : hooks.refreshing}
                 error={hasData ? null : hooks.error}
@@ -98,13 +94,8 @@ export function TableCard({
               pagedHooks.rows.map((h) => (
                 <TableRow key={h.id}>
                   <TableCell>
-                    <div className="font-medium text-ink">{h.name}</div>
-                    <div className="font-code text-xs text-ink3">{h.id}</div>
-                  </TableCell>
-                  <TableCell className="font-code text-sm">{h.preset}</TableCell>
-                  <TableCell className="max-w-xs truncate font-code text-sm">{h.url}</TableCell>
-                  <TableCell className="max-w-xs truncate font-code text-sm text-ink3">
-                    {h.filter?.event_types?.length ? h.filter.event_types.join(', ') : '*'}
+                    <div className="font-semibold wrap-anywhere">{h.name}</div>
+                    <div className="font-code text-xs text-ink3 wrap-anywhere">{h.id}</div>
                   </TableCell>
                   <TableCell>
                     <Switch
@@ -113,6 +104,19 @@ export function TableCard({
                       onCheckedChange={(checked) => onToggle(h, checked)}
                       aria-label={t('webhooks.toggle_aria', { name: h.name }, locale)}
                     />
+                  </TableCell>
+                  <TableCell className="wrap-anywhere">
+                    {h.filter?.event_types?.length ? (
+                      <span className="font-code">{h.filter.event_types.join(', ')}</span>
+                    ) : (
+                      t('userView.all_events', undefined, locale)
+                    )}
+                  </TableCell>
+                  <TableCell className="wrap-anywhere">
+                    <div className="font-code">{h.url}</div>
+                    <div className="text-xs text-ink3 capitalize">
+                      {h.preset === 'webhook' ? t('webhooks.preset_webhook', undefined, locale) : h.preset}
+                    </div>
                   </TableCell>
                   <TableCell className="text-right">
                     <ActionConfirmation
