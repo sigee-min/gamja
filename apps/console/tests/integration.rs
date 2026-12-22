@@ -594,15 +594,16 @@ async fn console_user_space_anon_csrf_origin_and_webhook_dlq_isolation() -> Resu
         fx.b.principal
     ))
     .await;
+    let mut c = format!("POST /console/api/user/webhooks | 403 | {spoof_scope}\n");
+    for l in "bad|cluster.degraded|[]|403\nu.0000000000000000.x|object.created|[]|403\ncross-b|object.created|[\"bucket-b/*\"]|403\nwild-star|object.created|[\"*\"]|403\nwild-prefix|object.created|[\"bucket-*\"]|403\nno-tables|table.item.put|[]|403\nbad-bkt|object.created|[\"BAD/k\"]|403\ncross-f|file.write|[\"share-b/*\"]|403\nmix-i|object.created\",\"file.write|[]|403\nmix-e|object.created\",\"file.write|[\"bucket-a/*\"]|403\npt|table.item.put|[\"_gamja.shield.quarantine\"]|403\nct|table.item.put|[\"team_b_docs/*\"]|403\ner|registry.push|[]|400\ncr|registry.push|[\"team-b/app:latest\"]|403\nbr|registry.push|[\"BAD:latest\"]|403\nvb|snapshot.create|[\"bad$id/snap\"]|403\nvi|volume.attach|[]|400\nh-or|object.created|[\"bucket-a\"]|200|[\"bucket-a\"]\nh-f|file.*|[]|200|[\"share-a/*\"]\nh-fr|files.write|[\"share-a\"]|200|[\"share-a\"]\nh-r|registry.push|[\"team-a/app:latest\"]|200|[\"team-a/app:latest\"]\nh-rp|registry.push|[\"team-a/*:latest\"]|200|[\"team-a/*:latest\"]".lines() {
+        let mut p = l.split('|');
+        let (id, et, sj, st, e) = (p.next().unwrap(), p.next().unwrap(), p.next().unwrap(), p.next().unwrap(), p.next().unwrap_or(""));
+        c.push_str(&format!("POST /console/api/user/webhooks | {st} | {}{}\n", mk_h(id, et, sj), if e.is_empty() { String::new() } else { format!(r#" | {{"filter":{{"subjects":{e}}}}}"#) }));
+        if !e.is_empty() { c.push_str(&format!("POST /console/api/user/webhooks/{id}/delete | 200 | {{}}\n")); }
+    }
+    fx.a.run_cases(&c).await;
     fx.a.run_cases(&format!(
         r#"
-POST /console/api/user/webhooks | 403 | {}
-POST /console/api/user/webhooks | 403 | {}
-POST /console/api/user/webhooks | 403 | {}
-POST /console/api/user/webhooks | 403 | {}
-POST /console/api/user/webhooks | 403 | {}
-POST /console/api/user/webhooks | 403 | {}
-POST /console/api/user/webhooks | 403 | {}
 POST /console/api/user/webhooks | 200 | {} | {{"id":"hook-a","filter":{{"subjects":["bucket-a/*"],"tenant_scope":"{}"}}}}
 POST /console/api/user/webhooks | 200 | {} | {{"id":"hook-a-prefix","filter":{{"subjects":["bucket-a/logs/*"],"tenant_scope":"{}"}}}}
 POST /console/api/user/webhooks/hook-a-prefix/delete | 200 | {{}}
@@ -618,19 +619,26 @@ POST /console/api/user/webhooks/dlq/dlq-b/replay | 403 | {{}}
 POST /console/api/user/webhooks/dlq/dlq-a/replay | 200 | {{}} | {{"status":"delivered"}}
 POST /console/api/user/webhooks/hook-a/delete | 200 | {{}}
 "#,
-        mk_h("bad", "cluster.degraded", "[]"),
-        mk_h("u.0000000000000000.x", "object.created", "[]"),
-        mk_h("cross-b", "object.created", r#"["bucket-b/*"]"#),
-        mk_h("wild-star", "object.created", r#"["*"]"#),
-        mk_h("wild-prefix", "object.created", r#"["bucket-*"]"#),
-        spoof_scope,
-        mk_h("no-tables", "table.item.put", "[]"),
         mk_h("hook-a", "object.*", "[]"),
         fx.a.principal,
         mk_h("hook-a-prefix", "object.created", r#"["bucket-a/logs/*"]"#),
         fx.a.principal,
     ))
     .await;
+    let base = seeded_docs_vec_table().list_tables()[0].clone();
+    for (id, n) in [(99u64, "team_b_t00"), (100, "team_a_t00")] {
+        let mut t = base.clone();
+        (t.id, t.name) = (contracts::table::TableId(id), n.into());
+        fx.h.tables.create_table(&t)?;
+    }
+    fx.a.run_cases(&format!("POST /console/api/user/webhooks | 200 | {} | {{\"filter\":{{\"subjects\":[\"team_a_t00/*\"]}}}}\nPOST /console/api/user/webhooks/ht/delete | 200 | {{}}", mk_h("ht", "table.*", "[]"))).await;
+    for i in 0..63 {
+        contracts::containers::Directory::create(
+            fx.h.catalog.as_ref(),
+            serde_json::from_str(&format!(r#"{{"kind":"bucket","name":"ov-{i:02}"}}"#)).unwrap(),
+        )?;
+    }
+    fx.adm.run_cases(&format!("POST /console/api/user/objects/copy | 404 | {{\"source_bucket\":\"ov-62\",\"source_key\":\"k\",\"dest_bucket\":\"ov-62\",\"dest_key\":\"k2\"}}\nPOST /console/api/user/webhooks | 403 | {}\nGET /console/api/user/webhooks | 200 | - | {{\"hooks\":[]}}", mk_h("ob", "object.*", "[]"))).await;
     fx.shutdown().await
 }
 
