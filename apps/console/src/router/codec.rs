@@ -30,6 +30,16 @@ where
     run_blocking(move || f(&ops)).await
 }
 
+#[cfg(feature = "admin")]
+pub(super) async fn run_controller<T, F>(ops: &OpsProxyService, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&transport::ControllerClient) -> Result<T> + Send + 'static,
+{
+    let ctrl = ops.controller()?.clone();
+    run_blocking(move || f(&ctrl)).await
+}
+
 pub(super) fn map_error_response(err: &Error) -> http::Response<RouterBoxBody> {
     crate::shared::error_mapper::ConsoleErrorMapper::to_response(err)
 }

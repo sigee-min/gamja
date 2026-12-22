@@ -8,10 +8,7 @@ use crate::{
     provider::ClusterProvider,
     shared::{controller_unavailable, hooks_client::HooksClient},
 };
-use contracts::{
-    ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
-    replication::{AutoSchemeResolution, ErasurePolicy},
-};
+use contracts::replication::{AutoSchemeResolution, ErasurePolicy};
 use model::Result;
 use serde::Serialize;
 use std::sync::Arc;
@@ -48,7 +45,7 @@ impl OpsProxyService {
         }
     }
 
-    pub(super) fn controller(&self) -> Result<&ControllerClient> {
+    pub(crate) fn controller(&self) -> Result<&ControllerClient> {
         self.controller.as_ref().ok_or_else(controller_unavailable)
     }
 
@@ -59,43 +56,6 @@ impl OpsProxyService {
 
     pub(crate) fn provider(&self) -> &Arc<ClusterProvider> {
         &self.provider
-    }
-
-    pub fn list_quotas(&self) -> Result<Vec<TenantQuota>> {
-        self.controller()?.list_tenant_quotas()
-    }
-
-    pub fn upsert_quota(&self, quota: TenantQuota) -> Result<TenantQuota> {
-        quota.validate()?;
-        self.controller()?.upsert_tenant_quota(&quota)
-    }
-
-    pub fn list_ilm(&self) -> Result<Vec<IlmPolicy>> {
-        self.controller()?.list_ilm_policies()
-    }
-
-    pub fn upsert_ilm(&self, policy: IlmPolicy) -> Result<IlmPolicy> {
-        policy.validate()?;
-        self.controller()?.upsert_ilm_policy(&policy)
-    }
-
-    pub fn list_storage_profiles(&self) -> Result<Vec<contracts::ops::StorageProfile>> {
-        self.controller()?.list_storage_profiles()
-    }
-
-    pub fn list_bucket_profile_bindings(
-        &self,
-    ) -> Result<Vec<contracts::ops::BucketProfileBinding>> {
-        self.controller()?.list_bucket_profile_bindings()
-    }
-
-    pub fn list_backup_schedules(&self) -> Result<Vec<SnapshotSchedule>> {
-        self.controller()?.list_snapshot_schedules()
-    }
-
-    pub fn upsert_backup_schedule(&self, schedule: SnapshotSchedule) -> Result<SnapshotSchedule> {
-        schedule.validate()?;
-        self.controller()?.upsert_snapshot_schedule(&schedule)
     }
 
     pub fn list_outbox(

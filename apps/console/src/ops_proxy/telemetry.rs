@@ -1,30 +1,8 @@
-//! Telemetry rollup, doctor, preflight, and erasure-policy summary proxies.
+//! `ErasurePolicy::Auto` summary wire projection.
 
-use super::{ErasureSummaryReply, OpsProxyService};
-use contracts::{
-    ops::{ClusterTelemetrySummary, DoctorReport, PreflightReport, RollupWindow},
-    replication::ErasureScheme,
-};
-use model::Result;
+use super::ErasureSummaryReply;
+use contracts::replication::ErasureScheme;
 use transport::control::ErasureStatusReply;
-
-impl OpsProxyService {
-    pub fn telemetry(&self, window: RollupWindow) -> Result<ClusterTelemetrySummary> {
-        self.controller()?.cluster_telemetry(window)
-    }
-
-    pub fn doctor(&self) -> Result<DoctorReport> {
-        self.controller()?.doctor_report()
-    }
-
-    pub fn preflight(&self) -> Result<PreflightReport> {
-        self.controller()?.preflight_report()
-    }
-
-    pub fn erasure_summary(&self) -> Result<ErasureSummaryReply> {
-        self.controller()?.get_erasure_status().map(Into::into)
-    }
-}
 
 impl From<ErasureStatusReply> for ErasureSummaryReply {
     fn from(status: ErasureStatusReply) -> Self {
