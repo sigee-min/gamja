@@ -77,14 +77,12 @@ pub(super) fn parse_diff_from_query(
                 .map_err(|_| Error::InvalidArgument("diff limit must be an integer".into()))
         })
         .transpose()?;
-    let req = DiffBranchReq {
+    Ok(DiffBranchReq {
         source_branch: BranchId::parse(source)?,
         target_branch: BranchId::parse(target)?,
         cursor,
         limit,
-    };
-    req.validate()?;
-    Ok(req)
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]
