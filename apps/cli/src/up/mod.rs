@@ -676,15 +676,16 @@ pub fn execute_status(runner: &dyn ComposeRunner, args: &StatusArgs) -> Result<L
 }
 
 fn all_defined_down_profiles(compose_dir: &Path) -> Vec<&'static str> {
-    let mut profiles = vec!["init"];
+    let mut profiles = Vec::with_capacity(1 + OptionalService::CATALOG.len());
+    profiles.push("init");
     let compose_raw = model::fs::read_text(
         &compose_dir.join("compose.yaml"),
         contracts::validation::MAX_CONFIG_BYTES,
     )
     .unwrap_or_default();
-    for &opt in OptionalService::ALL {
-        if compose_yaml_defines_service(&compose_raw, opt.service_spec().service) {
-            profiles.push(opt.compose_profile());
+    for def in OptionalService::CATALOG {
+        if compose_yaml_defines_service(&compose_raw, def.spec.service) {
+            profiles.push(def.profile);
         }
     }
     profiles
@@ -722,12 +723,51 @@ fn merge_with_services(
     saved: Option<&[OptionalService]>,
     explicit: &[OptionalService],
 ) -> Vec<OptionalService> {
-    let mut set = BTreeSet::new();
-    let mut out = Vec::new();
+    let mut seen = 0u16;
+    let cap = saved.map_or(0, <[OptionalService]>::len) + explicit.len();
+    let mut out = Vec::with_capacity(cap.min(OptionalService::CATALOG.len()));
     for &s in saved.into_iter().flatten().chain(explicit) {
-        if set.insert(s) {
+        let bit = 1u16 << (s as usize);
+        if seen & bit == 0 {
+            seen |= bit;
             out.push(s);
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OptionalService::*, *};
+    #[test]
+    fn optional_service_catalog_contract() {
+        let p = [
+            "nfs", "registry", "webdav", "table", "sqs", "function", "rdb", "id-vault", "kvstore",
+        ];
+        for (d, n) in OptionalService::CATALOG.iter().zip(p) {
+            let (o, s) = (d.service, d.service.service_spec());
+            if o == IdVault {
+                assert_eq!(s.service, "gamja-id");
+                assert_eq!(s.node_id, "gamja-id-vault-1");
+                assert_eq!(s.pki_volume, "id-vault-pki");
+            } else {
+                assert_eq!(s.service, format!("gamja-gw-{n}"));
+                assert_eq!(s.node_id, format!("gamja-gw-{n}-1"));
+                assert_eq!(s.pki_volume, format!("gw-{n}-pki"));
+            }
+            assert_eq!((o.compose_profile(), s.direct_uses_root_tls), (n, o == Nfs));
+            let raw = format!(" {} ", n.to_ascii_uppercase());
+            assert_eq!(OptionalService::parse(&raw).unwrap(), o);
+            assert_eq!(serde_json::to_string(&o).unwrap(), format!("\"{n}\""));
+        }
+        assert_eq!(OptionalService::parse(" id ").unwrap(), IdVault);
+        assert_eq!(OptionalService::parse("VAULT").unwrap(), IdVault);
+        let e = "invalid argument: unknown --with service `foo` (expected one of: nfs, registry, webdav, table, sqs, function, rdb, id-vault, kvstore)";
+        assert_eq!(OptionalService::parse(" FOO ").unwrap_err().to_string(), e);
+        let m = merge_with_services(Some(&[Rdb, IdVault, Rdb]), &[Nfs, Rdb]);
+        assert_eq!(m, [Rdb, IdVault, Nfs]);
+        assert!(merge_with_services(None, &[]).is_empty());
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/deploy/docker");
+        assert_eq!(all_defined_down_profiles(&dir)[1..], p);
+    }
 }
