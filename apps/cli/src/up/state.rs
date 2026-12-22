@@ -558,11 +558,9 @@ fn format_https_origin(host: &str, port: &str) -> String {
 }
 
 fn origin_has_explicit_port(origin: &str) -> bool {
-    let rest = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"))
-        .unwrap_or(origin);
-    rest.split('/').next().unwrap_or("").contains(':')
+    origin
+        .parse::<http::Uri>()
+        .is_ok_and(|uri| uri.port_u16().is_some())
 }
 
 #[cfg(test)]
@@ -588,6 +586,37 @@ mod tests {
             ("GAMJA_PUBLIC_HOST=\nGAMJA_ADMIN_ORIGIN=", d.0, d.1),
             (a, "https://[::1]:8443", "https://a"),
             (b, "https://o:9", "https://[::1]"),
+            (
+                "GAMJA_PUBLIC_HOST=[::1]\nGAMJA_HTTPS_PORT=8443\nGAMJA_PUBLIC_ORIGIN=https://[::1]/",
+                "https://[::1]:8443",
+                d.1,
+            ),
+            (
+                "GAMJA_PUBLIC_HOST=[::1]\nGAMJA_HTTPS_PORT=8443\nGAMJA_PUBLIC_ORIGIN=https://[::1]:443/",
+                "https://[::1]:443",
+                d.1,
+            ),
+            (
+                "GAMJA_PUBLIC_HOST=[::1]\nGAMJA_HTTPS_PORT=8443\nGAMJA_PUBLIC_ORIGIN=https://[::1]:9/",
+                "https://[::1]:9",
+                d.1,
+            ),
+            (
+                "GAMJA_PUBLIC_HOST=[::1]\nGAMJA_PUBLIC_ORIGIN=https://[::1]/",
+                "https://[::1]",
+                d.1,
+            ),
+            (
+                "GAMJA_PUBLIC_HOST=127.0.0.1\nGAMJA_HTTPS_PORT=8443\nGAMJA_PUBLIC_ORIGIN=https://127.0.0.1/",
+                "https://127.0.0.1:8443",
+                d.1,
+            ),
+            (
+                "GAMJA_PUBLIC_HOST=127.0.0.1\nGAMJA_HTTPS_PORT=8443\nGAMJA_PUBLIC_ORIGIN=https://127.0.0.1:443/",
+                "https://127.0.0.1:443",
+                d.1,
+            ),
+            ("GAMJA_PUBLIC_ORIGIN=https://o/", "https://o", d.1),
         ] {
             let ep = derive_endpoints(&EnvFile::parse(raw), Path::new("/p"));
             assert_eq!(ep.s3_endpoint, s3);
