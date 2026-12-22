@@ -12,16 +12,18 @@ use crate::engine::error::{EngineError, PlanError};
 use crate::engine::graph::{ResourceGraph, old_dependency_edges};
 use crate::engine::resume::project_pending;
 use crate::engine::state::{
-    DeploymentRecord, InventoryItem, JournalEntry, StackStatePort, StackTarget,
+    DeploymentRecord, InventoryItem, JournalEntry, StackBranchBinding, StackStatePort, StackTarget,
 };
 use crate::engine::types::{
-    Change, ChangeAction, Digest, DriftReport, Live, PLAN_FORMAT_V1, Plan, PlanOptions,
-    ResourceAddr,
+    Change, ChangeAction, Digest, DriftReport, FieldChange, Live, PLAN_FORMAT_V1, Plan,
+    PlanOptions, ResourceAddr,
 };
 use classify::{classify, validate_unique_ownership};
 use cleanup::{cleanup_waves, validate_detach};
 use observe::{observe_initial, verify_retained_bindings};
 use serde::{Serialize, Serializer};
+use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct EvaluatedPlan {
@@ -44,30 +46,84 @@ pub struct BranchPlanContext {
     pub members: Vec<contracts::branch_stack::MemberSpec>,
 }
 
-pub(crate) type DigestOverride<'a, 'd> = dyn Fn(&ResourceAddr) -> Option<&'d Digest> + 'a;
-
-pub(crate) struct BranchNodes<'a, 'd> {
-    pub(crate) nodes: &'a BTreeMap<ResourceAddr, super::ResourceNode>,
-    pub(crate) override_digest: Option<&'a DigestOverride<'a, 'd>>,
+pub(crate) struct PriorView<'a> {
+    pub(crate) stack_branch: Option<&'a StackBranchBinding>,
+    pub(crate) policies: &'a BTreeMap<ResourceAddr, (Value, Digest)>,
 }
 
-impl Serialize for BranchNodes<'_, '_> {
+struct PriorPrepared<'a> {
+    prepared: &'a BTreeMap<ResourceAddr, super::ResourceNode>,
+    policies: Option<&'a BTreeMap<ResourceAddr, (Value, Digest)>>,
+}
+
+impl PriorPrepared<'_> {
+    fn is_empty(&self) -> bool {
+        self.prepared.is_empty()
+    }
+}
+
+impl Serialize for PriorPrepared<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(self.nodes.iter().map(|(addr, node)| {
-            let digest = self
-                .override_digest
-                .and_then(|f| f(addr))
-                .unwrap_or(&node.desired_digest);
-            (addr, digest)
+        s.collect_seq(self.prepared.iter().map(|(addr, node)| {
+            let Some((desired, digest)) = self.policies.and_then(|m| m.get(addr)) else {
+                return Cow::Borrowed(node);
+            };
+            let mut patched = node.clone();
+            patched.desired.clone_from(desired);
+            patched.desired_digest.clone_from(digest);
+            Cow::Owned(patched)
         }))
     }
 }
 
-fn ser_values<K, V: Serialize, S: Serializer>(
-    map: &BTreeMap<K, V>,
-    s: S,
-) -> Result<S::Ok, S::Error> {
-    s.collect_seq(map.values())
+struct PriorChanges<'a> {
+    changes: &'a [Change],
+    nodes: &'a BTreeMap<ResourceAddr, super::ResourceNode>,
+    policies: Option<&'a BTreeMap<ResourceAddr, (Value, Digest)>>,
+}
+
+impl Serialize for PriorChanges<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.changes.iter().map(|ch| {
+            let Some((desired, _)) = self.policies.and_then(|m| m.get(&ch.addr)) else {
+                return Cow::Borrowed(ch);
+            };
+            let Some(live) = self.nodes.get(&ch.addr).map(|n| &n.desired) else {
+                return Cow::Borrowed(ch);
+            };
+            let hit = |f: &FieldChange| {
+                f.path.strip_prefix("/iam/policies/") == Some(ch.addr.logical.as_str())
+                    && f.after == *live
+            };
+            if !ch.fields.iter().any(hit) {
+                return Cow::Borrowed(ch);
+            }
+            let mut fields = ch.fields.to_vec();
+            for f in fields.iter_mut().filter(|f| hit(f)) {
+                f.after.clone_from(desired);
+            }
+            let mut patched = ch.clone();
+            patched.fields = std::sync::Arc::new(fields);
+            Cow::Owned(patched)
+        }))
+    }
+}
+
+struct BranchNodes<'a> {
+    nodes: &'a BTreeMap<ResourceAddr, super::ResourceNode>,
+    policies: Option<&'a BTreeMap<ResourceAddr, (Value, Digest)>>,
+}
+
+impl Serialize for BranchNodes<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.nodes.iter().map(|(addr, node)| {
+            let digest = self
+                .policies
+                .and_then(|p| p.get(addr))
+                .map_or(&node.desired_digest, |(_, d)| d);
+            (addr, digest)
+        }))
+    }
 }
 
 fn ser_entries<K: Serialize, V: Serialize, S: Serializer>(
@@ -89,17 +145,14 @@ fn ser_cleanup_waves<S: Serializer>(waves: &[Vec<Cleanup>], s: S) -> Result<S::O
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PlanDigestInput<'a, 'd> {
-    original: &'a DeploymentRecord,
-    recovered: &'a DeploymentRecord,
-    #[serde(
-        skip_serializing_if = "BTreeMap::is_empty",
-        serialize_with = "ser_values"
-    )]
-    prepared: &'a BTreeMap<ResourceAddr, super::ResourceNode>,
+struct PlanDigestInput<'a, R: Serialize> {
+    original: R,
+    recovered: R,
+    #[serde(skip_serializing_if = "PriorPrepared::is_empty")]
+    prepared: PriorPrepared<'a>,
     #[serde(serialize_with = "ser_entries")]
     observations: &'a BTreeMap<ResourceAddr, Live>,
-    changes: &'a [Change],
+    changes: PriorChanges<'a>,
     errors: &'a [PlanError],
     detach: &'a [Vec<ResourceAddr>],
     #[serde(serialize_with = "ser_cleanup_waves")]
@@ -110,32 +163,47 @@ struct PlanDigestInput<'a, 'd> {
     #[serde(skip_serializing_if = "Option::is_none")]
     branch: Option<&'a BranchPlanContext>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    branch_nodes: Option<BranchNodes<'a, 'd>>,
+    branch_nodes: Option<BranchNodes<'a>>,
 }
 
 impl EvaluatedPlan {
-    pub(crate) fn digest_for<'a, 'd>(
+    pub(crate) fn digest_for(
         &self,
         original: &DeploymentRecord,
-        recovered: &DeploymentRecord,
-        prepared: &BTreeMap<ResourceAddr, super::ResourceNode>,
-        changes: &[Change],
         branch: Option<&BranchPlanContext>,
-        branch_nodes: Option<BranchNodes<'a, 'd>>,
+        nodes: &BTreeMap<ResourceAddr, super::ResourceNode>,
+        prior: Option<PriorView<'_>>,
     ) -> Result<Digest, EngineError> {
+        let (orig_sb, rec_sb, policies) = match prior {
+            Some(p) => (
+                p.stack_branch,
+                p.stack_branch,
+                Some(p.policies).filter(|m| !m.is_empty()),
+            ),
+            None => (original.stack_branch(), self.record.stack_branch(), None),
+        };
         canonical_json_digest(&PlanDigestInput {
-            original,
-            recovered,
-            prepared,
+            original: original.view_with_branch(orig_sb),
+            recovered: self.record.view_with_branch(rec_sb),
+            prepared: PriorPrepared {
+                prepared: &self.prepared,
+                policies,
+            },
             observations: &self.observations,
-            changes,
+            changes: PriorChanges {
+                changes: &self.plan.changes,
+                nodes,
+                policies,
+            },
             errors: &self.plan.errors,
             detach: &self.plan.detach,
             detach_tasks: &self.detach,
             cleanup_tasks: &self.cleanup,
             spec_digest: &self.plan.spec_digest,
             branch,
-            branch_nodes: branch.and(branch_nodes).filter(|bn| !bn.nodes.is_empty()),
+            branch_nodes: branch
+                .filter(|_| !nodes.is_empty())
+                .map(|_| BranchNodes { nodes, policies }),
         })
     }
 }
@@ -298,17 +366,7 @@ pub(crate) async fn plan_with_record(
         detach: detach_waves,
         cleanup,
     };
-    evaluated.plan.plan_digest = evaluated.digest_for(
-        original,
-        &evaluated.record,
-        &evaluated.prepared,
-        &evaluated.plan.changes,
-        branch,
-        branch.map(|_| BranchNodes {
-            nodes: graph.nodes(),
-            override_digest: None,
-        }),
-    )?;
+    evaluated.plan.plan_digest = evaluated.digest_for(original, branch, graph.nodes(), None)?;
     Ok(evaluated)
 }
 

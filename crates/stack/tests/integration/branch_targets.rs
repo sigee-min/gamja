@@ -1573,4 +1573,103 @@ trust = { kubernetesServiceAccount = { namespace = "shop", name = "worker" } }
         assert!(stale);
     }
     assert_eq!(client.live_ids(ResourceKind::IamPolicy).len(), q0);
+    // Persisted JSON byte parity (absent/owned/pending x empty/populated) + round trips.
+    let inv = r#"{"queue:q":{"id":"i1","digest":"d","physical":"q","deletion":"delete","deps":[],"bindings":[]}}"#;
+    let p1 = r#"[{"addr":{"kind":"queue","logical":"q"},"op":{"op":"create"},"physical":"q","desiredDigest":"d","desired":{},"operationId":"o","deletion":"delete","deps":[],"bindings":[]}]"#;
+    let r1 = r#"[{"addr":{"kind":"queue","logical":"q"},"old":{"id":"i2","digest":"d","physical":"q","deletion":"delete","deps":[],"bindings":[]}}]"#;
+    let ow = r#"{"state":"owned","name":"shop--r","stack_id":"01J"}"#.to_owned();
+    let pcv = r#"{"state":"pendingCreate","name":"shop--r","creation_token":"t","as_of":{"kind":"latest"},"members":[{"service":"s3","resource":"assets"}]}"#.to_owned();
+    for (iv, ps, rs) in [("{}", "[]", "[]"), (inv, p1, r1)] {
+        for sb in [None, Some(&ow), Some(&pcv)] {
+            let s = sb.map_or(String::new(), |b| format!(r#","stackBranch":{b}"#));
+            let h = r#"{"generation":0,"specDigest":"","appliedDigest":""#;
+            let exp = format!(r#"{h}"{s},"inventory":{iv},"pending":{ps},"retiring":{rs}}}"#);
+            let rec: DeploymentRecord = serde_json::from_str(&exp).unwrap();
+            assert_eq!(serde_json::to_string(&rec).unwrap(), exp);
+            assert_eq!(rec.stack_branch().is_some(), sb.is_some());
+        }
+    }
+    // PendingCreate recovery, foreign receipt, rollback, and 20/200/2000 peak proof.
+    let (apb, pwb) = (apply_with_branch, engine::plan::plan_with_branch);
+    let (po, mut bad) = (PlanOptions::default(), ApplyOptions::default());
+    bad.expected_plan_digest = Some("0".into());
+    for (tag, sp, n, ops, hp, pc) in [
+        ("r-pc", s, 0, 4, true, true),
+        ("sp-0", &nm, 20, 21, false, false),
+        ("sp-1", s, 200, 204, true, false),
+        ("sp-2", s, 2000, 2004, true, false),
+        ("sp-3", &mixed, 2000, 2004, true, false),
+    ] {
+        let (bn, sd) = (format!("shop--{tag}"), "01J");
+        let bs = BranchName::parse(tag).unwrap();
+        let ms = if hp { m.clone() } else { vec![] };
+        let bt2 = StackTarget::new(ACCOUNT, "shop", bs.registry_target());
+        let rf = fake_stack_ref_with_id(&bn, sd, &ms);
+        let lr = BranchTarget::resolve(sp, &main_rec, &rf).unwrap();
+        let op = pc.then_some(&rf);
+        let pr = BranchTarget::resolve_with_options(sp, &main_rec, &bs, REGION, ACCOUNT, op, o);
+        let mk_g = |t: &BranchTarget| {
+            let b = lower(sp, t).unwrap();
+            let mut v: Vec<_> = b.nodes().values().cloned().collect();
+            for j in 0..n {
+                let l = format!("q{j}");
+                let (a, d) = (addr(ResourceKind::Queue, &l), DeletionPolicy::Delete);
+                v.push(engine::ResourceNode::new(a, l, json!({}), vec![], d, false).unwrap());
+            }
+            ResourceGraph::with_spec_digest(v, b.spec_digest().clone()).unwrap()
+        };
+        let (lg, pg, cl) = (mk_g(&lr), mk_g(&pr), InMemoryDeployClient::new());
+        let (s2, d2) = (&cl.state, &cl.drivers);
+        let bpc = BranchPlanContext {
+            target: bt2.clone(),
+            main_generation: main_rec.generation,
+            members: ms.clone(),
+        };
+        let jr = |v| cl.journal_entry(&bt2, serde_json::from_value(v).unwrap());
+        if pc {
+            jr(json!({"entry":"stackBranchPendingCreate","name":bn,"creation_token":"t","as_of":AsOfPoint::Latest,"members":ms})).await;
+        }
+        let pb = cl.recorded_binding(&bt2).await;
+        let pre = pwb(&bt2, &pg, s2, d2, &po, Some(&bpc)).await.unwrap();
+        jr(json!({"entry":"stackBranchOwned","name":bn,"stack_id":sd})).await;
+        let cx = |r: Option<&StackRef>| {
+            let transition = r.and_then(|r| {
+                let t = OwnedBranchTransition::new(pb.clone(), bn.clone(), sd.into())?;
+                t.with_receipt(r, REGION, lr.branch_members().to_vec())
+            });
+            let plan = bpc.clone();
+            BranchApplyContext { plan, transition }
+        };
+        let (bc, ao) = (cx(Some(&rf)), ApplyOptions::with_expected_plan(&pre));
+        if pc {
+            let mut frf = rf.clone();
+            frf.account = "other".into();
+            let fx = cx(Some(&frf));
+            for (op, c) in [(&bad, &bc), (&ao, &fx)] {
+                let err = apb(&bt2, &lg, s2, d2, op, Some(c)).await;
+                assert!(matches!(err, Err(EngineError::PlanStale { .. })));
+            }
+            let got = cl.recorded_binding(&bt2).await.unwrap();
+            assert_eq!(got.stack_id(), Some(sd));
+        }
+        let ok = apb(&bt2, &lg, s2, d2, &ao, Some(&bc)).await.unwrap();
+        assert_eq!(ok.applied.len(), ops);
+        if n == 2000 {
+            let (bo, b2) = (bad.clone(), cx(None));
+            let thr = std::thread::spawn(move || {
+                let mut rb = tokio::runtime::Builder::new_current_thread();
+                let rt = rb.enable_time().build().unwrap();
+                let run = |c| {
+                    let f = apb(&bt2, &lg, &cl.state, &cl.drivers, &bo, Some(c));
+                    allocation_counter::measure(|| {
+                        assert!(matches!(rt.block_on(f), Err(EngineError::PlanStale { .. })));
+                    })
+                    .bytes_max
+                };
+                (run(&bc), run(&b2))
+            });
+            let (pi, fi) = thr.join().unwrap();
+            assert!(pi <= fi + 64 * 1024, "{tag}: prior={pi} fast={fi}");
+        }
+    }
 }
