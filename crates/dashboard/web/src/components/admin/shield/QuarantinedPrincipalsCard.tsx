@@ -1,8 +1,5 @@
-import { Unlock } from 'lucide-react';
 import * as React from 'react';
-import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -13,6 +10,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import { number, utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { QuarantinedPrincipal } from '@/lib/types';
 
@@ -25,66 +23,80 @@ export function QuarantinedPrincipalsCard({
   principals,
   onRequestRelease,
 }: QuarantinedPrincipalsCardProps) {
+  const idPrefix = React.useId();
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(5);
   const paged = paginateSlice(principals, page, pageSize);
+  const any = principals.length > 0;
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>{t('shield.quarantine_title')}</CardTitle>
+    <Card className="overflow-hidden">
+      <CardHeader className={any ? undefined : 'border-b-0'}>
+        <div>
+          <CardTitle>
+            {t(`deliverySecurity.${any ? 'blocked_title' : 'blocked_none_title'}`, {
+              n: number(principals.length),
+            })}
+          </CardTitle>
+          {any && (
+            <p className="max-w-2xl text-pretty text-sm text-ink2">
+              {t('deliverySecurity.blocked_desc')}
+            </p>
+          )}
+        </div>
       </CardHeader>
-      <div className="overflow-hidden">
+      {any && (
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>{t('shield.col_principal')}</TableHead>
-              <TableHead>{t('shield.col_incident')}</TableHead>
-              <TableHead>{t('shield.col_worm_lock')}</TableHead>
-              <TableHead>{t('shield.col_reason')}</TableHead>
-              <TableHead>{t('common.status')}</TableHead>
+              <TableHead>{t('deliverySecurity.account')}</TableHead>
+              <TableHead>{t('deliverySecurity.blocked_why')}</TableHead>
+              <TableHead>{t('deliverySecurity.blocked_since')}</TableHead>
+              <TableHead>{t('deliverySecurity.incident')}</TableHead>
               <TableHead className="text-right">{t('common.action')}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
-            {paged.rows.length === 0 ? (
-              <TableEmptyRow colSpan={6} message={t('shield.quarantine_empty')} />
-            ) : (
-              paged.rows.map((q) => (
-                <TableRow key={q.principal_id}>
-                  <TableCell className="font-code font-medium">{q.principal_id}</TableCell>
-                  <TableCell className="font-code text-sm">{q.incident_id}</TableCell>
-                  <TableCell className="font-code text-sm">
-                    {q.worm_lock_id || '-'}
-                  </TableCell>
-                  <TableCell className="text-sm">{q.reason}</TableCell>
-                  <TableCell>
-                    <StatusLabel state="fenced" />
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => onRequestRelease(q)}
-                     icon={Unlock}>
-                      <span>{t('shield.release')}</span>
-                    </Button>
-                  </TableCell>
-                </TableRow>
-              ))
-            )}
+            {paged.rows.map((q, index) => (
+              <TableRow key={q.principal_id}>
+                <TableCell
+                  id={`${idPrefix}${index}`}
+                  className="font-code font-medium wrap-anywhere"
+                >
+                  {q.principal_id}
+                </TableCell>
+                <TableCell className="wrap-anywhere">{q.reason}</TableCell>
+                <TableCell>
+                  <span className="tabular-nums">{utcTimestamp(q.quarantined_at_ms)}</span>
+                </TableCell>
+                <TableCell className="font-code *:wrap-anywhere">
+                  <div>{q.incident_id}</div>
+                  {q.worm_lock_id && (
+                    <div className="text-xs text-ink3">{q.worm_lock_id}</div>
+                  )}
+                </TableCell>
+                <TableCell className="text-right">
+                  <Button
+                    size="sm"
+                    aria-describedby={`${idPrefix}${index}`}
+                    onClick={() => onRequestRelease(q)}
+                  >
+                    {t('shield.release')}
+                  </Button>
+                </TableCell>
+              </TableRow>
+            ))}
           </TableBody>
         </Table>
-        <PaginationBar
-          total={principals.length}
-          page={paged.window.page}
-          pageSize={pageSize}
-          onPageChange={setPage}
-          onPageSizeChange={setPageSize}
-          ariaLabel={t('shield.quarantine_pagination')}
-        />
-      </div>
+      )}
+      <PaginationBar
+        total={principals.length}
+        page={paged.window.page}
+        pageSize={pageSize}
+        onPageChange={setPage}
+        onPageSizeChange={setPageSize}
+        ariaLabel={t('deliverySecurity.blocked_pagination')}
+      />
     </Card>
   );
 }

@@ -1,8 +1,12 @@
-import { t } from '@/lib/i18n';
-import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
+import {
+  CopyButton,
+  CopyHash,
+  leftText,
+} from '@/components/admin/shield/PlainValues';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
   Table,
@@ -12,141 +16,150 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { number, utcTimestamp } from '@/lib/format';
+import { t } from '@/lib/i18n';
 import type { ClusterSnapshot } from '@/lib/types';
 
-export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
-  const [peerPage, setPeerPage] = React.useState(1);
-  const [peerPageSize, setPeerPageSize] = React.useState(5);
-  const [spiffePage, setSpiffePage] = React.useState(1);
-  const [spiffePageSize, setSpiffePageSize] = React.useState(10);
+/** The controller lists certificates only for the `cli_admin` role; see certificate-revocation.md. */
+const LIST_COMMAND =
+  'gamja cert list --active --controller https://<controller>:7443 --pki-dir <cli-admin-pki>';
 
-  const pagedPeers = paginateSlice(snapshot.controllers, peerPage, peerPageSize);
-  const pagedSpiffe = paginateSlice(snapshot.agents, spiffePage, spiffePageSize);
+export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
+  const { copied, copy } = useCopyToClipboard();
+  const [page, setPage] = React.useState(1);
+  const [pageSize, setPageSize] = React.useState(10);
+  const now = Date.now();
+  // A token that is used up, revoked or over cannot let anyone in any more.
+  const tokens = snapshot.join_tokens
+    .filter(
+      (token) =>
+        !token.revoked &&
+        token.used_count < token.max_uses &&
+        (!token.expires_at_ms || token.expires_at_ms > now),
+    )
+    .sort((a, b) => (a.expires_at_ms ?? Infinity) - (b.expires_at_ms ?? Infinity));
+  const paged = paginateSlice(tokens, page, pageSize);
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <Card>
-          <CardContent className="p-4">
-            <div className="text-sm text-ink3">{t('pki.ca_pin')}</div>
-            <div className="mt-1 truncate font-code text-sm font-semibold text-ink">
-              {snapshot.ca_sha256_pin || '-'}
-            </div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-4">
-            <div className="text-sm text-ink3">{t('pki.issued_certs')}</div>
-            <div className="mt-1 text-xl font-semibold tabular-nums text-ink">
-              {number(snapshot.issued_certs_count)}
-            </div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-4">
-            <div className="text-sm text-ink3">{t('topology.active_join_tokens')}</div>
-            <div className="mt-1 text-xl font-semibold tabular-nums text-ink">
-              {number(snapshot.active_join_tokens)}
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-
       <Card>
         <CardHeader>
-          <CardTitle>{t('pki.peers_title')}</CardTitle>
+          <CardTitle>{t('deliverySecurity.certs_title')}</CardTitle>
         </CardHeader>
-        <div className="overflow-hidden">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t('pki.col_node_id')}</TableHead>
-                <TableHead>{t('pki.col_endpoint')}</TableHead>
-                <TableHead>{t('common.role')}</TableHead>
-                <TableHead>{t('pki.col_durable_order')}</TableHead>
-                <TableHead>{t('common.status')}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {pagedPeers.rows.length === 0 ? (
-                <TableEmptyRow colSpan={5} message={t('empty.controller_peers')} />
+        <CardContent className="space-y-3 text-sm">
+          <p className="max-w-2xl text-pretty">{t('deliverySecurity.certs_unknown')}</p>
+          <div className="flex items-center gap-2 rounded-lg bg-sunk py-2 pr-2 pl-3">
+            <code className="min-w-0 flex-1 font-code">
+              {LIST_COMMAND.split(' ').map((word) => (
+                <React.Fragment key={word}>
+                  <span className="inline-block">{word}</span>{' '}
+                </React.Fragment>
+              ))}
+            </code>
+            <CopyButton
+              copied={copied}
+              name={t('deliverySecurity.command')}
+              onCopy={() => void copy(LIST_COMMAND)}
+            />
+          </div>
+          <dl className="grid gap-x-6 gap-y-3 sm:grid-cols-[auto_1fr]">
+            <dt className="text-ink3">{t('deliverySecurity.certs_issued')}</dt>
+            <dd className="tabular-nums">{number(snapshot.issued_certs_count)}</dd>
+            <dt className="text-ink3 sm:self-center">{t('deliverySecurity.ca_pin')}</dt>
+            <dd>
+              {snapshot.ca_sha256_pin ? (
+                <CopyHash
+                  value={snapshot.ca_sha256_pin}
+                  name={t('deliverySecurity.ca_pin')}
+                />
               ) : (
-                pagedPeers.rows.map((peer) => (
-                  <TableRow key={peer.node_id}>
-                    <TableCell className="font-code font-medium">{peer.node_id}</TableCell>
-                    <TableCell className="font-code text-sm">{peer.addr}</TableCell>
-                    <TableCell className="text-sm">
-                      {peer.is_leader ? t('pki.leader') : t('pki.follower')}
-                    </TableCell>
-                    <TableCell className="tabular-nums">
-                      {number(peer.durable_order)}
-                    </TableCell>
-                    <TableCell>
-                      <StatusLabel state={peer.reachable ? 'ready' : 'unreachable'} />
-                    </TableCell>
-                  </TableRow>
-                ))
+                t('deliverySecurity.not_reported')
               )}
-            </TableBody>
-          </Table>
-          <PaginationBar
-            total={snapshot.controllers.length}
-            page={pagedPeers.window.page}
-            pageSize={peerPageSize}
-            onPageChange={setPeerPage}
-            onPageSizeChange={setPeerPageSize}
-            ariaLabel={t('pki.peers_pagination')}
-          />
-        </div>
+            </dd>
+          </dl>
+          <a className="inline-block py-1 text-accent underline phone:py-3" href="#/admin/security/audit?q=cert_">
+            {t('deliverySecurity.certs_audit')}
+          </a>
+        </CardContent>
       </Card>
 
-      <Card>
+      <Card className="overflow-hidden">
         <CardHeader>
-          <CardTitle>{t('pki.spiffe_title')}</CardTitle>
+          <div>
+            <CardTitle>
+              {t(`deliverySecurity.${tokens.length ? 'tokens_title' : 'tokens_none_title'}`, {
+                n: number(tokens.length),
+              })}
+            </CardTitle>
+            <p className="max-w-2xl text-pretty text-sm text-ink2">{t('deliverySecurity.tokens_desc')}</p>
+          </div>
         </CardHeader>
-        <div className="overflow-hidden">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t('topology.col_node')}</TableHead>
-                <TableHead>{t('pki.col_spiffe_identity')}</TableHead>
-                <TableHead>{t('common.role')}</TableHead>
-                <TableHead>{t('pki.col_last_heartbeat')}</TableHead>
-                <TableHead>{t('topology.col_state')}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {pagedSpiffe.rows.length === 0 ? (
-                <TableEmptyRow colSpan={5} message={t('empty.node_identities')} />
-              ) : (
-                pagedSpiffe.rows.map((agent) => (
-                  <TableRow key={agent.node_id}>
-                    <TableCell className="font-code font-medium">{agent.node_id}</TableCell>
-                    <TableCell className="font-code text-sm">
-                      spiffe://gamja.cluster/{agent.role || 'agent'}/{agent.node_id}
-                    </TableCell>
-                    <TableCell className="font-code text-sm">{agent.role}</TableCell>
-                    <TableCell className="tabular-nums text-sm">
-                      {utcTimestamp(agent.last_heartbeat_ms)}
-                    </TableCell>
-                    <TableCell>
-                      <StatusLabel state={agent.node_state} />
-                    </TableCell>
-                  </TableRow>
-                ))
-              )}
-            </TableBody>
-          </Table>
-          <PaginationBar
-            total={snapshot.agents.length}
-            page={pagedSpiffe.window.page}
-            pageSize={spiffePageSize}
-            onPageChange={setSpiffePage}
-            onPageSizeChange={setSpiffePageSize}
-            ariaLabel={t('pki.spiffe_pagination')}
-          />
-        </div>
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>{t('deliverySecurity.ends')}</TableHead>
+              <TableHead>{t('deliverySecurity.token_lets_in')}</TableHead>
+              <TableHead>{t('deliverySecurity.token_uses')}</TableHead>
+              <TableHead>{t('topology.token_id')}</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {paged.rows.length === 0 ? (
+              <TableEmptyRow colSpan={4} message={t('deliverySecurity.tokens_none')} />
+            ) : (
+              paged.rows.map((token) => (
+                <TableRow key={token.token_id}>
+                  <TableCell className="tabular-nums">
+                    {token.expires_at_ms ? (
+                      <>
+                        <div className="font-medium">{leftText(token.expires_at_ms, now)}</div>
+                        <div className="text-xs text-ink3">{utcTimestamp(token.expires_at_ms)}</div>
+                      </>
+                    ) : (
+                      t('deliverySecurity.not_reported')
+                    )}
+                  </TableCell>
+                  <TableCell className="*:wrap-anywhere">
+                    {token.role === 'cli_admin' ? (
+                      <StatusLabel
+                        state="warning"
+                        label={t('deliverySecurity.token_admin')}
+                      />
+                    ) : (
+                      token.role
+                    )}
+                    {token.node_hint && (
+                      <div className="font-code text-xs text-ink3">{token.node_hint}</div>
+                    )}
+                  </TableCell>
+                  <TableCell className="tabular-nums">
+                    {t('deliverySecurity.token_uses_value', {
+                      used: number(token.used_count),
+                      max: number(token.max_uses),
+                    })}
+                  </TableCell>
+                  <TableCell className="font-code wrap-anywhere">{token.token_id}</TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+        <PaginationBar
+          total={tokens.length}
+          page={paged.window.page}
+          pageSize={pageSize}
+          onPageChange={setPage}
+          onPageSizeChange={setPageSize}
+          ariaLabel={t('topology.join_tokens_pagination')}
+        />
+        {tokens.length > 0 && (
+          <p className="border-t border-line px-4 py-3 text-sm">
+            <a className="inline-block py-1 text-accent underline phone:py-3" href="#/admin/topology">
+              {t('deliverySecurity.tokens_manage')}
+            </a>
+          </p>
+        )}
       </Card>
     </div>
   );

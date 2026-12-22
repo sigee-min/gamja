@@ -743,7 +743,7 @@ describe('Console session ownership', () => {
         )}
       </SessionBoundary>,
     );
-    fireEvent.click(await screen.findByRole('button', { name: 'Save Shield Policy' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Save rules' }));
     const signal = vi.mocked(api.updateShieldPolicy).mock.calls[0][2]?.signal;
     expect(signal?.aborted).toBe(false);
     expect(vi.mocked(api.getShieldStatus).mock.calls[0][0]?.signal).toBe(signal);
@@ -757,7 +757,7 @@ describe('Console session ownership', () => {
       else pending.reject(new api.ApiError(409));
     });
     expect(toast).not.toHaveBeenCalled();
-    expect(screen.getByRole('button', { name: 'Save Shield Policy' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Save rules' })).toBeEnabled();
     spy.mockRestore();
   });
 

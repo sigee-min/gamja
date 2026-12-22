@@ -1,13 +1,15 @@
-import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
-import { t } from '@/lib/i18n';
-import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
-import { RowActions } from '@/components/shared/RowActions';
 import * as React from 'react';
 import { Play, Plus, Trash2 } from 'lucide-react';
 import { HookCreateSheet } from '@/components/admin/HookCreateSheet';
+import { agoText } from '@/components/admin/shield/PlainValues';
 import { StatusLabel } from '@/components/admin/StatusLabel';
+import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
+import { hookFailureReason } from '@/components/shared/HookDlqTable';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { RowActions } from '@/components/shared/RowActions';
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { useToast } from '@/components/shared/notifications';
+import { StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { Switch } from '@/components/ui/switch';
@@ -19,20 +21,111 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import type { Resource } from '@/hooks/useResource';
 import { ApiError, deleteHook, testHook, upsertHook } from '@/lib/api';
-import type { HookConfig } from '@/lib/types';
+import { number } from '@/lib/format';
+import { t } from '@/lib/i18n';
+import type { HookConfig, HookDlqEntry, HookPreset } from '@/lib/types';
+import { groupFailures, type HookFailures } from './DlqTab';
+
+export const PRESET_NAMES: Record<HookPreset, string> = {
+  webhook: 'Webhook',
+  slack: 'Slack',
+  discord: 'Discord',
+  teams: 'Teams',
+  pager_duty: 'PagerDuty',
+  opsgenie: 'Opsgenie',
+};
+
+export type FailedDeliveries = Resource<{
+  entries: HookDlqEntry[];
+  next_cursor?: string | null;
+}>;
+
+interface TestResult {
+  /** Why the test did not arrive; `null` when it did. */
+  failure: string | null;
+  at: number;
+}
 
 export interface HooksCardProps {
   hooks: HookConfig[];
+  failed: FailedDeliveries;
   csrfToken: string;
   onHooksChange: React.Dispatch<React.SetStateAction<HookConfig[]>>;
   onReload: () => Promise<void>;
 }
 
-export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCardProps) {
+/** What the console knows about deliveries to one webhook, the bad news first. */
+function DeliveryState({
+  enabled,
+  failures,
+  failed,
+  test,
+}: {
+  enabled: boolean;
+  failures: HookFailures | undefined;
+  failed: FailedDeliveries;
+  test: TestResult | undefined;
+}) {
+  const partial = !!failed.data?.next_cursor;
+  let state = 'ok';
+  let label = t('deliverySecurity.none_waiting');
+  if (failures) {
+    state = 'failed';
+    label = t(`deliverySecurity.${partial ? 'waiting_partial' : 'waiting'}`, {
+      n: number(failures.count),
+    });
+  } else if (test?.failure) {
+    state = 'failed';
+    label = t('deliverySecurity.test_did_not_arrive');
+  } else if (!enabled) {
+    state = 'disabled';
+    label = t('deliverySecurity.hook_off');
+  } else if (failed.data === undefined || failed.error || partial) {
+    state = 'unknown';
+    label = t(`deliverySecurity.${failed.status === 'loading' ? 'checking' : 'not_checked'}`);
+  }
+  const reason = failures && hookFailureReason(failures.latest.last_error);
+  return (
+    <div className="space-y-0.5 wrap-anywhere">
+      <StatusLabel state={state} label={label} />
+      {reason && (
+        <div>
+          {reason}
+          {failures.latest.failed_at_ms && (
+            <span className="text-ink3"> {agoText(failures.latest.failed_at_ms)}</span>
+          )}
+        </div>
+      )}
+      {failures && !enabled && (
+        <div className="text-ink3">{t('deliverySecurity.hook_off')}</div>
+      )}
+      {test && (
+        <div className="text-ink2">
+          {test.failure
+            ? t('deliverySecurity.test_failed', { reason: test.failure })
+            : t('deliverySecurity.test_arrived', { ago: agoText(test.at) })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function eventsText(filter: HookConfig['filter'] | undefined): string {
+  const severity = t(`deliverySecurity.sends_${filter?.min_severity ?? 'info'}`);
+  const types = filter?.event_types ?? [];
+  if (types.length === 0) return severity;
+  const which =
+    types.length === 1 ? types[0] : t('deliverySecurity.sends_types', { n: types.length });
+  return `${severity}, ${which}`;
+}
+
+export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }: HooksCardProps) {
   const { toast } = useToast();
   const [hookSheetOpen, setHookSheetOpen] = React.useState(false);
   const [busyHookId, setBusyHookId] = React.useState<string | null>(null);
+  const [tests, setTests] = React.useState<Record<string, TestResult>>({});
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(5);
 
@@ -55,14 +148,14 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
         prev.map((h) => (h.id === hook.id ? { ...h, enabled: nextEnabled } : h)),
       );
       toast(
-        t(nextEnabled ? 'hooks.toast_enabled' : 'hooks.toast_disabled', { name: hook.name }),
+        t(`deliverySecurity.${nextEnabled ? 'turned_on' : 'turned_off'}`, { name: hook.name }),
         'success',
       );
     } catch (err) {
       toast(
         err instanceof ApiError
-          ? t('hooks.toast_toggle_failed_status', { status: err.status })
-          : t('hooks.toast_toggle_failed'),
+          ? t('deliverySecurity.switch_failed_status', { status: err.status })
+          : t('deliverySecurity.switch_failed'),
         'error',
       );
     } finally {
@@ -73,13 +166,20 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
   async function handleTestHook(hook: HookConfig) {
     setBusyHookId(hook.id);
     try {
-      const res = await testHook({ hook_id: hook.id }, csrfToken);
-      toast(
-        res.ok
-          ? t('hooks.toast_test_delivered', { name: hook.name })
-          : t('hooks.toast_test_queued', { name: hook.name }),
-        res.ok ? 'success' : 'warning',
+      const reply: { ok: boolean; record?: { error?: string | null } } = await testHook(
+        { hook_id: hook.id },
+        csrfToken,
       );
+      const failure = reply.ok ? null : hookFailureReason(reply.record?.error);
+      setTests((prev) => ({ ...prev, [hook.id]: { failure, at: Date.now() } }));
+      if (failure === null) {
+        toast(t('deliverySecurity.toast_test_arrived', { name: hook.name }), 'success');
+      } else {
+        toast(
+          t('deliverySecurity.toast_test_failed', { name: hook.name, reason: failure }),
+          'error',
+        );
+      }
       await onReload();
     } catch (err) {
       toast(
@@ -97,7 +197,7 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
     setBusyHookId(hook.id);
     try {
       await deleteHook(hook.id, csrfToken);
-      toast(t('hooks.toast_deleted', { name: hook.name }), 'success');
+      toast(t('deliverySecurity.deleted', { name: hook.name }), 'success');
       await onReload();
     } catch (err) {
       toast(
@@ -111,105 +211,147 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
     }
   }
 
-  const paged = paginateSlice(hooks, page, pageSize);
+  const failures = new Map(
+    groupFailures(failed.data?.entries ?? []).map((group) => [group.hookId, group]),
+  );
+  const failing = (hook: HookConfig) => failures.has(hook.id) || !!tests[hook.id]?.failure;
+  const failingCount = hooks.filter(failing).length;
+  const known = failed.data !== undefined && !failed.error && !failed.data.next_cursor;
+  const paged = paginateSlice(
+    [...hooks].sort((a, b) => Number(failing(b)) - Number(failing(a))),
+    page,
+    pageSize,
+  );
+
+  let title = t(`deliverySecurity.${known ? 'hooks_quiet' : 'hooks_count'}`, {
+    n: number(hooks.length),
+  });
+  if (hooks.length === 0) title = t('deliverySecurity.hooks_none_title');
+  else if (failingCount > 0) {
+    title = t('deliverySecurity.hooks_failing', {
+      n: number(failingCount),
+      total: number(hooks.length),
+    });
+  }
 
   return (
     <>
-      <Card>
-        <CardHeader className="flex-wrap">
-          <CardTitle>{t('hooks.card_title')}</CardTitle>
+      {failed.error && (
+        <StaleNotice
+          error={failed.error}
+          subject={t('nav.dlq')}
+          updatedAt={failed.updatedAt}
+          onRetry={() => void failed.reload()}
+          retrying={failed.refreshing}
+        />
+      )}
+      <Card className="overflow-hidden">
+        <CardHeader>
+          <CardTitle>{title}</CardTitle>
           <Button size="sm" variant="primary" onClick={() => setHookSheetOpen(true)} icon={Plus}>
-            {t('hooks.add_hook')}
+            {t('deliverySecurity.add_hook')}
           </Button>
         </CardHeader>
-        <div className="overflow-hidden">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t('hooks.col_name')}</TableHead>
-                <TableHead>{t('hooks.col_preset')}</TableHead>
-                <TableHead>{t('hooks.col_url')}</TableHead>
-                <TableHead>{t('hooks.col_min_severity')}</TableHead>
-                <TableHead>{t('hooks.enabled')}</TableHead>
-                <TableHead className="text-right">{t('common.actions')}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {paged.rows.length === 0 ? (
-                <TableEmptyRow colSpan={6} message={t('empty.hooks')} />
-              ) : (
-                paged.rows.map((h) => (
-                  <TableRow key={h.id}>
-                    <TableCell>
-                      <div className="font-medium text-ink">{h.name}</div>
-                      <div className="font-code text-xs text-ink3">{h.id}</div>
-                    </TableCell>
-                    <TableCell className="font-code text-sm">{h.preset}</TableCell>
-                    <TableCell className="max-w-xs truncate font-code text-sm">
-                      {h.url}
-                    </TableCell>
-                    <TableCell>
-                      <StatusLabel state={h.filter?.min_severity || 'info'} />
-                    </TableCell>
-                    <TableCell>
-                      <Switch
-                        checked={h.enabled}
-                        disabled={busyHookId === h.id}
-                        onCheckedChange={(checked) => void handleToggleHook(h, checked)}
-                        aria-label={t('hooks.toggle_label', { name: h.name })}
-                      />
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <ActionConfirmation
-                        action="hook"
-                        params={{ name: h.name, id: h.id }}
-                        disabled={busyHookId === h.id}
-                        onConfirm={() => void handleDeleteHook(h)}
-                      >
-                        {(ask) => (
-                          <RowActions
-                            rowLabel={h.name}
-                            inline={[
-                              {
-                                label: t('op.test'),
-                                icon: Play,
-                                disabled: busyHookId === h.id,
-                                onClick: () => void handleTestHook(h),
-                              },
-                            ]}
-                            menu={[
-                              {
-                                label: t('user.delete'),
-                                ariaLabel: t('hooks.delete_label', { name: h.name }),
-                                icon: Trash2,
-                                danger: true,
-                                disabled: busyHookId === h.id,
-                                onClick: ask,
-                              },
-                            ]}
-                          />
-                        )}
-                      </ActionConfirmation>
-                    </TableCell>
-                  </TableRow>
-                ))
-              )}
-            </TableBody>
-          </Table>
-          <PaginationBar
-            total={hooks.length}
-            page={paged.window.page}
-            pageSize={pageSize}
-            onPageChange={setPage}
-            onPageSizeChange={setPageSize}
-            ariaLabel={t('hooks.pagination')}
-          />
-        </div>
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>{t('deliverySecurity.webhook')}</TableHead>
+              <TableHead>{t('deliverySecurity.sends_to')}</TableHead>
+              <TableHead>{t('deliverySecurity.delivery')}</TableHead>
+              <TableHead>{t('deliverySecurity.on')}</TableHead>
+              <TableHead className="text-right">{t('common.actions')}</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {paged.rows.length === 0 ? (
+              <TableEmptyRow colSpan={5} message={t('deliverySecurity.hooks_none')} />
+            ) : (
+              paged.rows.map((h) => (
+                <TableRow key={h.id}>
+                  <TableCell className="max-w-56 *:wrap-anywhere">
+                    <div className="font-medium">{h.name}</div>
+                    <div className="font-code text-xs text-ink3">{h.id}</div>
+                  </TableCell>
+                  <TableCell className="max-w-44 xl:max-w-56">
+                    <div>{PRESET_NAMES[h.preset] ?? h.preset}</div>
+                    <div className="truncate font-code text-xs text-ink3">{h.url}</div>
+                    <div className="text-xs wrap-anywhere text-ink2">{eventsText(h.filter)}</div>
+                  </TableCell>
+                  <TableCell className="max-w-64 xl:max-w-72">
+                    <DeliveryState
+                      enabled={h.enabled}
+                      failures={failures.get(h.id)}
+                      failed={failed}
+                      test={tests[h.id]}
+                    />
+                  </TableCell>
+                  <TableCell>
+                    <Switch
+                      checked={h.enabled}
+                      disabled={busyHookId === h.id}
+                      onCheckedChange={(checked) => void handleToggleHook(h, checked)}
+                      aria-label={t('deliverySecurity.switch_label', { name: h.name })}
+                    />
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <ActionConfirmation
+                      action="hook"
+                      params={{ name: h.name, id: h.id }}
+                      disabled={busyHookId === h.id}
+                      onConfirm={() => void handleDeleteHook(h)}
+                    >
+                      {(ask) => (
+                        <RowActions
+                          rowLabel={h.name}
+                          inline={[
+                            {
+                              label: t('deliverySecurity.send_test'),
+                              ariaLabel: t('deliverySecurity.test_label', { name: h.name }),
+                              icon: Play,
+                              disabled: busyHookId === h.id,
+                              onClick: () => void handleTestHook(h),
+                            },
+                          ]}
+                          menu={[
+                            {
+                              label: t('user.delete'),
+                              ariaLabel: t('hooks.delete_label', { name: h.name }),
+                              icon: Trash2,
+                              danger: true,
+                              disabled: busyHookId === h.id,
+                              onClick: ask,
+                            },
+                          ]}
+                        />
+                      )}
+                    </ActionConfirmation>
+                  </TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+        <PaginationBar
+          total={hooks.length}
+          page={paged.window.page}
+          pageSize={pageSize}
+          onPageChange={setPage}
+          onPageSizeChange={setPageSize}
+          ariaLabel={t('deliverySecurity.hooks_pagination')}
+        />
+        {failures.size > 0 && (
+          <p className="border-t border-line px-4 py-3 text-sm">
+            <a className="inline-block py-1 text-accent underline phone:py-3" href="#/admin/automation/dlq">
+              {t('deliverySecurity.open_failed')}
+            </a>
+          </p>
+        )}
       </Card>
 
       <HookCreateSheet
         open={hookSheetOpen}
         onOpenChange={setHookSheetOpen}
+        takenIds={hooks.map((hook) => hook.id)}
         csrfToken={csrfToken}
         onSaved={() => void onReload()}
       />

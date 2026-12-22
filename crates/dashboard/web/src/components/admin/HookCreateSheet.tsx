@@ -18,9 +18,11 @@ const PRESETS: Array<[HookPreset, string]> = [
   ['teams', 'Teams'], ['pager_duty', 'PagerDuty'], ['opsgenie', 'Opsgenie'],
 ];
 
-export function HookCreateSheet({ open, onOpenChange, csrfToken, onSaved }: {
+export function HookCreateSheet({ open, onOpenChange, takenIds, csrfToken, onSaved }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Saving under one of these IDs replaces that webhook. */
+  takenIds: string[];
   csrfToken: string;
   onSaved: () => void;
 }) {
@@ -28,10 +30,11 @@ export function HookCreateSheet({ open, onOpenChange, csrfToken, onSaved }: {
   const [form, setForm] = React.useState(INITIAL);
   const [busy, setBusy] = React.useState(false);
   const patch = (p: Partial<typeof INITIAL>) => setForm((prev) => ({ ...prev, ...p }));
-  const field = (id: string, labelKey: string, value: string, onChange: (v: string) => void, props?: React.ComponentProps<typeof Input>) => (
+  const field = (id: string, labelKey: string, value: string, onChange: (v: string) => void, props?: React.ComponentProps<typeof Input>, hintKey?: string) => (
     <div className="space-y-2">
       <label htmlFor={id} className="block text-sm font-medium text-ink">{t(labelKey)}</label>
-      <Input id={id} value={value} onChange={(e) => onChange(e.target.value)} {...props} />
+      <Input id={id} value={value} onChange={(e) => onChange(e.target.value)} aria-describedby={hintKey && `${id}-hint`} {...props} />
+      {hintKey && <p id={`${id}-hint`} className="text-sm text-ink3">{t(hintKey)}</p>}
     </div>
   );
 
@@ -49,12 +52,12 @@ export function HookCreateSheet({ open, onOpenChange, csrfToken, onSaved }: {
         ...(form.secret.trim() ? { secret: form.secret.trim() } : {}),
         filter: { event_types: form.eventFilter.split(',').map((s) => s.trim()).filter(Boolean), min_severity: form.severity, subjects: [] },
       }, csrfToken);
-      toast(t('hooks.toast_saved', { name }), 'success');
+      toast(t('deliverySecurity.hook_saved', { name }), 'success');
       setForm((prev) => ({ ...prev, id: '', name: '', url: '', eventFilter: '', secret: '' }));
       onOpenChange(false);
       onSaved();
     } catch (err) {
-      toast(err instanceof ApiError ? t('common.save_failed_status', { status: err.status }) : t('hooks.toast_save_failed'), 'error');
+      toast(err instanceof ApiError ? t('common.save_failed_status', { status: err.status }) : t('deliverySecurity.hook_save_failed'), 'error');
     } finally {
       setBusy(false);
     }
@@ -64,45 +67,44 @@ export function HookCreateSheet({ open, onOpenChange, csrfToken, onSaved }: {
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" size="master-detail">
         <SheetHeader>
-          <SheetTitle>{t('hooks.add_title')}</SheetTitle>
-          <SheetDescription>{t('hooks.add_desc')}</SheetDescription>
+          <SheetTitle>{t('deliverySecurity.add_hook')}</SheetTitle>
+          <SheetDescription>{t('deliverySecurity.add_hook_desc')}</SheetDescription>
         </SheetHeader>
         <form onSubmit={handleSubmit} className="flex flex-1 flex-col overflow-hidden">
           <SheetBody className="space-y-4">
-            {field('hook-sheet-id', 'hooks.hook_id', form.id, (id) => patch({ id }), { required: true, maxLength: 128, placeholder: 'ops-pagerduty-primary', className: 'font-code' })}
-            {field('hook-sheet-name', 'hooks.display_name', form.name, (name) => patch({ name }), { required: true, maxLength: 128, placeholder: 'Primary Ops Escalation' })}
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-2">
-                <label className="block text-sm font-medium text-ink">{t('hooks.provider_preset')}</label>
-                <Select value={form.preset} onValueChange={(v) => patch({ preset: v as HookPreset })}>
-                  <SelectTrigger aria-label={t('hooks.preset_label')}><SelectValue /></SelectTrigger>
-                  <SelectContent>{PRESETS.map(([v, label]) => <SelectItem key={v} value={v}>{label}</SelectItem>)}</SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-2">
-                <label className="block text-sm font-medium text-ink">{t('hooks.min_severity')}</label>
-                <Select value={form.severity} onValueChange={(v) => patch({ severity: v as HookSeverity })}>
-                  <SelectTrigger aria-label={t('hooks.min_severity_label')}><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    {(['info', 'warning', 'critical'] as const).map((s) => <SelectItem key={s} value={s}>{t(`hooks.severity_${s}`)}</SelectItem>)}
-                  </SelectContent>
-                </Select>
-              </div>
+            {field('hook-sheet-name', 'deliverySecurity.hook_name', form.name, (name) => patch({ name }), { required: true, maxLength: 128, placeholder: 'Ops alerts' })}
+            {field('hook-sheet-id', 'deliverySecurity.hook_id', form.id, (id) => patch({ id }), { required: true, maxLength: 128, placeholder: 'ops-alerts', className: 'font-code' })}
+            {takenIds.includes(form.id.trim()) && (
+              <p role="alert" className="text-sm font-medium text-warn">{t('deliverySecurity.hook_id_taken')}</p>
+            )}
+            <div className="space-y-2">
+              <label id="hook-sheet-preset" className="block text-sm font-medium text-ink">{t('deliverySecurity.receiver')}</label>
+              <Select value={form.preset} onValueChange={(v) => patch({ preset: v as HookPreset })}>
+                <SelectTrigger aria-labelledby="hook-sheet-preset"><SelectValue /></SelectTrigger>
+                <SelectContent>{PRESETS.map(([v, label]) => <SelectItem key={v} value={v}>{label}</SelectItem>)}</SelectContent>
+              </Select>
             </div>
             {field('hook-sheet-url', 'hooks.destination_url', form.url, (url) => patch({ url }), { type: 'url', required: true, maxLength: 2048, placeholder: 'https://hooks.example.com/services/...', className: 'font-code' })}
-            {field('hook-sheet-events', 'hooks.event_filter', form.eventFilter, (eventFilter) => patch({ eventFilter }), { placeholder: 'io.gamja.node.fenced, io.gamja.scrub.mismatch', className: 'font-code' })}
-            <div className="grid grid-cols-2 gap-3">
-              {field('hook-sheet-dedup', 'hooks.dedup_window', form.dedupSecs, (dedupSecs) => patch({ dedupSecs }), { type: 'number', min: 0, max: 86400, className: 'font-code tabular-nums' })}
-              <div className="flex items-end justify-between rounded-lg border border-line px-3 py-2">
-                <span className="text-sm font-medium text-ink">{t('hooks.enabled')}</span>
-                <Switch checked={form.enabled} onCheckedChange={(enabled) => patch({ enabled })} aria-label={t('hooks.enabled_label')} />
-              </div>
+            {field('hook-sheet-secret', 'deliverySecurity.hook_secret', form.secret, (secret) => patch({ secret }), { type: 'password', autoComplete: 'new-password', maxLength: 1024 }, 'deliverySecurity.hook_secret_hint')}
+            <div className="space-y-2">
+              <label id="hook-sheet-severity" className="block text-sm font-medium text-ink">{t('deliverySecurity.sends')}</label>
+              <Select value={form.severity} onValueChange={(v) => patch({ severity: v as HookSeverity })}>
+                <SelectTrigger aria-labelledby="hook-sheet-severity"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {(['info', 'warning', 'critical'] as const).map((s) => <SelectItem key={s} value={s}>{t(`deliverySecurity.sends_${s}`)}</SelectItem>)}
+                </SelectContent>
+              </Select>
             </div>
-            {field('hook-sheet-secret', 'hooks.hmac_secret', form.secret, (secret) => patch({ secret }), { type: 'password', autoComplete: 'new-password', maxLength: 1024, placeholder: t('hooks.secret_placeholder') })}
+            {field('hook-sheet-events', 'deliverySecurity.hook_events', form.eventFilter, (eventFilter) => patch({ eventFilter }), { placeholder: 'io.gamja.node.fenced, io.gamja.scrub.mismatch', className: 'font-code' }, 'deliverySecurity.hook_events_hint')}
+            {field('hook-sheet-dedup', 'deliverySecurity.hook_dedup', form.dedupSecs, (dedupSecs) => patch({ dedupSecs }), { type: 'number', min: 0, max: 86400, className: 'tabular-nums' }, 'deliverySecurity.hook_dedup_hint')}
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-sm font-medium text-ink">{t('deliverySecurity.hook_on')}</span>
+              <Switch checked={form.enabled} onCheckedChange={(enabled) => patch({ enabled })} aria-label={t('deliverySecurity.hook_on')} />
+            </div>
           </SheetBody>
           <SheetFooter>
             <Button type="button" variant="ghost" onClick={() => onOpenChange(false)} disabled={busy}>{t('op.cancel')}</Button>
-            <Button type="submit" variant="primary" loading={busy}>{t('hooks.save_hook')}</Button>
+            <Button type="submit" variant="primary" loading={busy}>{t('deliverySecurity.save_hook')}</Button>
           </SheetFooter>
         </form>
       </SheetContent>

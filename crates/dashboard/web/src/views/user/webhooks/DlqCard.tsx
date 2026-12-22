@@ -52,14 +52,6 @@ export function DlqCard({
         replay: t('webhooks.replay', undefined, locale),
         emptyMessage: t('empty.dlq', undefined, locale),
         paginationAriaLabel: t('webhooks.dlq_pagination', undefined, locale),
-        columns: {
-          entryId: t('webhooks.col_entry_id', undefined, locale),
-          hookId: t('webhooks.col_hook_id', undefined, locale),
-          eventType: t('webhooks.col_event_type', undefined, locale),
-          attempts: t('webhooks.col_attempts', undefined, locale),
-          lastError: t('webhooks.col_last_error', undefined, locale),
-          action: t('common.action', undefined, locale),
-        },
       }}
     />
   );

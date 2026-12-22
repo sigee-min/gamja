@@ -1,12 +1,9 @@
-import { RefreshCw } from 'lucide-react';
 import type {
   NormalizedExternalAuthState,
   OidcDiscoveryTestResp,
   OidcPreset,
 } from '@/components/admin/types';
 import { Button } from '@/components/ui/button';
-import { t } from '@/lib/i18n';
-import { Input } from '@/components/ui/input';
 import {
   Select,
   SelectContent,
@@ -14,18 +11,21 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { Switch } from '@/components/ui/switch';
+import { t } from '@/lib/i18n';
+import { cn } from '@/lib/utils';
+import { FormField } from '@/components/shared/FormField';
+import { ProviderSwitch, TextField } from './ProviderFields';
+
+type OidcSettings = NormalizedExternalAuthState['oidc'];
 
 interface OidcProviderFormProps {
-  oidc: NormalizedExternalAuthState['oidc'];
+  oidc: OidcSettings;
   secretInput: string;
   discoveryResult: OidcDiscoveryTestResp | null;
   discoveryBusy: boolean;
-  saving: boolean;
-  onChange: (updater: (prev: NormalizedExternalAuthState['oidc']) => NormalizedExternalAuthState['oidc']) => void;
+  onChange: (updater: (prev: OidcSettings) => OidcSettings) => void;
   onSecretInputChange: (value: string) => void;
   onTestDiscovery: () => void;
-  onSave: () => void;
 }
 
 export function OidcProviderForm({
@@ -33,30 +33,23 @@ export function OidcProviderForm({
   secretInput,
   discoveryResult,
   discoveryBusy,
-  saving,
   onChange,
   onSecretInputChange,
   onTestDiscovery,
-  onSave,
 }: OidcProviderFormProps) {
+  const patch = (next: Partial<OidcSettings>) => onChange((prev) => ({ ...prev, ...next }));
   return (
-    <div className="space-y-3">
-      <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-bg px-3 py-2">
-        <span className="text-sm font-medium text-ink">{t('security.provider_enabled')}</span>
-        <Switch
-          checked={oidc.enabled}
-          onCheckedChange={(enabled) => onChange((prev) => ({ ...prev, enabled }))}
-          aria-label={t('security.enable_oidc')}
-        />
-      </div>
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <div className="space-y-1">
-          <label className="block text-sm font-medium text-ink3">{t('security.provider_preset')}</label>
-          <Select
-            value={oidc.preset}
-            onValueChange={(v) => onChange((prev) => ({ ...prev, preset: v as OidcPreset }))}
-          >
-            <SelectTrigger aria-label={t('security.oidc_preset_label')}>
+    <>
+      <ProviderSwitch
+        label={t('security.enable_oidc')}
+        hint={t('deliverySecurity.oidc_hint')}
+        checked={oidc.enabled}
+        onChange={(enabled) => patch({ enabled })}
+      />
+      <FormField label={t('deliverySecurity.oidc_preset')}>
+        {(control) => (
+          <Select value={oidc.preset} onValueChange={(v) => patch({ preset: v as OidcPreset })}>
+            <SelectTrigger {...control}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -64,108 +57,81 @@ export function OidcProviderForm({
               <SelectItem value="google">Google</SelectItem>
               <SelectItem value="entra">Entra ID</SelectItem>
               <SelectItem value="keycloak">Keycloak</SelectItem>
-              <SelectItem value="custom">{t('security.preset_custom')}</SelectItem>
+              <SelectItem value="custom">{t('deliverySecurity.oidc_preset_other')}</SelectItem>
             </SelectContent>
           </Select>
-        </div>
+        )}
+      </FormField>
 
-        <div className="space-y-1">
-          <label className="block text-sm font-medium text-ink3">{t('security.client_id')}</label>
-          <Input
-            value={oidc.client_id}
-            onChange={(e) => onChange((prev) => ({ ...prev, client_id: e.target.value }))}
-            placeholder="gamja-console"
-            className="font-code"
-          />
-        </div>
-      </div>
-
-      <div className="space-y-1">
-        <label className="block text-sm font-medium text-ink3">{t('security.issuer_url')}</label>
-        <Input
+      <div className="space-y-2">
+        <TextField
+          label={t('security.issuer_url')}
           type="url"
           value={oidc.issuer_url}
-          onChange={(e) => onChange((prev) => ({ ...prev, issuer_url: e.target.value }))}
+          onChange={(issuer_url) => patch({ issuer_url })}
           placeholder="https://idp.example.com/realms/gamja"
-          className="font-code"
         />
+        <Button size="sm" onClick={onTestDiscovery} loading={discoveryBusy}>
+          {t('deliverySecurity.check_issuer')}
+        </Button>
+        {discoveryResult && (
+          <div
+            role="status"
+            className={cn(
+              'space-y-1 rounded-lg border p-3 text-sm wrap-anywhere',
+              discoveryResult.ok ? 'border-line' : 'border-bad bg-bad-soft',
+            )}
+          >
+            {discoveryResult.ok ? (
+              <>
+                <div className="font-medium">{t('deliverySecurity.issuer_ok')}</div>
+                <div>{t('security.discovery_issuer', { value: discoveryResult.issuer ?? '' })}</div>
+                <div>
+                  {t('deliverySecurity.issuer_keys', { value: discoveryResult.jwks_uri || '-' })}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="font-medium text-bad">{t('deliverySecurity.issuer_bad')}</div>
+                <div>{discoveryResult.error || t('security.unknown_error')}</div>
+              </>
+            )}
+          </div>
+        )}
       </div>
 
-      <div className="space-y-1">
-        <label className="block text-sm font-medium text-ink3">{t('security.client_secret')}</label>
-        <Input
-          type="password"
-          autoComplete="new-password"
-          value={secretInput}
-          onChange={(e) => onSecretInputChange(e.target.value)}
-          placeholder={oidc.client_secret_masked || t('security.client_secret_placeholder')}
-          className="font-code"
-        />
-      </div>
+      <TextField
+        label={t('security.client_id')}
+        value={oidc.client_id}
+        onChange={(client_id) => patch({ client_id })}
+        placeholder="gamja-console"
+      />
+      <TextField
+        label={t('deliverySecurity.client_secret')}
+        type="password"
+        autoComplete="new-password"
+        value={secretInput}
+        onChange={onSecretInputChange}
+        placeholder={oidc.client_secret_masked || t('security.client_secret_placeholder')}
+      />
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <div className="space-y-1">
-          <label className="block text-sm font-medium text-ink3">{t('security.admin_claim')}</label>
-          <Input
+      <div className="space-y-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <TextField
+            label={t('deliverySecurity.admin_claim')}
             value={oidc.admin_claim}
-            onChange={(e) => onChange((prev) => ({ ...prev, admin_claim: e.target.value }))}
+            onChange={(admin_claim) => patch({ admin_claim })}
             placeholder="groups"
-            className="font-code"
           />
-        </div>
-        <div className="space-y-1">
-          <label className="block text-sm font-medium text-ink3">{t('security.admin_claim_value')}</label>
-          <Input
+          <TextField
+            label={t('deliverySecurity.admin_value')}
             value={oidc.admin_value}
-            onChange={(e) => onChange((prev) => ({ ...prev, admin_value: e.target.value }))}
+            onChange={(admin_value) => patch({ admin_value })}
             placeholder="gamja-admins"
-            className="font-code"
           />
         </div>
+        <p className="text-sm text-ink3">{t('deliverySecurity.admin_claim_hint')}</p>
       </div>
-
-      {discoveryResult && (
-        <div
-          className={
-            discoveryResult.ok
-              ? 'rounded-lg border border-ok bg-card p-3 text-sm text-ok'
-              : 'rounded-lg border border-bad bg-bad-soft p-3 text-sm text-bad'
-          }
-        >
-          {discoveryResult.ok ? (
-            <div className="space-y-0.5 break-all font-code">
-              <div>{t('security.discovery_issuer', { value: discoveryResult.issuer ?? '' })}</div>
-              <div>{t('security.discovery_jwks', { value: discoveryResult.jwks_uri || '-' })}</div>
-            </div>
-          ) : (
-            <div>
-              {t('security.discovery_error', {
-                error: discoveryResult.error || t('security.discovery_failed_short'),
-              })}
-            </div>
-          )}
-        </div>
-      )}
-
-      <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={onTestDiscovery}
-          icon={RefreshCw}
-          loading={discoveryBusy}
-        >
-          {t('security.test_discovery')}
-        </Button>
-        <Button
-          variant="primary"
-          size="sm"
-          onClick={onSave}
-          loading={saving}
-        >
-          {t('common.save')}
-        </Button>
-      </div>
-    </div>
+    </>
   );
 }

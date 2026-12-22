@@ -1,6 +1,6 @@
-import { t } from '@/lib/i18n';
 import * as React from 'react';
 import { saveBackupSchedule } from '@/components/admin/adminApi';
+import { spanText } from '@/components/admin/shield/PlainValues';
 import { FormField } from '@/components/shared/FormField';
 import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
@@ -15,9 +15,13 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { ApiError } from '@/lib/api';
+import { number } from '@/lib/format';
+import { t } from '@/lib/i18n';
 
 export interface ScheduleCreateSheetProps {
   open: boolean;
+  /** Saving under one of these IDs replaces that schedule. */
+  takenIds?: string[];
   onOpenChange: (open: boolean) => void;
   csrfToken: string;
   onSaved: () => Promise<void>;
@@ -25,6 +29,7 @@ export interface ScheduleCreateSheetProps {
 
 export function ScheduleCreateSheet({
   open,
+  takenIds = [],
   onOpenChange,
   csrfToken,
   onSaved,
@@ -36,6 +41,9 @@ export function ScheduleCreateSheet({
   const [schedKeepLast, setSchedKeepLast] = React.useState('24');
   const [schedMaxAgeSecs, setSchedMaxAgeSecs] = React.useState('604800');
   const [busy, setBusy] = React.useState(false);
+  const intervalSecs = Math.max(60, Number(schedIntervalSecs) || 3600);
+  const keepLast = Math.max(1, Number(schedKeepLast) || 24);
+  const maxAgeSecs = Math.max(60, Number(schedMaxAgeSecs) || 604800);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -46,14 +54,14 @@ export function ScheduleCreateSheet({
         {
           schedule_id: schedId.trim(),
           dataset: schedDataset.trim(),
-          interval_secs: Math.max(60, Number(schedIntervalSecs) || 3600),
-          keep_last: Math.max(1, Number(schedKeepLast) || 24),
-          max_age_secs: Math.max(60, Number(schedMaxAgeSecs) || 604800),
+          interval_secs: intervalSecs,
+          keep_last: keepLast,
+          max_age_secs: maxAgeSecs,
           enabled: true,
         },
         csrfToken,
       );
-      toast(t('schedules.toast_saved', { id: schedId.trim() }), 'success');
+      toast(t('deliverySecurity.schedule_saved', { id: schedId.trim() }), 'success');
       onOpenChange(false);
       setSchedId('');
       setSchedDataset('');
@@ -62,7 +70,7 @@ export function ScheduleCreateSheet({
       toast(
         err instanceof ApiError
           ? t('common.save_failed_status', { status: err.status })
-          : t('schedules.toast_save_failed'),
+          : t('deliverySecurity.schedule_save_failed'),
         'error',
       );
     } finally {
@@ -74,8 +82,8 @@ export function ScheduleCreateSheet({
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" size="master-detail">
         <SheetHeader>
-          <SheetTitle>{t('schedules.add_title')}</SheetTitle>
-          <SheetDescription>{t('schedules.add_desc')}</SheetDescription>
+          <SheetTitle>{t('deliverySecurity.add_schedule')}</SheetTitle>
+          <SheetDescription>{t('deliverySecurity.add_schedule_desc')}</SheetDescription>
         </SheetHeader>
         <form onSubmit={handleSubmit} className="flex flex-1 flex-col overflow-hidden">
           <SheetBody className="space-y-4">
@@ -91,6 +99,11 @@ export function ScheduleCreateSheet({
                 />
               )}
             </FormField>
+            {takenIds.includes(schedId.trim()) && (
+              <p role="alert" className="text-sm font-medium text-warn">
+                {t('deliverySecurity.schedule_id_taken')}
+              </p>
+            )}
             <FormField label={t('schedules.dataset')}>
               {({ id }) => (
                 <Input
@@ -103,8 +116,7 @@ export function ScheduleCreateSheet({
                 />
               )}
             </FormField>
-            <div className="grid grid-cols-3 gap-3">
-              <FormField label={t('schedules.interval_s')}>
+              <FormField label={t('deliverySecurity.interval_secs')}>
                 {({ id }) => (
                   <Input
                     id={id}
@@ -112,11 +124,11 @@ export function ScheduleCreateSheet({
                     min={60}
                     value={schedIntervalSecs}
                     onChange={(e) => setSchedIntervalSecs(e.target.value)}
-                    className="font-code tabular-nums"
+                    className="tabular-nums"
                   />
                 )}
               </FormField>
-              <FormField label={t('schedules.keep_last')}>
+              <FormField label={t('deliverySecurity.keep_last')}>
                 {({ id }) => (
                   <Input
                     id={id}
@@ -124,11 +136,11 @@ export function ScheduleCreateSheet({
                     min={1}
                     value={schedKeepLast}
                     onChange={(e) => setSchedKeepLast(e.target.value)}
-                    className="font-code tabular-nums"
+                    className="tabular-nums"
                   />
                 )}
               </FormField>
-              <FormField label={t('schedules.max_age_s')}>
+              <FormField label={t('deliverySecurity.max_age_secs')}>
                 {({ id }) => (
                   <Input
                     id={id}
@@ -136,18 +148,25 @@ export function ScheduleCreateSheet({
                     min={60}
                     value={schedMaxAgeSecs}
                     onChange={(e) => setSchedMaxAgeSecs(e.target.value)}
-                    className="font-code tabular-nums"
+                    className="tabular-nums"
                   />
                 )}
               </FormField>
-            </div>
+            <p className="rounded-lg bg-sunk px-3 py-2 text-sm wrap-anywhere">
+              {t('deliverySecurity.schedule_effect', {
+                dataset: schedDataset.trim() || t('deliverySecurity.schedule_effect_dataset'),
+                interval: spanText(intervalSecs),
+                keep: number(keepLast),
+                max: spanText(maxAgeSecs),
+              })}
+            </p>
           </SheetBody>
           <SheetFooter>
             <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
               {t('op.cancel')}
             </Button>
             <Button type="submit" variant="primary" loading={busy}>
-              {t('schedules.save')}
+              {t('deliverySecurity.save_schedule')}
             </Button>
           </SheetFooter>
         </form>

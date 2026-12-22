@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button';
 import { t } from '@/lib/i18n';
 import { QuarantinedPrincipalsCard } from './shield/QuarantinedPrincipalsCard';
 import { ShieldPolicyCard } from './shield/ShieldPolicyCard';
-import { ShieldSummaryCards } from './shield/ShieldSummaryCards';
+import { ShieldStatusCard } from './shield/ShieldStatusCard';
 import {
   buildShieldLocalAcknowledgement,
   type GuardedShieldAction,
@@ -69,7 +69,7 @@ export function ShieldSection({ csrfToken, signal }: ShieldSectionProps) {
 
   if (!status) {
     return statusError ? (
-      <ErrorState error={statusError} subject={t('shield.title')}
+      <ErrorState error={statusError} subject={t('nav.shield')}
         onRetry={() => void refreshStatus()} retrying={refreshingStatus} />
     ) : <SkeletonLines lines={5} />;
   }
@@ -79,7 +79,7 @@ export function ShieldSection({ csrfToken, signal }: ShieldSectionProps) {
       {statusError && (
         <StaleNotice
           error={statusError}
-          subject={t('shield.title')}
+          subject={t('nav.shield')}
           updatedAt={statusUpdatedAt}
           onRetry={unreconciledTargets.length === 0 ? () => void refreshStatus() : undefined}
           retrying={refreshingStatus}
@@ -104,24 +104,34 @@ export function ShieldSection({ csrfToken, signal }: ShieldSectionProps) {
           </Button>
         </div>
       )}
-      <ShieldSummaryCards
-        alertsTotal={status.suspected_alerts_total}
-        activeLocksCount={status.active_worm_locks.length}
-        quarantinedCount={status.quarantined_principals.length}
+      <ShieldStatusCard status={status} />
+
+      <QuarantinedPrincipalsCard
+        principals={status.quarantined_principals}
+        onRequestRelease={(principal) => requestAction({ kind: 'release_quarantine', principal })}
+      />
+
+      <WormLocksTableCard
+        locks={status.active_worm_locks}
+        onRequestRestore={(lock) => requestAction({ kind: 'restore_worm', lock })}
       />
 
       {policyConflict && (
-        <div role="alert" className="space-y-2 text-sm text-warn">
-          <p>{t('shield.conflict')}</p>
+        <div
+          role="alert"
+          className="space-y-2 rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn"
+        >
+          <p>{t('deliverySecurity.rules_conflict')}</p>
           <Button disabled={refreshingStatus || savingPolicy} onClick={() => void refreshStatus(true)}>
-            {t('shield.discard')}
+            {t('deliverySecurity.rules_discard')}
           </Button>
         </div>
       )}
       {policyDraft && (
-        <fieldset disabled={!canEditPolicy}>
+        <fieldset className="min-w-0" disabled={!canEditPolicy}>
           <ShieldPolicyCard
             policyDraft={policyDraft}
+            enabledNow={status.policy.enabled}
             exemptPrincipalsText={exemptPrincipalsText}
             exemptBucketsText={exemptBucketsText}
             savingPolicy={savingPolicy}
@@ -132,18 +142,6 @@ export function ShieldSection({ csrfToken, signal }: ShieldSectionProps) {
           />
         </fieldset>
       )}
-
-      <WormLocksTableCard
-        locks={status.active_worm_locks}
-        onRequestRestore={(lock) => requestAction({ kind: 'restore_worm', lock })}
-      />
-
-      <QuarantinedPrincipalsCard
-        principals={status.quarantined_principals}
-        onRequestRelease={(principal) =>
-          requestAction({ kind: 'release_quarantine', principal })
-        }
-      />
 
       {pending && (
         <GuardedAdminDialog

@@ -1,7 +1,5 @@
 import * as React from 'react';
-import { RotateCcw } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -12,77 +10,105 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { utcTimestamp } from '@/lib/format';
+import { number, utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { WormLockRecord } from '@/lib/types';
+import { leftText } from './PlainValues';
 
 export interface WormLocksTableCardProps {
   locks: readonly WormLockRecord[];
   onRequestRestore: (lock: WormLockRecord) => void;
 }
 
+/** Schedules seal their snapshots with the same lock; those are routine, not incidents. */
+const isScheduled = (lock: WormLockRecord) => lock.sealed_by === 'gamja-snapshot-scheduler';
+
 export function WormLocksTableCard({ locks, onRequestRestore }: WormLocksTableCardProps) {
+  const idPrefix = React.useId();
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(5);
-  const paged = paginateSlice(locks, page, pageSize);
+  const sorted = [...locks].sort(
+    (a, b) =>
+      Number(isScheduled(a)) - Number(isScheduled(b)) || b.sealed_at_ms - a.sealed_at_ms,
+  );
+  const paged = paginateSlice(sorted, page, pageSize);
+  const any = locks.length > 0;
+  const scheduled = locks.filter(isScheduled).length;
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>{t('shield.worm_title')}</CardTitle>
+    <Card className="overflow-hidden">
+      <CardHeader className={any ? undefined : 'border-b-0'}>
+        <div>
+          <CardTitle>
+            {t(`deliverySecurity.${any ? 'locks_title' : 'locks_none_title'}`, {
+              attack: number(locks.length - scheduled),
+              scheduled: number(scheduled),
+            })}
+          </CardTitle>
+          {any && (
+            <p className="max-w-2xl text-pretty text-sm text-ink2">{t('deliverySecurity.locks_desc')}</p>
+          )}
+        </div>
       </CardHeader>
-      <div className="overflow-hidden">
+      {any && (
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>{t('shield.col_lock_id')}</TableHead>
-              <TableHead>{t('shield.col_scope')}</TableHead>
-              <TableHead>{t('shield.col_snapshot_gen')}</TableHead>
-              <TableHead>{t('shield.col_principal')}</TableHead>
-              <TableHead>{t('shield.col_retain_until')}</TableHead>
+              <TableHead>{t('deliverySecurity.locked_data')}</TableHead>
+              <TableHead>{t('deliverySecurity.locked_by')}</TableHead>
+              <TableHead>{t('deliverySecurity.snapshot')}</TableHead>
+              <TableHead>{t('deliverySecurity.locked_until')}</TableHead>
               <TableHead className="text-right">{t('common.action')}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
-            {paged.rows.length === 0 ? (
-              <TableEmptyRow colSpan={6} message={t('shield.worm_empty')} />
-            ) : (
-              paged.rows.map((lock) => (
-                <TableRow key={lock.lock_id}>
-                  <TableCell className="font-code font-medium">{lock.lock_id}</TableCell>
-                  <TableCell className="font-code text-sm">{lock.scope}</TableCell>
-                  <TableCell className="font-code text-sm">
-                    {t('shield.snapshot_gen', { snapshot: lock.snapshot_id, gen: lock.base_generation })}
-                  </TableCell>
-                  <TableCell className="font-code text-sm">{lock.principal_id}</TableCell>
-                  <TableCell className="tabular-nums text-sm">
-                    {utcTimestamp(lock.retain_until_ms)}
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => onRequestRestore(lock)}
-                      icon={RotateCcw}
-                    >
-                      {t('shield.restore')}
-                    </Button>
-                  </TableCell>
-                </TableRow>
-              ))
-            )}
+            {paged.rows.map((lock, index) => (
+              // Each shard numbers its own locks, so an ID can repeat in another scope.
+              <TableRow key={`${lock.scope}/${lock.lock_id}`}>
+                <TableCell id={`${idPrefix}${index}`} className="font-code *:wrap-anywhere">
+                  <div className="font-medium">{lock.scope}</div>
+                  <div className="text-xs text-ink3">{lock.lock_id}</div>
+                </TableCell>
+                <TableCell className="*:wrap-anywhere">
+                  {isScheduled(lock) ? (
+                    t('deliverySecurity.locked_by_schedule')
+                  ) : (
+                    <>
+                      <div>{t('deliverySecurity.locked_by_attack')}</div>
+                      <div className="font-code text-xs text-ink2">{lock.principal_id}</div>
+                    </>
+                  )}
+                </TableCell>
+                <TableCell className="*:wrap-anywhere">
+                  <div className="tabular-nums">{utcTimestamp(lock.sealed_at_ms)}</div>
+                  <div className="font-code text-xs text-ink3">{lock.snapshot_id}</div>
+                </TableCell>
+                <TableCell>
+                  <div className="tabular-nums">{utcTimestamp(lock.retain_until_ms)}</div>
+                  <div className="text-xs text-ink3">{leftText(lock.retain_until_ms)}</div>
+                </TableCell>
+                <TableCell className="text-right">
+                  <Button
+                    size="sm"
+                    aria-describedby={`${idPrefix}${index}`}
+                    onClick={() => onRequestRestore(lock)}
+                  >
+                    {t('shield.restore')}
+                  </Button>
+                </TableCell>
+              </TableRow>
+            ))}
           </TableBody>
         </Table>
-        <PaginationBar
-          total={locks.length}
-          page={paged.window.page}
-          pageSize={pageSize}
-          onPageChange={setPage}
-          onPageSizeChange={setPageSize}
-          ariaLabel={t('shield.worm_pagination')}
-        />
-      </div>
+      )}
+      <PaginationBar
+        total={locks.length}
+        page={paged.window.page}
+        pageSize={pageSize}
+        onPageChange={setPage}
+        onPageSizeChange={setPageSize}
+        ariaLabel={t('deliverySecurity.locks_pagination')}
+      />
     </Card>
   );
 }

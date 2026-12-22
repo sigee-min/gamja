@@ -1,4 +1,5 @@
 import { ShieldSection } from '@/components/admin/ShieldSection';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import { ResourceView } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -56,20 +57,32 @@ function ExternalAuthEditor({ csrfToken }: { csrfToken: string }) {
       {({ settings, issuers }) => (
         <div className="space-y-4">
           <fieldset className="min-w-0" disabled={!ready}>
-            <SsoProvidersCard state={settings} onEdit={edit} />
+            <SsoProvidersCard state={settings} onEdit={edit} refresh={refresh} />
           </fieldset>
-          <Card>
+          <Card className="overflow-hidden">
             <CardHeader>
-              <CardTitle>{t('security.workload_issuers')}</CardTitle>
-              {refresh}
+              <div>
+                <CardTitle>{t('deliverySecurity.issuers_title')}</CardTitle>
+                <p className="text-sm text-ink2">{t('deliverySecurity.issuers_desc')}</p>
+              </div>
             </CardHeader>
-            {issuers.length === 0 && <p className="px-4 pb-3 text-sm">{t('security.no_issuers')}</p>}
+            {issuers.length === 0 && <p className="p-4 text-sm">{t('security.no_issuers')}</p>}
             <ul className="divide-y divide-line">
               {issuers.map(issuer => (
-                <li key={issuer.name} className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
-                  <span>{issuer.name}</span>
-                  <span className="break-all font-code text-sm">{issuer.issuer_url}</span>
-                  <span>{issuer.enabled ? t('security.enabled') : t('security.disabled')}</span>
+                <li key={issuer.name} className="flex items-start justify-between gap-4 px-4 py-3 text-sm">
+                  <div className="min-w-0 wrap-anywhere">
+                    <div className="font-medium">{issuer.name}</div>
+                    <div className="font-code text-xs text-ink3">{issuer.issuer_url}</div>
+                    {!!issuer.audiences?.length && (
+                      <div className="text-xs text-ink2">
+                        {t('deliverySecurity.issuer_audiences', { list: issuer.audiences.join(', ') })}
+                      </div>
+                    )}
+                  </div>
+                  <StatusLabel
+                    state={issuer.enabled ? 'ok' : 'disabled'}
+                    label={t(`deliverySecurity.${issuer.enabled ? 'on' : 'off'}`)}
+                  />
                 </li>
               ))}
             </ul>
@@ -81,51 +94,46 @@ function ExternalAuthEditor({ csrfToken }: { csrfToken: string }) {
                   <SheetTitle>{t(`security.${draft.section}_title`)}</SheetTitle>
                   <SheetDescription>{t('security.provider_sheet_description')}</SheetDescription>
                 </SheetHeader>
-                <SheetBody>
-                  <div className="mb-3 space-y-2">
-                    {refresh}
-                    {resource.refreshing && <p role="status">{t('state.loading')}</p>}
-                    {resource.error && <p role="alert">{resource.error.message}</p>}
-                    {conflict && ready && (
-                      <div className="space-y-2 rounded-lg bg-warn-soft p-3 text-sm text-warn">
-                        <p role="alert">{t('security.settings_conflict')}</p>
-                        <details>
-                          <summary>{t('security.current_settings')}</summary>
-                          <pre className="max-h-48 overflow-auto text-sm">
-                            {JSON.stringify(settings[draft.section], null, 2)}
-                          </pre>
-                        </details>
-                        <div className="flex gap-2">
-                          <Button size="sm" onClick={() => reconcile(false)}>{t('security.use_current')}</Button>
-                          <Button size="sm" variant="secondary" onClick={() => reconcile(true)}>
-                            {t('security.keep_draft')}
-                          </Button>
-                        </div>
+                <SheetBody className="space-y-4">
+                  {refresh}
+                  {resource.refreshing && <p role="status">{t('state.loading')}</p>}
+                  {resource.error && <p role="alert">{resource.error.message}</p>}
+                  {conflict && ready && (
+                    <div className="space-y-2 rounded-lg border border-warn bg-warn-soft p-3 text-sm">
+                      <p role="alert" className="text-warn">{t('security.settings_conflict')}</p>
+                      <details>
+                        <summary>{t('security.current_settings')}</summary>
+                        <pre className="max-h-48 overflow-auto text-sm">
+                          {JSON.stringify(settings[draft.section], null, 2)}
+                        </pre>
+                      </details>
+                      <div className="flex flex-wrap gap-2">
+                        <Button size="sm" onClick={() => reconcile(false)}>{t('security.use_current')}</Button>
+                        <Button size="sm" onClick={() => reconcile(true)}>{t('security.keep_draft')}</Button>
                       </div>
-                    )}
-                  </div>
-                  <fieldset className="min-w-0" disabled={draft.section !== 'scim' && !editable}>
+                    </div>
+                  )}
+                  <fieldset
+                    className="min-w-0 space-y-4"
+                    disabled={draft.section !== 'scim' && !editable}
+                  >
                     {draft.section === 'oidc' && (
                       <OidcProviderForm
                         oidc={draft.settings.oidc}
                         secretInput={oidcSecretInput}
                         discoveryResult={discoveryResult}
                         discoveryBusy={discoveryBusy}
-                        saving={saving}
                         onChange={update => change('oidc', update)}
                         onSecretInputChange={setOidcSecretInput}
                         onTestDiscovery={handleTestDiscovery}
-                        onSave={() => void save()}
                       />
                     )}
                     {draft.section === 'saml' && (
                       <SamlProviderForm
                         saml={draft.settings.saml}
                         copiedKey={copiedKey}
-                        saving={saving}
                         onChange={update => change('saml', update)}
                         onCopy={(key, value) => void copy(value, { key })}
-                        onSave={() => void save()}
                       />
                     )}
                     {draft.section === 'scim' && (
@@ -134,15 +142,24 @@ function ExternalAuthEditor({ csrfToken }: { csrfToken: string }) {
                         rotatedToken={rotatedToken}
                         rotateBusy={rotateBusy}
                         copiedKey={copiedKey}
-                        saving={saving}
                         editable={editable}
                         onChange={update => change('scim', update)}
                         onCopy={(key, value) => void copy(value, { key })}
                         onRotate={() => void handleRotateScim()}
-                        onSave={() => void save()}
                       />
                     )}
                   </fieldset>
+                  {/* Not in a footer: a notification would cover it there. */}
+                  <div className="flex justify-end">
+                    <Button
+                      variant="primary"
+                      onClick={() => void save()}
+                      disabled={!editable}
+                      loading={saving}
+                    >
+                      {t('common.save')}
+                    </Button>
+                  </div>
                 </SheetBody>
               </SheetContent>
             </Sheet>

@@ -56,14 +56,15 @@ function HooksPage({ snapshot, csrfToken }: AdminViewsSharedProps) {
   const hooks = useResource(async (options) => (await getHooks(options)).hooks ?? [], [], {
     pollKey: refreshKey,
   });
+  const failed = useResource((options) => getHookDlq(options), [], { pollKey: refreshKey });
   const events = useResource(
     async (options) => (await getOutboxEvents({ since_seq: 0, limit: 100 }, options)).events ?? [],
     [],
     { pollKey: refreshKey, reconcile: mergeOutboxEvents },
   );
   const reload = React.useCallback(async () => {
-    await Promise.all([hooks.reload(), events.reload()]);
-  }, [hooks.reload, events.reload]);
+    await Promise.all([hooks.reload(), failed.reload(), events.reload()]);
+  }, [hooks.reload, failed.reload, events.reload]);
 
   const setHooks = React.useCallback<React.Dispatch<React.SetStateAction<HookConfig[]>>>(
     (action) =>
@@ -95,9 +96,15 @@ function HooksPage({ snapshot, csrfToken }: AdminViewsSharedProps) {
 
   return (
     <div className="space-y-4">
-      <ResourceView resource={hooks} subject={t('automation.subject_hooks')}>
+      <ResourceView resource={hooks} subject={t('nav.hooks')}>
         {(data) => (
-          <HooksCard hooks={data} csrfToken={csrfToken} onHooksChange={setHooks} onReload={reload} />
+          <HooksCard
+            hooks={data}
+            failed={failed}
+            csrfToken={csrfToken}
+            onHooksChange={setHooks}
+            onReload={reload}
+          />
         )}
       </ResourceView>
       {streaming && streamDown && (
@@ -108,7 +115,7 @@ function HooksPage({ snapshot, csrfToken }: AdminViewsSharedProps) {
           {t('state.stream_disconnected')}
         </div>
       )}
-      <ResourceView resource={events} subject={t('automation.subject_outbox')}>
+      <ResourceView resource={events} subject={t('deliverySecurity.events_title')}>
         {(data) => (
           <OutboxStreamCard
             events={data}
@@ -127,15 +134,26 @@ function FailedDeliveriesPage({ snapshot, csrfToken }: AdminViewsSharedProps) {
     key: cursor ?? '',
     pollKey: snapshot.captured_at_ms,
   });
+  // Only names the webhooks; without it the rows show their IDs.
+  const hooks = useResource(async (options) => (await getHooks(options)).hooks ?? [], [], {
+    pollKey: snapshot.captured_at_ms,
+  });
+  const partial = !!cursor || !!dlq.data?.next_cursor;
   return (
     <div className="space-y-4">
       <Pager page={cursor} next={dlq.data?.next_cursor ?? undefined} go={setCursor} />
-      <ResourceView resource={dlq} subject={t('automation.subject_dlq')}>
+      <ResourceView resource={dlq} subject={t('nav.dlq')}>
         {() => null}
       </ResourceView>
       {/* Stays mounted while a page loads: it owns the replay-in-progress guard. */}
       <div hidden={dlq.data === undefined}>
-        <DlqTab dlq={dlq.data?.entries ?? []} csrfToken={csrfToken} onReload={dlq.reload} />
+        <DlqTab
+          dlq={dlq.data?.entries ?? []}
+          hooks={hooks.data}
+          partial={partial}
+          csrfToken={csrfToken}
+          onReload={dlq.reload}
+        />
       </div>
     </div>
   );
@@ -144,13 +162,6 @@ function FailedDeliveriesPage({ snapshot, csrfToken }: AdminViewsSharedProps) {
 function SnapshotsPage({ snapshot, csrfToken }: AdminViewsSharedProps) {
   const schedules = useResource(loadBackupSchedules, [], { pollKey: snapshot.captured_at_ms });
   return (
-    <div className="space-y-4">
-      <SnapshotsDrTab
-        schedules={schedules}
-        oldestPinTtlSecs={snapshot.agents[0]?.snapshot_pin_ttl_secs ?? null}
-        csrfToken={csrfToken}
-        onReload={schedules.reload}
-      />
-    </div>
+    <SnapshotsDrTab schedules={schedules} csrfToken={csrfToken} onReload={schedules.reload} />
   );
 }

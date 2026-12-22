@@ -1273,23 +1273,23 @@ describe('ShieldSection & shieldTypes helpers', () => {
 
     // A failed initial read cannot produce an editable or writable policy.
     const retry = await screen.findByRole('button', { name: t('state.try_again') });
-    expect(screen.queryByLabelText('Min Burst Ops')).not.toBeInTheDocument();
-    expect(screen.queryByRole('switch', { name: 'Auto Quarantine Principal' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Save Shield Policy' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Writes in the window')).not.toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: 'Block the account automatically' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save rules' })).not.toBeInTheDocument();
     expect(api.updateShieldPolicy).not.toHaveBeenCalled();
 
     await user.click(retry);
-    const minOpsInput = await screen.findByLabelText('Min Burst Ops');
+    const minOpsInput = await screen.findByLabelText('Writes in the window');
     expect(minOpsInput).toHaveValue(32);
     expect(api.getShieldStatus).toHaveBeenCalledTimes(2);
 
     fireEvent.change(minOpsInput, { target: { value: '64' } });
-    await user.click(screen.getByRole('switch', { name: 'Auto Quarantine Principal' }));
+    await user.click(screen.getByRole('switch', { name: 'Block the account automatically' }));
 
-    await user.click(screen.getByRole('button', { name: 'Save Shield Policy' }));
-    expect(await screen.findByText('Save failed (500)')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save rules' }));
+    expect(await screen.findByText('The rules were not saved (500)')).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: 'Save Shield Policy' }));
+    await user.click(screen.getByRole('button', { name: 'Save rules' }));
     await waitFor(() =>
       expect(api.updateShieldPolicy).toHaveBeenLastCalledWith(
         {
@@ -1303,7 +1303,7 @@ describe('ShieldSection & shieldTypes helpers', () => {
         { signal: expect.any(AbortSignal) },
       ),
     );
-    expect(await screen.findByText('Saved Ransomware Shield policy')).toBeInTheDocument();
+    expect(await screen.findByText('Saved the ransomware protection rules')).toBeInTheDocument();
   });
 
   it('cancelling GuardedAdminDialog closes dialog without invoking restoreShieldWorm', async () => {

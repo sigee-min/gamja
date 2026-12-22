@@ -320,21 +320,21 @@ describe('load error helpers', () => {
 describe('admin panels keep a failed load apart from an empty result', () => {
   // page, endpoint, subject, empty message, empty reply, reply with one row, text of that row
   const panels = [
-    ['automation', 'hooks', 'automation.subject_hooks', 'empty.hooks', { hooks: [] },
+    ['automation', 'hooks', 'nav.hooks', 'deliverySecurity.hooks_none', { hooks: [] },
       { hooks: [{ id: 'h1', name: 'Ops Slack', enabled: true }] }, 'Ops Slack'],
-    ['automation', 'events/outbox', 'automation.subject_outbox', 'empty.outbox', { events: [] },
+    ['automation', 'events/outbox', 'deliverySecurity.events_title', 'deliverySecurity.events_none', { events: [] },
       { events: [{ seq: 7 }] }, '#7'],
-    ['automation/dlq', 'hooks/dlq', 'automation.subject_dlq', 'empty.dlq', { entries: [] },
+    ['automation/dlq', 'hooks/dlq', 'nav.dlq', 'deliverySecurity.failed_none', { entries: [] },
       { entries: [{ entry_id: 'dlq-1', attempts: 0 }] }, 'dlq-1'],
-    ['automation/dr', 'ops/backups/schedules', 'automation.subject_schedules',
-      'empty.backup_schedules', { schedules: [] }, { schedules: [{ schedule_id: 'hourly' }] }, 'hourly'],
+    ['automation/dr', 'ops/backups/schedules', 'nav.snapshots',
+      'deliverySecurity.schedules_none', { schedules: [] }, { schedules: [{ schedule_id: 'hourly' }] }, 'hourly'],
     ['data/storage', 'snapshot', 'data.subject_node_spaces', 'empty.spaces', { volume: {}, storage_usage: [] },
       { volume: {}, storage_usage: [{ kind: 'bucket', id: 'b', name: 'logs' }] }, 'logs'],
     ['data/storage', 'ops/quotas', 'data.subject_quotas', 'empty.quotas', { quotas: [] },
       { quotas: [{ tenant_id: 'acme', soft_bytes: 0, hard_bytes: 0, max_iops: 0 }] }, '0 B / 0 B'],
     ['data/storage', 'ops/ilm', 'data.subject_ilm', 'empty.ilm', { policies: [] },
       { policies: [{ policy_id: 'expire-logs' }] }, 'expire-logs'],
-    ['security/audit', 'admin/audit', 'audit.subject', 'empty.audit', { entries: [] },
+    ['security/audit', 'admin/audit', 'nav.audit', 'deliverySecurity.audit_none', { entries: [] },
       { entries: [{ seq: 9 }] }, '#9'],
   ] as const;
 
