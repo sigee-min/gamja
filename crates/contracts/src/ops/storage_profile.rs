@@ -23,48 +23,12 @@ pub const MAX_PROFILE_REQUIRED_TAGS: usize = 32;
 /// Minimum required free capacity probe (64 KiB stripe alignment) when checking eligibility.
 pub const MIN_PROFILE_PROBE_BYTES: u64 = 64 * 1024;
 
-/// Target tier role for a [`StorageProfile`] (mirrors `placement::TierRole` without upward deps).
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum StorageTier {
-    Hot,
-    #[default]
-    Hybrid,
-    Cold,
-}
-
-impl StorageTier {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Hot => "hot",
-            Self::Hybrid => "hybrid",
-            Self::Cold => "cold",
-        }
-    }
-
-    pub fn parse_str(value: &str) -> Result<Self> {
-        if value.eq_ignore_ascii_case("hot") {
-            Ok(Self::Hot)
-        } else if value.eq_ignore_ascii_case("hybrid") {
-            Ok(Self::Hybrid)
-        } else if value.eq_ignore_ascii_case("cold") {
-            Ok(Self::Cold)
-        } else {
-            Err(Error::InvalidArgument(
-                format!("unknown storage tier `{value}` (expected hot, hybrid, or cold)").into(),
-            ))
-        }
-    }
-}
-
-impl std::str::FromStr for StorageTier {
-    type Err = Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        Self::parse_str(s)
+crate::controller::placement_enum! {
+    /// Target tier role for a [`StorageProfile`] (mirrors `placement::TierRole` without upward deps).
+    pub enum StorageTier(std::convert::identity, "unknown storage tier", "`") {
+        Hot => "hot",
+        #[default] Hybrid => "hybrid",
+        Cold => "cold",
     }
 }
 
