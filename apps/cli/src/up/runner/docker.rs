@@ -19,7 +19,7 @@ use pki::cert_pem_sha256_pin;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -111,7 +111,11 @@ impl DockerComposeRunner {
         Ok(self.pinned_target.get().cloned().unwrap_or(target))
     }
 
-    fn run_docker(&self, args: &[String], ctx: Option<&ComposeContext>) -> Result<Output> {
+    fn run_docker(
+        &self,
+        args: &[impl AsRef<OsStr>],
+        ctx: Option<&ComposeContext>,
+    ) -> Result<Output> {
         let target = self.resolve_target()?;
         let mut cmd = self.docker_command();
         sanitize_docker_env(&mut cmd);
@@ -139,6 +143,28 @@ impl DockerComposeRunner {
         }
         cmd.args(args);
         self.spawn_docker(cmd)
+    }
+
+    fn list_project_output(
+        &self,
+        cmd: [&str; 2],
+        project: &str,
+        fields: &str,
+        kind: &str,
+    ) -> Result<Vec<u8>> {
+        let filter = format!("label=com.docker.compose.project={project}");
+        let format = format!("{fields}\t{{{{.Label \"{BOOTSTRAP_OWNER_LABEL}\"}}}}");
+        let out = self.run_docker(
+            &[cmd[0], cmd[1], "--filter", &filter, "--format", &format],
+            None,
+        )?;
+        if !out.status.success() {
+            return Err(Error::backend_message(format!(
+                "failed to inspect Docker {kind}: {}",
+                summarize_failure(&out)
+            )));
+        }
+        Ok(out.stdout)
     }
 
     pub(crate) fn base_compose_args(ctx: &ComposeContext, extra_profiles: &[&str]) -> Vec<String> {
@@ -200,7 +226,7 @@ pub(crate) fn lock_project_file(directory: &Path, daemon: &str, project: &str) -
 
 impl ComposeRunner for DockerComposeRunner {
     fn lock_project(&self, project: &str) -> Result<File> {
-        let out = self.run_docker(&["info".into(), "--format".into(), "{{.ID}}".into()], None)?;
+        let out = self.run_docker(&["info", "--format", "{{.ID}}"], None)?;
         let id = String::from_utf8_lossy(&out.stdout);
         let id = id.trim();
         if !out.status.success() || id.is_empty() {
@@ -275,53 +301,15 @@ impl ComposeRunner for DockerComposeRunner {
     }
 
     fn list_project_volumes(&self, project: &str) -> Result<Vec<ProjectVolume>> {
-        let format = format!(
-            "{{{{.Label \"com.docker.compose.volume\"}}}}\t{{{{.Name}}}}\t{{{{.Label \"{BOOTSTRAP_OWNER_LABEL}\"}}}}"
-        );
-        let out = self.run_docker(
-            &[
-                "volume".to_owned(),
-                "ls".to_owned(),
-                "--filter".to_owned(),
-                format!("label=com.docker.compose.project={project}"),
-                "--format".to_owned(),
-                format,
-            ],
-            None,
-        )?;
-        if !out.status.success() {
-            return Err(Error::backend_message(format!(
-                "failed to inspect Docker volumes: {}",
-                summarize_failure(&out)
-            )));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        Ok(parse_volume_ls_output(&stdout))
+        let fields = "{{.Label \"com.docker.compose.volume\"}}\t{{.Name}}";
+        let out = self.list_project_output(["volume", "ls"], project, fields, "volumes")?;
+        Ok(parse_volume_ls_output(&String::from_utf8_lossy(&out)))
     }
 
     fn list_project_containers(&self, project: &str) -> Result<Vec<ProjectContainer>> {
-        let format = format!(
-            "{{{{.Names}}}}\t{{{{.Label \"com.docker.compose.service\"}}}}\t{{{{.Label \"{BOOTSTRAP_OWNER_LABEL}\"}}}}"
-        );
-        let out = self.run_docker(
-            &[
-                "ps".to_owned(),
-                "-a".to_owned(),
-                "--filter".to_owned(),
-                format!("label=com.docker.compose.project={project}"),
-                "--format".to_owned(),
-                format,
-            ],
-            None,
-        )?;
-        if !out.status.success() {
-            return Err(Error::backend_message(format!(
-                "failed to inspect Docker containers: {}",
-                summarize_failure(&out)
-            )));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        Ok(parse_container_ls_output(&stdout))
+        let fields = "{{.Names}}\t{{.Label \"com.docker.compose.service\"}}";
+        let out = self.list_project_output(["ps", "-a"], project, fields, "containers")?;
+        Ok(parse_container_ls_output(&String::from_utf8_lossy(&out)))
     }
 
     fn inspect_volume_init(
