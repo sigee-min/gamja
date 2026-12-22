@@ -497,14 +497,6 @@ impl Connection {
         })
     }
 
-    pub(crate) fn call_cmd_json<Resp: DeserializeOwned>(
-        &self,
-        path: &str,
-        cmd: u8,
-    ) -> Result<Resp> {
-        self.message(path, Encoder::request(cmd), |d| d.json_response())
-    }
-
     pub(crate) fn call_raw_binary<Resp>(
         &self,
         path: &str,
