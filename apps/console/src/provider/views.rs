@@ -168,12 +168,7 @@ impl ClusterProvider {
 
         let (tables, table_telemetry) =
             collect_table_observability(&self.pool, Some(controller), &live_io);
-        let telemetry_bands = self.overview_bands(
-            &agents,
-            &live_io,
-            table_telemetry.as_ref(),
-            snap.captured_at_ms,
-        )?;
+        let telemetry_bands = self.overview_bands(&agents, &live_io, table_telemetry.as_ref())?;
 
         Ok(ClusterView {
             mode: "cluster".to_owned(),
@@ -263,8 +258,7 @@ impl ClusterProvider {
             s,
             telemetry.devices,
         )];
-        let telemetry_bands =
-            self.overview_bands(&agents, &live_io, table_telemetry.as_ref(), now)?;
+        let telemetry_bands = self.overview_bands(&agents, &live_io, table_telemetry.as_ref())?;
         Ok(ClusterView {
             mode: "direct".to_owned(),
             cluster_id: "direct-agent".to_owned(),
@@ -295,7 +289,6 @@ impl ClusterProvider {
         agents: &[AgentCardView],
         live_io: &[contracts::agent::AgentTelemetry],
         table_telemetry: Option<&TableClusterTelemetry>,
-        now_ms: u64,
     ) -> Result<OverviewTelemetryBands> {
         let analysis_guard = *self.analysis.lock();
         let usage_report = self.cached_usage()?;
@@ -305,10 +298,6 @@ impl ClusterProvider {
             analysis: analysis_guard.as_ref(),
             table_telemetry,
             usage: usage_report.as_ref().map(|u| &u.summary),
-            history_15m: &[],
-            history_1h: &[],
-            history_6h: &[],
-            now_ms,
         }))
     }
 }

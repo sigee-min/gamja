@@ -6,11 +6,11 @@ use contracts::{
     agent::{AgentTelemetry, CapacityAnalysisDto},
     ops::{
         CapacityWaterfall, ElasticMemorySummary, LATENCY_HISTOGRAM_BUCKETS, MAX_MICRO_STORE_CELLS,
-        MicroStoreCell, OverviewTelemetryBands, QosPipeStats, ReadWritePoint, ReadWriteSeries,
-        WorkloadMix, default_latency_histogram, latency_percentiles_ms,
+        MicroStoreCell, OverviewTelemetryBands, QosPipeStats, ReadWriteSeries, WorkloadMix,
+        default_latency_histogram, latency_percentiles_ms,
     },
 };
-use dashboard::{model::Sample, usage::StorageUsageSummary};
+use dashboard::usage::StorageUsageSummary;
 use std::collections::HashMap;
 
 pub(crate) struct TelemetryInputs<'a> {
@@ -19,10 +19,6 @@ pub(crate) struct TelemetryInputs<'a> {
     pub analysis: Option<&'a CapacityAnalysisDto>,
     pub table_telemetry: Option<&'a TableClusterTelemetry>,
     pub usage: Option<&'a StorageUsageSummary>,
-    pub history_15m: &'a [Sample],
-    pub history_1h: &'a [Sample],
-    pub history_6h: &'a [Sample],
-    pub now_ms: u64,
 }
 
 pub(crate) fn build_overview_telemetry_bands(inp: TelemetryInputs<'_>) -> OverviewTelemetryBands {
@@ -30,7 +26,6 @@ pub(crate) fn build_overview_telemetry_bands(inp: TelemetryInputs<'_>) -> Overvi
     let (p50_ms, p99_ms) = latency_percentiles_ms(&io.latency_histogram);
     let agents = aggregate_agent_band(inp.agents, inp.live_io, p99_ms);
 
-    let read_write_series = build_read_write_series(&inp, &io);
     let capacity_waterfall =
         build_capacity_waterfall(inp.analysis, inp.usage, agents.disk_committed);
     let delta_overlay_pressure_pct = clamp_pct(agents.mem_used, agents.mem_budget);
@@ -38,7 +33,8 @@ pub(crate) fn build_overview_telemetry_bands(inp: TelemetryInputs<'_>) -> Overvi
     let workload_mix = build_workload_mix(&inp);
 
     OverviewTelemetryBands {
-        read_write_series,
+        // Live I/O is cumulative and no rate history is kept, so every window stays empty.
+        read_write_series: ReadWriteSeries::default(),
         latency_histogram: io.latency_histogram,
         p50_ms,
         p99_ms,
@@ -66,8 +62,6 @@ struct LiveIoAggregate {
     latency_histogram: Vec<u64>,
     total_reads: u64,
     total_writes: u64,
-    total_read_bytes: u64,
-    total_write_bytes: u64,
     p0_total: u64,
     p1_total: u64,
     credit_stalls: u64,
@@ -78,8 +72,6 @@ fn aggregate_live_io(live_io: &[AgentTelemetry]) -> LiveIoAggregate {
         latency_histogram: default_latency_histogram(),
         total_reads: 0,
         total_writes: 0,
-        total_read_bytes: 0,
-        total_write_bytes: 0,
         p0_total: 0,
         p1_total: 0,
         credit_stalls: 0,
@@ -87,8 +79,6 @@ fn aggregate_live_io(live_io: &[AgentTelemetry]) -> LiveIoAggregate {
     for tel in live_io {
         agg.total_reads = agg.total_reads.saturating_add(tel.io.reads);
         agg.total_writes = agg.total_writes.saturating_add(tel.io.writes);
-        agg.total_read_bytes = agg.total_read_bytes.saturating_add(tel.io.read_bytes);
-        agg.total_write_bytes = agg.total_write_bytes.saturating_add(tel.io.write_bytes);
         for (dst, &src) in agg
             .latency_histogram
             .iter_mut()
@@ -202,21 +192,6 @@ fn append_agent_micro_stores(
     );
 }
 
-fn build_read_write_series(inp: &TelemetryInputs<'_>, io: &LiveIoAggregate) -> ReadWriteSeries {
-    let fallback_pt = (!inp.agents.is_empty()).then_some(ReadWritePoint {
-        ts_ms: inp.now_ms,
-        read_bps: io.total_read_bytes as f64,
-        write_bps: io.total_write_bytes as f64,
-        read_iops: io.total_reads as f64,
-        write_iops: io.total_writes as f64,
-    });
-    ReadWriteSeries {
-        m15: map_history_points(inp.history_15m, fallback_pt),
-        h1: map_history_points(inp.history_1h, fallback_pt),
-        h6: map_history_points(inp.history_6h, fallback_pt),
-    }
-}
-
 fn build_capacity_waterfall(
     analysis: Option<&CapacityAnalysisDto>,
     usage: Option<&StorageUsageSummary>,
@@ -276,22 +251,6 @@ fn clamp_pct(numerator: u64, denominator: u64) -> f64 {
     }
 }
 
-fn map_history_points(samples: &[Sample], fallback: Option<ReadWritePoint>) -> Vec<ReadWritePoint> {
-    if samples.is_empty() {
-        return fallback.into_iter().collect();
-    }
-    samples
-        .iter()
-        .map(|s| ReadWritePoint {
-            ts_ms: s.at_ms,
-            read_bps: s.read_iops.unwrap_or(0.0) * 4096.0,
-            write_bps: s.write_iops.unwrap_or(0.0) * 4096.0,
-            read_iops: s.read_iops.unwrap_or(0.0),
-            write_iops: s.write_iops.unwrap_or(0.0),
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,7 +302,7 @@ mod tests {
                 mix(100, 40, 75),
             ),
             (None, [200, 100, 30, 20, 10, 10], Some(0), mix(0, 0, 0)),
-            (None, [200, 100, 0, 0, 0, 10], None, mix(0, 0, 0)),
+            (None, [0, 100, 0, 0, 0, 10], None, mix(0, 0, 0)),
             (
                 Some(u(0, 0, 0)),
                 [200, 100, 30, 20, 10, 10],
@@ -354,6 +313,8 @@ mod tests {
         ];
         for (us, [reads, writes, tr, tw, tq, gc], tbytes, expected) in cases {
             (live.io.reads, live.io.writes, card.disk.gc_runs_total) = (reads, writes, gc);
+            // Cumulative non-4-KiB counters must never surface as a rate.
+            (live.io.read_bytes, live.io.write_bytes) = (reads * 1_000, writes * 9_000);
             let us: Option<StorageUsageSummary> = us.map(|v| from_value(v).unwrap());
             let tbl = tbytes.map(|total_bytes| TableClusterTelemetry {
                 read_ops_total: tr,
@@ -368,13 +329,11 @@ mod tests {
                 analysis: None,
                 table_telemetry: tbl.as_ref(),
                 usage: us.as_ref(),
-                history_15m: &[],
-                history_1h: &[],
-                history_6h: &[],
-                now_ms: 1,
             });
             assert_eq!(bands.workload_mix, expected);
             assert_eq!(bands.qos_pipe.p0, reads + writes);
+            let none = json!({"15m": [], "1h": [], "6h": []});
+            assert_eq!(to_value(&bands).unwrap()["read_write_series"], none);
             let mut ops = ClusterTelemetrySummary::default();
             ops.apply_overview_bands(bands.clone());
             let want = json!({"s3": expected.s3, "table": expected.table, "csi": 0, "oci_nfs": expected.oci_nfs});
