@@ -18,7 +18,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap},
     rc::Rc,
 };
 
@@ -104,7 +104,7 @@ impl AutoRagIndexer<'_> {
             req.object_key,
         )?;
 
-        let mut planned = plan_chunks(
+        let (mut planned, mut body_index) = plan_chunks(
             &req,
             &source_chunks,
             attrs.vec_attr_dim.as_ref().map(|_| derivation),
@@ -114,6 +114,7 @@ impl AutoRagIndexer<'_> {
             && fast_path_matches_target(&req, &attrs, &pk, &planned, &existing_items)
         {
             let chunk_item_keys = prev.chunk_item_keys.clone();
+            drop(body_index);
             drop(planned);
             return Ok((
                 Vec::new(),
@@ -130,18 +131,27 @@ impl AutoRagIndexer<'_> {
             ));
         }
 
-        let (by_sk, by_body) = index_existing_items(existing_items, &req, &attrs, &planned);
-        let skipped_unchanged_chunks =
-            reuse_cached_chunks(&mut planned, &by_body, attrs.vec_attr_dim.is_some());
-        drop(by_body);
+        let by_sk = index_existing_items(existing_items, &req, &attrs, &mut body_index);
+        drop(body_index.by_text);
         if let Some((_, expected_dim)) = &attrs.vec_attr_dim {
             populate_missing_embeddings(
-                &mut planned,
+                &mut body_index.entries,
                 self.embedder,
                 self.embed_batch_size,
                 *expected_dim,
             )?;
         }
+        let requires_dense_emb = attrs.vec_attr_dim.is_some();
+        let mut skipped_unchanged_chunks = 0u64;
+        for (chunk, body_id) in planned.iter_mut().zip(body_index.occurrence_ids) {
+            let entry = &body_index.entries[body_id];
+            if entry.cache.is_reused(requires_dense_emb) {
+                skipped_unchanged_chunks += 1;
+            }
+            chunk.cached_emb = entry.cached_emb.clone();
+        }
+        // Release index Rc clones so build_chunk_write_ops can move unique payloads in place.
+        drop(body_index.entries);
 
         let (ops, chunk_item_keys, indexed_chunks) =
             build_chunk_write_ops(&req, &attrs, &pk, planned, by_sk);
@@ -161,50 +171,30 @@ impl AutoRagIndexer<'_> {
     }
 }
 
-/// Coalesce identical missing texts over the whole bounded plan, not just each provider batch.
-/// Each plan belongs to one indexing request and embedder configuration, so exact text equality
-/// is sufficient here and no identity or embedding is retained across requests.
+/// Embed each uncached distinct body in first-occurrence order using the request-local table.
 fn populate_missing_embeddings(
-    planned: &mut [PlannedChunk<'_>],
+    entries: &mut [BodyEntry],
     embedder: Option<&dyn Embedder>,
     batch_size: usize,
     expected_dim: usize,
 ) -> Result<()> {
-    let mut unique_missing = Vec::new();
-    let mut duplicate_missing = Vec::new();
-    {
-        // Keep first occurrence order for batching and borrow the actual text (no digest
-        // collisions or extra text allocations). Drop the lookup before mutating the plan.
-        let mut first_by_text = HashMap::new();
-        for (idx, chunk) in planned.iter().enumerate() {
-            if chunk.cached_emb.is_some() {
-                continue;
-            }
-            match first_by_text.entry(chunk.text.as_str()) {
-                Entry::Vacant(entry) => {
-                    entry.insert(idx);
-                    unique_missing.push(idx);
-                }
-                Entry::Occupied(entry) => duplicate_missing.push((idx, *entry.get())),
-            }
-        }
-    }
-
-    for batch in unique_missing.chunks(batch_size) {
-        let texts: Vec<&str> = batch.iter().map(|&i| planned[i].text.as_str()).collect();
+    let missing: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(id, entry)| entry.cached_emb.is_none().then_some(id))
+        .collect();
+    for batch in missing.chunks(batch_size) {
+        let texts: Vec<&str> = batch.iter().map(|&id| entries[id].text.as_str()).collect();
         let vecs = embedder
             .ok_or_else(|| Error::InvalidArgument("embedding provider unavailable".into()))?
             .embed(&texts)?;
-        assign_vectors(planned, batch, vecs, expected_dim)?;
-    }
-    for (idx, representative) in duplicate_missing {
-        planned[idx].cached_emb = planned[representative].cached_emb.clone();
+        assign_vectors(entries, batch, vecs, expected_dim)?;
     }
     Ok(())
 }
 
 fn assign_vectors(
-    planned: &mut [PlannedChunk<'_>],
+    entries: &mut [BodyEntry],
     batch: &[usize],
     vecs: Vec<Vec<f32>>,
     expected_dim: usize,
@@ -214,13 +204,13 @@ fn assign_vectors(
             "Embedder returned mismatched embedding count",
         ));
     }
-    for (&idx, vec) in batch.iter().zip(vecs) {
+    for (&id, vec) in batch.iter().zip(vecs) {
         if vec.len() != expected_dim || vec.iter().any(|x| !x.is_finite()) {
             return Err(Error::InvalidArgument(
                 "Embedder returned invalid dimension or non-finite vector".into(),
             ));
         }
-        planned[idx].cached_emb = Some(Rc::new(vec));
+        entries[id].cached_emb = Some(Rc::new(vec));
     }
     Ok(())
 }
@@ -271,13 +261,44 @@ pub(super) fn build_chunk_record(
     Ok(record)
 }
 
+#[derive(Clone, Copy)]
+enum CacheState {
+    Miss,
+    Body,
+    Vector,
+}
+
+impl CacheState {
+    fn is_reused(self, requires_dense_emb: bool) -> bool {
+        matches!(self, Self::Vector) || (!requires_dense_emb && matches!(self, Self::Body))
+    }
+}
+
+struct BodyEntry {
+    text: Rc<String>,
+    chunk_hash: Rc<String>,
+    cache: CacheState,
+    cached_emb: Option<Rc<Vec<f32>>>,
+}
+
+struct BodyIndex {
+    by_text: HashMap<Rc<String>, usize>,
+    entries: Vec<BodyEntry>,
+    occurrence_ids: Vec<usize>,
+}
+
 fn plan_chunks<'src>(
     req: &IndexObjectRequest<'_>,
     source_chunks: &'src [SourceChunk<'_>],
     dense: Option<DerivationFingerprint>,
-) -> Vec<PlannedChunk<'src>> {
+) -> (Vec<PlannedChunk<'src>>, BodyIndex) {
     let format = ContentFormat::detect(req.content_type, req.object_key);
     let mut planned = Vec::new();
+    let mut body_index = BodyIndex {
+        by_text: HashMap::new(),
+        entries: Vec::new(),
+        occurrence_ids: Vec::new(),
+    };
     for src in source_chunks {
         let Some(text) = src.as_text() else {
             continue;
@@ -289,41 +310,50 @@ fn plan_chunks<'src>(
             req.policy.chunk_tokens,
             req.policy.chunk_overlap,
         );
+        if body_index.entries.is_empty() && !chunks.is_empty() {
+            let cap = source_chunks.len();
+            planned.reserve(cap);
+            body_index.by_text.reserve(cap);
+            body_index.entries.reserve(cap);
+            body_index.occurrence_ids.reserve(cap);
+        }
         for tc in chunks {
+            let (id, text, chunk_hash) = match body_index.by_text.get(&tc.text) {
+                Some(&id) => {
+                    let entry = &body_index.entries[id];
+                    (id, Rc::clone(&entry.text), Rc::clone(&entry.chunk_hash))
+                }
+                None => {
+                    let text = Rc::new(tc.text);
+                    // Bind dense rows to the same derivation even if a direct caller
+                    // retries with an in-memory record from before a partial write.
+                    let chunk_hash = Rc::new(match dense {
+                        Some(proof) => blake3::keyed_hash(proof.as_bytes(), text.as_bytes())
+                            .to_hex()
+                            .to_string(),
+                        None => diff::blake3_hex(text.as_bytes()),
+                    });
+                    let id = body_index.entries.len();
+                    body_index.by_text.insert(Rc::clone(&text), id);
+                    body_index.entries.push(BodyEntry {
+                        text: Rc::clone(&text),
+                        chunk_hash: Rc::clone(&chunk_hash),
+                        cache: CacheState::Miss,
+                        cached_emb: None,
+                    });
+                    (id, text, chunk_hash)
+                }
+            };
+            body_index.occurrence_ids.push(id);
             planned.push(PlannedChunk {
-                // Bind dense rows to the same derivation even if a direct caller
-                // retries with an in-memory record from before a partial write.
-                chunk_hash: Rc::new(match dense {
-                    Some(proof) => blake3::keyed_hash(proof.as_bytes(), tc.text.as_bytes())
-                        .to_hex()
-                        .to_string(),
-                    None => diff::blake3_hex(tc.text.as_bytes()),
-                }),
-                text: Rc::new(tc.text),
+                text,
+                chunk_hash,
                 source_chunk_hash: src_hash,
                 cached_emb: None,
             });
         }
     }
-    planned
-}
-
-fn reuse_cached_chunks(
-    planned: &mut [PlannedChunk<'_>],
-    by_body: &CachedBodies,
-    requires_dense_emb: bool,
-) -> u64 {
-    let mut skipped_unchanged_chunks = 0;
-    for chunk in planned {
-        if let Some((body, emb)) = by_body.get_key_value(&chunk.text) {
-            chunk.text = Rc::clone(body);
-            chunk.cached_emb = emb.clone();
-            if !requires_dense_emb || emb.is_some() {
-                skipped_unchanged_chunks += 1;
-            }
-        }
-    }
-    skipped_unchanged_chunks
+    (planned, body_index)
 }
 
 impl ResolvedRagTableAttrs {
@@ -485,59 +515,49 @@ fn verify_chunk_hash(item: &Item, attrs: &ResolvedRagTableAttrs, expected_hash: 
         )
 }
 
-type CachedBodies = HashMap<Rc<String>, Option<Rc<Vec<f32>>>>;
-
 fn index_existing_items(
     items: Vec<Item>,
     req: &IndexObjectRequest<'_>,
     attrs: &ResolvedRagTableAttrs,
-    planned: &[PlannedChunk<'_>],
-) -> (BTreeMap<String, ExistingItem>, CachedBodies) {
+    body_index: &mut BodyIndex,
+) -> BTreeMap<String, ExistingItem> {
     // A row may move to another slot after editing. Reuse a single deduplicated payload
     // template per exact planned text only when the row's source/policy identity and
     // independent chunk-hash proof both match the current request.
-    let expected_hashes_by_body: HashMap<_, _> = planned
-        .iter()
-        .map(|chunk| (chunk.text.as_str(), chunk.chunk_hash.as_str()))
-        .collect();
     let mut by_sk = BTreeMap::new();
-    let mut by_body = CachedBodies::new();
+    let vec_attr_dim = attrs.vec_attr_dim.as_ref();
 
     for item in items {
         let Some(AttributeValue::S(sk)) = item.get(&attrs.sk_attr) else {
             continue;
         };
         let sk = sk.clone();
-        let body_matches_plan = req.prev_record.is_some()
-            && matches!(
-                item.get(&attrs.body_attr),
-                Some(AttributeValue::S(body)) if expected_hashes_by_body
-                    .get(body.as_str())
-                    .is_some_and(|hash| verify_chunk_hash(&item, attrs, hash))
-            );
-        let vec_attr_dim = attrs.vec_attr_dim.as_ref();
+        let matched_body = req
+            .prev_record
+            .and_then(|_| match item.get(&attrs.body_attr) {
+                Some(AttributeValue::S(body)) => {
+                    body_index.by_text.get(body).copied().filter(|&id| {
+                        verify_chunk_hash(&item, attrs, &body_index.entries[id].chunk_hash)
+                    })
+                }
+                _ => None,
+            });
         let existing = ExistingItem::new(item, &attrs.body_attr, vec_attr_dim);
-        if body_matches_plan && let Some(body) = &existing.body {
-            let emb = existing
-                .emb
-                .as_ref()
-                .filter(|v| {
+        if let Some(id) = matched_body {
+            let entry = &mut body_index.entries[id];
+            if entry.cached_emb.is_none() {
+                if let Some(emb) = existing.emb.as_ref().filter(|v| {
                     vec_attr_dim
                         .is_some_and(|(_, dim)| v.len() == *dim && v.iter().all(|x| x.is_finite()))
-                })
-                .cloned();
-            match by_body.entry(Rc::clone(body)) {
-                Entry::Vacant(slot) => {
-                    slot.insert(emb);
-                }
-                Entry::Occupied(mut slot) => {
-                    if slot.get().is_none() && emb.is_some() {
-                        slot.insert(emb);
-                    }
+                }) {
+                    entry.cache = CacheState::Vector;
+                    entry.cached_emb = Some(Rc::clone(emb));
+                } else {
+                    entry.cache = CacheState::Body;
                 }
             }
         }
         by_sk.insert(sk, existing);
     }
-    (by_sk, by_body)
+    by_sk
 }
