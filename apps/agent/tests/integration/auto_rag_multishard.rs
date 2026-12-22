@@ -747,7 +747,7 @@ mod durability {
             if s.fail_read || s.fail_key.as_deref() == Some(info.key.as_str()) {
                 return Err(Error::backend_message(format!(
                     "temporary range failure {}",
-                    "x".repeat(5000)
+                    "x".repeat(usize::from(info.key == "fruit/ledger.txt") * 5000)
                 )));
             }
             let (inode, bytes) = s.object.as_ref().unwrap();
@@ -1079,6 +1079,41 @@ mod durability {
                 table::workers::GsiApplier::new(&engine).reclaim_expired_cdc(id, count)?,
                 count
             );
+            // Paged DLQ replay: scan order, in-replay disappearance, scan-lease release.
+            use contracts::auto_rag::{AUTO_RAG_DLQ_PREFIX as DP, DLQ_PAGE_SIZE as N};
+            let (store, seen) = (rt.engine().store(), Arc::new(RwLock::new(Vec::new())));
+            (rw().object, rw().fail_read) = (Some((9, b"tmp".to_vec())), true);
+            for i in 0..=N {
+                let mut ev = make_put_event(&format!("p{i}"), "harvest", &format!("fruit/{i}"), 0);
+                ev.event_type = "io.gamja.storage.object.delete".into();
+                rpc.process_outbox_event(ev)?;
+            }
+            let p1 = rag.list_dlq(Some(pid), N, None)?;
+            let p2 = rag.list_dlq(Some(pid), N, p1.next_cursor.as_deref())?;
+            let mut entries: Vec<_> = p1.entries.into_iter().chain(p2.entries).collect();
+            let key0 = [DP, pid.as_bytes(), b"/", entries[0].entry_id.as_bytes()].concat();
+            let gone = entries.remove(N - 1).entry_id;
+            let exp: Vec<_> = entries.into_iter().map(|e| e.object_key).collect();
+            let used = |s: &volume::Store| s.memory_telemetry().budget.used_bytes;
+            let val = store.snapshot()?.get(&key0)?.unwrap();
+            let want = used(store);
+            drop(val);
+            let (sv, st, pc, gc) = (seen.clone(), store.clone(), pid.clone(), gone.clone());
+            let rc = reader.clone();
+            rw().on_head = Some(Arc::new(move |hk| {
+                sv.write().push(hk.to_owned());
+                if sv.read().len() == 1 {
+                    assert_eq!(used(&st), want);
+                    let o = rc.0.write().object.take();
+                    w2.replay_dlq_filtered(Some(&pc), Some(&gc), 1).unwrap();
+                    rc.0.write().object = o;
+                }
+            }));
+            let rep = w.replay_dlq(Some(pid), N + 1)?;
+            (rw().on_head, rw().fail_read, rw().object) = (None, false, None);
+            assert_eq!(*seen.read(), exp);
+            assert_eq!((rep.attempted, rep.recovered, rep.still_failing), (N, 0, N));
+            assert_eq!(w.replay_dlq(Some(pid), N)?.recovered, N);
         }
         let drained = |pair: &K4ReplicatedAgentPair| -> Result<()> {
             use contracts::auto_rag::{
