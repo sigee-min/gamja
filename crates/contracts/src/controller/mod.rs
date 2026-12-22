@@ -12,6 +12,7 @@ mod drain;
 mod pki;
 mod placement;
 pub use placement::{FailureDomain, MediaClass, PlacementConstraints};
+pub(crate) use placement::{placement_enum, unknown_err};
 mod routes;
 pub use routes::{
     CTRL_CONSENSUS_PREFIX, CTRL_PATH_PREFIX, ControllerFramingClass, ControllerReplay,

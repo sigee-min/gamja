@@ -1,15 +1,13 @@
 //! Typed constraints shared by controller admission, Raft apply and replica planners.
-use model::{Error, Result};
-use serde::{Deserialize, Serialize};
 
 #[cold]
-fn unknown_err(prefix: &str, q: &str, value: &str, names: &[&str]) -> Error {
+pub(crate) fn unknown_err(prefix: &str, q: &str, value: &str, names: &[&str]) -> model::Error {
     let mut s = String::with_capacity(prefix.len() + value.len() + names.len() * 8 + 16);
     s.extend([prefix, " ", q, value, q, " (expected "]);
     let (last, head) = names.split_last().unwrap_or((&"", &[]));
     head.iter().for_each(|n| s.extend([*n, ", "]));
     s.extend([if head.is_empty() { "" } else { "or " }, last, ")"]);
-    Error::InvalidArgument(s.into())
+    model::Error::InvalidArgument(s.into())
 }
 
 macro_rules! placement_enum {
@@ -18,7 +16,7 @@ macro_rules! placement_enum {
     }) => {
         $(#[$meta])*
         #[derive(
-            Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+            Clone, Copy, Debug, Default, ::serde::Deserialize, ::serde::Serialize, PartialEq, Eq, PartialOrd, Ord, Hash,
         )]
         pub enum $name {
             $($(#[$vmeta])* #[serde(rename = $text)] $variant,)+
@@ -30,20 +28,21 @@ macro_rules! placement_enum {
                 match self { $(Self::$variant => $text,)+ }
             }
             /// Parse a value case-insensitively; fails closed on unknown or empty values.
-            pub fn parse_str(value: &str) -> Result<Self> {
+            pub fn parse_str(value: &str) -> ::model::Result<Self> {
                 let key = ($norm)(value);
                 $(if key.eq_ignore_ascii_case($text) $(|| key.eq_ignore_ascii_case($alias))* {
                     return Ok(Self::$variant);
                 })+
-                Err(unknown_err($prefix, $quote, value, &[$($text, $($alias,)*)+]))
+                Err($crate::controller::unknown_err($prefix, $quote, value, &[$($text, $($alias,)*)+]))
             }
         }
-        impl std::str::FromStr for $name {
-            type Err = Error;
-            fn from_str(s: &str) -> Result<Self> { Self::parse_str(s) }
+        impl ::std::str::FromStr for $name {
+            type Err = ::model::Error;
+            fn from_str(s: &str) -> ::model::Result<Self> { Self::parse_str(s) }
         }
     };
 }
+pub(crate) use placement_enum;
 
 placement_enum! {
     /// Preferred failure-domain spread granularity for multi-member placement.
@@ -74,6 +73,7 @@ pub struct PlacementConstraints<'a> {
 #[cfg(test)]
 mod tests {
     use super::{FailureDomain as D, MediaClass as M};
+    use crate::ops::StorageTier as T;
     use std::str::FromStr;
     #[test]
     fn placement_vocabulary_oracle() {
@@ -110,6 +110,22 @@ mod tests {
             let m = format!("unknown media_class `{b}` (expected nvme, ssd, or hdd)");
             assert!(matches!(M::parse_str(b), Err(model::Error::InvalidArgument(s)) if s == m));
             assert!(serde_json::from_str::<M>(&format!("\"{b}\"")).is_err());
+        }
+        let ts = [T::Hot, T::Hybrid, T::Cold];
+        assert_eq!(T::default(), T::Hybrid);
+        for (i, s) in "hot,hybrid,cold".split(',').enumerate() {
+            let (v, up, j) = (ts[i], s.to_ascii_uppercase(), format!("\"{s}\""));
+            assert_eq!((v as usize, v.as_str()), (i, s));
+            assert!(T::parse_str(s).ok() == Some(v) && T::from_str(&up).ok() == Some(v));
+            assert_eq!(serde_json::to_string(&v).ok(), Some(j.clone()));
+            assert_eq!(serde_json::from_str::<T>(&j).ok(), Some(v));
+            assert!(serde_json::from_str::<T>(&format!("\"{up}\"")).is_err());
+        }
+        assert!(ts.windows(2).all(|w| w[0] < w[1]));
+        for b in ["", " hybrid", "hybrid ", "unknown", "ｈｙｂｒｉｄ"] {
+            let m = format!("unknown storage tier `{b}` (expected hot, hybrid, or cold)");
+            assert!(matches!(T::parse_str(b), Err(model::Error::InvalidArgument(s)) if s == m));
+            assert!(serde_json::from_str::<T>(&format!("\"{b}\"")).is_err());
         }
     }
 }
