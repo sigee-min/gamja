@@ -1,4 +1,5 @@
-import { AlertCircle, CheckCircle2, RefreshCw, ShieldAlert, Stethoscope } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { ResourceView } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import {
@@ -10,22 +11,63 @@ import {
 } from '@/components/ui/dialog';
 import { useResource } from '@/hooks/useResource';
 import { getOpsDoctor } from '@/lib/api';
+import { utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
+import type { DoctorCheckItem, DoctorReport } from '@/lib/types';
 
-function DoctorSummaryTile({
-  label,
-  value,
-  valueClassName,
-}: {
-  label: string;
-  value: string | number;
-  valueClassName: string;
-}) {
+/** A check result in the shapes and words of `StatusLabel`, worst first. */
+const RESULTS = {
+  fail: { rank: 0, state: 'failed' },
+  warn: { rank: 1, state: 'warning' },
+  pass: { rank: 2, state: 'ok' },
+} as const;
+
+function CheckRow({ check }: { check: DoctorCheckItem }) {
   return (
-    <div className="rounded-lg border border-line bg-bg p-3">
-      <div className="text-ink3">{label}</div>
-      <div className={`mt-0.5 tabular-nums font-semibold ${valueClassName}`}>{value}</div>
-    </div>
+    <li className="grid gap-x-4 gap-y-1 py-3 sm:grid-cols-[7rem_1fr]">
+      <StatusLabel
+        state={RESULTS[check.status].state}
+        label={t(`opsView.doctor.${check.status}`)}
+        className="self-start"
+      />
+      <div className="min-w-0 wrap-anywhere">
+        <div className={check.status === 'pass' ? 'text-ink2' : 'font-semibold'}>{check.summary}</div>
+        {check.remediation && <div className="text-ink2">{check.remediation}</div>}
+        <div className="font-code text-xs text-ink3">{check.id}</div>
+      </div>
+    </li>
+  );
+}
+
+function DoctorChecks({ report }: { report: DoctorReport }) {
+  return (
+    <>
+      <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 border-b border-line pb-3">
+        <StatusLabel
+          state={RESULTS[report.overall].state}
+          label={t(`opsView.doctor.overall_${report.overall}`)}
+        />
+        <span className="text-ink3 tabular-nums">
+          {t('opsView.doctor.counts', {
+            failed: report.failed,
+            warned: report.warned,
+            passed: report.passed,
+          })}
+        </span>
+        <span className="text-ink3 tabular-nums">{utcTimestamp(report.generated_at_ms)}</span>
+      </div>
+      {report.checks.length === 0 ? (
+        <p className="py-6 text-center text-ink3">{t('doctor.no_checks')}</p>
+      ) : (
+        <ul className="max-h-[60vh] divide-y divide-line overflow-y-auto">
+          {[...report.checks]
+            .sort((a, b) => RESULTS[a.status].rank - RESULTS[b.status].rank)
+            .map((check) => (
+              <CheckRow key={check.id} check={check} />
+            ))}
+        </ul>
+      )}
+    </>
   );
 }
 
@@ -39,78 +81,21 @@ function DoctorReportPanel({ onClose }: { onClose: () => void }) {
         <ResourceView
           resource={report}
           subject={t('doctor.aria')}
-          loading={
-            <div className="py-6 text-center text-sm text-ink3">{t('doctor.running')}</div>
-          }
+          loading={<p className="py-6 text-center text-ink3">{t('doctor.running')}</p>}
         >
-          {(doctor) => (
-            <div className="space-y-3">
-              <div className="grid grid-cols-4 gap-2 text-center text-sm">
-                <DoctorSummaryTile
-                  label={t('doctor.overall')}
-                  value={doctor.overall}
-                  valueClassName="uppercase text-ink"
-                />
-                <DoctorSummaryTile
-                  label={t('doctor.pass')}
-                  value={doctor.passed}
-                  valueClassName="tabular-nums text-ink"
-                />
-                <DoctorSummaryTile
-                  label={t('doctor.warn')}
-                  value={doctor.warned}
-                  valueClassName="tabular-nums text-warn"
-                />
-                <DoctorSummaryTile
-                  label={t('doctor.fail')}
-                  value={doctor.failed}
-                  valueClassName="tabular-nums text-bad"
-                />
-              </div>
-              <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
-                {doctor.checks.length === 0 ? (
-                  <div className="py-6 text-center text-sm text-ink3">{t('doctor.no_checks')}</div>
-                ) : (
-                  doctor.checks.map((item) => (
-                    <div key={item.id} className="rounded-lg border border-line bg-card p-3 text-sm">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          {item.status === 'pass' ? (
-                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-ok" />
-                          ) : item.status === 'warn' ? (
-                            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-warn" />
-                          ) : (
-                            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-bad" />
-                          )}
-                          <span className="font-code font-semibold text-ink">{item.id}</span>
-                        </div>
-                        <span className="font-code text-xs uppercase text-ink3">{item.category}</span>
-                      </div>
-                      <div className="mt-1 text-ink">{item.summary}</div>
-                      {item.remediation && (
-                        <div className="mt-1 text-xs text-ink3">{item.remediation}</div>
-                      )}
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          )}
+          {(doctor) => <DoctorChecks report={doctor} />}
         </ResourceView>
       </div>
 
       <DialogFooter>
+        <Button onClick={onClose}>{t('common.close')}</Button>
         <Button
-          variant="secondary"
-          size="sm"
+          variant="primary"
           onClick={() => void report.reload()}
           disabled={report.refreshing}
           icon={RefreshCw}
         >
           {t('doctor.rerun')}
-        </Button>
-        <Button variant="primary" size="sm" onClick={onClose}>
-          {t('common.close')}
         </Button>
       </DialogFooter>
     </>
@@ -128,10 +113,7 @@ export function DoctorDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-2xl">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <Stethoscope className="h-4 w-4 text-ink3" />
-            <span>{t('doctor.title')}</span>
-          </DialogTitle>
+          <DialogTitle>{t('doctor.aria')}</DialogTitle>
         </DialogHeader>
         <DoctorReportPanel onClose={() => onOpenChange(false)} />
       </DialogContent>

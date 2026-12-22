@@ -60,7 +60,7 @@ describe('DoctorDialog', () => {
 
     await act(async () => initial.resolve(report));
 
-    expect(screen.getByText('warn')).toBeInTheDocument();
+    expect(screen.getByText('Passed with warnings')).toBeInTheDocument();
     expect(screen.getByText('nodes.reachable')).toBeInTheDocument();
     expect(screen.getByText('No storage agents visible')).toBeInTheDocument();
     expect(screen.getByText('Check storage agents')).toBeInTheDocument();
@@ -81,7 +81,7 @@ describe('DoctorDialog', () => {
       });
     });
 
-    expect(screen.getByText('pass')).toBeInTheDocument();
+    expect(screen.getByText('Everything passed')).toBeInTheDocument();
     expect(screen.getByText('All agents visible')).toBeInTheDocument();
     expect(screen.queryByText('No storage agents visible')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Re-run' })).toBeEnabled();
@@ -103,7 +103,7 @@ describe('DoctorDialog', () => {
 
     render(<DoctorDialog open onOpenChange={vi.fn()} />);
 
-    expect(await screen.findByText('pass')).toBeInTheDocument();
+    expect(await screen.findByText('Everything passed')).toBeInTheDocument();
     expect(screen.getByText('No checks returned.')).toBeInTheDocument();
     expect(screen.queryByText('nodes.reachable')).not.toBeInTheDocument();
     expect(getOpsDoctor).toHaveBeenCalledTimes(1);
@@ -179,7 +179,7 @@ describe('DoctorDialog', () => {
     expect(signal?.aborted).toBe(true);
     rerender(<DoctorDialog open onOpenChange={onOpenChange} />);
 
-    expect(await screen.findByText('pass')).toBeInTheDocument();
+    expect(await screen.findByText('Everything passed')).toBeInTheDocument();
     await act(async () => initial.resolve(report));
 
     expect(screen.getByText('No checks returned.')).toBeInTheDocument();
