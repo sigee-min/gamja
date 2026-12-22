@@ -11,10 +11,6 @@ use crate::{
         HybridSearchReq, MultiVecSearchReq, execute_hybrid_search, execute_multivec_search,
     },
     user_ops::ApiResult,
-    user_tables_ops::{
-        DeleteUserTableItemRequest, PutUserTableItemRequest, TableItemsQueryRequest,
-        UpdateUserTableItemRequest,
-    },
 };
 use model::{Error, Result};
 
@@ -48,43 +44,7 @@ fn browser_kind(query: &str) -> Option<bool> {
     }
 }
 
-fn merge_branch_selector(header: Option<&str>, body: Option<String>) -> Result<Option<String>> {
-    let body_trimmed = body.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    match (header, body_trimmed) {
-        (Some(h), Some(b)) if h != b => Err(Error::InvalidArgument(
-            "conflicting x-gamja-branch header and branch_name field".into(),
-        )),
-        (Some(h), _) | (None, Some(h)) => {
-            Ok((h != contracts::branch::MAIN_BRANCH).then(|| h.to_owned()))
-        }
-        (None, None) => Ok(None),
-    }
-}
-
-fn merge_as_of_selector(header: Option<u64>, body: Option<u64>) -> Result<Option<u64>> {
-    match (header, body) {
-        (Some(h), Some(b)) if h != b => Err(Error::InvalidArgument(
-            "conflicting x-gamja-as-of header and as_of_ms field".into(),
-        )),
-        (Some(h), _) => Ok(Some(h)),
-        (None, Some(b)) => Ok(Some(b)),
-        (None, None) => Ok(None),
-    }
-}
-
 impl UserRouterState {
-    async fn resolve_item_branch(
-        &self,
-        ctx: UserRouteCtx<'_>,
-        body: Option<String>,
-    ) -> ApiResult<Option<String>> {
-        let branch = merge_branch_selector(ctx.branch_hdr, body)?;
-        self.user_ops
-            .validate_user_branch_selector(ctx.auth, branch.as_deref())
-            .await?;
-        Ok(branch)
-    }
-
     pub(super) async fn dispatch_user_tables(
         &self,
         ctx: UserRouteCtx<'_>,
@@ -126,50 +86,35 @@ impl UserRouterState {
                     .create_table(auth, parse_json(body_bytes)?)
                     .await
             }
-            ItemsQuery => {
-                if let Some(vector) = browser_kind(ctx.query) {
+            ItemsQuery | ItemsPut | ItemsUpdate | ItemsDelete => {
+                if action == ItemsQuery
+                    && let Some(vector) = browser_kind(ctx.query)
+                {
                     if ctx.as_of_hdr.is_some() {
                         ctx.reject_unsupported_branch()?;
                     }
+                    let b = ctx
+                        .branch_hdr
+                        .filter(|s| *s != contracts::branch::MAIN_BRANCH);
                     return self
                         .user_ops
-                        .browse_tables(
-                            auth,
-                            Some(name),
-                            vector,
-                            ctx.branch_hdr
-                                .filter(|s| *s != contracts::branch::MAIN_BRANCH),
-                            parse_json(body_bytes)?,
-                        )
+                        .browse_tables(auth, Some(name), vector, b, parse_json(body_bytes)?)
                         .await;
                 }
-                let mut req: TableItemsQueryRequest = parse_json(body_bytes)?;
-                req.branch_name = merge_branch_selector(ctx.branch_hdr, req.branch_name)?;
-                req.as_of_ms = merge_as_of_selector(ctx.as_of_hdr, req.as_of_ms)?;
+                let (verb, as_of) = if action == ItemsQuery {
+                    ("query", ctx.as_of_hdr)
+                } else {
+                    ctx.reject_as_of_mutation()?;
+                    let v = match action {
+                        ItemsPut => "put",
+                        ItemsUpdate => "update",
+                        _ => "delete_item",
+                    };
+                    (v, None)
+                };
                 self.user_ops
-                    .validate_user_branch_selector(auth, req.branch_name.as_deref())
-                    .await?;
-                Ok(to_val(
-                    self.user_ops.query_table_items(auth, name, req).await?.1,
-                )?)
-            }
-            ItemsPut => {
-                ctx.reject_as_of_mutation()?;
-                let mut req: PutUserTableItemRequest = parse_json(body_bytes)?;
-                req.branch_name = self.resolve_item_branch(ctx, req.branch_name).await?;
-                self.user_ops.put_table_item(auth, name, req).await
-            }
-            ItemsUpdate => {
-                ctx.reject_as_of_mutation()?;
-                let mut req: UpdateUserTableItemRequest = parse_json(body_bytes)?;
-                req.branch_name = self.resolve_item_branch(ctx, req.branch_name).await?;
-                self.user_ops.update_table_item(auth, name, req).await
-            }
-            ItemsDelete => {
-                ctx.reject_as_of_mutation()?;
-                let mut req: DeleteUserTableItemRequest = parse_json(body_bytes)?;
-                req.branch_name = self.resolve_item_branch(ctx, req.branch_name).await?;
-                self.user_ops.delete_table_item(auth, name, req).await
+                    .dispatch_table_item(auth, name, verb, body_bytes, (ctx.branch_hdr, as_of))
+                    .await
             }
             Delete => self.user_ops.delete_table(auth, name).await,
             HybridSearch => {

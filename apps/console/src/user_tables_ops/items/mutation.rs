@@ -2,12 +2,12 @@
 
 use super::{
     super::{DeleteUserTableItemRequest, PutUserTableItemRequest, UpdateUserTableItemRequest},
-    TableExec, resolve_table_branch_context,
+    TableExec,
 };
 use contracts::table::json_codec::{decode_item, decode_key, encode_item};
 use contracts::table::{
-    DeleteItemReq, KeySchema, PutItemReq, ReturnValues, TableKey, TablePort, UpdateExpr,
-    UpdateItemReq,
+    DeleteItemReq, KeySchema, PutItemReq, ReturnValues, TableBranchContext, TableKey, TablePort,
+    UpdateExpr, UpdateItemReq,
 };
 use model::{Error, Result};
 use serde_json::Value;
@@ -19,9 +19,9 @@ pub fn put_table_item(
     controller: Option<&ControllerClient>,
     table_name: &str,
     req: PutUserTableItemRequest,
+    branch_ctx: Option<&TableBranchContext>,
 ) -> Result<Value> {
-    let branch_ctx = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
-    let (schema, exec) = TableExec::open(pool, controller, table_name, branch_ctx.as_ref())?;
+    let (schema, exec) = TableExec::open(pool, controller, table_name, branch_ctx)?;
     let item = decode_item(&req.item)?;
     let _ = TableKey::from_item(&item, &schema.key_schema)?;
     let put_req = PutItemReq {
@@ -89,9 +89,9 @@ pub fn update_table_item(
     controller: Option<&ControllerClient>,
     table_name: &str,
     req: UpdateUserTableItemRequest,
+    branch_ctx: Option<&TableBranchContext>,
 ) -> Result<Value> {
-    let branch_ctx = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
-    let (schema, exec) = TableExec::open(pool, controller, table_name, branch_ctx.as_ref())?;
+    let (schema, exec) = TableExec::open(pool, controller, table_name, branch_ctx)?;
     let key = decode_key(&req.key, &schema.key_schema)?;
     let update = build_patch(&schema.key_schema, &req.set, req.remove)?;
     let update_req = UpdateItemReq {
@@ -113,9 +113,9 @@ pub fn delete_table_item(
     controller: Option<&ControllerClient>,
     table_name: &str,
     req: DeleteUserTableItemRequest,
+    branch_ctx: Option<&TableBranchContext>,
 ) -> Result<Value> {
-    let branch_ctx = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
-    let (schema, exec) = TableExec::open(pool, controller, table_name, branch_ctx.as_ref())?;
+    let (schema, exec) = TableExec::open(pool, controller, table_name, branch_ctx)?;
     let key = decode_key(&req.key, &schema.key_schema)?;
     let delete_req = DeleteItemReq {
         table_id: schema.id,

@@ -12,10 +12,20 @@ use crate::{
         update_table_item,
     },
 };
-use contracts::branch::AsOfPoint;
+use contracts::{branch::AsOfPoint, table::TableBranchContext};
 use model::{Error, Result};
 use serde_json::Value;
 use transport::{AgentPool, ControllerClient};
+
+fn merge<T: PartialEq>(h: Option<T>, b: Option<T>, what: &str) -> Result<Option<T>> {
+    match (h, b) {
+        (Some(h), Some(b)) if h != b => {
+            Err(Error::InvalidArgument(format!("conflicting {what}").into()))
+        }
+        (Some(v), _) | (None, Some(v)) => Ok(Some(v)),
+        (None, None) => Ok(None),
+    }
+}
 
 impl UserOpsService {
     pub(crate) async fn run_table_blocking<T, F>(&self, label: &'static str, task: F) -> Result<T>
@@ -105,75 +115,93 @@ impl UserOpsService {
         Ok(serde_json::json!({ "deleted": true, "table_name": table_name }))
     }
 
+    async fn item_ctx(
+        &self,
+        auth: &UserHttpAuth,
+        table: &str,
+        act: &'static str,
+        h: (Option<&str>, Option<u64>),
+        b: (Option<&str>, Option<u64>),
+    ) -> ApiResult<Option<TableBranchContext>> {
+        let w = act != "query";
+        self.authorize_table(auth, table, act).await?;
+        let bb = b.0.map(str::trim).filter(|s| !s.is_empty());
+        let br = merge(h.0, bb, "x-gamja-branch header and branch_name field")?
+            .filter(|s| *s != contracts::branch::MAIN_BRANCH);
+        let ts = if w {
+            b.1
+        } else {
+            merge(h.1, b.1, "x-gamja-as-of header and as_of_ms field")?
+        };
+        if br.is_some() && br != h.0 {
+            self.validate_user_branch_selector(auth, br).await?;
+        }
+        let ctx = resolve_table_branch_context(br, ts, w)?;
+        if let Some(t) = ctx.as_ref().and_then(|c| c.as_of_ms) {
+            self.catalogs
+                .branches
+                .resolve_as_of(AsOfPoint::TimestampMs(t))?;
+        }
+        Ok(ctx)
+    }
+
     pub async fn query_table_items(
         &self,
         auth: &UserHttpAuth,
-        table_name: &str,
-        req: TableItemsQueryRequest,
+        table: &str,
+        r: TableItemsQueryRequest,
     ) -> ApiResult<(contracts::table::TableSchema, TableItemsResponse)> {
-        self.authorize_table(auth, table_name, "query").await?;
-        let _ = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, false)?;
-        if let Some(ts) = req.as_of_ms {
-            let _ = self
-                .catalogs
-                .branches
-                .resolve_as_of(AsOfPoint::TimestampMs(ts))?;
+        let h = (r.branch_name.as_deref(), r.as_of_ms);
+        let ctx = self.item_ctx(auth, table, "query", h, (None, None)).await?;
+        let n = table.to_owned();
+        Ok(self
+            .run_table_blocking("table query failed", move |p, c| {
+                query_table_items(p, c, &n, r, ctx.as_ref())
+            })
+            .await?)
+    }
+
+    pub(crate) async fn dispatch_table_item(
+        &self,
+        auth: &UserHttpAuth,
+        table: &str,
+        act: &'static str,
+        body: &[u8],
+        h: (Option<&str>, Option<u64>),
+    ) -> ApiResult<Value> {
+        macro_rules! go {
+            ($t:ty, $l:literal, $f:expr) => {{
+                let r: $t = crate::shared::http::parse_json(body)?;
+                let b = (r.branch_name.as_deref(), r.as_of_ms);
+                let ctx = self.item_ctx(auth, table, act, h, b).await?;
+                let n = table.to_owned();
+                Ok(self
+                    .run_table_blocking($l, move |p, c| $f(p, c, &n, r, ctx.as_ref()))
+                    .await?)
+            }};
         }
-        let name = table_name.to_owned();
-        Ok(self
-            .run_table_blocking("table query failed", move |pool, ctrl| {
-                query_table_items(pool, ctrl, &name, req)
-            })
-            .await?)
-    }
-
-    pub async fn put_table_item(
-        &self,
-        auth: &UserHttpAuth,
-        table_name: &str,
-        req: PutUserTableItemRequest,
-    ) -> ApiResult<Value> {
-        self.authorize_table(auth, table_name, "put").await?;
-        let _ = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
-        let name = table_name.to_owned();
-        Ok(self
-            .run_table_blocking("table put failed", move |pool, ctrl| {
-                put_table_item(pool, ctrl, &name, req)
-            })
-            .await?)
-    }
-
-    pub async fn update_table_item(
-        &self,
-        auth: &UserHttpAuth,
-        table_name: &str,
-        req: UpdateUserTableItemRequest,
-    ) -> ApiResult<Value> {
-        self.authorize_table(auth, table_name, "update").await?;
-        let _ = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
-        let name = table_name.to_owned();
-        Ok(self
-            .run_table_blocking("table update failed", move |pool, ctrl| {
-                update_table_item(pool, ctrl, &name, req)
-            })
-            .await?)
-    }
-
-    pub async fn delete_table_item(
-        &self,
-        auth: &UserHttpAuth,
-        table_name: &str,
-        req: DeleteUserTableItemRequest,
-    ) -> ApiResult<Value> {
-        self.authorize_table(auth, table_name, "delete_item")
-            .await?;
-        let _ = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
-        let name = table_name.to_owned();
-        Ok(self
-            .run_table_blocking("table delete failed", move |pool, ctrl| {
-                delete_table_item(pool, ctrl, &name, req)
-            })
-            .await?)
+        match act {
+            "query" => go!(
+                TableItemsQueryRequest,
+                "table query failed",
+                |p, c, n, r, x| {
+                    serde_json::to_value(query_table_items(p, c, n, r, x)?.1)
+                        .map_err(Error::backend)
+                }
+            ),
+            "put" => go!(PutUserTableItemRequest, "table put failed", put_table_item),
+            "update" => go!(
+                UpdateUserTableItemRequest,
+                "table update failed",
+                update_table_item
+            ),
+            "delete_item" => go!(
+                DeleteUserTableItemRequest,
+                "table delete failed",
+                delete_table_item
+            ),
+            _ => Err(Error::InvalidArgument("unknown table item action".into()).into()),
+        }
     }
 
     pub(crate) fn save_table_owner(&self, table: &str, owner: &str) -> Result<()> {

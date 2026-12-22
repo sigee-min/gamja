@@ -2,13 +2,13 @@
 
 use super::{
     super::{TableItemsQueryRequest, TableItemsResponse},
-    TableExec, resolve_table_branch_context,
+    TableExec,
 };
 use crate::user_table_codec::{decode_cursor, encode_cursor, parse_key_scalar_str};
 use contracts::table::{
     AttributeType, GetItemReq, Item, KeyAttribute, KeyCondition, KeyScalar, MAX_QUERY_LIMIT,
-    QueryReq, ScanReq, TableKey, TablePort, TableScanPort, TableSchema, UNEXPECTED_SORT_KEY,
-    json_codec::encode_item,
+    QueryReq, ScanReq, TableBranchContext, TableKey, TablePort, TableScanPort, TableSchema,
+    UNEXPECTED_SORT_KEY, json_codec::encode_item,
 };
 use model::{Error, Result};
 use serde_json::Value;
@@ -20,9 +20,9 @@ pub fn query_table_items(
     controller: Option<&ControllerClient>,
     table_name: &str,
     req: TableItemsQueryRequest,
+    branch_ctx: Option<&TableBranchContext>,
 ) -> Result<(TableSchema, TableItemsResponse)> {
-    let branch_ctx = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, false)?;
-    let (schema, exec) = TableExec::open(pool, controller, table_name, branch_ctx.as_ref())?;
+    let (schema, exec) = TableExec::open(pool, controller, table_name, branch_ctx)?;
     let limit = crate::shared::http::parse_bounded_limit(
         req.limit,
         100,
