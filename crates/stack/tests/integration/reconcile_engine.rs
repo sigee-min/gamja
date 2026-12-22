@@ -1031,6 +1031,92 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
     assert!(lv.contains_key(&inv[&ra].id) && !lv.contains_key(&inv[&ba].id));
     assert_eq!((cc(&ba), cc(&ra)), (3, 2));
     assert!(!fx.plan(&g2).await.has_changes());
+
+    // 7. Connected/isolated roots, self-edge root, and 256-node chain preserve errors and edges.
+    let (kq, kb) = (ResourceKind::Queue, ResourceKind::Bucket);
+    let (qr, q_a) = (
+        |n, v, deps| node(kq, n, json!({"fifo": v}), deps, Retain),
+        |n: &str| ResourceAddr::new(kq, n),
+    );
+    let bk = |n, dep| node(kb, n, json!({}), vec![dep], Retain);
+    let (fx, r0, r1) = (RecoveryFixture::new(), q_a("r0"), q_a("r1"));
+    let gc = |v| {
+        graph_from(vec![
+            qr("r0", v, vec![]),
+            qr("r1", v, vec![r0.clone()]),
+            qr("r2", v, vec![]),
+            bk("bk", r1.clone()),
+        ])
+    };
+    let (g_c2, ba) = (gc(true), ResourceAddr::new(kb, "bk"));
+    assert!(fx.apply(&gc(false)).await.is_success());
+    let dd = |a: &ResourceAddr, dep: &ResourceAddr| PlanError::DataDependentDetach {
+        addr: a.clone(),
+        dependent: dep.clone(),
+    };
+    let rd = |a: &ResourceAddr, dep: &ResourceAddr| PlanError::RetainedDependentDetach {
+        addr: a.clone(),
+        dependent: dep.clone(),
+    };
+    let bm = fx.cluster.total_mutations();
+    assert_eq!(
+        fx.plan(&g_c2).await.errors,
+        [rd(&r0, &r1), dd(&r0, &ba), dd(&r1, &ba)]
+    );
+    assert!(
+        matches!(
+            fx.apply_opts(&g_c2, &ApplyOptions::default()).await,
+            Err(EngineError::PlanErrors(_))
+        ) && fx.cluster.total_mutations() == bm
+    );
+    let (fx, t, sq) = (RecoveryFixture::new(), target(), q_a("sq"));
+    let l = fx
+        .state
+        .acquire_lease(&t, "t", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await
+        .unwrap();
+    fx.cluster
+        .seed_live(kq, "phys-sq", "sq", json!({"fifo": false}));
+    let se = json!({"entry":"committed","addr":sq,"id":"sq","digest":"","physical":"phys-sq","deletion":"retain","deps":[sq],"bindings":[{"addr":sq,"id":"sq"}]});
+    fx.state
+        .journal(&t, &l, serde_json::from_value(se).unwrap())
+        .await
+        .unwrap();
+    fx.state.release_lease(&t, &l).await.unwrap();
+    let g_sq = graph_from(vec![qr("sq", true, vec![])]);
+    assert_eq!(fx.plan(&g_sq).await.errors, [rd(&sq, &sq)]);
+    assert!(
+        matches!(
+            fx.apply_opts(&g_sq, &ApplyOptions::default()).await,
+            Err(EngineError::PlanErrors(_))
+        ) && fx.cluster.total_mutations() == 0
+    );
+    let (fx, mut ns, mut p) = (
+        RecoveryFixture::new(),
+        vec![qr("c0", false, vec![])],
+        q_a("c0"),
+    );
+    for i in 1..255 {
+        let nd = node(f, &format!("f{i:03}"), json!({}), vec![p], d);
+        p = nd.addr.clone();
+        ns.push(nd);
+    }
+    let tl = bk("tl", p);
+    ns.push(tl.clone());
+    assert!(fx.apply(&graph_from(ns)).await.is_success());
+    #[cfg(debug_assertions)]
+    stack::engine::work::take();
+    let (tl_a, p_ch) = (
+        tl.addr.clone(),
+        fx.plan(&graph_from(vec![
+            qr("c0", true, vec![]),
+            node(kb, "tl", json!({}), vec![], Retain),
+        ]))
+        .await,
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(stack::engine::work::take().edges, 3 * 255);
+    assert_eq!(p_ch.errors, [dd(&q_a("c0"), &tl_a)]);
 }
 
 #[tokio::test]
