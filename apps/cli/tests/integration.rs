@@ -1021,17 +1021,17 @@ roles:
     drop(agent);
 
     // 2. Shield, Hook & StorageProfile test strictly over Controller :7443 mTLS.
-    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicU16, Ordering::SeqCst};
     let prof = r#"{"profile_id":"cold1","revision":1,"disk_class":"hdd","required_tags":{},"strict_tier":true,"tier_role":"cold","protection":{"kind":"replicated","factor":1,"write_quorum":1},"rf1_risk_ack":{"acknowledged":true,"accepted_by":"ops","accepted_at_ms":1},"min_distinct_nodes":null,"updated_at_ms":1}"#;
     let lock_json = r#"{"lock_id":"lock-1","scope":"bucket:ml","snapshot_id":"snap-1","base_generation":4,"principal_id":"user:mallory","reason":"seal","retain_until_ms":1700086400000,"sealed_at_ms":1700000000000,"sealed_by":"gamja-cli"}"#;
-    let (seen, code, upserts) = (
+    let (seen, code, writes) = (
         Arc::new(Mutex::new(Vec::new())),
         Arc::new(AtomicU16::new(200)),
-        Arc::new(AtomicUsize::new(0)),
+        Arc::new(Mutex::new(Vec::<(String, Value)>::new())),
     );
-    let (seen_h, code_h, up_h) = (Arc::clone(&seen), Arc::clone(&code), Arc::clone(&upserts));
+    let (seen_h, code_h, w_h) = (Arc::clone(&seen), Arc::clone(&code), Arc::clone(&writes));
     let handler: Arc<transport::ControllerHandler> = Arc::new(move |req| {
-        let (seen_h, code_h, up_h) = (Arc::clone(&seen_h), Arc::clone(&code_h), Arc::clone(&up_h));
+        let (seen_h, code_h, w_h) = (Arc::clone(&seen_h), Arc::clone(&code_h), Arc::clone(&w_h));
         Box::pin(async move {
             let body = String::from_utf8_lossy(&req.body).into_owned();
             if let Some(op) = req.path.strip_prefix("/v1/ctrl/ops/shield/") {
@@ -1050,8 +1050,14 @@ roles:
                 "/v1/ctrl/ops/shield/worm/seal" => (200, lock_json.into()),
                 "/v1/ctrl/ops/shield/worm/restore" => (200, format!(r#"{{"restored":true,"lock":{lock_json},"target_scope":"bucket:ml","target_generation":4,"restored_at_ms":1700000000001}}"#)),
                 "/v1/ctrl/hooks/test" => (200, r#"{"delivery_id":"del-1","hook_id":"hook-1","event_id":"evt-test","event_type":"io.gamja.hook.test","status":"delivered","attempt":1,"http_status":200,"error":null,"updated_at_ms":1700000000000}"#.into()),
+                "/v1/ctrl/ops/ilm/upsert" => {
+                    w_h.lock().push((req.path.clone(), serde_json::from_str(&body).unwrap()));
+                    (200, body)
+                }
                 p if p.starts_with("/v1/ctrl/ops/storage-profiles/") => {
-                    assert!(!p.ends_with("/upsert") || up_h.fetch_add(1, SeqCst) == 0);
+                    if p.ends_with("/upsert") {
+                        w_h.lock().push((req.path.clone(), serde_json::from_str(&body).unwrap()));
+                    }
                     (200, if p.ends_with("/list") { format!("[{prof}]") } else { prof.into() })
                 }
                 other => panic!("unexpected controller mTLS request: {other}"),
@@ -1194,6 +1200,92 @@ roles:
     let vp = sp(&format!("{rf} --accepted-by ops"));
     assert!(lp[0]["rf1_warning"].is_string() && lp[0] == gp && gp == vp);
     assert_eq!(vp["durability_at_ack_node_losses"], 0);
+    let w = writes.lock().pop().unwrap();
+    assert_eq!(w.0, "/v1/ctrl/ops/storage-profiles/upsert");
+    assert_eq!(
+        (
+            &w.1["expected_revision"],
+            &w.1["profile"]["rf1_risk_ack"]["accepted_by"]
+        ),
+        (&json!(0), &json!("ops"))
+    );
+    let (ilm_f, prof_f) = (dir.path().join("ilm.json"), dir.path().join("prof.json"));
+    let (ip, pp) = (ilm_f.display().to_string(), prof_f.display().to_string());
+    let (r1, r2) = ("r1:a/:cold=30@cold1@2", "r2:b/:expire=7");
+    let ilm_doc = r#"{"policy_id":"old","dataset":"file-ds","rules":[{"id":"f1","prefix":"p/","action":{"action":"expire","after_days":3},"enabled":true}],"updated_at_ms":9}"#;
+    std::fs::write(&ilm_f, ilm_doc).unwrap();
+    let mut exp_prof: Value = serde_json::from_str(prof).unwrap();
+    exp_prof["revision"] = json!(8);
+    std::fs::write(&prof_f, exp_prof.to_string()).unwrap();
+    let dead = format!(
+        "--controller https://127.0.0.1:1 --pki-dir {}",
+        pki_dir.display()
+    );
+    for (tpl, want) in [
+        (
+            "ilm set p --file {I} --rule r1:a/:cold=30@cold1@2",
+            "--rule",
+        ),
+        ("ilm set p --dataset logs", "--file"),
+        ("storage-profile set cold1 --file {P} --tier hot", "--tier"),
+        (
+            "storage-profile set cold1 --file {P} --ack-rf1-risk",
+            "--ack-rf1-risk",
+        ),
+        (
+            "storage-profile set cold1 --file {P} --accepted-by ops",
+            "--accepted-by",
+        ),
+        ("storage-profile set cold1 --expected-revision 2", "--file"),
+        (
+            "storage-profile set cold1 --class hdd --tier cold --protection rf1 --ack-rf1-risk",
+            "--accepted-by",
+        ),
+        (
+            "storage-profile set cold1 --class hdd --tier cold --protection rf1 --accepted-by ops",
+            "--ack-rf1-risk",
+        ),
+        (
+            "storage-profile set cold1 --class hdd --tier cold --protection rf1",
+            "rf1_risk_ack",
+        ),
+    ] {
+        let cmd = tpl.replace("{I}", &ip).replace("{P}", &pp);
+        for f in [&cflags, &dead] {
+            let e = cli_err(&format!("{cmd} {f}"));
+            assert!(e.contains(want), "{cmd} ({f}): {e}");
+        }
+    }
+    assert!(writes.lock().is_empty());
+    let ilm = |a: &str| clij(&format!("--output json ilm {a} {cflags}"), None);
+    ilm(&format!("set p1 --file {ip} --dataset ds-ovr"));
+    ilm(&format!("set p2 --dataset logs --rule {r1} --rule {r2}"));
+    sp(&format!("set p-file --file {pp} --expected-revision 7"));
+    let got = std::mem::take(&mut *writes.lock());
+    exp_prof["profile_id"] = json!("p-file");
+    exp_prof
+        .as_object_mut()
+        .unwrap()
+        .remove("min_distinct_nodes");
+    let ilm_u = "/v1/ctrl/ops/ilm/upsert";
+    let sp_u = "/v1/ctrl/ops/storage-profiles/upsert";
+    assert_eq!(
+        got.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+        [ilm_u, ilm_u, sp_u]
+    );
+    assert_eq!(
+        got[0].1,
+        json!({"policy_id":"p1","dataset":"ds-ovr","rules":[{"id":"f1","prefix":"p/","action":{"action":"expire","after_days":3},"enabled":true}],"updated_at_ms":9})
+    );
+    assert_eq!(
+        (&got[1].1["policy_id"], &got[1].1["dataset"]),
+        (&json!("p2"), &json!("logs"))
+    );
+    assert_eq!(
+        got[1].1["rules"],
+        json!([{"id":"r1","prefix":"a/","action":{"action":"transition_cold","after_days":30,"target_profile_id":"cold1","target_profile_revision":2},"enabled":true},{"id":"r2","prefix":"b/","action":{"action":"expire","after_days":7},"enabled":true}])
+    );
+    assert_eq!(got[2].1, json!({"expected_revision":7,"profile":exp_prof}));
     ctrl_srv.shutdown().unwrap();
 }
 

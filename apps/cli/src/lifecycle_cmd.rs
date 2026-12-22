@@ -45,7 +45,6 @@ struct Verb {
     path: &'static [&'static str],
     pos: Option<(&'static str, bool)>,
     opts: &'static [Opt],
-    connect: bool,
     run: fn(&Parsed<'_>) -> Result<()>,
 }
 
@@ -54,7 +53,6 @@ pub(crate) struct LifecycleFamily {
     pub name: &'static str,
     pub summary: &'static str,
     pub subcommands: &'static [&'static str],
-    connect: bool,
     verbs: &'static [Verb],
 }
 
@@ -62,25 +60,26 @@ struct Parsed<'a> {
     family: &'static str,
     verb: &'static Verb,
     format: OutputFormat,
-    ctrl: Option<&'a ControllerClient>,
+    conn: &'a ConnectionFlags,
     pos: Option<&'a str>,
     vals: [Option<&'a OsString>; MAX_OPTS],
     rules: Vec<IlmRule>,
 }
 
 impl<'a> Parsed<'a> {
-    fn err(&self, item: &str) -> Error {
+    fn scope(&self) -> String {
         let p = self.verb.path;
-        let scope = if p.len() == 2 {
+        if p.len() == 2 {
             p.join(" ")
         } else {
             format!("{} {}", self.family, p[0])
-        };
-        Error::InvalidArgument(format!("{scope} requires {item}").into())
+        }
     }
-    fn ctrl(&self) -> Result<&'a ControllerClient> {
-        self.ctrl
-            .ok_or_else(|| Error::InvalidArgument("controller connection required".into()))
+    fn err(&self, item: &str) -> Error {
+        Error::InvalidArgument(format!("{} requires {item}", self.scope()).into())
+    }
+    fn ctrl(&self) -> Result<ControllerClient> {
+        self.conn.connect_controller()
     }
     fn out<T: serde::Serialize>(&self, v: &T) -> Result<()> {
         self.format.present(v)
@@ -111,6 +110,55 @@ where
     T::Err: std::fmt::Display,
 {
     s.parse().map_err(|e| Error::invalid_input(label, e))
+}
+
+impl Verb {
+    fn validate_alts(&self, p: &Parsed<'_>) -> Result<()> {
+        if !self.opts.iter().any(|o| o.3 >= 2) {
+            return Ok(());
+        }
+        let first = |mask: fn(u8) -> bool| {
+            self.opts
+                .iter()
+                .enumerate()
+                .find(|(i, o)| mask(o.3) && p.vals[*i].is_some())
+                .map(|(_, o)| o.0)
+        };
+        let scope = p.scope();
+        match (first(|m| m == 2), first(|m| m >= 3)) {
+            (Some(a), Some(b)) => {
+                return Err(Error::InvalidArgument(
+                    format!("{scope} cannot combine {a} with {b}").into(),
+                ));
+            }
+            (None, None) => {
+                let names = |g: u8| {
+                    self.opts
+                        .iter()
+                        .filter(|o| o.3 == g)
+                        .map(|o| o.0)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                return Err(Error::InvalidArgument(
+                    format!("{scope} requires one of ({}) or ({})", names(2), names(3)).into(),
+                ));
+            }
+            _ => {}
+        }
+        if let Some(present) = first(|m| m == 4)
+            && let Some((_, miss)) = self
+                .opts
+                .iter()
+                .enumerate()
+                .find(|(i, o)| o.3 == 4 && p.vals[*i].is_none())
+        {
+            return Err(Error::InvalidArgument(
+                format!("{scope}: {present} requires {}", miss.0).into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl LifecycleFamily {
@@ -159,12 +207,6 @@ impl LifecycleFamily {
         args: &[OsString],
         format: OutputFormat,
     ) -> Result<()> {
-        let need_conn = self.connect
-            || self
-                .verbs
-                .iter()
-                .any(|v| v.connect && args.first().is_some_and(|a| a == v.path[0]));
-        let ctrl = need_conn.then(|| conn.connect_controller()).transpose()?;
         let Some(verb) = self
             .verbs
             .iter()
@@ -206,7 +248,7 @@ impl LifecycleFamily {
             family: self.name,
             verb,
             format,
-            ctrl: ctrl.as_ref(),
+            conn,
             pos,
             vals,
             rules,
@@ -224,6 +266,7 @@ impl LifecycleFamily {
         if let Some(item) = miss {
             return Err(p.err(item));
         }
+        verb.validate_alts(&p)?;
         (verb.run)(&p)
     }
 }
@@ -235,16 +278,16 @@ const C_TIER: Kind = Kind::Check(|s| StorageTier::parse_str(s).map(|_| ()));
 const C_PROT: Kind = Kind::Check(|s| parse_protection(s).map(|_| ()));
 
 macro_rules! fam {
-    ($id:ident = $name:literal, $sum:literal, subs: $subs:expr, conn: $c:expr, [$($path:expr, $pos:expr, $vc:expr, $opts:expr => $run:expr),+ $(,)?]) => {
+    ($id:ident = $name:literal, $sum:literal, subs: $subs:expr, [$($path:expr, $pos:expr, $opts:expr => $run:expr),+ $(,)?]) => {
         pub(crate) const $id: LifecycleFamily = LifecycleFamily {
-            name: $name, summary: $sum, subcommands: $subs, connect: $c,
-            verbs: &[$(Verb { path: $path, pos: $pos, opts: $opts, connect: $vc, run: $run }),+],
+            name: $name, summary: $sum, subcommands: $subs,
+            verbs: &[$(Verb { path: $path, pos: $pos, opts: $opts, run: $run }),+],
         };
     };
 }
 
-fam!(BACKUP = "backup", "Run, verify, restore, or schedule backups", subs: &["run", "verify", "restore", "schedule"], conn: false, [
-    &["run"], None, false, &[
+fam!(BACKUP = "backup", "Run, verify, restore, or schedule backups", subs: &["run", "verify", "restore", "schedule"], [
+    &["run"], None, &[
         ("--backup-dir", "<dir>", Kind::Path, 1, "a path"),
         ("--snapshot-id", "<id>", Kind::Str, 1, "an id"),
         ("--input", "<dir>", Kind::Path, 1, "a directory"),
@@ -252,18 +295,18 @@ fam!(BACKUP = "backup", "Run, verify, restore, or schedule backups", subs: &["ru
         ("--dataset-id", "<n>", C_U64, 0, "a u64"),
         ("--block-size", "<bytes>", C_USZ, 0, "bytes"),
     ] => cmd_backup_run,
-    &["verify"], Some(("<snapshot-id>", true)), false, &[("--backup-dir", "<dir>", Kind::Path, 1, "a path")] => |p| {
+    &["verify"], Some(("<snapshot-id>", true)), &[("--backup-dir", "<dir>", Kind::Path, 1, "a path")] => |p| {
         let r = IncrementalBackupEngine::open(p.path("--backup-dir")?, DEFAULT_BACKUP_BLOCK_SIZE)?.verify_backup(p.pos()?)?;
         p.out(&json!({ "snapshot_id": r.snapshot_id, "valid": true, "verified_snapshots": r.verified_snapshots, "verified_chunks": r.verified_chunks, "verified_bytes": r.verified_bytes }))
     },
-    &["restore"], None, false, &[
+    &["restore"], None, &[
         ("--backup-dir", "<dir>", Kind::Path, 1, "a path"),
         ("--snapshot-id", "<id>", Kind::Str, 2, "an id"),
         ("--timestamp-ms", "<ms>", C_U64, 3, "epoch ms"),
         ("--out", "<target-dir>", Kind::Path, 1, "a directory"),
     ] => cmd_backup_restore,
-    &["schedule", "list"], None, true, &[] => |p| p.out(&p.ctrl()?.list_snapshot_schedules()?),
-    &["schedule", "set"], None, true, &[
+    &["schedule", "list"], None, &[] => |p| p.out(&p.ctrl()?.list_snapshot_schedules()?),
+    &["schedule", "set"], None, &[
         ("--id", "<id>", Kind::Str, 1, "schedule_id"),
         ("--dataset", "<ds>", Kind::Str, 1, "name"),
         ("--interval-secs", "<n>", C_U64, 0, "seconds"),
@@ -273,9 +316,9 @@ fam!(BACKUP = "backup", "Run, verify, restore, or schedule backups", subs: &["ru
     ] => cmd_backup_schedule_set,
 ]);
 
-fam!(QUOTA = "quota", "List or set tenant capacity and rate quotas", subs: &["list", "set"], conn: true, [
-    &["list"], None, true, &[] => |p| p.out(&p.ctrl()?.list_tenant_quotas()?),
-    &["set"], Some(("<tenant-id>", false)), true, &[
+fam!(QUOTA = "quota", "List or set tenant capacity and rate quotas", subs: &["list", "set"], [
+    &["list"], None, &[] => |p| p.out(&p.ctrl()?.list_tenant_quotas()?),
+    &["set"], Some(("<tenant-id>", false)), &[
         ("--soft-bytes", "<n>", C_U64, 0, "bytes"),
         ("--hard-bytes", "<n>", C_U64, 1, "bytes"),
         ("--max-iops", "<n>", C_U64, 0, "rate"),
@@ -284,19 +327,19 @@ fam!(QUOTA = "quota", "List or set tenant capacity and rate quotas", subs: &["li
     ] => cmd_quota_set,
 ]);
 
-fam!(ILM = "ilm", "List or set information lifecycle policies", subs: &["list", "set"], conn: true, [
-    &["list"], None, true, &[] => |p| p.out(&p.ctrl()?.list_ilm_policies()?),
-    &["set"], Some(("<policy-id>", false)), true, &[
+fam!(ILM = "ilm", "List or set information lifecycle policies", subs: &["list", "set"], [
+    &["list"], None, &[] => |p| p.out(&p.ctrl()?.list_ilm_policies()?),
+    &["set"], Some(("<policy-id>", false)), &[
         ("--dataset", "<ds>", Kind::Str, 0, "name"),
         ("--rule", "<id>:<prefix>:cold=<days>[@<profile-id>[@<rev>]]|expire=<days> ...", Kind::Rule, 2, "spec"),
         ("--file", "<policy.json>", Kind::Path, 3, "JSON path"),
     ] => cmd_ilm_set,
 ]);
 
-fam!(STORAGE_PROFILE = "storage-profile", "Manage revisioned disk-class storage profiles and bucket bindings", subs: &["list", "get", "set", "delete", "bind", "bindings"], conn: true, [
-    &["list"], None, true, &[] => |p| p.out(&p.ctrl()?.list_storage_profiles()?.iter().map(profile_view).collect::<Vec<_>>()),
-    &["get"], Some(("<profile-id>", false)), true, &[] => |p| p.out(&profile_view(&p.ctrl()?.get_storage_profile(&StorageProfileGetRequest { profile_id: p.pos()?.to_owned() })?)),
-    &["set"], Some(("<profile-id>", false)), true, &[
+fam!(STORAGE_PROFILE = "storage-profile", "Manage revisioned disk-class storage profiles and bucket bindings", subs: &["list", "get", "set", "delete", "bind", "bindings"], [
+    &["list"], None, &[] => |p| p.out(&p.ctrl()?.list_storage_profiles()?.iter().map(profile_view).collect::<Vec<_>>()),
+    &["get"], Some(("<profile-id>", false)), &[] => |p| p.out(&profile_view(&p.ctrl()?.get_storage_profile(&StorageProfileGetRequest { profile_id: p.pos()?.to_owned() })?)),
+    &["set"], Some(("<profile-id>", false)), &[
         ("--file", "<profile.json>", Kind::Path, 2, "JSON path"),
         ("--class", "<disk-class>", Kind::Str, 3, "a disk class"),
         ("--tier", "<hot|hybrid|cold>", C_TIER, 3, "hot|hybrid|cold"),
@@ -305,13 +348,13 @@ fam!(STORAGE_PROFILE = "storage-profile", "Manage revisioned disk-class storage 
         ("--accepted-by", "<who>", Kind::Str, 4, "principal"),
         ("--expected-revision", "<n>", C_U64, 0, "a u64"),
     ] => cmd_profile_set,
-    &["delete"], Some(("<profile-id>", false)), true, &[("--expected-revision", "<n>", C_U64, 1, "a u64")] => |p| {
+    &["delete"], Some(("<profile-id>", false)), &[("--expected-revision", "<n>", C_U64, 1, "a u64")] => |p| {
         let req = StorageProfileDeleteRequest { profile_id: p.pos()?.to_owned(), expected_revision: p.num("--expected-revision")? };
         req.validate()?;
         p.ctrl()?.delete_storage_profile(&req)?;
         p.out(&json!({ "deleted": true, "profile_id": req.profile_id }))
     },
-    &["bind"], None, true, &[
+    &["bind"], None, &[
         ("--bucket", "<name>", Kind::Str, 1, "name"),
         ("--incarnation", "<dataset:rev>", Kind::Str, 1, "dataset:rev"),
         ("--dataset-id", "<n>", C_U64, 1, "a u64"),
@@ -320,7 +363,7 @@ fam!(STORAGE_PROFILE = "storage-profile", "Manage revisioned disk-class storage 
         ("--owner-generation", "<n>", C_U64, 0, "a u64"),
         ("--expected-binding-revision", "<n>", C_U64, 0, "a u64"),
     ] => cmd_profile_bind,
-    &["bindings"], None, true, &[] => |p| p.out(&p.ctrl()?.list_bucket_profile_bindings()?),
+    &["bindings"], None, &[] => |p| p.out(&p.ctrl()?.list_bucket_profile_bindings()?),
 ]);
 
 fn load_json<T: serde::de::DeserializeOwned>(path: &Path, label: &'static str) -> Result<T> {
@@ -379,14 +422,10 @@ fn cmd_backup_run(p: &Parsed<'_>) -> Result<()> {
 
 fn cmd_backup_restore(p: &Parsed<'_>) -> Result<()> {
     let (backup_dir, out_dir) = (p.path("--backup-dir")?, p.path("--out")?);
-    let target = match (p.str("--snapshot-id").ok(), p.num("--timestamp-ms").ok()) {
-        (Some(id), None) => PitrTarget::SnapshotId(id.to_owned()),
-        (None, Some(ts)) => PitrTarget::TimestampMs(ts),
-        _ => {
-            return Err(Error::InvalidArgument(
-                "backup restore requires exactly one of --snapshot-id or --timestamp-ms".into(),
-            ));
-        }
+    let target = if let Ok(id) = p.str("--snapshot-id") {
+        PitrTarget::SnapshotId(id.to_owned())
+    } else {
+        PitrTarget::TimestampMs(p.num("--timestamp-ms")?)
     };
     let r = IncrementalBackupEngine::open(backup_dir, DEFAULT_BACKUP_BLOCK_SIZE)?.restore_pitr(
         target,
@@ -473,19 +512,14 @@ fn cmd_profile_set(p: &Parsed<'_>) -> Result<()> {
         loaded.profile_id = id;
         loaded
     } else {
-        let rf1_risk_ack = if p.val("--ack-rf1-risk").is_ok() {
-            let msg = format!("--ack-rf1-risk requires --accepted-by: {COLD_RF1_RISK_STATEMENT}");
-            let by = p
-                .str("--accepted-by")
-                .map_err(|_| Error::InvalidArgument(msg.into()))?;
-            Some(ColdRf1RiskAcknowledgement {
+        let rf1_risk_ack = p
+            .str("--accepted-by")
+            .ok()
+            .map(|by| ColdRf1RiskAcknowledgement {
                 acknowledged: true,
                 accepted_by: by.into(),
                 accepted_at_ms: Some(now_ms()),
-            })
-        } else {
-            None
-        };
+            });
         StorageProfile {
             profile_id: id,
             revision: exp.saturating_add(1),
