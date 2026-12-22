@@ -16,11 +16,7 @@ use contracts::{
 };
 use control::{Control, DetachAuthority, Target};
 use model::Error;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    net::SocketAddr,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 use transport::{AgentPool, BootstrapHandle};
 
 pub use crate::protocol::{PublishGrant, check_capabilities, parse_node_id};
@@ -149,10 +145,7 @@ fn discover_targets(
             .then_with(|| a.node_id.cmp(&b.node_id))
     });
 
-    let mut targets = BTreeMap::new();
-    let mut pools = BTreeSet::new();
-    let mut addresses = BTreeSet::new();
-    let mut shards = BTreeSet::new();
+    let mut targets: BTreeMap<String, Target> = BTreeMap::new();
     for agent in agents {
         if targets.len() >= MAX_OWNERS {
             break;
@@ -171,6 +164,10 @@ fn discover_targets(
         if capacity < STRIPE_BYTES {
             continue;
         }
+        let pool_hex = config::hex(pool_bytes);
+        if targets.contains_key(&pool_hex) || targets.values().any(|t| t.route.address == address) {
+            continue;
+        }
         let mut shard = agent
             .labels
             .get("block_shard")
@@ -179,7 +176,7 @@ fn discover_targets(
             .unwrap_or_else(|| {
                 u32::from(u16::from_be_bytes([pool_bytes[0], pool_bytes[1]])).max(1)
             });
-        while !shards.insert(shard) {
+        while targets.values().any(|t| t.route.shard == shard) {
             shard = (shard + 1) % 65_536;
         }
         let epoch = agent
@@ -193,10 +190,6 @@ fn discover_targets(
                     .as_ref()
                     .map_or(1, |s| s.generation.max(1))
             });
-        let pool_hex = config::hex(pool_bytes);
-        if !pools.insert(pool_bytes) || !addresses.insert(address) {
-            continue;
-        }
         let route = Route {
             shard,
             pool: pool_hex.clone(),
@@ -231,5 +224,101 @@ fn discover_targets(
 impl DetachAuthority for Failover {
     fn authorize_revoke(&self, node: &str) -> model::Result<()> {
         Failover::authorize_revoke(self, node)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn routes(pool: &AgentPool, rows: &[(&str, &str, &str, &str)]) -> model::Result<Vec<Route>> {
+        let id = config::hex([1; 16]);
+        let agents: Vec<_> = rows.iter().map(|(p, n, a, s)| serde_json::json!({
+            "replica_id": id, "pool_id": p, "node_id": n, "rack": "r", "rpc_addr": a,
+            "role": "primary", "node_state": "active", "last_heartbeat_ms": 1,
+            "labels": { "block_shard": s },
+            "last_status": {
+                "replica_id": id, "pool_id": p, "node_id": n, "rack": "r",
+                "node_state": "active", "role": "primary", "last_term": 1, "last_order": 1,
+                "committed_order": 1, "applied_order": 1, "generation": 1, "uptime_secs": 1,
+                "version": "0", "rpc_addr": a,
+                "disk": { "capacity_bytes": STRIPE_BYTES, "committed_bytes": 0, "reusable_bytes": 0,
+                    "unallocated_bytes": 0, "append_only": false, "oldest_pinned_snapshot_age_secs": 0,
+                    "pending_free_segments": 0, "gc_runs_total": 0, "gc_reclaimed_bytes_total": 0 },
+                "memory": { "budget_bytes": 0, "used_bytes": 0, "peak_bytes": 0, "cache_bytes": 0,
+                    "s3_fifo_small_entries": 0, "s3_fifo_main_entries": 0, "s3_fifo_ghost_entries": 0,
+                    "s3_fifo_hits_total": 0, "s3_fifo_misses_total": 0, "s3_fifo_promotions_total": 0,
+                    "elastic_reclaims_total": 0, "elastic_reclaimed_bytes_total": 0, "memory_denials_total": 0 },
+                "activity": { "transactions": 0, "journal_appends": 0, "journal_waiters": 0,
+                    "read_views": 0, "write_waiters": 0, "draining": false }
+            }
+        })).collect();
+        let snap: ClusterSnapshot = serde_json::from_value(serde_json::json!({
+            "cluster_id": "c", "revision": 1, "term": 1, "committed_order": 1, "applied_order": 1,
+            "leader_id": id, "leader_addr": "127.0.0.1:7443", "quorum_size": 1, "agents": agents,
+            "ca_sha256_pin": "00".repeat(32), "active_join_tokens": 0, "issued_certs_count": 0,
+            "audit_head_seq": 0, "audit_head_hash": "00".repeat(32), "captured_at_ms": 1
+        }))
+        .unwrap();
+        Ok(discover_targets(&snap, pool)?
+            .into_values()
+            .map(|t| t.route)
+            .collect())
+    }
+
+    #[test]
+    fn rejected_duplicates_do_not_reserve_identities() {
+        let (_, ca) = pki::CaAuthority::generate("csi-test", 1_700_000_000).unwrap();
+        let kp = pki::generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+        let ip = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let spec = pki::LeafCertSpec {
+            serial: 1,
+            role: pki::PeerRole::CsiController,
+            node_id: "csi-1",
+            dns_names: &[],
+            ip_addrs: &ip,
+            pubkey_sec1: &kp.pubkey_sec1,
+            ttl_secs: pki::LEAF_CERT_TTL_SECS,
+            now_unix_secs: 1_700_000_000,
+        };
+        let leaf = ca.sign_leaf(&spec).unwrap();
+        let cfg = transport::AgentPoolConfig::mtls(
+            ca.cert_pem().as_bytes(),
+            leaf.cert_pem.as_bytes(),
+            kp.key_pem.as_bytes(),
+        )
+        .unwrap();
+        let pool = AgentPool::new(vec![], cfg).unwrap();
+        let (a, b) = (config::hex([0x0a; 16]), config::hex([0x0b; 16]));
+        let (x, y, z) = ("127.0.0.1:7001", "127.0.0.1:7002", "127.0.0.1:7003");
+        let (a, b) = (a.as_str(), b.as_str());
+        for (with, without, addr) in [
+            (
+                [(a, "n1", x, "5"), (b, "n2", x, "6"), (b, "n3", y, "6")],
+                [(a, "n1", x, "5"), (b, "n3", y, "6")],
+                y,
+            ),
+            (
+                [(a, "n1", x, "5"), (a, "n2", y, "6"), (b, "n3", z, "6")],
+                [(a, "n1", x, "5"), (b, "n3", z, "6")],
+                z,
+            ),
+        ] {
+            let (got, base) = (
+                routes(&pool, &with).unwrap(),
+                routes(&pool, &without).unwrap(),
+            );
+            let rev = [with[2], with[0], with[1]];
+            assert_eq!(got, base);
+            assert_eq!(routes(&pool, &rev).unwrap(), base);
+            assert_eq!(got.len(), 2);
+            assert_eq!((got[1].address, got[1].shard), (addr.parse().unwrap(), 6));
+        }
+        let col = routes(&pool, &[(a, "n1", x, "5"), (b, "n2", y, "5")]).unwrap();
+        assert_eq!((col[0].shard, col[1].shard), (5, 6));
+        assert!(col[0].pool != col[1].pool && col[0].address != col[1].address);
+        assert!(routes(&pool, &[(a, "n1", x, "5")]).is_err());
+        assert!(routes(&pool, &[(a, "n1", x, "5"), (a, "n2", y, "6")]).is_err());
     }
 }

@@ -82,7 +82,9 @@ impl FilesClient {
 
     fn call_empty<Resp: DeserializeOwned>(&self, cmd: u8) -> FilesResult<Resp> {
         self.connection()?
-            .call_cmd_json(files_wire::PATH, cmd)
+            .message(files_wire::PATH, Encoder::request(cmd), |d| {
+                d.json_response()
+            })
             .map_err(FilesError::from)?
     }
 }
