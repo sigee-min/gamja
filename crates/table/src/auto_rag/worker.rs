@@ -646,9 +646,8 @@ impl AutoRagWorker {
                     after.as_deref(),
                     count,
                 )?;
-                let keys: Vec<Vec<u8>> = page.entries.iter().map(|(key, _)| key.clone()).collect();
                 after = page.next_cursor.clone();
-                drop(page);
+                let keys: Vec<Vec<u8>> = page.into_entries().map(|(key, _)| key).collect();
                 for key in keys {
                     self.replay_record(&key, &mut report, expected, false)?;
                     if report.attempted == limit {
