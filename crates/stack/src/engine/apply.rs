@@ -476,9 +476,13 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
         .map(|task| task.addr.clone())
         .collect();
     for wave in detach {
-        let (completed, failed) =
-            run_wave(wave, concurrency, |task| execute_cleanup(ctx, task)).await?;
-        report.applied.extend(completed);
+        let failed = run_wave(
+            wave,
+            concurrency,
+            |task| execute_cleanup(ctx, task),
+            |change| report.applied.push(change),
+        )
+        .await?;
         if failed.is_some() {
             report.failed = failed;
             return Ok(AttemptOutcome::Done(report));
@@ -538,19 +542,35 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
                 },
             ));
         }
-        let wave = run_wave(inputs, concurrency, |(addr, remaining, input)| async move {
-            Ok(execute_node_change(input)
-                .await?
-                .map(|result| (addr, remaining, result)))
-        })
+        let applied_before_wave = report.applied.len();
+        let wave = run_wave(
+            inputs,
+            concurrency,
+            |(addr, remaining, input)| async move {
+                Ok(execute_node_change(input)
+                    .await?
+                    .map(|result| (addr, remaining, result)))
+            },
+            |(addr, remaining, success)| {
+                if remaining > 0 {
+                    bound.insert(addr, (success.id, remaining));
+                }
+                if let Some(change) = success.applied {
+                    report.applied.push(change);
+                }
+                metadata_synced |= success.metadata_synced;
+            },
+        )
         .await;
         // Only a conflicting publication gets one fresh plan. A failed read,
         // including a receipt lookup, must never trigger a second attempt.
-        let (completed, failed) = match wave {
+        let failed = match wave {
             Err(EngineError::Driver {
                 addr,
                 source: super::DriverError::Conflict,
             }) if conflict.is_none() => {
+                // Undo current-wave entries so the retry prefix holds only completed waves.
+                report.applied.truncate(applied_before_wave);
                 return Ok(AttemptOutcome::Conflict {
                     addr,
                     applied: report.applied,
@@ -559,15 +579,6 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
             }
             other => other?,
         };
-        for (addr, remaining, success) in completed {
-            if remaining > 0 {
-                bound.insert(addr, (success.id, remaining));
-            }
-            if let Some(change) = success.applied {
-                report.applied.push(change);
-            }
-            metadata_synced |= success.metadata_synced;
-        }
         if failed.is_some() {
             report.failed = failed;
             return Ok(AttemptOutcome::Done(report));
@@ -584,9 +595,13 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
     drop(bound);
     drop((prepared, existing, detached, actions, record));
     for wave in cleanup {
-        let (completed, failed) =
-            run_wave(wave, concurrency, |task| execute_cleanup(ctx, task)).await?;
-        report.applied.extend(completed);
+        let failed = run_wave(
+            wave,
+            concurrency,
+            |task| execute_cleanup(ctx, task),
+            |change| report.applied.push(change),
+        )
+        .await?;
         if failed.is_some() {
             report.failed = failed;
             return Ok(AttemptOutcome::Done(report));
@@ -629,18 +644,19 @@ async fn execute_cleanup<S: StackStatePort + ?Sized>(
 
 /// Stop scheduling on the first failure, but drain every already-dispatched task.
 /// An empty active set terminates the wave even if unstarted queue items remain.
-async fn run_wave<I, T, F, Fut>(
+async fn run_wave<I, T, F, Fut, C>(
     work: impl IntoIterator<Item = I>,
     concurrency: usize,
     mut execute: F,
-) -> Result<(Vec<T>, Option<FailedChange>), EngineError>
+    mut on_success: C,
+) -> Result<Option<FailedChange>, EngineError>
 where
     F: FnMut(I) -> Fut,
     Fut: Future<Output = Result<Result<T, FailedChange>, EngineError>>,
+    C: FnMut(T),
 {
     let mut queue = work.into_iter();
     let mut active = FuturesUnordered::new();
-    let mut completed = Vec::new();
     let mut first_failure = None;
     let mut first_fatal = None;
     let mut conflict = None;
@@ -657,7 +673,7 @@ where
             break;
         };
         match result {
-            Ok(Ok(success)) => completed.push(success),
+            Ok(Ok(success)) => on_success(success),
             Ok(Err(failed)) => {
                 first_failure.get_or_insert(failed);
             }
@@ -683,5 +699,5 @@ where
     if let Some(error) = first_fatal {
         return Err(error);
     }
-    Ok((completed, first_failure))
+    Ok(first_failure)
 }

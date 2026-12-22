@@ -385,7 +385,7 @@ async fn plan_rules_drift_and_expected_plan_digest() {
     let ru = fm.apply_pinned(&graph_from(vec![mn.clone()])).await;
     assert!(ru.applied[0].action == ChangeAction::Update && fm.cluster.total_mutations() == 1);
     assert!(fm.record().await.inventory()[&mn.addr].adopted);
-    let dr = DriverRegistry::new().with_driver(Arc::new(FailRead(r.clone(), None)));
+    let dr = DriverRegistry::new().with_driver(Arc::new(FailRead(r.clone(), None, None)));
     let res = apply(&target(), &gm, fm.state.as_ref(), &dr, &o).await;
     assert!(matches!(res, Err(ED { addr, source: DE::Conflict }) if addr == mn.addr));
     assert_eq!(r.load(SeqCst), 1);
@@ -396,21 +396,36 @@ use stack::engine::{
     PhysicalId as PI, ReplaceStrategy as RS, Review as Rv,
 };
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use tokio::sync::Mutex as TM;
 use {DependencyBinding as DB, EngineError::Driver as ED, ResourceNode as RN};
-struct FailRead(Arc<AtomicUsize>, Option<Vec<ResourceAddr>>);
+type LiveMap = std::collections::BTreeMap<ResourceAddr, (Option<String>, Vec<DB>)>;
+struct Wave(u8, [Notify; 3], TM<LiveMap>, Arc<ManualClock>);
+struct FailRead(Arc<AtomicUsize>, Option<Vec<ResourceAddr>>, Option<Wave>);
 #[async_trait::async_trait]
 impl stack::engine::Driver for FailRead {
     fn kind(&self) -> ResourceKind {
         ResourceKind::Bucket
     }
-    async fn describe(&self, node: &RN, _: Option<&PI>, rv: &mut Rv<'_>) -> Result<L, DE> {
+    async fn describe(&self, n: &RN, _: Option<&PI>, rv: &mut Rv<'_>) -> Result<L, DE> {
         self.0.fetch_add(1, SeqCst);
+        if let Some(w) = &self.2 {
+            let Some((owned_marker, bindings)) = w.2.lock().await.get(&n.addr).cloned() else {
+                return Ok(L::Absent);
+            };
+            let id = format!("bucket:{}", n.addr.logical).into();
+            return Ok(L::Present {
+                id,
+                observed: json!({}),
+                owned_marker,
+                bindings,
+            });
+        }
         let Some(deps) = &self.1 else {
             return Err(DE::Conflict);
         };
         rv.prepared = Some(RN {
             deps: deps.clone(),
-            ..node.clone()
+            ..n.clone()
         });
         Ok(L::Absent)
     }
@@ -426,11 +441,43 @@ impl stack::engine::Driver for FailRead {
     fn binding_change_requires_replacement(&self, _: &RN) -> bool {
         false
     }
-    async fn create(&self, _: &RN, _: &[DB], _: &D, _: &dyn MF) -> Result<PI, DE> {
-        Ok("bucket:bad".into())
+    async fn create(&self, n: &RN, b: &[DB], _: &D, _: &dyn MF) -> Result<PI, DE> {
+        let Some(w) = &self.2 else {
+            return Ok("bucket:bad".into());
+        };
+        let (l, m) = (n.addr.logical.as_str(), w.0);
+        let i = usize::from(l.as_bytes()[1] - b'0');
+        if i > 0 {
+            w.1[i - 1].notified().await;
+        }
+        let mut live = w.2.lock().await;
+        let res = match (m, i) {
+            (0, 1) => {
+                live.insert(n.addr.clone(), (None, vec![]));
+                Err(DE::Conflict)
+            }
+            (1, 1) | (2, 2) => Err(DE::Conflict),
+            (1, 2) | (2, 1) => Err(DE::failed("boom")),
+            _ => {
+                if (m, i) == (2, 3) {
+                    w.3.advance_ms(31_000);
+                }
+                live.insert(n.addr.clone(), (Some(n.addr.to_key()), b.to_vec()));
+                Ok(format!("bucket:{l}").into())
+            }
+        };
+        if let Some(g) = w.1.get(i) {
+            g.notify_one();
+        }
+        res
     }
-    async fn update(&self, _: &RN, _: &PI, _: &D, _: &FD, _: &[DB], _: &dyn MF) -> Result<(), DE> {
-        unreachable!()
+    async fn update(&self, n: &RN, _: &PI, _: &D, _: &FD, b: &[DB], _: &dyn MF) -> Result<(), DE> {
+        if let Some(w) = &self.2 {
+            w.2.lock()
+                .await
+                .insert(n.addr.clone(), (Some(n.addr.to_key()), b.to_vec()));
+        }
+        Ok(())
     }
     async fn delete(&self, _: &RN, _: &PI, _: Option<&D>, _: &dyn MF) -> Result<(), DE> {
         unreachable!()
@@ -1721,7 +1768,7 @@ async fn apply_releases_identities_across_shapes_and_rejects_prepared_dep_drift(
         let dr = f
             .cluster
             .registry(f.state.as_ref())
-            .with_driver(Arc::new(FailRead(Default::default(), Some(bad))));
+            .with_driver(Arc::new(FailRead(Default::default(), Some(bad), None)));
         let res = apply(&t, &g_chk, f.state.as_ref(), &dr, &def).await;
         assert!(matches!(
             res,
@@ -1787,4 +1834,54 @@ async fn apply_releases_identities_across_shapes_and_rejects_prepared_dep_drift(
             id: rec.inventory()[&qa(0)].id.clone(),
         }]
     );
+    let bk = ResourceKind::Bucket;
+    let ba = |i| ResourceAddr::new(bk, format!("b{i}"));
+    let (cr, ad) = (ChangeAction::Create, ChangeAction::Adopt);
+    let o = ApplyOptions {
+        concurrency: 4,
+        ..opts
+    };
+    for (mode, n, wg, dn) in [(0u8, 3, 1, 6), (1, 4, 0, 4), (2, 4, 0, 4)] {
+        let (f, desc) = (RecoveryFixture::new(), Arc::<AtomicUsize>::default());
+        let w = Wave(
+            mode,
+            Default::default(),
+            Default::default(),
+            f.clock.clone(),
+        );
+        let drv = Arc::new(FailRead(desc.clone(), None, Some(w)));
+        let dr = f.cluster.registry(f.state.as_ref()).with_driver(drv);
+        let root = qn(Q, "root", vec![]);
+        let mut nodes = vec![root.clone()];
+        for i in 0..n {
+            let mut b = qn(bk, &format!("b{i}"), vec![root.addr.clone()]);
+            (b.deletion, b.adopt) = (stack::engine::DeletionPolicy::Retain, true);
+            nodes.push(b);
+        }
+        let g = graph_from(nodes);
+        let res = apply(&t, &g, f.state.as_ref(), &dr, &o).await;
+        assert_eq!(desc.load(SeqCst), dn);
+        if mode == 2 {
+            assert!(matches!(
+                res,
+                Err(EngineError::State(StateError::LeaseLost { .. }))
+            ));
+            continue;
+        }
+        let r = res.unwrap();
+        let ord: Vec<_> = r.applied.into_iter().map(|c| (c.addr, c.action)).collect();
+        let exp = if mode == 0 {
+            (None, vec![(root.addr, cr), (ba(1), ad)])
+        } else {
+            (Some(ba(2)), vec![(root.addr, cr), (ba(0), cr), (ba(3), cr)])
+        };
+        assert_eq!(
+            (r.generation, r.failed.map(|x| x.addr), ord),
+            (wg, exp.0, exp.1)
+        );
+        if mode == 0 {
+            let p = plan(&t, &g, f.state.as_ref(), &dr, &PlanOptions::default()).await;
+            assert!(!p.unwrap().has_changes());
+        }
+    }
 }
