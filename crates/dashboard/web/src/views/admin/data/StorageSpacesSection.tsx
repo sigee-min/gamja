@@ -1,5 +1,7 @@
 import { t } from '@/lib/i18n';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
+import { ErrorState } from '@/components/shared/state';
+import type { Resource } from '@/hooks/useResource';
 import * as React from 'react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -24,7 +26,7 @@ import type { ClusterSnapshot, Snapshot } from '@/lib/types';
 
 interface StorageSpacesSectionProps {
   snapshot: ClusterSnapshot;
-  nodeSnap: Snapshot | null;
+  nodeSnap: Resource<Snapshot>;
 }
 
 export function StorageSpacesSection({
@@ -35,13 +37,14 @@ export function StorageSpacesSection({
   const [spacePage, setSpacePage] = React.useState(1);
   const [spacePageSize, setSpacePageSize] = React.useState(5);
 
-  const spaces = nodeSnap?.storage_usage ?? [];
+  const { data, error, refreshing, reload } = nodeSnap;
+  const spaces = data?.storage_usage ?? [];
   const filteredSpaces = React.useMemo(
     () => spaces.filter((sp) => spaceKind === 'all' || sp.kind === spaceKind),
     [spaces, spaceKind],
   );
   const pagedSpaces = paginateSlice(filteredSpaces, spacePage, spacePageSize);
-  const usageSummary = nodeSnap?.storage_usage_summary;
+  const usageSummary = data?.storage_usage_summary;
   const tm = snapshot.table_telemetry;
 
   return (
@@ -67,7 +70,7 @@ export function StorageSpacesSection({
           <CardContent className="p-3.5">
             <div className="text-xs text-muted">{t('data.csi_volumes')}</div>
             <div className="mt-1 text-base font-semibold tabular-nums">
-              {byteText(nodeSnap?.volume.committed_bytes)}
+              {byteText(data?.volume.committed_bytes)}
             </div>
           </CardContent>
         </Card>
@@ -118,55 +121,69 @@ export function StorageSpacesSection({
             </SelectContent>
           </Select>
         </CardHeader>
-        <div className="overflow-hidden">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t('data.col_name')}</TableHead>
-                <TableHead>{t('data.col_kind')}</TableHead>
-                <TableHead>{t('data.col_logical')}</TableHead>
-                <TableHead>{t('data.col_stored')}</TableHead>
-                <TableHead>{t('data.col_items')}</TableHead>
-                <TableHead>{t('data.col_mode')}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {pagedSpaces.rows.length === 0 ? (
-                <TableEmptyRow colSpan={6} message={t('empty.spaces')} />
-              ) : (
-                pagedSpaces.rows.map((sp) => (
-                  <TableRow key={`${sp.kind}-${sp.id}`}>
-                    <TableCell className="font-code font-medium">{sp.name}</TableCell>
-                    <TableCell className="font-code text-xs uppercase">{sp.kind}</TableCell>
-                    <TableCell className="tabular-nums">
-                      {byteText(sp.logical_bytes)}
-                    </TableCell>
-                    <TableCell className="tabular-nums">
-                      {byteText(sp.stored_bytes)}
-                    </TableCell>
-                    <TableCell className="tabular-nums">
-                      {number(sp.item_count)}
-                    </TableCell>
-                    <TableCell>
-                      <StatusLabel
-                        state={sp.read_only ? 'cordoned' : 'active'}
-                        label={sp.read_only ? t('data.read_only') : t('data.read_write')}
-                      />
-                    </TableCell>
-                  </TableRow>
-                ))
-              )}
-            </TableBody>
-          </Table>
-          <PaginationBar
-            total={filteredSpaces.length}
-            page={pagedSpaces.window.page}
-            pageSize={spacePageSize}
-            onPageChange={setSpacePage}
-            onPageSizeChange={setSpacePageSize}
-            ariaLabel={t('data.spaces_pagination')}
+        {data === undefined && error ? (
+          <ErrorState
+            error={error}
+            subject={t('data.subject_node_spaces')}
+            onRetry={() => void reload()}
+            retrying={refreshing}
+            className="border-0 bg-transparent"
           />
-        </div>
+        ) : (
+          <div className="overflow-hidden">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{t('data.col_name')}</TableHead>
+                  <TableHead>{t('data.col_kind')}</TableHead>
+                  <TableHead>{t('data.col_logical')}</TableHead>
+                  <TableHead>{t('data.col_stored')}</TableHead>
+                  <TableHead>{t('data.col_items')}</TableHead>
+                  <TableHead>{t('data.col_mode')}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {pagedSpaces.rows.length === 0 ? (
+                  <TableEmptyRow
+                    colSpan={6}
+                    message={t('empty.spaces')}
+                    loading={data === undefined}
+                  />
+                ) : (
+                  pagedSpaces.rows.map((sp) => (
+                    <TableRow key={`${sp.kind}-${sp.id}`}>
+                      <TableCell className="font-code font-medium">{sp.name}</TableCell>
+                      <TableCell className="font-code text-xs uppercase">{sp.kind}</TableCell>
+                      <TableCell className="tabular-nums">
+                        {byteText(sp.logical_bytes)}
+                      </TableCell>
+                      <TableCell className="tabular-nums">
+                        {byteText(sp.stored_bytes)}
+                      </TableCell>
+                      <TableCell className="tabular-nums">
+                        {number(sp.item_count)}
+                      </TableCell>
+                      <TableCell>
+                        <StatusLabel
+                          state={sp.read_only ? 'cordoned' : 'active'}
+                          label={sp.read_only ? t('data.read_only') : t('data.read_write')}
+                        />
+                      </TableCell>
+                    </TableRow>
+                  ))
+                )}
+              </TableBody>
+            </Table>
+            <PaginationBar
+              total={filteredSpaces.length}
+              page={pagedSpaces.window.page}
+              pageSize={spacePageSize}
+              onPageChange={setSpacePage}
+              onPageSizeChange={setSpacePageSize}
+              ariaLabel={t('data.spaces_pagination')}
+            />
+          </div>
+        )}
       </Card>
     </>
   );

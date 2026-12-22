@@ -1,5 +1,5 @@
 import { t } from '@/lib/i18n';
-import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
+import { TableStateRow } from '@/components/shared/state';
 import * as React from 'react';
 import { Plus } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
@@ -38,12 +38,23 @@ import {
 import { ApiError } from '@/lib/api';
 
 interface IlmPolicyCardProps {
-  ilmPolicies: IlmPolicy[];
+  /** `undefined` until the first successful load. */
+  ilmPolicies: IlmPolicy[] | undefined;
+  error?: Error | null;
+  refreshing?: boolean;
+  onRetry?: () => void;
   csrfToken: string;
   onSaved: () => Promise<void>;
 }
 
-export function IlmPolicyCard({ ilmPolicies, csrfToken, onSaved }: IlmPolicyCardProps) {
+export function IlmPolicyCard({
+  ilmPolicies,
+  error = null,
+  refreshing = false,
+  onRetry,
+  csrfToken,
+  onSaved,
+}: IlmPolicyCardProps) {
   const { toast } = useToast();
   const [ilmPage, setIlmPage] = React.useState(1);
   const [ilmPageSize, setIlmPageSize] = React.useState(5);
@@ -55,7 +66,7 @@ export function IlmPolicyCard({ ilmPolicies, csrfToken, onSaved }: IlmPolicyCard
   const [ilmDays, setIlmDays] = React.useState('30');
   const [ilmBusy, setIlmBusy] = React.useState(false);
 
-  const pagedIlm = paginateSlice(ilmPolicies, ilmPage, ilmPageSize);
+  const pagedIlm = paginateSlice(ilmPolicies ?? [], ilmPage, ilmPageSize);
 
   async function handleSaveIlm(e: React.FormEvent) {
     e.preventDefault();
@@ -120,7 +131,14 @@ export function IlmPolicyCard({ ilmPolicies, csrfToken, onSaved }: IlmPolicyCard
             </TableHeader>
             <TableBody>
               {pagedIlm.rows.length === 0 ? (
-                <TableEmptyRow colSpan={4} message={t('empty.ilm')} />
+                <TableStateRow
+                  colSpan={4}
+                  subject={t('data.subject_ilm')}
+                  loading={ilmPolicies === undefined && refreshing}
+                  error={ilmPolicies === undefined ? error : null}
+                  emptyMessage={t('empty.ilm')}
+                  onRetry={onRetry}
+                />
               ) : (
                 pagedIlm.rows.map((pol) => {
                   const rules = pol.rules ?? [];
@@ -150,7 +168,7 @@ export function IlmPolicyCard({ ilmPolicies, csrfToken, onSaved }: IlmPolicyCard
             </TableBody>
           </Table>
           <PaginationBar
-            total={ilmPolicies.length}
+            total={pagedIlm.window.total}
             page={pagedIlm.window.page}
             pageSize={ilmPageSize}
             onPageChange={setIlmPage}

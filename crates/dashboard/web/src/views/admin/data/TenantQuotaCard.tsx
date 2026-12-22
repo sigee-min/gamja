@@ -1,5 +1,5 @@
 import { t } from '@/lib/i18n';
-import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
+import { TableStateRow } from '@/components/shared/state';
 import * as React from 'react';
 import { Plus } from 'lucide-react';
 import { saveQuota } from '@/components/admin/adminApi';
@@ -31,12 +31,23 @@ import { ApiError } from '@/lib/api';
 import { byteText, number } from '@/lib/format';
 
 interface TenantQuotaCardProps {
-  quotas: TenantQuota[];
+  /** `undefined` until the first successful load. */
+  quotas: TenantQuota[] | undefined;
+  error?: Error | null;
+  refreshing?: boolean;
+  onRetry?: () => void;
   csrfToken: string;
   onSaved: () => Promise<void>;
 }
 
-export function TenantQuotaCard({ quotas, csrfToken, onSaved }: TenantQuotaCardProps) {
+export function TenantQuotaCard({
+  quotas,
+  error = null,
+  refreshing = false,
+  onRetry,
+  csrfToken,
+  onSaved,
+}: TenantQuotaCardProps) {
   const { toast } = useToast();
   const [quotaPage, setQuotaPage] = React.useState(1);
   const [quotaPageSize, setQuotaPageSize] = React.useState(5);
@@ -48,7 +59,7 @@ export function TenantQuotaCard({ quotas, csrfToken, onSaved }: TenantQuotaCardP
   const [qMaxBwMBs, setQMaxBwMBs] = React.useState('500');
   const [qBusy, setQBusy] = React.useState(false);
 
-  const pagedQuotas = paginateSlice(quotas, quotaPage, quotaPageSize);
+  const pagedQuotas = paginateSlice(quotas ?? [], quotaPage, quotaPageSize);
 
   async function handleSaveQuota(e: React.FormEvent) {
     e.preventDefault();
@@ -105,7 +116,14 @@ export function TenantQuotaCard({ quotas, csrfToken, onSaved }: TenantQuotaCardP
             </TableHeader>
             <TableBody>
               {pagedQuotas.rows.length === 0 ? (
-                <TableEmptyRow colSpan={4} message={t('empty.quotas')} />
+                <TableStateRow
+                  colSpan={4}
+                  subject={t('data.subject_quotas')}
+                  loading={quotas === undefined && refreshing}
+                  error={quotas === undefined ? error : null}
+                  emptyMessage={t('empty.quotas')}
+                  onRetry={onRetry}
+                />
               ) : (
                 pagedQuotas.rows.map((q) => (
                   <TableRow key={q.tenant_id}>
@@ -123,7 +141,7 @@ export function TenantQuotaCard({ quotas, csrfToken, onSaved }: TenantQuotaCardP
             </TableBody>
           </Table>
           <PaginationBar
-            total={quotas.length}
+            total={pagedQuotas.window.total}
             page={pagedQuotas.window.page}
             pageSize={quotaPageSize}
             onPageChange={setQuotaPage}

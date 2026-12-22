@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DoctorDialog } from '@/components/modals/diagnostics/DoctorDialog';
-import { getOpsDoctor, getOpsPreflight } from '@/lib/api';
+import { ApiError, getOpsDoctor, getOpsPreflight } from '@/lib/api';
 import type { DoctorReport } from '@/lib/types';
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -111,20 +111,28 @@ describe('DoctorDialog', () => {
   it('reports Doctor failure and recovers on rerun even if preflight is unavailable', async () => {
     vi.mocked(getOpsDoctor)
       .mockRejectedValueOnce(new Error('Doctor offline'))
-      .mockResolvedValueOnce(report);
+      .mockResolvedValueOnce(report)
+      .mockRejectedValueOnce(new ApiError(403));
     vi.mocked(getOpsPreflight).mockRejectedValue(new Error('Preflight offline'));
 
     render(<DoctorDialog open onOpenChange={vi.fn()} />);
 
-    expect(await screen.findByText('Diagnostics unavailable.')).toBeInTheDocument();
+    expect(await screen.findByText('Could not load Doctor diagnostics')).toBeInTheDocument();
+    expect(screen.queryByText('No checks returned.')).not.toBeInTheDocument();
     expect(screen.queryByText('nodes.reachable')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Re-run' })).toBeEnabled();
 
     fireEvent.click(screen.getByRole('button', { name: 'Re-run' }));
 
     expect(await screen.findByText('nodes.reachable')).toBeInTheDocument();
-    expect(screen.queryByText('Diagnostics unavailable.')).not.toBeInTheDocument();
+    expect(screen.queryByText('Could not load Doctor diagnostics')).not.toBeInTheDocument();
     expect(getOpsDoctor).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Re-run' }));
+
+    const stale = await screen.findByText(/Doctor diagnostics could not be refreshed/);
+    expect(stale.parentElement).toHaveTextContent('Your account does not have permission');
+    expect(screen.getByText('nodes.reachable')).toBeInTheDocument();
     expect(getOpsPreflight).not.toHaveBeenCalled();
   });
 

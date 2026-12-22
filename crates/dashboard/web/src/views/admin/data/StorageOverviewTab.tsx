@@ -33,7 +33,7 @@ export function StorageOverviewTab({
   return (
     <div className="space-y-4">
       {sources.map(({ subject, resource }) =>
-        resource.error ? (
+        resource.data !== undefined && resource.error ? (
           <StaleNotice
             key={subject}
             error={resource.error}
@@ -45,17 +45,23 @@ export function StorageOverviewTab({
         ) : null,
       )}
 
-      <StorageSpacesSection snapshot={snapshot} nodeSnap={nodeSnap.data ?? null} />
+      <StorageSpacesSection snapshot={snapshot} nodeSnap={nodeSnap} />
 
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
         <TenantQuotaCard
-          quotas={quotas.data ?? []}
+          quotas={quotas.data}
+          error={quotas.error}
+          refreshing={quotas.refreshing}
+          onRetry={() => void quotas.reload()}
           csrfToken={csrfToken}
           onSaved={onRefreshOps}
         />
 
         <IlmPolicyCard
-          ilmPolicies={ilmPolicies.data ?? []}
+          ilmPolicies={ilmPolicies.data}
+          error={ilmPolicies.error}
+          refreshing={ilmPolicies.refreshing}
+          onRetry={() => void ilmPolicies.reload()}
           csrfToken={csrfToken}
           onSaved={onRefreshOps}
         />
