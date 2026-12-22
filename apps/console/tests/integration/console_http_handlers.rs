@@ -933,6 +933,10 @@ POST /console/api/admin/ops/preview | 400 | not-json
 GET /console/api/admin/branches | 400
 GET /console/api/admin/autorag/dlq | 400
 GET /console/api/admin/autorag/p1/dlq | 400
+GET /console/api/ops/telemetry | 503
+GET /console/api/ops/telemetry?window=5m | 503
+GET /console/api/ops/telemetry?window=1d | 400
+GET /console/api/ops/telemetry?window= | 400
 GET /console/api/snapshot | 200 | - | {}
 GET /console/api/cluster/snapshot | 200 | - | {}
 GET /console/api/admin/unknown | 404
@@ -945,6 +949,8 @@ GET /auth/v1/authz/roles | 200 | - | {}
         "/console/api/admin/shield/policy",
         "/console/api/admin/autorag/dlq",
         "/console/api/admin/branches",
+        "/console/api/admin/branches?kind=bucket&target=%20",
+        "/console/api/ops/telemetry?window=1d",
     ] {
         let r = anon
             .send(HttpRequest::get(format!("{}{p}", h.origin)))
@@ -1037,13 +1043,13 @@ GET /console/api/user/catalog | 200 | - | {}",
                 return Ok(BranchRpcResp::Unit);
             }
             Ok(match r {
-                BranchRpcReq::ListBranches { scope } => BranchRpcResp::Branches(vec![mk("feat-1", scope.unwrap_or(BranchScope::Bucket("b1".into())), Some(&self.2))]),
+                BranchRpcReq::ListBranches { scope } => BranchRpcResp::Branches([mk("feat-1", BranchScope::Bucket("b1".into()), Some(&self.2)), mk("feat-2", BranchScope::Table("t1".into()), Some(&self.2))].into_iter().filter(|b: &BranchRef| scope.as_ref().is_none_or(|w| &b.scope == w)).collect()),
                 BranchRpcReq::GetBranch(b) => BranchRpcResp::Branch((b.as_str() != "absent").then(|| mk(b.as_str(), BranchScope::Table("orders".into()), Some(&self.2)))),
                 BranchRpcReq::CreateBranch(c) => BranchRpcResp::CreatedBranch(mk(c.branch_id.as_str(), c.scope, c.owner.as_ref())),
                 BranchRpcReq::DiffBranches(_) => BranchRpcResp::Diff(DiffPage { entries: vec![], next_cursor: Some("nc".into()) }),
                 BranchRpcReq::MergeBranch(m) => BranchRpcResp::Merge(serde_json::from_value(json!({"merge_id":m.merge_id.unwrap_or_else(|| "mid".into()),"source_branch":m.source_branch,"target_branch":m.target_branch,"strategy":m.strategy,"applied":1,"skipped":0,"conflicts":[],"committed_generation":2,"merged_at_ms":1})).unwrap()),
                 BranchRpcReq::DeleteBranch(_) => BranchRpcResp::Unit,
-                BranchRpcReq::ResolveAsOf(_) => BranchRpcResp::ResolvedGen(1),
+                BranchRpcReq::ResolveAsOf(p) => BranchRpcResp::ResolvedGen(match p { AsOfPoint::Latest => 1, AsOfPoint::TimestampMs(t) => 1000 + t, AsOfPoint::Generation(g) => 2000 + g }),
                 _ => return Err(Error::NotFound),
             })
         }
@@ -1098,8 +1104,62 @@ GET /console/api/user/catalog | 200 | - | {}",
     (boot.node_id, boot.agent_addr) = (Some("c".into()), Some(ag.address().to_string()));
     boot.tls_dir = Some(dir.path().to_path_buf());
     cfg.base.bootstrap = Some(boot);
+    use contracts::{
+        controller::{AgentRecord, ReplicaGroupRecord},
+        ops::{ClusterTelemetrySummary, RollupWindow},
+        replication::ReplicaId,
+    };
+    use transport::{ControllerHttpResponse as Chr, control::TelemetryQueryRequest};
+    let (ct, ctk) = cluster_leaf(PeerRole::Controller, "ctrl");
+    let (tel_seen, rep) = (
+        Arc::new(StdMutex::new(Vec::<RollupWindow>::new())),
+        ReplicaId([1; 16]).to_hex(),
+    );
+    let (ts, ag_addr) = (tel_seen.clone(), ag.address());
+    let agents: Vec<AgentRecord> = serde_json::from_value(json!([{"replica_id":rep,"pool_id":"pool-a","node_id":"a","rack":"r","rpc_addr":ag_addr.to_string(),"role":"primary","node_state":"active","labels":{},"last_heartbeat_ms":1}])).unwrap();
+    let groups: Vec<ReplicaGroupRecord> = serde_json::from_value(json!([{"group_id":MemTable::GROUP_ID.to_hex(),"leader_replica":rep,"term":1,"members":[rep],"erasure":null,"last_promotion_ms":1,"sub_quorum_fail_closed":false}])).unwrap();
+    let api: Arc<transport::ControllerHandler> = Arc::new(move |req| {
+        let (ts, agents, groups) = (ts.clone(), agents.clone(), groups.clone());
+        Box::pin(async move {
+            if req.path == "/v1/ctrl/watch-delta" {
+                let body = contracts_test_support::watch_delta_snapshot_body(
+                    &req.body, 1, &agents, &groups,
+                )
+                .unwrap();
+                Chr::binary(200, body)
+            } else if req.path == "/v1/ctrl/ops/telemetry" {
+                let p: TelemetryQueryRequest = serde_json::from_slice(&req.body).unwrap();
+                ts.lock().unwrap().push(p.window);
+                let out = ClusterTelemetrySummary {
+                    window: p.window,
+                    ..Default::default()
+                };
+                Chr::json(200, serde_json::to_vec(&out).unwrap())
+            } else {
+                Chr::json(
+                    404,
+                    transport::http_json::encode_status_error_body(404, "not found"),
+                )
+            }
+        })
+    });
+    let svc = transport::MultiplexServices::default().with_controller_api(api);
+    let ctrl = transport::start_controller_tls(
+        transport::ServerConfig::mtls("127.0.0.1:0".parse().unwrap()),
+        svc,
+        &ct,
+        &ctk,
+        &ca,
+    )?;
     let (mut acfg, trust) = (cfg.clone(), oidc_trust(&idp.issuer, "operators"));
     (acfg.base.bind, acfg.base.metrics_bind) = ("127.0.0.1:0".parse().unwrap(), None);
+    let mut aboot = gamja_console::config::BootstrapSettings::default();
+    (aboot.node_id, aboot.controller_seeds, aboot.pki_dir) = (
+        Some("c".into()),
+        vec![format!("https://{}", ctrl.address())],
+        Some(dir.path().to_path_buf()),
+    );
+    acfg.base.bootstrap = Some(aboot);
     let unode = gamja_console::ConsoleUserNode::start(cfg).await?;
     let anode = gamja_console::ConsoleAdminNode::start(acfg).await?;
     let auth = unode.authority().unwrap().clone();
@@ -1112,7 +1172,7 @@ GET /console/api/user/catalog | 200 | - | {}",
     auth.reload_external_auth(ext.clone()).await?;
     aauth.reload_external_auth(ext).await?;
     let pol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["tables-console:*","dynamodb:*"],"Resource":"*"},{"Effect":"Deny","Action":"tables-console:Write","Resource":"arn:gamja:table:us-east-1:root:table/ro"},{"Effect":"Allow","Action":"branch:GetBranch","Resource":["arn:gamja:branch::root:stack/stage","arn:gamja:branch::root:stack/absent"]}]}"#;
-    let apol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"branch:*","Resource":"*"}]}"#;
+    let apol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["branch:*","system:Metrics"],"Resource":"*"}]}"#;
     seed_role(&auth, "root", "br", &trust, pol, false);
     let sess = idp.login(&auth).await?;
     let cli = edge_client();
@@ -1139,18 +1199,23 @@ GET /console/api/user/catalog | 200 | - | {}",
     assert!(br.0.get_item(&get_w)?.item.is_none() && stage_t.get_item(&get_w)?.item.is_none());
     seed_role(&aauth, "root", "adm", &trust, apol, true);
     let asess = idp.login(&aauth).await?;
-    for row in "GET||-|200|1|/branches/0/branch_id=\"feat-1\"\nGET|?kind=bucket&target=%20b1%20|-|200|1|/branches/0/scope/target=\"b1\"\nGET|?kind=bad&target=b1|-|400|0|-\nPOST||{\"branch_id\":\"feat-2\",\"scope\":{\"kind\":\"bucket\",\"target\":\"b2\"},\"owner\":\"v1 https://evil root sub x\"}|200|1|/owner=@OWNER\nPOST||{\"branch_id\":\"main\",\"scope\":{\"kind\":\"bucket\",\"target\":\"b2\"}}|400|0|-\nGET|/diff?source=feat-1&cursor=c1&limit=2|-|200|1|/target_branch=\"main\"\nGET|/diff?source=feat-1&limit=0|-|400|0|-\nGET|/diff|-|400|0|-\nPOST|/diff|{\"source_branch\":\"feat-1\",\"target_branch\":\"main\",\"cursor\":\"c1\",\"limit\":2}|200|1|/next_cursor=\"nc\"\nPOST|/diff|{\"source_branch\":\"feat-1\",\"target_branch\":\"main\",\"cursor\":\"bad-reply\"}|503|1|-\nPOST|/merge|{\"source_branch\":\"feat-1\",\"target_branch\":\"main\",\"merge_id\":\"m1\"}|200|1|/merge_id=\"m1\"\nPOST|/merge|{\"source_branch\":\"feat-1\",\"target_branch\":\"feat-2\"}|400|0|-\nPOST|/delete|{\"branch_id\":\"feat-1\"}|200|1|/branch_id=\"feat-1\"\nPOST|/delete|{\"branch_id\":\"main\"}|400|0|-\nGET|/resolve-as-of?ts_ms=9|-|200|1|/generation=1\nPOST|/resolve-as-of|{}|200|1|/generation=1".lines() {
+    for row in "GET||-|200|1|/branches/1/branch_id=\"feat-2\"\nGET|?kind=bucket&target=%20b1%20|-|200|1|/branches/0/scope/target=\"b1\"\nGET|?kind=bucket&target=%20|-|400|0|-\nGET|?kind=bucket&target=|-|400|0|-\nGET|?kind=bucket|-|400|0|-\nGET|?target=b1|-|400|0|-\nGET|?kind=%20&target=b1|-|400|0|-\nGET|?kind=bad&target=b1|-|400|0|-\nPOST||{\"branch_id\":\"feat-2\",\"scope\":{\"kind\":\"bucket\",\"target\":\"b2\"},\"owner\":\"v1 https://evil root sub x\"}|200|1|/owner=@OWNER\nPOST||{\"branch_id\":\"main\",\"scope\":{\"kind\":\"bucket\",\"target\":\"b2\"}}|400|0|-\nGET|/diff?source=feat-1&cursor=c1&limit=2|-|200|1|/target_branch=\"main\"\nGET|/diff?source=feat-1&limit=0|-|400|0|-\nGET|/diff|-|400|0|-\nPOST|/diff|{\"source_branch\":\"feat-1\",\"target_branch\":\"main\",\"cursor\":\"c1\",\"limit\":2}|200|1|/next_cursor=\"nc\"\nPOST|/diff|{\"source_branch\":\"feat-1\",\"target_branch\":\"main\",\"cursor\":\"bad-reply\"}|503|1|-\nPOST|/merge|{\"source_branch\":\"feat-1\",\"target_branch\":\"main\",\"merge_id\":\"m1\"}|200|1|/merge_id=\"m1\"\nPOST|/merge|{\"source_branch\":\"feat-1\",\"target_branch\":\"feat-2\"}|400|0|-\nPOST|/delete|{\"branch_id\":\"feat-1\"}|200|1|/branch_id=\"feat-1\"\nPOST|/delete|{\"branch_id\":\"main\"}|400|0|-\nGET|/resolve-as-of|-|200|1|/generation=1\nGET|/resolve-as-of?ts_ms=9|-|200|1|/generation=1009\nGET|/resolve-as-of?generation=7|-|200|1|/generation=2007\nGET|/resolve-as-of?ts_ms=9&generation=bad|-|400|0|-\nGET|/resolve-as-of?ts_ms=9&generation=7|-|400|0|-\nGET|/resolve-as-of?ts_ms=|-|400|0|-\nGET|/resolve-as-of?generation=|-|400|0|-\nGET|/resolve-as-of?ts_ms=&generation=7|-|400|0|-\nGET|/resolve-as-of?ts_ms=%20|-|400|0|-\nPOST|/resolve-as-of|-|200|1|/generation=1\nPOST|/resolve-as-of|{}|200|1|/generation=1\nPOST|/resolve-as-of|{\"as_of\":{\"kind\":\"latest\"}}|200|1|/generation=1\nPOST|/resolve-as-of|{\"as_of\":{\"kind\":\"timestamp_ms\",\"value\":9}}|200|1|/generation=1009\nPOST|/resolve-as-of|{\"as_of\":{\"kind\":\"generation\",\"value\":7}}|200|1|/generation=2007\nPOST|/resolve-as-of|{\"ts_ms\":9}|200|1|/generation=1009\nPOST|/resolve-as-of|{\"generation\":7}|200|1|/generation=2007\nPOST|/resolve-as-of|{\"ts_ms\":9,\"generation\":7}|400|0|-\nPOST|/resolve-as-of|{\"as_of\":{\"kind\":\"latest\"},\"ts_ms\":9}|400|0|-\nPOST|/resolve-as-of|{\"as_of\":{\"kind\":\"latest\"},\"generation\":7}|400|0|-\nPOST|/resolve-as-of|{\"as_of\":{\"kind\":\"latest\"},\"ts_ms\":9,\"generation\":7}|400|0|-\nPOST|/resolve-as-of|{\"as_of\":{\"kind\":\"bad\"}}|400|0|-\nPOST|/resolve-as-of|   |400|0|-\nTEL||-|200|1|/window=\"1m\"\nTEL|?window=1m|-|200|1|/window=\"1m\"\nTEL|?window=5m|-|200|1|/window=\"5m\"\nTEL|?window=1h|-|200|1|/window=\"1h\"\nTEL|?window=1d|-|400|0|-\nTEL|?window=|-|400|0|-\nTEL|?window=%20|-|400|0|-".lines() {
         let f: Vec<_> = row.split('|').collect();
-        let r = HttpRequest::new(f[0].parse().unwrap(), format!("https://{}/console/api/admin/branches{}", anode.http_addr(), f[1])).header("cookie", &format!("gamja_session={}", asess.cookie)).unwrap().header("origin", ORIGIN).unwrap().header("x-csrf-token", &asess.csrf_token).unwrap();
-        let before = calls.lock().unwrap().0;
+        let (is_tel, base) = (f[0] == "TEL", if f[0] == "TEL" { "ops/telemetry" } else { "admin/branches" });
+        let r = HttpRequest::new((if is_tel { "GET" } else { f[0] }).parse().unwrap(), format!("https://{}/console/api/{base}{}", anode.http_addr(), f[1])).header("cookie", &format!("gamja_session={}", asess.cookie)).unwrap().header("origin", ORIGIN).unwrap().header("x-csrf-token", &asess.csrf_token).unwrap();
+        let (before, tb) = (calls.lock().unwrap().0, tel_seen.lock().unwrap().len());
         let resp = cli.send(if f[2] == "-" { r } else { r.header("content-type", "application/json").unwrap().body(f[2]) }).await.unwrap();
         let (st, txt) = (resp.status.as_u16(), resp.text().unwrap().to_owned());
-        let after = calls.lock().unwrap().0;
-        assert_eq!((st, after[1] + after[2] - before[1] - before[2]), (f[3].parse().unwrap(), f[4].parse().unwrap()), "{row}: {txt}");
-        if let Some((ptr, v)) = f[5].split_once('=') { assert_eq!(serde_json::from_str::<Value>(&txt).unwrap().pointer(ptr), Some(&if v == "@OWNER" { json!(owner) } else { serde_json::from_str(v).unwrap() }), "{row}: {txt}"); }
+        let (after, seen) = (calls.lock().unwrap().0, tel_seen.lock().unwrap());
+        let n = if is_tel { seen.len() - tb } else { after[1] + after[2] - before[1] - before[2] };
+        assert_eq!((st, n), (f[3].parse().unwrap(), f[4].parse().unwrap()), "{row}: {txt}");
+        if f[1].starts_with("?kind=") && st == 400 { assert!(!txt.contains("feat-1") && !txt.contains("feat-2"), "{row}: {txt}"); }
+        if f[1] == "?kind=bucket&target=%20b1%20" { assert!(!txt.contains("feat-2"), "{row}: {txt}"); }
+        if let Some((ptr, v)) = f[5].split_once('=') { assert_eq!(serde_json::from_str::<Value>(&txt).unwrap().pointer(ptr), Some(&if v == "@OWNER" { json!(owner) } else { serde_json::from_str(v).unwrap() }), "{row}: {txt}"); if is_tel { assert_eq!(json!(seen.last().unwrap().as_str()), serde_json::from_str::<Value>(v).unwrap()); } }
     }
     anode.shutdown().await?;
     unode.shutdown().await?;
+    ctrl.shutdown()?;
     ag.shutdown()?;
     idp.shutdown().await;
     Ok(())

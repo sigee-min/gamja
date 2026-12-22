@@ -27,19 +27,20 @@ struct ResolveAsOfBody {
 pub(super) fn parse_as_of_from_query(
     params: &BTreeMap<String, String>,
 ) -> model::Result<AsOfPoint> {
-    if let Some(raw) = query_param(params, "ts_ms") {
-        let ts = raw
+    match (params.get("ts_ms"), params.get("generation")) {
+        (None, None) => Ok(AsOfPoint::Latest),
+        (Some(raw), None) => raw
             .parse::<u64>()
-            .map_err(|_| Error::InvalidArgument("ts_ms must be an unsigned integer".into()))?;
-        return Ok(AsOfPoint::TimestampMs(ts));
-    }
-    if let Some(raw) = query_param(params, "generation") {
-        let g = raw
+            .map(AsOfPoint::TimestampMs)
+            .map_err(|_| Error::InvalidArgument("ts_ms must be an unsigned integer".into())),
+        (None, Some(raw)) => raw
             .parse::<u64>()
-            .map_err(|_| Error::InvalidArgument("generation must be an unsigned integer".into()))?;
-        return Ok(AsOfPoint::Generation(g));
+            .map(AsOfPoint::Generation)
+            .map_err(|_| Error::InvalidArgument("generation must be an unsigned integer".into())),
+        (Some(_), Some(_)) => Err(Error::InvalidArgument(
+            "resolve-as-of accepts at most one of ts_ms or generation".into(),
+        )),
     }
-    Ok(AsOfPoint::Latest)
 }
 
 #[cfg(feature = "admin")]
@@ -48,16 +49,15 @@ pub(super) fn parse_as_of_from_body(body_bytes: &[u8]) -> model::Result<AsOfPoin
         return Ok(AsOfPoint::Latest);
     }
     let body: ResolveAsOfBody = parse_json(body_bytes)?;
-    if let Some(pt) = body.as_of {
-        return Ok(pt);
+    match (body.as_of, body.ts_ms, body.generation) {
+        (None, None, None) => Ok(AsOfPoint::Latest),
+        (Some(pt), None, None) => Ok(pt),
+        (None, Some(ts), None) => Ok(AsOfPoint::TimestampMs(ts)),
+        (None, None, Some(g)) => Ok(AsOfPoint::Generation(g)),
+        _ => Err(Error::InvalidArgument(
+            "resolve-as-of accepts at most one of as_of, ts_ms, or generation".into(),
+        )),
     }
-    if let Some(ts) = body.ts_ms {
-        return Ok(AsOfPoint::TimestampMs(ts));
-    }
-    if let Some(g) = body.generation {
-        return Ok(AsOfPoint::Generation(g));
-    }
-    Ok(AsOfPoint::Latest)
 }
 
 #[cfg(feature = "admin")]
