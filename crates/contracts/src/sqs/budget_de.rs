@@ -74,29 +74,31 @@ struct BudgetedDeserializer<'a, D> {
     slot_out: &'a mut usize,
 }
 
+impl<'a, D> BudgetedDeserializer<'a, D> {
+    /// The only visitor construction; each caller applies its slot rule first.
+    fn budgeted<V>(
+        self,
+        inner: V,
+        charge_strings: bool,
+        is_struct: bool,
+    ) -> (D, BudgetedVisitor<'a, V>) {
+        let visitor = BudgetedVisitor {
+            inner,
+            budget: self.budget,
+            charge_strings,
+            is_struct,
+            slot_out: self.slot_out,
+        };
+        (self.inner, visitor)
+    }
+}
+
 macro_rules! forward_primitive {
     ($($method:ident => $ty:ty),* $(,)?) => {
         $(
             fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
                 *self.slot_out = size_of::<$ty>().max(1);
                 self.inner.$method(visitor)
-            }
-        )*
-    };
-}
-
-macro_rules! forward_string_like {
-    ($($method:ident => $ty:ty),* $(,)?) => {
-        $(
-            fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-                *self.slot_out = size_of::<$ty>();
-                self.inner.$method(BudgetedVisitor {
-                    inner: visitor,
-                    budget: self.budget,
-                    charge_strings: true,
-                    is_struct: false,
-                    slot_out: self.slot_out,
-                })
             }
         )*
     };
@@ -123,23 +125,40 @@ impl<'de, 'a, D: Deserializer<'de>> Deserializer<'de> for BudgetedDeserializer<'
         deserialize_ignored_any => u8,
     );
 
-    forward_string_like!(
-        deserialize_any => String,
-        deserialize_str => String,
-        deserialize_string => String,
-        deserialize_bytes => Vec<u8>,
-        deserialize_byte_buf => Vec<u8>,
-    );
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        *self.slot_out = size_of::<String>();
+        let (inner, visitor) = self.budgeted(visitor, true, false);
+        inner.deserialize_any(visitor)
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        *self.slot_out = size_of::<String>();
+        let (inner, visitor) = self.budgeted(visitor, true, false);
+        inner.deserialize_str(visitor)
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        *self.slot_out = size_of::<String>();
+        let (inner, visitor) = self.budgeted(visitor, true, false);
+        inner.deserialize_string(visitor)
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        *self.slot_out = size_of::<Vec<u8>>();
+        let (inner, visitor) = self.budgeted(visitor, true, false);
+        inner.deserialize_bytes(visitor)
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        *self.slot_out = size_of::<Vec<u8>>();
+        let (inner, visitor) = self.budgeted(visitor, true, false);
+        inner.deserialize_byte_buf(visitor)
+    }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         *self.slot_out = size_of::<Option<String>>();
-        self.inner.deserialize_option(BudgetedVisitor {
-            inner: visitor,
-            budget: self.budget,
-            charge_strings: false,
-            is_struct: false,
-            slot_out: self.slot_out,
-        })
+        let (inner, visitor) = self.budgeted(visitor, false, false);
+        inner.deserialize_option(visitor)
     }
 
     fn deserialize_unit_struct<V: Visitor<'de>>(
@@ -156,27 +175,14 @@ impl<'de, 'a, D: Deserializer<'de>> Deserializer<'de> for BudgetedDeserializer<'
         name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        self.inner.deserialize_newtype_struct(
-            name,
-            BudgetedVisitor {
-                inner: visitor,
-                budget: self.budget,
-                charge_strings: false,
-                is_struct: false,
-                slot_out: self.slot_out,
-            },
-        )
+        let (inner, visitor) = self.budgeted(visitor, false, false);
+        inner.deserialize_newtype_struct(name, visitor)
     }
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         *self.slot_out = size_of::<Vec<u8>>();
-        self.inner.deserialize_seq(BudgetedVisitor {
-            inner: visitor,
-            budget: self.budget,
-            charge_strings: false,
-            is_struct: false,
-            slot_out: self.slot_out,
-        })
+        let (inner, visitor) = self.budgeted(visitor, false, false);
+        inner.deserialize_seq(visitor)
     }
 
     fn deserialize_tuple<V: Visitor<'de>>(
@@ -185,16 +191,8 @@ impl<'de, 'a, D: Deserializer<'de>> Deserializer<'de> for BudgetedDeserializer<'
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         *self.slot_out = len.max(1).saturating_mul(size_of::<usize>());
-        self.inner.deserialize_tuple(
-            len,
-            BudgetedVisitor {
-                inner: visitor,
-                budget: self.budget,
-                charge_strings: false,
-                is_struct: false,
-                slot_out: self.slot_out,
-            },
-        )
+        let (inner, visitor) = self.budgeted(visitor, false, false);
+        inner.deserialize_tuple(len, visitor)
     }
 
     fn deserialize_tuple_struct<V: Visitor<'de>>(
@@ -204,28 +202,14 @@ impl<'de, 'a, D: Deserializer<'de>> Deserializer<'de> for BudgetedDeserializer<'
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         *self.slot_out = len.max(1).saturating_mul(size_of::<usize>());
-        self.inner.deserialize_tuple_struct(
-            name,
-            len,
-            BudgetedVisitor {
-                inner: visitor,
-                budget: self.budget,
-                charge_strings: false,
-                is_struct: false,
-                slot_out: self.slot_out,
-            },
-        )
+        let (inner, visitor) = self.budgeted(visitor, false, false);
+        inner.deserialize_tuple_struct(name, len, visitor)
     }
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         *self.slot_out = size_of::<BTreeMap<String, String>>();
-        self.inner.deserialize_map(BudgetedVisitor {
-            inner: visitor,
-            budget: self.budget,
-            charge_strings: false,
-            is_struct: false,
-            slot_out: self.slot_out,
-        })
+        let (inner, visitor) = self.budgeted(visitor, false, false);
+        inner.deserialize_map(visitor)
     }
 
     fn deserialize_struct<V: Visitor<'de>>(
@@ -235,17 +219,8 @@ impl<'de, 'a, D: Deserializer<'de>> Deserializer<'de> for BudgetedDeserializer<'
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         *self.slot_out = struct_slot_size(name, fields);
-        self.inner.deserialize_struct(
-            name,
-            fields,
-            BudgetedVisitor {
-                inner: visitor,
-                budget: self.budget,
-                charge_strings: false,
-                is_struct: true,
-                slot_out: self.slot_out,
-            },
-        )
+        let (inner, visitor) = self.budgeted(visitor, false, true);
+        inner.deserialize_struct(name, fields, visitor)
     }
 
     fn deserialize_enum<V: Visitor<'de>>(
@@ -255,17 +230,8 @@ impl<'de, 'a, D: Deserializer<'de>> Deserializer<'de> for BudgetedDeserializer<'
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         *self.slot_out = size_of::<String>();
-        self.inner.deserialize_enum(
-            name,
-            variants,
-            BudgetedVisitor {
-                inner: visitor,
-                budget: self.budget,
-                charge_strings: false,
-                is_struct: false,
-                slot_out: self.slot_out,
-            },
-        )
+        let (inner, visitor) = self.budgeted(visitor, false, false);
+        inner.deserialize_enum(name, variants, visitor)
     }
 }
 
@@ -275,6 +241,16 @@ struct BudgetedVisitor<'a, V> {
     charge_strings: bool,
     is_struct: bool,
     slot_out: &'a mut usize,
+}
+
+impl<V> BudgetedVisitor<'_, V> {
+    /// Charges a string or byte payload when enabled, then yields the wrapped visitor.
+    fn charge<E: de::Error>(self, bytes: usize) -> Result<V, E> {
+        if self.charge_strings {
+            self.budget.charge(bytes)?;
+        }
+        Ok(self.inner)
+    }
 }
 
 impl<'de, V: Visitor<'de>> Visitor<'de> for BudgetedVisitor<'_, V> {
@@ -312,45 +288,27 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for BudgetedVisitor<'_, V> {
     }
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        if self.charge_strings {
-            self.budget.charge(v.len())?;
-        }
-        self.inner.visit_str(v)
+        self.charge(v.len())?.visit_str(v)
     }
 
     fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
-        if self.charge_strings {
-            self.budget.charge(v.len())?;
-        }
-        self.inner.visit_borrowed_str(v)
+        self.charge(v.len())?.visit_borrowed_str(v)
     }
 
     fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-        if self.charge_strings {
-            self.budget.charge(v.capacity().max(v.len()))?;
-        }
-        self.inner.visit_string(v)
+        self.charge(v.capacity().max(v.len()))?.visit_string(v)
     }
 
     fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-        if self.charge_strings {
-            self.budget.charge(v.len())?;
-        }
-        self.inner.visit_bytes(v)
+        self.charge(v.len())?.visit_bytes(v)
     }
 
     fn visit_borrowed_bytes<E: de::Error>(self, v: &'de [u8]) -> Result<Self::Value, E> {
-        if self.charge_strings {
-            self.budget.charge(v.len())?;
-        }
-        self.inner.visit_borrowed_bytes(v)
+        self.charge(v.len())?.visit_borrowed_bytes(v)
     }
 
     fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
-        if self.charge_strings {
-            self.budget.charge(v.capacity().max(v.len()))?;
-        }
-        self.inner.visit_byte_buf(v)
+        self.charge(v.capacity().max(v.len()))?.visit_byte_buf(v)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
@@ -535,16 +493,13 @@ impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for BudgetedVariantAccess<'_
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         let mut slot = 0usize;
-        self.inner.tuple_variant(
-            len,
-            BudgetedVisitor {
-                inner: visitor,
-                budget: self.budget,
-                charge_strings: false,
-                is_struct: false,
-                slot_out: &mut slot,
-            },
-        )
+        let (inner, visitor) = BudgetedDeserializer {
+            inner: self.inner,
+            budget: self.budget,
+            slot_out: &mut slot,
+        }
+        .budgeted(visitor, false, false);
+        inner.tuple_variant(len, visitor)
     }
 
     fn struct_variant<V: Visitor<'de>>(
@@ -553,16 +508,13 @@ impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for BudgetedVariantAccess<'_
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         let mut slot = 0usize;
-        self.inner.struct_variant(
-            fields,
-            BudgetedVisitor {
-                inner: visitor,
-                budget: self.budget,
-                charge_strings: false,
-                is_struct: true,
-                slot_out: &mut slot,
-            },
-        )
+        let (inner, visitor) = BudgetedDeserializer {
+            inner: self.inner,
+            budget: self.budget,
+            slot_out: &mut slot,
+        }
+        .budgeted(visitor, false, true);
+        inner.struct_variant(fields, visitor)
     }
 }
 
