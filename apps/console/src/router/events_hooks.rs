@@ -1,7 +1,7 @@
 use super::{
     AdminRouterState,
     codec::{
-        RouterBoxBody as BoxBody, parse_json, parse_query, parse_seq_limit_query, run_ops, to_val,
+        RouterBoxBody as BoxBody, parse_event_seq, parse_json, parse_query, run_ops, to_val,
         validate_segment_id,
     },
 };
@@ -33,7 +33,21 @@ impl AdminRouterState {
         match action {
             Outbox => {
                 let params = parse_query(query)?;
-                let (since_seq, limit) = parse_seq_limit_query(&params, 50);
+                let since_seq = params
+                    .get("since_seq")
+                    .map(|v| parse_event_seq(v, "since_seq"))
+                    .transpose()?
+                    .unwrap_or(0);
+                let limit = params
+                    .get("limit")
+                    .map(|v| {
+                        parse_event_seq(v, "limit").and_then(|n| {
+                            usize::try_from(n)
+                                .map_err(|_| Error::InvalidArgument("invalid limit".into()))
+                        })
+                    })
+                    .transpose()?
+                    .unwrap_or(50);
                 let list = run_ops(&self.ops, move |ops| ops.list_outbox(since_seq, limit)).await?;
                 Ok(serde_json::json!({ "events": list }))
             }
@@ -73,9 +87,21 @@ impl AdminRouterState {
         last_event_id: Option<u64>,
     ) -> Result<Response<BoxBody>> {
         let params = parse_query(query)?;
-        let (initial_seq, _) = parse_seq_limit_query(&params, 32);
+        let initial_seq = params
+            .get("since_seq")
+            .map(|v| parse_event_seq(v, "since_seq"))
+            .transpose()?
+            .unwrap_or(0);
+        let once = match params.get("once").map(String::as_str) {
+            None | Some("0" | "false") => false,
+            Some("1" | "true") => true,
+            Some(_) => {
+                return Err(Error::InvalidArgument(
+                    "once must be 0, 1, false, or true".into(),
+                ));
+            }
+        };
         let since_seq = initial_seq.max(last_event_id.unwrap_or(0));
-        let once = params.get("once").is_some_and(|v| v == "1" || v == "true");
         if once {
             self.sse_hub.snapshot_once(since_seq).await
         } else {

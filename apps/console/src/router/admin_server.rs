@@ -314,11 +314,7 @@ impl AdminRouterState {
 
         use AdminAction::*;
         if route.action == EventsSse {
-            let last_event_id = req
-                .headers()
-                .get("last-event-id")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok());
+            let last_event_id = super::codec::parse_last_event_id_seq(req.headers())?;
             return Ok(self.handle_sse(&query, last_event_id).await?);
         }
 

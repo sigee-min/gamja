@@ -951,6 +951,8 @@ GET /auth/v1/authz/roles | 200 | - | {}
         "/console/api/admin/branches",
         "/console/api/admin/branches?kind=bucket&target=%20",
         "/console/api/ops/telemetry?window=1d",
+        "/console/api/events/outbox?since_seq=bad&limit=bad",
+        "/console/api/events/stream?once=typo",
     ] {
         let r = anon
             .send(HttpRequest::get(format!("{}{p}", h.origin)))
@@ -1111,15 +1113,16 @@ GET /console/api/user/catalog | 200 | - | {}",
     };
     use transport::{ControllerHttpResponse as Chr, control::TelemetryQueryRequest};
     let (ct, ctk) = cluster_leaf(PeerRole::Controller, "ctrl");
-    let (tel_seen, rep) = (
+    let (tel_seen, outbox_seen, rep) = (
         Arc::new(StdMutex::new(Vec::<RollupWindow>::new())),
+        Arc::new(StdMutex::new(Vec::<(u64, usize)>::new())),
         ReplicaId([1; 16]).to_hex(),
     );
-    let (ts, ag_addr) = (tel_seen.clone(), ag.address());
+    let (ts, os, ag_addr) = (tel_seen.clone(), outbox_seen.clone(), ag.address());
     let agents: Vec<AgentRecord> = serde_json::from_value(json!([{"replica_id":rep,"pool_id":"pool-a","node_id":"a","rack":"r","rpc_addr":ag_addr.to_string(),"role":"primary","node_state":"active","labels":{},"last_heartbeat_ms":1}])).unwrap();
     let groups: Vec<ReplicaGroupRecord> = serde_json::from_value(json!([{"group_id":MemTable::GROUP_ID.to_hex(),"leader_replica":rep,"term":1,"members":[rep],"erasure":null,"last_promotion_ms":1,"sub_quorum_fail_closed":false}])).unwrap();
     let api: Arc<transport::ControllerHandler> = Arc::new(move |req| {
-        let (ts, agents, groups) = (ts.clone(), agents.clone(), groups.clone());
+        let (ts, os, agents, groups) = (ts.clone(), os.clone(), agents.clone(), groups.clone());
         Box::pin(async move {
             if req.path == "/v1/ctrl/watch-delta" {
                 let body = contracts_test_support::watch_delta_snapshot_body(
@@ -1135,6 +1138,28 @@ GET /console/api/user/catalog | 200 | - | {}",
                     ..Default::default()
                 };
                 Chr::json(200, serde_json::to_vec(&out).unwrap())
+            } else if req.path == "/v1/ctrl/events/outbox" {
+                let p: transport::control::OutboxListRequest =
+                    serde_json::from_slice(&req.body).unwrap();
+                os.lock().unwrap().push((p.since_seq, p.limit));
+                let recs: Vec<_> = (1u64..=2)
+                    .filter(|s| *s > p.since_seq)
+                    .take(p.limit)
+                    .map(|seq| contracts::events::OutboxEventRecord {
+                        seq,
+                        event: contracts::events::CloudEvent::new(
+                            format!("e{seq}"),
+                            "gamja/ctrl",
+                            "cluster.degraded",
+                            1,
+                            "c",
+                            contracts::events::EventSeverity::Warning,
+                            json!({}),
+                        ),
+                        created_at_ms: 1,
+                    })
+                    .collect();
+                Chr::json(200, serde_json::to_vec(&recs).unwrap())
             } else {
                 Chr::json(
                     404,
@@ -1172,7 +1197,7 @@ GET /console/api/user/catalog | 200 | - | {}",
     auth.reload_external_auth(ext.clone()).await?;
     aauth.reload_external_auth(ext).await?;
     let pol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["tables-console:*","dynamodb:*"],"Resource":"*"},{"Effect":"Deny","Action":"tables-console:Write","Resource":"arn:gamja:table:us-east-1:root:table/ro"},{"Effect":"Allow","Action":"branch:GetBranch","Resource":["arn:gamja:branch::root:stack/stage","arn:gamja:branch::root:stack/absent"]}]}"#;
-    let apol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["branch:*","system:Metrics"],"Resource":"*"}]}"#;
+    let apol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["branch:*","system:Metrics","cluster:EventsRead"],"Resource":"*"}]}"#;
     seed_role(&auth, "root", "br", &trust, pol, false);
     let sess = idp.login(&auth).await?;
     let cli = edge_client();
@@ -1212,6 +1237,17 @@ GET /console/api/user/catalog | 200 | - | {}",
         if f[1].starts_with("?kind=") && st == 400 { assert!(!txt.contains("feat-1") && !txt.contains("feat-2"), "{row}: {txt}"); }
         if f[1] == "?kind=bucket&target=%20b1%20" { assert!(!txt.contains("feat-2"), "{row}: {txt}"); }
         if let Some((ptr, v)) = f[5].split_once('=') { assert_eq!(serde_json::from_str::<Value>(&txt).unwrap().pointer(ptr), Some(&if v == "@OWNER" { json!(owner) } else { serde_json::from_str(v).unwrap() }), "{row}: {txt}"); if is_tel { assert_eq!(json!(seen.last().unwrap().as_str()), serde_json::from_str::<Value>(v).unwrap()); } }
+    }
+    for row in "GET|events/outbox|-|200|1|0,50|e1\nGET|events/outbox?since_seq=1&limit=2|-|200|1|1,2|e2\nGET|events/outbox?since_seq=1&limit=0|-|200|1|1,1|e2\nGET|events/outbox?since_seq=bad&limit=bad|-|400|0|-|-\nGET|events/outbox?since_seq=|-|400|0|-|-\nGET|events/outbox?since_seq=-1|-|400|0|-|-\nGET|events/outbox?since_seq=+1|-|400|0|-|-\nGET|events/outbox?since_seq=18446744073709551616|-|400|0|-|-\nGET|events/outbox?limit=|-|400|0|-|-\nGET|events/outbox?limit=bad|-|400|0|-|-\nGET|events/outbox?limit=-1|-|400|0|-|-\nGET|events/outbox?limit=+1|-|400|0|-|-\nGET|events/outbox?limit=18446744073709551616|-|400|0|-|-\nGET|events/outbox?since_seq=1&since_seq=2|-|400|0|-|-\nGET|events/stream?once=1|-|200|1|0,64|id: 1\n\nGET|events/stream?once=true&since_seq=1|-|200|1|1,64|id: 2\n\nGET|events/stream?once=1&since_seq=1&limit=bad|-|200|1|1,64|id: 2\n\nGET|events/stream?once=1&since_seq=1|2|200|1|2,64|: connected\n\nGET|events/stream?once=1&since_seq=3|2|200|1|3,64|: connected\n\nGET|events/stream?once=1&since_seq=1| 2 |200|1|2,64|: connected\n\nGET|events/stream?once=1&since_seq=bad|-|400|0|-|-\nGET|events/stream?once=1&since_seq=-1|-|400|0|-|-\nGET|events/stream?once=1&since_seq=|-|400|0|-|-\nGET|events/stream?once=1&since_seq=18446744073709551616|-|400|0|-|-\nGET|events/stream?once=1&since_seq=1|bad|400|0|-|-\nGET|events/stream?once=1&since_seq=1||400|0|-|-\nGET|events/stream?once=1&since_seq=1|-1|400|0|-|-\nGET|events/stream?once=1&since_seq=1|18446744073709551616|400|0|-|-\nGET|events/stream?once=1&since_seq=1|dup|400|0|-|-".replace("\n\n", "\n").lines() {
+        let f: Vec<_> = row.split('|').collect();
+        let mut r = HttpRequest::get(format!("https://{}/console/api/{}", anode.http_addr(), f[1])).header("cookie", &format!("gamja_session={}", asess.cookie)).unwrap();
+        if f[2] == "dup" { for v in ["1", "2"] { r.headers.append("last-event-id", http::HeaderValue::from_str(v).unwrap()); } } else if f[2] != "-" { r = r.header("last-event-id", f[2]).unwrap(); }
+        let ob = outbox_seen.lock().unwrap().len();
+        let resp = cli.send(r).await.unwrap();
+        let (st, txt, seen) = (resp.status.as_u16(), resp.text().unwrap().to_owned(), outbox_seen.lock().unwrap());
+        assert_eq!((st, seen.len() - ob), (f[3].parse().unwrap(), f[4].parse().unwrap()), "{row}: {txt} seen={:?}", &seen[ob..]);
+        if let Some((s, l)) = f[5].split_once(',') { assert_eq!(seen.last(), Some(&(s.parse().unwrap(), l.parse().unwrap())), "{row}"); }
+        if f[6] != "-" { assert!(txt.contains(f[6]), "{row}: {txt}"); }
     }
     anode.shutdown().await?;
     unode.shutdown().await?;
