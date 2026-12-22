@@ -14,7 +14,10 @@ use contracts::{
     },
 };
 use model::{Error, Result};
-use std::{collections::BTreeMap, rc::Rc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 impl AutoRagIndexer<'_> {
     pub(crate) fn plan_delete(
@@ -32,16 +35,34 @@ impl AutoRagIndexer<'_> {
         }) {
             return Err(Error::conflict("foreign Auto-RAG manifest"));
         }
-        let pk = object_partition_key(bucket, object_key);
+        let ks = &schema.key_schema;
+        let names: BTreeMap<_, _> = [
+            ks.partition_key.name.as_str(),
+            chunk_fields::POLICY_ID,
+            chunk_fields::BUCKET,
+            chunk_fields::OBJECT_KEY,
+        ]
+        .into_iter()
+        .chain(ks.sort_key.as_ref().map(|k| k.name.as_str()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .enumerate()
+        .map(|(i, attr)| (format!("#d{i}"), attr.to_owned()))
+        .collect();
+        let expr = names
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
         let mut ops = Vec::new();
         let mut first_key_err = None;
         fold_owned_items(
             self.target,
             schema,
-            &pk,
             policy,
             bucket,
             object_key,
+            Some((expr, names)),
             |row| {
                 if first_key_err.is_none() {
                     match TableKey::from_item(&row, &schema.key_schema) {
@@ -73,17 +94,19 @@ fn is_owned_row(row: &Item, policy: &AutoRagPolicy, bucket: &str, object_key: &s
     })
 }
 
-/// Stream every row in `pk` in forward cursor order, checking ownership per row
-/// while preserving base failure precedence: query error > foreign row > caller error.
+/// Stream every row in `(bucket, object_key)`'s partition in forward cursor order, checking
+/// ownership per row while preserving base failure precedence: query error > foreign row > caller error.
 pub(super) fn fold_owned_items(
     target: &dyn AutoRagTableTarget,
     schema: &TableSchema,
-    pk: &str,
     policy: &AutoRagPolicy,
     bucket: &str,
     object_key: &str,
+    projection: Option<(String, BTreeMap<String, String>)>,
     mut on_row: impl FnMut(Item),
 ) -> Result<()> {
+    let pk = object_partition_key(bucket, object_key);
+    let (projection_expr, expr_attr_names) = projection.unzip();
     let mut req = QueryReq {
         table_id: schema.id,
         index_name: None,
@@ -93,14 +116,11 @@ pub(super) fn fold_owned_items(
                 "#pk".to_owned(),
                 schema.key_schema.partition_key.name.clone(),
             )]),
-            expr_attr_values: BTreeMap::from([(
-                ":pk".to_owned(),
-                AttributeValue::S(pk.to_owned()),
-            )]),
+            expr_attr_values: BTreeMap::from([(":pk".to_owned(), AttributeValue::S(pk))]),
         },
         filter: None,
-        projection_expr: None,
-        expr_attr_names: BTreeMap::new(),
+        projection_expr,
+        expr_attr_names: expr_attr_names.unwrap_or_default(),
         consistent_read: true,
         scan_index_forward: true,
         limit: MAX_QUERY_LIMIT,

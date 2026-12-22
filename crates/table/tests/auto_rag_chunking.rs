@@ -386,7 +386,9 @@ fn deterministic_index_and_retrieval() {
     type E = table::engine::TableEngine;
     type C = Vec<Option<TableKey>>;
     type U = AtomicUsize;
-    struct P(Arc<E>, M<Q<Pg>>, M<C>, U, DeterministicV1, U);
+    type Pr = Vec<(Option<String>, Vec<String>)>;
+    type Ks = Vec<Vec<String>>;
+    struct P(Arc<E>, M<Q<Pg>>, M<C>, U, DeterministicV1, U, M<Pr>, M<Ks>);
     macro_rules! st { ($s:ident; $($f:ident($($a:ident:$t:ty),*)->$r:ty $b:block)*) => { $(fn $f(&$s,$($a:$t),*)->model::Result<$r>$b)* }; }
     impl TablePort for P {
         st! { self;
@@ -395,7 +397,17 @@ fn deterministic_index_and_retrieval() {
             batch_get(_r:&BatchGetReq)->BatchGetResp{Err(model::Error::FeatureNotActive)} batch_write(_r:&BatchWriteReq)->BatchWriteResp{Err(model::Error::FeatureNotActive)}
             transact_write(_r:&TransactWriteReq)->TransactWriteResp{Err(model::Error::FeatureNotActive)} prepare_transact_item(_r:&PrepareTransactReq)->PrepareTransactResp{Err(model::Error::FeatureNotActive)}
             commit_transact(_r:&CommitTransactReq)->(){Err(model::Error::FeatureNotActive)} abort_transact(_r:&AbortTransactReq)->(){Err(model::Error::FeatureNotActive)} table_metrics(_t:TableId)->TableMetricsSnapshot{Err(model::Error::FeatureNotActive)}
-            query(r:&QueryReq)->QueryResp{{assert!(r.consistent_read && r.scan_index_forward && r.limit == MAX_QUERY_LIMIT);self.2.lock().push(r.exclusive_start_key.clone());let (items, last_evaluated_key)=self.1.lock().pop_front().unwrap()?;Ok(QueryResp{items,last_evaluated_key,scanned_count:0})}}
+            query(r:&QueryReq)->QueryResp{{
+                assert!(r.consistent_read && r.scan_index_forward && r.limit == MAX_QUERY_LIMIT);
+                self.2.lock().push(r.exclusive_start_key.clone());
+                self.6.lock().push((r.projection_expr.clone(), r.expr_attr_names.values().cloned().collect()));
+                let q = match self.1.lock().pop_front() {
+                    Some(pg) => { let (items, last_evaluated_key) = pg?; QueryResp { items, last_evaluated_key, scanned_count: 0 } }
+                    None => self.0.query(&QueryReq { limit: 2, ..r.clone() })?,
+                };
+                self.7.lock().extend(q.items.iter().map(|it| it.keys().cloned().collect()));
+                Ok(q)
+            }}
         }
     }
     impl AutoRagTableTarget for P {
@@ -416,7 +428,8 @@ fn deterministic_index_and_retrieval() {
     }
     let e = DeterministicV1::from_spec(EmbeddingProviderSpec::deterministic("det", 8, 42)).unwrap();
     let (a, d) = (Arc::new(eng.clone()), M::default());
-    let pg = Arc::new(P(a, d, M::default(), 0.into(), e, 0.into()));
+    let (x, y) = (M::default, M::default);
+    let pg = Arc::new(P(a, d, x(), 0.into(), e, 0.into(), y(), Default::default()));
     let w = AutoRagWorker::new(eng.clone(), pg.clone()).with_table_target(pg.clone());
     w.upsert_policy(&pol).unwrap();
     let ck = |s: &str| TableKey {
@@ -424,16 +437,23 @@ fn deterministic_index_and_retrieval() {
         sk: Some(KeyScalar::String(s.into())),
     };
     let r = |v: &[&Item], k: Option<&str>| Ok((v.iter().copied().cloned().collect(), k.map(ck)));
+    let own = ["bucket", "object_key", "pk", "policy_id", "sk"];
+    let dp = "#d0, #d1, #d2, #d3, #d4";
+    let (p6, p7) = (|| pg.6.lock(), || pg.7.lock());
     let rp = |ps: Vec<Pg>, id: &str, k: &str, ch: Option<&[Vec<u8>]>| {
         let kd = if ch.is_some() { "put" } else { "delete" };
         let j = serde_json::json!({"event_id":id,"kind":kd,"bucket":"docs","object_key":k,"etag":"1","content_type":"text/plain","timestamp_ms":1,"source_chunks":ch});
         *pg.1.lock() = ps.into();
         pg.5.store(0, Ordering::SeqCst);
         pg.2.lock().clear();
+        p6().clear();
+        p7().clear();
         let w0 = pg.3.load(Ordering::SeqCst);
         let ev = serde_json::from_value(j).unwrap();
         let o = w.process_event_for_policy(&pol, &ev).unwrap().unwrap();
         let (s, ec) = (pg.2.lock().clone(), pg.5.load(Ordering::SeqCst));
+        let (wp, wk) = (ch.is_none().then_some(dp), ch.map_or(&own[..], |_| &[]));
+        assert!(p6().iter().all(|(e, ns)| e.as_deref() == wp && ns == wk));
         (o, s, ec, pg.3.load(Ordering::SeqCst) - w0)
     };
     let (ab, ba, aa, pk) = (vc(&[0, 1]), vc(&[1, 0]), vc(&[0, 0]), |k| {
@@ -650,6 +670,69 @@ fn deterministic_index_and_retrieval() {
         .unwrap()
         .unwrap();
     assert!(wd.deleted_chunks == 2 && stored().unwrap().is_none() && get(&lpk, 0).is_none());
+    let del = |p: &AutoRagPolicy, id: &str, k: &str| {
+        let j = serde_json::json!({"event_id":id,"kind":"delete","bucket":"docs","object_key":k,"etag":"e","content_type":"text/plain","timestamp_ms":3,"source_chunks":null});
+        pg.1.lock().clear();
+        pg.2.lock().clear();
+        p6().clear();
+        p7().clear();
+        let ev = serde_json::from_value(j).unwrap();
+        w.process_event_for_policy(p, &ev).unwrap().unwrap()
+    };
+    let kp = |wp: &str, wk: &[&str]| {
+        p6().iter()
+            .all(|(e, ns)| e.as_deref() == Some(wp) && ns == wk)
+    };
+    let oe = del(&pol, "de", "missing");
+    assert!(oe.succeeded && oe.deleted_chunks == 0 && *pg.2.lock() == [None] && p7().is_empty());
+    assert!(kp(dp, &own));
+    let _ = run(&ix, &pol, "mp", true, &vc(&[0, 1, 2, 0, 1]), None).unwrap();
+    let (om, mpk) = (del(&pol, "dm", "mp"), pk("mp"));
+    let mc = |i| serde_json::json!({"pk":{"String":mpk},"sk":{"String":chunk_sort_key(i)}});
+    let mcs = serde_json::json!([null, mc(1), mc(3)]);
+    assert!(om.succeeded && om.deleted_chunks == 5 && serde_json::json!(*pg.2.lock()) == mcs);
+    assert!(p7().len() == 5 && p7().iter().all(|k| k == &own));
+    let put = |tid: u64, it| {
+        eng.put_item(&serde_json::from_value(serde_json::json!({"table_id":tid,"item":it,"condition":null,"return_values":"None"})).unwrap()).unwrap()
+    };
+    let mut cp = pol.clone();
+    for (tid, tn, pkn, skn, we) in [
+        (11, "rag.kw", "delete", Some("item-sk"), None),
+        (12, "rag.col", "policy_id", Some("bucket"), Some("foreign")),
+        (13, "rag.nosk", "pk", None, None),
+    ] {
+        (cp.policy_id, cp.target_table) = (tn.into(), tn.into());
+        let mut sc = default_rag_table_schema(TableId(tid), &cp, "root").unwrap();
+        sc.key_schema.partition_key.name = pkn.into();
+        let j = serde_json::json!({"name":skn,"kind":"String"});
+        sc.key_schema.sort_key = skn.map(|_| serde_json::from_value(j).unwrap());
+        (sc.vector_indexes, sc.sparse_indexes, sc.payload_indexes) = (vec![], vec![], vec![]);
+        eng.create_table(&sc).unwrap();
+        w.upsert_policy(&cp).unwrap();
+        let n = skn.map_or(1, |_| 3);
+        let mut wk = vec!["bucket", "object_key", "policy_id", pkn];
+        wk.extend(skn);
+        wk.sort_unstable();
+        wk.dedup();
+        for i in 0..n {
+            let mut it = serde_json::json!({"policy_id":{"S":tn},"bucket":{"S":"docs"},"object_key":{"S":"ck"},"body":{"S":"x"},"emb":{"V":[1.0,2.0]}});
+            it[pkn] = serde_json::json!({"S": pk("ck")});
+            if let Some(sn) = skn {
+                it[sn] = serde_json::json!({"S": chunk_sort_key(i)});
+            }
+            put(tid, it);
+        }
+        let (oc, wp) = (del(&cp, tn, "ck"), &dp[..wk.len() * 5 - 2]);
+        assert!(kp(wp, &wk) && p7().len() == n && p7().iter().all(|k| k == &wk));
+        let ok = oc.succeeded && oc.deleted_chunks == n as u64;
+        assert!(we.map_or(ok, |m| !oc.succeeded && oc.error.unwrap().contains(m)));
+    }
+    let j = serde_json::json!({"pk":{"S":"np"},"m":{"M":{"a":{"S":"v"},"b":{"S":"d"}}},"l":{"L":[{"M":{"x":{"N":"1"}}},{"M":{"x":{"N":"3"},"y":{"N":"2"}}}]}});
+    put(13, j);
+    let nr = eng.query(&serde_json::from_value(serde_json::json!({"table_id":13,"index_name":null,"key_condition":{"expression":"pk = :p","expr_attr_names":{},"expr_attr_values":{":p":{"S":"np"}}},"filter":null,"projection_expr":"#m.a, l[1].x, l[9], #m.z, miss","expr_attr_names":{"#m":"m"},"consistent_read":true,"scan_index_forward":true,"limit":1,"exclusive_start_key":null})).unwrap()).unwrap();
+    let got = serde_json::to_value(&nr.items[0]).unwrap();
+    let exp = serde_json::json!({"m":{"M":{"a":{"S":"v"}}},"l":{"L":[{"M":{"x":{"N":"3"}}}]}});
+    assert_eq!(got, exp);
 }
 
 #[test]
