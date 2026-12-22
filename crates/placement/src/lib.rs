@@ -163,30 +163,44 @@ pub(crate) fn pool_id(id: &str) -> Result<[u8; 16]> {
         ))
 }
 
-pub fn plan_file(path: &Path) -> Result<Plan> {
+#[derive(Clone, Copy)]
+pub(crate) struct Inventory {
+    max_bytes: usize,
+    too_large: &'static str,
+    invalid_json: &'static str,
+}
+
+const PLACEMENT: Inventory = Inventory {
+    max_bytes: MAX_INPUT_BYTES,
+    too_large: "placement inventory exceeds 1 MiB",
+    invalid_json: "invalid placement inventory JSON",
+};
+
+pub(crate) fn read_inventory(path: &Path, spec: Inventory) -> Result<Vec<u8>> {
     if !std::fs::metadata(path)?.is_file() {
         return Err(Error::InvalidArgument(
             "placement inventory must be a regular file".into(),
         ));
     }
-    let bytes = model::fs::read_bounded(path, MAX_INPUT_BYTES).map_err(|err| match err {
-        Error::ResourceExhausted(_) => {
-            Error::InvalidArgument("placement inventory exceeds 1 MiB".into())
-        }
+    model::fs::read_bounded(path, spec.max_bytes).map_err(|err| match err {
+        Error::ResourceExhausted(_) => Error::InvalidArgument(spec.too_large.into()),
         other => other,
-    })?;
-    plan_bytes(&bytes)
+    })
+}
+
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8], spec: Inventory) -> Result<T> {
+    if bytes.len() > spec.max_bytes {
+        return Err(Error::InvalidArgument(spec.too_large.into()));
+    }
+    serde_json::from_slice(bytes).map_err(|_| Error::InvalidArgument(spec.invalid_json.into()))
+}
+
+pub fn plan_file(path: &Path) -> Result<Plan> {
+    plan_bytes(&read_inventory(path, PLACEMENT)?)
 }
 
 pub fn plan_bytes(bytes: &[u8]) -> Result<Plan> {
-    if bytes.len() > MAX_INPUT_BYTES {
-        return Err(Error::InvalidArgument(
-            "placement inventory exceeds 1 MiB".into(),
-        ));
-    }
-    let request: Request = serde_json::from_slice(bytes)
-        .map_err(|_| Error::InvalidArgument("invalid placement inventory JSON".into()))?;
-    request.plan()
+    decode::<Request>(bytes, PLACEMENT)?.plan()
 }
 
 pub fn plan_json(path: &Path) -> Result<String> {

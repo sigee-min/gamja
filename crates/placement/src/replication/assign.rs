@@ -4,7 +4,7 @@ use super::{
     MAX_REPLICATION_INPUT_BYTES, PlacementPolicy, PlannedShard, QuorumPlan, QuorumPlanRequest,
     ReplicaTarget, StripePlan, StripePlanRequest, quorum_key, select_primary, stripe_key,
 };
-use crate::hierarchy::ClusterMap;
+use crate::{Inventory, decode, hierarchy::ClusterMap, read_inventory};
 use contracts::replication::{
     ErasureScheme, MAX_REPLICAS_PER_GROUP, MAX_SEGMENT_BYTES, ReplicaGroupId, ReplicaId, SegmentId,
     quorum_size,
@@ -166,14 +166,19 @@ pub fn plan_stripe_with_policy<'a>(
     cluster.plan_stripe(segment, scheme, shard_bytes, policy, exclude_replicas)
 }
 
+const QUORUM: Inventory = Inventory {
+    max_bytes: MAX_REPLICATION_INPUT_BYTES,
+    too_large: "quorum placement inventory exceeds 2 MiB",
+    invalid_json: "invalid quorum placement inventory JSON",
+};
+const STRIPE: Inventory = Inventory {
+    max_bytes: MAX_REPLICATION_INPUT_BYTES,
+    too_large: "stripe placement inventory exceeds 2 MiB",
+    invalid_json: "invalid stripe placement inventory JSON",
+};
+
 pub fn plan_quorum_bytes(bytes: &[u8]) -> Result<QuorumPlan> {
-    if bytes.len() > MAX_REPLICATION_INPUT_BYTES {
-        return Err(Error::InvalidArgument(
-            "quorum placement inventory exceeds 2 MiB".into(),
-        ));
-    }
-    let request: QuorumPlanRequest = serde_json::from_slice(bytes)
-        .map_err(|_| Error::InvalidArgument("invalid quorum placement inventory JSON".into()))?;
+    let request: QuorumPlanRequest = decode(bytes, QUORUM)?;
     plan_quorum_group_with_policy(
         request.group,
         request.replica_count,
@@ -184,19 +189,7 @@ pub fn plan_quorum_bytes(bytes: &[u8]) -> Result<QuorumPlan> {
 }
 
 pub fn plan_quorum_file(path: &Path) -> Result<QuorumPlan> {
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(Error::InvalidArgument(
-            "placement inventory must be a regular file".into(),
-        ));
-    }
-    let bytes =
-        model::fs::read_bounded(path, MAX_REPLICATION_INPUT_BYTES).map_err(|err| match err {
-            Error::ResourceExhausted(_) => {
-                Error::InvalidArgument("quorum placement inventory exceeds 2 MiB".into())
-            }
-            other => other,
-        })?;
-    plan_quorum_bytes(&bytes)
+    plan_quorum_bytes(&read_inventory(path, QUORUM)?)
 }
 
 pub fn plan_quorum_json(path: &Path) -> Result<String> {
@@ -204,13 +197,7 @@ pub fn plan_quorum_json(path: &Path) -> Result<String> {
 }
 
 pub fn plan_stripe_bytes(bytes: &[u8]) -> Result<StripePlan> {
-    if bytes.len() > MAX_REPLICATION_INPUT_BYTES {
-        return Err(Error::InvalidArgument(
-            "stripe placement inventory exceeds 2 MiB".into(),
-        ));
-    }
-    let request: StripePlanRequest = serde_json::from_slice(bytes)
-        .map_err(|_| Error::InvalidArgument("invalid stripe placement inventory JSON".into()))?;
+    let request: StripePlanRequest = decode(bytes, STRIPE)?;
     let shard_bytes = request.scheme.shard_bytes_for(request.segment_bytes)?;
     plan_stripe_with_policy(
         request.segment,
@@ -223,19 +210,7 @@ pub fn plan_stripe_bytes(bytes: &[u8]) -> Result<StripePlan> {
 }
 
 pub fn plan_stripe_file(path: &Path) -> Result<StripePlan> {
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(Error::InvalidArgument(
-            "placement inventory must be a regular file".into(),
-        ));
-    }
-    let bytes =
-        model::fs::read_bounded(path, MAX_REPLICATION_INPUT_BYTES).map_err(|err| match err {
-            Error::ResourceExhausted(_) => {
-                Error::InvalidArgument("stripe placement inventory exceeds 2 MiB".into())
-            }
-            other => other,
-        })?;
-    plan_stripe_bytes(&bytes)
+    plan_stripe_bytes(&read_inventory(path, STRIPE)?)
 }
 
 pub fn plan_stripe_json(path: &Path) -> Result<String> {
