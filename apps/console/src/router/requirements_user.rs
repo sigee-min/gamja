@@ -13,12 +13,26 @@ use super::{
     requirements_routes::SESSION_ROUTES,
     user::{
         catalogs::{AutoRagAction as A, ProjectionAction as Pr},
+        functions::FunctionOp as F,
         tables::TableAction as T,
         volumes_webhooks::{VolumeAction as V, WebhookAction as W},
     },
 };
 use contracts::iam_actions::{
     branch, lambda as lambda_actions, rag, s3 as s3_actions, sts as sts_actions,
+};
+use function::{
+    aws::{
+        esm_router::EVENT_SOURCE_MAPPINGS_PREFIX,
+        esm_types::{CreateEventSourceMappingRequest, EventSourceMappingConfiguration},
+    },
+    dlq::{
+        ListDeadLettersRequest, ListDeadLettersResponse, RedriveDeadLettersRequest,
+        RedriveDeadLettersResponse,
+    },
+    history::{
+        GetInvocationRequest, InvocationSummary, ListInvocationsRequest, ListInvocationsResponse,
+    },
 };
 use http::Method;
 
@@ -51,7 +65,7 @@ pub(super) enum UserAction {
     StsCredentials,
     RdbConfig,
     RdbOp,
-    Functions(&'static str),
+    Function(F),
     Kv(&'static str),
     StackBranch(StackOperation),
     Table(T),
@@ -106,18 +120,18 @@ use UserAction::*;
 
 user_routes! {
     // Functions: the signed gateway request binds the resource and evaluates role/session intersection.
-    Post P::Exact("/console/api/user/functions/list")                    => body_scoped(lambda_actions::LIST_FUNCTIONS)                 => Functions("list"),
-    Post P::Exact("/console/api/user/functions/invocations/list")        => body_scoped(lambda_actions::LIST_INVOCATIONS)               => Functions("invocations/list"),
-    Post P::Exact("/console/api/user/functions/invocations/get")         => body_scoped(lambda_actions::GET_INVOCATION)                 => Functions("invocations/get"),
-    Post P::Exact("/console/api/user/functions/triggers/list")           => body_scoped(lambda_actions::LIST_EVENT_SOURCE_MAPPINGS)     => Functions("triggers/list"),
-    Post P::Exact("/console/api/user/functions/triggers/create")         => body_scoped(lambda_actions::CREATE_EVENT_SOURCE_MAPPING)    => Functions("triggers/create"),
-    Post P::Exact("/console/api/user/functions/triggers/enable")         => body_scoped(lambda_actions::UPDATE_EVENT_SOURCE_MAPPING)    => Functions("triggers/enable"),
-    Post P::Exact("/console/api/user/functions/triggers/disable")        => body_scoped(lambda_actions::UPDATE_EVENT_SOURCE_MAPPING)    => Functions("triggers/disable"),
-    Post P::Exact("/console/api/user/functions/triggers/delete")         => body_scoped(lambda_actions::DELETE_EVENT_SOURCE_MAPPING)    => Functions("triggers/delete"),
-    Post P::Exact("/console/api/user/functions/dead-letters/list")       => body_scoped(lambda_actions::LIST_DEAD_LETTERS)              => Functions("dead-letters/list"),
-    Post P::Exact("/console/api/user/functions/dead-letters/permission") => body_scoped(lambda_actions::REDRIVE_DEAD_LETTERS)           => Functions("dead-letters/permission"),
-    Post P::Exact("/console/api/user/functions/dead-letters/redrive")    => body_scoped(lambda_actions::REDRIVE_DEAD_LETTERS)           => Functions("dead-letters/redrive"),
-    Post P::Exact("/console/api/user/functions/triggers/s3")             => body_scoped(s3_actions::GET_BUCKET_NOTIFICATION)            => Functions("triggers/s3"),
+    Post P::Exact("/console/api/user/functions/list")                    => body_scoped(lambda_actions::LIST_FUNCTIONS)                 => Function(F::List),
+    Post P::Exact("/console/api/user/functions/invocations/list")        => body_scoped(lambda_actions::LIST_INVOCATIONS)               => Function(F::rpc::<ListInvocationsRequest, ListInvocationsResponse>("/", Some("ListInvocations"))),
+    Post P::Exact("/console/api/user/functions/invocations/get")         => body_scoped(lambda_actions::GET_INVOCATION)                 => Function(F::rpc::<GetInvocationRequest, InvocationSummary>("/", Some("GetInvocation"))),
+    Post P::Exact("/console/api/user/functions/triggers/list")           => body_scoped(lambda_actions::LIST_EVENT_SOURCE_MAPPINGS)     => Function(F::TriggersList),
+    Post P::Exact("/console/api/user/functions/triggers/create")         => body_scoped(lambda_actions::CREATE_EVENT_SOURCE_MAPPING)    => Function(F::rpc::<CreateEventSourceMappingRequest, EventSourceMappingConfiguration>(EVENT_SOURCE_MAPPINGS_PREFIX, None)),
+    Post P::Exact("/console/api/user/functions/triggers/enable")         => body_scoped(lambda_actions::UPDATE_EVENT_SOURCE_MAPPING)    => Function(F::TriggerUpdate(Some(true))),
+    Post P::Exact("/console/api/user/functions/triggers/disable")        => body_scoped(lambda_actions::UPDATE_EVENT_SOURCE_MAPPING)    => Function(F::TriggerUpdate(Some(false))),
+    Post P::Exact("/console/api/user/functions/triggers/delete")         => body_scoped(lambda_actions::DELETE_EVENT_SOURCE_MAPPING)    => Function(F::TriggerUpdate(None)),
+    Post P::Exact("/console/api/user/functions/dead-letters/list")       => body_scoped(lambda_actions::LIST_DEAD_LETTERS)              => Function(F::rpc::<ListDeadLettersRequest, ListDeadLettersResponse>("/", Some("ListDeadLetters"))),
+    Post P::Exact("/console/api/user/functions/dead-letters/permission") => body_scoped(lambda_actions::REDRIVE_DEAD_LETTERS)           => Function(F::DeadLetterPermission),
+    Post P::Exact("/console/api/user/functions/dead-letters/redrive")    => body_scoped(lambda_actions::REDRIVE_DEAD_LETTERS)           => Function(F::rpc::<RedriveDeadLettersRequest, RedriveDeadLettersResponse>("/", Some("RedriveDeadLetters"))),
+    Post P::Exact("/console/api/user/functions/triggers/s3")             => body_scoped(s3_actions::GET_BUCKET_NOTIFICATION)            => Function(F::TriggersS3),
     // User space exact & delegated collection routes.
     Get       P::Exact("/console/api/user/endpoints")              => req("system:Status")                                  => Endpoints,
     GetOrPost P::Exact("/console/api/user/catalog")                => req(s3_actions::LIST_ALL_MY_BUCKETS)                  => Delegated,
@@ -317,5 +331,33 @@ mod tests {
                 Some(AutoRag(expected))
             );
         }
+        let base = "/console/api/user/functions";
+        let fns = "list invocations/list invocations/get triggers/list triggers/create \
+            triggers/enable triggers/disable triggers/delete dead-letters/list \
+            dead-letters/permission dead-letters/redrive triggers/s3";
+        let mut got = Vec::new();
+        for s in fns.split(' ') {
+            let path = format!("{base}/{s}");
+            for m in [Method::GET, Method::HEAD, Method::PUT, Method::DELETE] {
+                assert_eq!(resolve_user_requirement(&m, &path, ""), None);
+            }
+            let r = match_user_route(&Method::POST, &path).unwrap().0;
+            let C::Require { resource, .. } = r.policy else {
+                panic!()
+            };
+            assert_eq!(resource, B::BodyScoped);
+            got.push(r.action);
+        }
+        let ok = |i: usize, op| got[i] == Function(op);
+        let post = |i: usize| matches!(got[i], Function(F::Post(_)));
+        assert!(ok(0, F::List) && ok(3, F::TriggersList) && ok(5, F::TriggerUpdate(Some(true))));
+        assert!(ok(6, F::TriggerUpdate(Some(false))) && ok(7, F::TriggerUpdate(None)));
+        assert!(ok(9, F::DeadLetterPermission) && ok(11, F::TriggersS3));
+        assert!(post(1) && post(2) && post(4) && post(8) && post(10));
+        let n = USER_ROUTES
+            .iter()
+            .fold(0, |n, r| n + usize::from(matches!(r.action, Function(_))));
+        assert_eq!(n, 12);
+        assert!(resolve_user_requirement(&Method::POST, &format!("{base}/unknown"), "").is_none());
     }
 }

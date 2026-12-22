@@ -3,7 +3,7 @@
 
 pub(super) mod catalogs;
 mod events_stream;
-mod functions;
+pub(super) mod functions;
 mod rdb;
 mod stack_branches;
 pub(super) mod tables;
@@ -207,7 +207,7 @@ impl UserRouterState {
             Webhook(op) => self.dispatch_user_webhooks(ctx, op, seg).await,
             Projection(op) => self.handle_user_projections(ctx, op, seg).await,
             AutoRag(op) => self.handle_user_autorag(ctx, op, seg).await,
-            Functions(op) => self.dispatch_user_functions(ctx, op).await,
+            Function(op) => self.dispatch_user_functions(ctx, op).await,
             Kv(op) => self.user_ops.kv_request(auth, Some(op), body).await,
             RdbConfig => Ok(to_val(self.user_ops.rdb_config())?),
             RdbOp => self.dispatch_user_rdb(ctx, seg).await,
