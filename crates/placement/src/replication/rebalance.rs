@@ -54,26 +54,14 @@ impl ClusterMap {
             }
         }
 
-        let mut surviving_nodes = Vec::with_capacity(slab_loc.shards.len());
-        let mut surviving_replicas = Vec::with_capacity(slab_loc.shards.len());
-        for shard in &slab_loc.shards {
-            if missing.contains(&shard.index) {
-                continue;
-            }
-            surviving_replicas.push(ReplicaId(shard.replica));
-            surviving_nodes.push(shard.node.as_str());
-        }
-
-        let indices = self.select_replacement_indices(crate::hierarchy::ReplacementRequest {
-            key: replacement_key(slab_loc.slab_id, epoch),
-            count: missing.len(),
-            required_bytes: shard_bytes,
+        let indices = self.select_replacement_indices(
+            replacement_key(slab_loc.slab_id, epoch),
+            shard_bytes,
             policy,
             exclude_replicas,
-            surviving_nodes: &surviving_nodes,
-            surviving_replicas: &surviving_replicas,
-            enforce_primary_affinity: missing.contains(&0),
-        })?;
+            &slab_loc.shards,
+            &missing,
+        )?;
 
         let targets = self.targets();
         Ok(missing
