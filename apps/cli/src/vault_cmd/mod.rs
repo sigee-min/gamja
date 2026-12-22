@@ -4,7 +4,7 @@
 use crate::{
     ArgCursor,
     http_client::{http_post_json, http_request},
-    output::OutputFormat,
+    output::{self, OutputFormat},
     text,
 };
 use model::{
@@ -395,34 +395,20 @@ fn fetch_secret_data(opts: &VaultEndpointOpts, secret_path: &str) -> Result<Valu
 fn parse_vault_json_resp(resp: &crate::http_client::HttpResponse) -> Result<Value> {
     let body: Value = serde_json::from_slice(&resp.body)
         .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&resp.body) }));
-    if (200..300).contains(&resp.status) {
-        return Ok(body);
+    match resp.status {
+        200..=299 => Ok(body),
+        401 | 403 => Err(Error::Unauthorized),
+        404 => Err(Error::NotFound),
+        s => Err(Error::backend_message(format!("vault HTTP {s}: {body}"))),
     }
-    if resp.status == 401 || resp.status == 403 {
-        return Err(Error::Unauthorized);
-    }
-    if resp.status == 404 {
-        return Err(Error::NotFound);
-    }
-    Err(Error::backend_message(format!(
-        "vault HTTP {}: {}",
-        resp.status, body
-    )))
 }
 
 fn print_value(val: &Value, format: OutputFormat) -> Result<()> {
-    match format {
-        OutputFormat::Json | OutputFormat::Table => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(val).map_err(Error::backend)?
-            );
-        }
-        OutputFormat::Yaml => {
-            println!("{}", serde_json::to_string(val).map_err(Error::backend)?);
-        }
+    if format == OutputFormat::Yaml {
+        println!("{}", serde_json::to_string(val).map_err(Error::backend)?);
+        return Ok(());
     }
-    Ok(())
+    output::print_value(OutputFormat::Json, val)
 }
 
 fn parse_u8_flag(cur: &mut ArgCursor<'_>, flag: &str, missing: &'static str) -> Result<u8> {

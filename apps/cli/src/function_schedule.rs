@@ -11,7 +11,7 @@ use transport::{
 };
 
 use crate::{
-    output::{OutputFormat, print_output},
+    output::{OutputFormat, print_value},
     text,
 };
 
@@ -99,7 +99,7 @@ pub(crate) fn run(
             _ => Err(usage()),
         }
     })?;
-    print_output(format, &result)
+    print_value(format, &result)
 }
 
 fn options(args: &[OsString]) -> Result<(BTreeMap<&str, &str>, Vec<&str>)> {

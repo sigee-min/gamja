@@ -111,7 +111,11 @@ pub fn to_pretty_json<T: Serialize>(value: &T) -> Result<String> {
 
 pub fn print_output<T: Serialize>(format: OutputFormat, value: &T) -> Result<()> {
     let val = serde_json::to_value(value).map_err(Error::backend)?;
-    println!("{}", render_value(format, &val)?);
+    print_value(format, &val)
+}
+
+pub fn print_value(format: OutputFormat, value: &Value) -> Result<()> {
+    println!("{}", render_value(format, value)?);
     Ok(())
 }
 
@@ -119,7 +123,7 @@ pub fn print_output<T: Serialize>(format: OutputFormat, value: &T) -> Result<()>
 pub fn print_json_bytes(format: OutputFormat, raw: &[u8], invalid_msg: &'static str) -> Result<()> {
     let val: Value =
         serde_json::from_slice(raw).map_err(|_| Error::Corruption(invalid_msg.into()))?;
-    print_output(format, &val)
+    print_value(format, &val)
 }
 
 pub fn render_value(format: OutputFormat, value: &Value) -> Result<String> {
@@ -318,5 +322,11 @@ mod tests {
         assert_eq!(plan_file(p).unwrap_err().to_string(), m);
         assert_eq!(r::plan_quorum_file(p).unwrap_err().to_string(), m);
         assert_eq!(r::plan_stripe_file(p).unwrap_err().to_string(), m);
+        let v = serde_json::json!({"b": 1.5, "a": 9007199254740993_u64});
+        print_value(Json, &v).unwrap();
+        let j = render_value(Json, &v).unwrap();
+        assert_eq!(j, "{\n  \"a\": 9007199254740993,\n  \"b\": 1.5\n}");
+        let e = print_json_bytes(Json, b"{", "bad").unwrap_err().to_string();
+        assert_eq!(e, "corruption: bad");
     }
 }
