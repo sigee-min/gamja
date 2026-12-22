@@ -103,8 +103,9 @@ fn collect_telemetry_ring_summary(
     ring_path: Option<&Path>,
 ) -> serde_json::Value {
     let ring_file = match (ring_path, state_dir) {
-        (Some(p), _) if p.file_name().is_some_and(|n| n == "telemetry.ring") => p.to_path_buf(),
-        (Some(dir), _) | (None, Some(dir)) => dir.join("telemetry.ring"),
+        (Some(p), _) if fs::metadata(p).is_ok_and(|m| m.is_dir()) => p.join("telemetry.ring"),
+        (Some(p), _) => p.to_path_buf(),
+        (None, Some(dir)) => dir.join("telemetry.ring"),
         (None, None) => {
             return serde_json::json!({
                 "status": "not_configured",

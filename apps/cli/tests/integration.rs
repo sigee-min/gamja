@@ -542,6 +542,79 @@ fn cli_dx_context_output_completions_diag_backup_ask_mtls_and_sse() {
             && &tar[257..263] == b"ustar\0"
             && !String::from_utf8_lossy(&tar).contains("tok-secret-value-4321")
     );
+    let dp = dir.path();
+    let (ed, nd) = (dp.join("exp"), dp.join("ringdir/telemetry.ring"));
+    let (cf, bf, mf) = (dp.join("c.bin"), dp.join("b.bin"), dp.join("m.bin"));
+    let (sf, ef, nf) = (
+        dp.join("telemetry.ring"),
+        ed.join("telemetry.ring"),
+        nd.join("telemetry.ring"),
+    );
+    let r0 = pool::TelemetryRingBuffer::open_with_capacity(dp, 4096).unwrap();
+    r0.append(1, b"s token=sec-s").unwrap();
+    let r1 = pool::TelemetryRingBuffer::open_with_capacity(&ed, 4096).unwrap();
+    r1.append(2, b"e1").unwrap();
+    r1.append(3, b"e2 token=sec-e").unwrap();
+    drop((r0, r1));
+    let (sr, er) = (std::fs::read(&sf).unwrap(), std::fs::read(&ef).unwrap());
+    std::fs::create_dir_all(&nd).unwrap();
+    for (p, b) in [(&cf, &er[..]), (&nf, &er[..]), (&bf, b"bad")] {
+        std::fs::write(p, b).unwrap();
+    }
+    let sd = format!("--state-dir {ds}");
+    let tr = |p: &Path| format!("{sd} --telemetry-ring {}", p.display());
+    let (ep, sp) = (Some("e2 token=[REDACTED]"), Some("s token=[REDACTED]"));
+    for (a, st, wp, ns, pay) in [
+        (tr(&cf), "ok", Some(&cf), Some(3), ep),
+        (tr(&ef), "ok", Some(&ef), Some(3), ep),
+        (tr(&nd), "ok", Some(&nf), Some(3), ep),
+        (tr(&ed), "ok", Some(&ef), Some(3), ep),
+        (tr(&mf), "not_present", Some(&mf), None, None),
+        (tr(&bf), "error", Some(&bf), None, None),
+        (sd, "ok", Some(&sf), Some(2), sp),
+        (String::new(), "not_configured", None, None, None),
+    ] {
+        let cmd = format!("--output json diag {a} --out {}", bdl.display());
+        cli(&cmd, env);
+        let mut t = Vec::new();
+        let f = std::fs::File::open(&bdl).unwrap();
+        zstd::stream::read::Decoder::new(f)
+            .unwrap()
+            .read_to_end(&mut t)
+            .unwrap();
+        let mut o = 0;
+        let j: Value = loop {
+            assert!(o + 512 <= t.len() && t[o] != 0, "no ring entry");
+            let s = &t[o + 124..o + 136];
+            let sz = std::str::from_utf8(s).unwrap().trim_matches(['\0', ' ']);
+            let sz = usize::from_str_radix(sz, 8).unwrap();
+            if t[o..o + 100].starts_with(b"gamja-diag/telemetry-ring.json\0") {
+                break serde_json::from_slice(&t[o + 512..o + 512 + sz]).unwrap();
+            }
+            o += 512 + sz.div_ceil(512) * 512;
+        };
+        let got = (
+            j["status"].as_str(),
+            j["path"].as_str(),
+            j["next_seq"].as_u64(),
+        );
+        assert_eq!(got, (Some(st), wp.and_then(|p| p.to_str()), ns), "{j}");
+        if let Some(w) = pay {
+            let x = j["recent_records"].to_string();
+            assert!(
+                x.contains(w) && !x.contains("sec-e") && !x.contains("sec-s"),
+                "{j}"
+            );
+        }
+    }
+    assert!(
+        !mf.exists()
+            && std::fs::read(&sf).unwrap() == sr
+            && std::fs::read(&bf).unwrap() == b"bad"
+            && [&ef, &cf, &nf]
+                .iter()
+                .all(|p| std::fs::read(p).unwrap() == er)
+    );
 
     let (src, bkp, rst) = (
         dir.path().join("src"),
