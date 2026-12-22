@@ -96,7 +96,7 @@ impl AutoRagIndexer<'_> {
         };
 
         let pk = object_partition_key(req.bucket, req.object_key);
-        let (mut planned, mut body_index) = plan_chunks(
+        let (planned, mut body_index) = plan_chunks(
             &req,
             &source_chunks,
             attrs.vec_attr_dim.as_ref().map(|_| derivation),
@@ -112,11 +112,11 @@ impl AutoRagIndexer<'_> {
             None,
             |mut item| {
                 if let Some(mut fp) = fast_path.take() {
-                    if fp.observe(&mut item, &attrs, &pk, &planned) {
+                    if fp.observe(&mut item, &attrs, &pk, &planned, &body_index.entries) {
                         fast_path = Some(fp);
                         return;
                     }
-                    fp.drain_into(&planned, &mut body_index, &mut by_sk);
+                    fp.drain_into(&planned, &mut body_index.entries, &mut by_sk);
                 }
                 index_existing_item(item, &req, &attrs, &mut body_index, &mut by_sk);
             },
@@ -131,7 +131,7 @@ impl AutoRagIndexer<'_> {
             (Vec::new(), prev.chunk_item_keys.clone(), 0, skipped)
         } else {
             if let Some(fp) = fast_path {
-                fp.drain_into(&planned, &mut body_index, &mut by_sk);
+                fp.drain_into(&planned, &mut body_index.entries, &mut by_sk);
             }
             drop(body_index.by_text);
             if let Some((_, expected_dim)) = &attrs.vec_attr_dim {
@@ -142,19 +142,7 @@ impl AutoRagIndexer<'_> {
                     *expected_dim,
                 )?;
             }
-            let requires_dense_emb = attrs.vec_attr_dim.is_some();
-            let mut skipped = 0u64;
-            for (chunk, body_id) in planned.iter_mut().zip(body_index.occurrence_ids) {
-                let entry = &body_index.entries[body_id];
-                if entry.cache.is_reused(requires_dense_emb) {
-                    skipped += 1;
-                }
-                chunk.cached_emb = entry.cached_emb.get().cloned();
-            }
-            // Release index Rc clones so build_chunk_write_ops can move unique payloads in place.
-            drop(body_index.entries);
-            let (ops, keys, indexed) = build_chunk_write_ops(&req, &attrs, &pk, planned, by_sk);
-            (ops, keys, indexed, skipped)
+            build_chunk_write_ops(&req, &attrs, &pk, planned, body_index.entries, by_sk)
         };
         Ok((
             ops,
@@ -271,27 +259,27 @@ pub(super) fn build_chunk_record(
 }
 
 #[derive(Clone, Copy)]
-enum CacheState {
+pub(super) enum CacheState {
     Miss,
     Body,
     Vector,
 }
 
 impl CacheState {
-    fn is_reused(self, requires_dense_emb: bool) -> bool {
+    pub(super) fn is_reused(self, requires_dense_emb: bool) -> bool {
         matches!(self, Self::Vector) || (!requires_dense_emb && matches!(self, Self::Body))
     }
 }
 
-struct BodyEntry {
-    text: Rc<String>,
-    chunk_hash: Rc<String>,
-    cache: CacheState,
-    cached_emb: OnceCell<Rc<Vec<f32>>>,
+pub(super) struct BodyEntry {
+    pub(super) text: Rc<String>,
+    pub(super) chunk_hash: Box<str>,
+    pub(super) cache: CacheState,
+    pub(super) cached_emb: OnceCell<Rc<Vec<f32>>>,
 }
 
 /// Allows probing `HashMap<BodyKey, usize>` with `&str` while sharing `Rc<String>` with
-/// `PlannedChunk::text` (`Rc<String>` does not implement `Borrow<str>`).
+/// `BodyEntry::text` (`Rc<String>` does not implement `Borrow<str>`).
 #[derive(PartialEq, Eq, Hash)]
 struct BodyKey(Rc<String>);
 
@@ -304,7 +292,6 @@ impl std::borrow::Borrow<str> for BodyKey {
 struct BodyIndex {
     by_text: HashMap<BodyKey, usize>,
     entries: Vec<BodyEntry>,
-    occurrence_ids: Vec<usize>,
 }
 
 fn plan_chunks<'src>(
@@ -317,7 +304,6 @@ fn plan_chunks<'src>(
     let mut body_index = BodyIndex {
         by_text: HashMap::new(),
         entries: Vec::new(),
-        occurrence_ids: Vec::new(),
     };
     for src in source_chunks {
         let Some(text) = src.as_text() else {
@@ -331,38 +317,33 @@ fn plan_chunks<'src>(
             req.policy.chunk_overlap,
             |_, slice, _, _| {
                 // Source chunk count is not emission capacity: non-emitting slices still emit digests.
-                let (id, text, chunk_hash) = match body_index.by_text.get(slice) {
-                    Some(&id) => {
-                        let entry = &body_index.entries[id];
-                        (id, Rc::clone(&entry.text), Rc::clone(&entry.chunk_hash))
-                    }
+                let body_id = match body_index.by_text.get(slice) {
+                    Some(&id) => id,
                     None => {
                         let text = Rc::new(slice.to_owned());
                         // Bind dense rows to the same derivation even if a direct caller
                         // retries with an in-memory record from before a partial write.
-                        let chunk_hash = Rc::new(match dense {
+                        let chunk_hash: Box<str> = match dense {
                             Some(proof) => blake3::keyed_hash(proof.as_bytes(), text.as_bytes())
                                 .to_hex()
-                                .to_string(),
-                            None => diff::blake3_hex(text.as_bytes()),
-                        });
+                                .as_str()
+                                .into(),
+                            None => diff::blake3_hex(text.as_bytes()).into_boxed_str(),
+                        };
                         let id = body_index.entries.len();
                         body_index.by_text.insert(BodyKey(Rc::clone(&text)), id);
                         body_index.entries.push(BodyEntry {
-                            text: Rc::clone(&text),
-                            chunk_hash: Rc::clone(&chunk_hash),
+                            text,
+                            chunk_hash,
                             cache: CacheState::Miss,
                             cached_emb: OnceCell::new(),
                         });
-                        (id, text, chunk_hash)
+                        id
                     }
                 };
-                body_index.occurrence_ids.push(id);
                 planned.push(PlannedChunk {
-                    text,
-                    chunk_hash,
+                    body_id,
                     source_chunk_hash: src_hash,
-                    cached_emb: None,
                 });
             },
         );
@@ -371,7 +352,7 @@ fn plan_chunks<'src>(
 }
 
 impl ResolvedRagTableAttrs {
-    fn writes_body(&self) -> bool {
+    pub(super) fn writes_body(&self) -> bool {
         !self
             .vec_attr_dim
             .as_ref()
@@ -495,6 +476,7 @@ impl<'a> FastPathTracker<'a> {
         attrs: &ResolvedRagTableAttrs,
         pk: &str,
         planned: &[PlannedChunk<'_>],
+        entries: &[BodyEntry],
     ) -> bool {
         if self.seen_count == planned.len() || item.len() != self.expected_attr_count {
             return false;
@@ -509,6 +491,7 @@ impl<'a> FastPathTracker<'a> {
             return false;
         }
         let expected = &planned[idx];
+        let entry = &entries[expected.body_id];
         if !attrs.payload_overrides(&attrs.pk_attr)
             && !matches!(item.get(&attrs.pk_attr), Some(AttributeValue::S(v)) if v == pk)
         {
@@ -523,11 +506,11 @@ impl<'a> FastPathTracker<'a> {
             return false;
         }
         if self.writes_body
-            && !matches!(item.get(&attrs.body_attr), Some(AttributeValue::S(body)) if body == &*expected.text)
+            && !matches!(item.get(&attrs.body_attr), Some(AttributeValue::S(body)) if body == &*entry.text)
         {
             return false;
         }
-        if !verify_chunk_hash(item, attrs, &expected.chunk_hash) {
+        if !verify_chunk_hash(item, attrs, &entry.chunk_hash) {
             return false;
         }
         if !attrs.payload_overrides("source_chunk_hash")
@@ -556,7 +539,7 @@ impl<'a> FastPathTracker<'a> {
     fn drain_into(
         self,
         planned: &[PlannedChunk<'_>],
-        body_index: &mut BodyIndex,
+        entries: &mut [BodyEntry],
         by_sk: &mut BTreeMap<String, ExistingItem>,
     ) {
         let sparse = self.vectors.is_none().then_some(self.seen_slots);
@@ -572,16 +555,12 @@ impl<'a> FastPathTracker<'a> {
             .filter_map(|(i, seen)| seen.then_some((i, None)));
         for (idx, emb) in vectors.chain(sparse) {
             let sk = self.prev.chunk_item_keys[idx].1.clone();
-            let chunk = &planned[idx];
+            let entry = &mut entries[planned[idx].body_id];
             let emb = emb.map(Rc::new);
             let body = self.writes_body.then(|| {
                 let valid = emb.is_some();
-                record_cached_body(
-                    &mut body_index.entries[body_index.occurrence_ids[idx]],
-                    emb.as_ref(),
-                    valid,
-                );
-                Rc::clone(&chunk.text)
+                record_cached_body(entry, emb.as_ref(), valid);
+                Rc::clone(&entry.text)
             });
             by_sk.insert(
                 sk,
