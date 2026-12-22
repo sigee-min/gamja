@@ -166,6 +166,40 @@ impl AutoRagWorker {
         )
     }
 
+    /// Visit persisted [`DocChunkIndexRecord`]s for `items` in order using one snapshot
+    /// and a single reused generation-prefixed key buffer.
+    pub fn visit_index_records_for_generation<T>(
+        &self,
+        policy_id: &str,
+        generation: u64,
+        bucket: &str,
+        items: impl IntoIterator<Item = T>,
+        mut key_of: impl FnMut(&T) -> &str,
+        mut visit: impl FnMut(T, Option<DocChunkIndexRecord>) -> Result<()>,
+    ) -> Result<()> {
+        let mut iter = items.into_iter();
+        let Some(first) = iter.next() else {
+            return Ok(());
+        };
+        let snap = self.engine.store().snapshot()?;
+        let slab = self.engine.slab_port();
+        let mut key_buf = store::idx_generation_prefix(policy_id, generation);
+        let prefix_len = key_buf.len();
+        key_buf.reserve(blake3::OUT_LEN * 2);
+        for item in std::iter::once(first).chain(iter) {
+            let record = store::load_idx_snap_with_key(
+                &snap,
+                slab.as_ref(),
+                &mut key_buf,
+                prefix_len,
+                bucket,
+                key_of(&item),
+            )?;
+            visit(item, record)?;
+        }
+        Ok(())
+    }
+
     /// Look up persisted [`DocChunkIndexRecord`]s for a batch of keys using a single snapshot.
     pub fn get_index_records_for_generation(
         &self,
@@ -174,19 +208,18 @@ impl AutoRagWorker {
         bucket: &str,
         object_keys: &[&str],
     ) -> Result<Vec<Option<DocChunkIndexRecord>>> {
-        let snap = self.engine.store().snapshot()?;
-        let slab = self.engine.slab_port();
         let mut out = Vec::with_capacity(object_keys.len());
-        for &key in object_keys {
-            out.push(store::load_idx_snap_for_generation(
-                &snap,
-                slab.as_ref(),
-                policy_id,
-                generation,
-                bucket,
-                key,
-            )?);
-        }
+        self.visit_index_records_for_generation(
+            policy_id,
+            generation,
+            bucket,
+            object_keys.iter().copied(),
+            |key| *key,
+            |_, record| {
+                out.push(record);
+                Ok(())
+            },
+        )?;
         Ok(out)
     }
 
