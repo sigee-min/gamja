@@ -104,11 +104,14 @@ pub(super) enum PolicyCheck {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct RouteRule {
+pub(super) struct Route<A> {
     pub(super) method: MethodMatch,
     pub(super) path: PathMatch,
     pub(super) policy: PolicyCheck,
+    pub(super) action: A,
 }
+
+pub(super) type RouteRule = Route<()>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ResolvedRequirement {
@@ -125,57 +128,109 @@ pub(super) enum ResolvedRequirement {
     },
 }
 
+pub(super) const fn req(action: &'static str) -> PolicyCheck {
+    req_r(action, ResourceBinding::Wildcard)
+}
+
+pub(super) const fn req_r(action: &'static str, resource: ResourceBinding) -> PolicyCheck {
+    PolicyCheck::Require { action, resource }
+}
+
 pub(super) const fn rule(method: MethodMatch, path: PathMatch, policy: PolicyCheck) -> RouteRule {
-    RouteRule {
+    Route {
         method,
         path,
         policy,
+        action: (),
     }
 }
 
 pub(super) const fn get(path: &'static str, action: &'static str) -> RouteRule {
-    rule(
-        MethodMatch::Get,
-        PathMatch::Exact(path),
-        PolicyCheck::Require {
-            action,
-            resource: ResourceBinding::Wildcard,
-        },
-    )
+    rule(MethodMatch::Get, PathMatch::Exact(path), req(action))
 }
 
 pub(super) const fn post(path: &'static str, action: &'static str) -> RouteRule {
-    rule(
-        MethodMatch::Post,
-        PathMatch::Exact(path),
-        PolicyCheck::Require {
-            action,
-            resource: ResourceBinding::Wildcard,
-        },
-    )
+    rule(MethodMatch::Post, PathMatch::Exact(path), req(action))
 }
 
 pub(super) const fn pfx(method: MethodMatch, p: &'static str, action: &'static str) -> RouteRule {
-    rule(
-        method,
-        PathMatch::Prefix(p),
-        PolicyCheck::Require {
-            action,
-            resource: ResourceBinding::Wildcard,
-        },
-    )
+    rule(method, PathMatch::Prefix(p), req(action))
 }
 
-pub(super) fn resolve_in_rules(
-    rules: &[RouteRule],
+macro_rules! define_routes {
+    (
+        $routes:ident : $action_ty:ty,
+        $match_fn:ident,
+        $resolve_fn:ident {
+            $( $method:ident $path:expr => $policy:expr => $action:expr ),+ $(,)?
+        }
+    ) => {
+        pub(super) const $routes: &[crate::router::requirements::Route<$action_ty>] = &[
+            $(
+                crate::router::requirements::Route {
+                    method: crate::router::requirements::MethodMatch::$method,
+                    path: $path,
+                    policy: $policy,
+                    action: $action,
+                }
+            ),+
+        ];
+
+        pub(super) fn $match_fn<'a>(
+            method: &http::Method,
+            path: &'a str,
+        ) -> Option<(&'static crate::router::requirements::Route<$action_ty>, Option<&'a str>)> {
+            crate::router::requirements::match_route($routes, method, path)
+        }
+
+        pub(super) fn $resolve_fn(
+            method: &http::Method,
+            path: &str,
+            query: &str,
+        ) -> Option<crate::router::requirements::ResolvedRequirement> {
+            crate::router::requirements::resolve_requirement($routes, method, path, query)
+        }
+    };
+}
+pub(super) use define_routes;
+
+fn find_route<'a, A>(routes: &'a [Route<A>], method: &Method, path: &str) -> Option<&'a Route<A>> {
+    routes
+        .iter()
+        .find(|route| route.method.matches(method) && route.path.matches(path))
+}
+
+pub(super) fn match_route<'a, A>(
+    routes: &'static [Route<A>],
+    method: &Method,
+    path: &'a str,
+) -> Option<(&'static Route<A>, Option<&'a str>)> {
+    find_route(routes, method, path).map(|route| (route, extract_middle(route.path, path)))
+}
+
+pub(super) fn resolve_requirement<A>(
+    routes: &'static [Route<A>],
     method: &Method,
     path: &str,
     query: &str,
 ) -> Option<ResolvedRequirement> {
-    rules.iter().find_map(|rule| {
-        (rule.method.matches(method) && rule.path.matches(path))
-            .then(|| resolve_policy(rule.policy, rule.path, path, query))
-    })
+    resolve_in_rules(
+        super::requirements_routes::SESSION_ROUTES,
+        method,
+        path,
+        query,
+    )
+    .or_else(|| resolve_in_rules(routes, method, path, query))
+}
+
+fn resolve_in_rules<A>(
+    rules: &[Route<A>],
+    method: &Method,
+    path: &str,
+    query: &str,
+) -> Option<ResolvedRequirement> {
+    find_route(rules, method, path)
+        .map(|route| resolve_policy(route.policy, route.path, path, query))
 }
 
 pub(super) fn resolve_policy(

@@ -11,15 +11,12 @@ use super::{
     events_hooks::EventsHooksAction as E,
     ops::OpsAction as O,
     requirements::{
-        MethodMatch as M, PathMatch as P, PolicyCheck as C, ResolvedRequirement,
-        ResourceBinding as B, extract_middle, resolve_in_rules, resolve_policy,
+        PathMatch as P, PolicyCheck as C, ResourceBinding as B, define_routes, req, req_r,
     },
-    requirements_routes::SESSION_ROUTES,
 };
 use crate::console_http::assets::CONSOLE_OPERATIONS_PATH;
 use auth::http::{SCIM_TOKENS_PATH, SCIM_TOKENS_REVOKE_PATH, SCIM_USERS_STATUS_PATH};
 use contracts::iam_actions::{branch, gamja as gamja_actions, s3 as s3_actions};
-use http::Method;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AdminAction {
@@ -48,45 +45,10 @@ pub(super) enum AdminAction {
     AutoRag(A),
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct AdminRoute {
-    pub(super) method: M,
-    pub(super) path: P,
-    pub(super) policy: C,
-    pub(super) action: AdminAction,
-}
-
-macro_rules! admin_routes {
-    ($(
-        $method:ident $path:expr => $policy:expr => $action:expr
-    ),+ $(,)?) => {
-        pub(super) const ADMIN_ROUTES: &[AdminRoute] = &[
-            $(
-                AdminRoute {
-                    method: M::$method,
-                    path: $path,
-                    policy: $policy,
-                    action: $action,
-                }
-            ),+
-        ];
-    };
-}
-
-const fn req(action: &'static str) -> C {
-    C::Require {
-        action,
-        resource: B::Wildcard,
-    }
-}
-
-const fn req_r(action: &'static str, resource: B) -> C {
-    C::Require { action, resource }
-}
-
 use AdminAction::*;
 
-admin_routes! {
+define_routes! {
+    ADMIN_ROUTES: AdminAction, match_admin_route, resolve_admin_requirement {
     // Core cluster & 2-step guarded admin ops routes.
     Get  P::Exact("/console/api/snapshot")              => req("cluster:Snapshot") => UiSnapshot,
     Get  P::Exact("/console/api/cluster/snapshot")      => req("cluster:Snapshot") => UiClusterSnapshot,
@@ -190,33 +152,14 @@ admin_routes! {
     Post   P::Exact(SCIM_TOKENS_REVOKE_PATH)  => req("cluster:ExternalAuthPut")     => Delegated,
     Post   P::Exact(SCIM_USERS_STATUS_PATH)   => req("cluster:ExternalAuthPut")     => Delegated,
     Post   P::Exact("/auth/admin/disable")    => req("cluster:ExternalAuthPut")     => Delegated,
-}
-
-pub(super) fn match_admin_route<'a>(
-    method: &Method,
-    path: &'a str,
-) -> Option<(&'static AdminRoute, Option<&'a str>)> {
-    ADMIN_ROUTES.iter().find_map(|route| {
-        (route.method.matches(method) && route.path.matches(path))
-            .then(|| (route, extract_middle(route.path, path)))
-    })
-}
-
-pub(super) fn resolve_admin_requirement(
-    method: &Method,
-    path: &str,
-    query: &str,
-) -> Option<ResolvedRequirement> {
-    if let Some(req) = resolve_in_rules(SESSION_ROUTES, method, path, query) {
-        return Some(req);
     }
-    match_admin_route(method, path)
-        .map(|(route, _)| resolve_policy(route.policy, route.path, path, query))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::router::requirements::ResolvedRequirement as R;
+    use http::Method;
     use std::collections::HashSet;
 
     #[test]
@@ -226,18 +169,38 @@ mod tests {
             let key = format!("{:?}:{:?}", route.method, route.path);
             assert!(keys.insert(key.clone()), "duplicate admin route {key}");
         }
-        // Admin table never resolves user portal routes or unknown admin API routes.
+        // Admin table rejects user/unknown/wrong-method; preserves session, dynamic op, and capture.
+        let r = resolve_admin_requirement;
+        let auth = |a, s: &'static str| {
+            Some(R::Authorize {
+                action: a,
+                resource: s.into(),
+            })
+        };
+        assert_eq!(r(&Method::GET, "/console/api/user/endpoints", ""), None);
+        assert_eq!(r(&Method::POST, "/console/api/user/tables", ""), None);
+        assert_eq!(r(&Method::GET, "/console/api/admin/unknown", ""), None);
+        assert_eq!(r(&Method::DELETE, "/console/api/snapshot", ""), None);
+        assert_eq!(r(&Method::GET, "/auth/session", ""), Some(R::Authenticated));
         assert_eq!(
-            resolve_admin_requirement(&Method::GET, "/console/api/user/endpoints", ""),
-            None
+            r(&Method::POST, "/console/api/admin/ops/preview", ""),
+            Some(R::DynamicAdminOp)
         );
         assert_eq!(
-            resolve_admin_requirement(&Method::POST, "/console/api/user/tables", ""),
-            None
+            r(&Method::GET, "/console/api/admin/shield/policy", ""),
+            auth("shield:PolicyGet", "*")
         );
         assert_eq!(
-            resolve_admin_requirement(&Method::GET, "/console/api/admin/unknown", ""),
-            None
+            r(&Method::PUT, "/auth/v1/authz/roles/ns1/reader", ""),
+            auth("iam:UpdateRole", "arn:gamja:iam::ns1:role/reader")
         );
+        let pol = match_admin_route(&Method::GET, "/console/api/admin/shield/policy").unwrap();
+        let dlq = match_admin_route(&Method::GET, "/console/api/admin/autorag/dlq").unwrap();
+        let sub = match_admin_route(&Method::GET, "/console/api/admin/autorag/i1/dlq").unwrap();
+        assert_eq!(
+            (pol.0.action, dlq.0.action),
+            (NotFound, AutoRag(A::DlqList))
+        );
+        assert_eq!((sub.0.action, sub.1), (AutoRag(A::DlqGet), Some("i1")));
     }
 }
