@@ -687,6 +687,70 @@ fn deterministic_index_and_retrieval() {
             }
         }
     }
+    let dk = object_partition_key("docs", "dv");
+    let take_q = || std::mem::take(&mut *ce.2.lock());
+    let _ = (take_q(), ce.1.swap(0, Ordering::SeqCst));
+    let dv = run(&ix, &pol, "dv", true, &dup, None).unwrap();
+    let drows: Vec<_> = (0..5).map(|i| get(&dk, i).unwrap()).collect();
+    assert_eq!(
+        (dv.indexed_chunks, take_q()),
+        (5, vec![tx(0), tx(1), tx(2)])
+    );
+    let del_i = |i| {
+        let dj = serde_json::json!({"table_id":7,"key":{"pk":{"String":dk},"sk":{"String":chunk_sort_key(i)}},"condition":null,"return_values":"None"});
+        eng.delete_item_branch(&serde_json::from_value(dj).unwrap(), None)
+            .unwrap();
+    };
+    for (miss, exp_idx, exp_skip, exp_q) in [
+        (&[0, 1, 2, 3, 4][..], 5, 0, vec![tx(0), tx(1), tx(2)]),
+        (&[0][..], 1, 5, vec![]),
+        (&[2][..], 1, 5, vec![]),
+        (&[4][..], 1, 5, vec![]),
+        (&[0, 2][..], 2, 3, vec![tx(0)]),
+        (&[0, 2, 4][..], 3, 3, vec![tx(0)]),
+    ] {
+        for &i in miss {
+            del_i(i);
+        }
+        let _ = (take_q(), ce.1.swap(0, Ordering::SeqCst));
+        let o = run(&ix, &pol, "dv", true, &dup, Some(&dv.record)).unwrap();
+        assert_eq!(
+            (
+                o.indexed_chunks,
+                o.skipped_unchanged_chunks,
+                &o.record,
+                take_q()
+            ),
+            (exp_idx, exp_skip, &dv.record, exp_q),
+            "{miss:?}"
+        );
+        for (i, want_r) in drows.iter().enumerate() {
+            assert_eq!(get(&dk, i).as_ref(), Some(want_r));
+        }
+        let h = run(&no_e, &pol, "dv", true, &dup, Some(&o.record)).unwrap();
+        assert_eq!(
+            (h.indexed_chunks, h.skipped_unchanged_chunks, &h.record),
+            (0, 5, &dv.record)
+        );
+    }
+    let alt = wi(drows[2].clone(), "emb", V(vec![2.0; 8]));
+    let pj = serde_json::json!({"table_id":7,"item":alt,"condition":null,"return_values":"None"});
+    eng.put_item_branch(&serde_json::from_value(pj).unwrap(), None)
+        .unwrap();
+    del_i(0);
+    let _ = (take_q(), ce.1.swap(0, Ordering::SeqCst));
+    let da = run(&ix, &pol, "dv", true, &dup, Some(&dv.record)).unwrap();
+    assert_eq!(
+        (
+            da.indexed_chunks,
+            da.skipped_unchanged_chunks,
+            &da.record,
+            take_q()
+        ),
+        (1, 5, &dv.record, Vec::<String>::new())
+    );
+    assert_eq!(get(&dk, 0).unwrap()["emb"], V(vec![2.0; 8]));
+    assert_eq!(get(&dk, 2).unwrap()["emb"], V(vec![2.0; 8]));
     let (lk, ldata) = ("k".repeat(192), vc(&[0, 1]));
     let lpk = object_partition_key("docs", &lk);
     let lw = AutoRagWorker::new(

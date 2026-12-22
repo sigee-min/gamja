@@ -481,10 +481,7 @@ impl<'a> FastPathTracker<'a> {
             writes_body: attrs.writes_body(),
             seen_slots: vec![false; expected_len],
             seen_count: 0,
-            vectors: attrs
-                .vec_attr_dim
-                .as_ref()
-                .map(|_| Vec::with_capacity(expected_len)),
+            vectors: attrs.vec_attr_dim.as_ref().map(|_| Vec::new()),
         })
     }
 
