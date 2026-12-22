@@ -10,10 +10,6 @@ include!(concat!(env!("OUT_DIR"), "/admin_dist_assets.rs"));
 #[cfg(any(feature = "user-ui", feature = "admin-ui"))]
 fn get_shared_asset(path: &str) -> Option<ConsoleAsset> {
     match path {
-        "/console/404" => Some(ConsoleAsset {
-            content_type: "text/html; charset=utf-8",
-            bytes: include_bytes!("../../ui/not-found.html"),
-        }),
         "/console/assets/favicon.svg" => Some(ConsoleAsset {
             content_type: "image/svg+xml",
             bytes: include_bytes!("../../ui/favicon.svg"),

@@ -83,15 +83,18 @@ fn main() {
         stamp("web/node_modules/.gamja-inputs", &dependencies);
     }
     inputs(&mut shared, &["src", "tsconfig.json", "vite.config.ts"]);
-    for (target, enabled) in [("user", user), ("admin", admin)] {
+    for (target, mount, enabled) in [
+        ("user", "/console/user/", user),
+        ("admin", "/console/", admin),
+    ] {
         if enabled {
             let key = inputs(&mut shared.clone(), &[&format!("{target}.html")]);
-            ensure_bundle(target, mode, &dependencies, &key);
+            ensure_bundle(target, mount, mode, &dependencies, &key);
         }
     }
 }
 
-fn ensure_bundle(target: &str, mode: Mode, dependencies: &str, key: &str) {
+fn ensure_bundle(target: &str, mount: &str, mode: Mode, dependencies: &str, key: &str) {
     let dist_dir = &format!("ui/dist-{target}");
     let npm_script = &format!("build:{target}");
     let assets_dir_rel = format!("{dist_dir}/assets");
@@ -159,6 +162,7 @@ fn ensure_bundle(target: &str, mode: Mode, dependencies: &str, key: &str) {
         generate_dist_assets(
             dist_dir,
             &assets_dir_rel,
+            mount,
             &format!("get_{target}_dist_asset"),
             &format!("{target}_dist_assets.rs"),
             rebuild,
@@ -186,6 +190,7 @@ fn watch_output(path: &str, generated: bool) {
 fn generate_dist_assets(
     dist_dir: &str,
     assets_dir_rel: &str,
+    mount: &str,
     fn_name: &str,
     out_file: &str,
     rebuild: bool,
@@ -228,6 +233,18 @@ fn generate_dist_assets(
             "        {route:?} => Some(ConsoleAsset {{\n            content_type: {content_type:?},\n            bytes: include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {manifest_prefix:?}, {name:?})),\n        }}),"
         );
     }
+    // The template links bundle paths; the page needs URLs that resolve below this mount.
+    let template = "ui/not-found.html";
+    println!("cargo:rerun-if-changed={template}");
+    #[allow(clippy::disallowed_methods)]
+    // Cargo build script reading its own checked-in template without model dep.
+    let page = fs::read_to_string(template)
+        .unwrap_or_else(|err| panic!("cannot read {template}: {err}"))
+        .replace("/console/", mount);
+    let _ = writeln!(
+        code,
+        "        \"/console/404\" => Some(ConsoleAsset {{\n            content_type: \"text/html; charset=utf-8\",\n            bytes: {page:?}.as_bytes(),\n        }}),"
+    );
     code.push_str("        _ => None,\n    }\n}\n");
 
     let out_dir = env::var_os("OUT_DIR").unwrap_or_else(|| panic!("OUT_DIR must be set by Cargo"));
