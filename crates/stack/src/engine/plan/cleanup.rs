@@ -4,12 +4,12 @@ use super::classify::Changes;
 use crate::engine::driver::DriverRegistry;
 use crate::engine::error::{EngineError, GraphError, PlanError};
 use crate::engine::graph::{
-    PhysicalKey, PhysicalKeyRef, ResourceGraph, build_deps, for_each_upstream_pair, reachable,
-    reverse_waves,
+    PhysicalKeyRef, ResourceGraph, build_deps, for_each_upstream_pair, old_dependency_edges,
+    reachable, reverse_waves,
 };
 use crate::engine::state::{DeploymentRecord, InventoryItem};
 use crate::engine::types::{
-    ChangeAction, ChangeReason, DeletionPolicy, ReplaceStrategy, ResourceAddr,
+    ChangeAction, ChangeReason, DeletionPolicy, Live, ReplaceStrategy, ResourceAddr,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,13 +43,12 @@ pub(super) fn validate_detach(
     graph: &ResourceGraph,
     record: &DeploymentRecord,
     existing: &BTreeMap<ResourceAddr, InventoryItem>,
-    old_edges: &BTreeMap<PhysicalKey, BTreeSet<PhysicalKey>>,
+    observations: &BTreeMap<ResourceAddr, Live>,
     changes: &mut Changes,
     drivers: &DriverRegistry,
     errors: &mut Vec<PlanError>,
 ) -> Result<Vec<Vec<Cleanup>>, EngineError> {
-    let mut roots = BTreeMap::<&PhysicalKey, Vec<&ResourceAddr>>::new();
-    let mut old_keys = None;
+    let mut roots = BTreeMap::<PhysicalKeyRef<'_>, Vec<&ResourceAddr>>::new();
     for change in changes
         .values()
         .filter(|c| c.action == ChangeAction::Replace)
@@ -61,41 +60,35 @@ pub(super) fn validate_detach(
         let Some(root_item) = existing.get(root) else {
             continue;
         };
-        let keys = old_keys.get_or_insert_with(|| {
-            old_edges
-                .keys()
-                .map(|key| ((key.0, &key.1), key))
-                .collect::<BTreeMap<_, _>>()
-        });
-        // Every Replace root is Live::Present with its live id in existing, so old_edges holds its key.
-        if let Some(&key) = keys.get(&(root.kind, &root_item.id)) {
-            // Even a conflicting live observation can have multiple logical
-            // roots. Preserve diagnostics for every address in that case.
-            roots.entry(key).or_default().push(root);
+        if matches!(observations.get(root), Some(Live::Absent)) {
+            continue;
         }
+        // Even a conflicting live observation can have multiple logical
+        // roots. Preserve diagnostics for every address in that case.
+        roots
+            .entry((root.kind, &root_item.id))
+            .or_default()
+            .push(root);
     }
-    let Some(old_keys) = old_keys else {
-        return Ok(Vec::new());
-    };
     if roots.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut owners = BTreeMap::<&PhysicalKey, TaskRef<'_>>::new();
+    let old_edges = old_dependency_edges(existing, record.retiring().values(), observations);
+    let mut owners = BTreeMap::<PhysicalKeyRef<'_>, TaskRef<'_>>::new();
     for retirement in record.retiring().values() {
-        if let Some(&key) = old_keys.get(&(retirement.addr.kind, &retirement.old.id)) {
-            owners.insert(
-                key,
-                TaskRef {
-                    addr: &retirement.addr,
-                    item: &retirement.old,
-                    prune: None,
-                },
-            );
-        }
+        owners.insert(
+            (retirement.addr.kind, &retirement.old.id),
+            TaskRef {
+                addr: &retirement.addr,
+                item: &retirement.old,
+                prune: None,
+            },
+        );
     }
     for (addr, item) in existing {
-        if let Some(&key) = old_keys.get(&(addr.kind, &item.id)) {
+        let key = (addr.kind, &item.id);
+        if old_edges.contains_key(&key) {
             owners.insert(
                 key,
                 TaskRef {
@@ -106,16 +99,15 @@ pub(super) fn validate_detach(
             );
         }
     }
-    drop(old_keys);
 
-    let mut reverse = BTreeMap::<&PhysicalKey, Vec<&PhysicalKey>>::new();
-    for (key, deps) in old_edges {
-        for dep in deps {
+    let mut reverse = BTreeMap::<PhysicalKeyRef<'_>, Vec<PhysicalKeyRef<'_>>>::new();
+    for (&key, deps) in &old_edges {
+        for &dep in deps {
             reverse.entry(dep).or_default().push(key);
         }
     }
     let mut to_detach = BTreeSet::new();
-    for &key in reachable(roots.keys(), |key| reverse.get(key).into_iter().flatten()) {
+    for key in reachable(roots.keys(), |key| reverse.get(key).into_iter().flatten()) {
         let Some(task) = owners.get(key) else {
             continue;
         };
@@ -126,7 +118,7 @@ pub(super) fn validate_detach(
                     .node(task.addr)
                     .is_some_and(|node| node.deletion == DeletionPolicy::Retain));
         if !data && !retained {
-            to_detach.insert(key);
+            to_detach.insert(*key);
             continue;
         }
 
@@ -148,13 +140,14 @@ pub(super) fn validate_detach(
         }
     }
     drop(reverse);
+    drop(roots);
 
     if to_detach.is_empty() {
         return Ok(Vec::new());
     }
 
     for &key in &to_detach {
-        if let Some(task) = owners.get(key)
+        if let Some(task) = owners.get(&key)
             && task.prune.is_some()
             && graph.nodes().contains_key(task.addr)
             && let Some(change) = changes.get_mut(task.addr)
@@ -168,9 +161,13 @@ pub(super) fn validate_detach(
     // before any writes.
     let (keys, entries): (Vec<_>, Vec<_>) = to_detach
         .into_iter()
-        .filter_map(|key| owners.get(key).copied().map(|task| (key, task)))
+        .filter_map(|key| owners.get(&key).copied().map(|task| (key, task)))
         .unzip();
-    let deps = build_deps(&keys, |i| old_edges.get(keys[i]).into_iter().flatten());
+    drop(owners);
+    let deps = build_deps(&keys, |i| {
+        old_edges.get(&keys[i]).into_iter().flatten().copied()
+    });
+    drop(old_edges);
     let waves = reverse_waves(&deps, |_| true).ok_or_else(|| {
         EngineError::Graph(GraphError::Cycle(
             entries.iter().map(|task| task.addr.clone()).collect(),
