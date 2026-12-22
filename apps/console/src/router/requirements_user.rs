@@ -6,6 +6,7 @@
 //! route literals never enter `gamja-console-admin`.
 
 use super::{
+    codec::{parse_json, parse_query, query_param},
     requirements::{
         MethodMatch as M, PathMatch as P, PolicyCheck as C, ResolvedRequirement,
         ResourceBinding as B, extract_middle, resolve_in_rules, resolve_policy,
@@ -18,8 +19,9 @@ use super::{
         volumes_webhooks::{VolumeAction as V, WebhookAction as W},
     },
 };
-use contracts::iam_actions::{
-    branch, lambda as lambda_actions, rag, s3 as s3_actions, sts as sts_actions,
+use contracts::{
+    branch_stack::{BranchRequest as Br, ListStackReq, PageReq},
+    iam_actions::{branch, lambda as lambda_actions, rag, s3 as s3_actions, sts as sts_actions},
 };
 use function::{
     aws::{
@@ -35,23 +37,46 @@ use function::{
     },
 };
 use http::Method;
+use model::Error;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum StackOperation {
-    Create,
-    List,
-    Get,
-    Delete,
-    Diff,
-    Preview,
-    Merge,
-    Promote,
-    Rollback,
-    Points,
-    Fork,
+pub(super) type StackDecoder = fn(&str, &[u8]) -> model::Result<Br>;
+
+fn stack_list(query: &str, _: &[u8]) -> model::Result<Br> {
+    let params = parse_query(query)?;
+    let limit = query_param(&params, "limit")
+        .map(str::parse::<u32>)
+        .transpose()
+        .map_err(|_| Error::InvalidArgument("stack page limit must be an integer".into()))?;
+    Ok(Br::ListBranches(ListStackReq {
+        prefix: query_param(&params, "prefix").map(str::to_owned),
+        page: PageReq {
+            limit,
+            cursor: query_param(&params, "cursor").map(str::to_owned),
+        },
+    }))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+fn stack_get(query: &str, _: &[u8]) -> model::Result<Br> {
+    let params = parse_query(query)?;
+    query_param(&params, "name")
+        .map(|n| Br::GetBranch(n.to_owned()))
+        .ok_or_else(|| Error::InvalidArgument("stack branch name is required".into()))
+}
+
+macro_rules! stack_tagged {
+    ($pat:pat) => {
+        StackBranch(|_, body| {
+            let req = parse_json(body)?;
+            if matches!(req, $pat) {
+                Ok(req)
+            } else {
+                Err(Error::InvalidArgument("wrong stack operation".into()))
+            }
+        })
+    };
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum UserAction {
     Delegated,
     NotFound,
@@ -67,7 +92,7 @@ pub(super) enum UserAction {
     RdbOp,
     Function(F),
     Kv(&'static str),
-    StackBranch(StackOperation),
+    StackBranch(StackDecoder),
     Table(T),
     Volume(V),
     Webhook(W),
@@ -75,7 +100,7 @@ pub(super) enum UserAction {
     AutoRag(A),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(super) struct UserRoute {
     pub(super) method: M,
     pub(super) path: P,
@@ -115,7 +140,6 @@ macro_rules! user_routes {
     };
 }
 
-use StackOperation as S;
 use UserAction::*;
 
 user_routes! {
@@ -207,17 +231,17 @@ user_routes! {
     Post P::Exact("/console/api/user/kv/page")        => C::Authenticated => Kv("page"),
     Post P::Exact("/console/api/user/kv/item")        => C::Authenticated => Kv("item"),
     // Stack branches (`GetExact` keeps HEAD distinct from GET).
-    Post     P::Exact("/console/api/user/stack-branches")          => body_scoped(branch::CREATE_BRANCH)       => StackBranch(S::Create),
-    GetExact P::Exact("/console/api/user/stack-branches")          => body_scoped(branch::LIST_BRANCHES)       => StackBranch(S::List),
-    GetExact P::Exact("/console/api/user/stack-branches/get")      => body_scoped(branch::GET_BRANCH)          => StackBranch(S::Get),
-    Post     P::Exact("/console/api/user/stack-branches/delete")   => body_scoped(branch::DELETE_BRANCH)       => StackBranch(S::Delete),
-    Post     P::Exact("/console/api/user/stack-branches/diff")     => body_scoped(branch::DIFF_BRANCH)         => StackBranch(S::Diff),
-    Post     P::Exact("/console/api/user/stack-branches/preview")  => body_scoped(branch::MERGE_BRANCH)        => StackBranch(S::Preview),
-    Post     P::Exact("/console/api/user/stack-branches/merge")    => body_scoped(branch::MERGE_BRANCH)        => StackBranch(S::Merge),
-    Post     P::Exact("/console/api/user/stack-branches/promote")  => body_scoped(branch::MERGE_BRANCH)        => StackBranch(S::Promote),
-    Post     P::Exact("/console/api/user/stack-branches/rollback") => body_scoped(branch::ROLLBACK_BRANCH)     => StackBranch(S::Rollback),
-    Post     P::Exact("/console/api/user/stack-branches/points")   => body_scoped(branch::LIST_RESTORE_POINTS) => StackBranch(S::Points),
-    Post     P::Exact("/console/api/user/stack-branches/fork")     => body_scoped(branch::CREATE_BRANCH)       => StackBranch(S::Fork),
+    Post     P::Exact("/console/api/user/stack-branches")          => body_scoped(branch::CREATE_BRANCH)       => StackBranch(|_, b| parse_json(b).map(Br::CreateBranch)),
+    GetExact P::Exact("/console/api/user/stack-branches")          => body_scoped(branch::LIST_BRANCHES)       => StackBranch(stack_list),
+    GetExact P::Exact("/console/api/user/stack-branches/get")      => body_scoped(branch::GET_BRANCH)          => StackBranch(stack_get),
+    Post     P::Exact("/console/api/user/stack-branches/delete")   => body_scoped(branch::DELETE_BRANCH)       => StackBranch(|_, b| parse_json(b).map(Br::DeleteBranch)),
+    Post     P::Exact("/console/api/user/stack-branches/diff")     => body_scoped(branch::DIFF_BRANCH)         => stack_tagged!(Br::DiffBranch(..)),
+    Post     P::Exact("/console/api/user/stack-branches/preview")  => body_scoped(branch::MERGE_BRANCH)        => stack_tagged!(Br::PreviewBranch(..)),
+    Post     P::Exact("/console/api/user/stack-branches/merge")    => body_scoped(branch::MERGE_BRANCH)        => stack_tagged!(Br::MergeBranch(..)),
+    Post     P::Exact("/console/api/user/stack-branches/promote")  => body_scoped(branch::MERGE_BRANCH)        => stack_tagged!(Br::PromoteBranch(_)),
+    Post     P::Exact("/console/api/user/stack-branches/rollback") => body_scoped(branch::ROLLBACK_BRANCH)     => stack_tagged!(Br::RollbackBranch { .. }),
+    Post     P::Exact("/console/api/user/stack-branches/points")   => body_scoped(branch::LIST_RESTORE_POINTS) => stack_tagged!(Br::ListRestorePoints { .. }),
+    Post     P::Exact("/console/api/user/stack-branches/fork")     => body_scoped(branch::CREATE_BRANCH)       => stack_tagged!(Br::CreateBranchFromPoint { .. }),
 }
 
 pub(super) fn match_user_route<'a>(
@@ -233,7 +257,7 @@ pub(super) fn match_user_route<'a>(
 pub(super) fn is_user_space_path(path: &str) -> bool {
     USER_ROUTES
         .iter()
-        .any(|route| route.action != Delegated && route.path.matches(path))
+        .any(|route| !matches!(route.action, Delegated) && route.path.matches(path))
 }
 
 pub(super) fn resolve_user_requirement(
@@ -297,23 +321,18 @@ mod tests {
             "/console/api/user/tables/orders/items/delete",
         )
         .unwrap();
-        assert_eq!(items_del.action, Table(T::ItemsDelete));
+        assert!(matches!(items_del.action, Table(T::ItemsDelete)));
         assert_eq!(seg, Some("orders"));
         let (table_del, seg) =
             match_user_route(&Method::POST, "/console/api/user/tables/orders/delete").unwrap();
-        assert_eq!(table_del.action, Table(T::Delete));
+        assert!(matches!(table_del.action, Table(T::Delete)));
         assert_eq!(seg, Some("orders"));
         // Exact object routes precede delegated `/objects/` prefix.
         let (copy, _) = match_user_route(&Method::POST, "/console/api/user/objects/copy").unwrap();
-        assert_eq!(copy.action, ObjectsCopy);
+        assert!(matches!(copy.action, ObjectsCopy));
         let (delegated, _) =
             match_user_route(&Method::POST, "/console/api/user/objects/bucket/key").unwrap();
-        assert_eq!(delegated.action, Delegated);
-        // Stack branches reject HEAD.
-        assert_eq!(
-            resolve_user_requirement(&Method::HEAD, "/console/api/user/stack-branches", ""),
-            None
-        );
+        assert!(matches!(delegated.action, Delegated));
         // Bucket Auto-Index routes precede `/autorag/{id}` and expose no DELETE/GET.
         for (op, expected) in [
             ("get", A::BucketGet),
@@ -321,15 +340,15 @@ mod tests {
             ("reconcile", A::BucketReconcile),
         ] {
             let path = format!("/console/api/user/autorag/bucket/{op}");
-            assert_eq!(
+            assert!(matches!(
                 match_user_route(&Method::POST, &path).unwrap().0.action,
-                AutoRag(expected)
-            );
+                AutoRag(a) if a == expected
+            ));
             assert_eq!(resolve_user_requirement(&Method::DELETE, &path, ""), None);
-            assert_ne!(
+            assert!(!matches!(
                 match_user_route(&Method::GET, &path).map(|(r, _)| r.action),
-                Some(AutoRag(expected))
-            );
+                Some(AutoRag(a)) if a == expected
+            ));
         }
         let base = "/console/api/user/functions";
         let fns = "list invocations/list invocations/get triggers/list triggers/create \
@@ -348,16 +367,60 @@ mod tests {
             assert_eq!(resource, B::BodyScoped);
             got.push(r.action);
         }
-        let ok = |i: usize, op| got[i] == Function(op);
+        let ok = |i: usize, op| matches!(got[i], Function(g) if g == op);
         let post = |i: usize| matches!(got[i], Function(F::Post(_)));
         assert!(ok(0, F::List) && ok(3, F::TriggersList) && ok(5, F::TriggerUpdate(Some(true))));
         assert!(ok(6, F::TriggerUpdate(Some(false))) && ok(7, F::TriggerUpdate(None)));
         assert!(ok(9, F::DeadLetterPermission) && ok(11, F::TriggersS3));
         assert!(post(1) && post(2) && post(4) && post(8) && post(10));
-        let n = USER_ROUTES
-            .iter()
-            .fold(0, |n, r| n + usize::from(matches!(r.action, Function(_))));
-        assert_eq!(n, 12);
+        let n = |p: fn(&UserAction) -> bool| USER_ROUTES.iter().filter(|r| p(&r.action)).count();
+        let (fn_n, sb_n) = (
+            n(|a| matches!(a, Function(_))),
+            n(|a| matches!(a, StackBranch(_))),
+        );
+        assert_eq!((fn_n, sb_n), (12, 11));
         assert!(resolve_user_requirement(&Method::POST, &format!("{base}/unknown"), "").is_none());
+        let rows = r#"POST||CreateBranch||{"name":"s","members":@M,"as_of":{"kind":"latest"}}
+GET||ListBranches|prefix=p&limit=5&cursor=c|
+GET|/get|GetBranch|name=s|
+POST|/delete|DeleteBranch||{"name":"s"}
+POST|/diff|DiffBranch||{"DiffBranch":[@S,{"member":0,"cursor":null,"limit":1}]}
+POST|/preview|MergeBranch||{"PreviewBranch":[@S,"Promote"]}
+POST|/merge|MergeBranch||{"MergeBranch":[@S,{"strategy":"fail_on_conflict","merge_id":"m"}]}
+POST|/promote|MergeBranch||{"PromoteBranch":@S}
+POST|/rollback|RollbackBranch||{"RollbackBranch":{"members":@M,"request":{"AsOfMs":1}}}
+POST|/points|ListRestorePoints||{"ListRestorePoints":{"members":@M,"request":{"page":{"limit":1,"cursor":null}}}}
+POST|/fork|CreateBranch||{"CreateBranchFromPoint":{"members":@M,"request":{"destination":"d","point":"p","stack_id":"i"}}}
+{"CreateBranch":{"name":"s","members":@M,"as_of":{"kind":"latest"}}}
+{"GetBranch":"s"}
+{"ListBranches":{"prefix":null,"page":{"limit":null,"cursor":null}}}
+{"DeleteBranch":{"name":"s"}}
+{"CreateRestorePoint":{"members":@M,"request":{"name":"p","ttl_secs":null}}}
+{"DeleteRestorePoint":{"members":@M,"request":{"name":"p","stack_id":"i"}}}"#
+            .replace("@S", r#"{"name":"s","members":@M}"#)
+            .replace("@M", r#"[{"service":"s3","resource":"b"}]"#);
+        let rs: Vec<Vec<_>> = rows.lines().map(|l| l.split('|').collect()).collect();
+        for (i, r) in rs[..11].iter().enumerate() {
+            let p = format!("/console/api/user/stack-branches{}", r[1]);
+            let rt = match_user_route(&r[0].parse().unwrap(), &p).unwrap().0;
+            let C::Require { action, resource } = rt.policy else {
+                panic!()
+            };
+            let StackBranch(f) = rt.action else { panic!() };
+            let h = resolve_user_requirement(&Method::HEAD, &p, "");
+            assert!(
+                action == format!("branch:{}", r[2]) && resource == B::BodyScoped && h.is_none()
+            );
+            let bad = |q, b: &str| f(q, b.as_bytes());
+            let got = f(r[3], r[4].as_bytes()).unwrap();
+            assert!(match (i, got) {
+                (0, Br::CreateBranch(_)) => bad("", rs[11][0]).is_err(),
+                (3, Br::DeleteBranch(_)) => bad("", rs[14][0]).is_err(),
+                (1, Br::ListBranches(x)) => x.prefix.as_deref() == Some("p") && x.page.limit == Some(5) && x.page.cursor.as_deref() == Some("c") && bad("limit=x", "").is_err(),
+                (2, Br::GetBranch(n)) => n == "s" && bad("", "").is_err() && bad("name=", "").is_err(),
+                (4.., _) => rs[4..].iter().filter_map(|o| o.last().filter(|v| *v != &r[4])).all(|b| matches!(bad("", b), Err(Error::InvalidArgument(m)) if m == "wrong stack operation")),
+                _ => false,
+            });
+        }
     }
 }
