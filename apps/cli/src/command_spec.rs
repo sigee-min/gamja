@@ -156,6 +156,9 @@ macro_rules! cli_commands {
     (@acc [$($out:tt)*] lifecycle $fam:expr, $($rest:tt)*) => {
         cli_commands!(@acc [$($out)* CliCommandSpec { name: $fam.name, category: CommandCategory::OperabilityLifecycle, summary: $fam.summary, usage_lines: &[], subcommands: $fam.subcommands, default_output: OutputFormat::Table, handler: CommandHandler::Lifecycle(&$fam) },] $($rest)*);
     };
+    (@acc [$($out:tt)*] spec $spec:expr, $($rest:tt)*) => {
+        cli_commands!(@acc [$($out)* $spec,] $($rest)*);
+    };
     (@acc [$($out:tt)*] $name:literal ($cat:ident, $out_fmt:ident) {
         summary: $summary:literal,
         usage: $usage:expr,
@@ -427,17 +430,7 @@ cli_commands! {
         subcommands: ["init", "unseal", "login", "get", "put", "run"],
         run: local(|c| crate::vault_cmd::run(c.args, c.format)),
     },
-    "kvstore" (ClusterAdmin, Json) {
-        summary: "Manage KVStore clusters (RESP sessions namespace-scoped until #1452)",
-        usage: &[
-            "kvstore create <cluster-id> [--engine <kvstore|valkey>] [--tag <k=v>...] [--addr <url>]",
-            "kvstore list [--limit <1..100>] [--next-token <token>] [--addr <url>]",
-            "kvstore get <cluster-id> [--addr <url>]",
-            "kvstore delete <cluster-id> [--addr <url>]",
-        ],
-        subcommands: ["create", "list", "get", "delete"],
-        run: local(|c| crate::kvstore::run(c.args, c.format)),
-    },
+    spec crate::kvstore::SPEC,
     "up" (OperabilityLifecycle, Table) {
         summary: "Bootstrap a local Docker Compose stack with automatic join tokens",
         usage: &[

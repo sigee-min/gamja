@@ -488,6 +488,7 @@ fn cli_dx_context_output_completions_diag_backup_ask_mtls_and_sse() {
         let s = cli(&format!("completions {sh}"), env);
         assert!(s.contains("gamja") && s.contains("preflight") && !s.contains("--console"));
         assert!(s.contains("storage-profile") && s.contains("bindings") && s.contains("schedule"));
+        assert!(s.contains("kvstore") && s.contains("create") && s.contains("delete"));
     }
 
     let bdl = dir.path().join("diag/bundle.tar.zst");
@@ -1653,4 +1654,96 @@ fn cli_cert_list_and_revoke_commands_round_trip_over_controller_mtls() {
     assert_eq!(listed_after["certs"][0]["revoked"], true);
 
     srv.shutdown().unwrap();
+}
+
+#[test]
+fn kvstore_cli_contract_and_loopback_recorder() {
+    let run = |args: &[&str], envs: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_gamja"));
+        for k in "GAMJA_KVSTORE_API_URL GAMJA_KVSTORE_TOKEN GAMJA_TOKEN".split(' ') {
+            c.env_remove(k);
+        }
+        for kv in envs.split(';').filter_map(|p| p.split_once('=')) {
+            c.env(kv.0, kv.1);
+        }
+        c.args(args).output().unwrap()
+    };
+    let s = |b: Vec<u8>| String::from_utf8(b).unwrap();
+    let top = s(run(&["--help"], "").stdout);
+    assert!(top.contains("--tls <true|false>") && top.contains("--token <tok>"));
+    assert!(!top.contains("RESP uses"));
+    for h in ["-h", "--help", "help"] {
+        let o = s(run(&["kvstore", h], "").stdout);
+        assert!(o.starts_with("Usage:\n  gamja kvstore create") && o.contains("RESP uses"));
+    }
+    let zero = TcpListener::bind("127.0.0.1:0").unwrap();
+    zero.set_nonblocking(true).unwrap();
+    let z = format!("http://{}", zero.local_addr().unwrap());
+    let bad = "\nbogus\ncreate\ncreate c1 --addr\ncreate c1 --tls yes\ncreate c1 --tag noeq\n\
+        create c1 --bad\ncreate c1 c2\nlist --limit x\nlist --limit 1 --limit 2\n\
+        list --next-token a --next-token b\nlist extra\nget\nget a/b\ndelete a..b";
+    for ln in bad.lines() {
+        let mut a = vec!["kvstore"];
+        a.extend(ln.split_whitespace());
+        if !ln.ends_with("--addr") {
+            a.extend(["--addr", &z]);
+        }
+        assert!(!run(&a, "").status.success(), "{ln}");
+    }
+    assert!(zero.accept().unwrap_err().kind() == std::io::ErrorKind::WouldBlock);
+    drop(zero);
+    assert!(
+        !run(&["kvstore", "get", "c1", "--addr", &z], "")
+            .status
+            .success()
+    );
+    let rows = [
+        "create --tag b=1 --engine kvstore --tls true --token r c1 --tag a=2 --tag b=3 --engine valkey --tls 1 --addr @///|||POST /v1/kvstore/clusters|{\"cluster_id\":\"c1\",\"engine\":\"valkey\",\"tags\":{\"a\":\"2\",\"b\":\"3\"},\"tls_enabled\":true}",
+        "create c2 --tls 0|GAMJA_KVSTORE_API_URL=@;GAMJA_KVSTORE_TOKEN=bearer e;GAMJA_TOKEN=f||POST /v1/kvstore/clusters|{\"cluster_id\":\"c2\",\"tls_enabled\":false}",
+        "create c3 --addr @|GAMJA_TOKEN=f||POST /v1/kvstore/clusters|{\"cluster_id\":\"c3\"}",
+        "list --limit 10 --addr @|GAMJA_KVSTORE_TOKEN=e||GET /v1/kvstore/clusters?limit=10&next_token=a%2Bb%2Fc%3Dd%20e|",
+        "get c1 --addr @|||GET /v1/kvstore/clusters/c1|",
+        "delete c1 --addr @||not found|DELETE /v1/kvstore/clusters/c1|",
+        "get c1 --addr @||http 500|GET /v1/kvstore/clusters/c1|",
+    ];
+    let mut step = 0usize;
+    let (addr, srv) = mock_http(7, move |raw, body| {
+        let p: Vec<_> = rows[step].split('|').collect();
+        let auth = raw
+            .lines()
+            .find(|l| l.len() > 14 && l[..14].eq_ignore_ascii_case("authorization:"))
+            .map(|l| l[14..].trim());
+        let want = [Some("Bearer r"), Some("bearer e"), Some("Bearer f")];
+        let line = raw.lines().next().unwrap().trim_end_matches(" HTTP/1.1");
+        assert_eq!(
+            (line, auth == want.get(step).copied().flatten(), body),
+            (p[3], true, p[4])
+        );
+        step += 1;
+        let err = r#"{"error":{"message":"m"}}"#.into();
+        let (st, ct, b) = match step {
+            6 => (404, "application/json", err),
+            7 => (500, "text/plain", "boom".into()),
+            _ => (200, "application/json", r#"{"ok":true}"#.into()),
+        };
+        (st, ct, b)
+    });
+    let u = format!("http://{addr}");
+    for (i, row) in rows.iter().enumerate() {
+        let p: Vec<_> = row.split('|').collect();
+        let (args, envs) = (p[0].replace('@', &u), p[1].replace('@', &u));
+        let mut a = vec!["kvstore"];
+        a.extend(args.split_whitespace());
+        if i == 3 {
+            a.extend(["--next-token", "a+b/c=d e", "--token", "   "]);
+        }
+        let o = run(&a, &envs);
+        assert_eq!(o.status.success(), p[2].is_empty(), "{args}");
+        if p[2].is_empty() {
+            assert_eq!(s(o.stdout).trim(), "{\n  \"ok\": true\n}");
+        } else {
+            assert!(s(o.stderr).to_ascii_lowercase().contains(p[2]));
+        }
+    }
+    srv.join().unwrap();
 }
