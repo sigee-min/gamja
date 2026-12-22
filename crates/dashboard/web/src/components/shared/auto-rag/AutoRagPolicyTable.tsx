@@ -1,8 +1,9 @@
-import { Database, Pencil, RotateCcw, Trash2 } from 'lucide-react';
+import { RotateCcw } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
+import { Name } from '@/components/shared/Name';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { StaleNotice, TableStateRow } from '@/components/shared/state';
+import { ageText, StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import {
   Table,
@@ -12,7 +13,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { number } from '@/lib/format';
+import { number, utcTimestamp } from '@/lib/format';
 import type { Resource } from '@/hooks/useResource';
 import { t } from '@/lib/i18n';
 import type { AutoRagPolicy, AutoRagStatusReply, Locale } from '@/lib/types';
@@ -64,21 +65,19 @@ export function AutoRagPolicyTable({
       <Table aria-label={subject}>
         <TableHeader>
           <TableRow>
-            <TableHead>{t('autorag.policy_id', undefined, locale)}</TableHead>
-            <TableHead>{t('autorag.bucket', undefined, locale)}</TableHead>
-            <TableHead>{t('autorag.table', undefined, locale)}</TableHead>
-            <TableHead>{t('autorag.mode', undefined, locale)}</TableHead>
+            <TableHead>{t('adminDataView.autorag.col_policy', undefined, locale)}</TableHead>
             <TableHead>{t('common.status', undefined, locale)}</TableHead>
             <TableHead>{t('autorag.indexed', undefined, locale)}</TableHead>
-            <TableHead>{t('autorag.cache_hits', undefined, locale)}</TableHead>
-            <TableHead>{t('autorag.dlq', undefined, locale)}</TableHead>
-            <TableHead className="text-right">{t('autorag.col_action', undefined, locale)}</TableHead>
+            <TableHead>{t('adminDataView.autorag.col_last_run', undefined, locale)}</TableHead>
+            <TableHead className="text-right">
+              {t('autorag.col_action', undefined, locale)}
+            </TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {paged.rows.length === 0 ? (
             <TableStateRow
-              colSpan={9}
+              colSpan={5}
               subject={subject}
               loading={data === undefined && refreshing}
               error={data === undefined ? error : null}
@@ -91,55 +90,46 @@ export function AutoRagPolicyTable({
               const mode = getAutoRagPolicyMode(policy);
               const status = policy.enabled ? 'enabled' : 'disabled';
               const dlqTotal = Math.max(stats.dlq_count, dlq_entries.length);
+              const lastFailure = [...dlq_entries].sort(
+                (a, b) => b.failed_at_ms - a.failed_at_ms,
+              )[0];
               return (
                 <TableRow key={policy.policy_id}>
                   <TableCell>
-                    <div className="font-code text-sm font-semibold text-ink">
-                      {policy.policy_id}
+                    <div className="font-semibold">
+                      <Name row>{policy.policy_id}</Name>
                     </div>
-                    {policy.prefix_filter && (
-                      <div className="font-code text-xs text-ink3">
-                        {t('autorag.prefix_value', { prefix: policy.prefix_filter }, locale)}
-                      </div>
-                    )}
-                  </TableCell>
-                  <TableCell className="font-code text-sm text-ink">
-                    {policy.source_bucket}
-                  </TableCell>
-                  <TableCell>
-                    <div className="inline-flex items-center gap-1 font-code text-sm text-ink">
-                      <Database className="h-3 w-3 text-ink3" />
-                      <span>{policy.target_table}</span>
+                    <div className="mt-1">
+                      <Name>
+                        {policy.prefix_filter
+                          ? `${policy.source_bucket}/${policy.prefix_filter}`
+                          : policy.source_bucket}
+                      </Name>{' '}
+                      <span aria-hidden>→</span>{' '}
+                      <Name>{policy.target_table}</Name>
+                    </div>
+                    <div className="text-xs text-ink3">
+                      {t(`autorag.mode_${mode}`, undefined, locale)}
                     </div>
                   </TableCell>
-                  <TableCell className="text-sm">
-                    {t(`autorag.mode_${mode}`, undefined, locale)}
-                  </TableCell>
                   <TableCell>
-                    <StatusLabel
-                      state={status}
-                      label={t(`autorag.value_${status}`, undefined, locale)}
-                    />
-                  </TableCell>
-                  <TableCell className="text-sm tabular-nums">
-                    {t(
-                      'autorag.indexed_value',
-                      { objects: number(stats.indexed_objects), chunks: number(stats.indexed_chunks) },
-                      locale,
-                    )}
-                  </TableCell>
-                  <TableCell className="text-sm tabular-nums text-ink3">
-                    {t('autorag.cached_value', { n: number(stats.skipped_unchanged_chunks) }, locale)}
-                  </TableCell>
-                  <TableCell>
-                    <div className="inline-flex items-center gap-2">
-                      <StatusLabel
-                        state={dlqTotal > 0 ? 'failed' : 'enabled'}
-                        label={`${dlqTotal} DLQ`}
-                      />
-                      {dlqTotal > 0 && (
+                    {dlqTotal > 0 && (
+                      <>
+                        <StatusLabel
+                          state="failed"
+                          label={t('adminDataView.autorag.failed', { n: number(dlqTotal) }, locale)}
+                        />
+                        {lastFailure ? (
+                          <p className="line-clamp-3 max-w-md wrap-anywhere">
+                            <Name>{`${lastFailure.object_key}:`}</Name>{' '}
+                            {lastFailure.error}
+                          </p>
+                        ) : (
+                          <p className="line-clamp-3 max-w-md wrap-anywhere">{stats.last_error}</p>
+                        )}
                         <Button
                           size="sm"
+                          className="my-1 whitespace-nowrap"
                           variant="secondary"
                           onClick={() => onReplay(policy.policy_id)}
                           disabled={busy}
@@ -148,8 +138,43 @@ export function AutoRagPolicyTable({
                         >
                           {t('autorag.replay', undefined, locale)}
                         </Button>
+                      </>
+                    )}
+                    <StatusLabel
+                      state={status}
+                      textOnly={dlqTotal > 0}
+                      label={t(`autorag.value_${status}`, undefined, locale)}
+                      className={dlqTotal > 0 ? 'block text-xs text-ink3' : undefined}
+                    />
+                  </TableCell>
+                  <TableCell>
+                    <div className="tabular-nums">
+                      {t(
+                        'autorag.indexed_value',
+                        {
+                          objects: number(stats.indexed_objects),
+                          chunks: number(stats.indexed_chunks),
+                        },
+                        locale,
                       )}
                     </div>
+                    <div className="text-xs tabular-nums text-ink3">
+                      {t(
+                        'adminDataView.autorag.unchanged',
+                        { n: number(stats.skipped_unchanged_chunks) },
+                        locale,
+                      )}
+                    </div>
+                  </TableCell>
+                  <TableCell className="min-w-24">
+                    {stats.last_sync_ms ? (
+                      <>
+                        {ageText(stats.last_sync_ms)}
+                        <div className="text-xs text-ink3">{utcTimestamp(stats.last_sync_ms)}</div>
+                      </>
+                    ) : (
+                      t('adminDataView.autorag.never', undefined, locale)
+                    )}
                   </TableCell>
                   <TableCell className="text-right">
                     <div className="inline-flex items-center justify-end gap-1">
@@ -159,7 +184,6 @@ export function AutoRagPolicyTable({
                         onClick={() => onEdit(policy)}
                         disabled={busy}
                         aria-label={`${t('autorag.edit', undefined, locale)} ${policy.policy_id}`}
-                        icon={Pencil}
                       >
                         {t('autorag.edit', undefined, locale)}
                       </Button>
@@ -181,7 +205,6 @@ export function AutoRagPolicyTable({
                             onClick={ask}
                             disabled={busy}
                             aria-label={`${t('autorag.delete', undefined, locale)} ${policy.policy_id}`}
-                            icon={Trash2}
                           >
                             {t('autorag.delete', undefined, locale)}
                           </Button>

@@ -420,4 +420,9 @@ export const data = {
   'adminDataView.vector.score': ['Score', '점수'],
   'adminDataView.vector.ranks': ['Vector rank {vector}, text rank {text}', '벡터 순위 {vector}, 텍스트 순위 {text}'],
   'adminDataView.vector.pages': ['Result pages', '결과 페이지'],
+  'adminDataView.autorag.col_policy': ['Policy', '정책'],
+  'adminDataView.autorag.col_last_run': ['Last run', '마지막 실행'],
+  'adminDataView.autorag.failed': ['Failed items: {n}', '실패한 항목 {n}개'],
+  'adminDataView.autorag.unchanged': ['Unchanged chunks skipped: {n}', '바뀌지 않아 건너뛴 청크 {n}개'],
+  'adminDataView.autorag.never': ['Never', '실행된 적 없음'],
 } as const satisfies Record<string, readonly [string, string]>;
