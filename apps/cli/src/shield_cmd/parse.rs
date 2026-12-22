@@ -37,7 +37,7 @@ macro_rules! policy_edits {
         fn parse_policy_flag<'a>(flag: &str, c: &mut ArgCursor<'a>) -> Result<PolicyEdit<'a>> {
             match flag {
                 $($sflag => $parse(c, concat!($sflag, " requires ", $smsg)).map(PolicyEdit::$var),)*
-                $($lflag => c.next_str(concat!($lflag, " requires ", $lmsg)).map(|v| PolicyEdit::List(ListField::$lf, ListOp::$op, v)),)*
+                $($lflag => parse_list_edit(ListField::$lf, ListOp::$op, c, concat!($lflag, " requires ", $lmsg)),)*
                 _ => Err(usage_err()),
             }
         }
@@ -185,12 +185,32 @@ fn next_bool(c: &mut ArgCursor<'_>, err: &'static str) -> Result<bool> {
     model::env::parse_bool(c.next_str(err)?).ok_or_else(|| Error::InvalidArgument(err.into()))
 }
 
+fn parse_list_edit<'a>(
+    field: ListField,
+    op: ListOp,
+    c: &mut ArgCursor<'a>,
+    err: &'static str,
+) -> Result<PolicyEdit<'a>> {
+    let v = c.next_str(err)?;
+    if matches!(op, ListOp::Remove) && v.trim().is_empty() {
+        return Err(Error::InvalidArgument(err.into()));
+    }
+    Ok(PolicyEdit::List(field, op, v))
+}
+
+fn bind_target(slot: &mut Option<String>, value: String) -> Result<()> {
+    if slot.is_some() {
+        return Err(usage_err());
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
 fn take_positional(flag: &str, slot: &mut Option<String>) -> Result<()> {
-    if !flag.starts_with('-') && slot.is_none() {
-        *slot = Some(flag.to_owned());
-        Ok(())
-    } else {
+    if flag.starts_with('-') {
         Err(usage_err())
+    } else {
+        bind_target(slot, flag.to_owned())
     }
 }
 
@@ -202,9 +222,10 @@ fn parse_quarantine_args(
         (None, None, None, None);
     let json_flag = parse_flags(args, |flag, c| {
         match flag {
-            "--principal" => {
-                principal_id = Some(c.next_string("--principal requires a principal_id")?)
-            }
+            "--principal" => bind_target(
+                &mut principal_id,
+                c.next_string("--principal requires a principal_id")?,
+            )?,
             "--reason" => reason = Some(c.next_string("--reason requires a reason")?),
             "--incident" => {
                 incident_id = Some(c.next_string("--incident requires an incident_id")?)
@@ -234,10 +255,10 @@ fn parse_quarantine_args(
 fn parse_unquarantine_args(args: &[OsString]) -> Result<(bool, String)> {
     let mut principal_id = None;
     let json_flag = parse_flags(args, |flag, c| match flag {
-        "--principal" => {
-            principal_id = Some(c.next_string("--principal requires a principal_id")?);
-            Ok(())
-        }
+        "--principal" => bind_target(
+            &mut principal_id,
+            c.next_string("--principal requires a principal_id")?,
+        ),
         other => take_positional(other, &mut principal_id),
     })?;
     let principal_id = principal_id.ok_or(Error::InvalidArgument(
@@ -298,7 +319,9 @@ fn parse_worm_restore_args(args: &[OsString]) -> Result<(bool, RestoreWormReques
         (None, None, None, None);
     let json_flag = parse_flags(args, |flag, c| {
         match flag {
-            "--lock-id" => lock_id = Some(c.next_string("--lock-id requires a lock_id")?),
+            "--lock-id" => {
+                bind_target(&mut lock_id, c.next_string("--lock-id requires a lock_id")?)?
+            }
             "--scope" => target_scope = Some(c.next_string("--scope requires a scope")?),
             "--generation" => target_generation = Some(c.next_num("--generation requires a u64")?),
             "--reason" => reason = Some(c.next_string("--reason requires a reason")?),
