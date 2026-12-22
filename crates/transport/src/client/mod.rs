@@ -618,9 +618,10 @@ macro_rules! impl_peer_client {
             self.target.shares_connection(&other.target)
         }
     };
-    ($ty:ident, tls_via |$c:ident| $body:expr) => {
+    ($ty:ident, tls_via $(($($arg:ident: $arg_ty:ty),+))? |$c:ident| $body:expr) => {
         pub fn with_tls(
             config: ClientConfig,
+            $($($arg: $arg_ty,)+)?
             server_ca_pem: &[u8],
             client_certificate_pem: &[u8],
             client_key_pem: &[u8],
@@ -631,6 +632,29 @@ macro_rules! impl_peer_client {
                 client_certificate_pem,
                 client_key_pem,
             )?;
+            $body
+        }
+    };
+    ($ty:ident, peer $(($($arg:ident: $arg_ty:ty),+))? |$c:ident| $body:expr) => {
+        pub fn with_config(config: ClientConfig $(, $($arg: $arg_ty),+)?) -> Result<Self> {
+            let $c = || Connection::peer(config, None);
+            $body
+        }
+        pub fn with_tls(
+            config: ClientConfig,
+            $($($arg: $arg_ty,)+)?
+            server_ca_pem: &[u8],
+            client_certificate_pem: &[u8],
+            client_key_pem: &[u8],
+        ) -> Result<Self> {
+            let $c = || {
+                Connection::peer_tls(
+                    config,
+                    server_ca_pem,
+                    client_certificate_pem,
+                    client_key_pem,
+                )
+            };
             $body
         }
     };

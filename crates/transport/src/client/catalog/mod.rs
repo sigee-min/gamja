@@ -5,7 +5,7 @@ mod lease;
 
 pub use lease::SharedDatasetLease;
 
-use super::{AgentPool, ClientConfig, Connection, Target};
+use super::{AgentPool, ClientConfig, Connection, Target, impl_peer_client};
 use crate::server::catalog as cat;
 use cache::ResolutionCache;
 use contracts::containers::{
@@ -67,51 +67,19 @@ impl CatalogClient {
         Ok(())
     }
 
-    pub fn with_config(config: ClientConfig) -> Result<Self> {
-        Self::with_tls_config(config, None)
-    }
-
-    pub fn with_tls(
-        config: ClientConfig,
-        server_ca_pem: &[u8],
-        client_certificate_pem: &[u8],
-        client_key_pem: &[u8],
-    ) -> Result<Self> {
-        Ok(Self::from_connection(Connection::peer_tls(
-            config,
-            server_ca_pem,
-            client_certificate_pem,
-            client_key_pem,
-        )?))
-    }
-
-    pub(crate) fn with_tls_config(
-        config: ClientConfig,
-        tls: Option<pki::tls::ClientTlsConfig>,
-    ) -> Result<Self> {
-        Self::with_timings(config, tls, CatalogTimings::default())
-    }
+    impl_peer_client!(CatalogClient, config_only);
+    impl_peer_client!(CatalogClient, tls_via | c | Ok(Self::from_connection(c)));
 
     pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self::from_target(Target::Direct(connection), CatalogTimings::default())
+        Self::from_target(Target::Direct(connection))
     }
 
     pub(crate) fn from_pool(pool: AgentPool) -> Self {
-        Self::from_target(Target::Pooled(pool), CatalogTimings::default())
+        Self::from_target(Target::Pooled(pool))
     }
 
-    pub(super) fn with_timings(
-        config: ClientConfig,
-        tls: Option<pki::tls::ClientTlsConfig>,
-        timings: CatalogTimings,
-    ) -> Result<Self> {
-        Ok(Self::from_target(
-            Target::Direct(Connection::peer(config, tls)?),
-            timings,
-        ))
-    }
-
-    fn from_target(target: Target, timings: CatalogTimings) -> Self {
+    fn from_target(target: Target) -> Self {
+        let timings = CatalogTimings::default();
         let shared = Arc::new(CatalogClientShared {
             generation: AtomicU64::new(target.generation()),
             resolution: ResolutionCache::new(timings.resolve_ttl),

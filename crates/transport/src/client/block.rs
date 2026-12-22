@@ -22,11 +22,7 @@ pub struct BlockClient {
 }
 
 impl BlockClient {
-    pub fn with_config(config: ClientConfig) -> Result<Self> {
-        Self::connect(Connection::peer(config, None)?)
-    }
-
-    impl_peer_client!(BlockClient, tls_via | c | Self::connect(c));
+    impl_peer_client!(BlockClient, peer | c | Self::connect(c()?));
 
     fn connect(connection: Connection) -> Result<Self> {
         let response = connection.post(block::PATH, Encoder::request(block::LIMIT).finish()?)?;
@@ -124,20 +120,10 @@ impl BlockAdminClient {
         Self { connection, shard, pool }
     }
 
-    pub fn with_tls(
-        config: ClientConfig,
-        shard: ShardId,
-        pool: [u8; 16],
-        ca: &[u8],
-        certificate: &[u8],
-        key: &[u8],
-    ) -> Result<Self> {
-        Ok(Self::from_connection(
-            Connection::peer_tls(config, ca, certificate, key)?,
-            shard,
-            pool,
-        ))
-    }
+    impl_peer_client!(
+        BlockAdminClient,
+        tls_via(shard: ShardId, pool: [u8; 16]) | c | Ok(Self::from_connection(c, shard, pool))
+    );
 
     fn scope(&self, volume: VolumeId, epoch: OwnerEpoch) -> block::Scope {
         (volume, self.shard, epoch, self.pool)

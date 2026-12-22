@@ -3,7 +3,7 @@
 mod io;
 mod stream;
 
-use super::{AgentPool, ClientConfig, Connection, Target};
+use super::{AgentPool, ClientConfig, Connection, Target, impl_peer_client};
 use crate::wire::{Encoder, files as files_wire};
 use contracts::files::{
     DirPage, EntryCondition, FileAttributes, FilesError, FilesHandlePort, FilesNamespaceReadPort,
@@ -21,38 +21,10 @@ pub struct FilesClient {
 }
 
 impl FilesClient {
-    pub fn with_config(config: ClientConfig, dataset: Option<DatasetId>) -> Result<Self> {
-        Self::with_tls_config(config, dataset, None)
-    }
-
-    pub fn with_tls(
-        config: ClientConfig,
-        dataset: Option<DatasetId>,
-        server_ca_pem: &[u8],
-        client_certificate_pem: &[u8],
-        client_key_pem: &[u8],
-    ) -> Result<Self> {
-        Ok(Self::from_connection(
-            Connection::peer_tls(
-                config,
-                server_ca_pem,
-                client_certificate_pem,
-                client_key_pem,
-            )?,
-            dataset,
-        ))
-    }
-
-    pub(crate) fn with_tls_config(
-        config: ClientConfig,
-        dataset: Option<DatasetId>,
-        tls: Option<pki::tls::ClientTlsConfig>,
-    ) -> Result<Self> {
-        Ok(Self::from_connection(
-            Connection::peer(config, tls)?,
-            dataset,
-        ))
-    }
+    impl_peer_client!(
+        FilesClient,
+        peer(dataset: Option<DatasetId>) | c | Ok(Self::from_connection(c()?, dataset))
+    );
 
     pub(crate) fn from_connection(mut connection: Connection, dataset: Option<DatasetId>) -> Self {
         connection.files_dataset = dataset.map(|d| d.0.into());
