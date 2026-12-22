@@ -9,7 +9,7 @@ pub(super) use crate::shared::http::{
     parse_query, query_param, read_json_body, to_val,
 };
 #[cfg(feature = "admin")]
-pub(super) use crate::shared::http::{bytes_response, parse_seq_limit_query};
+pub(super) use crate::shared::http::{bytes_response, parse_event_seq};
 pub(super) use contracts::validation::validate_segment_id;
 
 pub(super) async fn run_blocking<T, F>(f: F) -> Result<T>
@@ -44,50 +44,50 @@ pub(super) fn map_error_response(err: &Error) -> http::Response<RouterBoxBody> {
     crate::shared::error_mapper::ConsoleErrorMapper::to_response(err)
 }
 
-pub(super) fn parse_branch_header(headers: &http::HeaderMap) -> Result<Option<String>> {
+fn single_header_str<'a>(headers: &'a http::HeaderMap, name: &str) -> Result<Option<&'a str>> {
     let mut value = None;
-    for raw in headers.get_all(contracts::headers::BRANCH) {
+    for raw in headers.get_all(name) {
         if value.is_some() {
             return Err(Error::InvalidArgument(
-                "duplicate x-gamja-branch header".into(),
+                format!("duplicate {name} header").into(),
             ));
         }
-        let text = raw
-            .to_str()
-            .map_err(|_| Error::InvalidArgument("invalid x-gamja-branch header".into()))?;
-        value = Some(text.to_owned());
+        value = Some(
+            raw.to_str()
+                .map_err(|_| Error::InvalidArgument(format!("invalid {name} header").into()))?,
+        );
     }
     Ok(value)
 }
 
+pub(super) fn parse_branch_header(headers: &http::HeaderMap) -> Result<Option<String>> {
+    Ok(single_header_str(headers, contracts::headers::BRANCH)?.map(str::to_owned))
+}
+
+#[cfg(feature = "admin")]
+pub(super) fn parse_last_event_id_seq(headers: &http::HeaderMap) -> Result<Option<u64>> {
+    single_header_str(headers, "last-event-id")?
+        .map(|raw| parse_event_seq(raw.trim(), "Last-Event-ID header"))
+        .transpose()
+}
+
 pub(super) fn parse_as_of_header(headers: &http::HeaderMap) -> Result<Option<u64>> {
-    let mut seen = false;
-    let mut as_of_ms = None;
-    for raw in headers.get_all(contracts::headers::AS_OF) {
-        if seen {
-            return Err(Error::InvalidArgument(
-                "duplicate x-gamja-as-of header".into(),
-            ));
-        }
-        seen = true;
-        let text = raw
-            .to_str()
-            .map_err(|_| Error::InvalidArgument("invalid x-gamja-as-of header".into()))?;
-        let trimmed = text.trim();
-        if trimmed.eq_ignore_ascii_case("latest") {
-            as_of_ms = None;
-        } else if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
-            let ts = trimmed
-                .parse::<u64>()
-                .map_err(|_| Error::InvalidArgument("invalid x-gamja-as-of timestamp".into()))?;
-            as_of_ms = Some(ts);
-        } else {
-            return Err(Error::InvalidArgument(
-                "x-gamja-as-of must be a Unix millisecond integer or 'latest'".into(),
-            ));
-        }
+    let Some(trimmed) = single_header_str(headers, contracts::headers::AS_OF)?.map(str::trim)
+    else {
+        return Ok(None);
+    };
+    if trimmed.eq_ignore_ascii_case("latest") {
+        Ok(None)
+    } else if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        trimmed
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| Error::InvalidArgument("invalid x-gamja-as-of timestamp".into()))
+    } else {
+        Err(Error::InvalidArgument(
+            "x-gamja-as-of must be a Unix millisecond integer or 'latest'".into(),
+        ))
     }
-    Ok(as_of_ms)
 }
 
 pub(super) fn reject_as_of_for_unsupported_endpoint(

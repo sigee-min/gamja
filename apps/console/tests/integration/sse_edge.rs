@@ -103,6 +103,52 @@ async fn console_sse_streams_live_outbox_events_through_control_edge_over_h2() -
     assert_eq!(other.status(), StatusCode::OK);
     assert!(!body.is_end_stream(), "SSE stream must stay open");
 
+    // Validate once enum and Last-Event-ID before opening an SSE subscription; verify both spellings and ordered resume.
+    for (path, lid, want) in [
+        ("/console/api/events/stream?once=typo", None, 400u16),
+        ("/console/api/events/stream?once=", None, 400),
+        ("/console/api/events/stream?once=TRUE", None, 400),
+        (
+            "/console/api/events/stream?once=0&since_seq=1",
+            Some("bad"),
+            400,
+        ),
+        (
+            "/console/api/events/stream?once=false&since_seq=1",
+            Some("18446744073709551616"),
+            400,
+        ),
+    ] {
+        let mut req = h2_get(&authority, path, &adm);
+        if let Some(v) = lid {
+            req.headers_mut()
+                .insert("last-event-id", v.parse().unwrap());
+        }
+        let r = sender.send_request(req).await.unwrap();
+        assert_eq!(r.status().as_u16(), want, "{path} lid={lid:?}");
+        assert!(
+            !r.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("text/event-stream"))
+        );
+    }
+    for (path, lid) in [
+        ("/console/api/events/stream?once=0", Some("1")),
+        ("/console/api/events/stream?once=false&since_seq=1", None),
+    ] {
+        let mut req = h2_get(&authority, path, &adm);
+        if let Some(v) = lid {
+            req.headers_mut()
+                .insert("last-event-id", v.parse().unwrap());
+        }
+        let r = sender.send_request(req).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+        let mut b = r.into_body();
+        assert_eq!(&next_data(&mut b).await[..], b": connected\n\n");
+        assert!(!b.is_end_stream());
+        drop(b);
+    }
     drop(body);
     drop(sender);
     edge.stop().await;

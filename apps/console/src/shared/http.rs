@@ -37,19 +37,13 @@ pub(crate) fn query_param<'a>(params: &'a BTreeMap<String, String>, key: &str) -
 }
 
 #[cfg(feature = "admin")]
-pub(crate) fn parse_seq_limit_query(
-    params: &BTreeMap<String, String>,
-    default_limit: usize,
-) -> (u64, usize) {
-    let since_seq = params
-        .get("since_seq")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-    let limit = params
-        .get("limit")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(default_limit);
-    (since_seq, limit)
+pub(crate) fn parse_event_seq(raw: &str, name: &str) -> Result<u64> {
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        raw.parse::<u64>()
+            .map_err(|_| Error::InvalidArgument(format!("invalid {name}").into()))
+    } else {
+        Err(Error::InvalidArgument(format!("invalid {name}").into()))
+    }
 }
 
 #[cfg(any(test, feature = "user"))]
