@@ -1,132 +1,116 @@
 //! Single typed protocol inventory driving unified `gamja-gateway` dispatch and role isolation.
 
-use gateway_kit::{CliSpec, run_cli};
+use gateway_kit::CliSpec;
 use model::{Error, Result};
 use std::ffi::OsString;
 
 /// Environment variable selecting the protocol role when `--role` is not passed on the CLI.
 pub const GATEWAY_ROLE_ENV: &str = "GAMJA_GATEWAY_ROLE";
 
-/// Every stateless protocol role supported by `gamja-gateway`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Protocol {
-    S3,
-    Sqs,
-    Function,
-    Rdb,
-    Kvstore,
-    Table,
-    Nfs,
-    Registry,
-    Webdav,
+macro_rules! join_slugs {
+    ($first:literal $(, $rest:literal)*) => {
+        concat!($first $(, ", ", $rest)*)
+    };
+}
+
+macro_rules! define_protocols {
+    (
+        $( $variant:ident => $slug:literal, $feature:literal, $service:literal, $serve:ident, $node:path; )+
+    ) => {
+        /// Every stateless protocol role supported by `gamja-gateway`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Protocol {
+            $( $variant, )+
+        }
+
+        impl Protocol {
+            /// Complete protocol inventory in canonical order.
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
+
+            /// Protocol roles compiled into this binary via Cargo feature flags.
+            pub const COMPILED: &'static [Self] = &[
+                $(#[cfg(feature = $feature)] Self::$variant,)+
+            ];
+
+            /// Parse a CLI or environment protocol role slug.
+            pub fn parse(raw: &str) -> Result<Self> {
+                let normalized = raw.trim();
+                $(
+                    if normalized.eq_ignore_ascii_case($slug) {
+                        return Ok(Self::$variant);
+                    }
+                )+
+                Err(Error::InvalidArgument(
+                    format!(
+                        "unknown gateway role '{}' (expected one of: {})",
+                        normalized.to_ascii_lowercase(),
+                        join_slugs!($($slug),+),
+                    )
+                    .into(),
+                ))
+            }
+
+            /// Short protocol slug (`"s3"`, `"sqs"`, ...).
+            pub const fn slug(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $slug,)+
+                }
+            }
+
+            /// External workload and service identity preserved across logs, TLS, and `check-config`.
+            pub const fn service_name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $service,)+
+                }
+            }
+
+            /// Whether this protocol role was compiled into the current binary.
+            pub const fn is_compiled(self) -> bool {
+                match self {
+                    $(Self::$variant => cfg!(feature = $feature),)+
+                }
+            }
+        }
+
+        fn dispatch_role(role: Protocol, args: &[OsString]) -> Result<()> {
+            let spec = role.cli_spec();
+            let _ = (&spec, args);
+            match role {
+                $(
+                    #[cfg(feature = $feature)]
+                    Protocol::$variant => {
+                        gateway_kit::run_cli(&spec, args, gateway_kit::$serve::<$node>)
+                    }
+                )+
+                #[allow(unreachable_patterns)]
+                other => Err(Error::InvalidArgument(
+                    format!(
+                        "gateway role '{}' is not compiled into this binary",
+                        other.slug(),
+                    )
+                    .into(),
+                )),
+            }
+        }
+    };
+}
+
+define_protocols! {
+    S3 => "s3", "s3", "gamja-gw-s3", serve_async_gateway, crate::s3::S3GatewayNode;
+    Sqs => "sqs", "sqs", "gamja-gw-sqs", serve_async_gateway, crate::sqs::SqsGatewayNode;
+    Function => "function", "function", "gamja-gw-function", serve_async_gateway, crate::function::FunctionGatewayNode;
+    Rdb => "rdb", "rdb", "gamja-gw-rdb", serve_async_gateway, crate::rdb::RdbGatewayNode;
+    Kvstore => "kvstore", "kvstore", "gamja-gw-kvstore", serve_async_gateway, crate::kvstore::KvGatewayNode;
+    Table => "table", "table", "gamja-gw-table", serve_async_gateway, crate::table::TableGatewayNode;
+    Nfs => "nfs", "nfs", "gamja-gw-nfs", serve_sync_gateway, crate::nfs::NfsGatewayNode;
+    Registry => "registry", "registry", "gamja-gw-registry", serve_async_gateway, crate::registry::RegistryGatewayNode;
+    Webdav => "webdav", "webdav", "gamja-gw-webdav", serve_async_gateway, crate::webdav::WebdavGatewayNode;
 }
 
 impl Protocol {
-    /// Complete protocol inventory in canonical order.
-    pub const ALL: &'static [Self] = &[
-        Self::S3,
-        Self::Sqs,
-        Self::Function,
-        Self::Rdb,
-        Self::Kvstore,
-        Self::Table,
-        Self::Nfs,
-        Self::Registry,
-        Self::Webdav,
-    ];
-
-    /// Protocol roles compiled into this binary via Cargo feature flags.
-    pub const COMPILED: &'static [Self] = &[
-        #[cfg(feature = "s3")]
-        Self::S3,
-        #[cfg(feature = "sqs")]
-        Self::Sqs,
-        #[cfg(feature = "function")]
-        Self::Function,
-        #[cfg(feature = "rdb")]
-        Self::Rdb,
-        #[cfg(feature = "kvstore")]
-        Self::Kvstore,
-        #[cfg(feature = "table")]
-        Self::Table,
-        #[cfg(feature = "nfs")]
-        Self::Nfs,
-        #[cfg(feature = "registry")]
-        Self::Registry,
-        #[cfg(feature = "webdav")]
-        Self::Webdav,
-    ];
-
-    /// Parse a CLI or environment protocol role slug.
-    pub fn parse(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "s3" => Ok(Self::S3),
-            "sqs" => Ok(Self::Sqs),
-            "function" => Ok(Self::Function),
-            "rdb" => Ok(Self::Rdb),
-            "kvstore" => Ok(Self::Kvstore),
-            "table" => Ok(Self::Table),
-            "nfs" => Ok(Self::Nfs),
-            "registry" => Ok(Self::Registry),
-            "webdav" => Ok(Self::Webdav),
-            other => Err(Error::InvalidArgument(
-                format!(
-                    "unknown gateway role '{other}' (expected one of: s3, sqs, function, rdb, kvstore, table, nfs, registry, webdav)"
-                )
-                .into(),
-            )),
-        }
-    }
-
-    /// Short protocol slug (`"s3"`, `"sqs"`, ...).
-    pub const fn slug(self) -> &'static str {
-        match self {
-            Self::S3 => "s3",
-            Self::Sqs => "sqs",
-            Self::Function => "function",
-            Self::Rdb => "rdb",
-            Self::Kvstore => "kvstore",
-            Self::Table => "table",
-            Self::Nfs => "nfs",
-            Self::Registry => "registry",
-            Self::Webdav => "webdav",
-        }
-    }
-
-    /// External workload and service identity preserved across logs, TLS, and `check-config`.
-    pub const fn service_name(self) -> &'static str {
-        match self {
-            Self::S3 => "gamja-gw-s3",
-            Self::Sqs => "gamja-gw-sqs",
-            Self::Function => "gamja-gw-function",
-            Self::Rdb => "gamja-gw-rdb",
-            Self::Kvstore => "gamja-gw-kvstore",
-            Self::Table => "gamja-gw-table",
-            Self::Nfs => "gamja-gw-nfs",
-            Self::Registry => "gamja-gw-registry",
-            Self::Webdav => "gamja-gw-webdav",
-        }
-    }
-
-    /// Whether this protocol role was compiled into the current binary.
-    pub const fn is_compiled(self) -> bool {
-        match self {
-            Self::S3 => cfg!(feature = "s3"),
-            Self::Sqs => cfg!(feature = "sqs"),
-            Self::Function => cfg!(feature = "function"),
-            Self::Rdb => cfg!(feature = "rdb"),
-            Self::Kvstore => cfg!(feature = "kvstore"),
-            Self::Table => cfg!(feature = "table"),
-            Self::Nfs => cfg!(feature = "nfs"),
-            Self::Registry => cfg!(feature = "registry"),
-            Self::Webdav => cfg!(feature = "webdav"),
-        }
-    }
-
     const fn cli_spec(self) -> CliSpec {
-        let name = self.service_name();
         CliSpec::new(
-            name,
+            self.service_name(),
             "usage: gamja-gateway [--role <role>] <serve [config.toml] | check-config [config.toml] | probe <url>>",
         )
         .with_subcommand_usages(
@@ -148,7 +132,7 @@ pub fn resolve_role_and_args<'a>(
 ) -> Result<(Option<Protocol>, &'a [OsString])> {
     let (cli_role, rest) = extract_role_flag(args)?;
     let requested = match cli_role {
-        Some(raw) => Some(Protocol::parse(&raw)?),
+        Some(raw) => Some(Protocol::parse(raw)?),
         None => match env_role.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => Some(Protocol::parse(raw)?),
             None => None,
@@ -167,7 +151,7 @@ pub fn resolve_role_and_args<'a>(
                     format!(
                         "gateway role '{}' is not compiled into this binary (compiled: {})",
                         role.slug(),
-                        compiled_roles_list(),
+                        role_list(Protocol::COMPILED),
                     )
                     .into(),
                 ));
@@ -185,7 +169,7 @@ pub fn resolve_role_and_args<'a>(
                 return Err(Error::InvalidArgument(
                     format!(
                         "multiple gateway roles are compiled in ({}); pass --role <role> or set {GATEWAY_ROLE_ENV}",
-                        compiled_roles_list(),
+                        role_list(Protocol::COMPILED),
                     )
                     .into(),
                 ));
@@ -196,7 +180,7 @@ pub fn resolve_role_and_args<'a>(
     Ok((Some(role), rest))
 }
 
-fn extract_role_flag(args: &[OsString]) -> Result<(Option<String>, &[OsString])> {
+fn extract_role_flag(args: &[OsString]) -> Result<(Option<&str>, &[OsString])> {
     let Some(first) = args.first().and_then(|a| a.to_str()) else {
         return Ok((None, args));
     };
@@ -206,7 +190,7 @@ fn extract_role_flag(args: &[OsString]) -> Result<(Option<String>, &[OsString])>
                 "missing value for --role <role>".into(),
             ));
         };
-        return Ok((Some(value.to_owned()), &args[2..]));
+        return Ok((Some(value), &args[2..]));
     }
     if let Some(value) = first.strip_prefix("--role=") {
         if value.is_empty() {
@@ -214,16 +198,16 @@ fn extract_role_flag(args: &[OsString]) -> Result<(Option<String>, &[OsString])>
                 "missing value for --role=<role>".into(),
             ));
         }
-        return Ok((Some(value.to_owned()), &args[1..]));
+        return Ok((Some(value), &args[1..]));
     }
     Ok((None, args))
 }
 
-fn compiled_roles_list() -> String {
-    if Protocol::COMPILED.is_empty() {
+fn role_list(roles: &[Protocol]) -> String {
+    if roles.is_empty() {
         return "none".to_owned();
     }
-    Protocol::COMPILED
+    roles
         .iter()
         .map(|p| p.slug())
         .collect::<Vec<_>>()
@@ -258,72 +242,4 @@ pub fn run_with_env(args: &[OsString], env_role: Option<&str>) -> Result<()> {
     };
 
     dispatch_role(role, rest)
-}
-
-fn dispatch_role(role: Protocol, args: &[OsString]) -> Result<()> {
-    let spec = role.cli_spec();
-    match role {
-        #[cfg(feature = "s3")]
-        Protocol::S3 => run_cli(
-            &spec,
-            args,
-            gateway_kit::serve_async_gateway::<crate::s3::S3GatewayNode>,
-        ),
-        #[cfg(feature = "sqs")]
-        Protocol::Sqs => run_cli(
-            &spec,
-            args,
-            gateway_kit::serve_async_gateway::<crate::sqs::SqsGatewayNode>,
-        ),
-        #[cfg(feature = "function")]
-        Protocol::Function => run_cli(
-            &spec,
-            args,
-            gateway_kit::serve_async_gateway::<crate::function::FunctionGatewayNode>,
-        ),
-        #[cfg(feature = "rdb")]
-        Protocol::Rdb => run_cli(
-            &spec,
-            args,
-            gateway_kit::serve_async_gateway::<crate::rdb::RdbGatewayNode>,
-        ),
-        #[cfg(feature = "kvstore")]
-        Protocol::Kvstore => run_cli(
-            &spec,
-            args,
-            gateway_kit::serve_async_gateway::<crate::kvstore::KvGatewayNode>,
-        ),
-        #[cfg(feature = "table")]
-        Protocol::Table => run_cli(
-            &spec,
-            args,
-            gateway_kit::serve_async_gateway::<crate::table::TableGatewayNode>,
-        ),
-        #[cfg(feature = "nfs")]
-        Protocol::Nfs => run_cli(
-            &spec,
-            args,
-            gateway_kit::serve_sync_gateway::<crate::nfs::NfsGatewayNode>,
-        ),
-        #[cfg(feature = "registry")]
-        Protocol::Registry => run_cli(
-            &spec,
-            args,
-            gateway_kit::serve_async_gateway::<crate::registry::RegistryGatewayNode>,
-        ),
-        #[cfg(feature = "webdav")]
-        Protocol::Webdav => run_cli(
-            &spec,
-            args,
-            gateway_kit::serve_async_gateway::<crate::webdav::WebdavGatewayNode>,
-        ),
-        #[allow(unreachable_patterns)]
-        other => Err(Error::InvalidArgument(
-            format!(
-                "gateway role '{}' is not compiled into this binary",
-                other.slug(),
-            )
-            .into(),
-        )),
-    }
 }
