@@ -352,19 +352,42 @@ pub struct VisiblePage<T> {
 }
 
 /// Decode one entry and invoke `visit` only when it is visible (non-staged) in `snap`.
-pub(super) fn visit_visible_entry<T>(
+pub(super) fn visit_visible_entry<K, T>(
     snap: &Snapshot,
-    key: &[u8],
+    key: K,
     raw: &[u8],
     decode: fn(&[u8]) -> Result<T>,
     policy_id: fn(&T) -> &str,
-    mut visit: impl FnMut(&[u8], T) -> Result<()>,
+    mut visit: impl FnMut(K, T) -> Result<()>,
 ) -> Result<()> {
     let entry = decode(raw)?;
     if !staged(snap, policy_id(&entry))? {
         visit(key, entry)?;
     }
     Ok(())
+}
+
+/// Scans at most `limit` physical rows under `prefix` strictly after `after`,
+/// invoking `visit` only for visible rows. Returns `(raw_scanned, next_after)`.
+fn visit_visible_page<T>(
+    snap: &Snapshot,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    limit: usize,
+    decode: fn(&[u8]) -> Result<T>,
+    policy_id: fn(&T) -> &str,
+    mut visit: impl FnMut(Vec<u8>, T),
+) -> Result<(usize, Option<Vec<u8>>)> {
+    let page = snap.scan_prefix(prefix, after, limit.clamp(1, volume::tree::MAX_SCAN))?;
+    let raw_scanned = page.entries.len();
+    let next_after = page.next_cursor.clone();
+    for (key, raw) in page.into_entries() {
+        visit_visible_entry(snap, key, &raw, decode, policy_id, |k, v| {
+            visit(k, v);
+            Ok(())
+        })?;
+    }
+    Ok((raw_scanned, next_after))
 }
 
 /// Scans at most `limit` raw entries under `prefix` strictly after `after`,
@@ -385,19 +408,15 @@ pub(super) fn scan_visible_page<T>(
             next_after: after.map(<[u8]>::to_vec),
         });
     }
-    let page = snap.scan_prefix(prefix, after, limit.clamp(1, volume::tree::MAX_SCAN))?;
-    let raw_scanned = page.entries.len();
-    let mut entries = Vec::with_capacity(raw_scanned);
-    for (key, raw) in &page.entries {
-        visit_visible_entry(snap, key, raw, decode, policy_id, |k, v| {
-            entries.push((k.to_vec(), v));
-            Ok(())
+    let mut entries = Vec::new();
+    let (raw_scanned, next_after) =
+        visit_visible_page(snap, prefix, after, limit, decode, policy_id, |k, v| {
+            entries.push((k, v));
         })?;
-    }
     Ok(VisiblePage {
         entries,
         raw_scanned,
-        next_after: page.next_cursor.clone(),
+        next_after,
     })
 }
 
@@ -467,16 +486,16 @@ pub(super) fn scan_visible<T>(
     let mut out = Vec::new();
     let mut after: Option<Vec<u8>> = None;
     loop {
-        let page = scan_visible_page(
+        let (_, next_after) = visit_visible_page(
             snap,
             prefix,
             after.as_deref(),
             volume::tree::MAX_SCAN,
             decode,
             policy_id,
+            |_, v| out.push(v),
         )?;
-        out.extend(page.entries.into_iter().map(|(_, entry)| entry));
-        after = page.next_after;
+        after = next_after;
         if after.is_none() {
             return Ok(out);
         }
