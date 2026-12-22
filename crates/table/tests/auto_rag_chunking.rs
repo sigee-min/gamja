@@ -484,9 +484,15 @@ fn deterministic_index_and_retrieval() {
     w.process_event_for_policy(&sp, &ev("s0")).unwrap().unwrap();
     let (sr0, sr1) = (get_t(8, &psk, 0).unwrap(), get_t(8, &psk, 1).unwrap());
     let ssk2 = wi(sr0.clone(), "sk", S(chunk_sort_key(2)));
+    let bad_ci = wi(sr1.clone(), "chunk_index", N("01".into()));
+    let bad_bd = wi(sr1.clone(), "body", S("drift".into()));
     for (id, rows, want) in [
         ("s1", vec![&sr1, &sr0], (0, 2, 1)),
         ("s2", vec![&sr1, &sr0, &ssk2], (0, 2, 1)),
+        ("s3", vec![&sr0, &sr0, &sr1], (0, 2, 1)),
+        ("s4", vec![&sr0], (1, 1, 1)),
+        ("s5", vec![&sr0, &bad_ci], (1, 2, 1)),
+        ("s6", vec![&sr0, &bad_bd], (1, 1, 1)),
     ] {
         *pg.1.lock() = vec![r(&rows, None)].into();
         let w0 = pg.3.load(Ordering::SeqCst);
@@ -495,6 +501,41 @@ fn deterministic_index_and_retrieval() {
         assert!((got.0, got.1, pg.3.load(Ordering::SeqCst) - w0) == want);
     }
     assert!(get_t(8, &psk, 2).is_none());
+    let kp = run(&no_e, &sp, "kc", true, &vc(&[0]), None).unwrap().record;
+    assert_eq!(
+        [
+            chunk_sort_key(0),
+            chunk_sort_key(999_999),
+            chunk_sort_key(1_000_000)
+        ],
+        ["chunk#000000", "chunk#999999", "chunk#1000000"]
+    );
+    let mut bp = kp.clone();
+    bp.chunk_item_keys[0].0 = "other".into();
+    let o = run(&no_e, &sp, "kc", true, &vc(&[0]), Some(&bp)).unwrap();
+    assert_eq!(o.record, kp);
+    for bad in [
+        "chunk#0",
+        "chunk#00000",
+        "chunk#0000000",
+        "chunk#+00000",
+        "chunk#-00000",
+        "chunk# 00000",
+        "chunk#00000 ",
+        "chunk#0999999",
+        "chunk#999999",
+        "chunk#1000000",
+        "chunk#18446744073709551616",
+    ] {
+        let mut pr = kp.clone();
+        pr.chunk_item_keys[0].1 = bad.into();
+        let o = run(&no_e, &sp, "kc", true, &vc(&[0]), Some(&pr)).unwrap();
+        assert_eq!(
+            (&o.record, o.indexed_chunks, o.skipped_unchanged_chunks),
+            (&kp, 0, 1),
+            "{bad}"
+        );
+    }
 }
 
 #[test]
