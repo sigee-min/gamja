@@ -183,7 +183,7 @@ pub fn plan_quorum_bytes(bytes: &[u8]) -> Result<QuorumPlan> {
     )
 }
 
-fn plan_quorum_file(path: &Path) -> Result<QuorumPlan> {
+pub fn plan_quorum_file(path: &Path) -> Result<QuorumPlan> {
     if !std::fs::metadata(path)?.is_file() {
         return Err(Error::InvalidArgument(
             "placement inventory must be a regular file".into(),
@@ -222,7 +222,7 @@ pub fn plan_stripe_bytes(bytes: &[u8]) -> Result<StripePlan> {
     )
 }
 
-fn plan_stripe_file(path: &Path) -> Result<StripePlan> {
+pub fn plan_stripe_file(path: &Path) -> Result<StripePlan> {
     if !std::fs::metadata(path)?.is_file() {
         return Err(Error::InvalidArgument(
             "placement inventory must be a regular file".into(),

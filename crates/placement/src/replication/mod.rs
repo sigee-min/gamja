@@ -17,8 +17,8 @@ pub use agent::{
     replica_target_from_agent, replica_targets_from_agent,
 };
 pub use assign::{
-    plan_erasure_stripe, plan_quorum_bytes, plan_quorum_group, plan_quorum_json, plan_stripe_bytes,
-    plan_stripe_json, plan_stripe_with_policy,
+    plan_erasure_stripe, plan_quorum_bytes, plan_quorum_file, plan_quorum_group, plan_quorum_json,
+    plan_stripe_bytes, plan_stripe_file, plan_stripe_json, plan_stripe_with_policy,
 };
 pub use rebalance::{plan_shard_replacement, plan_shard_replacement_with_policy};
 
