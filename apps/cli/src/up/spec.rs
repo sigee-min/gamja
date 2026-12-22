@@ -3,6 +3,7 @@
 //! Wraps the canonical `tools/deploy/docker/compose*.yaml` definitions without introducing a
 //! second deployment manifest.
 
+use InitTargetKind::{Controller, Storage};
 use contracts::controller::PeerRole;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -12,8 +13,83 @@ pub(crate) const CONTROLLER_PKI_DIR_IN_CONTAINER: &str = "/var/lib/gamja/control
 pub(crate) const JOIN_TOKEN_TTL_SECS: u64 = 900;
 pub(crate) const JOIN_TOKEN_MAX_USES: u32 = 1;
 
-const SINGLE_CONTROLLER_SEEDS: &str = "https://gamja-controller:7443";
-const HA_CONTROLLER_SEEDS: &str = "https://gamja-controller-1:7443,https://gamja-controller-2:7443,https://gamja-controller-3:7443";
+macro_rules! service_spec {
+    ($prefix:literal, $slug:literal, $role:ident $(, service: $svc:literal)? $(, node: $node:literal)? $(, pki: $pki:literal)? $(, root_tls: $root:expr)?) => {
+        ServiceSpec::new(
+            service_spec!(@or concat!("gamja-", $prefix, $slug) $(, $svc)?),
+            PeerRole::$role,
+            service_spec!(@or concat!("gamja-", $prefix, $slug, "-1") $(, $node)?),
+            service_spec!(@or concat!($prefix, $slug, "-pki") $(, $pki)?),
+            service_spec!(@or false $(, $root)?),
+        )
+    };
+    (@or $default:expr) => { $default };
+    (@or $default:expr, $val:expr) => { $val };
+}
+
+const fn init(
+    service: &'static str,
+    kind: InitTargetKind,
+    volumes: &'static [&'static str],
+) -> InitSpec {
+    InitSpec {
+        service,
+        kind,
+        volumes,
+    }
+}
+
+const SINGLE_CONTROLLERS: &[&str] = &["gamja-controller"];
+const HA_CONTROLLERS: &[&str] = &[
+    "gamja-controller-1",
+    "gamja-controller-2",
+    "gamja-controller-3",
+];
+const SINGLE_SEEDS: &str = "https://gamja-controller:7443";
+const HA_SEEDS: &str = "https://gamja-controller-1:7443,https://gamja-controller-2:7443,https://gamja-controller-3:7443";
+
+const SINGLE_INITS: &[InitSpec] = &[
+    init("init-storage", Storage, &["agent-data"]),
+    init("init-controller", Controller, &["controller-state"]),
+];
+const DIRECT_INITS: &[InitSpec] = &[SINGLE_INITS[0]];
+const HA_CTRL_VOLS: &[&str] = &[
+    "controller-state-1",
+    "controller-state-2",
+    "controller-state-3",
+];
+const HA_INITS: &[InitSpec] = &[
+    init("init-ha-controllers", Controller, HA_CTRL_VOLS),
+    init("init-ha-storage-1", Storage, &["agent-data-1"]),
+    init("init-ha-storage-2", Storage, &["agent-data-2"]),
+    init("init-ha-storage-3", Storage, &["agent-data-3"]),
+];
+
+const SINGLE_AGENT: &[ServiceSpec] = &[service_spec!("", "agent", Agent, root_tls: true)];
+const HA_AGENTS: &[ServiceSpec] = &[
+    service_spec!("", "agent-1", Agent, node: "gamja-agent-1", pki: "agent-pki-1", root_tls: true),
+    service_spec!("", "agent-2", Agent, node: "gamja-agent-2", pki: "agent-pki-2", root_tls: true),
+    service_spec!("", "agent-3", Agent, node: "gamja-agent-3", pki: "agent-pki-3", root_tls: true),
+];
+const COMMON_SERVICES: &[ServiceSpec] = &[
+    service_spec!("", "console-user", Console),
+    service_spec!("", "console-admin", Console),
+    service_spec!("gw-", "s3", GatewayS3),
+    service_spec!("", "edge-data", Edge),
+    service_spec!("", "edge-control", Edge),
+];
+const AUTOPILOT_EXTRA: &[ServiceSpec] = &[service_spec!("", "autopilot", Autopilot)];
+
+struct StackProfileDef {
+    profile: StackProfile,
+    name: &'static str,
+    compose_files: &'static [&'static str],
+    controllers: &'static [&'static str],
+    seeds: Option<&'static str>,
+    inits: &'static [InitSpec],
+    agents: &'static [ServiceSpec],
+    extra: &'static [ServiceSpec],
+}
 
 /// Supported local Compose deployment profiles matching `tools/deploy/docker/compose*.yaml`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,200 +103,99 @@ pub enum StackProfile {
 }
 
 impl StackProfile {
+    const CATALOG: &'static [StackProfileDef] = &[
+        StackProfileDef {
+            profile: Self::Default,
+            name: "default",
+            compose_files: &["compose.yaml"],
+            controllers: SINGLE_CONTROLLERS,
+            seeds: Some(SINGLE_SEEDS),
+            inits: SINGLE_INITS,
+            agents: SINGLE_AGENT,
+            extra: &[],
+        },
+        StackProfileDef {
+            profile: Self::Ha,
+            name: "ha",
+            compose_files: &["compose.yaml", "compose.ha.yaml"],
+            controllers: HA_CONTROLLERS,
+            seeds: Some(HA_SEEDS),
+            inits: HA_INITS,
+            agents: HA_AGENTS,
+            extra: &[],
+        },
+        StackProfileDef {
+            profile: Self::Direct,
+            name: "direct",
+            compose_files: &["compose.yaml", "compose.direct.yaml"],
+            controllers: &[],
+            seeds: None,
+            inits: DIRECT_INITS,
+            agents: SINGLE_AGENT,
+            extra: &[],
+        },
+        StackProfileDef {
+            profile: Self::Autopilot,
+            name: "autopilot",
+            compose_files: &["compose.yaml", "compose.autopilot.yaml"],
+            controllers: SINGLE_CONTROLLERS,
+            seeds: Some(SINGLE_SEEDS),
+            inits: SINGLE_INITS,
+            agents: SINGLE_AGENT,
+            extra: AUTOPILOT_EXTRA,
+        },
+    ];
+
+    const fn def(self) -> &'static StackProfileDef {
+        &Self::CATALOG[self as usize]
+    }
+
     pub fn parse(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "default" => Ok(Self::Default),
-            "ha" => Ok(Self::Ha),
-            "direct" => Ok(Self::Direct),
-            "autopilot" => Ok(Self::Autopilot),
-            _ => Err(Error::InvalidArgument(
-                "invalid --profile (expected default, ha, direct, or autopilot)".into(),
-            )),
+        let trimmed = raw.trim();
+        for def in Self::CATALOG {
+            if trimmed.eq_ignore_ascii_case(def.name) {
+                return Ok(def.profile);
+            }
         }
+        let mut msg = String::from("invalid --profile (expected ");
+        for (i, def) in Self::CATALOG.iter().enumerate() {
+            msg.push_str(match i {
+                0 => "",
+                n if n + 1 == Self::CATALOG.len() => ", or ",
+                _ => ", ",
+            });
+            msg.push_str(def.name);
+        }
+        msg.push(')');
+        Err(Error::InvalidArgument(msg.into()))
     }
 
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Ha => "ha",
-            Self::Direct => "direct",
-            Self::Autopilot => "autopilot",
-        }
+        self.def().name
     }
 
     pub const fn compose_files(self) -> &'static [&'static str] {
-        match self {
-            Self::Default => &["compose.yaml"],
-            Self::Ha => &["compose.yaml", "compose.ha.yaml"],
-            Self::Direct => &["compose.yaml", "compose.direct.yaml"],
-            Self::Autopilot => &["compose.yaml", "compose.autopilot.yaml"],
-        }
+        self.def().compose_files
     }
 
     pub const fn has_controller(self) -> bool {
-        !matches!(self, Self::Direct)
+        !self.controller_services().is_empty()
     }
 
     pub const fn controller_services(self) -> &'static [&'static str] {
-        match self {
-            Self::Default | Self::Autopilot => &["gamja-controller"],
-            Self::Ha => &[
-                "gamja-controller-1",
-                "gamja-controller-2",
-                "gamja-controller-3",
-            ],
-            Self::Direct => &[],
-        }
+        self.def().controllers
     }
 
     pub const fn controller_exec_service(self) -> Option<&'static str> {
-        match self {
-            Self::Default | Self::Autopilot => Some("gamja-controller"),
-            Self::Ha => Some("gamja-controller-1"),
-            Self::Direct => None,
-        }
+        self.controller_services().first().copied()
     }
 
     pub const fn controller_seeds(self) -> Option<&'static str> {
-        match self {
-            Self::Default | Self::Autopilot => Some(SINGLE_CONTROLLER_SEEDS),
-            Self::Ha => Some(HA_CONTROLLER_SEEDS),
-            Self::Direct => None,
-        }
+        self.def().seeds
     }
 
     pub const fn init_targets(self) -> &'static [InitSpec] {
-        match self {
-            Self::Default | Self::Autopilot => &[
-                InitSpec {
-                    service: "init-storage",
-                    kind: InitTargetKind::Storage,
-                    volumes: &["agent-data"],
-                },
-                InitSpec {
-                    service: "init-controller",
-                    kind: InitTargetKind::Controller,
-                    volumes: &["controller-state"],
-                },
-            ],
-            Self::Ha => &[
-                InitSpec {
-                    service: "init-ha-controllers",
-                    kind: InitTargetKind::Controller,
-                    volumes: &[
-                        "controller-state-1",
-                        "controller-state-2",
-                        "controller-state-3",
-                    ],
-                },
-                InitSpec {
-                    service: "init-ha-storage-1",
-                    kind: InitTargetKind::Storage,
-                    volumes: &["agent-data-1"],
-                },
-                InitSpec {
-                    service: "init-ha-storage-2",
-                    kind: InitTargetKind::Storage,
-                    volumes: &["agent-data-2"],
-                },
-                InitSpec {
-                    service: "init-ha-storage-3",
-                    kind: InitTargetKind::Storage,
-                    volumes: &["agent-data-3"],
-                },
-            ],
-            Self::Direct => &[InitSpec {
-                service: "init-storage",
-                kind: InitTargetKind::Storage,
-                volumes: &["agent-data"],
-            }],
-        }
-    }
-
-    /// Base non-controller services started by this profile (excluding `--with` extras).
-    pub fn base_workloads(self) -> Vec<ServiceSpec> {
-        let mut out = Vec::with_capacity(9);
-        match self {
-            Self::Ha => {
-                out.push(ServiceSpec::new(
-                    "gamja-agent-1",
-                    PeerRole::Agent,
-                    "gamja-agent-1",
-                    "agent-pki-1",
-                    true,
-                ));
-                out.push(ServiceSpec::new(
-                    "gamja-agent-2",
-                    PeerRole::Agent,
-                    "gamja-agent-2",
-                    "agent-pki-2",
-                    true,
-                ));
-                out.push(ServiceSpec::new(
-                    "gamja-agent-3",
-                    PeerRole::Agent,
-                    "gamja-agent-3",
-                    "agent-pki-3",
-                    true,
-                ));
-            }
-            Self::Default | Self::Direct | Self::Autopilot => {
-                out.push(ServiceSpec::new(
-                    "gamja-agent",
-                    PeerRole::Agent,
-                    "gamja-agent-1",
-                    "agent-pki",
-                    true,
-                ));
-            }
-        }
-        out.extend_from_slice(&[
-            ServiceSpec::new(
-                "gamja-console-user",
-                PeerRole::Console,
-                "gamja-console-user-1",
-                "console-user-pki",
-                false,
-            ),
-            ServiceSpec::new(
-                "gamja-console-admin",
-                PeerRole::Console,
-                "gamja-console-admin-1",
-                "console-admin-pki",
-                false,
-            ),
-            ServiceSpec::new(
-                "gamja-gw-s3",
-                PeerRole::GatewayS3,
-                "gamja-gw-s3-1",
-                "gw-s3-pki",
-                false,
-            ),
-            ServiceSpec::new(
-                "gamja-edge-data",
-                PeerRole::Edge,
-                "gamja-edge-data-1",
-                "edge-data-pki",
-                false,
-            ),
-            ServiceSpec::new(
-                "gamja-edge-control",
-                PeerRole::Edge,
-                "gamja-edge-control-1",
-                "edge-control-pki",
-                false,
-            ),
-        ]);
-        if self == Self::Autopilot {
-            out.push(ServiceSpec::new(
-                "gamja-autopilot",
-                PeerRole::Autopilot,
-                "gamja-autopilot-1",
-                "autopilot-pki",
-                false,
-            ));
-        }
-        out
+        self.def().inits
     }
 }
 
@@ -246,20 +221,13 @@ macro_rules! optional_services {
                 $(OptionalServiceDef {
                     service: Self::$variant,
                     profile: $slug,
-                    aliases: optional_services!(@pick &[] $(, $aliases)?),
-                    spec: ServiceSpec::new(
-                        optional_services!(@pick concat!("gamja-gw-", $slug) $(, $svc)?),
-                        PeerRole::$role,
-                        optional_services!(@pick concat!("gamja-gw-", $slug, "-1") $(, $node)?),
-                        optional_services!(@pick concat!("gw-", $slug, "-pki") $(, $pki)?),
-                        optional_services!(@pick false $(, $root)?),
-                    ),
+                    aliases: service_spec!(@or &[] $(, $aliases)?),
+                    spec: service_spec!("gw-", $slug, $role $(, service: $svc)?
+                        $(, node: $node)? $(, pki: $pki)? $(, root_tls: $root)?),
                 },)*
             ];
         }
     };
-    (@pick $default:expr) => { $default };
-    (@pick $default:expr, $val:expr) => { $val };
 }
 
 optional_services! {
@@ -368,7 +336,38 @@ pub use super::compose_yaml::{
 
 /// Compute all non-controller workloads enabled for `(profile, with)`.
 pub fn enabled_workloads(profile: StackProfile, with: &[OptionalService]) -> Vec<ServiceSpec> {
-    let mut services = profile.base_workloads();
+    let def = profile.def();
+    let mut services =
+        Vec::with_capacity(def.agents.len() + COMMON_SERVICES.len() + def.extra.len() + with.len());
+    services.extend_from_slice(def.agents);
+    services.extend_from_slice(COMMON_SERVICES);
+    services.extend_from_slice(def.extra);
     services.extend(with.iter().map(|&extra| extra.service_spec()));
     services
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StackProfile::*, *};
+
+    #[test]
+    fn stack_profile_contract() {
+        let got = [StackProfile::default(), Ha, Direct, Autopilot].map(|p| {
+            let cs = p.controller_services();
+            assert_eq!(p.has_controller(), !cs.is_empty());
+            let (ni, nw) = (p.init_targets().len(), enabled_workloads(p, &[]).len());
+            (p.as_str(), cs.len(), p.controller_exec_service(), ni, nw)
+        });
+        let want = [
+            ("default", 1, Some("gamja-controller"), 2, 6),
+            ("ha", 3, Some("gamja-controller-1"), 4, 8),
+            ("direct", 0, None, 1, 6),
+            ("autopilot", 1, Some("gamja-controller"), 2, 7),
+        ];
+        let last = enabled_workloads(Autopilot, &[]).pop().unwrap().service;
+        let err = StackProfile::parse(" FOO ").unwrap_err().to_string();
+        assert_eq!((got, last), (want, "gamja-autopilot"));
+        let msg = "invalid --profile (expected default, ha, direct, or autopilot)";
+        assert_eq!(err, format!("invalid argument: {msg}"));
+    }
 }
