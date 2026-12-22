@@ -8,9 +8,7 @@ use crate::engine::execute::{
     ExecContext, NodeExecInput, execute_node_change, execute_prune_item, execute_retirement,
 };
 use crate::engine::graph::ResourceGraph;
-use crate::engine::plan::{
-    BranchPlanContext, Cleanup, EvaluatedPlan, PriorPolicy, PriorView, plan_with_record,
-};
+use crate::engine::plan::{BranchPlanContext, Cleanup, EvaluatedPlan, PriorView, plan_with_record};
 use crate::engine::state::{
     DeploymentRecord, JournalEntry, StackBranchBinding, StackStatePort, StackTarget,
 };
@@ -180,31 +178,24 @@ impl OwnedBranchTransition {
                         .get(addr)
                         .is_none_or(|p| p.desired == prior_desired && p.desired_digest == digest);
                 if !unchanged {
-                    prior_policies.insert(
-                        addr.clone(),
-                        PriorPolicy {
-                            desired: prior_desired,
-                            digest,
-                        },
-                    );
+                    prior_policies.insert(addr.clone(), (prior_desired, digest));
                 }
             }
         }
         let empty = BTreeMap::new();
-        let digest_eq =
-            |policies: &BTreeMap<super::ResourceAddr, PriorPolicy>| -> Result<bool, EngineError> {
-                evaluated
-                    .digest_for(
-                        original,
-                        branch_plan,
-                        graph.nodes(),
-                        Some(PriorView {
-                            stack_branch: prior_branch.as_ref(),
-                            policies,
-                        }),
-                    )
-                    .map(|d| d == *expected)
-            };
+        let digest_eq = |policies: &BTreeMap<_, _>| -> Result<bool, EngineError> {
+            evaluated
+                .digest_for(
+                    original,
+                    branch_plan,
+                    graph.nodes(),
+                    Some(PriorView {
+                        stack_branch: prior_branch.as_ref(),
+                        policies,
+                    }),
+                )
+                .map(|d| d == *expected)
+        };
         // A recovery plan computed after `PendingCreate` when the live branch already existed
         // carries verified post-create `gamja:BranchId`s while transitioning to `Owned`.
         let is_pending = matches!(self.before, Some(StackBranchBinding::PendingCreate { .. }));

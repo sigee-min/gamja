@@ -228,22 +228,40 @@ pub enum JournalEntry {
 }
 
 /// Persisted deployment record for one [`StackTarget`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", try_from = "RecordWire")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RecordWire")]
 pub struct DeploymentRecord {
     pub generation: u64,
     pub spec_digest: Digest,
     pub applied_digest: Digest,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     stack_branch: Option<StackBranchBinding>,
-    #[serde(serialize_with = "inventory_serde::serialize")]
     inventory: BTreeMap<ResourceAddr, InventoryItem>,
-    #[serde(serialize_with = "serialize_rows")]
     pending: BTreeMap<ResourceAddr, Pending>,
-    #[serde(serialize_with = "serialize_rows")]
     retiring: BTreeMap<(ResourceAddr, PhysicalId), Retirement>,
-    #[serde(skip)]
     owners: BTreeMap<PhysicalKey, ResourceAddr>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordView<'a> {
+    generation: u64,
+    spec_digest: &'a Digest,
+    applied_digest: &'a Digest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stack_branch: Option<&'a StackBranchBinding>,
+    #[serde(serialize_with = "inventory_serde::serialize")]
+    inventory: &'a BTreeMap<ResourceAddr, InventoryItem>,
+    #[serde(serialize_with = "serialize_rows")]
+    pending: &'a BTreeMap<ResourceAddr, Pending>,
+    #[serde(serialize_with = "serialize_rows")]
+    retiring: &'a BTreeMap<(ResourceAddr, PhysicalId), Retirement>,
+}
+
+impl Serialize for DeploymentRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.view_with_branch(self.stack_branch.as_ref())
+            .serialize(serializer)
+    }
 }
 
 fn serialize_rows<K, V: Serialize, S: serde::Serializer>(
@@ -347,6 +365,31 @@ impl DeploymentRecord {
             retiring,
         }
         .try_into()
+    }
+
+    pub(crate) fn view_with_branch<'a>(
+        &'a self,
+        stack_branch: Option<&'a StackBranchBinding>,
+    ) -> impl Serialize + 'a {
+        let Self {
+            generation,
+            spec_digest,
+            applied_digest,
+            stack_branch: _,
+            inventory,
+            pending,
+            retiring,
+            owners: _,
+        } = self;
+        RecordView {
+            generation: *generation,
+            spec_digest,
+            applied_digest,
+            stack_branch,
+            inventory,
+            pending,
+            retiring,
+        }
     }
 
     pub fn stack_branch(&self) -> Option<&StackBranchBinding> {

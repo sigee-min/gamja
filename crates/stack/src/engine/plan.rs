@@ -21,8 +21,9 @@ use crate::engine::types::{
 use classify::{classify, validate_unique_ownership};
 use cleanup::{cleanup_waves, validate_detach};
 use observe::{observe_initial, verify_retained_bindings};
-use serde::{Serialize, Serializer, ser};
+use serde::{Serialize, Serializer};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct EvaluatedPlan {
@@ -45,193 +46,14 @@ pub struct BranchPlanContext {
     pub members: Vec<contracts::branch_stack::MemberSpec>,
 }
 
-pub(crate) struct PriorPolicy {
-    pub(crate) desired: Value,
-    pub(crate) digest: Digest,
-}
-
 pub(crate) struct PriorView<'a> {
     pub(crate) stack_branch: Option<&'a StackBranchBinding>,
-    pub(crate) policies: &'a BTreeMap<ResourceAddr, PriorPolicy>,
-}
-
-trait FieldPatch: Sized {
-    fn field<S: ser::SerializeStruct>(
-        &mut self,
-        inner: &mut S,
-        key: &'static str,
-        value: &(impl Serialize + ?Sized),
-    ) -> Result<(), S::Error>;
-    fn finish<S: ser::SerializeStruct>(self, inner: S) -> Result<S::Ok, S::Error> {
-        inner.end()
-    }
-}
-
-struct PatchStruct<S, P>(S, P);
-
-struct Patched<'a, T, P>(&'a T, Option<P>);
-impl<T: Serialize, P: FieldPatch + Copy> Serialize for Patched<'_, T, P> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self.1 {
-            None => self.0.serialize(s),
-            Some(patch) => self.0.serialize(PatchStruct(s, patch)),
-        }
-    }
-}
-
-macro_rules! err_struct {
-    ($($f:ident($($a:ty),*)),* $(,)?) => {
-        $(fn $f(self $(, _: $a)*) -> Result<Self::Ok, Self::Error> {
-            Err(ser::Error::custom("expected struct"))
-        })*
-    };
-}
-
-macro_rules! err_compound {
-    ($($f:ident($($a:ty),*) -> $r:ident),* $(,)?) => {
-        $(fn $f(self $(, _: $a)*) -> Result<Self::$r, Self::Error> {
-            Err(ser::Error::custom("expected struct"))
-        })*
-    };
-}
-
-impl<S: Serializer, P: FieldPatch> Serializer for PatchStruct<S, P> {
-    type Ok = S::Ok;
-    type Error = S::Error;
-    type SerializeSeq = ser::Impossible<S::Ok, S::Error>;
-    type SerializeTuple = ser::Impossible<S::Ok, S::Error>;
-    type SerializeTupleStruct = ser::Impossible<S::Ok, S::Error>;
-    type SerializeTupleVariant = ser::Impossible<S::Ok, S::Error>;
-    type SerializeMap = ser::Impossible<S::Ok, S::Error>;
-    type SerializeStruct = PatchStruct<S::SerializeStruct, P>;
-    type SerializeStructVariant = ser::Impossible<S::Ok, S::Error>;
-
-    err_struct!(
-        serialize_bool(bool),
-        serialize_i8(i8),
-        serialize_i16(i16),
-        serialize_i32(i32),
-        serialize_i64(i64),
-        serialize_i128(i128),
-        serialize_u8(u8),
-        serialize_u16(u16),
-        serialize_u32(u32),
-        serialize_u64(u64),
-        serialize_u128(u128),
-        serialize_f32(f32),
-        serialize_f64(f64),
-        serialize_char(char),
-        serialize_str(&str),
-        serialize_bytes(&[u8]),
-        serialize_none(),
-        serialize_unit(),
-        serialize_unit_struct(&'static str),
-        serialize_unit_variant(&'static str, u32, &'static str),
-    );
-    fn serialize_some<T: Serialize + ?Sized>(self, _: &T) -> Result<Self::Ok, Self::Error> {
-        Err(ser::Error::custom("expected struct"))
-    }
-    fn serialize_newtype_struct<T: Serialize + ?Sized>(
-        self,
-        _: &'static str,
-        _: &T,
-    ) -> Result<Self::Ok, Self::Error> {
-        Err(ser::Error::custom("expected struct"))
-    }
-    fn serialize_newtype_variant<T: Serialize + ?Sized>(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: &T,
-    ) -> Result<Self::Ok, Self::Error> {
-        Err(ser::Error::custom("expected struct"))
-    }
-    err_compound!(
-        serialize_seq(Option<usize>) -> SerializeSeq,
-        serialize_tuple(usize) -> SerializeTuple,
-        serialize_tuple_struct(&'static str, usize) -> SerializeTupleStruct,
-        serialize_tuple_variant(&'static str, u32, &'static str, usize) -> SerializeTupleVariant,
-        serialize_map(Option<usize>) -> SerializeMap,
-        serialize_struct_variant(&'static str, u32, &'static str, usize) -> SerializeStructVariant,
-    );
-    fn serialize_struct(
-        self,
-        name: &'static str,
-        len: usize,
-    ) -> Result<Self::SerializeStruct, Self::Error> {
-        Ok(PatchStruct(self.0.serialize_struct(name, len)?, self.1))
-    }
-}
-
-impl<S: ser::SerializeStruct, P: FieldPatch> ser::SerializeStruct for PatchStruct<S, P> {
-    type Ok = S::Ok;
-    type Error = S::Error;
-
-    fn serialize_field<T: Serialize + ?Sized>(
-        &mut self,
-        key: &'static str,
-        value: &T,
-    ) -> Result<(), Self::Error> {
-        self.1.field(&mut self.0, key, value)
-    }
-
-    fn end(self) -> Result<Self::Ok, Self::Error> {
-        self.1.finish(self.0)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct StackBranchPatch<'a> {
-    stack_branch: Option<&'a StackBranchBinding>,
-    emitted: bool,
-}
-
-impl FieldPatch for StackBranchPatch<'_> {
-    fn field<S: ser::SerializeStruct>(
-        &mut self,
-        inner: &mut S,
-        key: &'static str,
-        value: &(impl Serialize + ?Sized),
-    ) -> Result<(), S::Error> {
-        if key != "stackBranch" {
-            return inner.serialize_field(key, value);
-        }
-        self.emitted = true;
-        self.stack_branch
-            .map_or(Ok(()), |sb| inner.serialize_field(key, sb))
-    }
-
-    fn finish<S: ser::SerializeStruct>(self, mut inner: S) -> Result<S::Ok, S::Error> {
-        if !self.emitted
-            && let Some(sb) = self.stack_branch
-        {
-            inner.serialize_field("stackBranch", sb)?;
-        }
-        inner.end()
-    }
-}
-
-#[derive(Clone, Copy)]
-struct NodePatch<'a>(&'a PriorPolicy);
-impl FieldPatch for NodePatch<'_> {
-    fn field<S: ser::SerializeStruct>(
-        &mut self,
-        inner: &mut S,
-        key: &'static str,
-        value: &(impl Serialize + ?Sized),
-    ) -> Result<(), S::Error> {
-        match key {
-            "desired" => inner.serialize_field(key, &self.0.desired),
-            "desiredDigest" => inner.serialize_field(key, &self.0.digest),
-            _ => inner.serialize_field(key, value),
-        }
-    }
+    pub(crate) policies: &'a BTreeMap<ResourceAddr, (Value, Digest)>,
 }
 
 struct PriorPrepared<'a> {
     prepared: &'a BTreeMap<ResourceAddr, super::ResourceNode>,
-    policies: Option<&'a BTreeMap<ResourceAddr, PriorPolicy>>,
+    policies: Option<&'a BTreeMap<ResourceAddr, (Value, Digest)>>,
 }
 
 impl PriorPrepared<'_> {
@@ -242,94 +64,54 @@ impl PriorPrepared<'_> {
 
 impl Serialize for PriorPrepared<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let Some(policies) = self.policies else {
-            return s.collect_seq(self.prepared.values());
-        };
-        s.collect_seq(
-            self.prepared
-                .iter()
-                .map(|(addr, node)| Patched(node, policies.get(addr).map(NodePatch))),
-        )
-    }
-}
-
-#[derive(Clone, Copy)]
-struct AfterPatch<'a>(&'a Value);
-impl FieldPatch for AfterPatch<'_> {
-    fn field<S: ser::SerializeStruct>(
-        &mut self,
-        inner: &mut S,
-        key: &'static str,
-        value: &(impl Serialize + ?Sized),
-    ) -> Result<(), S::Error> {
-        match key {
-            "after" => inner.serialize_field(key, self.0),
-            _ => inner.serialize_field(key, value),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ChangePatch<'a> {
-    fields: &'a [FieldChange],
-    logical: &'a str,
-    live: &'a Value,
-    prior: &'a Value,
-}
-
-impl Serialize for ChangePatch<'_> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(self.fields.iter().map(|field| {
-            let after = (field.path.strip_prefix("/iam/policies/") == Some(self.logical)
-                && field.after == *self.live)
-                .then_some(AfterPatch(self.prior));
-            Patched(field, after)
+        s.collect_seq(self.prepared.iter().map(|(addr, node)| {
+            let Some((desired, digest)) = self.policies.and_then(|m| m.get(addr)) else {
+                return Cow::Borrowed(node);
+            };
+            let mut patched = node.clone();
+            patched.desired.clone_from(desired);
+            patched.desired_digest.clone_from(digest);
+            Cow::Owned(patched)
         }))
-    }
-}
-
-impl FieldPatch for ChangePatch<'_> {
-    fn field<S: ser::SerializeStruct>(
-        &mut self,
-        inner: &mut S,
-        key: &'static str,
-        value: &(impl Serialize + ?Sized),
-    ) -> Result<(), S::Error> {
-        match key {
-            "fields" => inner.serialize_field(key, self),
-            _ => inner.serialize_field(key, value),
-        }
     }
 }
 
 struct PriorChanges<'a> {
     changes: &'a [Change],
     nodes: &'a BTreeMap<ResourceAddr, super::ResourceNode>,
-    policies: Option<&'a BTreeMap<ResourceAddr, PriorPolicy>>,
+    policies: Option<&'a BTreeMap<ResourceAddr, (Value, Digest)>>,
 }
 
 impl Serialize for PriorChanges<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let Some(policies) = self.policies else {
-            return self.changes.serialize(s);
-        };
         s.collect_seq(self.changes.iter().map(|ch| {
-            let patch = policies.get(&ch.addr).and_then(|p| {
-                Some(ChangePatch {
-                    fields: &ch.fields,
-                    logical: ch.addr.logical.as_str(),
-                    live: &self.nodes.get(&ch.addr)?.desired,
-                    prior: &p.desired,
-                })
-            });
-            Patched(ch, patch)
+            let Some((desired, _)) = self.policies.and_then(|m| m.get(&ch.addr)) else {
+                return Cow::Borrowed(ch);
+            };
+            let Some(live) = self.nodes.get(&ch.addr).map(|n| &n.desired) else {
+                return Cow::Borrowed(ch);
+            };
+            let hit = |f: &FieldChange| {
+                f.path.strip_prefix("/iam/policies/") == Some(ch.addr.logical.as_str())
+                    && f.after == *live
+            };
+            if !ch.fields.iter().any(hit) {
+                return Cow::Borrowed(ch);
+            }
+            let mut fields = ch.fields.to_vec();
+            for f in fields.iter_mut().filter(|f| hit(f)) {
+                f.after.clone_from(desired);
+            }
+            let mut patched = ch.clone();
+            patched.fields = std::sync::Arc::new(fields);
+            Cow::Owned(patched)
         }))
     }
 }
 
 struct BranchNodes<'a> {
     nodes: &'a BTreeMap<ResourceAddr, super::ResourceNode>,
-    policies: Option<&'a BTreeMap<ResourceAddr, PriorPolicy>>,
+    policies: Option<&'a BTreeMap<ResourceAddr, (Value, Digest)>>,
 }
 
 impl Serialize for BranchNodes<'_> {
@@ -338,7 +120,7 @@ impl Serialize for BranchNodes<'_> {
             let digest = self
                 .policies
                 .and_then(|p| p.get(addr))
-                .map_or(&node.desired_digest, |p| &p.digest);
+                .map_or(&node.desired_digest, |(_, d)| d);
             (addr, digest)
         }))
     }
@@ -363,9 +145,9 @@ fn ser_cleanup_waves<S: Serializer>(waves: &[Vec<Cleanup>], s: S) -> Result<S::O
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PlanDigestInput<'a> {
-    original: Patched<'a, DeploymentRecord, StackBranchPatch<'a>>,
-    recovered: Patched<'a, DeploymentRecord, StackBranchPatch<'a>>,
+struct PlanDigestInput<'a, R: Serialize> {
+    original: R,
+    recovered: R,
     #[serde(skip_serializing_if = "PriorPrepared::is_empty")]
     prepared: PriorPrepared<'a>,
     #[serde(serialize_with = "ser_entries")]
@@ -392,14 +174,17 @@ impl EvaluatedPlan {
         nodes: &BTreeMap<ResourceAddr, super::ResourceNode>,
         prior: Option<PriorView<'_>>,
     ) -> Result<Digest, EngineError> {
-        let sb = prior.as_ref().map(|p| StackBranchPatch {
-            stack_branch: p.stack_branch,
-            emitted: false,
-        });
-        let policies = prior.map(|p| p.policies).filter(|p| !p.is_empty());
+        let (orig_sb, rec_sb, policies) = match prior {
+            Some(p) => (
+                p.stack_branch,
+                p.stack_branch,
+                Some(p.policies).filter(|m| !m.is_empty()),
+            ),
+            None => (original.stack_branch(), self.record.stack_branch(), None),
+        };
         canonical_json_digest(&PlanDigestInput {
-            original: Patched(original, sb),
-            recovered: Patched(&self.record, sb),
+            original: original.view_with_branch(orig_sb),
+            recovered: self.record.view_with_branch(rec_sb),
             prepared: PriorPrepared {
                 prepared: &self.prepared,
                 policies,
