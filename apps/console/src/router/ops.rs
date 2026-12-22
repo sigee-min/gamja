@@ -1,10 +1,13 @@
 use super::{
     AdminRouterState,
-    codec::{parse_json, parse_query, run_blocking, run_ops, to_val, validate_segment_id},
+    codec::{parse_json, parse_query, run_blocking, run_controller, to_val, validate_segment_id},
 };
-use crate::table_view::{
-    HybridSearchReq, MultiVecSearchReq, collect_platform_tables, execute_hybrid_search,
-    execute_multivec_search, inspect_platform_table,
+use crate::{
+    ops_proxy::ErasureSummaryReply,
+    table_view::{
+        HybridSearchReq, MultiVecSearchReq, collect_platform_tables, execute_hybrid_search,
+        execute_multivec_search, inspect_platform_table,
+    },
 };
 use contracts::ops::{
     ExternalAuthUpsertReq, IlmPolicy, OidcDiscoveryTestReq, RollupWindow, SnapshotSchedule,
@@ -62,26 +65,28 @@ impl AdminRouterState {
                     Some("1h") => RollupWindow::OneHour,
                     _ => RollupWindow::OneMin,
                 };
-                to_val(run_ops(&self.ops, move |ops| ops.telemetry(window)).await?)
+                to_val(run_controller(&self.ops, move |c| c.cluster_telemetry(window)).await?)
             }
-            Doctor => to_val(run_ops(&self.ops, |ops| ops.doctor()).await?),
-            Preflight => to_val(run_ops(&self.ops, |ops| ops.preflight()).await?),
+            Doctor => to_val(run_controller(&self.ops, |c| c.doctor_report()).await?),
+            Preflight => to_val(run_controller(&self.ops, |c| c.preflight_report()).await?),
             QuotasList => {
-                let list = run_ops(&self.ops, |ops| ops.list_quotas()).await?;
+                let list = run_controller(&self.ops, |c| c.list_tenant_quotas()).await?;
                 Ok(serde_json::json!({ "quotas": list }))
             }
             QuotasUpsert => {
                 let q: TenantQuota = parse_json(body)?;
-                to_val(run_ops(&self.ops, move |ops| ops.upsert_quota(q)).await?)
+                q.validate()?;
+                to_val(run_controller(&self.ops, move |c| c.upsert_tenant_quota(&q)).await?)
             }
             IlmList => {
-                let list = run_ops(&self.ops, |ops| ops.list_ilm()).await?;
-                let profiles = run_ops(&self.ops, |ops| ops.list_storage_profiles())
-                    .await
-                    .unwrap_or_default();
-                let bindings = run_ops(&self.ops, |ops| ops.list_bucket_profile_bindings())
-                    .await
-                    .unwrap_or_default();
+                let (list, profiles, bindings) = run_controller(&self.ops, |c| {
+                    Ok((
+                        c.list_ilm_policies()?,
+                        c.list_storage_profiles().unwrap_or_default(),
+                        c.list_bucket_profile_bindings().unwrap_or_default(),
+                    ))
+                })
+                .await?;
                 let rf1_profiles: Vec<serde_json::Value> = profiles
                     .iter()
                     .filter(|p| p.is_explicit_cold_rf1())
@@ -102,17 +107,22 @@ impl AdminRouterState {
             }
             IlmUpsert => {
                 let p: IlmPolicy = parse_json(body)?;
-                to_val(run_ops(&self.ops, move |ops| ops.upsert_ilm(p)).await?)
+                p.validate()?;
+                to_val(run_controller(&self.ops, move |c| c.upsert_ilm_policy(&p)).await?)
             }
             BackupSchedulesList => {
-                let list = run_ops(&self.ops, |ops| ops.list_backup_schedules()).await?;
+                let list = run_controller(&self.ops, |c| c.list_snapshot_schedules()).await?;
                 Ok(serde_json::json!({ "schedules": list }))
             }
             BackupSchedulesUpsert => {
                 let s: SnapshotSchedule = parse_json(body)?;
-                to_val(run_ops(&self.ops, move |ops| ops.upsert_backup_schedule(s)).await?)
+                s.validate()?;
+                to_val(run_controller(&self.ops, move |c| c.upsert_snapshot_schedule(&s)).await?)
             }
-            Erasure => to_val(run_ops(&self.ops, |ops| ops.erasure_summary()).await?),
+            Erasure => {
+                let status = run_controller(&self.ops, |c| c.get_erasure_status()).await?;
+                to_val(ErasureSummaryReply::from(status))
+            }
             PlatformTablesList => {
                 let provider = Arc::clone(self.ops.provider());
                 let tables = run_blocking(move || {

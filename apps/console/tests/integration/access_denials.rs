@@ -166,6 +166,39 @@ async fn denied_download_replays_as_allow_after_admin_grant() -> Result<()> {
         ),
         (501, Some("AutoIndexUnsupportedTopology"))
     );
+    let ilm = admin.get_j("/console/api/ops/ilm").await;
+    assert_eq!(ilm["policies"][0]["policy_id"], "ilm-a");
+    assert_eq!(ilm["storage_profiles"][0]["profile_id"], "cold-rf1");
+    assert_eq!(ilm["bucket_bindings"][0]["bucket_name"], "bucket-a");
+    assert_eq!(
+        ilm["rf1_warnings"][0],
+        json!({"profile_id": "cold-rf1", "revision": 1, "warning": contracts::ops::COLD_RF1_RISK_STATEMENT})
+    );
+    let q = admin.get_j("/console/api/ops/quotas").await;
+    assert_eq!(q["quotas"][0]["tenant_id"], "bucket-a");
+    assert_eq!(reader.get("/console/api/ops/ilm").await.status, 401);
+    for (p, b) in [
+        (
+            "/console/api/ops/quotas",
+            r#"{"tenant_id":"","soft_bytes":0,"hard_bytes":0,"max_iops":0,"max_bandwidth_bps":0,"warn_at_pct":80}"#,
+        ),
+        (
+            "/console/api/ops/ilm",
+            r#"{"policy_id":"","dataset":"b","rules":[],"updated_at_ms":0}"#,
+        ),
+        (
+            "/console/api/ops/backups/schedules",
+            r#"{"schedule_id":"","dataset":"b","interval_secs":0,"keep_last":1,"max_age_secs":60,"enabled":true}"#,
+        ),
+    ] {
+        let r = admin.post(p, b).await;
+        assert_eq!(
+            (r.status.as_u16(), r.text().unwrap()),
+            (400, "request denied"),
+            "{p}"
+        );
+        assert_eq!(reader.post(p, b).await.status, 401, "{p}");
+    }
     st.abort();
     idp.shutdown().await;
     h.shutdown().await
