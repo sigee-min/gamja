@@ -4,7 +4,7 @@ use crate::text;
 use model::{Error, Result};
 use serde::Serialize;
 use serde_json::Value;
-use std::{collections::BTreeSet, ffi::OsString, fmt::Write as _, path::PathBuf};
+use std::{borrow::Cow, collections::BTreeSet, ffi::OsString, fmt::Write as _, path::PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -337,162 +337,154 @@ fn needs_yaml_quotes(s: &str) -> bool {
         || s.chars().any(char::is_control)
 }
 
-pub fn render_table(value: &Value) -> String {
-    match value {
-        Value::Null => "null".to_owned(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        Value::Array(items) => render_array_table(items),
-        Value::Object(map) => render_object_table(map),
+pub(crate) fn write_grid(out: &mut String, headers: &[&str], cells: &[Cow<'_, str>]) {
+    let cols = headers.len();
+    let mut widths: Vec<_> = headers.iter().map(|h| h.chars().count()).collect();
+    for row in cells.chunks_exact(cols) {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.chars().count());
+        }
+    }
+    let last = cols.saturating_sub(1);
+    let est = widths.iter().sum::<usize>() + last * 2 + 1;
+    out.reserve(est.saturating_mul(cells.len() / cols.max(1) + 2));
+    write_grid_line(out, &widths, headers.iter().copied());
+    out.push('\n');
+    for (i, &w) in widths.iter().enumerate() {
+        out.push_str(if i > 0 { "  " } else { "" });
+        out.extend(std::iter::repeat_n('-', w.max(1)));
+    }
+    for row in cells.chunks_exact(cols) {
+        out.push('\n');
+        write_grid_line(out, &widths, row.iter().map(Cow::as_ref));
     }
 }
 
-fn render_array_table(items: &[Value]) -> String {
-    if items.is_empty() {
-        return "(none)".to_owned();
+fn write_grid_line<'a>(out: &mut String, widths: &[usize], cells: impl Iterator<Item = &'a str>) {
+    let last = widths.len().saturating_sub(1);
+    for (i, (&w, cell)) in widths.iter().zip(cells).enumerate() {
+        out.push_str(if i > 0 { "  " } else { "" });
+        out.push_str(cell);
+        if i != last {
+            out.extend(std::iter::repeat_n(
+                ' ',
+                w.saturating_sub(cell.chars().count()),
+            ));
+        }
     }
-    if items.iter().all(Value::is_object) {
-        let mut headers = Vec::new();
-        let mut seen = BTreeSet::new();
-        for item in items {
-            if let Some(obj) = item.as_object() {
-                for key in obj.keys() {
-                    if seen.insert(key.clone()) {
-                        headers.push(key.clone());
-                    }
-                }
+}
+
+pub(crate) fn write_section_title(out: &mut String, title: &str) {
+    let sep = if out.is_empty() { "" } else { "\n\n" };
+    let _ = writeln!(out, "{sep}[{title}]");
+}
+
+pub fn render_table(value: &Value) -> String {
+    let mut out = String::new();
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Array(items) => write_array_table(&mut out, items),
+        Value::Object(map) => write_object_table(&mut out, map),
+        _ => return cell_text(value).into_owned(),
+    }
+    out
+}
+
+fn write_array_table(out: &mut String, items: &[Value]) {
+    if items.is_empty() {
+        return out.push_str("(none)");
+    }
+    if !items.iter().all(Value::is_object) {
+        let start = out.len();
+        for (i, item) in items.iter().enumerate() {
+            let _ = write!(
+                out,
+                "{}- {}",
+                if i > 0 { "\n" } else { "" },
+                cell_text(item)
+            );
+        }
+        return out.truncate(start + out[start..].trim_end().len());
+    }
+    let (mut headers, mut seen) = (Vec::new(), BTreeSet::new());
+    for obj in items.iter().filter_map(Value::as_object) {
+        for k in obj.keys() {
+            if seen.insert(k.as_str()) {
+                headers.push(k.as_str());
             }
         }
-        if headers.is_empty() {
-            return "(empty objects)".to_owned();
+    }
+    if headers.is_empty() {
+        return out.push_str("(empty objects)");
+    }
+    let mut cells = Vec::with_capacity(items.len() * headers.len());
+    for it in items {
+        for &h in &headers {
+            cells.push(it.get(h).map_or(Cow::Borrowed("-"), cell_text));
         }
-        let rows: Vec<Vec<String>> = items
-            .iter()
-            .map(|item| {
-                headers
-                    .iter()
-                    .map(|h| {
-                        item.get(h)
-                            .map(format_cell)
-                            .unwrap_or_else(|| "-".to_owned())
-                    })
-                    .collect()
-            })
-            .collect();
-        return format_aligned_grid(&headers, &rows);
     }
-
-    let mut out = String::new();
-    for item in items {
-        let _ = writeln!(out, "- {}", format_cell(item));
-    }
-    out.trim_end().to_owned()
+    write_grid(out, &headers, &cells);
 }
 
-fn render_object_table(map: &serde_json::Map<String, Value>) -> String {
+fn write_object_table(out: &mut String, map: &serde_json::Map<String, Value>) {
     if map.is_empty() {
-        return "(empty)".to_owned();
+        return out.push_str("(empty)");
     }
-    let mut scalar_rows = Vec::new();
+    let is_sec =
+        |v: &Value| matches!(v, Value::Array(a) if !a.is_empty() && a.iter().all(Value::is_object));
+    let mut scalars = Vec::new();
     let mut sections = Vec::new();
     for (k, v) in map {
-        match v {
-            Value::Array(arr) if !arr.is_empty() && arr.iter().all(Value::is_object) => {
-                sections.push((k.clone(), render_array_table(arr)));
-            }
-            Value::Array(arr) if arr.is_empty() => {
-                scalar_rows.push(vec![k.clone(), "(none)".to_owned()]);
-            }
+        if let Value::Array(a) = v
+            && is_sec(v)
+        {
+            sections.push((k.as_str(), a.as_slice()));
+            continue;
+        }
+        let val = match v {
+            Value::Array(a) if a.is_empty() => Cow::Borrowed("(none)"),
             Value::Object(sub) if !sub.is_empty() && sub.len() <= 8 => {
-                let mut sub_parts = Vec::new();
-                for (sk, sv) in sub {
-                    sub_parts.push(format!("{sk}={}", format_cell(sv)));
+                let mut s = String::new();
+                for (i, (sk, sv)) in sub.iter().enumerate() {
+                    let _ = write!(s, "{}{sk}={}", if i > 0 { ", " } else { "" }, cell_text(sv));
                 }
-                scalar_rows.push(vec![k.clone(), sub_parts.join(", ")]);
+                Cow::Owned(s)
             }
-            _ => {
-                scalar_rows.push(vec![k.clone(), format_cell(v)]);
-            }
-        }
+            _ => cell_text(v),
+        };
+        scalars.push(Cow::Borrowed(k.as_str()));
+        scalars.push(val);
     }
-
-    let mut out = String::new();
-    if !scalar_rows.is_empty() {
-        out.push_str(&format_aligned_grid(
-            &["FIELD".to_owned(), "VALUE".to_owned()],
-            &scalar_rows,
-        ));
+    if !scalars.is_empty() {
+        write_grid(out, &["FIELD", "VALUE"], &scalars);
     }
-    for (title, table) in sections {
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        let _ = writeln!(out, "[{title}]");
-        out.push_str(&table);
-    }
-    out
-}
-
-pub fn format_aligned_grid(headers: &[String], rows: &[Vec<String>]) -> String {
-    let cols = headers.len();
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
-    for row in rows {
-        for (idx, cell) in row.iter().enumerate().take(cols) {
-            widths[idx] = widths[idx].max(cell.chars().count());
-        }
-    }
-    let mut out = String::new();
-    write_grid_row(&mut out, headers, &widths);
-    out.push('\n');
-    let sep: Vec<String> = widths.iter().map(|&w| "-".repeat(w.max(1))).collect();
-    write_grid_row(&mut out, &sep, &widths);
-    for row in rows {
-        out.push('\n');
-        write_grid_row(&mut out, row, &widths);
-    }
-    out
-}
-
-fn write_grid_row(out: &mut String, cells: &[String], widths: &[usize]) {
-    for (idx, width) in widths.iter().enumerate() {
-        if idx > 0 {
-            out.push_str("  ");
-        }
-        let cell = cells.get(idx).map(String::as_str).unwrap_or("");
-        if idx + 1 == widths.len() {
-            out.push_str(cell);
-        } else {
-            let len = cell.chars().count();
-            out.push_str(cell);
-            for _ in len..*width {
-                out.push(' ');
-            }
-        }
+    for (k, a) in sections {
+        write_section_title(out, k);
+        write_array_table(out, a);
     }
 }
 
-fn format_cell(val: &Value) -> String {
+fn cell_text(val: &Value) -> Cow<'_, str> {
     match val {
-        Value::Null => "-".to_owned(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        Value::Array(arr) => {
-            if arr.is_empty() {
-                "[]".to_owned()
-            } else if arr.len() <= 4 && arr.iter().all(|v| !v.is_object() && !v.is_array()) {
-                arr.iter().map(format_cell).collect::<Vec<_>>().join(",")
-            } else {
-                format!("[{} items]", arr.len())
+        Value::Null => Cow::Borrowed("-"),
+        Value::Bool(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
+        Value::Number(n) => Cow::Owned(n.to_string()),
+        Value::String(s) => Cow::Borrowed(s),
+        Value::Array(a) if a.is_empty() => Cow::Borrowed("[]"),
+        Value::Array(a) if a.len() <= 4 && a.iter().all(|v| !v.is_object() && !v.is_array()) => {
+            let mut s = String::new();
+            for (i, v) in a.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push_str(&cell_text(v));
             }
+            Cow::Owned(s)
         }
-        Value::Object(map) => {
-            if map.is_empty() {
-                "{}".to_owned()
-            } else {
-                serde_json::to_string(val).unwrap_or_else(|_| "{...}".to_owned())
-            }
+        Value::Array(a) => Cow::Owned(format!("[{} items]", a.len())),
+        Value::Object(m) if m.is_empty() => Cow::Borrowed("{}"),
+        Value::Object(_) => {
+            Cow::Owned(serde_json::to_string(val).unwrap_or_else(|_| "{...}".to_owned()))
         }
     }
 }

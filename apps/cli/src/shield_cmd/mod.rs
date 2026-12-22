@@ -6,14 +6,14 @@ mod parse;
 
 use crate::{
     extract_subcommand,
-    output::{OutputFormat, format_aligned_grid},
+    output::{OutputFormat, write_grid, write_section_title},
     remote::ConnectionFlags,
 };
 use contracts::security_shield::{ShieldPolicy, ShieldPolicyUpdate, ShieldStatusReply};
 use model::{Error, Result};
 use parse::{ShieldCommand, apply_policy_edits, parse_command};
 use serde_json::json;
-use std::ffi::OsString;
+use std::{borrow::Cow, ffi::OsString};
 
 pub const SHIELD_USAGE: &str = "Usage:
   gamja shield status [--json]
@@ -62,112 +62,97 @@ pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> R
     }
 }
 
-fn kv_grid(rows: &[Vec<String>]) -> String {
-    format_aligned_grid(&["FIELD".to_owned(), "VALUE".to_owned()], rows)
-}
-
-fn append_section(out: &mut String, title: &str, headers: &[&str], rows: Vec<Vec<String>>) {
-    if rows.is_empty() {
-        return;
-    }
-    let hdrs: Vec<String> = headers.iter().map(|&h| h.to_owned()).collect();
-    out.push_str(title);
-    out.push_str(&format_aligned_grid(&hdrs, &rows));
-}
-
-fn policy_table_rows(p: &ShieldPolicy) -> Vec<Vec<String>> {
+fn policy_fields(p: &ShieldPolicy) -> [[Cow<'_, str>; 2]; 10] {
+    let b = |v: bool| Cow::Borrowed(if v { "true" } else { "false" });
     let list = |xs: &[String]| {
         if xs.is_empty() {
-            "(none)".to_owned()
+            Cow::Borrowed("(none)")
         } else {
-            xs.join(", ")
+            Cow::Owned(xs.join(", "))
         }
     };
     [
-        ("enabled", p.enabled.to_string()),
+        ("enabled", b(p.enabled)),
         (
             "compression_ratio_floor",
-            p.compression_ratio_floor.to_string(),
+            p.compression_ratio_floor.to_string().into(),
         ),
-        ("min_burst_ops", p.min_burst_ops.to_string()),
-        ("min_burst_bytes", p.min_burst_bytes.to_string()),
-        ("window_secs", p.window_secs.to_string()),
-        ("auto_worm_freeze", p.auto_worm_freeze.to_string()),
-        (
-            "auto_quarantine_principal",
-            p.auto_quarantine_principal.to_string(),
-        ),
-        ("worm_retain_secs", p.worm_retain_secs.to_string()),
+        ("min_burst_ops", p.min_burst_ops.to_string().into()),
+        ("min_burst_bytes", p.min_burst_bytes.to_string().into()),
+        ("window_secs", p.window_secs.to_string().into()),
+        ("auto_worm_freeze", b(p.auto_worm_freeze)),
+        ("auto_quarantine_principal", b(p.auto_quarantine_principal)),
+        ("worm_retain_secs", p.worm_retain_secs.to_string().into()),
         ("exempt_principals", list(&p.exempt_principals)),
         ("exempt_buckets", list(&p.exempt_buckets)),
     ]
-    .into_iter()
-    .map(|(k, v)| vec![k.to_owned(), v])
-    .collect()
+    .map(|(k, v)| [Cow::Borrowed(k), v])
 }
 
 fn present_policy(out_fmt: OutputFormat, policy: &ShieldPolicy) -> Result<()> {
-    if out_fmt == OutputFormat::Table {
-        println!("{}", kv_grid(&policy_table_rows(policy)));
-        Ok(())
-    } else {
-        out_fmt.present(policy)
+    if out_fmt != OutputFormat::Table {
+        return out_fmt.present(policy);
     }
+    let mut out = String::new();
+    write_grid(
+        &mut out,
+        &["FIELD", "VALUE"],
+        policy_fields(policy).as_flattened(),
+    );
+    println!("{out}");
+    Ok(())
 }
 
 fn present_status(out_fmt: OutputFormat, reply: &ShieldStatusReply) -> Result<()> {
     if out_fmt != OutputFormat::Table {
         return out_fmt.present(reply);
     }
-    let mut rows = vec![vec![
-        "suspected_alerts_total".to_owned(),
-        reply.suspected_alerts_total.to_string(),
-    ]];
-    rows.extend(policy_table_rows(&reply.policy));
-    rows.push(vec![
-        "active_worm_locks".to_owned(),
-        reply.active_worm_locks.len().to_string(),
+    let (locks, qs) = (&reply.active_worm_locks, &reply.quarantined_principals);
+    let mut rows = Vec::with_capacity(13);
+    rows.push([
+        "suspected_alerts_total".into(),
+        reply.suspected_alerts_total.to_string().into(),
     ]);
-    rows.push(vec![
-        "quarantined_principals".to_owned(),
-        reply.quarantined_principals.len().to_string(),
-    ]);
-    let mut out = kv_grid(&rows);
-    append_section(
-        &mut out,
-        "\n\n[active_worm_locks]\n",
-        &["LOCK_ID", "SCOPE", "SNAPSHOT_ID", "GEN", "PRINCIPAL"],
-        reply
-            .active_worm_locks
+    rows.extend(policy_fields(&reply.policy));
+    rows.push(["active_worm_locks".into(), locks.len().to_string().into()]);
+    rows.push(["quarantined_principals".into(), qs.len().to_string().into()]);
+    let mut out = String::new();
+    write_grid(&mut out, &["FIELD", "VALUE"], rows.as_flattened());
+    if !locks.is_empty() {
+        write_section_title(&mut out, "active_worm_locks");
+        let h = ["LOCK_ID", "SCOPE", "SNAPSHOT_ID", "GEN", "PRINCIPAL"];
+        let rows: Vec<_> = locks
             .iter()
             .map(|l| {
-                vec![
-                    l.lock_id.clone(),
-                    l.target.scope.clone(),
-                    l.target.snapshot_id.clone(),
-                    l.target.base_generation.to_string(),
-                    l.target.principal_id.clone(),
+                let t = &l.target;
+                [
+                    Cow::Borrowed(l.lock_id.as_str()),
+                    t.scope.as_str().into(),
+                    t.snapshot_id.as_str().into(),
+                    t.base_generation.to_string().into(),
+                    t.principal_id.as_str().into(),
                 ]
             })
-            .collect(),
-    );
-    append_section(
-        &mut out,
-        "\n\n[quarantined_principals]\n",
-        &["PRINCIPAL", "INCIDENT", "WORM_LOCK", "REASON"],
-        reply
-            .quarantined_principals
+            .collect();
+        write_grid(&mut out, &h, rows.as_flattened());
+    }
+    if !qs.is_empty() {
+        write_section_title(&mut out, "quarantined_principals");
+        let h = ["PRINCIPAL", "INCIDENT", "WORM_LOCK", "REASON"];
+        let rows: Vec<_> = qs
             .iter()
             .map(|q| {
-                vec![
-                    q.target.principal_id.clone(),
-                    q.incident_id.clone(),
-                    q.target.worm_lock_id.as_deref().unwrap_or("-").to_owned(),
-                    q.target.reason.clone(),
+                let t = &q.target;
+                [
+                    Cow::Borrowed(t.principal_id.as_str()),
+                    q.incident_id.as_str().into(),
+                    t.worm_lock_id.as_deref().unwrap_or("-").into(),
+                    t.reason.as_str().into(),
                 ]
             })
-            .collect(),
-    );
+            .collect();
+        write_grid(&mut out, &h, rows.as_flattened());
+    }
     println!("{out}");
     Ok(())
 }

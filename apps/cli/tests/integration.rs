@@ -483,7 +483,17 @@ fn cli_dx_context_output_completions_diag_backup_ask_mtls_and_sse() {
             && cstr.contains("****4321")
     );
     assert!(cli("--output yaml context list", env).contains("current_context: lab"));
-    assert!(cli("--output table context list", env).contains("lab"));
+    let tbl = cli("--output table context list", env);
+    assert!(tbl.contains("current_context  lab\n\n[contexts]\n") && tbl.ends_with("  ****4321\n"));
+    cli(
+        &format!(
+            "context set kr --controller https://127.0.0.1:7443 --pki-dir {} --operator 한글",
+            pki_dir.display()
+        ),
+        env,
+    );
+    let tbl = cli("--output table context list", env);
+    assert!(tbl.contains("  kr    한글        -       ") && tbl.contains("  -\n"));
     for sh in ["bash", "zsh", "fish"] {
         let s = cli(&format!("completions {sh}"), env);
         assert!(s.contains("gamja") && s.contains("preflight") && !s.contains("--console"));
@@ -1131,8 +1141,15 @@ roles:
         clij(&format!("shield status {cflags} --json"), None)["suspected_alerts_total"],
         json!(2)
     );
-    assert!(cli(&format!("shield status {cflags}"), None).contains("[active_worm_locks]"));
-    take_ops(&["status", "status"]);
+    let st_tbl = cli(&format!("shield status {cflags}"), None);
+    assert!(st_tbl.starts_with("FIELD                      VALUE\n-------------------------  "));
+    assert!(st_tbl.contains("\n\n[active_worm_locks]\nLOCK_ID  SCOPE      SNAPSHOT_ID  GEN  PRINCIPAL\n-------  ---------  -----------  ---  ------------\nlock-1   bucket:ml  snap-1       4    user:mallory\n"));
+    assert!(!st_tbl.contains("[quarantined_principals]"));
+    let pol_tbl = cli(&format!("shield policy {cflags} --output table"), None);
+    assert!(pol_tbl.contains(
+        "exempt_principals          svc:backup\nexempt_buckets             cold-archive\n"
+    ));
+    take_ops(&["status", "status", "status"]);
     assert_eq!(
         clij(&format!("shield policy {cflags} --json"), None)["exempt_principals"],
         json!(["svc:backup"])
