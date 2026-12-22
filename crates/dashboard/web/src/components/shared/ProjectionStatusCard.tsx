@@ -60,7 +60,7 @@ export function ProjectionStatusCard({
           <Layers className="h-4 w-4 text-muted" />
           <span>{t('projections.title', undefined, locale)}</span>
         </CardTitle>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3 wrap-anywhere">
           <span className="flex items-center gap-2 font-code text-2xs text-muted">
             {endpoints?.nfs && <span>NFS: {endpoints.nfs}</span>}
             {endpoints?.webdav && <span>WebDAV: {endpoints.webdav}</span>}
@@ -93,7 +93,7 @@ export function ProjectionStatusCard({
           className="m-3"
         />
       )}
-      <Table>
+      <Table aria-label={subject}>
         <TableHeader>
           <TableRow>
             <TableHead>{t('projections.id', undefined, locale)}</TableHead>

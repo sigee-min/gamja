@@ -201,7 +201,7 @@ export default function DataBrowser({ locale, csrf, bucket, table }: Props) {
           resources={(picker) => <Sources csrf={csrf} bucket={null} table={null} select={() => {}} picker={picker} />}
         />
       ) : (
-        <section className="grid items-start gap-4 text-sm lg:grid-cols-[17rem_minmax(0,1fr)]">
+        <section className="grid grid-cols-1 items-start gap-4 text-sm lg:grid-cols-[17rem_minmax(0,1fr)]">
           <Sources csrf={csrf} bucket={bucket} table={table} selection={selection} select={select} />
           {selection?.source.service === 'S3' ? (
             <BucketTools key={selection.collection.container_id} csrfToken={csrf} locale={locale} selectedBucket={selection.collection.container_id}>

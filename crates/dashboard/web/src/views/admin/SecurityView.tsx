@@ -76,7 +76,7 @@ function ExternalAuthEditor({ csrfToken }: { csrfToken: string }) {
     <ResourceView resource={resource} subject={t('security.providers_title')}>
       {({ settings, issuers }) => (
         <div className="space-y-4">
-          <fieldset disabled={!ready}>
+          <fieldset className="min-w-0" disabled={!ready}>
             <SsoProvidersCard state={settings} onEdit={edit} />
           </fieldset>
           <Card>
@@ -125,7 +125,7 @@ function ExternalAuthEditor({ csrfToken }: { csrfToken: string }) {
                       </div>
                     )}
                   </div>
-                  <fieldset disabled={draft.section !== 'scim' && !editable}>
+                  <fieldset className="min-w-0" disabled={draft.section !== 'scim' && !editable}>
                     {draft.section === 'oidc' && (
                       <OidcProviderForm
                         oidc={draft.settings.oidc}

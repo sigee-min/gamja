@@ -823,7 +823,7 @@ export function RagPlayground({
         {lastRun?.response.plan && <QueryPlanBanner plan={lastRun.response.plan} />}
 
         <div className="overflow-hidden rounded-lg border border-line">
-          <Table>
+          <Table aria-label={t('rag_playground.title', undefined, locale)}>
             <TableHeader>
               <TableRow>
                 <TableHead>#</TableHead>

@@ -133,7 +133,7 @@ export function OidcProviderForm({
           }
         >
           {discoveryResult.ok ? (
-            <div className="space-y-0.5 font-code">
+            <div className="space-y-0.5 break-all font-code">
               <div>{t('security.discovery_issuer', { value: discoveryResult.issuer ?? '' })}</div>
               <div>{t('security.discovery_jwks', { value: discoveryResult.jwks_uri || '-' })}</div>
             </div>

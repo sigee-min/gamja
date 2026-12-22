@@ -61,7 +61,7 @@ export function AutoRagPolicyTable({
           className="m-3"
         />
       )}
-      <Table>
+      <Table aria-label={subject}>
         <TableHeader>
           <TableRow>
             <TableHead>{t('autorag.policy_id', undefined, locale)}</TableHead>
