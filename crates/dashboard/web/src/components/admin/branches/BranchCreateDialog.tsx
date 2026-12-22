@@ -81,7 +81,7 @@ export function BranchCreateDialog({
                 value={branchId}
                 onChange={(e) => setBranchId(e.target.value)}
                 placeholder="exp/rag-v2"
-                className="font-code text-xs"
+                className="font-code text-sm"
               />
             )}
           </FormField>
@@ -110,7 +110,7 @@ export function BranchCreateDialog({
                   value={scopeTarget}
                   onChange={(e) => setScopeTarget(e.target.value)}
                   placeholder="docs_rag"
-                  className="font-code text-xs"
+                  className="font-code text-sm"
                 />
               )}
             </FormField>
@@ -145,10 +145,10 @@ export function BranchCreateDialog({
                     onChange={(e) => setAsOfRaw(e.target.value)}
                     placeholder={t('branches.as_of_placeholder')}
                     aria-invalid={asOfError !== null}
-                    className="font-code text-xs tabular-nums"
+                    className="font-code text-sm tabular-nums"
                   />
                   {asOfError && (
-                    <p role="alert" className="text-xs text-danger-strong">
+                    <p role="alert" className="text-sm text-bad">
                       {asOfError}
                     </p>
                   )}

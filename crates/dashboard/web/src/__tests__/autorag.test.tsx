@@ -342,6 +342,7 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
 
     wrap(
       <DataView
+        page="data/autorag"
         snapshot={FULL_CLUSTER_SNAPSHOT}
         telemetry={null}
         csrfToken="csrf-admin"
@@ -353,7 +354,6 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
       />,
     );
 
-    await user.click(await screen.findByRole('tab', { name: 'Auto-RAG' }));
     expect(await screen.findByText('Auto-RAG Pipelines')).toBeInTheDocument();
     expect(await screen.findByText('docs-bm25')).toBeInTheDocument();
     expect(await screen.findByText('kb-hybrid')).toBeInTheDocument();

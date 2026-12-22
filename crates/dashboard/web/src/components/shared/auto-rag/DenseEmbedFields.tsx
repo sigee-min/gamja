@@ -16,7 +16,7 @@ export function DenseEmbedFields({
   onPatch,
 }: DenseEmbedFieldsProps) {
   return (
-    <div className="space-y-3 rounded-lg border border-line bg-canvas p-3">
+    <div className="space-y-3 rounded-lg border border-line bg-bg p-3">
       <FormField label={t('autorag.provider_id', undefined, locale)} className="space-y-1">
         {({ id }) => (
           <Input
@@ -25,7 +25,7 @@ export function DenseEmbedFields({
             value={form.providerId}
             onChange={(e) => onPatch({ providerId: e.target.value })}
             placeholder="offline"
-            className="font-code text-xs"
+            className="font-code text-sm"
           />
         )}
       </FormField>

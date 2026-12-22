@@ -22,14 +22,14 @@ export function BrowserError({ error, title }: BrowserErrorProps) {
   return (
     <div
       role="alert"
-      className="flex items-start gap-2.5 rounded-lg border border-danger-line bg-danger-bg px-3.5 py-3 text-sm text-danger-strong"
+      className="flex items-start gap-3 rounded-lg border border-bad bg-bad-soft px-4 py-3 text-sm text-bad"
     >
-      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" />
+      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-bad" />
       <div className="min-w-0 flex-1 space-y-1">
         <div className="font-medium">{heading}</div>
-        <div className="text-xs break-words">{error.message}</div>
+        <div className="text-sm break-words">{error.message}</div>
         {apiErr?.requestId && (
-          <div className="font-code text-2xs text-danger-strong">
+          <div className="font-code text-xs text-bad">
             Request ID: {apiErr.requestId}
             {(apiErr.status === 403 || apiErr.denialId) && (
               <a className="ml-2 underline" href={denialRoute(apiErr.denialId ?? apiErr.requestId)}>

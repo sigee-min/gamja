@@ -1,11 +1,4 @@
 export const data = {
-  'data.sections': ['Data sections', '데이터 섹션'],
-  'data.tab_tables': ['Tables & Vector', '테이블 & 벡터'],
-  'data.tab_query': ['Query', '쿼리'],
-  'data.tab_storage': ['S3 · CSI · Registry', 'S3 · CSI · 레지스트리'],
-  'data.tab_branches': ['Branches', '브랜치'],
-  'data.tab_projections': ['Projections', '프로젝션'],
-  'data.tab_autorag': ['Auto-RAG', 'Auto-RAG'],
   'data.s3_buckets': ['S3 Buckets', 'S3 버킷'],
   'data.tables': ['Tables', '테이블'],
   'data.csi_volumes': ['CSI Volumes', 'CSI 볼륨'],

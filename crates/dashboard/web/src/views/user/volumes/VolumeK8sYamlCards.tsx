@@ -140,11 +140,11 @@ export function VolumeK8sYamlCards({ volume }: VolumeK8sYamlCardsProps) {
         </CardHeader>
         <CardContent>
           {storageClassYaml !== null ? (
-            <pre className="overflow-x-auto rounded-lg border border-line-soft bg-canvas p-3 font-code text-2xs text-ink">
+            <pre className="overflow-x-auto rounded-lg border border-line bg-bg p-3 font-code text-xs text-ink">
               {storageClassYaml}
             </pre>
           ) : (
-            <p className="text-xs text-muted">
+            <p className="text-sm text-ink3">
               {t('volumes.no_storage_class', 'This volume explicitly has no StorageClass.')}
             </p>
           )}
@@ -169,11 +169,11 @@ export function VolumeK8sYamlCards({ volume }: VolumeK8sYamlCardsProps) {
         </CardHeader>
         <CardContent>
           {pvcYaml !== null ? (
-            <pre className="overflow-x-auto rounded-lg border border-line-soft bg-canvas p-3 font-code text-2xs text-ink">
+            <pre className="overflow-x-auto rounded-lg border border-line bg-bg p-3 font-code text-xs text-ink">
               {pvcYaml}
             </pre>
           ) : (
-            <p role="alert" className="text-xs text-danger-strong">
+            <p role="alert" className="text-sm text-bad">
               {t(
                 'volumes.pvc_capacity_unrepresentable',
                 'The reported capacity cannot be represented exactly within the supported storage quantity range. PVC YAML is unavailable.',

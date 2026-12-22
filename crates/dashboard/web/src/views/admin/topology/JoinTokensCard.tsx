@@ -55,7 +55,7 @@ export function JoinTokensCard({ tokens, onTriggerAdminOp }: JoinTokensCardProps
                   <TableCell className="tabular-nums">
                     {number(tok.used_count)} / {number(tok.max_uses)}
                   </TableCell>
-                  <TableCell className="tabular-nums text-xs">
+                  <TableCell className="tabular-nums text-sm">
                     {utcTimestamp(tok.expires_at_ms)}
                   </TableCell>
                   <TableCell>
@@ -64,7 +64,7 @@ export function JoinTokensCard({ tokens, onTriggerAdminOp }: JoinTokensCardProps
                   <TableCell className="text-right">
                     <Button
                       size="sm"
-                      variant="outline"
+                      variant="secondary"
                       disabled={tok.revoked}
                       onClick={() =>
                         onTriggerAdminOp({

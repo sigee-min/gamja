@@ -72,7 +72,7 @@ export function AutoRagPolicySheet(props: AutoRagPolicySheetProps) {
   const inputField = (labelKey: string, value: string, onChange: (v: string) => void, placeholder: string, extra?: Partial<React.ComponentProps<typeof Input>>) => (
     <FormField label={t(labelKey, undefined, locale)} className="space-y-1">
       {({ id }) => (
-        <Input id={id} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} className="font-code text-xs" {...extra} />
+        <Input id={id} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} className="font-code text-sm" {...extra} />
       )}
     </FormField>
   );
@@ -89,7 +89,7 @@ export function AutoRagPolicySheet(props: AutoRagPolicySheetProps) {
           </SheetDescription>
         </SheetHeader>
         <form onSubmit={(e) => { if (!guard.canSubmit) { e.preventDefault(); return; } onSubmit(e); }} className="flex flex-1 flex-col overflow-hidden">
-          <SheetBody className="space-y-3.5">
+          <SheetBody className="space-y-4">
             {obsoleteEditReason && (
               <AutoRagObsoleteEditNotice policyId={form.policyId} reason={obsoleteEditReason} locale={locale} onSwitchToCreate={onSwitchToCreate} />
             )}
@@ -116,9 +116,9 @@ export function AutoRagPolicySheet(props: AutoRagPolicySheetProps) {
                     placeholder="docs-bm25"
                     aria-invalid={showCollision}
                     aria-describedby={showCollision ? `${id}-collision` : isUpdate ? `${id}-locked` : undefined}
-                    className={isUpdate ? 'bg-canvas font-code text-xs text-muted' : 'font-code text-xs'}
+                    className={isUpdate ? 'bg-bg font-code text-sm text-ink3' : 'font-code text-sm'}
                   />
-                  {isUpdate && <p id={`${id}-locked`} className="text-xs text-muted">{t('autorag.policy_id_locked', undefined, locale)}</p>}
+                  {isUpdate && <p id={`${id}-locked`} className="text-sm text-ink3">{t('autorag.policy_id_locked', undefined, locale)}</p>}
                   {showCollision && (
                     <AutoRagCollisionNotice
                       id={`${id}-collision`}
@@ -147,13 +147,13 @@ export function AutoRagPolicySheet(props: AutoRagPolicySheetProps) {
                       placeholder="docs/"
                       aria-invalid={prefixHasControlChars}
                       aria-describedby={prefixHasControlChars ? `${id}-hint ${id}-error` : `${id}-hint`}
-                      className="flex h-8 w-full resize-none rounded-lg border border-line bg-surface px-3 py-1.5 font-code text-xs text-ink placeholder:text-subtle focus:border-ink focus:outline-none"
+                      className="flex h-8 w-full resize-none rounded-lg border border-control bg-card px-3 py-2 font-code text-sm text-ink placeholder:text-ink3"
                     />
-                    <p id={`${id}-hint`} className="text-xs text-muted">
+                    <p id={`${id}-hint`} className="text-sm text-ink3">
                       {t('autorag.prefix_hint', 'Spaces are literal. Leave empty for the whole bucket.', locale)}
                     </p>
                     {prefixHasControlChars && (
-                      <p id={`${id}-error`} role="alert" className="text-xs text-danger-strong">
+                      <p id={`${id}-error`} role="alert" className="text-sm text-bad">
                         {t('autorag.prefix_control_chars', 'Prefix must not contain control characters (including tabs or line breaks).', locale)}
                       </p>
                     )}
@@ -178,8 +178,8 @@ export function AutoRagPolicySheet(props: AutoRagPolicySheetProps) {
             </FormField>
 
             <div className="grid grid-cols-2 gap-3">
-              {inputField('autorag.chunk_tokens', form.chunkTokens, (chunkTokens) => onPatch({ chunkTokens }), '', { type: 'number', min: 16, max: 4096, className: 'font-code text-xs tabular-nums' })}
-              {inputField('autorag.overlap', form.chunkOverlap, (chunkOverlap) => onPatch({ chunkOverlap }), '', { type: 'number', min: 0, max: 4095, className: 'font-code text-xs tabular-nums' })}
+              {inputField('autorag.chunk_tokens', form.chunkTokens, (chunkTokens) => onPatch({ chunkTokens }), '', { type: 'number', min: 16, max: 4096, className: 'font-code text-sm tabular-nums' })}
+              {inputField('autorag.overlap', form.chunkOverlap, (chunkOverlap) => onPatch({ chunkOverlap }), '', { type: 'number', min: 0, max: 4095, className: 'font-code text-sm tabular-nums' })}
             </div>
 
             {modeUsesDenseEmbed(form.ragMode) && <DenseEmbedFields form={form} locale={locale} onPatch={onPatch} />}

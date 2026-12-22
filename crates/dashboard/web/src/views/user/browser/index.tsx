@@ -11,7 +11,7 @@ import { Grid } from './Grid';
 import { StackWorkspace, type Picker } from './StackWorkspace';
 import { collections, containers, services, type Collection, type Container, type Selection, type Source } from './source';
 
-type Props = { locale: Locale; csrf: string; bucket: string | null; table: string | null };
+type Props = { locale: Locale; csrf: string; bucket: string | null; table: string | null; stacks: boolean };
 type TreeProps = {
   picker?: Picker;
   current?: Selection;
@@ -21,11 +21,11 @@ type TreeProps = {
   select: (s: Selection) => void;
 };
 
-const node = 'flex items-center gap-1 text-left w-full rounded px-2 py-1.5 hover:bg-soft break-all aria-current:bg-soft aria-current:font-semibold';
+const node = 'flex items-center gap-1 text-left w-full rounded-md px-2 py-2 hover:bg-sunk break-all aria-current:bg-sunk aria-current:font-semibold';
 const label = (c: Collection) => (c.namespace ? `${c.namespace}.${c.name}` : c.name);
 const Disclosure = ({ open }: { open: boolean }) => {
   const Icon = open ? ChevronDown : ChevronRight;
-  return <Icon aria-hidden className="h-3.5 w-3.5 shrink-0 text-muted" />;
+  return <Icon aria-hidden className="h-3.5 w-3.5 shrink-0 text-ink3" />;
 };
 
 // Keep list calls bounded when search expands many containers.
@@ -106,21 +106,21 @@ function ServiceTree(props: TreeProps) {
             ?.filter((c) => !picker || !search || c.name.toLowerCase().includes(search))
             .map((c) =>
               source.service === 'RDB' && c.kind === 'cluster' ? (
-                <p className="pl-4 text-muted" key={c.id}>{c.name}</p>
+                <p className="pl-4 text-ink3" key={c.id}>{c.name}</p>
               ) : picker ? (
                 <label key={c.id} className={node}><input type="checkbox" {...picker(source.service, c.id)} />{c.name}</label>
               ) : (
                 <Branch load={load} key={c.id} {...props} container={c} />
               ),
             )}
-          {!list.refreshing && !list.error && !list.data?.length && <p className="pl-4 text-muted">No accessible resources</p>}
+          {!list.refreshing && !list.error && !list.data?.length && <p className="pl-4 text-ink3">No accessible resources</p>}
         </>
       )}
     </div>
   );
 }
 
-function Sources({ csrf, bucket, table, selection, select, picker }: Omit<Props, 'locale'> & {
+function Sources({ csrf, bucket, table, selection, select, picker }: Omit<Props, 'locale' | 'stacks'> & {
   selection?: Selection;
   select: (s?: Selection) => void;
   picker?: Picker;
@@ -130,7 +130,7 @@ function Sources({ csrf, bucket, table, selection, select, picker }: Omit<Props,
   const [rdbOpen, setRdbOpen] = useState(false);
   const [connection, reconnect] = useState(0);
   return (
-    <nav aria-label="Data sources" className="space-y-2 rounded-xl border border-line bg-surface p-3">
+    <nav aria-label="Data sources" className="space-y-2 rounded-lg border border-line bg-card p-3">
       <form className="flex gap-1" onSubmit={(e) => { e.preventDefault(); setSearch(String(new FormData(e.currentTarget).get('search')).trim().toLowerCase()); }}>
         <Input name="search" aria-label="Resource name" placeholder="Resource name" type="search" onChange={(e) => { if (!e.target.value) setSearch(''); }} />
         <Button size="sm" type="submit">Search</Button>
@@ -182,36 +182,30 @@ function Sources({ csrf, bucket, table, selection, select, picker }: Omit<Props,
   );
 }
 
-export default function DataBrowser({ locale, csrf, bucket, table }: Props) {
+/** The Data browser page, or the Branches page (`stacks`), which picks from the same sources. */
+export default function DataBrowser({ locale, csrf, bucket, table, stacks }: Props) {
   const [selection, select] = useState<Selection>();
-  const initialStack = new URLSearchParams(window.location.hash.split('?')[1]).get('stack') ?? undefined;
-  const [workspace, setWorkspace] = useState(!!initialStack);
   const grid = selection && <Grid key={JSON.stringify([selection.source.service, selection.collection])} selection={selection} />;
+  if (stacks) {
+    return (
+      <StackWorkspace
+        initialStack={new URLSearchParams(window.location.hash.split('?')[1]).get('stack') ?? undefined}
+        csrf={csrf}
+        locale={locale}
+        resources={(picker) => <Sources csrf={csrf} bucket={null} table={null} select={() => {}} picker={picker} />}
+      />
+    );
+  }
   return (
-    <>
-      <div className="mb-3 flex gap-2">
-        <Button aria-pressed={!workspace} variant={workspace ? 'ghost' : 'secondary'} onClick={() => setWorkspace(false)}>Data browser</Button>
-        <Button aria-pressed={workspace} variant={workspace ? 'secondary' : 'ghost'} onClick={() => setWorkspace(true)}>Branch stacks</Button>
-      </div>
-      {workspace ? (
-        <StackWorkspace
-          initialStack={initialStack}
-          csrf={csrf}
-          locale={locale}
-          resources={(picker) => <Sources csrf={csrf} bucket={null} table={null} select={() => {}} picker={picker} />}
-        />
+    <section className="grid grid-cols-1 items-start gap-4 text-sm lg:grid-cols-[17rem_minmax(0,1fr)]">
+      <Sources csrf={csrf} bucket={bucket} table={table} selection={selection} select={select} />
+      {selection?.source.service === 'S3' ? (
+        <BucketTools key={selection.collection.container_id} csrfToken={csrf} locale={locale} selectedBucket={selection.collection.container_id}>
+          {grid}
+        </BucketTools>
       ) : (
-        <section className="grid grid-cols-1 items-start gap-4 text-sm lg:grid-cols-[17rem_minmax(0,1fr)]">
-          <Sources csrf={csrf} bucket={bucket} table={table} selection={selection} select={select} />
-          {selection?.source.service === 'S3' ? (
-            <BucketTools key={selection.collection.container_id} csrfToken={csrf} locale={locale} selectedBucket={selection.collection.container_id}>
-              {grid}
-            </BucketTools>
-          ) : (
-            grid ?? <div className="rounded-xl border border-line bg-surface p-8 text-muted">Select a collection to browse its rows.</div>
-          )}
-        </section>
+        grid ?? <div className="rounded-lg border border-line bg-card p-8 text-ink3">Select a collection to browse its rows.</div>
       )}
-    </>
+    </section>
   );
 }

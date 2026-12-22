@@ -74,7 +74,7 @@ export function VectorResultsTable({
                   <TableCell className="tabular-nums">
                     {sparseRank != null ? `#${number(sparseRank)}` : '-'}
                   </TableCell>
-                  <TableCell className="max-w-xs truncate font-code text-xs text-muted">
+                  <TableCell className="max-w-xs truncate font-code text-sm text-ink3">
                     {formatItemPreview(hit.item)}
                   </TableCell>
                 </TableRow>

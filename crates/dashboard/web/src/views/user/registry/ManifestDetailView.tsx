@@ -57,15 +57,15 @@ export function ManifestDetailView({
 
   const header = (
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <div className="flex items-center gap-1.5 text-xs">
+      <div className="flex items-center gap-2 text-sm">
         <Button variant="secondary" size="sm" onClick={() => onSelectRepo(null)} icon={ArrowLeft}>
           {t('user.registry', undefined, locale)}
         </Button>
-        <span className="text-muted">/</span>
+        <span className="text-ink3">/</span>
         <Button variant="secondary" size="sm" onClick={onBackToRepo}>
           {selectedRepo}
         </Button>
-        <span className="text-muted">/</span>
+        <span className="text-ink3">/</span>
         <span className="font-code font-semibold text-ink">{selectedRef}</span>
       </div>
       <div className="flex items-center gap-2">
@@ -112,7 +112,7 @@ export function ManifestDetailView({
         {partial && (
           <div
             role="status"
-            className="rounded-lg border border-warn-line bg-warn-bg px-3 py-2 text-xs text-warn-strong"
+            className="rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn"
           >
             {t('registry.manifest_partial', undefined, locale)}
           </div>
@@ -121,23 +121,23 @@ export function ManifestDetailView({
           <CardHeader>
             <CardTitle>{subject}</CardTitle>
           </CardHeader>
-          <CardContent className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
+          <CardContent className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">
             <div>
-              <div className="text-muted">{t('registry.digest', undefined, locale)}</div>
+              <div className="text-ink3">{t('registry.digest', undefined, locale)}</div>
               <div className="mt-0.5 break-all font-code text-ink">{m.image.digest}</div>
             </div>
             <div>
-              <div className="text-muted">{t('registry.media_type', undefined, locale)}</div>
+              <div className="text-ink3">{t('registry.media_type', undefined, locale)}</div>
               <div className="mt-0.5 font-code text-ink">{m.image.media_type}</div>
             </div>
             <div>
-              <div className="text-muted">{t('registry.image_manifest_size', undefined, locale)}</div>
+              <div className="text-ink3">{t('registry.image_manifest_size', undefined, locale)}</div>
               <div className="mt-0.5 tabular-nums text-ink">
                 {m.image_bytes != null ? byteText(m.image_bytes) : '-'} / {byteText(m.image.manifest_bytes)}
               </div>
             </div>
             <div>
-              <div className="text-muted">{t('user.col_created', undefined, locale)}</div>
+              <div className="text-ink3">{t('user.col_created', undefined, locale)}</div>
               <div className="mt-0.5 tabular-nums text-ink">{m.created || '-'}</div>
             </div>
           </CardContent>
@@ -170,11 +170,11 @@ export function ManifestDetailView({
               ) : (
                 pagedLayers.rows.map((layer) => (
                   <TableRow key={layer.digest}>
-                    <TableCell className="font-code text-xs">{layer.digest}</TableCell>
-                    <TableCell className="text-xs tabular-nums">
+                    <TableCell className="font-code text-sm">{layer.digest}</TableCell>
+                    <TableCell className="text-sm tabular-nums">
                       {byteText(layer.size)}
                     </TableCell>
-                    <TableCell className="font-code text-xs text-muted">
+                    <TableCell className="font-code text-sm text-ink3">
                       {layer.media_type}
                     </TableCell>
                   </TableRow>

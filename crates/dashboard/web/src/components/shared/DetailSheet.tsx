@@ -52,9 +52,9 @@ export function DetailSheet({
       <SheetContent side="right" size="master-detail">
         <SheetHeader>
           <div className="flex items-center gap-2">
-            {target.kind === 'node' && <Cpu className="h-4 w-4 text-muted" />}
-            {target.kind === 'micro_store' && <HardDrive className="h-4 w-4 text-muted" />}
-            {target.kind === 'table' && <Layers className="h-4 w-4 text-muted" />}
+            {target.kind === 'node' && <Cpu className="h-4 w-4 text-ink3" />}
+            {target.kind === 'micro_store' && <HardDrive className="h-4 w-4 text-ink3" />}
+            {target.kind === 'table' && <Layers className="h-4 w-4 text-ink3" />}
             <SheetTitle>
               {target.kind === 'node'
                 ? target.agent.node_id

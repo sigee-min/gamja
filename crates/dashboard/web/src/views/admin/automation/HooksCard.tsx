@@ -142,10 +142,10 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
                   <TableRow key={h.id}>
                     <TableCell>
                       <div className="font-medium text-ink">{h.name}</div>
-                      <div className="font-code text-2xs text-muted">{h.id}</div>
+                      <div className="font-code text-xs text-ink3">{h.id}</div>
                     </TableCell>
-                    <TableCell className="font-code text-xs">{h.preset}</TableCell>
-                    <TableCell className="max-w-xs truncate font-code text-xs">
+                    <TableCell className="font-code text-sm">{h.preset}</TableCell>
+                    <TableCell className="max-w-xs truncate font-code text-sm">
                       {h.url}
                     </TableCell>
                     <TableCell>

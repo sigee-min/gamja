@@ -107,7 +107,7 @@ export function BranchPanel({
     <Card>
       <CardHeader className="flex-wrap">
         <CardTitle className="flex items-center gap-2">
-          <GitBranch className="h-4 w-4 text-muted" />
+          <GitBranch className="h-4 w-4 text-ink3" />
           <span>{t('branches.title')}</span>
         </CardTitle>
         <div className="flex flex-wrap items-center gap-2">

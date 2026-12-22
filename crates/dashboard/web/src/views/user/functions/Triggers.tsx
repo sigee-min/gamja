@@ -27,7 +27,7 @@ function Notifications({ api, fn, buckets }: Props) {
   );
   return (
     <>
-      <label className="flex flex-wrap items-center gap-2 text-xs">
+      <label className="flex flex-wrap items-center gap-2 text-sm">
         {t('functions.notifications')}
         <FunctionSelect
           label={t('functions.bucket')}
@@ -38,7 +38,7 @@ function Notifications({ api, fn, buckets }: Props) {
             ...buckets.items.map((value) => ({ value, label: value })),
           ]}
         />
-        <span className="text-muted">{t('functions.manage')}</span>
+        <span className="text-ink3">{t('functions.manage')}</span>
       </label>
       {buckets.error && <ErrorState error={buckets.error} subject={t('nav.buckets')} />}
       {bucket && (
@@ -94,7 +94,7 @@ export function Triggers({ api, fn, buckets }: Props) {
   return (
     <div className="space-y-3">
       <form
-        className="flex flex-wrap items-end gap-2 rounded-lg border border-line bg-soft p-3 text-xs"
+        className="flex flex-wrap items-end gap-2 rounded-lg border border-line bg-sunk p-3 text-sm"
         onSubmit={(e) => {
           e.preventDefault();
           const fields = new FormData(e.currentTarget);

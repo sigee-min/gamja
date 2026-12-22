@@ -129,9 +129,6 @@ function createHarnessPlugin(): Plugin {
       'Summarize recent scrub metrics',
     ],
   });
-  const markSvg =
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><rect width="16" height="16" rx="3" fill="#ffffff"/></svg>';
-
   const harnessEntrySource = `
 import * as React from 'react';
 import { createRoot } from 'react-dom/client';
@@ -276,7 +273,7 @@ function HarnessApp() {
         });
 
         const launcherBtn = document.querySelector('button[aria-label="Open Pilot"]');
-        const panelEl = document.querySelector('section[aria-label="AI Ops pilot"]');
+        const panelEl = document.querySelector('.' + DOCK_CLASS.panel);
 
         let panel = null;
         if (panelEl) {
@@ -350,7 +347,7 @@ function HarnessApp() {
   }, [notifications]);
 
   return (
-    <main className="min-h-screen bg-canvas p-4 text-ink">
+    <main className="min-h-screen bg-bg p-4 text-ink">
       <h1 className="text-sm font-semibold">Dock layout harness</h1>
       <PilotWidget
         key={resetEpoch}
@@ -422,12 +419,6 @@ createRoot(document.getElementById('root')).render(
           devRes.statusCode = 200;
           devRes.setHeader('content-type', 'application/json');
           devRes.end(askPayload);
-          return;
-        }
-        if (cleanUrl === '/console/assets/brand/mark-inverse.svg') {
-          devRes.statusCode = 200;
-          devRes.setHeader('content-type', 'image/svg+xml');
-          devRes.end(markSvg);
           return;
         }
         next();
@@ -1233,8 +1224,7 @@ describe('Notification dock & Pilot rendered browser layout (#1327)', () => {
       await window.__dockHarness.notify({
         tone: 'error',
         title: 'Cluster update could not complete: verify that the services are running and reachable',
-        detail: 'The service is busy or temporarily unavailable while quorum re-elects a leader. ' +
-          'Review the service health and retry after recovery completes.',
+        detail: 'The service is busy. Retry after recovery completes.',
       });
       await window.__dockHarness.notify({
         tone: 'info',
@@ -1346,7 +1336,7 @@ describe('Notification dock & Pilot rendered browser layout (#1327)', () => {
     [375, 600],
     [1280, 800],
   ])(
-    'keeps launcher trigger and notifications strictly separated and clickable at %ix%i',
+    'keeps the Pilot button and notifications strictly separated and clickable at %ix%i',
     async (vw, vh) => {
       await browser.setViewport(vw, vh);
       await browser.evaluate('window.__dockHarness.reset(false)');
@@ -1361,13 +1351,13 @@ describe('Notification dock & Pilot rendered browser layout (#1327)', () => {
 
       const snapshot = await browser.evaluate<LayoutSnapshot>('window.__dockHarness.measure()');
       expect(snapshot.panel).toBeNull();
-      expect(snapshot.dock.footprint).toBe('launcher');
+      expect(snapshot.dock.footprint).toBe('none');
       expect(snapshot.launcher).not.toBeNull();
       if (snapshot.launcher) {
         expectInsideViewport(snapshot.launcher.rect, vw, vh, `${vw}x${vh} launcher`);
         expect(snapshot.launcher.hitOk).toBe(true);
-        expectInsideViewport(snapshot.dock.rect, vw, vh, `${vw}x${vh} launcher dock`);
-        expect(snapshot.dock.rect.bottom).toBeLessThanOrEqual(snapshot.launcher.rect.top - 14);
+        expectInsideViewport(snapshot.dock.rect, vw, vh, `${vw}x${vh} dock`);
+        expect(snapshot.dock.rect.top).toBeGreaterThanOrEqual(snapshot.launcher.rect.bottom + 14);
       }
       expect(snapshot.dock.dismissAll?.hitOk).toBe(true);
       expect(snapshot.dock.cards.every((card) => card.hitOk)).toBe(true);

@@ -20,7 +20,7 @@ function selectedId() {
 export default function AccessDenialsView({ csrf }: { csrf: string }) {
   const id = useSyncExternalStore(subscribe, selectedId);
   return (
-    <section className="space-y-4 rounded-xl border border-line bg-surface p-4 text-sm text-ink">
+    <section className="space-y-4 rounded-lg border border-line bg-card p-4 text-sm text-ink">
       <form
         key={id}
         className="flex flex-wrap items-end gap-2"
@@ -139,13 +139,13 @@ function Recent() {
                 <li key={item.request_id}>
                   <a
                     href={denialRoute(item.request_id)}
-                    className="grid gap-1 break-all p-3 hover:bg-soft sm:grid-cols-2"
+                    className="grid gap-1 break-all p-3 hover:bg-sunk sm:grid-cols-2"
                   >
                     <strong>{item.action}</strong>
                     <span>{item.resource}</span>
                     <span>{item.principal_arn}</span>
                     <time>{new Date(item.at_ms).toLocaleString()}</time>
-                    <span className="font-code text-xs underline">{item.request_id}</span>
+                    <span className="font-code text-sm underline">{item.request_id}</span>
                   </a>
                 </li>
               ))}

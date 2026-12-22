@@ -42,11 +42,11 @@ export function EffectiveRbacRulesCard({ rules }: EffectiveRbacRulesCardProps) {
         <TableBody>
           {pagedRules.rows.map((rule, idx) => (
             <TableRow key={`${rule.resource}-${rule.action}-${rule.object}-${idx}`}>
-              <TableCell className="font-code text-xs">{rule.resource}</TableCell>
-              <TableCell className="font-code text-xs">{rule.action}</TableCell>
-              <TableCell className="font-code text-xs">{rule.object}</TableCell>
-              <TableCell className="font-code text-xs uppercase">{rule.effect}</TableCell>
-              <TableCell className="font-code text-xs text-muted">
+              <TableCell className="font-code text-sm">{rule.resource}</TableCell>
+              <TableCell className="font-code text-sm">{rule.action}</TableCell>
+              <TableCell className="font-code text-sm">{rule.object}</TableCell>
+              <TableCell className="font-code text-sm uppercase">{rule.effect}</TableCell>
+              <TableCell className="font-code text-sm text-ink3">
                 {rule.source || '-'}
               </TableCell>
             </TableRow>

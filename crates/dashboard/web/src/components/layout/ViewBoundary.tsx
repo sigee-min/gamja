@@ -28,8 +28,8 @@ export function lazyView<View extends React.ComponentType<any>>(
 export function ViewLoadingFallback() {
   return (
     <Card aria-busy="true">
-      <CardContent className="flex items-center gap-2.5 p-6 text-xs text-muted">
-        <RefreshCw className="h-3.5 w-3.5 animate-spin text-muted" />
+      <CardContent className="flex items-center gap-3 p-6 text-sm text-ink3">
+        <RefreshCw className="h-3.5 w-3.5 animate-spin text-ink3" />
         <span>{t('view.loading')}</span>
       </CardContent>
     </Card>
@@ -81,12 +81,12 @@ export class ViewErrorBoundary extends React.Component<
         <Card role="alert">
           <CardContent className="flex flex-col gap-3 p-6 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-start gap-3">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" />
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-bad" />
               <div className="space-y-1">
                 <div className="text-sm font-semibold text-ink">
                   {needsReload ? t('view.load_failed', 'View failed to load') : t('view.render_failed')}
                 </div>
-                <div className="font-code text-xs text-muted">
+                <div className="font-code text-sm text-ink3">
                   {this.state.error.message ||
                     (needsReload
                       ? t('view.load_failed_desc', 'Reload the page to retry loading this view.')

@@ -22,8 +22,8 @@ function DoctorSummaryTile({
   valueClassName: string;
 }) {
   return (
-    <div className="rounded-lg border border-line bg-canvas p-2.5">
-      <div className="text-muted">{label}</div>
+    <div className="rounded-lg border border-line bg-bg p-3">
+      <div className="text-ink3">{label}</div>
       <div className={`mt-0.5 tabular-nums font-semibold ${valueClassName}`}>{value}</div>
     </div>
   );
@@ -40,12 +40,12 @@ function DoctorReportPanel({ onClose }: { onClose: () => void }) {
           resource={report}
           subject={t('doctor.aria')}
           loading={
-            <div className="py-6 text-center text-xs text-muted">{t('doctor.running')}</div>
+            <div className="py-6 text-center text-sm text-ink3">{t('doctor.running')}</div>
           }
         >
           {(doctor) => (
             <div className="space-y-3">
-              <div className="grid grid-cols-4 gap-2 text-center text-xs">
+              <div className="grid grid-cols-4 gap-2 text-center text-sm">
                 <DoctorSummaryTile
                   label={t('doctor.overall')}
                   value={doctor.overall}
@@ -59,36 +59,36 @@ function DoctorReportPanel({ onClose }: { onClose: () => void }) {
                 <DoctorSummaryTile
                   label={t('doctor.warn')}
                   value={doctor.warned}
-                  valueClassName="tabular-nums text-warn-strong"
+                  valueClassName="tabular-nums text-warn"
                 />
                 <DoctorSummaryTile
                   label={t('doctor.fail')}
                   value={doctor.failed}
-                  valueClassName="tabular-nums text-danger-strong"
+                  valueClassName="tabular-nums text-bad"
                 />
               </div>
               <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
                 {doctor.checks.length === 0 ? (
-                  <div className="py-6 text-center text-xs text-muted">{t('doctor.no_checks')}</div>
+                  <div className="py-6 text-center text-sm text-ink3">{t('doctor.no_checks')}</div>
                 ) : (
                   doctor.checks.map((item) => (
-                    <div key={item.id} className="rounded-lg border border-line bg-surface p-3 text-xs">
+                    <div key={item.id} className="rounded-lg border border-line bg-card p-3 text-sm">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
                           {item.status === 'pass' ? (
-                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-success" />
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-ok" />
                           ) : item.status === 'warn' ? (
-                            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-warn-ink" />
+                            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-warn" />
                           ) : (
-                            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-danger" />
+                            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-bad" />
                           )}
                           <span className="font-code font-semibold text-ink">{item.id}</span>
                         </div>
-                        <span className="font-code text-2xs uppercase text-muted">{item.category}</span>
+                        <span className="font-code text-xs uppercase text-ink3">{item.category}</span>
                       </div>
                       <div className="mt-1 text-ink">{item.summary}</div>
                       {item.remediation && (
-                        <div className="mt-1 text-2xs text-muted">{item.remediation}</div>
+                        <div className="mt-1 text-xs text-ink3">{item.remediation}</div>
                       )}
                     </div>
                   ))
@@ -129,7 +129,7 @@ export function DoctorDialog({
       <DialogContent className="max-w-2xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Stethoscope className="h-4 w-4 text-muted" />
+            <Stethoscope className="h-4 w-4 text-ink3" />
             <span>{t('doctor.title')}</span>
           </DialogTitle>
         </DialogHeader>

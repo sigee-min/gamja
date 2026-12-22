@@ -130,18 +130,20 @@ async function mount(
   });
   vi.stubGlobal('fetch', requests);
   const user = userEvent.setup();
-  render(<DataBrowser locale="en" csrf="session" bucket={null} table={null} />);
+  const page = (stacks: boolean) => (
+    <DataBrowser locale="en" csrf="session" bucket={null} table={null} stacks={stacks} />
+  );
+  const { rerender } = render(page(true));
   const click = async (name: string) => user.click(await screen.findByRole('button', { name }));
-  await click('Branch stacks');
   if (created && mode !== 'denied') await click('trial');
   const select = async (name: string, option: string | RegExp) => {
     await user.click(await screen.findByRole('combobox', { name }));
     await user.click(await screen.findByRole('option', { name: option }));
   };
-  return { user, click, requests, select };
+  return { user, click, requests, select, openBrowser: () => rerender(page(false)) };
 }
 it('creates a stack, edits its table in the grid, previews, promotes and reads main', async () => {
-  const { user, click, requests } = await mount('new');
+  const { user, click, requests, openBrowser } = await mount('new');
   await click('Create stack');
   await user.type(screen.getByLabelText('Stack name'), 'trial');
   await click('Table');
@@ -165,7 +167,7 @@ it('creates a stack, edits its table in the grid, previews, promotes and reads m
   expect(requests.mock.calls.some(([url]) => url.endsWith('/promote'))).toBe(false);
   await click('Confirm promote');
   await screen.findByText(/promoted to main/);
-  await click('Data browser');
+  openBrowser();
   await click('Table');
   await click('orders');
   await click('Items');
@@ -200,7 +202,7 @@ it('confirms the chosen restore point and exposes the safety stack', async () =>
   await click('Confirm rollback to yesterday');
   expect(
     await screen.findByRole('link', { name: 'Open safety stack pre-rollback-1' }),
-  ).toHaveAttribute('href', '#/browser?stack=pre-rollback-1');
+  ).toHaveAttribute('href', '#/branches?stack=pre-rollback-1');
 });
 
 it('binds fork to the restore point identity and exact resources', async () => {

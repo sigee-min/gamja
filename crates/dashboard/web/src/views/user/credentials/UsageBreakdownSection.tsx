@@ -73,8 +73,8 @@ export function UsageBreakdownSection({
         {summaryCards.map((item) => (
           <Card key={item.label}>
             <CardContent className="p-4">
-              <div className="text-2xs font-medium text-muted">{item.label}</div>
-              <div className="mt-1 text-lg font-semibold tabular-nums">
+              <div className="text-xs font-medium text-ink3">{item.label}</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums">
                 {item.value}
               </div>
             </CardContent>
@@ -117,17 +117,17 @@ export function UsageBreakdownSection({
                     : null;
                 return (
                   <TableRow key={`${sp.kind}-${sp.id}`}>
-                    <TableCell className="font-code text-xs font-medium">
+                    <TableCell className="font-code text-sm font-medium">
                       {sp.name || sp.id}
                     </TableCell>
-                    <TableCell className="text-xs uppercase text-muted">{sp.kind}</TableCell>
-                    <TableCell className="text-xs tabular-nums">
+                    <TableCell className="text-sm uppercase text-ink3">{sp.kind}</TableCell>
+                    <TableCell className="text-sm tabular-nums">
                       {formatUsageBytes(sp.logical_bytes, sp.truncated)}
                     </TableCell>
-                    <TableCell className="text-xs tabular-nums">
+                    <TableCell className="text-sm tabular-nums">
                       {formatUsageCount(sp.item_count, sp.truncated)}
                     </TableCell>
-                    <TableCell className="text-xs tabular-nums">
+                    <TableCell className="text-sm tabular-nums">
                       {sharePct !== null ? `${number(sharePct, 1)}%` : '-'}
                     </TableCell>
                   </TableRow>

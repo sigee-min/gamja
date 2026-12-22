@@ -1,16 +1,18 @@
 import * as React from 'react';
 import { Command as CommandPrimitive } from 'cmdk';
 import { Search } from 'lucide-react';
+import { t } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
+import { Dialog, DialogContent, DialogTitle } from './dialog';
 
-export const Command = React.forwardRef<
+const Command = React.forwardRef<
   React.ElementRef<typeof CommandPrimitive>,
   React.ComponentPropsWithoutRef<typeof CommandPrimitive>
 >(({ className, ...props }, ref) => (
   <CommandPrimitive
     ref={ref}
     className={cn(
-      'flex h-full w-full flex-col overflow-hidden rounded-xl border border-line bg-surface text-ink',
+      'flex h-full w-full flex-col overflow-hidden bg-card text-ink',
       className,
     )}
     {...props}
@@ -18,16 +20,16 @@ export const Command = React.forwardRef<
 ));
 Command.displayName = CommandPrimitive.displayName;
 
-export const CommandInput = React.forwardRef<
+const CommandInput = React.forwardRef<
   React.ElementRef<typeof CommandPrimitive.Input>,
   React.ComponentPropsWithoutRef<typeof CommandPrimitive.Input>
 >(({ className, ...props }, ref) => (
-  <div className="flex items-center gap-2 border-b border-line-soft px-3">
-    <Search className="h-4 w-4 shrink-0 text-muted" />
+  <div className="flex items-center gap-2 border-b border-line px-3">
+    <Search className="h-4 w-4 shrink-0 text-ink3" />
     <CommandPrimitive.Input
       ref={ref}
       className={cn(
-        'flex h-10 w-full bg-transparent text-sm text-ink placeholder:text-subtle focus:outline-none disabled:cursor-not-allowed disabled:opacity-50',
+        'flex h-12 w-full bg-transparent text-sm text-ink outline-none placeholder:text-ink3 disabled:cursor-not-allowed disabled:opacity-50 phone:text-base',
         className,
       )}
       {...props}
@@ -36,25 +38,25 @@ export const CommandInput = React.forwardRef<
 ));
 CommandInput.displayName = CommandPrimitive.Input.displayName;
 
-export const CommandList = React.forwardRef<
+const CommandList = React.forwardRef<
   React.ElementRef<typeof CommandPrimitive.List>,
   React.ComponentPropsWithoutRef<typeof CommandPrimitive.List>
 >(({ className, ...props }, ref) => (
   <CommandPrimitive.List
     ref={ref}
-    className={cn('max-h-72 overflow-y-auto p-1.5', className)}
+    className={cn('max-h-[min(24rem,60dvh)] overflow-y-auto p-2', className)}
     {...props}
   />
 ));
 CommandList.displayName = CommandPrimitive.List.displayName;
 
-export const CommandEmpty = React.forwardRef<
+const CommandEmpty = React.forwardRef<
   React.ElementRef<typeof CommandPrimitive.Empty>,
   React.ComponentPropsWithoutRef<typeof CommandPrimitive.Empty>
 >((props, ref) => (
   <CommandPrimitive.Empty
     ref={ref}
-    className="py-6 text-center text-xs text-muted"
+    className="py-6 text-center text-sm text-ink3"
     {...props}
   />
 ));
@@ -67,7 +69,7 @@ export const CommandGroup = React.forwardRef<
   <CommandPrimitive.Group
     ref={ref}
     className={cn(
-      'overflow-hidden py-1 text-ink [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-2xs [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:tracking-wider [&_[cmdk-group-heading]]:text-muted [&_[cmdk-group-heading]]:uppercase',
+      'overflow-hidden text-ink not-first:mt-1 not-first:border-t not-first:border-line not-first:pt-1 [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:text-ink3',
       className,
     )}
     {...props}
@@ -75,14 +77,14 @@ export const CommandGroup = React.forwardRef<
 ));
 CommandGroup.displayName = CommandPrimitive.Group.displayName;
 
-export const CommandItem = React.forwardRef<
+const CommandItem = React.forwardRef<
   React.ElementRef<typeof CommandPrimitive.Item>,
   React.ComponentPropsWithoutRef<typeof CommandPrimitive.Item>
 >(({ className, ...props }, ref) => (
   <CommandPrimitive.Item
     ref={ref}
     className={cn(
-      'flex cursor-pointer select-none items-center justify-between gap-2 rounded-md px-2.5 py-2 text-xs text-ink outline-none transition-gamja-fast data-[selected=true]:bg-soft data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-40',
+      'flex cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-2 text-sm text-ink outline-none select-none data-[selected=true]:bg-sunk data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-40 phone:min-h-11',
       className,
     )}
     {...props}
@@ -90,14 +92,56 @@ export const CommandItem = React.forwardRef<
 ));
 CommandItem.displayName = CommandPrimitive.Item.displayName;
 
-export const CommandSeparator = React.forwardRef<
-  React.ElementRef<typeof CommandPrimitive.Separator>,
-  React.ComponentPropsWithoutRef<typeof CommandPrimitive.Separator>
->(({ className, ...props }, ref) => (
-  <CommandPrimitive.Separator
-    ref={ref}
-    className={cn('-mx-1 my-1 h-px bg-line-soft', className)}
-    {...props}
-  />
-));
-CommandSeparator.displayName = CommandPrimitive.Separator.displayName;
+/** One target: its name (`code` for machine names) and what kind of thing it is. */
+export function CommandEntry({
+  name,
+  code = false,
+  hint,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof CommandPrimitive.Item> & {
+  name: string;
+  code?: boolean;
+  hint?: React.ReactNode;
+}) {
+  return (
+    <CommandItem {...props}>
+      <span className={cn('min-w-0 truncate', code && 'font-code')}>{name}</span>
+      {hint && <span className="shrink-0 text-xs text-ink3">{hint}</span>}
+    </CommandItem>
+  );
+}
+
+/** Plain word search; the default fuzzy match puts "Vector query" first for "doctor". */
+function matchesEveryWord(value: string, search: string) {
+  const text = value.toLowerCase();
+  return search.toLowerCase().split(/\s+/).every((word) => text.includes(word)) ? 1 : 0;
+}
+
+/** The Quick Open frame of both consoles; `children` are its groups. */
+export function CommandDialog({
+  open,
+  onOpenChange,
+  children,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        aria-describedby={undefined}
+        className="top-[10dvh] translate-y-0 overflow-hidden p-0 [&>button]:hidden"
+      >
+        <DialogTitle className="sr-only">{t('quick_open.title')}</DialogTitle>
+        <Command filter={matchesEveryWord}>
+          <CommandInput placeholder={t('quick_open.placeholder')} />
+          <CommandList>
+            <CommandEmpty>{t('quick_open.empty')}</CommandEmpty>
+            {children}
+          </CommandList>
+        </Command>
+      </DialogContent>
+    </Dialog>
+  );
+}

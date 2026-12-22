@@ -1,127 +1,83 @@
 import * as React from 'react';
 import * as SelectPrimitive from '@radix-ui/react-select';
-import { Check, ChevronDown, ChevronUp } from 'lucide-react';
+import { Check, ChevronDown } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { POPUP_CLASSES, POPUP_ITEM_CLASSES } from './dropdown-menu';
 
-export type SelectTone = 'light' | 'obsidian';
-
-const SelectToneContext = React.createContext<SelectTone>('light');
-
-export interface SelectProps
-  extends React.ComponentPropsWithoutRef<typeof SelectPrimitive.Root> {
-  tone?: SelectTone;
-}
-
-export function Select({ tone = 'light', ...props }: SelectProps) {
-  return (
-    <SelectToneContext.Provider value={tone}>
-      <SelectPrimitive.Root {...props} />
-    </SelectToneContext.Provider>
-  );
-}
-
+export const Select = SelectPrimitive.Root;
+export type SelectProps = React.ComponentPropsWithoutRef<typeof SelectPrimitive.Root>;
 export const SelectValue = SelectPrimitive.Value;
 
 export const SelectTrigger = React.forwardRef<
   React.ElementRef<typeof SelectPrimitive.Trigger>,
-  React.ComponentPropsWithoutRef<typeof SelectPrimitive.Trigger> & {
-    tone?: SelectTone;
-    size?: 'sm' | 'md';
-  }
->(({ className, children, tone: propTone, size = 'md', ...props }, ref) => {
-  const ctxTone = React.useContext(SelectToneContext);
-  const tone = propTone ?? ctxTone;
-  const isObsidian = tone === 'obsidian';
+  React.ComponentPropsWithoutRef<typeof SelectPrimitive.Trigger> & { size?: 'sm' | 'md' }
+>(({ className, children, size = 'md', ...props }, ref) => (
+  <SelectPrimitive.Trigger
+    ref={ref}
+    className={cn(
+      'inline-flex w-full min-w-0 items-center justify-between gap-2 rounded-md border border-control bg-card px-3 text-left text-sm text-ink transition hover:bg-sunk disabled:cursor-not-allowed disabled:border-line disabled:bg-sunk disabled:text-ink3 phone:h-11',
+      size === 'sm' ? 'h-8' : 'h-9',
+      className,
+    )}
+    {...props}
+  >
+    <span className="truncate">{children}</span>
+    <SelectPrimitive.Icon asChild>
+      <ChevronDown className="h-4 w-4 shrink-0 text-ink3" />
+    </SelectPrimitive.Icon>
+  </SelectPrimitive.Trigger>
+));
+SelectTrigger.displayName = SelectPrimitive.Trigger.displayName;
 
-  return (
-    <SelectPrimitive.Trigger
+type ViewportProps = React.ComponentPropsWithoutRef<typeof SelectPrimitive.Viewport>;
+
+/**
+ * Radix's Viewport renders an inline <style> next to the list (it only hides the scrollbar).
+ * The console's CSP blocks and reports that tag, so render everything but the style.
+ */
+const SelectViewport = React.forwardRef<HTMLDivElement, ViewportProps>((props, ref) => {
+  const { render } = SelectPrimitive.Viewport as unknown as {
+    render: React.ForwardRefRenderFunction<HTMLDivElement, ViewportProps>;
+  };
+  const { children } = (render(props, ref) as React.ReactElement<React.PropsWithChildren>).props;
+  return React.Children.toArray(children).filter(
+    (child) => !React.isValidElement(child) || child.type !== 'style',
+  );
+});
+SelectViewport.displayName = SelectPrimitive.Viewport.displayName;
+
+export const SelectContent = React.forwardRef<
+  React.ElementRef<typeof SelectPrimitive.Content>,
+  React.ComponentPropsWithoutRef<typeof SelectPrimitive.Content>
+>(({ className, children, ...props }, ref) => (
+  <SelectPrimitive.Portal>
+    <SelectPrimitive.Content
       ref={ref}
+      position="popper"
+      sideOffset={4}
+      collisionPadding={8}
       className={cn(
-        'inline-flex w-full items-center justify-between gap-2 rounded-lg border px-3 text-left text-xs font-medium transition-gamja-fast disabled:cursor-not-allowed disabled:opacity-50',
-        size === 'sm' ? 'h-7 px-2.5' : 'h-8 px-3',
-        isObsidian
-          ? 'border-rail-border bg-rail text-rail-ink hover:bg-rail-surface focus-visible:outline-rail-ink'
-          : 'border-line bg-surface text-ink hover:bg-canvas focus-visible:outline-ink',
+        POPUP_CLASSES,
+        'max-h-[min(20rem,var(--radix-select-content-available-height))] min-w-(--radix-select-trigger-width) overflow-hidden',
         className,
       )}
       {...props}
     >
-      <span className="truncate">{children}</span>
-      <SelectPrimitive.Icon asChild>
-        <ChevronDown
-          className={cn(
-            'h-3.5 w-3.5 shrink-0',
-            isObsidian ? 'text-rail-muted' : 'text-muted',
-          )}
-        />
-      </SelectPrimitive.Icon>
-    </SelectPrimitive.Trigger>
-  );
-});
-SelectTrigger.displayName = SelectPrimitive.Trigger.displayName;
-
-export const SelectContent = React.forwardRef<
-  React.ElementRef<typeof SelectPrimitive.Content>,
-  React.ComponentPropsWithoutRef<typeof SelectPrimitive.Content> & { tone?: SelectTone }
->(({ className, children, position = 'popper', tone: propTone, ...props }, ref) => {
-  const ctxTone = React.useContext(SelectToneContext);
-  const tone = propTone ?? ctxTone;
-  const isObsidian = tone === 'obsidian';
-
-  return (
-    <SelectPrimitive.Portal>
-      <SelectPrimitive.Content
-        ref={ref}
-        position={position}
-        sideOffset={4}
-        className={cn(
-          'menu-pop z-50 max-h-64 min-w-[8rem] overflow-hidden rounded-lg border shadow-lg',
-          isObsidian
-            ? 'border-rail-border bg-rail-surface text-rail-ink'
-            : 'border-line bg-surface text-ink',
-          className,
-        )}
-        {...props}
-      >
-        <SelectPrimitive.ScrollUpButton className="flex h-6 items-center justify-center">
-          <ChevronUp className="h-3.5 w-3.5" />
-        </SelectPrimitive.ScrollUpButton>
-        <SelectPrimitive.Viewport className="p-1">{children}</SelectPrimitive.Viewport>
-        <SelectPrimitive.ScrollDownButton className="flex h-6 items-center justify-center">
-          <ChevronDown className="h-3.5 w-3.5" />
-        </SelectPrimitive.ScrollDownButton>
-      </SelectPrimitive.Content>
-    </SelectPrimitive.Portal>
-  );
-});
+      <SelectViewport>{children}</SelectViewport>
+    </SelectPrimitive.Content>
+  </SelectPrimitive.Portal>
+));
 SelectContent.displayName = SelectPrimitive.Content.displayName;
 
 export const SelectItem = React.forwardRef<
   React.ElementRef<typeof SelectPrimitive.Item>,
   React.ComponentPropsWithoutRef<typeof SelectPrimitive.Item>
->(({ className, children, ...props }, ref) => {
-  const tone = React.useContext(SelectToneContext);
-  const isObsidian = tone === 'obsidian';
-
-  return (
-    <SelectPrimitive.Item
-      ref={ref}
-      className={cn(
-        'relative flex w-full cursor-pointer select-none items-center rounded-md py-1.5 pr-7 pl-2.5 text-xs outline-none transition-gamja-fast data-[disabled]:pointer-events-none data-[disabled]:opacity-40',
-        isObsidian
-          ? 'text-rail-ink focus:bg-rail-hover data-[highlighted]:bg-rail-hover'
-          : 'text-ink focus:bg-soft data-[highlighted]:bg-soft',
-        className,
-      )}
-      {...props}
-    >
-      <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>
-      <span className="absolute right-2 flex h-3.5 w-3.5 items-center justify-center">
-        <SelectPrimitive.ItemIndicator>
-          <Check className="h-3.5 w-3.5" />
-        </SelectPrimitive.ItemIndicator>
-      </span>
-    </SelectPrimitive.Item>
-  );
-});
+>(({ className, children, ...props }, ref) => (
+  <SelectPrimitive.Item ref={ref} className={cn(POPUP_ITEM_CLASSES, 'pr-8', className)} {...props}>
+    <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>
+    <SelectPrimitive.ItemIndicator className="absolute right-2 inline-flex">
+      <Check className="h-4 w-4" />
+    </SelectPrimitive.ItemIndicator>
+  </SelectPrimitive.Item>
+));
 SelectItem.displayName = SelectPrimitive.Item.displayName;

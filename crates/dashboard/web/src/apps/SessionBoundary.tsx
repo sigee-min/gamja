@@ -4,6 +4,7 @@ import { BootStatusCard } from '@/components/layout/BootStatusCard';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { type ReadySession, useConsoleSession } from '@/hooks/useConsoleSession';
+import { t } from '@/lib/i18n';
 import type { Session } from '@/lib/types';
 
 export function SessionBoundary({
@@ -25,13 +26,19 @@ export function SessionBoundary({
         locale={state.locale}
         onLocaleChange={state.handleLocaleChange}
         onLoginSuccess={state.enterSession}
-        initialError={state.loginError}
+        expired={state.expired}
       />
     );
   } else if (phase === 'offline') {
-    content = <BootStatusCard title="Connection unavailable" onRetry={() => void state.boot()} />;
+    content = (
+      <BootStatusCard
+        title={t('boot.offline')}
+        hint={t('boot.offline_hint')}
+        onRetry={() => void state.boot()}
+      />
+    );
   } else {
-    content = <BootStatusCard title="Connecting" />;
+    content = <BootStatusCard title={t('boot.connecting')} />;
   }
 
   return (

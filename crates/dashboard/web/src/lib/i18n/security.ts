@@ -1,8 +1,4 @@
 export const security = {
-  'security.sections': ['Security sections', '보안 섹션'],
-  'security.tab_sso': ['External Auth (SSO)', '외부 인증 (SSO)'],
-  'security.tab_pki': ['PKI & mTLS', 'PKI & mTLS'],
-  'security.tab_audit': ['BLAKE3 Audit', 'BLAKE3 감사'],
   'security.provider_enabled': ['Enabled', '사용'],
   'security.oidc_title': ['OIDC identity provider', 'OIDC ID 공급자'],
   'security.saml_title': ['SAML 2.0 service provider', 'SAML 2.0 서비스 공급자'],
@@ -107,7 +103,6 @@ export const security = {
   'shield.toast_restored': ['Restored WORM snapshot {lock}', 'WORM 스냅샷 {lock}을(를) 복원했습니다'],
   'shield.toast_released': ['Released principal {principal}', '주체 {principal}을(를) 해제했습니다'],
   'shield.reconciliation_required': ['Action acknowledged. Refresh Shield status before selecting this target again.', '작업이 확인되었습니다. Shield 상태를 새로 고친 후 이 대상을 다시 선택하세요.'],
-  'shield.tab': ['Ransomware Shield', '랜섬웨어 실드'],
   'shield.title': ['Ransomware Shield & WORM Locks', '랜섬웨어 실드 및 WORM 잠금'],
   'shield.alerts_total': ['Suspected Alerts', '의심 경보'],
   'shield.active_locks': ['Active WORM Locks', '활성 WORM 잠금'],

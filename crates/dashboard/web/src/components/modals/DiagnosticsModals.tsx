@@ -1,14 +1,12 @@
 import { AdminQuickOpenDialog } from '@/components/command/AdminQuickOpenDialog';
 import type { AdminPage } from '@/components/layout/consoleNav';
-import { isAutopilotActive, PilotWidget } from '@/components/pilot/PilotWidget';
+import { isAutopilotActive } from '@/components/pilot/pilotTypes';
 import { DetailSheet } from '@/components/shared/DetailSheet';
 import { GuardedAdminDialog } from '@/components/shared/GuardedAdminDialog';
-import type { SyncState } from '@/hooks/useConsolePolling';
 import type {
   AdminOpExecuteReply,
   AutopilotStatus,
   ClusterSnapshot,
-  Locale,
   Session,
 } from '@/lib/types';
 import { DoctorDialog } from './diagnostics/DoctorDialog';
@@ -19,11 +17,8 @@ export { useAdminOverlays };
 
 export interface DiagnosticsModalsProps {
   session: Session;
-  pageTitle: string;
-  locale: Locale;
   clusterSnapshot: ClusterSnapshot | null;
   autopilotStatus: AutopilotStatus | null;
-  autopilotSync?: SyncState;
   overlays: AdminOverlayController;
   onNavigate: (page: AdminPage) => void;
   onOpExecuted: (reply: AdminOpExecuteReply) => void;
@@ -33,11 +28,8 @@ export interface DiagnosticsModalsProps {
 
 export function DiagnosticsModals({
   session,
-  pageTitle,
-  locale,
   clusterSnapshot,
   autopilotStatus,
-  autopilotSync,
   overlays,
   onNavigate,
   onOpExecuted,
@@ -91,21 +83,6 @@ export function DiagnosticsModals({
               onOutcomeUncertain={onOpOutcomeUncertain ?? (() => void onRefreshAdminState())}
             />
           )}
-
-          <PilotWidget
-            workspace="admin"
-            isAdmin={session.is_admin}
-            autopilotStatus={autopilotStatus}
-            autopilotSync={autopilotSync}
-            activeViewLabel={pageTitle}
-            attachedTarget={overlays.attachedPilotTarget}
-            open={overlays.pilotOpen}
-            onOpenChange={overlays.setPilotOpen}
-            onClearAttachedTarget={overlays.clearAttachedPilotTarget}
-            onAfterAction={onRefreshAdminState}
-            csrfToken={session.csrf_token}
-            locale={locale}
-          />
         </>
       )}
     </>

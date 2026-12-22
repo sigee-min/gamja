@@ -31,18 +31,18 @@ function OverviewKpiCard({
     <Card>
       <CardContent className="flex items-center justify-between gap-3 p-4">
         <div className="min-w-0">
-          <div className="truncate text-xs font-medium text-muted">
+          <div className="truncate text-sm font-medium text-ink3">
             {title}
           </div>
           <div
             className={cn(
               'mt-1 text-xl font-semibold tabular-nums',
-              reported ? 'text-ink' : 'text-subtle',
+              reported ? 'text-ink' : 'text-ink3',
             )}
           >
             {reported ? value : MISSING_VALUE}
           </div>
-          <div className="mt-1 truncate text-2xs tabular-nums text-muted">
+          <div className="mt-1 truncate text-xs tabular-nums text-ink3">
             {reported ? subtitle : t('state.not_reported')}
           </div>
         </div>
@@ -91,7 +91,7 @@ export function OverviewKpiGrid({ metrics }: { metrics: OverviewMetrics }) {
         value={
           m.totalIops !== null ? (
             <>
-              {compact(m.totalIops)} <span className="text-xs font-normal text-muted">{t('overview.kpi.ops_per_sec')}</span>
+              {compact(m.totalIops)} <span className="text-sm font-normal text-ink3">{t('overview.kpi.ops_per_sec')}</span>
             </>
           ) : null
         }
@@ -116,14 +116,14 @@ export function OverviewKpiGrid({ metrics }: { metrics: OverviewMetrics }) {
         value={
           m.p99Ms !== null ? (
             <>
-              {latency(m.p99Ms)} <span className="text-xs font-normal text-muted">ms</span>
+              {latency(m.p99Ms)} <span className="text-sm font-normal text-ink3">ms</span>
             </>
           ) : null
         }
         subtitle={m.p50Ms !== null ? `p50 ${latency(m.p50Ms)} ms` : ''}
         sparkValues={m.latSpark}
-        strokeClass="stroke-accent"
-        fillClass="fill-accent/10"
+        strokeClass="stroke-read"
+        fillClass="fill-read/10"
         sparkAriaLabel={t('overview.kpi.p99_latency_trend')}
       />
 

@@ -154,8 +154,8 @@ describe('Admin-only pure conversational PilotWidget', () => {
     await user.click(screen.getByRole('button', { name: 'Pilot 열기' }));
 
     const panel = await screen.findByRole('region', { name: 'AI Ops 파일럿' });
-    expect(panel).toHaveClass(DOCK_CLASS.panel);
-    expect(panel).toHaveAttribute('data-dock-notifications', 'idle');
+    expect(panel.parentElement).toHaveClass(DOCK_CLASS.panel);
+    expect(panel.parentElement).toHaveAttribute('data-dock-notifications', 'idle');
     expect(within(panel).getByText('device-00')).toBeInTheDocument();
     expect(within(panel).getByText('하이브리드')).toBeInTheDocument();
     expect(within(panel).getByText('Drain degraded node-2')).toBeInTheDocument();
@@ -449,10 +449,11 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
 
   it('supports Hook CRUD, switch toggle, test, delete, and DLQ replay with zero Autopilot UI', async () => {
     const user = userEvent.setup();
-    render(
+    const view = (page: 'automation' | 'automation/dlq') => (
       <TooltipProvider>
         <NotificationProvider>
           <AutomationView
+            page={page}
             snapshot={FULL_CLUSTER_SNAPSHOT}
             telemetry={null}
             csrfToken="csrf-admin"
@@ -463,8 +464,9 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
             onNavigate={vi.fn()}
           />
         </NotificationProvider>
-      </TooltipProvider>,
+      </TooltipProvider>
     );
+    const { rerender } = render(view('automation'));
 
     expect(await screen.findByText('Ops Slack')).toBeInTheDocument();
     expect(screen.queryByText(/Autopilot|Ask Pilot|Approval Card/i)).toBeNull();
@@ -503,8 +505,8 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
     await user.dblClick(screen.getByRole('button', { name: 'Delete hook' }));
     expect(api.deleteHook).toHaveBeenCalledExactlyOnceWith('hook-ops', 'csrf-admin');
 
-    // DLQ tab -> replay
-    await user.click(screen.getByRole('tab', { name: 'DLQ' }));
+    // Failed deliveries page -> replay
+    rerender(view('automation/dlq'));
     expect(await screen.findByText('dlq-1')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Replay' }));
     await waitFor(() => expect(api.replayHookDlq).toHaveBeenCalledWith('dlq-1', 'csrf-admin'));
@@ -589,6 +591,7 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
       <TooltipProvider>
         <NotificationProvider>
           <SecurityView
+            page="security"
             signal={new AbortController().signal}
             snapshot={FULL_CLUSTER_SNAPSHOT}
             telemetry={null}
@@ -797,6 +800,7 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
       <TooltipProvider>
         <NotificationProvider>
           <SecurityView
+            page="security/audit"
             signal={new AbortController().signal}
             snapshot={FULL_CLUSTER_SNAPSHOT}
             telemetry={null}
@@ -811,7 +815,6 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
       </TooltipProvider>,
     );
 
-    await user.click(screen.getByRole('tab', { name: 'BLAKE3 Audit' }));
     expect(await screen.findByText('#7')).toBeInTheDocument();
     expect(screen.getByText('node_cordon')).toBeInTheDocument();
     expect(screen.getByText('node-1')).toBeInTheDocument();

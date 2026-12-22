@@ -1,10 +1,8 @@
 import * as React from 'react';
-import { KeyRound } from 'lucide-react';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import { ageText, StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
-import { PageTabs } from '@/components/layout/PageTabs';
-import { TabsContent } from '@/components/ui/tabs';
+import type { AdminPage } from '@/components/layout/consoleNav';
 import type { Resource } from '@/hooks/useResource';
 import { getErasureStatus, getOpsPreflight, toError } from '@/lib/api';
 import { t } from '@/lib/i18n';
@@ -42,7 +40,7 @@ function SourceStatus<T>({ subject, source }: { subject: string; source: SourceS
   }
 
   return (
-    <div role="status" className="text-xs text-muted">
+    <div role="status" className="text-sm text-ink3">
       {subject} ·{' '}
       {source.updatedAt === null
         ? t('state.loading')
@@ -52,11 +50,41 @@ function SourceStatus<T>({ subject, source }: { subject: string; source: SourceS
 }
 
 export function TopologyView({
-  snapshot,
-  onOpenDetail,
-  onTriggerAdminOp,
-}: AdminViewsSharedProps) {
-  const [tab, setTab] = React.useState<'nodes' | 'tiers'>('nodes');
+  page,
+  ...props
+}: AdminViewsSharedProps & { page: AdminPage }) {
+  return page === 'topology/tiers' ? <PlacementPage {...props} /> : <NodesPage {...props} />;
+}
+
+function NodesPage({ snapshot, onOpenDetail, onTriggerAdminOp }: AdminViewsSharedProps) {
+  return (
+    <div className="space-y-4">
+      <div className="flex justify-end">
+        <Button
+          variant="primary"
+          onClick={() =>
+            onTriggerAdminOp({
+              action: 'join_token_issue',
+              role: 'agent',
+              ttl_secs: 3600,
+              max_uses: 1,
+            })
+          }
+        >
+          {t('topology.join_token')}
+        </Button>
+      </div>
+      <NodesTableCard
+        agents={snapshot.agents}
+        onOpenDetail={onOpenDetail}
+        onTriggerAdminOp={onTriggerAdminOp}
+      />
+      <JoinTokensCard tokens={snapshot.join_tokens} onTriggerAdminOp={onTriggerAdminOp} />
+    </div>
+  );
+}
+
+function PlacementPage({ snapshot, onTriggerAdminOp }: AdminViewsSharedProps) {
   const [erasure, setErasure] = React.useState<SourceState<ErasureStatus>>(INITIAL_SOURCE);
   const [preflight, setPreflight] = React.useState<SourceState<PreflightReport>>(INITIAL_SOURCE);
 
@@ -83,61 +111,21 @@ export function TopologyView({
     erasure.data && !erasure.error && preflight.data?.ready && !preflight.error,
   );
   return (
-    <PageTabs
-      value={tab}
-      onValueChange={setTab}
-      label={t('topology.sections')}
-      tabs={[
-        { value: 'nodes', label: t('topology.tab_nodes') },
-        { value: 'tiers', label: t('topology.tab_tiers') },
-      ]}
-      actions={
-        <Button
-          variant="primary"
-          size="sm"
-          onClick={() =>
-            onTriggerAdminOp({
-              action: 'join_token_issue',
-              role: 'agent',
-              ttl_secs: 3600,
-              max_uses: 1,
-            })
-          }
-          icon={KeyRound}
-        >
-          {t('topology.join_token')}
-        </Button>
-      }
-    >
-
-      <TabsContent value="nodes" className="space-y-4">
-        <NodesTableCard
-          agents={snapshot.agents}
-          onOpenDetail={onOpenDetail}
-          onTriggerAdminOp={onTriggerAdminOp}
-        />
-        <JoinTokensCard
-          tokens={snapshot.join_tokens}
-          onTriggerAdminOp={onTriggerAdminOp}
-        />
-      </TabsContent>
-
-      <TabsContent value="tiers" className="space-y-4">
-        <SourceStatus subject={t('topology.parity_layout')} source={erasure} />
-        <SourceStatus subject={t('topology.zero_knob_preflight')} source={preflight} />
-        <ErasureAndTiersSection
-          agents={snapshot.agents}
-          resolvedErasure={erasure.data}
-          canOperate={canOperate}
-          preflight={preflight.data ?? null}
-          onTriggerAdminOp={onTriggerAdminOp}
-        />
-        <ReplicaGroupsCard
-          groups={snapshot.replica_groups}
-          canOperate={canOperate}
-          onTriggerAdminOp={onTriggerAdminOp}
-        />
-      </TabsContent>
-    </PageTabs>
+    <div className="space-y-4">
+      <SourceStatus subject={t('topology.parity_layout')} source={erasure} />
+      <SourceStatus subject={t('topology.zero_knob_preflight')} source={preflight} />
+      <ErasureAndTiersSection
+        agents={snapshot.agents}
+        resolvedErasure={erasure.data}
+        canOperate={canOperate}
+        preflight={preflight.data ?? null}
+        onTriggerAdminOp={onTriggerAdminOp}
+      />
+      <ReplicaGroupsCard
+        groups={snapshot.replica_groups}
+        canOperate={canOperate}
+        onTriggerAdminOp={onTriggerAdminOp}
+      />
+    </div>
   );
 }

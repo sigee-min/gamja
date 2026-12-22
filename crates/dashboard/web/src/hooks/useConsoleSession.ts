@@ -11,11 +11,12 @@ interface SessionState {
   phase: ConsolePhase;
   session: Session | null;
   authStatus: AuthStatus | null;
-  loginError: string;
+  /** The sign-in view follows an ended session, not a first visit. */
+  expired: boolean;
 }
 
 function initialState(generation: number, signal: AbortSignal): SessionState {
-  return { generation, signal, phase: 'booting', session: null, authStatus: null, loginError: '' };
+  return { generation, signal, phase: 'booting', session: null, authStatus: null, expired: false };
 }
 
 export function useConsoleSession({
@@ -38,11 +39,11 @@ export function useConsoleSession({
     return controller.signal;
   }, []);
 
-  const showLogin = React.useCallback(async (signal: AbortSignal, loginError = '') => {
+  const showLogin = React.useCallback(async (signal: AbortSignal, expired = false) => {
     try {
       const authStatus = await getAuthStatus({ signal });
       if (!signal.aborted)
-        setState((prev) => ({ ...prev, phase: 'login', authStatus, loginError }));
+        setState((prev) => ({ ...prev, phase: 'login', authStatus, expired }));
     } catch {
       if (!signal.aborted) setState((prev) => ({ ...prev, phase: 'offline' }));
     }
@@ -64,7 +65,7 @@ export function useConsoleSession({
     }
     if (signal.aborted) return;
     if (!(session.expires_at * 1000 > Date.now())) {
-      await showLogin(signal, 'Session expired or access denied.');
+      await showLogin(signal, true);
       return;
     }
     ready.current?.(session);
@@ -78,7 +79,7 @@ export function useConsoleSession({
 
   const { session, signal } = state;
   const handleSessionExpired = React.useCallback(() => {
-    if (!signal.aborted && session) void showLogin(renew(), 'Session expired or access denied.');
+    if (!signal.aborted && session) void showLogin(renew(), true);
   }, [renew, session, showLogin, signal]);
 
   React.useEffect(() => {

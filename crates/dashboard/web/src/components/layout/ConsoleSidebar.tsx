@@ -1,4 +1,5 @@
-import { ChevronsUpDown, KeyRound, Languages, LayoutGrid, LogOut } from 'lucide-react';
+import * as React from 'react';
+import { ChevronsUpDown } from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -9,151 +10,166 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { t } from '@/lib/i18n';
+import { GamjaBrand } from '@/components/brand/GamjaBrand';
+import { LOCALES, t } from '@/lib/i18n';
 import type { Locale, Session } from '@/lib/types';
 import { cn } from '@/lib/utils';
-import { type NavItemDef, type NavPage, pageLabel, type WorkspaceKind } from './consoleNav';
+import {
+  type NavPage,
+  type PageDef,
+  pageGroups,
+  pageLabel,
+  type WorkspaceKind,
+} from './consoleNav';
+import { setTheme, THEMES, type Theme, useTheme } from './theme';
 
 export interface ConsoleSidebarProps {
   session: Session;
   workspace: WorkspaceKind;
-  navItems: readonly NavItemDef[];
-  homePage: NavPage;
+  /** Navigation order; the first page is the home page. */
+  pages: readonly PageDef<NavPage>[];
   activePage: NavPage;
+  hrefFor: (page: NavPage) => string;
+  /** Open items the console already knows about, per page. */
+  counts?: Partial<Record<NavPage, number>>;
   locale: Locale;
-  brandSrc: string;
-  onBrandError: () => void;
-  onNavigate: (page: NavPage) => void;
+  /** A link was followed; the phone menu closes on it. */
+  onNavigate?: () => void;
   onWorkspaceChange?: (workspace: WorkspaceKind) => void;
   onOpenCredentials?: () => void;
   onLocaleChange: (locale: Locale) => void;
   onSignOut: () => void;
 }
 
-const LOCALES: Array<{ value: Locale; label: string }> = [
-  { value: 'en', label: 'English' },
-  { value: 'ko', label: '한국어' },
-];
-
 export function ConsoleSidebar({
   session,
   workspace,
-  navItems,
-  homePage,
+  pages,
   activePage,
+  hrefFor,
+  counts,
   locale,
-  brandSrc,
-  onBrandError,
   onNavigate,
   onWorkspaceChange,
   onOpenCredentials,
   onLocaleChange,
   onSignOut,
 }: ConsoleSidebarProps) {
-  const displayName = session.viewer_range?.display_name || session.principal || t('login.account', undefined, locale);
-  const avatarChar = (displayName.trim()[0] || 'A').toUpperCase();
-  const isAdminWorkspace = workspace === 'admin' && session.is_admin;
+  const theme = useTheme();
+  const headingId = React.useId();
+  const displayName =
+    session.viewer_range?.display_name ||
+    session.principal ||
+    t('login.account', undefined, locale);
+  const activeWorkspace: WorkspaceKind =
+    workspace === 'admin' && session.is_admin ? 'admin' : 'user';
   // Admins see which space they are in (the switch lives in this menu); everyone else sees
   // their role, since they have only one space.
   const subLabel = session.is_admin
-    ? t(isAdminWorkspace ? 'space.admin' : 'space.user', undefined, locale)
+    ? t(`space.${activeWorkspace}`, undefined, locale)
     : session.role || t('space.user_short', undefined, locale);
-  return (
-    <div className="flex h-full flex-col bg-rail text-rail-ink">
-      <div className="flex h-14 shrink-0 items-center px-4">
-        <button
-          type="button"
-          onClick={() => onNavigate(homePage)}
-          aria-label={t('nav.home', undefined, locale)}
-          className="inline-flex items-center rounded-md focus-visible:outline-rail-ink"
-        >
-          <img src={brandSrc} alt="Gamja" className="h-6 w-auto" onError={onBrandError} />
-        </button>
-      </div>
 
-      <nav aria-label={t('nav.primary', undefined, locale)} className="flex-1 overflow-y-auto px-3 py-2">
-        <ul className="space-y-0.5">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = activePage === item.id;
-            return (
-              <li key={item.id}>
-                <button
-                  type="button"
-                  onClick={() => onNavigate(item.id)}
-                  aria-current={active ? 'page' : undefined}
-                  className={cn(
-                    'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm font-medium transition-gamja-fast focus-visible:outline-rail-ink active:scale-[0.98]',
-                    active
-                      ? 'bg-rail-hover text-rail-ink'
-                      : 'text-rail-secondary hover:bg-rail-surface hover:text-rail-ink',
-                  )}
-                >
-                  <Icon className="h-4 w-4 shrink-0" />
-                  <span className="truncate">{pageLabel(item, locale)}</span>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
+  return (
+    <div className="flex min-h-0 flex-1 flex-col bg-nav">
+      <a
+        href={hrefFor(pages[0].id)}
+        onClick={onNavigate}
+        aria-label={t('nav.home', undefined, locale)}
+        className="m-2 inline-flex h-11 items-center self-start rounded-md px-3"
+      >
+        <GamjaBrand />
+      </a>
+
+      <nav
+        aria-label={t('nav.primary', undefined, locale)}
+        className="flex-1 space-y-4 overflow-y-auto p-2"
+      >
+        {pageGroups(pages).map((group) => {
+          const { id, groupKey } = group[0];
+          return (
+            <div key={id}>
+              {groupKey && (
+                <p id={`${headingId}${id}`} className="px-3 pb-1 text-xs text-ink3">
+                  {t(groupKey, undefined, locale)}
+                </p>
+              )}
+              <ul aria-labelledby={groupKey && `${headingId}${id}`}>
+                {group.map((page) => {
+                  const active = activePage === page.id;
+                  const count = counts?.[page.id] ?? 0;
+                  return (
+                    <li key={page.id}>
+                      <a
+                        href={hrefFor(page.id)}
+                        onClick={onNavigate}
+                        aria-current={active ? 'page' : undefined}
+                        className={cn(
+                          'relative flex h-8 items-center justify-between gap-2 rounded-md px-3 text-sm transition phone:h-11',
+                          active
+                            ? 'bg-card font-semibold text-ink before:absolute before:inset-y-1.5 before:left-0 before:w-1 before:rounded-full before:bg-accent'
+                            : 'text-ink2 hover:bg-line/60 hover:text-ink',
+                        )}
+                      >
+                        <span className="truncate">{pageLabel(page, locale)}</span>
+                        {count > 0 && (
+                          <span className="rounded-md bg-accent-soft px-1.5 text-xs font-semibold text-accent tabular-nums">
+                            {count}
+                            <span className="sr-only">
+                              {' '}
+                              {t('nav.open_items', undefined, locale)}
+                            </span>
+                          </span>
+                        )}
+                      </a>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          );
+        })}
       </nav>
 
-      <div className="shrink-0 border-t border-rail-surface p-2">
+      <div className="shrink-0 border-t p-2">
         <DropdownMenu>
           <DropdownMenuTrigger
             aria-label={t('nav.account_menu', undefined, locale)}
-            className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-gamja-fast hover:bg-rail-surface focus-visible:outline-rail-ink data-[state=open]:bg-rail-surface"
+            className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-left transition hover:bg-line/60 data-[state=open]:bg-line/60"
           >
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-rail-hover text-xs font-semibold text-rail-ink">
-              {avatarChar}
-            </span>
             <span className="min-w-0 flex-1">
-              <span className="block truncate text-xs font-medium text-rail-ink">{displayName}</span>
-              <span className="block truncate text-2xs text-rail-muted">{subLabel}</span>
+              <span className="block truncate text-sm font-medium">{displayName}</span>
+              <span className="block truncate text-xs text-ink3">{subLabel}</span>
             </span>
-            <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-rail-muted" />
+            <ChevronsUpDown className="h-4 w-4 shrink-0 text-ink3" />
           </DropdownMenuTrigger>
           <DropdownMenuContent
-            tone="obsidian"
             side="top"
             align="start"
-            className="w-[var(--radix-dropdown-menu-trigger-width)]"
+            className="w-(--radix-dropdown-menu-trigger-width)"
           >
             {session.is_admin && onWorkspaceChange && (
               <>
-                <DropdownMenuLabel className="flex items-center gap-1.5">
-                  <LayoutGrid className="h-3 w-3" />
-                  {t('space.workspace', undefined, locale)}
-                </DropdownMenuLabel>
+                <DropdownMenuLabel>{t('space.workspace', undefined, locale)}</DropdownMenuLabel>
                 <DropdownMenuRadioGroup
-                  value={isAdminWorkspace ? 'admin' : 'user'}
+                  value={activeWorkspace}
                   onValueChange={(value) => {
-                    const next: WorkspaceKind = value === 'user' ? 'user' : 'admin';
-                    if (next !== (isAdminWorkspace ? 'admin' : 'user')) onWorkspaceChange(next);
+                    if (value !== activeWorkspace) onWorkspaceChange(value as WorkspaceKind);
                   }}
                 >
-                  <DropdownMenuRadioItem value="admin">{t('space.admin', undefined, locale)}</DropdownMenuRadioItem>
-                  <DropdownMenuRadioItem value="user">{t('space.user', undefined, locale)}</DropdownMenuRadioItem>
+                  <DropdownMenuRadioItem value="admin">
+                    {t('space.admin', undefined, locale)}
+                  </DropdownMenuRadioItem>
+                  <DropdownMenuRadioItem value="user">
+                    {t('space.user', undefined, locale)}
+                  </DropdownMenuRadioItem>
                 </DropdownMenuRadioGroup>
                 <DropdownMenuSeparator />
               </>
             )}
-            {onOpenCredentials && (
-              <>
-                <DropdownMenuItem onSelect={onOpenCredentials}>
-                  <KeyRound className="h-3.5 w-3.5 opacity-70" />
-                  {t('nav.credentials', undefined, locale)}
-                </DropdownMenuItem>
-                <DropdownMenuSeparator />
-              </>
-            )}
-            <DropdownMenuLabel className="flex items-center gap-1.5">
-              <Languages className="h-3 w-3" />
-              {t('nav.language', undefined, locale)}
-            </DropdownMenuLabel>
+            <DropdownMenuLabel>{t('nav.language', undefined, locale)}</DropdownMenuLabel>
             <DropdownMenuRadioGroup
               value={locale}
-              onValueChange={(value) => onLocaleChange(value === 'ko' ? 'ko' : 'en')}
+              onValueChange={(value) => onLocaleChange(value as Locale)}
             >
               {LOCALES.map((option) => (
                 <DropdownMenuRadioItem key={option.value} value={option.value}>
@@ -162,8 +178,21 @@ export function ConsoleSidebar({
               ))}
             </DropdownMenuRadioGroup>
             <DropdownMenuSeparator />
+            <DropdownMenuLabel>{t('nav.theme', undefined, locale)}</DropdownMenuLabel>
+            <DropdownMenuRadioGroup value={theme} onValueChange={(value) => setTheme(value as Theme)}>
+              {THEMES.map((option) => (
+                <DropdownMenuRadioItem key={option} value={option}>
+                  {t(`nav.theme_${option}`, undefined, locale)}
+                </DropdownMenuRadioItem>
+              ))}
+            </DropdownMenuRadioGroup>
+            <DropdownMenuSeparator />
+            {onOpenCredentials && (
+              <DropdownMenuItem onSelect={onOpenCredentials}>
+                {t('nav.credentials', undefined, locale)}
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem onSelect={onSignOut}>
-              <LogOut className="h-3.5 w-3.5 opacity-70" />
               {t('nav.sign_out', undefined, locale)}
             </DropdownMenuItem>
           </DropdownMenuContent>

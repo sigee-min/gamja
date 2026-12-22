@@ -9,7 +9,7 @@ export function NotReportedChart({ hint }: { hint?: string }) {
       icon={BarChart3}
       title={t('state.not_reported')}
       description={hint}
-      className="py-10"
+      className="py-12"
     />
   );
 }

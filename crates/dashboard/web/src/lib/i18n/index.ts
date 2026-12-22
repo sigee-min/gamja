@@ -50,6 +50,12 @@ function composeCatalogs<const T extends readonly DomainCatalog[]>(
 
 export const DICT = composeCatalogs(CATALOGS);
 
+/** The languages of both consoles, each named in itself. */
+export const LOCALES: ReadonlyArray<{ value: Locale; label: string }> = [
+  { value: 'en', label: 'English' },
+  { value: 'ko', label: '한국어' },
+];
+
 const STORAGE_KEY = 'gamja.locale';
 
 function readInitialLocale(): Locale {

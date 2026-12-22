@@ -31,19 +31,19 @@ export function LatencyHistogramSvg({
   const p99X = p99Idx !== null ? bucketX(p99Idx) : null;
 
   return (
-    <div className="space-y-2.5">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
         <div className="flex items-center gap-3">
-          <span className="inline-flex items-center gap-1.5 tabular-nums text-ink">
-            <span className="h-2.5 w-0.5 bg-accent" />
+          <span className="inline-flex items-center gap-2 tabular-nums text-ink">
+            <span className="h-2.5 w-0.5 bg-read" />
             p50 {latency(p50Ms)} ms
           </span>
-          <span className="inline-flex items-center gap-1.5 tabular-nums text-ink">
-            <span className="h-2.5 w-0.5 bg-danger" />
+          <span className="inline-flex items-center gap-2 tabular-nums text-ink">
+            <span className="h-2.5 w-0.5 bg-bad" />
             p99 {latency(p99Ms)} ms
           </span>
         </div>
-        <span className="tabular-nums text-muted">
+        <span className="tabular-nums text-ink3">
           {compact(totalSamples)} samples / {LATENCY_BUCKET_COUNT} buckets
         </span>
       </div>
@@ -61,10 +61,10 @@ export function LatencyHistogramSvg({
           const y = padT + plotH - barH;
           const fillClass =
             p99Idx !== null && idx >= p99Idx && count > 0
-              ? 'fill-danger'
+              ? 'fill-bad'
               : count > 0
                 ? 'fill-ink'
-                : 'fill-line-soft';
+                : 'fill-line';
           return (
             <Tooltip key={idx}>
               <TooltipTrigger asChild>
@@ -99,14 +99,14 @@ export function LatencyHistogramSvg({
               y1={padT - 4}
               x2={p50X}
               y2={padT + plotH}
-              className="stroke-accent"
+              className="stroke-read"
               strokeWidth="1.5"
               strokeDasharray="3 2"
             />
             <text
               x={Math.min(w - 24, p50X + 3)}
               y={11}
-              className="fill-accent tabular-nums text-2xs font-semibold"
+              className="fill-read tabular-nums text-xs font-semibold"
             >
               p50
             </text>
@@ -119,27 +119,27 @@ export function LatencyHistogramSvg({
               y1={padT - 4}
               x2={p99X}
               y2={padT + plotH}
-              className="stroke-danger"
+              className="stroke-bad"
               strokeWidth="1.5"
               strokeDasharray="3 2"
             />
             <text
               x={Math.min(w - 24, p99X + 3)}
               y={11}
-              className="fill-danger tabular-nums text-2xs font-semibold"
+              className="fill-bad tabular-nums text-xs font-semibold"
             >
               p99
             </text>
           </>
         )}
 
-        <text x={bucketX(msToBucketIndex(0.000001))} y={h - 5} className="fill-subtle tabular-nums text-2xs">
+        <text x={bucketX(msToBucketIndex(0.000001))} y={h - 5} className="fill-ink3 tabular-nums text-xs">
           1ns
         </text>
-        <text x={bucketX(msToBucketIndex(1))} y={h - 5} textAnchor="middle" className="fill-subtle tabular-nums text-2xs">
+        <text x={bucketX(msToBucketIndex(1))} y={h - 5} textAnchor="middle" className="fill-ink3 tabular-nums text-xs">
           1ms
         </text>
-        <text x={w - 2} y={h - 5} textAnchor="end" className="fill-subtle font-code text-2xs">
+        <text x={w - 2} y={h - 5} textAnchor="end" className="fill-ink3 font-code text-xs">
           {LATENCY_BUCKET_COUNT}-bucket log2(ns)
         </text>
       </svg>

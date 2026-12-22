@@ -116,7 +116,7 @@ export function FileActionDialogs({
         Boolean(renameTarget), () => onRenameTargetChange(null), 'user.rename',
         t('files.rename_desc', { name: renameTarget?.name ?? '' }, locale),
         handleRenameEntry, renameValue, setRenameValue, 'user.rename', !renameValue.trim(),
-        { className: 'font-code text-xs' },
+        { className: 'font-code text-sm' },
       )}
       {promptDialog(
         mkdirOpen, () => onMkdirOpenChange(false), 'user.new_folder',

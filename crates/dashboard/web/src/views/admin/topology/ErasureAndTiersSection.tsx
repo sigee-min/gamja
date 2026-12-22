@@ -57,17 +57,17 @@ export function ErasureAndTiersSection({
             <StatusLabel state={resolvedErasure.policy === 'auto' ? 'auto' : 'manual'} />
           )}
         </CardHeader>
-        <CardContent className="space-y-3 text-xs">
+        <CardContent className="space-y-3 text-sm">
           {resolvedErasure && (
             <div className="grid grid-cols-2 gap-3">
-              <div className="rounded-lg border border-line-soft bg-canvas p-3">
-                <div className="text-muted">{t('topology.parity_layout')}</div>
+              <div className="rounded-lg border border-line bg-bg p-3">
+                <div className="text-ink3">{t('topology.parity_layout')}</div>
                 <div className="mt-1 font-code text-sm font-semibold text-ink">
                   {resolvedErasure.parity_layout}
                 </div>
               </div>
-              <div className="rounded-lg border border-line-soft bg-canvas p-3">
-                <div className="text-muted">{t('topology.fault_tolerance')}</div>
+              <div className="rounded-lg border border-line bg-bg p-3">
+                <div className="text-ink3">{t('topology.fault_tolerance')}</div>
                 <div className="mt-1 text-sm font-semibold tabular-nums text-ink">
                   {t('topology.fault_tolerance_value', {
                     nodes: number(resolvedErasure.node_tolerance),
@@ -78,13 +78,13 @@ export function ErasureAndTiersSection({
             </div>
           )}
           {hint && (
-            <div className="rounded-lg border border-line bg-surface px-3 py-2 text-muted">
+            <div className="rounded-lg border border-line bg-card px-3 py-2 text-ink3">
               {hint}
             </div>
           )}
           {preflight && (
-            <div className="flex items-center justify-between border-t border-line-soft pt-2.5">
-              <span className="text-muted">{t('topology.zero_knob_preflight')}</span>
+            <div className="flex items-center justify-between border-t border-line pt-3">
+              <span className="text-ink3">{t('topology.zero_knob_preflight')}</span>
               <StatusLabel state={preflight.ready ? 'ready' : 'warn'} />
             </div>
           )}
@@ -110,40 +110,40 @@ export function ErasureAndTiersSection({
             {t('topology.trigger_scrub')}
           </Button>
         </CardHeader>
-        <CardContent className="space-y-3 text-xs">
+        <CardContent className="space-y-3 text-sm">
           <svg
             viewBox="0 0 320 14"
-            className="h-3.5 w-full rounded"
+            className="h-3.5 w-full rounded-md"
             role="img"
             aria-label={t('topology.tier_split')}
           >
-            <rect x="0" y="0" width="320" height="14" rx="4" className="fill-soft" />
+            <rect x="0" y="0" width="320" height="14" rx="4" className="fill-sunk" />
             <rect x="0" y="0" width={(hotPct / 100) * 320} height="14" className="fill-ink" />
             <rect
               x={(hotPct / 100) * 320}
               y="0"
               width={(coldPct / 100) * 320}
               height="14"
-              className="fill-accent"
+              className="fill-read"
             />
           </svg>
           <div className="grid grid-cols-2 gap-3">
-            <div className="rounded-lg border border-line-soft bg-canvas p-3">
-              <div className="text-muted">{t('topology.hot_tier')}</div>
+            <div className="rounded-lg border border-line bg-bg p-3">
+              <div className="text-ink3">{t('topology.hot_tier')}</div>
               <div className="mt-1 text-sm font-semibold tabular-nums text-ink">
                 {byteText(hotTotalBytes)} ({number(hotPct, 1)}%)
               </div>
             </div>
-            <div className="rounded-lg border border-line-soft bg-canvas p-3">
-              <div className="text-muted">{t('topology.cold_tier')}</div>
+            <div className="rounded-lg border border-line bg-bg p-3">
+              <div className="text-ink3">{t('topology.cold_tier')}</div>
               <div className="mt-1 text-sm font-semibold tabular-nums text-ink">
                 {byteText(coldTotalBytes)} ({number(coldPct, 1)}%)
               </div>
             </div>
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-soft pt-2.5 tabular-nums">
-            <span className="inline-flex items-center gap-1.5 text-ink">
-              <ShieldCheck className="h-3.5 w-3.5 text-accent" />
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3 tabular-nums">
+            <span className="inline-flex items-center gap-2 text-ink">
+              <ShieldCheck className="h-3.5 w-3.5 text-ink3" />
               {t('topology.stripe_summary', {
                 healthy: number(totalStripesHealthy),
                 repaired: number(totalStripesRepaired),
@@ -152,7 +152,7 @@ export function ErasureAndTiersSection({
             </span>
             <Button
               size="sm"
-              variant="outline"
+              variant="secondary"
               disabled={!canOperate || !primaryNodeId}
               onClick={() =>
                 primaryNodeId &&

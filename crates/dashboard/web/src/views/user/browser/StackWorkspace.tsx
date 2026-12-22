@@ -33,7 +33,7 @@ export type Picker = (service: Service, resource: string) => { checked: boolean;
 type Props = { initialStack?: string; locale: Locale; csrf: string; resources: (picker: Picker) => ReactNode };
 type Action = 'Merge' | 'Promote' | 'Rollback';
 
-const panel = 'space-y-3 rounded-xl border border-line bg-surface p-4';
+const panel = 'space-y-3 rounded-lg border border-line bg-card p-4';
 const controls = 'flex flex-wrap items-center gap-2';
 const date = (ms: number) => new Date(ms).toLocaleString();
 const memberList = (members: readonly { service: string; resource: string }[]) =>
@@ -170,7 +170,7 @@ export function StackWorkspace(props: Props) {
         <div role="status" className={panel}>
           {notice.message}{' '}
           {notice.safety && (
-            <a className="underline" href={`#/browser?stack=${encodeURIComponent(notice.safety)}`} target="_blank" rel="noreferrer">
+            <a className="underline" href={`#/branches?stack=${encodeURIComponent(notice.safety)}`} target="_blank" rel="noreferrer">
               Open safety stack {notice.safety}
             </a>
           )}
@@ -207,7 +207,7 @@ export function StackWorkspace(props: Props) {
           ) : list.data && (
             <div className="overflow-x-auto">
               <table className="w-full text-left">
-                <thead className="bg-canvas">
+                <thead className="bg-bg">
                   <tr>{['Name', 'As of', 'Members', 'State', 'Creator'].map((h) => <th key={h} className="p-2">{h}</th>)}</tr>
                 </thead>
                 <tbody className="divide-y divide-line">
@@ -362,8 +362,8 @@ function Diff({ stack, csrf, locale, member }: DetailProps & { member: number })
       ) : diff.data && (
         <>
           <div className="overflow-x-auto">
-            <table aria-label="Member changes" className="w-full text-left text-xs">
-              <thead className="bg-canvas">
+            <table aria-label="Member changes" className="w-full text-left text-sm">
+              <thead className="bg-bg">
                 <tr>{['Change', 'Key', 'Base', 'Main', 'Branch'].map((h) => <th className="p-2" key={h}>{h}</th>)}</tr>
               </thead>
               <tbody className="divide-y divide-line">

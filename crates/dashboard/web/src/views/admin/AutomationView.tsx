@@ -3,8 +3,7 @@ import * as React from 'react';
 import { loadBackupSchedules } from '@/components/admin/adminApi';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import { ResourceView } from '@/components/shared/state';
-import { PageTabs } from '@/components/layout/PageTabs';
-import { TabsContent } from '@/components/ui/tabs';
+import type { AdminPage } from '@/components/layout/consoleNav';
 import { useResource } from '@/hooks/useResource';
 import {
   getHookDlq,
@@ -40,8 +39,16 @@ export function mergeOutboxEvents(
   return [...bySeq.values()].sort((a, b) => b.seq - a.seq).slice(0, maxEvents);
 }
 
-export function AutomationView({ snapshot, csrfToken }: AdminViewsSharedProps) {
-  const [tab, setTab] = React.useState<'hooks' | 'dlq' | 'dr'>('hooks');
+export function AutomationView({
+  page,
+  ...props
+}: AdminViewsSharedProps & { page: AdminPage }) {
+  if (page === 'automation/dlq') return <FailedDeliveriesPage {...props} />;
+  if (page === 'automation/dr') return <SnapshotsPage {...props} />;
+  return <HooksPage {...props} />;
+}
+
+function HooksPage({ snapshot, csrfToken }: AdminViewsSharedProps) {
   const [streaming, setStreaming] = React.useState(true);
   const [streamDown, setStreamDown] = React.useState(false);
   const refreshKey = snapshot.captured_at_ms;
@@ -49,21 +56,14 @@ export function AutomationView({ snapshot, csrfToken }: AdminViewsSharedProps) {
   const hooks = useResource(async (options) => (await getHooks(options)).hooks ?? [], [], {
     pollKey: refreshKey,
   });
-  const [cursor, setCursor] = React.useState<string>();
-  const dlq = useResource((options) => getHookDlq(options, cursor), [cursor], {
-    key: cursor ?? '',
-    pollKey: refreshKey,
-  });
   const events = useResource(
     async (options) => (await getOutboxEvents({ since_seq: 0, limit: 100 }, options)).events ?? [],
     [],
     { pollKey: refreshKey, reconcile: mergeOutboxEvents },
   );
-  const schedules = useResource(loadBackupSchedules, [], { pollKey: refreshKey });
-
-  const reloadAll = React.useCallback(async () => {
-    await Promise.all([hooks.reload(), dlq.reload(), events.reload(), schedules.reload()]);
-  }, [hooks.reload, dlq.reload, events.reload, schedules.reload]);
+  const reload = React.useCallback(async () => {
+    await Promise.all([hooks.reload(), events.reload()]);
+  }, [hooks.reload, events.reload]);
 
   const setHooks = React.useCallback<React.Dispatch<React.SetStateAction<HookConfig[]>>>(
     (action) =>
@@ -94,66 +94,63 @@ export function AutomationView({ snapshot, csrfToken }: AdminViewsSharedProps) {
   }, [streaming, eventsLoaded]);
 
   return (
-    <PageTabs
-      value={tab}
-      onValueChange={setTab}
-      label={t('automation.sections')}
-      tabs={[
-        { value: 'hooks', label: t('automation.tab_hooks') },
-        { value: 'dlq', label: t('automation.tab_dlq') },
-        { value: 'dr', label: t('automation.tab_dr') },
-      ]}
-    >
-
-      <TabsContent value="hooks" className="space-y-4">
-        <ResourceView resource={hooks} subject={t('automation.subject_hooks')}>
-          {(data) => (
-            <HooksCard
-              hooks={data}
-              csrfToken={csrfToken}
-              onHooksChange={setHooks}
-              onReload={reloadAll}
-            />
-          )}
-        </ResourceView>
-        {streaming && streamDown && (
-          <div
-            role="status"
-            className="rounded-lg border border-warn-line bg-warn-bg px-3 py-2 text-xs text-warn-strong"
-          >
-            {t('state.stream_disconnected')}
-          </div>
+    <div className="space-y-4">
+      <ResourceView resource={hooks} subject={t('automation.subject_hooks')}>
+        {(data) => (
+          <HooksCard hooks={data} csrfToken={csrfToken} onHooksChange={setHooks} onReload={reload} />
         )}
-        <ResourceView resource={events} subject={t('automation.subject_outbox')}>
-          {(data) => (
-            <OutboxStreamCard
-              events={data}
-              streaming={streaming}
-              onToggleStreaming={() => setStreaming((prev) => !prev)}
-            />
-          )}
-        </ResourceView>
-      </TabsContent>
-
-      <TabsContent value="dlq" className="space-y-4">
-        <Pager page={cursor} next={dlq.data?.next_cursor ?? undefined} go={setCursor} />
-        <ResourceView resource={dlq} subject={t('automation.subject_dlq')}>
-          {() => null}
-        </ResourceView>
-        {/* Stays mounted while a page loads: it owns the replay-in-progress guard. */}
-        <div hidden={dlq.data === undefined}>
-          <DlqTab dlq={dlq.data?.entries ?? []} csrfToken={csrfToken} onReload={reloadAll} />
+      </ResourceView>
+      {streaming && streamDown && (
+        <div
+          role="status"
+          className="rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn"
+        >
+          {t('state.stream_disconnected')}
         </div>
-      </TabsContent>
+      )}
+      <ResourceView resource={events} subject={t('automation.subject_outbox')}>
+        {(data) => (
+          <OutboxStreamCard
+            events={data}
+            streaming={streaming}
+            onToggleStreaming={() => setStreaming((prev) => !prev)}
+          />
+        )}
+      </ResourceView>
+    </div>
+  );
+}
 
-      <TabsContent value="dr" className="space-y-4">
-        <SnapshotsDrTab
-          schedules={schedules}
-          oldestPinTtlSecs={snapshot.agents[0]?.snapshot_pin_ttl_secs ?? null}
-          csrfToken={csrfToken}
-          onReload={reloadAll}
-        />
-      </TabsContent>
-    </PageTabs>
+function FailedDeliveriesPage({ snapshot, csrfToken }: AdminViewsSharedProps) {
+  const [cursor, setCursor] = React.useState<string>();
+  const dlq = useResource((options) => getHookDlq(options, cursor), [cursor], {
+    key: cursor ?? '',
+    pollKey: snapshot.captured_at_ms,
+  });
+  return (
+    <div className="space-y-4">
+      <Pager page={cursor} next={dlq.data?.next_cursor ?? undefined} go={setCursor} />
+      <ResourceView resource={dlq} subject={t('automation.subject_dlq')}>
+        {() => null}
+      </ResourceView>
+      {/* Stays mounted while a page loads: it owns the replay-in-progress guard. */}
+      <div hidden={dlq.data === undefined}>
+        <DlqTab dlq={dlq.data?.entries ?? []} csrfToken={csrfToken} onReload={dlq.reload} />
+      </div>
+    </div>
+  );
+}
+
+function SnapshotsPage({ snapshot, csrfToken }: AdminViewsSharedProps) {
+  const schedules = useResource(loadBackupSchedules, [], { pollKey: snapshot.captured_at_ms });
+  return (
+    <div className="space-y-4">
+      <SnapshotsDrTab
+        schedules={schedules}
+        oldestPinTtlSecs={snapshot.agents[0]?.snapshot_pin_ttl_secs ?? null}
+        csrfToken={csrfToken}
+        onReload={schedules.reload}
+      />
+    </div>
   );
 }

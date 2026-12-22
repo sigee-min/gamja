@@ -439,15 +439,15 @@ export function RagPlayground({
       <CardHeader className="flex-wrap">
         <div className="space-y-1">
           <CardTitle className="flex items-center gap-2">
-            <Search className="h-4 w-4 text-muted" />
+            <Search className="h-4 w-4 text-ink3" />
             <span>{t('rag_playground.title', undefined, locale)}</span>
           </CardTitle>
-          <p className="text-xs text-muted">
+          <p className="text-sm text-ink3">
             {t('rag_playground.description', undefined, locale)}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-2 text-xs text-muted">
+          <div className="flex items-center gap-2 text-sm text-ink3">
             <span>{t('vector.explain', undefined, locale)}</span>
             <Switch
               checked={explain}
@@ -470,25 +470,25 @@ export function RagPlayground({
       <CardContent className="space-y-4">
         <div
           role="note"
-          className="rounded-md border border-line-soft bg-surface-2/50 px-3 py-2 text-xs text-muted"
+          className="rounded-md border border-line bg-sunk/50 px-3 py-2 text-sm text-ink3"
         >
           {t(modeKey(previewMode), undefined, locale)}
         </div>
 
         {loadingTable && (
-          <div role="status" className="text-sm text-muted">
+          <div role="status" className="text-sm text-ink3">
             {t('rag_playground.loading_table', undefined, locale)}
           </div>
         )}
 
         {!loadingTable && !targetTable && !branchBlocked && (
-          <div className="text-sm text-muted">
+          <div className="text-sm text-ink3">
             {t('rag_playground.no_target_table', undefined, locale)}
           </div>
         )}
 
         {!loadingTable && noIndexedData && tableMeta && (
-          <div className="text-sm text-muted">
+          <div className="text-sm text-ink3">
             {t('rag_playground.no_indexed_data', undefined, locale)}
           </div>
         )}
@@ -496,11 +496,11 @@ export function RagPlayground({
         {(tableError || searchError) && (
           <div
             role="alert"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-danger-line bg-danger-bg px-3 py-2 text-sm text-danger-strong"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-bad bg-bad-soft px-3 py-2 text-sm text-bad"
           >
             <div>{searchError ?? tableError}</div>
             {tableError && !branchBlocked && (
-              <Button size="sm" variant="outline" onClick={() => void loadTableMetadata()}>
+              <Button size="sm" variant="secondary" onClick={() => void loadTableMetadata()}>
                 {t('state.retry', undefined, locale)}
               </Button>
             )}
@@ -510,7 +510,7 @@ export function RagPlayground({
         {generationChanged && lastRun && status && (
           <div
             role="status"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-surface-2 px-3 py-2 text-xs text-ink"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-sunk px-3 py-2 text-sm text-ink"
           >
             <span>
               {t(
@@ -521,7 +521,7 @@ export function RagPlayground({
             </span>
             <Button
               size="sm"
-              variant="outline"
+              variant="secondary"
               disabled={searching || !tableMeta}
               onClick={() => void executeSearch(lastRun.payload)}
             >
@@ -553,7 +553,7 @@ export function RagPlayground({
                   )}
                 </FormField>
                 {!hasSparse && (
-                  <p className="text-[11px] text-danger-strong">
+                  <p className="text-xs text-bad">
                     {t('rag_playground.no_sparse_index', undefined, locale)}
                   </p>
                 )}
@@ -600,7 +600,7 @@ export function RagPlayground({
                     />
                   )}
                 </FormField>
-                <p className="text-[11px] text-muted">
+                <p className="text-xs text-ink3">
                   {activeDense
                     ? t('rag_playground.explicit_vector_hint', { dims: activeDense.dimension }, locale)
                     : t('rag_playground.no_vector_index', undefined, locale)}
@@ -763,7 +763,7 @@ export function RagPlayground({
         )}
 
         {lastRun && (
-          <div className="space-y-2 rounded-md border border-line-soft bg-surface-2/50 p-3 text-xs">
+          <div className="space-y-2 rounded-md border border-line bg-sunk/50 p-3 text-sm">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="font-code text-ink">
                 {t(
@@ -777,12 +777,12 @@ export function RagPlayground({
                   locale,
                 )}
               </div>
-              <span className="text-muted">{t(modeKey(lastRun.mode), undefined, locale)}</span>
+              <span className="text-ink3">{t(modeKey(lastRun.mode), undefined, locale)}</span>
             </div>
             <div className="flex flex-wrap gap-2">
               <Button
                 size="sm"
-                variant="outline"
+                variant="secondary"
                 icon={RotateCcw}
                 disabled={searching || branchBlocked}
                 onClick={() => void executeSearch(lastRun.payload)}
@@ -791,7 +791,7 @@ export function RagPlayground({
               </Button>
               <Button
                 size="sm"
-                variant="outline"
+                variant="secondary"
                 icon={Copy}
                 onClick={() => void copyText(sdkJson)}
               >
@@ -799,7 +799,7 @@ export function RagPlayground({
               </Button>
               <Button
                 size="sm"
-                variant="outline"
+                variant="secondary"
                 icon={Copy}
                 onClick={() => void copyText(cliCommand)}
               >
@@ -807,13 +807,13 @@ export function RagPlayground({
               </Button>
             </div>
             <details className="space-y-2">
-              <summary className="cursor-pointer text-muted">
+              <summary className="cursor-pointer text-ink3">
                 {t('rag_playground.export_toggle', undefined, locale)}
               </summary>
-              <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded bg-canvas p-2 font-code text-[11px] text-ink">
+              <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md bg-bg p-2 font-code text-xs text-ink">
                 {sdkJson}
               </pre>
-              <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded bg-canvas p-2 font-code text-[11px] text-ink">
+              <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md bg-bg p-2 font-code text-xs text-ink">
                 {cliCommand}
               </pre>
             </details>
@@ -858,7 +858,7 @@ export function RagPlayground({
                   return (
                     <TableRow key={`${formatTableKey(hit.key)}-${idx}`}>
                       <TableCell className="tabular-nums">#{idx + 1}</TableCell>
-                      <TableCell className="max-w-md whitespace-pre-wrap break-words text-xs text-ink">
+                      <TableCell className="max-w-md whitespace-pre-wrap break-words text-sm text-ink">
                         {snippet}
                       </TableCell>
                       <TableCell className="tabular-nums">
@@ -870,13 +870,13 @@ export function RagPlayground({
                       <TableCell className="tabular-nums">
                         {hit.sparse_rank != null ? `#${number(hit.sparse_rank)}` : '-'}
                       </TableCell>
-                      <TableCell className="text-xs">
+                      <TableCell className="text-sm">
                         {isSameBucket && objectKey ? (
                           <button
                             type="button"
                             disabled={openingKey === objectKey}
                             onClick={() => void openSourceObject(objectKey)}
-                            className="inline-flex items-center gap-1 break-all text-left font-code text-ink underline hover:text-muted disabled:opacity-50"
+                            className="inline-flex items-center gap-1 break-all text-left font-code text-ink underline hover:text-ink3 disabled:opacity-50"
                           >
                             <FileText className="h-3.5 w-3.5 shrink-0" />
                             <span>
@@ -890,11 +890,11 @@ export function RagPlayground({
                             </span>
                           </button>
                         ) : isCrossBucket ? (
-                          <span className="text-muted">
+                          <span className="text-ink3">
                             {t('rag_playground.cross_bucket_blocked', undefined, locale)}
                           </span>
                         ) : (
-                          <span className="text-muted">
+                          <span className="text-ink3">
                             {t('rag_playground.source_missing', undefined, locale)}
                           </span>
                         )}

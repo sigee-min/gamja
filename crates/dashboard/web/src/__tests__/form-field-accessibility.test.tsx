@@ -7,6 +7,7 @@ import { BranchCreateDialog } from '@/components/admin/branches/BranchCreateDial
 import { BranchMergeDialog } from '@/components/admin/branches/BranchMergeDialog';
 import { FormField } from '@/components/shared/FormField';
 import { NotificationProvider } from '@/components/shared/notifications';
+import { PayloadFilterFields } from '@/components/shared/PayloadFilterFields';
 import { ProjectionMountDialog } from '@/components/shared/ProjectionMountDialog';
 import { AutoRagPolicySheet } from '@/components/shared/auto-rag/AutoRagPolicySheet';
 import { createInitialAutoRagForm } from '@/components/shared/auto-rag/autoRagForm';
@@ -507,5 +508,25 @@ describe('FormField accessibility', () => {
     const enabled = expectLabelledControl(dialog, 'switch', 'Enabled');
     await user.click(enabled);
     expect(enabled).not.toBeChecked();
+  });
+
+  it('links payload filter labels when two filters are on one page', async () => {
+    const user = userEvent.setup();
+    const props = { payloadOp: 'range' as const, onChangeOp: vi.fn(), payloadVal: '', onChangeVal: vi.fn() };
+    render(
+      ['first', 'second'].map((name) => (
+        <section key={name} aria-label={name}>
+          <PayloadFilterFields {...props} payloadMax="" onChangeMax={vi.fn()} />
+        </section>
+      )),
+    );
+    const fields: HTMLElement[] = [];
+    for (const name of ['first', 'second']) {
+      const scope = within(screen.getByRole('region', { name }));
+      for (const label of ['Min Value', 'Max Value']) {
+        fields.push(await expectNativeField(user, scope, label));
+      }
+    }
+    expectUniqueFieldIds(fields);
   });
 });

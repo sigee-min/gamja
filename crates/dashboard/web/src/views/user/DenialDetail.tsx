@@ -157,7 +157,7 @@ function Statements({ trace }: { trace: Trace }) {
                         key={k}
                         className={
                           c.result !== 'matched'
-                            ? 'rounded bg-danger-bg p-1 text-danger-strong'
+                            ? 'rounded-md bg-bad-soft p-1 text-bad'
                             : ''
                         }
                       >
@@ -228,7 +228,7 @@ export function DenialDetail({
     <article className="space-y-4 break-words">
       <header>
         <h2 className="text-base font-semibold">{summary}</h2>
-        <p className="text-muted">
+        <p className="text-ink3">
           {record.principal_arn} · {new Date(record.at_ms).toLocaleString()}
         </p>
         {record.deny_reason !== 'implicit_deny' && (
@@ -240,9 +240,9 @@ export function DenialDetail({
       {(record.truncated || record.trace.truncated) && <p>Trace truncated</p>}
       <Statements trace={record.trace} />
       {suggestion && (
-        <section className="space-y-2 rounded-lg bg-soft p-3">
+        <section className="space-y-2 rounded-lg bg-sunk p-3">
           <h3 className="font-medium">Suggested statement</h3>
-          <pre className="overflow-auto font-code text-xs">{suggestion}</pre>
+          <pre className="overflow-auto font-code text-sm">{suggestion}</pre>
           <Button variant="secondary" onClick={() => void copy(suggestion)}>
             {copied ? 'Copied' : 'Copy JSON'}
           </Button>

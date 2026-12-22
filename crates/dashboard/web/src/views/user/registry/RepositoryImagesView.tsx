@@ -87,17 +87,17 @@ export function RepositoryImagesView({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 text-xs">
+        <div className="flex items-center gap-2 text-sm">
           <Button variant="secondary" size="sm" onClick={() => onSelectRepo(null)} icon={ArrowLeft}>
             {t('user.registry', undefined, locale)}
           </Button>
-          <span className="text-muted">/</span>
+          <span className="text-ink3">/</span>
           <span className="font-code font-semibold text-ink">{selectedRepo}</span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <Button
-            variant="outline"
+            variant="secondary"
             size="sm"
             onClick={() => onOpenMount(selectedRepo, sampleTag)}
             icon={Layers}
@@ -172,19 +172,19 @@ export function RepositoryImagesView({
                     <button
                       type="button"
                       onClick={() => onSelectRef(img.reference)}
-                      className="inline-flex items-center gap-1.5 font-code text-xs font-medium text-ink hover:underline"
+                      className="inline-flex items-center gap-2 font-code text-sm font-medium text-ink hover:underline"
                     >
                       <span>{img.reference}</span>
-                      <ChevronRight className="h-3.5 w-3.5 text-muted" />
+                      <ChevronRight className="h-3.5 w-3.5 text-ink3" />
                     </button>
                   </TableCell>
-                  <TableCell className="max-w-[200px] truncate font-code text-xs text-muted">
+                  <TableCell className="max-w-[200px] truncate font-code text-sm text-ink3">
                     {img.digest}
                   </TableCell>
-                  <TableCell className="font-code text-xs text-muted">
+                  <TableCell className="font-code text-sm text-ink3">
                     {img.media_type}
                   </TableCell>
-                  <TableCell className="text-xs tabular-nums">
+                  <TableCell className="text-sm tabular-nums">
                     {byteText(img.manifest_bytes)}
                   </TableCell>
                   <TableCell className="text-right">
@@ -194,7 +194,7 @@ export function RepositoryImagesView({
                         label={t('user.delete', undefined, locale)}
                         aria-label={t('registry.delete_ref_aria', { ref: img.reference }, locale)}
                         onClick={() => onSetDeleteTarget(img)}
-                        className="hover:bg-danger-bg hover:text-danger-strong"
+                        className="hover:bg-bad-soft hover:text-bad"
                       />
                     )}
                   </TableCell>
@@ -236,10 +236,10 @@ export function RepositoryImagesView({
           ].map((item) => (
             <div
               key={item.id}
-              className="flex flex-col justify-between gap-2 rounded-lg border border-line-soft bg-canvas p-3"
+              className="flex flex-col justify-between gap-2 rounded-lg border border-line bg-bg p-3"
             >
               <div className="flex items-center justify-between">
-                <span className="text-2xs font-medium text-muted">{item.label}</span>
+                <span className="text-xs font-medium text-ink3">{item.label}</span>
                 <Button
                   variant="secondary"
                   size="sm"
@@ -254,7 +254,7 @@ export function RepositoryImagesView({
                   {t('user.copy', undefined, locale)}
                 </Button>
               </div>
-              <pre className="overflow-x-auto font-code text-2xs text-ink">
+              <pre className="overflow-x-auto font-code text-xs text-ink">
                 {item.cmd}
               </pre>
             </div>

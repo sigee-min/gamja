@@ -44,7 +44,7 @@ export default function FunctionsView({
   return (
     <section className="space-y-4 text-sm text-ink">
       <div className="flex flex-wrap items-center gap-3">
-        <h2 className="text-lg font-semibold">{t('nav.functions')}</h2>
+        <h2 className="text-xl font-semibold">{t('nav.functions')}</h2>
         <ResourceView resource={catalog} subject={t('nav.functions')}>
           {(data) => (
             <>

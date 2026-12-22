@@ -79,7 +79,7 @@ export function LiveTrace({ name, api }: { name: string; api: FunctionClient }) 
               .map((value) => ({ value, label: value })),
           ]}
         />
-        <span className="text-xs text-muted" role="status">
+        <span className="text-sm text-ink3" role="status">
           {t(connection)} · {t('functions.recent', { count: traceLimit })}
         </span>
         {connection === 'functions.disconnected' && (
@@ -93,7 +93,7 @@ export function LiveTrace({ name, api }: { name: string; api: FunctionClient }) 
         const { invocation_id: request_id, started_ms, function_name } = data;
         return (
           <div key={id} className={rowStyle}>
-            <time className="text-muted">{time}</time>
+            <time className="text-ink3">{time}</time>
             <strong>{function_name}</strong>
             <span className="font-code break-all">{type}</span>
             <span>{data.status}</span>

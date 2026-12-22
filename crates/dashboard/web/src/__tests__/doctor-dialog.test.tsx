@@ -1,4 +1,6 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DoctorDialog } from '@/components/modals/diagnostics/DoctorDialog';
 import { ApiError, getOpsDoctor, getOpsPreflight } from '@/lib/api';
@@ -117,7 +119,7 @@ describe('DoctorDialog', () => {
 
     render(<DoctorDialog open onOpenChange={vi.fn()} />);
 
-    expect(await screen.findByText('Could not load Doctor diagnostics')).toBeInTheDocument();
+    expect(await screen.findByText('Could not load Diagnostics')).toBeInTheDocument();
     expect(screen.queryByText('No checks returned.')).not.toBeInTheDocument();
     expect(screen.queryByText('nodes.reachable')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Re-run' })).toBeEnabled();
@@ -125,15 +127,42 @@ describe('DoctorDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Re-run' }));
 
     expect(await screen.findByText('nodes.reachable')).toBeInTheDocument();
-    expect(screen.queryByText('Could not load Doctor diagnostics')).not.toBeInTheDocument();
+    expect(screen.queryByText('Could not load Diagnostics')).not.toBeInTheDocument();
     expect(getOpsDoctor).toHaveBeenCalledTimes(2);
 
     fireEvent.click(screen.getByRole('button', { name: 'Re-run' }));
 
-    const stale = await screen.findByText(/Doctor diagnostics could not be refreshed/);
+    const stale = await screen.findByText(/Diagnostics could not be refreshed/);
     expect(stale.parentElement).toHaveTextContent('Your account does not have permission');
     expect(screen.getByText('nodes.reachable')).toBeInTheDocument();
     expect(getOpsPreflight).not.toHaveBeenCalled();
+  });
+
+  it('returns focus to its opener, or to the page when the opener is gone', async () => {
+    vi.mocked(getOpsDoctor).mockResolvedValue(report);
+    const user = userEvent.setup();
+    function Page({ hideOpener }: { hideOpener: boolean }) {
+      const [opened, setOpened] = useState(0);
+      const [open, setOpen] = useState(false);
+      const show = () => {
+        setOpened(opened + 1);
+        setOpen(true);
+      };
+      return (
+        <main id="main-content" tabIndex={-1}>
+          {!(hideOpener && opened) && <button onClick={show}>Diagnose</button>}
+          <DoctorDialog open={open} onOpenChange={setOpen} />
+        </main>
+      );
+    }
+    for (const hideOpener of [false, true]) {
+      const { unmount } = render(<Page hideOpener={hideOpener} />);
+      await user.click(screen.getByRole('button', { name: 'Diagnose' }));
+      await user.keyboard('{Escape}');
+      const target = hideOpener ? screen.getByRole('main') : screen.getByText('Diagnose');
+      await waitFor(() => expect(target).toHaveFocus());
+      unmount();
+    }
   });
 
   it('aborts on close and ignores a late response after reopening', async () => {

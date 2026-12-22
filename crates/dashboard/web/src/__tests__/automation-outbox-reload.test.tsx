@@ -103,6 +103,7 @@ describe('AutomationView outbox reload reconciliation', () => {
       <TooltipProvider>
         <NotificationProvider>
           <AutomationView
+            page="automation"
             snapshot={{ ...FULL_CLUSTER_SNAPSHOT, captured_at_ms: capturedAtMs }}
             telemetry={null}
             csrfToken="csrf-admin"

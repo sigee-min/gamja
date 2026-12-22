@@ -1,12 +1,12 @@
 import * as React from 'react';
 
 /**
- * What a docked widget currently occupies in the bottom-right corner. The shared static
+ * What a docked widget currently occupies at the right edge. The shared static
  * CSS dock tokens and layout rules in `styles/globals.css` are the single geometry
  * authority; widgets report their footprint here and consume whether notifications are
  * active so compact viewports reserve space instead of overlapping panel controls.
  */
-export type DockFootprint = 'none' | 'launcher' | 'panel';
+export type DockFootprint = 'none' | 'panel';
 
 export type DockNotificationState = 'idle' | 'active';
 
@@ -14,8 +14,6 @@ export type DockNotificationState = 'idle' | 'active';
 export const DOCK_CLASS = {
   notifications: 'dock-notifications',
   notificationsList: 'dock-notifications-list',
-  launcher: 'dock-launcher',
-  launcherTrigger: 'dock-launcher-trigger',
   panel: 'dock-panel',
   panelHeader: 'dock-panel-header',
   panelDecisionBar: 'dock-panel-decision-bar',
@@ -35,7 +33,7 @@ export interface DockContextValue {
 export const DockContext = React.createContext<DockContextValue | null>(null);
 
 /**
- * Report the caller's bottom-right footprint while mounted and observe whether the
+ * Report the caller's footprint while mounted and observe whether the
  * notification dock currently has visible items. Returns `'idle'` outside
  * `NotificationProvider`, so docked widgets remain renderable on their own.
  */

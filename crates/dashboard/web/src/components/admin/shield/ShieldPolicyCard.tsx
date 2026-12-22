@@ -82,11 +82,11 @@ export function ShieldPolicyCard({
     <Card>
       <CardHeader>
         <div className="flex items-center gap-2">
-          <ShieldCheck className="h-4 w-4 text-accent" />
+          <ShieldCheck className="h-4 w-4 text-ink3" />
           <CardTitle>{t('shield.policy_title')}</CardTitle>
         </div>
         <div className="flex items-center gap-2">
-          <span className="text-xs text-muted">{t('shield.enabled')}</span>
+          <span className="text-sm text-ink3">{t('shield.enabled')}</span>
           <Switch
             checked={policyDraft.enabled}
             onCheckedChange={(enabled) => onPatchPolicy({ enabled })}
@@ -102,7 +102,7 @@ export function ShieldPolicyCard({
               onCheckedChange={(auto_worm_freeze) => onPatchPolicy({ auto_worm_freeze })}
               aria-label={t('shield.auto_worm')}
             />
-            <span className="text-xs font-medium text-ink">{t('shield.auto_worm')}</span>
+            <span className="text-sm font-medium text-ink">{t('shield.auto_worm')}</span>
           </div>
           <div className="flex items-center gap-2">
             <Switch
@@ -112,7 +112,7 @@ export function ShieldPolicyCard({
               }
               aria-label={t('shield.auto_quarantine')}
             />
-            <span className="text-xs font-medium text-ink">
+            <span className="text-sm font-medium text-ink">
               {t('shield.auto_quarantine')}
             </span>
           </div>
@@ -121,7 +121,7 @@ export function ShieldPolicyCard({
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
           {numericFields.map((field) => (
             <div key={field.key} className="space-y-1">
-              <label className="block text-xs font-medium text-muted">{field.label}</label>
+              <label className="block text-sm font-medium text-ink3">{field.label}</label>
               <Input
                 type="number"
                 step={field.step}
@@ -140,7 +140,7 @@ export function ShieldPolicyCard({
           <div className="space-y-1">
             <label
               htmlFor="shield-exempt-principals"
-              className="block text-xs font-medium text-muted"
+              className="block text-sm font-medium text-ink3"
             >
               {t('shield.exempt_principals')}
             </label>
@@ -153,12 +153,12 @@ export function ShieldPolicyCard({
               className="font-code"
               aria-label={t('shield.exempt_principals')}
             />
-            <p className="text-2xs text-subtle">{t('shield.exempt_principals_hint')}</p>
+            <p className="text-xs text-ink3">{t('shield.exempt_principals_hint')}</p>
           </div>
           <div className="space-y-1">
             <label
               htmlFor="shield-exempt-buckets"
-              className="block text-xs font-medium text-muted"
+              className="block text-sm font-medium text-ink3"
             >
               {t('shield.exempt_buckets')}
             </label>
@@ -171,7 +171,7 @@ export function ShieldPolicyCard({
               className="font-code"
               aria-label={t('shield.exempt_buckets')}
             />
-            <p className="text-2xs text-subtle">{t('shield.exempt_buckets_hint')}</p>
+            <p className="text-xs text-ink3">{t('shield.exempt_buckets_hint')}</p>
           </div>
         </div>
 

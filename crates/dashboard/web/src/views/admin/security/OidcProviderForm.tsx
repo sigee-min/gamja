@@ -41,8 +41,8 @@ export function OidcProviderForm({
 }: OidcProviderFormProps) {
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-canvas px-3 py-2">
-        <span className="text-xs font-medium text-ink">{t('security.provider_enabled')}</span>
+      <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-bg px-3 py-2">
+        <span className="text-sm font-medium text-ink">{t('security.provider_enabled')}</span>
         <Switch
           checked={oidc.enabled}
           onCheckedChange={(enabled) => onChange((prev) => ({ ...prev, enabled }))}
@@ -51,7 +51,7 @@ export function OidcProviderForm({
       </div>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-muted">{t('security.provider_preset')}</label>
+          <label className="block text-sm font-medium text-ink3">{t('security.provider_preset')}</label>
           <Select
             value={oidc.preset}
             onValueChange={(v) => onChange((prev) => ({ ...prev, preset: v as OidcPreset }))}
@@ -70,7 +70,7 @@ export function OidcProviderForm({
         </div>
 
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-muted">{t('security.client_id')}</label>
+          <label className="block text-sm font-medium text-ink3">{t('security.client_id')}</label>
           <Input
             value={oidc.client_id}
             onChange={(e) => onChange((prev) => ({ ...prev, client_id: e.target.value }))}
@@ -81,7 +81,7 @@ export function OidcProviderForm({
       </div>
 
       <div className="space-y-1">
-        <label className="block text-xs font-medium text-muted">{t('security.issuer_url')}</label>
+        <label className="block text-sm font-medium text-ink3">{t('security.issuer_url')}</label>
         <Input
           type="url"
           value={oidc.issuer_url}
@@ -92,7 +92,7 @@ export function OidcProviderForm({
       </div>
 
       <div className="space-y-1">
-        <label className="block text-xs font-medium text-muted">{t('security.client_secret')}</label>
+        <label className="block text-sm font-medium text-ink3">{t('security.client_secret')}</label>
         <Input
           type="password"
           autoComplete="new-password"
@@ -105,7 +105,7 @@ export function OidcProviderForm({
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-muted">{t('security.admin_claim')}</label>
+          <label className="block text-sm font-medium text-ink3">{t('security.admin_claim')}</label>
           <Input
             value={oidc.admin_claim}
             onChange={(e) => onChange((prev) => ({ ...prev, admin_claim: e.target.value }))}
@@ -114,7 +114,7 @@ export function OidcProviderForm({
           />
         </div>
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-muted">{t('security.admin_claim_value')}</label>
+          <label className="block text-sm font-medium text-ink3">{t('security.admin_claim_value')}</label>
           <Input
             value={oidc.admin_value}
             onChange={(e) => onChange((prev) => ({ ...prev, admin_value: e.target.value }))}
@@ -128,8 +128,8 @@ export function OidcProviderForm({
         <div
           className={
             discoveryResult.ok
-              ? 'rounded-lg border border-success-line bg-success-bg p-2.5 text-xs text-success-strong'
-              : 'rounded-lg border border-danger-line bg-danger-bg p-2.5 text-xs text-danger-strong'
+              ? 'rounded-lg border border-ok bg-card p-3 text-sm text-ok'
+              : 'rounded-lg border border-bad bg-bad-soft p-3 text-sm text-bad'
           }
         >
           {discoveryResult.ok ? (

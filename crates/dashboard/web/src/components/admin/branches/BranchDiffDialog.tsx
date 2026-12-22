@@ -72,7 +72,7 @@ export function BranchDiffDialog({
         <div className="space-y-3">
           <div className="flex items-center gap-2">
             <Select value={target} onValueChange={onTargetChange}>
-              <SelectTrigger className="w-56 font-code text-xs" aria-label={t('branches.diff_target')}>
+              <SelectTrigger className="w-56 font-code text-sm" aria-label={t('branches.diff_target')}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -88,13 +88,13 @@ export function BranchDiffDialog({
             </Select>
           </div>
           {loading ? (
-            <div role="status" className="rounded-lg border border-line p-4 text-center text-xs text-muted">
+            <div role="status" className="rounded-lg border border-line p-4 text-center text-sm text-ink3">
               {t('branches.computing_diff')}
             </div>
           ) : entries === null ? null : !entries.ok ? (
             <ErrorState error={entries.error} subject={t('branches.diff')} />
           ) : entries.value.length === 0 ? (
-            <div className="rounded-lg border border-line p-4 text-center text-xs text-muted">
+            <div className="rounded-lg border border-line p-4 text-center text-sm text-ink3">
               {t('branches.no_diffs')}
             </div>
           ) : (
@@ -119,7 +119,7 @@ function BranchDiffResults({ entries }: { entries: BranchDiffEntry[] }) {
   return (
     <div className="space-y-2">
       {entries.length >= BRANCH_DIFF_REQUEST_LIMIT && (
-        <p role="status" className="text-xs font-medium text-warn-strong">
+        <p role="status" className="text-sm font-medium text-warn">
           {t(
             'branches.diff_limit_reached',
             `Result limit reached (${BRANCH_DIFF_REQUEST_LIMIT} entries). This comparison may be incomplete.`,
@@ -141,9 +141,9 @@ function BranchDiffResults({ entries }: { entries: BranchDiffEntry[] }) {
                 const label = formatDiffKey(entry.key);
                 return (
                   <TableRow key={label}>
-                    <TableCell className="font-code text-xs">{label}</TableCell>
-                    <TableCell className="font-code text-xs uppercase">{entry.change}</TableCell>
-                    <TableCell className="text-xs tabular-nums">
+                    <TableCell className="font-code text-sm">{label}</TableCell>
+                    <TableCell className="font-code text-sm uppercase">{entry.change}</TableCell>
+                    <TableCell className="text-sm tabular-nums">
                       {entry.branch_etag ?? '-'} / {entry.main_etag ?? '-'}
                     </TableCell>
                   </TableRow>

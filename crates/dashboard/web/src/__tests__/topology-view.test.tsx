@@ -1,6 +1,7 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
+import type { AdminPage } from '@/components/layout/consoleNav';
 import wire from './rust_wire_contracts.json';
 import { TopologyView } from '@/views/admin/TopologyView';
 import { ErasureAndTiersSection } from '@/views/admin/topology/ErasureAndTiersSection';
@@ -48,7 +49,8 @@ function trackRequests() {
 }
 
 function renderTopology() {
-  const props: AdminViewsSharedProps = {
+  const props: AdminViewsSharedProps & { page: AdminPage } = {
+    page: 'topology/tiers',
     snapshot: FULL_CLUSTER_SNAPSHOT,
     telemetry: null,
     telemetrySync: LIVE_SYNC,
@@ -59,7 +61,6 @@ function renderTopology() {
     onNavigate: vi.fn(),
   };
   const view = render(<TopologyView {...props} />);
-  fireEvent.keyDown(screen.getByRole('tab', { name: 'Tiers & Placement' }), { key: 'Enter' });
   return {
     ...view,
     capture: (elapsedMs: number) => view.rerender(
@@ -157,7 +158,7 @@ describe('Topology secondary resources', () => {
 
     await act(async () => requests[slow][0].respond(SOURCES[slow].report));
     expect(screen.getByText(SOURCES[slow].text)).toBeInTheDocument();
-    expect(screen.getByText(`${SOURCES[slow].subject} · Live · updated just now`)).toBeInTheDocument();
+    expect(screen.getByText(`${SOURCES[slow].subject} · Live, updated just now`)).toBeInTheDocument();
     expect(requests[slow]).toHaveLength(1);
 
     // The delayed source rejoins the next ordinary tick without an extra capture.
@@ -183,7 +184,7 @@ describe('Topology secondary resources', () => {
       requests.erasure[1].respondStatus(503);
       requests.preflight[1].respond(PREFLIGHT);
     });
-    expect(screen.getByText('Parity Layout could not be refreshed. Showing data from 5s ago.')).toBeInTheDocument();
+    expect(screen.getByText('Parity Layout could not be refreshed. Showing data from 5 s ago.')).toBeInTheDocument();
     expect(screen.getByText(ERASURE.parity_layout)).toBeInTheDocument();
     expect(screen.getByText('Ready')).toBeInTheDocument();
     expect(screen.queryByText('Zero-Knob Preflight is unavailable.')).not.toBeInTheDocument();
@@ -198,13 +199,13 @@ describe('Topology secondary resources', () => {
     expect(screen.queryByText(/Parity Layout could not be refreshed/)).not.toBeInTheDocument();
     expect(screen.getByText(updatedErasure.parity_layout)).toBeInTheDocument();
     expect(screen.queryByText(ERASURE.parity_layout)).not.toBeInTheDocument();
-    expect(screen.getByText('Zero-Knob Preflight could not be refreshed. Showing data from 5s ago.')).toBeInTheDocument();
+    expect(screen.getByText('Zero-Knob Preflight could not be refreshed. Showing data from 5 s ago.')).toBeInTheDocument();
     expect(screen.getByText('Ready')).toBeInTheDocument();
 
     await advance(5000);
     await act(async () => requests.preflight[3].respond({ ...PREFLIGHT, ready: false }));
     expect(screen.queryByText(/Zero-Knob Preflight could not be refreshed/)).not.toBeInTheDocument();
-    expect(screen.getByText('Zero-Knob Preflight · Live · updated just now')).toBeInTheDocument();
+    expect(screen.getByText('Zero-Knob Preflight · Live, updated just now')).toBeInTheDocument();
     expect(screen.queryByText('Ready')).not.toBeInTheDocument();
   });
 
@@ -280,7 +281,7 @@ describe('ErasureAndTiersSection tier capacity distribution', () => {
     );
 
     const hotBar = container.querySelector('svg rect.fill-ink');
-    const coldBar = container.querySelector('svg rect.fill-accent');
+    const coldBar = container.querySelector('svg rect.fill-read');
     expect(hotBar).toHaveAttribute('width', '0');
     expect(coldBar).toHaveAttribute('width', '0');
     expect(screen.queryByText(/100/)).not.toBeInTheDocument();
@@ -305,7 +306,7 @@ describe('ErasureAndTiersSection tier capacity distribution', () => {
     );
 
     const hotBar = container.querySelector('svg rect.fill-ink');
-    const coldBar = container.querySelector('svg rect.fill-accent');
+    const coldBar = container.querySelector('svg rect.fill-read');
     expect(hotBar).toHaveAttribute('width', '80');
     expect(coldBar).toHaveAttribute('x', '80');
     expect(coldBar).toHaveAttribute('width', '240');

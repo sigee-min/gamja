@@ -4,7 +4,6 @@ import { ageText, loadErrorDetail } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import type { SyncState } from '@/hooks/useConsolePolling';
 import { t } from '@/lib/i18n';
-import { cn } from '@/lib/utils';
 
 export interface SyncIndicatorProps {
   sync: SyncState;
@@ -22,57 +21,50 @@ function useNow(intervalMs = 1000): number {
 }
 
 /**
- * Header badge for the freshness of polled admin data: live with its age, still
- * connecting, or disconnected while the last good snapshot stays on screen.
+ * Freshness of polled admin data in words: live with its age, still connecting, or
+ * disconnected while the last good snapshot stays on screen. The ticking age is not
+ * announced; only connecting and losing the connection are.
  */
 export function SyncIndicator({ sync, onRetry }: SyncIndicatorProps) {
   const now = useNow();
   const [retrying, setRetrying] = React.useState(false);
 
   if (sync.status === 'error') {
-    const label =
-      sync.updatedAt === null
-        ? t('sync.unreachable')
-        : t('sync.lost', { age: ageText(sync.updatedAt, now) });
     return (
       <div
         role="status"
         title={sync.error ? loadErrorDetail(sync.error) : undefined}
-        className="flex items-center gap-1.5 px-1 text-xs text-warn-strong"
+        className="flex flex-wrap items-center gap-2 text-sm text-warn"
       >
-        <span aria-hidden className="h-2 w-2 shrink-0 rounded-full bg-warn" />
-        <span className="hidden truncate sm:inline">{label}</span>
+        {sync.updatedAt === null
+          ? t('sync.unreachable')
+          : t('sync.lost', { age: ageText(sync.updatedAt, now) })}
         <Button
           size="sm"
-          variant="ghost"
           disabled={retrying}
           onClick={() => {
             setRetrying(true);
             Promise.resolve(onRetry()).finally(() => setRetrying(false));
           }}
-          className="h-6 px-1.5 text-warn-strong hover:bg-warn-bg hover:text-warn-strong"
-          aria-label={t('state.try_again')}
           icon={RotateCw}
           loading={retrying}
         >
-          <span className="sm:hidden">{t('state.try_again')}</span>
+          {t('state.try_again')}
         </Button>
       </div>
     );
   }
 
-  const live = sync.status === 'live' && sync.updatedAt !== null;
+  if (sync.status === 'live' && sync.updatedAt !== null) {
+    return (
+      <p className="text-sm text-ink3 tabular-nums">
+        {t('sync.live', { age: ageText(sync.updatedAt, now) })}
+      </p>
+    );
+  }
   return (
-    <div role="status" className="flex items-center gap-1.5 px-1 text-xs text-muted">
-      <span
-        aria-hidden
-        className={cn('h-2 w-2 shrink-0 rounded-full', live ? 'bg-success' : 'animate-pulse bg-line-strong')}
-      />
-      <span className="hidden sm:inline">
-        {live && sync.updatedAt !== null
-          ? t('sync.live', { age: ageText(sync.updatedAt, now) })
-          : t('sync.connecting')}
-      </span>
-    </div>
+    <p role="status" className="text-sm text-ink3">
+      {t('sync.connecting')}
+    </p>
   );
 }

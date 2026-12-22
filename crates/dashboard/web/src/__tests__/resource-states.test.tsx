@@ -126,7 +126,7 @@ describe('ResourceView', () => {
     renderView(res);
 
     const alert = screen.getByRole('alert');
-    expect(alert).toHaveTextContent('Could not load Hooks');
+    expect(alert).toHaveTextContent('No access to Hooks');
     expect(alert).toHaveTextContent('Your account does not have permission to view this.');
     fireEvent.click(screen.getByRole('button', { name: /Try again/ }));
     expect(res.reload).toHaveBeenCalledTimes(1);
@@ -318,23 +318,23 @@ describe('load error helpers', () => {
 });
 
 describe('admin panels keep a failed load apart from an empty result', () => {
-  // page, tab, endpoint, subject, empty message, empty reply, reply with one row, text of that row
+  // page, endpoint, subject, empty message, empty reply, reply with one row, text of that row
   const panels = [
-    ['automation', 0, 'hooks', 'automation.subject_hooks', 'empty.hooks', { hooks: [] },
+    ['automation', 'hooks', 'automation.subject_hooks', 'empty.hooks', { hooks: [] },
       { hooks: [{ id: 'h1', name: 'Ops Slack', enabled: true }] }, 'Ops Slack'],
-    ['automation', 0, 'events/outbox', 'automation.subject_outbox', 'empty.outbox', { events: [] },
+    ['automation', 'events/outbox', 'automation.subject_outbox', 'empty.outbox', { events: [] },
       { events: [{ seq: 7 }] }, '#7'],
-    ['automation', 1, 'hooks/dlq', 'automation.subject_dlq', 'empty.dlq', { entries: [] },
+    ['automation/dlq', 'hooks/dlq', 'automation.subject_dlq', 'empty.dlq', { entries: [] },
       { entries: [{ entry_id: 'dlq-1', attempts: 0 }] }, 'dlq-1'],
-    ['automation', 2, 'ops/backups/schedules', 'automation.subject_schedules',
+    ['automation/dr', 'ops/backups/schedules', 'automation.subject_schedules',
       'empty.backup_schedules', { schedules: [] }, { schedules: [{ schedule_id: 'hourly' }] }, 'hourly'],
-    ['data', 2, 'snapshot', 'data.subject_node_spaces', 'empty.spaces', { volume: {}, storage_usage: [] },
+    ['data/storage', 'snapshot', 'data.subject_node_spaces', 'empty.spaces', { volume: {}, storage_usage: [] },
       { volume: {}, storage_usage: [{ kind: 'bucket', id: 'b', name: 'logs' }] }, 'logs'],
-    ['data', 2, 'ops/quotas', 'data.subject_quotas', 'empty.quotas', { quotas: [] },
+    ['data/storage', 'ops/quotas', 'data.subject_quotas', 'empty.quotas', { quotas: [] },
       { quotas: [{ tenant_id: 'acme', soft_bytes: 0, hard_bytes: 0, max_iops: 0 }] }, '0 B / 0 B'],
-    ['data', 2, 'ops/ilm', 'data.subject_ilm', 'empty.ilm', { policies: [] },
+    ['data/storage', 'ops/ilm', 'data.subject_ilm', 'empty.ilm', { policies: [] },
       { policies: [{ policy_id: 'expire-logs' }] }, 'expire-logs'],
-    ['security', 2, 'admin/audit', 'audit.subject', 'empty.audit', { entries: [] },
+    ['security/audit', 'admin/audit', 'audit.subject', 'empty.audit', { entries: [] },
       { entries: [{ seq: 9 }] }, '#9'],
   ] as const;
 
@@ -345,14 +345,14 @@ describe('admin panels keep a failed load apart from an empty result', () => {
   });
 
   it.each(panels.flatMap((panel) => [['en', ...panel] as const, ['ko', ...panel] as const]))(
-    '%s %s tab %i: %s',
-    async (locale, page, tab, endpoint, subjectKey, emptyKey, _empty, filled, rowText) => {
+    '%s %s: %s',
+    async (locale, page, endpoint, subjectKey, emptyKey, _empty, filled, rowText) => {
       vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
       setLocale(locale);
       window.location.hash = `#/admin/${page}`;
       const replies = new Map<string, unknown>([
         ['/auth/session', ADMIN_SESSION],
-        ...panels.map(([, , path, , , body]) => [path, body] as const),
+        ...panels.map(([, path, , , body]) => [path, body] as const),
       ]);
       let [status, captured] = [500, 0];
       vi.stubGlobal('fetch', async (path: string) => {
@@ -370,13 +370,14 @@ describe('admin panels keep a failed load apart from an empty result', () => {
       const failed = t('state.load_failed', { subject });
       const stale = () => screen.queryByText(t('state.stale', { subject, age: t('state.age.just_now') }));
       render(<AdminApp />);
-      await userEvent.click((await screen.findAllByRole('tab', {}, { timeout: 4000 }))[tab]);
-      expect(await screen.findByText(t('state.error.server'))).toBeInTheDocument();
+      expect(
+        await screen.findByText(t('state.error.server'), {}, { timeout: 4000 }),
+      ).toBeInTheDocument();
       expect(emptyRow(emptyKey)).not.toBeInTheDocument();
       expect(screen.getByText(failed)).toBeInTheDocument();
-      expect(within(screen.getByRole('tabpanel')).queryByText('0')).not.toBeInTheDocument();
-      for (const [otherPage, otherTab, other, , otherEmpty] of panels) {
-        if (otherPage === page && otherTab === tab && other !== endpoint) {
+      expect(within(screen.getByRole('main')).queryByText('0')).not.toBeInTheDocument();
+      for (const [otherPage, other, , otherEmpty] of panels) {
+        if (otherPage === page && other !== endpoint) {
           expect(emptyRow(otherEmpty)).toBeInTheDocument();
         }
       }

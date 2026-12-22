@@ -71,19 +71,19 @@ export function OutboxStreamCard({
                 return (
                   <TableRow key={rec.seq}>
                     <TableCell className="tabular-nums">#{rec.seq}</TableCell>
-                    <TableCell className="tabular-nums text-xs">
+                    <TableCell className="tabular-nums text-sm">
                       {utcTimestamp(ts)}
                     </TableCell>
-                    <TableCell className="font-code text-xs">
+                    <TableCell className="font-code text-sm">
                       {ev.type || ev.event_type || '-'}
                     </TableCell>
-                    <TableCell className="font-code text-xs">
+                    <TableCell className="font-code text-sm">
                       {ev.subject || '-'}
                     </TableCell>
                     <TableCell>
                       <StatusLabel state={ev.severity || 'info'} />
                     </TableCell>
-                    <TableCell className="max-w-xs truncate text-xs text-muted">
+                    <TableCell className="max-w-xs truncate text-sm text-ink3">
                       {summary}
                     </TableCell>
                   </TableRow>

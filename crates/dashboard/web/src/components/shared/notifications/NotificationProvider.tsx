@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { Button } from '@/components/ui/button';
 import { t } from '@/lib/i18n';
 import { denialRoute } from '@/lib/denialRoute';
 import { cn } from '@/lib/utils';
@@ -186,13 +187,13 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
           className={cn(DOCK_CLASS.notifications, 'pointer-events-none flex flex-col gap-2')}
         >
           {items.length > 1 && (
-            <button
-              type="button"
+            <Button
+              size="sm"
               onClick={dismissAll}
-              className="pointer-events-auto shrink-0 self-end rounded-full bg-rail/80 px-2.5 py-0.5 text-2xs font-medium text-rail-ink shadow transition-gamja-fast hover:bg-rail"
+              className="pointer-events-auto self-end shadow-float"
             >
               {t('notify.dismiss_all')}
-            </button>
+            </Button>
           )}
           {hasNotifications && (
             <div

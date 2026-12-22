@@ -60,13 +60,13 @@ export function ReadWriteDualChart({
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-4 text-xs">
-          <span className="inline-flex items-center gap-1.5 font-medium text-ink">
+        <div className="flex items-center gap-4 text-sm">
+          <span className="inline-flex items-center gap-2 font-medium text-ink">
             <svg viewBox="0 0 18 6" className="h-1.5 w-4" aria-hidden="true">
-              <line x1="0" y1="3" x2="18" y2="3" className="stroke-ink" strokeWidth="2" />
+              <line x1="0" y1="3" x2="18" y2="3" className="stroke-read" strokeWidth="2" />
             </svg>
             <span>{t('overview.read')}</span>
-            <span className="tabular-nums text-muted">
+            <span className="tabular-nums text-ink3">
               {latest
                 ? useIops
                   ? `${compact(latest.read_iops)} ${t('overview.kpi.ops_per_sec')}`
@@ -76,20 +76,20 @@ export function ReadWriteDualChart({
                 : MISSING_VALUE}
             </span>
           </span>
-          <span className="inline-flex items-center gap-1.5 font-medium text-muted">
+          <span className="inline-flex items-center gap-2 font-medium text-ink3">
             <svg viewBox="0 0 18 6" className="h-1.5 w-4" aria-hidden="true">
               <line
                 x1="0"
                 y1="3"
                 x2="18"
                 y2="3"
-                className="stroke-series-4"
+                className="stroke-write"
                 strokeWidth="2"
                 strokeDasharray="4 3"
               />
             </svg>
             <span>{t('overview.write')}</span>
-            <span className="tabular-nums text-muted">
+            <span className="tabular-nums text-ink3">
               {latest
                 ? useIops
                   ? `${compact(latest.write_iops)} ${t('overview.kpi.ops_per_sec')}`
@@ -103,13 +103,13 @@ export function ReadWriteDualChart({
 
         <Tabs value={range} onValueChange={(v) => setRange(v as '15m' | '1h' | '6h')}>
           <TabsList className="h-8">
-            <TabsTrigger value="15m" className="px-2.5 text-2xs">
+            <TabsTrigger value="15m" className="px-3 text-xs">
               15m
             </TabsTrigger>
-            <TabsTrigger value="1h" className="px-2.5 text-2xs">
+            <TabsTrigger value="1h" className="px-3 text-xs">
               1h
             </TabsTrigger>
-            <TabsTrigger value="6h" className="px-2.5 text-2xs">
+            <TabsTrigger value="6h" className="px-3 text-xs">
               6h
             </TabsTrigger>
           </TabsList>
@@ -117,7 +117,7 @@ export function ReadWriteDualChart({
       </div>
 
       {points.length === 0 ? (
-        <div className="flex h-44 items-center justify-center rounded-lg border border-dashed border-line bg-canvas text-xs text-subtle">
+        <div className="flex h-44 items-center justify-center rounded-lg border border-dashed border-line bg-bg text-sm text-ink3">
           {t('telemetry.no_samples', { range })}
         </div>
       ) : (
@@ -129,14 +129,14 @@ export function ReadWriteDualChart({
                 y1={tick.y}
                 x2={w - padR}
                 y2={tick.y}
-                className="stroke-line-soft"
+                className="stroke-line"
                 strokeWidth="1"
               />
               <text
                 x={padL - 6}
                 y={tick.y + 3}
                 textAnchor="end"
-                className="fill-subtle font-code text-2xs"
+                className="fill-ink3 font-code text-xs"
               >
                 {tick.label}
               </text>
@@ -148,7 +148,7 @@ export function ReadWriteDualChart({
               x={tick.x.toFixed(1)}
               y={h - 6}
               textAnchor={tick.anchor}
-              className="fill-subtle tabular-nums text-2xs"
+              className="fill-ink3 tabular-nums text-xs"
             >
               {timeLabel(tick.timestamp)}
             </text>
@@ -157,7 +157,7 @@ export function ReadWriteDualChart({
             <path
               d={writePath}
               fill="none"
-              className="stroke-series-4"
+              className="stroke-write"
               strokeWidth="1.75"
               strokeDasharray="5 3"
               strokeLinecap="round"
@@ -168,7 +168,7 @@ export function ReadWriteDualChart({
             <path
               d={readPath}
               fill="none"
-              className="stroke-ink"
+              className="stroke-read"
               strokeWidth="2"
               strokeLinecap="round"
               strokeLinejoin="round"

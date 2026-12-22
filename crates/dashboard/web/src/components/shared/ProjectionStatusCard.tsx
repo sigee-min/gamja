@@ -57,16 +57,16 @@ export function ProjectionStatusCard({
     <Card tabIndex={-1} className="overflow-hidden">
       <CardHeader className="flex-wrap">
         <CardTitle className="flex items-center gap-2">
-          <Layers className="h-4 w-4 text-muted" />
+          <Layers className="h-4 w-4 text-ink3" />
           <span>{t('projections.title', undefined, locale)}</span>
         </CardTitle>
         <div className="flex flex-wrap items-center gap-3 wrap-anywhere">
-          <span className="flex items-center gap-2 font-code text-2xs text-muted">
+          <span className="flex items-center gap-2 font-code text-xs text-ink3">
             {endpoints?.nfs && <span>NFS: {endpoints.nfs}</span>}
             {endpoints?.webdav && <span>WebDAV: {endpoints.webdav}</span>}
           </span>
           {onMount && (
-            <Button variant="outline" size="sm" onClick={onMount} disabled={busy} icon={Layers}>
+            <Button variant="secondary" size="sm" onClick={onMount} disabled={busy} icon={Layers}>
               {t('projections.mount_action', undefined, locale)}
             </Button>
           )}
@@ -117,15 +117,15 @@ export function ProjectionStatusCard({
           ) : (
             paged.rows.map((p) => (
               <TableRow key={p.projection_id}>
-                <TableCell className="font-code text-xs font-semibold">
+                <TableCell className="font-code text-sm font-semibold">
                   {p.projection_id}
                 </TableCell>
-                <TableCell className="font-code text-xs text-muted">
+                <TableCell className="font-code text-sm text-ink3">
                   {formatProjectionSource(p.source)}
                 </TableCell>
                 <TableCell>
-                  <div className="inline-flex items-center gap-1.5 font-code text-xs text-ink">
-                    <FolderTree className="h-3.5 w-3.5 text-muted" />
+                  <div className="inline-flex items-center gap-2 font-code text-sm text-ink">
+                    <FolderTree className="h-3.5 w-3.5 text-ink3" />
                     <span>{p.export_path}</span>
                     <IconButton
                       icon={Copy}
@@ -143,7 +143,7 @@ export function ProjectionStatusCard({
                     }
                   />
                 </TableCell>
-                <TableCell className="text-xs tabular-nums">
+                <TableCell className="text-sm tabular-nums">
                   {byteText(p.copied_bytes)}
                 </TableCell>
                 <TableCell className="text-right">
@@ -161,7 +161,7 @@ export function ProjectionStatusCard({
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="text-muted hover:text-danger-strong"
+                        className="text-ink3 hover:text-bad"
                         onClick={ask}
                         disabled={busy || resource.status !== 'ready' || refreshing}
                         aria-label={`${t('projections.unmount', undefined, locale)} ${p.projection_id}`}

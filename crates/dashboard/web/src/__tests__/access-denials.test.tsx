@@ -159,7 +159,7 @@ it('names explicit denies, highlights failed conditions and never renders hidden
   await screen.findByText(/Explicit deny in identity policy policy-X, statement Sid Private/);
   expect(screen.getByText('Hidden policy')).toBeVisible();
   expect(screen.queryByText(/secret/)).toBeNull();
-  expect(screen.getByText('Expected: blue').parentElement).toHaveClass('bg-danger-bg');
+  expect(screen.getByText('Expected: blue').parentElement).toHaveClass('bg-bad-soft');
   expect(screen.getByText('Actual: red')).toBeVisible();
   expect(screen.queryByText('Copy JSON')).toBeNull();
 });

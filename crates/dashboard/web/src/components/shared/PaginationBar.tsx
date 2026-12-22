@@ -73,16 +73,15 @@ export function PaginationBar({
     <nav
       aria-label={ariaLabel}
       className={cn(
-        'flex flex-wrap items-center justify-between gap-3 border-t border-line-soft bg-canvas px-4 py-2.5 text-xs text-muted',
+        'flex flex-wrap items-center justify-between gap-3 border-t border-line px-4 py-3 text-sm text-ink3',
         className,
       )}
     >
       <div className="flex items-center gap-3">
-        <span className="font-code tabular-nums text-ink">{rangeLabel}</span>
-        <div className="flex items-center gap-1.5">
+        <span className="tabular-nums text-ink">{rangeLabel}</span>
+        <div className="flex items-center gap-2">
           <span>{t('pagination.rows')}</span>
           <Select
-            tone="light"
             value={String(win.pageSize)}
             onValueChange={(val) => {
               const next = Number(val);
@@ -95,11 +94,11 @@ export function PaginationBar({
             <SelectTrigger
               size="sm"
               aria-label={t('pagination.rows')}
-              className="w-[70px] tabular-nums"
+              className="w-20 tabular-nums"
             >
               <SelectValue />
             </SelectTrigger>
-            <SelectContent tone="light">
+            <SelectContent>
               {pageSizeOptions.map((opt) => (
                 <SelectItem key={opt} value={String(opt)}>
                   {opt}
@@ -110,18 +109,18 @@ export function PaginationBar({
         </div>
       </div>
 
-      <div className="flex items-center gap-1.5">
+      <div className="flex items-center gap-2">
         <IconButton
           icon={ChevronsLeft}
           label={t('pagination.first')}
-          variant="secondary"
+          variant="ghost"
           disabled={win.page <= 1}
           onClick={() => onPageChange(1)}
         />
         <IconButton
           icon={ChevronLeft}
           label={t('pagination.prev')}
-          variant="secondary"
+          variant="ghost"
           disabled={win.page <= 1}
           onClick={() => onPageChange(Math.max(1, win.page - 1))}
         />
@@ -131,14 +130,14 @@ export function PaginationBar({
         <IconButton
           icon={ChevronRight}
           label={t('pagination.next')}
-          variant="secondary"
+          variant="ghost"
           disabled={win.page >= win.pages}
           onClick={() => onPageChange(Math.min(win.pages, win.page + 1))}
         />
         <IconButton
           icon={ChevronsRight}
           label={t('pagination.last')}
-          variant="secondary"
+          variant="ghost"
           disabled={win.page >= win.pages}
           onClick={() => onPageChange(win.pages)}
         />
@@ -161,19 +160,19 @@ export function CursorPaginationBar({
   return (
     <nav
       aria-label={ariaLabel}
-      className="flex flex-wrap items-center justify-end gap-1.5 border-t border-line-soft bg-canvas px-4 py-2.5 text-xs text-muted"
+      className="flex flex-wrap items-center justify-end gap-2 border-t border-line px-4 py-3 text-sm text-ink3"
     >
       <IconButton
         icon={ChevronsLeft}
         label={t('pagination.first', undefined, locale)}
-        variant="secondary"
+        variant="ghost"
         disabled={!navigation.hasPrevious}
         onClick={navigation.first}
       />
       <IconButton
         icon={ChevronLeft}
         label={t('pagination.prev', undefined, locale)}
-        variant="secondary"
+        variant="ghost"
         disabled={!navigation.hasPrevious}
         onClick={navigation.previous}
       />
@@ -183,7 +182,7 @@ export function CursorPaginationBar({
       <IconButton
         icon={ChevronRight}
         label={t('pagination.next', undefined, locale)}
-        variant="secondary"
+        variant="ghost"
         disabled={!navigation.canAdvance}
         onClick={navigation.next}
       />

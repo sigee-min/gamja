@@ -82,7 +82,7 @@ export function ProjectionPanel({
     <Card>
       <CardHeader className="flex-wrap">
         <CardTitle className="flex items-center gap-2">
-          <Layers className="h-4 w-4 text-muted" />
+          <Layers className="h-4 w-4 text-ink3" />
           <span>{t('projections.title')}</span>
         </CardTitle>
         <Select
@@ -140,11 +140,11 @@ export function ProjectionPanel({
               paged.rows.map((p) => (
                 <TableRow key={p.projection_id}>
                   <TableCell className="font-code font-semibold">{p.projection_id}</TableCell>
-                  <TableCell className="font-code text-xs">
+                  <TableCell className="font-code text-sm">
                     {formatProjectionSource(p.source)}
                   </TableCell>
                   <TableCell>
-                    <div className="inline-flex items-center gap-1.5 font-code text-xs">
+                    <div className="inline-flex items-center gap-2 font-code text-sm">
                       <span>{p.export_path}</span>
                       <IconButton
                         icon={Copy}
@@ -164,10 +164,10 @@ export function ProjectionPanel({
                       }
                     />
                   </TableCell>
-                  <TableCell className="font-code text-xs text-muted">
+                  <TableCell className="font-code text-sm text-ink3">
                     {p.rbac.owner_principal}
                   </TableCell>
-                  <TableCell className="text-xs tabular-nums">
+                  <TableCell className="text-sm tabular-nums">
                     {byteText(p.copied_bytes)}
                   </TableCell>
                   <TableCell className="text-right">
@@ -185,7 +185,7 @@ export function ProjectionPanel({
                         <Button
                           size="sm"
                           variant="ghost"
-                          className="text-muted hover:text-danger-strong"
+                          className="text-ink3 hover:text-bad"
                           onClick={ask}
                           disabled={busy || !metadataReady}
                           aria-label={t('projections.unmount_label', { id: p.projection_id })}

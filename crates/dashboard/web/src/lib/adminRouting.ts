@@ -6,7 +6,8 @@ export function formatAdminHashRoute(page: AdminPage): string {
 
 /**
  * Parses an Admin Console hash route.
- * Returns the home page for an empty hash, the matched `AdminPage` for `#/admin/<page>` or `#/<page>`
+ * Returns the home page for an empty hash, the matched `AdminPage` for `#/admin/<page>` or `#/<page>`,
+ * where a page id may have a section (`data/branches`)
  * (an unknown `#/admin/<page>` falls back to the home page), or `null` when a non-empty hash does
  * not belong to the Admin Console (e.g. a legacy deep link intended for the User Portal).
  * Page membership derives from `ADMIN_PAGES`.

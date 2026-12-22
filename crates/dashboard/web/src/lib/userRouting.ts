@@ -7,16 +7,17 @@ export function formatUserHashRoute(page: UserPage): string {
 /**
  * Parses a User Portal hash route (`#/<page>`, `#/user/<page>`, `#/user`).
  * Page membership derives from `USER_PAGES`; anything unknown opens the home page.
+ * A stack opened from the data browser (`#/browser?stack=…`) moved to the Branches page.
  */
 export function parseUserHashRoute(
   hash: string = typeof window !== 'undefined' ? window.location.hash : '',
 ): UserPage {
-  const raw = hash
-    .replace(/^#\/?/, '')
-    .split('?')[0]
+  const [path, query] = hash.replace(/^#\/?/, '').split('?');
+  const raw = path
     .replace(/\/+$/, '')
     .toLowerCase();
 
   const sub = raw === 'user' ? '' : raw.startsWith('user/') ? raw.slice(5) : raw;
-  return findPage(USER_PAGES, sub)?.id ?? USER_HOME_PAGE;
+  const page = findPage(USER_PAGES, sub)?.id ?? USER_HOME_PAGE;
+  return page === 'browser' && new URLSearchParams(query).has('stack') ? 'branches' : page;
 }

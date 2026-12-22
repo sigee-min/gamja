@@ -33,8 +33,8 @@ export function ScimProvisioningForm({
 }: ScimProvisioningFormProps) {
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-canvas px-3 py-2">
-        <span className="text-xs font-medium text-ink">{t('security.provider_enabled')}</span>
+      <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-bg px-3 py-2">
+        <span className="text-sm font-medium text-ink">{t('security.provider_enabled')}</span>
         <Switch
           disabled={!editable}
           checked={scim.enabled}
@@ -44,12 +44,12 @@ export function ScimProvisioningForm({
       </div>
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-muted">{t('security.scim_endpoint')}</label>
+          <label className="block text-sm font-medium text-ink3">{t('security.scim_endpoint')}</label>
           <div className="flex items-center gap-2">
             <Input
               readOnly
               value={scim.scim_endpoint}
-              className="bg-canvas font-code"
+              className="bg-bg font-code"
             />
             <Button
               type="button"
@@ -64,12 +64,12 @@ export function ScimProvisioningForm({
         </div>
 
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-muted">{t('security.active_bearer_token')}</label>
+          <label className="block text-sm font-medium text-ink3">{t('security.active_bearer_token')}</label>
           <div className="flex items-center gap-2">
             <Input
               readOnly
               value={scim.token_masked || t('security.no_active_token')}
-              className="bg-canvas font-code"
+              className="bg-bg font-code"
             />
             <ActionConfirmation
               action="scim"
@@ -96,7 +96,7 @@ export function ScimProvisioningForm({
       </div>
 
       {rotatedToken && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn-line bg-warn-bg px-3 py-2 text-xs text-warn-strong">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn">
           <div className="min-w-0 flex-1">
             <div className="font-semibold">{t('security.one_time_token')}</div>
             <div className="truncate font-code">{rotatedToken}</div>

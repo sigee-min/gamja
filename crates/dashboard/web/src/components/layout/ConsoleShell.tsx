@@ -1,194 +1,152 @@
 import * as React from 'react';
-import { Menu, Search, Stethoscope } from 'lucide-react';
+import { Menu, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { IconButton } from '@/components/ui/icon-button';
-import { brandAsset } from '@/lib/brandAssets';
 import { t } from '@/lib/i18n';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import type { SyncState } from '@/hooks/useConsolePolling';
-import type { Locale, Session } from '@/lib/types';
-import { type NavItemDef, type NavPage, pageLabel, type WorkspaceKind } from './consoleNav';
-import { ConsoleSidebar } from './ConsoleSidebar';
+import { findPage, pageLabel } from './consoleNav';
+import { ConsoleSidebar, type ConsoleSidebarProps } from './ConsoleSidebar';
 import { SyncIndicator } from './SyncIndicator';
 
-export type { WorkspaceKind };
+export type { WorkspaceKind } from './consoleNav';
 
-export interface ConsoleShellProps {
-  session: Session;
-  workspace: WorkspaceKind;
-  navItems: readonly NavItemDef[];
-  homePage: NavPage;
-  activePage: NavPage;
-  locale: Locale;
-  onNavigate: (page: NavPage) => void;
-  onWorkspaceChange?: (workspace: WorkspaceKind) => void;
-  onOpenCredentials?: () => void;
-  onLocaleChange: (locale: Locale) => void;
-  onSignOut: () => void;
+export interface ConsoleShellProps extends Omit<ConsoleSidebarProps, 'onNavigate'> {
   onOpenQuickOpen: () => void;
   onOpenDoctor?: () => void;
   /** Freshness of polled admin data; shown in the header for the admin workspace. */
   adminSync?: SyncState;
   onRetrySync?: () => Promise<void> | void;
+  /** The Pilot button and its panel. */
+  pilot?: React.ReactNode;
   children: React.ReactNode;
 }
 
 export function ConsoleShell({
-  session,
-  workspace,
-  navItems,
-  homePage,
-  activePage,
-  locale,
-  onNavigate,
-  onWorkspaceChange,
-  onOpenCredentials,
-  onLocaleChange,
-  onSignOut,
   onOpenQuickOpen,
   onOpenDoctor,
   adminSync,
   onRetrySync,
+  pilot,
   children,
+  ...sidebar
 }: ConsoleShellProps) {
-  const [mobileOpen, setMobileOpen] = React.useState(false);
-  const mobileTriggerRef = React.useRef<HTMLButtonElement>(null);
-  // The header title is the active page's own metadata label, never a separately supplied string.
-  const activeItem = navItems.find((item) => item.id === activePage);
-  const [brandSrc, setBrandSrc] = React.useState(() => brandAsset('logo-inverse.svg'));
+  const { session, workspace, pages, activePage, locale } = sidebar;
+  const { onWorkspaceChange, onOpenCredentials } = sidebar;
+  const [menuOpen, setMenuOpen] = React.useState(false);
+  const menuButtonRef = React.useRef<HTMLButtonElement>(null);
+  const mainRef = React.useRef<HTMLElement>(null);
+  const isAdmin = workspace === 'admin' && session.is_admin;
+  const page = findPage(pages, activePage);
+  const title = page ? pageLabel(page, locale) : '';
+  const closeMenu = () => setMenuOpen(false);
 
-  const handleBrandError = React.useCallback(() => {
-    setBrandSrc(brandAsset('mark-inverse.svg'));
-  }, []);
-
-  const handleMobileNavigate = React.useCallback(
-    (page: NavPage) => {
-      setMobileOpen(false);
-      onNavigate(page);
-    },
-    [onNavigate],
-  );
-
-  const handleMobileWorkspaceChange = React.useCallback(
-    (next: WorkspaceKind) => {
-      setMobileOpen(false);
-      onWorkspaceChange?.(next);
-    },
-    [onWorkspaceChange],
-  );
-
-  const handleMobileOpenCredentials = React.useCallback(() => {
-    setMobileOpen(false);
-    onOpenCredentials?.();
-  }, [onOpenCredentials]);
+  React.useEffect(() => {
+    document.title = `${title} · Gamja`;
+  }, [title]);
 
   return (
-    <div className="min-h-screen bg-canvas text-ink">
+    <div className="min-h-dvh">
+      {/* The hash is the route, so the skip link moves focus instead of following its target. */}
+      <a
+        href="#main-content"
+        onClick={(event) => {
+          event.preventDefault();
+          mainRef.current?.focus();
+        }}
+        className="fixed top-2 left-2 z-40 -translate-y-16 rounded-md bg-action px-3 py-2 text-sm font-medium text-onaction focus:translate-y-0"
+      >
+        {t('nav.skip', undefined, locale)}
+      </a>
+
       <aside
         aria-label={t('nav.sidebar', undefined, locale)}
-        className="hidden lg:fixed lg:inset-y-0 lg:left-0 lg:z-30 lg:flex lg:w-[248px] lg:flex-col lg:border-r lg:border-rail-hover lg:bg-rail"
+        className="fixed inset-y-0 left-0 z-30 hidden w-56 flex-col border-r lg:flex"
       >
-        <ConsoleSidebar
-          session={session}
-          workspace={workspace}
-          navItems={navItems}
-          homePage={homePage}
-          activePage={activePage}
-          locale={locale}
-          brandSrc={brandSrc}
-          onBrandError={handleBrandError}
-          onNavigate={onNavigate}
-          onWorkspaceChange={onWorkspaceChange}
-          onOpenCredentials={onOpenCredentials}
-          onLocaleChange={onLocaleChange}
-          onSignOut={onSignOut}
-        />
+        <ConsoleSidebar {...sidebar} />
       </aside>
 
-      <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
+      <Sheet open={menuOpen} onOpenChange={setMenuOpen}>
         <SheetContent
           side="left"
-          onCloseAutoFocus={() => mobileTriggerRef.current?.focus()}
-          className="w-[248px] max-w-[248px] border-r border-rail-hover bg-rail p-0 text-rail-ink [&>button]:top-3.5 [&>button]:right-3 [&>button]:text-rail-muted [&>button:hover]:bg-rail-surface [&>button:hover]:text-rail-ink"
+          aria-describedby={undefined}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            menuButtonRef.current?.focus();
+          }}
+          className="max-w-none border-r-0 bg-nav sm:max-w-80"
         >
           <SheetTitle className="sr-only">{t('nav.navigation', undefined, locale)}</SheetTitle>
           <ConsoleSidebar
-            session={session}
-            workspace={workspace}
-            navItems={navItems}
-            homePage={homePage}
-            activePage={activePage}
-            locale={locale}
-            brandSrc={brandSrc}
-            onBrandError={handleBrandError}
-            onNavigate={handleMobileNavigate}
-            onWorkspaceChange={onWorkspaceChange ? handleMobileWorkspaceChange : undefined}
-            onOpenCredentials={onOpenCredentials ? handleMobileOpenCredentials : undefined}
-            onLocaleChange={onLocaleChange}
-            onSignOut={onSignOut}
+            {...sidebar}
+            onNavigate={closeMenu}
+            onWorkspaceChange={
+              onWorkspaceChange &&
+              ((next) => {
+                closeMenu();
+                onWorkspaceChange(next);
+              })
+            }
+            onOpenCredentials={
+              onOpenCredentials &&
+              (() => {
+                closeMenu();
+                onOpenCredentials();
+              })
+            }
           />
         </SheetContent>
       </Sheet>
 
-      <div className="flex min-h-screen flex-col lg:pl-[248px]">
-        <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-line bg-surface px-4 lg:px-6">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <IconButton
-              ref={mobileTriggerRef}
+      {/* Below lg the header is a bar plus a row of actions; `contents` lets the bar stick. */}
+      <div className="shell-main lg:pl-56">
+        <header className="contents lg:flex lg:flex-wrap lg:items-center lg:gap-3 lg:px-6 lg:pt-5 lg:pb-4">
+          <div className="sticky top-0 z-20 flex h-14 items-center gap-1 px-2 max-lg:border-b max-lg:bg-nav lg:contents">
+            <Button
+              ref={menuButtonRef}
+              variant="ghost"
+              size="icon"
               icon={Menu}
-              label={t('nav.open_menu', undefined, locale)}
-              size="md"
               aria-label={t('nav.open_menu', undefined, locale)}
-              variant="secondary"
-              onClick={() => setMobileOpen(true)}
-              // Closing the sheet returns focus here; only keyboard focus may open the tooltip.
-              onFocus={(event) => {
-                if (!event.currentTarget.matches(':focus-visible')) event.preventDefault();
-              }}
+              onClick={() => setMenuOpen(true)}
               className="lg:hidden"
             />
-            <h1 className="truncate text-base font-semibold tracking-tight text-ink">
-              {activeItem ? pageLabel(activeItem, locale) : null}
+            <h1 className="min-w-0 flex-1 truncate text-base font-semibold lg:flex-none lg:text-xl">
+              {title}
             </h1>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-2">
-            {workspace === 'admin' && session.is_admin && adminSync && onRetrySync && (
-              <SyncIndicator sync={adminSync} onRetry={onRetrySync} />
-            )}
             <Button
-              variant="secondary"
-              size="sm"
+              size="md"
+              icon={Search}
               onClick={onOpenQuickOpen}
               aria-label={t('quick_open.title', undefined, locale)}
-              className="gap-2"
-              icon={Search}
+              aria-keyshortcuts="Meta+K Control+K"
+              className="max-lg:border-transparent max-lg:bg-transparent lg:order-2 lg:ml-auto"
             >
-              <span className="hidden sm:inline">{t('quick_open.title', undefined, locale)}</span>
-              <kbd className="rounded border border-line bg-canvas px-1.5 py-0.5 font-code text-2xs text-muted">
-                ⌘K
-              </kbd>
+              <span className="max-lg:hidden">{t('quick_open.title', undefined, locale)}</span>
+              <kbd className="font-sans text-xs text-ink3 max-xl:hidden">⌘K</kbd>
             </Button>
-
-            {workspace === 'admin' && session.is_admin && onOpenDoctor && (
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={onOpenDoctor}
-                aria-label={t('doctor.aria', undefined, locale)}
-                icon={Stethoscope}
-              >
-                {t('doctor.button', undefined, locale)}
-              </Button>
-            )}
           </div>
+          {isAdmin && (
+            <div className="flex flex-wrap items-center gap-2 px-4 pt-3 lg:contents">
+              <div className="mr-auto lg:order-1">
+                {adminSync && onRetrySync && <SyncIndicator sync={adminSync} onRetry={onRetrySync} />}
+              </div>
+              <div className="flex gap-2 lg:order-3 lg:gap-3">
+                {onOpenDoctor && (
+                  <Button onClick={onOpenDoctor}>{t('doctor.button', undefined, locale)}</Button>
+                )}
+                {pilot}
+              </div>
+            </div>
+          )}
         </header>
 
-        <main id="main-content" className="flex-1 p-4 lg:p-6">
-          {/* Keyed by route so each client-side navigation replays the enter transition. */}
-          <div key={`${workspace}:${activePage}`} className="page-enter mx-auto w-full max-w-7xl">
-            {children}
-          </div>
+        <main
+          ref={mainRef}
+          id="main-content"
+          tabIndex={-1}
+          className="px-4 pt-4 pb-12 outline-none lg:px-6 lg:pt-0"
+        >
+          <div className="mx-auto max-w-7xl">{children}</div>
         </main>
       </div>
     </div>

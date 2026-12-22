@@ -70,7 +70,7 @@ export function CreateSheet({ open, onOpenChange, saving, locale, onSubmit }: Cr
               <FormField label={t('webhooks.field_filter', undefined, locale)} className="space-y-2">
                 {({ id }) => (
                   <>
-                    <div className="flex flex-wrap gap-1.5">
+                    <div className="flex flex-wrap gap-2">
                       {PRESET_EVENTS.map((evName) => (
                         <Button
                           key={evName}
@@ -78,13 +78,13 @@ export function CreateSheet({ open, onOpenChange, saving, locale, onSubmit }: Cr
                           size="sm"
                           variant={tokens.includes(evName) ? 'primary' : 'secondary'}
                           onClick={() => patch({ eventFilter: (tokens.includes(evName) ? tokens.filter((i) => i !== evName) : [...tokens, evName]).join(', ') })}
-                          className="font-code text-2xs"
+                          className="font-code text-xs"
                         >
                           {evName}
                         </Button>
                       ))}
                     </div>
-                    <Input id={id} value={form.eventFilter} onChange={(e) => patch({ eventFilter: e.target.value })} placeholder="object.created, table.item.*" className="font-code text-xs" />
+                    <Input id={id} value={form.eventFilter} onChange={(e) => patch({ eventFilter: e.target.value })} placeholder="object.created, table.item.*" className="font-code text-sm" />
                   </>
                 )}
               </FormField>

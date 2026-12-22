@@ -100,7 +100,7 @@ export function BranchMergeDialog({
 function MergeConflictDetails({ report }: { report: MergeReport }) {
   return (
     <div className="space-y-2 rounded-lg border border-warn/40 p-3">
-      <p role="alert" className="text-sm font-medium text-warn-strong">
+      <p role="alert" className="text-sm font-medium text-warn">
         {t('branches.merge_not_committed', {
           source: report.source_branch,
           target: report.target_branch,
@@ -128,15 +128,15 @@ function MergeConflictDetails({ report }: { report: MergeReport }) {
                 const label = formatDiffKey(conflict.key);
                 return (
                   <TableRow key={label}>
-                    <TableCell className="break-all font-code text-xs">{label}</TableCell>
-                    <TableCell className="font-code text-xs">{conflict.change}</TableCell>
-                    <TableCell className="text-xs tabular-nums">
+                    <TableCell className="break-all font-code text-sm">{label}</TableCell>
+                    <TableCell className="font-code text-sm">{conflict.change}</TableCell>
+                    <TableCell className="text-sm tabular-nums">
                       {conflict.branch_etag ?? '-'}
                     </TableCell>
-                    <TableCell className="text-xs tabular-nums">
+                    <TableCell className="text-sm tabular-nums">
                       {conflict.main_etag ?? '-'}
                     </TableCell>
-                    <TableCell className="break-words text-xs">
+                    <TableCell className="break-words text-sm">
                       {conflict.base_etag ?? '-'}
                     </TableCell>
                   </TableRow>

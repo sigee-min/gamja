@@ -83,6 +83,10 @@ export function RepositoryListView({
   onMountOpenChange,
   onOpenMount,
 }: RepositoryListViewProps) {
+  const prefixLabel =
+    repoData?.can_catalog === false
+      ? t('registry.open_by_name', undefined, locale)
+      : t('registry.filter_prefix', undefined, locale);
   const repos = (repoData?.items ?? []).filter((x): x is string => typeof x === 'string');
 
   return (
@@ -121,16 +125,13 @@ export function RepositoryListView({
               className="flex items-center gap-2"
             >
               <div className="relative w-56">
-                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-ink3" />
                 <Input
                   value={prefixInput}
                   onChange={(e) => onPrefixInputChange(e.target.value)}
-                  placeholder={
-                    repoData?.can_catalog === false
-                      ? t('registry.open_by_name', undefined, locale)
-                      : t('registry.filter_prefix', undefined, locale)
-                  }
-                  className="pl-8 text-xs"
+                  aria-label={prefixLabel}
+                  placeholder={prefixLabel}
+                  className="pl-8 text-sm"
                 />
               </div>
               <Button type="submit" variant="secondary" size="sm" icon={Search}>
@@ -194,22 +195,22 @@ export function RepositoryListView({
                       <button
                         type="button"
                         onClick={() => onSelectRepo(repo)}
-                        className="inline-flex items-center gap-2 font-code text-xs font-medium text-ink hover:underline"
+                        className="inline-flex items-center gap-2 font-code text-sm font-medium text-ink hover:underline"
                       >
-                        <Package className="h-3.5 w-3.5 text-muted" />
+                        <Package className="h-3.5 w-3.5 text-ink3" />
                         <span>{repo}</span>
-                        <ChevronRight className="h-3.5 w-3.5 text-muted" />
+                        <ChevronRight className="h-3.5 w-3.5 text-ink3" />
                       </button>
                     </TableCell>
-                    <TableCell className="text-xs tabular-nums">
+                    <TableCell className="text-sm tabular-nums">
                       {formatUsageBytes(sp?.logical_bytes ?? null, sp?.truncated)}
                     </TableCell>
-                    <TableCell className="font-code text-xs text-muted">
+                    <TableCell className="font-code text-sm text-ink3">
                       {repoData?.endpoint || '-'}
                     </TableCell>
                     <TableCell className="text-right">
                       <Button
-                        variant="outline"
+                        variant="secondary"
                         size="sm"
                         onClick={() => onOpenMount(repo)}
                         aria-label={t('registry.mount_aria', { name: repo }, locale)}

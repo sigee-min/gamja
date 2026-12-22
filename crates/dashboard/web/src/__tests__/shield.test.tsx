@@ -135,6 +135,7 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
       <TooltipProvider>
         <NotificationProvider>
           <SecurityView
+            page="security/shield"
             signal={new AbortController().signal}
             snapshot={FULL_CLUSTER_SNAPSHOT}
             telemetry={null}
@@ -148,8 +149,6 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
         </NotificationProvider>
       </TooltipProvider>,
     );
-
-    await user.click(screen.getByRole('tab', { name: 'Ransomware Shield' }));
 
     expect((await screen.findAllByText('worm-lock-42')).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('bucket:finance')).toBeInTheDocument();

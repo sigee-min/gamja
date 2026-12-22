@@ -26,7 +26,7 @@ export function History({ name, api }: { name: string; api: FunctionClient }) {
   }
   return (
     <div className="space-y-3">
-      <div className="flex flex-wrap items-end gap-3 text-xs">
+      <div className="flex flex-wrap items-end gap-3 text-sm">
         <label>
           {t('functions.from')}
           <Input
@@ -69,7 +69,7 @@ export function History({ name, api }: { name: string; api: FunctionClient }) {
                 <strong>{row.status}</strong>
                 <span>{t('functions.attempts', { count: row.attempts })}</span>
                 <span>{t('functions.duration', { ms: row.duration_ms })}</span>
-                {row.error_type && <span className="text-danger">{row.error_type}</span>}
+                {row.error_type && <span className="text-bad">{row.error_type}</span>}
                 <Button
                   size="sm"
                   onClick={() =>

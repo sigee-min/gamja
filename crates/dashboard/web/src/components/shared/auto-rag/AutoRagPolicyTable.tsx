@@ -94,25 +94,25 @@ export function AutoRagPolicyTable({
               return (
                 <TableRow key={policy.policy_id}>
                   <TableCell>
-                    <div className="font-code text-xs font-semibold text-ink">
+                    <div className="font-code text-sm font-semibold text-ink">
                       {policy.policy_id}
                     </div>
                     {policy.prefix_filter && (
-                      <div className="font-code text-2xs text-muted">
+                      <div className="font-code text-xs text-ink3">
                         {t('autorag.prefix_value', { prefix: policy.prefix_filter }, locale)}
                       </div>
                     )}
                   </TableCell>
-                  <TableCell className="font-code text-xs text-ink">
+                  <TableCell className="font-code text-sm text-ink">
                     {policy.source_bucket}
                   </TableCell>
                   <TableCell>
-                    <div className="inline-flex items-center gap-1 font-code text-xs text-ink">
-                      <Database className="h-3 w-3 text-muted" />
+                    <div className="inline-flex items-center gap-1 font-code text-sm text-ink">
+                      <Database className="h-3 w-3 text-ink3" />
                       <span>{policy.target_table}</span>
                     </div>
                   </TableCell>
-                  <TableCell className="text-xs">
+                  <TableCell className="text-sm">
                     {t(`autorag.mode_${mode}`, undefined, locale)}
                   </TableCell>
                   <TableCell>
@@ -121,18 +121,18 @@ export function AutoRagPolicyTable({
                       label={t(`autorag.value_${status}`, undefined, locale)}
                     />
                   </TableCell>
-                  <TableCell className="text-xs tabular-nums">
+                  <TableCell className="text-sm tabular-nums">
                     {t(
                       'autorag.indexed_value',
                       { objects: number(stats.indexed_objects), chunks: number(stats.indexed_chunks) },
                       locale,
                     )}
                   </TableCell>
-                  <TableCell className="text-xs tabular-nums text-muted">
+                  <TableCell className="text-sm tabular-nums text-ink3">
                     {t('autorag.cached_value', { n: number(stats.skipped_unchanged_chunks) }, locale)}
                   </TableCell>
                   <TableCell>
-                    <div className="inline-flex items-center gap-1.5">
+                    <div className="inline-flex items-center gap-2">
                       <StatusLabel
                         state={dlqTotal > 0 ? 'failed' : 'enabled'}
                         label={`${dlqTotal} DLQ`}
@@ -177,7 +177,7 @@ export function AutoRagPolicyTable({
                           <Button
                             size="sm"
                             variant="ghost"
-                            className="text-muted hover:text-danger-strong"
+                            className="text-ink3 hover:text-bad"
                             onClick={ask}
                             disabled={busy}
                             aria-label={`${t('autorag.delete', undefined, locale)} ${policy.policy_id}`}
