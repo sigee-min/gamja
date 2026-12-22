@@ -1,5 +1,6 @@
 import type * as React from 'react';
 import { FormField } from '@/components/shared/FormField';
+import { Name } from '@/components/shared/Name';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -25,9 +26,10 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import { number } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { BranchRef, MergeReport, MergeStrategy } from '@/lib/types';
-import { formatDiffKey } from './BranchDiffDialog';
+import { changeText, formatDiffKey, VersionText } from './BranchDiffDialog';
 
 export interface BranchMergeDialogProps {
   source: BranchRef | null;
@@ -50,19 +52,25 @@ export function BranchMergeDialog({
 }: BranchMergeDialogProps) {
   return (
     <Dialog open={Boolean(source)} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-h-[calc(100dvh-2rem)] max-w-2xl overflow-y-auto">
+      <DialogContent className="max-h-[calc(100dvh-2rem)] max-w-3xl overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>
-            {t('branches.merge')}: {source?.branch_id}
+          <DialogTitle className="wrap-anywhere">
+            {t('adminDataView.branches.merge_title', { id: source?.branch_id ?? '' })}
           </DialogTitle>
-          <DialogDescription>{t('branches.merge_desc')}</DialogDescription>
+          <DialogDescription>
+            {source?.status === 'merging'
+              ? t('adminDataView.branches.merge_resume')
+              : t('adminDataView.branches.merge_desc', { n: number(source?.overlay_key_count) })}
+          </DialogDescription>
         </DialogHeader>
         <form onSubmit={onSubmit} className="min-w-0 space-y-3">
-          <FormField label={t('branches.merge_target')} className="space-y-1">
-            {(control) => <Input {...control} value="main" readOnly disabled={busy} />}
+          <FormField label={t('adminDataView.branches.merge_into')} className="space-y-1">
+            {(control) => (
+              <Input {...control} value="main" readOnly disabled={busy} className="font-code" />
+            )}
           </FormField>
 
-          <FormField label={t('branches.strategy')} className="space-y-1">
+          <FormField label={t('adminDataView.branches.strategy')} className="space-y-1">
             {(control) => (
               <Select
                 value={strategy}
@@ -73,9 +81,11 @@ export function BranchMergeDialog({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="fail_on_conflict">fail_on_conflict</SelectItem>
-                  <SelectItem value="prefer_branch">prefer_branch</SelectItem>
-                  <SelectItem value="prefer_main">prefer_main</SelectItem>
+                  {(['fail_on_conflict', 'prefer_branch', 'prefer_main'] as const).map((value) => (
+                    <SelectItem key={value} value={value}>
+                      {t(`adminDataView.branches.strategy_${value}`)}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             )}
@@ -88,7 +98,7 @@ export function BranchMergeDialog({
               {t('op.cancel')}
             </Button>
             <Button type="submit" variant="primary" disabled={busy}>
-              {t('branches.merge')}
+              {t('adminDataView.branches.merge')}
             </Button>
           </DialogFooter>
         </form>
@@ -99,28 +109,30 @@ export function BranchMergeDialog({
 
 function MergeConflictDetails({ report }: { report: MergeReport }) {
   return (
-    <div className="space-y-2 rounded-lg border border-warn/40 p-3">
-      <p role="alert" className="text-sm font-medium text-warn">
-        {t('branches.merge_not_committed', {
+    <div className="space-y-2">
+      <p role="alert" className="rounded-md bg-warn-soft px-3 py-2 text-sm text-ink">
+        {t('adminDataView.branches.not_merged', {
           source: report.source_branch,
           target: report.target_branch,
         })}
       </p>
       {report.conflicts.length > 0 && (
         <div
-          className="max-h-48 overflow-auto rounded-md border border-line"
+          className="@container max-h-[40dvh] overflow-auto rounded-lg border border-line [&_th]:whitespace-normal"
           role="region"
-          aria-label={t('branches.merge_conflicts', { count: report.conflicts.length })}
+          aria-label={t('adminDataView.branches.conflicts', { n: number(report.conflicts.length) })}
           tabIndex={0}
         >
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>{t('branches.col_key_hex')}</TableHead>
-                <TableHead>{t('branches.col_change')}</TableHead>
-                <TableHead>{t('branches.col_source_size')}</TableHead>
-                <TableHead>{t('branches.col_target_size')}</TableHead>
-                <TableHead>{t('branches.col_reason')}</TableHead>
+                <TableHead>{t('adminDataView.branches.col_key')}</TableHead>
+                <TableHead>{t('adminDataView.branches.col_change')}</TableHead>
+                <TableHead>{t('adminDataView.branches.col_version_branch')}</TableHead>
+                <TableHead>
+                  {t('adminDataView.branches.col_version_in', { target: report.target_branch })}
+                </TableHead>
+                <TableHead>{t('adminDataView.branches.col_version_before')}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -128,16 +140,18 @@ function MergeConflictDetails({ report }: { report: MergeReport }) {
                 const label = formatDiffKey(conflict.key);
                 return (
                   <TableRow key={label}>
-                    <TableCell className="break-all font-code text-sm">{label}</TableCell>
-                    <TableCell className="font-code text-sm">{conflict.change}</TableCell>
-                    <TableCell className="text-sm tabular-nums">
-                      {conflict.branch_etag ?? '-'}
+                    <TableCell>
+                      <Name row>{label}</Name>
                     </TableCell>
-                    <TableCell className="text-sm tabular-nums">
-                      {conflict.main_etag ?? '-'}
+                    <TableCell>{changeText(conflict.change)}</TableCell>
+                    <TableCell>
+                      <VersionText etag={conflict.branch_etag} />
                     </TableCell>
-                    <TableCell className="break-words text-sm">
-                      {conflict.base_etag ?? '-'}
+                    <TableCell>
+                      <VersionText etag={conflict.main_etag} />
+                    </TableCell>
+                    <TableCell>
+                      <VersionText etag={conflict.base_etag} />
                     </TableCell>
                   </TableRow>
                 );

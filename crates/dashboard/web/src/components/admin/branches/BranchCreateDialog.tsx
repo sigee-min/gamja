@@ -45,11 +45,11 @@ export function BranchCreateDialog({
   const [scopeTarget, setScopeTarget] = React.useState('');
   const [asOfRaw, setAsOfRaw] = React.useState('');
   const parsedAsOf = parseAsOfMs(asOfRaw);
-  const asOfError = parsedAsOf.kind === 'invalid' ? parsedAsOf.message : null;
+  const asOfInvalid = parsedAsOf.kind === 'invalid';
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (parsedAsOf.kind === 'invalid') return;
+    if (asOfInvalid) return;
     const ok = await onSubmit({
       branchId,
       parentBranch,
@@ -69,11 +69,11 @@ export function BranchCreateDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{t('branches.create_title')}</DialogTitle>
-          <DialogDescription>{t('branches.create_desc')}</DialogDescription>
+          <DialogTitle>{t('adminDataView.branches.new')}</DialogTitle>
+          <DialogDescription>{t('adminDataView.branches.create_desc')}</DialogDescription>
         </DialogHeader>
         <form onSubmit={handleSubmit} className="space-y-3">
-          <FormField label={t('branches.branch_id')} className="space-y-1">
+          <FormField label={t('adminDataView.branches.name')} className="space-y-1">
             {({ id }) => (
               <Input
                 id={id}
@@ -86,23 +86,24 @@ export function BranchCreateDialog({
             )}
           </FormField>
 
-          <div className="grid grid-cols-2 gap-3">
-            <FormField label={t('branches.scope_kind')} className="space-y-1">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <FormField label={t('adminDataView.branches.scope_kind')} className="space-y-1">
               {(control) => (
                 <Select value={scopeKind} onValueChange={(v) => setScopeKind(v as BranchScopeKind)}>
                   <SelectTrigger {...control}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="table">{t('branches.scope_table')}</SelectItem>
-                    <SelectItem value="bucket">{t('branches.scope_bucket')}</SelectItem>
-                    <SelectItem value="volume">{t('branches.scope_volume')}</SelectItem>
-                    <SelectItem value="namespace">{t('branches.scope_namespace')}</SelectItem>
+                    {(['table', 'bucket', 'volume', 'namespace'] as const).map((kind) => (
+                      <SelectItem key={kind} value={kind}>
+                        {t(`adminDataView.kind.${kind}`)}
+                      </SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               )}
             </FormField>
-            <FormField label={t('branches.scope_target')} className="space-y-1">
+            <FormField label={t('adminDataView.branches.scope_target')} className="space-y-1">
               {({ id }) => (
                 <Input
                   id={id}
@@ -116,8 +117,8 @@ export function BranchCreateDialog({
             </FormField>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <FormField label={t('branches.parent')} className="space-y-1">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <FormField label={t('adminDataView.branches.start_from')} className="space-y-1">
               {(control) => (
                 <Select value={parentBranch} onValueChange={setParentBranch}>
                   <SelectTrigger {...control}>
@@ -136,20 +137,20 @@ export function BranchCreateDialog({
                 </Select>
               )}
             </FormField>
-            <FormField label={t('branches.as_of')} className="space-y-1">
+            <FormField label={t('adminDataView.branches.as_of')} className="space-y-1">
               {({ id }) => (
                 <>
                   <Input
                     id={id}
                     value={asOfRaw}
                     onChange={(e) => setAsOfRaw(e.target.value)}
-                    placeholder={t('branches.as_of_placeholder')}
-                    aria-invalid={asOfError !== null}
+                    placeholder={t('adminDataView.branches.as_of_now')}
+                    aria-invalid={asOfInvalid}
                     className="font-code text-sm tabular-nums"
                   />
-                  {asOfError && (
+                  {asOfInvalid && (
                     <p role="alert" className="text-sm text-bad">
-                      {asOfError}
+                      {t('adminDataView.branches.as_of_invalid')}
                     </p>
                   )}
                 </>
@@ -164,9 +165,9 @@ export function BranchCreateDialog({
             <Button
               type="submit"
               variant="primary"
-              disabled={busy || !branchId.trim() || !scopeTarget.trim() || asOfError !== null}
+              disabled={busy || !branchId.trim() || !scopeTarget.trim() || asOfInvalid}
             >
-              {t('user.create')}
+              {t('adminDataView.branches.create')}
             </Button>
           </DialogFooter>
         </form>

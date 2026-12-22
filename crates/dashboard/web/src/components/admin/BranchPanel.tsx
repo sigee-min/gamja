@@ -1,5 +1,4 @@
 import * as React from 'react';
-import { GitBranch, Plus } from 'lucide-react';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -11,7 +10,7 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
-import { Card, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardHeader } from '@/components/ui/card';
 import {
   Select,
   SelectContent,
@@ -20,25 +19,21 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { number } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { BranchRef, BranchScopeKind, MergeReport, MergeStrategy } from '@/lib/types';
 import { BranchCreateDialog } from './branches/BranchCreateDialog';
 import { BranchDiffDialog } from './branches/BranchDiffDialog';
-import { BranchListTable } from './branches/BranchListTable';
+import { BranchListTable, sortBranches } from './branches/BranchListTable';
 import { BranchMergeDialog } from './branches/BranchMergeDialog';
 import { useAdminBranches } from './branches/useAdminBranches';
 
 export interface BranchPanelProps {
   csrfToken: string;
-  defaultScopeKind?: BranchScopeKind;
   refreshSignal?: number;
 }
 
-export function BranchPanel({
-  csrfToken,
-  defaultScopeKind = 'table',
-  refreshSignal = 0,
-}: BranchPanelProps) {
+export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) {
   const {
     branchResource,
     metadataReady,
@@ -53,7 +48,7 @@ export function BranchPanel({
 
   const [scopeFilter, setScopeFilter] = React.useState<'all' | BranchScopeKind>('all');
   const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(5);
+  const [pageSize, setPageSize] = React.useState(10);
 
   const [createOpen, setCreateOpen] = React.useState(false);
   const [diffSource, setDiffSource] = React.useState<BranchRef | null>(null);
@@ -66,7 +61,10 @@ export function BranchPanel({
 
   const branches = branchResource.data ?? [];
   const filtered = React.useMemo(
-    () => branchResource.data?.filter((b) => scopeFilter === 'all' || b.scope.kind === scopeFilter) ?? [],
+    () =>
+      sortBranches(branchResource.data ?? []).filter(
+        (b) => scopeFilter === 'all' || b.scope.kind === scopeFilter,
+      ),
     [branchResource.data, scopeFilter],
   );
 
@@ -104,47 +102,40 @@ export function BranchPanel({
   }
 
   return (
-    <Card>
-      <CardHeader className="flex-wrap">
-        <CardTitle className="flex items-center gap-2">
-          <GitBranch className="h-4 w-4 text-ink3" />
-          <span>{t('branches.title')}</span>
-        </CardTitle>
-        <div className="flex flex-wrap items-center gap-2">
-          <Select
-            value={scopeFilter}
-            onValueChange={(v) => {
-              setScopeFilter(v as 'all' | BranchScopeKind);
-              setPage(1);
-            }}
-          >
-            <SelectTrigger size="sm" className="w-[150px]" aria-label={t('branches.scope_filter')}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">{t('branches.all_scopes')}</SelectItem>
-              <SelectItem value="table">{t('branches.scope_table')}</SelectItem>
-              <SelectItem value="bucket">{t('branches.scope_bucket')}</SelectItem>
-              <SelectItem value="volume">{t('branches.scope_volume')}</SelectItem>
-              <SelectItem value="namespace">{t('branches.scope_namespace')}</SelectItem>
-            </SelectContent>
-          </Select>
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={!metadataReady}
-            onClick={() => setCreateOpen(true)}
-            icon={Plus}
-          >
-            {t('branches.new')}
-          </Button>
-        </div>
+    <Card className="overflow-hidden">
+      <CardHeader>
+        <Select
+          value={scopeFilter}
+          onValueChange={(value) => {
+            setScopeFilter(value as 'all' | BranchScopeKind);
+            setPage(1);
+          }}
+        >
+          <SelectTrigger className="w-44" aria-label={t('adminDataView.branches.filter')}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {(['all', 'table', 'bucket', 'volume', 'namespace'] as const).map((kind) => (
+              <SelectItem key={kind} value={kind}>
+                {t(`adminDataView.kind.${kind}`)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Button variant="primary" disabled={!metadataReady} onClick={() => setCreateOpen(true)}>
+          {t('adminDataView.branches.new')}
+        </Button>
       </CardHeader>
 
       <BranchListTable
         branches={filtered}
         resource={branchResource}
         metadataReady={metadataReady}
+        emptyMessage={t(
+          scopeFilter === 'all' || branches.length === 0
+            ? 'adminDataView.branches.empty'
+            : 'adminDataView.branches.empty_kind',
+        )}
         page={page}
         pageSize={pageSize}
         onPageChange={setPage}
@@ -166,7 +157,7 @@ export function BranchPanel({
       <BranchCreateDialog
         open={createOpen}
         onOpenChange={setCreateOpen}
-        defaultScopeKind={defaultScopeKind}
+        defaultScopeKind="table"
         branches={branches}
         busy={busy || !metadataReady}
         onSubmit={createBranch}
@@ -199,9 +190,15 @@ export function BranchPanel({
       <AlertDialog open={Boolean(deleteTarget)} onOpenChange={(o) => !o && setDeleteTarget(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>{t('branches.delete')}</AlertDialogTitle>
+            <AlertDialogTitle>
+              {t('adminDataView.branches.delete_title', { id: deleteTarget?.branch_id ?? '' })}
+            </AlertDialogTitle>
             <AlertDialogDescription>
-              {t('branches.delete_confirm', { id: deleteTarget?.branch_id ?? '' })}
+              {deleteTarget?.status === 'merged'
+                ? t('adminDataView.branches.delete_merged')
+                : t('adminDataView.branches.delete_open', {
+                    n: number(deleteTarget?.overlay_key_count),
+                  })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -211,7 +208,7 @@ export function BranchPanel({
               disabled={busy || !metadataReady}
               onClick={() => void handleDelete()}
             >
-              {t('branches.delete')}
+              {t('adminDataView.branches.delete')}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

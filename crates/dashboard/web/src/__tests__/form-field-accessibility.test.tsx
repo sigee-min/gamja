@@ -116,16 +116,16 @@ describe('FormField accessibility', () => {
       />,
     );
     const dialog = within(screen.getByRole('dialog'));
-    await user.type(await expectNativeField(user, dialog, 'Branch ID'), 'exp/accessibility');
-    await user.type(await expectNativeField(user, dialog, 'Scope target'), 'docs');
-    await selectOption(user, dialog, 'Scope kind', 'Bucket');
-    expectLabelledControl(dialog, 'combobox', 'Parent branch');
+    await user.type(await expectNativeField(user, dialog, 'Branch name'), 'exp/accessibility');
+    await user.type(await expectNativeField(user, dialog, 'Name of the data'), 'docs');
+    await selectOption(user, dialog, 'Kind of data', 'Bucket');
+    expectLabelledControl(dialog, 'combobox', 'Start from');
 
-    const asOf = await expectNativeField(user, dialog, 'As-Of (ms)');
+    const asOf = await expectNativeField(user, dialog, 'Point in time (epoch ms)');
     await user.type(asOf, '0');
     expect(asOf).toHaveAttribute('aria-invalid', 'true');
     expect(dialog.getByRole('alert')).toHaveTextContent(/positive integer/i);
-    const submit = dialog.getByRole('button', { name: 'Create' });
+    const submit = dialog.getByRole('button', { name: 'Create branch' });
     expect(submit).toBeDisabled();
     expect(onSubmit).not.toHaveBeenCalled();
     await user.clear(asOf);
@@ -171,8 +171,8 @@ describe('FormField accessibility', () => {
     }
     render(<Merge />);
     const dialog = within(screen.getByRole('dialog'));
-    expect(await expectNativeField(user, dialog, 'Merge target branch')).toHaveAttribute('readonly');
-    await selectOption(user, dialog, 'Merge strategy', 'prefer_branch');
+    expect(await expectNativeField(user, dialog, 'Into')).toHaveAttribute('readonly');
+    await selectOption(user, dialog, 'If both sides changed a key', 'Keep the branch version');
   });
 
   it('labels Auto-RAG inputs in BM25 and hybrid modes without weakening prefix validation', async () => {
@@ -367,25 +367,25 @@ describe('FormField accessibility', () => {
         <IlmPolicyCard ilmPolicies={[]} csrfToken="csrf" onSaved={onSaved} />
       </NotificationProvider>,
     );
-    await user.click(screen.getByRole('button', { name: 'Add ILM Policy' }));
+    await user.click(screen.getByRole('button', { name: 'Add lifecycle rule' }));
     const dialog = within(screen.getByRole('dialog'));
     const id = await expectNativeField(user, dialog, 'Policy ID');
-    const dataset = await expectNativeField(user, dialog, 'Dataset / Bucket');
-    const prefix = await expectNativeField(user, dialog, 'Prefix');
-    const days = await expectNativeField(user, dialog, 'After Days', 'spinbutton');
-    const action = expectLabelledControl(dialog, 'combobox', 'Action');
+    const dataset = await expectNativeField(user, dialog, 'Bucket or dataset');
+    const prefix = await expectNativeField(user, dialog, 'Objects that start with');
+    const days = await expectNativeField(user, dialog, 'Days after creation', 'spinbutton');
+    const action = expectLabelledControl(dialog, 'combobox', 'What happens');
     expectUniqueFieldIds([id, dataset, prefix, days, action]);
-    const actionLabel = dialog.getByText('Action', { selector: 'label' });
+    const actionLabel = dialog.getByText('What happens', { selector: 'label' });
     expect((actionLabel as HTMLLabelElement).control).toBe(action);
-    expect(dialog.getByLabelText('Action')).toBe(action);
+    expect(dialog.getByLabelText('What happens')).toBe(action);
     expect(id).toBeRequired();
     expect(dataset).toBeRequired();
     expect(prefix).not.toBeRequired();
     expect(prefix).toHaveValue('logs/');
     expect(days).toHaveValue(30);
-    expect(action).toHaveTextContent('TransitionCold');
+    expect(action).toHaveTextContent('Move to the cold tier');
 
-    const submit = dialog.getByRole('button', { name: 'Save Policy' });
+    const submit = dialog.getByRole('button', { name: 'Save rule' });
     await user.click(submit);
     expect(savePolicy).not.toHaveBeenCalled();
     await user.type(id, ' cold ');
@@ -404,8 +404,8 @@ describe('FormField accessibility', () => {
     await user.click(actionLabel);
     expect(action).toHaveAttribute('aria-expanded', 'true');
     expect(action).toHaveFocus();
-    fireEvent.click(await screen.findByRole('option', { name: 'Expire' }));
-    expect(action).toHaveTextContent('Expire');
+    fireEvent.click(await screen.findByRole('option', { name: 'Delete the objects' }));
+    expect(action).toHaveTextContent('Delete the objects');
 
     await user.click(submit);
     expect(savePolicy).toHaveBeenCalledExactlyOnceWith(
@@ -438,13 +438,13 @@ describe('FormField accessibility', () => {
         <TenantQuotaCard quotas={[]} csrfToken="csrf" onSaved={onSaved} />
       </NotificationProvider>,
     );
-    await user.click(screen.getByRole('button', { name: 'Set Quota' }));
+    await user.click(screen.getByRole('button', { name: 'Set quota' }));
     const dialog = within(screen.getByRole('dialog'));
     const tenant = await expectNativeField(user, dialog, 'Tenant ID');
-    const soft = await expectNativeField(user, dialog, 'Soft Limit (GiB)', 'spinbutton');
-    const hard = await expectNativeField(user, dialog, 'Hard Limit (GiB)', 'spinbutton');
-    const iops = await expectNativeField(user, dialog, 'Max IOPS', 'spinbutton');
-    const bandwidth = await expectNativeField(user, dialog, 'Max BW (MB/s)', 'spinbutton');
+    const soft = await expectNativeField(user, dialog, 'Soft limit (GiB)', 'spinbutton');
+    const hard = await expectNativeField(user, dialog, 'Hard limit (GiB)', 'spinbutton');
+    const iops = await expectNativeField(user, dialog, 'Operations per second', 'spinbutton');
+    const bandwidth = await expectNativeField(user, dialog, 'Bandwidth (MB/s)', 'spinbutton');
     expectUniqueFieldIds([tenant, soft, hard, iops, bandwidth]);
     expect(tenant).toBeRequired();
     expect(soft).toHaveValue(50);
@@ -452,7 +452,7 @@ describe('FormField accessibility', () => {
     expect(iops).toHaveValue(10000);
     expect(bandwidth).toHaveValue(500);
 
-    const submit = dialog.getByRole('button', { name: 'Save Quota' });
+    const submit = dialog.getByRole('button', { name: 'Save quota' });
     await user.click(submit);
     expect(saveQuota).not.toHaveBeenCalled();
     await user.type(tenant, ' acme ');

@@ -1,4 +1,6 @@
 import * as React from 'react';
+import { ArrowRight } from 'lucide-react';
+import { Name } from '@/components/shared/Name';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { ErrorState } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -26,19 +28,35 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import type { Settled } from '@/lib/api';
+import { number } from '@/lib/format';
 import { t } from '@/lib/i18n';
-import type { BranchDiffEntry, BranchRef, DiffKey } from '@/lib/types';
+import type { BranchDiffEntry, BranchDiffKind, BranchRef, DiffKey } from '@/lib/types';
 import { BRANCH_DIFF_REQUEST_LIMIT } from './useAdminBranches';
 
 export function formatDiffKey(key: DiffKey): string {
   switch (key.service) {
     case 's3':
-      return key.version_id ? `${key.bucket}/${key.key}@${key.version_id}` : `${key.bucket}/${key.key}`;
+      return key.version_id
+        ? `${key.bucket}/${key.key}@${key.version_id}`
+        : `${key.bucket}/${key.key}`;
     case 'table':
       return `${key.table}:${JSON.stringify(key.pk)}`;
     case 'rdb':
       return `${key.table}:${JSON.stringify(key.pk)}`;
   }
+}
+
+export function changeText(change: BranchDiffKind): string {
+  return t(`adminDataView.branches.change_${change}`);
+}
+
+/** A content hash: enough of it to compare two cells, all of it on hover. */
+export function VersionText({ etag }: { etag: string | null | undefined }) {
+  return (
+    <span title={etag ?? undefined} className="block truncate font-code md:max-w-20">
+      {etag ?? '-'}
+    </span>
+  );
 }
 
 export interface BranchDiffDialogProps {
@@ -62,17 +80,22 @@ export function BranchDiffDialog({
 }: BranchDiffDialogProps) {
   return (
     <Dialog open={Boolean(source)} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-xl">
+      <DialogContent className="max-h-[calc(100dvh-2rem)] max-w-3xl overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>
-            {t('branches.diff')}: {source?.branch_id} vs {target}
+          <DialogTitle className="wrap-anywhere">
+            {t('adminDataView.branches.diff_title', { id: source?.branch_id ?? '' })}
           </DialogTitle>
-          <DialogDescription>{t('branches.diff_desc')}</DialogDescription>
+          <DialogDescription>{t('adminDataView.branches.diff_desc')}</DialogDescription>
         </DialogHeader>
-        <div className="space-y-3">
-          <div className="flex items-center gap-2">
+        <div className="min-w-0 space-y-3">
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span className="font-code font-semibold wrap-anywhere">{source?.branch_id}</span>
+            <ArrowRight aria-hidden className="h-4 w-4 text-ink3" />
             <Select value={target} onValueChange={onTargetChange}>
-              <SelectTrigger className="w-56 font-code text-sm" aria-label={t('branches.diff_target')}>
+              <SelectTrigger
+                className="w-56 font-code text-sm"
+                aria-label={t('adminDataView.branches.diff_target')}
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -88,21 +111,23 @@ export function BranchDiffDialog({
             </Select>
           </div>
           {loading ? (
-            <div role="status" className="rounded-lg border border-line p-4 text-center text-sm text-ink3">
-              {t('branches.computing_diff')}
-            </div>
+            <p role="status" className="py-4 text-sm text-ink3">
+              {t('adminDataView.branches.diff_loading')}
+            </p>
           ) : entries === null ? null : !entries.ok ? (
-            <ErrorState error={entries.error} subject={t('branches.diff')} />
+            <ErrorState error={entries.error} subject={t('adminDataView.branches.diff_subject')} />
           ) : entries.value.length === 0 ? (
-            <div className="rounded-lg border border-line p-4 text-center text-sm text-ink3">
-              {t('branches.no_diffs')}
-            </div>
+            <p className="py-4 text-sm text-ink3">{t('adminDataView.branches.diff_empty')}</p>
           ) : (
-            <BranchDiffResults key={JSON.stringify([source?.branch_id, target])} entries={entries.value} />
+            <BranchDiffResults
+              key={JSON.stringify([source?.branch_id, target])}
+              entries={entries.value}
+              target={target}
+            />
           )}
         </div>
         <DialogFooter>
-          <Button variant="primary" onClick={onClose}>
+          <Button variant="secondary" onClick={onClose}>
             {t('common.close')}
           </Button>
         </DialogFooter>
@@ -111,29 +136,35 @@ export function BranchDiffDialog({
   );
 }
 
-function BranchDiffResults({ entries }: { entries: BranchDiffEntry[] }) {
+function BranchDiffResults({ entries, target }: { entries: BranchDiffEntry[]; target: string }) {
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(25);
   const paged = paginateSlice(entries, page, pageSize);
+  const count = (change: BranchDiffKind) => entries.filter((e) => e.change === change).length;
 
   return (
     <div className="space-y-2">
+      <p className="text-sm">
+        {t('adminDataView.branches.diff_counts', {
+          added: number(count('added')),
+          modified: number(count('modified')),
+          deleted: number(count('deleted')),
+        })}
+      </p>
       {entries.length >= BRANCH_DIFF_REQUEST_LIMIT && (
         <p role="status" className="text-sm font-medium text-warn">
-          {t(
-            'branches.diff_limit_reached',
-            `Result limit reached (${BRANCH_DIFF_REQUEST_LIMIT} entries). This comparison may be incomplete.`,
-          )}
+          {t('adminDataView.branches.diff_limit', { n: number(BRANCH_DIFF_REQUEST_LIMIT) })}
         </p>
       )}
       <div className="overflow-hidden rounded-lg border border-line">
-        <div className="max-h-64 overflow-y-auto">
+        <div className="@container max-h-[50dvh] overflow-y-auto">
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>{t('branches.col_key_hex')}</TableHead>
-                <TableHead>{t('branches.col_change')}</TableHead>
-                <TableHead>{t('branches.col_sizes')}</TableHead>
+                <TableHead>{t('adminDataView.branches.col_key')}</TableHead>
+                <TableHead>{t('adminDataView.branches.col_change')}</TableHead>
+                <TableHead>{t('adminDataView.branches.col_version_branch')}</TableHead>
+                <TableHead>{t('adminDataView.branches.col_version_in', { target })}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -141,10 +172,22 @@ function BranchDiffResults({ entries }: { entries: BranchDiffEntry[] }) {
                 const label = formatDiffKey(entry.key);
                 return (
                   <TableRow key={label}>
-                    <TableCell className="font-code text-sm">{label}</TableCell>
-                    <TableCell className="font-code text-sm uppercase">{entry.change}</TableCell>
-                    <TableCell className="text-sm tabular-nums">
-                      {entry.branch_etag ?? '-'} / {entry.main_etag ?? '-'}
+                    <TableCell>
+                      <Name row>{label}</Name>
+                    </TableCell>
+                    <TableCell>
+                      {changeText(entry.change)}
+                      {(entry.main_etag ?? null) !== (entry.base_etag ?? null) && (
+                        <div className="text-xs font-semibold">
+                          {t('adminDataView.branches.changed_too', { target })}
+                        </div>
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      <VersionText etag={entry.branch_etag} />
+                    </TableCell>
+                    <TableCell>
+                      <VersionText etag={entry.main_etag} />
                     </TableCell>
                   </TableRow>
                 );

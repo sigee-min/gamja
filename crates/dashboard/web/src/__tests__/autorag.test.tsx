@@ -357,6 +357,9 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
     expect(await screen.findByText('Auto-RAG Pipelines')).toBeInTheDocument();
     expect(await screen.findByText('docs-bm25')).toBeInTheDocument();
     expect(await screen.findByText('kb-hybrid')).toBeInTheDocument();
+    const failed = within(screen.getByText('Failed items: 1').closest('td')!);
+    expect(failed.getByText(/embed timeout/)).toHaveTextContent('kb/spec.md: embed timeout');
+    expect(failed.getByRole('button', { name: 'Replay DLQ kb-hybrid' })).toBeEnabled();
 
     // Filter to Hybrid (BM25 + Vector) using custom Radix Select
     await user.click(screen.getByRole('combobox', { name: 'Auto-RAG mode filter' }));
@@ -440,7 +443,7 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
       expect(table.getAllByRole('row')).toHaveLength(3);
       for (const [suffix, status] of [['on', 'Enabled'], ['off', 'Disabled']]) {
         const row = within(table.getByRole('row', { name: new RegExp(`^${id}-${suffix} `) }));
-        expect(row.getByRole('cell', { name: label })).toBeInTheDocument();
+        expect(row.getByText(label)).toBeInTheDocument();
         expect(row.getByRole('cell', { name: status })).toBeInTheDocument();
       }
       expect(table.queryByText('other-bucket-dense')).not.toBeInTheDocument();

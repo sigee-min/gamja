@@ -1,65 +1,51 @@
-import * as React from 'react';
 import { BranchPanel } from '@/components/admin/BranchPanel';
 import { ProjectionPanel } from '@/components/admin/ProjectionPanel';
-import { loadIlmPolicies, loadQuotas } from '@/components/admin/adminApi';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
-import { AutoRagPanel } from '@/components/shared/AutoRagPanel';
 import { VectorWorkbench } from '@/components/admin/VectorWorkbench';
 import type { AdminPage } from '@/components/layout/consoleNav';
-import { useResource } from '@/hooks/useResource';
-import { getSnapshot } from '@/lib/api';
-import { StorageOverviewTab } from './data/StorageOverviewTab';
-import { TablesVectorTab } from './data/TablesVectorTab';
+import { AutoRagPanel } from '@/components/shared/AutoRagPanel';
+import { getLocale } from '@/lib/i18n';
+import { StoragePage } from './data/StoragePage';
+import { TablesPage } from './data/TablesPage';
 
 type DataViewProps = AdminViewsSharedProps & { page: AdminPage };
 
-export function DataView({ page, ...props }: DataViewProps) {
-  const { snapshot, csrfToken } = props;
-  const refreshKey = snapshot.captured_at_ms;
-  switch (page) {
-    case 'data/query':
-      return (
-        <div className="space-y-4">
-          <VectorWorkbench tables={snapshot.tables} csrfToken={csrfToken} />
-        </div>
-      );
-    case 'data/storage':
-      return <StoragePage {...props} />;
-    case 'data/branches':
-      return <BranchPanel csrfToken={csrfToken} defaultScopeKind="table" refreshSignal={refreshKey} />;
-    case 'data/projections':
-      return <ProjectionPanel csrfToken={csrfToken} refreshSignal={refreshKey} />;
-    case 'data/autorag':
-      return <AutoRagPanel scope="admin" csrfToken={csrfToken} refreshSignal={refreshKey} />;
-    default:
-      return (
-        <div className="space-y-4">
-          <TablesVectorTab {...props} />
-        </div>
-      );
-  }
-}
-
-function StoragePage({ snapshot, csrfToken }: AdminViewsSharedProps) {
-  const refreshKey = snapshot.captured_at_ms;
-  const nodeSnap = useResource(getSnapshot, [], { pollKey: refreshKey });
-  const quotas = useResource(loadQuotas, [], { pollKey: refreshKey });
-  const ilmPolicies = useResource(loadIlmPolicies, [], { pollKey: refreshKey });
-
-  const refreshOps = React.useCallback(async () => {
-    await Promise.all([nodeSnap.reload(), quotas.reload(), ilmPolicies.reload()]);
-  }, [nodeSnap.reload, quotas.reload, ilmPolicies.reload]);
-
+/** Names in the tables measure their share of this container (see `Name`); headings wrap first. */
+export function DataView(props: DataViewProps) {
   return (
-    <div className="space-y-4">
-      <StorageOverviewTab
-        snapshot={snapshot}
-        nodeSnap={nodeSnap}
-        quotas={quotas}
-        ilmPolicies={ilmPolicies}
-        csrfToken={csrfToken}
-        onRefreshOps={refreshOps}
-      />
+    <div className="@container [&_th]:whitespace-normal">
+      <DataPage {...props} />
     </div>
   );
+}
+
+function DataPage({ page, snapshot, csrfToken, ...actions }: DataViewProps) {
+  const refreshSignal = snapshot.captured_at_ms;
+  switch (page) {
+    case 'data/query':
+      return <VectorWorkbench tables={snapshot.tables} csrfToken={csrfToken} />;
+    case 'data/storage':
+      return <StoragePage snapshot={snapshot} csrfToken={csrfToken} />;
+    case 'data/branches':
+      return <BranchPanel csrfToken={csrfToken} refreshSignal={refreshSignal} />;
+    case 'data/projections':
+      return <ProjectionPanel csrfToken={csrfToken} refreshSignal={refreshSignal} />;
+    case 'data/autorag':
+      return (
+        <AutoRagPanel
+          scope="admin"
+          csrfToken={csrfToken}
+          locale={getLocale()}
+          refreshSignal={refreshSignal}
+        />
+      );
+    default:
+      return (
+        <TablesPage
+          snapshot={snapshot}
+          onOpenDetail={actions.onOpenDetail}
+          onTriggerAdminOp={actions.onTriggerAdminOp}
+        />
+      );
+  }
 }

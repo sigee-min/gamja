@@ -42,6 +42,9 @@ function wrap(ui: React.ReactNode) {
   });
 }
 
+const EMPTY =
+  'There are no branches. A branch lets you change a copy of the data and merge it into main later.';
+
 const SAMPLE_BRANCH: BranchRef = {
   branch_id: 'exp/rag-v2',
   parent_branch: null,
@@ -101,19 +104,19 @@ describe('Admin branch list resource states', () => {
 
     wrap(<BranchPanel csrfToken="csrf-admin" />);
     expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
-    expect(screen.queryByText('No COW branches created.')).not.toBeInTheDocument();
+    expect(screen.queryByText(EMPTY)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'New branch' })).toBeDisabled();
 
     await act(async () => rejectLoad(new api.ApiError(503, 'Unavailable')));
-    expect(screen.getByRole('alert')).toHaveTextContent('Could not load Data Branches (COW)');
-    expect(screen.queryByText('No COW branches created.')).not.toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load Branches');
+    expect(screen.queryByText(EMPTY)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'New branch' })).toBeDisabled();
 
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(screen.getByRole('button', { name: 'Try again' })).toBeDisabled();
     await act(async () => resolveRetry([]));
 
-    expect(screen.getByText('No COW branches created.')).toBeInTheDocument();
+    expect(screen.getByText(EMPTY)).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.queryByRole('status', { name: 'Loading' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'New branch' })).toBeEnabled();
@@ -134,19 +137,19 @@ describe('Admin branch list resource states', () => {
       .mockResolvedValueOnce(previous.length ? [] : [SAMPLE_BRANCH]);
 
     const { rerender } = wrap(<BranchPanel csrfToken="csrf-admin" />);
-    const previousText = previous.length ? SAMPLE_BRANCH.branch_id : 'No COW branches created.';
+    const previousText = previous.length ? SAMPLE_BRANCH.branch_id : EMPTY;
     await screen.findByText(previousText);
     rerender(<BranchPanel csrfToken="csrf-admin" refreshSignal={1} />);
     expect(screen.getByText(previousText)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'New branch' })).toBeDisabled();
     await act(async () => rejectRefresh(new api.ApiError(503, 'Unavailable')));
 
-    expect(screen.getByText(/Data Branches \(COW\) could not be refreshed/)).toBeInTheDocument();
+    expect(screen.getByText(/Branches could not be refreshed/)).toBeInTheDocument();
     expect(screen.getByText(previousText)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'New branch' })).toBeDisabled();
     if (previous.length) {
-      expect(screen.getByRole('button', { name: 'Diff' })).toBeDisabled();
-      expect(screen.getByRole('button', { name: 'Merge' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Compare exp/rag-v2' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Merge exp/rag-v2' })).toBeDisabled();
       await user.click(screen.getByRole('button', { name: 'More actions: exp/rag-v2' }));
       expect(screen.getByRole('menuitem', { name: 'Delete branch exp/rag-v2' })).toHaveAttribute(
         'aria-disabled',
@@ -155,18 +158,18 @@ describe('Admin branch list resource states', () => {
       await user.keyboard('{Escape}');
 
       // A filter that hides every stale row must not also hide the refresh failure.
-      await user.click(screen.getByRole('combobox', { name: 'Branch scope filter' }));
+      await user.click(screen.getByRole('combobox', { name: 'Kind of data' }));
       await user.click(screen.getByRole('option', { name: 'Bucket' }));
-      expect(screen.getByText('No COW branches created.')).toBeInTheDocument();
-      expect(screen.getByText(/Data Branches \(COW\) could not be refreshed/)).toBeInTheDocument();
-      await user.click(screen.getByRole('combobox', { name: 'Branch scope filter' }));
-      await user.click(screen.getByRole('option', { name: 'All Scopes' }));
+      expect(screen.getByText('There is no branch for this kind of data.')).toBeInTheDocument();
+      expect(screen.getByText(/Branches could not be refreshed/)).toBeInTheDocument();
+      await user.click(screen.getByRole('combobox', { name: 'Kind of data' }));
+      await user.click(screen.getByRole('option', { name: 'All kinds' }));
       expect(screen.getByText(previousText)).toBeInTheDocument();
     }
 
     await user.click(screen.getByRole('button', { name: 'Try again' }));
-    await screen.findByText(previous.length ? 'No COW branches created.' : SAMPLE_BRANCH.branch_id);
-    expect(screen.queryByText(/Data Branches \(COW\) could not be refreshed/)).not.toBeInTheDocument();
+    await screen.findByText(previous.length ? EMPTY : SAMPLE_BRANCH.branch_id);
+    expect(screen.queryByText(/Branches could not be refreshed/)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'New branch' })).toBeEnabled();
     expect(api.listAdminBranches).toHaveBeenCalledTimes(3);
     expect(api.createAdminBranch).not.toHaveBeenCalled();
@@ -187,17 +190,18 @@ describe('Admin branch list resource states', () => {
     });
 
     wrap(<BranchPanel csrfToken="csrf-admin" />);
-    await user.click(await screen.findByRole('button', { name: 'Merge' }));
+    await user.click(await screen.findByRole('button', { name: 'Merge exp/rag-v2' }));
     await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Merge' }));
 
     expect(await screen.findByText('Merged exp/rag-v2 into main')).toBeInTheDocument();
-    expect(await screen.findByText(/Data Branches \(COW\) could not be refreshed/)).toBeInTheDocument();
+    expect(await screen.findByText(/Branches could not be refreshed/)).toBeInTheDocument();
     expect(screen.getByText(SAMPLE_BRANCH.branch_id)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Merge' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Merge exp/rag-v2' })).toBeDisabled();
 
     await user.click(screen.getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(screen.queryByText(/Data Branches \(COW\) could not be refreshed/)).not.toBeInTheDocument());
-    expect(screen.queryByRole('button', { name: 'Merge' })).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText(/Branches could not be refreshed/)).not.toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: 'Merge exp/rag-v2' })).not.toBeInTheDocument();
+    expect(screen.getByRole('cell', { name: 'Merged' })).toBeInTheDocument();
     expect(api.mergeAdminBranch).toHaveBeenCalledTimes(1);
   });
 
@@ -219,14 +223,14 @@ describe('Admin branch list resource states', () => {
       const dialog = screen.getByRole('dialog');
       await user.type(within(dialog).getByPlaceholderText('exp/rag-v2'), 'exp/new');
       await user.type(within(dialog).getByPlaceholderText('docs_rag'), 'docs_rag');
-      submit = within(dialog).getByRole('button', { name: 'Create' });
+      submit = within(dialog).getByRole('button', { name: 'Create branch' });
     } else if (action === 'merge') {
-      await user.click(screen.getByRole('button', { name: 'Merge' }));
+      await user.click(screen.getByRole('button', { name: 'Merge exp/rag-v2' }));
       submit = within(screen.getByRole('dialog')).getByRole('button', { name: 'Merge' });
     } else {
       await user.click(screen.getByRole('button', { name: 'More actions: exp/rag-v2' }));
       await user.click(screen.getByRole('menuitem', { name: 'Delete branch exp/rag-v2' }));
-      submit = within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Delete' });
+      submit = within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Delete branch' });
     }
     expect(submit).toBeEnabled();
     rerender(<BranchPanel csrfToken="csrf-admin" refreshSignal={1} />);
@@ -235,7 +239,7 @@ describe('Admin branch list resource states', () => {
     await act(async () => rejectRefresh(new Error('offline')));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
-    expect(screen.getByText(/Data Branches \(COW\) could not be refreshed/)).toBeInTheDocument();
+    expect(screen.getByText(/Branches could not be refreshed/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(screen.getByRole('button', { name: 'New branch' })).toBeEnabled());
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -264,27 +268,27 @@ describe('Admin branch diff outcomes', () => {
       .mockImplementationOnce(() => new Promise((resolve) => { resolveEmpty = resolve; }));
 
     wrap(<BranchPanel csrfToken="csrf-admin" />);
-    await user.click((await screen.findAllByRole('button', { name: 'Diff' }))[0]);
+    await user.click((await screen.findAllByRole('button', { name: 'Compare exp/rag-v2' }))[0]);
     const dialog = within(screen.getByRole('dialog'));
 
-    expect(dialog.getByText('Computing diff...')).toBeInTheDocument();
-    expect(dialog.queryByText('No key differences detected.')).not.toBeInTheDocument();
+    expect(dialog.getByText('Comparing the branches…')).toBeInTheDocument();
+    expect(dialog.queryByText('Both branches have the same data.')).not.toBeInTheDocument();
     expect(api.diffAdminBranches).toHaveBeenCalledWith(
       { source_branch: SAMPLE_BRANCH.branch_id, target_branch: 'main', limit: 1000 },
       'csrf-admin',
     );
 
     await act(async () => rejectDiff(new api.ApiError(503, 'Unavailable')));
-    expect(dialog.getByRole('alert')).toHaveTextContent('Could not load Diff');
+    expect(dialog.getByRole('alert')).toHaveTextContent('Could not load Comparison');
     expect(dialog.getByRole('alert')).toHaveTextContent('HTTP 503');
-    expect(dialog.queryByText('No key differences detected.')).not.toBeInTheDocument();
+    expect(dialog.queryByText('Both branches have the same data.')).not.toBeInTheDocument();
     expect(dialog.queryByRole('table')).not.toBeInTheDocument();
 
-    await user.click(dialog.getByRole('combobox', { name: 'Diff target branch' }));
+    await user.click(dialog.getByRole('combobox', { name: 'Compare with' }));
     await user.click(await screen.findByRole('option', { name: TARGET_BRANCH.branch_id }));
-    expect(dialog.getByText('Computing diff...')).toBeInTheDocument();
+    expect(dialog.getByText('Comparing the branches…')).toBeInTheDocument();
     expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
-    expect(dialog.queryByText('No key differences detected.')).not.toBeInTheDocument();
+    expect(dialog.queryByText('Both branches have the same data.')).not.toBeInTheDocument();
     expect(api.diffAdminBranches).toHaveBeenLastCalledWith(
       { source_branch: SAMPLE_BRANCH.branch_id, target_branch: TARGET_BRANCH.branch_id, limit: 1000 },
       'csrf-admin',
@@ -295,10 +299,10 @@ describe('Admin branch diff outcomes', () => {
       target_branch: TARGET_BRANCH.branch_id,
       entries: [],
     }));
-    expect(dialog.getByText('No key differences detected.')).toBeInTheDocument();
+    expect(dialog.getByText('Both branches have the same data.')).toBeInTheDocument();
     expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
     expect(dialog.queryByRole('table')).not.toBeInTheDocument();
-    expect(dialog.queryByText(/may be incomplete/)).not.toBeInTheDocument();
+    expect(dialog.queryByText(/There may be more/)).not.toBeInTheDocument();
   });
 
   it('ignores a superseded comparison failure after a newer successful result', async () => {
@@ -313,14 +317,14 @@ describe('Admin branch diff outcomes', () => {
       });
 
     wrap(<BranchPanel csrfToken="csrf-admin" />);
-    await user.click((await screen.findAllByRole('button', { name: 'Diff' }))[0]);
+    await user.click((await screen.findAllByRole('button', { name: 'Compare exp/rag-v2' }))[0]);
     const dialog = within(screen.getByRole('dialog'));
-    await user.click(dialog.getByRole('combobox', { name: 'Diff target branch' }));
+    await user.click(dialog.getByRole('combobox', { name: 'Compare with' }));
     await user.click(await screen.findByRole('option', { name: TARGET_BRANCH.branch_id }));
-    expect(await dialog.findByText('No key differences detected.')).toBeInTheDocument();
+    expect(await dialog.findByText('Both branches have the same data.')).toBeInTheDocument();
 
     await act(async () => rejectOld(new Error('Offline')));
-    expect(dialog.getByText('No key differences detected.')).toBeInTheDocument();
+    expect(dialog.getByText('Both branches have the same data.')).toBeInTheDocument();
     expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
   });
 
@@ -340,7 +344,7 @@ describe('Admin branch diff outcomes', () => {
     });
 
     wrap(<BranchPanel csrfToken="csrf-admin" />);
-    await user.click((await screen.findAllByRole('button', { name: 'Diff' }))[0]);
+    await user.click((await screen.findAllByRole('button', { name: 'Compare exp/rag-v2' }))[0]);
     const dialog = within(screen.getByRole('dialog'));
     const table = within(await dialog.findByRole('table'));
     expect(api.diffAdminBranches).toHaveBeenCalledWith(
@@ -350,7 +354,7 @@ describe('Admin branch diff outcomes', () => {
     expect(table.getAllByRole('row')).toHaveLength(26); // 25 entries + header
     expect(table.getByText('docs/k-0000')).toBeInTheDocument();
     expect(table.queryByText('docs/k-0025')).not.toBeInTheDocument();
-    const warning = 'Result limit reached (1000 entries). This comparison may be incomplete.';
+    const warning = 'Only the first 1,000 differences are shown. There may be more.';
     if (count === 1000) {
       expect(dialog.getByRole('status')).toHaveTextContent(warning);
     } else {
@@ -398,20 +402,20 @@ describe('Admin branch merge outcomes', () => {
       });
 
     wrap(<BranchPanel csrfToken="csrf-admin" />);
-    await user.click(await screen.findByRole('button', { name: 'Merge' }));
+    await user.click(await screen.findByRole('button', { name: 'Merge exp/rag-v2' }));
     const dialog = screen.getByRole('dialog');
     const submit = within(dialog).getByRole('button', { name: 'Merge' });
     await user.click(submit);
 
     expect(await within(dialog).findByRole('alert')).toHaveTextContent(
-      'Merge of exp/rag-v2 into main was not committed',
+      'exp/rag-v2 was not merged into main',
     );
-    const region = within(dialog).getByRole('region', { name: 'Merge conflicts (2)' });
+    const region = within(dialog).getByRole('region', { name: 'Conflicts (2)' });
     const conflicts = within(region).getByRole('table');
     const modified = within(conflicts).getByRole('row', { name: /doc#1/ });
     expect(within(modified).getAllByRole('cell').map((cell) => cell.textContent)).toEqual([
       'docs_rag:{"id":{"S":"doc#1"}}',
-      'modified',
+      'Changed',
       'etag-branch-1',
       'etag-main-1',
       'etag-base-1',
@@ -419,7 +423,7 @@ describe('Admin branch merge outcomes', () => {
     const deleted = within(conflicts).getByRole('row', { name: /doc#2/ });
     expect(within(deleted).getAllByRole('cell').map((cell) => cell.textContent)).toEqual([
       'docs_rag:{"id":{"S":"doc#2"}}',
-      'deleted',
+      'Deleted',
       '-',
       'etag-main-2',
       'etag-base-2',
@@ -433,8 +437,8 @@ describe('Admin branch merge outcomes', () => {
     );
     expect(submit).toBeEnabled();
 
-    await user.click(within(dialog).getByRole('combobox', { name: 'Merge strategy' }));
-    await user.click(await screen.findByRole('option', { name: 'prefer_branch' }));
+    await user.click(within(dialog).getByRole('combobox', { name: 'If both sides changed a key' }));
+    await user.click(await screen.findByRole('option', { name: 'Keep the branch version' }));
     await user.click(submit);
 
     expect(api.mergeAdminBranch).toHaveBeenNthCalledWith(
@@ -445,7 +449,7 @@ describe('Admin branch merge outcomes', () => {
     expect(await screen.findByText('Merged exp/rag-v2 into main')).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(api.listAdminBranches).toHaveBeenCalledTimes(2);
-    expect(screen.queryByRole('button', { name: 'Merge' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Merge exp/rag-v2' })).not.toBeInTheDocument();
   });
 
   it('fixes the merge target to main even when another active branch exists and clears conflicts on reopening', async () => {
@@ -458,16 +462,16 @@ describe('Admin branch merge outcomes', () => {
     wrap(<BranchPanel csrfToken="csrf-admin" />);
 
     const branchRow = await screen.findByRole('row', { name: /exp\/rag-v2/ });
-    const merge = within(branchRow).getByRole('button', { name: 'Merge' });
+    const merge = within(branchRow).getByRole('button', { name: 'Merge exp/rag-v2' });
     await user.click(merge);
     let dialog = screen.getByRole('dialog');
     await user.click(within(dialog).getByRole('button', { name: 'Merge' }));
     expect(await within(dialog).findByRole('alert')).toBeInTheDocument();
 
-    const target = within(dialog).getByRole('textbox', { name: 'Merge target branch' });
+    const target = within(dialog).getByRole('textbox', { name: 'Into' });
     expect(target).toHaveValue('main');
     expect(target).toHaveAttribute('readonly');
-    expect(within(dialog).queryByRole('combobox', { name: 'Merge target branch' })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole('combobox', { name: 'Into' })).not.toBeInTheDocument();
     expect(api.mergeAdminBranch).toHaveBeenCalledWith(
       { source_branch: SAMPLE_BRANCH.branch_id, target_branch: 'main', strategy: 'fail_on_conflict' },
       'csrf-admin',
@@ -477,7 +481,7 @@ describe('Admin branch merge outcomes', () => {
     await user.click(merge);
     dialog = screen.getByRole('dialog');
     expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
-    expect(within(dialog).getByRole('textbox', { name: 'Merge target branch' })).toHaveValue('main');
+    expect(within(dialog).getByRole('textbox', { name: 'Into' })).toHaveValue('main');
   });
 
   it('keeps the dialog actionable after a merge request fails without retaining old conflicts', async () => {
@@ -488,7 +492,7 @@ describe('Admin branch merge outcomes', () => {
       .mockRejectedValueOnce(new Error('merge request failed'));
     wrap(<BranchPanel csrfToken="csrf-admin" />);
 
-    await user.click(await screen.findByRole('button', { name: 'Merge' }));
+    await user.click(await screen.findByRole('button', { name: 'Merge exp/rag-v2' }));
     const dialog = screen.getByRole('dialog');
     const submit = within(dialog).getByRole('button', { name: 'Merge' });
     await user.click(submit);
@@ -513,11 +517,11 @@ describe('Admin branch merge outcomes', () => {
         }),
     );
     wrap(<BranchPanel csrfToken="csrf-admin" />);
-    const merge = await screen.findByRole('button', { name: 'Merge' });
+    const merge = await screen.findByRole('button', { name: 'Merge exp/rag-v2' });
     await user.click(merge);
     const firstDialog = screen.getByRole('dialog');
     await user.click(within(firstDialog).getByRole('button', { name: 'Merge' }));
-    expect(within(firstDialog).getByRole('textbox', { name: 'Merge target branch' })).toBeDisabled();
+    expect(within(firstDialog).getByRole('textbox', { name: 'Into' })).toBeDisabled();
     await user.click(within(firstDialog).getByRole('button', { name: 'Cancel' }));
     await user.click(merge);
 
@@ -583,7 +587,7 @@ describe('Console Branch & Time-Travel UI (Admin DataView + User Space)', () => 
       />,
     );
 
-    expect(await screen.findByText('Data Branches (COW)')).toBeInTheDocument();
+    expect(await screen.findByText('Branch')).toBeInTheDocument();
     expect(await screen.findByText('exp/rag-v2')).toBeInTheDocument();
 
     // Create branch dialog
@@ -591,7 +595,7 @@ describe('Console Branch & Time-Travel UI (Admin DataView + User Space)', () => 
     const createDlg = await screen.findByRole('dialog');
     await user.type(within(createDlg).getByPlaceholderText('exp/rag-v2'), 'exp/ab-test');
     await user.type(within(createDlg).getByPlaceholderText('docs_rag'), 'docs_rag');
-    await user.click(within(createDlg).getByRole('button', { name: 'Create' }));
+    await user.click(within(createDlg).getByRole('button', { name: 'Create branch' }));
     await waitFor(() =>
       expect(api.createAdminBranch).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -603,13 +607,13 @@ describe('Console Branch & Time-Travel UI (Admin DataView + User Space)', () => 
     );
 
     // Diff dialog
-    await user.click(screen.getByRole('button', { name: 'Diff' }));
+    await user.click(screen.getByRole('button', { name: 'Compare exp/rag-v2' }));
     const diffDlg = await screen.findByRole('dialog');
     expect(await within(diffDlg).findByText('docs_rag:{"id":{"S":"doc#1"}}')).toBeInTheDocument();
     await user.click(within(diffDlg).getAllByRole('button', { name: 'Close' })[0]);
 
     // Merge dialog
-    await user.click(screen.getByRole('button', { name: 'Merge' }));
+    await user.click(screen.getByRole('button', { name: 'Merge exp/rag-v2' }));
     const mergeDlg = await screen.findByRole('dialog');
     await user.click(within(mergeDlg).getByRole('button', { name: 'Merge' }));
     await waitFor(() =>
@@ -672,19 +676,19 @@ describe('Branch as-of validation and creation', () => {
     vi.mocked(api.createAdminBranch).mockResolvedValue(SAMPLE_BRANCH);
 
     wrap(<BranchPanel csrfToken="csrf-admin" />);
-    await screen.findByText('No COW branches created.');
+    await screen.findByText(EMPTY);
 
     // Malformed nonnumeric text blocks submission and explains why
     await user.click(screen.getByRole('button', { name: 'New branch' }));
     let dlg = await screen.findByRole('dialog');
     await user.type(within(dlg).getByPlaceholderText('exp/rag-v2'), 'exp/bad-ts');
     await user.type(within(dlg).getByPlaceholderText('docs_rag'), 'docs_rag');
-    const asOfInput = within(dlg).getByLabelText('As-Of (ms)');
+    const asOfInput = within(dlg).getByLabelText('Point in time (epoch ms)');
     await user.type(asOfInput, '2026-01-01');
 
     expect(asOfInput).toHaveAttribute('aria-invalid', 'true');
     expect(within(dlg).getByRole('alert')).toHaveTextContent(/positive integer/i);
-    expect(within(dlg).getByRole('button', { name: 'Create' })).toBeDisabled();
+    expect(within(dlg).getByRole('button', { name: 'Create branch' })).toBeDisabled();
 
     fireEvent.submit(dlg.querySelector('form')!);
     expect(api.createAdminBranch).not.toHaveBeenCalled();
@@ -693,8 +697,8 @@ describe('Branch as-of validation and creation', () => {
     await user.clear(asOfInput);
     await user.type(asOfInput, '   ');
     expect(within(dlg).queryByRole('alert')).not.toBeInTheDocument();
-    expect(within(dlg).getByRole('button', { name: 'Create' })).toBeEnabled();
-    await user.click(within(dlg).getByRole('button', { name: 'Create' }));
+    expect(within(dlg).getByRole('button', { name: 'Create branch' })).toBeEnabled();
+    await user.click(within(dlg).getByRole('button', { name: 'Create branch' }));
 
     await waitFor(() => expect(api.createAdminBranch).toHaveBeenCalledTimes(1));
     const [blankReq] = vi.mocked(api.createAdminBranch).mock.calls[0];
@@ -709,8 +713,8 @@ describe('Branch as-of validation and creation', () => {
     dlg = await screen.findByRole('dialog');
     await user.type(within(dlg).getByPlaceholderText('exp/rag-v2'), 'exp/pit-ts');
     await user.type(within(dlg).getByPlaceholderText('docs_rag'), 'docs_rag');
-    await user.type(within(dlg).getByLabelText('As-Of (ms)'), '1700000000500');
-    await user.click(within(dlg).getByRole('button', { name: 'Create' }));
+    await user.type(within(dlg).getByLabelText('Point in time (epoch ms)'), '1700000000500');
+    await user.click(within(dlg).getByRole('button', { name: 'Create branch' }));
 
     await waitFor(() => expect(api.createAdminBranch).toHaveBeenCalledTimes(2));
     expect(vi.mocked(api.createAdminBranch).mock.calls[1][0]).toEqual({

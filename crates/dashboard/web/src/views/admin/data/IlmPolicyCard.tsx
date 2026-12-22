@@ -1,13 +1,13 @@
-import { t } from '@/lib/i18n';
-import { TableStateRow } from '@/components/shared/state';
 import * as React from 'react';
-import { Plus } from 'lucide-react';
+import { Snowflake, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { saveIlmPolicy } from '@/components/admin/adminApi';
-import type { IlmPolicy } from '@/components/admin/types';
+import type { IlmPolicy, IlmRule } from '@/components/admin/types';
+import { Name } from '@/components/shared/Name';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { FormField } from '@/components/shared/FormField';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
+import { TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -36,6 +36,8 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { ApiError } from '@/lib/api';
+import { t } from '@/lib/i18n';
+import { cn } from '@/lib/utils';
 
 interface IlmPolicyCardProps {
   /** `undefined` until the first successful load. */
@@ -45,6 +47,20 @@ interface IlmPolicyCardProps {
   onRetry?: () => void;
   csrfToken: string;
   onSaved: () => Promise<void>;
+}
+
+/** One row for each rule. Rules that delete data come first. */
+function ruleRows(policies: readonly IlmPolicy[]) {
+  const deletes = (rule?: IlmRule) => rule?.action.action === 'expire';
+  return policies
+    .flatMap((policy): { policy: IlmPolicy; rule?: IlmRule }[] =>
+      policy.rules?.length ? policy.rules.map((rule) => ({ policy, rule })) : [{ policy }],
+    )
+    .sort((a, b) => Number(deletes(b.rule)) - Number(deletes(a.rule)));
+}
+
+function objectsText(dataset: string, prefix = ''): string {
+  return prefix ? `${dataset}/${prefix}` : t('adminDataView.ilm.whole_bucket', { dataset });
 }
 
 export function IlmPolicyCard({
@@ -66,7 +82,8 @@ export function IlmPolicyCard({
   const [ilmDays, setIlmDays] = React.useState('30');
   const [ilmBusy, setIlmBusy] = React.useState(false);
 
-  const pagedIlm = paginateSlice(ilmPolicies ?? [], ilmPage, ilmPageSize);
+  const rows = React.useMemo(() => ruleRows(ilmPolicies ?? []), [ilmPolicies]);
+  const pagedIlm = paginateSlice(rows, ilmPage, ilmPageSize);
 
   async function handleSaveIlm(e: React.FormEvent) {
     e.preventDefault();
@@ -93,100 +110,107 @@ export function IlmPolicyCard({
         },
         csrfToken,
       );
-      toast(t('ilm.toast_saved', { id: ilmPolicyId.trim() }), 'success');
+      toast(t('adminDataView.ilm.saved', { id: ilmPolicyId.trim() }), 'success');
       setIlmSheetOpen(false);
       setIlmPolicyId('');
       setIlmDataset('');
       await onSaved();
     } catch (err) {
-      toast(
+      toastFailure(
+        toast,
         err instanceof ApiError
-          ? t('ilm.toast_save_failed_status', { status: err.status })
-          : t('ilm.toast_save_failed'),
-        'error',
+          ? t('adminDataView.ilm.save_failed_status', { status: err.status })
+          : t('adminDataView.ilm.save_failed'),
+        err,
       );
     } finally {
       setIlmBusy(false);
     }
   }
 
+  const existing = ilmPolicies?.find((policy) => policy.policy_id === ilmPolicyId.trim());
+  const deletes = ilmAction === 'expire';
+
   return (
     <>
-      <Card>
+      <Card className="overflow-hidden">
         <CardHeader>
-          <CardTitle>{t('ilm.title')}</CardTitle>
-          <Button size="sm" variant="primary" onClick={() => setIlmSheetOpen(true)} icon={Plus}>
-            {t('ilm.add')}
+          <CardTitle>{t('adminDataView.ilm.title')}</CardTitle>
+          <Button size="sm" onClick={() => setIlmSheetOpen(true)}>
+            {t('adminDataView.ilm.add')}
           </Button>
         </CardHeader>
-        <div className="overflow-hidden">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t('ilm.col_policy')}</TableHead>
-                <TableHead>{t('schedules.dataset')}</TableHead>
-                <TableHead>{t('ilm.col_rules')}</TableHead>
-                <TableHead>{t('common.status')}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {pagedIlm.rows.length === 0 ? (
-                <TableStateRow
-                  colSpan={4}
-                  subject={t('data.subject_ilm')}
-                  loading={ilmPolicies === undefined && refreshing}
-                  error={ilmPolicies === undefined ? error : null}
-                  emptyMessage={t('empty.ilm')}
-                  onRetry={onRetry}
-                />
-              ) : (
-                pagedIlm.rows.map((pol) => {
-                  const rules = pol.rules ?? [];
-                  const firstRule = pol.rules?.[0];
-                  const actionLabel =
-                    firstRule?.action?.action === 'transition_cold'
-                      ? `TransitionCold (${firstRule.action.after_days}d)`
-                      : firstRule?.action
-                        ? `Expire (${firstRule.action.after_days}d)`
-                        : '-';
-                  return (
-                    <TableRow key={pol.policy_id}>
-                      <TableCell className="font-code font-medium">{pol.policy_id}</TableCell>
-                      <TableCell className="font-code text-sm">{pol.dataset}</TableCell>
-                      <TableCell className="tabular-nums text-sm">
-                        {actionLabel} ({rules.length})
-                      </TableCell>
-                      <TableCell>
-                        <StatusLabel
-                          state={rules.some((r) => r.enabled) ? 'enabled' : 'disabled'}
-                        />
-                      </TableCell>
-                    </TableRow>
-                  );
-                })
-              )}
-            </TableBody>
-          </Table>
-          <PaginationBar
-            total={pagedIlm.window.total}
-            page={pagedIlm.window.page}
-            pageSize={ilmPageSize}
-            onPageChange={setIlmPage}
-            onPageSizeChange={setIlmPageSize}
-            ariaLabel={t('ilm.pagination')}
-          />
-        </div>
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>{t('adminDataView.ilm.col_objects')}</TableHead>
+              <TableHead>{t('adminDataView.ilm.col_effect')}</TableHead>
+              <TableHead>{t('adminDataView.ilm.col_policy')}</TableHead>
+              <TableHead>{t('common.status')}</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {pagedIlm.rows.length === 0 ? (
+              <TableStateRow
+                colSpan={4}
+                subject={t('adminDataView.ilm.subject')}
+                loading={ilmPolicies === undefined && refreshing}
+                error={ilmPolicies === undefined ? error : null}
+                emptyMessage={t('adminDataView.ilm.empty')}
+                onRetry={onRetry}
+              />
+            ) : (
+              pagedIlm.rows.map(({ policy, rule }) => (
+                <TableRow key={`${policy.policy_id}/${rule?.id ?? ''}`}>
+                  <TableCell className="font-semibold">
+                    <Name row>{objectsText(policy.dataset, rule?.prefix)}</Name>
+                  </TableCell>
+                  <TableCell>
+                    {rule ? (
+                      <span className="inline-flex items-start gap-2">
+                        {rule.action.action === 'expire' ? (
+                          <Trash2 aria-hidden className="mt-0.5 h-4 w-4 text-ink" />
+                        ) : (
+                          <Snowflake aria-hidden className="mt-0.5 h-4 w-4 text-ink3" />
+                        )}
+                        {t(`adminDataView.ilm.effect_${rule.action.action}`, {
+                          days: rule.action.after_days,
+                        })}
+                      </span>
+                    ) : (
+                      t('adminDataView.ilm.no_rules')
+                    )}
+                  </TableCell>
+                  <TableCell>
+                    <Name>{policy.policy_id}</Name>
+                  </TableCell>
+                  <TableCell>
+                    <StatusLabel state={rule?.enabled ? 'enabled' : 'disabled'} />
+                  </TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+        <PaginationBar
+          total={pagedIlm.window.total}
+          page={pagedIlm.window.page}
+          pageSize={ilmPageSize}
+          onPageChange={setIlmPage}
+          onPageSizeChange={setIlmPageSize}
+          ariaLabel={t('adminDataView.ilm.pages')}
+        />
       </Card>
 
       <Sheet open={ilmSheetOpen} onOpenChange={setIlmSheetOpen}>
         <SheetContent side="right" size="master-detail">
           <SheetHeader>
-            <SheetTitle>{t('ilm.add')}</SheetTitle>
-            <SheetDescription>{t('ilm.add_desc')}</SheetDescription>
+            <SheetTitle>{t('adminDataView.ilm.add')}</SheetTitle>
+            <SheetDescription>{t('adminDataView.ilm.form_desc')}</SheetDescription>
           </SheetHeader>
           <form onSubmit={handleSaveIlm} className="flex flex-1 flex-col overflow-hidden">
             <SheetBody className="space-y-4">
-              <FormField label={t('ilm.policy_id')}>
+              <FormField label={t('adminDataView.ilm.policy_id')}>
                 {({ id }) => (
                   <Input
                     id={id}
@@ -198,7 +222,7 @@ export function IlmPolicyCard({
                   />
                 )}
               </FormField>
-              <FormField label={t('ilm.dataset_bucket')}>
+              <FormField label={t('adminDataView.ilm.dataset')}>
                 {({ id }) => (
                   <Input
                     id={id}
@@ -210,7 +234,7 @@ export function IlmPolicyCard({
                   />
                 )}
               </FormField>
-              <FormField label={t('ilm.prefix')}>
+              <FormField label={t('adminDataView.ilm.prefix')}>
                 {({ id }) => (
                   <Input
                     id={id}
@@ -222,7 +246,7 @@ export function IlmPolicyCard({
                 )}
               </FormField>
               <div className="grid grid-cols-2 gap-3">
-                <FormField label={t('common.action')}>
+                <FormField label={t('adminDataView.ilm.action')}>
                   {(control) => (
                     <Select
                       value={ilmAction}
@@ -232,13 +256,15 @@ export function IlmPolicyCard({
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="transition_cold">TransitionCold</SelectItem>
-                        <SelectItem value="expire">Expire</SelectItem>
+                        <SelectItem value="transition_cold">
+                          {t('adminDataView.ilm.move')}
+                        </SelectItem>
+                        <SelectItem value="expire">{t('adminDataView.ilm.delete')}</SelectItem>
                       </SelectContent>
                     </Select>
                   )}
                 </FormField>
-                <FormField label={t('ilm.after_days')}>
+                <FormField label={t('adminDataView.ilm.days')}>
                   {({ id }) => (
                     <Input
                       id={id}
@@ -251,13 +277,33 @@ export function IlmPolicyCard({
                   )}
                 </FormField>
               </div>
+              <p
+                role="status"
+                className={cn(
+                  'rounded-lg border px-3 py-2 text-sm',
+                  deletes ? 'border-bad bg-bad-soft text-ink' : 'bg-sunk text-ink2',
+                )}
+              >
+                {t(`adminDataView.ilm.preview_${ilmAction}`, {
+                  where: objectsText(ilmDataset.trim() || '…', ilmPrefix.trim()),
+                  days: Math.max(1, Number(ilmDays) || 30),
+                })}
+              </p>
+              {existing && (
+                <p role="status" className="text-sm font-semibold text-warn">
+                  {t('adminDataView.ilm.replaces', {
+                    id: existing.policy_id,
+                    n: existing.rules.length,
+                  })}
+                </p>
+              )}
             </SheetBody>
             <SheetFooter>
               <Button type="button" variant="ghost" onClick={() => setIlmSheetOpen(false)}>
                 {t('op.cancel')}
               </Button>
-              <Button type="submit" variant="primary" loading={ilmBusy}>
-                {t('ilm.save')}
+              <Button type="submit" variant={deletes ? 'danger' : 'primary'} loading={ilmBusy}>
+                {t('adminDataView.ilm.save')}
               </Button>
             </SheetFooter>
           </form>

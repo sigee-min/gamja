@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Plus, Sparkles } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -209,10 +209,7 @@ export function AutoRagPanel({
     <>
       <Card className="overflow-hidden">
         <CardHeader className="flex-wrap">
-          <CardTitle className="flex items-center gap-2">
-            <Sparkles className="h-4 w-4 text-ink3" />
-            <span>{t('autorag.title', undefined, locale)}</span>
-          </CardTitle>
+          <CardTitle>{t('autorag.title', undefined, locale)}</CardTitle>
           <div className="flex flex-wrap items-center gap-2">
             <Select
               value={modeFilter}

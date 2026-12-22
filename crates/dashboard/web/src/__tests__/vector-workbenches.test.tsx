@@ -357,7 +357,7 @@ it('admin workbench renders bounded previews of large results only on the curren
     plan: null,
   });
   wrap(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
-  await user.click(screen.getByRole('button', { name: 'Run Search' }));
+  await user.click(screen.getByRole('button', { name: 'Search' }));
   expect(await screen.findByText('title=Result 1 · binary=[bytes(65536)]')).toBeInTheDocument();
   expect(screen.getByText('title=Result 2 · list=[list(4096)]')).toBeInTheDocument();
   expect(screen.getByText('title=Result 3 · document=[map(32+)]')).toBeInTheDocument();
@@ -411,8 +411,8 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     wrap(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
 
     // Toggle Explain off before running
-    await user.click(screen.getByRole('switch', { name: 'Explain plan' }));
-    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    await user.click(screen.getByRole('switch', { name: 'Show how the search ran' }));
+    await user.click(screen.getByRole('button', { name: 'Search' }));
 
     await waitFor(() =>
       expect(api.hybridSearchTable).toHaveBeenCalledWith(
@@ -452,10 +452,10 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     wrap(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
 
     // Switch to BM25 RRF
-    await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
-    await user.click(await screen.findByRole('option', { name: 'BM25 RRF' }));
+    await user.click(screen.getByRole('combobox', { name: 'Search by' }));
+    await user.click(await screen.findByRole('option', { name: 'Vector and text (BM25)' }));
 
-    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    await user.click(screen.getByRole('button', { name: 'Search' }));
     await waitFor(() =>
       expect(api.hybridSearchTable).toHaveBeenCalledWith(
         'docs_rag',
@@ -470,13 +470,13 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     );
 
     // Switch to Payload PreFilterExact (auto-selects Eq operator)
-    await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
-    await user.click(await screen.findByRole('option', { name: 'Payload PreFilterExact' }));
+    await user.click(screen.getByRole('combobox', { name: 'Search by' }));
+    await user.click(await screen.findByRole('option', { name: 'Vector with exact filter' }));
 
     const filterInput = screen.getByPlaceholderText('acme / 100 / true');
     await waitFor(() => expect(filterInput).toBeEnabled());
     await user.type(filterInput, 'acme');
-    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    await user.click(screen.getByRole('button', { name: 'Search' }));
 
     await waitFor(() =>
       expect(api.hybridSearchTable).toHaveBeenLastCalledWith(
@@ -490,7 +490,32 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     );
   });
 
-  it.each(['Dense RaBitQ4', 'BM25 RRF', 'Payload PreFilterExact', 'ColBERT MaxSim'])(
+  it('shows the stored text around the searched word, its ranks and the score', async () => {
+    const user = userEvent.setup();
+    const [hit] = makeHits(1);
+    vi.mocked(api.hybridSearchTable).mockResolvedValue({
+      table: 'docs_rag',
+      table_id: 1,
+      items: [{ ...hit, item: { body: { S: `${'x '.repeat(400)}Latency (p99) is 2 ms` } } }],
+      plan: null,
+    });
+    wrap(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
+    await user.click(screen.getByRole('combobox', { name: 'Search by' }));
+    await user.click(await screen.findByRole('option', { name: 'Vector and text (BM25)' }));
+    await user.clear(screen.getByRole('textbox', { name: 'Words to find' }));
+    await user.type(screen.getByRole('textbox', { name: 'Words to find' }), '(p99 latency');
+    await user.click(screen.getByRole('button', { name: 'Search' }));
+
+    const result = await screen.findByRole('listitem');
+    expect(result).toHaveTextContent(/^1doc#1Score 0\.9900…(x )+Latency \(p99\) is 2 ms/);
+    expect(result).toHaveTextContent('Vector rank 1, text rank 2');
+    expect([...result.querySelectorAll('mark')].map((mark) => mark.textContent)).toEqual([
+      'Latency',
+      '(p99',
+    ]);
+  });
+
+  it.each(['Vector', 'Vector and text (BM25)', 'Vector with exact filter', 'Multi-vector (ColBERT)'])(
     'exposes and submits each selected payload attribute in %s',
     async (mode) => {
       const user = userEvent.setup();
@@ -502,24 +527,24 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
       };
       vi.mocked(api.hybridSearchTable).mockResolvedValue(response);
       vi.mocked(api.multiVecSearchTable).mockResolvedValue(response);
-      const search = mode === 'ColBERT MaxSim' ? api.multiVecSearchTable : api.hybridSearchTable;
+      const search = mode === 'Multi-vector (ColBERT)' ? api.multiVecSearchTable : api.hybridSearchTable;
       wrap(<VectorWorkbench tables={[tableWithPayloads]} csrfToken="csrf-admin" />);
 
-      if (mode !== 'Dense RaBitQ4') {
-        await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
+      if (mode !== 'Vector') {
+        await user.click(screen.getByRole('combobox', { name: 'Search by' }));
         await user.click(await screen.findByRole('option', { name: mode }));
       }
 
-      const attribute = screen.getByRole('combobox', { name: 'Payload attribute' });
+      const attribute = screen.getByRole('combobox', { name: 'Payload Attribute' });
       const operator = screen.getByRole('combobox', { name: 'Payload filter operator' });
       const value = screen.getByPlaceholderText('acme / 100 / true');
-      const run = screen.getByRole('button', { name: 'Run Search' });
+      const run = screen.getByRole('button', { name: 'Search' });
       expect(attribute).toBeVisible();
       expect(attribute).toBeEnabled();
       expect(attribute).toHaveTextContent('tenant (Keyword)');
       expect(operator).toBeVisible();
       expect(value).toBeVisible();
-      if (mode !== 'Payload PreFilterExact') {
+      if (mode !== 'Vector with exact filter') {
         await user.click(operator);
         await user.click(await screen.findByRole('option', { name: 'Eq' }));
       }
@@ -567,11 +592,11 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     wrap(<VectorWorkbench tables={[tableWithPayloads]} csrfToken="csrf-admin" />);
 
     const switchMode = async (mode: string) => {
-      await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
+      await user.click(screen.getByRole('combobox', { name: 'Search by' }));
       await user.click(await screen.findByRole('option', { name: mode }));
     };
 
-    await user.click(screen.getByRole('combobox', { name: 'Payload attribute' }));
+    await user.click(screen.getByRole('combobox', { name: 'Payload Attribute' }));
     await user.click(await screen.findByRole('option', { name: 'category (Keyword)' }));
     await user.click(screen.getByRole('combobox', { name: 'Payload filter operator' }));
     await user.click(await screen.findByRole('option', { name: 'Eq' }));
@@ -579,9 +604,9 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
       target: { value: 'docs' },
     });
 
-    for (const mode of ['BM25 RRF', 'ColBERT MaxSim', 'Payload PreFilterExact', 'Dense RaBitQ4']) {
+    for (const mode of ['Vector and text (BM25)', 'Multi-vector (ColBERT)', 'Vector with exact filter', 'Vector']) {
       await switchMode(mode);
-      expect(screen.getByRole('combobox', { name: 'Payload attribute' })).toHaveTextContent(
+      expect(screen.getByRole('combobox', { name: 'Payload Attribute' })).toHaveTextContent(
         'category (Keyword)',
       );
       expect(screen.getByRole('combobox', { name: 'Payload filter operator' })).toHaveTextContent('Eq');
@@ -590,15 +615,15 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
 
     await user.click(screen.getByRole('combobox', { name: 'Payload filter operator' }));
     await user.click(await screen.findByRole('option', { name: 'No filter' }));
-    for (const mode of ['BM25 RRF', 'ColBERT MaxSim']) {
+    for (const mode of ['Vector and text (BM25)', 'Multi-vector (ColBERT)']) {
       await switchMode(mode);
       expect(screen.getByRole('combobox', { name: 'Payload filter operator' })).toHaveTextContent(
         'No filter',
       );
     }
 
-    await switchMode('Payload PreFilterExact');
-    expect(screen.getByRole('combobox', { name: 'Payload attribute' })).toHaveTextContent(
+    await switchMode('Vector with exact filter');
+    expect(screen.getByRole('combobox', { name: 'Payload Attribute' })).toHaveTextContent(
       'category (Keyword)',
     );
     expect(screen.getByRole('combobox', { name: 'Payload filter operator' })).toHaveTextContent('Eq');
@@ -621,25 +646,25 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     });
     wrap(<VectorWorkbench tables={[tableWithPayloads, table]} csrfToken="csrf-admin" />);
 
-    await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
-    await user.click(await screen.findByRole('option', { name: 'Payload PreFilterExact' }));
-    await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
-    await user.click(await screen.findByRole('option', { name: 'ColBERT MaxSim' }));
+    await user.click(screen.getByRole('combobox', { name: 'Search by' }));
+    await user.click(await screen.findByRole('option', { name: 'Vector with exact filter' }));
+    await user.click(screen.getByRole('combobox', { name: 'Search by' }));
+    await user.click(await screen.findByRole('option', { name: 'Multi-vector (ColBERT)' }));
 
-    await user.click(screen.getByRole('combobox', { name: 'Payload attribute' }));
+    await user.click(screen.getByRole('combobox', { name: 'Payload Attribute' }));
     await user.click(await screen.findByRole('option', { name: 'category (Keyword)' }));
     fireEvent.change(screen.getByPlaceholderText('acme / 100 / true'), {
       target: { value: 'docs' },
     });
-    await user.click(screen.getByRole('combobox', { name: 'Target table' }));
+    await user.click(screen.getByRole('combobox', { name: 'Table' }));
     await user.click(await screen.findByRole('option', { name: table.name }));
 
-    expect(screen.getByRole('combobox', { name: 'Payload attribute' })).toBeDisabled();
-    expect(screen.getByRole('combobox', { name: 'Payload attribute' })).toHaveTextContent('None');
+    expect(screen.getByRole('combobox', { name: 'Payload Attribute' })).toBeDisabled();
+    expect(screen.getByRole('combobox', { name: 'Payload Attribute' })).toHaveTextContent('None');
     expect(screen.getByRole('combobox', { name: 'Payload filter operator' })).toHaveTextContent(
       'No filter',
     );
-    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    await user.click(screen.getByRole('button', { name: 'Search' }));
     expect(api.multiVecSearchTable).toHaveBeenCalledWith(
       table.name,
       expect.objectContaining({ payload_filter: null }),
@@ -659,12 +684,12 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
 
     wrap(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
 
-    await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
-    await user.click(await screen.findByRole('option', { name: 'ColBERT MaxSim' }));
+    await user.click(screen.getByRole('combobox', { name: 'Search by' }));
+    await user.click(await screen.findByRole('option', { name: 'Multi-vector (ColBERT)' }));
 
     const mvInput = screen.getByPlaceholderText('[[0.1, 0.2], [0.3, 0.4]]');
     fireEvent.change(mvInput, { target: { value: '[]' } });
-    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    await user.click(screen.getByRole('button', { name: 'Search' }));
 
     expect(
       await screen.findByText('Multi-vector query must be a non-empty JSON array of vectors'),
@@ -672,7 +697,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     expect(api.multiVecSearchTable).not.toHaveBeenCalled();
 
     fireEvent.change(mvInput, { target: { value: '[[0.5, 0.5]]' } });
-    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    await user.click(screen.getByRole('button', { name: 'Search' }));
 
     await waitFor(() =>
       expect(api.multiVecSearchTable).toHaveBeenCalledWith(
@@ -706,21 +731,21 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
 
       wrap(<VectorWorkbench tables={[SAMPLE_TABLE, otherTable]} csrfToken="csrf-admin" />);
 
-      await user.click(screen.getByRole('button', { name: 'Run Search' }));
+      await user.click(screen.getByRole('button', { name: 'Search' }));
       const firstSignal = hybridSearch.mock.calls[0][3]?.signal;
       expect(firstSignal?.aborted).toBe(false);
 
       const tableChanged = selection === 'table';
       const newTable = tableChanged ? otherTable : SAMPLE_TABLE;
       await user.click(screen.getByRole('combobox', {
-        name: tableChanged ? 'Target table' : 'Vector query mode',
+        name: tableChanged ? 'Table' : 'Search by',
       }));
       await user.click(await screen.findByRole('option', {
-        name: tableChanged ? otherTable.name : 'ColBERT MaxSim',
+        name: tableChanged ? otherTable.name : 'Multi-vector (ColBERT)',
       }));
 
       expect(firstSignal?.aborted).toBe(true);
-      const run = screen.getByRole('button', { name: 'Run Search' });
+      const run = screen.getByRole('button', { name: 'Search' });
       expect(run).toBeEnabled();
       await user.click(run);
       const newCall = tableChanged ? hybridSearch.mock.calls[1] : multiVecSearch.mock.calls[0];
@@ -760,9 +785,9 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     multiVecSearch.mockReturnValueOnce(pending.promise);
     wrap(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
 
-    await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
-    await user.click(await screen.findByRole('option', { name: 'ColBERT MaxSim' }));
-    const run = screen.getByRole('button', { name: 'Run Search' });
+    await user.click(screen.getByRole('combobox', { name: 'Search by' }));
+    await user.click(await screen.findByRole('option', { name: 'Multi-vector (ColBERT)' }));
+    const run = screen.getByRole('button', { name: 'Search' });
     await user.click(run);
     const signal = multiVecSearch.mock.calls[0][3]?.signal;
     expect(signal?.aborted).toBe(false);
@@ -805,7 +830,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
       .mockReturnValueOnce(failed.promise);
     wrap(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
 
-    const run = screen.getByRole('button', { name: 'Run Search' });
+    const run = screen.getByRole('button', { name: 'Search' });
     await user.click(run);
     expect(await screen.findByText('doc#1')).toBeInTheDocument();
     expect(screen.getByText('IvfRaBitQ4')).toBeInTheDocument();
@@ -824,7 +849,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     expect(screen.getByText('Query failed (500)')).toBeInTheDocument();
     expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
     expect(screen.queryByText('IvfRaBitQ4')).not.toBeInTheDocument();
-    expect(screen.queryByText('No matching items returned.')).not.toBeInTheDocument();
+    expect(screen.queryByText('No row matched.')).not.toBeInTheDocument();
   });
 
   it('clears results for a same-query resubmission, and ignores an aborted error after an edit', async () => {
@@ -842,7 +867,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
       .mockReturnValueOnce(stale.promise);
     wrap(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
 
-    const run = screen.getByRole('button', { name: 'Run Search' });
+    const run = screen.getByRole('button', { name: 'Search' });
     await user.click(run);
     expect(await screen.findByText('doc#1')).toBeInTheDocument();
 
@@ -855,7 +880,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
 
     await user.click(run);
     const signal = vi.mocked(api.hybridSearchTable).mock.calls[2][3]?.signal;
-    await user.click(screen.getByRole('switch', { name: 'Explain plan' }));
+    await user.click(screen.getByRole('switch', { name: 'Show how the search ran' }));
     expect(signal?.aborted).toBe(true);
     await act(async () => stale.reject(new api.ApiError(429)));
     expect(screen.queryByText('Query failed (429)')).not.toBeInTheDocument();
@@ -872,7 +897,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
       plan: null,
     });
     const { rerender } = render(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
-    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    await user.click(screen.getByRole('button', { name: 'Search' }));
     expect(await screen.findByText('doc#1')).toBeInTheDocument();
 
     rerender(<VectorWorkbench tables={[{ ...SAMPLE_TABLE }]} csrfToken="csrf-admin" />);
@@ -889,13 +914,13 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     const search = vi.mocked(api.hybridSearchTable);
     search.mockReturnValueOnce(pending.promise);
     wrap(<VectorWorkbench tables={[tableWithPayloads]} csrfToken="csrf-admin" />);
-    const run = screen.getByRole('button', { name: 'Run Search' });
+    const run = screen.getByRole('button', { name: 'Search' });
     await user.click(run);
     expect(search.mock.calls[0][1].payload_filter).toBeNull();
     const signal = search.mock.calls[0][3]?.signal;
     expect(signal?.aborted).toBe(false);
 
-    await user.click(screen.getByRole('combobox', { name: 'Payload attribute' }));
+    await user.click(screen.getByRole('combobox', { name: 'Payload Attribute' }));
     await user.click(await screen.findByRole('option', { name: 'category (Keyword)' }));
     expect(signal?.aborted).toBe(true);
     await act(async () =>
@@ -916,7 +941,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     vi.mocked(api.hybridSearchTable).mockRejectedValueOnce(new api.ApiError(500));
 
     const { rerender } = wrap(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
-    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    await user.click(screen.getByRole('button', { name: 'Search' }));
     expect(await screen.findByText('Query failed (500)')).toBeInTheDocument();
 
     rerender(
@@ -926,7 +951,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
         </NotificationProvider>
       </TooltipProvider>,
     );
-    expect(screen.getByRole('button', { name: 'Run Search' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Search' })).toBeDisabled();
   });
 });
 
@@ -961,7 +986,7 @@ describe('admin workbench metadata defaults', () => {
 
     const table = { ...SAMPLE_TABLE, [indexes]: [] };
     const { rerender } = render(workbench(table));
-    const run = screen.getByRole('button', { name: 'Run Search' });
+    const run = screen.getByRole('button', { name: 'Search' });
     await user.click(run);
     expect(search).toHaveBeenCalledTimes(1);
     expect(search.mock.calls[0][1]).toMatchObject({
@@ -1004,10 +1029,10 @@ describe('admin workbench metadata defaults', () => {
     if (indexes === 'payload_indexes') {
       await user.click(screen.getByRole('combobox', { name: 'Payload filter operator' }));
       await user.click(await screen.findByRole('option', { name: 'Eq' }));
-      expect(screen.getByRole('combobox', { name: 'Payload attribute' })).toHaveTextContent('tenant');
+      expect(screen.getByRole('combobox', { name: 'Payload Attribute' })).toHaveTextContent('tenant');
     } else {
-      const mode = indexes === 'multi_vector_indexes' ? 'ColBERT MaxSim' : 'BM25 RRF';
-      await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
+      const mode = indexes === 'multi_vector_indexes' ? 'Multi-vector (ColBERT)' : 'Vector and text (BM25)';
+      await user.click(screen.getByRole('combobox', { name: 'Search by' }));
       await user.click(await screen.findByRole('option', { name: mode }));
       if (indexes === 'sparse_indexes') {
         expect(screen.getByText(/bm25_idx/)).toBeInTheDocument();
@@ -1057,9 +1082,9 @@ describe('admin workbench rejects malformed queries before requests', () => {
   it('enforces the selected dense dimension and permits only an explicitly blank BM25 dense leg', async () => {
     const user = userEvent.setup();
     renderWorkbench();
-    await select(user, 'Dense index', /dense_3/);
+    await select(user, 'Vector index', /dense_3/);
     const input = screen.getByDisplayValue('0.1, 0.2, 0.3, 0.4');
-    const run = screen.getByRole('button', { name: 'Run Search' });
+    const run = screen.getByRole('button', { name: 'Search' });
 
     for (const [value, error] of [
       [' ', 'Dense vector is required'],
@@ -1081,7 +1106,7 @@ describe('admin workbench rejects malformed queries before requests', () => {
       dense_vector: [1, 0, -0.3],
     });
 
-    await select(user, 'Vector query mode', 'BM25 RRF');
+    await select(user, 'Search by', 'Vector and text (BM25)');
     fireEvent.change(input, { target: { value: 'bad' } });
     await user.click(run);
     expect(await screen.findByText('Dense vector element 1 must be a finite number')).toBeInTheDocument();
@@ -1101,10 +1126,10 @@ describe('admin workbench rejects malformed queries before requests', () => {
   it('checks every multi-vector row against the selected dimensions', async () => {
     const user = userEvent.setup();
     renderWorkbench();
-    await select(user, 'Vector query mode', 'ColBERT MaxSim');
+    await select(user, 'Search by', 'Multi-vector (ColBERT)');
     await select(user, 'Multi-vector index', /multi_3/);
     const input = screen.getByDisplayValue('[[0.1, 0.2], [0.3, 0.4]]');
-    const run = screen.getByRole('button', { name: 'Run Search' });
+    const run = screen.getByRole('button', { name: 'Search' });
 
     for (const [value, error] of [
       ['[[1, 2, 3], [4, 5]]', 'Multi-vector row 2 must contain exactly 3 numbers'],
@@ -1129,9 +1154,9 @@ describe('admin workbench rejects malformed queries before requests', () => {
     const user = userEvent.setup();
     renderWorkbench();
     const selectAttribute = (attribute: string, fieldType: string) =>
-      select(user, 'Payload attribute', `${attribute} (${fieldType})`);
+      select(user, 'Payload Attribute', `${attribute} (${fieldType})`);
     const valueInput = () => screen.getByPlaceholderText('acme / 100 / true');
-    const run = screen.getByRole('button', { name: 'Run Search' });
+    const run = screen.getByRole('button', { name: 'Search' });
 
     await select(user, 'Payload filter operator', 'Eq');
     await selectAttribute('price', 'Numeric');
