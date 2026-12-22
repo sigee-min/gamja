@@ -603,6 +603,53 @@ fn deterministic_index_and_retrieval() {
         (mr.indexed_chunks, mr.skipped_unchanged_chunks),
         (0, want.len() as u64)
     );
+    let (lk, ldata) = ("k".repeat(192), vc(&[0, 1]));
+    let lpk = object_partition_key("docs", &lk);
+    let lw = AutoRagWorker::new(
+        eng.clone(),
+        Arc::new(DeterministicV1::from_spec(emb.spec().clone()).unwrap()),
+    );
+    let lf = run(&ix, &pol, &lk, true, &ldata, None).unwrap();
+    let lu = run(&no_e, &pol, &lk, true, &ldata, Some(&lf.record)).unwrap();
+    assert_eq!(
+        (lu.indexed_chunks, lu.skipped_unchanged_chunks),
+        (0, ldata.len() as u64)
+    );
+    let ldel = format!(
+        r#"{{"table_id":7,"key":{{"pk":{{"String":"{lpk}"}},"sk":{{"String":"{}"}}}},"condition":null,"return_values":"None"}}"#,
+        chunk_sort_key(0)
+    );
+    eng.delete_item_branch(&serde_json::from_str(&ldel).unwrap(), None)
+        .unwrap();
+    let lr = run(&ix, &pol, &lk, true, &ldata, Some(&lu.record)).unwrap();
+    assert_eq!(
+        (lr.indexed_chunks, lr.skipped_unchanged_chunks, &lr.record),
+        (1, 1, &lf.record)
+    );
+    let stored = || w.get_index_record_for_generation("p1", 0, "docs", &lk);
+    assert_eq!(stored().unwrap().as_ref(), Some(&lr.record));
+    let wev = |id, kd, ch: Option<&[Vec<u8>]>| {
+        serde_json::from_value(serde_json::json!({
+            "event_id": id, "kind": kd, "bucket": "docs", "object_key": lk,
+            "etag": "e", "content_type": "text/plain", "timestamp_ms": 2, "source_chunks": ch,
+        }))
+        .unwrap()
+    };
+    let wp = lw
+        .process_event_for_policy(&pol, &wev("lp", "put", Some(&ldata)))
+        .unwrap()
+        .unwrap();
+    let mut norm = stored().unwrap().unwrap();
+    norm.updated_at_ms = lr.record.updated_at_ms;
+    assert_eq!(
+        (wp.indexed_chunks, wp.skipped_unchanged_chunks, norm),
+        (0, 2, lr.record)
+    );
+    let wd = lw
+        .process_event_for_policy(&pol, &wev("ld", "delete", None))
+        .unwrap()
+        .unwrap();
+    assert!(wd.deleted_chunks == 2 && stored().unwrap().is_none() && get(&lpk, 0).is_none());
 }
 
 #[test]
