@@ -7,8 +7,8 @@ use crate::remote::{ConnectionFlags, RemoteTarget};
 use crate::{ArgCursor, number, output::OutputFormat, text};
 use contracts::table::{
     AttributeType, CompactVectorsReq, KeyScalar, PartitionDirectoryPort,
-    PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId, TableMetricsSnapshot,
-    TableName, TablePort, TableSchema, VectorSearchPort,
+    PartitionDirectorySnapshot, PartitionId, PartitionRange, ReplicaGroupId, TableId,
+    TableMetricsSnapshot, TableName, TablePort, TableSchema, VectorSearchPort,
 };
 use model::{Error, Result, hex::decode_vec};
 use std::{collections::BTreeSet, ffi::OsString};
@@ -81,7 +81,13 @@ fn cmd_describe(conn: &ConnectionFlags, table: &str, format: OutputFormat) -> Re
             let metrics = (!dir.partitions.is_empty())
                 .then(|| conn.build_controller_agent_pool(&ctrl).ok())
                 .flatten()
-                .and_then(|pool| aggregate_group_metrics(&pool, schema.id, &dir.partitions));
+                .and_then(|pool| {
+                    aggregate_group_metrics(
+                        &dir.partitions,
+                        |g| pool.table_client_for_group(g),
+                        |c| c.table_metrics(schema.id),
+                    )
+                });
             (dir, metrics)
         }
         TableBackend::Agent(pool) => {
@@ -92,11 +98,15 @@ fn cmd_describe(conn: &ConnectionFlags, table: &str, format: OutputFormat) -> Re
             )
         }
     };
-    format.present(&serde_json::json!({
-        "schema": schema,
-        "directory": directory,
-        "metrics": metrics,
-    }))
+    format.present(&describe_payload(&schema, &directory, metrics))
+}
+
+fn describe_payload(
+    schema: &impl serde::Serialize,
+    directory: &PartitionDirectorySnapshot,
+    metrics: Option<TableMetricsSnapshot>,
+) -> serde_json::Value {
+    serde_json::json!({ "schema": schema, "directory": directory, "metrics": metrics })
 }
 
 fn cmd_split_partition(
@@ -268,10 +278,10 @@ pub(super) fn decode_variable_hex(input: &str) -> Result<Vec<u8>> {
     decode_vec(trimmed).map_err(|_| Error::InvalidArgument("invalid split key hex".into()))
 }
 
-fn aggregate_group_metrics(
-    pool: &AgentPool,
-    table_id: TableId,
+fn aggregate_group_metrics<T>(
     partitions: &[PartitionRange],
+    mut client_for_group: impl FnMut(ReplicaGroupId) -> Result<T>,
+    mut fetch_metrics: impl FnMut(T) -> Result<TableMetricsSnapshot>,
 ) -> Option<TableMetricsSnapshot> {
     let mut seen_groups = BTreeSet::new();
     let mut agg: Option<TableMetricsSnapshot> = None;
@@ -279,12 +289,8 @@ fn aggregate_group_metrics(
         if !seen_groups.insert(part.group_id) {
             continue;
         }
-        let Ok(client) = pool.table_client_for_group(part.group_id) else {
-            continue;
-        };
-        let Ok(snap) = client.table_metrics(table_id) else {
-            continue;
-        };
+        let client = client_for_group(part.group_id).ok()?;
+        let snap = fetch_metrics(client).ok()?;
         agg = Some(match agg {
             None => snap,
             Some(mut cur) => {
@@ -304,4 +310,90 @@ fn aggregate_group_metrics(
         });
     }
     agg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::render_value;
+
+    const G1: ReplicaGroupId = ReplicaGroupId([1; 16]);
+    const G2: ReplicaGroupId = ReplicaGroupId([2; 16]);
+
+    fn snap(item_count: u64, captured_at_ms: u64) -> TableMetricsSnapshot {
+        let n = item_count;
+        TableMetricsSnapshot {
+            table_id: TableId(42),
+            item_count: n,
+            total_bytes: n,
+            read_ops_total: n,
+            write_ops_total: n,
+            vector_queries_total: n,
+            cdc_events_pending: n,
+            captured_at_ms,
+        }
+    }
+
+    #[test]
+    fn aggregate_group_metrics_requires_complete_coverage() {
+        let pt = |id, group_id| PartitionRange {
+            id: PartitionId(id),
+            table_id: TableId(42),
+            start_key: vec![],
+            end_key: None,
+            group_id,
+            epoch: 1,
+        };
+        let p = [pt(1, G1), pt(2, G1), pt(3, G2)];
+        let run = |parts: &[PartitionRange], c: [bool; 2], m: [Option<TableMetricsSnapshot>; 2]| {
+            let mut seen = Vec::new();
+            let got = aggregate_group_metrics(
+                parts,
+                |g| {
+                    seen.push(g);
+                    c[usize::from(g == G2)].then_some(g).ok_or(Error::NotFound)
+                },
+                |g| m[usize::from(g == G2)].ok_or(Error::NotFound),
+            );
+            (got, seen)
+        };
+        let (s7, s11) = (Some(snap(7, 100)), Some(snap(11, 250)));
+        assert_eq!(
+            run(&p, [true, true], [s7, s11]),
+            (Some(snap(18, 250)), vec![G1, G2])
+        );
+        assert_eq!(run(&[], [true, true], [s7, s11]), (None, vec![]));
+        assert_eq!(
+            run(&[pt(1, G1)], [true, true], [Some(snap(0, 5)), s11]).0,
+            Some(snap(0, 5))
+        );
+        let max = Some(snap(u64::MAX, 300));
+        assert_eq!(run(&p, [true, true], [max, Some(snap(5, 100))]).0, max);
+        for (name, c, m, want_seen) in [
+            ("client_first", [false, true], [s7, s11], vec![G1]),
+            ("client_last", [true, false], [s7, s11], vec![G1, G2]),
+            ("rpc_first", [true, true], [None, s11], vec![G1]),
+            ("rpc_last", [true, true], [s7, None], vec![G1, G2]),
+            ("all_client_fail", [false, false], [None, None], vec![G1]),
+            ("all_rpc_fail", [true, true], [None, None], vec![G1]),
+        ] {
+            assert_eq!(run(&p, c, m), (None, want_seen), "{name}");
+        }
+        let s = serde_json::json!({ "id": 42, "name": "orders" });
+        let dir = PartitionDirectorySnapshot {
+            table_id: TableId(42),
+            epoch: 1,
+            partitions: p.into(),
+        };
+        for metrics in [Some(snap(18, 250)), None] {
+            let out =
+                render_value(OutputFormat::Json, &describe_payload(&s, &dir, metrics)).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(
+                (&v["schema"]["id"], &v["directory"]["epoch"]),
+                (&serde_json::json!(42), &serde_json::json!(1))
+            );
+            assert_eq!(v["metrics"], serde_json::to_value(metrics).unwrap());
+        }
+    }
 }
