@@ -1694,7 +1694,7 @@ async fn cleanup_orphan_blockers_bounded_and_exact() {
         .await
         .unwrap();
     let ret_id = "function:p-9";
-    let ret_item = json!({"id":ret_id,"digest":"","physical":"p-9","deletion":"delete","deps":[],"bindings":[{"addr":fa("o"),"id":o_id},{"addr":fa("o"),"id":o_id},{"addr":fa("ext"),"id":ext_id}]});
+    let ret_item = json!({"id":ret_id,"digest":"","physical":"p-9","deletion":"delete","deps":[],"bindings":[{"addr":fa("b"),"id":d1_id},{"addr":fa("o"),"id":o_id},{"addr":fa("b"),"id":d1_id},{"addr":fa("ext"),"id":ext_id},{"addr":fa("o"),"id":o_id}]});
     let ret_e =
         json!({"entry":"replacementCreated","addr":fa("a"),"item":inv[&fa("a")],"old":ret_item});
     fx.state
@@ -1722,27 +1722,32 @@ async fn cleanup_orphan_blockers_bounded_and_exact() {
     assert!(
         fx.cluster.live_resources().contains_key(&o_id) && fx.record().await.inventory().len() == 1
     );
-    // 4. Orphan-only cycle is rejected before filtering orphans.
-    let (fx, t, l_opt) = (RecoveryFixture::new(), target(), PlanOptions::default());
-    let l = fx
-        .state
-        .acquire_lease(&t, "t", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
-        .await
-        .unwrap();
-    for (a, i, da, di) in [("ca", "a", "cb", "b"), ("cb", "b", "ca", "a")] {
-        fx.cluster
-            .seed_live(ResourceKind::Function, i, i, json!({}));
-        let e = json!({"entry":"committed","addr":fa(a),"id":i,"digest":"","physical":i,"deletion":"retain","deps":[fa(da)],"bindings":[{"addr":fa(da),"id":di}]});
-        fx.state
-            .journal(&t, &l, serde_json::from_value(e).unwrap())
+    // 4. Orphan-only cycle and self-edge are rejected before filtering orphans.
+    for cyc in [
+        &[("ca", "a", "cb", "b"), ("cb", "b", "ca", "a")][..],
+        &[("cs", "s", "cs", "s")][..],
+    ] {
+        let (fx, t, l_opt) = (RecoveryFixture::new(), target(), PlanOptions::default());
+        let l = fx
+            .state
+            .acquire_lease(&t, "t", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
             .await
             .unwrap();
+        for &(a, i, da, di) in cyc {
+            fx.cluster
+                .seed_live(ResourceKind::Function, i, i, json!({}));
+            let e = json!({"entry":"committed","addr":fa(a),"id":i,"digest":"","physical":i,"deletion":"retain","deps":[fa(da)],"bindings":[{"addr":fa(da),"id":di}]});
+            fx.state
+                .journal(&t, &l, serde_json::from_value(e).unwrap())
+                .await
+                .unwrap();
+        }
+        fx.state.release_lease(&t, &l).await.unwrap();
+        assert!(matches!(
+            plan(&t, &empty, fx.state.as_ref(), &fx.drivers, &l_opt).await,
+            Err(EngineError::Graph(stack::engine::GraphError::Cycle(_)))
+        ));
     }
-    fx.state.release_lease(&t, &l).await.unwrap();
-    assert!(matches!(
-        plan(&t, &empty, fx.state.as_ref(), &fx.drivers, &l_opt).await,
-        Err(EngineError::Graph(stack::engine::GraphError::Cycle(_)))
-    ));
     // 5. Multi-wave detach boundaries with cross-wired wave-1 discovery, and all-orphan cleanup.
     let (fx, qa) = (
         RecoveryFixture::new(),

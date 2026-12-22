@@ -165,24 +165,46 @@ fn topological_levels(
     Ok((levels, dependent_counts))
 }
 
-/// Builds deduplicated, sorted compact adjacency lists over sorted, unique `keys`.
+/// Contiguous CSR adjacency storage over compact indices `0..len()`.
+pub(crate) struct Deps {
+    offsets: Vec<usize>,
+    edges: Vec<usize>,
+}
+
+impl Deps {
+    fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    fn row(&self, idx: usize) -> &[usize] {
+        &self.edges[self.offsets[idx]..self.offsets[idx + 1]]
+    }
+}
+
+/// Builds deduplicated, sorted compact adjacency rows over sorted, unique `keys`.
 /// Edges outside `keys` are ignored.
 pub(crate) fn build_deps<K: Ord, I: IntoIterator<Item = K>>(
     keys: &[K],
     mut raw_deps: impl FnMut(usize) -> I,
-) -> Vec<Vec<usize>> {
+) -> Deps {
     debug_assert!(keys.windows(2).all(|w| w[0] < w[1]));
-    (0..keys.len())
-        .map(|i| {
-            let mut list: Vec<usize> = raw_deps(i)
+    let mut offsets = Vec::with_capacity(keys.len() + 1);
+    let mut edges = Vec::new();
+    let mut row = Vec::new();
+    offsets.push(0);
+    for i in 0..keys.len() {
+        row.clear();
+        row.extend(
+            raw_deps(i)
                 .into_iter()
-                .filter_map(|dep| keys.binary_search(&dep).ok())
-                .collect();
-            list.sort_unstable();
-            list.dedup();
-            list
-        })
-        .collect()
+                .filter_map(|dep| keys.binary_search(&dep).ok()),
+        );
+        row.sort_unstable();
+        row.dedup();
+        edges.extend_from_slice(&row);
+        offsets.push(edges.len());
+    }
+    Deps { offsets, edges }
 }
 
 /// Reverse topological waves over compact indices `0..deps.len()` (in canonical key order),
@@ -192,7 +214,7 @@ pub(crate) fn build_deps<K: Ord, I: IntoIterator<Item = K>>(
 /// Returns `(order, ends)` where wave `i` is `order[start..ends[i]]` (`start` = `0` for
 /// `i == 0`, else `ends[i - 1]`).
 pub(crate) fn reverse_waves(
-    deps: &[Vec<usize>],
+    deps: &Deps,
     include: impl Fn(usize) -> bool,
 ) -> Option<(Vec<usize>, Vec<usize>)> {
     let n = deps.len();
@@ -202,9 +224,9 @@ pub(crate) fn reverse_waves(
         return Some((Vec::new(), Vec::new()));
     }
     let mut waiting = vec![0usize; n];
-    for (idx, adj) in deps.iter().enumerate() {
-        if active[idx] {
-            for &dep in adj {
+    for (idx, &on) in active.iter().enumerate() {
+        if on {
+            for &dep in deps.row(idx) {
                 if active[dep] {
                     waiting[dep] += 1;
                 }
@@ -226,7 +248,7 @@ pub(crate) fn reverse_waves(
         ends.push(end);
         for pos in start..end {
             let idx = order[pos];
-            for &dep in &deps[idx] {
+            for &dep in deps.row(idx) {
                 if active[dep] {
                     waiting[dep] -= 1;
                     if waiting[dep] == 0 {
@@ -324,7 +346,7 @@ pub(crate) fn reachable<'a, K: Ord + 'a, I: IntoIterator<Item = &'a K>>(
 /// Only nodes upstream of `targets` participate, and each node's ancestor set is freed
 /// once its last relevant dependent has consumed it.
 pub(crate) fn for_each_upstream_pair(
-    deps: &[Vec<usize>],
+    deps: &Deps,
     ordered: &[usize],
     sources: &[usize],
     targets: &[usize],
@@ -343,7 +365,7 @@ pub(crate) fn for_each_upstream_pair(
         todo.push(t);
     }
     while let Some(idx) = todo.pop() {
-        for &dep in &deps[idx] {
+        for &dep in deps.row(idx) {
             #[cfg(debug_assertions)]
             super::work::count(|counts| counts.edges += 1);
             if flags[dep] & UPSTREAM == 0 {
@@ -376,16 +398,16 @@ pub(crate) fn for_each_upstream_pair(
     }
     let mut remaining = vec![0usize; n];
     let mut pending = 0usize;
-    for (idx, adj) in deps.iter().enumerate() {
-        if flags[idx] & UPSTREAM != 0 {
+    for (idx, &flag) in flags.iter().enumerate() {
+        if flag & UPSTREAM != 0 {
             pending += 1;
-            for &dep in adj {
+            for &dep in deps.row(idx) {
                 remaining[dep] += 1;
             }
         }
     }
     for &(_, t) in &leaf_targets {
-        for &dep in &deps[t] {
+        for &dep in deps.row(t) {
             remaining[dep] += 1;
         }
     }
@@ -399,13 +421,14 @@ pub(crate) fn for_each_upstream_pair(
         }
         pending -= 1;
         let remove_now = remaining[idx] == 0;
-        if deps[idx].is_empty() {
+        let row = deps.row(idx);
+        if row.is_empty() {
             if !remove_now && let Some(si) = source_of[idx] {
                 anc[idx] = SourceSet::One(si);
             }
             continue;
         }
-        let mut node_anc = consume_deps(&deps[idx], &mut remaining, &mut anc);
+        let mut node_anc = consume_deps(row, &mut remaining, &mut anc);
         if let Some(ti) = target_of[idx] {
             node_anc.for_each(|si| on_pair(si, ti));
         }
@@ -417,7 +440,7 @@ pub(crate) fn for_each_upstream_pair(
         }
     }
     for (ti, idx) in leaf_targets {
-        consume_deps(&deps[idx], &mut remaining, &mut anc).for_each(|si| on_pair(si, ti));
+        consume_deps(deps.row(idx), &mut remaining, &mut anc).for_each(|si| on_pair(si, ti));
     }
 }
 
