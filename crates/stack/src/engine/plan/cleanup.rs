@@ -37,6 +37,26 @@ impl TaskRef<'_> {
     }
 }
 
+fn cleanup_waves_from(
+    entries: &[TaskRef<'_>],
+    order: &[usize],
+    ends: &[usize],
+    extra: usize,
+) -> Vec<Vec<Cleanup>> {
+    let mut waves = Vec::with_capacity(ends.len() + extra);
+    let mut start = 0;
+    for &end in ends {
+        waves.push(
+            order[start..end]
+                .iter()
+                .map(|&idx| entries[idx].to_cleanup())
+                .collect(),
+        );
+        start = end;
+    }
+    waves
+}
+
 /// Validates and schedules the reverse-dependency detach waves required before any
 /// `DeleteBeforeCreate` replacement begins.
 pub(super) fn validate_detach(
@@ -168,19 +188,14 @@ pub(super) fn validate_detach(
         old_edges.get(&keys[i]).into_iter().flatten().copied()
     });
     drop(old_edges);
-    let waves = reverse_waves(&deps, |_| true).ok_or_else(|| {
+    let (order, ends) = reverse_waves(&deps, |_| true).ok_or_else(|| {
         EngineError::Graph(GraphError::Cycle(
             entries.iter().map(|task| task.addr.clone()).collect(),
         ))
     })?;
-    Ok(waves
-        .into_iter()
-        .map(|wave| {
-            wave.into_iter()
-                .map(|idx| entries[idx].to_cleanup())
-                .collect()
-        })
-        .collect())
+    // Release adjacency lists before materializing owned cleanup tasks.
+    drop(deps);
+    Ok(cleanup_waves_from(&entries, &order, &ends, 0))
 }
 
 /// Validates and schedules post-apply cleanup waves (retirements, pruned deletes,
@@ -260,13 +275,16 @@ pub(super) fn cleanup_waves(
     }
     if !orphans.is_empty() {
         if !retiring.is_empty() {
-            for_each_upstream_pair(&deps, &ordered, &retiring, &orphans, |si, ti| {
+            for_each_upstream_pair(&deps, &ordered.0, &retiring, &orphans, |si, ti| {
                 errors.push(PlanError::RetainedDependentDetach {
                     addr: entries[retiring[si]].addr.clone(),
                     dependent: entries[orphans[ti]].addr.clone(),
                 });
             });
         }
+        // Release the full order and retiring list before allocating the filtered pass.
+        drop(ordered);
+        drop(retiring);
         // Keep retained inventory until every delete has succeeded. Removing
         // orphan vertices can change the grouping of the remaining waves.
         ordered = reverse_waves(&deps, |idx| {
@@ -274,14 +292,14 @@ pub(super) fn cleanup_waves(
         })
         .ok_or_else(cycle)?;
     }
-    let mut waves: Vec<Vec<Cleanup>> = ordered
-        .into_iter()
-        .map(|wave| {
-            wave.into_iter()
-                .map(|idx| entries[idx].to_cleanup())
-                .collect()
-        })
-        .collect();
+    // Release adjacency lists before materializing owned cleanup tasks.
+    drop(deps);
+    let mut waves = cleanup_waves_from(
+        &entries,
+        &ordered.0,
+        &ordered.1,
+        usize::from(!orphans.is_empty()),
+    );
     if !orphans.is_empty() {
         waves.push(
             orphans

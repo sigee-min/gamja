@@ -1716,6 +1716,56 @@ async fn cleanup_orphan_blockers_bounded_and_exact() {
         plan(&t, &empty, fx.state.as_ref(), &fx.drivers, &l_opt).await,
         Err(EngineError::Graph(stack::engine::GraphError::Cycle(_)))
     ));
+    // 5. Multi-wave detach boundaries with cross-wired wave-1 discovery, and all-orphan cleanup.
+    let (fx, qa) = (
+        RecoveryFixture::new(),
+        ResourceAddr::new(ResourceKind::Queue, "q"),
+    );
+    let q = |fifo| node(ResourceKind::Queue, "q", json!({"fifo": fifo}), vec![], D);
+    let m = |n: &str| {
+        let mut r = f(n, 1, &[], D);
+        r.deps = vec![qa.clone()];
+        r
+    };
+    let g_dw = graph_from(vec![
+        q(false),
+        m("m-2"),
+        m("m-10"),
+        f("d-2", 1, &["m-10"], D),
+        f("d-10", 1, &["m-2"], D),
+    ]);
+    assert!(fx.apply(&g_dw).await.is_success());
+    let g_q = graph_from(vec![q(true)]);
+    assert_eq!(
+        fx.plan(&g_q).await.detach,
+        vec![vec![fa("d-10"), fa("d-2")], vec![fa("m-10"), fa("m-2")]]
+    );
+    fx.cluster.clear_events();
+    assert!(fx.apply_opts(&g_q, &opts).await.unwrap().is_success());
+    let dels: Vec<_> = fx
+        .cluster
+        .events()
+        .into_iter()
+        .filter(|e| e.op == FakeOp::Delete)
+        .filter_map(|e| e.addr)
+        .collect();
+    assert_eq!(&dels[..4], &[fa("d-10"), fa("d-2"), fa("m-10"), fa("m-2")]);
+    let fx = RecoveryFixture::new();
+    assert!(
+        fx.apply(&graph_from(vec![
+            f("o1", 1, &[], R),
+            f("o2", 1, &["o1"], R)
+        ]))
+        .await
+        .is_success()
+    );
+    fx.cluster.clear_events();
+    fx.apply_pinned(&empty).await;
+    assert!(
+        fx.cluster.events().is_empty()
+            && fx.record().await.inventory().is_empty()
+            && fx.cluster.live_resources().len() == 2
+    );
 }
 
 #[tokio::test]
