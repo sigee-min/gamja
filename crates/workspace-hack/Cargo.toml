@@ -133,6 +133,7 @@ security-framework-sys = { version = "2.17.0", features = ["OSX_10_10", "OSX_10_
 
 [build-dependencies]
 cc = { version = "1.11.2", default-features = false, features = ["parallel"] }
+crc32fast = { version = "1.5.6", features = ["std"] }
 displaydoc = { version = "0.2.7", features = ["std"] }
 either = { version = "1.19.0", features = ["std", "use_std"] }
 libc = { version = "0.2.191", features = ["std"] }

@@ -1256,3 +1256,85 @@ GET /console/api/user/catalog | 200 | - | {}",
     idp.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn static_assets_negotiate_and_revalidate_the_selected_bytes() -> Result<()> {
+    let h = super::common::DirectHarness::start("pw-static-assets-123", None, None, None).await?;
+    let anon = super::common::Session::anon();
+    let send = async |method: &str, url: &str, accept: &str, tags: &str| {
+        let mut request = HttpRequest::new(method.parse().unwrap(), url);
+        for (name, value) in [("accept-encoding", accept), ("if-none-match", tags)] {
+            if value != "-" {
+                request = request.header(name, value).unwrap();
+            }
+        }
+        anon.send(request).await.unwrap()
+    };
+    let header = |r: &HttpResponse, name: &str| {
+        let value = r.headers.get(name).map(|v| v.to_str().unwrap());
+        value.unwrap_or("-").to_owned()
+    };
+    let user = format!("https://{}", h.node.user.http_addr());
+    for (origin, mount, api) in [
+        (&user, "/console/user/", "/console/api/user/catalog"),
+        (&h.origin, "/console/", "/console/api/snapshot"),
+    ] {
+        let root = format!("{origin}{mount}");
+        for file in ["assets/console.js", "assets/console.css", ""] {
+            let url = &format!("{root}{file}");
+            let identity = send("GET", url, "-", "-").await;
+            let gzip = send("GET", url, "gzip", "-").await;
+            let (id, gz) = (&header(&identity, "etag"), &header(&gzip, "etag"));
+            assert!(
+                id.starts_with('"') && gz.starts_with('"') && id != gz,
+                "{url}"
+            );
+            // A gzip member ends with the length of its decoded bytes.
+            let decoded = (identity.body.len() as u32).to_le_bytes();
+            assert!(gzip.body.ends_with(&decoded), "{url}");
+            for (accept, tags, status, coding) in [
+                ("-", "-", 200, "-"),
+                ("GZIP; q=0.8, br", "-", 200, "gzip"),
+                ("*", "-", 200, "gzip"),
+                ("identity;q=0, gzip;q=0.1", "-", 200, "gzip"),
+                ("gzip;q=0, *", "-", 200, "-"),
+                ("gzip;q=0.5, identity", "-", 200, "-"),
+                ("gzip;q=2", "-", 200, "-"),
+                ("identity;q=0", "-", 406, "-"),
+                ("*;q=0", "*", 406, "-"),
+                ("-", id, 304, "-"),
+                ("gzip", &format!("\"a\", W/{gz}"), 304, "-"),
+                ("gzip", "*", 304, "-"),
+                ("gzip", id, 200, "gzip"),
+                ("-", gz, 200, "-"),
+            ] {
+                for method in ["GET", "HEAD"] {
+                    let case = format!("{method} {url} {accept} {tags}");
+                    let r = send(method, url, accept, tags).await;
+                    assert_eq!(r.status.as_u16(), status, "{case}");
+                    assert_eq!(header(&r, "content-encoding"), coding, "{case}");
+                    assert_eq!(header(&r, "vary"), "accept-encoding", "{case}");
+                    assert_eq!(header(&r, "cache-control"), "no-cache", "{case}");
+                    assert_ne!(header(&r, "content-security-policy"), "-", "{case}");
+                    let full = if coding == "gzip" { &gzip } else { &identity };
+                    if status == 200 {
+                        for name in ["etag", "content-type", "content-length"] {
+                            assert_eq!(header(&r, name), header(full, name), "{case}");
+                        }
+                    }
+                    let sent = status == 200 && method == "GET";
+                    assert!(r.body == if sent { &full.body[..] } else { &[] }, "{case}");
+                }
+            }
+        }
+        for (url, status) in [
+            (format!("{root}a/missing"), 404),
+            (format!("{root}assets/no.js"), 404),
+            (format!("{origin}{api}"), 401),
+        ] {
+            let r = send("GET", &url, "gzip", "*").await;
+            assert_eq!(r.status.as_u16(), status, "{url}");
+        }
+    }
+    h.shutdown().await
+}

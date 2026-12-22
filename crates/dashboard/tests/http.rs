@@ -6,6 +6,7 @@ use contracts_test_support::MemTable;
 use dashboard::{Dashboard, Settings, model::Snapshot, provider::Provider};
 use model::{Error, Result};
 use std::{
+    io::Read,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -197,6 +198,10 @@ async fn console_serves_dynamic_split_js_chunks_and_rejects_unknown_assets() -> 
             "chunk {name} should have text/javascript content-type"
         );
         assert_eq!(asset.bytes, expected_bytes.as_slice());
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(asset.gzip).read_to_end(&mut decoded)?;
+        assert_eq!(decoded, asset.bytes, "chunk {name} should survive gzip");
+        assert_ne!(asset.etag, asset.gzip_etag);
     }
 
     assert!(ui.asset("/console/assets/unknown.js").is_none());

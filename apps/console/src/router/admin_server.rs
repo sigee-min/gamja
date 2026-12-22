@@ -281,8 +281,7 @@ impl AdminRouterState {
         assets::console_static_response(
             ADMIN_CONSOLE_ROOT,
             dashboard::assets::get_admin_asset,
-            &method,
-            &path,
+            &req,
         )?
         .ok_or(Error::NotFound)
     }

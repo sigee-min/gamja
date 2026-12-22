@@ -9,9 +9,13 @@ use auth::{
 };
 use bytes::Bytes;
 pub use contracts::console::{ConsoleAsset, ConsoleUi};
-#[cfg(feature = "admin")]
-use http::Request;
-use http::{Method, Response};
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode,
+    header::{
+        ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG,
+        IF_NONE_MATCH, LOCATION, VARY,
+    },
+};
 #[cfg(feature = "admin")]
 use http_body_util::BodyExt;
 use http_body_util::Full;
@@ -20,15 +24,41 @@ use model::{Error, Result};
 /// Bundle lookup receiving bundle-relative paths (`/console/`, `/console/assets/*`, `/console/404`).
 pub(crate) type AssetLookup = fn(&str) -> Option<ConsoleAsset>;
 
+/// Members of a comma-separated request header, across repeated header lines.
+fn members(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &str> {
+    let lines = headers.get_all(name).into_iter();
+    lines
+        .filter_map(|line| line.to_str().ok())
+        .flat_map(|line| line.split(','))
+        .map(str::trim)
+}
+
+/// Quality the client gives `coding`, by name or else by `*`. A malformed weight voids its member.
+fn quality(headers: &HeaderMap, coding: &str) -> Option<f32> {
+    let find = |wanted: &str| {
+        members(headers, ACCEPT_ENCODING).find_map(|member| {
+            let (name, weight) = member.split_once(';').unwrap_or((member, "q=1"));
+            let (key, value) = weight.trim().split_once('=')?;
+            let value = value.parse().ok().filter(|q| (0.0..=1.0).contains(q))?;
+            (name.trim_end().eq_ignore_ascii_case(wanted) && key.eq_ignore_ascii_case("q"))
+                .then_some(value)
+        })
+    };
+    find(coding).or_else(|| find("*"))
+}
+
 /// Serve one binary's console shell + assets mounted under `root` (`/console/` for the admin
 /// console, `/console/user/` for the user portal). Other non-API `/console/*` pages render the
 /// bundle's `404` page; `/console/api/*` and non-console paths return `None`.
-pub(crate) fn console_static_response(
+///
+/// `Accept-Encoding` selects the embedded gzip or identity bytes (`406` when it excludes both) and
+/// `If-None-Match` is compared with the entity tag of the selected bytes.
+pub(crate) fn console_static_response<B>(
     root: &'static str,
     lookup: AssetLookup,
-    method: &Method,
-    path: &str,
+    request: &Request<B>,
 ) -> Result<Option<Response<Full<Bytes>>>> {
+    let (method, path) = (request.method(), request.uri().path());
     let root_bare = root.trim_end_matches('/');
     let redirect = path == "/"
         || path == "/console"
@@ -38,7 +68,7 @@ pub(crate) fn console_static_response(
         let mut response = text(303, "");
         response
             .headers_mut()
-            .insert(http::header::LOCATION, http::HeaderValue::from_static(root));
+            .insert(LOCATION, HeaderValue::from_static(root));
         return Ok(Some(response));
     }
     let bundle_path = if path == root {
@@ -59,25 +89,47 @@ pub(crate) fn console_static_response(
         return Err(Error::NotFound);
     }
     let asset = lookup(bundle_path.as_deref().unwrap_or("/console/404")).ok_or(Error::NotFound)?;
-    let mut response = Response::new(Full::new(if method == Method::HEAD {
-        Bytes::new()
+
+    let gzip = quality(request.headers(), "gzip").unwrap_or(0.0);
+    let identity = quality(request.headers(), "identity");
+    let use_gzip = gzip > 0.0 && gzip >= identity.unwrap_or(0.0);
+    let (bytes, etag) = if use_gzip {
+        (asset.gzip, asset.gzip_etag)
     } else {
-        Bytes::from_static(asset.bytes)
-    }));
-    if page_not_found {
-        *response.status_mut() = http::StatusCode::NOT_FOUND;
+        (asset.bytes, asset.etag)
+    };
+    let status = if !use_gzip && identity == Some(0.0) {
+        StatusCode::NOT_ACCEPTABLE
+    } else if page_not_found {
+        StatusCode::NOT_FOUND
+    } else if members(request.headers(), IF_NONE_MATCH)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
+    {
+        StatusCode::NOT_MODIFIED
+    } else {
+        StatusCode::OK
+    };
+
+    let mut response = Response::new(Full::default());
+    *response.status_mut() = status;
+    if matches!(status, StatusCode::OK | StatusCode::NOT_FOUND) {
+        // hyper's HTTP/2 server would send a HEAD body, so only its length is given.
+        if method == Method::GET {
+            *response.body_mut() = Full::new(Bytes::from_static(bytes));
+        }
+        let headers = response.headers_mut();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(asset.content_type));
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+        if use_gzip {
+            headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
     }
-    response.headers_mut().insert(
-        "content-type",
-        asset
-            .content_type
-            .parse()
-            .map_err(|_| Error::InvalidArgument("invalid console asset type".into()))?,
-    );
-    response.headers_mut().insert(
-        http::header::CACHE_CONTROL,
-        http::HeaderValue::from_static("no-cache"),
-    );
+    let headers = response.headers_mut();
+    if matches!(status, StatusCode::OK | StatusCode::NOT_MODIFIED) {
+        headers.insert(ETAG, HeaderValue::from_static(etag));
+    }
+    headers.append(VARY, HeaderValue::from_name(ACCEPT_ENCODING));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     checked_security_headers(&mut response);
     Ok(Some(response))
 }
@@ -133,6 +185,6 @@ where
     }
     let value = console.command(bytes.to_vec()).await?;
     let mut response = json_no_store_response(value, 4096, "management reply exceeds4KiB")?;
-    *response.status_mut() = http::StatusCode::ACCEPTED;
+    *response.status_mut() = StatusCode::ACCEPTED;
     Ok(response)
 }

@@ -4,10 +4,14 @@
 use model::{Error, Result};
 use std::{future::Future, pin::Pin, time::Duration};
 
-/// Static embedded asset served by the operations console.
+/// Static embedded asset served by the operations console, in two representations.
+/// Each strong entity tag belongs to the bytes of its own representation.
 pub struct ConsoleAsset {
     pub content_type: &'static str,
     pub bytes: &'static [u8],
+    pub etag: &'static str,
+    pub gzip: &'static [u8],
+    pub gzip_etag: &'static str,
 }
 
 /// Operations-console UI and telemetry backend port implemented by `crates/dashboard`

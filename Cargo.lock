@@ -1351,6 +1351,7 @@ dependencies = [
  "base64 0.22.1",
  "contracts",
  "contracts-test-support",
+ "flate2",
  "model",
  "parking_lot 0.13.0",
  "serde",
