@@ -121,19 +121,8 @@ pub fn compose_project_name(compose_dir: &Path) -> String {
 
 /// Locate the `tools/deploy/docker` directory containing `compose.yaml` for a newly initialized stack.
 pub fn discover_compose_dir(explicit: Option<&Path>) -> Result<PathBuf> {
-    let env_dir = read_env_compose_dir();
-    discover_compose_dir_with_env(explicit, env_dir.as_deref())
-}
-
-pub(crate) fn discover_compose_dir_with_env(
-    explicit: Option<&Path>,
-    env_dir: Option<&Path>,
-) -> Result<PathBuf> {
-    if let Some(dir) = explicit {
-        return validate_compose_dir(dir);
-    }
-    if let Some(dir) = env_dir {
-        return validate_compose_dir(dir);
+    if let Some(preferred) = preferred_compose_dir(explicit) {
+        return preferred;
     }
     if let Ok(cwd) = std::env::current_dir()
         && let Some(found) = search_ancestors_for_compose(&cwd)
@@ -161,61 +150,43 @@ pub fn resolve_existing_compose_dir(
     saved_compose_dir: &Path,
     state_dir: &Path,
 ) -> Result<PathBuf> {
-    let env_dir = read_env_compose_dir();
-    resolve_existing_compose_dir_with_env(
-        explicit,
-        env_dir.as_deref(),
-        saved_compose_dir,
-        state_dir,
-    )
+    let Some(preferred) = preferred_compose_dir(explicit) else {
+        return validate_compose_dir(saved_compose_dir).map_err(|_| {
+            Error::Conflict(
+                format!(
+                    "state directory `{}` is bound to compose directory `{}`, which no longer contains compose.yaml; restore it or pass a separate `--dir`",
+                    state_dir.display(),
+                    saved_compose_dir.display(),
+                )
+                .into(),
+            )
+        });
+    };
+    let resolved = preferred?;
+    if paths_match(&resolved, saved_compose_dir) {
+        return Ok(resolved);
+    }
+    let clash = if explicit.is_some() {
+        "cannot switch to `"
+    } else {
+        "conflicts with `GAMJA_COMPOSE_DIR="
+    };
+    Err(Error::Conflict(
+        format!(
+            "state directory `{}` is bound to compose directory `{}` and {clash}{}`",
+            state_dir.display(),
+            saved_compose_dir.display(),
+            resolved.display(),
+        )
+        .into(),
+    ))
 }
 
-pub(crate) fn resolve_existing_compose_dir_with_env(
-    explicit: Option<&Path>,
-    env_dir: Option<&Path>,
-    saved_compose_dir: &Path,
-    state_dir: &Path,
-) -> Result<PathBuf> {
-    if let Some(requested) = explicit {
-        let resolved = validate_compose_dir(requested)?;
-        if !paths_match(&resolved, saved_compose_dir) {
-            return Err(Error::Conflict(
-                format!(
-                    "state directory `{}` is bound to compose directory `{}` and cannot switch to `{}`",
-                    state_dir.display(),
-                    saved_compose_dir.display(),
-                    resolved.display(),
-                )
-                .into(),
-            ));
-        }
-        return Ok(resolved);
-    }
-    if let Some(env_requested) = env_dir {
-        let resolved = validate_compose_dir(env_requested)?;
-        if !paths_match(&resolved, saved_compose_dir) {
-            return Err(Error::Conflict(
-                format!(
-                    "state directory `{}` is bound to compose directory `{}` and conflicts with `GAMJA_COMPOSE_DIR={}`",
-                    state_dir.display(),
-                    saved_compose_dir.display(),
-                    resolved.display(),
-                )
-                .into(),
-            ));
-        }
-        return Ok(resolved);
-    }
-    validate_compose_dir(saved_compose_dir).map_err(|_| {
-        Error::Conflict(
-            format!(
-                "state directory `{}` is bound to compose directory `{}`, which no longer contains compose.yaml; restore it or pass a separate `--dir`",
-                state_dir.display(),
-                saved_compose_dir.display(),
-            )
-            .into(),
-        )
-    })
+/// The directory the operator asked for, validated: `--compose-dir`, else `GAMJA_COMPOSE_DIR`.
+fn preferred_compose_dir(explicit: Option<&Path>) -> Option<Result<PathBuf>> {
+    explicit
+        .map(validate_compose_dir)
+        .or_else(|| read_env_compose_dir().map(|dir| validate_compose_dir(&dir)))
 }
 
 fn read_env_compose_dir() -> Option<PathBuf> {
