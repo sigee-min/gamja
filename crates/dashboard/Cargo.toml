@@ -27,8 +27,12 @@ tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "signal"
 transport = { path = "../transport" }
 zeroize.workspace = true
 
+[build-dependencies]
+flate2.workspace = true
+
 [dev-dependencies]
 contracts-test-support = { path = "../contracts-test-support", features = ["table"] }
+flate2.workspace = true
 
 [lints]
 workspace = true

@@ -186,8 +186,7 @@ impl ConsoleHttpHandler {
             _ => assets::console_static_response(
                 USER_PORTAL_ROOT,
                 dashboard::assets::get_user_asset,
-                &method,
-                &path,
+                &request,
             )?
             .ok_or(Error::NotFound),
         }

@@ -159,14 +159,7 @@ fn ensure_bundle(target: &str, mount: &str, mode: Mode, dependencies: &str, key:
     if mode == Mode::Cargo {
         watch_output(&bundle, verified || rebuild);
         watch_output(&required_files[0], rebuild);
-        generate_dist_assets(
-            dist_dir,
-            &assets_dir_rel,
-            mount,
-            &format!("get_{target}_dist_asset"),
-            &format!("{target}_dist_assets.rs"),
-            rebuild,
-        );
+        generate_assets(target, dist_dir, mount, rebuild);
     }
 }
 
@@ -187,72 +180,103 @@ fn watch_output(path: &str, generated: bool) {
     println!("cargo:rerun-if-changed={path}");
 }
 
-fn generate_dist_assets(
-    dist_dir: &str,
-    assets_dir_rel: &str,
-    mount: &str,
-    fn_name: &str,
-    out_file: &str,
-    rebuild: bool,
-) {
-    let assets_dir = Path::new(assets_dir_rel);
-    let mut files = Vec::new();
-    let entries = fs::read_dir(assets_dir)
-        .unwrap_or_else(|err| panic!("failed to read {}: {err}", assets_dir.display()));
+// Cargo compiles this file with the UI features and the encoder. tools/ci compiles it alone to
+// inspect or stamp bundles; that build has neither and never generates a table.
+#[cfg(any(feature = "user-ui", feature = "admin-ui"))]
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder
+        .write_all(bytes)
+        .and_then(|()| encoder.finish())
+        .unwrap_or_else(|err| panic!("cannot compress an asset: {err}"))
+}
 
-    for entry in entries {
-        let entry = entry.unwrap_or_else(|err| panic!("failed to read dir entry: {err}"));
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if name.ends_with(".js") || name.ends_with(".css") {
-            files.push(name);
-        }
-    }
+#[cfg(not(any(feature = "user-ui", feature = "admin-ui")))]
+fn gzip(_: &[u8]) -> Vec<u8> {
+    unreachable!("the asset table needs a UI feature")
+}
 
-    files.sort();
-
-    let mut code = format!(
-        "pub(crate) fn {fn_name}(path: &str) -> Option<ConsoleAsset> {{\n    match path {{\n"
-    );
-    let manifest_prefix = format!("/{dist_dir}/assets/");
-    for name in &files {
-        watch_output(&format!("{assets_dir_rel}/{name}"), rebuild);
-        let content_type = if name.ends_with(".js") {
-            "text/javascript; charset=utf-8"
-        } else {
-            "text/css; charset=utf-8"
-        };
-        let route = format!("/console/assets/{name}");
-        let _ = writeln!(
-            code,
-            "        {route:?} => Some(ConsoleAsset {{\n            content_type: {content_type:?},\n            bytes: include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {manifest_prefix:?}, {name:?})),\n        }}),"
-        );
-    }
+/// Generates `get_{target}_asset`: every static file of one binary with its identity and gzip
+/// bytes and one strong entity tag for each.
+#[allow(clippy::disallowed_methods)]
+// Cargo build script reading its own inputs and writing into OUT_DIR without model dep.
+fn generate_assets(target: &str, dist_dir: &str, mount: &str, rebuild: bool) {
+    let read =
+        |path: &str| fs::read(path).unwrap_or_else(|err| panic!("cannot read {path}: {err}"));
     // The template links bundle paths; the page needs URLs that resolve below this mount.
     let template = "ui/not-found.html";
     println!("cargo:rerun-if-changed={template}");
-    #[allow(clippy::disallowed_methods)]
-    // Cargo build script reading its own checked-in template without model dep.
-    let page = fs::read_to_string(template)
+    let not_found = String::from_utf8(read(template))
         .unwrap_or_else(|err| panic!("cannot read {template}: {err}"))
         .replace("/console/", mount);
-    let _ = writeln!(
-        code,
-        "        \"/console/404\" => Some(ConsoleAsset {{\n            content_type: \"text/html; charset=utf-8\",\n            bytes: {page:?}.as_bytes(),\n        }}),"
-    );
-    code.push_str("        _ => None,\n    }\n}\n");
+    let mut assets = vec![
+        (
+            "/console/".to_owned(),
+            read(&format!("{dist_dir}/index.html")),
+        ),
+        ("/console/404".to_owned(), not_found.into_bytes()),
+    ];
+    for name in [
+        "favicon.svg",
+        "brand/logo.svg",
+        "brand/logo-inverse.svg",
+        "brand/mark.svg",
+        "brand/mark-inverse.svg",
+    ] {
+        let path = format!("ui/{name}");
+        println!("cargo:rerun-if-changed={path}");
+        assets.push((format!("/console/assets/{name}"), read(&path)));
+    }
+    let assets_dir = format!("{dist_dir}/assets");
+    let mut files = fs::read_dir(&assets_dir)
+        .and_then(|entries| entries.collect::<io::Result<Vec<_>>>())
+        .unwrap_or_else(|err| panic!("failed to read {assets_dir}: {err}"));
+    files.sort_by_key(|entry| entry.file_name());
+    for name in files
+        .iter()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+    {
+        if name.ends_with(".js") || name.ends_with(".css") {
+            let path = format!("{assets_dir}/{name}");
+            watch_output(&path, rebuild);
+            assets.push((format!("/console/assets/{name}"), read(&path)));
+        }
+    }
 
     let out_dir = env::var_os("OUT_DIR").unwrap_or_else(|| panic!("OUT_DIR must be set by Cargo"));
-    let out_path = Path::new(&out_dir).join(out_file);
-    #[allow(clippy::disallowed_methods)]
-    // Cargo build script writing generated source into OUT_DIR without model dep.
-    fs::write(&out_path, code)
-        .unwrap_or_else(|err| panic!("failed to write {}: {err}", out_path.display()));
+    let write = |name: &str, bytes: &[u8]| {
+        let path = Path::new(&out_dir).join(name);
+        fs::write(&path, bytes)
+            .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));
+    };
+    let mut code = format!(
+        "/// Embedded static asset of the {target} bundle.\npub fn get_{target}_asset(path: &str) -> Option<ConsoleAsset> {{\n    Some(match path {{\n"
+    );
+    for (index, (route, bytes)) in assets.iter().enumerate() {
+        let content_type = match route.rsplit_once('.') {
+            Some((_, "js")) => "text/javascript; charset=utf-8",
+            Some((_, "css")) => "text/css; charset=utf-8",
+            Some((_, "svg")) => "image/svg+xml",
+            _ => "text/html; charset=utf-8",
+        };
+        // Both files stand beside the generated source, where `include_bytes!` looks for them.
+        let representation = |suffix: &str, bytes: &[u8]| {
+            let file = format!("{target}_asset_{index}{suffix}");
+            write(&file, bytes);
+            let mut hash = DefaultHasher::new();
+            hash.write(bytes);
+            (file, format!("\"{:016x}\"", hash.finish()))
+        };
+        let (identity, etag) = representation("", bytes);
+        let (gzip, gzip_etag) = representation(".gz", &gzip(bytes));
+        let _ = writeln!(
+            code,
+            "        {route:?} => ConsoleAsset {{\n            content_type: {content_type:?},\n            bytes: include_bytes!({identity:?}),\n            etag: {etag:?},\n            gzip: include_bytes!({gzip:?}),\n            gzip_etag: {gzip_etag:?},\n        }},"
+        );
+    }
+    code.push_str("        _ => return None,\n    })\n}\n");
+    write(&format!("{target}_assets.rs"), code.as_bytes());
 }
 
 fn run_npm(dist_dir: &str, args: &[&str]) {
