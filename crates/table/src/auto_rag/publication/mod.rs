@@ -30,7 +30,7 @@ pub(super) use intent::Completion;
 use intent::Intent;
 use model::{Error, Result};
 use parking_lot::Mutex;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{borrow::Borrow, collections::BTreeSet, sync::Arc};
 pub use target::{TargetChange, TargetRevision};
 
 // Process-local admission only. Durable guards still arbitrate ownership
@@ -109,9 +109,9 @@ pub(super) struct Observation {
     job: Option<Vec<u8>>,
 }
 
-pub(super) struct Plan {
+pub(super) struct Plan<R> {
     pub ops: Vec<BatchWriteOp>,
-    pub record: Option<DocChunkIndexRecord>,
+    pub record: Option<R>,
     pub indexed: u64,
     pub skipped: u64,
     pub timestamp: u64,
@@ -226,7 +226,11 @@ impl Publication<'_> {
         })
     }
 
-    pub fn publish(self, seen: Observation, plan: Plan) -> Result<ActiveIntent> {
+    pub fn publish<R: Borrow<DocChunkIndexRecord>>(
+        self,
+        seen: Observation,
+        plan: Plan<R>,
+    ) -> Result<ActiveIntent> {
         let mut hash = blake3::Hasher::new();
         let mut bytes = Vec::new();
         for op in &plan.ops {
@@ -246,7 +250,7 @@ impl Publication<'_> {
         }
         let candidate = plan
             .record
-            .map(|record| encode_tagged_index(&record))
+            .map(|record| encode_tagged_index(record.borrow()))
             .transpose()?;
         let intent = Intent {
             policy: self.policy.policy_id.clone(),

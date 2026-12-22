@@ -54,7 +54,7 @@ impl AutoRagIndexer<'_> {
             seen,
             Plan {
                 ops,
-                record: Some(outcome.record.clone()),
+                record: Some(&outcome.record),
                 indexed: outcome.indexed_chunks,
                 skipped: outcome.skipped_unchanged_chunks,
                 timestamp: req.now_ms,
