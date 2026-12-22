@@ -202,28 +202,18 @@ pub(super) async fn review(
     }
     Ok(live.live())
 }
-pub(super) fn diff(node: &ResourceNode, live: &Value) -> Vec<FieldChange> {
-    if node.addr.kind == ResourceKind::IamPolicy {
-        return change(
-            format!("/iam/policies/{}", node.addr.logical),
-            live,
-            &node.desired,
-            false,
-        )
-        .into_iter()
-        .collect();
+pub(super) fn diff_role(diff: &mut Diff<'_>, node: &ResourceNode, live: &Value) {
+    let d = &node.desired;
+    let max = json!(d["maxSessionS"].as_u64().unwrap_or(3600));
+    for (k, v) in [
+        ("trust_policy_json", &d["trust"]["document"]),
+        ("attached_policies", &d["policies"]),
+        ("inline_policy_json", &d["inlinePolicy"]),
+        ("max_session_secs", &max),
+        ("enabled", &Value::Bool(true)),
+        ("allow_console_admin", &Value::Bool(false)),
+        ("permission_boundary", &Value::Null),
+    ] {
+        diff.cmp(k, &live[k], v, false);
     }
-    role(&node.desired)
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(key, value)| {
-            change(
-                format!("/iam/roles/{}/{key}", node.addr.logical),
-                &live[key],
-                value,
-                false,
-            )
-        })
-        .collect()
 }

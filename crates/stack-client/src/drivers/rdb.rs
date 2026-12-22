@@ -247,51 +247,50 @@ pub(super) async fn describe(
     Ok(o.live())
 }
 
-fn sorted(v: &Value) -> Value {
-    let mut entries = v.as_array().cloned().unwrap_or_default();
-    entries.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-    json!(entries)
-}
-
-pub(super) fn diff(node: &ResourceNode, live: &Value) -> Vec<FieldChange> {
-    let d = &node.desired;
-    let path = format!("/rdb/{}", node.addr.logical.replace(':', "/roles/"));
-    if node.addr.kind == ResourceKind::RdbDatabase {
-        let after = sorted(&d["extensions"]);
-        let removed = live["extensions"].as_array().is_some_and(|old| {
-            old.iter()
-                .any(|e| !after.as_array().is_some_and(|a| a.contains(e)))
-        });
-        return change(
-            format!("{path}/extensions"),
-            &live["extensions"],
-            &after,
-            removed,
-        )
-        .into_iter()
-        .collect();
+pub(super) fn cmp_sorted(diff: &mut Diff<'_>, key: &str, live: &Value, desired: &Value, rm: bool) {
+    let (live, desired) = (&live[key], &desired[key]);
+    let (ls, ds) = (
+        live.as_array(),
+        desired.as_array().map_or(&[][..], Vec::as_slice),
+    );
+    if ls.map(Vec::as_slice) == Some(ds) {
+        return;
     }
-    let before = if live["hasPassword"] == true && live["applied"].is_null() {
-        json!("unbound")
+    let mut refs: Vec<&Value> = ds.iter().collect();
+    refs.sort_by_key(|v| v.as_str());
+    if ls.is_some_and(|l| l.len() == refs.len() && l.iter().zip(&refs).all(|(a, b)| a == *b)) {
+        return;
+    }
+    let imm = rm && ls.is_some_and(|o| o.iter().any(|e| !refs.contains(&e)));
+    diff.push(key, live, refs.into_iter().cloned().collect(), imm);
+}
+pub(super) fn diff_role(diff: &mut Diff<'_>, node: &ResourceNode, live: &Value) {
+    let (d, applied) = (&node.desired, &live["applied"]);
+    diff.cmp("login", &live["login"], &d["login"], false);
+    cmp_sorted(diff, "memberOf", live, d, false);
+    let (secret, ver) = (&d["password"]["secretArn"], &live["currentVersionId"]);
+    let unbound = live["hasPassword"] == true && applied.is_null();
+    let is_null = d["password"].is_null();
+    let same = if is_null {
+        !unbound && applied.is_null()
     } else {
-        live["applied"].clone()
+        applied.as_object().is_some_and(|o| {
+            o.len() == 2
+                && o.get("passwordSecretArn") == Some(secret)
+                && o.get("versionId") == Some(ver)
+        })
     };
-    let after = if d["password"].is_null() {
-        Value::Null
-    } else {
-        json!({"passwordSecretArn":d["password"]["secretArn"],"versionId":live["currentVersionId"]})
-    };
-    [
-        change(format!("{path}/login"), &live["login"], &d["login"], false),
-        change(
-            format!("{path}/memberOf"),
-            &live["memberOf"],
-            &sorted(&d["memberOf"]),
-            false,
-        ),
-        change(format!("{path}/password"), &before, &after, false),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+    if !same {
+        let before = if unbound {
+            json!("unbound")
+        } else {
+            applied.clone()
+        };
+        let after = if is_null {
+            Value::Null
+        } else {
+            json!({"passwordSecretArn": secret, "versionId": ver})
+        };
+        diff.push("password", &before, after, false);
+    }
 }

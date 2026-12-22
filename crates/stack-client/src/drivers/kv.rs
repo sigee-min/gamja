@@ -119,16 +119,7 @@ pub(super) async fn review(
     Ok(live.live())
 }
 
-pub(super) fn diff(node: &ResourceNode, live: &Value) -> Vec<FieldChange> {
-    ["engine", "port", "tls", "tags"]
-        .into_iter()
-        .filter_map(|key| {
-            change(
-                format!("/kv/{}/{key}", node.addr.logical),
-                &live[key],
-                &node.desired[key],
-                matches!(key, "engine" | "port"),
-            )
-        })
-        .collect()
+pub(super) fn diff(diff: &mut Diff<'_>, node: &ResourceNode, live: &Value) {
+    diff.fields(&["engine", "port"], live, &node.desired, true);
+    diff.fields(&["tls", "tags"], live, &node.desired, false);
 }

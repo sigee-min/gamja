@@ -72,13 +72,3 @@ pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<
         bindings: vec![],
     }))
 }
-pub(super) fn diff(node: &ResourceNode, live: &Value) -> Vec<FieldChange> {
-    change(
-        format!("/buckets/{}/name", node.addr.logical),
-        &live["name"],
-        &json!(node.physical),
-        true,
-    )
-    .into_iter()
-    .collect()
-}

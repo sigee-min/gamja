@@ -111,36 +111,24 @@ pub(super) fn observation(
         bindings: vec![],
     })
 }
-pub(super) fn diff(node: &ResourceNode, live: &Value) -> Vec<FieldChange> {
-    const OWNED: &[&str] = &[
-        "name",
-        "partitionKey",
-        "sortKey",
-        "gsis",
-        "lsis",
-        "vectorIndexes",
-        "sparseIndexes",
-        "multiVectorIndexes",
-        "payloadIndexes",
-        "ttl",
-        "throughput",
-        "stream",
-    ];
-    let name = json!(node.physical);
-    OWNED
-        .iter()
-        .filter_map(|&key| {
-            let desired = if key == "name" {
-                &name
-            } else {
-                &node.desired[key]
-            };
-            change(
-                format!("/tables/{}/{key}", node.addr.logical),
-                &live[key],
-                desired,
-                key != "stream",
-            )
-        })
-        .collect()
+pub(super) fn diff(diff: &mut Diff<'_>, node: &ResourceNode, live: &Value) {
+    diff.cmp_str("name", &live["name"], node.physical.as_str(), true);
+    diff.fields(
+        &[
+            "partitionKey",
+            "sortKey",
+            "gsis",
+            "lsis",
+            "vectorIndexes",
+            "sparseIndexes",
+            "multiVectorIndexes",
+            "payloadIndexes",
+            "ttl",
+            "throughput",
+        ],
+        live,
+        &node.desired,
+        true,
+    );
+    diff.cmp("stream", &live["stream"], &node.desired["stream"], false);
 }
