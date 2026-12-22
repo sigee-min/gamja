@@ -259,10 +259,14 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
         // 1b. Index dialect contract: CLI vs DynamoDB vs User API defaults, BM25, boundaries, errors, round-trip.
         let cs = cli_tbl("vector create cli_idx_tbl --namespace root --dense d_idx:emb:16 --sparse s_idx:body:bm25:unicode:1500:700 --payload p_idx:tags:tagset --multivec mv_idx:tok:8 --dry-run", &co, &pki)["request"]["spec"].clone();
         assert!(cs["vector_indexes"][0]["quantization"] == "Int8Scalar" && cs["vector_indexes"][0]["metric"] == "Cosine" && cs["vector_indexes"][0]["nlist"] == 16 && cs["sparse_indexes"][0]["metric"]["Bm25"] == json!({"k1_millis":1500,"b_millis":700}) && cs["sparse_indexes"][0]["tokenizer"] == "UnicodeWordCjk2Gram" && cs["payload_indexes"][0]["field_type"] == "TagSet" && cs["multi_vector_indexes"][0]["metric"] == "Dot" && cs["multi_vector_indexes"][0]["compression"] == "RaBitQ4");
-        for (extra, needle) in [("--dense bad:emb:16:cosine:bogus", "unsupported vector quantization"), ("--sparse bad:body:bm25:bogus", "invalid sparse tokenizer"), ("--payload bad:t:bogus", "invalid payload field type"), ("--dense bad:emb:0", "vector dimension must be within 1..=16384"), ("--dense dup:emb:16 --payload dup:t:keyword", "duplicate index name in table")] {
-            let out = std::process::Command::new(env!("CARGO_BIN_EXE_gamja")).args(format!("table vector create bad_tbl --namespace root {extra} --dry-run").split_whitespace()).output().unwrap();
+        for (extra, needle) in [("--dense bad:emb:16:cosine:bogus", "unsupported vector quantization"), ("--sparse bad:body:bm25:bogus", "invalid sparse tokenizer"), ("--payload bad:t:bogus", "invalid payload field type"), ("--dense bad:emb:0", "vector dimension must be within 1..=16384"), ("--dense dup:emb:16 --payload dup:t:keyword", "duplicate index name in table"), ("--top-k 5", "unknown vector create flag"), ("--dense bad:emb:abc", "dense spec dimension must be u16"), ("--sparse bad:body:bm25:unicode:abc:500", "invalid k1_millis"), ("--pk", "--pk requires")] {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_gamja")).args(format!("table vector create bad_tbl --namespace root --dry-run {extra}").split_whitespace()).output().unwrap();
             assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(needle), "{extra}: {}", String::from_utf8_lossy(&out.stderr));
         }
+        let no_ns = std::process::Command::new(env!("CARGO_BIN_EXE_gamja")).args(["table", "vector", "create", "bad_tbl", "--dry-run"]).output().unwrap();
+        assert!(!no_ns.status.success() && String::from_utf8_lossy(&no_ns.stderr).contains("vector create requires --namespace <ns>"));
+        let ro = cli_tbl("vector create ro_tbl --dry-run --partitions 2 --sk sk:number --pk id:binary --sparse s_dot:tok:dot:pretokenized --multivec mv2:m:4:l2:float16 --namespace root", &co, &pki)["request"].clone();
+        assert!(ro["initial_partitions"] == 2 && ro["spec"]["key_schema"]["partition_key"] == json!({"name":"id","kind":"Binary"}) && ro["spec"]["key_schema"]["sort_key"] == json!({"name":"sk","kind":"Number"}) && ro["spec"]["sparse_indexes"][0]["metric"] == "DotProduct" && ro["spec"]["multi_vector_indexes"][0]["metric"] == "L2" && ro["spec"]["multi_vector_indexes"][0]["compression"] == "Float16");
         let desc = dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.CreateTable", &json!({"TableName":"ddb_idx_tbl","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"VectorIndexes":[{"IndexName":"d_idx","VectorAttribute":"emb","Dimension":16}],"SparseIndexes":[{"IndexName":"s_bm25","Attribute":"body"},{"IndexName":"s_dot","Attribute":"toks","Metric":{"DOT_PRODUCT":{}},"Tokenizer":"PRE_TOKENIZED_SPARSE"}],"PayloadIndexes":[{"IndexName":"p_kw","Attribute":"cat","FieldType":"KEYWORD"}],"MultiVectorIndexes":[{"IndexName":"mv_idx","Attribute":"mv","Dimensions":8}]})).await["TableDescription"].clone();
         let d_rt = contracts::table::json_codec::decode_table_description(&desc, contracts::table::TableOwnership::user("root")).unwrap();
         assert!(d_rt.vector_indexes[0].quantization == contracts::table::QuantizationKind::Float32 && d_rt.multi_vector_indexes[0].metric == contracts::table::DistanceMetric::Cosine && d_rt.multi_vector_indexes[0].compression == contracts::table::QuantizationKind::Float32 && d_rt.sparse_indexes[0].metric == contracts::table::SparseMetric::Bm25 { k1_millis: 1200, b_millis: 750 } && d_rt.sparse_indexes[1].metric == contracts::table::SparseMetric::DotProduct && cli_tbl("describe ddb_idx_tbl", &co, &pki)["schema"]["vector_indexes"][0]["quantization"] == "Float32");
@@ -571,7 +575,12 @@ async fn signed_branch_preview_rechecks_concurrent_write_and_image_access() {
 fn table_vector_cli_direct_directory_fail_closed() {
     use contracts::table::*;
     use transport::{bootstrap::write_pki_files_atomic, *};
-    struct M(TableSchema, PartitionDirectorySnapshot, AtomicBool);
+    struct M(
+        TableSchema,
+        PartitionDirectorySnapshot,
+        AtomicBool,
+        parking_lot::Mutex<(usize, Option<Value>)>,
+    );
     macro_rules! st { ($($m:ident($t:ty)->$r:ty;)*) => { $(fn $m(&self,_:$t)->model::Result<$r>{Err(model::Error::NotFound)})* }; }
     impl TablePort for M {
         st! { put_item(&PutItemReq)->PutItemResp; get_item(&GetItemReq)->GetItemResp; update_item(&UpdateItemReq)->UpdateItemResp; delete_item(&DeleteItemReq)->DeleteItemResp; query(&QueryReq)->QueryResp; batch_get(&BatchGetReq)->BatchGetResp; batch_write(&BatchWriteReq)->BatchWriteResp; transact_write(&TransactWriteReq)->TransactWriteResp; prepare_transact_item(&PrepareTransactReq)->PrepareTransactResp; commit_transact(&CommitTransactReq)->(); abort_transact(&AbortTransactReq)->(); table_metrics(TableId)->TableMetricsSnapshot; }
@@ -583,13 +592,26 @@ fn table_vector_cli_direct_directory_fail_closed() {
         fn compact_vectors(&self, _: &CompactVectorsReq) -> model::Result<CompactVectorsResp> {
             Err(model::Error::NotFound)
         }
-        fn hybrid_query(&self, _: &HybridQueryReq) -> model::Result<HybridQueryResp> {
+        fn hybrid_query(&self, req: &HybridQueryReq) -> model::Result<HybridQueryResp> {
+            let mut s = self.3.lock();
+            s.0 += 1;
+            let dst =
+                s.1.get_or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .unwrap();
+            for (k, v) in serde_json::to_value(req).unwrap().as_object().unwrap() {
+                if !v.is_null() {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
             Ok(serde_json::from_str(r#"{"items":[{"key":{"pk":{"String":"k_z"},"sk":null},"item":{},"score":0,"dense_rank":2,"sparse_rank":2},{"key":{"pk":{"String":"k_a"},"sk":null},"item":{},"score":0,"dense_rank":1,"sparse_rank":1}],"plan":{"execution_path":"HybridRrf","estimated_candidates":10,"selectivity_bps":1000}}"#).unwrap())
         }
         fn multi_vector_query(
             &self,
-            _: &MultiVectorQueryReq,
+            req: &MultiVectorQueryReq,
         ) -> model::Result<MultiVectorQueryResp> {
+            let mut s = self.3.lock();
+            (s.0, s.1) = (s.0 + 1, serde_json::to_value(req).ok());
             Ok(serde_json::from_str(r#"{"items":[{"key":{"pk":{"String":"k_dup"},"sk":null},"item":null,"score":1.5},{"key":{"pk":{"String":"k_z"},"sk":null},"item":{},"score":2}],"plan":{"execution_path":"MultiVectorMaxSim","estimated_candidates":10,"selectivity_bps":1000}}"#).unwrap())
         }
     }
@@ -617,7 +639,7 @@ fn table_vector_cli_direct_directory_fail_closed() {
     let sc = serde_json::from_str::<TableSpec>(r#"{"name":"vec_tbl","ownership":{"User":{"namespace":"root"}},"key_schema":{"partition_key":{"name":"pk","kind":"String"}},"created_at_ms":1}"#).unwrap().into_schema(TableId(42));
     let g1 = "01".repeat(16);
     let md = serde_json::from_str(&format!(r#"{{"table_id":42,"epoch":1,"partitions":[{{"id":1,"table_id":42,"start_key":[],"end_key":[109],"group_id":"{g1}","epoch":1}},{{"id":2,"table_id":42,"start_key":[109],"end_key":null,"group_id":"{g1}","epoch":1}}]}}"#)).unwrap();
-    let m = Arc::new(M(sc, md, AtomicBool::new(false)));
+    let m = Arc::new(M(sc, md, AtomicBool::new(false), Default::default()));
     let tbl = TableServices::new(m.clone())
         .with_vector(m.clone())
         .with_directory(m.clone());
@@ -657,5 +679,30 @@ fn table_vector_cli_direct_directory_fail_closed() {
                 assert!(got.join(",") == want && v["plan"]["estimated_candidates"] == 20);
             }
         }
+    }
+    m.2.store(false, Ordering::Release);
+    let flt = r#"{"Eq":{"attribute":"cat","value":{"Keyword":"a"}}}"#;
+    let run_v = |c: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_gamja"))
+            .args(format!("table vector {c}").split_whitespace())
+            .output()
+            .unwrap()
+    };
+    for row in format!("hybrid --no-item --consistent-read --filter {flt} --ef-search 32 --nprobe 4 --sparse-weight 0.25 --dense-weight 0.75 --fusion WEIGHTED_LINEAR --text-query hello --sparse-vector [[1,0.5],[2,1.5]] --sparse-index s_idx --dense-vector [1,0] --dense-index d_idx|{{\"fusion\":{{\"WeightedLinear\":{{\"dense_weight\":0.75,\"sparse_weight\":0.25}}}},\"top_k\":64,\"consistent_read\":true,\"include_item\":false,\"explain\":false,\"nprobe\":4,\"ef_search\":32,\"text_query\":\"hello\",\"dense_index\":\"d_idx\",\"dense_vector\":[1.0,0.0],\"sparse_index\":\"s_idx\",\"sparse_vector\":[[1,0.5],[2,1.5]],\"payload_filter\":{flt}}}\nhybrid --fusion bogus --fusion rrf --dense-index d_idx --dense-vector 1,0|{{\"fusion\":{{\"Rrf\":{{\"k\":60}}}},\"top_k\":10,\"consistent_read\":false,\"include_item\":true,\"explain\":false}}\nmultivec --consistent-read --no-item --filter {flt} --vectors [[1,0],[0,1]] --index mv_idx|{{\"index_name\":\"mv_idx\",\"query_vectors\":[[1.0,0.0],[0.0,1.0]],\"top_k\":10,\"consistent_read\":true,\"include_item\":false,\"explain\":false,\"payload_filter\":{flt}}}").lines() {
+        let (cmd, want) = row.split_once('|').unwrap();
+        let (sub, rest) = cmd.split_once(' ').unwrap();
+        m.3.lock().1 = None;
+        let o = run_v(&format!("{sub} vec_tbl {af} {rest}"));
+        let got = m.3.lock().1.take().unwrap();
+        let w: Value = serde_json::from_str(want).unwrap();
+        assert!(o.status.success() && w.as_object().unwrap().iter().all(|(k, v)| &got[k] == v), "{cmd}: {got} {}", String::from_utf8_lossy(&o.stderr));
+    }
+    m.3.lock().0 = 0;
+    for line in "multivec --vectors 1,0|requires --index\nmultivec --index mv_idx|requires --vectors\nmultivec --index mv_idx --vectors [[1,\"x\"]]|must be numbers\nmultivec --index mv_idx --vectors 1,0 --dense-index d_idx|unknown multivec query flag\nhybrid --dense-index d_idx --dense-vector 1,0 --top-k|missing flag argument value\nhybrid --dense-index d_idx --dense-vector 1,0 --top-k 0|top_k\nhybrid --dense-index d_idx --dense-vector 1,0 --fusion bogus|invalid --fusion strategy\nhybrid --sparse-index s_idx --sparse-vector bad|id:weight\nhybrid --dense-index d_idx --dense-vector 1,0 --filter {|PayloadPredicate JSON\nhybrid --namespace root|unknown hybrid query flag".lines() {
+        let (cmd, needle) = line.split_once('|').unwrap();
+        let (sub, rest) = cmd.split_once(' ').unwrap();
+        m.3.lock().1 = None;
+        let o = run_v(&format!("{sub} vec_tbl {af} {rest}"));
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(needle) && m.3.lock().0 == 0, "{cmd}: {} (q={})", String::from_utf8_lossy(&o.stderr), m.3.lock().0);
     }
 }
