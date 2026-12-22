@@ -1531,6 +1531,16 @@ fn graph_ordering_errors_and_bounded_cycle_reporting() {
         ]
     );
     assert!(gm.node(&q("n3")).is_none());
+    let empty = ResourceGraph::new(vec![]).unwrap();
+    assert!(empty.is_empty() && empty.levels().is_empty());
+    let indep = [qn("c", &[]), qn("a", &[]), qn("b", &[])];
+    let gi1 = ResourceGraph::new(indep.to_vec()).unwrap();
+    let gi2 = ResourceGraph::new([indep[1].clone(), indep[2].clone(), indep[0].clone()].to_vec())
+        .unwrap();
+    assert_eq!(
+        (&gi1, gi1.levels()),
+        (&gi2, &[vec![q("a"), q("b"), q("c")]][..])
+    );
     for (input, expected) in [
         (vec![qn("a", &[]), qn("a", &[])], E::DuplicateNode(q("a"))),
         (
@@ -1541,6 +1551,23 @@ fn graph_ordering_errors_and_bounded_cycle_reporting() {
             },
         ),
         (vec![qn("a", &["a", "a"])], E::Cycle(vec![q("a"), q("a")])),
+        (vec![qn("a", &["z", "a"])], E::Cycle(vec![q("a"), q("a")])),
+        (
+            vec![qn("b", &["b"]), qn("a", &["z"])],
+            E::DanglingDep {
+                from: q("a"),
+                missing: q("z"),
+            },
+        ),
+        (
+            vec![
+                qn("a", &[]),
+                qn("b", &["a"]),
+                qn("d", &["c"]),
+                qn("c", &["d"]),
+            ],
+            E::Cycle(vec![q("c"), q("d"), q("c")]),
+        ),
         (
             vec![
                 qn("y1", &["y2"]),
