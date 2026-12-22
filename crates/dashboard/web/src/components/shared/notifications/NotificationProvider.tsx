@@ -79,7 +79,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         title: message,
         tone,
         ...(id && {
-          detail: `Request ID: ${id}`,
+          detail: t('state.request_id', { id }),
           action: { label: t('nav.denials'), onClick: () => { window.location.hash = denialRoute(id); } },
         }),
       });
