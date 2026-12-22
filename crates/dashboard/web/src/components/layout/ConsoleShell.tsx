@@ -51,6 +51,7 @@ export function ConsoleShell({
   children,
 }: ConsoleShellProps) {
   const [mobileOpen, setMobileOpen] = React.useState(false);
+  const mobileTriggerRef = React.useRef<HTMLButtonElement>(null);
   // The header title is the active page's own metadata label, never a separately supplied string.
   const activeItem = navItems.find((item) => item.id === activePage);
   const [brandSrc, setBrandSrc] = React.useState('/console/assets/brand/logo-inverse.svg');
@@ -79,6 +80,11 @@ export function ConsoleShell({
     [onWorkspaceChange],
   );
 
+  const handleMobileOpenCredentials = React.useCallback(() => {
+    setMobileOpen(false);
+    onOpenCredentials?.();
+  }, [onOpenCredentials]);
+
   return (
     <div className="min-h-screen bg-canvas text-ink">
       <aside
@@ -105,6 +111,7 @@ export function ConsoleShell({
       <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
         <SheetContent
           side="left"
+          onCloseAutoFocus={() => mobileTriggerRef.current?.focus()}
           className="w-[248px] max-w-[248px] border-r border-rail-hover bg-rail p-0 text-rail-ink [&>button]:top-3.5 [&>button]:right-3 [&>button]:text-rail-muted [&>button:hover]:bg-rail-surface [&>button:hover]:text-rail-ink"
         >
           <SheetTitle className="sr-only">{t('nav.navigation', undefined, locale)}</SheetTitle>
@@ -119,7 +126,7 @@ export function ConsoleShell({
             onBrandError={handleBrandError}
             onNavigate={handleMobileNavigate}
             onWorkspaceChange={onWorkspaceChange ? handleMobileWorkspaceChange : undefined}
-            onOpenCredentials={onOpenCredentials}
+            onOpenCredentials={onOpenCredentials ? handleMobileOpenCredentials : undefined}
             onLocaleChange={onLocaleChange}
             onSignOut={onSignOut}
           />
@@ -130,12 +137,17 @@ export function ConsoleShell({
         <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-line bg-surface px-4 lg:px-6">
           <div className="flex min-w-0 items-center gap-2.5">
             <IconButton
+              ref={mobileTriggerRef}
               icon={Menu}
               label={t('nav.open_menu', undefined, locale)}
               size="md"
               aria-label={t('nav.open_menu', undefined, locale)}
               variant="secondary"
               onClick={() => setMobileOpen(true)}
+              // Closing the sheet returns focus here; only keyboard focus may open the tooltip.
+              onFocus={(event) => {
+                if (!event.currentTarget.matches(':focus-visible')) event.preventDefault();
+              }}
               className="lg:hidden"
             />
             <h1 className="truncate text-base font-semibold tracking-tight text-ink">
