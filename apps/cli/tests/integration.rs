@@ -1093,8 +1093,28 @@ roles:
         "policy --min-ops nope",
         "worm-seal",
         "worm-restore",
+        "quarantine user:a --principal user:b --reason r",
+        "quarantine --principal user:a user:b --reason r",
+        "quarantine --principal user:a --principal user:b --reason r",
+        "unquarantine user:a --principal user:b",
+        "unquarantine --principal user:a user:b",
+        "unquarantine --principal user:a --principal user:a",
+        "worm-restore lock-a --lock-id lock-b",
+        "worm-restore --lock-id lock-a lock-b",
+        "worm-restore --lock-id lock-a --lock-id lock-a",
     ] {
         cli_err(&format!("shield {bad} {cflags}"));
+    }
+    for flag in ["--remove-exempt-principal", "--remove-exempt-bucket"] {
+        for blank in ["", "   "] {
+            let out = Command::new(env!("CARGO_BIN_EXE_gamja"))
+                .args(["shield", "policy", flag, blank])
+                .args(cflags.split_whitespace())
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "expected failure: {flag} {blank:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains(flag));
+        }
     }
     assert!(
         !Command::new(env!("CARGO_BIN_EXE_gamja"))
@@ -1146,6 +1166,17 @@ roles:
         ]
     );
     take_ops(&["status", "policy"]);
+    let cleared = Command::new(env!("CARGO_BIN_EXE_gamja"))
+        .args(["shield", "policy", "--exempt-principals", "", "--json"])
+        .args(cflags.split_whitespace())
+        .output()
+        .unwrap();
+    assert!(cleared.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cleared.stdout).unwrap()["exempt_principals"],
+        json!([])
+    );
+    take_ops(&["status", "policy"]);
     for st in [403u16, 409u16] {
         code.store(st, SeqCst);
         cli_err(&format!("shield policy --enabled false {cflags}"));
@@ -1161,34 +1192,44 @@ roles:
         json!([serde_json::from_str::<Value>(lock_json).unwrap()]),
         "status",
     );
-    chk(
+    for q in [
         "quarantine --principal user:mallory --reason remote",
-        "principal_id",
-        json!("user:mallory"),
-        "quarantine",
-    );
-    chk(
+        "quarantine user:mallory --reason remote",
+    ] {
+        let qb: Value =
+            serde_json::from_str(&chk(q, "principal_id", json!("user:mallory"), "quarantine"))
+                .unwrap();
+        assert_eq!(
+            (&qb["principal_id"], &qb["reason"]),
+            (&json!("user:mallory"), &json!("remote"))
+        );
+    }
+    for u in [
         "unquarantine user:mallory",
-        "unquarantined",
-        json!(true),
-        "unquarantine",
-    );
+        "unquarantine --principal user:mallory",
+    ] {
+        let ub = chk(u, "unquarantined", json!(true), "unquarantine");
+        assert_eq!(
+            serde_json::from_str::<Value>(&ub).unwrap(),
+            json!({"principal_id":"user:mallory"})
+        );
+    }
     chk(
         "worm-seal --lock-id lock-1 --scope bucket:ml --snapshot-id snap-1 --generation 4 --retain-secs 86400 --reason seal",
         "lock_id",
         json!("lock-1"),
         "worm/seal",
     );
-    let rb = chk(
+    for r in [
         "worm-restore lock-1 --scope bucket:ml --generation 4 --reason recover",
-        "restored",
-        json!(true),
-        "worm/restore",
-    );
-    assert_eq!(
-        serde_json::from_str::<Value>(&rb).unwrap(),
-        json!({"lock_id":"lock-1","target_scope":"bucket:ml","target_generation":4,"reason":"recover"})
-    );
+        "worm-restore --lock-id lock-1 --scope bucket:ml --generation 4 --reason recover",
+    ] {
+        let rb = chk(r, "restored", json!(true), "worm/restore");
+        assert_eq!(
+            serde_json::from_str::<Value>(&rb).unwrap(),
+            json!({"lock_id":"lock-1","target_scope":"bucket:ml","target_generation":4,"reason":"recover"})
+        );
+    }
     assert_eq!(
         clij(&format!("--output json hook test hook-1 {cflags}"), None)["status"],
         json!("delivered")
