@@ -28,8 +28,20 @@ enum ItemProgress {
     Done,
 }
 
+enum Hydration {
+    /// Caller-supplied bytes, authoritative source, Delete, or no object reader.
+    Caller,
+    /// Reader result not yet fetched for the current selection's size limit.
+    Pending { max_object_bytes: u64 },
+    /// Reader returned `Ok(bytes)` for the current selection.
+    Ready(Option<Vec<u8>>),
+    /// Reader returned `Err(error)` for the current selection.
+    Failed(Error),
+}
+
 enum TraversalPhase {
     Sizing {
+        start_cursor: Option<Vec<u8>>,
         cursor: Option<Vec<u8>>,
         max_object_bytes: u64,
         page_ids: VecDeque<String>,
@@ -39,9 +51,7 @@ enum TraversalPhase {
         cursor: Option<Vec<u8>>,
         eof: bool,
         page_ids: VecDeque<String>,
-        hydrated: bool,
-        max_object_bytes: u64,
-        read_error: Option<Error>,
+        hydration: Hydration,
     },
 }
 
@@ -222,6 +232,7 @@ impl AutoRagRuntime {
                     && self.reader.load().is_some();
                 let phase = if needs_sizing {
                     TraversalPhase::Sizing {
+                        start_cursor: None,
                         cursor: None,
                         max_object_bytes: 0,
                         page_ids: VecDeque::new(),
@@ -232,9 +243,7 @@ impl AutoRagRuntime {
                         cursor: None,
                         eof: false,
                         page_ids: VecDeque::new(),
-                        hydrated: true,
-                        max_object_bytes: 0,
-                        read_error: None,
+                        hydration: Hydration::Caller,
                     }
                 };
                 slot.insert(PolicyTraversal {
@@ -247,6 +256,7 @@ impl AutoRagRuntime {
         let event = &mut item.event;
         let dataset_hint = item.dataset_hint;
         if let TraversalPhase::Sizing {
+            start_cursor,
             cursor,
             max_object_bytes,
             page_ids,
@@ -257,19 +267,31 @@ impl AutoRagRuntime {
                 Some(snap) => snap,
                 None => traversal.snap.insert(worker.policy_snapshot()?),
             };
-            let (raw, next_after) = snap
-                .visit_page(cursor.as_deref(), rows_left, |policy| {
-                    if policy.matches_object(&event.bucket, &event.object_key) {
-                        *max_object_bytes = (*max_object_bytes).max(policy.max_object_bytes);
-                        if page_ids.len() < POLICY_SELECTION_PAGE_LIMIT {
-                            page_ids.push_back(policy.policy_id);
-                        } else {
-                            *overflow = true;
-                        }
+            let (raw, next_after) = match snap.visit_page(cursor.as_deref(), rows_left, |policy| {
+                if policy.matches_object(&event.bucket, &event.object_key) {
+                    *max_object_bytes = (*max_object_bytes).max(policy.max_object_bytes);
+                    if page_ids.len() < POLICY_SELECTION_PAGE_LIMIT {
+                        page_ids.push_back(policy.policy_id);
+                    } else {
+                        *overflow = true;
                     }
-                    Ok(())
-                })
-                .inspect_err(|_| *reset = true)?;
+                }
+                Ok(())
+            }) {
+                Ok(page) => page,
+                Err(err) => {
+                    traversal.snap = None;
+                    if let Some(start) = start_cursor.as_ref() {
+                        *cursor = Some(start.clone());
+                        *max_object_bytes = 0;
+                        page_ids.clear();
+                        *overflow = false;
+                    } else {
+                        *reset = true;
+                    }
+                    return Err(err);
+                }
+            };
             rows_left = rows_left.saturating_sub(raw);
             if let Some(next) = next_after {
                 *cursor = Some(next);
@@ -290,9 +312,9 @@ impl AutoRagRuntime {
                 cursor: next_cursor,
                 eof,
                 page_ids: std::mem::take(page_ids),
-                hydrated: false,
-                max_object_bytes: *max_object_bytes,
-                read_error: None,
+                hydration: Hydration::Pending {
+                    max_object_bytes: *max_object_bytes,
+                },
             };
             if rows_left == 0 {
                 return Ok(ItemProgress::Yielded);
@@ -302,30 +324,28 @@ impl AutoRagRuntime {
             cursor,
             eof,
             page_ids,
-            hydrated,
-            max_object_bytes,
-            read_error,
+            hydration,
         } = &mut traversal.phase
         else {
             unreachable!()
         };
-        if !*hydrated {
-            *hydrated = true;
-            if !authority
-                && event.kind == AutoRagEventKind::Put
-                && event.payload.is_none()
-                && let Some(reader) = self.reader.load().as_deref()
-            {
-                match reader.read_object(
-                    &event.bucket,
-                    &event.object_key,
-                    dataset_hint,
-                    *max_object_bytes,
-                ) {
-                    Ok(bytes) => event.payload = bytes,
-                    Err(error) => *read_error = Some(error),
-                }
-            }
+        if let Hydration::Pending { max_object_bytes } = *hydration {
+            *hydration =
+                if authority || event.kind != AutoRagEventKind::Put || event.payload.is_some() {
+                    Hydration::Caller
+                } else if let Some(reader) = self.reader.load().as_deref() {
+                    match reader.read_object(
+                        &event.bucket,
+                        &event.object_key,
+                        dataset_hint,
+                        max_object_bytes,
+                    ) {
+                        Ok(bytes) => Hydration::Ready(bytes),
+                        Err(error) => Hydration::Failed(error),
+                    }
+                } else {
+                    Hydration::Ready(None)
+                };
         }
         if page_ids.is_empty() && !*eof {
             let snap = match &mut traversal.snap {
@@ -335,22 +355,50 @@ impl AutoRagRuntime {
             // Stage matches locally and commit them with cursor/EOF only after a
             // clean visit; drop snapshot on scan error so retries observe
             // repaired rows without replaying pages completed before `cursor`.
+            // Derived hydration is discarded and re-sized from `cursor` too.
             let mut selected = VecDeque::new();
-            let (_, next_after) = snap
-                .visit_page(cursor.as_deref(), rows_left, |policy| {
-                    if policy.matches_object(&event.bucket, &event.object_key) {
-                        selected.push_back(policy.policy_id);
+            let (_, next_after) = match snap.visit_page(cursor.as_deref(), rows_left, |policy| {
+                if policy.matches_object(&event.bucket, &event.object_key) {
+                    selected.push_back(policy.policy_id);
+                }
+                Ok(())
+            }) {
+                Ok(page) => page,
+                Err(err) => {
+                    traversal.snap = None;
+                    if !matches!(hydration, Hydration::Caller) {
+                        traversal.phase = TraversalPhase::Sizing {
+                            start_cursor: cursor.clone(),
+                            cursor: cursor.take(),
+                            max_object_bytes: 0,
+                            page_ids: VecDeque::new(),
+                            overflow: false,
+                        };
                     }
-                    Ok(())
-                })
-                .inspect_err(|_| traversal.snap = None)?;
+                    return Err(err);
+                }
+            };
             *page_ids = selected;
             match next_after {
                 Some(next) => *cursor = Some(next),
                 None => *eof = true,
             }
         }
-        self.dispatch_page_ids(page_ids, event, dataset_hint, read_error.as_ref())?;
+        let read_error = match hydration {
+            Hydration::Caller => None,
+            Hydration::Ready(bytes) => {
+                debug_assert!(event.payload.is_none());
+                std::mem::swap(&mut event.payload, bytes);
+                None
+            }
+            Hydration::Failed(error) => Some(&*error),
+            Hydration::Pending { .. } => unreachable!(),
+        };
+        let result = self.dispatch_page_ids(page_ids, event, dataset_hint, read_error);
+        if let Hydration::Ready(bytes) = hydration {
+            std::mem::swap(&mut event.payload, bytes);
+        }
+        result?;
         Ok(if *eof {
             ItemProgress::Done
         } else {
