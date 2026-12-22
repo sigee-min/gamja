@@ -200,17 +200,28 @@ fn parse_projection_source(raw: &str) -> Result<ProjectionSource> {
             prefix: prefix.to_owned(),
         }
     } else if let Some(rest) = trimmed.strip_prefix("oci://") {
-        let (repository, reference) = if let Some((r, digest)) = rest.split_once('@') {
-            (r, digest)
-        } else if let Some((r, tag)) = rest.rsplit_once(':') {
-            (r, tag)
+        let (parent, leaf) = rest.split_at(rest.rfind('/').map_or(0, |i| i + 1));
+        let (name, reference) = if let Some((n, digest)) = leaf.split_once('@') {
+            (n, digest)
+        } else if let Some((n, tag)) = leaf.rsplit_once(':') {
+            (n, tag)
         } else {
             return Err(Error::InvalidArgument(
                 "oci:// source must include tag or digest (oci://<repo>:<tag>)".into(),
             ));
         };
+        if name.is_empty()
+            || name.contains(':')
+            || reference.contains('@')
+            || parent.contains('@')
+            || parent.split_once('/').is_some_and(|(_, p)| p.contains(':'))
+        {
+            return Err(Error::InvalidArgument(
+                "invalid OCI projection repository or reference".into(),
+            ));
+        }
         ProjectionSource::OciRepositoryTag {
-            repository: repository.to_owned(),
+            repository: format!("{parent}{name}"),
             reference: reference.to_owned(),
         }
     } else {
