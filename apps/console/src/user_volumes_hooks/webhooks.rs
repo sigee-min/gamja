@@ -24,9 +24,9 @@ use contracts::{
 };
 use model::{Error, Result};
 use serde_json::Value;
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UserHookCategory {
     Object,
     File,
@@ -35,20 +35,95 @@ enum UserHookCategory {
     Volume,
 }
 
-fn classify_user_event_type(pattern: &str) -> Option<UserHookCategory> {
-    if pattern.starts_with("object.") || pattern.starts_with("s3.") {
-        Some(UserHookCategory::Object)
-    } else if pattern.starts_with("file.") || pattern.starts_with("files.") {
-        Some(UserHookCategory::File)
-    } else if pattern.starts_with("table.") {
-        Some(UserHookCategory::Table)
-    } else if pattern.starts_with("registry.") {
-        Some(UserHookCategory::Registry)
-    } else if pattern.starts_with("volume.") || pattern.starts_with("snapshot.") {
-        Some(UserHookCategory::Volume)
-    } else {
-        None
+const DENIED_MSG: [&str; 5] = [
+    "cross-tenant bucket webhook subject denied",
+    "cross-tenant share webhook subject denied",
+    "cross-tenant table webhook subject denied",
+    "cross-tenant registry webhook subject denied",
+    "cross-tenant volume webhook subject denied",
+];
+const INVALID_MSG: [&str; 5] = [
+    "invalid bucket subject for non-admin tenant",
+    "invalid share subject for non-admin tenant",
+    "",
+    "invalid registry subject for non-admin tenant",
+    "invalid volume subject for non-admin tenant",
+];
+
+impl UserHookCategory {
+    const ALL: [Self; 5] = [
+        Self::Object,
+        Self::File,
+        Self::Table,
+        Self::Registry,
+        Self::Volume,
+    ];
+
+    const fn policy(self) -> (char, &'static str, &'static str) {
+        use iam_actions::s3::{GET_OBJECT, LIST_BUCKET};
+        match self {
+            Self::Object => ('/', GET_OBJECT, LIST_BUCKET),
+            Self::File => ('/', "webdav:Read", "webdav:List"),
+            Self::Table => ('/', "tables-console:Describe", "tables-console:Describe"),
+            Self::Registry => (':', "registry:Pull", "registry:Pull"),
+            Self::Volume => ('/', "volumes:Get", "volumes:Get"),
+        }
     }
+
+    fn classify(pattern: &str) -> Option<Self> {
+        match pattern.split_once('.')?.0 {
+            "object" | "s3" => Some(Self::Object),
+            "file" | "files" => Some(Self::File),
+            "table" => Some(Self::Table),
+            "registry" => Some(Self::Registry),
+            "volume" | "snapshot" => Some(Self::Volume),
+            _ => None,
+        }
+    }
+
+    fn valid(self, name: &str) -> bool {
+        match self {
+            Self::Object => validate_bucket_name(name).is_ok(),
+            Self::File | Self::Volume => {
+                validate_identifier(name, MAX_IDENTIFIER_BYTES, "invalid").is_ok()
+            }
+            Self::Table => !is_platform_table_name(name),
+            Self::Registry => oci_repo(name).is_ok(),
+        }
+    }
+
+    fn arn(self, region: &str, ns: &str, name: &str, rest: Option<&str>) -> String {
+        match (self, rest) {
+            (Self::Object, Some(k)) => Arn::s3_object(name, k).to_gamja_arn(),
+            (Self::Object, None) => Arn::s3_bucket(name).to_gamja_arn(),
+            (Self::File, Some(p)) => format!("arn:gamja:webdav:::share/{name}/{p}"),
+            (Self::File, None) => format!("arn:gamja:webdav:::share/{name}"),
+            (Self::Table, _) => table_arn(name),
+            (Self::Registry, _) => Arn::registry_repo(region, ns, name).to_gamja_arn(),
+            (Self::Volume, _) => String::new(),
+        }
+    }
+
+    fn project(self, names: Vec<String>, allowed: Option<Vec<bool>>) -> Vec<String> {
+        let suffix = if self.policy().0 == ':' { ":*" } else { "/*" };
+        let mut it = allowed.map(IntoIterator::into_iter);
+        let mut out: Vec<_> = names
+            .into_iter()
+            .filter(|n| it.as_mut().is_none_or(|i| i.next().unwrap_or(false)) && self.valid(n))
+            .map(|mut n| (n.push_str(suffix), n).1)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+async fn shares_of(s: &Arc<impl Storage + 'static>, label: &'static str) -> Result<Vec<String>> {
+    let s = Arc::clone(s);
+    run_blocking(label, move || {
+        Ok(s.shares()?.into_iter().map(|s| s.name).collect())
+    })
+    .await
 }
 
 impl UserOpsService {
@@ -212,25 +287,21 @@ impl UserOpsService {
                 "non-admin webhooks must specify user-space event_types",
             ));
         }
-        let mut categories = BTreeSet::new();
+        let (mut mask, mut single) = (0u8, None);
         for pat in &filter.event_types {
-            let Some(category) = classify_user_event_type(pat) else {
+            let Some(c) = UserHookCategory::classify(pat) else {
                 return Err(UserApiError::Forbidden(
                     "admin-only or wildcard event filter rejected for non-admin tenant",
                 ));
             };
-            categories.insert(category);
+            mask |= 1 << (c as u8);
+            single = Some(c);
         }
 
         if filter.subjects.is_empty() {
-            if categories.len() != 1 {
+            let Some(category) = single.filter(|_| mask.is_power_of_two()) else {
                 return Err(UserApiError::Forbidden(
                     "non-admin webhooks spanning multiple resource categories must specify explicit subjects",
-                ));
-            }
-            let Some(&category) = categories.iter().next() else {
-                return Err(UserApiError::Forbidden(
-                    "non-admin webhooks must specify user-space event_types",
                 ));
             };
             let resolved = self.resolve_authorized_subjects(auth, category).await?;
@@ -252,9 +323,10 @@ impl UserOpsService {
                         "wildcard or admin-only subject filter rejected for non-admin tenant",
                     )
                 })?;
-                for &category in &categories {
-                    self.authorize_subject_for_category(auth, category, subj)
-                        .await?;
+                for c in UserHookCategory::ALL {
+                    if mask & (1 << (c as u8)) != 0 {
+                        self.authorize_subject_for_category(auth, c, subj).await?;
+                    }
                 }
             }
         }
@@ -269,116 +341,67 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         category: UserHookCategory,
     ) -> ApiResult<Vec<String>> {
-        let mut subjects = BTreeSet::new();
-        match category {
+        let (_, expand_action, _) = category.policy();
+        let mut ns = String::new();
+        let names = match category {
             UserHookCategory::Object => {
-                let buckets = Arc::clone(&self.bucket_storage);
-                let names: Vec<String> =
-                    run_blocking("list buckets for webhook scope failed", move || {
-                        Ok(buckets.shares()?.into_iter().map(|s| s.name).collect())
-                    })
-                    .await?;
-                let checks: Vec<(String, String)> = names
-                    .iter()
-                    .map(|b| {
-                        (
-                            iam_actions::s3::GET_OBJECT.to_owned(),
-                            Arn::s3_object(b, "*").to_gamja_arn(),
-                        )
-                    })
-                    .collect();
-                let allowed = self.authorize_authz_batch(auth, &checks).await?;
-                for (name, ok) in names.into_iter().zip(allowed) {
-                    if ok && validate_bucket_name(&name).is_ok() {
-                        subjects.insert(format!("{name}/*"));
-                    }
-                }
+                shares_of(
+                    &self.bucket_storage,
+                    "list buckets for webhook scope failed",
+                )
+                .await?
             }
             UserHookCategory::File => {
-                let files = Arc::clone(&self.file_share_storage);
-                let names: Vec<String> =
-                    run_blocking("list shares for webhook scope failed", move || {
-                        Ok(files.shares()?.into_iter().map(|s| s.name).collect())
-                    })
-                    .await?;
-                let checks: Vec<(String, String)> = names
-                    .iter()
-                    .map(|s| {
-                        (
-                            "webdav:Read".to_owned(),
-                            format!("arn:gamja:webdav:::share/{s}/*"),
-                        )
-                    })
-                    .collect();
-                let allowed = self.authorize_authz_batch(auth, &checks).await?;
-                for (name, ok) in names.into_iter().zip(allowed) {
-                    if ok
-                        && validate_identifier(&name, MAX_IDENTIFIER_BYTES, "invalid share").is_ok()
-                    {
-                        subjects.insert(format!("{name}/*"));
-                    }
-                }
+                shares_of(
+                    &self.file_share_storage,
+                    "list shares for webhook scope failed",
+                )
+                .await?
             }
             UserHookCategory::Table => {
-                let pool = self.pool.clone();
-                let ctrl = self.controller.clone();
-                let tables = run_blocking("list tables for webhook scope failed", move || {
-                    Ok(list_all_tables(&pool, ctrl.as_ref()))
+                let (pool, ctrl) = (self.pool.clone(), self.controller.clone());
+                run_blocking("list tables for webhook scope failed", move || {
+                    Ok(list_all_tables(&pool, ctrl.as_ref())
+                        .into_iter()
+                        .filter_map(|t| (!is_platform_table_name(&t.name)).then_some(t.name))
+                        .collect())
                 })
-                .await?;
-                let user_tables: Vec<String> = tables
-                    .into_iter()
-                    .map(|t| t.name)
-                    .filter(|name| !is_platform_table_name(name))
-                    .collect();
-                let checks: Vec<(String, String)> = user_tables
-                    .iter()
-                    .map(|name| ("tables-console:Describe".to_owned(), table_arn(name)))
-                    .collect();
-                let allowed = self.authorize_authz_batch(auth, &checks).await?;
-                for (name, ok) in user_tables.into_iter().zip(allowed) {
-                    if ok {
-                        subjects.insert(format!("{name}/*"));
-                    }
-                }
+                .await?
             }
             UserHookCategory::Registry => {
                 let Some(port) = self.user_registry.clone() else {
                     return Ok(Vec::new());
                 };
-                let ns = resolve_caller_namespace(&self.authority, auth).await?;
-                let page = run_blocking("list repositories for webhook scope failed", move || {
-                    port.repositories("", None, MAX_HOOK_FILTER_PATTERNS + 1)
+                ns = resolve_caller_namespace(&self.authority, auth).await?;
+                run_blocking("list repositories for webhook scope failed", move || {
+                    Ok(port
+                        .repositories("", None, MAX_HOOK_FILTER_PATTERNS + 1)?
+                        .items)
                 })
-                .await?;
-                let checks: Vec<(String, String)> = page
-                    .items
-                    .iter()
-                    .map(|r| {
-                        (
-                            "registry:Pull".to_owned(),
-                            Arn::registry_repo(&self.registry_region, &ns, r).to_gamja_arn(),
-                        )
-                    })
-                    .collect();
-                let allowed = self.authorize_authz_batch(auth, &checks).await?;
-                for (repo, ok) in page.items.into_iter().zip(allowed) {
-                    if ok && oci_repo(&repo).is_ok() {
-                        subjects.insert(format!("{repo}:*"));
-                    }
-                }
+                .await?
             }
             UserHookCategory::Volume => {
-                let volumes = self.list_volumes(auth).await?.volumes;
-                for vol in volumes {
-                    if validate_identifier(&vol.id, MAX_IDENTIFIER_BYTES, "invalid volume").is_ok()
-                    {
-                        subjects.insert(format!("{}/*", vol.id));
-                    }
-                }
+                let names = self
+                    .list_volumes(auth)
+                    .await?
+                    .volumes
+                    .into_iter()
+                    .map(|v| v.id)
+                    .collect();
+                return Ok(category.project(names, None));
             }
-        }
-        Ok(subjects.into_iter().collect())
+        };
+        let checks: Vec<_> = names
+            .iter()
+            .map(|n| {
+                (
+                    expand_action.to_owned(),
+                    category.arn(&self.registry_region, &ns, n, Some("*")),
+                )
+            })
+            .collect();
+        let allowed = self.authorize_authz_batch(auth, &checks).await?;
+        Ok(category.project(names, Some(allowed)))
     }
 
     async fn authorize_subject_for_category(
@@ -387,102 +410,45 @@ impl UserOpsService {
         category: UserHookCategory,
         subject: &str,
     ) -> ApiResult<()> {
-        match category {
-            UserHookCategory::Object => {
-                if let Some((bucket, key_pat)) = subject.split_once('/') {
-                    validate_bucket_name(bucket).map_err(|_| {
-                        UserApiError::Forbidden("invalid bucket subject for non-admin tenant")
-                    })?;
-                    self.require_authz(
-                        auth,
-                        iam_actions::s3::GET_OBJECT,
-                        &Arn::s3_object(bucket, key_pat).to_gamja_arn(),
-                        "cross-tenant bucket webhook subject denied",
-                    )
-                    .await
-                } else {
-                    validate_bucket_name(subject).map_err(|_| {
-                        UserApiError::Forbidden("invalid bucket subject for non-admin tenant")
-                    })?;
-                    self.require_authz(
-                        auth,
-                        iam_actions::s3::LIST_BUCKET,
-                        &Arn::s3_bucket(subject).to_gamja_arn(),
-                        "cross-tenant bucket webhook subject denied",
-                    )
-                    .await
-                }
-            }
-            UserHookCategory::File => {
-                if let Some((share, path_pat)) = subject.split_once('/') {
-                    validate_identifier(share, MAX_IDENTIFIER_BYTES, "invalid share").map_err(
-                        |_| UserApiError::Forbidden("invalid share subject for non-admin tenant"),
-                    )?;
-                    self.require_authz(
-                        auth,
-                        "webdav:Read",
-                        &format!("arn:gamja:webdav:::share/{share}/{path_pat}"),
-                        "cross-tenant share webhook subject denied",
-                    )
-                    .await
-                } else {
-                    validate_identifier(subject, MAX_IDENTIFIER_BYTES, "invalid share").map_err(
-                        |_| UserApiError::Forbidden("invalid share subject for non-admin tenant"),
-                    )?;
-                    self.require_authz(
-                        auth,
-                        "webdav:List",
-                        &format!("arn:gamja:webdav:::share/{subject}"),
-                        "cross-tenant share webhook subject denied",
-                    )
-                    .await
-                }
-            }
-            UserHookCategory::Table => {
-                let table = subject.split_once('/').map_or(subject, |(t, _)| t);
-                self.authorize_table(auth, table, "get").await.map_err(|_| {
-                    UserApiError::Forbidden("cross-tenant table webhook subject denied")
-                })
-            }
-            UserHookCategory::Registry => {
-                let repo_part = subject.split_once(':').map_or(subject, |(r, _)| r);
-                if let Some(prefix) = repo_part.strip_suffix("/*") {
-                    oci_repo(prefix).map_err(|_| {
-                        UserApiError::Forbidden("invalid registry subject for non-admin tenant")
-                    })?;
-                } else {
-                    oci_repo(repo_part).map_err(|_| {
-                        UserApiError::Forbidden("invalid registry subject for non-admin tenant")
-                    })?;
-                }
-                let repo_arn = self.registry_repo_arn(auth, repo_part).await?;
-                self.require_authz(
-                    auth,
-                    "registry:Pull",
-                    &repo_arn,
-                    "cross-tenant registry webhook subject denied",
-                )
+        let (sep, expand_action, root_action) = category.policy();
+        let (invalid_msg, denied_msg) = (
+            INVALID_MSG[category as usize],
+            DENIED_MSG[category as usize],
+        );
+        let (name, rest) = subject
+            .split_once(sep)
+            .map_or((subject, None), |(n, r)| (n, Some(r)));
+        if category == UserHookCategory::Table {
+            return self
+                .authorize_table(auth, name, "get")
                 .await
-            }
-            UserHookCategory::Volume => {
-                let vol_id = subject.split_once('/').map_or(subject, |(v, _)| v);
-                validate_identifier(vol_id, MAX_IDENTIFIER_BYTES, "invalid volume").map_err(
-                    |_| UserApiError::Forbidden("invalid volume subject for non-admin tenant"),
-                )?;
-                let Some(vol) = self.resolve_real_volume(vol_id)? else {
-                    return Err(UserApiError::Forbidden(
-                        "cross-tenant volume webhook subject denied",
-                    ));
-                };
-                self.require_volume(
-                    auth,
-                    &vol,
-                    "get",
-                    "cross-tenant volume webhook subject denied",
-                )
-                .await?;
-                Ok(())
-            }
+                .map_err(|_| UserApiError::Forbidden(denied_msg));
         }
+        let check = if category == UserHookCategory::Registry {
+            name.strip_suffix("/*").unwrap_or(name)
+        } else {
+            name
+        };
+        if !category.valid(check) {
+            return Err(UserApiError::Forbidden(invalid_msg));
+        }
+        if category == UserHookCategory::Volume {
+            let vol = self
+                .resolve_real_volume(name)?
+                .ok_or(UserApiError::Forbidden(denied_msg))?;
+            return self.require_volume(auth, &vol, "get", denied_msg).await;
+        }
+        let ns = if category == UserHookCategory::Registry {
+            resolve_caller_namespace(&self.authority, auth).await?
+        } else {
+            String::new()
+        };
+        let action = if rest.is_some() {
+            expand_action
+        } else {
+            root_action
+        };
+        let arn = category.arn(&self.registry_region, &ns, name, rest);
+        self.require_authz(auth, action, &arn, denied_msg).await
     }
 }
