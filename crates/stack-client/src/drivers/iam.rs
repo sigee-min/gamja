@@ -1,14 +1,6 @@
 use super::*;
 use stack_rpc::iam::{Observation as Entity, Observe};
 
-pub(super) fn arn(data: &Data, account: &str, name: &str) -> Result<String> {
-    let kind = match data.kind {
-        Kind::IamPolicy => ResourceKind::IamPolicy,
-        Kind::IamRole => ResourceKind::IamRole,
-        _ => return Err(invalid()),
-    };
-    Ok(data.arn(account, kind, name).to_gamja_arn())
-}
 pub(super) fn owner(id: &str) -> Result<&str> {
     id.rsplit_once('/')
         .filter(|(_, epoch)| epoch.parse::<u64>().is_ok_and(|v| v > 0))
@@ -45,14 +37,26 @@ fn collection(kind: Kind) -> Result<&'static str> {
         _ => Err(invalid()),
     }
 }
+fn role_fields(d: &Value, mut f: impl FnMut(&str, &Value)) {
+    let max = json!(d["maxSessionS"].as_u64().unwrap_or(3600));
+    for (k, v) in [
+        ("allow_console_admin", &Value::Bool(false)),
+        ("attached_policies", &d["policies"]),
+        ("enabled", &Value::Bool(true)),
+        ("inline_policy_json", &d["inlinePolicy"]),
+        ("max_session_secs", &max),
+        ("permission_boundary", &Value::Null),
+        ("trust_policy_json", &d["trust"]["document"]),
+    ] {
+        f(k, v);
+    }
+}
 fn role(d: &Value) -> Value {
-    json!({
-        "trust_policy_json":d["trust"]["document"],
-        "attached_policies":d["policies"],
-        "inline_policy_json":d["inlinePolicy"],
-        "max_session_secs":d["maxSessionS"].as_u64().unwrap_or(3600),
-        "enabled":true, "allow_console_admin":false, "permission_boundary":null
-    })
+    let mut m = serde_json::Map::new();
+    role_fields(d, |k, v| {
+        m.insert(k.into(), v.clone());
+    });
+    Value::Object(m)
 }
 pub(super) fn request(
     data: &Data,
@@ -202,28 +206,6 @@ pub(super) async fn review(
     }
     Ok(live.live())
 }
-pub(super) fn diff(node: &ResourceNode, live: &Value) -> Vec<FieldChange> {
-    if node.addr.kind == ResourceKind::IamPolicy {
-        return change(
-            format!("/iam/policies/{}", node.addr.logical),
-            live,
-            &node.desired,
-            false,
-        )
-        .into_iter()
-        .collect();
-    }
-    role(&node.desired)
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(key, value)| {
-            change(
-                format!("/iam/roles/{}/{key}", node.addr.logical),
-                &live[key],
-                value,
-                false,
-            )
-        })
-        .collect()
+pub(super) fn diff_role(d: &mut Diff<'_>) {
+    role_fields(&d.1.desired, |k, v| d.cmp(k, &d.2[k], v, false));
 }

@@ -67,24 +67,15 @@ pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<
     }))
 }
 
-pub(super) fn diff(node: &ResourceNode, live: &Value) -> Vec<FieldChange> {
-    let path = format!("/queues/{}", node.addr.logical);
-    let mut fields = vec![];
-    for (key, value) in [
-        ("name", json!(node.physical)),
-        ("fifo", node.desired["fifo"].clone()),
-    ] {
-        fields.extend(change(format!("{path}/{key}"), &live[key], &value, true));
-    }
-    if let Some(attrs) = node.desired["attributes"].as_object() {
-        for (key, value) in attrs {
-            fields.extend(change(
-                format!("{path}/attributes/{key}"),
-                &live["attributes"][key],
-                value,
-                false,
-            ));
+pub(super) fn diff(d: &mut Diff<'_>) {
+    d.name();
+    d.key("fifo", true);
+    if let Some(attrs) = d.1.desired["attributes"].as_object() {
+        for (k, v) in attrs {
+            let before = &d.2["attributes"][k];
+            if before != v {
+                d.push(&format!("attributes/{k}"), before, v.clone(), false);
+            }
         }
     }
-    fields
 }

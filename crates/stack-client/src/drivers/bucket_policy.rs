@@ -15,16 +15,6 @@ pub(super) fn request(node: &ResourceNode, action: &Action) -> Result<Wire> {
         .body(body)
         .map_err(failed)
 }
-pub(super) fn diff(node: &ResourceNode, live: &Value) -> Vec<FieldChange> {
-    change(
-        format!("/buckets/{}/policy", node.addr.logical),
-        live,
-        &node.desired,
-        false,
-    )
-    .into_iter()
-    .collect()
-}
 
 fn many(value: &Value) -> &[Value] {
     match value {

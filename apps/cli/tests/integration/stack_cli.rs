@@ -341,6 +341,7 @@ pub(super) async fn lifecycle(
     .unwrap();
     let target = StackTarget::new("root", "checkout", "main");
     let drivers = DriverSet::standard(public);
+    verify_driver_diffs(&drivers);
     assert!(
         Box::pin(engine::apply(
             &target,
@@ -462,4 +463,49 @@ pub(super) async fn lifecycle(
     assert_eq!(status["summary"]["generation"], 0);
     assert_eq!(status["inventory"], json!([]));
     proxy.abort();
+}
+
+fn verify_driver_diffs(drivers: &stack::engine::DriverRegistry) {
+    use stack::engine::{DeletionPolicy, ResourceAddr, ResourceNode};
+    let cases = r#"bucket|b|bp|{}|{"name":"bp","extra":1}|[]
+bucket|b|bp|{}|{"name":"old"}|[["/buckets/b/name","old","bp",true]]
+bucketPolicy|p|bp|{"V":1}|{"V":1}|[]
+bucketPolicy|p|bp|{"V":2}|{"V":1}|[["/buckets/p/policy",{"V":1},{"V":2},false]]
+table|t|tp|{"throughput":5,"stream":"NEW"}|{"name":"tp","throughput":5,"stream":"NEW","x":9}|[]
+table|t|tp|{"throughput":9,"stream":"OLD"}|{"name":"tp","throughput":5,"stream":"NEW"}|[["/tables/t/stream","NEW","OLD",false],["/tables/t/throughput",5,9,true]]
+queue|q|qp|{"fifo":false,"attributes":{"D":"1"}}|{"name":"qp","fifo":false,"attributes":{"D":"1","Arn":"x"}}|[]
+queue|q|qp|{"fifo":true,"attributes":{"D":"2"}}|{"fifo":false,"attributes":{"D":"1"}}|[["/queues/q/attributes/D","1","2",false],["/queues/q/fifo",false,true,true],["/queues/q/name",null,"qp",true]]
+kvCluster|k|kp|{"engine":"valkey","port":6379,"tls":true,"tags":{"a":"1"}}|{"engine":"valkey","port":6379,"tls":true,"tags":{"a":"1"}}|[]
+kvCluster|k|kp|{"engine":"valkey","port":6380,"tls":false,"tags":{}}|{"engine":"valkey","port":6379,"tls":true,"tags":{}}|[["/kv/k/port",6379,6380,true],["/kv/k/tls",true,false,false]]
+rdbDatabase|db|db|{"extensions":["uuid","pg_trgm"]}|{"extensions":["pg_trgm","uuid"]}|[]
+rdbDatabase|db|db|{"extensions":["pg_trgm","uuid"]}|{"extensions":["pg_trgm"]}|[["/rdb/db/extensions",["pg_trgm"],["pg_trgm","uuid"],false]]
+rdbDatabase|db|db|{"extensions":["pg_trgm"]}|{"extensions":["pg_trgm","uuid"]}|[["/rdb/db/extensions",["pg_trgm","uuid"],["pg_trgm"],true]]
+rdbRole|db:app|app|{"login":true,"memberOf":["b","a"],"password":{"secretArn":"s"}}|{"login":true,"memberOf":["a","b"],"hasPassword":true,"applied":{"passwordSecretArn":"s","versionId":"v1"},"currentVersionId":"v1"}|[]
+rdbRole|db:app|app|{"login":true,"memberOf":[],"password":{"secretArn":"s"}}|{"login":true,"memberOf":[],"hasPassword":true,"applied":null,"currentVersionId":"v2"}|[["/rdb/db/roles/app/password","unbound",{"passwordSecretArn":"s","versionId":"v2"},false]]
+iamPolicy|pol|pol|{"S":1}|{"S":1}|[]
+iamPolicy|pol|pol|{"S":2}|{"S":1}|[["/iam/policies/pol",{"S":1},{"S":2},false]]
+iamRole|r|r|{"trust":{"document":{"t":1}},"policies":["a"],"inlinePolicy":null}|{"trust_policy_json":{"t":1},"attached_policies":["a"],"inline_policy_json":null,"max_session_secs":3600,"enabled":true,"allow_console_admin":false,"permission_boundary":null}|[]
+iamRole|r|r|{"trust":{"document":{"t":1}},"policies":[],"inlinePolicy":null,"maxSessionS":900}|{"trust_policy_json":{"t":1},"attached_policies":[],"inline_policy_json":null,"max_session_secs":3600,"enabled":true,"allow_console_admin":false,"permission_boundary":null}|[["/iam/roles/r/max_session_secs",3600,900,false]]
+function|f|f|{"runtime":"py","handler":"h","memoryMb":128,"timeoutS":3,"role":"r","env":{"A":"1"}}|{"Runtime":"py","Handler":"h","MemorySize":128,"Timeout":3,"Role":"r","Environment":{"Variables":{"A":"1"}},"CodeSha256":"p","pin":"p"}|[]
+function|f|f|{"runtime":"py","handler":"h","memoryMb":128,"timeoutS":3,"role":"r","env":{"A":"2"}}|{"Runtime":"py","Handler":"h","MemorySize":128,"Timeout":3,"Role":"r","Environment":{"Variables":{"A":"1"}},"CodeSha256":"o","pin":"n"}|[["/functions/f/CodeSha256","o","n",false],["/functions/f/Environment",{"Variables":{"A":"1"}},{"Variables":{"A":"2"}},false]]
+trigger|tr|tr|{"source":{"sqs":{"arn":"a"}},"function":"f","enabled":true,"onFailure":null}|{"kind":"sqs","sourceArn":"a","function":"f","batchSize":10,"enabled":true,"onFailure":null}|[]
+trigger|tr|tr|{"source":{"sqs":{"arn":"a"}},"function":"f","enabled":false,"onFailure":null}|{"kind":"sqs","sourceArn":"a","function":"f","batchSize":10,"enabled":true,"onFailure":null}|[["/triggers/tr/enabled",true,false,false]]
+autoIndex|ai|ai|{"enabled":true}|{"enabled":true}|[]
+autoIndex|ai|ai|{"enabled":false}|{"enabled":true}|[["/buckets/ai/autoIndex/enabled",true,false,false]]"#;
+    let j = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+    for line in cases.lines() {
+        let c: Vec<_> = line.split('|').collect();
+        let k = serde_json::from_value(json!(c[0])).unwrap();
+        let d = drivers.get(k).unwrap();
+        assert_eq!(d.kind(), k);
+        let a = ResourceAddr::new(k, c[1]);
+        let n = ResourceNode::new(a, c[2], j(c[3]), vec![], DeletionPolicy::Delete, false).unwrap();
+        let got: Value = d
+            .diff(&n, &j(c[4]))
+            .changes
+            .into_iter()
+            .map(|f| json!([f.path, f.before, f.after, f.immutable]))
+            .collect();
+        assert_eq!(got, j(c[5]), "{} {}", c[0], c[1]);
+    }
 }

@@ -3,19 +3,18 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use stack_rpc::function::{CODE_SHA256, INSPECT, Observation as Function, Observe};
 
 const PATH: &str = "/2015-03-31/functions";
-pub(super) fn arn(data: &Data, node: &ResourceNode, fence: &dyn MutationFence) -> Arn {
-    data.arn(
-        &fence.target().account,
-        ResourceKind::Function,
-        node.physical.as_str(),
-    )
-}
+const CFG: [(&str, &str); 5] = [
+    ("Runtime", "runtime"),
+    ("Handler", "handler"),
+    ("MemorySize", "memoryMb"),
+    ("Timeout", "timeoutS"),
+    ("Role", "role"),
+];
 fn configuration(d: &Value) -> Value {
-    json!({
-        "Runtime":d["runtime"],"Handler":d["handler"],
-        "MemorySize":d["memoryMb"],"Timeout":d["timeoutS"],
-        "Environment":{"Variables":d["env"]},"Role":d["role"]
-    })
+    let mut m: serde_json::Map<String, Value> =
+        CFG.iter().map(|&(l, k)| (l.into(), d[k].clone())).collect();
+    m.insert("Environment".into(), json!({"Variables": d["env"]}));
+    Value::Object(m)
 }
 pub(super) fn request(kind: Kind, node: &ResourceNode, action: &Action) -> Result<Wire> {
     let item = format!("{PATH}/{}", node.physical.as_str());
@@ -82,7 +81,7 @@ pub(super) async fn observe(
         format!("{PATH}/{}", read.name),
         read.encode().map_err(failed)?,
     )?;
-    let expected = arn(data, node, fence);
+    let expected = data.node_arn(node, fence);
     let response = data
         .client
         .call(ServiceId::Lambda, req)
@@ -123,6 +122,7 @@ fn code_driver(data: &Data) -> Data {
     Data {
         kind: Kind::FunctionCode,
         client: data.client.clone(),
+        spec: data.spec,
     }
 }
 fn artifact(node: &mut ResourceNode, stack: &str) -> Result<()> {
@@ -206,22 +206,24 @@ pub(super) async fn review(
         owned_marker: None,
     })
 }
-pub(super) fn diff(node: &ResourceNode, live: &Value) -> Vec<FieldChange> {
-    let mut desired = configuration(&node.desired);
-    desired["CodeSha256"] = live["pin"].clone();
-    desired
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, v)| {
-            change(
-                format!("/functions/{}/{k}", node.addr.logical),
-                &live[k],
-                v,
-                false,
-            )
-        })
-        .collect()
+fn env_eq(live: &Value, desired: &Value) -> bool {
+    live.as_object()
+        .is_some_and(|o| o.len() == 1 && o.get("Variables") == Some(desired))
+}
+pub(super) fn diff(diff: &mut Diff<'_>) {
+    let d = &diff.1.desired;
+    for (lk, dk) in CFG {
+        diff.cmp(lk, &diff.2[lk], &d[dk], false);
+    }
+    if !env_eq(&diff.2["Environment"], &d["env"]) {
+        diff.push(
+            "Environment",
+            &diff.2["Environment"],
+            json!({"Variables": d["env"]}),
+            false,
+        );
+    }
+    diff.cmp("CodeSha256", &diff.2["CodeSha256"], &diff.2["pin"], false);
 }
 pub(super) async fn update(
     data: &Data,
@@ -237,11 +239,8 @@ pub(super) async fn update(
     let mut prepared = node.clone();
     let action = Action::Update(id.0.clone());
     let c = &row.configuration;
-    if configuration(&node.desired)
-        .as_object()
-        .into_iter()
-        .flatten()
-        .any(|(k, v)| c[k] != *v)
+    if CFG.iter().any(|(lk, dk)| c[*lk] != node.desired[*dk])
+        || !env_eq(&c["Environment"], &node.desired["env"])
     {
         prepared.desired["revision"] = c["RevisionId"].clone();
         let op = canonical_json_digest(&(operation, "configuration")).map_err(failed)?;
