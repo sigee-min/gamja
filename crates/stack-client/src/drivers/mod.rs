@@ -226,7 +226,11 @@ impl Data {
         resolve_arn(self.client.region(), account, kind, physical)
     }
     fn node_arn(&self, node: &ResourceNode, fence: &dyn MutationFence) -> Arn {
-        self.arn(&fence.target().account, self.kind(), node.physical.as_str())
+        self.arn(
+            &fence.target().account,
+            node.addr.kind,
+            node.physical.as_str(),
+        )
     }
     fn is_rdb(&self) -> bool {
         matches!(self.kind, Kind::RdbRole | Kind::RdbDatabase)
