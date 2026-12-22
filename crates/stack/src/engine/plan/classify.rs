@@ -8,6 +8,7 @@ use crate::engine::types::{
     Change, ChangeAction, ChangeReason, DeletionPolicy, DependencyBinding, FieldDiff, Live,
     ResourceAddr,
 };
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) type Changes = BTreeMap<ResourceAddr, Change>;
@@ -20,21 +21,25 @@ pub(super) fn validate_unique_ownership(
     existing: &BTreeMap<ResourceAddr, InventoryItem>,
     errors: &mut Vec<PlanError>,
 ) {
-    fn claim<K: Ord>(
-        claims: &mut BTreeMap<K, ResourceAddr>,
+    fn claim<'a, K: Ord>(
+        claims: &mut BTreeMap<K, &'a ResourceAddr>,
         key: K,
-        addr: &ResourceAddr,
+        addr: &'a ResourceAddr,
         errors: &mut Vec<PlanError>,
     ) {
-        if let Some(other) = claims.get(&key) {
-            if other != addr {
-                errors.push(PlanError::PhysicalConflict {
-                    addr: addr.clone(),
-                    other: other.clone(),
-                });
+        match claims.entry(key) {
+            Entry::Occupied(entry) => {
+                let other = *entry.get();
+                if other != addr {
+                    errors.push(PlanError::PhysicalConflict {
+                        addr: addr.clone(),
+                        other: other.clone(),
+                    });
+                }
             }
-        } else {
-            claims.insert(key, addr.clone());
+            Entry::Vacant(entry) => {
+                entry.insert(addr);
+            }
         }
     }
     let mut ids = BTreeMap::new();
@@ -45,13 +50,13 @@ pub(super) fn validate_unique_ownership(
         .chain(existing)
         .chain(record.retiring().values().map(|r| (&r.addr, &r.old)))
     {
-        claim(&mut ids, (addr.kind, item.id.clone()), addr, errors);
-        claim(&mut names, (addr.kind, item.physical.clone()), addr, errors);
+        claim(&mut ids, (addr.kind, &item.id), addr, errors);
+        claim(&mut names, (addr.kind, &item.physical), addr, errors);
     }
     for node in graph.nodes().values() {
         claim(
             &mut names,
-            (node.addr.kind, node.physical.clone()),
+            (node.addr.kind, &node.physical),
             &node.addr,
             errors,
         );

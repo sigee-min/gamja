@@ -19,6 +19,12 @@ pub(crate) struct Cleanup {
     pub(crate) prune: Option<ChangeAction>,
 }
 
+struct DetachCandidate<'a> {
+    addr: &'a ResourceAddr,
+    item: &'a InventoryItem,
+    prune: Option<ChangeAction>,
+}
+
 /// Validates and schedules the reverse-dependency detach waves required before any
 /// `DeleteBeforeCreate` replacement begins.
 pub(super) fn validate_detach(
@@ -30,7 +36,8 @@ pub(super) fn validate_detach(
     drivers: &DriverRegistry,
     errors: &mut Vec<PlanError>,
 ) -> Result<Vec<Vec<Cleanup>>, EngineError> {
-    let mut roots = BTreeMap::new();
+    let mut roots = BTreeMap::<&PhysicalKey, Vec<&ResourceAddr>>::new();
+    let mut old_keys = None;
     for change in changes
         .values()
         .filter(|c| c.action == ChangeAction::Replace)
@@ -42,45 +49,59 @@ pub(super) fn validate_detach(
         let Some(root_item) = existing.get(root) else {
             continue;
         };
-        // Even a conflicting live observation can have multiple logical
-        // roots. Preserve diagnostics for every address in that case.
-        roots
-            .entry((root.kind, root_item.id.clone()))
-            .or_insert_with(Vec::new)
-            .push(root);
+        let keys = old_keys.get_or_insert_with(|| {
+            old_edges
+                .keys()
+                .map(|key| ((key.0, &key.1), key))
+                .collect::<BTreeMap<_, _>>()
+        });
+        if let Some(&key) = keys.get(&(root.kind, &root_item.id)) {
+            // Even a conflicting live observation can have multiple logical
+            // roots. Preserve diagnostics for every address in that case.
+            roots.entry(key).or_default().push(root);
+        }
     }
+    let Some(old_keys) = old_keys else {
+        return Ok(Vec::new());
+    };
     if roots.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut owners = BTreeMap::<PhysicalKey, Cleanup>::new();
+    let mut owners = BTreeMap::<&PhysicalKey, DetachCandidate<'_>>::new();
     for retirement in record.retiring().values() {
-        owners.insert(
-            (retirement.addr.kind, retirement.old.id.clone()),
-            Cleanup {
-                addr: retirement.addr.clone(),
-                item: retirement.old.clone(),
-                prune: None,
-            },
-        );
-    }
-    for (addr, item) in existing {
-        let key = (addr.kind, item.id.clone());
-        if old_edges.contains_key(&key) {
+        if let Some(&key) = old_keys.get(&(retirement.addr.kind, &retirement.old.id)) {
             owners.insert(
                 key,
-                Cleanup {
-                    addr: addr.clone(),
-                    item: item.clone(),
+                DetachCandidate {
+                    addr: &retirement.addr,
+                    item: &retirement.old,
+                    prune: None,
+                },
+            );
+        }
+    }
+    for (addr, item) in existing {
+        if let Some(&key) = old_keys.get(&(addr.kind, &item.id)) {
+            owners.insert(
+                key,
+                DetachCandidate {
+                    addr,
+                    item,
                     prune: Some(ChangeAction::Delete),
                 },
             );
         }
     }
+    drop(old_keys);
 
-    let reverse = reverse_edges(old_edges);
+    let mut ref_edges: BTreeMap<&PhysicalKey, BTreeSet<&PhysicalKey>> = old_edges
+        .iter()
+        .map(|(key, deps)| (key, deps.iter().collect()))
+        .collect();
+    let reverse = reverse_edges(&ref_edges);
     let mut to_detach = BTreeSet::new();
-    for key in reachable(roots.keys(), |key| reverse.get(key).into_iter().flatten()) {
+    for &key in reachable(roots.keys(), |key| reverse.get(key).into_iter().flatten()) {
         let Some(task) = owners.get(key) else {
             continue;
         };
@@ -88,10 +109,10 @@ pub(super) fn validate_detach(
         let retained = task.prune.is_some()
             && (task.item.deletion == DeletionPolicy::Retain
                 || graph
-                    .node(&task.addr)
+                    .node(task.addr)
                     .is_some_and(|node| node.deletion == DeletionPolicy::Retain));
         if !data && !retained {
-            to_detach.insert(key.clone());
+            to_detach.insert(key);
             continue;
         }
 
@@ -112,12 +133,17 @@ pub(super) fn validate_detach(
             }
         }
     }
+    drop(reverse);
 
-    for key in &to_detach {
+    if to_detach.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    for &key in &to_detach {
         if let Some(task) = owners.get(key)
             && task.prune.is_some()
-            && graph.nodes().contains_key(&task.addr)
-            && let Some(change) = changes.get_mut(&task.addr)
+            && graph.nodes().contains_key(task.addr)
+            && let Some(change) = changes.get_mut(task.addr)
         {
             change.action = ChangeAction::Replace;
             change.reason = ChangeReason::DependencyChanged;
@@ -126,13 +152,9 @@ pub(super) fn validate_detach(
 
     // Validate both old detach (including eligible retiring identities) and cleanup ordering
     // before any writes.
-    let selected: BTreeMap<_, _> = old_edges
-        .iter()
-        .filter(|(key, _)| to_detach.contains(*key))
-        .map(|(key, deps)| (key.clone(), deps.clone()))
-        .collect();
-    let waves = reverse_waves(&selected).ok_or_else(|| {
-        let cycle_addrs = selected
+    ref_edges.retain(|key, _| to_detach.contains(key));
+    let waves = reverse_waves(&ref_edges).ok_or_else(|| {
+        let cycle_addrs = ref_edges
             .keys()
             .filter_map(|key| owners.get(key).map(|task| task.addr.clone()))
             .collect();
@@ -142,7 +164,13 @@ pub(super) fn validate_detach(
         .into_iter()
         .map(|wave| {
             wave.into_iter()
-                .filter_map(|key| owners.remove(&key))
+                .filter_map(|key| {
+                    owners.get(key).map(|task| Cleanup {
+                        addr: task.addr.clone(),
+                        item: task.item.clone(),
+                        prune: task.prune,
+                    })
+                })
                 .collect()
         })
         .collect())
