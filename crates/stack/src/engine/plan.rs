@@ -9,7 +9,7 @@ pub(crate) use cleanup::Cleanup;
 use crate::engine::digest::canonical_json_digest;
 use crate::engine::driver::DriverRegistry;
 use crate::engine::error::{EngineError, PlanError};
-use crate::engine::graph::{ResourceGraph, old_dependency_edges};
+use crate::engine::graph::ResourceGraph;
 use crate::engine::resume::project_pending;
 use crate::engine::state::{
     DeploymentRecord, InventoryItem, JournalEntry, StackBranchBinding, StackStatePort, StackTarget,
@@ -304,16 +304,11 @@ pub(crate) async fn plan_with_record(
             .await?;
     }
 
-    let old_edges = old_dependency_edges(
-        &observed.existing,
-        record.retiring().values(),
-        &observed.observations,
-    );
     let detach_waves = validate_detach(
         graph,
         &record,
         &observed.existing,
-        &old_edges,
+        &observed.observations,
         &mut changes,
         drivers,
         &mut errors,

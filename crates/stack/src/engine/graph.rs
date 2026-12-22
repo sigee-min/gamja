@@ -266,39 +266,46 @@ pub(crate) fn reverse_waves(
 /// while recorded inventory `deps` map to the current non-absent physical identity at that
 /// logical address (never to future desired edges of an unowned adoption candidate).
 pub(crate) fn old_dependency_edges<'a>(
-    existing: &BTreeMap<ResourceAddr, InventoryItem>,
+    existing: &'a BTreeMap<ResourceAddr, InventoryItem>,
     retiring: impl Iterator<Item = &'a Retirement>,
     observations: &BTreeMap<ResourceAddr, Live>,
-) -> BTreeMap<PhysicalKey, BTreeSet<PhysicalKey>> {
-    let live_keys: BTreeMap<&ResourceAddr, PhysicalKey> = existing
-        .iter()
-        .filter(|(addr, _)| !matches!(observations.get(*addr), Some(Live::Absent)))
-        .map(|(addr, item)| (addr, (addr.kind, item.id.clone())))
-        .collect();
-    let mut edges = BTreeMap::<PhysicalKey, BTreeSet<PhysicalKey>>::new();
+) -> BTreeMap<PhysicalKeyRef<'a>, Vec<PhysicalKeyRef<'a>>> {
+    let live = |addr: &ResourceAddr| !matches!(observations.get(addr), Some(Live::Absent));
+    let mut edges = BTreeMap::<PhysicalKeyRef<'a>, Vec<PhysicalKeyRef<'a>>>::new();
     for (addr, item) in existing {
-        let Some(key) = live_keys.get(addr).cloned() else {
+        if !live(addr) {
             continue;
-        };
+        }
         let deps = item
             .deps
             .iter()
-            .filter_map(|dep| live_keys.get(dep).cloned())
+            .filter_map(|dep| {
+                let target = existing.get(dep)?;
+                live(dep).then_some((dep.kind, &target.id))
+            })
             .chain(
                 item.bindings
                     .iter()
-                    .map(|binding| (binding.addr.kind, binding.id.clone())),
+                    .map(|binding| (binding.addr.kind, &binding.id)),
             );
-        edges.entry(key).or_default().extend(deps);
+        edges.entry((addr.kind, &item.id)).or_default().extend(deps);
     }
     for retirement in retiring {
-        let key = (retirement.addr.kind, retirement.old.id.clone());
         let deps = retirement
             .old
             .bindings
             .iter()
-            .map(|binding| (binding.addr.kind, binding.id.clone()));
-        edges.entry(key).or_default().extend(deps);
+            .map(|binding| (binding.addr.kind, &binding.id));
+        edges
+            .entry((retirement.addr.kind, &retirement.old.id))
+            .or_default()
+            .extend(deps);
+    }
+    for list in edges.values_mut() {
+        list.sort_unstable();
+        list.dedup();
+        #[cfg(debug_assertions)]
+        super::work::count(|counts| counts.edges += list.len());
     }
     edges
 }

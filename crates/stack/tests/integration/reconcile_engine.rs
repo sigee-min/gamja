@@ -805,6 +805,67 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
     assert!(
         matches!(cyc, Err(EngineError::Graph(stack::engine::GraphError::Cycle(addrs))) if addrs == vec![ta("c1"), ta("c2")])
     );
+
+    // 4. Defer old detach graph construction until a live delete-before-create root exists.
+    let (fx, t) = (RecoveryFixture::new(), target());
+    let qn = |fifo| {
+        node(
+            ResourceKind::Queue,
+            "q0",
+            json!({"fifo": fifo}),
+            vec![],
+            Delete,
+        )
+    };
+    let q0 = qn(false);
+    let mk = |k, n: &str, v| node(k, n, v, vec![q0.addr.clone()], Delete);
+    let (f0, tr) = (
+        mk(ResourceKind::Function, "fn", json!({"runtime": "v1"})),
+        mk(ResourceKind::Trigger, "tr", json!({"batch": 1})),
+    );
+    let base_g = graph_from(vec![q0.clone(), f0.clone(), tr.clone()]);
+    assert!(fx.apply(&base_g).await.is_success());
+    let rec = fx.record().await;
+    let l = fx
+        .state
+        .acquire_lease(&t, "t", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await
+        .unwrap();
+    let ret = json!({"entry":"replacementCreated","addr":q0.addr,"item":rec.inventory()[&q0.addr],"old":{"id":"queue:stale","digest":"","physical":"phys-stale","deletion":"delete","deps":[],"bindings":[]}});
+    let f_v2 = mk(ResourceKind::Function, "fn", json!({"runtime": "v2"}));
+    let tr_v2 = mk(ResourceKind::Trigger, "tr", json!({"batch": 2}));
+    // no-op, update, create-before-delete, and retirement-only all build zero old detach edges.
+    let cases = [
+        (false, base_g.clone()),
+        (false, graph_from(vec![q0.clone(), f0.clone(), tr_v2])),
+        (false, graph_from(vec![q0.clone(), f_v2, tr.clone()])),
+        (true, base_g),
+    ];
+    for (add_ret, g) in cases {
+        if add_ret {
+            fx.state
+                .journal(&t, &l, serde_json::from_value(ret.clone()).unwrap())
+                .await
+                .unwrap();
+            fx.state.release_lease(&t, &l).await.unwrap();
+            fx.cluster
+                .seed_live(ResourceKind::Queue, "phys-stale", "queue:stale", json!({}));
+        }
+        #[cfg(debug_assertions)]
+        stack::engine::work::take();
+        let p = fx.plan(&g).await;
+        #[cfg(debug_assertions)]
+        assert_eq!(stack::engine::work::take().edges, 0);
+        assert!(p.detach.is_empty() && p.retire.len() == usize::from(add_ret));
+    }
+    // Delete-before-create root builds old detach graph and excludes absent dependents.
+    fx.cluster.delete_live(&rec.inventory()[&tr.addr].id);
+    #[cfg(debug_assertions)]
+    stack::engine::work::take();
+    let p_dbc = fx.plan(&graph_from(vec![qn(true), f0.clone(), tr])).await;
+    #[cfg(debug_assertions)]
+    assert!(stack::engine::work::take().edges > 0);
+    assert_eq!(p_dbc.detach, vec![vec![f0.addr]]);
 }
 
 #[tokio::test]
