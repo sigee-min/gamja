@@ -1573,4 +1573,100 @@ trust = { kubernetesServiceAccount = { namespace = "shop", name = "worker" } }
         assert!(stale);
     }
     assert_eq!(client.live_ids(ResourceKind::IamPolicy).len(), q0);
+    // PendingCreate post-create recovery, foreign receipt, rollback, and 20/200/2000 peak proof.
+    let apb = apply_with_branch;
+    let pwb = engine::plan::plan_with_branch;
+    let (mg, po, r) = (main_rec.generation, PlanOptions::default(), &main_rec);
+    let bad = ApplyOptions {
+        expected_plan_digest: Some(Digest("0".into())),
+        ..Default::default()
+    };
+    let rows = [
+        ("r-pc", s, 0, 4, true, true),
+        ("sp-0", &nm, 20, 21, false, false),
+        ("sp-1", s, 200, 204, true, false),
+        ("sp-2", s, 2000, 2004, true, false),
+        ("sp-3", &mixed, 2000, 2004, true, false),
+    ];
+    for (tag, sp, n, ops, hp, pc) in rows {
+        let (bn, sd) = (format!("shop--{tag}"), "01J");
+        let bs = BranchName::parse(tag).unwrap();
+        let ms = if hp { m.clone() } else { vec![] };
+        let bt2 = StackTarget::new(ACCOUNT, "shop", bs.registry_target());
+        let rf = fake_stack_ref_with_id(&bn, sd, &ms);
+        let lr = BranchTarget::resolve(sp, r, &rf).unwrap();
+        let pr =
+            BranchTarget::resolve_with_options(sp, r, &bs, REGION, ACCOUNT, pc.then_some(&rf), o);
+        let (b_l, b_p) = (lower(sp, &lr).unwrap(), lower(sp, &pr).unwrap());
+        let mut ln: Vec<_> = b_l.nodes().values().cloned().collect();
+        let mut pn: Vec<_> = b_p.nodes().values().cloned().collect();
+        let (qk, del) = (ResourceKind::Queue, DeletionPolicy::Delete);
+        for i in 0..n {
+            let l = format!("q{i}");
+            let nd = engine::ResourceNode::new(addr(qk, &l), l, json!({}), vec![], del, false);
+            let nd = nd.unwrap();
+            ln.push(nd.clone());
+            pn.push(nd);
+        }
+        let lg = ResourceGraph::with_spec_digest(ln, b_l.spec_digest().clone()).unwrap();
+        let pg = ResourceGraph::with_spec_digest(pn, b_p.spec_digest().clone()).unwrap();
+        let cl = InMemoryDeployClient::new();
+        let (s2, d2) = (&cl.state, &cl.drivers);
+        let bpc = BranchPlanContext {
+            target: bt2.clone(),
+            main_generation: mg,
+            members: ms.clone(),
+        };
+        if pc {
+            cl.journal_entry(&bt2, serde_json::from_value(json!({"entry":"stackBranchPendingCreate","name":bn,"creation_token":"t","as_of":AsOfPoint::Latest,"members":ms})).unwrap()).await;
+        }
+        let pb = cl.recorded_binding(&bt2).await;
+        let pre = pwb(&bt2, &pg, s2, d2, &po, Some(&bpc)).await.unwrap();
+        let ow = JournalEntry::StackBranchOwned {
+            name: bn.clone(),
+            stack_id: sd.into(),
+        };
+        cl.journal_entry(&bt2, ow).await;
+        let mk = |r: &StackRef| {
+            OwnedBranchTransition::new(pb.clone(), bn.clone(), sd.into())
+                .unwrap()
+                .with_receipt(r, REGION, lr.branch_members().to_vec())
+        };
+        let cx_of = |t| BranchApplyContext {
+            plan: bpc.clone(),
+            transition: t,
+        };
+        let (bc, ao) = (cx_of(mk(&rf)), ApplyOptions::with_expected_plan(&pre));
+        if pc {
+            let mut frf = rf.clone();
+            frf.account = "other".into();
+            let fcx = cx_of(mk(&frf));
+            for (op, cx) in [(&bad, &bc), (&ao, &fcx)] {
+                let err = apb(&bt2, &lg, s2, d2, op, Some(cx)).await;
+                assert!(matches!(err, Err(EngineError::PlanStale { .. })));
+            }
+            let rb = cl.recorded_binding(&bt2).await;
+            assert_eq!(rb.as_ref().and_then(|b| b.stack_id()), Some(sd));
+        }
+        let rep = apb(&bt2, &lg, s2, d2, &ao, Some(&bc)).await;
+        assert_eq!(rep.unwrap().applied.len(), ops);
+        if n == 2000 {
+            let (bo, bcn) = (bad.clone(), cx_of(None));
+            let (pi, fi) = std::thread::spawn(move || {
+                let mut rb = tokio::runtime::Builder::new_current_thread();
+                let rt = rb.enable_time().build().unwrap();
+                let run = |cx| {
+                    allocation_counter::measure(|| {
+                        let r = rt.block_on(apb(&bt2, &lg, &cl.state, &cl.drivers, &bo, Some(cx)));
+                        assert!(matches!(r, Err(EngineError::PlanStale { .. })));
+                    })
+                    .bytes_max
+                };
+                (run(&bc), run(&bcn))
+            })
+            .join()
+            .unwrap();
+            assert!(pi <= fi + 64 * 1024, "{tag}: prior={pi} fast={fi}");
+        }
+    }
 }

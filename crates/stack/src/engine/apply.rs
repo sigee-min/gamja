@@ -9,13 +9,13 @@ use crate::engine::execute::{
 };
 use crate::engine::graph::ResourceGraph;
 use crate::engine::plan::{
-    BranchNodes, BranchPlanContext, Cleanup, DigestOverride, EvaluatedPlan, plan_with_record,
+    BranchPlanContext, Cleanup, EvaluatedPlan, PriorPolicy, PriorView, plan_with_record,
 };
 use crate::engine::state::{
     DeploymentRecord, JournalEntry, StackBranchBinding, StackStatePort, StackTarget,
 };
 use crate::engine::types::{
-    AppliedChange, ApplyOptions, ApplyReport, Change, DependencyBinding, FailedChange, FieldDiff,
+    AppliedChange, ApplyOptions, ApplyReport, DependencyBinding, FailedChange, FieldDiff,
     ResourceKind,
 };
 use crate::target::BranchMemberEntry;
@@ -102,35 +102,6 @@ impl OwnedBranchTransition {
         Some(self)
     }
 
-    fn expected_prior(&self, current: &DeploymentRecord) -> Option<DeploymentRecord> {
-        if !matches!(
-            current.stack_branch(),
-            Some(StackBranchBinding::Owned { name, stack_id })
-                if *name == self.name && *stack_id == self.stack_id
-        ) {
-            return None;
-        }
-        let mut prior = current.clone();
-        prior.apply_journal(JournalEntry::StackBranchCleared).ok()?;
-        if let Some(StackBranchBinding::PendingCreate {
-            name,
-            creation_token,
-            as_of,
-            members,
-        }) = &self.before
-        {
-            prior
-                .apply_journal(JournalEntry::StackBranchPendingCreate {
-                    name: name.clone(),
-                    creation_token: creation_token.clone(),
-                    as_of: *as_of,
-                    members: members.clone(),
-                })
-                .ok()?;
-        }
-        Some(prior)
-    }
-
     fn prior_digest_matches(
         &self,
         evaluated: &EvaluatedPlan,
@@ -139,8 +110,37 @@ impl OwnedBranchTransition {
         branch_plan: Option<&BranchPlanContext>,
         expected: &crate::engine::Digest,
     ) -> Option<Result<bool, EngineError>> {
-        let orig_prior = self.expected_prior(original)?;
-        let rec_prior = self.expected_prior(&evaluated.record)?;
+        let matches_owned = |record: &DeploymentRecord| {
+            matches!(
+                record.stack_branch(),
+                Some(StackBranchBinding::Owned { name, stack_id })
+                    if *name == self.name && *stack_id == self.stack_id
+            )
+        };
+        if !matches_owned(original) || !matches_owned(&evaluated.record) {
+            return None;
+        }
+        let prior_branch = match &self.before {
+            None => None,
+            Some(StackBranchBinding::PendingCreate {
+                name,
+                creation_token,
+                as_of,
+                members,
+            }) => {
+                let mut probe = DeploymentRecord::default();
+                probe
+                    .apply_journal(JournalEntry::StackBranchPendingCreate {
+                        name: name.clone(),
+                        creation_token: creation_token.clone(),
+                        as_of: *as_of,
+                        members: members.clone(),
+                    })
+                    .ok()?;
+                probe.stack_branch().cloned()
+            }
+            Some(StackBranchBinding::Owned { .. }) => return None,
+        };
         if let Some(receipt) = &self.receipt {
             let plan = branch_plan?;
             let r: BTreeSet<_> = receipt
@@ -173,58 +173,43 @@ impl OwnedBranchTransition {
                     &receipt.members,
                 )?;
                 let digest = canonical_json_digest(&prior_desired).ok()?;
-                prior_policies.insert(addr.clone(), (prior_desired, digest));
+                let unchanged = prior_desired == node.desired
+                    && digest == node.desired_digest
+                    && evaluated
+                        .prepared
+                        .get(addr)
+                        .is_none_or(|p| p.desired == prior_desired && p.desired_digest == digest);
+                if !unchanged {
+                    prior_policies.insert(
+                        addr.clone(),
+                        PriorPolicy {
+                            desired: prior_desired,
+                            digest,
+                        },
+                    );
+                }
             }
         }
-        let (mut prepared, mut changes);
-        let (prep, chg): (_, &[Change]) = if prior_policies.is_empty() {
-            (&evaluated.prepared, &evaluated.plan.changes)
-        } else {
-            prepared = evaluated.prepared.clone();
-            for (addr, node) in &mut prepared {
-                if let Some((d, dig)) = prior_policies.get(addr) {
-                    node.desired.clone_from(d);
-                    node.desired_digest.clone_from(dig);
-                }
-            }
-            changes = evaluated.plan.changes.clone();
-            for ch in &mut changes {
-                if let Some((d, _)) = prior_policies.get(&ch.addr) {
-                    let path = format!("/iam/policies/{}", ch.addr.logical);
-                    let live = &graph.nodes()[&ch.addr].desired;
-                    for f in std::sync::Arc::make_mut(&mut ch.fields) {
-                        if f.path == path && f.after == *live {
-                            f.after.clone_from(d);
-                        }
-                    }
-                }
-            }
-            (&prepared, &changes)
-        };
-        let digest_eq = |prep, chg, use_prior: bool| -> Result<bool, EngineError> {
-            let prior = |a: &super::ResourceAddr| prior_policies.get(a).map(|(_, d)| d);
-            let override_digest: Option<&DigestOverride<'_, '_>> = use_prior.then_some(&prior);
-            evaluated
-                .digest_for(
-                    &orig_prior,
-                    &rec_prior,
-                    prep,
-                    chg,
-                    branch_plan,
-                    branch_plan.map(|_| BranchNodes {
-                        nodes: graph.nodes(),
-                        override_digest,
-                    }),
-                )
-                .map(|d| d == *expected)
-        };
+        let empty = BTreeMap::new();
+        let digest_eq =
+            |policies: &BTreeMap<super::ResourceAddr, PriorPolicy>| -> Result<bool, EngineError> {
+                evaluated
+                    .digest_for(
+                        original,
+                        branch_plan,
+                        graph.nodes(),
+                        Some(PriorView {
+                            stack_branch: prior_branch.as_ref(),
+                            policies,
+                        }),
+                    )
+                    .map(|d| d == *expected)
+            };
         // A recovery plan computed after `PendingCreate` when the live branch already existed
         // carries verified post-create `gamja:BranchId`s while transitioning to `Owned`.
         let is_pending = matches!(self.before, Some(StackBranchBinding::PendingCreate { .. }));
-        Some(match digest_eq(prep, chg, true) {
-            Ok(false) if is_pending && !prior_policies.is_empty() => {
-                digest_eq(&evaluated.prepared, &evaluated.plan.changes, false)
-            }
+        Some(match digest_eq(&prior_policies) {
+            Ok(false) if is_pending && !prior_policies.is_empty() => digest_eq(&empty),
             other => other,
         })
     }
