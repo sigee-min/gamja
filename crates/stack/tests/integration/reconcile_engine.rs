@@ -1396,18 +1396,31 @@ fn graph_ordering_errors_and_bounded_cycle_reporting() {
         &[vec![q("a")], vec![q("b"), q("c")], vec![q("d")]]
     );
     assert_eq!(g1.node(&q("d")).unwrap().deps, vec![q("b"), q("c")]);
+    assert!(g1.node(&q("x")).is_none());
+    assert_eq!(g1.clone(), g1);
+    let f = |n: &str, d: &[ResourceAddr]| {
+        node(ResourceKind::Function, n, json!({}), d.to_vec(), Delete)
+    };
+    let mixed = [
+        qn("n0", &[]),
+        qn("n1", &["n0"]),
+        f("n1", &[q("n0")]),
+        qn("n2", &["n1", "n0"]),
+        f("n3", &[q("n2"), q("n0")]),
+    ];
+    let gm = ResourceGraph::new(mixed.to_vec()).unwrap();
+    let gs = ResourceGraph::new([3, 1, 4, 0, 2].map(|i| mixed[i].clone()).to_vec()).unwrap();
+    assert_eq!(gm, gs);
     assert_eq!(
-        (g1.dependents(&q("a")), g1.dependents(&q("x"))),
-        (&[q("b"), q("c")][..], &[][..])
+        gm.levels(),
+        &[
+            vec![q("n0")],
+            vec![q("n1"), ResourceAddr::new(ResourceKind::Function, "n1")],
+            vec![q("n2")],
+            vec![ResourceAddr::new(ResourceKind::Function, "n3")],
+        ]
     );
-    assert_eq!(
-        (g1.level_of(&q("d")), g1.level_of(&q("x"))),
-        (Some(2), None)
-    );
-    assert_eq!(
-        g1.transitive_dependents(&q("a")),
-        BTreeSet::from([q("b"), q("c"), q("d")])
-    );
+    assert!(gm.node(&q("n3")).is_none());
     for (input, expected) in [
         (vec![qn("a", &[]), qn("a", &[])], E::DuplicateNode(q("a"))),
         (
@@ -1755,4 +1768,23 @@ async fn apply_releases_identities_across_shapes_and_rejects_prepared_dep_drift(
             assert!(!f.plan(&g).await.has_changes());
         }
     }
+    let f = RecoveryFixture::new();
+    let base_nodes = vec![qn(Q, "q-0000", vec![]), qn(Q, "q-0001", vec![])];
+    assert!(f.apply(&graph_from(base_nodes.clone())).await.is_success());
+    let mut with_child = base_nodes;
+    with_child.push(qn(Q, "q-0002", vec![qa(0)]));
+    let opts = ApplyOptions {
+        concurrency: 8,
+        ..def
+    };
+    let rep = f.apply_opts(&graph_from(with_child), &opts).await.unwrap();
+    let (rec, live) = (f.record().await, f.cluster.live_resources());
+    assert!(rep.is_success() && rep.applied.len() == 1);
+    assert_eq!(
+        live[&rec.inventory()[&qa(2)].id].bindings,
+        vec![DB {
+            addr: qa(0),
+            id: rec.inventory()[&qa(0)].id.clone(),
+        }]
+    );
 }

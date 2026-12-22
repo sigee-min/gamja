@@ -10,19 +10,12 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) type PhysicalKey = (ResourceKind, PhysicalId);
 pub(crate) type PhysicalKeyRef<'a> = (ResourceKind, &'a PhysicalId);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct NodeMeta {
-    addr: ResourceAddr,
-    dependents: Vec<ResourceAddr>,
-    level: usize,
-}
-
 /// Validated, acyclic dependency graph of desired [`ResourceNode`]s.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceGraph {
     nodes: BTreeMap<ResourceAddr, ResourceNode>,
-    meta: Vec<NodeMeta>,
     levels: Vec<Vec<ResourceAddr>>,
+    dependent_counts: Vec<usize>,
     spec_digest: Digest,
 }
 
@@ -87,17 +80,14 @@ impl ResourceGraph {
         // Kahn's algorithm grouped by topological level over sorted node indices.
         let mut current: Vec<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
         let mut next: Vec<usize> = Vec::new();
-        let mut level_of: Vec<usize> = vec![0; n];
-        let mut level_sizes: Vec<usize> = Vec::new();
-        let mut placed = 0usize;
+        let mut levels: Vec<Vec<ResourceAddr>> = Vec::new();
+        let mut dependent_counts: Vec<usize> = Vec::with_capacity(n);
 
         while !current.is_empty() {
-            let level_idx = level_sizes.len();
-            level_sizes.push(current.len());
-
+            let mut level = Vec::with_capacity(current.len());
             for &idx in &current {
-                placed += 1;
-                level_of[idx] = level_idx;
+                level.push(ordered[idx].addr.clone());
+                dependent_counts.push(dependents[idx].len());
                 for &rev_idx in &dependents[idx] {
                     in_degree[rev_idx] -= 1;
                     if in_degree[rev_idx] == 0 {
@@ -106,53 +96,36 @@ impl ResourceGraph {
                 }
             }
 
+            levels.push(level);
             next.sort_unstable();
             std::mem::swap(&mut current, &mut next);
             next.clear();
         }
 
-        if placed != n {
+        if dependent_counts.len() != n {
             return Err(GraphError::Cycle(extract_cycle(&ordered, &in_degree)));
         }
 
-        let mut levels: Vec<Vec<ResourceAddr>> =
-            level_sizes.into_iter().map(Vec::with_capacity).collect();
-        for (idx, node) in ordered.iter().enumerate() {
-            levels[level_of[idx]].push(node.addr.clone());
-        }
-        let meta = ordered
-            .iter()
-            .zip(dependents)
-            .zip(level_of)
-            .map(|((node, rev), level)| NodeMeta {
-                addr: node.addr.clone(),
-                dependents: rev
-                    .into_iter()
-                    .map(|rev_idx| ordered[rev_idx].addr.clone())
-                    .collect(),
-                level,
-            })
-            .collect();
         let spec_digest =
             spec_digest.unwrap_or_else(|| canonical_json_digest(&ordered).unwrap_or_default());
 
         Ok(Self {
             nodes,
-            meta,
             levels,
+            dependent_counts,
             spec_digest,
         })
-    }
-
-    fn meta_of(&self, addr: &ResourceAddr) -> Option<&NodeMeta> {
-        let idx = self.meta.binary_search_by(|m| m.addr.cmp(addr)).ok()?;
-        self.meta.get(idx)
     }
 
     /// Returns the topological levels (`levels()[0]` has no dependencies; each subsequent level
     /// depends only on earlier levels).
     pub fn levels(&self) -> &[Vec<ResourceAddr>] {
         &self.levels
+    }
+
+    /// Returns direct dependent counts in level traversal order (`levels().iter().flatten()`).
+    pub(crate) fn dependent_counts(&self) -> &[usize] {
+        &self.dependent_counts
     }
 
     /// Returns a node by address.
@@ -163,25 +136,6 @@ impl ResourceGraph {
     /// Returns all nodes in deterministic address order.
     pub fn nodes(&self) -> &BTreeMap<ResourceAddr, ResourceNode> {
         &self.nodes
-    }
-
-    /// Returns direct dependents of `addr` in deterministic address order.
-    pub fn dependents(&self, addr: &ResourceAddr) -> &[ResourceAddr] {
-        self.meta_of(addr)
-            .map_or(&[], |meta| meta.dependents.as_slice())
-    }
-
-    /// Returns all nodes that transitively depend on `addr`.
-    pub fn transitive_dependents(&self, addr: &ResourceAddr) -> BTreeSet<ResourceAddr> {
-        reachable([addr], |curr| self.dependents(curr))
-            .into_iter()
-            .cloned()
-            .collect()
-    }
-
-    /// Returns the topological level index of `addr`, if present in the graph.
-    pub fn level_of(&self, addr: &ResourceAddr) -> Option<usize> {
-        self.meta_of(addr).map(|meta| meta.level)
     }
 
     /// Canonical digest representing the desired graph/spec.
