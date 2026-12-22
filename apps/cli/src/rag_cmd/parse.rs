@@ -51,6 +51,14 @@ fn usage() -> Error {
     Error::InvalidArgument(RAG_USAGE.into())
 }
 
+fn bind_once(slot: &mut Option<String>, val: String) -> Result<()> {
+    if slot.is_some() {
+        return Err(usage());
+    }
+    *slot = Some(val);
+    Ok(())
+}
+
 fn json_cmd<T: Serialize>(
     fmt: OutputFormat,
     path: &'static str,
@@ -127,10 +135,11 @@ pub(super) fn parse_args(
         let has = |bit: u16| allow & bit != 0;
         match f {
             "--json" => json = true,
-            "--id" if has(F_ID) => id = Some(c.next_string("--id requires a policy id")?),
-            "--bucket" if has(F_BUCKET) => {
-                bucket = Some(c.next_string("--bucket requires a bucket name")?)
-            }
+            "--id" if has(F_ID) => bind_once(&mut id, c.next_string("--id requires a policy id")?)?,
+            "--bucket" if has(F_BUCKET) => bind_once(
+                &mut bucket,
+                c.next_string("--bucket requires a bucket name")?,
+            )?,
             "--table" if has(F_POLICY) => {
                 table = Some(c.next_string("--table requires a table name")?)
             }
@@ -157,10 +166,8 @@ pub(super) fn parse_args(
             "--include-suffix" if has(F_FILTERS) => {
                 sfxs.push(c.next_string("--include-suffix requires a suffix")?)
             }
-            s if !s.starts_with('-') && has(F_ID) && id.is_none() => id = Some(s.to_owned()),
-            s if !s.starts_with('-') && has(F_POS_BUCKET) && bucket.is_none() => {
-                bucket = Some(s.to_owned())
-            }
+            s if !s.starts_with('-') && has(F_ID) => bind_once(&mut id, s.to_owned())?,
+            s if !s.starts_with('-') && has(F_POS_BUCKET) => bind_once(&mut bucket, s.to_owned())?,
             _ => return Err(usage()),
         }
     }
