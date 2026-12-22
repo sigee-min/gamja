@@ -1008,6 +1008,7 @@ GET /console/api/user/catalog | 200 | - | {}",
     // Conflicting explicit `main` vs named branch selectors must fail closed (400) before dispatch.
     use super::common::{cluster_ca_pem, cluster_leaf, edge_client};
     use contracts::{branch::*, branch_rpc::*, controller::PeerRole, table::*};
+    use contracts_test_support::{MemCatalog, StaticAgentTelemetry};
     type BrStats = Arc<StdMutex<([usize; 3], Option<(Option<String>, Option<u64>)>)>>;
     struct Br(Arc<MemTable>, Arc<MemTable>, BranchOwner, BrStats);
     macro_rules! br_impl {
@@ -1026,17 +1027,25 @@ GET /console/api/user/catalog | 200 | - | {}",
     }
     impl transport::BranchRpcHandler for Br {
         fn handle_branch(&self, r: BranchRpcReq) -> Result<BranchRpcResp> {
-            match r {
-                BranchRpcReq::GetBranch(b) => {
-                    self.3.lock().unwrap().0[1] += 1;
-                    Ok(BranchRpcResp::Branch(Some(serde_json::from_value(json!({"branch_id":b,"scope":{"kind":"table","target":"orders"},"base_generation":1,"base_timestamp_ms":1,"created_at_ms":1,"overlay_key_count":0,"status":"active","owner":self.2})).unwrap())))
-                }
-                BranchRpcReq::ResolveAsOf(_) => {
-                    self.3.lock().unwrap().0[2] += 1;
-                    Ok(BranchRpcResp::ResolvedGen(1))
-                }
-                _ => Err(Error::NotFound),
+            let mut s = self.3.lock().unwrap();
+            let mk = |id: &str, scope: BranchScope, owner: Option<&BranchOwner>| {
+                serde_json::from_value(json!({"branch_id":id,"scope":scope,"base_generation":1,"base_timestamp_ms":1,"created_at_ms":1,"overlay_key_count":0,"status":"active","owner":owner})).unwrap()
+            };
+            s.0[1 + usize::from(matches!(r, BranchRpcReq::ResolveAsOf(_)))] += 1;
+            if matches!(&r, BranchRpcReq::DiffBranches(d) if d.cursor.as_deref() == Some("bad-reply"))
+            {
+                return Ok(BranchRpcResp::Unit);
             }
+            Ok(match r {
+                BranchRpcReq::ListBranches { scope } => BranchRpcResp::Branches(vec![mk("feat-1", scope.unwrap_or(BranchScope::Bucket("b1".into())), Some(&self.2))]),
+                BranchRpcReq::GetBranch(b) => BranchRpcResp::Branch((b.as_str() != "absent").then(|| mk(b.as_str(), BranchScope::Table("orders".into()), Some(&self.2)))),
+                BranchRpcReq::CreateBranch(c) => BranchRpcResp::CreatedBranch(mk(c.branch_id.as_str(), c.scope, c.owner.as_ref())),
+                BranchRpcReq::DiffBranches(_) => BranchRpcResp::Diff(DiffPage { entries: vec![], next_cursor: Some("nc".into()) }),
+                BranchRpcReq::MergeBranch(m) => BranchRpcResp::Merge(serde_json::from_value(json!({"merge_id":m.merge_id.unwrap_or_else(|| "mid".into()),"source_branch":m.source_branch,"target_branch":m.target_branch,"strategy":m.strategy,"applied":1,"skipped":0,"conflicts":[],"committed_generation":2,"merged_at_ms":1})).unwrap()),
+                BranchRpcReq::DeleteBranch(_) => BranchRpcResp::Unit,
+                BranchRpcReq::ResolveAsOf(_) => BranchRpcResp::ResolvedGen(1),
+                _ => return Err(Error::NotFound),
+            })
         }
         fn handle_table_branch(&self, r: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
             Ok(
@@ -1062,14 +1071,24 @@ GET /console/api/user/catalog | 200 | - | {}",
     let (cc, ck) = cluster_leaf(PeerRole::Console, "c");
     transport::bootstrap::write_pki_files_atomic(dir.path(), &ca, &cc, &ck)?;
     let owner = BranchOwner::parse(format!("v1 {} root sub br-user", idp.issuer))?;
-    let br = Arc::new(Br(main_t.clone(), stage_t.clone(), owner, calls.clone()));
+    let br = Arc::new(Br(
+        main_t.clone(),
+        stage_t.clone(),
+        owner.clone(),
+        calls.clone(),
+    ));
     let mut sc = transport::ServerConfig::mtls("127.0.0.1:0".parse().unwrap());
     (sc.allow_console_admin, sc.max_connections) = (true, 64);
     let ts = transport::TableServices::new(br.clone()).with_scan(br.clone());
     let ts = ts
         .with_directory(main_t.clone())
         .with_platform_ensure(main_t);
-    let svcs = transport::MultiplexServices::default().with_table(ts);
+    let cat = transport::CatalogServices::new(Arc::new(MemCatalog::new(vec![])));
+    let tel = Arc::new(StaticAgentTelemetry::new("a", "127.0.0.1:0"));
+    let svcs = transport::MultiplexServices::default()
+        .with_table(ts)
+        .with_catalog(cat)
+        .with_agent_admin(tel);
     let svcs = svcs.with_extension(&transport::BranchRpcExtension::new(br.clone()))?;
     let ag = transport::start_multiplex_tls(sc, svcs, &ac, &ak, &ca)?;
     let mut cfg = gamja_console::ConsoleConfig::default();
@@ -1079,19 +1098,25 @@ GET /console/api/user/catalog | 200 | - | {}",
     (boot.node_id, boot.agent_addr) = (Some("c".into()), Some(ag.address().to_string()));
     boot.tls_dir = Some(dir.path().to_path_buf());
     cfg.base.bootstrap = Some(boot);
+    let (mut acfg, trust) = (cfg.clone(), oidc_trust(&idp.issuer, "operators"));
+    (acfg.base.bind, acfg.base.metrics_bind) = ("127.0.0.1:0".parse().unwrap(), None);
     let unode = gamja_console::ConsoleUserNode::start(cfg).await?;
+    let anode = gamja_console::ConsoleAdminNode::start(acfg).await?;
     let auth = unode.authority().unwrap().clone();
+    let aauth = anode.authority().unwrap().clone();
     let oidc = Some(idp.oidc_config_for("console"));
     let ext = auth::ExternalAuthState {
         oidc,
         ..Default::default()
     };
-    auth.reload_external_auth(ext).await?;
-    let pol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["tables-console:*","dynamodb:*"],"Resource":"*"},{"Effect":"Deny","Action":"tables-console:Write","Resource":"arn:gamja:table:us-east-1:root:table/ro"},{"Effect":"Allow","Action":"branch:GetBranch","Resource":"arn:gamja:branch::root:stack/stage"}]}"#;
-    let trust = oidc_trust(&idp.issuer, "operators");
+    auth.reload_external_auth(ext.clone()).await?;
+    aauth.reload_external_auth(ext).await?;
+    let pol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["tables-console:*","dynamodb:*"],"Resource":"*"},{"Effect":"Deny","Action":"tables-console:Write","Resource":"arn:gamja:table:us-east-1:root:table/ro"},{"Effect":"Allow","Action":"branch:GetBranch","Resource":["arn:gamja:branch::root:stack/stage","arn:gamja:branch::root:stack/absent"]}]}"#;
+    let apol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"branch:*","Resource":"*"}]}"#;
     seed_role(&auth, "root", "br", &trust, pol, false);
-    let (sess, cli) = (idp.login(&auth).await?, edge_client());
-    for row in "POST|orders/items/query|x-gamja-branch=main|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"stage\"}|400|-|0,0,0,-,-\nPOST|orders/items/query|x-gamja-branch=stage|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"main\"}|400|-|0,1,0,-,-\nPOST|orders/items/put|x-gamja-branch=main|{\"item\":{\"pk\":{\"S\":\"k\"},\"v\":{\"S\":\"x\"}},\"branch_name\":\"stage\"}|400|-|0,0,0,-,-\nPOST|orders/items/put|x-gamja-branch=stage|{\"item\":{\"pk\":{\"S\":\"k\"},\"v\":{\"S\":\"x\"}},\"branch_name\":\"main\"}|400|-|0,1,0,-,-\nPOST|orders/items/update|x-gamja-branch=main|{\"key\":{\"pk\":{\"S\":\"k\"}},\"set\":{\"v\":{\"S\":\"x\"}},\"remove\":[],\"branch_name\":\"stage\"}|400|-|0,0,0,-,-\nPOST|orders/items/update|x-gamja-branch=stage|{\"key\":{\"pk\":{\"S\":\"k\"}},\"set\":{\"v\":{\"S\":\"x\"}},\"remove\":[],\"branch_name\":\"main\"}|400|-|0,1,0,-,-\nPOST|orders/items/delete|x-gamja-branch=main|{\"key\":{\"pk\":{\"S\":\"k\"}},\"branch_name\":\"stage\"}|400|-|0,0,0,-,-\nPOST|orders/items/delete|x-gamja-branch=stage|{\"key\":{\"pk\":{\"S\":\"k\"}},\"branch_name\":\"main\"}|400|-|0,1,0,-,-\nPOST|orders/items/query|x-gamja-branch=main|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"main\"}|200|main-v|1,0,0,-,-\nPOST|orders/items/query|x-gamja-branch= main |{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"   \"}|200|main-v|1,0,0,-,-\nPOST|orders/items/query|x-gamja-branch=stage|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"stage\"}|200|stage-v|1,1,0,stage,-\nPOST|orders/items/query|-|{\"mode\":\"get\",\"pk\":\"k\"}|200|main-v|1,0,0,-,-\nPOST|orders/items/query|x-gamja-branch=main|{\"mode\":\"get\",\"pk\":\"k\"}|200|main-v|1,0,0,-,-\nPOST|orders/items/query|x-gamja-branch=stage|{\"mode\":\"get\",\"pk\":\"k\"}|200|stage-v|1,1,0,stage,-\nPOST|orders/items/query|-|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"main\"}|200|main-v|1,0,0,-,-\nPOST|orders/items/query|-|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"stage\"}|200|stage-v|1,1,0,stage,-\nPOST|orders/items/query|x-gamja-branch=stage|{\"mode\":\"scan\"}|200|stage-v|1,1,0,stage,-\nPOST|orders/items/query|x-gamja-branch=stage|{\"mode\":\"query\",\"pk\":\"k\"}|200|stage-v|1,1,0,stage,-\nPOST|orders/items/query|x-gamja-as-of=123|{\"mode\":\"get\",\"pk\":\"k\"}|200|main-v|1,0,1,-,123\nPOST|orders/items/query|x-gamja-as-of=123|{\"mode\":\"get\",\"pk\":\"k\",\"as_of_ms\":123}|200|main-v|1,0,1,-,123\nPOST|orders/items/query|x-gamja-as-of=123|{\"mode\":\"get\",\"pk\":\"k\",\"as_of_ms\":456}|400|-|0,0,0,-,-\nPOST|orders/items/put|x-gamja-branch=stage|{\"item\":{\"pk\":{\"S\":\"w\"},\"v\":{\"S\":\"p\"}}}|200|-|1,1,0,stage,-\nPOST|orders/items/update|x-gamja-branch=stage|{\"key\":{\"pk\":{\"S\":\"w\"}},\"set\":{\"v\":{\"S\":\"u\"}},\"remove\":[]}|200|-|1,1,0,stage,-\nPOST|orders/items/delete|x-gamja-branch=stage|{\"key\":{\"pk\":{\"S\":\"w\"}}}|200|-|1,1,0,stage,-\nPOST|orders/items/put|-|{\"item\":{\"pk\":{\"S\":\"w\"},\"v\":{\"S\":\"x\"}},\"as_of_ms\":123}|400|-|0,0,0,-,-\nPOST|orders/items/update|-|{\"key\":{\"pk\":{\"S\":\"w\"}},\"set\":{\"v\":{\"S\":\"x\"}},\"remove\":[],\"as_of_ms\":123}|400|-|0,0,0,-,-\nPOST|orders/items/delete|-|{\"key\":{\"pk\":{\"S\":\"w\"}},\"as_of_ms\":123}|400|-|0,0,0,-,-\nPOST|ro/items/put|-|{\"item\":{\"pk\":{\"S\":\"w\"},\"v\":{\"S\":\"x\"}}}|403|-|0,0,0,-,-\nPOST|orders/items/query|x-gamja-branch=other|{\"mode\":\"get\",\"pk\":\"k\"}|403|-|-\nPOST|orders/items/put|x-gamja-branch=main,x-gamja-as-of=123|{\"item\":{\"pk\":{\"S\":\"k\"},\"v\":{\"S\":\"x\"}}}|400|-|0,0,0,-,-\nPOST|orders/items/query|x-gamja-branch=main,x-gamja-branch=main|{\"mode\":\"get\",\"pk\":\"k\"}|400|-|0,0,0,-,-\nGET||x-gamja-branch=main|-|200|-|0,0,0,-,-".lines() {
+    let sess = idp.login(&auth).await?;
+    let cli = edge_client();
+    for row in "POST|orders/items/query|x-gamja-branch=main|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"stage\"}|400|-|0,0,0,-,-\nPOST|orders/items/query|x-gamja-branch=stage|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"main\"}|400|-|0,1,0,-,-\nPOST|orders/items/put|x-gamja-branch=main|{\"item\":{\"pk\":{\"S\":\"k\"},\"v\":{\"S\":\"x\"}},\"branch_name\":\"stage\"}|400|-|0,0,0,-,-\nPOST|orders/items/put|x-gamja-branch=stage|{\"item\":{\"pk\":{\"S\":\"k\"},\"v\":{\"S\":\"x\"}},\"branch_name\":\"main\"}|400|-|0,1,0,-,-\nPOST|orders/items/update|x-gamja-branch=main|{\"key\":{\"pk\":{\"S\":\"k\"}},\"set\":{\"v\":{\"S\":\"x\"}},\"remove\":[],\"branch_name\":\"stage\"}|400|-|0,0,0,-,-\nPOST|orders/items/update|x-gamja-branch=stage|{\"key\":{\"pk\":{\"S\":\"k\"}},\"set\":{\"v\":{\"S\":\"x\"}},\"remove\":[],\"branch_name\":\"main\"}|400|-|0,1,0,-,-\nPOST|orders/items/delete|x-gamja-branch=main|{\"key\":{\"pk\":{\"S\":\"k\"}},\"branch_name\":\"stage\"}|400|-|0,0,0,-,-\nPOST|orders/items/delete|x-gamja-branch=stage|{\"key\":{\"pk\":{\"S\":\"k\"}},\"branch_name\":\"main\"}|400|-|0,1,0,-,-\nPOST|orders/items/query|x-gamja-branch=main|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"main\"}|200|main-v|1,0,0,-,-\nPOST|orders/items/query|x-gamja-branch= main |{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"   \"}|200|main-v|1,0,0,-,-\nPOST|orders/items/query|x-gamja-branch=stage|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"stage\"}|200|stage-v|1,1,0,stage,-\nPOST|orders/items/query|-|{\"mode\":\"get\",\"pk\":\"k\"}|200|main-v|1,0,0,-,-\nPOST|orders/items/query|x-gamja-branch=main|{\"mode\":\"get\",\"pk\":\"k\"}|200|main-v|1,0,0,-,-\nPOST|orders/items/query|x-gamja-branch=stage|{\"mode\":\"get\",\"pk\":\"k\"}|200|stage-v|1,1,0,stage,-\nPOST|orders/items/query|-|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"main\"}|200|main-v|1,0,0,-,-\nPOST|orders/items/query|-|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"stage\"}|200|stage-v|1,1,0,stage,-\nPOST|orders/items/query|x-gamja-branch=stage|{\"mode\":\"scan\"}|200|stage-v|1,1,0,stage,-\nPOST|orders/items/query|x-gamja-branch=stage|{\"mode\":\"query\",\"pk\":\"k\"}|200|stage-v|1,1,0,stage,-\nPOST|orders/items/query|x-gamja-as-of=123|{\"mode\":\"get\",\"pk\":\"k\"}|200|main-v|1,0,1,-,123\nPOST|orders/items/query|x-gamja-as-of=123|{\"mode\":\"get\",\"pk\":\"k\",\"as_of_ms\":123}|200|main-v|1,0,1,-,123\nPOST|orders/items/query|x-gamja-as-of=123|{\"mode\":\"get\",\"pk\":\"k\",\"as_of_ms\":456}|400|-|0,0,0,-,-\nPOST|orders/items/put|x-gamja-branch=stage|{\"item\":{\"pk\":{\"S\":\"w\"},\"v\":{\"S\":\"p\"}}}|200|-|1,1,0,stage,-\nPOST|orders/items/update|x-gamja-branch=stage|{\"key\":{\"pk\":{\"S\":\"w\"}},\"set\":{\"v\":{\"S\":\"u\"}},\"remove\":[]}|200|-|1,1,0,stage,-\nPOST|orders/items/delete|x-gamja-branch=stage|{\"key\":{\"pk\":{\"S\":\"w\"}}}|200|-|1,1,0,stage,-\nPOST|orders/items/put|-|{\"item\":{\"pk\":{\"S\":\"w\"},\"v\":{\"S\":\"x\"}},\"as_of_ms\":123}|400|-|0,0,0,-,-\nPOST|orders/items/update|-|{\"key\":{\"pk\":{\"S\":\"w\"}},\"set\":{\"v\":{\"S\":\"x\"}},\"remove\":[],\"as_of_ms\":123}|400|-|0,0,0,-,-\nPOST|orders/items/delete|-|{\"key\":{\"pk\":{\"S\":\"w\"}},\"as_of_ms\":123}|400|-|0,0,0,-,-\nPOST|ro/items/put|-|{\"item\":{\"pk\":{\"S\":\"w\"},\"v\":{\"S\":\"x\"}}}|403|-|0,0,0,-,-\nPOST|orders/items/query|x-gamja-branch=other|{\"mode\":\"get\",\"pk\":\"k\"}|403|-|-\nPOST|orders/items/query|x-gamja-branch=absent|{\"mode\":\"get\",\"pk\":\"k\"}|404|-|0,1,0,-,-\nPOST|orders/items/put|x-gamja-branch=main,x-gamja-as-of=123|{\"item\":{\"pk\":{\"S\":\"k\"},\"v\":{\"S\":\"x\"}}}|400|-|0,0,0,-,-\nPOST|orders/items/query|x-gamja-branch=main,x-gamja-branch=main|{\"mode\":\"get\",\"pk\":\"k\"}|400|-|0,0,0,-,-\nGET||x-gamja-branch=main|-|200|-|0,0,0,-,-".lines() {
         let f: Vec<_> = row.split('|').collect();
         let url = format!("https://{}/console/api/user/tables{}{}", unode.http_addr(), if f[1].is_empty() { "" } else { "/" }, f[1]);
         let mut r = HttpRequest::new(f[0].parse().unwrap(), url).header("cookie", &format!("gamja_session={}", sess.cookie)).unwrap().header("origin", ORIGIN).unwrap().header("x-csrf-token", &sess.csrf_token).unwrap();
@@ -1112,6 +1137,19 @@ GET /console/api/user/catalog | 200 | - | {}",
     }
     let get_w: GetItemReq = serde_json::from_str(r#"{"table_id":7,"key":{"pk":{"String":"w"},"sk":null},"consistent_read":false,"projection_expr":null,"expr_attr_names":{}}"#).unwrap();
     assert!(br.0.get_item(&get_w)?.item.is_none() && stage_t.get_item(&get_w)?.item.is_none());
+    seed_role(&aauth, "root", "adm", &trust, apol, true);
+    let asess = idp.login(&aauth).await?;
+    for row in "GET||-|200|1|/branches/0/branch_id=\"feat-1\"\nGET|?kind=bucket&target=%20b1%20|-|200|1|/branches/0/scope/target=\"b1\"\nGET|?kind=bad&target=b1|-|400|0|-\nPOST||{\"branch_id\":\"feat-2\",\"scope\":{\"kind\":\"bucket\",\"target\":\"b2\"},\"owner\":\"v1 https://evil root sub x\"}|200|1|/owner=@OWNER\nPOST||{\"branch_id\":\"main\",\"scope\":{\"kind\":\"bucket\",\"target\":\"b2\"}}|400|0|-\nGET|/diff?source=feat-1&cursor=c1&limit=2|-|200|1|/target_branch=\"main\"\nGET|/diff?source=feat-1&limit=0|-|400|0|-\nGET|/diff|-|400|0|-\nPOST|/diff|{\"source_branch\":\"feat-1\",\"target_branch\":\"main\",\"cursor\":\"c1\",\"limit\":2}|200|1|/next_cursor=\"nc\"\nPOST|/diff|{\"source_branch\":\"feat-1\",\"target_branch\":\"main\",\"cursor\":\"bad-reply\"}|503|1|-\nPOST|/merge|{\"source_branch\":\"feat-1\",\"target_branch\":\"main\",\"merge_id\":\"m1\"}|200|1|/merge_id=\"m1\"\nPOST|/merge|{\"source_branch\":\"feat-1\",\"target_branch\":\"feat-2\"}|400|0|-\nPOST|/delete|{\"branch_id\":\"feat-1\"}|200|1|/branch_id=\"feat-1\"\nPOST|/delete|{\"branch_id\":\"main\"}|400|0|-\nGET|/resolve-as-of?ts_ms=9|-|200|1|/generation=1\nPOST|/resolve-as-of|{}|200|1|/generation=1".lines() {
+        let f: Vec<_> = row.split('|').collect();
+        let r = HttpRequest::new(f[0].parse().unwrap(), format!("https://{}/console/api/admin/branches{}", anode.http_addr(), f[1])).header("cookie", &format!("gamja_session={}", asess.cookie)).unwrap().header("origin", ORIGIN).unwrap().header("x-csrf-token", &asess.csrf_token).unwrap();
+        let before = calls.lock().unwrap().0;
+        let resp = cli.send(if f[2] == "-" { r } else { r.header("content-type", "application/json").unwrap().body(f[2]) }).await.unwrap();
+        let (st, txt) = (resp.status.as_u16(), resp.text().unwrap().to_owned());
+        let after = calls.lock().unwrap().0;
+        assert_eq!((st, after[1] + after[2] - before[1] - before[2]), (f[3].parse().unwrap(), f[4].parse().unwrap()), "{row}: {txt}");
+        if let Some((ptr, v)) = f[5].split_once('=') { assert_eq!(serde_json::from_str::<Value>(&txt).unwrap().pointer(ptr), Some(&if v == "@OWNER" { json!(owner) } else { serde_json::from_str(v).unwrap() }), "{row}: {txt}"); }
+    }
+    anode.shutdown().await?;
     unode.shutdown().await?;
     ag.shutdown()?;
     idp.shutdown().await;

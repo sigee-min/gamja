@@ -7,8 +7,9 @@ use super::{
     codec::{parse_json, parse_query, to_val},
 };
 use crate::branch_ops::parse_scope_query;
-use contracts::branch::{
-    BranchOwner, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq,
+use contracts::{
+    branch::{BranchOwner, CreateBranchReq},
+    branch_rpc::{BranchRpcReq, BranchRpcResp},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,55 +32,41 @@ impl AdminRouterState {
         body: &[u8],
         owner: BranchOwner,
     ) -> model::Result<serde_json::Value> {
-        use BranchAction::*;
-        let branches = &self.catalogs.branches;
-        match action {
-            List => {
-                let params = parse_query(query)?;
-                let scope = parse_scope_query(&params)?;
-                let list = branches.list_branches(scope.as_ref())?;
-                Ok(serde_json::json!({ "branches": list }))
-            }
+        use {BranchAction::*, BranchRpcReq as Q, BranchRpcResp as R};
+        let req = match action {
+            List => Q::ListBranches {
+                scope: parse_scope_query(&parse_query(query)?)?,
+            },
             Create => {
                 let mut req: CreateBranchReq = parse_json(body)?;
                 req.owner = Some(owner);
-                to_val(branches.create_branch(&req)?)
+                Q::CreateBranch(req)
             }
-            DiffGet | DiffPost => {
-                let req = if action == DiffGet {
-                    parse_diff_from_query(&parse_query(query)?)?
-                } else {
-                    parse_json::<DiffBranchReq>(body)?
-                };
-                let page = branches.diff_branches(&req)?;
-                Ok(serde_json::json!({
-                    "source_branch": req.source_branch,
-                    "target_branch": req.target_branch,
-                    "entries": page.entries,
-                    "next_cursor": page.next_cursor,
-                }))
+            DiffGet => Q::DiffBranches(parse_diff_from_query(&parse_query(query)?)?),
+            DiffPost => Q::DiffBranches(parse_json(body)?),
+            Merge => Q::MergeBranch(parse_json(body)?),
+            Delete => Q::DeleteBranch(parse_json(body)?),
+            ResolveAsOfGet => Q::ResolveAsOf(parse_as_of_from_query(&parse_query(query)?)?),
+            ResolveAsOfPost => Q::ResolveAsOf(parse_as_of_from_body(body)?),
+        };
+        let resp = self.catalogs.branches.call(&req)?;
+        match (req, resp) {
+            (Q::ListBranches { .. }, R::Branches(branches)) => {
+                Ok(serde_json::json!({ "branches": branches }))
             }
-            Merge => {
-                let req: MergeBranchReq = parse_json(body)?;
-                to_val(branches.merge_branch(&req)?)
+            (Q::CreateBranch(_), R::CreatedBranch(branch)) => to_val(branch),
+            (Q::DiffBranches(r), R::Diff(p)) => Ok(serde_json::json!({
+                "source_branch": r.source_branch, "target_branch": r.target_branch,
+                "entries": p.entries, "next_cursor": p.next_cursor,
+            })),
+            (Q::MergeBranch(_), R::Merge(report)) => to_val(report),
+            (Q::DeleteBranch(r), R::Unit) => {
+                Ok(serde_json::json!({ "deleted": true, "branch_id": r.branch_id }))
             }
-            Delete => {
-                let req: DeleteBranchReq = parse_json(body)?;
-                branches.delete_branch(&req)?;
-                Ok(serde_json::json!({
-                    "deleted": true,
-                    "branch_id": req.branch_id,
-                }))
-            }
-            ResolveAsOfGet | ResolveAsOfPost => {
-                let pt = if action == ResolveAsOfGet {
-                    parse_as_of_from_query(&parse_query(query)?)?
-                } else {
-                    parse_as_of_from_body(body)?
-                };
-                let generation = branches.resolve_as_of(pt)?;
+            (Q::ResolveAsOf(_), R::ResolvedGen(generation)) => {
                 Ok(serde_json::json!({ "generation": generation }))
             }
+            _ => Err(transport::unexpected_rpc_reply("matching BranchRpcResp")),
         }
     }
 }
