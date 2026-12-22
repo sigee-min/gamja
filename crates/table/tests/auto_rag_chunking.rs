@@ -861,6 +861,86 @@ fn deterministic_index_and_retrieval() {
     let got = serde_json::to_value(&nr.items[0]).unwrap();
     let exp = serde_json::json!({"m":{"M":{"a":{"S":"v"}}},"l":{"L":[{"M":{"x":{"N":"3"}}}]}});
     assert_eq!(got, exp);
+    let mut hp = pol.clone();
+    (hp.policy_id, hp.target_table) = ("d1536".into(), "rag.d1536".into());
+    hp.provider_dims = Some(1536);
+    ensure_rag_table(&eng, TableId(14), &hp, "root").unwrap();
+    let e15 = DeterministicV1::from_spec(EmbeddingProviderSpec::deterministic("det", 1536, 42));
+    let (e15, mut hd) = (e15.unwrap(), vc(&[0, 1, 0]));
+    hd[2].push(b'\n');
+    let ho = run(
+        &AutoRagIndexer::new(&eng, Some(&e15), cdc),
+        &hp,
+        "h",
+        true,
+        &hd,
+        None,
+    )
+    .unwrap();
+    let (h0, h2) = (
+        get_t(14, &pk("h"), 0).unwrap(),
+        get_t(14, &pk("h"), 2).unwrap(),
+    );
+    assert!(ho.indexed_chunks == 3 && h0["emb"] == h2["emb"] && h0["body"] == h2["body"]);
+    assert!(
+        h0["chunk_hash"] == h2["chunk_hash"] && h0["source_chunk_hash"] != h2["source_chunk_hash"]
+    );
+    let hr = run(&no_e, &hp, "h", true, &hd, Some(&ho.record)).unwrap();
+    put(
+        14,
+        serde_json::to_value(wi(h2.clone(), "body", S("drift".into()))).unwrap(),
+    );
+    let hm = run(&no_e, &hp, "h", true, &hd, Some(&ho.record)).unwrap();
+    assert!((hr.indexed_chunks, hr.skipped_unchanged_chunks) == (0, 3));
+    assert!(
+        (hm.indexed_chunks, hm.skipped_unchanged_chunks) == (1, 3)
+            && get_t(14, &pk("h"), 2) == Some(h2)
+    );
+    let mut ap2 = pol.clone();
+    (ap2.policy_id, ap2.target_table, ap2.sparse_bm25) = ("dp".into(), "rag.dp".into(), false);
+    let ao = run(&ix, &ap2, "da", true, &vc(&[0, 0, 1]), None).unwrap();
+    let (apk2, ar0) = (pk("da"), get_t(10, &pk("da"), 0).unwrap());
+    for i in [0, 1] {
+        let k = serde_json::json!({"table_id":10,"key":{"pk":{"String":apk2},"sk":{"String":chunk_sort_key(i)}},"condition":null,"return_values":"None"});
+        eng.delete_item_branch(&serde_json::from_value(k).unwrap(), None)
+            .unwrap();
+    }
+    let _ = (take_q(), bl());
+    let ar = run(&ix, &ap2, "da", true, &vc(&[0, 0, 1]), Some(&ao.record)).unwrap();
+    assert!(
+        (ar.indexed_chunks, ar.skipped_unchanged_chunks) == (2, 0) && take_q() == [tx(0), tx(1)]
+    );
+    assert!(
+        get_t(10, &apk2, 0) == Some(ar0.clone())
+            && get_t(10, &apk2, 1).unwrap()["body"] == ar0["body"]
+    );
+    let cu: Vec<_> = (0..256)
+        .map(|i| [format!("{i:05} ").as_bytes(), &[b'x'; 57], b"\n"].concat())
+        .collect();
+    let cr = vec![u[0].clone(); 256];
+    for (k, ch, ne, nb) in [("r256", &cr, 1, vec![1]), ("u256", &cu, 256, vec![2; 128])] {
+        let _ = (take_q(), bl(), ce.1.swap(0, Ordering::SeqCst));
+        let o = run(&ix, &pol, k, true, ch, None).unwrap();
+        assert!((o.indexed_chunks, ce.1.swap(0, Ordering::SeqCst), bl()) == (256, ne, nb));
+        let rp = run(&no_e, &pol, k, true, ch, Some(&o.record)).unwrap();
+        let lr = get(&pk(k), 255).unwrap();
+        put(
+            7,
+            serde_json::to_value(wi(lr.clone(), "body", S("drift".into()))).unwrap(),
+        );
+        let _ = (take_q(), bl(), ce.1.swap(0, Ordering::SeqCst));
+        let lm = run(&ix, &pol, k, true, ch, Some(&o.record)).unwrap();
+        let (sk, ec) = if k == "r256" { (256, 0) } else { (255, 1) };
+        assert!((rp.indexed_chunks, rp.skipped_unchanged_chunks) == (0, 256));
+        assert!(
+            (
+                lm.indexed_chunks,
+                lm.skipped_unchanged_chunks,
+                ce.1.swap(0, Ordering::SeqCst)
+            ) == (1, sk, ec)
+                && get(&pk(k), 255) == Some(lr)
+        );
+    }
 }
 
 #[test]

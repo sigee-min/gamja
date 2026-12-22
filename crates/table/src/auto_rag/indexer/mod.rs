@@ -14,7 +14,6 @@ use contracts::{
     table::{MAX_PARTITION_KEY_BYTES, TableId, TableName, TablePort, TableSchema},
 };
 use model::{Error, Result, cdc::FastCdcParams};
-use std::rc::Rc;
 
 pub use crate::auto_rag::schema::{default_rag_table_schema, ensure_rag_table};
 
@@ -141,10 +140,8 @@ pub struct IndexedObjectOutcome {
 }
 
 pub(super) struct PlannedChunk<'a> {
-    pub(super) text: Rc<String>,
-    pub(super) chunk_hash: Rc<String>,
+    pub(super) body_id: usize,
     pub(super) source_chunk_hash: &'a str,
-    pub(super) cached_emb: Option<Rc<Vec<f32>>>,
 }
 
 /// Incremental 2-mode Auto-RAG indexer writing chunk items into an [`AutoRagTableTarget`].
