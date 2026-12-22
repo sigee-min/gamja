@@ -469,12 +469,14 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
     // Phase 0: detach the validated old dependency closure, including eligible retiring
     // identities. The plan already declares each kept detached current resource as Replace,
     // and each removed one as Delete.
-    let detached: BTreeSet<_> = detach
+    let mut detached: Vec<_> = detach
         .iter()
         .flatten()
         .filter(|task| task.prune.is_some())
-        .map(|task| task.addr.clone())
+        .filter_map(|task| graph.nodes().get_key_value(&task.addr).map(|(k, _)| k))
         .collect();
+    detached.sort_unstable();
+    detached.dedup();
     for wave in detach {
         let failed = run_wave(
             wave,
@@ -538,7 +540,7 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
                         changes: std::sync::Arc::unwrap_or_clone(fields),
                     },
                     bindings,
-                    detached: detached.contains(addr),
+                    detached: detached.binary_search(&addr).is_ok(),
                 },
             ));
         }
