@@ -5,7 +5,7 @@ use crate::{
     ArgCursor,
     command_spec::{CliCommandSpec, CommandCategory, CommandHandler},
     http_client::{HttpResponse, http_post_json, http_request},
-    output::{OutputFormat, print_output},
+    output::{OutputFormat, print_value},
     text,
 };
 use model::{Error, Result, encoding::uri_encode};
@@ -214,5 +214,5 @@ fn render_api_response(resp: HttpResponse, format: OutputFormat) -> Result<()> {
             ))),
         };
     }
-    print_output(format, &parsed)
+    print_value(format, &parsed)
 }
