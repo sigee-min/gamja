@@ -106,10 +106,10 @@ impl AutoRagIndexer<'_> {
         fold_owned_items(
             self.target,
             schema,
-            &pk,
             req.policy,
             req.bucket,
             req.object_key,
+            None,
             |mut item| {
                 if let Some(mut fp) = fast_path.take() {
                     if fp.observe(&mut item, &attrs, &pk, &planned) {

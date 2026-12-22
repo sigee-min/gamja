@@ -83,19 +83,30 @@ fn paths_by_segment<P: Borrow<AttrPath>>(
 }
 
 fn project_map<P: Borrow<AttrPath>>(mut map: Cow<'_, Item>, paths: &[P], depth: usize) -> Item {
-    paths_by_segment(paths, depth)
-        .filter_map(|(segment, group)| {
-            let PathSegment::Attr(name) = segment else {
-                return None;
-            };
-            let source = match &mut map {
-                Cow::Borrowed(item) => Cow::Borrowed(item.get(name)?),
-                Cow::Owned(item) => Cow::Owned(item.remove(name)?),
-            };
-            let value = project_value(source, group, depth + 1)?;
-            Some((name.clone(), value))
-        })
-        .collect()
+    let mut out = Item::new();
+    for (segment, group) in paths_by_segment(paths, depth) {
+        let PathSegment::Attr(name) = segment else {
+            continue;
+        };
+        let (key, source) = match &mut map {
+            Cow::Borrowed(item) => {
+                let Some(value) = item.get(name) else {
+                    continue;
+                };
+                (None, Cow::Borrowed(value))
+            }
+            Cow::Owned(item) => {
+                let Some((key, value)) = item.remove_entry(name) else {
+                    continue;
+                };
+                (Some(key), Cow::Owned(value))
+            }
+        };
+        if let Some(value) = project_value(source, group, depth + 1) {
+            out.insert(key.unwrap_or_else(|| name.clone()), value);
+        }
+    }
+    out
 }
 
 fn project_value<P: Borrow<AttrPath>>(
