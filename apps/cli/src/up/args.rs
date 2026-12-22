@@ -44,124 +44,118 @@ pub struct StatusArgs {
     pub project: Option<String>,
 }
 
-pub(crate) fn parse_up_args(args: &[OsString]) -> Result<Option<UpArgs>> {
-    let mut profile = None;
-    let mut state_dir = None;
-    let mut with = Vec::new();
-    let mut compose_dir = None;
-    let mut project = None;
-    let mut timeout_secs = DEFAULT_WAIT_TIMEOUT_SECS;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    Up,
+    Down,
+    Status,
+}
 
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
+struct LocalArgs {
+    up: UpArgs,
+    volumes: bool,
+    purge: bool,
+}
+
+fn parse_local(args: &[OsString], verb: Verb) -> Result<Option<LocalArgs>> {
+    let (mut volumes, mut purge) = (false, false);
+    let mut up = UpArgs {
+        profile: None,
+        state_dir: None,
+        with: Vec::new(),
+        compose_dir: None,
+        project: None,
+        timeout_secs: DEFAULT_WAIT_TIMEOUT_SECS,
+    };
+    let mut c = ArgCursor::new(args);
+    while let Some(flag) = c.next_flag()? {
         match flag {
             "--help" | "-h" => return Ok(None),
-            "--profile" => {
-                profile = Some(cursor.next_parsed(
+            "--dir" => up.state_dir = Some(c.next_path("--dir requires a state directory path")?),
+            "--compose-dir" => {
+                up.compose_dir = Some(c.next_path("--compose-dir requires a directory path")?)
+            }
+            "--project" => {
+                let name = c.next_string("--project requires a project name")?;
+                if verb == Verb::Up && name.trim().is_empty() {
+                    return Err(Error::InvalidArgument("--project must not be empty".into()));
+                }
+                up.project = Some(name);
+            }
+            "--profile" if verb != Verb::Status => {
+                up.profile = Some(c.next_parsed(
                     "--profile requires default|ha|direct|autopilot",
                     StackProfile::parse,
                 )?);
             }
-            "--dir" => {
-                state_dir = Some(cursor.next_path("--dir requires a state directory path")?);
-            }
-            "--with" => {
-                let raw = cursor.next_str("--with requires a comma-separated service list")?;
-                for item in split_csv(raw) {
-                    with.push(OptionalService::parse(&item)?);
+            "--with" if verb == Verb::Up => {
+                for item in split_csv(c.next_str("--with requires a comma-separated service list")?)
+                {
+                    up.with.push(OptionalService::parse(&item)?);
                 }
             }
-            "--compose-dir" => {
-                compose_dir = Some(cursor.next_path("--compose-dir requires a directory path")?);
-            }
-            "--project" => {
-                let name = cursor.next_string("--project requires a project name")?;
-                if name.trim().is_empty() {
-                    return Err(Error::InvalidArgument("--project must not be empty".into()));
-                }
-                project = Some(name);
-            }
-            "--timeout" => {
-                timeout_secs = cursor.next_num("--timeout requires seconds")?;
-                if timeout_secs == 0 {
+            "--timeout" if verb == Verb::Up => {
+                up.timeout_secs = c.next_num("--timeout requires seconds")?;
+                if up.timeout_secs == 0 {
                     return Err(Error::InvalidArgument(
                         "--timeout must be greater than zero".into(),
                     ));
                 }
             }
+            "--volumes" | "-v" if verb == Verb::Down => volumes = true,
+            "--purge" if verb == Verb::Down => purge = true,
             other => {
-                return Err(Error::InvalidArgument(
-                    format!("unknown flag `{other}` for `gamja up`\n{UP_USAGE}").into(),
-                ));
+                let (cmd, usage) = match verb {
+                    Verb::Up => ("up", UP_USAGE),
+                    Verb::Down => ("down", DOWN_USAGE),
+                    Verb::Status => ("status", STATUS_USAGE),
+                };
+                let msg = format!("unknown flag `{other}` for `gamja {cmd}`\n{usage}");
+                return Err(Error::InvalidArgument(msg.into()));
             }
         }
     }
-    Ok(Some(UpArgs {
-        profile,
-        state_dir,
-        with,
-        compose_dir,
-        project,
-        timeout_secs,
-    }))
+    Ok(Some(LocalArgs { up, volumes, purge }))
+}
+
+pub(crate) fn parse_up_args(args: &[OsString]) -> Result<Option<UpArgs>> {
+    Ok(parse_local(args, Verb::Up)?.map(|l| l.up))
 }
 
 pub(crate) fn parse_down_args(args: &[OsString]) -> Result<Option<DownArgs>> {
-    let mut out = DownArgs::default();
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
-        match flag {
-            "--help" | "-h" => return Ok(None),
-            "--volumes" | "-v" => out.volumes = true,
-            "--purge" => out.purge = true,
-            "--dir" => {
-                out.state_dir = Some(cursor.next_path("--dir requires a state directory path")?);
-            }
-            "--profile" => {
-                out.profile = Some(cursor.next_parsed(
-                    "--profile requires default|ha|direct|autopilot",
-                    StackProfile::parse,
-                )?);
-            }
-            "--compose-dir" => {
-                out.compose_dir =
-                    Some(cursor.next_path("--compose-dir requires a directory path")?);
-            }
-            "--project" => {
-                out.project = Some(cursor.next_string("--project requires a project name")?);
-            }
-            other => {
-                return Err(Error::InvalidArgument(
-                    format!("unknown flag `{other}` for `gamja down`\n{DOWN_USAGE}").into(),
-                ));
-            }
-        }
-    }
-    Ok(Some(out))
+    Ok(parse_local(args, Verb::Down)?.map(|l| DownArgs {
+        volumes: l.volumes,
+        purge: l.purge,
+        state_dir: l.up.state_dir,
+        profile: l.up.profile,
+        compose_dir: l.up.compose_dir,
+        project: l.up.project,
+    }))
 }
 
 pub(crate) fn parse_status_args(args: &[OsString]) -> Result<Option<StatusArgs>> {
-    let mut out = StatusArgs::default();
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
-        match flag {
-            "--help" | "-h" => return Ok(None),
-            "--dir" => {
-                out.state_dir = Some(cursor.next_path("--dir requires a state directory path")?);
-            }
-            "--compose-dir" => {
-                out.compose_dir =
-                    Some(cursor.next_path("--compose-dir requires a directory path")?);
-            }
-            "--project" => {
-                out.project = Some(cursor.next_string("--project requires a project name")?);
-            }
-            other => {
-                return Err(Error::InvalidArgument(
-                    format!("unknown flag `{other}` for `gamja status`\n{STATUS_USAGE}").into(),
-                ));
-            }
-        }
+    Ok(parse_local(args, Verb::Status)?.map(|l| StatusArgs {
+        state_dir: l.up.state_dir,
+        compose_dir: l.up.compose_dir,
+        project: l.up.project,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_args_contract() {
+        let v = |s: &str| s.split(' ').map(OsString::from).collect::<Vec<_>>();
+        let (up, dn, st) = (parse_up_args, parse_down_args, parse_status_args);
+        let e = |r: Result<()>| r.unwrap_err().to_string();
+        assert!(up(&v("--project  --help")).is_err() && st(&v("--project ")).is_ok());
+        assert!(dn(&v("--project ")).unwrap().unwrap().project.as_deref() == Some(""));
+        assert!(e(up(&v("--volumes")).map(drop)).contains(UP_USAGE));
+        assert!(e(dn(&v("--with nfs")).map(drop)).contains(DOWN_USAGE));
+        assert!(e(st(&v("-v")).map(drop)).contains(STATUS_USAGE));
+        assert!(dn(&v("--timeout 9")).is_err() && st(&v("--purge")).is_err());
+        assert!(st(&v("--profile ha")).is_err() && up(&v("--help --bogus")).unwrap().is_none());
+        assert!(up(&v("--dir --help")).unwrap().unwrap().state_dir == Some("--help".into()));
     }
-    Ok(Some(out))
 }
