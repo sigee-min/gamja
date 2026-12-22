@@ -107,6 +107,7 @@ export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProp
         <Input
           value={stsSessionName}
           onChange={(e) => setStsSessionName(e.target.value)}
+          aria-label={t('credentials.session_name_ph', undefined, locale)}
           placeholder={t('credentials.session_name_ph', undefined, locale)}
           className="font-code text-sm"
         />

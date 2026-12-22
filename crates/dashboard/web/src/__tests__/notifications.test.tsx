@@ -164,14 +164,14 @@ describe('notification dock', () => {
     return <span data-testid="dock-observer">{state}</span>;
   }
 
-  it('tracks launcher, panel, and idle footprints using the shared dock classes without inline styles', () => {
+  it('tracks panel and idle footprints using the shared dock classes without inline styles', () => {
     const { rerender } = render(
       <NotificationProvider>
-        <Reporter footprint="launcher" />
+        <Reporter footprint="none" />
       </NotificationProvider>,
     );
     expect(region()).toHaveClass(DOCK_CLASS.notifications);
-    expect(region()).toHaveAttribute('data-dock', 'launcher');
+    expect(region()).toHaveAttribute('data-dock', 'none');
     expect(region()).toHaveAttribute('data-dock-notifications', 'idle');
     expect(region()).not.toHaveAttribute('style');
 
@@ -209,7 +209,7 @@ describe('notification dock', () => {
   });
 
   it('is a safe no-op returning idle outside the provider', () => {
-    expect(() => render(<Reporter footprint="launcher" />)).not.toThrow();
+    expect(() => render(<Reporter footprint="panel" />)).not.toThrow();
     expect(screen.getByTestId('dock-observer')).toHaveTextContent('idle');
   });
 });

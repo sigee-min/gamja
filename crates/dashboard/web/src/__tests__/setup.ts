@@ -15,9 +15,10 @@ if (typeof window !== 'undefined') {
     };
   }
 
+  // A wide, light desktop screen.
   if (!window.matchMedia) {
     window.matchMedia = vi.fn().mockImplementation((query: string) => ({
-      matches: false,
+      matches: query.includes('min-width'),
       media: query,
       onchange: null,
       addListener: vi.fn(),

@@ -83,6 +83,10 @@ export function RepositoryListView({
   onMountOpenChange,
   onOpenMount,
 }: RepositoryListViewProps) {
+  const prefixLabel =
+    repoData?.can_catalog === false
+      ? t('registry.open_by_name', undefined, locale)
+      : t('registry.filter_prefix', undefined, locale);
   const repos = (repoData?.items ?? []).filter((x): x is string => typeof x === 'string');
 
   return (
@@ -125,11 +129,8 @@ export function RepositoryListView({
                 <Input
                   value={prefixInput}
                   onChange={(e) => onPrefixInputChange(e.target.value)}
-                  placeholder={
-                    repoData?.can_catalog === false
-                      ? t('registry.open_by_name', undefined, locale)
-                      : t('registry.filter_prefix', undefined, locale)
-                  }
+                  aria-label={prefixLabel}
+                  placeholder={prefixLabel}
                   className="pl-8 text-sm"
                 />
               </div>
@@ -209,7 +210,7 @@ export function RepositoryListView({
                     </TableCell>
                     <TableCell className="text-right">
                       <Button
-                        variant="outline"
+                        variant="secondary"
                         size="sm"
                         onClick={() => onOpenMount(repo)}
                         aria-label={t('registry.mount_aria', { name: repo }, locale)}

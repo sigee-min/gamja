@@ -1,7 +1,10 @@
 import * as React from 'react';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import { X } from 'lucide-react';
+import { t } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
+import { Button } from './button';
+import { keepOpenForNotifications, useFocusReturn } from './dialog';
 
 export const Sheet = DialogPrimitive.Root;
 const SheetPortal = DialogPrimitive.Portal;
@@ -13,7 +16,7 @@ const SheetOverlay = React.forwardRef<
   <DialogPrimitive.Overlay
     ref={ref}
     className={cn(
-      'overlay-fade fixed inset-0 z-50 bg-nav/40 backdrop-blur-[1px]',
+      'motion-fade fixed inset-0 z-50 bg-scrim',
       className,
     )}
     {...props}
@@ -25,8 +28,8 @@ export type SheetSide = 'right' | 'left';
 export type SheetSize = 'default' | 'master-detail';
 
 const SIDE_CLASSES: Record<SheetSide, string> = {
-  right: 'sheet-from-right inset-y-0 right-0 border-l',
-  left: 'sheet-from-left inset-y-0 left-0 border-r',
+  right: 'inset-y-0 right-0 border-l',
+  left: 'inset-y-0 left-0 border-r [--slide-from:-100%]',
 };
 
 const SIZE_CLASSES: Record<SheetSize, string> = {
@@ -43,13 +46,26 @@ export interface SheetContentProps
 export const SheetContent = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
   SheetContentProps
->(({ side = 'right', size = 'master-detail', className, children, ...props }, ref) => (
+>((
+  {
+    side = 'right',
+    size = 'master-detail',
+    className,
+    children,
+    onOpenAutoFocus,
+    onCloseAutoFocus,
+    ...props
+  },
+  ref,
+) => (
   <SheetPortal>
     <SheetOverlay />
     <DialogPrimitive.Content
       ref={ref}
+      {...useFocusReturn({ onOpenAutoFocus, onCloseAutoFocus })}
+      onInteractOutside={keepOpenForNotifications}
       className={cn(
-        'fixed z-50 flex h-full flex-col border-line bg-card text-ink',
+        'motion-sheet fixed z-50 flex flex-col border-line bg-card text-ink shadow-float',
         SIDE_CLASSES[side],
         SIZE_CLASSES[size],
         className,
@@ -57,11 +73,14 @@ export const SheetContent = React.forwardRef<
       {...props}
     >
       {children}
-      <DialogPrimitive.Close
-        aria-label="Close"
-        className="absolute top-4 right-4 inline-flex h-7 w-7 items-center justify-center rounded-md text-ink3 transition hover:bg-sunk hover:text-ink"
-      >
-        <X className="h-4 w-4" />
+      <DialogPrimitive.Close asChild>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          icon={X}
+          aria-label={t('common.close')}
+          className="absolute top-3 right-3"
+        />
       </DialogPrimitive.Close>
     </DialogPrimitive.Content>
   </SheetPortal>
@@ -71,7 +90,7 @@ SheetContent.displayName = 'SheetContent';
 export function SheetHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
   return (
     <div
-      className={cn('flex flex-col gap-1 border-b border-line px-4 py-4 pr-12', className)}
+      className={cn('flex flex-col gap-1 border-b border-line px-4 py-4 pr-14', className)}
       {...props}
     />
   );
@@ -85,7 +104,7 @@ export function SheetFooter({ className, ...props }: React.HTMLAttributes<HTMLDi
   return (
     <div
       className={cn(
-        'flex items-center justify-end gap-2 border-t border-line bg-bg px-4 py-3',
+        'flex items-center justify-end gap-2 border-t border-line px-4 py-3',
         className,
       )}
       {...props}
@@ -99,7 +118,7 @@ export const SheetTitle = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <DialogPrimitive.Title
     ref={ref}
-    className={cn('text-base font-semibold tracking-tight text-ink', className)}
+    className={cn('text-base font-semibold text-ink', className)}
     {...props}
   />
 ));
@@ -111,7 +130,7 @@ export const SheetDescription = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <DialogPrimitive.Description
     ref={ref}
-    className={cn('text-sm text-ink3', className)}
+    className={cn('text-sm text-ink2', className)}
     {...props}
   />
 ));

@@ -39,6 +39,7 @@ export function PayloadFilterFields({
 }: PayloadFilterFieldsProps) {
   const showFilterFields = !hideInactiveFields || payloadOp !== 'none';
   const hasAttribute = attributeControl !== undefined;
+  const id = React.useId();
 
   return (
     <div
@@ -71,10 +72,11 @@ export function PayloadFilterFields({
           {attributeControl}
 
           <div className="space-y-1">
-            <label className="block text-sm font-medium text-ink3">
+            <label htmlFor={`${id}-value`} className="block text-sm font-medium text-ink3">
               {payloadOp === 'range' ? t('vector.min_value') : t('vector.filter_value')}
             </label>
             <Input
+              id={`${id}-value`}
               value={payloadVal}
               onChange={(e) => onChangeVal(e.target.value)}
               placeholder={payloadOp === 'range' ? minValuePlaceholder : valuePlaceholder}
@@ -83,10 +85,11 @@ export function PayloadFilterFields({
           </div>
 
           <div className="space-y-1">
-            <label className="block text-sm font-medium text-ink3">
+            <label htmlFor={`${id}-max`} className="block text-sm font-medium text-ink3">
               {t('vector.max_value')}
             </label>
             <Input
+              id={`${id}-max`}
               value={payloadMax}
               onChange={(e) => onChangeMax(e.target.value)}
               placeholder={maxValuePlaceholder}

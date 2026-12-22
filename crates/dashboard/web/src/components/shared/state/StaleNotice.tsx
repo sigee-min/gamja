@@ -1,4 +1,4 @@
-import { AlertTriangle, RotateCw } from 'lucide-react';
+import { RotateCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { t } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
@@ -32,16 +32,14 @@ export function StaleNotice({ error, subject, updatedAt, onRetry, retrying, clas
         className,
       )}
     >
-      <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warn" />
-      <span className="font-medium">{headline}</span>
-      <span className="text-warn">{loadErrorDetail(error)}</span>
+      <span className="font-semibold">{headline}</span>
+      <span className="text-ink2">{loadErrorDetail(error)}</span>
       {onRetry && (
         <Button
           size="sm"
-          variant="ghost"
           onClick={onRetry}
           disabled={retrying}
-          className="ml-auto h-6 text-warn hover:bg-warn/40 hover:text-warn"
+          className="ml-auto"
           icon={RotateCw}
           loading={retrying}
         >

@@ -1,6 +1,6 @@
-import { AlertCircle, RotateCw } from 'lucide-react';
+import { RotateCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { ApiError } from '@/lib/api';
+import { ApiError, classifyLoadError } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import { denialRoute } from '@/lib/denialRoute';
 import { cn } from '@/lib/utils';
@@ -15,28 +15,33 @@ export interface ErrorStateProps {
   className?: string;
 }
 
-/** Persistent inline failure panel for a load that produced no usable data. */
+/**
+ * Persistent inline panel for a load that produced no usable data. A denied load is not a
+ * failure: it says so without alarm colors.
+ */
 export function ErrorState({ error, subject, onRetry, retrying, className }: ErrorStateProps) {
+  const denied = classifyLoadError(error) === 'forbidden';
+  const key = denied ? 'state.denied' : 'state.load_failed';
   return (
     <div
       role="alert"
       className={cn(
-        'flex flex-col items-center gap-2 rounded-lg border border-bad bg-bad-soft px-4 py-6 text-center',
+        'flex flex-col items-center gap-2 rounded-lg border px-4 py-6 text-center text-sm text-ink2',
+        denied ? 'border-control bg-card' : 'border-bad bg-bad-soft',
         className,
       )}
     >
-      <AlertCircle className="h-5 w-5 text-bad" />
-      <div className="text-sm font-medium text-bad">
-        {subject ? t('state.load_failed', { subject }) : t('state.load_failed_generic')}
+      <div className={cn('font-semibold', denied ? 'text-ink' : 'text-bad')}>
+        {subject ? t(key, { subject }) : t(`${key}_generic`)}
       </div>
-      <div className="max-w-md text-sm text-bad">
-        {loadErrorDetail(error)}
+      <div className="max-w-md">
+        {loadErrorDetail(error)}{' '}
         {error instanceof ApiError && (
-          <span className="ml-1 tabular-nums text-xs">(HTTP {error.status})</span>
+          <span className="tabular-nums">(HTTP {error.status})</span>
         )}
       </div>
       {error instanceof ApiError && error.denialId && (
-        <a className="break-all text-sm underline" href={denialRoute(error.denialId)}>
+        <a className="break-all text-accent underline" href={denialRoute(error.denialId)}>
           Request ID: {error.denialId}
         </a>
       )}
