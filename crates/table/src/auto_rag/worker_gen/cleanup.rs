@@ -94,6 +94,30 @@ pub(super) struct CleanupProgress {
     pub(super) next_cursor: Option<CleanupCursor>,
 }
 
+enum LastPos {
+    None,
+    Key(Vec<u8>),
+    Row,
+}
+
+impl LastPos {
+    fn as_deref<'a>(&'a self, rows: &'a [(Vec<u8>, Option<Vec<u8>>)]) -> Option<&'a [u8]> {
+        match self {
+            Self::None => None,
+            Self::Key(key) => Some(key.as_slice()),
+            Self::Row => rows.last().map(|(key, _)| key.as_slice()),
+        }
+    }
+
+    fn take(self, rows: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Option<Vec<u8>> {
+        match self {
+            Self::None => None,
+            Self::Key(key) => Some(key),
+            Self::Row => rows.pop().map(|(key, _)| key),
+        }
+    }
+}
+
 /// Drain bounded prefix batches from snapshots, releasing slab extents before deleting each row.
 /// For policy cleanup (`generation` is `None`), intermediate batches decrement DLQ stats and the
 /// final batch runs `on_final` in the same guarded commit as the remaining rows.
@@ -132,23 +156,25 @@ pub(super) fn delete_bounded(
     let mut progress = CleanupProgress::default();
     let mut rows: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
     loop {
-        let (mut next, mut after, mut clean_from_start) = match cursor.take() {
-            Some(c) if c.rule < rules.len() => (c.rule, c.after_key, c.clean_from_start),
-            _ => (0, None, true),
+        let (mut next, mut last_pos, mut clean_from_start) = match cursor.take() {
+            Some(c) if c.rule < rules.len() => (
+                c.rule,
+                c.after_key.map_or(LastPos::None, LastPos::Key),
+                c.clean_from_start,
+            ),
+            _ => (0, LastPos::None, true),
         };
         let snap = engine.store().snapshot()?;
         let mut more = false;
         let mut dlq_count = 0u64;
         let mut retained_bytes = 0usize;
         let mut last_rule = next;
-        let mut last_key = after.clone();
         while let Some(rule) = rules.get(next) {
             let prefix = rule.prefix();
             if !snap.may_contain_prefix(prefix) {
                 next += 1;
-                after = None;
                 last_rule = next;
-                last_key = None;
+                last_pos = LastPos::None;
                 continue;
             }
             let mut rule_done = false;
@@ -162,17 +188,19 @@ pub(super) fn delete_bounded(
                     Rule::Plain(_) => raw_left.min(MAX_SCAN),
                     Rule::Idx(_, _) | Rule::Dlq(_) => raw_left.min(max_page),
                 };
-                let page = snap.scan_prefix(prefix, after.as_deref(), page_limit)?;
+                let page = snap.scan_prefix(prefix, last_pos.as_deref(&rows), page_limit)?;
                 if page.entries.is_empty() {
                     break;
                 }
+                let has_next_page = page.next_cursor.is_some();
                 let mut stopped_early = false;
                 let mut consumed = 0usize;
-                for (k, v) in &page.entries {
+                let mut last_skipped = None;
+                for (k, v) in page.into_entries() {
                     let match_row = !matches!(
                         rule,
                         Rule::Idx(_, Some(g))
-                            if !store::is_idx_key_for_generation(policy_id, *g, k)
+                            if !store::is_idx_key_for_generation(policy_id, *g, &k)
                     );
                     let raw = match_row && !matches!(rule, Rule::Plain(_));
                     let row_bytes = if match_row {
@@ -188,21 +216,24 @@ pub(super) fn delete_bounded(
                         break;
                     }
                     consumed += 1;
-                    last_rule = next;
-                    last_key = Some(k.clone());
                     if match_row {
                         retained_bytes = retained_bytes.saturating_add(row_bytes);
-                        rows.push((k.clone(), raw.then(|| v.clone())));
+                        rows.push((k, raw.then_some(v)));
                         dlq_count += u64::from(matches!(rule, Rule::Dlq(_)));
+                        last_skipped = None;
+                    } else {
+                        last_skipped = Some(k);
                     }
+                }
+                if consumed > 0 {
+                    last_rule = next;
+                    last_pos = last_skipped.map_or(LastPos::Row, LastPos::Key);
                 }
                 progress.raw_keys_scanned = progress.raw_keys_scanned.saturating_add(consumed);
                 if stopped_early {
                     break;
                 }
-                if let Some(next_after) = &page.next_cursor {
-                    after = Some(next_after.clone());
-                } else {
+                if !has_next_page {
                     rule_done = true;
                 }
             }
@@ -210,9 +241,8 @@ pub(super) fn delete_bounded(
                 break;
             }
             next += 1;
-            after = None;
             last_rule = next;
-            last_key = None;
+            last_pos = LastPos::None;
         }
         let mut idle_checked = false;
         if generation.is_some() && !more && rows.is_empty() && clean_from_start {
@@ -254,7 +284,6 @@ pub(super) fn delete_bounded(
             let committed = rows.len();
             progress.deleted_rows = progress.deleted_rows.saturating_add(committed);
             progress.commits = progress.commits.saturating_add(1);
-            rows.clear();
             if more && committed > 0 && generation.is_some() {
                 clean_from_start = false;
             }
@@ -262,6 +291,8 @@ pub(super) fn delete_bounded(
                 idle_checked = clean_from_start;
             }
         }
+        let after_key = more.then(|| last_pos.take(&mut rows)).flatten();
+        rows.clear();
 
         if !more {
             if generation.is_none() || (clean_from_start && idle_checked) {
@@ -278,7 +309,7 @@ pub(super) fn delete_bounded(
 
         cursor = (last_rule < rules.len()).then_some(CleanupCursor {
             rule: last_rule,
-            after_key: last_key,
+            after_key,
             clean_from_start,
         });
         if progress.commits >= max_commits || progress.raw_keys_scanned >= max_raw {

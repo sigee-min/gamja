@@ -1232,6 +1232,66 @@ mod scale {
             assert!(rs(&w)?.iter().all(|g| g.state == GR::Dropped));
             assert!((9001..=9004).all(|id| eng.get_table_schema(TableId(id)).is_err()));
             assert!(pfxs.iter().all(|(p, s, _, n)| cnt(st, &pk(p, s)) == *n));
+            // C4v: Scan::into_entries lease drop (break/error/exhaust) and cleanup cursor boundaries.
+            let (g5, g5s) = (
+                pk(ar::AUTO_RAG_IDX_PREFIX, b"g5/"),
+                pk(ar::AUTO_RAG_IDX_PREFIX, b"g5/sub/"),
+            );
+            let mut tx = st.begin_write()?;
+            let big = vec![b'v'; volume::tree::MAX_VALUE_BYTES];
+            for i in 0..4u8 {
+                tx.put(&k(&g5, format!("r{i}").as_bytes()), &big)?;
+            }
+            tx.put(&k(&g5, b"r4"), b"s")?;
+            for i in 0..34u8 {
+                tx.put(&k(&g5s, format!("{i:02}").as_bytes()), b"f")?;
+            }
+            tx.commit()?;
+            drop(st.snapshot()?.scan_prefix(&g5, None, 4)?);
+            let base_used = st.memory_telemetry().budget.used_bytes;
+            let mut it = st.snapshot()?.scan_prefix(&g5, None, 4)?.into_entries();
+            assert!(it.next().is_some() && st.memory_telemetry().budget.used_bytes > base_used);
+            drop(it);
+            assert_eq!(st.memory_telemetry().budget.used_bytes, base_used);
+            let err: Result<()> = (|| {
+                let mut it = st.snapshot()?.scan_prefix(&g5, None, 4)?.into_entries();
+                assert!(it.next().is_some());
+                Err(Error::backend_message("abort"))
+            })();
+            assert!(err.is_err() && st.memory_telemetry().budget.used_bytes == base_used);
+            let mut it = st.snapshot()?.scan_prefix(&g5, None, 4)?.into_entries();
+            while it.next().is_some() {}
+            assert!(it.next().is_none() && st.memory_telemetry().budget.used_bytes > base_used);
+            drop(it);
+            assert_eq!(st.memory_telemetry().budget.used_bytes, base_used);
+            let mut ja5 = job(&w, "b-ret")?;
+            ja5.retiring_generations.push(serde_json::from_value(serde_json::json!({"generation":5,"table_id":9005,"activated_at":null,"state":"Retiring","owned":true,"swapped_at_ms":0,"drain_until_ms":0})).unwrap());
+            w.put_bucket_job(&ja5)?;
+            let c_at = |key: Vec<u8>| Some([&[0, 0, 1][..], &key].concat());
+            let mut cur = None;
+            assert_eq!(
+                w.step_generation_manifest_cleanup(&ja5, 5, TableId(9005), &mut cur)?,
+                (false, 3)
+            );
+            assert_eq!(cur, c_at(k(&g5, b"r2")));
+            assert!(st.snapshot()?.get(&k(&g5, b"r3"))?.is_some());
+            let mut bad = ja5.clone();
+            bad.target_table = "wrong".into();
+            assert!(
+                w.step_generation_manifest_cleanup(&bad, 5, TableId(9005), &mut cur)
+                    .is_err()
+            );
+            assert_eq!(cur, c_at(k(&g5, b"r2")));
+            assert_eq!(
+                w.step_generation_manifest_cleanup(&ja5, 5, TableId(9005), &mut cur)?,
+                (false, 2)
+            );
+            assert_eq!(cur, c_at(k(&g5s, b"29")));
+            while !w
+                .step_generation_manifest_cleanup(&ja5, 5, TableId(9005), &mut cur)?
+                .0
+            {}
+            assert!(cur.is_none() && cnt(st, &g5) == 34 && cnt(st, &g5s) == 34);
             fx.run_gc()?;
         }
         Ok(())
