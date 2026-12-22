@@ -1,6 +1,7 @@
 import * as React from 'react';
-import { AlertCircle, ArrowRight, ChevronDown, Globe, LogIn } from 'lucide-react';
-import { GamjaMark } from '@/components/brand/GamjaMark';
+import { EntryPage } from '@/components/layout/BootStatusCard';
+import { setTheme, THEMES, type Theme, useTheme } from '@/components/layout/theme';
+import { FormField } from '@/components/shared/FormField';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -12,16 +13,22 @@ import {
 } from '@/components/ui/select';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { ApiError, login } from '@/lib/api';
-import { t } from '@/lib/i18n';
+import { LOCALES, t } from '@/lib/i18n';
 import type { AuthStatus, Locale, Session } from '@/lib/types';
-import { LoginBrandPanel } from './LoginBrandPanel';
+import { cn } from '@/lib/utils';
+
+const SSO_CLASSES =
+  'flex h-11 items-center justify-center rounded-md border px-4 text-center text-sm font-medium transition';
+const FILLED_CLASSES = 'border-transparent bg-action text-onaction hover:bg-action/88';
+const OUTLINE_CLASSES = 'border-control bg-card hover:bg-sunk';
 
 export interface LoginViewProps {
   authStatus: AuthStatus | null;
   locale: Locale;
   onLocaleChange: (next: Locale) => void;
   onLoginSuccess: (session: Session) => void;
-  initialError?: string;
+  /** The last session ended; a first visit says nothing. */
+  expired?: boolean;
 }
 
 export function LoginView({
@@ -29,11 +36,10 @@ export function LoginView({
   locale,
   onLocaleChange,
   onLoginSuccess,
-  initialError = '',
+  expired = false,
 }: LoginViewProps) {
   const [password, setPassword] = React.useState('');
   const loginAction = useAsyncAction({
-    initialError: initialError || null,
     mapError: (err) => {
       if (err instanceof ApiError) {
         if (err.status === 429) return t('login.err_rate_limited', undefined, locale);
@@ -43,14 +49,10 @@ export function LoginView({
       return t('login.err_unavailable', undefined, locale);
     },
   });
-  const { setError: setLoginError } = loginAction;
   const busy = loginAction.loading;
   const error = loginAction.error;
+  const theme = useTheme();
   const passwordInputRef = React.useRef<HTMLInputElement>(null);
-
-  React.useEffect(() => {
-    if (initialError) setLoginError(initialError);
-  }, [initialError, setLoginError]);
 
   const oidcEnabled = authStatus?.oidc_configured === true;
   const samlEnabled = authStatus?.saml_configured === true;
@@ -81,160 +83,123 @@ export function LoginView({
     }
   }
 
-  const subtitle = ssoEnabled
-    ? t('login.subtitle_sso', undefined, locale)
-    : t('login.subtitle_local', undefined, locale);
+  const message = error ?? (expired ? t('login.expired', undefined, locale) : null);
 
   return (
-    <div className="grid min-h-screen bg-bg text-ink lg:grid-cols-[26rem_minmax(0,1fr)]">
-      <LoginBrandPanel locale={locale} />
-
-      <div className="login-backdrop flex min-h-screen flex-col items-center px-4">
-        <main className="flex w-full max-w-[22rem] flex-1 flex-col justify-center py-12">
-          <div className="space-y-8">
-            <header className="login-enter flex flex-col items-center text-center lg:items-start lg:text-left">
-              <a href="/console/" aria-label="Gamja" className="mb-6 inline-flex lg:hidden">
-                <span className="brand-pop">
-                  <span className="brand-float block">
-                    <GamjaMark liveEyes eyeClassName="fill-control" className="h-12 w-auto text-ink" />
-                  </span>
-                </span>
-              </a>
-              <h1 className="text-2xl font-semibold tracking-tight">
-                {t('login.title', undefined, locale)}
-              </h1>
-              <p className="mt-2 text-sm text-ink3">{subtitle}</p>
-            </header>
-
-            <section className="login-enter space-y-4 rounded-lg border border-line bg-card p-4 [animation-delay:90ms]">
-              {ssoEnabled && (
-                <div className="space-y-2">
-                  {oidcEnabled && (
-                    <a
-                      href="/auth/oidc/start"
-                      className="group inline-flex h-10 w-full items-center justify-between rounded-lg bg-ink px-4 text-sm font-medium text-onaction transition hover:bg-ink"
-                    >
-                      <span>{t('login.oidc', undefined, locale)}</span>
-                      <ArrowRight className="h-4 w-4 transition group-hover:translate-x-0.5" />
-                    </a>
-                  )}
-                  {samlEnabled && (
-                    <a
-                      href="/auth/saml/start"
-                      className="group inline-flex h-10 w-full items-center justify-between rounded-lg border border-line bg-card px-4 text-sm font-medium text-ink transition hover:border-control hover:bg-sunk"
-                    >
-                      <span>
-                        {authStatus?.saml_label
-                          ? t('login.sign_in_with', { provider: authStatus.saml_label }, locale)
-                          : t('login.saml', undefined, locale)}
-                      </span>
-                      <ArrowRight className="h-4 w-4 text-ink3 transition group-hover:translate-x-0.5" />
-                    </a>
-                  )}
-                </div>
-              )}
-
-              {localEnabled && ssoEnabled && (
-                <div className="flex justify-center">
-                  <button
-                    type="button"
-                    aria-expanded={localExpanded}
-                    aria-controls="login-local-form"
-                    onClick={() => setLocalExpanded((v) => !v)}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-sm font-medium text-ink3 transition hover:text-ink"
-                  >
-                    {t('login.local', undefined, locale)}
-                    <ChevronDown
-                      className={`h-3.5 w-3.5 transition ${localExpanded ? 'rotate-180' : ''}`}
-                    />
-                  </button>
-                </div>
-              )}
-
-              {showLocalForm && (
-                <form
-                  id="login-local-form"
-                  onSubmit={handleSubmit}
-                  className={`space-y-3 ${ssoEnabled ? 'animate-[fade-in_180ms_ease-out] border-t border-line pt-4' : ''}`}
-                >
-                  {/* The local account is always `admin`; password managers still need the pair. */}
-                  <input type="hidden" name="username" value="admin" autoComplete="username" />
-                  <div className="space-y-2">
-                    <div className="flex items-baseline justify-between gap-2">
-                      <label htmlFor="login-password" className="text-sm font-medium text-ink">
-                        {t('login.password', undefined, locale)}
-                      </label>
-                      <span className="text-xs text-ink3">
-                        {t('login.admin_account', undefined, locale)}
-                      </span>
-                    </div>
-                    <Input
-                      ref={passwordInputRef}
-                      id="login-password"
-                      name="password"
-                      type="password"
-                      required
-                      autoComplete="current-password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      disabled={busy}
-                      className="h-10 rounded-lg"
-                    />
-                  </div>
-                  <Button
-                    type="submit"
-                    variant="primary"
-                    size="lg"
-                    className="h-10 w-full rounded-lg"
-                    disabled={!password}
-                    loading={busy}
-                    icon={LogIn}
-                  >
-                    {t('login.submit', undefined, locale)}
-                  </Button>
-                </form>
-              )}
-
-              {error && (
-                <div
-                  role="alert"
-                  className="flex items-start gap-2 rounded-lg border border-bad bg-bad-soft px-3 py-3 text-sm text-bad"
-                >
-                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span>{error}</span>
-                </div>
-              )}
-
-              {!anyEnabled && (
-                <div className="rounded-lg border border-line bg-bg px-3 py-3 text-center text-sm text-ink3">
-                  {t('login.unavailable', undefined, locale)}
-                </div>
-              )}
-            </section>
-          </div>
-        </main>
-
-        <footer className="login-enter flex items-center justify-center pb-6 [animation-delay:180ms]">
-          <Select
-            tone="light"
-            value={locale}
-            onValueChange={(value) => onLocaleChange(value === 'ko' ? 'ko' : 'en')}
-          >
+    <EntryPage
+      title={t('login.title', undefined, locale)}
+      footer={
+        <>
+          <Select value={locale} onValueChange={(value) => onLocaleChange(value as Locale)}>
             <SelectTrigger
               size="sm"
               aria-label={t('nav.language', undefined, locale)}
-              className="w-auto border-transparent bg-transparent text-ink3 hover:text-ink"
+              className="w-auto"
             >
-              <Globe className="mr-2 inline-block h-3.5 w-3.5 align-[-2px]" />
               <SelectValue />
             </SelectTrigger>
-            <SelectContent tone="light">
-              <SelectItem value="en">English</SelectItem>
-              <SelectItem value="ko">한국어</SelectItem>
+            <SelectContent>
+              {LOCALES.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
             </SelectContent>
           </Select>
-        </footer>
-      </div>
-    </div>
+          <Select value={theme} onValueChange={(value) => setTheme(value as Theme)}>
+            <SelectTrigger
+              size="sm"
+              aria-label={t('nav.theme', undefined, locale)}
+              className="w-auto"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {THEMES.map((option) => (
+                <SelectItem key={option} value={option}>
+                  {t(`nav.theme_${option}`, undefined, locale)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </>
+      }
+    >
+      {message && (
+        <p
+          role="alert"
+          className={cn(
+            'rounded-lg border px-3 py-2 text-sm',
+            error ? 'border-bad bg-bad-soft text-bad' : 'border-warn bg-warn-soft text-warn',
+          )}
+        >
+          {message}
+        </p>
+      )}
+
+      {oidcEnabled && (
+        <a href="/auth/oidc/start" className={cn(SSO_CLASSES, FILLED_CLASSES)}>
+          {t('login.oidc', undefined, locale)}
+        </a>
+      )}
+      {samlEnabled && (
+        <a
+          href="/auth/saml/start"
+          className={cn(SSO_CLASSES, oidcEnabled ? OUTLINE_CLASSES : FILLED_CLASSES)}
+        >
+          {authStatus?.saml_label
+            ? t('login.sign_in_with', { provider: authStatus.saml_label }, locale)
+            : t('login.saml', undefined, locale)}
+        </a>
+      )}
+
+      {localEnabled && ssoEnabled && (
+        <Button
+          variant="ghost"
+          aria-expanded={localExpanded}
+          aria-controls="login-local-form"
+          onClick={() => setLocalExpanded((v) => !v)}
+          className="w-full"
+        >
+          {t('login.local', undefined, locale)}
+        </Button>
+      )}
+
+      {showLocalForm && (
+        <form id="login-local-form" onSubmit={handleSubmit} className="space-y-4">
+          {/* The local account is always `admin`; password managers still need the pair. */}
+          <input type="hidden" name="username" value="admin" autoComplete="username" />
+          <FormField label={t('login.password', undefined, locale)}>
+            {(control) => (
+              <Input
+                {...control}
+                ref={passwordInputRef}
+                name="password"
+                type="password"
+                required
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                disabled={busy}
+                className="h-11"
+              />
+            )}
+          </FormField>
+          <Button
+            type="submit"
+            variant={ssoEnabled ? 'secondary' : 'primary'}
+            className="h-11 w-full"
+            disabled={!password}
+            loading={busy}
+          >
+            {t('login.submit', undefined, locale)}
+          </Button>
+        </form>
+      )}
+
+      {!anyEnabled && (
+        <p className="text-sm text-ink2">{t('login.unavailable', undefined, locale)}</p>
+      )}
+    </EntryPage>
   );
 }

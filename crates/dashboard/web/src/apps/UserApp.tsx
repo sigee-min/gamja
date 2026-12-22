@@ -1,13 +1,7 @@
 import * as React from 'react';
 import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
 import { ConsoleShell } from '@/components/layout/ConsoleShell';
-import {
-  findPage,
-  type NavPage,
-  USER_HOME_PAGE,
-  USER_PAGES,
-  type UserPage,
-} from '@/components/layout/consoleNav';
+import { USER_PAGES, type UserPage } from '@/components/layout/consoleNav';
 import { lazyView, ViewErrorBoundary, ViewLoadingFallback } from '@/components/layout/ViewBoundary';
 import type { ReadySession } from '@/hooks/useConsoleSession';
 import { SessionBoundary } from './SessionBoundary';
@@ -75,8 +69,7 @@ function UserConsoleApp({ sessionState }: { sessionState: ReadySession }) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [phase]);
 
-  const navigate = React.useCallback((nextPage: NavPage) => {
-    const page = findPage(USER_PAGES, nextPage)?.id ?? USER_HOME_PAGE;
+  const navigate = React.useCallback((page: UserPage) => {
     setActivePage(page);
     window.location.hash = formatUserHashRoute(page);
   }, []);
@@ -86,11 +79,10 @@ function UserConsoleApp({ sessionState }: { sessionState: ReadySession }) {
       <ConsoleShell
         session={session}
         workspace="user"
-        navItems={USER_PAGES}
-        homePage={USER_HOME_PAGE}
+        pages={USER_PAGES}
         activePage={activePage}
+        hrefFor={(page) => formatUserHashRoute(page as UserPage)}
         locale={sessionState.locale}
-        onNavigate={navigate}
         onOpenCredentials={() => navigate('credentials')}
         onWorkspaceChange={
           session.is_admin
@@ -105,13 +97,14 @@ function UserConsoleApp({ sessionState }: { sessionState: ReadySession }) {
       >
         <ViewErrorBoundary key={`user:${activePage}`} resetKey={`user:${activePage}`}>
           <React.Suspense fallback={<ViewLoadingFallback />}>
-            {activePage === 'browser' && (
+            {(activePage === 'browser' || activePage === 'branches') && (
               <DataBrowser
                 key={JSON.stringify([session.csrf_token, selection.bucket, selection.tableName])}
                 csrf={session.csrf_token}
                 locale={sessionState.locale}
                 bucket={selection.bucket}
                 table={selection.tableName}
+                stacks={activePage === 'branches'}
               />
             )}
             {activePage === 'files' && (

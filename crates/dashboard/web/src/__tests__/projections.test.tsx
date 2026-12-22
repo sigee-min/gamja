@@ -399,7 +399,7 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
     await act(async () => resolveOld([S3_PROJECTION]));
     expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
     await act(async () => rejectNew(new api.ApiError(403)));
-    expect(screen.getByRole('alert')).toHaveTextContent('Could not load Unified Projections');
+    expect(screen.getByRole('alert')).toHaveTextContent('No access to Unified Projections');
     expect(screen.queryByText('No active unified projections.')).not.toBeInTheDocument();
     expect(screen.queryByText(S3_PROJECTION.projection_id)).not.toBeInTheDocument();
   });
@@ -616,6 +616,7 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
 
     wrap(
       <DataView
+        page="data/projections"
         snapshot={FULL_CLUSTER_SNAPSHOT}
         telemetry={null}
         csrfToken="csrf-admin"
@@ -627,7 +628,6 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
       />,
     );
 
-    await user.click(await screen.findByRole('tab', { name: 'Projections' }));
     expect(await screen.findByText('Unified Projections')).toBeInTheDocument();
     expect(await screen.findByText('proj-s3-ml-data')).toBeInTheDocument();
     expect(await screen.findByText('proj-oci-team-a-app')).toBeInTheDocument();

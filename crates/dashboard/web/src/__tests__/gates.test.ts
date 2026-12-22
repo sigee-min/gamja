@@ -59,18 +59,18 @@ describe('Built bundle strict CSP gate', () => {
     ['dist-user/index.html', DIST_USER_HTML, './assets'],
     ['dist-admin/index.html', DIST_ADMIN_HTML, '/console/assets'],
   ] as const) {
-    it(`${label} has zero inline scripts/styles and references only console.js & console.css`, () => {
+    it(`${label} has zero inline scripts/styles and references only its own assets`, () => {
       expect(fs.existsSync(htmlPath)).toBe(true);
       const html = fs.readFileSync(htmlPath, 'utf8');
 
       expect(/<style\b/i.test(html)).toBe(false);
 
       const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
-      expect(scriptTags.length).toBe(1);
-      for (const [, attrs, body] of scriptTags) {
-        expect(body.trim()).toBe('');
-        expect(attrs).toContain(`src="${assetPrefix}/console.js"`);
-      }
+      expect(scriptTags.map(([, attrs]) => /src="([^"]+)"/.exec(attrs)?.[1])).toEqual([
+        `${assetPrefix}/console-theme.js`,
+        `${assetPrefix}/console.js`,
+      ]);
+      for (const [, , body] of scriptTags) expect(body.trim()).toBe('');
 
       const cssLinks = [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*>/gi)];
       expect(cssLinks.length).toBe(1);
@@ -82,7 +82,9 @@ describe('Built bundle strict CSP gate', () => {
     expect(fs.existsSync(NOT_FOUND_HTML)).toBe(true);
     const html = fs.readFileSync(NOT_FOUND_HTML, 'utf8');
     expect(/<style\b/i.test(html)).toBe(false);
-    expect(/<script\b/i.test(html)).toBe(false);
+    expect([...html.matchAll(/<script\b[\s\S]*?<\/script>/gi)].map(([tag]) => tag)).toEqual([
+      '<script src="/console/assets/console-theme.js"></script>',
+    ]);
     expect(html).toContain('href="/console/assets/console.css"');
   });
 });

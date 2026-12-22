@@ -83,11 +83,13 @@ describe('Hash routing (#/user/*, #/credentials) & User/Admin app isolation', ()
     expect(parseUserHashRoute('#/user/account')).toBe('browser');
     expect(parseUserHashRoute('#/account')).toBe('browser');
     expect(parseUserHashRoute('#/user/webhooks')).toBe('webhooks');
+    expect(parseUserHashRoute('#/browser?stack=trial')).toBe('branches');
     expect(formatUserHashRoute('credentials')).toBe('#/credentials');
 
     expect(parseAdminHashRoute('')).toBe('overview');
     expect(parseAdminHashRoute('#/admin/topology')).toBe('topology');
     expect(parseAdminHashRoute('#/security')).toBe('security');
+    expect(parseAdminHashRoute('#/admin/data/branches')).toBe('data/branches');
     expect(parseAdminHashRoute('#/credentials')).toBeNull();
     expect(parseAdminHashRoute('#/user/browser')).toBeNull();
     expect(formatAdminHashRoute('topology')).toBe('#/admin/topology');
@@ -151,7 +153,7 @@ describe('Hash routing (#/user/*, #/credentials) & User/Admin app isolation', ()
     const user = userEvent.setup();
     render(<AdminApp />);
 
-    expect(await screen.findByRole('heading', { level: 1, name: 'Overview' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 1, name: 'Status' })).toBeInTheDocument();
     expect(await screen.findByRole('button', { name: 'Open Pilot' })).toBeInTheDocument();
 
     act(() => {
@@ -160,10 +162,20 @@ describe('Hash routing (#/user/*, #/credentials) & User/Admin app isolation', ()
     });
 
     await waitFor(() => {
-      expect(screen.getByRole('heading', { level: 1, name: 'Topology' })).toBeInTheDocument();
+      expect(screen.getByRole('heading', { level: 1, name: 'Nodes' })).toBeInTheDocument();
     });
 
     await user.click(screen.getByRole('button', { name: /Account menu/i }));
     expect(nonEmptyHeadStyles()).toHaveLength(0);
+    await user.keyboard('{Escape}');
+
+    // A nested page has one route for the link, the heading, the marked entry and history.
+    await user.click(screen.getByRole('link', { name: 'Audit log' }));
+    expect(window.location.hash).toBe('#/admin/security/audit');
+    expect(await screen.findByRole('heading', { level: 1, name: 'Audit log' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { current: 'page' })).toHaveTextContent('Audit log');
+    act(() => window.history.back());
+    expect(await screen.findByRole('heading', { level: 1, name: 'Nodes' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { current: 'page' })).toHaveTextContent('Nodes');
   });
 });

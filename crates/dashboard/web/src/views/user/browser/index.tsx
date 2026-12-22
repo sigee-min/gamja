@@ -11,7 +11,7 @@ import { Grid } from './Grid';
 import { StackWorkspace, type Picker } from './StackWorkspace';
 import { collections, containers, services, type Collection, type Container, type Selection, type Source } from './source';
 
-type Props = { locale: Locale; csrf: string; bucket: string | null; table: string | null };
+type Props = { locale: Locale; csrf: string; bucket: string | null; table: string | null; stacks: boolean };
 type TreeProps = {
   picker?: Picker;
   current?: Selection;
@@ -120,7 +120,7 @@ function ServiceTree(props: TreeProps) {
   );
 }
 
-function Sources({ csrf, bucket, table, selection, select, picker }: Omit<Props, 'locale'> & {
+function Sources({ csrf, bucket, table, selection, select, picker }: Omit<Props, 'locale' | 'stacks'> & {
   selection?: Selection;
   select: (s?: Selection) => void;
   picker?: Picker;
@@ -182,36 +182,30 @@ function Sources({ csrf, bucket, table, selection, select, picker }: Omit<Props,
   );
 }
 
-export default function DataBrowser({ locale, csrf, bucket, table }: Props) {
+/** The Data browser page, or the Branches page (`stacks`), which picks from the same sources. */
+export default function DataBrowser({ locale, csrf, bucket, table, stacks }: Props) {
   const [selection, select] = useState<Selection>();
-  const initialStack = new URLSearchParams(window.location.hash.split('?')[1]).get('stack') ?? undefined;
-  const [workspace, setWorkspace] = useState(!!initialStack);
   const grid = selection && <Grid key={JSON.stringify([selection.source.service, selection.collection])} selection={selection} />;
+  if (stacks) {
+    return (
+      <StackWorkspace
+        initialStack={new URLSearchParams(window.location.hash.split('?')[1]).get('stack') ?? undefined}
+        csrf={csrf}
+        locale={locale}
+        resources={(picker) => <Sources csrf={csrf} bucket={null} table={null} select={() => {}} picker={picker} />}
+      />
+    );
+  }
   return (
-    <>
-      <div className="mb-3 flex gap-2">
-        <Button aria-pressed={!workspace} variant={workspace ? 'ghost' : 'secondary'} onClick={() => setWorkspace(false)}>Data browser</Button>
-        <Button aria-pressed={workspace} variant={workspace ? 'secondary' : 'ghost'} onClick={() => setWorkspace(true)}>Branch stacks</Button>
-      </div>
-      {workspace ? (
-        <StackWorkspace
-          initialStack={initialStack}
-          csrf={csrf}
-          locale={locale}
-          resources={(picker) => <Sources csrf={csrf} bucket={null} table={null} select={() => {}} picker={picker} />}
-        />
+    <section className="grid grid-cols-1 items-start gap-4 text-sm lg:grid-cols-[17rem_minmax(0,1fr)]">
+      <Sources csrf={csrf} bucket={bucket} table={table} selection={selection} select={select} />
+      {selection?.source.service === 'S3' ? (
+        <BucketTools key={selection.collection.container_id} csrfToken={csrf} locale={locale} selectedBucket={selection.collection.container_id}>
+          {grid}
+        </BucketTools>
       ) : (
-        <section className="grid grid-cols-1 items-start gap-4 text-sm lg:grid-cols-[17rem_minmax(0,1fr)]">
-          <Sources csrf={csrf} bucket={bucket} table={table} selection={selection} select={select} />
-          {selection?.source.service === 'S3' ? (
-            <BucketTools key={selection.collection.container_id} csrfToken={csrf} locale={locale} selectedBucket={selection.collection.container_id}>
-              {grid}
-            </BucketTools>
-          ) : (
-            grid ?? <div className="rounded-lg border border-line bg-card p-8 text-ink3">Select a collection to browse its rows.</div>
-          )}
-        </section>
+        grid ?? <div className="rounded-lg border border-line bg-card p-8 text-ink3">Select a collection to browse its rows.</div>
       )}
-    </>
+    </section>
   );
 }

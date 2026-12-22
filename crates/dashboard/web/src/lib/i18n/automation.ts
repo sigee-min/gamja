@@ -1,8 +1,4 @@
 export const automation = {
-  'automation.sections': ['Automation sections', '자동화 섹션'],
-  'automation.tab_hooks': ['Hooks', '훅'],
-  'automation.tab_dlq': ['DLQ', 'DLQ'],
-  'automation.tab_dr': ['Snapshots & DR', '스냅샷 & DR'],
   'automation.subject_hooks': ['Hooks', '훅'],
   'automation.subject_outbox': ['Outbox events', '아웃박스 이벤트'],
   'automation.subject_dlq': ['Dead-letter queue', '데드레터 큐'],

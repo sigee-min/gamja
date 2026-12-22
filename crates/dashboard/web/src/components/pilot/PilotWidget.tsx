@@ -6,7 +6,10 @@ import {
   type DockNotificationState,
   useDockFootprint,
 } from '@/components/shared/notifications';
+import { useMediaQuery } from '@/components/layout/useMediaQuery';
 import { StaleNotice } from '@/components/shared/state';
+import { Button } from '@/components/ui/button';
+import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import { t } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { Header, PilotDecisionBar } from './Header';
@@ -23,7 +26,7 @@ export function PilotWidget(props: PilotWidgetProps) {
   const active = isAutopilotActive(autopilotStatus);
   const syncError = autopilotSync?.status === 'error' ? autopilotSync.error : null;
   const visible = workspace === 'admin' && isAdmin && (active || Boolean(syncError));
-  const dockNotifications = useDockFootprint(!visible ? 'none' : open ? 'panel' : 'launcher');
+  const dockNotifications = useDockFootprint(visible && open ? 'panel' : 'none');
 
   if (!visible) {
     return null;
@@ -76,7 +79,7 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
       : t('autopilot.mode_native', undefined, locale);
 
   // Keep the inspector session (including unresolved outcomes) alive while the
-  // panel is collapsed to its launcher, but close its action lifetime.
+  // panel is closed, but close its action lifetime.
   const drawer = (
     <DecisionAiCardDrawer
       open={open && session.drawerOpen}
@@ -90,112 +93,146 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
     />
   );
 
-  if (!open) {
-    return (
-      <>
-        <div className={cn('launcher-enter', DOCK_CLASS.launcher)}>
-          <button
-            type="button"
-            onClick={() => onOpenChange(true)}
-            aria-label={t('pilot.open', undefined, locale)}
-            data-sync-status={syncError ? 'error' : autopilotSync?.status}
-            className={cn(
-              DOCK_CLASS.launcherTrigger,
-              'inline-flex items-center gap-2 rounded-full border border-line bg-nav px-4 text-sm font-medium text-ink transition hover:-translate-y-px hover:bg-line active:scale-95',
-            )}
-          >
-            <img src="/console/assets/brand/mark-inverse.svg" alt="" className="h-4 w-4 shrink-0" />
-            <span>Pilot</span>
-            {syncError && <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warn" aria-hidden />}
-            {session.pendingCount > 0 && (
-              <span className="text-ink2 tabular-nums">{session.pendingCount}</span>
-            )}
-          </button>
-        </div>
-        {drawer}
-      </>
-    );
-  }
+  const isWide = useMediaQuery('(min-width: 80rem)');
+  const buttonRef = React.useRef<HTMLButtonElement>(null);
+  const panelRef = React.useRef<HTMLElement>(null);
+  const close = () => {
+    onOpenChange(false);
+    buttonRef.current?.focus();
+  };
+  React.useEffect(() => {
+    if (open && isWide) panelRef.current?.focus();
+  }, [open, isWide]);
+
+  const button = (
+    <Button
+      ref={buttonRef}
+      onClick={() => (open ? close() : onOpenChange(true))}
+      aria-expanded={open}
+      aria-label={open ? undefined : t('pilot.open', undefined, locale)}
+      data-sync-status={syncError ? 'error' : autopilotSync?.status}
+    >
+      Pilot
+      {syncError && <AlertTriangle className="h-4 w-4 shrink-0 text-warn" aria-hidden />}
+      {session.pendingCount > 0 && (
+        <span className="rounded-md bg-accent-soft px-1.5 text-xs font-semibold text-accent tabular-nums">
+          {session.pendingCount}
+        </span>
+      )}
+    </Button>
+  );
+
+  const panel = (
+    <section
+      ref={panelRef}
+      tabIndex={-1}
+      aria-label={t('autopilot.title', undefined, locale)}
+      className="flex min-h-0 flex-1 flex-col outline-none"
+    >
+      <Header
+        modeLabel={modeLabel}
+        attachedTarget={attachedTarget}
+        busy={session.busy || !active}
+        analyzing={session.analyzing}
+        locale={locale}
+        onClearAttachedTarget={onClearAttachedTarget}
+        onRunAnalyze={() => void session.handleRunAnalyze()}
+        onClose={close}
+      />
+
+      {active && (
+        <PilotDecisionBar
+          tier2Mode={session.tier2Mode}
+          modeBusy={session.modeBusy}
+          modeError={session.modeError}
+          modeTimedOut={session.modeTimedOut}
+          breaker={session.effectiveBreaker}
+          locale={locale}
+          onTier2ModeChange={(nextMode) => void session.handleTier2ModeChange(nextMode)}
+        />
+      )}
+
+      {syncError && (
+        <StaleNotice
+          error={syncError}
+          subject={t('autopilot.title', undefined, locale)}
+          updatedAt={autopilotSync?.updatedAt ?? null}
+          onRetry={() => void onAfterAction()}
+          className="shrink-0 rounded-none border-x-0 border-t-0"
+        />
+      )}
+
+      {active && (
+        <>
+          <PrescriptionsSection
+            open={session.prescriptionsOpen}
+            totalCount={session.activePrescriptions.length}
+            visiblePrescriptions={session.visiblePrescriptions}
+            extraCards={session.extraCards}
+            cardsById={session.cardsById}
+            prescriptionsByCardId={session.prescriptionsByCardId}
+            confirmVerb={session.confirmVerb}
+            disabled={session.busy || session.analyzing}
+            locale={locale}
+            onToggleOpen={() => session.setPrescriptionsOpen((prev) => !prev)}
+            onSendPrompt={(text) => void session.sendPrompt(text)}
+            onInspect={session.openInspector}
+          />
+
+          <MessageList
+            messages={session.messages}
+            loading={session.busy || session.analyzing}
+            locale={locale}
+            scrollEndRef={session.scrollEndRef}
+          />
+
+          <InputBar
+            draftStore={draftStore}
+            suggestedChips={session.suggestedChips}
+            disabled={session.busy || session.analyzing}
+            locale={locale}
+            onSendPrompt={(text) => void session.sendPrompt(text)}
+          />
+        </>
+      )}
+    </section>
+  );
 
   return (
     <>
-      <section
-        aria-label={t('autopilot.title', undefined, locale)}
-        data-dock-notifications={dockNotifications}
-        className={cn(
-          'panel-pop',
-          DOCK_CLASS.panel,
-          'flex flex-col overflow-hidden rounded-lg border border-line bg-card text-ink',
-        )}
-      >
-        <Header
-          modeLabel={modeLabel}
-          attachedTarget={attachedTarget}
-          busy={session.busy || !active}
-          analyzing={session.analyzing}
-          locale={locale}
-          onClearAttachedTarget={onClearAttachedTarget}
-          onRunAnalyze={() => void session.handleRunAnalyze()}
-          onClose={() => onOpenChange(false)}
-        />
-
-        {active && (
-          <PilotDecisionBar
-            tier2Mode={session.tier2Mode}
-            modeBusy={session.modeBusy}
-            modeError={session.modeError}
-            modeTimedOut={session.modeTimedOut}
-            breaker={session.effectiveBreaker}
-            locale={locale}
-            onTier2ModeChange={(nextMode) => void session.handleTier2ModeChange(nextMode)}
-          />
-        )}
-
-        {syncError && (
-          <StaleNotice
-            error={syncError}
-            subject={t('autopilot.title', undefined, locale)}
-            updatedAt={autopilotSync?.updatedAt ?? null}
-            onRetry={() => void onAfterAction()}
-            className="shrink-0 rounded-none border-x-0 border-t-0"
-          />
-        )}
-
-        {active && (
-          <>
-            <PrescriptionsSection
-              open={session.prescriptionsOpen}
-              totalCount={session.activePrescriptions.length}
-              visiblePrescriptions={session.visiblePrescriptions}
-              extraCards={session.extraCards}
-              cardsById={session.cardsById}
-              prescriptionsByCardId={session.prescriptionsByCardId}
-              confirmVerb={session.confirmVerb}
-              disabled={session.busy || session.analyzing}
-              locale={locale}
-              onToggleOpen={() => session.setPrescriptionsOpen((prev) => !prev)}
-              onSendPrompt={(text) => void session.sendPrompt(text)}
-              onInspect={session.openInspector}
-            />
-
-            <MessageList
-              messages={session.messages}
-              loading={session.busy || session.analyzing}
-              locale={locale}
-              scrollEndRef={session.scrollEndRef}
-            />
-
-            <InputBar
-              draftStore={draftStore}
-              suggestedChips={session.suggestedChips}
-              disabled={session.busy || session.analyzing}
-              locale={locale}
-              onSendPrompt={(text) => void session.sendPrompt(text)}
-            />
-          </>
-        )}
-      </section>
-
+      {button}
+      {isWide ? (
+        open && (
+          <div
+            data-dock-notifications={dockNotifications}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && !event.defaultPrevented) close();
+            }}
+            className={cn(DOCK_CLASS.panel, 'z-20 flex flex-col border-l border-line bg-card')}
+          >
+            {panel}
+          </div>
+        )
+      ) : (
+        <Sheet open={open} onOpenChange={onOpenChange}>
+          <SheetContent
+            aria-describedby={undefined}
+            data-dock-notifications={dockNotifications}
+            // The sheet mounts after the session's own scroll to the newest message.
+            onOpenAutoFocus={() => session.scrollEndRef.current?.scrollIntoView()}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              buttonRef.current?.focus();
+            }}
+            className={cn(DOCK_CLASS.panel, '[&>button]:hidden')}
+          >
+            <SheetTitle className="sr-only">
+              {t('autopilot.title', undefined, locale)}
+            </SheetTitle>
+            {panel}
+          </SheetContent>
+        </Sheet>
+      )}
       {drawer}
     </>
   );

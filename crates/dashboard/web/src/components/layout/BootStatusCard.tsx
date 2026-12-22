@@ -1,22 +1,47 @@
-import { RefreshCw } from 'lucide-react';
+import type { ReactNode } from 'react';
+import { GamjaBrand } from '@/components/brand/GamjaBrand';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent } from '@/components/ui/card';
-import { brandAsset } from '@/lib/brandAssets';
+import { t } from '@/lib/i18n';
 
-export function BootStatusCard({ title, onRetry }: { title: string; onRetry?: () => void }) {
+/** The page around everything that happens before a session is ready. */
+export function EntryPage({
+  title,
+  footer,
+  children,
+}: {
+  title: string;
+  footer?: ReactNode;
+  children?: ReactNode;
+}) {
   return (
-    <div className="flex min-h-screen items-center justify-center bg-bg p-6 text-ink">
-      <Card className="w-full max-w-sm">
-        <CardContent className="flex flex-col items-center gap-4 p-8 text-center">
-          <img src={brandAsset('mark.svg')} alt="Gamja" className="h-8 w-8" />
-          <div className="text-sm font-semibold">{title}</div>
-          {onRetry && (
-            <Button variant="primary" size="md" onClick={onRetry} icon={RefreshCw}>
-              Try again
-            </Button>
-          )}
-        </CardContent>
-      </Card>
+    <div className="flex min-h-dvh flex-col items-center px-4">
+      <main className="my-auto w-full max-w-[22rem] space-y-4 py-12">
+        <GamjaBrand className="mb-8" />
+        <h1 className="text-xl font-semibold">{title}</h1>
+        {children}
+      </main>
+      {footer && <footer className="flex gap-2 pb-6">{footer}</footer>}
     </div>
+  );
+}
+
+export function BootStatusCard({
+  title,
+  hint,
+  onRetry,
+}: {
+  title: string;
+  hint?: string;
+  onRetry?: () => void;
+}) {
+  return (
+    <EntryPage title={title}>
+      {hint && <p className="text-sm text-ink2">{hint}</p>}
+      {onRetry && (
+        <Button variant="primary" onClick={onRetry}>
+          {t('state.try_again')}
+        </Button>
+      )}
+    </EntryPage>
   );
 }

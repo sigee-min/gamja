@@ -1,10 +1,9 @@
-import * as React from 'react';
 import { ShieldSection } from '@/components/admin/ShieldSection';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import { ResourceView } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
-import { PageTabs } from '@/components/layout/PageTabs';
+import type { AdminPage } from '@/components/layout/consoleNav';
 import {
   Sheet,
   SheetBody,
@@ -13,7 +12,6 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
-import { TabsContent } from '@/components/ui/tabs';
 import { t } from '@/lib/i18n';
 import { AuditChainTab } from './security/AuditChainTab';
 import { OidcProviderForm } from './security/OidcProviderForm';
@@ -24,40 +22,21 @@ import { SsoProvidersCard } from './security/SsoProvidersCard';
 import { useExternalAuth } from './security/useExternalAuth';
 
 export function SecurityView({
+  page,
   snapshot,
   csrfToken,
   signal,
-}: AdminViewsSharedProps & { signal: AbortSignal }) {
-  const [tab, setTab] = React.useState<'sso' | 'pki' | 'audit' | 'shield'>('sso');
-  return (
-    <PageTabs
-      value={tab}
-      onValueChange={setTab}
-      label={t('security.sections')}
-      tabs={[
-        { value: 'sso', label: t('security.tab_sso') },
-        { value: 'pki', label: t('security.tab_pki') },
-        { value: 'audit', label: t('security.tab_audit') },
-        { value: 'shield', label: t('shield.tab') },
-      ]}
-    >
-      <TabsContent value="sso" className="space-y-4">
-        <ExternalAuthEditor key={csrfToken} csrfToken={csrfToken} />
-      </TabsContent>
-
-      <TabsContent value="pki" className="space-y-4">
-        <PkiMtlsTab snapshot={snapshot} />
-      </TabsContent>
-
-      <TabsContent value="audit" className="space-y-4">
-        <AuditChainTab snapshot={snapshot} />
-      </TabsContent>
-
-      <TabsContent value="shield" className="space-y-4">
-        <ShieldSection signal={signal} csrfToken={csrfToken} />
-      </TabsContent>
-    </PageTabs>
-  );
+}: AdminViewsSharedProps & { page: AdminPage; signal: AbortSignal }) {
+  switch (page) {
+    case 'security/pki':
+      return <PkiMtlsTab snapshot={snapshot} />;
+    case 'security/audit':
+      return <AuditChainTab snapshot={snapshot} />;
+    case 'security/shield':
+      return <ShieldSection signal={signal} csrfToken={csrfToken} />;
+    default:
+      return <ExternalAuthEditor key={csrfToken} csrfToken={csrfToken} />;
+  }
 }
 
 function ExternalAuthEditor({ csrfToken }: { csrfToken: string }) {

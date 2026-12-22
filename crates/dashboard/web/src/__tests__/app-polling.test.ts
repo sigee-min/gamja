@@ -275,7 +275,7 @@ describe('App polling & preload AbortController integration', () => {
     fireEvent.click(within(alert).getByRole('button', { name: /Try again/ }));
 
     expect(await screen.findByText('Nodes active')).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByText(/^Live · updated/)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/^Live, updated/)).toBeInTheDocument());
     expect(screen.queryByText('Cannot reach the cluster')).not.toBeInTheDocument();
   });
 
@@ -288,14 +288,14 @@ describe('App polling & preload AbortController integration', () => {
 
     render(React.createElement(AdminApp));
 
-    await waitFor(() => expect(screen.getByText(/^Live · updated/)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/^Live, updated/)).toBeInTheDocument());
     expect(await screen.findByText('Cluster telemetry is unavailable.')).toBeInTheDocument();
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5_000);
     });
 
-    await waitFor(() => expect(screen.getByText(/^Connection lost · showing data from/)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/^Connection lost, data from/)).toBeInTheDocument());
     expect(screen.getByText('Capacity used')).toBeInTheDocument();
     expect(screen.queryByText('Could not load the cluster snapshot')).not.toBeInTheDocument();
     // The drop from live raises one persistent notification with a retry action.

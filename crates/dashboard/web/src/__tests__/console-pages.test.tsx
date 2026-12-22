@@ -26,12 +26,11 @@ afterEach(() => {
 });
 
 describe('console page metadata (single declaration per page)', () => {
-  it('declares unique ids, labels and icons with translations in every locale', () => {
+  it('declares unique ids, labels with translations in every locale', () => {
     const all = [...ADMIN_PAGES, ...USER_PAGES];
     expect(new Set(all.map((page) => page.id)).size).toBe(all.length);
     expect(new Set(all.map((page) => page.labelKey)).size).toBe(all.length);
     for (const page of all) {
-      expect(page.icon).toBeTruthy();
       expect(page.keywords.trim()).not.toBe('');
       for (const locale of LOCALES) {
         const label = DICT[locale][page.labelKey];
@@ -119,11 +118,10 @@ function renderShell(locale: Locale, workspace: 'admin' | 'user') {
     <ConsoleShell
       session={ADMIN_SESSION}
       workspace={workspace}
-      navItems={pages}
-      homePage={pages[0].id}
+      pages={pages}
+      hrefFor={(page) => `#/${page}`}
       activePage={activePage}
       locale={locale}
-      onNavigate={vi.fn()}
       onLocaleChange={vi.fn()}
       onSignOut={vi.fn()}
       onOpenQuickOpen={vi.fn()}
@@ -145,10 +143,10 @@ describe('header, sidebar and Quick Open render the same localized label', () =>
 
         const nav = within(container.querySelector('aside')!).getByRole('navigation');
         const navLabels = within(nav)
-          .getAllByRole('button')
-          .map((button) => button.textContent);
+          .getAllByRole('link')
+          .map((link) => link.textContent);
         expect(navLabels).toEqual(pages.map((page) => pageLabel(page, locale)));
-        expect(within(nav).getByRole('button', { current: 'page' })).toHaveTextContent(expectedTitle);
+        expect(within(nav).getByRole('link', { current: 'page' })).toHaveTextContent(expectedTitle);
       });
     }
   }
@@ -174,10 +172,14 @@ describe('header, sidebar and Quick Open render the same localized label', () =>
     for (const page of ADMIN_PAGES) {
       expect(within(dialog).getByText(pageLabel(page, 'ko'))).toBeInTheDocument();
     }
-    expect(within(dialog).queryByText('Topology')).toBeNull();
+    expect(within(dialog).queryByText('Nodes')).toBeNull();
 
-    await user.type(within(dialog).getByRole('combobox'), 'Topology');
-    await user.click(within(dialog).getByText('토폴로지'));
+    const search = within(dialog).getByRole('combobox');
+    await user.type(search, 'doctor');
+    expect(within(dialog).getAllByRole('option')).toHaveLength(1);
+    await user.clear(search);
+    await user.type(search, 'Nodes');
+    await user.click(within(dialog).getByText('노드'));
     expect(onSelectNav).toHaveBeenCalledWith('topology');
   });
 

@@ -4,15 +4,14 @@ import type { AdminViewsSharedProps } from '@/components/admin/types';
 import { BootStatusCard } from '@/components/layout/BootStatusCard';
 import { ConsoleShell } from '@/components/layout/ConsoleShell';
 import {
-  ADMIN_HOME_PAGE,
   ADMIN_PAGES,
   type AdminPage,
   findPage,
-  type NavPage,
   pageLabel,
 } from '@/components/layout/consoleNav';
 import { lazyView, ViewErrorBoundary, ViewLoadingFallback } from '@/components/layout/ViewBoundary';
 import { DiagnosticsModals, useAdminOverlays } from '@/components/modals/DiagnosticsModals';
+import { PilotWidget } from '@/components/pilot/PilotWidget';
 import { useToast } from '@/components/shared/notifications';
 import { ErrorState, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -22,6 +21,7 @@ import type { ReadySession } from '@/hooks/useConsoleSession';
 import { SessionBoundary } from './SessionBoundary';
 import { useSyncNotifications } from '@/hooks/useSyncNotifications';
 import { t } from '@/lib/i18n';
+import { computeClusterHealth } from '@/views/admin/overview/clusterHealth';
 import { formatAdminHashRoute, parseAdminHashRoute } from '@/lib/adminRouting';
 
 const OverviewView = lazyView(() =>
@@ -40,9 +40,14 @@ const SecurityView = lazyView(() =>
   import('@/views/admin/SecurityView').then((m) => ({ default: m.SecurityView })),
 );
 
-const ADMIN_VIEWS: Record<
-  AdminPage,
-  React.LazyExoticComponent<React.ComponentType<AdminViewsSharedProps & Pick<ReadySession, 'signal'>>>
+/** One view chunk per section, the first segment of a page id; it renders the page it is given. */
+const SECTION_VIEWS: Record<
+  string,
+  React.LazyExoticComponent<
+    React.ComponentType<
+      AdminViewsSharedProps & Pick<ReadySession, 'signal'> & { page: AdminPage }
+    >
+  >
 > = {
   overview: OverviewView,
   topology: TopologyView,
@@ -103,26 +108,33 @@ function AdminConsoleApp({
     return () => window.removeEventListener('hashchange', onHashChange);
   }, [phase, session?.is_admin, onPortalRedirect]);
 
-  const navigate = React.useCallback((nextPage: NavPage) => {
-    const page = findPage(ADMIN_PAGES, nextPage)?.id ?? ADMIN_HOME_PAGE;
+  const navigate = React.useCallback((page: AdminPage) => {
     setActivePage(page);
     window.location.hash = formatAdminHashRoute(page);
   }, []);
 
   const activePageDef = findPage(ADMIN_PAGES, activePage);
   const pageTitle = activePageDef ? pageLabel(activePageDef, sessionState.locale) : '';
-  const ActiveAdminView = ADMIN_VIEWS[activePage];
+  const ActiveAdminView = SECTION_VIEWS[activePage.split('/')[0]];
+  const openIssues = React.useMemo(
+    () =>
+      polling.clusterSnapshot
+        ? computeClusterHealth(polling.clusterSnapshot).issues.filter((i) => i.severity !== 'info')
+            .length
+        : 0,
+    [polling.clusterSnapshot],
+  );
 
   return (
     <>
       <ConsoleShell
         session={session}
         workspace="admin"
-        navItems={ADMIN_PAGES}
-        homePage={ADMIN_HOME_PAGE}
+        pages={ADMIN_PAGES}
         activePage={activePage}
+        hrefFor={(page) => formatAdminHashRoute(page as AdminPage)}
+        counts={{ overview: openIssues }}
         locale={sessionState.locale}
-        onNavigate={navigate}
         onWorkspaceChange={(next) => {
           if (next === 'user') onPortalRedirect(userPortalHref(false));
         }}
@@ -132,6 +144,22 @@ function AdminConsoleApp({
         onOpenDoctor={() => overlays.setDoctorOpen(true)}
         adminSync={polling.adminSync}
         onRetrySync={polling.refreshAdminState}
+        pilot={
+          <PilotWidget
+            workspace="admin"
+            isAdmin={session.is_admin}
+            autopilotStatus={polling.autopilotStatus}
+            autopilotSync={polling.autopilotSync}
+            activeViewLabel={pageTitle}
+            attachedTarget={overlays.attachedPilotTarget}
+            open={overlays.pilotOpen}
+            onOpenChange={overlays.setPilotOpen}
+            onClearAttachedTarget={overlays.clearAttachedPilotTarget}
+            onAfterAction={() => void polling.refreshAdminState()}
+            csrfToken={session.csrf_token}
+            locale={sessionState.locale}
+          />
+        }
       >
         <ViewErrorBoundary
           key={`admin:${activePage}`}
@@ -139,8 +167,9 @@ function AdminConsoleApp({
           onReset={() => void polling.refreshAdminState()}
         >
           <React.Suspense fallback={<ViewLoadingFallback />}>
-            {polling.clusterSnapshot && ActiveAdminView ? (
+            {polling.clusterSnapshot ? (
               <ActiveAdminView
+                page={activePage}
                 snapshot={polling.clusterSnapshot}
                 telemetry={polling.telemetry}
                 telemetrySync={polling.telemetrySync}
@@ -179,11 +208,8 @@ function AdminConsoleApp({
 
       <DiagnosticsModals
         session={session}
-        pageTitle={pageTitle}
-        locale={sessionState.locale}
         clusterSnapshot={polling.clusterSnapshot}
         autopilotStatus={polling.autopilotStatus}
-        autopilotSync={polling.autopilotSync}
         overlays={overlays}
         onNavigate={navigate}
         onOpExecuted={(reply) => {
@@ -224,7 +250,7 @@ export function AdminApp({ onPortalRedirect = defaultPortalRedirect }: AdminAppP
         if (!state.session.is_admin || page === null) {
           return (
             <BootStatusCard
-              title="Redirecting to User Portal"
+              title={t('boot.redirect')}
               onRetry={() => onPortalRedirect(userPortalHref(true))}
             />
           );

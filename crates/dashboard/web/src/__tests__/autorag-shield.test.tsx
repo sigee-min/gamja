@@ -429,7 +429,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
       await act(async () => resolveOld([old]));
       expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
       await act(async () => rejectNew(new api.ApiError(403)));
-      expect(screen.getByRole('alert')).toHaveTextContent('Could not load Auto-RAG Pipelines');
+      expect(screen.getByRole('alert')).toHaveTextContent('No access to Auto-RAG Pipelines');
       expect(screen.queryByText('old-policy')).not.toBeInTheDocument();
     },
   );

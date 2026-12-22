@@ -62,7 +62,7 @@ function mount() {
   });
   vi.stubGlobal('fetch', requests);
   const user = userEvent.setup();
-  render(<DataBrowser locale="en" csrf="session-1495" bucket={null} table={null} />, {
+  render(<DataBrowser locale="en" csrf="session-1495" bucket={null} table={null} stacks={false} />, {
     wrapper: ({ children }) => (
       <TooltipProvider><NotificationProvider>{children}</NotificationProvider></TooltipProvider>
     ),

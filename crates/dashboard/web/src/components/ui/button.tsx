@@ -2,8 +2,8 @@ import * as React from 'react';
 import { Loader2, type LucideIcon } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
-export type ButtonVariant = 'primary' | 'secondary' | 'outline' | 'ghost' | 'danger' | 'rail';
-export type ButtonSize = 'sm' | 'md' | 'lg' | 'icon' | 'icon-sm';
+export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger';
+export type ButtonSize = 'sm' | 'md' | 'icon' | 'icon-sm';
 
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
@@ -15,34 +15,17 @@ export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElemen
 }
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
-  primary:
-    'bg-ink text-onaction border border-ink hover:bg-ink hover:border-ink',
-  secondary:
-    'bg-card text-ink border border-line hover:bg-sunk hover:border-control',
-  outline:
-    'bg-transparent text-ink border border-control hover:bg-sunk',
-  ghost:
-    'bg-transparent text-ink3 border border-transparent hover:bg-sunk hover:text-ink',
-  danger:
-    'bg-bad text-onaction border border-bad hover:bg-bad hover:border-bad',
-  rail:
-    'bg-line text-ink border border-line hover:bg-line',
+  primary: 'border-transparent bg-action text-onaction hover:bg-action/88',
+  secondary: 'border-control bg-card text-ink hover:bg-sunk',
+  ghost: 'border-transparent text-ink2 hover:bg-sunk hover:text-ink',
+  danger: 'border-transparent bg-bad text-onaction hover:bg-bad/88',
 };
 
 const SIZE_CLASSES: Record<ButtonSize, string> = {
-  sm: 'h-7 px-3 text-sm rounded-md',
-  md: 'h-8 px-3 text-sm font-medium rounded-lg',
-  lg: 'h-9 px-4 text-sm font-medium rounded-lg',
-  icon: 'h-8 w-8 p-0 rounded-lg',
-  'icon-sm': 'h-7 w-7 p-0 rounded-md',
-};
-
-const ICON_CLASSES: Record<ButtonSize, string> = {
-  sm: 'h-3.5 w-3.5',
-  md: 'h-3.5 w-3.5',
-  lg: 'h-4 w-4',
-  icon: 'h-4 w-4',
-  'icon-sm': 'h-3.5 w-3.5',
+  sm: 'min-h-8 px-3 phone:min-h-11',
+  md: 'min-h-9 px-3 phone:min-h-11',
+  icon: 'h-9 w-9 phone:h-11 phone:w-11',
+  'icon-sm': 'h-8 w-8 phone:h-11 phone:w-11',
 };
 
 export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
@@ -66,7 +49,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
       disabled={disabled || loading}
       aria-busy={loading || undefined}
       className={cn(
-        'inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap font-medium transition disabled:pointer-events-none disabled:opacity-50',
+        'inline-flex shrink-0 items-center justify-center gap-2 rounded-md border text-sm font-medium transition disabled:pointer-events-none disabled:border-line disabled:bg-sunk disabled:text-ink3',
         VARIANT_CLASSES[variant],
         SIZE_CLASSES[size],
         className,
@@ -74,9 +57,9 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
       {...props}
     >
       {loading ? (
-        <Loader2 aria-hidden className={cn('shrink-0 animate-spin', ICON_CLASSES[size])} />
+        <Loader2 aria-hidden className="h-4 w-4 shrink-0 animate-spin" />
       ) : (
-        Icon && <Icon aria-hidden className={cn('shrink-0', ICON_CLASSES[size])} />
+        Icon && <Icon aria-hidden className="h-4 w-4 shrink-0" />
       )}
       {children}
     </button>

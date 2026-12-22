@@ -36,19 +36,18 @@ fn not_found_page_stays_below_the_mount_of_its_binary() {
                 .unwrap_or_else(|| panic!("{mount} does not serve {url}"));
             served.push((rest, fragment, asset.content_type));
         }
-        let (html, css, svg) = (
+        let (html, css, js, svg) = (
             "text/html; charset=utf-8",
             "text/css; charset=utf-8",
+            "text/javascript; charset=utf-8",
             "image/svg+xml",
         );
         assert_eq!(
             served,
             [
+                ("assets/console-theme.js", "", js),
                 ("assets/favicon.svg", "", svg),
                 ("assets/console.css", "", css),
-                ("", "", html),
-                ("assets/brand/logo.svg", "", svg),
-                ("assets/brand/mark.svg", "", svg),
                 ("", "/overview", html),
             ],
             "{mount}"

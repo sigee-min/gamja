@@ -246,8 +246,6 @@ function DiagnosticsHarness({
       </button>
       <DiagnosticsModals
         session={ADMIN_SESSION}
-        pageTitle="Overview"
-        locale="en"
         clusterSnapshot={FULL_CLUSTER_SNAPSHOT}
         autopilotStatus={null}
         overlays={overlays}

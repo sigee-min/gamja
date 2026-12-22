@@ -36,7 +36,7 @@ describe('ConsoleShell & QuickOpenDialog', () => {
     vi.clearAllMocks();
   });
 
-  it('renders obsidian rail and clean top bar with ONLY left h1 and right Quick Open + Doctor', () => {
+  it('renders the page title with only the menu, Quick Open and diagnostics buttons', () => {
     const onOpenQuickOpen = vi.fn();
     const onOpenDoctor = vi.fn();
 
@@ -44,11 +44,10 @@ describe('ConsoleShell & QuickOpenDialog', () => {
       <ConsoleShell
         session={ADMIN_SESSION}
         workspace="admin"
-        navItems={ADMIN_PAGES}
-        homePage="overview"
+        pages={ADMIN_PAGES}
+        hrefFor={(page) => `#/admin/${page}`}
         activePage="overview"
         locale="en"
-        onNavigate={vi.fn()}
         onWorkspaceChange={vi.fn()}
         onLocaleChange={vi.fn()}
         onSignOut={vi.fn()}
@@ -59,20 +58,17 @@ describe('ConsoleShell & QuickOpenDialog', () => {
       </ConsoleShell>,
     );
 
-    const aside = container.querySelector('aside');
-    expect(aside).toHaveClass('lg:bg-rail');
-
     const header = container.querySelector('header');
     expect(header).not.toBeNull();
-    const h1 = within(header!).getByRole('heading', { level: 1, name: 'Overview' });
+    const h1 = within(header!).getByRole('heading', { level: 1, name: 'Status' });
     expect(h1).toBeInTheDocument();
 
     const headerButtons = within(header!).getAllByRole('button');
     // Mobile menu button + Quick Open + Doctor = 3 buttons; zero pulse strip or extra badges
-    expect(headerButtons.map((b) => b.getAttribute('aria-label'))).toEqual([
-      'Open navigation menu',
-      'Quick Open',
-      'Doctor diagnostics',
+    expect(headerButtons.map((b) => b.getAttribute('aria-label') ?? b.textContent)).toEqual([
+      'Open menu',
+      'Quick open',
+      'Diagnose',
     ]);
     expect(within(header!).queryByText(/Healthy|Fenced|p99|IOPS/i)).toBeNull();
     expect(container.querySelectorAll('select')).toHaveLength(0);
@@ -90,11 +86,10 @@ describe('ConsoleShell & QuickOpenDialog', () => {
         <ConsoleShell
           session={{ ...ADMIN_SESSION, is_admin: isAdmin }}
           workspace="user"
-          navItems={USER_PAGES}
-          homePage="browser"
+          pages={USER_PAGES}
+          hrefFor={(page) => `#/${page}`}
           activePage="browser"
           locale="en"
-          onNavigate={vi.fn()}
           onOpenQuickOpen={vi.fn()}
           {...actions}
           onWorkspaceChange={isAdmin ? actions.onWorkspaceChange : undefined}
@@ -105,7 +100,7 @@ describe('ConsoleShell & QuickOpenDialog', () => {
       return { user: userEvent.setup(), actions };
     };
     const openMenu = async (user: ReturnType<typeof userEvent.setup>) => {
-      await user.click(screen.getByRole('button', { name: 'Open navigation menu' }));
+      await user.click(screen.getByRole('button', { name: 'Open menu' }));
       const sheet = await screen.findByRole('dialog');
       const trigger = within(sheet).getByRole('button', { name: 'Account menu' });
       await user.click(trigger);
@@ -126,7 +121,7 @@ describe('ConsoleShell & QuickOpenDialog', () => {
 
       await user.keyboard('{Escape}');
       await waitFor(() => expect(sheet).not.toBeInTheDocument());
-      expect(screen.getByRole('button', { name: 'Open navigation menu' })).toHaveFocus();
+      expect(screen.getByRole('button', { name: 'Open menu' })).toHaveFocus();
     });
 
     it.each([
@@ -180,13 +175,13 @@ describe('ConsoleShell & QuickOpenDialog', () => {
 
     fireEvent.keyDown(window, { key: 'k', metaKey: true });
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText('Overview')).toBeInTheDocument();
-    expect(within(dialog).getByText('Topology')).toBeInTheDocument();
+    expect(within(dialog).getByText('Status')).toBeInTheDocument();
+    expect(within(dialog).getByText('Nodes')).toBeInTheDocument();
     // Admin Quick Open must NOT expose User Space commands.
     expect(within(dialog).queryByText('Buckets')).toBeNull();
     expect(within(dialog).queryByText('Credentials')).toBeNull();
 
-    const input = within(dialog).getByPlaceholderText(/Jump to views/i);
+    const input = within(dialog).getByPlaceholderText('Go to a page or name');
     await user.type(input, 'node-1');
     expect(within(dialog).getByText('node-1')).toBeInTheDocument();
   });
@@ -214,8 +209,8 @@ describe('ConsoleShell & QuickOpenDialog', () => {
     expect(within(dialog).getByText('Data browser')).toBeInTheDocument();
     expect(within(dialog).getByText('media-bucket')).toBeInTheDocument();
     // User Quick Open must NOT expose Admin views or Diagnostics commands.
-    expect(within(dialog).queryByText('Overview')).toBeNull();
-    expect(within(dialog).queryByText('Topology')).toBeNull();
+    expect(within(dialog).queryByText('Status')).toBeNull();
+    expect(within(dialog).queryByText('Nodes')).toBeNull();
     expect(within(dialog).queryByText(/Doctor/i)).toBeNull();
 
     await user.click(within(dialog).getByText('media-bucket'));
