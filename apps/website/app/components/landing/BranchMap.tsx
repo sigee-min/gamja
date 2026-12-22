@@ -48,7 +48,8 @@ export const VIEWS: readonly [View, ...View[]] = [
       [TOTAL + BRANCH_WRITES.length, "blocks stored"],
     ],
     command: `gamja --output json branch create exp-rag --include s3:docs --addr "$GAMJA_ADDR"
-gamja --output json branch diff exp-rag --addr "$GAMJA_ADDR"`,
+gamja --output json branch diff exp-rag --addr "$GAMJA_ADDR"
+gamja --output json branch merge exp-rag --strategy fail --addr "$GAMJA_ADDR"`,
     sides: [
       { name: "prod", branch: "main", state: "root pointer", cells: branch.before },
       { name: "exp", branch: "exp-rag", state: "root pointer", cells: branch.after },

@@ -1,8 +1,8 @@
 import Link from "next/link";
 import { CopyButton } from "./components/CopyButton";
 import { InstallTabs } from "./components/docs/InstallTabs";
-import { BranchMap } from "./components/landing/BranchMap";
 import { Branching } from "./components/landing/Branching";
+import { ConsoleView } from "./components/landing/ConsoleView";
 import { Numbers } from "./components/landing/Numbers";
 import { Refusals } from "./components/landing/Refusals";
 import { Services } from "./components/landing/Services";
@@ -15,27 +15,20 @@ export default function Home() {
       <SiteHeader />
       <main className="site">
         <section className="hero wrap" aria-labelledby="hero-title">
-          <div className="hero-words">
-            <div>
-              <h1 id="hero-title">Storage that branches.</h1>
-              <p>
-                S3 buckets, files, volumes, tables and vectors on one pool of blocks. A branch shares those
-                blocks and stores only what you change.
-              </p>
-            </div>
-            <div className="hero-start">
-              <div className="command-line">
-                <code>gamja up</code>
-                <CopyButton text="gamja up" failure="Copy failed" />
-              </div>
-              <p>Starts one node with Docker Compose. Build the gamja CLI and the images first.</p>
-              <p className="hero-actions">
-                <Link className="button-main" href="/docs/quickstart/" prefetch={false}>Install guide</Link>
-                <Link href="/docs/" prefetch={false}>Documentation</Link>
-              </p>
+          <h1 id="hero-title">Storage that branches.</h1>
+          <p>
+            S3 buckets, files, volumes, tables and vectors on one pool of blocks. A branch shares those
+            blocks and stores only what you change.
+          </p>
+          <div className="hero-start">
+            <Link className="button-main" href="/docs/quickstart/" prefetch={false}>Install guide</Link>
+            <Link href="/docs/" prefetch={false}>Documentation</Link>
+            <div className="command-line">
+              <code>gamja up</code>
+              <CopyButton text="gamja up" failure="Copy failed" />
             </div>
           </div>
-          <BranchMap />
+          <ConsoleView />
         </section>
         <Branching />
         <Services />

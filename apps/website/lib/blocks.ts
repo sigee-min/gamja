@@ -1,4 +1,4 @@
-/** The example behind the hero diagram: 72 positions, and the block that each position points to. */
+/** The example behind the branch diagram: 72 positions, and the block that each position points to. */
 export const COLUMNS = 12;
 export const ROWS = 6;
 export const TOTAL = COLUMNS * ROWS;

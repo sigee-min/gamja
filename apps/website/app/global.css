@@ -331,15 +331,7 @@ code {
 /* ---- Landing: hero ---- */
 
 .hero {
-  padding-block: 32px 48px;
-}
-
-.hero-words {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 400px;
-  align-items: end;
-  gap: 24px 48px;
-  margin-bottom: 32px;
+  padding-top: 72px;
 }
 
 .hero h1 {
@@ -349,39 +341,61 @@ code {
 }
 
 .hero h1 + p {
-  max-width: 36em;
-  margin-top: 16px;
+  max-width: 34em;
+  margin-top: 20px;
   color: var(--color-ink2);
 }
 
 .hero-start {
-  color: var(--color-ink3);
-  font-size: 15px;
-  line-height: 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 24px;
+  margin-top: 32px;
 }
 
 .command-line {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 8px;
-  padding: 7px 7px 7px 16px;
+  width: 256px;
+  padding: 5px 5px 5px 16px;
   border: 1px solid var(--color-line);
   border-radius: 8px;
   background: var(--color-sunk);
-  color: var(--color-ink);
 }
 
-.hero-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 24px;
+.console {
+  margin-top: 56px;
+}
+
+.console-view {
+  overflow: hidden;
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+}
+
+/* Never scaled down: its text stays readable, and a narrow window shows less of it. */
+.console img {
+  width: 1216px;
+  max-width: none;
+  height: auto;
+}
+
+.console [data-theme="dark"],
+.dark .console [data-theme="light"] {
+  display: none;
+}
+
+.dark .console [data-theme="dark"] {
+  display: block;
+}
+
+.console figcaption {
   margin-top: 12px;
-  color: var(--color-ink);
-  font-size: 16px;
-  line-height: 24px;
+  color: var(--color-ink3);
+  font-size: 14px;
+  line-height: 20px;
 }
 
 .site a:not(.button-main) {
@@ -401,10 +415,13 @@ code {
   line-height: 28px;
 }
 
+/* ---- Landing: branches ---- */
+
 /* The block maps: the picture on the left, what it means and the command on the right. */
 .branch-map {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 384px;
+  margin-top: 40px;
   border: 1px solid var(--color-line);
   border-radius: 8px;
   background: var(--color-card);
@@ -678,7 +695,6 @@ code {
   color: var(--color-ink2);
 }
 
-.branching,
 .numbers,
 .start {
   display: grid;
@@ -687,25 +703,15 @@ code {
   gap: 48px 72px;
 }
 
-.lanes p code {
-  color: var(--color-ink);
-  font-size: 0.875em;
-  white-space: nowrap;
-}
-
-.lanes li {
+/* Below the maps: one line of time, with one step after the other. */
+.lanes {
   display: grid;
-  grid-template-columns: 56px minmax(0, 1fr);
-  gap: 24px;
-  padding-bottom: 0;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-top: 48px;
 }
 
-.lanes li > div:last-child {
-  padding-bottom: 48px;
-}
-
-.lanes li:last-child > div:last-child {
-  padding-bottom: 0;
+.lanes li > div {
+  padding: 12px 32px 0 0;
 }
 
 .lanes h3,
@@ -719,13 +725,27 @@ code {
   color: var(--color-ink2);
 }
 
-/* One pixel more than the step, so that the lines of two steps meet. */
-.lane svg {
-  width: 56px;
-  height: calc(100% + 1px);
+.lanes p {
+  margin-top: 4px;
+  font-size: 16px;
+  line-height: 24px;
 }
 
-.lane line,
+.lanes code {
+  color: var(--color-ink);
+  white-space: nowrap;
+}
+
+/* One pixel more than the step, so that the lines of two steps meet. */
+.lane {
+  width: calc(100% + 1px);
+  height: 56px;
+}
+
+.lane g {
+  transform: matrix(0, 1, 1, 0, 0, 0);
+}
+
 .lane path {
   fill: none;
   stroke: var(--color-control);
@@ -1377,10 +1397,47 @@ code {
 
 /* ---- Narrow screens ---- */
 
+/* The console runs out of the page at the right side. */
+@media (max-width: 1279px) {
+  .console-view {
+    margin-right: -32px;
+    border-right: 0;
+    border-radius: 8px 0 0 8px;
+  }
+}
+
 @media (max-width: 1080px) {
-  .hero-words,
+  .lanes {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .branch-map {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .lanes li {
+    display: grid;
+    grid-template-columns: 56px minmax(0, 1fr);
+    gap: 24px;
+  }
+
+  .lanes li > div {
+    padding: 0 0 32px;
+  }
+
+  .lanes li:last-child > div {
+    padding-bottom: 0;
+  }
+
+  /* As high as the words beside it, and never the reason for their height. */
+  .lane {
+    width: 56px;
+    height: 0;
+    min-height: calc(100% + 1px);
+  }
+
+  .lane g {
+    transform: none;
   }
 
   .map-facts {
@@ -1388,7 +1445,6 @@ code {
     border-left: 0;
   }
 
-  .branching,
   .numbers,
   .start {
     grid-template-columns: minmax(0, 1fr);
@@ -1409,7 +1465,19 @@ code {
   }
 
   .hero {
-    padding-top: 16px;
+    padding-top: 32px;
+  }
+
+  .command-line {
+    width: 100%;
+  }
+
+  .console {
+    margin-top: 40px;
+  }
+
+  .console-view {
+    margin-right: -20px;
   }
 
   .hero h1 {
@@ -1565,7 +1633,7 @@ code {
     padding-block: 8px;
   }
 
-  .hero-actions a:not(.button-main) {
+  .hero-start a:not(.button-main) {
     padding-block: 10px;
   }
 
@@ -1661,6 +1729,18 @@ code {
 
   .chunks > div {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 480px) {
+  .console-view {
+    margin-right: 0;
+    border-right: 1px solid var(--color-line);
+    border-radius: 8px;
+  }
+
+  .console img {
+    width: 100%;
   }
 }
 
