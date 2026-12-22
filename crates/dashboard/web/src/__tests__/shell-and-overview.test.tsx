@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { buildHeatmapSlots } from '@/components/admin/TelemetryCharts';
 import { AdminQuickOpenDialog } from '@/components/command/AdminQuickOpenDialog';
 import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
-import { ADMIN_PAGES } from '@/components/layout/consoleNav';
+import { ADMIN_PAGES, USER_PAGES } from '@/components/layout/consoleNav';
 import { lazyView, ViewErrorBoundary } from '@/components/layout/ViewBoundary';
 import { ConsoleShell } from '@/components/layout/ConsoleShell';
 import { DetailSheet, type DetailTarget } from '@/components/shared/DetailSheet';
@@ -76,6 +76,73 @@ describe('ConsoleShell & QuickOpenDialog', () => {
     ]);
     expect(within(header!).queryByText(/Healthy|Fenced|p99|IOPS/i)).toBeNull();
     expect(container.querySelectorAll('select')).toHaveLength(0);
+  });
+
+  describe('account menu inside the mobile sheet', () => {
+    const renderShell = (isAdmin: boolean) => {
+      const actions = {
+        onWorkspaceChange: vi.fn(),
+        onOpenCredentials: vi.fn(),
+        onLocaleChange: vi.fn(),
+        onSignOut: vi.fn(),
+      };
+      render(
+        <ConsoleShell
+          session={{ ...ADMIN_SESSION, is_admin: isAdmin }}
+          workspace="user"
+          navItems={USER_PAGES}
+          homePage="browser"
+          activePage="browser"
+          locale="en"
+          onNavigate={vi.fn()}
+          onOpenQuickOpen={vi.fn()}
+          {...actions}
+          onWorkspaceChange={isAdmin ? actions.onWorkspaceChange : undefined}
+        >
+          <div>Body content</div>
+        </ConsoleShell>,
+      );
+      return { user: userEvent.setup(), actions };
+    };
+    const openMenu = async (user: ReturnType<typeof userEvent.setup>) => {
+      await user.click(screen.getByRole('button', { name: 'Open navigation menu' }));
+      const sheet = await screen.findByRole('dialog');
+      const trigger = within(sheet).getByRole('button', { name: 'Account menu' });
+      await user.click(trigger);
+      return { sheet, trigger, menu: await screen.findByRole('menu') };
+    };
+
+    it('keeps focus in the menu and closes one layer per Escape', async () => {
+      const { user } = renderShell(false);
+      const { sheet, trigger, menu } = await openMenu(user);
+      expect(within(menu).queryByText('Workspace')).toBeNull();
+      await user.tab();
+      expect(menu).toContainElement(document.activeElement as HTMLElement);
+
+      await user.keyboard('{Escape}');
+      await waitFor(() => expect(menu).not.toBeInTheDocument());
+      expect(sheet).toBeInTheDocument();
+      expect(trigger).toHaveFocus();
+
+      await user.keyboard('{Escape}');
+      await waitFor(() => expect(sheet).not.toBeInTheDocument());
+      expect(screen.getByRole('button', { name: 'Open navigation menu' })).toHaveFocus();
+    });
+
+    it.each([
+      ['Admin console', 'onWorkspaceChange', ['admin'], false],
+      ['Credentials', 'onOpenCredentials', [], false],
+      ['한국어', 'onLocaleChange', ['ko'], true],
+      ['Sign out', 'onSignOut', [], true],
+    ] as const)('runs %s once', async (name, action, args, sheetStays) => {
+      const { user, actions } = renderShell(true);
+      const { sheet, menu } = await openMenu(user);
+      await user.click(within(menu).getByText(name));
+      await waitFor(() => expect(menu).not.toBeInTheDocument());
+      expect(actions[action].mock.calls.map((call) => call.slice(0, args.length))).toEqual([args]);
+      for (const [key, fn] of Object.entries(actions)) if (key !== action) expect(fn).not.toHaveBeenCalled();
+      await waitFor(() => expect(sheet.isConnected).toBe(sheetStays));
+    });
   });
 
   it('opens AdminQuickOpenDialog on Cmd/Ctrl+K with only admin commands and filters nodes', async () => {
