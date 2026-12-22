@@ -11,6 +11,7 @@
 //! Run with `UPDATE_TS_CONTRACTS=1` to intentionally regenerate the fixture after
 //! deliberate contract updates.
 
+use super::common::{DirectHarness, Session};
 use bytes::Bytes;
 use contracts::{
     agent::{CapacityAnalysisDto, DeviceTelemetry, DiskGcStats, ElasticMemoryStats, NodeState},
@@ -1202,4 +1203,14 @@ async fn console_wire_contracts_match_committed_ts_fixture() -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn console_cluster_snapshot_publishes_no_rate_without_history() -> Result<()> {
+    let h = DirectHarness::start("pw-rate-123456", None, None, None).await?;
+    let adm = Session::login_local(&h.origin, "pw-rate-123456").await;
+    let snapshot = adm.get_j("/console/api/cluster/snapshot").await;
+    let none = serde_json::json!({"15m": [], "1h": [], "6h": []});
+    assert_eq!(snapshot["read_write_series"], none);
+    h.shutdown().await
 }

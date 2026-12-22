@@ -254,9 +254,14 @@ fn admin_ops_audit_hooks_quotas_ilm_upgrade_and_tamper_e2e() -> Result<()> {
             NodeState::Active,
         );
         (st.rack, st.version) = (rack.into(), "0.1.0".into());
+        st.activity.transactions = 3;
         cli.heartbeat(&sample_heartbeat(st.clone()))?;
         rack_agents.push((cli, st));
     }
+    // Open transactions are a gauge: they must not surface as write IOPS or rate history.
+    let tel = c.admin.cluster_telemetry(RollupWindow::OneMin)?;
+    assert_eq!(tel.read_write_series, Default::default());
+    assert!(tel.total_iops == 0 && tel.nodes.iter().all(|n| n.iops_write == 0));
     let (pre, plan) = (c.admin.preflight_report()?, c.admin.upgrade_plan("0.2.0")?);
     assert!(
         c.admin

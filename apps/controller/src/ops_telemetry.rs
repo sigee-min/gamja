@@ -9,7 +9,7 @@ use contracts::{
     ops::{
         CapacityWaterfall, ClusterTelemetrySummary, ElasticMemorySummary, MAX_MICRO_STORE_CELLS,
         MetricSample, MicroStoreCell, NodeTelemetrySnapshot, OverviewTelemetryBands, QosPipeStats,
-        ReadWritePoint, ReadWriteSeries, RollupWindow, WorkloadMix, default_latency_histogram,
+        RollupWindow,
     },
 };
 use model::Result;
@@ -37,12 +37,6 @@ pub(crate) fn build_cluster_telemetry_from_planes(
         acc.fold_agent(agent, window, now_ms);
     }
 
-    let total_iops: u64 = acc.nodes.iter().map(|n| n.iops_read + n.iops_write).sum();
-    let total_bandwidth_bps: u64 = acc
-        .nodes
-        .iter()
-        .map(|n| n.throughput_read_bps + n.throughput_write_bps)
-        .sum();
     let p99_latency_us = acc
         .nodes
         .iter()
@@ -54,7 +48,7 @@ pub(crate) fn build_cluster_telemetry_from_planes(
     let total_capacity_bytes = acc.total_capacity_bytes;
     let used_capacity_bytes = acc.used_capacity_bytes;
     let nodes = std::mem::take(&mut acc.nodes);
-    let bands = acc.into_overview_bands(now_ms, total_iops);
+    let bands = acc.into_overview_bands();
 
     let mut summary = ClusterTelemetrySummary {
         captured_at_ms: now_ms,
@@ -64,8 +58,6 @@ pub(crate) fn build_cluster_telemetry_from_planes(
         degraded_nodes,
         total_capacity_bytes,
         used_capacity_bytes,
-        total_iops,
-        total_bandwidth_bps,
         p99_latency_us,
         nodes,
         ..ClusterTelemetrySummary::default()
@@ -157,25 +149,10 @@ impl TelemetryAccumulator {
             .push(build_node_snapshot(agent, status, window, now_ms));
     }
 
-    fn into_overview_bands(self, now_ms: u64, total_iops: u64) -> OverviewTelemetryBands {
+    fn into_overview_bands(self) -> OverviewTelemetryBands {
         let delta_overlay_pressure_pct = ratio_pct(self.mem_used_sum, self.mem_budget_sum);
         let scrub_pct = ratio_pct(self.scrub_healthy, self.scrub_total);
-        let series_point = ReadWritePoint {
-            ts_ms: now_ms,
-            read_bps: 0.0,
-            write_bps: 0.0,
-            read_iops: 0.0,
-            write_iops: total_iops as f64,
-        };
         OverviewTelemetryBands {
-            read_write_series: ReadWriteSeries {
-                m15: vec![series_point],
-                h1: vec![series_point],
-                h6: vec![series_point],
-            },
-            latency_histogram: default_latency_histogram(),
-            p50_ms: 0.0,
-            p99_ms: 0.0,
             qos_pipe: QosPipeStats {
                 p0: self.p0_total,
                 p1: self.p1_total,
@@ -195,7 +172,8 @@ impl TelemetryAccumulator {
             },
             delta_overlay_pressure_pct,
             scrub_pct,
-            workload_mix: WorkloadMix::default(),
+            // Heartbeats carry no I/O counters, so rates and history stay unreported.
+            ..OverviewTelemetryBands::default()
         }
     }
 }
@@ -262,7 +240,7 @@ fn build_node_snapshot(
         disk_used_bytes: disk_used,
         disk_total_bytes: disk_total,
         iops_read: 0,
-        iops_write: tx_count,
+        iops_write: 0,
         throughput_read_bps: 0,
         throughput_write_bps: 0,
         p99_latency_us: 0,
