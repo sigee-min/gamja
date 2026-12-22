@@ -145,6 +145,21 @@ impl DockerComposeRunner {
         self.spawn_docker(cmd)
     }
 
+    fn run_docker_checked(
+        &self,
+        args: &[impl AsRef<OsStr>],
+        ctx: Option<&ComposeContext>,
+        error_context: impl FnOnce(&str) -> String,
+    ) -> Result<Vec<u8>> {
+        let out = self.run_docker(args, ctx)?;
+        if !out.status.success() {
+            return Err(Error::backend_message(error_context(&summarize_failure(
+                &out,
+            ))));
+        }
+        Ok(out.stdout)
+    }
+
     fn list_project_output(
         &self,
         cmd: [&str; 2],
@@ -154,17 +169,11 @@ impl DockerComposeRunner {
     ) -> Result<Vec<u8>> {
         let filter = format!("label=com.docker.compose.project={project}");
         let format = format!("{fields}\t{{{{.Label \"{BOOTSTRAP_OWNER_LABEL}\"}}}}");
-        let out = self.run_docker(
+        self.run_docker_checked(
             &[cmd[0], cmd[1], "--filter", &filter, "--format", &format],
             None,
-        )?;
-        if !out.status.success() {
-            return Err(Error::backend_message(format!(
-                "failed to inspect Docker {kind}: {}",
-                summarize_failure(&out)
-            )));
-        }
-        Ok(out.stdout)
+            |detail| format!("failed to inspect Docker {kind}: {detail}"),
+        )
     }
 
     pub(crate) fn base_compose_args(ctx: &ComposeContext, extra_profiles: &[&str]) -> Vec<String> {
@@ -261,36 +270,18 @@ impl ComposeRunner for DockerComposeRunner {
     }
 
     fn check_docker(&self) -> Result<()> {
-        let info = self.run_docker(
-            &[
-                "info".to_owned(),
-                "--format".to_owned(),
-                "{{.ServerVersion}}".to_owned(),
-            ],
+        self.run_docker_checked(
+            &["info", "--format", "{{.ServerVersion}}"],
             None,
+            |detail| {
+                format!("Docker Engine is not reachable (is the Docker daemon running?): {detail}")
+            },
         )?;
-        if !info.status.success() {
-            let detail = summarize_failure(&info);
-            return Err(Error::backend_message(format!(
-                "Docker Engine is not reachable (is the Docker daemon running?): {detail}"
-            )));
-        }
-
-        let compose = self.run_docker(
-            &[
-                "compose".to_owned(),
-                "version".to_owned(),
-                "--short".to_owned(),
-            ],
-            None,
-        )?;
-        if !compose.status.success() {
-            let detail = summarize_failure(&compose);
-            return Err(Error::backend_message(format!(
-                "Docker Compose v2 (`docker compose`) is not available: {detail}"
-            )));
-        }
-        let version = String::from_utf8_lossy(&compose.stdout);
+        let compose =
+            self.run_docker_checked(&["compose", "version", "--short"], None, |detail| {
+                format!("Docker Compose v2 (`docker compose`) is not available: {detail}")
+            })?;
+        let version = String::from_utf8_lossy(&compose);
         if !is_compose_v2_version(&version) {
             return Err(Error::backend_message(format!(
                 "Docker Compose v2 is required (got `{}`)",
@@ -323,26 +314,17 @@ impl ComposeRunner for DockerComposeRunner {
             InitTargetKind::Controller => "controller",
         };
         let args = build_internal_probe_args(&ctx.cli_image, docker_volume, &[probe_kind, "/mnt"]);
-        let out = self.run_docker(&args, Some(ctx))?;
-        if !out.status.success() {
-            return Err(Error::backend_message(format!(
-                "failed to inspect {probe_kind} volume `{docker_volume}`: {}",
-                summarize_failure(&out)
-            )));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        parse_volume_probe_report(&stdout)
+        let stdout = self.run_docker_checked(&args, Some(ctx), |detail| {
+            format!("failed to inspect {probe_kind} volume `{docker_volume}`: {detail}")
+        })?;
+        parse_volume_probe_report(&String::from_utf8_lossy(&stdout))
     }
 
     fn remove_empty_storage_stub(&self, ctx: &ComposeContext, docker_volume: &str) -> Result<()> {
         let args = build_stub_cleanup_args(&ctx.cli_image, docker_volume);
-        let out = self.run_docker(&args, Some(ctx))?;
-        if !out.status.success() {
-            return Err(Error::backend_message(format!(
-                "failed to clean zero-byte pool.img stub in `{docker_volume}`: {}",
-                summarize_failure(&out)
-            )));
-        }
+        self.run_docker_checked(&args, Some(ctx), |detail| {
+            format!("failed to clean zero-byte pool.img stub in `{docker_volume}`: {detail}")
+        })?;
         Ok(())
     }
 
@@ -361,19 +343,15 @@ impl ComposeRunner for DockerComposeRunner {
             "/bin/cat".to_owned(),
             ca_path,
         ]);
-        let out = self.run_docker(&args, Some(ctx))?;
-        if !out.status.success() {
-            return Err(Error::backend_message(format!(
-                "failed to read active cluster CA from `{controller_service}`: {}",
-                summarize_failure(&out)
-            )));
-        }
-        cert_pem_sha256_pin(&out.stdout).map_err(|_| {
+        let stdout = self.run_docker_checked(&args, Some(ctx), |detail| {
+            format!("failed to read active cluster CA from `{controller_service}`: {detail}")
+        })?;
+        cert_pem_sha256_pin(&stdout).map_err(|_| {
             Error::backend_message(format!(
                 "controller `{controller_service}` returned invalid ca.crt PEM"
             ))
         })?;
-        Ok(out.stdout)
+        Ok(stdout)
     }
 
     fn verify_workload_pki(
@@ -396,15 +374,10 @@ impl ComposeRunner for DockerComposeRunner {
                 expected_node_id,
             ],
         );
-        let out = self.run_docker(&args, Some(ctx))?;
-        if !out.status.success() {
-            return Err(Error::backend_message(format!(
-                "failed to inspect PKI volume `{docker_volume}`: {}",
-                summarize_failure(&out)
-            )));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        parse_pki_verification_output(&stdout)
+        let stdout = self.run_docker_checked(&args, Some(ctx), |detail| {
+            format!("failed to inspect PKI volume `{docker_volume}`: {detail}")
+        })?;
+        parse_pki_verification_output(&String::from_utf8_lossy(&stdout))
     }
 
     fn compose_ps(&self, ctx: &ComposeContext) -> Result<Vec<ContainerStatus>> {
@@ -415,27 +388,18 @@ impl ComposeRunner for DockerComposeRunner {
             "--format".to_owned(),
             "json".to_owned(),
         ]);
-        let out = self.run_docker(&args, Some(ctx))?;
-        if !out.status.success() {
-            return Err(Error::backend_message(format!(
-                "docker compose ps failed: {}",
-                summarize_failure(&out)
-            )));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        parse_compose_ps_json(&stdout)
+        let stdout = self.run_docker_checked(&args, Some(ctx), |detail| {
+            format!("docker compose ps failed: {detail}")
+        })?;
+        parse_compose_ps_json(&String::from_utf8_lossy(&stdout))
     }
 
     fn compose_run_init(&self, ctx: &ComposeContext, init_service: &str) -> Result<()> {
         let mut args = Self::base_compose_args(ctx, &["init"]);
         args.extend(["run".to_owned(), "--rm".to_owned(), init_service.to_owned()]);
-        let out = self.run_docker(&args, Some(ctx))?;
-        if !out.status.success() {
-            return Err(Error::backend_message(format!(
-                "initializer `{init_service}` failed: {}",
-                summarize_failure(&out)
-            )));
-        }
+        self.run_docker_checked(&args, Some(ctx), |detail| {
+            format!("initializer `{init_service}` failed: {detail}")
+        })?;
         Ok(())
     }
 
@@ -458,14 +422,12 @@ impl ComposeRunner for DockerComposeRunner {
             timeout_secs.to_string(),
         ]);
         args.extend(services.iter().map(|s| (*s).to_owned()));
-        let out = self.run_docker(&args, Some(ctx))?;
-        if !out.status.success() {
-            return Err(Error::backend_message(format!(
-                "docker compose up failed for [{}]: {}",
-                services.join(", "),
-                summarize_failure(&out)
-            )));
-        }
+        self.run_docker_checked(&args, Some(ctx), |detail| {
+            format!(
+                "docker compose up failed for [{}]: {detail}",
+                services.join(", ")
+            )
+        })?;
         Ok(())
     }
 
@@ -514,13 +476,9 @@ impl ComposeRunner for DockerComposeRunner {
             args.push("--volumes".to_owned());
         }
         args.push("--remove-orphans".to_owned());
-        let out = self.run_docker(&args, Some(ctx))?;
-        if !out.status.success() {
-            return Err(Error::backend_message(format!(
-                "docker compose down failed: {}",
-                summarize_failure(&out)
-            )));
-        }
+        self.run_docker_checked(&args, Some(ctx), |detail| {
+            format!("docker compose down failed: {detail}")
+        })?;
         Ok(())
     }
 }
