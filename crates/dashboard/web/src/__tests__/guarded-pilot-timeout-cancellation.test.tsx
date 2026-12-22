@@ -824,24 +824,24 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     );
 
     expect(api.getShieldStatus).toHaveBeenCalledTimes(1);
-    expect(screen.queryByLabelText('Min Burst Ops')).not.toBeInTheDocument();
-    expect(screen.queryByLabelText('Exempt Principals')).not.toBeInTheDocument();
-    expect(screen.queryByLabelText('Exempt Buckets')).not.toBeInTheDocument();
-    expect(screen.queryByRole('switch', { name: 'Auto WORM Freeze' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Save Shield Policy' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Writes in the window')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Accounts that are never checked')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Buckets that are never checked')).not.toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: 'Lock a snapshot automatically' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save rules' })).not.toBeInTheDocument();
     expect(api.updateShieldPolicy).not.toHaveBeenCalled();
 
     await act(async () => {
       initialRead.resolve({ ...SHIELD_STATUS, policy: serverPolicy });
     });
 
-    expect(screen.getByLabelText('Min Burst Ops')).toHaveValue(96);
-    expect(screen.getByLabelText('Exempt Principals')).toHaveValue('svc:existing');
-    expect(screen.getByLabelText('Exempt Buckets')).toHaveValue('existing-archive');
-    const autoWorm = screen.getByRole('switch', { name: 'Auto WORM Freeze' });
+    expect(screen.getByLabelText('Writes in the window')).toHaveValue(96);
+    expect(screen.getByLabelText('Accounts that are never checked')).toHaveValue('svc:existing');
+    expect(screen.getByLabelText('Buckets that are never checked')).toHaveValue('existing-archive');
+    const autoWorm = screen.getByRole('switch', { name: 'Lock a snapshot automatically' });
     expect(autoWorm).not.toBeChecked();
     fireEvent.click(autoWorm);
-    fireEvent.click(screen.getByRole('button', { name: 'Save Shield Policy' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save rules' }));
 
     await waitFor(() =>
       expect(api.updateShieldPolicy).toHaveBeenCalledExactlyOnceWith(
@@ -877,7 +877,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     fireEvent.keyDown(releaseDialog, { key: 'Escape' });
     await waitFor(() => expect(signal?.aborted).toBe(true));
 
-    const policyDraft = screen.getByLabelText('Exempt Principals');
+    const policyDraft = screen.getByLabelText('Accounts that are never checked');
     fireEvent.change(policyDraft, { target: { value: 'svc:unsaved-draft' } });
     fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
     const restoreDialog = await screen.findByRole('alertdialog');
@@ -888,7 +888,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
 
     expect(restoreDialog).toBeInTheDocument();
     expect(within(restoreDialog).getByPlaceholderText('worm-lock-42')).toBeInTheDocument();
-    expect(screen.queryByText('Released principal user:mallory')).not.toBeInTheDocument();
+    expect(screen.queryByText('Released user:mallory')).not.toBeInTheDocument();
     expect(api.getShieldStatus).toHaveBeenCalledTimes(1);
     fireEvent.click(within(restoreDialog).getByRole('button', { name: 'Cancel' }));
     expect(policyDraft).toHaveValue('svc:unsaved-draft');
@@ -909,11 +909,11 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
         </NotificationProvider>
       </TooltipProvider>,
     );
-    const principalsDraft = await screen.findByLabelText('Exempt Principals');
-    const bucketsDraft = screen.getByLabelText('Exempt Buckets');
+    const principalsDraft = await screen.findByLabelText('Accounts that are never checked');
+    const bucketsDraft = screen.getByLabelText('Buckets that are never checked');
     fireEvent.change(principalsDraft, { target: { value: 'svc:new-draft,  svc:other' } });
     fireEvent.change(bucketsDraft, { target: { value: 'bucket:new-draft' } });
-    fireEvent.click(screen.getByRole('switch', { name: 'Auto WORM Freeze' }));
+    fireEvent.click(screen.getByRole('switch', { name: 'Lock a snapshot automatically' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Release' }));
     const firstDialog = await screen.findByRole('alertdialog');
     fireEvent.change(within(firstDialog).getByPlaceholderText('user:mallory'), {
@@ -923,10 +923,10 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
     expect(api.getShieldStatus).toHaveBeenCalledTimes(2);
     expect(api.unquarantineShieldPrincipal).toHaveBeenCalledTimes(1);
-    expect(screen.getByText('Released principal user:mallory')).toBeInTheDocument();
+    expect(screen.getByText('Released user:mallory')).toBeInTheDocument();
     const notice = screen.getByRole('alert');
     expect(notice).toHaveTextContent('user:mallory');
-    expect(notice).toHaveTextContent(/action acknowledged/i);
+    expect(notice).toHaveTextContent(/action was accepted/i);
     expect(within(notice).getByRole('button', { name: 'Refresh' })).toBeDisabled();
 
     // Other targets remain actionable, but the old principal row cannot replay.
@@ -940,7 +940,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
 
     expect(principalsDraft).toBeDisabled();
     expect(bucketsDraft).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Save Shield Policy' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Save rules' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'Release' }));
     const staleSelection = await screen.findByRole('alertdialog');
     fireEvent.change(within(staleSelection).getByPlaceholderText('user:mallory'), {
@@ -948,7 +948,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     });
     const execute = within(staleSelection).getByRole('button', { name: 'Execute' });
     expect(execute).toBeDisabled();
-    expect(within(staleSelection).getByRole('alert')).toHaveTextContent(/action acknowledged/i);
+    expect(within(staleSelection).getByRole('alert')).toHaveTextContent(/action was accepted/i);
     fireEvent.click(execute);
     expect(api.unquarantineShieldPrincipal).toHaveBeenCalledTimes(1);
 
@@ -961,7 +961,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     expect(screen.queryByRole('button', { name: 'Release' })).not.toBeInTheDocument();
     expect(principalsDraft).toHaveValue('svc:new-draft,  svc:other');
     expect(bucketsDraft).toHaveValue('bucket:new-draft');
-    expect(screen.getByRole('switch', { name: 'Auto WORM Freeze' })).not.toBeChecked();
+    expect(screen.getByRole('switch', { name: 'Lock a snapshot automatically' })).not.toBeChecked();
     expect(api.unquarantineShieldPrincipal).toHaveBeenCalledTimes(1);
   });
 
@@ -1021,7 +1021,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     fireEvent.click(within(reopened).getByRole('button', { name: 'Cancel' }));
 
     expect(screen.getByRole('alert')).toHaveTextContent('worm-lock-42');
-    expect(screen.getByRole('status')).toHaveTextContent(/Ransomware Shield & WORM Locks could not be refreshed/i);
+    expect(screen.getByRole('status')).toHaveTextContent(/Ransomware protection could not be refreshed/i);
     fireEvent.click(within(uncertainty).getByRole('button', { name: 'Refresh' }));
     expect(api.getShieldStatus).toHaveBeenCalledTimes(3);
     expect(screen.getByRole('alert')).toHaveTextContent(/timed out/i);
@@ -1040,7 +1040,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     expect(within(staleSelection).getByRole('button', { name: 'Execute' })).toBeDisabled();
     fireEvent.click(within(staleSelection).getByRole('button', { name: 'Cancel' }));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    expect(screen.queryByText(/Ransomware Shield & WORM Locks could not be refreshed/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Ransomware protection could not be refreshed/i)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
     const verified = await screen.findByRole('alertdialog');
     fireEvent.change(within(verified).getByPlaceholderText('worm-lock-42'), {

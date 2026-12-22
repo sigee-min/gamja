@@ -15,6 +15,7 @@ vi.mock('@/lib/api', async () => {
   const actual = await vi.importActual<typeof import('@/lib/api')>('@/lib/api');
   return {
     ...actual,
+    getHookDlq: vi.fn(),
     replayHookDlq: vi.fn(),
   };
 });
@@ -34,14 +35,6 @@ const SAMPLE_LABELS: HookDlqTableLabels = {
   replay: 'Replay',
   emptyMessage: 'Dead-letter queue is empty.',
   paginationAriaLabel: 'Test DLQ pagination',
-  columns: {
-    entryId: 'Entry ID',
-    hookId: 'Hook ID',
-    eventType: 'Event Type',
-    attempts: 'Attempts',
-    lastError: 'Last Error',
-    action: 'Action',
-  },
 };
 
 function makeEntries(count: number): HookDlqEntry[] {
@@ -94,6 +87,7 @@ describe('HookDlqTable (shared presentational DLQ component)', () => {
         hook_id: 'h-2',
         attempts: 2,
         last_error: null,
+        failed_at_ms: 1_700_000_000_000,
         event: { event_type: 'bucket.deleted' },
       },
       {
@@ -120,14 +114,15 @@ describe('HookDlqTable (shared presentational DLQ component)', () => {
     expect(rows).toHaveLength(3);
 
     expect(within(rows[0]).getByText('object.created')).toBeInTheDocument();
-    expect(within(rows[0]).getByText('1,200')).toBeInTheDocument();
-    const errCell = within(rows[0]).getByText('502 Bad Gateway from remote endpoint');
-    expect(errCell).toHaveAttribute('title', '502 Bad Gateway from remote endpoint');
+    expect(rows[0]).toHaveTextContent('Attempts: 1,200, time not recorded');
+    expect(within(rows[0]).getByText('502 Bad Gateway from remote endpoint')).toBeInTheDocument();
 
     expect(within(rows[1]).getByText('bucket.deleted')).toBeInTheDocument();
-    expect(within(rows[1]).getByText('-')).toBeInTheDocument();
+    expect(within(rows[1]).getByText('No reason was recorded')).toBeInTheDocument();
+    expect(rows[1]).toHaveTextContent('Attempts: 2, last 2023-11-14 22:13:20 UTC');
 
-    expect(within(rows[2]).getAllByText('-')).toHaveLength(2);
+    expect(within(rows[2]).getByText('Event type not recorded')).toBeInTheDocument();
+    expect(within(rows[2]).getByText('No reason was recorded')).toBeInTheDocument();
   });
 
   it('bounds pagination and clamps back to page 1 when entries shrink', async () => {
@@ -253,8 +248,8 @@ describe('Admin DlqTab and User DlqCard integration over HookDlqTable', () => {
 
     wrap(<DlqTab dlq={entries} csrfToken="csrf-admin" onReload={onReload} />);
 
-    expect(screen.getByText('Dead-Letter Deliveries')).toBeInTheDocument();
-    const nav = screen.getByRole('navigation', { name: 'DLQ pagination' });
+    expect(screen.getByText('6 failed deliveries')).toBeInTheDocument();
+    const nav = screen.getByRole('navigation', { name: 'Failed delivery pages' });
     expect(screen.getByText('dlq-1')).toBeInTheDocument();
     expect(screen.queryByText('dlq-6')).not.toBeInTheDocument();
 
@@ -269,8 +264,38 @@ describe('Admin DlqTab and User DlqCard integration over HookDlqTable', () => {
     expect(screen.getByText('dlq-6')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Replay' }));
     await waitFor(() => expect(api.replayHookDlq).toHaveBeenCalledWith('dlq-6', 'csrf-admin'));
-    expect(await screen.findByText('Replayed DLQ entry dlq-6')).toBeInTheDocument();
+    expect(await screen.findByText('dlq-6 arrived')).toBeInTheDocument();
     expect(onReload).toHaveBeenCalledTimes(1);
+  });
+
+  it('counts an event the webhook refuses again as failed and asks before it replays all', async () => {
+    const user = userEvent.setup();
+    const entries = makeEntries(2);
+    vi.mocked(api.getHookDlq).mockResolvedValue({ entries });
+    vi.mocked(api.replayHookDlq)
+      .mockResolvedValue({ status: 'delivered' })
+      .mockResolvedValueOnce({ status: 'dead_letter', error: 'HTTP 502' })
+      .mockResolvedValueOnce({ status: 'dead_letter', error: 'HTTP 502' });
+    wrap(<DlqTab dlq={entries} csrfToken="csrf-admin" onReload={vi.fn().mockResolvedValue(undefined)} />);
+
+    await user.click(screen.getAllByRole('button', { name: 'Replay' })[0]);
+    const again = 'dlq-1 failed again: The receiver answered with HTTP 502';
+    expect(await screen.findByText(again)).toBeInTheDocument();
+    expect(screen.queryByText('dlq-1 arrived')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Replay all' }));
+    const dialog = within(screen.getByRole('alertdialog', { name: 'Replay 2 failed deliveries?' }));
+    expect(dialog.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    await user.click(dialog.getByRole('button', { name: 'Cancel' }));
+    expect(api.replayHookDlq).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Replay all' })).toHaveFocus();
+
+    await user.click(screen.getByRole('button', { name: 'Replay all' }));
+    await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Replay all' }));
+    expect(
+      await screen.findByText('Replay finished: 1 arrived, 1 failed again'),
+    ).toBeInTheDocument();
+    expect(api.replayHookDlq).toHaveBeenCalledTimes(3);
   });
 
   it('preserves distinct admin vs user localization in Korean', () => {
@@ -280,9 +305,9 @@ describe('Admin DlqTab and User DlqCard integration over HookDlqTable', () => {
     const { unmount } = wrap(
       <DlqTab dlq={entries} csrfToken="csrf-admin" onReload={vi.fn().mockResolvedValue(undefined)} />,
     );
-    expect(screen.getByText('데드레터 전송')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '전체 재전송' })).toBeInTheDocument();
-    expect(screen.getByRole('navigation', { name: 'DLQ 페이지 이동' })).toBeInTheDocument();
+    expect(screen.getByText('실패한 전달 6건')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '모두 다시 보내기' })).toBeInTheDocument();
+    expect(screen.getByRole('navigation', { name: '실패한 전달 페이지 이동' })).toBeInTheDocument();
     unmount();
 
     wrap(

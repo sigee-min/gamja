@@ -1,22 +1,21 @@
-import { Check, Copy, KeyRound } from 'lucide-react';
+import { Check, Copy } from 'lucide-react';
 import type { NormalizedExternalAuthState } from '@/components/admin/types';
 import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { Button } from '@/components/ui/button';
 import { t } from '@/lib/i18n';
-import { Input } from '@/components/ui/input';
-import { Switch } from '@/components/ui/switch';
+import { CopyField, ProviderSwitch } from './ProviderFields';
+
+type ScimSettings = NormalizedExternalAuthState['scim'];
 
 interface ScimProvisioningFormProps {
-  scim: NormalizedExternalAuthState['scim'];
+  scim: ScimSettings;
   rotatedToken: string | null;
   rotateBusy: boolean;
   copiedKey: string | null;
-  saving: boolean;
   editable: boolean;
-  onChange: (updater: (prev: NormalizedExternalAuthState['scim']) => NormalizedExternalAuthState['scim']) => void;
+  onChange: (updater: (prev: ScimSettings) => ScimSettings) => void;
   onCopy: (key: string, value: string) => void;
   onRotate: () => void;
-  onSave: () => void;
 }
 
 export function ScimProvisioningForm({
@@ -24,106 +23,64 @@ export function ScimProvisioningForm({
   rotatedToken,
   rotateBusy,
   copiedKey,
-  saving,
   editable,
   onChange,
   onCopy,
   onRotate,
-  onSave,
 }: ScimProvisioningFormProps) {
   return (
-    <div className="space-y-3">
-      <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-bg px-3 py-2">
-        <span className="text-sm font-medium text-ink">{t('security.provider_enabled')}</span>
-        <Switch
-          disabled={!editable}
-          checked={scim.enabled}
-          onCheckedChange={(enabled) => onChange((prev) => ({ ...prev, enabled }))}
-          aria-label={t('security.enable_scim')}
-        />
-      </div>
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-        <div className="space-y-1">
-          <label className="block text-sm font-medium text-ink3">{t('security.scim_endpoint')}</label>
-          <div className="flex items-center gap-2">
-            <Input
-              readOnly
-              value={scim.scim_endpoint}
-              className="bg-bg font-code"
-            />
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              onClick={() => onCopy('scim-url', scim.scim_endpoint)}
-              icon={copiedKey === 'scim-url' ? Check : Copy}
-            >
-              {t('user.copy')}
+    <>
+      <ProviderSwitch
+        label={t('security.enable_scim')}
+        hint={t('deliverySecurity.scim_hint')}
+        checked={scim.enabled}
+        disabled={!editable}
+        onChange={(enabled) => onChange((prev) => ({ ...prev, enabled }))}
+      />
+      <CopyField
+        label={t('deliverySecurity.scim_address')}
+        value={scim.scim_endpoint}
+        copied={copiedKey === 'scim-url'}
+        onCopy={() => onCopy('scim-url', scim.scim_endpoint)}
+      />
+      <div className="flex items-end justify-between gap-4">
+        <div className="min-w-0">
+          <div className="text-sm font-medium">{t('deliverySecurity.scim_token')}</div>
+          <div className="text-sm wrap-anywhere text-ink2">
+            {scim.token_masked ? (
+              <span className="font-code">{scim.token_masked}</span>
+            ) : (
+              t('deliverySecurity.scim_token_none')
+            )}
+          </div>
+        </div>
+        <ActionConfirmation
+          action="scim"
+          params={{ endpoint: scim.scim_endpoint }}
+          disabled={!editable || rotateBusy}
+          onConfirm={onRotate}
+        >
+          {(ask) => (
+            <Button onClick={ask} disabled={!editable} loading={rotateBusy}>
+              {t('deliverySecurity.rotate_token')}
             </Button>
-          </div>
-        </div>
-
-        <div className="space-y-1">
-          <label className="block text-sm font-medium text-ink3">{t('security.active_bearer_token')}</label>
-          <div className="flex items-center gap-2">
-            <Input
-              readOnly
-              value={scim.token_masked || t('security.no_active_token')}
-              className="bg-bg font-code"
-            />
-            <ActionConfirmation
-              action="scim"
-              params={{ endpoint: scim.scim_endpoint }}
-              disabled={!editable || rotateBusy}
-              onConfirm={onRotate}
-            >
-              {(ask) => (
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={ask}
-                  icon={KeyRound}
-                  disabled={!editable}
-                  loading={rotateBusy}
-                >
-                  {t('security.rotate_token')}
-                </Button>
-              )}
-            </ActionConfirmation>
-          </div>
-        </div>
+          )}
+        </ActionConfirmation>
       </div>
 
       {rotatedToken && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn">
-          <div className="min-w-0 flex-1">
-            <div className="font-semibold">{t('security.one_time_token')}</div>
-            <div className="truncate font-code">{rotatedToken}</div>
-          </div>
+        <div className="space-y-2 rounded-lg border border-warn bg-warn-soft p-3 text-sm">
+          <p className="font-semibold text-warn">{t('deliverySecurity.token_once')}</p>
+          <div className="font-code break-all">{rotatedToken}</div>
           <Button
-            type="button"
             size="sm"
-            variant="secondary"
             onClick={() => onCopy('scim-tok', rotatedToken)}
             icon={copiedKey === 'scim-tok' ? Check : Copy}
           >
-            {t('security.copy_token')}
+            {t('deliverySecurity.copy_token')}
           </Button>
         </div>
       )}
-
-      <div className="flex justify-end">
-        <Button
-          variant="primary"
-          size="sm"
-          onClick={onSave}
-          disabled={!editable}
-          loading={saving}
-        >
-          {t('common.save')}
-        </Button>
-      </div>
-    </div>
+    </>
   );
 }

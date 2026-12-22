@@ -1,9 +1,10 @@
-import { t } from '@/lib/i18n';
-import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
-import { Search, ShieldCheck } from 'lucide-react';
+import { CopyHash } from '@/components/admin/shield/PlainValues';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
+import { ErrorState, StaleNotice } from '@/components/shared/state';
+import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import {
@@ -21,92 +22,140 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { ErrorState, StaleNotice } from '@/components/shared/state';
 import { useResource } from '@/hooks/useResource';
 import { getAuditLog } from '@/lib/api';
 import { number, utcTimestamp } from '@/lib/format';
-import type { ClusterSnapshot } from '@/lib/types';
+import { t } from '@/lib/i18n';
+import type { AuditEntry, ClusterSnapshot } from '@/lib/types';
+
+/** The server returns the entries after a number, at most 256; the rest is room for new ones. */
+const WINDOW = 200;
+const LIMIT = 256;
+const RESULTS = ['all', 'ok', 'error'] as const;
+type ResultFilter = (typeof RESULTS)[number];
+
+interface AuditFilter {
+  q: string;
+  result: ResultFilter;
+}
+
+/** The filter lives behind the page in the address, so a reload or a shared link keeps it. */
+function readFilter(): AuditFilter {
+  const params = new URLSearchParams(window.location.hash.split('?')[1]);
+  const result = RESULTS.find((value) => value === params.get('result'));
+  return { q: params.get('q') ?? '', result: result ?? 'all' };
+}
+
+function writeFilter({ q, result }: AuditFilter) {
+  const params = new URLSearchParams();
+  if (q) params.set('q', q);
+  if (result !== 'all') params.set('result', result);
+  const page = window.location.hash.split('?')[0] || '#';
+  window.history.replaceState(window.history.state, '', `${page}${params.size ? `?${params}` : ''}`);
+}
+
+function matches(entry: AuditEntry, { q, result }: AuditFilter): boolean {
+  const done = ['ok', 'success'].includes((entry.outcome ?? '').toLowerCase());
+  if (result !== 'all' && done !== (result === 'ok')) return false;
+  return [
+    entry.actor,
+    entry.actor_role,
+    entry.action,
+    entry.target,
+    entry.outcome,
+    entry.detail,
+    entry.entry_hash,
+  ]
+    .join(' ')
+    .toLowerCase()
+    .includes(q.trim().toLowerCase());
+}
 
 export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
+  // The last entry of an older page; `null` follows the newest entry.
+  const [until, setUntil] = React.useState<number | null>(null);
+  const after = Math.max(0, (until ?? snapshot.audit_head_seq) - WINDOW);
   const audit = useResource(
-    (options) => getAuditLog({ after_seq: 0, limit: 200 }, options),
-    [],
-    { pollKey: snapshot.captured_at_ms },
+    (options) =>
+      getAuditLog({ after_seq: after, limit: until === null ? LIMIT : WINDOW }, options),
+    [until],
+    { key: String(until), pollKey: snapshot.captured_at_ms },
   );
-  const auditEntries = React.useMemo(
-    () => [...(audit.data?.entries ?? [])].reverse(),
-    [audit.data],
-  );
-  // Fall back to the cluster snapshot's audit head while the audit log is unavailable.
-  const auditHeadSeq = audit.data?.head_seq ?? snapshot.audit_head_seq;
-  const auditHeadHash = audit.data?.head_hash || snapshot.audit_head_hash;
-  const [auditQuery, setAuditQuery] = React.useState('');
-  const [auditOutcome, setAuditOutcome] = React.useState<'all' | 'ok' | 'error'>('all');
-  const [auditPage, setAuditPage] = React.useState(1);
-  const [auditPageSize, setAuditPageSize] = React.useState(10);
+  const [filter, setFilter] = React.useState(readFilter);
+  const [page, setPage] = React.useState(1);
+  const [pageSize, setPageSize] = React.useState(25);
 
-  const filteredAudit = React.useMemo(() => {
-    const q = auditQuery.trim().toLowerCase();
-    return auditEntries.filter((entry) => {
-      const normalizedOutcome = (entry.outcome ?? '').toLowerCase();
-      if (auditOutcome === 'ok' && normalizedOutcome !== 'ok' && normalizedOutcome !== 'success') {
-        return false;
-      }
-      if (auditOutcome === 'error' && (normalizedOutcome === 'ok' || normalizedOutcome === 'success')) {
-        return false;
-      }
-      if (!q) return true;
-      return `${entry.actor ?? ''} ${entry.action ?? ''} ${entry.target ?? ''} ${entry.outcome ?? ''} ${entry.detail ?? ''} ${entry.entry_hash ?? ''}`
-        .toLowerCase()
-        .includes(q);
-    });
-  }, [auditEntries, auditQuery, auditOutcome]);
+  React.useEffect(() => {
+    const follow = () => setFilter(readFilter());
+    window.addEventListener('hashchange', follow);
+    return () => window.removeEventListener('hashchange', follow);
+  }, []);
 
-  const pagedAudit = paginateSlice(filteredAudit, auditPage, auditPageSize);
+  function changeFilter(next: AuditFilter) {
+    setFilter(next);
+    writeFilter(next);
+    setPage(1);
+  }
+
+  function showUntil(next: number | null) {
+    setUntil(next);
+    setPage(1);
+  }
+
+  const entries = React.useMemo(() => [...(audit.data?.entries ?? [])].reverse(), [audit.data]);
+  const filtered = entries.filter((entry) => matches(entry, filter));
+  const paged = paginateSlice(filtered, page, pageSize);
+  const filtering = !!filter.q.trim() || filter.result !== 'all';
+  // Fall back to the cluster snapshot's head while the audit log is unavailable.
+  const headSeq = audit.data?.head_seq ?? snapshot.audit_head_seq;
+  const headHash = audit.data?.head_hash || snapshot.audit_head_hash;
+  const range = {
+    n: number(filtered.length),
+    shown: number(entries.length),
+    from: number(entries.at(-1)?.seq),
+    to: number(entries[0]?.seq),
+    total: number(headSeq),
+  };
+
+  let title = t('nav.audit');
+  if (entries.length > 0) {
+    title = t(`deliverySecurity.${filtering ? 'audit_filtered' : 'audit_range'}`, range);
+  }
 
   return (
-    <Card>
-      <CardHeader className="flex-wrap">
-        <div className="flex items-center gap-3">
-          <ShieldCheck className="h-4 w-4 text-ink3" />
-          <CardTitle>{t('audit.title')}</CardTitle>
-          <span className="font-code text-sm text-ink3">
-            {t('audit.head', {
-              seq: number(auditHeadSeq),
-              hash: auditHeadHash ? `${auditHeadHash.slice(0, 16)}...` : '-',
-            })}
-          </span>
+    <Card className="overflow-hidden">
+      <CardHeader>
+        <div>
+          <CardTitle>{title}</CardTitle>
+          {filtering && entries.length > 0 && (
+            <p className="text-sm text-ink2">{t('deliverySecurity.audit_filter_scope', range)}</p>
+          )}
         </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-52">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-ink3" />
-            <Input
-              value={auditQuery}
-              onChange={(e) => {
-                setAuditQuery(e.target.value);
-                setAuditPage(1);
-              }}
-              placeholder={t('audit.filter_placeholder')}
-              className="pl-8"
-              aria-label={t('audit.filter_label')}
-            />
-          </div>
-
+        <div className="flex w-full flex-wrap gap-2 sm:w-auto">
+          <Input
+            type="search"
+            value={filter.q}
+            onChange={(e) => changeFilter({ ...filter, q: e.target.value })}
+            placeholder={t('deliverySecurity.audit_filter_hint')}
+            className="min-w-0 flex-1 basis-40 sm:w-64"
+            aria-label={t('audit.filter_label')}
+          />
           <Select
-            value={auditOutcome}
-            onValueChange={(v) => {
-              setAuditOutcome(v as 'all' | 'ok' | 'error');
-              setAuditPage(1);
-            }}
+            value={filter.result}
+            onValueChange={(result) => changeFilter({ ...filter, result: result as ResultFilter })}
           >
-            <SelectTrigger className="w-[140px]" aria-label={t('audit.outcome_filter')}>
+            <SelectTrigger
+              className="w-36"
+              aria-label={t('deliverySecurity.audit_result_filter')}
+            >
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">{t('audit.all_outcomes')}</SelectItem>
-              <SelectItem value="ok">{t('audit.outcome_ok')}</SelectItem>
-              <SelectItem value="error">{t('audit.outcome_error')}</SelectItem>
+              {RESULTS.map((value) => (
+                <SelectItem key={value} value={value}>
+                  {t(`deliverySecurity.audit_result_${value}`)}
+                </SelectItem>
+              ))}
             </SelectContent>
           </Select>
         </div>
@@ -115,60 +164,84 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
       {audit.data !== undefined && audit.error && (
         <StaleNotice
           error={audit.error}
-          subject={t('audit.subject')}
+          subject={t('nav.audit')}
           updatedAt={audit.updatedAt}
           onRetry={() => void audit.reload()}
           retrying={audit.refreshing}
-          className="m-4 mb-0"
+          className="m-4"
         />
       )}
 
       {audit.data === undefined && audit.error ? (
         <ErrorState
           error={audit.error}
-          subject={t('audit.subject')}
+          subject={t('nav.audit')}
           onRetry={() => void audit.reload()}
           retrying={audit.refreshing}
           className="border-0 bg-transparent"
         />
       ) : (
-        <div className="overflow-hidden">
+        <>
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>{t('outbox.col_seq')}</TableHead>
-                <TableHead>{t('outbox.col_timestamp')}</TableHead>
-                <TableHead>{t('audit.col_actor')}</TableHead>
-                <TableHead>{t('common.action')}</TableHead>
-                <TableHead>{t('audit.col_target')}</TableHead>
-                <TableHead>{t('audit.col_outcome')}</TableHead>
-                <TableHead>{t('audit.col_entry_hash')}</TableHead>
+                <TableHead>{t('deliverySecurity.when')}</TableHead>
+                <TableHead>{t('deliverySecurity.who')}</TableHead>
+                <TableHead>{t('deliverySecurity.did_what')}</TableHead>
+                <TableHead>{t('deliverySecurity.to_what')}</TableHead>
+                <TableHead>{t('deliverySecurity.result')}</TableHead>
+                <TableHead>{t('deliverySecurity.entry_hash')}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {pagedAudit.rows.length === 0 ? (
+              {paged.rows.length === 0 ? (
                 <TableEmptyRow
-                    colSpan={7}
-                    message={t('empty.audit')}
-                    loading={audit.data === undefined}
-                  />
+                  colSpan={6}
+                  message={t(
+                    `deliverySecurity.${entries.length ? 'audit_no_match' : 'audit_none'}`,
+                  )}
+                  loading={audit.data === undefined}
+                  action={
+                    entries.length > 0 && (
+                      <Button size="sm" onClick={() => changeFilter({ q: '', result: 'all' })}>
+                        {t('deliverySecurity.audit_clear')}
+                      </Button>
+                    )
+                  }
+                />
               ) : (
-                pagedAudit.rows.map((entry) => (
+                paged.rows.map((entry) => (
                   <TableRow key={entry.seq}>
-                    <TableCell className="tabular-nums">#{entry.seq}</TableCell>
-                    <TableCell className="tabular-nums text-sm">
-                      {utcTimestamp(entry.timestamp_ms)}
-                    </TableCell>
-                    <TableCell className="font-code text-sm">
-                      {entry.actor ?? '-'} ({entry.actor_role ?? '-'})
-                    </TableCell>
-                    <TableCell className="font-code text-sm">{entry.action ?? '-'}</TableCell>
-                    <TableCell className="font-code text-sm">{entry.target ?? '-'}</TableCell>
                     <TableCell>
-                      <StatusLabel state={(entry.outcome ?? '').toLowerCase()} />
+                      <div className="tabular-nums">{utcTimestamp(entry.timestamp_ms)}</div>
+                      <div className="text-xs text-ink3">#{entry.seq}</div>
                     </TableCell>
-                    <TableCell className="font-code text-sm text-ink3">
-                      {entry.entry_hash ? `${entry.entry_hash.slice(0, 16)}...` : '-'}
+                    <TableCell className="*:wrap-anywhere md:min-w-32">
+                      <div>{entry.actor || t('deliverySecurity.not_recorded')}</div>
+                      {entry.actor_role && (
+                        <div className="text-xs text-ink3">{entry.actor_role}</div>
+                      )}
+                    </TableCell>
+                    <TableCell className="font-code wrap-anywhere md:min-w-32">
+                      {entry.action || t('deliverySecurity.not_recorded')}
+                    </TableCell>
+                    <TableCell className="font-code wrap-anywhere md:min-w-32">
+                      {entry.target || t('deliverySecurity.not_recorded')}
+                    </TableCell>
+                    <TableCell className="*:wrap-anywhere md:min-w-32">
+                      <StatusLabel state={(entry.outcome ?? '').toLowerCase()} />
+                      {entry.detail && <div className="text-xs text-ink2">{entry.detail}</div>}
+                    </TableCell>
+                    <TableCell>
+                      {entry.entry_hash ? (
+                        <CopyHash
+                          rowEnd
+                          value={entry.entry_hash}
+                          name={t('deliverySecurity.hash_of', { seq: entry.seq })}
+                        />
+                      ) : (
+                        t('deliverySecurity.not_recorded')
+                      )}
                     </TableCell>
                   </TableRow>
                 ))
@@ -176,15 +249,35 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
             </TableBody>
           </Table>
           <PaginationBar
-            total={filteredAudit.length}
-            page={pagedAudit.window.page}
-            pageSize={auditPageSize}
-            onPageChange={setAuditPage}
-            onPageSizeChange={setAuditPageSize}
+            total={filtered.length}
+            page={paged.window.page}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={setPageSize}
             ariaLabel={t('audit.pagination')}
           />
-        </div>
+        </>
       )}
+      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t border-line px-4 py-3 text-sm">
+        <div className="flex max-w-2xl text-pretty flex-wrap items-center gap-x-2 text-ink2">
+          <span>{t('deliverySecurity.audit_chain', { seq: number(headSeq) })}</span>
+          {headHash && (
+            <CopyHash value={headHash} name={t('deliverySecurity.hash_of', { seq: headSeq })} />
+          )}
+        </div>
+        <div className="flex gap-2">
+          {until !== null && (
+            <Button size="sm" onClick={() => showUntil(null)}>
+              {t('deliverySecurity.audit_newest')}
+            </Button>
+          )}
+          {audit.data && after > 0 && (
+            <Button size="sm" onClick={() => showUntil(after)}>
+              {t('deliverySecurity.audit_older')}
+            </Button>
+          )}
+        </div>
+      </div>
     </Card>
   );
 }

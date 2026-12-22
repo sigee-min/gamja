@@ -1,9 +1,9 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
-import type { OutboxEventRecord } from '@/lib/types';
+import type { HookConfig, OutboxEventRecord } from '@/lib/types';
 import {
   AutomationView,
   MAX_STREAMED_EVENTS,
@@ -148,5 +148,34 @@ describe('AutomationView outbox reload reconciliation', () => {
     expect(screen.getAllByText('#2')).toHaveLength(1);
     expect(screen.getAllByText('#1')).toHaveLength(1);
     expect(screen.getByText('streamed-4')).toBeInTheDocument();
+  });
+
+  it('puts failing webhooks first and calls nothing healthy that was not checked', async () => {
+    const hook = (id: string, enabled = true) => ({ id, name: id, enabled }) as HookConfig;
+    vi.mocked(api.getHooks).mockResolvedValue({
+      hooks: [hook('quiet'), hook('off', false), hook('failing')],
+    });
+    vi.mocked(api.getOutboxEvents).mockResolvedValue({ events: [] });
+    vi.mocked(api.getHookDlq).mockResolvedValue({
+      entries: [
+        { incarnation: 1, entry_id: 'd1', hook_id: 'failing', attempts: 5, last_error: 'HTTP 502' },
+      ],
+      next_cursor: 'failing/d1',
+    });
+    const props = { telemetry: null, csrfToken: 'c', telemetrySync: LIVE_SYNC };
+    const actions = { onOpenDetail: vi.fn(), onTriggerAdminOp: vi.fn(), onRefresh: vi.fn(), onNavigate: vi.fn() };
+    render(
+      <TooltipProvider>
+        <NotificationProvider>
+          <AutomationView page="automation" snapshot={FULL_CLUSTER_SNAPSHOT} {...props} {...actions} />
+        </NotificationProvider>
+      </TooltipProvider>,
+    );
+    expect(await screen.findByText('Delivery fails at 1 of 3 webhooks')).toBeInTheDocument();
+    const rows = within(screen.getAllByRole('table')[0]).getAllByRole('row').slice(1);
+    expect(rows[0]).toHaveTextContent('The receiver answered with HTTP 502');
+    expect(rows[0]).toHaveTextContent('Failed deliveries: 1 or more');
+    expect(rows[1]).toHaveTextContent('Not fully checked');
+    expect(rows[2]).toHaveTextContent('Off, sends nothing');
   });
 });

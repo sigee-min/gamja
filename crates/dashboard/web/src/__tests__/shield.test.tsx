@@ -156,8 +156,8 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
     expect(screen.getByText('inc-rw-1')).toBeInTheDocument();
 
     // View existing policy exemptions, edit them, update policy toggle, and save
-    const exemptPrincipalsInput = screen.getByLabelText('Exempt Principals');
-    const exemptBucketsInput = screen.getByLabelText('Exempt Buckets');
+    const exemptPrincipalsInput = screen.getByLabelText('Accounts that are never checked');
+    const exemptBucketsInput = screen.getByLabelText('Buckets that are never checked');
     expect(exemptPrincipalsInput).toHaveValue('svc:backup');
     expect(exemptBucketsInput).toHaveValue('cold-archive');
 
@@ -166,8 +166,8 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
     await user.clear(exemptBucketsInput);
     await user.type(exemptBucketsInput, 'cold-archive, staging-tmp');
 
-    await user.click(screen.getByRole('switch', { name: 'Auto WORM Freeze' }));
-    await user.click(screen.getByRole('button', { name: 'Save Shield Policy' }));
+    await user.click(screen.getByRole('switch', { name: 'Lock a snapshot automatically' }));
+    await user.click(screen.getByRole('button', { name: 'Save rules' }));
     await waitFor(() =>
       expect(api.updateShieldPolicy).toHaveBeenCalledWith(
         {
@@ -212,6 +212,39 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
         signal: expect.any(AbortSignal),
       }),
     );
+  });
+
+  it('asks for the newest audit entries and keeps the filter in the address', async () => {
+    const entry = { timestamp_ms: 1, actor_role: 'admin', target: 'node-1' };
+    vi.mocked(api.getAuditLog).mockResolvedValue({
+      head_seq: 900,
+      entries: [
+        { ...entry, seq: 899, actor: 'mina', action: 'cert_revoke', outcome: 'ok' },
+        { ...entry, seq: 900, actor: 'admin', action: 'cert_renew', outcome: 'failed' },
+      ],
+    });
+    window.location.hash = '#/admin/security/audit?q=cert_&result=error';
+    const props = { telemetry: null, csrfToken: 'c', telemetrySync: LIVE_SYNC };
+    const actions = { onOpenDetail: vi.fn(), onTriggerAdminOp: vi.fn(), onRefresh: vi.fn(), onNavigate: vi.fn() };
+    const snapshot = { ...FULL_CLUSTER_SNAPSHOT, audit_head_seq: 900 };
+    const signal = new AbortController().signal;
+    render(
+      <TooltipProvider>
+        <SecurityView page="security/audit" {...{ signal, snapshot }} {...props} {...actions} />
+      </TooltipProvider>,
+    );
+    expect(await screen.findByText('1 of 2 entries match')).toBeInTheDocument();
+    expect(screen.queryByText('mina')).not.toBeInTheDocument();
+    expect(vi.mocked(api.getAuditLog).mock.lastCall?.[0]).toEqual({ after_seq: 700, limit: 256 });
+    const filter = screen.getByLabelText('Filter audit log');
+    await userEvent.type(filter, 'x');
+    expect(window.location.hash).toBe('#/admin/security/audit?q=cert_x&result=error');
+    await userEvent.click(screen.getByRole('button', { name: 'Clear filter' }));
+    expect(window.location.hash).toBe('#/admin/security/audit');
+    expect(screen.getByText('mina')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Older entries' }));
+    expect(vi.mocked(api.getAuditLog).mock.lastCall?.[0]).toEqual({ after_seq: 500, limit: 200 });
+    window.location.hash = '';
   });
 
   function mountPolicy() {

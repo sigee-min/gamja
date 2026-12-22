@@ -472,12 +472,12 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
     expect(screen.queryByText(/Autopilot|Ask Pilot|Approval Card/i)).toBeNull();
 
     // Add hook sheet
-    await user.click(screen.getByRole('button', { name: 'Add hook' }));
+    await user.click(screen.getByRole('button', { name: 'Add webhook' }));
     const sheet = await screen.findByRole('dialog');
-    await user.type(within(sheet).getByLabelText('Hook ID'), 'hook-new');
-    await user.type(within(sheet).getByLabelText('Display Name'), 'PagerDuty');
+    await user.type(within(sheet).getByLabelText('Webhook ID'), 'hook-new');
+    await user.type(within(sheet).getByLabelText('Name'), 'PagerDuty');
     await user.type(within(sheet).getByLabelText('Destination URL'), 'https://events.pagerduty.com/v2/enqueue');
-    await user.click(within(sheet).getByRole('button', { name: 'Save Hook' }));
+    await user.click(within(sheet).getByRole('button', { name: 'Save webhook' }));
 
     await waitFor(() =>
       expect(api.upsertHook).toHaveBeenCalledWith(
@@ -487,7 +487,7 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
     );
 
     // Toggle switch, test, delete
-    await user.click(screen.getByRole('switch', { name: 'Toggle Ops Slack' }));
+    await user.click(screen.getByRole('switch', { name: 'Send events to Ops Slack' }));
     await waitFor(() =>
       expect(api.upsertHook).toHaveBeenCalledWith(
         expect.objectContaining({ id: 'hook-ops', enabled: false }),
@@ -495,7 +495,7 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
       ),
     );
 
-    await user.click(screen.getByRole('button', { name: 'Test' }));
+    await user.click(screen.getByRole('button', { name: 'Test Ops Slack' }));
     await waitFor(() => expect(api.testHook).toHaveBeenCalledWith({ hook_id: 'hook-ops' }, 'csrf-admin'));
 
     await user.click(await screen.findByRole('button', { name: 'More actions: Ops Slack' }));
@@ -729,14 +729,14 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
     expect(await screen.findByDisplayValue('https://idp.example.com/oauth2/default')).toBeInTheDocument();
 
     // Test OIDC discovery
-    await user.click(screen.getByRole('button', { name: 'Test Discovery' }));
+    await user.click(screen.getByRole('button', { name: 'Check issuer' }));
     await waitFor(() =>
       expect(api.testAdminOidcDiscovery).toHaveBeenCalledWith(
         'https://idp.example.com/oauth2/default',
         'csrf-admin',
       ),
     );
-    expect(await screen.findByText(/JWKS: https:\/\/idp\.example\.com/)).toBeInTheDocument();
+    expect(await screen.findByText(/Signing keys: https:\/\/idp\.example\.com/)).toBeInTheDocument();
 
     // Save OIDC config (PUT /console/api/admin/auth/config)
     await user.click(screen.getByRole('button', { name: 'Save' }));
@@ -768,15 +768,15 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
     // Rotate SCIM token
     await user.click(screen.getByRole('button', { name: 'Edit SCIM 2.0 provisioning' }));
     vi.mocked(api.getAdminExternalAuth).mockRejectedValueOnce(new Error('Refresh unavailable'));
-    await user.click(screen.getByRole('button', { name: 'Rotate Token' }));
+    await user.click(screen.getByRole('button', { name: 'Rotate token' }));
     await user.keyboard('{Escape}');
     expect(api.rotateAdminScimToken).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: 'Rotate Token' }));
+    await user.click(screen.getByRole('button', { name: 'Rotate token' }));
     await user.dblClick(screen.getByRole('button', { name: 'Rotate token' }));
     expect(api.rotateAdminScimToken).toHaveBeenCalledExactlyOnceWith('csrf-admin');
     expect(await screen.findByText('scim_new_one_time_secret_token')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Copy Token' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Copy token' })).toBeEnabled();
   });
 
   it('renders BLAKE3 Audit tab cleanly when audit entries omit outcome, detail, and entry_hash', async () => {

@@ -311,9 +311,9 @@ describe('FormField accessibility', () => {
     const dialog = within(screen.getByRole('dialog'));
     const id = await expectNativeField(user, dialog, 'Schedule ID');
     const dataset = await expectNativeField(user, dialog, 'Dataset');
-    const interval = await expectNativeField(user, dialog, 'Interval (s)', 'spinbutton');
-    const keepLast = await expectNativeField(user, dialog, 'Keep Last', 'spinbutton');
-    const maxAge = await expectNativeField(user, dialog, 'Max Age (s)', 'spinbutton');
+    const interval = await expectNativeField(user, dialog, 'Every (seconds)', 'spinbutton');
+    const keepLast = await expectNativeField(user, dialog, 'Snapshots to keep', 'spinbutton');
+    const maxAge = await expectNativeField(user, dialog, 'Delete after (seconds)', 'spinbutton');
     expectUniqueFieldIds([id, dataset, interval, keepLast, maxAge]);
     expect(id).toBeRequired();
     expect(dataset).toBeRequired();
@@ -321,7 +321,7 @@ describe('FormField accessibility', () => {
     expect(keepLast).toHaveValue(24);
     expect(maxAge).toHaveValue(604800);
 
-    const submit = dialog.getByRole('button', { name: 'Save Schedule' });
+    const submit = dialog.getByRole('button', { name: 'Save schedule' });
     await user.click(submit);
     expect(saveSchedule).not.toHaveBeenCalled();
     await user.type(id, ' hourly ');
