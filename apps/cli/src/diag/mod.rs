@@ -372,6 +372,14 @@ pub(super) use model::time::now_ms;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::{
+        net::Ipv4Addr,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        },
+    };
     #[test]
     fn run_diag_flag_contract() {
         let (c, fmt) = (ConnectionFlags::default(), OutputFormat::Json);
@@ -394,6 +402,91 @@ mod tests {
         let (a, b) = (d.join("a"), d.join("b"));
         let args = ["--out".into(), (&a).into(), "-o".into(), (&b).into()];
         assert!(run_diag(&c, &args, fmt).is_ok() && b.exists() && !a.exists());
+
+        let cluster = |c: &ConnectionFlags| -> serde_json::Value {
+            run_diag(c, &args, fmt).unwrap();
+            let tar = zstd::decode_all(File::open(&b).unwrap()).unwrap();
+            let name = b"gamja-diag/cluster-diag.json";
+            let at = tar.windows(name.len()).position(|w| w == name).unwrap() + 512;
+            let mut entry = serde_json::Deserializer::from_slice(&tar[at..]).into_iter();
+            entry.next().unwrap().unwrap()
+        };
+        let mut conn = ConnectionFlags {
+            controller_seeds: vec!["127.0.0.1:1".into()],
+            pki_dir: Some(d.join("sentinel")),
+            ..Default::default()
+        };
+        let down = json!({
+            "mode": "controller_connect_failed", "errors": {"connection": "invalid_argument"}
+        });
+        assert_eq!(cluster(&conn), down);
+        let now = pki::now_secs();
+        let (ca, signer) = pki::CaAuthority::generate("diag", now).unwrap();
+        let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec()).unwrap();
+        let spec = pki::LeafCertSpec {
+            serial: 1,
+            role: pki::PeerRole::Controller,
+            node_id: "diag",
+            dns_names: &[],
+            ip_addrs: &[Ipv4Addr::LOCALHOST.into()],
+            pubkey_sec1: &kp.pubkey_sec1,
+            now_unix_secs: now,
+            ttl_secs: 3600,
+        };
+        let cert = signer.sign_leaf(&spec).unwrap().cert_pem;
+        let (ca, cert, key) = (
+            ca.cert_pem.as_bytes(),
+            cert.as_bytes(),
+            kp.key_pem.as_bytes(),
+        );
+        transport::bootstrap::write_pki_files_atomic(&d.join("pki"), ca, cert, key).unwrap();
+        let (hits, broken) = (Arc::new(AtomicUsize::new(0)), AtomicBool::new(true));
+        let seen = hits.clone();
+        let handler: Arc<transport::ControllerHandler> = Arc::new(move |req| {
+            seen.fetch_add(1, SeqCst);
+            let hex = "1".repeat(64);
+            let (st, body) = match req.path.as_str() {
+                "/v1/ctrl/hooks/list" if broken.swap(false, SeqCst) => {
+                    (409, json!({"code": "conflict", "message": "sentinel"}).to_string())
+                }
+                "/v1/ctrl/cluster/snapshot" => (200, json!({
+                    "cluster_id": "c", "revision": 1, "term": 1, "committed_order": 1,
+                    "applied_order": 1, "leader_id": hex[..32], "leader_addr": "", "quorum_size": 1,
+                    "ca_sha256_pin": hex, "active_join_tokens": 0, "issued_certs_count": 0,
+                    "audit_head_seq": 0, "audit_head_hash": hex, "captured_at_ms": 1,
+                }).to_string()),
+                "/v1/ctrl/ops/telemetry" => (200, json!({
+                    "captured_at_ms": 1, "total_nodes": 0, "healthy_nodes": 0, "degraded_nodes": 0,
+                    "total_capacity_bytes": 0, "used_capacity_bytes": 0, "total_iops": 0,
+                    "total_bandwidth_bps": 0, "p99_latency_us": 0,
+                }).to_string()),
+                "/v1/ctrl/erasure-status" => (200, json!({
+                    "healthy_nodes": 1, "policy": "auto", "active_policy_id": "p", "resolution":
+                    {"tier1_replicas": 1, "single_node_disk_ec": false, "next_upgrade_hint": ""},
+                }).to_string()),
+                _ => (200, "[]".into()),
+            };
+            Box::pin(async move { transport::ControllerHttpResponse::json(st, body.into_bytes()) })
+        });
+        let server = transport::start_controller_tls(
+            transport::ServerConfig::mtls((Ipv4Addr::LOCALHOST, 0).into()),
+            transport::MultiplexServices::default().with_controller_api(handler),
+            cert,
+            key,
+            ca,
+        )
+        .unwrap();
+        (conn.controller_seeds, conn.pki_dir) =
+            (vec![server.address().to_string()], Some(d.join("pki")));
+        let mixed = cluster(&conn);
+        assert_eq!(
+            (&mixed["errors"], &mixed["hooks"], &mixed["quotas"]),
+            (&json!({"hooks": "conflict"}), &json!(null), &json!([]))
+        );
+        assert!(!mixed.to_string().contains("sentinel"), "{mixed}");
+        assert!(cluster(&conn).get("errors").is_none());
+        // Per bundle: seven probes plus preflight and doctor, so no retry and no extra call.
+        assert_eq!(hits.load(SeqCst), 18);
         let _ = fs::remove_dir_all(d);
     }
 }

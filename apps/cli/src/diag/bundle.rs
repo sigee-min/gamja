@@ -168,19 +168,35 @@ fn collect_cluster_diag(conn: &ConnectionFlags) -> serde_json::Value {
         }
         return serde_json::json!({"mode": "local_only"});
     }
-    let Ok(ctrl) = conn.connect_controller() else {
-        return serde_json::json!({"mode": "controller_connect_failed"});
+    let ctrl = match conn.connect_controller() {
+        Ok(ctrl) => ctrl,
+        Err(err) => {
+            return serde_json::json!({
+                "mode": "controller_connect_failed",
+                "errors": {"connection": err.kind().code()},
+            });
+        }
     };
-    serde_json::json!({
-        "mode": "controller",
-        "cluster_snapshot": ctrl.cluster_snapshot().ok(),
-        "telemetry_1m": ctrl.cluster_telemetry(RollupWindow::OneMin).ok(),
-        "erasure_status": ctrl.get_erasure_status().ok(),
-        "hooks": ctrl.list_hooks().ok(),
-        "outbox_events": ctrl.list_outbox_events(0, 64).ok(),
-        "quotas": ctrl.list_tenant_quotas().ok(),
-        "ilm_policies": ctrl.list_ilm_policies().ok(),
-    })
+    let mut entry = serde_json::json!({"mode": "controller"});
+    let out = &mut entry;
+    record_probe(out, "cluster_snapshot", ctrl.cluster_snapshot());
+    record_probe(
+        out,
+        "telemetry_1m",
+        ctrl.cluster_telemetry(RollupWindow::OneMin),
+    );
+    record_probe(out, "erasure_status", ctrl.get_erasure_status());
+    record_probe(out, "hooks", ctrl.list_hooks());
+    record_probe(out, "outbox_events", ctrl.list_outbox_events(0, 64));
+    record_probe(out, "quotas", ctrl.list_tenant_quotas());
+    record_probe(out, "ilm_policies", ctrl.list_ilm_policies());
+    entry
+}
+
+/// Store a probe value (`null` on failure) and record only the failure category, never its text.
+fn record_probe(entry: &mut serde_json::Value, name: &str, result: Result<impl Serialize>) {
+    let value = result.inspect_err(|err| entry["errors"][name] = err.kind().code().into());
+    entry[name] = serde_json::json!(value.ok());
 }
 
 /// Write one 512-byte POSIX USTAR header + data + 512-byte padding.
