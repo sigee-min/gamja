@@ -14,12 +14,13 @@ use crate::engine::state::{
 };
 use crate::engine::types::{
     AppliedChange, ApplyOptions, ApplyReport, DependencyBinding, FailedChange, FieldDiff,
-    ResourceKind,
+    PhysicalId, ResourceAddr, ResourceKind,
 };
 use crate::target::BranchMemberEntry;
 use contracts::branch_stack::{MemberService, StackRef, StackState};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use parking_lot::Mutex;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
@@ -249,7 +250,7 @@ pub async fn apply_with_branch<S: StackStatePort + ?Sized>(
         drivers,
         lease_slot: &lease_slot,
     };
-    let body = apply_under_lease(ctx, graph, opts, branch, None);
+    let body = apply_under_lease(ctx, graph, opts, branch);
     let renew = async {
         loop {
             tokio::time::sleep(opts.lease_renew_interval).await;
@@ -273,13 +274,49 @@ pub async fn apply_with_branch<S: StackStatePort + ?Sized>(
     outcome
 }
 
+enum AttemptOutcome {
+    Done(ApplyReport),
+    Conflict {
+        addr: ResourceAddr,
+        applied: Vec<AppliedChange>,
+        resumed_pending: usize,
+    },
+}
+
 async fn apply_under_lease<S: StackStatePort + ?Sized>(
     ctx: ExecContext<'_, S>,
     graph: &ResourceGraph,
     opts: &ApplyOptions,
     branch: Option<&BranchApplyContext>,
-    conflict: Option<&super::ResourceAddr>,
 ) -> Result<ApplyReport, EngineError> {
+    match apply_attempt(ctx, graph, opts, branch, None).await? {
+        AttemptOutcome::Done(report) => Ok(report),
+        AttemptOutcome::Conflict {
+            addr,
+            mut applied,
+            resumed_pending,
+        } => match apply_attempt(ctx, graph, opts, branch, Some(&addr)).await? {
+            AttemptOutcome::Done(mut fresh) => {
+                applied.append(&mut fresh.applied);
+                fresh.applied = applied;
+                fresh.resumed_pending += resumed_pending;
+                Ok(fresh)
+            }
+            AttemptOutcome::Conflict { addr, .. } => Err(EngineError::Driver {
+                addr,
+                source: super::DriverError::Conflict,
+            }),
+        },
+    }
+}
+
+async fn apply_attempt<S: StackStatePort + ?Sized>(
+    ctx: ExecContext<'_, S>,
+    graph: &ResourceGraph,
+    opts: &ApplyOptions,
+    branch: Option<&BranchApplyContext>,
+    conflict: Option<&ResourceAddr>,
+) -> Result<AttemptOutcome, EngineError> {
     let concurrency = opts.concurrency.max(1);
     let mut original = ctx.state.load(ctx.target).await?;
     // A journaled, possibly partially reclaimed delete is irrevocable. Only
@@ -370,6 +407,17 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
     if !plan.errors.is_empty() {
         return Err(EngineError::PlanErrors(plan.errors));
     }
+    for (addr, node) in &prepared {
+        if graph
+            .nodes()
+            .get(addr)
+            .is_some_and(|base| node.deps != base.deps)
+        {
+            return Err(
+                StateError::Storage(format!("prepared node {addr} modified dependencies")).into(),
+            );
+        }
+    }
 
     if let Some(addr) = conflict
         && !plan.changes.iter().any(|c| {
@@ -418,57 +466,61 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
         report.applied.extend(completed);
         if failed.is_some() {
             report.failed = failed;
-            return Ok(report);
+            return Ok(AttemptOutcome::Done(report));
         }
     }
 
-    // Phase 1: reconcile desired levels. Bind each dependent to the identities
-    // produced by its successfully completed predecessors, including recovered replacements.
+    // Phase 1: reconcile desired levels. Keep each completed identity only while
+    // unconsumed dependents remain, skipping sinks and moving the final use.
     let mut actions: BTreeMap<_, _> = plan
         .changes
         .into_iter()
         .map(|c| (c.addr, (c.action, c.fields)))
         .collect();
-    let mut bound = BTreeMap::new();
+    let mut bound: BTreeMap<&ResourceAddr, (PhysicalId, usize)> = BTreeMap::new();
     let mut metadata_synced = false;
     for level in graph.levels() {
         let mut inputs = Vec::with_capacity(level.len());
         for addr in level {
             let node = prepared.get(addr).unwrap_or(&graph.nodes()[addr]);
-            let bindings = node
-                .deps
-                .iter()
-                .map(|dep| {
-                    bound
-                        .get(dep)
-                        .cloned()
-                        .map(|id| DependencyBinding {
-                            addr: dep.clone(),
-                            id,
-                        })
-                        .ok_or_else(|| {
-                            StateError::Storage(format!("missing completed dependency {dep}"))
-                        })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut bindings = Vec::with_capacity(node.deps.len());
+            for dep in &node.deps {
+                let Entry::Occupied(mut entry) = bound.entry(dep) else {
+                    return Err(
+                        StateError::Storage(format!("missing completed dependency {dep}")).into(),
+                    );
+                };
+                let id = if entry.get().1 == 1 {
+                    entry.remove().0
+                } else {
+                    entry.get_mut().1 -= 1;
+                    entry.get().0.clone()
+                };
+                bindings.push(DependencyBinding {
+                    addr: dep.clone(),
+                    id,
+                });
+            }
             let (action, fields) = actions
                 .remove(addr)
                 .ok_or_else(|| StateError::Storage(format!("missing planned action for {addr}")))?;
-            inputs.push(NodeExecInput {
-                ctx,
-                node,
-                action,
-                existing: existing.get(addr),
-                inventory: record.inventory().get(addr),
-                diff: FieldDiff {
-                    changes: std::sync::Arc::unwrap_or_clone(fields),
+            inputs.push((
+                addr,
+                NodeExecInput {
+                    ctx,
+                    node,
+                    action,
+                    existing: existing.get(addr),
+                    inventory: record.inventory().get(addr),
+                    diff: FieldDiff {
+                        changes: std::sync::Arc::unwrap_or_clone(fields),
+                    },
+                    bindings,
+                    detached: detached.contains(addr),
                 },
-                bindings,
-                detached: detached.contains(addr),
-            });
+            ));
         }
-        let wave = run_wave(inputs, concurrency, |input| async move {
-            let addr = input.node.addr.clone();
+        let wave = run_wave(inputs, concurrency, |(addr, input)| async move {
             Ok(execute_node_change(input)
                 .await?
                 .map(|result| (addr, result)))
@@ -476,22 +528,24 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
         .await;
         // Only a conflicting publication gets one fresh plan. A failed read,
         // including a receipt lookup, must never trigger a second attempt.
-        if conflict.is_none()
-            && let Err(EngineError::Driver {
+        let (completed, failed) = match wave {
+            Err(EngineError::Driver {
                 addr,
                 source: super::DriverError::Conflict,
-            }) = &wave
-        {
-            let mut fresh =
-                Box::pin(apply_under_lease(ctx, graph, opts, branch, Some(addr))).await?;
-            report.applied.append(&mut fresh.applied);
-            fresh.applied = report.applied;
-            fresh.resumed_pending += report.resumed_pending;
-            return Ok(fresh);
-        }
-        let (completed, failed) = wave?;
+            }) if conflict.is_none() => {
+                return Ok(AttemptOutcome::Conflict {
+                    addr,
+                    applied: report.applied,
+                    resumed_pending: report.resumed_pending,
+                });
+            }
+            other => other?,
+        };
         for (addr, success) in completed {
-            bound.insert(addr, success.id);
+            let remaining = graph.dependents(addr).len();
+            if remaining > 0 {
+                bound.insert(addr, (success.id, remaining));
+            }
             if let Some(change) = success.applied {
                 report.applied.push(change);
             }
@@ -499,7 +553,7 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
         }
         if failed.is_some() {
             report.failed = failed;
-            return Ok(report);
+            return Ok(AttemptOutcome::Done(report));
         }
     }
 
@@ -511,7 +565,7 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
         report.applied.extend(completed);
         if failed.is_some() {
             report.failed = failed;
-            return Ok(report);
+            return Ok(AttemptOutcome::Done(report));
         }
     }
 
@@ -541,7 +595,7 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
             )
             .await?;
     }
-    Ok(report)
+    Ok(AttemptOutcome::Done(report))
 }
 
 async fn execute_cleanup<S: StackStatePort + ?Sized>(

@@ -385,7 +385,7 @@ async fn plan_rules_drift_and_expected_plan_digest() {
     let ru = fm.apply_pinned(&graph_from(vec![mn.clone()])).await;
     assert!(ru.applied[0].action == ChangeAction::Update && fm.cluster.total_mutations() == 1);
     assert!(fm.record().await.inventory()[&mn.addr].adopted);
-    let dr = DriverRegistry::new().with_driver(Arc::new(FailRead(r.clone())));
+    let dr = DriverRegistry::new().with_driver(Arc::new(FailRead(r.clone(), None)));
     let res = apply(&target(), &gm, fm.state.as_ref(), &dr, &o).await;
     assert!(matches!(res, Err(ED { addr, source: DE::Conflict }) if addr == mn.addr));
     assert_eq!(r.load(SeqCst), 1);
@@ -397,15 +397,22 @@ use stack::engine::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use {DependencyBinding as DB, EngineError::Driver as ED, ResourceNode as RN};
-struct FailRead(Arc<AtomicUsize>);
+struct FailRead(Arc<AtomicUsize>, Option<Vec<ResourceAddr>>);
 #[async_trait::async_trait]
 impl stack::engine::Driver for FailRead {
     fn kind(&self) -> ResourceKind {
         ResourceKind::Bucket
     }
-    async fn describe(&self, _: &RN, _: Option<&PI>, _: &mut Rv<'_>) -> Result<L, DE> {
+    async fn describe(&self, node: &RN, _: Option<&PI>, rv: &mut Rv<'_>) -> Result<L, DE> {
         self.0.fetch_add(1, SeqCst);
-        Err(DE::Conflict)
+        let Some(deps) = &self.1 else {
+            return Err(DE::Conflict);
+        };
+        rv.prepared = Some(RN {
+            deps: deps.clone(),
+            ..node.clone()
+        });
+        Ok(L::Absent)
     }
     async fn recover_create(&self, _: &RN, _: &D, _: &[DB], _: Option<&dyn MF>) -> Result<L, DE> {
         Ok(L::Absent)
@@ -420,7 +427,7 @@ impl stack::engine::Driver for FailRead {
         false
     }
     async fn create(&self, _: &RN, _: &[DB], _: &D, _: &dyn MF) -> Result<PI, DE> {
-        unreachable!()
+        Ok("bucket:bad".into())
     }
     async fn update(&self, _: &RN, _: &PI, _: &D, _: &FD, _: &[DB], _: &dyn MF) -> Result<(), DE> {
         unreachable!()
@@ -1561,4 +1568,75 @@ async fn inventory_wire_order_streaming_decode_and_reload_contracts() {
     );
     f2.apply_pinned(&g2).await;
     assert!(f2.record().await.pending().is_empty() && f2.record().await.retiring().is_empty());
+}
+
+#[tokio::test]
+async fn apply_releases_identities_across_shapes_and_rejects_prepared_dep_drift() {
+    use stack::engine::{DeletionPolicy::Delete as Del, ResourceKind::Queue as Q};
+    let qa = |i: usize| ResourceAddr::new(Q, format!("q-{i:04}"));
+    let qn = |k, n: &str, deps| node(k, n, json!({}), deps, Del);
+    let (a, b, d) = (qa(0), qa(1), qa(9));
+    let g_chk = graph_from(vec![
+        qn(Q, "q-0000", vec![]),
+        qn(Q, "q-0001", vec![]),
+        qn(ResourceKind::Bucket, "leaf", vec![a.clone(), b.clone()]),
+    ]);
+    let (t, def) = (target(), ApplyOptions::default());
+    for bad in [
+        vec![a.clone(), a.clone(), b.clone()],
+        vec![a.clone()],
+        vec![b.clone(), a.clone()],
+        vec![a, b, d],
+    ] {
+        let f = RecoveryFixture::new();
+        let dr = f
+            .cluster
+            .registry(f.state.as_ref())
+            .with_driver(Arc::new(FailRead(Default::default(), Some(bad))));
+        let res = apply(&t, &g_chk, f.state.as_ref(), &dr, &def).await;
+        assert!(matches!(
+            res,
+            Err(EngineError::State(StateError::Storage(_)))
+        ));
+        assert!(f.cluster.total_mutations() == 0 && f.record().await.inventory().is_empty());
+    }
+    let n = 100usize;
+    for shape in 0..3u8 {
+        let nodes = (0..n).map(|i| {
+            let deps = match (shape, i) {
+                (0, i) if i > 0 => vec![qa(i - 1)],
+                (2, i) if i > 0 && i + 1 < n => vec![qa(0)],
+                (2, i) if i + 1 == n => (1..n - 1).map(qa).collect(),
+                _ => vec![],
+            };
+            qn(Q, &format!("q-{i:04}"), deps)
+        });
+        let g = graph_from(nodes.collect());
+        for concurrency in [1, 8] {
+            let (f, opts) = (
+                RecoveryFixture::new(),
+                ApplyOptions {
+                    concurrency,
+                    ..def.clone()
+                },
+            );
+            let rep = f.apply_opts(&g, &opts).await.unwrap();
+            let (rec, live) = (f.record().await, f.cluster.live_resources());
+            assert!(rep.is_success() && rep.applied.len() == n);
+            assert!(f.cluster.all_create_counts().values().all(|&c| c == 1));
+            for (addr, nd) in g.nodes() {
+                let id = |x| rec.inventory()[x].id.clone();
+                let exp: Vec<_> = nd
+                    .deps
+                    .iter()
+                    .map(|x| DB {
+                        addr: x.clone(),
+                        id: id(x),
+                    })
+                    .collect();
+                assert_eq!(live[&rec.inventory()[addr].id].bindings, exp);
+            }
+            assert!(!f.plan(&g).await.has_changes());
+        }
+    }
 }
