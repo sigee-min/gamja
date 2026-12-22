@@ -566,3 +566,96 @@ async fn signed_branch_preview_rechecks_concurrent_write_and_image_access() {
         json!({"PreviewBranch":[scope,{"Merge":{"merge_id":"try","strategy":"prefer_main"}}]});
     assert_eq!(call(&full, merge, 200).await["eligible"], true);
 }
+
+#[test]
+fn table_vector_cli_direct_directory_fail_closed() {
+    use contracts::table::*;
+    use transport::{bootstrap::write_pki_files_atomic, *};
+    struct M(TableSchema, PartitionDirectorySnapshot, AtomicBool);
+    macro_rules! st { ($($m:ident($t:ty)->$r:ty;)*) => { $(fn $m(&self,_:$t)->model::Result<$r>{Err(model::Error::NotFound)})* }; }
+    impl TablePort for M {
+        st! { put_item(&PutItemReq)->PutItemResp; get_item(&GetItemReq)->GetItemResp; update_item(&UpdateItemReq)->UpdateItemResp; delete_item(&DeleteItemReq)->DeleteItemResp; query(&QueryReq)->QueryResp; batch_get(&BatchGetReq)->BatchGetResp; batch_write(&BatchWriteReq)->BatchWriteResp; transact_write(&TransactWriteReq)->TransactWriteResp; prepare_transact_item(&PrepareTransactReq)->PrepareTransactResp; commit_transact(&CommitTransactReq)->(); abort_transact(&AbortTransactReq)->(); table_metrics(TableId)->TableMetricsSnapshot; }
+    }
+    impl VectorSearchPort for M {
+        fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
+            Err(model::Error::NotFound)
+        }
+        fn compact_vectors(&self, _: &CompactVectorsReq) -> model::Result<CompactVectorsResp> {
+            Err(model::Error::NotFound)
+        }
+        fn hybrid_query(&self, _: &HybridQueryReq) -> model::Result<HybridQueryResp> {
+            Ok(serde_json::from_str(r#"{"items":[{"key":{"pk":{"String":"k_z"},"sk":null},"item":{},"score":0,"dense_rank":2,"sparse_rank":2},{"key":{"pk":{"String":"k_a"},"sk":null},"item":{},"score":0,"dense_rank":1,"sparse_rank":1}],"plan":{"execution_path":"HybridRrf","estimated_candidates":10,"selectivity_bps":1000}}"#).unwrap())
+        }
+        fn multi_vector_query(
+            &self,
+            _: &MultiVectorQueryReq,
+        ) -> model::Result<MultiVectorQueryResp> {
+            Ok(serde_json::from_str(r#"{"items":[{"key":{"pk":{"String":"k_dup"},"sk":null},"item":null,"score":1.5},{"key":{"pk":{"String":"k_z"},"sk":null},"item":{},"score":2}],"plan":{"execution_path":"MultiVectorMaxSim","estimated_candidates":10,"selectivity_bps":1000}}"#).unwrap())
+        }
+    }
+    impl PartitionDirectoryPort for M {
+        fn get_table_schema(&self, _: TableId) -> model::Result<TableSchema> {
+            Ok(self.0.clone())
+        }
+        fn get_table_schema_by_name(&self, _: &TableName) -> model::Result<TableSchema> {
+            Ok(self.0.clone())
+        }
+        fn get_directory(&self, _: TableId) -> model::Result<PartitionDirectorySnapshot> {
+            (!self.2.load(Ordering::Acquire))
+                .then(|| self.1.clone())
+                .ok_or(model::Error::NotFound)
+        }
+        fn route_key(&self, _: TableId, pk: &[u8]) -> model::Result<PartitionRange> {
+            self.1.locate(pk).cloned()
+        }
+    }
+    let (d, mut pki) = (tempfile::tempdir().unwrap(), super::TestPki::new("vc"));
+    let (ac, ak) = pki.issue(PeerRole::Agent, "a");
+    let (lc, lk) = pki.issue(PeerRole::Console, "l");
+    let pd = d.path().join("pki");
+    write_pki_files_atomic(&pd, &pki.ca_pem, &lc, &lk).unwrap();
+    let sc = serde_json::from_str::<TableSpec>(r#"{"name":"vec_tbl","ownership":{"User":{"namespace":"root"}},"key_schema":{"partition_key":{"name":"pk","kind":"String"}},"created_at_ms":1}"#).unwrap().into_schema(TableId(42));
+    let g1 = "01".repeat(16);
+    let md = serde_json::from_str(&format!(r#"{{"table_id":42,"epoch":1,"partitions":[{{"id":1,"table_id":42,"start_key":[],"end_key":[109],"group_id":"{g1}","epoch":1}},{{"id":2,"table_id":42,"start_key":[109],"end_key":null,"group_id":"{g1}","epoch":1}}]}}"#)).unwrap();
+    let m = Arc::new(M(sc, md, AtomicBool::new(false)));
+    let tbl = TableServices::new(m.clone())
+        .with_vector(m.clone())
+        .with_directory(m.clone());
+    let sv = MultiplexServices::default().with_table(tbl);
+    let cfg = ServerConfig::mtls("127.0.0.1:0".parse().unwrap());
+    let srv = start_multiplex_tls(cfg, sv, &ac, &ak, &pki.ca_pem).unwrap();
+    let af = format!("--agent {} --tls-dir {}", srv.address(), pd.display());
+    for fail in [false, true] {
+        m.2.store(fail, Ordering::Release);
+        for (cmd, want) in [
+            (
+                "multivec vec_tbl --index mv_idx --vectors 1,0;0,1 --top-k 3 --explain",
+                "k_z,k_dup",
+            ),
+            (
+                "hybrid vec_tbl --dense-index d_idx --dense-vector 1,0 --sparse-index s_idx --sparse-vector 1:1 --fusion rrf --rrf-k 60 --top-k 3 --explain",
+                "k_a,k_z",
+            ),
+        ] {
+            let argv = format!("table vector {cmd} {af}");
+            let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_gamja"));
+            let o = c.args(argv.split_whitespace()).output().unwrap();
+            assert_eq!(
+                o.status.success(),
+                !fail,
+                "{cmd}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            if !fail {
+                let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+                let got: Vec<_> = v["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| i["key"]["pk"]["String"].as_str().unwrap())
+                    .collect();
+                assert!(got.join(",") == want && v["plan"]["estimated_candidates"] == 20);
+            }
+        }
+    }
+}
