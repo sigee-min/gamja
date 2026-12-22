@@ -397,7 +397,7 @@ async fn maybe_package_code(
             .code_bucket
             .clone()
             .ok_or_else(|| invalid("deploy requires codeBucket for local code"))?;
-        export::package(input, &args.file, &bucket, api).await?;
+        export::package(input, &args.file, &bucket, Some(api)).await?;
         return Ok(true);
     }
     Ok(false)

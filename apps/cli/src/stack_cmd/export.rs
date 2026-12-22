@@ -90,11 +90,12 @@ impl Options {
                 .as_deref()
                 .ok_or_else(|| invalid("local function code requires --package-bucket"))?;
             validate(&input)?;
-            if self.check.is_some() {
-                package_offline(&mut input, file, bucket)?;
+            let api = if self.check.is_some() {
+                None
             } else {
-                package(&mut input, file, bucket, client(context, ca_file)?.as_ref()).await?;
-            }
+                Some(client(context, ca_file)?)
+            };
+            package(&mut input, file, bucket, api.as_deref()).await?;
         }
         let doc = match self.kind {
             Kind::Stack => {
@@ -161,27 +162,11 @@ fn pack_local_function(file: &Path, path: &str) -> Result<stack::package::Packag
     .map_err(Into::into)
 }
 
-fn package_offline(input: &mut StackSpec, file: &Path, bucket: &str) -> Result<()> {
-    validate_bucket_name(bucket)?;
-    for function in input.functions.values_mut() {
-        let CodeSource::Path { path } = &function.code else {
-            continue;
-        };
-        let archive = pack_local_function(file, path)?;
-        let key = format!("gamja/functions/{}.zip", archive.sha256);
-        function.code = CodeSource::S3 {
-            bucket: bucket.into(),
-            key,
-        };
-    }
-    Ok(())
-}
-
 pub(super) async fn package(
     input: &mut StackSpec,
     file: &Path,
     bucket: &str,
-    api: &PublicClient,
+    api: Option<&PublicClient>,
 ) -> Result<()> {
     validate_bucket_name(bucket)?;
     for function in input.functions.values_mut() {
@@ -190,22 +175,24 @@ pub(super) async fn package(
         };
         let archive = pack_local_function(file, path)?;
         let key = format!("gamja/functions/{}.zip", archive.sha256);
-        let uri = format!("/{bucket}/{key}");
-        let head = Request::head(&uri)
-            .body(Bytes::new())
-            .map_err(Error::backend)?;
-        match api.call(ServiceId::S3, head).await {
-            Ok(_) => (),
-            Err(PublicApiError::Response {
-                status: StatusCode::NOT_FOUND,
-                ..
-            }) => {
-                let put = Request::put(&uri)
-                    .body(archive.bytes.into())
-                    .map_err(Error::backend)?;
-                api.call(ServiceId::S3, put).await.map_err(Error::backend)?;
+        if let Some(api) = api {
+            let uri = format!("/{bucket}/{key}");
+            let head = Request::head(&uri)
+                .body(Bytes::new())
+                .map_err(Error::backend)?;
+            match api.call(ServiceId::S3, head).await {
+                Ok(_) => (),
+                Err(PublicApiError::Response {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }) => {
+                    let put = Request::put(&uri)
+                        .body(archive.bytes.into())
+                        .map_err(Error::backend)?;
+                    api.call(ServiceId::S3, put).await.map_err(Error::backend)?;
+                }
+                Err(e) => return Err(Error::backend(e)),
             }
-            Err(e) => return Err(Error::backend(e)),
         }
         function.code = CodeSource::S3 {
             bucket: bucket.into(),
