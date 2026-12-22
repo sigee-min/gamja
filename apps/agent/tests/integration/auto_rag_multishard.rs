@@ -1047,7 +1047,7 @@ mod durability {
             let current = w.get_policy(pid)?.unwrap();
             let chunk = backfill.stage_backfill_chunk_for_generation(
                 &current,
-                vec![(stale, None)],
+                vec![stale],
                 id,
                 0,
                 false,
