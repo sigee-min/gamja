@@ -4,13 +4,16 @@ use contracts::{
     admission::Credits,
     agent::*,
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
+    branch_rpc::*,
+    events::{LiveEventsRpcReq, LiveEventsRpcResp},
     files::*,
     replication::*,
     routing::{OwnerEpoch, ShardId},
+    slab::{SlabId, SlabShardIo},
     table::{
-        AttributeValue, Item, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
-        PutItemReq, PutItemResp, ReturnValues, TableId, TableMetricsSnapshot, TableName, TablePort,
-        TableSchema,
+        AttributeValue, BranchTableRpcReq, BranchTableRpcResp, Item, PartitionDirectoryPort,
+        PartitionDirectorySnapshot, PartitionRange, PutItemReq, PutItemResp, ReturnValues, TableId,
+        TableMetricsSnapshot, TableName, TablePort, TableSchema,
         platform_specs::{S3_NOTIFICATIONS_TABLE, s3_notifications_spec},
     },
 };
@@ -24,13 +27,16 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc::{Receiver, Sender, channel},
     },
+    time::Duration,
 };
 use transport::{
     AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlockAdminPeer, BlockServices,
-    ClientConfig, FilesClient, FilesServices, MetricsSnapshot, MultiplexServices, ObjectClient,
-    ObjectServices, ServerConfig, TableClient, TableServices, start_metrics_server,
-    start_multiplex,
+    BranchRpcExtension, BranchRpcHandler, ClientConfig, DirectPeerPool, FilesClient, FilesServices,
+    LiveEventsRpcExtension, LiveEventsRpcHandler, MetricsSnapshot, MultiplexServices, ObjectClient,
+    ObjectServices, ServerConfig, SlabRpcExtension, SlabRpcHandler, TableClient, TableServices,
+    start_metrics_server, start_multiplex,
 };
 
 const BEARER: &str = "multiplex-5a-test-bearer-token-32bytes";
@@ -1051,4 +1057,161 @@ fn seal_rpc_carries_only_dry_run_and_never_ignores_a_selector() -> Result<()> {
         assert!(serde_json::from_str::<SealSegmentRequest>(old).is_err());
     }
     fx.server.shutdown()
+}
+
+/// Holds each call until released; releasing with `true` makes the call panic.
+struct Latch(Sender<()>, Mutex<Receiver<bool>>);
+impl Latch {
+    fn hold<T>(&self) -> Result<T> {
+        self.0.send(()).unwrap();
+        assert!(!self.1.lock().unwrap().recv().unwrap(), "latched");
+        Err(Error::NotFound)
+    }
+}
+impl BranchRpcHandler for Latch {
+    fn handle_branch(&self, _: BranchRpcReq) -> Result<BranchRpcResp> {
+        self.hold()
+    }
+    fn handle_table_branch(&self, _: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
+        self.hold()
+    }
+    fn handle_stack_branch(&self, _: StackBranchRpcReq) -> Result<StackBranchRpcResp> {
+        self.hold()
+    }
+}
+impl LiveEventsRpcHandler for Latch {
+    fn handle(&self, _: LiveEventsRpcReq) -> Result<LiveEventsRpcResp> {
+        self.hold()
+    }
+}
+impl SlabShardIo for Latch {
+    fn append_stripe(
+        &self,
+        _: ReplicaId,
+        _: SlabId,
+        _: u8,
+        _: &[u8],
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<u64> {
+        self.hold()
+    }
+    fn read_range(&self, _: ReplicaId, _: SlabId, _: u8, _: u64, _: usize) -> Result<Vec<u8>> {
+        self.hold()
+    }
+    fn repair_range(&self, _: ReplicaId, _: SlabId, _: u8, _: u64, _: &[u8]) -> Result<()> {
+        self.hold()
+    }
+    fn delete_shard(&self, _: ReplicaId, _: SlabId, _: u8) -> Result<()> {
+        self.hold()
+    }
+}
+impl SlabRpcHandler for Latch {
+    fn describe_slab(&self, _: ReplicaId, _: SlabId) -> Result<Vec<u8>> {
+        self.hold()
+    }
+}
+
+#[test]
+fn blocking_route_keeps_its_permit_until_the_job_ends() -> Result<()> {
+    let ((entry, entered), (release, gate)) = (channel(), channel());
+    let latch = Arc::new(Latch(entry, Mutex::new(gate)));
+    let cert = TestCerts::new("Latch-CA")?.issue(PeerRole::Agent, "a")?;
+    let credits = Credits::new(16, 16 << 20, 1 << 20, [true; 3])?;
+    let mut cfg = ServerConfig::mtls(mtls_addr());
+    (cfg.max_workers, cfg.request_timeout) = (1, Duration::from_secs(1));
+    cfg.node_credits = Some(credits.clone());
+    let services = MultiplexServices::default()
+        .with_extension(&BranchRpcExtension::new(latch.clone()))?
+        .with_extension(&LiveEventsRpcExtension::new(latch.clone()))?
+        .with_extension(&SlabRpcExtension::new(latch.clone()))?;
+    let server = cert.serve(cfg, services)?;
+    let (addr, metrics) = (server.address(), server.rpc_metrics());
+    let (ca, crt, key) = (&cert.ca_pem, &cert.cert_pem, &cert.key_pem);
+    let direct = DirectPeerPool::new_mtls(ca, crt, key)?;
+    let (short, long) = (Duration::from_millis(300), Duration::from_secs(10));
+    let poll = serde_json::from_str(r#"{"account":"a","namespace":"n","limit":1}"#).unwrap();
+    let call = |route, wait| match route {
+        "branch" => direct
+            .branch_client(addr, wait)?
+            .call(&BranchRpcReq::ListBlockVolumes)
+            .map(drop),
+        "slab" => direct
+            .slab_client(addr, wait)?
+            .describe_slab(ReplicaId(id16(1)), SlabId(1))
+            .map(drop),
+        _ => {
+            let mut config = AgentPoolConfig::mtls(ca, crt, key)?;
+            config.timeout = wait;
+            let pool = AgentPool::direct(AgentEndpoint::direct(addr), config)?;
+            let events = pool.live_events_client()?;
+            events.poll_all_nodes(&poll, &Default::default()).map(drop)
+        }
+    };
+    let held = || credits.stats().classes.map(|c| c.requests);
+    let idle = || metrics.snapshot().routes.iter().all(|r| r.inflight == 0);
+    let until = |done: &dyn Fn() -> bool| {
+        let pause = || std::thread::sleep(Duration::from_millis(10));
+        assert!((0..500).any(|_| done() || {
+            pause();
+            false
+        }));
+    };
+    // The permit stays taken while the job runs, after its waiter has gone.
+    let abandoned = |route, wait| {
+        assert!(matches!(call(route, wait), Err(Error::OutcomeUnknown(_))));
+        until(&idle);
+        assert!(matches!(
+            call(route, long),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(held().contains(&1));
+    };
+    let finish = |jobs| {
+        (0..jobs).for_each(|_| release.send(false).unwrap());
+        entered.recv().unwrap();
+        until(&|| held() == [0; 6]);
+    };
+    let lost = "extension RPC blocking task panicked";
+    for (route, lost) in [
+        ("branch", lost),
+        ("events", lost),
+        ("slab", "internal service"),
+    ] {
+        // The server times out the first waiter; the second one leaves on its own.
+        for wait in [long, short] {
+            abandoned(route, wait);
+            finish(1);
+        }
+        for panics in [false, true] {
+            release.send(panics).unwrap();
+            let error = call(route, long).unwrap_err();
+            entered.recv().unwrap();
+            let done = matches!(error, Error::NotFound);
+            assert!(
+                done != panics && (done || error.to_string().contains(lost)),
+                "{error}"
+            );
+            until(&|| held() == [0; 6]);
+        }
+    }
+    // A job queued behind the only blocking thread owns its permit too.
+    let other = latch.clone();
+    server
+        .runtime_handle()
+        .spawn_blocking(move || other.hold::<()>());
+    entered.recv().unwrap();
+    abandoned("branch", short);
+    finish(2);
+    // Shutdown waits for the running job, which then releases once.
+    abandoned("branch", short);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(short);
+            release.send(false)
+        });
+        server.shutdown()
+    })?;
+    assert_eq!(held(), [0; 6]);
+    Ok(())
 }

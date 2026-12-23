@@ -93,6 +93,7 @@ pub struct ExtensionRoute {
     io_class: Class,
     rbac: ExtensionRbacPolicy,
     max_body_bytes: usize,
+    blocking_polls: Option<fn() -> Error>,
     handler: Arc<dyn CustomRouteHandler>,
 }
 
@@ -110,6 +111,7 @@ impl ExtensionRoute {
             io_class: Class::Other,
             rbac,
             max_body_bytes: wire::MAX_MESSAGE,
+            blocking_polls: None,
             handler,
         }
     }
@@ -130,6 +132,19 @@ impl ExtensionRoute {
     pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
         self.max_body_bytes = max_body_bytes;
         self
+    }
+
+    /// Declare that the handler's future blocks its thread while it is polled, as synchronous
+    /// storage work does. Such a route runs on the bounded blocking pool and keeps its admission
+    /// until the work ends, even after the caller stops waiting; `panicked` is its reply when the
+    /// work panics. A route without this is cancelled together with its caller.
+    pub fn with_blocking_polls(mut self, panicked: fn() -> Error) -> Self {
+        self.blocking_polls = Some(panicked);
+        self
+    }
+
+    pub(super) fn blocking_polls(&self) -> Option<fn() -> Error> {
+        self.blocking_polls
     }
 
     /// Canonical `:7000` path handled by this route.
