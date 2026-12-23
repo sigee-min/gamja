@@ -212,8 +212,13 @@ function IssuedKey({
   // The key is what the person waits for: go to it, also with a screen reader.
   const heading = React.useRef<HTMLHeadingElement>(null);
   React.useEffect(() => heading.current?.focus(), [credentials]);
-  const s3 = scope !== 'dynamodb' && endpoints?.s3;
-  const table = scope !== 's3' && (endpoints?.table || endpoints?.dynamodb);
+  // One choice per service, for the exported address and for the command that tries it.
+  const s3 = scope !== 'dynamodb' && endpoints?.s3?.trim();
+  const table = scope !== 's3' && (endpoints?.table?.trim() || endpoints?.dynamodb?.trim());
+  // ":?" stops the shell before the CLI could fall back to its default destination.
+  const trial =
+    (s3 && 'aws s3 ls --endpoint-url "${AWS_ENDPOINT_URL_S3:?}"') ||
+    (table && 'aws dynamodb list-tables --endpoint-url "${AWS_ENDPOINT_URL_DYNAMODB:?}"');
   const env = [
     `export AWS_ACCESS_KEY_ID="${credentials.access_key_id}"`,
     `export AWS_SECRET_ACCESS_KEY="${credentials.secret_access_key}"`,
@@ -254,12 +259,15 @@ function IssuedKey({
         copyLabel={t('userView.copy_env', undefined, locale)}
         text={env}
       />
-      {!s3 && !table && <p className="text-warn">{t('userView.key_no_endpoint', undefined, locale)}</p>}
-      <CommandBlock
-        label={t('userView.key_try', undefined, locale)}
-        copyLabel={t('userView.copy_try', undefined, locale)}
-        text={scope === 'dynamodb' ? 'aws dynamodb list-tables' : 'aws s3 ls'}
-      />
+      {trial ? (
+        <CommandBlock
+          label={t('userView.key_try', undefined, locale)}
+          copyLabel={t('userView.copy_try', undefined, locale)}
+          text={trial}
+        />
+      ) : (
+        <p className="text-warn">{t('userView.key_no_endpoint', undefined, locale)}</p>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-ink2">
           {t('userView.key_expiry', { time: until }, locale)}
