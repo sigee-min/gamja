@@ -10,6 +10,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { Marker, MarkerGroup } from '@/components/ui/motion';
 import { GamjaBrand } from '@/components/brand/GamjaBrand';
 import { LOCALES, t } from '@/lib/i18n';
 import type { Locale, Session } from '@/lib/types';
@@ -84,50 +85,55 @@ export function ConsoleSidebar({
         aria-label={t('nav.primary', undefined, locale)}
         className="flex-1 space-y-4 overflow-y-auto p-2"
       >
-        {pageGroups(pages).map((group) => {
-          const { id, groupKey } = group[0];
-          return (
-            <div key={id}>
-              {groupKey && (
-                <p id={`${headingId}${id}`} className="px-3 pb-1 text-xs text-ink3">
-                  {t(groupKey, undefined, locale)}
-                </p>
-              )}
-              <ul aria-labelledby={groupKey && `${headingId}${id}`}>
-                {group.map((page) => {
-                  const active = activePage === page.id;
-                  const count = counts?.[page.id] ?? 0;
-                  return (
-                    <li key={page.id}>
-                      <a
-                        href={hrefFor(page.id)}
-                        onClick={onNavigate}
-                        aria-current={active ? 'page' : undefined}
-                        className={cn(
-                          'relative flex h-8 items-center justify-between gap-2 rounded-md px-3 text-sm transition phone:h-11',
-                          active
-                            ? 'bg-card font-semibold text-ink before:absolute before:inset-y-1.5 before:left-0 before:w-1 before:rounded-full before:bg-accent'
-                            : 'text-ink2 hover:bg-line/60 hover:text-ink',
-                        )}
-                      >
-                        <span className="truncate">{pageLabel(page, locale)}</span>
-                        {count > 0 && (
-                          <span className="rounded-md bg-accent-soft px-1.5 text-xs font-semibold text-accent tabular-nums">
-                            {count}
-                            <span className="sr-only">
-                              {' '}
-                              {t('nav.open_items', undefined, locale)}
+        <MarkerGroup>
+          {pageGroups(pages).map((group) => {
+            const { id, groupKey } = group[0];
+            return (
+              <div key={id}>
+                {groupKey && (
+                  <p id={`${headingId}${id}`} className="px-3 pb-1 text-xs text-ink3">
+                    {t(groupKey, undefined, locale)}
+                  </p>
+                )}
+                <ul aria-labelledby={groupKey && `${headingId}${id}`}>
+                  {group.map((page) => {
+                    const active = activePage === page.id;
+                    const count = counts?.[page.id] ?? 0;
+                    return (
+                      <li key={page.id}>
+                        <a
+                          href={hrefFor(page.id)}
+                          onClick={onNavigate}
+                          aria-current={active ? 'page' : undefined}
+                          className={cn(
+                            'relative flex h-8 items-center justify-between gap-2 rounded-md px-3 text-sm transition phone:h-11',
+                            active
+                              ? 'bg-card font-semibold text-ink'
+                              : 'text-ink2 hover:bg-line/60 hover:text-ink',
+                          )}
+                        >
+                          {active && (
+                            <Marker className="absolute inset-y-1.5 left-0 w-1 rounded-full bg-accent" />
+                          )}
+                          <span className="truncate">{pageLabel(page, locale)}</span>
+                          {count > 0 && (
+                            <span className="rounded-md bg-accent-soft px-1.5 text-xs font-semibold text-accent tabular-nums">
+                              {count}
+                              <span className="sr-only">
+                                {' '}
+                                {t('nav.open_items', undefined, locale)}
+                              </span>
                             </span>
-                          </span>
-                        )}
-                      </a>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          );
-        })}
+                          )}
+                        </a>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            );
+          })}
+        </MarkerGroup>
       </nav>
 
       <div className="shrink-0 border-t p-2">

@@ -5,6 +5,7 @@ import type { DetailTarget } from '@/components/shared/DetailSheet';
 import { ageText } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { GrowingList } from '@/components/ui/motion';
 import { timeLabel } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
@@ -37,7 +38,9 @@ export function ClusterHealthPanel({
   onOpenDetail,
   onNavigate,
 }: ClusterHealthPanelProps) {
-  const [expanded, setExpanded] = React.useState(false);
+  /** The height of the short list with its button, once that was pressed. */
+  const [shortHeight, setShortHeight] = React.useState<number>();
+  const expanded = shortHeight !== undefined;
   const listRef = React.useRef<HTMLUListElement>(null);
   // The button disappears, so focus goes to the first row it revealed.
   React.useEffect(() => {
@@ -86,7 +89,13 @@ export function ClusterHealthPanel({
         </CardContent>
       )}
       {rows.length > 0 && (
-        <ul ref={listRef} className="divide-y divide-line" aria-label={t('overview.health.issues_label')}>
+        <GrowingList
+          key={String(expanded)}
+          ref={listRef}
+          from={shortHeight}
+          className="divide-y divide-line"
+          aria-label={t('overview.health.issues_label')}
+        >
           {(expanded ? rows : rows.slice(0, MAX_VISIBLE)).map((group) => (
             <IssueRow
               key={group[0]!.id}
@@ -95,7 +104,7 @@ export function ClusterHealthPanel({
               onOpen={() => open(group[0]!)}
             />
           ))}
-        </ul>
+        </GrowingList>
       )}
       {hidden > 0 && !expanded && (
         <div className="border-t border-line px-4 py-2">
@@ -103,7 +112,11 @@ export function ClusterHealthPanel({
             variant="ghost"
             size="sm"
             className="-ml-3"
-            onClick={() => setExpanded(true)}
+            onClick={(event) =>
+              setShortHeight(
+                listRef.current!.offsetHeight + event.currentTarget.parentElement!.offsetHeight,
+              )
+            }
           >
             {t('opsView.health.show_more', { n: hidden })}
           </Button>

@@ -159,39 +159,6 @@
 }
 
 /*
- * Motion: overlays fade, sheets slide. Radix waits for `animationend` on
- * `[data-state=closed]` before unmounting, so exits play too.
- */
-@keyframes fade {
-  from {
-    opacity: 0;
-  }
-}
-
-@keyframes fade-out {
-  to {
-    opacity: 0;
-  }
-}
-
-@keyframes slide {
-  from {
-    transform: translateX(var(--slide-from, 100%));
-  }
-}
-
-.motion-fade {
-  animation: fade 160ms ease-out;
-}
-.motion-sheet {
-  animation: slide 220ms ease-out;
-}
-.motion-fade[data-state='closed'],
-.motion-sheet[data-state='closed'] {
-  animation: fade-out 120ms ease-in forwards;
-}
-
-/*
  * Below 48rem a table row becomes a list entry: the first cell names it, the last cell
  * keeps its actions, and the rest are label and value (`data-label`, see ui/table.tsx).
  */
@@ -389,7 +356,7 @@
     overflow-y: hidden;
   }
 
-  .dock-panel-chips > button {
+  .dock-panel-chips > * {
     flex-shrink: 0;
     white-space: nowrap;
   }
@@ -409,39 +376,11 @@
   }
 }
 
-/*
- * The progress bar's animation is the countdown itself: its `animationend` dismisses the
- * card, so pausing the animation on hover and focus pauses the countdown too.
- */
-@keyframes notify-countdown {
-  to {
-    transform: scaleX(0);
-  }
-}
-
-.notify-timer {
-  transform-origin: left;
-  animation: notify-countdown var(--notify-ms, 4s) linear forwards;
-}
-
-.notify-card:hover .notify-timer,
-.notify-card:focus-within .notify-timer,
-.notify-card[data-notify-visible='false'] .notify-timer {
-  animation-play-state: paused;
-}
-
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-  }
-
-  /* The countdown is timing, not motion: keep its duration and hide the bar instead. */
-  .notify-timer {
-    animation-duration: var(--notify-ms, 4s) !important;
-    opacity: 0;
+    animation: none !important;
+    transition: none !important;
   }
 }

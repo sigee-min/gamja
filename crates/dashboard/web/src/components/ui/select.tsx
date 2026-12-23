@@ -3,6 +3,7 @@ import * as SelectPrimitive from '@radix-ui/react-select';
 import { Check, ChevronDown } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { POPUP_CLASSES, POPUP_ITEM_CLASSES } from './dropdown-menu';
+import { Surface } from './motion';
 
 export const Select = SelectPrimitive.Root;
 export type SelectProps = React.ComponentPropsWithoutRef<typeof SelectPrimitive.Root>;
@@ -53,17 +54,22 @@ export const SelectContent = React.forwardRef<
   <SelectPrimitive.Portal>
     <SelectPrimitive.Content
       ref={ref}
+      asChild
       position="popper"
       sideOffset={4}
       collisionPadding={8}
-      className={cn(
-        POPUP_CLASSES,
-        'max-h-[min(20rem,var(--radix-select-content-available-height))] min-w-(--radix-select-trigger-width) overflow-hidden',
-        className,
-      )}
       {...props}
     >
-      <SelectViewport>{children}</SelectViewport>
+      <Surface
+        move="popup"
+        className={cn(
+          POPUP_CLASSES,
+          'max-h-[min(20rem,var(--radix-select-content-available-height))] min-w-(--radix-select-trigger-width) overflow-hidden',
+          className,
+        )}
+      >
+        <SelectViewport>{children}</SelectViewport>
+      </Surface>
     </SelectPrimitive.Content>
   </SelectPrimitive.Portal>
 ));

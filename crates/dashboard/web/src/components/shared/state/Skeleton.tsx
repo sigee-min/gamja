@@ -3,7 +3,7 @@ import { t } from '@/lib/i18n';
 
 /** Placeholder block shown while a resource loads for the first time. */
 export function Skeleton({ className }: { className?: string }) {
-  return <div aria-hidden="true" className={cn('animate-pulse rounded-md bg-sunk', className)} />;
+  return <div aria-hidden="true" className={cn('rounded-md bg-sunk', className)} />;
 }
 
 /** Stacked text-line skeleton with an accessible loading label. */

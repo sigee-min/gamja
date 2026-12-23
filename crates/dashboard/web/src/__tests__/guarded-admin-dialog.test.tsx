@@ -16,6 +16,7 @@ import {
 } from '@/components/shared/GuardedAdminDialog';
 import * as notifications from '@/components/shared/notifications';
 import { NotificationProvider } from '@/components/shared/notifications';
+import { MotionRoot } from '@/components/ui/motion';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import { setLocale } from '@/lib/i18n';
@@ -613,6 +614,77 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
     expect(onOpExecuted).toHaveBeenCalledExactlyOnceWith(SERVER_EXEC_REPLY);
     expect(api.restoreShieldWorm).not.toHaveBeenCalled();
     expect(api.unquarantineShieldPrincipal).not.toHaveBeenCalled();
+  });
+});
+
+describe('Guarded dialog in motion', () => {
+  const server = { kind: 'server_confirmation', op: SERVER_OP, preview: SERVER_PREVIEW, csrfToken: 't' } as const;
+  const dialog = (open: boolean) => (
+    <MotionRoot>
+      <button type="button">Drain</button>
+      <GuardedAdminDialog {...server} open={open} onOpenChange={() => {}} />
+    </MotionRoot>
+  );
+  const button = (name: string) => screen.getByRole('button', { name });
+  const picture = () => document.querySelector<HTMLElement>('[inert]:has(input)')!;
+  const confirm = async () => {
+    expect(button('Cancel')).toHaveFocus();
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'node-7' } });
+    fireEvent.click(button('Execute'));
+    await waitFor(() => expect(button('Execute')).toBeEnabled());
+  };
+  beforeEach(() => {
+    // jsdom has no transform matrix and reports no paint.
+    vi.stubGlobal('DOMMatrixReadOnly', Object.bind(null, { e: 0, f: 0 }));
+    const Paints = vi.fn(function (report: (list: object) => void) {
+      queueMicrotask(() => report({ getEntriesByName: () => ['paint'] }));
+      return { observe() {}, disconnect() {} };
+    });
+    vi.stubGlobal('PerformanceObserver', Paints);
+    vi.mocked(api.executeAdminOp).mockReset().mockResolvedValue(SERVER_EXEC_REPLY);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('works at rest when the feature chunk cannot load', async () => {
+    const load = vi.fn(() => Promise.reject(new Error('blocked')));
+    vi.doMock('@/components/ui/features', load);
+    const { rerender } = render(dialog(false));
+    button('Drain').focus();
+    await waitFor(() => expect(load).toHaveBeenCalled());
+    vi.doUnmock('@/components/ui/features');
+    rerender(dialog(true));
+    expect(screen.getByRole('alertdialog')).toHaveStyle({ opacity: '1', transform: 'none' });
+    await confirm();
+    rerender(dialog(false));
+    expect(picture()).toBeNull();
+    await waitFor(() => expect(button('Drain')).toHaveFocus());
+    expect(api.executeAdminOp).toHaveBeenCalledOnce();
+  });
+
+  it('leaves only an inert picture that cannot submit, returns focus, and opens again empty', async () => {
+    const { rerender } = render(dialog(false));
+    button('Drain').focus();
+    // Polls: Testing Library would run this again for each change it makes.
+    await vi.waitFor(() => {
+      rerender(dialog(true));
+      rerender(dialog(false));
+      expect(picture()).not.toBeNull();
+    });
+    await waitFor(() => expect(button('Drain')).toHaveFocus());
+    rerender(dialog(true));
+    await confirm();
+    rerender(dialog(false));
+    expect(within(picture()).getByDisplayValue('node-7')).toBeInTheDocument();
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    fireEvent.click(within(picture()).getByText('Execute'));
+    expect(api.executeAdminOp).toHaveBeenCalledOnce();
+    rerender(dialog(true));
+    expect(picture()).toBeNull();
+    expect(screen.getByRole('textbox')).toHaveValue('');
+    expect(button('Execute')).toBeDisabled();
+    vi.stubGlobal('matchMedia', (media: string) => ({ media, matches: media.includes('reduced-motion') }));
+    rerender(dialog(false));
+    expect(document.querySelector('[inert]')).toBeNull();
   });
 });
 

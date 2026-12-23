@@ -4,28 +4,37 @@ import { X } from 'lucide-react';
 import { t } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { Button } from './button';
+import { type Move, Surface } from './motion';
 
-export const Dialog = DialogPrimitive.Root;
-const DialogPortal = DialogPrimitive.Portal;
+const OpenContext = React.createContext(false);
+
+export function DialogOpen({ open, children }: { open: boolean; children: React.ReactNode }) {
+  return <OpenContext value={open}>{children}</OpenContext>;
+}
+
+/**
+ * Ends the content in the same commit as `open`, before its owner clears what it was about. The
+ * picture that leaves then still shows what the user saw.
+ */
+export function WhileOpen({ children }: { children: React.ReactNode }) {
+  return React.useContext(OpenContext) && children;
+}
+
+export function Dialog(
+  props: React.ComponentPropsWithoutRef<typeof DialogPrimitive.Root> & { open: boolean },
+) {
+  return (
+    <DialogOpen open={props.open}>
+      <DialogPrimitive.Root {...props} />
+    </DialogOpen>
+  );
+}
+
+export const SCRIM_CLASSES = 'fixed inset-0 z-50 bg-scrim';
 
 /** Shared by Dialog and AlertDialog; tall content scrolls inside, so 844x390 still works. */
 export const DIALOG_CLASSES =
-  'motion-fade fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 grid-cols-1 gap-4 overflow-y-auto rounded-lg border border-line bg-card p-6 text-ink shadow-float';
-
-const DialogOverlay = React.forwardRef<
-  React.ElementRef<typeof DialogPrimitive.Overlay>,
-  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Overlay>
->(({ className, ...props }, ref) => (
-  <DialogPrimitive.Overlay
-    ref={ref}
-    className={cn(
-      'motion-fade fixed inset-0 z-50 bg-scrim',
-      className,
-    )}
-    {...props}
-  />
-));
-DialogOverlay.displayName = DialogPrimitive.Overlay.displayName;
+  'fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 grid-cols-1 gap-4 overflow-y-auto rounded-lg border border-line bg-card p-6 text-ink shadow-float';
 
 /** Notifications sit above open dialogs and sheets; using one must not close what is below. */
 export function keepOpenForNotifications(event: CustomEvent<{ originalEvent: Event }>) {
@@ -64,34 +73,54 @@ export function useFocusReturn({ onOpenAutoFocus, onCloseAutoFocus }: FocusHandl
   };
 }
 
+/** What a dialog and a sheet have in common: the scrim, the moving panel and its close button. */
+export const DialogLayer = React.forwardRef<
+  React.ElementRef<typeof DialogPrimitive.Content>,
+  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & { scrim: Move; move: Move }
+>(({ scrim, move, className, children, ...props }, ref) => (
+  <WhileOpen>
+    <DialogPrimitive.Portal>
+      <DialogPrimitive.Overlay asChild>
+        <Surface move={scrim} className={SCRIM_CLASSES} />
+      </DialogPrimitive.Overlay>
+      <DialogPrimitive.Content
+        ref={ref}
+        asChild
+        onInteractOutside={keepOpenForNotifications}
+        {...props}
+      >
+        <Surface move={move} className={className}>
+          {children}
+          <DialogPrimitive.Close asChild>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              icon={X}
+              aria-label={t('common.close')}
+              className="absolute top-3 right-3"
+            />
+          </DialogPrimitive.Close>
+        </Surface>
+      </DialogPrimitive.Content>
+    </DialogPrimitive.Portal>
+  </WhileOpen>
+));
+DialogLayer.displayName = 'DialogLayer';
+
 export const DialogContent = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content>
 >(({ className, children, onOpenAutoFocus, onCloseAutoFocus, ...props }, ref) => (
-  <DialogPortal>
-    <DialogOverlay />
-    <DialogPrimitive.Content
-      ref={ref}
-      {...useFocusReturn({ onOpenAutoFocus, onCloseAutoFocus })}
-      onInteractOutside={keepOpenForNotifications}
-      className={cn(
-        DIALOG_CLASSES,
-        className,
-      )}
-      {...props}
-    >
-      {children}
-      <DialogPrimitive.Close asChild>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          icon={X}
-          aria-label={t('common.close')}
-          className="absolute top-3 right-3"
-        />
-      </DialogPrimitive.Close>
-    </DialogPrimitive.Content>
-  </DialogPortal>
+  <DialogLayer
+    ref={ref}
+    scrim="scrim"
+    move="dialog"
+    {...useFocusReturn({ onOpenAutoFocus, onCloseAutoFocus })}
+    className={cn(DIALOG_CLASSES, className)}
+    {...props}
+  >
+    {children}
+  </DialogLayer>
 ));
 DialogContent.displayName = DialogPrimitive.Content.displayName;
 

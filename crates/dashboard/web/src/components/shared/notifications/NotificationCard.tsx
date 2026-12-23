@@ -1,5 +1,7 @@
+import * as React from 'react';
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Surface } from '@/components/ui/motion';
 import { t } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import type { NotificationItem, NotifyTone } from './model';
@@ -11,23 +13,29 @@ const TONE_CLASSES: Record<NotifyTone, string> = {
   error: 'border-bad',
 };
 
-const BAR_CLASSES: Record<NotifyTone, string> = {
-  info: 'bg-control',
-  success: 'bg-ok',
-  warning: 'bg-warn',
-  error: 'bg-bad',
+const LIFETIME_MS: Record<NotifyTone, number> = {
+  info: 4000,
+  success: 4000,
+  warning: 7000,
+  error: 10000,
 };
 
-/**
- * Countdown per tone. The progress bar's CSS animation is the only timer: its
- * `animationend` dismisses the card, and hover/focus pause it (see `.notify-timer`).
- */
-const DURATION_CLASSES: Record<NotifyTone, string> = {
-  info: '[--notify-ms:4s]',
-  success: '[--notify-ms:4s]',
-  warning: '[--notify-ms:7s]',
-  error: '[--notify-ms:10s]',
-};
+/** Dismisses the card when its time is over. The time stops while `held`; a new revision restarts it. */
+function useExpiry({ id, tone, revision, persist }: NotificationItem, held: boolean, onDismiss: (id: string) => void) {
+  const leftRef = React.useRef(0);
+  React.useEffect(() => {
+    leftRef.current = LIFETIME_MS[tone];
+  }, [tone, revision]);
+  React.useEffect(() => {
+    if (persist || held) return undefined;
+    const since = performance.now();
+    const timer = setTimeout(() => onDismiss(id), leftRef.current);
+    return () => {
+      clearTimeout(timer);
+      leftRef.current -= performance.now() - since;
+    };
+  }, [id, tone, revision, persist, held, onDismiss]);
+}
 
 function ToneIcon({ tone }: { tone: NotifyTone }) {
   if (tone === 'success') return <CheckCircle2 className="h-4 w-4 shrink-0 text-ok" />;
@@ -44,18 +52,28 @@ export interface NotificationCardProps {
 
 export function NotificationCard({ item, visible = true, onDismiss }: NotificationCardProps) {
   const { tone } = item;
+  const [pointed, setPointed] = React.useState(false);
+  const [focused, setFocused] = React.useState(false);
+  const held = !visible || pointed || focused;
+  useExpiry(item, held, onDismiss);
   const runAction = () => {
     item.action?.onClick();
     if (!item.persist) onDismiss(item.id);
   };
 
   return (
-    <div
+    <Surface
+      move="notification"
       role={tone === 'error' ? 'alert' : 'status'}
       data-notify-id={item.id}
       data-notify-visible={visible ? 'true' : 'false'}
+      data-notify-timer={item.persist ? undefined : held ? 'paused' : 'running'}
+      onPointerEnter={() => setPointed(true)}
+      onPointerLeave={() => setPointed(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={(event) => setFocused(event.currentTarget.contains(event.relatedTarget))}
       className={cn(
-        'notify-card motion-fade pointer-events-auto relative shrink-0 overflow-hidden rounded-lg border bg-card text-ink shadow-float',
+        'pointer-events-auto relative shrink-0 overflow-hidden rounded-lg border bg-card text-ink shadow-float',
         TONE_CLASSES[tone],
       )}
     >
@@ -92,21 +110,6 @@ export function NotificationCard({ item, visible = true, onDismiss }: Notificati
           className="-my-1 -mr-2"
         />
       </div>
-      {!item.persist && (
-        <div
-          key={item.revision}
-          data-testid="notify-timer"
-          aria-hidden="true"
-          onAnimationEnd={() => {
-            if (visible) onDismiss(item.id);
-          }}
-          className={cn(
-            'notify-timer absolute inset-x-0 bottom-0 h-0.5 opacity-60',
-            BAR_CLASSES[tone],
-            DURATION_CLASSES[tone],
-          )}
-        />
-      )}
-    </div>
+    </Surface>
   );
 }

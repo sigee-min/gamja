@@ -1,8 +1,33 @@
 import * as React from 'react';
 import * as TabsPrimitive from '@radix-ui/react-tabs';
 import { cn } from '@/lib/utils';
+import { Marker, MarkerGroup } from './motion';
 
-export const Tabs = TabsPrimitive.Root;
+const CurrentTabContext = React.createContext<string | undefined>(undefined);
+
+export function Tabs({
+  value: given,
+  defaultValue,
+  onValueChange,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof TabsPrimitive.Root>) {
+  const [own, setOwn] = React.useState(defaultValue);
+  const value = given ?? own;
+  return (
+    <CurrentTabContext value={value}>
+      <MarkerGroup>
+        <TabsPrimitive.Root
+          value={value}
+          onValueChange={(next) => {
+            setOwn(next);
+            onValueChange?.(next);
+          }}
+          {...props}
+        />
+      </MarkerGroup>
+    </CurrentTabContext>
+  );
+}
 
 export const TabsList = React.forwardRef<
   React.ElementRef<typeof TabsPrimitive.List>,
@@ -22,16 +47,24 @@ TabsList.displayName = TabsPrimitive.List.displayName;
 export const TabsTrigger = React.forwardRef<
   React.ElementRef<typeof TabsPrimitive.Trigger>,
   React.ComponentPropsWithoutRef<typeof TabsPrimitive.Trigger>
->(({ className, ...props }, ref) => (
-  <TabsPrimitive.Trigger
-    ref={ref}
-    className={cn(
-      '-mb-px inline-flex h-9 items-center justify-center rounded-t-md border-b-2 border-transparent px-1 text-sm font-medium whitespace-nowrap transition hover:text-ink disabled:pointer-events-none disabled:opacity-50 data-[state=active]:border-accent data-[state=active]:text-ink phone:h-11',
-      className,
-    )}
-    {...props}
-  />
-));
+>(({ className, children, ...props }, ref) => {
+  const current = React.useContext(CurrentTabContext) === props.value;
+  return (
+    <TabsPrimitive.Trigger
+      ref={ref}
+      className={cn(
+        'relative -mb-px inline-flex h-9 items-center justify-center rounded-t-md border-b-2 border-transparent px-1 text-sm font-medium whitespace-nowrap transition hover:text-ink disabled:pointer-events-none disabled:opacity-50 data-[state=active]:text-ink phone:h-11',
+        className,
+      )}
+      {...props}
+    >
+      {children}
+      {current && (
+        <Marker className="absolute inset-x-0 -bottom-0.5 h-0.5 origin-left bg-accent" />
+      )}
+    </TabsPrimitive.Trigger>
+  );
+});
 TabsTrigger.displayName = TabsPrimitive.Trigger.displayName;
 
 export const TabsContent = React.forwardRef<

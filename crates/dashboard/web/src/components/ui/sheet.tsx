@@ -1,35 +1,16 @@
 import * as React from 'react';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
-import { X } from 'lucide-react';
-import { t } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
-import { Button } from './button';
-import { keepOpenForNotifications, useFocusReturn } from './dialog';
+import { Dialog, DialogLayer, useFocusReturn } from './dialog';
 
-export const Sheet = DialogPrimitive.Root;
-const SheetPortal = DialogPrimitive.Portal;
-
-const SheetOverlay = React.forwardRef<
-  React.ElementRef<typeof DialogPrimitive.Overlay>,
-  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Overlay>
->(({ className, ...props }, ref) => (
-  <DialogPrimitive.Overlay
-    ref={ref}
-    className={cn(
-      'motion-fade fixed inset-0 z-50 bg-scrim',
-      className,
-    )}
-    {...props}
-  />
-));
-SheetOverlay.displayName = DialogPrimitive.Overlay.displayName;
+export const Sheet = Dialog;
 
 export type SheetSide = 'right' | 'left';
 export type SheetSize = 'default' | 'master-detail';
 
 const SIDE_CLASSES: Record<SheetSide, string> = {
   right: 'inset-y-0 right-0 border-l',
-  left: 'inset-y-0 left-0 border-r [--slide-from:-100%]',
+  left: 'inset-y-0 left-0 border-r',
 };
 
 const SIZE_CLASSES: Record<SheetSize, string> = {
@@ -58,32 +39,21 @@ export const SheetContent = React.forwardRef<
   },
   ref,
 ) => (
-  <SheetPortal>
-    <SheetOverlay />
-    <DialogPrimitive.Content
-      ref={ref}
-      {...useFocusReturn({ onOpenAutoFocus, onCloseAutoFocus })}
-      onInteractOutside={keepOpenForNotifications}
-      className={cn(
-        'motion-sheet fixed z-50 flex flex-col border-line bg-card text-ink shadow-float',
-        SIDE_CLASSES[side],
-        SIZE_CLASSES[size],
-        className,
-      )}
-      {...props}
-    >
-      {children}
-      <DialogPrimitive.Close asChild>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          icon={X}
-          aria-label={t('common.close')}
-          className="absolute top-3 right-3"
-        />
-      </DialogPrimitive.Close>
-    </DialogPrimitive.Content>
-  </SheetPortal>
+  <DialogLayer
+    ref={ref}
+    scrim="sheetScrim"
+    move={side}
+    {...useFocusReturn({ onOpenAutoFocus, onCloseAutoFocus })}
+    className={cn(
+      'fixed z-50 flex flex-col border-line bg-card text-ink shadow-float',
+      SIDE_CLASSES[side],
+      SIZE_CLASSES[size],
+      className,
+    )}
+    {...props}
+  >
+    {children}
+  </DialogLayer>
 ));
 SheetContent.displayName = 'SheetContent';
 
