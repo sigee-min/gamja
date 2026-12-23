@@ -184,17 +184,20 @@ pub fn resolve_existing_compose_dir(
 
 /// The directory the operator asked for, validated: `--compose-dir`, else `GAMJA_COMPOSE_DIR`.
 fn preferred_compose_dir(explicit: Option<&Path>) -> Option<Result<PathBuf>> {
-    explicit
-        .map(validate_compose_dir)
-        .or_else(|| read_env_compose_dir().map(|dir| validate_compose_dir(&dir)))
-}
-
-fn read_env_compose_dir() -> Option<PathBuf> {
-    std::env::var("GAMJA_COMPOSE_DIR")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+    if let Some(dir) = explicit {
+        return Some(validate_compose_dir(dir));
+    }
+    let value = match std::env::var("GAMJA_COMPOSE_DIR") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Some(Err(Error::InvalidArgument(
+                "GAMJA_COMPOSE_DIR is not valid UTF-8".into(),
+            )));
+        }
+    };
+    let dir = value.trim();
+    (!dir.is_empty()).then(|| validate_compose_dir(Path::new(dir)))
 }
 
 fn collect_top_level_mapping_keys(yaml: &str, section_header: &str, out: &mut BTreeSet<String>) {
@@ -304,4 +307,58 @@ fn search_ancestors_for_compose(start: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Command};
+
+    #[test]
+    fn compose_dir_env_contract() {
+        if let Some(explicit) = std::env::var_os("COMPOSE_CASE_EXPLICIT") {
+            let explicit = (!explicit.is_empty()).then(|| Path::new(&explicit));
+            let new = discover_compose_dir(explicit);
+            let old = resolve_existing_compose_dir(explicit, Path::new("../saved"), Path::new("s"));
+            let show = |r: Result<PathBuf>| match r {
+                Ok(dir) => dir.file_name().unwrap().to_string_lossy().into_owned(),
+                Err(e) => e.to_string(),
+            };
+            return println!("\nCASE {};{}", show(new), show(old));
+        }
+        let root = tempfile::tempdir().unwrap();
+        for name in ["found", "saved"] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+            for file in ["compose.yaml", ".env.example"] {
+                std::fs::File::create(root.path().join(name).join(file)).unwrap();
+            }
+        }
+        let bad = "invalid argument: GAMJA_COMPOSE_DIR is not valid UTF-8";
+        let rows: [(Option<&[u8]>, &str, &str, &str); 7] = [
+            (None, "", "found", "saved"),
+            (Some(b"  "), "", "found", "saved"),
+            (Some(b" ../saved "), "", "saved", "saved"),
+            (Some(b"."), "", "found", "conflicts with `GAMJA"),
+            (Some(b"raw\xff"), "", bad, bad),
+            (Some(b"raw\xff"), "../saved", "saved", "saved"),
+            (Some(b"../saved"), ".", "found", "cannot switch to `"),
+        ];
+        for (env, explicit, new, old) in rows {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.args(["compose_dir_env_contract", "--nocapture"]);
+            child.current_dir(root.path().join("found"));
+            child.env("COMPOSE_CASE_EXPLICIT", explicit);
+            match env {
+                Some(value) => child.env("GAMJA_COMPOSE_DIR", OsStr::from_bytes(value)),
+                None => child.env_remove("GAMJA_COMPOSE_DIR"),
+            };
+            let out = String::from_utf8(child.output().unwrap().stdout).unwrap();
+            let got = out.lines().find_map(|line| line.strip_prefix("CASE "));
+            let (got_new, got_old) = got.and_then(|g| g.split_once(';')).expect(&out);
+            assert!(
+                got_new == new && got_old.contains(old),
+                "{env:?} {explicit}: {got:?}"
+            );
+        }
+    }
 }
