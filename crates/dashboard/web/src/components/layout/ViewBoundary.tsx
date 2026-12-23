@@ -86,7 +86,7 @@ export class ViewErrorBoundary extends React.Component<
                 <div className="text-sm font-semibold text-ink">
                   {needsReload ? t('view.load_failed') : t('view.render_failed')}
                 </div>
-                <div className="font-code text-sm text-ink3">
+                <div className="font-code text-sm wrap-anywhere text-ink3">
                   {this.state.error.message ||
                     (needsReload
                       ? t('view.load_failed_desc')
