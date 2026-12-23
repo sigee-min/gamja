@@ -27,22 +27,11 @@ impl CommandCategory {
     }
 }
 
-/// Invocation context passed to direct/local command handlers.
+/// Invocation context passed to command handlers.
 pub struct CliCall<'a> {
     pub args: &'a [OsString],
     pub global: &'a GlobalFlags,
     pub format: OutputFormat,
-}
-
-/// Direct execution binding for one top-level CLI command.
-#[derive(Clone, Copy)]
-pub enum CommandHandler {
-    /// Local or hybrid handler receiving raw args, global flags, and resolved output format.
-    Direct(fn(&CliCall<'_>) -> Result<ExitCode>),
-    /// Remote handler receiving parsed [`ConnectionFlags`], remaining args, and resolved output format.
-    Remote(fn(&ConnectionFlags, &[OsString], OutputFormat) -> Result<()>),
-    /// Grammar-driven lifecycle command family sharing metadata, help, completions, and dispatch.
-    Lifecycle(&'static crate::lifecycle_cmd::LifecycleFamily),
 }
 
 /// Single-source declaration for one top-level `gamja` command.
@@ -54,23 +43,24 @@ pub struct CliCommandSpec {
     pub usage_lines: &'static [&'static str],
     pub subcommands: &'static [&'static str],
     pub default_output: OutputFormat,
-    pub handler: CommandHandler,
+    pub handler: fn(&CliCall<'_>) -> Result<ExitCode>,
 }
 
 impl CliCommandSpec {
     pub fn invoke(&self, call: &CliCall<'_>) -> Result<ExitCode> {
-        let CommandHandler::Direct(f) = self.handler else {
-            let (conn, rest) =
-                ConnectionFlags::parse_with_context(call.args, call.global.context.as_deref())?;
-            match self.handler {
-                CommandHandler::Remote(f) => f(&conn, &rest, call.format)?,
-                CommandHandler::Lifecycle(fam) => fam.run(&conn, &rest, call.format)?,
-                CommandHandler::Direct(_) => {}
-            }
-            return Ok(ExitCode::SUCCESS);
-        };
-        f(call)
+        (self.handler)(call)
     }
+}
+
+/// Parses the connection settings for one remote or lifecycle command, then runs it.
+fn connected(
+    call: &CliCall<'_>,
+    run: impl FnOnce(&ConnectionFlags, &[OsString], OutputFormat) -> Result<()>,
+) -> Result<ExitCode> {
+    let (conn, rest) =
+        ConnectionFlags::parse_with_context(call.args, call.global.context.as_deref())?;
+    run(&conn, &rest, call.format)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Value completion shape for a global CLI flag.
@@ -154,7 +144,7 @@ macro_rules! cli_commands {
         pub const CLI_COMMANDS: &[CliCommandSpec] = &[$($out)*];
     };
     (@acc [$($out:tt)*] lifecycle $fam:expr, $($rest:tt)*) => {
-        cli_commands!(@acc [$($out)* CliCommandSpec { name: $fam.name, category: CommandCategory::OperabilityLifecycle, summary: $fam.summary, usage_lines: &[], subcommands: $fam.subcommands, default_output: OutputFormat::Table, handler: CommandHandler::Lifecycle(&$fam) },] $($rest)*);
+        cli_commands!(@acc [$($out)* CliCommandSpec { name: $fam.name, category: CommandCategory::OperabilityLifecycle, summary: $fam.summary, usage_lines: &[], subcommands: $fam.subcommands, default_output: OutputFormat::Table, handler: |call| connected(call, |conn, args, format| $fam.run(conn, args, format)) },] $($rest)*);
     };
     (@acc [$($out:tt)*] spec $spec:expr, $($rest:tt)*) => {
         cli_commands!(@acc [$($out)* $spec,] $($rest)*);
@@ -175,15 +165,15 @@ macro_rules! cli_commands {
             handler: cli_commands!(@handler $kind $handler),
         },] $($rest)*);
     };
-    (@handler direct $handler:expr) => { CommandHandler::Direct($handler) };
+    (@handler direct $handler:expr) => { $handler };
     (@handler local $handler:expr) => {
-        CommandHandler::Direct(|call| {
+        |call| {
             let f: fn(&CliCall<'_>) -> Result<()> = $handler;
             f(call)?;
             Ok(ExitCode::SUCCESS)
-        })
+        }
     };
-    (@handler remote $handler:expr) => { CommandHandler::Remote($handler) };
+    (@handler remote $handler:expr) => { |call| connected(call, $handler) };
     ($($tokens:tt)+) => {
         cli_commands!(@acc [] $($tokens)+);
     };

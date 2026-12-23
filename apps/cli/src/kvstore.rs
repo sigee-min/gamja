@@ -3,7 +3,7 @@
 
 use crate::{
     ArgCursor,
-    command_spec::{CliCommandSpec, CommandCategory, CommandHandler},
+    command_spec::{CliCommandSpec, CommandCategory},
     http_client::{HttpResponse, http_post_json, http_request},
     output::{OutputFormat, print_value},
     text,
@@ -30,10 +30,10 @@ pub(crate) const SPEC: CliCommandSpec = CliCommandSpec {
     ],
     subcommands: &["create", "list", "get", "delete"],
     default_output: OutputFormat::Json,
-    handler: CommandHandler::Direct(|c| {
+    handler: |c| {
         run(c.args, c.format)?;
         Ok(ExitCode::SUCCESS)
-    }),
+    },
 };
 
 enum Op<'a> {
