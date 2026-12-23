@@ -359,6 +359,43 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
     ]);
   });
 
+  const HOLE = [[[10, 0], [30, 40]], [[15, 45]]];
+  const FULL = [[[1, 2, 3, 4, 5]], []];
+  const EDGES = [[[0, 5]], [[0, 15], [30, 60]]];
+  const NONE = [[], [[0, 60]]];
+  it.each([
+    ['missing', 'node', [10, 0, null, 30, 40], [10, 0, null, 30, 40], [HOLE, HOLE]],
+    ['one-direction', 'node', [10, 0, null, 30, 40], [1, 2, 3, 4, 5], [HOLE, FULL]],
+    ['leading and trailing', 'node', [null, 0, 5, null, null], [null, 0, 5, null, null], [EDGES, EDGES]],
+    ['all but one', null, [null, 0, null, null, null], [null, 0, null, null, null], [NONE, NONE]],
+  ])('keeps the node sample times with %s readings unavailable', (_, scope, read, write, expected) => {
+    const base = makeNodeSnapshot();
+    const history = read.map((read_iops, i) => ({
+      ...base.history[0]!,
+      at_ms: i * 15_000,
+      read_iops,
+      write_iops: write[i]!,
+    }));
+    const cluster = FULL_TELEMETRY.read_write_series!['1h'];
+    const metrics = computeOverviewMetrics(
+      EMPTY_CLUSTER_SNAPSHOT,
+      { ...FULL_TELEMETRY, read_write_series: { '15m': [], '1h': cluster, '6h': [] } },
+      { ...base, history, history_hour: history, history_six_hours: history },
+    );
+
+    expect(metrics.history['1h'].points).toBe(cluster);
+    for (const range of ['15m', '6h'] as const) {
+      expect(metrics.history[range].scope).toBe(scope);
+      const split = (['read_iops', 'write_iops'] as const).map((key) => {
+        const samples = metrics.history[range].points.map((p) => ({ at: p.ts_ms, value: p[key] }));
+        const { runs, gaps } = splitAtGaps(samples, { start: 0, end: 60_000 });
+        const seconds = gaps.map((g) => [g.start / 1000, g.end / 1000]);
+        return [runs.map((run) => run.map(({ value }) => value)), seconds];
+      });
+      expect(split).toEqual(expected);
+    }
+  });
+
   it.each([0, 1, 2, 18])(
     'preserves every finite latency sample and its gaps with %i measured points',
     (measured) => {
