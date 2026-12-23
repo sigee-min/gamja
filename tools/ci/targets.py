@@ -28,6 +28,11 @@ FIXTURES = {
     ("function", "support"): {"test:integration"},
 }
 CONTRACTS = {"contracts": {"test:architecture", "test:decision_evidence"}}
+# Targets whose sources compile to no cases without a non-default feature.
+TARGET_FEATURES = {
+    ("auth", "test:scim"): "auth/scim-admin",
+    ("contracts", "test:console_admin_openapi"): "contracts/control",
+}
 
 
 def consumer_targets(pkg):
@@ -133,8 +138,9 @@ def cargo_flags(scope, *, lint=False):
     if lint:
         for owner in scope["fixture_features"]:
             flags.extend(["--features", f"{owner}/test-support"])
-    if "auth" in packages and "test:scim" in scope["targets"]["auth"]:
-        flags.extend(["--features", "auth/scim-admin"])
+    for (pkg, key), feature in TARGET_FEATURES.items():
+        if pkg in packages and key in scope["targets"][pkg]:
+            flags.extend(["--features", feature])
     return flags
 
 

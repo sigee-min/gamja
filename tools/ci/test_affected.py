@@ -452,6 +452,10 @@ class RealWorkspaceScopeTest(unittest.TestCase):
             self.assertEqual(scope["targets"]["contracts"], ["test:console_admin_openapi"], paths)
             self.assertEqual(sorted(scope["targets"]), ["contracts", *extra], paths)
             self.assertEqual((scope["consumers"], scope["fallback"]), (["gateway-e2e"] if extra else [], ""), paths)
+            for lint in (False, True):
+                self.assertIn("contracts/control", targets.cargo_flags(scope, lint=lint), paths)
+        scope = affected.ci_scope(["crates/contracts/tests/decision_evidence.rs"], self.metadata)
+        self.assertNotIn("contracts/control", targets.cargo_flags(scope))
 
     def test_test_support_gates(self):
         for path in ("crates/volume/src/test_support.rs", "crates/volume/src/test_support/store_image.rs",
