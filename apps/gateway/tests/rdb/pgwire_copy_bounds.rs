@@ -488,3 +488,55 @@ async fn failed_tx_gate_uses_first_sql_token() {
     write_frontend_frame(&mut c, b'X', &[]).await;
     h.await.unwrap();
 }
+
+#[tokio::test]
+async fn refused_binary_bind_neither_installs_nor_replaces_a_portal() {
+    let b = Arc::new(CopySyntaxStub(StubRdbPort::new("pw"), Default::default()));
+    let m = Arc::new(BodyByteBudget::new(DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES));
+    let ctx = make_ctx(b, MIN_PG_FRAME_BYTES, Duration::from_secs(5), m);
+    let (mut c, h) = start_authenticated_session(ctx).await;
+    // The unnamed portal holds `f`, so its Execute fails 42601 unless a Bind replaced it.
+    write_frontend_frame(&mut c, b'P', b"f\0FAIL\0\0\0").await;
+    let held = &b"\0f\0\0\0\0\0\0\0"[..];
+    let unnamed = &b"\0\0\0\x01\0\x01\0\x01\0\0\0\x04abcd\0\0"[..];
+    let named = &b"n\0\0\0\x01\0\x01\0\x01\0\0\0\x04abcd\0\0"[..];
+    let as_text = &b"n\0\0\0\0\0\x01\0\0\0\x04abcd\0\0"[..];
+    let (run, run_n) = (&b"\0\0\0\0\0"[..], &b"n\0\0\0\0\0"[..]);
+    write_frontend_frame(&mut c, b'S', &[]).await;
+    drain_until(&mut c, b'Z').await;
+    // date, time, interval, varchar[]
+    for oid in [1082u32, 1083, 1186, 1015] {
+        let parse = [&b"\0SELECT $1\0\0\x01"[..], &oid.to_be_bytes()].concat();
+        for (frames, tags, sqlstate) in [
+            (&[(b'P', &parse[..]), (b'B', held)][..], "12Z", None),
+            (&[(b'B', unnamed), (b'E', run)], "EZ", Some("0A000")),
+            (&[(b'E', run)], "EZ", Some("42601")),
+            (&[(b'B', named)], "EZ", Some("0A000")),
+            (&[(b'E', run_n)], "EZ", Some("42704")),
+            (
+                &[(b'B', as_text), (b'E', run_n), (b'C', b"Pn\0")],
+                "2C3Z",
+                None,
+            ),
+        ] {
+            for &(tag, body) in frames {
+                write_frontend_frame(&mut c, tag, body).await;
+            }
+            write_frontend_frame(&mut c, b'S', &[]).await;
+            let (mut got, mut error) = (String::new(), Vec::new());
+            while !got.ends_with('Z') {
+                let (tag, body) = read_backend_frame(&mut c).await;
+                got.push(char::from(tag));
+                if tag == b'E' {
+                    error = body;
+                }
+            }
+            let code = extract_sqlstate(&error);
+            assert_eq!((got.as_str(), code.as_deref()), (tags, sqlstate), "{oid}");
+            let names_type = String::from_utf8_lossy(&error).contains(&format!("type OID {oid} "));
+            assert_eq!(names_type, sqlstate == Some("0A000"), "{oid}");
+        }
+    }
+    write_frontend_frame(&mut c, b'X', &[]).await;
+    h.await.unwrap();
+}

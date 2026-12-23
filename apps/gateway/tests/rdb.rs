@@ -68,3 +68,24 @@ fn pgwire_bytea_param_matches_sql_grammar() {
     let arr = dec(Some(&[]), 1001, 1).err().map(|e| e.sqlstate());
     assert_eq!((nulls, arr), ((Some(Null), Some(Null)), Some("0A000")));
 }
+
+#[test]
+fn pgwire_binary_param_needs_a_codec_for_its_declared_type() {
+    use contracts::rdb::RdbValue::{Null, Text};
+    use gamja_gateway::rdb::pgwire::types::decode_pg_param as dec;
+    let text = Ok(Text("abcd".into()));
+    for oid in [25, 1043, 1042, 19, 114, 705, 0] {
+        assert_eq!(dec(Some(b"abcd"), oid, 1).ok(), text.clone().ok(), "{oid}");
+        let err = dec(Some(b"\xff"), oid, 1).map_err(|e| e.sqlstate());
+        assert_eq!(err, Err("22P02"), "{oid}");
+    }
+    for (raw, format, want) in [
+        (Some(&b"abcd"[..]), 1, Err("0A000")),
+        (Some(b"\xff"), 1, Err("0A000")),
+        (Some(b"abcd"), 0, text),
+        (None, 1, Ok(Null)),
+    ] {
+        let got = dec(raw, 1082, format).map_err(|e| e.sqlstate());
+        assert_eq!(got, want, "{raw:?} {format}");
+    }
+}
