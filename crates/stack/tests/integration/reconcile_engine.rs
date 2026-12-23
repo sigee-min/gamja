@@ -1302,6 +1302,14 @@ async fn prune_orphans_retain_nodes_deletes_reverse_order_and_absent_data_kinds(
             .action,
         ChangeAction::Orphan
     );
+    // Desired and removed changes merge in address order.
+    assert_eq!(
+        p2.changes
+            .iter()
+            .map(|c| c.addr.logical.as_str())
+            .collect::<Vec<_>>(),
+        ["drop-root", "keep", "drop-mid", "stay", "drop-leaf"]
+    );
     f.apply_pinned(&g2).await;
     assert!(f.cluster.live_resources().contains_key(&keep_id));
     assert_eq!(
