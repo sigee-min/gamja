@@ -1,8 +1,12 @@
 //! Operator control-plane command requests and reports routed to `gamja-agent`.
 
 use super::NodeState;
-use crate::replication::{
-    AuthorityTerm, MAX_REPLICAS_PER_GROUP, ReplicaGroupId, ReplicaId, valid_domain_id,
+use crate::{
+    ops::admin::ExactU64,
+    replication::{
+        AuthorityTerm, AutoSealStats, MAX_REPLICAS_PER_GROUP, ReplicaGroupId, ReplicaId,
+        valid_domain_id,
+    },
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -212,13 +216,58 @@ pub struct SealSegmentRequest {
 }
 
 /// Outcome of a `seal_segment` RPC.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SealSegmentReport {
+    #[serde(with = "exact_u64")]
     pub segments_sealed: u64,
+    #[serde(with = "exact_u64")]
     pub bytes_sealed: u64,
-    #[serde(default)]
-    pub detail: String,
+    #[serde(with = "exact_u64")]
+    pub compacted_slabs: u64,
+    #[serde(with = "exact_u64")]
+    pub reclaimed_bytes: u64,
+    /// Present only after a dry run, which seals and compacts nothing.
+    pub inventory: Option<SealInventory>,
+}
+
+/// What a dry run finds. The totals cover every seal since the agent started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SealInventory {
+    #[serde(with = "exact_u64")]
+    pub indexed_slabs: u64,
+    #[serde(with = "exact_u64")]
+    pub sealed_slabs_total: u64,
+    #[serde(with = "exact_u64")]
+    pub sealed_bytes_total: u64,
+}
+
+impl SealSegmentReport {
+    pub fn dry_run(indexed_slabs: u64, stats: AutoSealStats) -> Self {
+        Self {
+            inventory: Some(SealInventory {
+                indexed_slabs,
+                sealed_slabs_total: stats.sealed_segments_total,
+                sealed_bytes_total: stats.sealed_bytes_total,
+            }),
+            ..Self::default()
+        }
+    }
+}
+
+/// Reads back the decimal digits that [`ExactU64`] writes.
+mod exact_u64 {
+    use super::ExactU64;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(value: &u64, s: S) -> Result<S::Ok, S::Error> {
+        ExactU64(*value).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        String::deserialize(d)?.parse().map_err(D::Error::custom)
+    }
 }
 
 /// Bounded capacity and logical deduplication/compression analysis payload.

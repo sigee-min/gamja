@@ -178,10 +178,19 @@ impl AgentAdmin for MockAdmin {
         })
     }
     fn seal_segment(&self, r: SealSegmentRequest) -> Result<SealSegmentReport> {
-        Ok(SealSegmentReport {
-            segments_sealed: 1,
-            bytes_sealed: 64 * 1024,
-            detail: serde_json::to_string(&r).unwrap(),
+        let totals = AutoSealStats {
+            sealed_segments_total: 3,
+            sealed_bytes_total: u64::MAX,
+            ..Default::default()
+        };
+        Ok(if r.dry_run {
+            SealSegmentReport::dry_run(9_007_199_254_740_993, totals)
+        } else {
+            SealSegmentReport {
+                segments_sealed: 1,
+                bytes_sealed: u64::MAX,
+                ..Default::default()
+            }
         })
     }
     fn analyze_capacity(&self) -> Result<CapacityAnalysisDto> {
@@ -1024,9 +1033,19 @@ fn call_for_node_pins_session_and_fails_closed() -> Result<()> {
 fn seal_rpc_carries_only_dry_run_and_never_ignores_a_selector() -> Result<()> {
     let fx = LoopbackServerFixture::start()?;
     let cli = AgentClient::with_config(ClientConfig::new(fx.server.address(), BEARER))?;
-    for dry_run in [true, false] {
-        let got = cli.seal_segment(SealSegmentRequest { dry_run })?.detail;
-        assert_eq!(got, format!(r#"{{"dry_run":{dry_run}}}"#));
+    // Counts travel as digits, so that a browser does not round them in the same report.
+    for (dry_run, wire) in [
+        (
+            true,
+            r#"{"segments_sealed":"0","bytes_sealed":"0","compacted_slabs":"0","reclaimed_bytes":"0","inventory":{"indexed_slabs":"9007199254740993","sealed_slabs_total":"3","sealed_bytes_total":"18446744073709551615"}}"#,
+        ),
+        (
+            false,
+            r#"{"segments_sealed":"1","bytes_sealed":"18446744073709551615","compacted_slabs":"0","reclaimed_bytes":"0","inventory":null}"#,
+        ),
+    ] {
+        let got = cli.seal_segment(SealSegmentRequest { dry_run })?;
+        assert_eq!(serde_json::to_string(&got).unwrap(), wire);
     }
     for old in [r#"{"segment":null}"#, r#"{"scheme":null}"#] {
         assert!(serde_json::from_str::<SealSegmentRequest>(old).is_err());
