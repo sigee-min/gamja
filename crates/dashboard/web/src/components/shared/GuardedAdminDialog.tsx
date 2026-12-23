@@ -98,7 +98,8 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
     return () => clearInterval(timer);
   }, [open, kind, serverPreview, localAction, localTarget, localExpectedText, localTimeoutMs, resetAction]);
 
-  const actionLabel = isServer ? props.preview.action : props.action;
+  const actionId = isServer ? props.preview.action : props.action;
+  const actionLabel = t(`op.action.${actionId}`, actionId);
   const targetLabel = isServer ? props.preview.target : props.target;
   const impactText = isServer ? props.preview.impact : props.impact;
   const expected = isServer ? props.preview.expected_confirmation : props.expectedText;
@@ -145,8 +146,8 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>{t(`op.action.${actionLabel}`, actionLabel)}</AlertDialogTitle>
-          <AlertDialogDescription>{impactText}</AlertDialogDescription>
+          <AlertDialogTitle>{actionLabel}</AlertDialogTitle>
+          <AlertDialogDescription className="wrap-anywhere">{impactText}</AlertDialogDescription>
         </AlertDialogHeader>
 
         <div className="space-y-3">
@@ -156,12 +157,12 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
           <div className="rounded-lg border border-line px-3 py-1 text-sm">
             <div className="flex items-center justify-between gap-4 border-b border-line py-2">
               <span className="text-ink3">{t('op.target')}</span>
-              <span className="min-w-0 text-right font-code font-semibold break-all text-ink">{targetLabel}</span>
+              <span className="text-right font-code font-semibold wrap-anywhere text-ink">{targetLabel}</span>
             </div>
             {props.kind === 'server_confirmation' && (
               <div className="flex items-center justify-between gap-4 border-b border-line py-2">
                 <span className="text-ink3">{t('op.digest')}</span>
-                <span className="font-code text-ink">{props.preview.confirmation_digest.slice(0, 16)}...</span>
+                <span className="text-right font-code wrap-anywhere text-ink">{props.preview.confirmation_digest}</span>
               </div>
             )}
             <div className="flex items-center justify-between py-2">
@@ -171,7 +172,7 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
           </div>
           <div className="space-y-2">
             <label htmlFor="guarded-admin-confirm-input" className="block text-sm font-medium text-ink">
-              {t('op.type_target')}: <code className="font-code break-all">{expected}</code>
+              {t('op.type_target')}: <code className="font-code wrap-anywhere">{expected}</code>
             </label>
             <Input id="guarded-admin-confirm-input" value={confirmText} onChange={(e) => setConfirmText(e.target.value)} placeholder={expected} autoComplete="off" spellCheck={false} disabled={busy} />
           </div>
@@ -183,7 +184,7 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
         </div>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={busy}>{t('op.cancel')}</AlertDialogCancel>
-          <AlertDialogAction variant="danger" disabled={!canSubmit} loading={busy} onClick={handleConfirm}>{t('op.execute')}</AlertDialogAction>
+          <AlertDialogAction variant="danger" disabled={!canSubmit} loading={busy} onClick={handleConfirm}>{actionLabel}</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

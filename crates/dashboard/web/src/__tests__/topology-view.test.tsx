@@ -351,12 +351,12 @@ describe('Confirmation of a guarded action', () => {
   ])('%s runs on the chosen node only, whatever a refresh brings', async (name, op) => {
     const { server, show, start } = await openConsole();
     await start(name);
-    button('Cancel').click();
+    await start('Cancel');
     await start(name);
     expect(server.sent).toEqual([{ op }, { op }]);
     await show('A', ['c', 'a']);
     fireEvent.change(screen.getByPlaceholderText('b'), { target: { value: 'b' } });
-    await start('Execute');
+    await act(async () => screen.getByRole('button', { name }).click());
     expect(server.sent.slice(2)).toEqual([{ op, confirmation_token: 't', confirm_target: 'b' }]);
     expect(enabled()).toEqual([]);
   });

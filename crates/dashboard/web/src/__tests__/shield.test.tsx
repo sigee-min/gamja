@@ -186,7 +186,7 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
     // Guarded WORM Restore requires typing exact lock_id
     await user.click(screen.getByRole('button', { name: 'Restore' }));
     const restoreDialog = await screen.findByRole('alertdialog');
-    const restoreBtn = within(restoreDialog).getByRole('button', { name: 'Execute' });
+    const restoreBtn = within(restoreDialog).getByRole('button', { name: 'Restore locked snapshot' });
     expect(restoreBtn).toBeDisabled();
     await user.type(within(restoreDialog).getByLabelText(/Type target ID/i), 'worm-lock-42');
     expect(restoreBtn).toBeEnabled();
@@ -202,7 +202,7 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
     // Guarded Quarantine Release requires typing exact principal_id
     await user.click(screen.getByRole('button', { name: 'Release' }));
     const releaseDialog = await screen.findByRole('alertdialog');
-    const releaseBtn = within(releaseDialog).getByRole('button', { name: 'Execute' });
+    const releaseBtn = within(releaseDialog).getByRole('button', { name: 'Release blocked account' });
     expect(releaseBtn).toBeDisabled();
     await user.type(within(releaseDialog).getByLabelText(/Type target ID/i), 'user:mallory');
     expect(releaseBtn).toBeEnabled();

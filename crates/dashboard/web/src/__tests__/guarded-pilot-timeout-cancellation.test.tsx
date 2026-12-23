@@ -709,7 +709,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
       target: { value: ADMIN_PREVIEW.expected_confirmation },
     });
 
-    const executeBtn = within(dialog).getByRole('button', { name: 'Execute' });
+    const executeBtn = within(dialog).getByRole('button', { name: 'Cordon node' });
     fireEvent.click(executeBtn);
 
     const dialogAlert = await within(dialog).findByRole('alert');
@@ -769,7 +769,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     fireEvent.change(within(dialog).getByPlaceholderText('node-1'), {
       target: { value: 'node-1' },
     });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Execute' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cordon node' }));
 
     await waitFor(() => expect(capturedSignal).toBeInstanceOf(AbortSignal));
     expect(capturedSignal?.aborted).toBe(false);
@@ -872,7 +872,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     fireEvent.change(within(releaseDialog).getByPlaceholderText('user:mallory'), {
       target: { value: 'user:mallory' },
     });
-    fireEvent.click(within(releaseDialog).getByRole('button', { name: 'Execute' }));
+    fireEvent.click(within(releaseDialog).getByRole('button', { name: 'Release blocked account' }));
     expect(signal?.aborted).toBe(false);
     fireEvent.keyDown(releaseDialog, { key: 'Escape' });
     await waitFor(() => expect(signal?.aborted).toBe(true));
@@ -919,7 +919,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     fireEvent.change(within(firstDialog).getByPlaceholderText('user:mallory'), {
       target: { value: 'user:mallory' },
     });
-    fireEvent.click(within(firstDialog).getByRole('button', { name: 'Execute' }));
+    fireEvent.click(within(firstDialog).getByRole('button', { name: 'Release blocked account' }));
     await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
     expect(api.getShieldStatus).toHaveBeenCalledTimes(2);
     expect(api.unquarantineShieldPrincipal).toHaveBeenCalledTimes(1);
@@ -935,7 +935,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     fireEvent.change(within(unrelated).getByPlaceholderText('worm-lock-42'), {
       target: { value: 'worm-lock-42' },
     });
-    expect(within(unrelated).getByRole('button', { name: 'Execute' })).toBeEnabled();
+    expect(within(unrelated).getByRole('button', { name: 'Restore locked snapshot' })).toBeEnabled();
     fireEvent.click(within(unrelated).getByRole('button', { name: 'Cancel' }));
 
     expect(principalsDraft).toBeDisabled();
@@ -946,7 +946,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     fireEvent.change(within(staleSelection).getByPlaceholderText('user:mallory'), {
       target: { value: 'user:mallory' },
     });
-    const execute = within(staleSelection).getByRole('button', { name: 'Execute' });
+    const execute = within(staleSelection).getByRole('button', { name: 'Release blocked account' });
     expect(execute).toBeDisabled();
     expect(within(staleSelection).getByRole('alert')).toHaveTextContent(/action was accepted/i);
     fireEvent.click(execute);
@@ -986,7 +986,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     fireEvent.change(within(firstDialog).getByPlaceholderText('worm-lock-42'), {
       target: { value: 'worm-lock-42' },
     });
-    fireEvent.click(within(firstDialog).getByRole('button', { name: 'Execute' }));
+    fireEvent.click(within(firstDialog).getByRole('button', { name: 'Restore locked snapshot' }));
     expect(await within(firstDialog).findByRole('alert')).toHaveTextContent(/timed out/i);
     expect(api.getShieldStatus).toHaveBeenCalledTimes(2);
     fireEvent.click(within(firstDialog).getByRole('button', { name: 'Cancel' }));
@@ -1002,7 +1002,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     fireEvent.change(within(otherDialog).getByPlaceholderText('user:mallory'), {
       target: { value: 'user:mallory' },
     });
-    expect(within(otherDialog).getByRole('button', { name: 'Execute' })).toBeEnabled();
+    expect(within(otherDialog).getByRole('button', { name: 'Release blocked account' })).toBeEnabled();
     fireEvent.click(within(otherDialog).getByRole('button', { name: 'Cancel' }));
 
     fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
@@ -1010,7 +1010,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     fireEvent.change(within(reopened).getByPlaceholderText('worm-lock-42'), {
       target: { value: 'worm-lock-42' },
     });
-    const execute = within(reopened).getByRole('button', { name: 'Execute' });
+    const execute = within(reopened).getByRole('button', { name: 'Restore locked snapshot' });
     expect(execute).toBeDisabled();
     expect(within(reopened).getByRole('alert')).toHaveTextContent(/timed out/i);
     await act(async () => {
@@ -1030,14 +1030,14 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     fireEvent.change(within(staleSelection).getByPlaceholderText('worm-lock-42'), {
       target: { value: 'worm-lock-42' },
     });
-    expect(within(staleSelection).getByRole('button', { name: 'Execute' })).toBeDisabled();
+    expect(within(staleSelection).getByRole('button', { name: 'Restore locked snapshot' })).toBeDisabled();
 
     // A successful read may still show the original target. A new acknowledgement
     // must be explicit and start from this fresh status, never replay automatically.
     await act(async () => {
       retryRead.resolve(SHIELD_STATUS);
     });
-    expect(within(staleSelection).getByRole('button', { name: 'Execute' })).toBeDisabled();
+    expect(within(staleSelection).getByRole('button', { name: 'Restore locked snapshot' })).toBeDisabled();
     fireEvent.click(within(staleSelection).getByRole('button', { name: 'Cancel' }));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.queryByText(/Ransomware protection could not be refreshed/i)).not.toBeInTheDocument();
@@ -1046,7 +1046,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     fireEvent.change(within(verified).getByPlaceholderText('worm-lock-42'), {
       target: { value: 'worm-lock-42' },
     });
-    expect(within(verified).getByRole('button', { name: 'Execute' })).toBeEnabled();
+    expect(within(verified).getByRole('button', { name: 'Restore locked snapshot' })).toBeEnabled();
     expect(api.restoreShieldWorm).toHaveBeenCalledTimes(1);
   });
 
@@ -1070,7 +1070,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     fireEvent.change(within(restoreDialog).getByPlaceholderText('worm-lock-42'), {
       target: { value: 'worm-lock-42' },
     });
-    const executeBtn = within(restoreDialog).getByRole('button', { name: 'Execute' });
+    const executeBtn = within(restoreDialog).getByRole('button', { name: 'Restore locked snapshot' });
     fireEvent.click(executeBtn);
 
     const alert = await within(restoreDialog).findByRole('alert');
@@ -1097,7 +1097,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     fireEvent.change(within(releaseDialog).getByPlaceholderText('user:mallory'), {
       target: { value: 'user:mallory' },
     });
-    fireEvent.click(within(releaseDialog).getByRole('button', { name: 'Execute' }));
+    fireEvent.click(within(releaseDialog).getByRole('button', { name: 'Release blocked account' }));
 
     await waitFor(() => expect(releaseSignal).toBeInstanceOf(AbortSignal));
     expect(releaseSignal?.aborted).toBe(false);
