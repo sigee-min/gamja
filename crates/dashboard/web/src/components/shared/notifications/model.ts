@@ -36,11 +36,17 @@ export interface NotificationItem extends Notice {
   clock: { left: number };
 }
 
-/** The time a passing message is seen. Errors and warnings have none: they stay until dismissed. */
-export const LIFETIME_MS = 4000;
 export const MAX_VISIBLE_NOTIFICATIONS = 4;
 
 export const stays = ({ tone }: Pick<Notice, 'tone'>) => tone === 'error' || tone === 'warning';
+
+/** A new message and the time it is seen, longer if it has a link. Errors and warnings stay until dismissed. */
+export const newItem = (notice: Notice, id: number): NotificationItem => ({
+  ...notice,
+  id,
+  count: 1,
+  clock: { left: notice.link ? 10_000 : 4000 },
+});
 
 /** Title, target, audit entry and so on, one below the other, as "Copy all" gives them. */
 export function noticeText(notice: Notice): string {
@@ -67,5 +73,5 @@ export function pushNotification(
   const text = noticeText(notice);
   const same = notice.key && items.find((item) => item.key === notice.key && noticeText(item) === text);
   if (same) return items.map((item) => (item === same ? { ...item, count: item.count + 1 } : item));
-  return repeat ? items : [...items, { ...notice, id, count: 1, clock: { left: LIFETIME_MS } }];
+  return repeat ? items : [...items, newItem(notice, id)];
 }

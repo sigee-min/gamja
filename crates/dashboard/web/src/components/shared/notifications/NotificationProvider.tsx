@@ -7,8 +7,8 @@ import { t } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { NotificationContext, type Notifications } from './context';
 import {
-  LIFETIME_MS,
   MAX_VISIBLE_NOTIFICATIONS,
+  newItem,
   type Notice,
   type NotificationItem,
   pushNotification,
@@ -125,7 +125,9 @@ function StackLine({
       <ToneIcon tone={copied ? 'success' : newest.tone} />
       <span className="min-w-0 flex-1 truncate font-medium">{copied ? t('notify.copied') : newest.title}</span>
       {(copied || worst !== newest.tone) && <ToneIcon tone={worst} />}
-      <span className="-ml-1 shrink-0 text-xs text-ink3 tabular-nums">{t('notify.count', { n: items.length })}</span>
+      <span className="-ml-1 shrink-0 text-xs text-ink3 tabular-nums">
+        {t(items.length === 1 ? 'notify.count_one' : 'notify.count_many', { n: items.length })}
+      </span>
     </button>
   );
 }
@@ -168,8 +170,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         told.add(error);
         push(loadFailedNotice(error, subject), repeat);
       },
-      copied: () =>
-        setCopy({ id: ++lastId, tone: 'info', title: t('notify.copied'), count: 1, clock: { left: LIFETIME_MS } }),
+      copied: () => setCopy(newItem({ tone: 'info', title: t('notify.copied') }, ++lastId)),
     };
   }, []);
 

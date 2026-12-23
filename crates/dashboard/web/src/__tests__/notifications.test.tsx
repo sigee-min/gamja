@@ -89,9 +89,13 @@ describe('one operation, one card', () => {
 describe('the stack', () => {
   beforeEach(() => void vi.useFakeTimers());
 
-  it('lets success and info go after their time, not while pointed at, focused or unseen', () => {
+  it.each([
+    ['a plain success', undefined, 4000],
+    ['a success with a link', { label: 'Open', href: '#/branches' }, 10_000],
+  ])('lets %s go after its time, not while pointed at, focused or unseen', (_, link, time) => {
     mount();
-    tell('success', 'Saved');
+    for (const tone of ['error', 'warning'] as const) act(() => api.notify({ tone, title: tone, link }));
+    act(() => api.notify({ tone: 'success', title: 'Saved', link }));
     const saved = card('Saved');
     const dismiss = within(saved).getByRole('button');
     const see = (hidden: boolean) => () => {
@@ -110,10 +114,10 @@ describe('the stack', () => {
       pass(60_000);
       release();
     }
-    pass(999);
-    expect(cards()).toEqual(['Saved']);
+    pass(time - 3001);
+    expect(cards()).toEqual(['error', 'warning', 'Saved']);
     pass(1);
-    expect(cards()).toEqual([]);
+    expect(cards()).toEqual(['error', 'warning']);
   });
 
   it('keeps every error until its own ×, four at a time and the rest in the list', () => {
@@ -137,8 +141,10 @@ describe('the stack', () => {
   });
 
   it('says each message once: urgent as alert, the rest as status', () => {
+    vi.stubGlobal('innerWidth', 390);
     mount();
     tell('error', 'Lost');
+    expect(screen.getByRole('button')).toHaveTextContent(/^Lost1 message$/);
     tell('success', 'Saved');
     pass(100);
     expect(screen.getByRole('alert')).toHaveTextContent(/^Lost$/);
