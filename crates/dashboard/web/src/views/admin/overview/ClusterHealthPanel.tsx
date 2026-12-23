@@ -46,6 +46,7 @@ export function ClusterHealthPanel({
   React.useEffect(() => {
     if (expanded) listRef.current?.children[MAX_VISIBLE]?.querySelector('button')?.focus();
   }, [expanded]);
+  const plannedId = React.useId();
   const urgent = issues.filter((issue) => issue.severity !== 'info');
   const planned = issues.filter((issue) => issue.severity === 'info');
   const rows = bySubject(urgent);
@@ -125,24 +126,28 @@ export function ClusterHealthPanel({
       {planned.length > 0 && (
         <CardContent
           className={cn(
-            'flex flex-wrap items-center gap-x-6 gap-y-1 py-2',
+            'grid gap-x-4 py-3 sm:grid-cols-[6rem_1fr]',
             // Right below the header, its line is the separator.
             (rows.length > 0 || counts.nodesTotal === 0) && 'border-t border-line',
           )}
         >
-          <span className="text-ink3">{t('opsView.health.planned')}</span>
-          {planned.map((issue) => (
-            <span key={issue.id} className="inline-flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => open(issue)}
-                className="min-h-7 font-code hover:underline phone:min-h-11"
-              >
-                {issue.subject}
-              </button>
-              <span className="text-ink2">{issue.title}</span>
-            </span>
-          ))}
+          <p id={plannedId} className="text-ink3">{t('opsView.health.planned')}</p>
+          <ul aria-labelledby={plannedId} className="min-w-0 space-y-2">
+            {planned.map((issue) => (
+              <li key={issue.id}>
+                <button
+                  type="button"
+                  onClick={() => open(issue)}
+                  className="min-h-6 text-left font-code wrap-anywhere hover:underline phone:pt-6"
+                >
+                  {issue.subject}
+                </button>
+                <p className="max-w-prose text-ink2">
+                  <span className="font-medium text-ink">{issue.title}.</span> {issue.detail}
+                </p>
+              </li>
+            ))}
+          </ul>
         </CardContent>
       )}
     </Card>
