@@ -278,27 +278,227 @@ components:
       additionalProperties: true
     AdminOpPreviewRequest:
       type: object
-      required: [kind]
+      additionalProperties: false
+      required: [op]
       properties:
-        kind:
-          type: string
-          description: Operation kind (e.g., node drain, scrub IOPS, rebalance throttle, promote term).
-        target:
-          type: string
-        params:
-          type: object
-          additionalProperties: true
+        op:
+          $ref: '#/components/schemas/ConsoleAdminOp'
     AdminOpExecuteRequest:
       type: object
-      required: [preview_id, confirmation_token]
+      additionalProperties: false
+      required: [op, confirmation_token, confirm_target]
       properties:
-        preview_id:
-          type: string
+        op:
+          $ref: '#/components/schemas/ConsoleAdminOp'
         confirmation_token:
           type: string
           description: 60-second HMAC-SHA256 confirmation token returned by `/console/api/admin/ops/preview`.
-        reason:
+        confirm_target:
           type: string
+          description: The `expected_confirmation` value of the preview reply.
+    ConsoleAdminOp:
+      description: Guarded operation, tagged by `action`. Integers are JSON numbers, including values beyond 2^53.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [action, role]
+          properties:
+            action: {type: string, enum: [join_token_issue]}
+            role:
+              type: string
+              enum: [agent, controller, console, gateway_s3, gateway_nfs, gateway_table, gateway_registry, gateway_webdav, gateway_sqs, gateway_rdb, gateway_function, gateway_kvstore, id_vault, autopilot, csi_node, csi_controller, cli_admin, edge]
+            node_hint: {type: [string, 'null']}
+            ttl_secs: {type: integer, minimum: 0, maximum: 18446744073709551615}
+            max_uses: {type: integer, minimum: 0, maximum: 4294967295}
+          examples:
+            - {action: join_token_issue, role: agent, node_hint: node-2, ttl_secs: 3600, max_uses: 1}
+        - type: object
+          additionalProperties: false
+          required: [action, token_id]
+          properties:
+            action: {type: string, enum: [join_token_revoke]}
+            token_id: {type: string}
+          examples:
+            - {action: join_token_revoke, token_id: dummy-token-id}
+        - type: object
+          additionalProperties: false
+          required: [action, target_node_id]
+          properties:
+            action: {type: string, enum: [node_cordon, node_uncordon, node_drain, node_maintenance]}
+            target_node_id: {type: string}
+            reason: {type: string}
+          examples:
+            - {action: node_drain, target_node_id: node-2, reason: planned work}
+        - type: object
+          additionalProperties: false
+          required: [action, target_node_id, group, expected_term]
+          properties:
+            action: {type: string, enum: [repl_step_down]}
+            target_node_id: {type: string}
+            group: {type: string}
+            expected_term: {type: integer, minimum: 0, maximum: 18446744073709551615}
+            drain_timeout_ms: {type: integer, minimum: 0, maximum: 18446744073709551615}
+          examples:
+            - {action: repl_step_down, target_node_id: node-2, group: '01010101010101010101010101010101', expected_term: 9007199254740993, drain_timeout_ms: 10000}
+        - type: object
+          additionalProperties: false
+          required: [action, target_node_id, group, new_term, min_required_order]
+          properties:
+            action: {type: string, enum: [repl_promote]}
+            target_node_id: {type: string}
+            group: {type: string}
+            new_term: {type: integer, minimum: 0, maximum: 18446744073709551615}
+            min_required_order: {type: integer, minimum: 0, maximum: 18446744073709551615}
+            peers:
+              type: array
+              items:
+                $ref: '#/components/schemas/PromotePeer'
+          examples:
+            - {action: repl_promote, target_node_id: node-2, group: '01010101010101010101010101010101', new_term: 8, min_required_order: 0, peers: []}
+        - type: object
+          additionalProperties: false
+          required: [action, target_node_id]
+          properties:
+            action: {type: string, enum: [repl_reconcile]}
+            target_node_id: {type: string}
+          examples:
+            - {action: repl_reconcile, target_node_id: node-2}
+        - type: object
+          additionalProperties: false
+          required: [action, target_node_id]
+          properties:
+            action: {type: string, enum: [gc_trigger]}
+            target_node_id: {type: string}
+            mark_timeout_ms: {type: integer, minimum: 0, maximum: 18446744073709551615}
+            dry_run: {type: boolean}
+          examples:
+            - {action: gc_trigger, target_node_id: node-2, mark_timeout_ms: 5000, dry_run: true}
+        - type: object
+          description: Seals the slab that is active on the node at execution time, then compacts.
+          additionalProperties: false
+          required: [action, target_node_id]
+          properties:
+            action: {type: string, enum: [seal_segment]}
+            target_node_id: {type: string}
+            dry_run: {type: boolean}
+          examples:
+            - {action: seal_segment, target_node_id: node-2, dry_run: true}
+        - type: object
+          additionalProperties: false
+          required: [action, target_node_id, request]
+          properties:
+            action: {type: string, enum: [device_op]}
+            target_node_id: {type: string}
+            request:
+              $ref: '#/components/schemas/DeviceOpRequest'
+          examples:
+            - {action: device_op, target_node_id: node-2, request: {op: remove, device: 1}}
+        - type: object
+          additionalProperties: false
+          required: [action, table, partition_id]
+          properties:
+            action: {type: string, enum: [table_split_partition]}
+            table: {type: string}
+            partition_id: {type: integer, minimum: 0, maximum: 18446744073709551615}
+            split_key_hex: {type: [string, 'null']}
+            expected_epoch: {type: [integer, 'null'], minimum: 0, maximum: 18446744073709551615}
+          examples:
+            - {action: table_split_partition, table: orders, partition_id: 3, split_key_hex: 6d3a, expected_epoch: 12}
+        - type: object
+          additionalProperties: false
+          required: [action, table, index_name]
+          properties:
+            action: {type: string, enum: [table_compact_vectors]}
+            table: {type: string}
+            index_name: {type: string}
+            partition_id: {type: [integer, 'null'], minimum: 0, maximum: 18446744073709551615}
+          examples:
+            - {action: table_compact_vectors, table: docs, index_name: embedding, partition_id: 3}
+        - type: object
+          additionalProperties: false
+          required: [action, target_node_id, iops_limit]
+          properties:
+            action: {type: string, enum: [scrub_iops_set]}
+            target_node_id: {type: string}
+            iops_limit: {type: integer, minimum: 0, maximum: 4294967295}
+          examples:
+            - {action: scrub_iops_set, target_node_id: node-2, iops_limit: 50000}
+        - type: object
+          additionalProperties: false
+          required: [action, target, mbps]
+          properties:
+            action: {type: string, enum: [rebalance_throttle_set]}
+            target: {type: string, description: A node ID, or `cluster` for the whole cluster.}
+            mbps: {type: integer, minimum: 0, maximum: 4294967295}
+          examples:
+            - {action: rebalance_throttle_set, target: cluster, mbps: 1000}
+        - type: object
+          additionalProperties: false
+          required: [action, rack_id]
+          properties:
+            action: {type: string, enum: [rack_drain]}
+            rack_id: {type: string}
+            reason: {type: string}
+          examples:
+            - {action: rack_drain, rack_id: rack-b1, reason: planned work}
+    DeviceOpRequest:
+      description: Device lifecycle command, tagged by `op`.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [op, device]
+          properties:
+            op: {type: string, enum: [grow]}
+            device: {type: integer, minimum: 0, maximum: 4294967295}
+            capacity_bytes: {type: [integer, 'null'], minimum: 0, maximum: 18446744073709551615}
+          examples:
+            - {op: grow, device: 1, capacity_bytes: 4000787030016}
+        - type: object
+          additionalProperties: false
+          required: [op, candidate]
+          properties:
+            op: {type: string, enum: [join]}
+            candidate: {type: integer, minimum: 0, maximum: 18446744073709551615}
+            capacity_bytes: {type: [integer, 'null'], minimum: 0, maximum: 18446744073709551615}
+          examples:
+            - {op: join, candidate: 0, capacity_bytes: 4000787030016}
+        - type: object
+          additionalProperties: false
+          required: [op, device, candidate]
+          properties:
+            op: {type: string, enum: [replace]}
+            device: {type: integer, minimum: 0, maximum: 4294967295}
+            candidate: {type: integer, minimum: 0, maximum: 18446744073709551615}
+            capacity_bytes: {type: [integer, 'null'], minimum: 0, maximum: 18446744073709551615}
+          examples:
+            - {op: replace, device: 0, candidate: 1, capacity_bytes: 4000787030016}
+        - type: object
+          additionalProperties: false
+          required: [op, device]
+          properties:
+            op: {type: string, enum: [remove]}
+            device: {type: integer, minimum: 0, maximum: 4294967295}
+          examples:
+            - {op: remove, device: 1}
+        - type: object
+          additionalProperties: false
+          required: [op]
+          properties:
+            op: {type: string, enum: [drain]}
+            device: {type: [integer, 'null'], minimum: 0, maximum: 4294967295}
+            timeout_ms: {type: [integer, 'null'], minimum: 0, maximum: 18446744073709551615}
+          examples:
+            - {op: drain, device: 1, timeout_ms: 60000}
+    PromotePeer:
+      type: object
+      additionalProperties: false
+      required: [replica, node, rpc_addr]
+      properties:
+        replica: {type: string, pattern: '^[0-9a-f]{32}$', description: 128-bit replica ID in hex; all zeros is refused.}
+        node: {type: string}
+        rpc_addr: {type: string}
+      examples:
+        - {replica: '02020202020202020202020202020202', node: node-4, rpc_addr: '192.0.2.4:7000'}
     ShieldPolicy:
       type: object
       required:
@@ -1628,6 +1828,11 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/AdminOpPreviewRequest'
+            examples:
+              drainNode:
+                value: {op: {action: node_drain, target_node_id: node-2, reason: planned work}}
+              sealActiveSlab:
+                value: {op: {action: seal_segment, target_node_id: node-2, dry_run: false}}
       responses:
         '200':
           description: Action, target, typed impact values (no prose), confirmation digest and 60-second confirmation token
@@ -1644,6 +1849,11 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/AdminOpExecuteRequest'
+            examples:
+              drainNode:
+                value: {op: {action: node_drain, target_node_id: node-2, reason: planned work}, confirmation_token: dummy-confirmation-token, confirm_target: node-2}
+              sealActiveSlab:
+                value: {op: {action: seal_segment, target_node_id: node-2, dry_run: false}, confirmation_token: dummy-confirmation-token, confirm_target: node-2}
       responses:
         '200':
           description: Execution outcome and audit sequence
