@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { PropsWithChildren } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
@@ -6,12 +6,6 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import type { FileListResponse } from '@/lib/types';
 import { FilesView } from '@/views/user/FilesView';
-
-const toast = vi.hoisted(() => vi.fn());
-vi.mock('@/components/shared/notifications', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/components/shared/notifications')>()),
-  useToast: () => ({ toast }),
-}));
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -102,25 +96,22 @@ describe('Browser load, error, stale, and empty states (#1351)', () => {
         { wrapper: Providers },
       );
 
-      const alert = await screen.findByRole('alert');
-      expect(alert).toHaveTextContent('Could not load Files');
+      const failure = await screen.findByRole('group', { name: 'Could not load Files' });
       expect(screen.queryByText('This directory is empty.')).not.toBeInTheDocument();
-      expect(toast).not.toHaveBeenCalled();
 
       // Retry returns a successful zero-row directory.
       fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
       expect(await screen.findByText('This directory is empty.')).toBeInTheDocument();
-      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(within(failure).getByText('Could not load Files')).toBe(screen.getByText('Could not load Files', { selector: 'span' }));
 
       // Refresh loads a file entry, then next refresh fails -> stale entry + StaleNotice.
       fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
       expect(await screen.findByText('notes.txt')).toBeInTheDocument();
 
       fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
-      const staleFilesText = await screen.findByText(/Files could not be refreshed\./);
-      expect(staleFilesText.closest('[role="status"]')).not.toBeNull();
+      expect(await screen.findByText(/Files could not be refreshed\./)).toBeInTheDocument();
       expect(screen.getByText('notes.txt')).toBeInTheDocument();
-      expect(toast).not.toHaveBeenCalled();
+      await waitFor(() => expect(screen.getAllByRole('group')).toEqual([failure, expect.anything()]));
     });
 
     it('drops stale directory failure responses after navigating to another path', async () => {
@@ -162,8 +153,8 @@ describe('Browser load, error, stale, and empty states (#1351)', () => {
       await waitFor(() => {
         expect(screen.getByText('inside.txt')).toBeInTheDocument();
       });
-      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+      expect(screen.queryByText(/^(Could not load|.*could not be refreshed)/)).not.toBeInTheDocument();
+      expect(document.querySelector('[data-notify-id]')).toBeNull();
     });
   });
 });

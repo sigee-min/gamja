@@ -2,6 +2,7 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LoginView } from '@/components/auth/LoginView';
+import { NotificationProvider } from '@/components/shared/notifications';
 import { setTheme } from '@/components/layout/theme';
 import type { AuthStatus } from '@/lib/types';
 
@@ -31,6 +32,7 @@ function renderLogin(authStatus: AuthStatus, locale: 'en' | 'ko' = 'en', expired
       onLoginSuccess={vi.fn()}
       expired={expired}
     />,
+    { wrapper: NotificationProvider },
   );
 }
 

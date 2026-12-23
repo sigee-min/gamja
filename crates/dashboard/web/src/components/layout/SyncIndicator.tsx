@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { RotateCw } from 'lucide-react';
-import { ageText, loadErrorDetail } from '@/components/shared/state';
+import { ageText } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import type { SyncState } from '@/hooks/useConsolePolling';
 import { t } from '@/lib/i18n';
@@ -23,7 +23,7 @@ function useNow(intervalMs = 1000): number {
 /**
  * Freshness of polled admin data in words: live with its age, still connecting, or
  * disconnected while the last good snapshot stays on screen. The ticking age is not
- * announced; only connecting and losing the connection are.
+ * announced; that the connection is lost, the notification says.
  */
 export function SyncIndicator({ sync, onRetry }: SyncIndicatorProps) {
   const now = useNow();
@@ -31,11 +31,7 @@ export function SyncIndicator({ sync, onRetry }: SyncIndicatorProps) {
 
   if (sync.status === 'error') {
     return (
-      <div
-        role="status"
-        title={sync.error ? loadErrorDetail(sync.error) : undefined}
-        className="flex flex-wrap items-center gap-2 text-sm text-warn"
-      >
+      <div className="flex flex-wrap items-center gap-2 text-sm text-warn">
         {sync.updatedAt === null
           ? t('sync.unreachable')
           : t('sync.lost', { age: ageText(sync.updatedAt, now) })}

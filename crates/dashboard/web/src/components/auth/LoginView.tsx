@@ -2,6 +2,7 @@ import * as React from 'react';
 import { EntryPage } from '@/components/layout/BootStatusCard';
 import { setTheme, THEMES, type Theme, useTheme } from '@/components/layout/theme';
 import { FormField } from '@/components/shared/FormField';
+import { useNotifications } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -39,18 +40,10 @@ export function LoginView({
   expired = false,
 }: LoginViewProps) {
   const [password, setPassword] = React.useState('');
-  const loginAction = useAsyncAction({
-    mapError: (err) => {
-      if (err instanceof ApiError) {
-        if (err.status === 429) return t('login.err_rate_limited', undefined, locale);
-        if (err.status === 0 || err.status >= 500) return t('login.err_unavailable', undefined, locale);
-        return t('login.err_invalid', undefined, locale);
-      }
-      return t('login.err_unavailable', undefined, locale);
-    },
-  });
+  const loginAction = useAsyncAction();
   const busy = loginAction.loading;
-  const error = loginAction.error;
+  const { failed } = useNotifications();
+  const [invalid, setInvalid] = React.useState(false);
   const theme = useTheme();
   const passwordInputRef = React.useRef<HTMLInputElement>(null);
 
@@ -73,7 +66,19 @@ export function LoginView({
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy || !password) return;
-    const res = await loginAction.run(() => login(password));
+    setInvalid(false);
+    const res = await loginAction.run(() => login(password), {
+      onError: (err) => {
+        const refused = err instanceof ApiError && err.status >= 400 && err.status < 500;
+        const limited = refused && err.status === 429;
+        if (refused && !limited) setInvalid(true);
+        else {
+          failed({ action: t('login.submit', undefined, locale), reads: true }, err, {
+            note: t(limited ? 'login.err_rate_limited' : 'login.err_unavailable', undefined, locale),
+          });
+        }
+      },
+    });
     if (res.ok) {
       setPassword('');
       onLoginSuccess(res.value);
@@ -82,8 +87,6 @@ export function LoginView({
       passwordInputRef.current?.focus();
     }
   }
-
-  const message = error ?? (expired ? t('login.expired', undefined, locale) : null);
 
   return (
     <EntryPage
@@ -125,15 +128,9 @@ export function LoginView({
         </>
       }
     >
-      {message && (
-        <p
-          role="alert"
-          className={cn(
-            'rounded-lg border px-3 py-2 text-sm',
-            error ? 'border-bad bg-bad-soft text-bad' : 'border-warn bg-warn-soft text-warn',
-          )}
-        >
-          {message}
+      {expired && (
+        <p role="alert" className="rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn">
+          {t('login.expired', undefined, locale)}
         </p>
       )}
 
@@ -169,7 +166,10 @@ export function LoginView({
         <form id="login-local-form" onSubmit={handleSubmit} className="space-y-4">
           {/* The local account is always `admin`; password managers still need the pair. */}
           <input type="hidden" name="username" value="admin" autoComplete="username" />
-          <FormField label={t('login.password', undefined, locale)}>
+          <FormField
+            label={t('login.password', undefined, locale)}
+            error={invalid ? t('login.err_invalid', undefined, locale) : null}
+          >
             {(control) => (
               <Input
                 {...control}
