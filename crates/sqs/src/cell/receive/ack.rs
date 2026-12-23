@@ -503,7 +503,16 @@ pub(super) fn pop_from_shard(
         let mut popped_any = false;
         let mut keep_group = true;
         if let Some(lane) = shard.fifo_groups.get_mut(&g) {
-            let eligible = lane.inflight_count == 0 || batch_groups.contains(&g);
+            // Entries that left the delayed state without a promotion or eviction are dropped.
+            while lane.delayed.first().is_some_and(|seq| {
+                let idx = shard.msgs.get(seq);
+                idx.is_none_or(|idx| idx.state != MsgState::Delayed)
+            }) {
+                lane.delayed.pop_first();
+            }
+            let held = lane.delayed.first().zip(lane.ready.front());
+            let eligible = (lane.inflight_count == 0 || batch_groups.contains(&g))
+                && held.is_none_or(|(delayed, head)| head < delayed);
             if eligible
                 && let Some(seq) = lane.ready.pop_front()
                 && let Some(idx) = shard.msgs.get_mut(&seq)
@@ -516,7 +525,7 @@ pub(super) fn pop_from_shard(
                 out.push((seq, idx.receipt_gen, Some(g.clone())));
                 popped_any = true;
             }
-            if lane.ready.is_empty() && lane.inflight_count == 0 {
+            if lane.ready.is_empty() && lane.delayed.is_empty() && lane.inflight_count == 0 {
                 keep_group = false;
             }
         } else {
@@ -529,7 +538,7 @@ pub(super) fn pop_from_shard(
         }
         if popped_any {
             idle_rotations = 0;
-        } else {
+        } else if keep_group {
             idle_rotations += 1;
         }
     }

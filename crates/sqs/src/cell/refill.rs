@@ -3,7 +3,7 @@
 use super::{
     CellShard, EXPIRED_DELETE_BATCH_SIZE, MsgIndex, MsgState, NUM_CELLS, QueueRuntime,
     codec::{MoveClaim, PayloadStorage, StoredMessageRecordRef, initial_receipt_gen},
-    enqueue_ready_in_shard,
+    enqueue_delayed_in_shard, enqueue_ready_in_shard,
     store::{CellDurableStore, msg_key, queue_hash},
     wheel::{TimerKind, TimerSpec, TimingWheel},
 };
@@ -11,9 +11,12 @@ use crate::catalog::QueueRecord;
 use contracts::sqs::{SqsError, SqsResult};
 use model::time::Clock;
 use parking_lot::Mutex;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
 };
 use tokio::sync::Notify;
 
@@ -38,6 +41,12 @@ pub(super) fn spill_is_delayed(msg: &StoredMessageRecordRef<'_>, recovered_at_ms
     msg.receive_count == 0
         && msg.receipt_gen == initial_receipt_gen()
         && msg.visible_at_ms > msg.sent_ts_ms.max(recovered_at_ms)
+}
+
+/// Whether a record without a lease may be delivered now. In a FIFO queue the sequence owns the
+/// order, so a stamp ahead of the clock holds a message back only when a delay was asked for.
+pub(super) fn is_due(fifo: bool, msg: &StoredMessageRecordRef<'_>, now_ms: u64) -> bool {
+    msg.visible_at_ms <= now_ms || fifo && !spill_is_delayed(msg, now_ms)
 }
 
 /// Removes one charge. An empty count no longer matches its records.
@@ -217,7 +226,8 @@ impl QueueRuntime {
                 );
                 inflight_cnt += 1;
             } else if shard.spill_cursor_seq.is_none() && shard.non_inflight_count() < cap {
-                let (state, receipt_gen, vis_timer) = if msg.visible_at_ms <= now {
+                let due = is_due(queue.fifo, &(&msg).into(), now);
+                let (state, receipt_gen, vis_timer) = if due {
                     if msg.receive_count > 0 && msg.first_receive_ts_ms.is_some() {
                         msg.visible_at_ms = now;
                     }
@@ -237,6 +247,8 @@ impl QueueRuntime {
                         spec(msg.cell, msg.seq, recovered_gen, TimerKind::DelayPromote),
                     );
                     delayed_cnt += 1;
+                    let group = msg.group_id.as_deref();
+                    enqueue_delayed_in_shard(&mut shard, queue.fifo, msg.seq, group);
                     (MsgState::Delayed, recovered_gen, Some(tid))
                 };
                 shard.insert_msg(
@@ -261,7 +273,7 @@ impl QueueRuntime {
                 } else {
                     ready_cnt += 1;
                 }
-                if msg.visible_at_ms > now {
+                if !is_due(queue.fifo, &(&msg).into(), now) {
                     shard.earliest_spilled_delay_ms = Some(
                         shard
                             .earliest_spilled_delay_ms
@@ -413,6 +425,9 @@ impl QueueRuntime {
         let mut expired_candidates = Vec::new();
         let mut eligible = Vec::new();
         let mut delayed = Vec::new();
+        let mut next_cursor: Option<u64> = None;
+        // Per FIFO group met in this scan, a message that holds the later ones in the store.
+        let mut holds: HashMap<String, Option<u64>> = HashMap::new();
         let mut has_more_after_scan = false;
         let mut last_scanned_seq: Option<u64> = None;
 
@@ -429,14 +444,25 @@ impl QueueRuntime {
                 last_scanned_seq = Some(last);
             }
             for msg in records {
+                let group = msg.group_id.as_deref().filter(|_| queue.fifo);
                 if msg.sent_ts_ms.saturating_add(retention_ms) <= now {
                     expired_candidates.push(msg);
                 } else if msg.is_active_inflight(now) {
                     continue;
-                } else if msg.visible_at_ms <= now {
-                    eligible.push(msg);
-                } else {
+                } else if !is_due(queue.fifo, &(&msg).into(), now) {
+                    if let Some(g) = group {
+                        holds
+                            .entry(g.to_owned())
+                            .or_default()
+                            .get_or_insert(msg.seq);
+                    }
                     delayed.push(msg);
+                } else if let Some(g) = group
+                    && self.is_held(cell_idx, &mut holds, g, msg.seq)?
+                {
+                    next_cursor = Some(next_cursor.map_or(msg.seq, |cur| cur.min(msg.seq)));
+                } else {
+                    eligible.push(msg);
                 }
             }
             if !has_more || eligible.len() >= desired_ready {
@@ -450,7 +476,6 @@ impl QueueRuntime {
 
         let mut expired_to_delete = Vec::new();
         let mut loaded_ready = 0usize;
-        let mut next_cursor: Option<u64> = None;
         let mut delay_timers_to_schedule: Vec<(u64, u64, u64)> = Vec::new();
         let mut timers_to_cancel: Vec<u64> = Vec::new();
         let mut earliest_unloaded_delay: Option<u64> = None;
@@ -505,16 +530,20 @@ impl QueueRuntime {
                     continue;
                 }
                 if shard.non_inflight_count() >= self.max_resident_per_cell {
-                    let Some((evict_seq, evict_vis_ms, evict_tid)) =
-                        shard.evict_delayed_for_ready()
-                    else {
+                    let Some((evict_seq, idx)) = shard.evict_delayed_for_ready() else {
                         next_cursor = Some(next_cursor.map_or(msg.seq, |cur| cur.min(msg.seq)));
                         continue;
                     };
-                    if let Some(tid) = evict_tid {
+                    if let Some(tid) = idx.visibility_timer_id {
                         timers_to_cancel.push(tid);
                     }
+                    if queue.fifo
+                        && let Some(g) = &idx.group_id
+                    {
+                        shard.raise_fifo_floor(g, evict_seq);
+                    }
                     evicted.push(evict_seq);
+                    let evict_vis_ms = idx.visible_at_ms;
                     if evict_vis_ms <= now {
                         next_cursor = Some(next_cursor.map_or(evict_seq, |cur| cur.min(evict_seq)));
                     } else {
@@ -552,6 +581,11 @@ impl QueueRuntime {
                     // Track skipped delayed records separately so forward scan progress advances
                     // past a deep delayed backlog instead of rescanning the same prefix.
                     shard.record_delayed_retry(msg.seq);
+                    if queue.fifo
+                        && let Some(g) = &msg.group_id
+                    {
+                        shard.raise_fifo_floor(g, msg.seq);
+                    }
                     earliest_unloaded_delay = Some(
                         earliest_unloaded_delay
                             .map_or(msg.visible_at_ms, |cur| cur.min(msg.visible_at_ms)),
@@ -564,6 +598,8 @@ impl QueueRuntime {
                 }
                 let recovered_gen = msg.receipt_gen.max(1);
                 delay_timers_to_schedule.push((msg.seq, recovered_gen, msg.visible_at_ms));
+                let group = msg.group_id.as_deref();
+                enqueue_delayed_in_shard(&mut shard, queue.fifo, msg.seq, group);
                 shard.insert_msg(
                     msg.seq,
                     MsgIndex {
@@ -634,7 +670,7 @@ impl QueueRuntime {
         // Outside the shard lock: only a refill or an exact claim moves these charges, and both
         // wait for this refill's gate.
         for seq in evicted {
-            accounting = accounting.and(self.charge_evicted(cell_idx as u16, seq));
+            accounting = accounting.and(self.charge_spilled(cell_idx as u16, seq, true));
         }
 
         if wake_wheel {
@@ -685,11 +721,17 @@ impl QueueRuntime {
         accounting.map(|()| RefillTimerResult::Applied(loaded_ready))
     }
 
-    /// An evicted delayed entry returns to spill, where its record decides the charge.
-    fn charge_evicted(&self, cell: u16, seq: u64) -> SqsResult<()> {
+    /// A resident entry returned to spill, where its record decides the charge; `delayed` names
+    /// the count that holds it now. The caller holds the cell's refill gate.
+    pub(super) fn charge_spilled(&self, cell: u16, seq: u64, delayed: bool) -> SqsResult<()> {
         match self.durable.get_message_raw(&self.qhash, cell, seq)? {
-            Some((msg, _)) if !spill_is_delayed(&(&msg).into(), self.recovered_at_ms) => {
-                recharge(&self.delayed_count, &self.ready_count)
+            Some((msg, _)) if spill_is_delayed(&(&msg).into(), self.recovered_at_ms) != delayed => {
+                let (from, to) = if delayed {
+                    (&self.delayed_count, &self.ready_count)
+                } else {
+                    (&self.ready_count, &self.delayed_count)
+                };
+                recharge(from, to)
             }
             _ => Ok(()),
         }

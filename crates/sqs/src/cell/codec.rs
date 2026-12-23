@@ -74,11 +74,6 @@ impl StoredMessageRecord {
             && (self.receive_count > 0 || self.move_claim != MoveClaim::None)
     }
 
-    /// Returns `true` when this record is delayed (never received and no active move claim).
-    pub fn is_delayed(&self, now_ms: u64) -> bool {
-        self.visible_at_ms > now_ms && self.receive_count == 0 && self.move_claim == MoveClaim::None
-    }
-
     /// Recovered fencing generation when loading a non-inflight (`visible_at_ms <= now`) record:
     /// advances past any prior delivery or expired move claim so stale receipts stay fenced across
     /// leader changes and refills.

@@ -10,7 +10,7 @@ use crate::{
         CellShard, MsgState, NUM_CELLS, QueueRuntime, TentativePopGuard,
         attempt::AttemptItem,
         codec::MoveClaim,
-        refill::{recharge, spill_is_delayed, uncharge},
+        refill::{is_due, recharge, spill_is_delayed, uncharge},
     },
 };
 use contracts::sqs::{ReceiveMessageReq, ReceiveResponseBudget, SqsError, SqsMessage, SqsResult};
@@ -147,28 +147,38 @@ pub(super) fn receive_fresh(
         };
         drop(exact_gate);
         let mut reservation = TentativePopGuard::new(rt, cell_idx, popped.len());
-        if needs_refill {
-            if let Err(err) = rt.refill_cell_from_store(queue, cell_idx) {
-                abort_cell!(&popped, reservation, err);
+        let mut refill = needs_refill;
+        // A gated group leaves the resident set, so one more pass can reach another of the cell.
+        for _ in 0..2 {
+            if refill {
+                if let Err(err) = rt.refill_cell_from_store(queue, cell_idx) {
+                    abort_cell!(&popped, reservation, err);
+                }
+                let mut shard = rt.cells[cell_idx].lock();
+                let more = ack::pop_from_shard(
+                    &mut shard,
+                    queue.fifo,
+                    plan.max - out.len() - popped.len(),
+                    plan.move_claim,
+                );
+                if !more.is_empty() {
+                    account_popped(rt, &mut shard, more.len(), moving);
+                    reservation.add(more.len());
+                    popped.extend(more);
+                }
             }
-            let mut shard = rt.cells[cell_idx].lock();
-            let more = ack::pop_from_shard(
-                &mut shard,
-                queue.fifo,
-                plan.max - out.len() - popped.len(),
-                plan.move_claim,
-            );
-            if !more.is_empty() {
-                account_popped(rt, &mut shard, more.len(), moving);
-                reservation.add(more.len());
-                popped.extend(more);
+            if !queue.fifo || popped.is_empty() {
+                break;
             }
-        }
-        if queue.fifo
-            && !popped.is_empty()
-            && let Err(err) = rt.gate_fifo_predecessors(cell_idx, &mut popped, &mut reservation)
-        {
-            abort_cell!(&popped, reservation, err);
+            refill = match rt.gate_fifo_predecessors(cell_idx, &mut popped, &mut reservation) {
+                Ok(gated) => gated,
+                Err(err) => {
+                    abort_cell!(&popped, reservation, err);
+                }
+            };
+            if !refill {
+                break;
+            }
         }
         for (idx_pos, (seq, receipt_gen, _)) in popped.iter().cloned().enumerate() {
             let op_guard = rt.msg_ops.lock(cell_idx, seq);
@@ -198,7 +208,9 @@ pub(super) fn receive_fresh(
                 continue;
             };
             if plan.exact.is_some_and(|(_, id)| stored.message_id != id)
-                || (moving && stored.visible_at_ms > now)
+                || (moving
+                    && (stored.is_active_inflight(now)
+                        || !is_due(queue.fifo, &(&stored).into(), now)))
             {
                 requeue_claim(
                     rt,

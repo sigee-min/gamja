@@ -5,7 +5,7 @@ pub(crate) mod attempt;
 pub mod codec;
 pub mod fifo_order;
 pub(crate) use attempt::DEFAULT_MAX_RECEIVE_ATTEMPTS_PER_QUEUE;
-pub(crate) use fifo_order::enqueue_ready_in_shard;
+pub(crate) use fifo_order::{enqueue_delayed_in_shard, enqueue_ready_in_shard};
 mod msg_gate;
 mod peek;
 pub mod receive;
@@ -32,7 +32,7 @@ use model::time::Clock;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -71,6 +71,8 @@ pub(crate) enum MsgState {
 #[derive(Default)]
 pub(crate) struct FifoGroupLane {
     pub(crate) ready: VecDeque<u64>,
+    /// Resident delayed messages of the group; the lowest holds every later one back.
+    pub(crate) delayed: BTreeSet<u64>,
     pub(crate) inflight_count: usize,
 }
 
@@ -80,9 +82,9 @@ pub(crate) struct CellShard {
     pub(crate) standard_ready: VecDeque<u64>,
     pub(crate) fifo_groups: HashMap<String, FifoGroupLane>,
     pub(crate) fifo_group_order: VecDeque<String>,
-    /// Per-group highest `seq` committed by another runtime before one of this runtime's sends;
-    /// receive withholds the group until every earlier durable message of it is known here.
-    pub(crate) fifo_foreign_floor: HashMap<String, u64>,
+    /// Per-group `seq` up to which a durable message may be missing from `msgs` (committed by
+    /// another runtime, or a delayed one left in the store); receive verifies up to it.
+    pub(crate) fifo_floor: HashMap<String, u64>,
     /// Lowest durable `seq` in this cell not currently loaded in `msgs`.
     pub(crate) spill_cursor_seq: Option<u64>,
     /// Lowest durable `seq` of an unloaded delayed message waiting for `earliest_spilled_delay_ms`.
@@ -111,6 +113,11 @@ impl CellShard {
         self.pending_spill_seq = Some(self.pending_spill_seq.map_or(seq, |cur| cur.min(seq)));
     }
 
+    pub(crate) fn raise_fifo_floor(&mut self, group: &str, seq: u64) {
+        let floor = self.fifo_floor.entry(group.to_owned()).or_insert(seq);
+        *floor = (*floor).max(seq);
+    }
+
     pub(crate) fn record_delayed_retry(&mut self, seq: u64) {
         self.delayed_retry_seq = Some(self.delayed_retry_seq.map_or(seq, |cur| cur.min(seq)));
     }
@@ -128,7 +135,7 @@ impl CellShard {
 
     /// Evict the latest-due resident `Delayed` entry back to durable KV so an immediately
     /// visible message can enter the working set without exceeding `max_resident_per_cell`.
-    pub(crate) fn evict_delayed_for_ready(&mut self) -> Option<(u64, u64, Option<u64>)> {
+    pub(crate) fn evict_delayed_for_ready(&mut self) -> Option<(u64, MsgIndex)> {
         let victim_seq = self
             .msgs
             .iter()
@@ -136,7 +143,12 @@ impl CellShard {
             .max_by_key(|&(seq, idx)| (idx.visible_at_ms, *seq))
             .map(|(&seq, _)| seq)?;
         let idx = self.msgs.remove(&victim_seq)?;
-        Some((victim_seq, idx.visible_at_ms, idx.visibility_timer_id))
+        if let Some(g) = &idx.group_id
+            && let Some(lane) = self.fifo_groups.get_mut(g)
+        {
+            lane.delayed.remove(&victim_seq);
+        }
+        Some((victim_seq, idx))
     }
 
     pub(crate) fn release_fifo_inflight(&mut self, fifo: bool, group_id: Option<&str>) -> bool {
@@ -502,11 +514,7 @@ impl QueueRuntime {
                     fifo_ticket.as_ref().and_then(|t| t.foreign_floor),
                     group_id.as_deref(),
                 ) {
-                    let entry = shard
-                        .fifo_foreign_floor
-                        .entry(g.to_owned())
-                        .or_insert(floor);
-                    *entry = (*entry).max(floor);
+                    shard.raise_fifo_floor(g, floor);
                 }
                 if shard.spill_cursor_seq.is_none()
                     && shard.non_inflight_count() < self.max_resident_per_cell
@@ -523,6 +531,7 @@ impl QueueRuntime {
                         );
                         wake_wheel = true;
                         self.delayed_count.fetch_add(1, Ordering::Relaxed);
+                        enqueue_delayed_in_shard(&mut shard, queue.fifo, seq, group_id.as_deref());
                         (MsgState::Delayed, Some(tid))
                     } else {
                         enqueue_ready_in_shard(&mut shard, queue.fifo, seq, group_id.as_deref());
@@ -613,7 +622,7 @@ impl QueueRuntime {
             shard.standard_ready.clear();
             shard.fifo_groups.clear();
             shard.fifo_group_order.clear();
-            shard.fifo_foreign_floor.clear();
+            shard.fifo_floor.clear();
             shard.spill_cursor_seq = None;
             shard.delayed_retry_seq = None;
             shard.pending_spill_seq = None;
