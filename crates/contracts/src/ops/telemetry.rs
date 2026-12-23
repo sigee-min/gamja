@@ -179,136 +179,93 @@ pub struct WorkloadMix {
     pub oci_nfs: u64,
 }
 
-/// Additive Overview 3-band telemetry payload shared between `/console/api/cluster/snapshot`
-/// and `/console/api/ops/telemetry`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OverviewTelemetryBands {
-    #[serde(default)]
-    pub read_write_series: ReadWriteSeries,
-    #[serde(default = "default_latency_histogram")]
-    pub latency_histogram: Vec<u64>,
-    #[serde(default)]
-    pub p50_ms: f64,
-    #[serde(default)]
-    pub p99_ms: f64,
-    #[serde(default)]
-    pub qos_pipe: QosPipeStats,
-    #[serde(default)]
-    pub micro_stores: Vec<MicroStoreCell>,
-    #[serde(default)]
-    pub capacity_waterfall: CapacityWaterfall,
-    #[serde(default)]
-    pub elastic_memory: ElasticMemorySummary,
-    #[serde(default)]
-    pub delta_overlay_pressure_pct: f64,
-    #[serde(default)]
-    pub scrub_pct: f64,
-    #[serde(default)]
-    pub workload_mix: WorkloadMix,
-}
-
-impl Default for OverviewTelemetryBands {
-    fn default() -> Self {
-        Self {
-            read_write_series: ReadWriteSeries::default(),
-            latency_histogram: default_latency_histogram(),
-            p50_ms: 0.0,
-            p99_ms: 0.0,
-            qos_pipe: QosPipeStats::default(),
-            micro_stores: Vec::new(),
-            capacity_waterfall: CapacityWaterfall::default(),
-            elastic_memory: ElasticMemorySummary::default(),
-            delta_overlay_pressure_pct: 0.0,
-            scrub_pct: 0.0,
-            workload_mix: WorkloadMix::default(),
+/// Declares [`OverviewTelemetryBands`] and [`ClusterTelemetrySummary`] from the one ordered list
+/// of overview items that both carry flat.
+macro_rules! overview_telemetry {
+    ($($(#[$meta:meta])* $field:ident: $ty:ty = $default:expr,)+) => {
+        /// Additive Overview 3-band telemetry payload shared between `/console/api/cluster/snapshot`
+        /// and `/console/api/ops/telemetry`.
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        pub struct OverviewTelemetryBands {
+            $($(#[$meta])* pub $field: $ty,)+
         }
-    }
-}
 
-/// Cluster-wide telemetry rollup summary across active nodes.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClusterTelemetrySummary {
-    pub captured_at_ms: u64,
-    #[serde(default)]
-    pub window: RollupWindow,
-    pub total_nodes: usize,
-    pub healthy_nodes: usize,
-    pub degraded_nodes: usize,
-    pub total_capacity_bytes: u64,
-    pub used_capacity_bytes: u64,
-    pub total_iops: u64,
-    pub total_bandwidth_bps: u64,
-    pub p99_latency_us: u64,
-    #[serde(default)]
-    pub nodes: Vec<NodeTelemetrySnapshot>,
-    #[serde(default)]
-    pub read_write_series: ReadWriteSeries,
-    #[serde(default = "default_latency_histogram")]
-    pub latency_histogram: Vec<u64>,
-    #[serde(default)]
-    pub p50_ms: f64,
-    #[serde(default)]
-    pub p99_ms: f64,
-    #[serde(default)]
-    pub qos_pipe: QosPipeStats,
-    #[serde(default)]
-    pub micro_stores: Vec<MicroStoreCell>,
-    #[serde(default)]
-    pub capacity_waterfall: CapacityWaterfall,
-    #[serde(default)]
-    pub elastic_memory: ElasticMemorySummary,
-    #[serde(default)]
-    pub delta_overlay_pressure_pct: f64,
-    #[serde(default)]
-    pub scrub_pct: f64,
-    #[serde(default)]
-    pub workload_mix: WorkloadMix,
-}
-
-impl Default for ClusterTelemetrySummary {
-    fn default() -> Self {
-        Self {
-            captured_at_ms: 0,
-            window: RollupWindow::default(),
-            total_nodes: 0,
-            healthy_nodes: 0,
-            degraded_nodes: 0,
-            total_capacity_bytes: 0,
-            used_capacity_bytes: 0,
-            total_iops: 0,
-            total_bandwidth_bps: 0,
-            p99_latency_us: 0,
-            nodes: Vec::new(),
-            read_write_series: ReadWriteSeries::default(),
-            latency_histogram: default_latency_histogram(),
-            p50_ms: 0.0,
-            p99_ms: 0.0,
-            qos_pipe: QosPipeStats::default(),
-            micro_stores: Vec::new(),
-            capacity_waterfall: CapacityWaterfall::default(),
-            elastic_memory: ElasticMemorySummary::default(),
-            delta_overlay_pressure_pct: 0.0,
-            scrub_pct: 0.0,
-            workload_mix: WorkloadMix::default(),
+        impl Default for OverviewTelemetryBands {
+            fn default() -> Self {
+                Self { $($field: $default,)+ }
+            }
         }
-    }
+
+        /// Cluster-wide telemetry rollup summary across active nodes.
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct ClusterTelemetrySummary {
+            pub captured_at_ms: u64,
+            #[serde(default)]
+            pub window: RollupWindow,
+            pub total_nodes: usize,
+            pub healthy_nodes: usize,
+            pub degraded_nodes: usize,
+            pub total_capacity_bytes: u64,
+            pub used_capacity_bytes: u64,
+            pub total_iops: u64,
+            pub total_bandwidth_bps: u64,
+            pub p99_latency_us: u64,
+            #[serde(default)]
+            pub nodes: Vec<NodeTelemetrySnapshot>,
+            $($(#[$meta])* pub $field: $ty,)+
+        }
+
+        impl Default for ClusterTelemetrySummary {
+            fn default() -> Self {
+                Self {
+                    captured_at_ms: 0,
+                    window: RollupWindow::default(),
+                    total_nodes: 0,
+                    healthy_nodes: 0,
+                    degraded_nodes: 0,
+                    total_capacity_bytes: 0,
+                    used_capacity_bytes: 0,
+                    total_iops: 0,
+                    total_bandwidth_bps: 0,
+                    p99_latency_us: 0,
+                    nodes: Vec::new(),
+                    $($field: $default,)+
+                }
+            }
+        }
+
+        impl ClusterTelemetrySummary {
+            pub fn apply_overview_bands(&mut self, bands: OverviewTelemetryBands) {
+                $(self.$field = bands.$field;)+
+            }
+        }
+    };
 }
 
-impl ClusterTelemetrySummary {
-    pub fn apply_overview_bands(&mut self, bands: OverviewTelemetryBands) {
-        self.read_write_series = bands.read_write_series;
-        self.latency_histogram = bands.latency_histogram;
-        self.p50_ms = bands.p50_ms;
-        self.p99_ms = bands.p99_ms;
-        self.qos_pipe = bands.qos_pipe;
-        self.micro_stores = bands.micro_stores;
-        self.capacity_waterfall = bands.capacity_waterfall;
-        self.elastic_memory = bands.elastic_memory;
-        self.delta_overlay_pressure_pct = bands.delta_overlay_pressure_pct;
-        self.scrub_pct = bands.scrub_pct;
-        self.workload_mix = bands.workload_mix;
-    }
+overview_telemetry! {
+    #[serde(default)]
+    read_write_series: ReadWriteSeries = ReadWriteSeries::default(),
+    #[serde(default = "default_latency_histogram")]
+    latency_histogram: Vec<u64> = default_latency_histogram(),
+    #[serde(default)]
+    p50_ms: f64 = 0.0,
+    #[serde(default)]
+    p99_ms: f64 = 0.0,
+    #[serde(default)]
+    qos_pipe: QosPipeStats = QosPipeStats::default(),
+    #[serde(default)]
+    micro_stores: Vec<MicroStoreCell> = Vec::new(),
+    #[serde(default)]
+    capacity_waterfall: CapacityWaterfall = CapacityWaterfall::default(),
+    #[serde(default)]
+    elastic_memory: ElasticMemorySummary = ElasticMemorySummary::default(),
+    #[serde(default)]
+    delta_overlay_pressure_pct: f64 = 0.0,
+    #[serde(default)]
+    scrub_pct: f64 = 0.0,
+    #[serde(default)]
+    workload_mix: WorkloadMix = WorkloadMix::default(),
 }
 
 /// Compute `(p50_ms, p99_ms)` from a 64-bucket power-of-two nanosecond histogram.
