@@ -936,22 +936,42 @@ fn deterministic_index_and_retrieval() {
     );
     let mut ap2 = pol.clone();
     (ap2.policy_id, ap2.target_table, ap2.sparse_bm25) = ("dp".into(), "rag.dp".into(), false);
-    let ao = run(&ix, &ap2, "da", true, &vc(&[0, 0, 1]), None).unwrap();
-    let (apk2, ar0) = (pk("da"), get_t(10, &pk("da"), 0).unwrap());
-    for i in [0, 1] {
-        let k = serde_json::json!({"table_id":10,"key":{"pk":{"String":apk2},"sk":{"String":chunk_sort_key(i)}},"condition":null,"return_values":"None"});
-        eng.delete_item_branch(&serde_json::from_value(k).unwrap(), None)
-            .unwrap();
+    let mut hy = sp.clone();
+    (hy.policy_id, hy.target_table, hy.provider_dims) = ("hy".into(), "rag.hy".into(), Some(8));
+    hy.provider_id = pol.provider_id.clone();
+    ensure_rag_table(&eng, TableId(15), &hy, "root").unwrap();
+    let vector = |t: String| V(emb.embed(&[&t]).unwrap().remove(0));
+    // A repeated body on every layout: stored rows, then repair of both of its rows.
+    let _ = take_q();
+    for (tid, p, dense, at_body, repaired) in [
+        (7, &pol, true, false, vec![tx(0)]),
+        (8, &sp, false, false, vec![]),
+        (10, &ap2, true, true, vec![tx(0), tx(1)]),
+        (15, &hy, true, false, vec![tx(0)]),
+    ] {
+        let go = |prev| run(&ix, p, "eq", true, &vc(&[0, 0, 1]), prev).unwrap();
+        let rows = || [0, 1, 2].map(|i| get_t(tid, &pk("eq"), i).unwrap());
+        let (o, cold) = (go(None), rows());
+        let embedded = if dense { vec![tx(0), tx(1)] } else { vec![] };
+        assert_eq!(take_q(), embedded, "{tid}");
+        for (row, id) in cold.iter().zip([0, 0, 1]) {
+            let (text, v) = (S(tx(id)), dense.then(|| vector(tx(id))));
+            let body = if at_body { v.as_ref() } else { Some(&text) };
+            let column = v.as_ref().filter(|_| !at_body);
+            assert_eq!((row.get("body"), row.get("emb")), (body, column), "{tid}");
+        }
+        for i in [0, 1] {
+            let k = serde_json::json!({"table_id":tid,"key":{"pk":{"String":pk("eq")},"sk":{"String":chunk_sort_key(i)}},"condition":null,"return_values":"None"});
+            eng.delete_item_branch(&serde_json::from_value(k).unwrap(), None)
+                .unwrap();
+        }
+        let r = go(Some(&o.record));
+        assert_eq!(
+            (r.indexed_chunks, &r.record, take_q()),
+            (2, &o.record, repaired)
+        );
+        assert_eq!((go(Some(&r.record)).indexed_chunks, rows()), (0, cold));
     }
-    let _ = (take_q(), bl());
-    let ar = run(&ix, &ap2, "da", true, &vc(&[0, 0, 1]), Some(&ao.record)).unwrap();
-    assert!(
-        (ar.indexed_chunks, ar.skipped_unchanged_chunks) == (2, 0) && take_q() == [tx(0), tx(1)]
-    );
-    assert!(
-        get_t(10, &apk2, 0) == Some(ar0.clone())
-            && get_t(10, &apk2, 1).unwrap()["body"] == ar0["body"]
-    );
     let cu: Vec<_> = (0..256)
         .map(|i| [format!("{i:05} ").as_bytes(), &[b'x'; 57], b"\n"].concat())
         .collect();

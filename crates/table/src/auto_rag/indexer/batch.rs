@@ -235,6 +235,11 @@ fn build_chunk_fields(
     item
 }
 
+/// Text is stored unless a dense-only vector takes the body slot.
+fn stores_text(attrs: &ResolvedRagTableAttrs, entry: &BodyEntry) -> bool {
+    entry.cached_emb.get().is_none() || attrs.writes_body()
+}
+
 pub(super) fn build_chunk_write_ops(
     req: &IndexObjectRequest<'_>,
     attrs: &ResolvedRagTableAttrs,
@@ -254,7 +259,6 @@ pub(super) fn build_chunk_write_ops(
         let entry = &entries[chunk.body_id];
         skipped += u64::from(entry.cache.is_reused(requires_dense_emb));
         let sk = chunk_sort_key(idx);
-        let has_emb = entry.cached_emb.get().is_some();
         let fields =
             (!distinct_meta).then(|| build_chunk_fields(req, attrs, pk, &sk, idx, chunk, entry));
         let unchanged_at_slot = by_sk.remove(&sk).is_some_and(|old| {
@@ -274,7 +278,7 @@ pub(super) fn build_chunk_write_ops(
                 Some(expected) => &old.fields == expected,
             };
             meta_ok
-                && old.body.as_deref() == (!has_emb || attrs.writes_body()).then_some(&*entry.text)
+                && old.body.as_deref() == stores_text(attrs, entry).then_some(&*entry.text)
                 && old.emb.as_ref() == entry.cached_emb.get()
         });
         chunk_item_keys.push((pk.to_owned(), sk));
@@ -302,10 +306,12 @@ pub(super) fn build_chunk_write_ops(
         remaining[planned[idx].body_id] += 1;
     }
     let empty = Rc::new(String::new());
-    // Release unchanged-only body payloads before collecting stale keys or allocating ops.
+    // Before allocating ops, release unchanged-only payloads and text that no op will store.
     for (entry, &count) in entries.iter_mut().zip(&remaining) {
-        if count == 0 {
+        if count == 0 || !stores_text(attrs, entry) {
             entry.text = Rc::clone(&empty);
+        }
+        if count == 0 {
             entry.chunk_hash = Box::default();
             let _ = entry.cached_emb.take();
         }
@@ -337,21 +343,20 @@ fn insert_payloads(
     empty: &Rc<String>,
     is_last: bool,
 ) {
-    let (text, emb) = if is_last {
-        entry.chunk_hash = Box::default();
-        (
-            Rc::unwrap_or_clone(std::mem::replace(&mut entry.text, Rc::clone(empty))),
-            entry.cached_emb.take().map(Rc::unwrap_or_clone),
-        )
-    } else {
-        (
-            entry.text.as_ref().clone(),
-            entry.cached_emb.get().map(|v| v.as_ref().clone()),
-        )
-    };
-    if emb.is_none() || attrs.writes_body() {
+    if stores_text(attrs, entry) {
+        let text = if is_last {
+            Rc::unwrap_or_clone(std::mem::replace(&mut entry.text, Rc::clone(empty)))
+        } else {
+            entry.text.as_ref().clone()
+        };
         fields.insert(attrs.body_attr.clone(), AttributeValue::S(text));
     }
+    let emb = if is_last {
+        entry.chunk_hash = Box::default();
+        entry.cached_emb.take().map(Rc::unwrap_or_clone)
+    } else {
+        entry.cached_emb.get().map(|v| v.as_ref().clone())
+    };
     if let (Some((a, _)), Some(v)) = (&attrs.vec_attr_dim, emb) {
         fields.insert(a.clone(), AttributeValue::V(v));
     }
