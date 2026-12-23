@@ -18,8 +18,9 @@ use contracts::{
     },
     table::platform_specs::{SQS_DLQ_TARGET_INDEX, SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE},
     table::{
-        AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, KeyCondition, KeyScalar,
-        PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TablePort,
+        AttributeValue, ConditionCheck, ConditionExpr, DeleteItemReq, GetItemReq, KeyCondition,
+        KeyScalar, PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableConflict,
+        TableId, TableKey, TablePort,
     },
 };
 use model::{
@@ -497,6 +498,7 @@ impl SqsCatalog {
         Ok((urls, next))
     }
 
+    /// `Ok(false)` only for a proven rejection of `condition`: nothing was written.
     pub(super) fn save_queue_conditional(
         &self,
         rec: &QueueRecord,
@@ -510,7 +512,14 @@ impl SqsCatalog {
             return_values: ReturnValues::None,
         }) {
             Ok(_) => Ok(true),
-            Err(ModelError::Conflict(_)) => Ok(false),
+            Err(err)
+                if TableConflict::of(&err)
+                    == Some(TableConflict::Condition(ConditionCheck::Put)) =>
+            {
+                Ok(false)
+            }
+            // No other conflict proves a rejection, nor that a queue already exists.
+            Err(err @ ModelError::Conflict(_)) => Err(SqsError::internal(err.to_string())),
             Err(err) => Err(SqsError::from_model_error(err)),
         }
     }

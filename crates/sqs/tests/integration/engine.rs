@@ -12,10 +12,12 @@ use contracts::sqs::{
     ListMessageMoveTasksReq, ListQueueTagsReq, ListQueuesReq, PeekMessagesReq, PurgeQueueReq,
     ReceiveMessageReq, RemovePermissionReq, SendMessageBatchEntry, SendMessageBatchReq,
     SendMessageReq, SetQueueAttributesReq, SqsErrorCode, SqsMessageAttributeValue, SqsPort,
-    StartMessageMoveTaskReq, TagQueueReq, UntagQueueReq,
+    SqsResult, StartMessageMoveTaskReq, TagQueueReq, UntagQueueReq,
 };
-use contracts_test_support::ContentSlab;
+use contracts::table::TableConflict;
+use contracts_test_support::{ContentSlab, HookedTable};
 use model::time::ManualClock;
+use parking_lot::Mutex;
 use sqs::{
     SqsConfig, SqsEngine,
     cell::{NUM_CELLS, QueueRuntime, store::CellDurableStore, wheel::TimingWheel},
@@ -27,6 +29,7 @@ use std::{
     time::Duration,
 };
 use table::engine::TableEngine;
+use tokio::runtime::Handle;
 use volume::{Limits, Store};
 
 fn open_harness(
@@ -690,7 +693,6 @@ async fn send_message_batch_preflights_aggregate_body_size_before_any_send() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_limits_and_continuation_gating() {
     use contracts::table::*;
-    use parking_lot::Mutex;
 
     // Table-boundary invariants not observable over HTTP: limit=1000 on omission,
     // zero query_settled calls on invalid bounds/tokens, deleting-row exclusion,
@@ -1058,4 +1060,100 @@ async fn cursor_claims_move_a_due_delayed_spill_exactly_once() {
     engine.claim_message_by_cursor(&spilled).await.unwrap();
     engine.claim_message_by_cursor(&promoted).await.unwrap();
     assert_eq!(counts(&engine, &url).await, ["0", "2", "256"]);
+}
+
+/// One `op key value` request through the public port; `recreate` deletes, then creates again.
+async fn edit(engine: &SqsEngine, url: &str, step: &str) -> SqsResult<()> {
+    fn req<T: serde::de::DeserializeOwned>(body: &serde_json::Value) -> T {
+        serde_json::from_value(body.clone()).unwrap()
+    }
+    let mut words = step.split(' ').chain(std::iter::repeat(""));
+    let [op, key, value] = std::array::from_fn(|_| words.next().unwrap());
+    let body = &serde_json::json!({
+        "queue_url": url, "attributes": { key: value }, "tags": { key: value },
+        "label": key, "aws_account_ids": [value], "actions": ["SendMessage"],
+    });
+    match op {
+        "set" => engine.set_queue_attributes(&req(body)).await,
+        "tag" => engine.tag_queue(&req(body)).await,
+        "allow" => engine.add_permission(&req(body)).await,
+        "revoke" => engine.remove_permission(&req(body)).await,
+        "purge" => engine.purge_queue(&req(body)).await,
+        _ => {
+            engine.delete_queue(&req(body)).await?;
+            if op == "recreate" {
+                create_q(engine, key, BTreeMap::new()).await;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn settings_edits_reapply_after_a_lost_revision_and_never_reach_a_replacement() {
+    use SqsErrorCode::PurgeQueueInProgress as Cooling;
+    use SqsErrorCode::{InternalError, InvalidParameterValue, NonExistentQueue};
+    let dir = tempfile::tempdir().unwrap();
+    let slab = Arc::new(ContentSlab::default());
+    let store = create_store(dir.path(), "sqs-test.img", 64);
+    let table = Arc::new(TableEngine::new(store.clone(), slab.clone()));
+    let cfg = SqsConfig::default();
+    let peer = open_engine(store.clone(), slab.clone(), table.clone(), cfg.clone());
+    // (saves by `engine`, edits of `url` that `peer` commits ahead of them, last first)
+    let state = Arc::new(Mutex::new((0, String::new(), Vec::<&str>::new())));
+    let (hook_state, by) = (state.clone(), peer.clone());
+    let hooked = HookedTable::new(table.clone()).on_put(move |port, req| {
+        let (url, step) = {
+            let mut state = hook_state.lock();
+            state.0 += 1;
+            (state.1.clone(), state.2.pop())
+        };
+        match step {
+            Some("unknown") => return Err(model::Error::OutcomeUnknown("lost".into())),
+            Some("locked") => return Err(TableConflict::ItemLocked.into()),
+            Some(step) => Handle::current().block_on(edit(&by, &url, step)).unwrap(),
+            None => {}
+        }
+        port.put_item(req)
+    });
+    let hooked = Arc::new(hooked);
+    let engine = SqsEngine::open(store, slab.clone(), hooked, table, cfg.clone());
+    let url = create_q(&engine, "q", BTreeMap::new()).await.queue_url;
+    let gone = create_q(&engine, "gone", BTreeMap::new()).await.queue_url;
+    let run = async |url: &str, step: &str, rivals: Vec<&'static str>, want, saves| {
+        *state.lock() = (0, url.to_owned(), rivals);
+        let got = edit(&engine, url, step).await.err().map(|e| e.code);
+        assert_eq!((got, state.lock().0), (want, saves), "{step}");
+    };
+    let (failed, absent) = (Some(InternalError), Some(NonExistentQueue));
+    for (step, rival, want, saves) in [
+        ("set VisibilityTimeout 10", "tag team core", None, 2),
+        ("tag env prod", "set DelaySeconds 5", None, 2),
+        ("allow a 1", "set MaximumMessageSize 2048", None, 2),
+        ("set DelaySeconds 7", "set DelaySeconds 8", None, 2),
+        ("revoke a", "revoke a", Some(InvalidParameterValue), 1),
+        ("tag late y", "unknown", failed, 1),
+        ("tag late y", "locked", failed, 1),
+        ("purge", "tag p y", failed, 1),
+    ] {
+        run(&url, step, vec![rival], want, saves).await;
+    }
+    run(&url, "purge", vec![], None, 1).await;
+    run(&url, "purge", vec![], Some(Cooling), 0).await;
+    let busy = vec!["tag busy y"; 128];
+    run(&url, "tag late y", busy, failed, 128).await;
+    for (rival, saves) in [("recreate gone", 1), ("delete", 1), ("delete", 0)] {
+        run(&gone, "tag late y", vec![rival], absent, saves).await;
+    }
+    engine.shutdown().await;
+    peer.shutdown().await;
+    drop((engine, peer));
+    let (_store, reopened) = open_harness(&dir, slab, Default::default());
+    let attrs = q_attrs(&reopened, &url).await;
+    let settled = ["VisibilityTimeout", "DelaySeconds", "MaximumMessageSize"];
+    assert_eq!(settled.map(|k| attrs[k].as_str()), ["10", "7", "2048"]);
+    let req = ListQueueTagsReq { queue_url: url };
+    let tags = reopened.list_queue_tags(&req).await.unwrap().tags;
+    assert!(tags.keys().eq(["busy", "env", "p", "team"]));
+    reopened.shutdown().await;
 }
