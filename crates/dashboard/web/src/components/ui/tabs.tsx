@@ -44,18 +44,39 @@ export const TabsList = React.forwardRef<
 ));
 TabsList.displayName = TabsPrimitive.List.displayName;
 
+/** The browser does not scroll to a tab that is partly in view; its focus ring would stay cut. */
+function bringIntoList(tab: HTMLElement) {
+  for (let box = tab.parentElement; box; box = box.parentElement) {
+    if (!/auto|scroll/.test(getComputedStyle(box).overflowX)) continue;
+    const { left, right } = box.getBoundingClientRect();
+    const own = tab.getBoundingClientRect();
+    if (own.left < left) box.scrollLeft += Math.floor(own.left - left);
+    else if (own.right > right) box.scrollLeft += Math.ceil(own.right - right);
+    return;
+  }
+}
+
 export const TabsTrigger = React.forwardRef<
   React.ElementRef<typeof TabsPrimitive.Trigger>,
   React.ComponentPropsWithoutRef<typeof TabsPrimitive.Trigger>
->(({ className, children, ...props }, ref) => {
+>(({ className, children, onFocus, ...props }, ref) => {
   const current = React.useContext(CurrentTabContext) === props.value;
   return (
     <TabsPrimitive.Trigger
       ref={ref}
       className={cn(
         'relative -mb-px inline-flex h-9 items-center justify-center rounded-t-md border-b-2 border-transparent px-1 text-sm font-medium whitespace-nowrap transition hover:text-ink disabled:pointer-events-none disabled:opacity-50 data-[state=active]:text-ink phone:h-11',
+        // Scrolling lists clip an outline: the ring lies inside the tab, above the marker.
+        'focus-visible:outline-none focus-visible:before:absolute focus-visible:before:inset-x-0 focus-visible:before:top-0.5 focus-visible:before:bottom-1 focus-visible:before:rounded-md focus-visible:before:border-2 focus-visible:before:border-accent',
         className,
       )}
+      onFocus={(event) => {
+        onFocus?.(event);
+        // Radix focuses from script on a press, which also matches `:focus-visible`.
+        if (event.currentTarget.matches(':focus-visible:not(:active)')) {
+          bringIntoList(event.currentTarget);
+        }
+      }}
       {...props}
     >
       {children}
