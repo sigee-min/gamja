@@ -32,6 +32,7 @@ CONTRACTS = {"contracts": {"test:architecture", "test:decision_evidence"}}
 TARGET_FEATURES = {
     ("auth", "test:scim"): "auth/scim-admin",
     ("contracts", "test:console_admin_openapi"): "contracts/control",
+    ("contracts", "test:decision_evidence"): "contracts/table",
 }
 
 

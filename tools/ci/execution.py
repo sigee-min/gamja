@@ -243,9 +243,12 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
                 return 1
             data = json.loads(inventory.read_text())
             if not scope["full"]:
-                expected = targets.binary_ids({p: scope["targets"][p] for p in pkgs})
-                if any(data["rust-suites"].get(key, {}).get("status") != "listed" for key in expected):
-                    raise ValueError("missing PR discovery evidence")
+                missing = [binary for pkg in pkgs for key in scope["targets"][pkg]
+                           for binary in targets.binary_ids({pkg: [key]})
+                           if (suite := data["rust-suites"].get(binary, {})).get("status") != "listed"
+                           or key.startswith("test:") and not suite.get("testcases")]
+                if missing:
+                    raise ValueError(f"missing PR discovery evidence: {', '.join(missing)}")
             tiers.validate_inventory(data, selected)
         report["listed_tests"] = listing
         report["partition_proofs"] = proofs
