@@ -1,8 +1,9 @@
 //! Layers 3 & 4 of 4-Layer Guarded Admin Ops:
 //! - Layer 3: 2-step confirmation (`POST /console/api/admin/ops/preview` returns an HMAC-SHA256
-//!   60s `confirmation_token` bound to `(session_id, actor, canonical_command, cluster)` + impact
-//!   summary; `POST /console/api/admin/ops` verifies token signature, expiry, typed target
-//!   confirmation, and that the controller still reports the previewed cluster).
+//!   60s `confirmation_token` bound to `(session_id, actor, canonical_command, cluster)`, plus the
+//!   action, the target and a typed `impact` that the console words in the reader's language;
+//!   `POST /console/api/admin/ops` verifies token signature, expiry, typed target confirmation,
+//!   and that the controller still reports the previewed cluster).
 //! - Layer 4: Immutable BLAKE3 hash-chained audit log via `gamja-controller:7443/v1/ctrl/admin/execute`
 //!   in Cluster mode (or direct mTLS agent execution with local hash-chained audit ring strictly
 //!   when booted in controller-less `ActiveBootstrapMode::DirectAgent`).

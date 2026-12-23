@@ -1630,7 +1630,7 @@ paths:
               $ref: '#/components/schemas/AdminOpPreviewRequest'
       responses:
         '200':
-          description: Preview impact summary and confirmation token
+          description: Action, target, typed impact values (no prose), confirmation digest and 60-second confirmation token
   /console/api/admin/ops:
     post:
       tags: [Admin Cluster & Guarded Ops]
