@@ -6,10 +6,10 @@
 //! End-to-end tests for `crates/autopilot` (2-plane engine, Decision AI Tier-2, ransomware kill-switch).
 
 use autopilot::{
-    AlertEvent, ApprovalCardStatus, AuditIntegrityError, AuditLog, AutopilotConfig,
+    ActionTier, AlertEvent, ApprovalCardStatus, AuditIntegrityError, AuditLog, AutopilotConfig,
     AutopilotEngine, BoxFuture, ClusterBackend, DecisionPrescription, EvidenceBundle,
     HumanApprovalCard, LlmProvider, MAX_AGENT_STEPS, MIN_SCRUB_IOPS, MaintenanceKind,
-    MaintenanceMarker, PlaybookKind, PrescriptionStatus, ReviewVerdict, SecretString,
+    MaintenanceMarker, PlaybookKind, PreparedAsk, PrescriptionStatus, ReviewVerdict, SecretString,
     TicketOutcome, Tier0Tool, Tier1Action, Tier2Action, Tier2ApprovalMode, ToolRegistry,
     VerificationCheck, VerificationOutcome,
 };
@@ -631,6 +631,9 @@ async fn ask_operator_fallback_llm_redaction_and_step_cap() {
         ok_msg(json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
             {"id":"c1","type":"function","function":{"name":"get_object","arguments":"{\"bucket\":\"b\",\"key\":\"k\"}"}},
             {"id":"c2","type":"function","function":{"name":"get_node_metrics","arguments":"{\"node_id\":\"node-04\"}"}},
+            {"id":"c4","type":"function","function":{"name":"adjust_scrub_iops","arguments":"{\"node_id\":\"node-04\",\"iops_limit\":500}"}},
+            {"id":"c5","type":"function","function":{"name":"adjust_scrub_iops","arguments":"{\"node_id\":\"node-04\",\"iops_limit\":0}"}},
+            {"id":"c6","type":"function","function":{"name":"force_failover","arguments":"{\"group_id\":\"rg-99\",\"target_replica_id\":\"rep-2\"}"}},
             {"id":"c3","type":"function","function":{"name":"escalate_deep_rca","arguments":"{\"reason\":\"deep\"}"}}
         ]}}]})),
         ok_content("Prescription rx-000001 queued card-000001; run `confirm card-000001`."),
@@ -647,14 +650,45 @@ async fn ask_operator_fallback_llm_redaction_and_step_cap() {
     eng.handle_ticket(qa).await.unwrap();
     assert!(mock.captured().is_empty());
 
-    let ans = eng
-        .ask_operator(
-            "Explain; token=secret_tok_42",
-            "dsn=https://svc:pass987@pg.internal/g",
-            1_700_000_020_000,
-        )
-        .await
-        .unwrap();
+    let tier1_ran = backend.tier1.lock().unwrap().len();
+    let ctx = "dsn=https://svc:pass987@pg.internal/g";
+    let PreparedAsk::Execute(plan) = eng
+        .prepare_ask("Explain; token=secret_tok_42", ctx, 1_700_000_020_000)
+        .unwrap()
+    else {
+        panic!("expected an LLM plan");
+    };
+    // Spawning keeps the dispatch future `Send`.
+    let done = tokio::spawn(plan.execute()).await.unwrap().unwrap();
+    let ans = eng.commit_ask(done).unwrap();
+    assert_eq!(backend.tier1.lock().unwrap().len(), tier1_ran);
+    assert_eq!(ans.blocked_cards[0].action_name, "ForceFailover");
+    let replies: Vec<_> = mock.captured()[1].json_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(replies[2], r#"{"error":"read_only_mode"}"#);
+    assert!(replies[3].contains("denied_bounds") && replies[4].contains(r#""pending-card-1""#));
+    let audit: Vec<_> = (eng.audit_log().entries().iter())
+        .filter(|e| e.timestamp_ms == 1_700_000_020_000)
+        .map(|e| (e.action.as_str(), e.tier, e.status.as_str()))
+        .collect();
+    use ActionTier::{Tier0ReadOnly as T0, Tier1SafeAutonomous as T1};
+    let t2 = ActionTier::Tier2HumanApprovalRequired;
+    assert_eq!(
+        audit,
+        [
+            ("get_object", T0, "rejected_forbidden_tool"),
+            ("get_node_metrics", T0, "executed"),
+            ("AdjustScrubIops", T1, "rejected_readonly_mode"),
+            ("AdjustScrubIops", T1, "denied_bounds"),
+            ("ForceFailover", t2, "blocked_requires_human_approval"),
+            ("escalate_deep_rca", T0, "escalated_to_deep"),
+        ]
+    );
     assert!(ans.escalated_to_deep && ans.model_used == "anthropic/claude-sonnet-4");
     assert_eq!(ans.rejected_forbidden_tools, ["get_object"]);
     let reqs = mock.captured();
