@@ -1,11 +1,6 @@
 import * as React from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { DecisionAiCardDrawer } from '@/components/pilot/DecisionAiCardDrawer';
-import {
-  DOCK_CLASS,
-  type DockNotificationState,
-  useDockFootprint,
-} from '@/components/shared/notifications';
 import { useMediaQuery } from '@/components/layout/useMediaQuery';
 import { StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -23,33 +18,22 @@ import { usePilotSession } from './usePilotSession';
 export { isAutopilotActive };
 
 export function PilotWidget(props: PilotWidgetProps) {
-  const { workspace, isAdmin, autopilotStatus, autopilotSync, open } = props;
+  const { workspace, isAdmin, autopilotStatus, autopilotSync } = props;
   const active = isAutopilotActive(autopilotStatus);
   const syncError = autopilotSync?.status === 'error' ? autopilotSync.error : null;
   const visible = workspace === 'admin' && isAdmin && (active || Boolean(syncError));
-  const dockNotifications = useDockFootprint(visible && open ? 'panel' : 'none');
 
   if (!visible) {
     return null;
   }
 
-  return (
-    <PilotWidgetSession
-      {...props}
-      dockNotifications={dockNotifications}
-    />
-  );
+  return <PilotWidgetSession {...props} />;
 }
 
-interface PilotWidgetSessionProps extends PilotWidgetProps {
-  dockNotifications: DockNotificationState;
-}
-
-function PilotWidgetSession(props: PilotWidgetSessionProps) {
+function PilotWidgetSession(props: PilotWidgetProps) {
   const {
     autopilotStatus,
     autopilotSync,
-    dockNotifications,
     attachedTarget,
     open,
     onOpenChange,
@@ -145,8 +129,6 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
         <PilotDecisionBar
           tier2Mode={session.tier2Mode}
           modeBusy={session.modeBusy}
-          modeError={session.modeError}
-          modeTimedOut={session.modeTimedOut}
           breaker={session.effectiveBreaker}
           locale={locale}
           onTier2ModeChange={(nextMode) => void session.handleTier2ModeChange(nextMode)}
@@ -206,11 +188,10 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
         open && (
           <Surface
             move="right"
-            data-dock-notifications={dockNotifications}
             onKeyDown={(event) => {
               if (event.key === 'Escape' && !event.defaultPrevented) close();
             }}
-            className={cn(DOCK_CLASS.panel, 'z-20 flex flex-col border-l border-line bg-card')}
+            className={cn('dock-panel', 'z-20 flex flex-col border-l border-line bg-card')}
           >
             {panel}
           </Surface>
@@ -219,7 +200,6 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
         <Sheet open={open} onOpenChange={onOpenChange}>
           <SheetContent
             aria-describedby={undefined}
-            data-dock-notifications={dockNotifications}
             // The sheet mounts after the session's own scroll to the newest message.
             onOpenAutoFocus={() => session.scrollEndRef.current?.scrollIntoView()}
             onCloseAutoFocus={(event) => {
@@ -227,7 +207,7 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
               // A window that became wide shows the panel beside the page: focus stays in it.
               (panelRef.current ?? buttonRef.current)?.focus();
             }}
-            className={cn(DOCK_CLASS.panel, '[&>button]:hidden')}
+            className={cn('dock-panel', '[&>button]:hidden')}
           >
             <SheetTitle className="sr-only">
               {t('autopilot.title', undefined, locale)}

@@ -108,7 +108,7 @@ describe('Admin branch list resource states', () => {
     expect(screen.getByRole('button', { name: 'New branch' })).toBeDisabled();
 
     await act(async () => rejectLoad(new api.ApiError(503, 'Unavailable')));
-    expect(screen.getByRole('alert')).toHaveTextContent('Could not load Branches');
+    expect(await screen.findByRole('group', { name: 'Could not load Branches' })).toBeInTheDocument();
     expect(screen.queryByText(EMPTY)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'New branch' })).toBeDisabled();
 
@@ -117,7 +117,7 @@ describe('Admin branch list resource states', () => {
     await act(async () => resolveRetry([]));
 
     expect(screen.getByText(EMPTY)).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText('Could not load Branches', { selector: 'div' })).not.toBeInTheDocument();
     expect(screen.queryByRole('status', { name: 'Loading' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'New branch' })).toBeEnabled();
     expect(api.listAdminBranches).toHaveBeenCalledTimes(2);
@@ -193,7 +193,7 @@ describe('Admin branch list resource states', () => {
     await user.click(await screen.findByRole('button', { name: 'Merge exp/rag-v2' }));
     await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Merge' }));
 
-    expect(await screen.findByText('Merged exp/rag-v2 into main')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Merge: done' })).toHaveTextContent('exp/rag-v2 → main');
     expect(await screen.findByText(/Branches could not be refreshed/)).toBeInTheDocument();
     expect(screen.getByText(SAMPLE_BRANCH.branch_id)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Merge exp/rag-v2' })).toBeDisabled();
@@ -279,15 +279,15 @@ describe('Admin branch diff outcomes', () => {
     );
 
     await act(async () => rejectDiff(new api.ApiError(503, 'Unavailable')));
-    expect(dialog.getByRole('alert')).toHaveTextContent('Could not load Comparison');
-    expect(dialog.getByRole('alert')).toHaveTextContent('HTTP 503');
+    expect(dialog.getByText('Could not load Comparison')).toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'Could not load Comparison' })).toBeInTheDocument();
     expect(dialog.queryByText('Both branches have the same data.')).not.toBeInTheDocument();
     expect(dialog.queryByRole('table')).not.toBeInTheDocument();
 
     await user.click(dialog.getByRole('combobox', { name: 'Compare with' }));
     await user.click(await screen.findByRole('option', { name: TARGET_BRANCH.branch_id }));
     expect(dialog.getByText('Comparing the branches…')).toBeInTheDocument();
-    expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
+    expect(dialog.queryByText('Could not load Comparison')).not.toBeInTheDocument();
     expect(dialog.queryByText('Both branches have the same data.')).not.toBeInTheDocument();
     expect(api.diffAdminBranches).toHaveBeenLastCalledWith(
       { source_branch: SAMPLE_BRANCH.branch_id, target_branch: TARGET_BRANCH.branch_id, limit: 1000 },
@@ -300,7 +300,7 @@ describe('Admin branch diff outcomes', () => {
       entries: [],
     }));
     expect(dialog.getByText('Both branches have the same data.')).toBeInTheDocument();
-    expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
+    expect(dialog.queryByText('Could not load Comparison')).not.toBeInTheDocument();
     expect(dialog.queryByRole('table')).not.toBeInTheDocument();
     expect(dialog.queryByText(/There may be more/)).not.toBeInTheDocument();
   });
@@ -325,7 +325,7 @@ describe('Admin branch diff outcomes', () => {
 
     await act(async () => rejectOld(new Error('Offline')));
     expect(dialog.getByText('Both branches have the same data.')).toBeInTheDocument();
-    expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
+    expect(dialog.queryByText('Could not load Comparison')).not.toBeInTheDocument();
   });
 
   it.each([999, 1000])('bounds rendered rows and reports possible incompleteness at the cap (%i entries)', async (count) => {
@@ -407,9 +407,7 @@ describe('Admin branch merge outcomes', () => {
     const submit = within(dialog).getByRole('button', { name: 'Merge' });
     await user.click(submit);
 
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
-      'exp/rag-v2 was not merged into main',
-    );
+    expect(await screen.findByRole('group', { name: 'Merge: failed' })).toHaveTextContent('exp/rag-v2 → main');
     const region = within(dialog).getByRole('region', { name: 'Conflicts (2)' });
     const conflicts = within(region).getByRole('table');
     const modified = within(conflicts).getByRole('row', { name: /doc#1/ });
@@ -428,7 +426,7 @@ describe('Admin branch merge outcomes', () => {
       'etag-main-2',
       'etag-base-2',
     ]);
-    expect(screen.queryByText('Merged exp/rag-v2 into main')).not.toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: 'Merge: done' })).not.toBeInTheDocument();
     expect(api.listAdminBranches).toHaveBeenCalledTimes(1);
     expect(api.mergeAdminBranch).toHaveBeenNthCalledWith(
       1,
@@ -446,7 +444,7 @@ describe('Admin branch merge outcomes', () => {
       { source_branch: SAMPLE_BRANCH.branch_id, target_branch: 'main', strategy: 'prefer_branch' },
       'csrf-admin',
     );
-    expect(await screen.findByText('Merged exp/rag-v2 into main')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Merge: done' })).toHaveTextContent('exp/rag-v2 → main');
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(api.listAdminBranches).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole('button', { name: 'Merge exp/rag-v2' })).not.toBeInTheDocument();
@@ -466,7 +464,7 @@ describe('Admin branch merge outcomes', () => {
     await user.click(merge);
     let dialog = screen.getByRole('dialog');
     await user.click(within(dialog).getByRole('button', { name: 'Merge' }));
-    expect(await within(dialog).findByRole('alert')).toBeInTheDocument();
+    expect(await within(dialog).findByRole('region', { name: 'Conflicts (2)' })).toBeInTheDocument();
 
     const target = within(dialog).getByRole('textbox', { name: 'Into' });
     expect(target).toHaveValue('main');
@@ -480,7 +478,7 @@ describe('Admin branch merge outcomes', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
     await user.click(merge);
     dialog = screen.getByRole('dialog');
-    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole('region')).not.toBeInTheDocument();
     expect(within(dialog).getByRole('textbox', { name: 'Into' })).toHaveValue('main');
   });
 
@@ -496,13 +494,13 @@ describe('Admin branch merge outcomes', () => {
     const dialog = screen.getByRole('dialog');
     const submit = within(dialog).getByRole('button', { name: 'Merge' });
     await user.click(submit);
-    expect(await within(dialog).findByRole('alert')).toBeInTheDocument();
+    expect(await within(dialog).findByRole('region', { name: 'Conflicts (2)' })).toBeInTheDocument();
 
     await user.click(submit);
-    expect(await screen.findByText('Merge failed')).toBeInTheDocument();
-    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getAllByRole('group', { name: 'Merge: failed' })).toHaveLength(2));
+    expect(within(dialog).queryByRole('region')).not.toBeInTheDocument();
     expect(submit).toBeEnabled();
-    expect(screen.queryByText('Merged exp/rag-v2 into main')).not.toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: 'Merge: done' })).not.toBeInTheDocument();
     expect(api.listAdminBranches).toHaveBeenCalledTimes(1);
   });
 
@@ -527,9 +525,9 @@ describe('Admin branch merge outcomes', () => {
 
     const reopened = screen.getByRole('dialog');
     await act(async () => resolveReport(CONFLICT_REPORT));
-    expect(within(reopened).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(reopened).queryByRole('region')).not.toBeInTheDocument();
     expect(within(reopened).getByRole('button', { name: 'Merge' })).toBeEnabled();
-    expect(screen.queryByText('Merged exp/rag-v2 into main')).not.toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: 'Merge: done' })).not.toBeInTheDocument();
     expect(api.listAdminBranches).toHaveBeenCalledTimes(1);
   });
 });
@@ -626,7 +624,7 @@ describe('Console Branch & Time-Travel UI (Admin DataView + User Space)', () => 
         'csrf-admin',
       ),
     );
-    expect(await screen.findByText('Merged exp/rag-v2 into main')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Merge: done' })).toHaveTextContent('exp/rag-v2 → main');
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(api.listAdminBranches).toHaveBeenCalledTimes(3);
   });

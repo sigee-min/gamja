@@ -8,13 +8,14 @@ import { t } from '@/lib/i18n';
 
 interface TextFieldProps extends Omit<React.ComponentProps<typeof Input>, 'onChange'> {
   label: string;
+  error?: string | null;
   onChange?: (value: string) => void;
 }
 
 /** One text setting of a sign-in provider. */
-export function TextField({ label, onChange, ...input }: TextFieldProps) {
+export function TextField({ label, error, onChange, ...input }: TextFieldProps) {
   return (
-    <FormField label={label}>
+    <FormField label={label} error={error}>
       {(control) => (
         <Input
           {...control}

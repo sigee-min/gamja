@@ -18,6 +18,8 @@ import {
   type FusionKind,
   type PayloadOpKind,
 } from '@/components/shared/vectorQuery';
+import { useNotifications } from '@/components/shared/notifications';
+import { ErrorState } from '@/components/shared/state';
 import { CommandBlock } from '@/components/user/CommandBlock';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -39,6 +41,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { ApiError, getCatalog, getUserTables, hybridSearchUserTable } from '@/lib/api';
+import { toError } from '@/lib/api/client';
 import { download } from '@/lib/api/storage/download';
 import type { BucketAutoIndexStatus } from '@/lib/api/storage/autoIndex';
 import { number } from '@/lib/format';
@@ -51,6 +54,8 @@ import type {
 } from '@/lib/types';
 
 type RetrievalMode = 'lexical' | 'explicit_vector' | 'hybrid';
+
+type InputPart = 'text' | 'vector' | 'options';
 
 interface CompletedRun {
   tableName: string;
@@ -97,7 +102,8 @@ export function RagPlayground({
 }: RagPlaygroundProps) {
   const [tableMeta, setTableMeta] = React.useState<TableOverviewView | null>(null);
   const [loadingTable, setLoadingTable] = React.useState(false);
-  const [tableError, setTableError] = React.useState<string | null>(null);
+  const [tableError, setTableError] = React.useState<Error | null>(null);
+  const [tableMissing, setTableMissing] = React.useState(false);
 
   const [sparseIndex, setSparseIndex] = React.useState('');
   const [denseIndex, setDenseIndex] = React.useState('');
@@ -115,7 +121,8 @@ export function RagPlayground({
   const [explain, setExplain] = React.useState(true);
 
   const [searching, setSearching] = React.useState(false);
-  const [searchError, setSearchError] = React.useState<string | null>(null);
+  const [inputError, setInputError] = React.useState<{ at: InputPart; message: string } | null>(null);
+  const { failed } = useNotifications();
   const [openingKey, setOpeningKey] = React.useState<string | null>(null);
   const [lastRun, setLastRun] = React.useState<CompletedRun | null>(null);
 
@@ -128,25 +135,13 @@ export function RagPlayground({
   const branchBlocked = isUnsupportedBranch(branchName);
   const targetTable = status?.target_table?.trim() || '';
 
-  const formatSearchError = React.useCallback(
-    (err: unknown) => {
-      if (isRetiredGenerationError(err)) {
-        return t('rag_playground.generation_retired', undefined, locale);
-      }
-      if (isBranchRejection(err)) {
-        return t(
-          'rag_playground.unsupported_branch',
-          { branch: branchName?.trim() || 'branch' },
-          locale,
-        );
-      }
-      if (err instanceof ApiError && err.status === 403) {
-        return t('rag_playground.denied', undefined, locale);
-      }
-      return err instanceof Error && err.message ? err.message : t('vector.query_failed', undefined, locale);
-    },
-    [branchName, locale],
-  );
+  /** What helps after a failure, beside the words of the server. */
+  const adviceFor = (err: unknown) =>
+    isRetiredGenerationError(err)
+      ? t('rag_playground.generation_retired', undefined, locale)
+      : isBranchRejection(err)
+        ? t('rag_playground.unsupported_branch', { branch: branchName?.trim() || 'branch' }, locale)
+        : undefined;
 
   const loadTableMetadata = React.useCallback(async () => {
     metaAbortRef.current?.abort();
@@ -161,14 +156,8 @@ export function RagPlayground({
 
     setTableMeta(null);
     setTableError(null);
-    if (branchBlocked) {
-      setTableError(
-        t('rag_playground.unsupported_branch', { branch: branchName!.trim() }, locale),
-      );
-      setLoadingTable(false);
-      return;
-    }
-    if (!targetTable) {
+    setTableMissing(false);
+    if (branchBlocked || !targetTable) {
       setLoadingTable(false);
       return;
     }
@@ -179,9 +168,7 @@ export function RagPlayground({
       const match = resp.tables.find((tbl) => tbl.name === targetTable) ?? null;
       if (!match) {
         setLastRun(null);
-        setTableError(
-          t('rag_playground.table_unavailable', { table: targetTable }, locale),
-        );
+        setTableMissing(true);
         return;
       }
       if (match.sparse_indexes.length === 0 && match.vector_indexes.length === 0) {
@@ -206,19 +193,19 @@ export function RagPlayground({
       if (match.payload_indexes.length === 0) setPayloadOp('none');
     } catch (err) {
       if (!isCurrent()) return;
-      setTableError(formatSearchError(err));
+      setTableError(toError(err));
     } finally {
       if (activeBucketRef.current === targetBucket && metaSeqRef.current === seq) {
         setLoadingTable(false);
       }
     }
-  }, [branchBlocked, branchName, bucket, formatSearchError, locale, targetTable]);
+  }, [branchBlocked, branchName, bucket, targetTable]);
 
   React.useEffect(() => {
     activeBucketRef.current = bucket;
     searchAbortRef.current?.abort();
     setSearching(false);
-    setSearchError(null);
+    setInputError(null);
     setOpeningKey(null);
     setLastRun(null);
     setTextQuery('');
@@ -256,8 +243,9 @@ export function RagPlayground({
   const executeSearch = React.useCallback(
     async (explicitPayload?: HybridSearchRequest) => {
       if (!tableMeta || !status || branchBlocked) return;
-      setSearchError(null);
+      setInputError(null);
 
+      let at: InputPart = 'vector';
       let payload: HybridSearchRequest;
       let mode: RetrievalMode;
       const textAttr = activeSparse?.attribute || 'body';
@@ -279,12 +267,14 @@ export function RagPlayground({
           if (!hasDense && denseVecRaw.trim()) {
             throw new Error(t('rag_playground.no_vector_index', undefined, locale));
           }
+          at = 'text';
           if (!trimmedText && denseVector === null) {
             throw new Error(t('rag_playground.query_required', undefined, locale));
           }
           if (trimmedText && !activeSparse) {
             throw new Error(t('rag_playground.no_sparse_index', undefined, locale));
           }
+          at = 'options';
           const fusion = parseFusionStrategy(fusionKind, rrfK, denseWeight, sparseWeight);
           const payloadFilter = buildPayloadFilter(
             payloadAttr,
@@ -312,7 +302,7 @@ export function RagPlayground({
           };
         }
       } catch (err) {
-        setSearchError(err instanceof Error ? err.message : t('vector.query_failed', undefined, locale));
+        setInputError({ at, message: toError(err).message });
         return;
       }
 
@@ -328,6 +318,11 @@ export function RagPlayground({
         searchSeqRef.current === seq &&
         !controller.signal.aborted;
 
+      const operation = {
+        action: t('vector.run_search', undefined, locale),
+        target: tableMeta.name,
+        reads: true,
+      };
       setSearching(true);
       try {
         const response = await hybridSearchUserTable(tableMeta.name, payload, csrfToken, {
@@ -348,7 +343,7 @@ export function RagPlayground({
       } catch (err) {
         if (!isCurrent()) return;
         if (isRetiredGenerationError(err)) onRefreshStatus?.();
-        setSearchError(formatSearchError(err));
+        failed(operation, err, { note: adviceFor(err) });
       } finally {
         if (activeBucketRef.current === targetBucket && searchSeqRef.current === seq) {
           setSearching(false);
@@ -365,7 +360,7 @@ export function RagPlayground({
       denseVecRaw,
       denseWeight,
       explain,
-      formatSearchError,
+      failed,
       fusionKind,
       hasDense,
       hasSparse,
@@ -386,8 +381,12 @@ export function RagPlayground({
 
   const openSourceObject = async (objectKey: string) => {
     const targetBucket = bucket;
+    const operation = {
+      action: t('userView.download', undefined, locale),
+      target: `${targetBucket}/${objectKey}`,
+      reads: true,
+    };
     setOpeningKey(objectKey);
-    setSearchError(null);
     try {
       const page = await getCatalog(
         { bucket: targetBucket, prefix: objectKey, folders: false },
@@ -396,9 +395,9 @@ export function RagPlayground({
       if (activeBucketRef.current !== targetBucket) return;
       const match = (page.objects ?? []).find((entry) => entry.key === objectKey && entry.version);
       if (!match?.version) {
-        setSearchError(
-          t('rag_playground.source_not_found', { key: objectKey, bucket: targetBucket }, locale),
-        );
+        failed(operation, null, {
+          detail: t('rag_playground.source_not_found', { key: objectKey, bucket: targetBucket }, locale),
+        });
         return;
       }
       const query = new URLSearchParams({
@@ -410,12 +409,13 @@ export function RagPlayground({
       await download(`/console/api/user/objects/download?${query}`, basename);
     } catch (err) {
       if (activeBucketRef.current !== targetBucket) return;
-      setSearchError(formatSearchError(err));
+      failed(operation, err);
     } finally {
       if (activeBucketRef.current === targetBucket) setOpeningKey(null);
     }
   };
 
+  const errorAt = (part: InputPart) => (inputError?.at === part ? inputError.message : null);
   const generationChanged =
     lastRun !== null &&
     status !== null &&
@@ -483,18 +483,20 @@ export function RagPlayground({
           </div>
         )}
 
-        {(tableError || searchError) && (
-          <div
-            role="alert"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-bad bg-bad-soft px-3 py-2 text-sm text-bad"
-          >
-            <div>{searchError ?? tableError}</div>
-            {tableError && !branchBlocked && (
-              <Button size="sm" variant="secondary" onClick={() => void loadTableMetadata()}>
-                {t('state.retry', undefined, locale)}
-              </Button>
-            )}
-          </div>
+        {(branchBlocked || tableMissing) && (
+          <p className="text-sm text-ink2">
+            {branchBlocked
+              ? t('rag_playground.unsupported_branch', { branch: branchName!.trim() }, locale)
+              : t('rag_playground.table_unavailable', { table: targetTable }, locale)}
+          </p>
+        )}
+        {tableError && (
+          <ErrorState
+            error={tableError}
+            subject={targetTable}
+            onRetry={() => void loadTableMetadata()}
+            retrying={loadingTable}
+          />
         )}
 
         {generationChanged && lastRun && status && (
@@ -530,7 +532,7 @@ export function RagPlayground({
           >
             <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
               <div className="space-y-1 md:col-span-2">
-                <FormField label={t('rag_playground.lexical_query', undefined, locale)}>
+                <FormField label={t('rag_playground.lexical_query', undefined, locale)} error={errorAt('text')}>
                   {(control) => (
                     <Input
                       {...control}
@@ -577,7 +579,7 @@ export function RagPlayground({
 
             <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
               <div className="space-y-1 md:col-span-2">
-                <FormField label={t('vector.dense_vector', undefined, locale)}>
+                <FormField label={t('vector.dense_vector', undefined, locale)} error={errorAt('vector')}>
                   {(control) => (
                     <Input
                       {...control}
@@ -748,6 +750,11 @@ export function RagPlayground({
                   </FormField>
                 }
               />
+            )}
+            {errorAt('options') && (
+              <p role="alert" className="text-sm text-bad">
+                {errorAt('options')}
+              </p>
             )}
           </form>
         )}

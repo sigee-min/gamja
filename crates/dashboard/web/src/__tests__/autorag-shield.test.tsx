@@ -264,14 +264,12 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
 
     // 403 keeps sheet open
     await user.click(within(dialog).getByRole('button', { name: 'Create Policy' }));
-    expect(
-      await screen.findByText('Access denied for bucket or target table.'),
-    ).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Create Policy: refused' })).toBeInTheDocument();
     expect(screen.getByRole('dialog')).toBeInTheDocument();
 
     // 500 keeps sheet open
     await user.click(within(dialog).getByRole('button', { name: 'Create Policy' }));
-    expect(await screen.findByText('Auto-RAG policy save failed (500)')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Create Policy: failed' })).toBeInTheDocument();
 
     // Retry succeeds and closes sheet
     await user.click(within(dialog).getByRole('button', { name: 'Create Policy' }));
@@ -303,19 +301,15 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
 
     wrap(<AutoRagPanel scope="user" csrfToken="csrf-user" />);
 
-    expect(await screen.findByText('pol-1')).toBeInTheDocument();
+    expect(await screen.findByRole('row', { name: /pol-1\b/ })).toBeInTheDocument();
     expect(screen.queryByText('pol-6')).not.toBeInTheDocument();
 
-    // Replay DLQ error toast
     await user.click(screen.getByRole('button', { name: 'Replay DLQ pol-1' }));
-    expect(await screen.findByText('DLQ replay failed (502)')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Replay DLQ: failed' })).toHaveTextContent('pol-1');
 
-    // Delete 403 error toast
     await user.click(screen.getByRole('button', { name: 'Delete pol-1' }));
     await user.click(screen.getByRole('button', { name: 'Delete policy' }));
-    expect(
-      await screen.findByText('Access denied for Auto-RAG policy delete.'),
-    ).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Delete policy: refused' })).toHaveTextContent('pol-1');
 
     // Move to page 2 -> see pol-6
     await user.click(screen.getByRole('button', { name: 'Next page' }));
@@ -326,7 +320,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     await user.click(await screen.findByRole('option', { name: 'Hybrid (BM25 + Vector)' }));
     await waitFor(() => {
       expect(screen.getByText('pol-6')).toBeInTheDocument();
-      expect(screen.queryByText('pol-1')).not.toBeInTheDocument();
+      expect(screen.queryByRole('row', { name: /pol-1\b/ })).not.toBeInTheDocument();
     });
   });
 
@@ -362,28 +356,29 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
       expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
       expect(screen.queryByText(empty)).not.toBeInTheDocument();
       await act(async () => rejectLoad(new api.ApiError(503)));
-      expect(screen.getByRole('alert')).toHaveTextContent('Could not load Auto-RAG Pipelines');
+      const failure = screen.getByRole('group', { name: 'Could not load Auto-RAG Pipelines' });
       expect(screen.queryByText(empty)).not.toBeInTheDocument();
 
       await user.click(screen.getByRole('button', { name: 'Try again' }));
       expect(screen.getByRole('button', { name: 'Try again' })).toBeDisabled();
       await act(async () => resolveRetry([item]));
-      expect(screen.getByText('policy-stale')).toBeInTheDocument();
-      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.getByRole('row', { name: /policy-stale/ })).toBeInTheDocument();
+      expect(screen.queryByText(/^Could not load/, { selector: 'div' })).not.toBeInTheDocument();
+      expect(failure).toBeVisible();
 
       await user.click(screen.getByRole('button', { name: 'Delete policy-stale' }));
       await user.click(screen.getByRole('button', { name: 'Delete policy' }));
       expect(
         await screen.findByText(/Auto-RAG Pipelines could not be refreshed/),
       ).toBeInTheDocument();
-      expect(screen.getByText('policy-stale')).toBeInTheDocument();
+      expect(screen.getByRole('row', { name: /policy-stale/ })).toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'Delete policy-stale' })).toBeDisabled();
       expect(screen.queryByText(empty)).not.toBeInTheDocument();
       expect(remove).toHaveBeenCalledTimes(1);
 
       await user.click(screen.getByRole('button', { name: 'Try again' }));
       expect(await screen.findByText(empty)).toBeInTheDocument();
-      expect(screen.queryByText('policy-stale')).not.toBeInTheDocument();
+      expect(screen.queryByRole('cell', { name: /policy-stale/ })).not.toBeInTheDocument();
       expect(screen.queryByText(/could not be refreshed/)).not.toBeInTheDocument();
       expect(list).toHaveBeenCalledTimes(4);
     },
@@ -429,7 +424,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
       await act(async () => resolveOld([old]));
       expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
       await act(async () => rejectNew(new api.ApiError(403)));
-      expect(screen.getByRole('alert')).toHaveTextContent('No access to Auto-RAG Pipelines');
+      expect(screen.getByRole('group', { name: 'No access to Auto-RAG Pipelines' })).toBeInTheDocument();
       expect(screen.queryByText('old-policy')).not.toBeInTheDocument();
     },
   );
@@ -464,7 +459,6 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     await act(async () => resolveDelete({ deleted: true, policy_id: 'old-policy' }));
     expect(list.mock.calls).toEqual(['b1', 'b2', 'b1', 'b1'].map(bucketLoadCall));
     expect(screen.getByText(t('autorag.empty', undefined, 'en'))).toBeInTheDocument();
-    expect(screen.queryByText('old-policy')).not.toBeInTheDocument();
   });
 
   it.each(['b1', 'b3'])(
@@ -532,7 +526,6 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
         (activeBucket === 'b1' ? ['b1', 'b1'] : ['b1', activeBucket, activeBucket]).map(bucketLoadCall),
       );
       expect(screen.getByText(t('autorag.empty', undefined, 'en'))).toBeInTheDocument();
-      expect(screen.queryByText('rag-b1')).not.toBeInTheDocument();
     },
   );
 
@@ -1287,7 +1280,7 @@ describe('ShieldSection & shieldTypes helpers', () => {
     await user.click(screen.getByRole('switch', { name: 'Block the account automatically' }));
 
     await user.click(screen.getByRole('button', { name: 'Save rules' }));
-    expect(await screen.findByText('The rules were not saved (500)')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Save rules: failed' })).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Save rules' }));
     await waitFor(() =>
@@ -1303,7 +1296,7 @@ describe('ShieldSection & shieldTypes helpers', () => {
         { signal: expect.any(AbortSignal) },
       ),
     );
-    expect(await screen.findByText('Saved the ransomware protection rules')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Save rules: done' })).toBeInTheDocument();
   });
 
   it('cancelling GuardedAdminDialog closes dialog without invoking restoreShieldWorm', async () => {
@@ -1363,10 +1356,10 @@ describe('BucketAutoIndex safety & staleness', () => {
 
     for (const [bucket, msg] of [
       ['b3', 'Auto-Index is unavailable on this gateway'],
-      ['b4', 'Access denied for bucket Auto-Index.'],
+      ['b4', 'No access to Bucket Auto-Index'],
     ] as const) {
       rerender(<BucketAutoIndex bucket={bucket} csrfToken="csrf" />);
-      expect(await screen.findByText(msg)).toBeInTheDocument();
+      expect((await screen.findAllByText(msg))[0]).toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'Enable Auto-Index' })).toBeDisabled();
     }
   });

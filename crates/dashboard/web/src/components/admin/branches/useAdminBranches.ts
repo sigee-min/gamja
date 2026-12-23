@@ -1,11 +1,10 @@
 import { t } from '@/lib/i18n';
 import * as React from 'react';
 import { parseAsOfMs } from '@/lib/asOf';
-import { useToast } from '@/components/shared/notifications';
+import { useNotifications } from '@/components/shared/notifications';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { useResource } from '@/hooks/useResource';
 import {
-  ApiError,
   createAdminBranch,
   deleteAdminBranch,
   diffAdminBranches,
@@ -44,7 +43,7 @@ type MergeOutcome =
   | { kind: 'failed' };
 
 export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
-  const { toast } = useToast();
+  const { done, failed } = useNotifications();
   const branchResource = useResource((options) => listAdminBranches(undefined, options), [], {
     pollKey: refreshSignal,
   });
@@ -58,10 +57,11 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
     async (input: CreateBranchInput): Promise<boolean> => {
       if (!input.branchId.trim() || !input.scopeTarget.trim() || busy || !metadataReady) return false;
       const parsedAsOf = parseAsOfMs(input.asOfRaw);
-      if (parsedAsOf.kind === 'invalid') {
-        toast(parsedAsOf.message, 'error');
-        return false;
-      }
+      if (parsedAsOf.kind === 'invalid') return false;
+      const operation = {
+        action: t('adminDataView.branches.create'),
+        target: input.branchId.trim(),
+      };
       setBusy(true);
       try {
         await createAdminBranch(
@@ -75,22 +75,17 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
           },
           csrfToken,
         );
-        toast(t('branches.toast_admin_created', { id: input.branchId.trim() }), 'success');
+        done(operation);
         await loadBranches();
         return true;
       } catch (err) {
-        toast(
-          err instanceof ApiError
-            ? t('branches.toast_admin_create_failed_status', { status: err.status })
-            : t('branches.toast_admin_create_failed'),
-          'error',
-        );
+        failed(operation, err);
         return false;
       } finally {
         setBusy(false);
       }
     },
-    [busy, csrfToken, loadBranches, metadataReady, toast],
+    [busy, csrfToken, loadBranches, metadataReady, done, failed],
   );
 
   const runDiff = React.useCallback(
@@ -116,6 +111,11 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
       strategy: MergeStrategy,
     ): Promise<MergeOutcome> => {
       if (busy || !metadataReady) return { kind: 'failed' };
+      const operation = {
+        action: t('adminDataView.branches.merge'),
+        target: `${sourceBranch} → main`,
+        mode: t(`adminDataView.branches.strategy_${strategy}`),
+      };
       setBusy(true);
       try {
         const report = await mergeAdminBranch(
@@ -128,51 +128,40 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
         );
         // A successful HTTP response can report conflicts without committing the merge.
         if (report.committed_generation == null) {
+          failed(operation, null, { note: t('adminDataView.branches.not_merged') });
           return { kind: 'conflict', report };
         }
-        toast(
-          t('branches.toast_merged', { source: report.source_branch, target: report.target_branch }),
-          'success',
-        );
+        done(operation);
         await loadBranches();
         return { kind: 'committed' };
       } catch (err) {
-        toast(
-          err instanceof ApiError
-            ? t('branches.toast_merge_failed_status', { status: err.status })
-            : t('branches.toast_merge_failed'),
-          'error',
-        );
+        failed(operation, err);
         return { kind: 'failed' };
       } finally {
         setBusy(false);
       }
     },
-    [busy, csrfToken, loadBranches, metadataReady, toast],
+    [busy, csrfToken, loadBranches, metadataReady, done, failed],
   );
 
   const deleteBranch = React.useCallback(
     async (branchId: string): Promise<boolean> => {
       if (busy || !metadataReady) return false;
+      const operation = { action: t('adminDataView.branches.delete'), target: branchId };
       setBusy(true);
       try {
         await deleteAdminBranch(branchId, csrfToken);
-        toast(t('branches.toast_deleted', { id: branchId }), 'success');
+        done(operation);
         await loadBranches();
         return true;
       } catch (err) {
-        toast(
-          err instanceof ApiError
-            ? t('common.delete_failed_status', { status: err.status })
-            : t('common.delete_failed'),
-          'error',
-        );
+        failed(operation, err);
         return false;
       } finally {
         setBusy(false);
       }
     },
-    [busy, csrfToken, loadBranches, metadataReady, toast],
+    [busy, csrfToken, loadBranches, metadataReady, done, failed],
   );
 
   return {

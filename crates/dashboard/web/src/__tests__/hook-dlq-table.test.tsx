@@ -253,9 +253,9 @@ describe('Admin DlqTab and User DlqCard integration over HookDlqTable', () => {
     expect(screen.getByText('dlq-1')).toBeInTheDocument();
     expect(screen.queryByText('dlq-6')).not.toBeInTheDocument();
 
-    // Single replay failure shows status error toast and skips reload
+    // A replay that fails is told on a card and skips the reload
     await user.click(screen.getAllByRole('button', { name: 'Replay' })[0]);
-    expect(await screen.findByText('Replay failed (502)')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Replay: failed' })).toHaveTextContent('dlq-1');
     expect(api.replayHookDlq).toHaveBeenCalledWith('dlq-1', 'csrf-admin');
     expect(onReload).not.toHaveBeenCalled();
 
@@ -264,7 +264,7 @@ describe('Admin DlqTab and User DlqCard integration over HookDlqTable', () => {
     expect(screen.getByText('dlq-6')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Replay' }));
     await waitFor(() => expect(api.replayHookDlq).toHaveBeenCalledWith('dlq-6', 'csrf-admin'));
-    expect(await screen.findByText('dlq-6 arrived')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Replay: done' })).toHaveTextContent('dlq-6');
     expect(onReload).toHaveBeenCalledTimes(1);
   });
 
@@ -279,9 +279,11 @@ describe('Admin DlqTab and User DlqCard integration over HookDlqTable', () => {
     wrap(<DlqTab dlq={entries} csrfToken="csrf-admin" onReload={vi.fn().mockResolvedValue(undefined)} />);
 
     await user.click(screen.getAllByRole('button', { name: 'Replay' })[0]);
-    const again = 'dlq-1 failed again: The receiver answered with HTTP 502';
-    expect(await screen.findByText(again)).toBeInTheDocument();
-    expect(screen.queryByText('dlq-1 arrived')).not.toBeInTheDocument();
+    const again = await screen.findByRole('group', { name: 'Replay: failed' });
+    await user.click(within(again).getByRole('button', { name: 'Show details' }));
+    expect(again).toHaveTextContent(/dlq-1.*The receiver answered with HTTP 502/);
+    expect(again).not.toHaveTextContent('Part of it');
+    expect(screen.queryByRole('group', { name: 'Replay: done' })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Replay all' }));
     const dialog = within(screen.getByRole('alertdialog', { name: 'Replay 2 failed deliveries?' }));
@@ -292,9 +294,7 @@ describe('Admin DlqTab and User DlqCard integration over HookDlqTable', () => {
 
     await user.click(screen.getByRole('button', { name: 'Replay all' }));
     await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Replay all' }));
-    expect(
-      await screen.findByText('Replay finished: 1 arrived, 1 failed again'),
-    ).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Replay finished: 1 arrived, 1 failed again' })).toBeInTheDocument();
     expect(api.replayHookDlq).toHaveBeenCalledTimes(3);
   });
 

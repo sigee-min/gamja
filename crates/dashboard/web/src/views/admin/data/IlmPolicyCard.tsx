@@ -6,7 +6,7 @@ import type { IlmPolicy, IlmRule } from '@/components/admin/types';
 import { Name } from '@/components/shared/Name';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { FormField } from '@/components/shared/FormField';
-import { toastFailure, useToast } from '@/components/shared/notifications';
+import { useNotifications } from '@/components/shared/notifications';
 import { TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -35,7 +35,6 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { ApiError } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 
@@ -71,7 +70,7 @@ export function IlmPolicyCard({
   csrfToken,
   onSaved,
 }: IlmPolicyCardProps) {
-  const { toast } = useToast();
+  const { done, failed } = useNotifications();
   const [ilmPage, setIlmPage] = React.useState(1);
   const [ilmPageSize, setIlmPageSize] = React.useState(5);
   const [ilmSheetOpen, setIlmSheetOpen] = React.useState(false);
@@ -88,6 +87,7 @@ export function IlmPolicyCard({
   async function handleSaveIlm(e: React.FormEvent) {
     e.preventDefault();
     if (!ilmPolicyId.trim() || !ilmDataset.trim()) return;
+    const operation = { action: t('adminDataView.ilm.save'), target: ilmPolicyId.trim() };
     setIlmBusy(true);
     try {
       const days = Math.max(1, Number(ilmDays) || 30);
@@ -110,19 +110,13 @@ export function IlmPolicyCard({
         },
         csrfToken,
       );
-      toast(t('adminDataView.ilm.saved', { id: ilmPolicyId.trim() }), 'success');
+      done(operation);
       setIlmSheetOpen(false);
       setIlmPolicyId('');
       setIlmDataset('');
       await onSaved();
     } catch (err) {
-      toastFailure(
-        toast,
-        err instanceof ApiError
-          ? t('adminDataView.ilm.save_failed_status', { status: err.status })
-          : t('adminDataView.ilm.save_failed'),
-        err,
-      );
+      failed(operation, err);
     } finally {
       setIlmBusy(false);
     }

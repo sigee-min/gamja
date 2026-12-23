@@ -1,9 +1,10 @@
 import * as React from 'react';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { render } from '@/__tests__/renderWithNotifications';
 import { PilotWidget } from '@/components/pilot/PilotWidget';
-import { DOCK_CLASS, NotificationProvider } from '@/components/shared/notifications';
+import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import type { AutopilotStatus, Locale } from '@/lib/types';
@@ -154,8 +155,6 @@ describe('Admin-only pure conversational PilotWidget', () => {
     await user.click(screen.getByRole('button', { name: 'Pilot 열기' }));
 
     const panel = await screen.findByRole('region', { name: 'Pilot' });
-    expect(panel.parentElement).toHaveClass(DOCK_CLASS.panel);
-    expect(panel.parentElement).toHaveAttribute('data-dock-notifications', 'idle');
     expect(within(panel).getByText('device-00')).toBeInTheDocument();
     expect(within(panel).getByText('규칙과 AI 모델')).toBeInTheDocument();
     expect(within(panel).getByText('Drain degraded node-2')).toBeInTheDocument();
@@ -353,7 +352,7 @@ describe('Admin-only pure conversational PilotWidget', () => {
     expect(mode).toBeDisabled();
     expect(mode).toHaveTextContent('Advisory');
     await act(async () => request.reject(new api.ApiError(403)));
-    expect(screen.getByRole('alert')).toHaveTextContent('(403)');
+    expect(screen.getByRole('group', { name: 'Risky actions: refused' })).toHaveTextContent('Auto-Approve');
     expect(mode).toHaveTextContent('Advisory');
   });
 
@@ -678,7 +677,8 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
       .mockResolvedValueOnce({ ...cfg, revision: 20, oidc: { ...cfg.oidc, client_id: 'changed' } });
     const save = screen.getByRole('button', { name: 'Save' });
     await user.click(save);
-    expect(await screen.findByText('Offline')).toBeInTheDocument();
+    expect(await screen.findByText(/could not be refreshed/)).toBeInTheDocument();
+    expect(document.querySelectorAll('[data-notify-id]')).toHaveLength(2);
     expect(save).toBeDisabled();
     expect(screen.queryByText('Keep my draft')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Refresh settings and issuers' }));
@@ -729,7 +729,7 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
         'csrf-admin',
       ),
     );
-    expect(await screen.findByText(/Signing keys: https:\/\/idp\.example\.com/)).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Check issuer: done', hidden: true })).toBeInTheDocument();
 
     // Save OIDC config (PUT /console/api/admin/auth/config)
     await user.click(screen.getByRole('button', { name: 'Save' }));

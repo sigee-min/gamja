@@ -1,4 +1,3 @@
-import { ApiError } from '@/lib/api';
 import { t, type TranslationKey } from '@/lib/i18n';
 import type {
   AutopilotApprovalCard,
@@ -38,14 +37,6 @@ export function appendBoundedPilotMessage(
 
 export function makePilotMessageId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-}
-
-export function formatPilotApiError(
-  err: unknown,
-  label: string,
-  unavailableText: string,
-): string {
-  return err instanceof ApiError ? `${label} (${err.status}).` : unavailableText;
 }
 
 export function buildAnalyzePayload(

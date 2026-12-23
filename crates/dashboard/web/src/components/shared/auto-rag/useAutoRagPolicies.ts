@@ -1,8 +1,7 @@
 import * as React from 'react';
-import { toastFailure, useToast } from '@/components/shared/notifications';
+import { useNotifications } from '@/components/shared/notifications';
 import { useResource } from '@/hooks/useResource';
 import {
-  ApiError,
   deleteAdminAutoRag,
   deleteUserAutoRag,
   listAdminAutoRag,
@@ -46,7 +45,7 @@ export function useAutoRagPolicies({
   defaultBucket: string | null;
   refreshSignal: number;
 }) {
-  const { toast } = useToast();
+  const { done, failed } = useNotifications();
   // Serialize server mutations across the mounted panel's scope transitions.
   const [busy, setBusy] = React.useState(false);
   const policies = useResource(
@@ -71,6 +70,10 @@ export function useAutoRagPolicies({
       const affectedBuckets = previous
         ? [payload.source_bucket, previous.policy.source_bucket]
         : undefined;
+      const operation = {
+        action: t(previous ? 'autorag.update_submit' : 'autorag.create_submit'),
+        target: payload.policy_id,
+      };
       setBusy(true);
       try {
         if (scope === 'admin') {
@@ -78,33 +81,24 @@ export function useAutoRagPolicies({
         } else {
           await upsertUserAutoRag(payload, csrfToken);
         }
-        toast(t('autorag.toast_saved', { id: payload.policy_id }), 'success');
+        done(operation);
         await resourceScope.invalidate(affectsPolicyKey(scope, affectedBuckets));
         return true;
       } catch (err) {
-        if (err instanceof ApiError && err.status === 403) {
-          toastFailure(toast, t('autorag.toast_save_denied'), err);
-        } else {
-          toastFailure(
-            toast,
-            err instanceof ApiError
-              ? t('autorag.toast_save_failed_status', { status: err.status })
-              : t('autorag.toast_save_failed'),
-            err,
-          );
-        }
+        failed(operation, err);
         return false;
       } finally {
         setBusy(false);
       }
     },
-    [busy, scope, csrfToken, toast, resourceScope, rows, policies.status, policies.refreshing],
+    [busy, scope, csrfToken, done, failed, resourceScope, rows, policies.status, policies.refreshing],
   );
 
   const deletePolicy = React.useCallback(
     async (id: string) => {
       const policy = rows?.find((row) => row.policy.policy_id === id)?.policy;
       if (busy || !policy) return;
+      const operation = { action: t('confirm.autorag_action'), target: id };
       setBusy(true);
       try {
         if (scope === 'admin') {
@@ -112,48 +106,37 @@ export function useAutoRagPolicies({
         } else {
           await deleteUserAutoRag(id, csrfToken);
         }
-        toast(t('autorag.toast_deleted', { id }), 'success');
+        done(operation);
         await resourceScope.invalidate(affectsPolicyKey(scope, [policy.source_bucket]));
       } catch (err) {
-        toastFailure(
-          toast,
-          err instanceof ApiError && err.status === 403
-            ? t('autorag.toast_delete_denied')
-            : t('autorag.toast_delete_failed'),
-          err,
-        );
+        failed(operation, err);
       } finally {
         setBusy(false);
       }
     },
-    [busy, scope, csrfToken, toast, resourceScope, rows],
+    [busy, scope, csrfToken, done, failed, resourceScope, rows],
   );
 
   const replayDlq = React.useCallback(
     async (id: string) => {
       const policy = rows?.find((row) => row.policy.policy_id === id)?.policy;
       if (busy || !policy) return;
+      const operation = { action: t('autorag.replay'), target: id };
       setBusy(true);
       try {
         const res =
           scope === 'admin'
             ? await replayAdminAutoRagDlq(id, csrfToken)
             : await replayUserAutoRagDlq(id, csrfToken);
-        toast(t('autorag.toast_replayed', { n: res.recovered, id }), 'success');
+        done(operation, { rows: [[t('autorag.recovered'), String(res.recovered)]] });
         await resourceScope.invalidate(affectsPolicyKey(scope, [policy.source_bucket]));
       } catch (err) {
-        toastFailure(
-          toast,
-          err instanceof ApiError
-            ? t('autorag.toast_replay_failed_status', { status: err.status })
-            : t('autorag.toast_replay_failed'),
-          err,
-        );
+        failed(operation, err);
       } finally {
         setBusy(false);
       }
     },
-    [busy, scope, csrfToken, toast, resourceScope, rows],
+    [busy, scope, csrfToken, done, failed, resourceScope, rows],
   );
 
   return {

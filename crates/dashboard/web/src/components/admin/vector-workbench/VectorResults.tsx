@@ -96,16 +96,6 @@ export function VectorResults({ state }: { state: VectorWorkbenchState }) {
 
   if (!activeTable) return <Note>{t('adminDataView.vector.no_table')}</Note>;
   if (state.busy) return <SkeletonLines lines={5} className="p-4" />;
-  if (state.error) {
-    return (
-      <p
-        role="alert"
-        className="m-4 rounded-md bg-bad-soft px-3 py-2 text-sm text-bad wrap-anywhere"
-      >
-        {state.error}
-      </p>
-    );
-  }
   if (!result) return <Note>{t('adminDataView.vector.not_run')}</Note>;
 
   const paged = paginateSlice<Hit>(result.items, page, pageSize);

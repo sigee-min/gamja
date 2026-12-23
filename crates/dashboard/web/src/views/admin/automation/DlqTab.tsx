@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { HookDlqTable, hookFailureReason } from '@/components/shared/HookDlqTable';
-import { toastFailure, useToast } from '@/components/shared/notifications';
+import { useNotifications } from '@/components/shared/notifications';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -12,7 +12,7 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { replayHookPages } from '@/lib/replayHookPages';
-import { ApiError, getHookDlq, replayHookDlq } from '@/lib/api';
+import { getHookDlq, replayHookDlq } from '@/lib/api';
 import { number } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { HookConfig, HookDlqEntry } from '@/lib/types';
@@ -55,12 +55,12 @@ async function replay(entryId: string, csrfToken: string) {
     error?: string | null;
   } | null;
   return record?.status && record.status !== 'delivered'
-    ? { reason: hookFailureReason(record.error) }
+    ? hookFailureReason(record.error)
     : null;
 }
 
 export function DlqTab({ dlq, hooks, partial = false, csrfToken, onReload }: DlqTabProps) {
-  const { toast } = useToast();
+  const { notify, done, failed } = useNotifications();
   const [busyDlqId, setBusyDlqId] = React.useState<string | null>(null);
   const [asking, setAsking] = React.useState(false);
   const [replayed, setReplayed] = React.useState<number | null>(null);
@@ -73,22 +73,16 @@ export function DlqTab({ dlq, hooks, partial = false, csrfToken, onReload }: Dlq
   const askFor = partial ? 'partial_' : dlq.length === 1 ? 'one_' : '';
 
   async function handleReplayOne(entryId: string) {
+    const operation = { action: t('deliverySecurity.replay'), target: entryId };
     setBusyDlqId(entryId);
     try {
       const failure = await replay(entryId, csrfToken);
-      if (failure) {
-        toast(t('deliverySecurity.replay_failed_again', { id: entryId, ...failure }), 'error');
-      } else {
-        toast(t('deliverySecurity.replay_done', { id: entryId }), 'success');
-      }
+      // The receiver has answered: it does not have the event.
+      if (failure) failed(operation, null, { detail: failure, note: undefined });
+      else done(operation);
       await onReload();
     } catch (err) {
-      toast(
-        err instanceof ApiError
-          ? t('dlq.toast_replay_failed_status', { status: err.status })
-          : t('dlq.toast_replay_failed'),
-        'error',
-      );
+      failed(operation, err);
     } finally {
       setBusyDlqId(null);
     }
@@ -105,15 +99,15 @@ export function DlqTab({ dlq, hooks, partial = false, csrfToken, onReload }: Dlq
           const failure = await replay(id, csrfToken).finally(() =>
             setReplayed((count) => (count ?? 0) + 1),
           );
-          if (failure) throw new Error(failure.reason);
+          if (failure) throw new Error(failure);
         },
       );
-      toast(
-        t('deliverySecurity.replay_all_done', result),
-        result.failed > 0 ? 'warning' : 'success',
-      );
+      notify({
+        tone: result.failed > 0 ? 'warning' : 'success',
+        title: t('deliverySecurity.replay_all_done', result),
+      });
     } catch (err) {
-      toastFailure(toast, t('dlq.toast_replay_failed'), err);
+      failed({ action: t('deliverySecurity.replay_all') }, err);
     } finally {
       await onReload();
       replayingRef.current = false;

@@ -8,7 +8,7 @@ import { hookFailureReason } from '@/components/shared/HookDlqTable';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { RowActions } from '@/components/shared/RowActions';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
-import { useToast } from '@/components/shared/notifications';
+import { useNotifications } from '@/components/shared/notifications';
 import { StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -22,7 +22,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import type { Resource } from '@/hooks/useResource';
-import { ApiError, deleteHook, testHook, upsertHook } from '@/lib/api';
+import { deleteHook, testHook, upsertHook } from '@/lib/api';
 import { number } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { HookConfig, HookDlqEntry, HookPreset } from '@/lib/types';
@@ -122,7 +122,7 @@ function eventsText(filter: HookConfig['filter'] | undefined): string {
 }
 
 export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }: HooksCardProps) {
-  const { toast } = useToast();
+  const { done, failed: notDone } = useNotifications();
   const [hookSheetOpen, setHookSheetOpen] = React.useState(false);
   const [busyHookId, setBusyHookId] = React.useState<string | null>(null);
   const [tests, setTests] = React.useState<Record<string, TestResult>>({});
@@ -130,6 +130,10 @@ export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }:
   const [pageSize, setPageSize] = React.useState(5);
 
   async function handleToggleHook(hook: HookConfig, nextEnabled: boolean) {
+    const operation = {
+      action: t(`deliverySecurity.${nextEnabled ? 'turn_on' : 'turn_off'}`),
+      target: hook.name,
+    };
     setBusyHookId(hook.id);
     try {
       await upsertHook(
@@ -147,23 +151,16 @@ export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }:
       onHooksChange((prev) =>
         prev.map((h) => (h.id === hook.id ? { ...h, enabled: nextEnabled } : h)),
       );
-      toast(
-        t(`deliverySecurity.${nextEnabled ? 'turned_on' : 'turned_off'}`, { name: hook.name }),
-        'success',
-      );
+      done(operation);
     } catch (err) {
-      toast(
-        err instanceof ApiError
-          ? t('deliverySecurity.switch_failed_status', { status: err.status })
-          : t('deliverySecurity.switch_failed'),
-        'error',
-      );
+      notDone(operation, err);
     } finally {
       setBusyHookId(null);
     }
   }
 
   async function handleTestHook(hook: HookConfig) {
+    const operation = { action: t('deliverySecurity.send_test'), target: hook.name, reads: true };
     setBusyHookId(hook.id);
     try {
       const reply: { ok: boolean; record?: { error?: string | null } } = await testHook(
@@ -172,40 +169,25 @@ export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }:
       );
       const failure = reply.ok ? null : hookFailureReason(reply.record?.error);
       setTests((prev) => ({ ...prev, [hook.id]: { failure, at: Date.now() } }));
-      if (failure === null) {
-        toast(t('deliverySecurity.toast_test_arrived', { name: hook.name }), 'success');
-      } else {
-        toast(
-          t('deliverySecurity.toast_test_failed', { name: hook.name, reason: failure }),
-          'error',
-        );
-      }
+      if (failure === null) done(operation);
+      else notDone(operation, null, { detail: failure });
       await onReload();
     } catch (err) {
-      toast(
-        err instanceof ApiError
-          ? t('hooks.toast_test_failed_status', { status: err.status })
-          : t('hooks.toast_test_failed'),
-        'error',
-      );
+      notDone(operation, err);
     } finally {
       setBusyHookId(null);
     }
   }
 
   async function handleDeleteHook(hook: HookConfig) {
+    const operation = { action: t('confirm.hook_action'), target: hook.name };
     setBusyHookId(hook.id);
     try {
       await deleteHook(hook.id, csrfToken);
-      toast(t('deliverySecurity.deleted', { name: hook.name }), 'success');
+      done(operation);
       await onReload();
     } catch (err) {
-      toast(
-        err instanceof ApiError
-          ? t('common.delete_failed_status', { status: err.status })
-          : t('common.delete_failed'),
-        'error',
-      );
+      notDone(operation, err);
     } finally {
       setBusyHookId(null);
     }

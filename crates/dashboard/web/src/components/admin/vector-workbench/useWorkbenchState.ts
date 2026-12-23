@@ -4,7 +4,7 @@ import {
   useVectorQueryWorkbench,
   type WorkbenchQueryMode,
 } from '@/components/shared/useVectorQueryWorkbench';
-import { ApiError, hybridSearchTable, multiVecSearchTable } from '@/lib/api';
+import { hybridSearchTable, multiVecSearchTable } from '@/lib/api';
 import type { TableOverviewView } from '@/lib/types';
 
 export type WorkbenchPresetMode = WorkbenchQueryMode;
@@ -39,14 +39,8 @@ export function useWorkbenchState({
     initialMode: 'dense_rabitq4',
     hybridSearch: hybridSearchTable,
     multiVecSearch: multiVecSearchTable,
-    mapError: (err) =>
-      err instanceof ApiError
-        ? t('vector.query_failed_status', { status: err.status })
-        : err instanceof Error
-          ? err.message
-          : t('vector.query_failed'),
     multiVectorError: t('vector.multi_vector_invalid'),
   });
 
-  return { ...state, activeTable, setTableName, error: state.error ?? '' };
+  return { ...state, activeTable, setTableName };
 }

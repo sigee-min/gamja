@@ -3,10 +3,9 @@ import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import * as React from 'react';
 import { Copy } from 'lucide-react';
 import { formatProjectionSource } from '@/components/shared/ProjectionMountSection';
-import { useCopyProjectionExportPath } from '@/components/shared/useProjectionMount';
 import { Name } from '@/components/shared/Name';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { useToast } from '@/components/shared/notifications';
+import { useNotifications } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
 import { Card, CardHeader } from '@/components/ui/card';
@@ -25,7 +24,8 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { ApiError, deleteAdminProjection, listAdminProjections } from '@/lib/api';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
+import { deleteAdminProjection, listAdminProjections } from '@/lib/api';
 import { useResource } from '@/hooks/useResource';
 import { byteText, number, utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
@@ -36,8 +36,8 @@ export interface ProjectionPanelProps {
 }
 
 export function ProjectionPanel({ csrfToken, refreshSignal = 0 }: ProjectionPanelProps) {
-  const { toast } = useToast();
-  const copyExportPath = useCopyProjectionExportPath();
+  const { done, failed } = useNotifications();
+  const { copy } = useCopyToClipboard();
   const { status, data, error, updatedAt, refreshing, reload } = useResource(
     (options) => listAdminProjections(undefined, options),
     [],
@@ -60,18 +60,14 @@ export function ProjectionPanel({ csrfToken, refreshSignal = 0 }: ProjectionPane
 
   async function handleUnmount(id: string) {
     if (busy || !metadataReady) return;
+    const operation = { action: t('confirm.projection_action'), target: id };
     setBusy(true);
     try {
       await deleteAdminProjection(id, csrfToken);
-      toast(t('projections.toast_unmounted', { id }), 'success');
+      done(operation);
       await reload();
     } catch (err) {
-      toast(
-        err instanceof ApiError
-          ? t('projections.toast_unmount_failed_status', { status: err.status })
-          : t('projections.toast_unmount_failed'),
-        'error',
-      );
+      failed(operation, err);
     } finally {
       setBusy(false);
     }
@@ -144,7 +140,7 @@ export function ProjectionPanel({ csrfToken, refreshSignal = 0 }: ProjectionPane
                       icon={Copy}
                       label={t('projections.copy_export')}
                       aria-label={t('projections.copy_export_label', { id: p.projection_id })}
-                      onClick={() => copyExportPath(p.export_path)}
+                      onClick={() => void copy(p.export_path)}
                     />
                   </div>
                   <div className="text-xs text-ink3">

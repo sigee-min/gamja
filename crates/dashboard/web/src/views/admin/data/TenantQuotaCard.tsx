@@ -2,7 +2,7 @@ import * as React from 'react';
 import { saveQuota } from '@/components/admin/adminApi';
 import type { TenantQuota } from '@/components/admin/types';
 import { FormField } from '@/components/shared/FormField';
-import { toastFailure, useToast } from '@/components/shared/notifications';
+import { useNotifications } from '@/components/shared/notifications';
 import { Name } from '@/components/shared/Name';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { TableStateRow } from '@/components/shared/state';
@@ -26,7 +26,6 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { ApiError } from '@/lib/api';
 import { byteText, number } from '@/lib/format';
 import { t } from '@/lib/i18n';
 
@@ -59,7 +58,7 @@ export function TenantQuotaCard({
   csrfToken,
   onSaved,
 }: TenantQuotaCardProps) {
-  const { toast } = useToast();
+  const { done, failed } = useNotifications();
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(5);
   const [open, setOpen] = React.useState(false);
@@ -89,6 +88,7 @@ export function TenantQuotaCard({
     event.preventDefault();
     if (!tenant) return;
     const limit = (raw: string, unit = 1) => Math.round(Math.max(0, Number(raw) || 0) * unit);
+    const operation = { action: t('adminDataView.quota.save'), target: tenant };
     setBusy(true);
     try {
       await saveQuota(
@@ -102,17 +102,11 @@ export function TenantQuotaCard({
         },
         csrfToken,
       );
-      toast(t('adminDataView.quota.saved', { tenant }), 'success');
+      done(operation);
       setOpen(false);
       await onSaved();
     } catch (err) {
-      toastFailure(
-        toast,
-        err instanceof ApiError
-          ? t('adminDataView.quota.save_failed_status', { status: err.status })
-          : t('adminDataView.quota.save_failed'),
-        err,
-      );
+      failed(operation, err);
     } finally {
       setBusy(false);
     }

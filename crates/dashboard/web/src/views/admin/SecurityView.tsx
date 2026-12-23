@@ -43,7 +43,7 @@ export function SecurityView({
 function ExternalAuthEditor({ csrfToken }: { csrfToken: string }) {
   const {
     resource, draft, edit, change, close, save, busy, saving, ready, editable, conflict, reconcile,
-    oidcSecretInput, setOidcSecretInput, discoveryResult, discoveryBusy, handleTestDiscovery,
+    oidcSecretInput, setOidcSecretInput, issuerMissing, discoveryBusy, handleTestDiscovery,
     rotatedToken, rotateBusy, handleRotateScim, copiedKey, copy,
   } = useExternalAuth(csrfToken);
   const refresh = (
@@ -97,7 +97,6 @@ function ExternalAuthEditor({ csrfToken }: { csrfToken: string }) {
                 <SheetBody className="space-y-4">
                   {refresh}
                   {resource.refreshing && <p role="status">{t('state.loading')}</p>}
-                  {resource.error && <p role="alert">{resource.error.message}</p>}
                   {conflict && ready && (
                     <div className="space-y-2 rounded-lg border border-warn bg-warn-soft p-3 text-sm">
                       <p role="alert" className="text-warn">{t('security.settings_conflict')}</p>
@@ -121,7 +120,7 @@ function ExternalAuthEditor({ csrfToken }: { csrfToken: string }) {
                       <OidcProviderForm
                         oidc={draft.settings.oidc}
                         secretInput={oidcSecretInput}
-                        discoveryResult={discoveryResult}
+                        issuerMissing={issuerMissing}
                         discoveryBusy={discoveryBusy}
                         onChange={update => change('oidc', update)}
                         onSecretInputChange={setOidcSecretInput}
@@ -133,7 +132,7 @@ function ExternalAuthEditor({ csrfToken }: { csrfToken: string }) {
                         saml={draft.settings.saml}
                         copiedKey={copiedKey}
                         onChange={update => change('saml', update)}
-                        onCopy={(key, value) => void copy(value, { key })}
+                        onCopy={(key, value) => void copy(value, key)}
                       />
                     )}
                     {draft.section === 'scim' && (
@@ -144,12 +143,11 @@ function ExternalAuthEditor({ csrfToken }: { csrfToken: string }) {
                         copiedKey={copiedKey}
                         editable={editable}
                         onChange={update => change('scim', update)}
-                        onCopy={(key, value) => void copy(value, { key })}
+                        onCopy={(key, value) => void copy(value, key)}
                         onRotate={() => void handleRotateScim()}
                       />
                     )}
                   </fieldset>
-                  {/* Not in a footer: a notification would cover it there. */}
                   <div className="flex justify-end">
                     <Button
                       variant="primary"

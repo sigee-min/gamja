@@ -1,6 +1,5 @@
 import * as React from 'react';
 import { Send } from 'lucide-react';
-import { DOCK_CLASS } from '@/components/shared/notifications';
 import { IconButton } from '@/components/ui/icon-button';
 import { Input } from '@/components/ui/input';
 import { Surface } from '@/components/ui/motion';
@@ -76,12 +75,12 @@ export const InputBar = React.memo(function InputBar({
   return (
     <div
       className={cn(
-        DOCK_CLASS.panelInput,
+        'dock-panel-input',
         'flex min-w-0 shrink-0 flex-col gap-2 border-t border-line px-4 py-3',
       )}
     >
       {suggestedChips.length > 0 && (
-        <div className={cn(DOCK_CLASS.panelChips, 'flex flex-col items-start')}>
+        <div className={cn('dock-panel-chips', 'flex flex-col items-start')}>
           {suggestedChips.slice(0, 3).map((chip) => (
             <Surface key={chip} move="suggestion" still={still} className="flex">
               <button

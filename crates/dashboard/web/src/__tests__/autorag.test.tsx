@@ -264,8 +264,8 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
 
   it.each([
     { mode: 'empty', err: null, msg: 'No embedding providers are configured.', retry: false },
-    { mode: 'failed', err: new Error('SECRET_TOKEN_ERR'), msg: /Could not load embedding providers/, retry: true },
-    { mode: 'malformed', err: new Error('Invalid embedding provider list response'), msg: /incomplete or invalid/, retry: true },
+    { mode: 'failed', err: new Error('SECRET_TOKEN_ERR'), msg: /^Embedding providers/, retry: true },
+    { mode: 'malformed', err: new Error('Invalid embedding provider list response'), msg: /^Embedding providers/, retry: true },
   ])('BucketAutoIndex discovery state: $mode', async ({ mode, err, msg, retry }) => {
     const user = userEvent.setup();
     const status: autoIndexApi.BucketAutoIndexStatus = { revision: 2, bucket: 'ml-data', policy_id: 'bucket.ml-data', enabled: true, target_table: 'rag.ml-data', include_prefixes: ['p/'], include_suffixes: [], max_object_bytes: 16_777_216, state: 'ready', indexed: 3, pending: 0, failed: 0, generation: 1, provider_fingerprint: 'fp' };
@@ -278,17 +278,18 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
     wrap(<BucketAutoIndex bucket="ml-data" csrfToken="csrf-user" locale="en" />);
     expect(await screen.findByText('rag.ml-data')).toBeInTheDocument();
     expect(await screen.findByText(msg)).toBeInTheDocument();
-    expect(screen.queryByText(/SECRET_TOKEN_ERR/)).not.toBeInTheDocument();
+    if (retry) await user.click(screen.getByRole('button', { name: 'Show details' }));
+    expect(document.body).not.toHaveTextContent('SECRET_TOKEN_ERR');
     await user.type(screen.getByRole('textbox', { name: 'Include Prefixes rule 1' }), 'q');
     await user.click(screen.getByRole('button', { name: 'Save settings' }));
     await waitFor(() => expect(autoIndexApi.putBucketAutoIndex).toHaveBeenCalledWith({ bucket: 'ml-data', enabled: true, include_prefixes: ['p/q'] }, 'csrf-user', { signal: expect.any(AbortSignal) }));
     if (retry) {
       await waitFor(() => expect(screen.getByRole('combobox', { name: 'Embedding Provider' })).toBeEnabled());
-      await user.click(screen.getByRole('button', { name: 'Retry' }));
+      await user.click(screen.getByRole('button', { name: 'Try again' }));
       await waitFor(() => expect(screen.queryByText(msg)).not.toBeInTheDocument());
       await user.click(screen.getByRole('combobox', { name: 'Embedding Provider' }));
       expect(await screen.findByRole('option', { name: /det-v2/ })).toBeInTheDocument();
-    } else expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+    } else expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
   });
 
   it('BucketAutoIndex rejects malformed wire lists and ignores stale out-of-order provider responses', async () => {

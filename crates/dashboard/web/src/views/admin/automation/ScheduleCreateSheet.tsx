@@ -2,7 +2,7 @@ import * as React from 'react';
 import { saveBackupSchedule } from '@/components/admin/adminApi';
 import { spanText } from '@/components/admin/shield/PlainValues';
 import { FormField } from '@/components/shared/FormField';
-import { useToast } from '@/components/shared/notifications';
+import { useNotifications } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -14,7 +14,6 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
-import { ApiError } from '@/lib/api';
 import { number } from '@/lib/format';
 import { t } from '@/lib/i18n';
 
@@ -34,7 +33,7 @@ export function ScheduleCreateSheet({
   csrfToken,
   onSaved,
 }: ScheduleCreateSheetProps) {
-  const { toast } = useToast();
+  const { done, failed } = useNotifications();
   const [schedId, setSchedId] = React.useState('');
   const [schedDataset, setSchedDataset] = React.useState('');
   const [schedIntervalSecs, setSchedIntervalSecs] = React.useState('3600');
@@ -48,6 +47,7 @@ export function ScheduleCreateSheet({
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!schedId.trim() || !schedDataset.trim()) return;
+    const operation = { action: t('deliverySecurity.save_schedule'), target: schedId.trim() };
     setBusy(true);
     try {
       await saveBackupSchedule(
@@ -61,18 +61,13 @@ export function ScheduleCreateSheet({
         },
         csrfToken,
       );
-      toast(t('deliverySecurity.schedule_saved', { id: schedId.trim() }), 'success');
+      done(operation);
       onOpenChange(false);
       setSchedId('');
       setSchedDataset('');
       await onSaved();
     } catch (err) {
-      toast(
-        err instanceof ApiError
-          ? t('common.save_failed_status', { status: err.status })
-          : t('deliverySecurity.schedule_save_failed'),
-        'error',
-      );
+      failed(operation, err);
     } finally {
       setBusy(false);
     }
