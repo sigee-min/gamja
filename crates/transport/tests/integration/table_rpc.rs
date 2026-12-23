@@ -280,7 +280,17 @@ impl contracts_test_support::TestTablePort for TableRpcBoundary {
     }
     fn batch_get(&self, r: &BatchGetReq) -> Result<BatchGetResp> {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.batch_get(r)
+        // Key `!n` is an uncertain outcome with `n` detail bytes; a `+` key overruns the grant.
+        match r.tables.first().map(|t| &t.keys[0].pk) {
+            Some(KeyScalar::String(s)) if s.starts_with('!') => Err(Error::OutcomeUnknown(
+                "u".repeat(s[1..].parse().unwrap()).into(),
+            )),
+            Some(KeyScalar::String(s)) if s.starts_with('+') => {
+                let (tables, page_bytes) = (r.tables.clone(), None);
+                self.inner.batch_get(&BatchGetReq { tables, page_bytes })
+            }
+            _ => self.inner.batch_get(r),
+        }
     }
     fn batch_write(&self, r: &BatchWriteReq) -> Result<BatchWriteResp> {
         let mut c = self.ctl.lock().unwrap();
@@ -1691,4 +1701,52 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
     ctrl_srv.shutdown()?;
     srv1.shutdown()?;
     srv2.shutdown()
+}
+
+#[test]
+fn batch_get_reply_ceiling_follows_the_status() -> Result<()> {
+    let certs = TestCerts::new("table-page-grant")?;
+    let server = certs.issue(PeerRole::Agent, "a1")?;
+    let gateway = certs.issue(PeerRole::GatewayTable, "gw1")?;
+    let (tid, gid) = (TableId(1), ReplicaGroupId([1; 16]));
+    let be = Arc::new(TableRpcBoundary::new(tid, gid, PartitionId(1)));
+    let services = TableServices::new(be.clone()).with_directory(be.clone());
+    let services = MultiplexServices::default().with_table(services);
+    let srv = server.serve(ServerConfig::mtls(mtls_addr()), services)?;
+    let direct = gateway.table(srv.address())?;
+    let pooled = AgentPool::new(
+        vec![AgentEndpoint::direct(srv.address())],
+        AgentPoolConfig::mtls(&certs.ca_pem, &gateway.cert_pem, &gateway.key_pem)?,
+    )?
+    .pooled_table();
+    be.inner
+        .put_item(&put_req(tid, "+pk", "sk", "v", ReturnValues::None))?;
+    let page = |pk: &str, grant: usize| BatchGetReq {
+        page_bytes: Some(grant as u32),
+        tables: vec![BatchGetTableKeys {
+            table_id: tid,
+            keys: vec![tkey(pk, "sk")],
+            consistent_read: false,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        }],
+    };
+    for port in [&direct as &dyn TablePort, &pooled] {
+        // A detail past the grant, and the largest one, which fills the error ceiling.
+        for len in [129, 2048] {
+            let error = port.batch_get(&page(&format!("!{len}"), 128)).unwrap_err();
+            assert_eq!(error.kind(), model::ErrorKind::OutcomeUnknown, "{error}");
+            assert_eq!(error.message(), Some("u".repeat(len).as_str()));
+        }
+        assert_eq!(port.batch_get(&page("+pk", 128))?.tables[0].items.len(), 1);
+    }
+    let reply = TableRpcResponse::BatchGet(direct.batch_get(&page("+pk", 4096))?);
+    let len = encode_rpc_response(&reply)?.len();
+    assert_eq!(
+        direct.batch_get(&page("+pk", len))?.tables[0].items.len(),
+        1
+    );
+    let over = direct.batch_get(&page("+pk", len - 1)).unwrap_err();
+    assert_eq!(over.message(), Some("RPC reply exceeds limit"));
+    srv.shutdown()
 }
