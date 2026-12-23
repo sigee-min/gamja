@@ -18,7 +18,6 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{
-    borrow::Cow,
     cell::OnceCell,
     collections::{BTreeMap, HashMap},
     rc::Rc,
@@ -104,6 +103,7 @@ impl AutoRagIndexer<'_> {
         );
         let mut fast_path = FastPathTracker::new(&req, &attrs, &pk, &source_chunks, &planned);
         let mut by_sk = BTreeMap::new();
+        let mut proven = Proven::default();
         fold_owned_items(
             self.target,
             schema,
@@ -117,7 +117,7 @@ impl AutoRagIndexer<'_> {
                         fast_path = Some(fp);
                         return;
                     }
-                    fp.drain_into(&planned, &mut body_index.entries, &mut by_sk);
+                    proven = fp.into_proven(&planned, &mut body_index.entries);
                 }
                 index_existing_item(item, &req, &attrs, &mut body_index, &mut by_sk);
             },
@@ -132,7 +132,7 @@ impl AutoRagIndexer<'_> {
             (Vec::new(), prev.chunk_item_keys.clone(), 0, skipped)
         } else {
             if let Some(fp) = fast_path {
-                fp.drain_into(&planned, &mut body_index.entries, &mut by_sk);
+                proven = fp.into_proven(&planned, &mut body_index.entries);
             }
             drop(body_index.by_text);
             if let Some((_, expected_dim)) = &attrs.vec_attr_dim {
@@ -143,7 +143,15 @@ impl AutoRagIndexer<'_> {
                     *expected_dim,
                 )?;
             }
-            build_chunk_write_ops(&req, &attrs, &pk, planned, body_index.entries, by_sk)
+            build_chunk_write_ops(
+                &req,
+                &attrs,
+                &pk,
+                planned,
+                body_index.entries,
+                by_sk,
+                proven,
+            )
         };
         Ok((
             ops,
@@ -279,6 +287,13 @@ pub(super) struct BodyEntry<'a> {
     pub(super) cached_emb: OnceCell<Rc<Vec<f32>>>,
 }
 
+/// Slots the reuse scan proved, with the vectors they held on dense layouts.
+#[derive(Default)]
+pub(super) struct Proven {
+    pub(super) seen: Vec<bool>,
+    pub(super) vectors: Vec<Option<Rc<Vec<f32>>>>,
+}
+
 struct BodyIndex<'a> {
     by_text: HashMap<&'a str, usize>,
     entries: Vec<BodyEntry<'a>>,
@@ -405,7 +420,7 @@ struct FastPathTracker<'a> {
     writes_body: bool,
     seen_slots: Vec<bool>,
     seen_count: usize,
-    vectors: Option<Vec<(usize, Vec<f32>)>>,
+    vectors: Vec<(usize, Vec<f32>)>,
 }
 
 impl<'a> FastPathTracker<'a> {
@@ -446,7 +461,7 @@ impl<'a> FastPathTracker<'a> {
             writes_body: attrs.writes_body(),
             seen_slots: vec![false; expected_len],
             seen_count: 0,
-            vectors: attrs.vec_attr_dim.as_ref().map(|_| Vec::new()),
+            vectors: Vec::new(),
         })
     }
 
@@ -512,55 +527,45 @@ impl<'a> FastPathTracker<'a> {
         }
         self.seen_slots[idx] = true;
         self.seen_count += 1;
-        if let (Some((vec_attr, _)), Some(vectors)) = (&attrs.vec_attr_dim, &mut self.vectors)
+        if let Some((vec_attr, _)) = &attrs.vec_attr_dim
             && let Some(AttributeValue::V(v)) = item.remove(vec_attr)
         {
-            vectors.push((idx, v));
+            self.vectors.push((idx, v));
         }
         true
     }
 
-    fn drain_into<'src>(
-        self,
-        planned: &[PlannedChunk<'_>],
-        entries: &mut [BodyEntry<'src>],
-        by_sk: &mut BTreeMap<String, ExistingItem<'src>>,
-    ) {
-        let sparse = self.vectors.is_none().then_some(self.seen_slots);
-        let vectors = self
-            .vectors
-            .into_iter()
-            .flatten()
-            .map(|(i, v)| (i, Some(v)));
-        let sparse = sparse
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .filter_map(|(i, seen)| seen.then_some((i, None)));
-        for (idx, emb) in vectors.chain(sparse) {
-            let sk = self.prev.chunk_item_keys[idx].1.clone();
-            let entry = &mut entries[planned[idx].body_id];
-            let emb = emb.map(Rc::new);
-            let body = self.writes_body.then(|| {
-                let valid = emb.is_some();
-                record_cached_body(entry, emb.as_ref(), valid);
-                Cow::Borrowed(entry.text)
-            });
-            by_sk.insert(
-                sk,
-                ExistingItem {
-                    fields: Item::new(),
-                    body,
-                    emb,
-                },
-            );
+    /// Hand the proven slots over, recording their cache evidence in scan order.
+    fn into_proven(self, planned: &[PlannedChunk<'_>], entries: &mut [BodyEntry<'_>]) -> Proven {
+        let slots = if self.vectors.is_empty() {
+            0
+        } else {
+            planned.len()
+        };
+        let mut vectors = vec![None; slots];
+        for (idx, emb) in self.vectors {
+            let emb = Rc::new(emb);
+            if self.writes_body {
+                record_cached_body(&mut entries[planned[idx].body_id], Some(&emb));
+            }
+            vectors[idx] = Some(emb);
+        }
+        // Dense bodies were recorded with their vector above; this marks the sparse ones.
+        if self.writes_body {
+            for (chunk, _) in planned.iter().zip(&self.seen_slots).filter(|(_, s)| **s) {
+                record_cached_body(&mut entries[chunk.body_id], None);
+            }
+        }
+        Proven {
+            seen: self.seen_slots,
+            vectors,
         }
     }
 }
 
-fn record_cached_body(entry: &mut BodyEntry<'_>, emb: Option<&Rc<Vec<f32>>>, valid_emb: bool) {
+fn record_cached_body(entry: &mut BodyEntry<'_>, emb: Option<&Rc<Vec<f32>>>) {
     if entry.cached_emb.get().is_none() {
-        if let (true, Some(emb)) = (valid_emb, emb) {
+        if let Some(emb) = emb {
             entry.cache = CacheState::Vector;
             let _ = entry.cached_emb.set(Rc::clone(emb));
         } else {
@@ -585,7 +590,7 @@ fn index_existing_item<'src>(
     req: &IndexObjectRequest<'_>,
     attrs: &ResolvedRagTableAttrs,
     body_index: &mut BodyIndex<'src>,
-    by_sk: &mut BTreeMap<String, ExistingItem<'src>>,
+    by_sk: &mut BTreeMap<String, ExistingItem>,
 ) {
     // A row may move to another slot after editing. Reuse a single deduplicated payload
     // template per exact planned text only when the row's source/policy identity and
@@ -607,14 +612,10 @@ fn index_existing_item<'src>(
         });
     let existing = ExistingItem::new(item, &attrs.body_attr, vec_attr_dim);
     if let Some(id) = matched_body {
-        let valid_emb = existing.emb.as_deref().is_some_and(|v| {
+        let valid_emb = existing.emb.as_ref().filter(|v| {
             vec_attr_dim.is_some_and(|(_, dim)| v.len() == *dim && v.iter().all(|x| x.is_finite()))
         });
-        record_cached_body(
-            &mut body_index.entries[id],
-            existing.emb.as_ref(),
-            valid_emb,
-        );
+        record_cached_body(&mut body_index.entries[id], valid_emb);
     }
     by_sk.insert(sk, existing);
 }

@@ -532,6 +532,7 @@ fn deterministic_index_and_retrieval() {
         ("s7", vec![&sr0, &ext], (1, 2, 1)),
         ("s8", vec![&sr0, &rep_k], (1, 2, 1)),
         ("s9", vec![&sr0, &bad_ck], (1, 2, 1)),
+        ("s10", vec![&sr0, &sr1, &bad_bd], (1, 2, 1)),
     ] {
         *pg.1.lock() = vec![r(&rows, None)].into();
         let w0 = pg.3.load(Ordering::SeqCst);
