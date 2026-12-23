@@ -20,7 +20,7 @@ use contracts::{
 };
 use model::pattern::glob_match;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 /// Non-`BranchId` placeholder emitted ONLY during read-only pre-create preview (`StackRef == None`).
 ///
@@ -468,37 +468,43 @@ pub(crate) fn bind_branch_iam_policy(
 
     doc_obj.insert("Statement".to_owned(), Value::Array(rewritten));
 
-    // Final compiler verification against Gamja's canonical PolicyKind::Managed rules.
-    let compiled_json = if has_stack_ref {
+    // A preview copy is dropped with this statement, before the compiler allocates.
+    let json = if has_stack_ref {
         serde_json::to_string(policy)
     } else {
-        let mut preview_copy = policy.clone();
-        replace_pending_branch_ids(&mut preview_copy, PREVIEW_COMPILE_BRANCH_ID);
-        serde_json::to_string(&preview_copy)
+        serde_json::to_string(&preview_policy(policy))
     };
-    let raw = compiled_json
-        .map_err(|err| doc_err(format!("failed to serialize branch policy: {err}")))?;
-    compile_policy(&raw, PolicyKind::Managed).map_err(|err| {
-        doc_err(format!(
-            "rewritten branch policy failed IAM compilation: {err}"
-        ))
-    })?;
+    compile_managed(json).map_err(doc_err)
+}
+
+/// Final compiler verification against Gamja's canonical PolicyKind::Managed rules.
+fn compile_managed(json: serde_json::Result<String>) -> Result<(), String> {
+    let raw = json.map_err(|err| format!("failed to serialize branch policy: {err}"))?;
+    compile_policy(&raw, PolicyKind::Managed)
+        .map_err(|err| format!("rewritten branch policy failed IAM compilation: {err}"))?;
     Ok(())
+}
+
+/// `policy` as a pre-create preview compiles it.
+fn preview_policy(policy: &Value) -> Value {
+    let mut preview = policy.clone();
+    replace_pending_branch_ids(&mut preview, PREVIEW_COMPILE_BRANCH_ID);
+    preview
 }
 
 /// Reconstructs the canonical pre-create IAM policy (with `<pending-branch-id>`) from a
 /// post-create bound policy, proving via [`bind_branch_iam_policy`] that every substituted
 /// `gamja:BranchId` matches the exact authoritative `branch_id` for its matched CoW member.
 /// Returns `None` on missing, ambiguous, swapped, or foreign IDs or any round-trip mismatch.
-pub(crate) fn unbind_created_branch_iam_policy(
+pub(crate) fn unbind_created_branch_iam_policy<'a>(
     policy_addr: &ResourceAddr,
-    post_create: &Value,
+    post_create: &'a Value,
     region: &str,
     account: &str,
     members: &[BranchMemberEntry],
-) -> Option<Value> {
+) -> Option<Cow<'a, Value>> {
     if members.is_empty() {
-        return Some(post_create.clone());
+        return Some(Cow::Borrowed(post_create));
     }
     if members.iter().any(|m| m.branch_id.is_none()) {
         return None;
@@ -511,14 +517,9 @@ pub(crate) fn unbind_created_branch_iam_policy(
         unbranched_main_data: &[],
         has_stack_ref: true,
     };
-    let mut prior = post_create.clone();
-    for stmt in prior
-        .as_object_mut()?
-        .get_mut("Statement")?
-        .as_array_mut()?
-    {
-        let obj = stmt.as_object_mut()?;
-        let branch_id = match classify_statement(&ctx, obj).ok()? {
+    let mut prior = Cow::Borrowed(post_create);
+    for (index, stmt) in post_create.get("Statement")?.as_array()?.iter().enumerate() {
+        let branch_id = match classify_statement(&ctx, stmt.as_object()?).ok()? {
             ClassifiedStatement::Unrelated => continue,
             ClassifiedStatement::Bound {
                 mut member_grants,
@@ -529,6 +530,8 @@ pub(crate) fn unbind_created_branch_iam_policy(
             }
             ClassifiedStatement::Bound { .. } => return None,
         };
+        let stmt = prior.to_mut().get_mut("Statement")?.get_mut(index)?;
+        let obj = stmt.as_object_mut()?;
         let cond = obj.get_mut("Condition")?.as_object_mut()?;
         let eq = cond.get_mut("StringEquals")?.as_object_mut()?;
         if eq.remove(CONDITION_KEY_BRANCH_ID)?.as_str()? != branch_id {
@@ -541,6 +544,16 @@ pub(crate) fn unbind_created_branch_iam_policy(
             obj.remove("Condition");
         }
     }
+    let Cow::Owned(mut prior) = prior else {
+        // No statement reaches a member, so both bindings keep every statement as it is and only
+        // their compile checks remain. The preview differs only where a value is the placeholder.
+        compile_managed(serde_json::to_string(post_create)).ok()?;
+        let preview = preview_policy(post_create);
+        if preview != *post_create {
+            compile_managed(serde_json::to_string(&preview)).ok()?;
+        }
+        return Some(Cow::Borrowed(post_create));
+    };
     let bind = |doc: &mut Value, ms: &[BranchMemberEntry], bound: bool| {
         bind_branch_iam_policy(policy_addr, doc, region, account, ms, &[], bound).ok()
     };
@@ -557,7 +570,7 @@ pub(crate) fn unbind_created_branch_iam_policy(
         })
         .collect();
     bind(&mut prior, &pending, false)?;
-    Some(prior)
+    Some(Cow::Owned(prior))
 }
 
 fn clone_with_split_sid(
@@ -818,8 +831,10 @@ impl<'a> StatementActionReach<'a> {
         };
         let mut matched_any = vec![false; per_action.len()];
 
+        let mut lower = String::new();
         for spec in ACTION_CATALOG {
-            let lower = spec.name.to_ascii_lowercase();
+            spec.name.clone_into(&mut lower);
+            lower.make_ascii_lowercase();
             if is_not_action {
                 if action_set_matches(&compiled, true, &lower) {
                     not_action.merge(catalog_action_reach(spec));
