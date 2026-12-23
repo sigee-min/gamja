@@ -1,16 +1,16 @@
 import * as React from 'react';
-import { Copy, FileText, Play, RefreshCw, RotateCcw, Search } from 'lucide-react';
+import { FileText, Play, RefreshCw, RotateCcw, Search } from 'lucide-react';
 import { FormField } from '@/components/shared/FormField';
 import { PayloadFilterFields } from '@/components/shared/PayloadFilterFields';
+import { tableCommand } from '@/components/shared/dataCommands';
 import { QueryPlanBanner } from '@/components/shared/QueryPlanBanner';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
-import { useToast } from '@/components/shared/notifications';
 import {
-  buildHybridSearchCli,
   buildPayloadFilter,
   clampTopK,
   formatItemPreview,
   formatTableKey,
+  hybridSearchBody,
   parseFusionStrategy,
   parseVectorInput,
   readNumberAttr,
@@ -18,6 +18,7 @@ import {
   type FusionKind,
   type PayloadOpKind,
 } from '@/components/shared/vectorQuery';
+import { CommandBlock } from '@/components/user/CommandBlock';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -94,7 +95,6 @@ export function RagPlayground({
   branchName,
   onRefreshStatus,
 }: RagPlaygroundProps) {
-  const { toast } = useToast();
   const [tableMeta, setTableMeta] = React.useState<TableOverviewView | null>(null);
   const [loadingTable, setLoadingTable] = React.useState(false);
   const [tableError, setTableError] = React.useState<string | null>(null);
@@ -416,22 +416,12 @@ export function RagPlayground({
     }
   };
 
-  const copyText = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      toast(t('rag_playground.copied', undefined, locale), 'success');
-    } catch {
-      toast(t('rag_playground.copy_failed', undefined, locale), 'error');
-    }
-  };
-
   const generationChanged =
     lastRun !== null &&
     status !== null &&
     (status.generation !== lastRun.generation || status.target_table !== lastRun.tableName);
-  const origin = typeof window !== 'undefined' ? window.location.origin : '';
-  const sdkJson = lastRun ? JSON.stringify(lastRun.payload, null, 2) : '';
-  const cliCommand = lastRun ? buildHybridSearchCli(lastRun.tableName, lastRun.payload, origin) : '';
+  // A search runs on main only. Its command stays away while another branch is selected.
+  const requestBody = lastRun && !branchBlocked ? hybridSearchBody(lastRun.tableName, lastRun.payload) : null;
   const formDisabled = !tableMeta || !status || !hasAnyIndex || branchBlocked || noIndexedData || searching;
 
   return (
@@ -789,34 +779,32 @@ export function RagPlayground({
               >
                 {t('rag_playground.replay', undefined, locale)}
               </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                icon={Copy}
-                onClick={() => void copyText(sdkJson)}
-              >
-                {t('rag_playground.copy_sdk', undefined, locale)}
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                icon={Copy}
-                onClick={() => void copyText(cliCommand)}
-              >
-                {t('rag_playground.copy_cli', undefined, locale)}
-              </Button>
             </div>
-            <details className="space-y-2">
-              <summary className="cursor-pointer text-ink3">
-                {t('rag_playground.export_toggle', undefined, locale)}
-              </summary>
-              <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md bg-bg p-2 font-code text-xs text-ink">
-                {sdkJson}
-              </pre>
-              <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md bg-bg p-2 font-code text-xs text-ink">
-                {cliCommand}
-              </pre>
-            </details>
+            {requestBody && (
+              <details>
+                <summary className="cursor-pointer py-1 text-ink2 phone:py-3">
+                  {t('rag_playground.outside', undefined, locale)}
+                </summary>
+                <div className="mt-1 space-y-2">
+                  <p className="text-ink2">
+                    {t('userView.command_key', { scope: t('userView.scope_dynamodb', undefined, locale) }, locale)}
+                  </p>
+                  <a className="inline-flex min-h-6 items-center text-accent underline phone:min-h-11" href="#/credentials">
+                    {t('userView.open_credentials', undefined, locale)}
+                  </a>
+                  <CommandBlock
+                    label={t('rag_playground.command', undefined, locale)}
+                    copyLabel={t('userView.copy_command', undefined, locale)}
+                    text={tableCommand('HybridSearch', requestBody)}
+                  />
+                  <CommandBlock
+                    label={t('rag_playground.request_body', undefined, locale)}
+                    copyLabel={t('userView.copy_json', undefined, locale)}
+                    text={JSON.stringify(requestBody, null, 2)}
+                  />
+                </div>
+              </details>
+            )}
           </div>
         )}
 

@@ -114,6 +114,8 @@ async function mount(
       branch = body.item;
       return Response.json({});
     }
+    if (url.endsWith('/user/tables'))
+      return Response.json({ tables: [{ name: 'orders', partition_key: { name: 'pk' } }] });
     if (url.endsWith('/tables?browser=table'))
       return Response.json({ containers: [{ name: 'orders', id: 'orders', kind: 'table' }] });
     if (body.operation === 'collections') return Response.json({ collections: [collection] });
@@ -153,8 +155,8 @@ it('creates a stack, edits its table in the grid, previews, promotes and reads m
   await click('Browse branch data');
   await click('order-7');
   const editor = await screen.findByLabelText(/Item in this branch/);
-  await click('Copy CLI');
-  expect(await navigator.clipboard.readText()).toContain("-H 'x-gamja-branch: stk/id/table/00'");
+  await click('Copy command');
+  expect(await navigator.clipboard.readText()).toContain('"BranchName":"stk/id/table/00"');
   fireEvent.change(editor, {
     target: { value: JSON.stringify({ ...key.pk, status: { S: 'after' } }) },
   });
