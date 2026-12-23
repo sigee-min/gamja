@@ -1255,6 +1255,39 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
     #[cfg(debug_assertions)]
     assert_eq!(stack::engine::work::take().edges, 3 * 255);
     assert_eq!(p_ch.errors, [dd(&q_a("c0"), &tl_a)]);
+
+    // 8. Display order, not physical-ID order; a second identity of `a2` repeats its blocker.
+    let (fx, t, q0) = (RecoveryFixture::new(), target(), q_a("q0"));
+    let a2 = bk("a2", q0.clone());
+    let g = |v| {
+        let keep = node(f, "keep", json!({}), vec![q0.clone()], Retain);
+        vec![qr("q0", v, vec![]), bk("a1", q0.clone()), a2.clone(), keep]
+    };
+    fx.apply(&graph_from(g(false))).await;
+    let old = fx.record().await.inventory()[&a2.addr].clone();
+    let mut item = old.clone();
+    item.id = "bucket:new-a2".into();
+    (fx.cluster).seed_live(kb, "phys-a2", "bucket:new-a2", json!({}));
+    let l = (fx.state).acquire_lease(&t, "t", LeaseIntent::Apply, DEFAULT_LEASE_TTL);
+    let (l, addr) = (l.await.unwrap(), a2.addr.clone());
+    let entry = JournalEntry::ReplacementCreated { addr, item, old };
+    fx.state.journal(&t, &l, entry).await.unwrap();
+    fx.state.release_lease(&t, &l).await.unwrap();
+    let before = (fx.record().await, fx.cluster.total_mutations());
+    let planned = fx.plan(&graph_from(g(true))).await;
+    let (a1, keep) = (ResourceAddr::new(kb, "a1"), ResourceAddr::new(f, "keep"));
+    assert_eq!(
+        planned.errors,
+        [rd(&q0, &keep), dd(&q0, &a1), dd(&q0, &a2.addr)]
+    );
+    let shuffled = graph_from(g(true).into_iter().rev().collect());
+    assert_eq!(fx.plan(&shuffled).await, planned);
+    let reviewed = ApplyOptions::with_expected_plan(&planned);
+    assert_eq!(
+        fx.apply_opts(&shuffled, &reviewed).await,
+        Err(EngineError::PlanErrors(planned.errors))
+    );
+    assert_eq!((fx.record().await, fx.cluster.total_mutations()), before);
 }
 
 #[tokio::test]
