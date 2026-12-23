@@ -148,6 +148,15 @@ pub(super) fn fold_owned_items(
     }
 }
 
+/// Queried rows, split by whether their exact key names a planned slot.
+#[derive(Default)]
+pub(super) struct Existing {
+    /// Rows at planned slots, in scan order.
+    pub(super) slots: Vec<(usize, ExistingItem)>,
+    /// Keys outside the plan, deleted in key order.
+    pub(super) stale: BTreeSet<String>,
+}
+
 /// A queried row with its body and vector split off and the remaining attributes intact.
 pub(super) struct ExistingItem {
     fields: Item,
@@ -244,7 +253,7 @@ pub(super) fn build_chunk_write_ops(
     pk: &str,
     planned: Vec<PlannedChunk<'_>>,
     mut entries: Vec<BodyEntry<'_>>,
-    mut by_sk: BTreeMap<String, ExistingItem>,
+    existing: Existing,
     mut proven: Proven,
 ) -> (Vec<BatchWriteOp>, Vec<(String, String)>, u64, u64) {
     let (mut changed, mut custom_fields) = (Vec::new(), Vec::new());
@@ -253,6 +262,12 @@ pub(super) fn build_chunk_write_ops(
     let distinct_meta = attrs.chunk_hash_proof == ChunkHashProof::Available;
     let requires_dense_emb = attrs.vec_attr_dim.is_some();
     let mut skipped = 0u64;
+    let Existing { mut slots, stale } = existing;
+    // Scan order need not be slot order. Check first: the stable sort allocates even when sorted.
+    if !slots.is_sorted_by_key(|row| row.0) {
+        slots.sort_by_key(|row| row.0);
+    }
+    let mut slots = slots.into_iter().peekable();
 
     for (idx, chunk) in planned.iter().enumerate() {
         let entry = &entries[chunk.body_id];
@@ -260,7 +275,9 @@ pub(super) fn build_chunk_write_ops(
         let sk = chunk_sort_key(idx);
         let fields =
             (!distinct_meta).then(|| build_chunk_fields(req, attrs, pk, &sk, idx, chunk, entry));
-        let ordinary = by_sk.remove(&sk).map(|old| {
+        // The stable sort leaves a slot's last row last.
+        let row = std::iter::from_fn(|| slots.next_if(|row| row.0 == idx)).last();
+        let ordinary = row.map(|(_, old)| {
             let meta_ok = match &fields {
                 None => {
                     let meta = chunk_meta_fields(req, attrs, pk, &sk, idx, chunk, entry);
@@ -291,6 +308,8 @@ pub(super) fn build_chunk_write_ops(
         }
     }
 
+    // Release the row buffer before allocating changed payloads.
+    drop(slots);
     let indexed_chunks = changed.len() as u64;
     let delete_op = |old_sk| {
         BatchWriteOp::Delete(TableKey {
@@ -301,7 +320,7 @@ pub(super) fn build_chunk_write_ops(
     if changed.is_empty() {
         // Release body entries and occurrence scratch before assembling stale deletes.
         drop((entries, planned, custom_fields, changed));
-        let ops = by_sk.into_keys().map(delete_op).collect();
+        let ops = stale.into_iter().map(delete_op).collect();
         return (ops, chunk_item_keys, 0, skipped);
     }
     let mut remaining = vec![0usize; entries.len()];
@@ -315,9 +334,7 @@ pub(super) fn build_chunk_write_ops(
             let _ = entry.cached_emb.take();
         }
     }
-    // Drop the remaining old rows before allocating changed payloads.
-    let stale_keys: Vec<_> = by_sk.into_keys().collect();
-    let mut ops = Vec::with_capacity(changed.len() + stale_keys.len());
+    let mut ops = Vec::with_capacity(changed.len() + stale.len());
     let mut custom_fields = custom_fields.into_iter();
     for idx in changed {
         let chunk = &planned[idx];
@@ -331,7 +348,7 @@ pub(super) fn build_chunk_write_ops(
         ops.push(BatchWriteOp::Put(fields));
     }
     drop((entries, planned, remaining));
-    ops.extend(stale_keys.into_iter().map(delete_op));
+    ops.extend(stale.into_iter().map(delete_op));
     (ops, chunk_item_keys, indexed_chunks, skipped)
 }
 

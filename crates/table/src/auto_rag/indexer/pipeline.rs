@@ -3,7 +3,7 @@
 
 use super::{
     AutoRagIndexer, Embedder, IndexObjectRequest, IndexedObjectOutcome, PlannedChunk,
-    batch::{ExistingItem, build_chunk_write_ops, fold_owned_items},
+    batch::{Existing, ExistingItem, build_chunk_write_ops, fold_owned_items},
     object_partition_key,
 };
 use crate::auto_rag::{
@@ -16,11 +16,7 @@ use contracts::{
     table::{AttributeValue, BatchWriteOp, Item, TableName, TableSchema},
 };
 use model::{Error, Result};
-use std::{
-    cell::OnceCell,
-    collections::{BTreeMap, HashMap},
-    rc::Rc,
-};
+use std::{cell::OnceCell, collections::HashMap, rc::Rc};
 
 impl AutoRagIndexer<'_> {
     /// Incrementally chunk, diff, optionally embed, and upsert object chunks into `target_table`.
@@ -101,7 +97,7 @@ impl AutoRagIndexer<'_> {
             attrs.vec_attr_dim.as_ref().map(|_| derivation),
         );
         let mut fast_path = FastPathTracker::new(&req, &attrs, &pk, &source_chunks, &planned);
-        let mut by_sk = BTreeMap::new();
+        let mut existing = Existing::default();
         let mut proven = Proven::default();
         fold_owned_items(
             self.target,
@@ -118,7 +114,8 @@ impl AutoRagIndexer<'_> {
                     }
                     proven = fp.into_proven(&planned, &mut body_index.entries);
                 }
-                index_existing_item(item, &req, &attrs, &mut body_index, &mut by_sk);
+                let (index, len) = (&mut body_index, planned.len());
+                index_existing_item(item, &req, &attrs, index, len, &mut existing);
             },
         )?;
         let (ops, chunk_item_keys, indexed_chunks, skipped_unchanged_chunks) = if let Some(ref fp) =
@@ -148,7 +145,7 @@ impl AutoRagIndexer<'_> {
                 &pk,
                 planned,
                 body_index.entries,
-                by_sk,
+                existing,
                 proven,
             )
         };
@@ -383,10 +380,11 @@ fn expected_item_attr_count(attrs: &ResolvedRagTableAttrs) -> usize {
     count + extra
 }
 
-fn parse_chunk_slot(sk: &str, expected_keys: &[(String, String)]) -> Option<usize> {
-    let idx = sk.strip_prefix("chunk#")?.parse::<usize>().ok()?;
-    let (_, expected_sk) = expected_keys.get(idx)?;
-    (expected_sk == sk).then_some(idx)
+/// The planned slot whose [`chunk_sort_key`](super::chunk_sort_key) is exactly `sk`.
+fn chunk_slot(sk: &str, planned_len: usize) -> Option<usize> {
+    let raw = sk.strip_prefix("chunk#")?;
+    let idx = raw.parse::<usize>().ok()?;
+    (idx < planned_len && is_canonical_usize(raw, idx, 6)).then_some(idx)
 }
 
 pub(super) fn is_canonical_usize(raw: &str, expected: usize, min_width: usize) -> bool {
@@ -429,10 +427,7 @@ impl<'a> FastPathTracker<'a> {
             .iter()
             .enumerate()
             .all(|(idx, (rec_pk, rec_sk))| {
-                rec_pk == pk
-                    && rec_sk
-                        .strip_prefix("chunk#")
-                        .is_some_and(|raw| is_canonical_usize(raw, idx, 6))
+                rec_pk == pk && chunk_slot(rec_sk, expected_len) == Some(idx)
             })
         {
             return None;
@@ -465,7 +460,7 @@ impl<'a> FastPathTracker<'a> {
         let Some(AttributeValue::S(sk)) = item.get(&attrs.sk_attr) else {
             return false;
         };
-        let Some(idx) = parse_chunk_slot(sk, &self.prev.chunk_item_keys) else {
+        let Some(idx) = chunk_slot(sk, planned.len()) else {
             return false;
         };
         if self.seen_slots[idx] {
@@ -572,7 +567,8 @@ fn index_existing_item<'src>(
     req: &IndexObjectRequest<'_>,
     attrs: &ResolvedRagTableAttrs,
     body_index: &mut BodyIndex<'src>,
-    by_sk: &mut BTreeMap<String, ExistingItem>,
+    planned_len: usize,
+    rows: &mut Existing,
 ) {
     // A row may move to another slot after editing. Reuse a single deduplicated payload
     // template per exact planned text only when the row's source/policy identity and
@@ -580,7 +576,8 @@ fn index_existing_item<'src>(
     let Some(AttributeValue::S(sk)) = item.get(&attrs.sk_attr) else {
         return;
     };
-    let sk = sk.clone();
+    // Only a key outside the plan is kept: a planned slot's key is its index.
+    let slot = chunk_slot(sk, planned_len).ok_or_else(|| sk.clone());
     let vec_attr_dim = attrs.vec_attr_dim.as_ref();
     let matched_body = req
         .prev_record
@@ -599,5 +596,10 @@ fn index_existing_item<'src>(
         });
         record_cached_body(&mut body_index.entries[id], valid_emb);
     }
-    by_sk.insert(sk, existing);
+    match slot {
+        Ok(idx) => rows.slots.push((idx, existing)),
+        Err(sk) => {
+            rows.stale.insert(sk);
+        }
+    }
 }

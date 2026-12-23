@@ -533,6 +533,7 @@ fn deterministic_index_and_retrieval() {
         ("s8", vec![&sr0, &rep_k], (1, 2, 1)),
         ("s9", vec![&sr0, &bad_ck], (1, 2, 1)),
         ("s10", vec![&sr0, &sr1, &bad_bd], (1, 2, 1)),
+        ("s11", vec![&bad_bd, &sr0, &sr1], (0, 2, 1)),
     ] {
         *pg.1.lock() = vec![r(&rows, None)].into();
         let w0 = pg.3.load(Ordering::SeqCst);
@@ -824,6 +825,23 @@ fn deterministic_index_and_retrieval() {
     let put = |tid: u64, it| {
         eng.put_item(&serde_json::from_value(serde_json::json!({"table_id":tid,"item":it,"condition":null,"return_values":"None"})).unwrap()).unwrap()
     };
+    // Keys that only resemble a planned slot never fill it, and each is deleted as stale.
+    for sk in [
+        "chunk#0000001",
+        "chunk#000007",
+        "chunk#18446744073709551616",
+    ] {
+        put(
+            8,
+            serde_json::to_value(wi(sr1.clone(), "sk", S(sk.into()))).unwrap(),
+        );
+    }
+    let ko = w
+        .process_event_for_policy(&sp, &ev("near"))
+        .unwrap()
+        .unwrap();
+    assert_eq!((ko.indexed_chunks, ko.skipped_unchanged_chunks), (0, 2));
+    assert_eq!(del(&sp, "near-del", "ps").deleted_chunks, 2);
     let mut cp = pol.clone();
     for (tid, tn, pkn, skn, we) in [
         (11, "rag.kw", "delete", Some("item-sk"), None),
