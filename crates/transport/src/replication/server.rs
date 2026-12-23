@@ -93,7 +93,7 @@ async fn fetch_log(
     quorum: Arc<dyn QuorumReplica>,
     state: &ServerState,
 ) -> Response<ResponseBody> {
-    let mut permit = match work::admit_class(state, Class::Control, 4 * wire::FRAME_BYTES).await {
+    let permit = match work::admit_class(state, Class::Control, 4 * wire::FRAME_BYTES).await {
         Ok(permit) => permit,
         Err(error) => return reply_error(error),
     };
@@ -116,12 +116,12 @@ async fn fetch_log(
         Err(error) => return reply_error(error),
     };
     let max_stream_bytes = state.config.max_stream_bytes;
-    let reply = match tokio::task::spawn_blocking(move || quorum.fetch_log(req)).await {
-        Ok(Ok(reply)) => reply,
-        Ok(Err(error)) => return reply_error(error),
-        Err(_) => {
-            return reply_error(Error::backend_message("FetchLog RPC worker failed"));
-        }
+    // The job owns the admission: a waiter that goes away must not free a running read.
+    let job = tokio::task::spawn_blocking(move || (quorum.fetch_log(req), permit));
+    let (reply, mut permit) = match job.await {
+        Ok((Ok(reply), permit)) => (reply, permit),
+        Ok((Err(error), _)) => return reply_error(error),
+        Err(_) => return reply_error(Error::backend_message("FetchLog RPC worker failed")),
     };
     let (wire_len, payload_bytes) = match repl_wire::fetch_log_reply_wire_len(&reply) {
         Ok(sizes) => sizes,

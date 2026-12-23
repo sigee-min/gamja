@@ -5,6 +5,7 @@ use contracts::{
     agent::*,
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
     branch_rpc::*,
+    controller::{VoteReply, VoteRequest},
     events::{LiveEventsRpcReq, LiveEventsRpcResp},
     files::*,
     replication::*,
@@ -17,7 +18,7 @@ use contracts::{
         platform_specs::{S3_NOTIFICATIONS_TABLE, s3_notifications_spec},
     },
 };
-use model::{DatasetId, Error, ObjectCondition, Result, io::Class};
+use model::{DatasetId, Error, ErrorKind, ObjectCondition, Result, io::Class};
 use nfs::remote::RemoteMountRouter;
 use pki::{PeerRole, peer_principal, peer_writer_identity};
 use pool::Pool;
@@ -42,11 +43,30 @@ use transport::{
 const BEARER: &str = "multiplex-5a-test-bearer-token-32bytes";
 
 type Conns = Arc<Mutex<Vec<std::net::TcpStream>>>;
+type Relay = (std::net::SocketAddr, Arc<AtomicUsize>, Conns);
 type Peer = (&'static str, AtomicUsize, Mutex<Option<Conns>>);
 fn drop_all(cs: &Conns) {
     let f = |s: std::net::TcpStream| drop(s.shutdown(std::net::Shutdown::Both));
     cs.lock().unwrap().drain(..).for_each(f);
     std::thread::sleep(std::time::Duration::from_millis(50));
+}
+/// Byte relay that takes `targets` in turn and closes after `reply` bytes from one.
+fn relay(targets: [std::net::SocketAddr; 2], reply: u64) -> Result<Relay> {
+    use std::{io::Read, io::copy, net::*, thread::spawn};
+    let ln = TcpListener::bind("127.0.0.1:0")?;
+    let (acc, conns) = (Arc::new(AtomicUsize::new(0)), Conns::default());
+    let (addr, ab, cb) = (ln.local_addr()?, acc.clone(), conns.clone());
+    spawn(move || {
+        for (i, mut c) in ln.incoming().flatten().enumerate() {
+            ab.fetch_add(1, Ordering::SeqCst);
+            let mut b = TcpStream::connect(targets[i % 2]).unwrap();
+            let (mut cw, br) = (c.try_clone().unwrap(), b.try_clone().unwrap());
+            cb.lock().unwrap().push(c.try_clone().unwrap());
+            spawn(move || copy(&mut c, &mut b).and(b.shutdown(Shutdown::Both)));
+            spawn(move || copy(&mut br.take(reply), &mut cw).and(cw.shutdown(Shutdown::Both)));
+        }
+    });
+    Ok((addr, acc, conns))
 }
 struct MockAdmin(Mutex<NodeState>, AtomicU64, Peer);
 impl MockAdmin {
@@ -972,7 +992,7 @@ fn table_telemetry_field_contract_reduction_json_and_prometheus() {
 
 #[test]
 fn call_for_node_pins_session_and_fails_closed() -> Result<()> {
-    use std::{collections::BTreeSet, io::copy, net::*, thread::spawn};
+    use std::collections::BTreeSet;
     let pki = TestCerts::new("Pin-CA")?;
     let srv = pki.issue(PeerRole::Agent, "a")?;
     let ctrl = pki.issue(PeerRole::Controller, "c")?;
@@ -982,25 +1002,12 @@ fn call_for_node_pins_session_and_fails_closed() -> Result<()> {
         Ok((a, srv.serve(ServerConfig::mtls(mtls_addr()), svc)?))
     };
     let ((a1, s1), (a2, s2)) = (mk("agent-1")?, mk("agent-2")?);
-    let ln = TcpListener::bind("127.0.0.1:0")?;
-    let (acc, conns) = (Arc::new(AtomicUsize::new(0)), Conns::default());
-    let (relay, ts) = (ln.local_addr()?, [s1.address(), s2.address()]);
-    let (ab, cb) = (acc.clone(), conns.clone());
-    spawn(move || {
-        for (i, mut c) in ln.incoming().flatten().enumerate() {
-            ab.fetch_add(1, Ordering::SeqCst);
-            let mut b = TcpStream::connect(ts[i % 2]).unwrap();
-            let (mut cw, mut br) = (c.try_clone().unwrap(), b.try_clone().unwrap());
-            cb.lock().unwrap().push(c.try_clone().unwrap());
-            spawn(move || copy(&mut c, &mut b));
-            spawn(move || copy(&mut br, &mut cw));
-        }
-    });
+    let (via, acc, conns) = relay([s1.address(), s2.address()], u64::MAX)?;
     let req = |state| NodeStateRequest {
         state,
         reason: String::new(),
     };
-    let cli = ctrl.agent(relay)?;
+    let cli = ctrl.agent(via)?;
     let seen: BTreeSet<_> = (0..8).map(|_| cli.status().unwrap().node_id).collect();
     assert_eq!(seen.len(), 2);
     assert!(cli.call_for_node("!", |c| c.trigger_reconcile()).is_err());
@@ -1014,7 +1021,7 @@ fn call_for_node_pins_session_and_fails_closed() -> Result<()> {
     let m = |a: &MockAdmin| a.2.1.load(Ordering::SeqCst);
     assert!(oks > 0 && oks < 8 && m(&a1) == oks && m(&a2) == 0);
     for (post, want) in [(false, 0), (true, 1)] {
-        let c = ctrl.agent(relay)?;
+        let c = ctrl.agent(via)?;
         (0..8).for_each(|_| drop(c.status()));
         let (a0, m0, mut hit) = (acc.load(Ordering::SeqCst), m(&a1), false);
         *a1.2.2.lock().unwrap() = post.then(|| conns.clone());
@@ -1112,6 +1119,51 @@ impl SlabRpcHandler for Latch {
     }
 }
 
+impl QuorumReplica for Latch {
+    fn replica_id(&self) -> ReplicaId {
+        ReplicaId(id16(1))
+    }
+    fn replicate_batch(&self, _: &ReplicatedBatch) -> Result<ReplicateReply> {
+        self.hold()
+    }
+    fn read_fence(&self, _: ReadFenceRequest) -> Result<ReadFenceReply> {
+        self.hold()
+    }
+    fn request_vote(&self, _: VoteRequest) -> Result<VoteReply> {
+        self.hold()
+    }
+    fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
+        self.hold::<()>()
+            .or_else(|error| (request.after_order > 0).then_some(()).ok_or(error))?; // Cursor 0 fails; others get over 256 KiB.
+        let payload = bytes::Bytes::from(vec![7; 1 << 20]);
+        Ok(FetchLogReply {
+            term: request.min_term,
+            leader_commit: 1,
+            earliest_retained_order: 1,
+            batches: vec![ReplicatedBatch {
+                group: request.group,
+                term: request.min_term,
+                leader: ReplicaId(id16(1)),
+                prev_order: 0,
+                prev_term: AuthorityTerm::ZERO,
+                entry_term: request.min_term,
+                leader_commit: 1,
+                entries: vec![ReplicatedEntry {
+                    shard_id: 0,
+                    order: 1,
+                    epoch: 1,
+                    origin_incarnation: id16(1),
+                    origin_sequence: 1,
+                    mutation: vec![1],
+                    payload_hash: model::ChunkId::from_bytes(&payload),
+                    payload,
+                }],
+            }],
+            has_more: false,
+        })
+    }
+}
+
 #[test]
 fn blocking_route_keeps_its_permit_until_the_job_ends() -> Result<()> {
     let ((entry, entered), (release, gate)) = (channel(), channel());
@@ -1121,7 +1173,12 @@ fn blocking_route_keeps_its_permit_until_the_job_ends() -> Result<()> {
     let mut cfg = ServerConfig::mtls(mtls_addr());
     (cfg.max_workers, cfg.request_timeout) = (1, Duration::from_secs(1));
     cfg.node_credits = Some(credits.clone());
+    let memory = Credits::new(64, 32 << 20, 1, [true; 3])?;
+    let pool = memory.clone();
+    let reserve = move |bytes| Ok(Box::new(pool.acquire(Class::Other, 0, bytes)?) as _);
+    cfg.memory_reserve = Some(Arc::new(reserve));
     let services = MultiplexServices::default()
+        .with_quorum(latch.clone())
         .with_extension(&BranchRpcExtension::new(latch.clone()))?
         .with_extension(&LiveEventsRpcExtension::new(latch.clone()))?
         .with_extension(&SlabRpcExtension::new(latch.clone()))?;
@@ -1131,7 +1188,19 @@ fn blocking_route_keeps_its_permit_until_the_job_ends() -> Result<()> {
     let direct = DirectPeerPool::new_mtls(ca, crt, key)?;
     let (short, long) = (Duration::from_millis(300), Duration::from_secs(10));
     let poll = serde_json::from_str(r#"{"account":"a","namespace":"n","limit":1}"#).unwrap();
+    let fetch = |addr, wait, after_order| {
+        let client = direct.replication_client(ReplicaId(id16(1)), addr, wait)?;
+        client.fetch_log(FetchLogRequest {
+            group: ReplicaGroupId(id16(9)),
+            requester: ReplicaId(id16(2)),
+            min_term: AuthorityTerm(1),
+            after_order,
+            max_entries: 1,
+            max_bytes: 4 << 20,
+        })
+    };
     let call = |route, wait| match route {
+        "fetch" => fetch(addr, wait, 0).map(drop),
         "branch" => direct
             .branch_client(addr, wait)?
             .call(&BranchRpcReq::ListBlockVolumes)
@@ -1149,6 +1218,7 @@ fn blocking_route_keeps_its_permit_until_the_job_ends() -> Result<()> {
         }
     };
     let held = || credits.stats().classes.map(|c| c.requests);
+    let bytes = || [&credits, &memory].map(|c| c.stats().classes.map(|c| c.bytes));
     let idle = || metrics.snapshot().routes.iter().all(|r| r.inflight == 0);
     let until = |done: &dyn Fn() -> bool| {
         let pause = || std::thread::sleep(Duration::from_millis(10));
@@ -1167,19 +1237,21 @@ fn blocking_route_keeps_its_permit_until_the_job_ends() -> Result<()> {
         ));
         assert!(held().contains(&1));
     };
+    let drained = || until(&|| held() == [0; 6] && bytes() == [[0; 6]; 2]);
     let finish = |jobs| {
         (0..jobs).for_each(|_| release.send(false).unwrap());
         entered.recv().unwrap();
-        until(&|| held() == [0; 6]);
+        drained();
     };
     let lost = "extension RPC blocking task panicked";
-    for (route, lost) in [
-        ("branch", lost),
-        ("events", lost),
-        ("slab", "internal service"),
+    for (route, lost, first) in [
+        ("branch", lost, long),
+        ("events", lost, long),
+        ("slab", "internal service", long),
+        ("fetch", "internal service", short), // No server deadline after the body.
     ] {
-        // The server times out the first waiter; the second one leaves on its own.
-        for wait in [long, short] {
+        // The server times out a long first waiter; a short one leaves on its own.
+        for wait in [first, short] {
             abandoned(route, wait);
             finish(1);
         }
@@ -1196,13 +1268,41 @@ fn blocking_route_keeps_its_permit_until_the_job_ends() -> Result<()> {
         }
     }
     // A job queued behind the only blocking thread owns its permit too.
-    let other = latch.clone();
-    server
-        .runtime_handle()
-        .spawn_blocking(move || other.hold::<()>());
-    entered.recv().unwrap();
-    abandoned("branch", short);
-    finish(2);
+    for route in ["branch", "fetch"] {
+        let other = latch.clone();
+        server
+            .runtime_handle()
+            .spawn_blocking(move || other.hold::<()>());
+        entered.recv().unwrap();
+        abandoned(route, short);
+        finish(2);
+    }
+    // A closed connection drops the FetchLog waiter while its read runs.
+    let (via, _, conns) = relay([addr; 2], u64::MAX)?;
+    std::thread::scope(|scope| {
+        scope.spawn(|| assert!(fetch(via, long, 0).is_err()));
+        entered.recv().unwrap();
+        drop_all(&conns);
+    });
+    until(&idle);
+    let second = call("fetch", long);
+    assert!(matches!(second, Err(Error::ResourceExhausted(_))));
+    release.send(false).unwrap();
+    drained();
+    for (reply, taken, want) in [
+        (64 << 10, 0, Err(ErrorKind::OutcomeUnknown)), // Cut in the middle of the reply.
+        (u64::MAX, 63 << 19, Err(ErrorKind::ResourceExhausted)),
+        (u64::MAX, 0, Ok(1 << 20)),
+    ] {
+        let other = memory.acquire(Class::Other, 0, taken)?;
+        release.send(false).unwrap();
+        let got = fetch(relay([addr; 2], reply)?.0, long, 1)
+            .map(|reply| reply.batches[0].total_payload_bytes());
+        assert_eq!(got.map_err(|error| error.kind()), want);
+        entered.recv().unwrap();
+        drop(other);
+        drained();
+    }
     // Shutdown waits for the running job, which then releases once.
     abandoned("branch", short);
     std::thread::scope(|scope| {
