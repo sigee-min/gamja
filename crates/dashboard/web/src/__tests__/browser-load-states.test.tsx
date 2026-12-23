@@ -67,7 +67,8 @@ describe('Browser load, error, stale, and empty states (#1351)', () => {
     vi.mocked(api.getUserEndpoints).mockResolvedValue({ table: 'http://localhost:8000' });
     vi.mocked(api.getShares).mockResolvedValue({
       shares: [{ id: 'share-1', name: 'shared-docs', host: 'localhost', port: 2049, read_only: false }],
-      dav_endpoint: null,
+      webdav_endpoint: null,
+      webdav_shares: [],
     });
   });
 

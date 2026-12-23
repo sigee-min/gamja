@@ -88,7 +88,8 @@ describe('Server cursor pagination (#1343)', () => {
       shares: [
         { id: 'share-1', name: 'shared-docs', host: 'localhost', port: 2049, read_only: false },
       ],
-      dav_endpoint: null,
+      webdav_endpoint: null,
+      webdav_shares: [],
     });
   });
 

@@ -44,9 +44,12 @@ export interface ShareInfo {
 
 export interface SharesResponse {
   shares: ShareInfo[];
-  can_create?: boolean;
-  containers?: ContainerRecord[];
-  dav_endpoint?: string | null;
+  max_upload_bytes?: number;
+  resumable?: boolean;
+  /** Ends with a slash. Null while WebDAV is off. */
+  webdav_endpoint?: string | null;
+  /** IDs of the shares that this session may use over WebDAV. */
+  webdav_shares?: string[];
 }
 
 export interface FileEntry {

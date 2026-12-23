@@ -5,7 +5,8 @@ import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { parseSharePosix, ShareActionDialogs } from '@/components/user/files/ShareActionDialogs';
 import * as api from '@/lib/api';
-import type { FileListResponse, Locale, RegistryManifestDetail } from '@/lib/types';
+import { setLocale, t } from '@/lib/i18n';
+import type { FileListResponse, Locale, RegistryManifestDetail, SharesResponse } from '@/lib/types';
 import {
   computeSourceFingerprint,
   hashRange,
@@ -38,6 +39,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getUserEndpoints: vi.fn(),
     getShares: vi.fn(),
     listFiles: vi.fn(),
+    createDavCredentials: vi.fn(),
     renameUserFile: vi.fn(),
     mkdir: vi.fn(),
     storageCommand: vi.fn(),
@@ -58,13 +60,32 @@ vi.mock('@/lib/api', async (importOriginal) => {
   };
 });
 
-function wrap(ui: React.ReactNode) {
-  return render(
-    <TooltipProvider>
-      <NotificationProvider>{ui}</NotificationProvider>
-    </TooltipProvider>,
-  );
+beforeEach(() => {
+  setLocale('en');
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText: vi.fn().mockResolvedValue(undefined) },
+  });
+});
+
+const commands = () => [...document.querySelectorAll('pre')].map((block) => block.textContent);
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
+
+const provide = (ui: React.ReactNode) => (
+  <TooltipProvider>
+    <NotificationProvider>{ui}</NotificationProvider>
+  </TooltipProvider>
+);
+const wrap = (ui: React.ReactNode) => render(provide(ui));
 
 describe('Share creation POSIX input', () => {
   beforeEach(() => {
@@ -194,10 +215,6 @@ describe('Share creation POSIX input', () => {
 describe('User Space 7 menus + SHA-256 upload chunking', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: { writeText: vi.fn().mockResolvedValue(undefined) },
-    });
   });
 
   it('3. FilesView: mount snippet & file rename', async () => {
@@ -951,16 +968,6 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
 });
 
 describe('FilesView directory identity', () => {
-  function deferred<T>() {
-    let resolve!: (value: T) => void;
-    let reject!: (reason: unknown) => void;
-    const promise = new Promise<T>((res, rej) => {
-      resolve = res;
-      reject = rej;
-    });
-    return { promise, resolve, reject };
-  }
-
   function listing(name: string, version = 'v1'): FileListResponse {
     return {
       entries: [
@@ -984,9 +991,9 @@ describe('FilesView directory identity', () => {
 
   function renderDirectory() {
     const onSelectShareId = vi.fn();
-    const view = (selectedShareId: string | null) => (
+    const view = (selectedShareId: string | null, csrfToken = 'csrf-user') => (
       <FilesView
-        csrfToken="csrf-user"
+        csrfToken={csrfToken}
         locale="en"
         selectedShareId={selectedShareId}
         onSelectShareId={onSelectShareId}
@@ -995,12 +1002,8 @@ describe('FilesView directory identity', () => {
     const result = wrap(view('team-files'));
     return {
       ...result,
-      selectShare: (id: string | null) =>
-        result.rerender(
-          <TooltipProvider>
-            <NotificationProvider>{view(id)}</NotificationProvider>
-          </TooltipProvider>,
-        ),
+      selectShare: (id: string | null, csrfToken?: string) =>
+        result.rerender(provide(view(id, csrfToken))),
     };
   }
 
@@ -1081,6 +1084,53 @@ describe('FilesView directory identity', () => {
       fetchMock.mockRestore();
       vi.mocked(api.listFiles).mockReset();
     }
+  });
+
+  it.each(['en', 'ko'] as const)('binds WebDAV to server address, share and session (%s)', async (locale) => {
+    setLocale(locale);
+    const { shares } = await api.getShares();
+    const dav = { shares, webdav_endpoint: 'https://files.example.test/dav/', webdav_shares: ['team-files'] };
+    let answer = deferred<SharesResponse>();
+    vi.mocked(api.getShares).mockImplementation(() => (answer = deferred<SharesResponse>()).promise);
+    vi.mocked(api.listFiles).mockResolvedValue(listing('root.txt'));
+    const late = deferred<Awaited<ReturnType<typeof api.createDavCredentials>>>();
+    vi.mocked(api.createDavCredentials)
+      .mockResolvedValueOnce({ username: 'oidc', password: 'one-time' })
+      .mockReturnValueOnce(late.promise);
+    const issue = () => screen.queryByRole('button', { name: t('files.issue_password') });
+    const mount = "sudo mount -t davfs 'https://files.example.test/dav/team-files/' '/mnt/team-files'";
+    const nfs = (id: string) =>
+      `sudo mount -t nfs -o vers=4.0,proto=tcp,sec=sys,port=2049 'nfs.gamja.local:/' '/mnt/${id}'`;
+
+    const { selectShare } = renderDirectory();
+    expect(commands()).toEqual([]);
+    await act(async () => answer.resolve(dav));
+    await act(async () => fireEvent.click(issue()!));
+    expect(commands()).toEqual([nfs('team-files'), mount, 'one-time']);
+    fireEvent.click(screen.getByRole('button', { name: t('userView.copy_webdav') }));
+    expect(navigator.clipboard.writeText).toHaveBeenCalledExactlyOnceWith(mount);
+
+    selectShare('other-files');
+    expect(commands()).toEqual([nfs('other-files')]);
+    expect(screen.getByText(t('userView.webdav_denied'))).toBeInTheDocument();
+    expect(issue()).not.toBeInTheDocument();
+    selectShare('team-files');
+    expect(commands()).toEqual([nfs('team-files'), mount]);
+    fireEvent.click(issue()!);
+    selectShare('team-files', 'csrf-next');
+    await act(async () => late.resolve({ username: 'oidc', password: 'too late' }));
+    expect(commands()).toEqual([nfs('team-files')]);
+    await act(async () => answer.resolve(dav));
+    expect(commands()).toEqual([nfs('team-files'), mount]);
+
+    selectShare('team-files', 'csrf-last');
+    await act(async () => answer.reject(new api.ApiError(503)));
+    expect(commands()).toEqual([nfs('team-files')]);
+    fireEvent.click(screen.getByRole('button', { name: t('state.try_again') }));
+    await act(async () => answer.resolve({ ...dav, webdav_endpoint: null, webdav_shares: [] }));
+    expect(screen.getByText(t('userView.webdav_off'))).toBeInTheDocument();
+    expect(commands()).toEqual([nfs('team-files')]);
+    expect(issue()).not.toBeInTheDocument();
   });
 
   it('clears rows and permissions immediately and ignores out-of-order directory responses', async () => {
