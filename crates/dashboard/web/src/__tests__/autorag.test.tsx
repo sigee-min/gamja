@@ -329,7 +329,10 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
     expect(await screen.findByText('raft consensus')).toBeInTheDocument(); expect(screen.getByText('Cross-bucket source omitted')).toBeInTheDocument(); expect(screen.getAllByText(/no query embedding generated/i).length).toBeGreaterThan(0);
     expect(api.hybridSearchTable).not.toHaveBeenCalled(); expect(api.hybridSearchUserTable).toHaveBeenCalledWith('rag.ml-data', expect.objectContaining({ sparse_index: 'bm25_idx', text_query: 'raft', dense_vector: null, include_item: true }), 'csrf-u', expect.any(Object));
     await click(/docs\/it's\.md/); await waitFor(() => expect(downloadApi.download).toHaveBeenCalledWith('/console/api/user/objects/download?share=ml-data&path=docs%2Fit%27s.md&version=v1', "it's.md"));
-    await click('Copy CLI'); expect(writeText).toHaveBeenCalledWith(expect.stringContaining('"$CONSOLE_COOKIE"')); expect(writeText.mock.calls[0][0]).not.toContain('csrf-u');
+    await user.click(screen.getByText('Run this search in a terminal')); expect(screen.getByRole('link', { name: 'Open Credentials' })).toHaveAttribute('href', '#/credentials');
+    await click('Copy command'); const command = writeText.mock.lastCall![0]; expect(command).toMatch(/HybridSearch[^]*"TableName":"rag.ml-data".*"TextQuery":"raft","Fusion":{"Rrf":{"k":60}},"TopK":10.*"Explain":true/);
+    expect(command).not.toMatch(/cookie|csrf/i); await click('Copy JSON'); expect(command).toContain(JSON.stringify(JSON.parse(writeText.mock.lastCall![0])));
+    view.rerender(pg('ml-data', 1, 'feat-x')); expect(screen.queryByText('Run this search in a terminal')).not.toBeInTheDocument(); view.rerender(pg('ml-data')); await waitFor(() => expect(screen.getByRole('button', { name: 'Run Search' })).toBeEnabled());
     await click('Replay'); await waitFor(() => expect(api.hybridSearchUserTable).toHaveBeenCalledTimes(2)); view.rerender(pg('ml-data', 2)); expect(await screen.findByText(/gen 1 → live gen 2/)).toBeInTheDocument();
     let res!: (v: Awaited<ReturnType<typeof api.hybridSearchUserTable>>) => void; vi.mocked(api.hybridSearchUserTable).mockReturnValueOnce(new Promise((r) => { res = r; })); await click('Run Search');
     vi.mocked(api.getUserTables).mockResolvedValueOnce({ tables: [{ ...SAMPLE_TABLE, name: 'rag.bucket-b', sparse_indexes: [] }] }); view.rerender(pg('bucket-b'));

@@ -5,12 +5,15 @@ import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import DataBrowser from '@/views/user/browser';
 import { setLocale } from '@/lib/i18n';
-import { collectionName, services, type Service } from '@/views/user/browser/source';
+import { collectionName, rowCommand, services, type Cell, type Service } from '@/views/user/browser/source';
 
 afterEach(() => vi.unstubAllGlobals());
+afterEach(() => setLocale('en'));
 
-function mount() {
+const keyed = ['Table-resource', 'Vector-resource'].map((name) => ({ name, partition_key: { name: 'order' } }));
+function mount(tables = keyed, status = 200) {
   const requests = vi.fn(async (url: string, init: RequestInit) => {
+    if (url === '/console/api/user/tables') return Response.json({ tables }, { status });
     const body = JSON.parse(String(init.body ?? '{}'));
     const service = services.find(
       (s) =>
@@ -31,8 +34,10 @@ function mount() {
     const key =
       service === 'KV'
         ? { type: 'bytes', value: [0, 255] }
-        : { type: 'int', value: '9007199254740993' };
-    const row = [key, { type: 'string', value: service + '-value' }];
+        : { type: service === 'RDB' ? 'int' : 'string', value: '9007199254740993' };
+    const item = { type: 'json', value: { order: { N: '9007199254740993' } } };
+    const width = /Table|Vector/.test(service) ? 3 : 2;
+    const row = [key, { type: 'string', value: service + '-value' }, item].slice(0, width);
     switch (op) {
       case 'containers':
         return Response.json({
@@ -47,7 +52,8 @@ function mount() {
             fields: [
               { name: 'id', is_key: true, data_type: key.type },
               { name: 'payload', is_key: false, data_type: 'string' },
-            ],
+              { name: 'item', is_key: false, data_type: 'DynamoDB JSON' },
+            ].slice(0, width),
             paging_supported: true,
             key_fields: ['id'],
           },
@@ -94,11 +100,18 @@ it('uses one lazy tree, session and typed grid across all five stores', async ()
     await user.click(grid.getByText(service === 'KV' ? '\\x00ff' : '9007199254740993'));
     await user.click(await screen.findByText('Copy JSON'));
     expect(await navigator.clipboard.readText()).toContain(service + '-value');
-    await user.click(screen.getByText('Copy CLI'));
-    const cli = await navigator.clipboard.readText();
-    expect(cli).toContain('curl ');
-    expect(cli).not.toContain('session-1495');
-    expect(cli).toContain(service === 'KV' ? '[0,255]' : '9007199254740993');
+    if (service === 'KV' || service === 'RDB') {
+      expect(screen.queryByRole('link', { name: 'Open Credentials' })).toBeNull();
+      expect(screen.queryByText(/curl|aws|terminal/i)).toBeNull();
+    } else {
+      await user.click(await screen.findByText('Copy command'));
+      const command = await navigator.clipboard.readText();
+      const s3 = `aws s3 cp --region "\${AWS_REGION:?}" \\\n  --endpoint-url "\${AWS_ENDPOINT_URL_S3:?}" \\\n  's3://S3-resource/9007199254740993' .`;
+      const get = `{"TableName":"${service}-resource","Key":{"order":{"N":"9007199254740993"}}}`;
+      expect(command).toContain(service === 'S3' ? s3 : get);
+      expect(command).not.toMatch(/session-1495|cookie|csrf|localhost/i);
+      expect(screen.getByRole('link', { name: 'Open Credentials' })).toHaveAttribute('href', '#/credentials');
+    }
     await user.click(screen.getByLabelText('Close'));
     expect(screen.getByRole('navigation', { name: 'Data sources' })).toBe(tree);
   }
@@ -107,6 +120,58 @@ it('uses one lazy tree, session and typed grid across all five stores', async ()
     if (init.method === 'POST')
       expect(new Headers(init.headers).get('X-CSRF-Token')).toBe('session-1495');
   }
+});
+
+const odd = "it's $(id) `id` \"한글\"\u0085\n!";
+const orders = { name: 'orders', partition_key: { name: 'id' }, sort_key: { name: 'at' } };
+const key = ['pk', 'sk', 'item'].map((name, i) => ({ name, data_type: '', is_key: i < 2, nullable: false, ordinal: i }));
+const read = (service: Service, container_id: string, row: (string | object)[], branchName?: string) => {
+  const source = { service, csrf: 'session-1495', branchName };
+  const collection = { id: '', name: '', kind: '', container_id };
+  const cells = row.map((value) => ({ type: typeof value === 'string' ? 'string' : 'json', value }) as Cell);
+  return rowCommand({ source, collection }, key, cells, [orders] as Parameters<typeof rowCommand>[3]);
+};
+
+it('runs in a shell with the exact key and branch, and not at all without the whole temporary key', async () => {
+  type Run = (file: string, args: string[], options: object) => Record<'stdout' | 'stderr', string>;
+  const { spawnSync } = await vi.importActual<{ spawnSync: Run }>('node:child_process');
+  const command = read('Table', 'orders', [odd, '1.50', { id: { S: odd }, at: { N: '1.50' } }], 'exp-1')!;
+  const script = `curl() { printf '%s\\n' "$@" >&2; /bin/cat; }\n${command}`;
+  const names = ['ACCESS_KEY_ID', 'SECRET_ACCESS_KEY', 'SESSION_TOKEN', 'REGION', 'ENDPOINT_URL_DYNAMODB'];
+  const env = Object.fromEntries(names.map((name) => ['AWS_' + name, `<${name}>`]));
+  const run = (change?: object) => spawnSync('/bin/sh', ['-c', script], { env: { ...env, ...change }, encoding: 'utf8' });
+  const { stdout, stderr } = run();
+  expect(stdout).toBe('user = "<ACCESS_KEY_ID>:<SECRET_ACCESS_KEY>"\nheader = "X-Amz-Security-Token: <SESSION_TOKEN>"\n');
+  expect(stderr).toMatch(/^aws:amz:<REGION>:dynamodb\n[^]*^X-Amz-Target:DynamoDB_20120810.GetItem\n[^]*^<ENDPOINT_URL_DYNAMODB>$/m);
+  expect(stderr).not.toMatch(/ACCESS_KEY|SESSION_TOKEN/);
+  const Key = { id: { S: odd }, at: { N: '1.50' } };
+  expect(JSON.parse(stderr.match(/^{.*}$/m)![0])).toEqual({ TableName: 'orders', BranchName: 'exp-1', Key });
+  for (const name of names) {
+    const stopped = run({ ['AWS_' + name]: '' });
+    expect(stopped.stdout + stopped.stderr).toMatch(new RegExp(`^[^\\n]*AWS_${name}[^\\n]*\\n$`));
+  }
+});
+
+it('gives no command for a key or a branch that it could not name exactly', () => {
+  expect(read('Table', 'orders', [odd, '1', { id: { S: odd } }])).toBeNull();
+  expect(read('Table', 'orders', [odd, '1', { id: { S: odd }, at: { N: '2' } }])).toBeNull();
+  for (const name of ['a/', 'a/../b', './a', 'a\nb', 'a\x1b[2J']) expect(read('S3', 'b', [name])).toBeNull();
+  expect(read('S3', 'b', ['a.txt'], 'exp-1')).toBeNull();
+  expect(read('S3', 'b', ["a/..b/it's.txt"], 'main')).toContain("'s3://b/a/..b/it'\\''s.txt' .");
+});
+
+it.each([
+  ['en', 200, 'There is no command for this row: a command cannot name this key exactly.'],
+  ['ko', 200, '명령어로는 이 키를 정확히 가리킬 수 없어 명령어를 제공하지 않습니다.'],
+  ['en', 503, 'The command could not be prepared. Close this item and open it again.'],
+  ['ko', 503, '명령어를 준비하지 못했습니다. 이 항목을 닫고 다시 여세요.'],
+] as const)('says in %s why there is no command (tables: %i)', async (locale, status, sentence) => {
+  const { user, browse } = mount([], status);
+  const grid = await browse('Table');
+  setLocale(locale);
+  await user.click(grid.getByText('9007199254740993'));
+  expect(await screen.findByText(sentence)).toBeVisible();
+  expect(screen.queryByText(/curl|aws/)).toBeNull();
 });
 
 it('names the rows of a bucket or a table in the chosen language and keeps names from the server', () => {

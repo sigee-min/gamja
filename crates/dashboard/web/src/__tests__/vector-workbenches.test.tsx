@@ -2,9 +2,10 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { VectorWorkbench } from '@/components/admin/VectorWorkbench';
+import { tableCommand } from '@/components/shared/dataCommands';
 import { NotificationProvider } from '@/components/shared/notifications';
 import {
-  buildHybridSearchCli, buildPayloadFilter, clampTopK, formatAttrSummary, formatItemPreview,
+  buildPayloadFilter, clampTopK, formatAttrSummary, formatItemPreview, hybridSearchBody,
   parseFusionStrategy, parseMultiVectorInput, parseVectorInput, readNumberAttr, readStringAttr,
   type PayloadOpKind,
 } from '@/components/shared/vectorQuery';
@@ -342,10 +343,16 @@ describe('components/shared/vectorQuery helpers', () => {
     setLocale('en');
     for (const run of bad) expect(run).toThrow(/^[ -~]+$/);
   });
-  it('reads chunk attrs and builds shell-safe CLI exports', () => {
+  it('reads chunk attrs and signs the whole search, with every field in the spelling of the table service', () => {
     expect([readStringAttr({ object_key: { S: 'docs/a.md' } }, 'object_key'), readNumberAttr({ chunk_index: { N: '2' } }, 'chunk_index')]).toEqual(['docs/a.md', 2]);
-    const cli = buildHybridSearchCli('rag.my bucket', { text_query: "it's $(rm -rf)", top_k: 5, explain: true }, 'https://console.test');
-    for (const p of ['/console/api/user/tables/rag.my%20bucket/hybrid-search', "'\\''", '"$CONSOLE_COOKIE"', '$CSRF_TOKEN']) expect(cli).toContain(p);
+    const q = { dense_vector: [1e-7], sparse_index: null, text_query: "it's $x", top_k: 9, explain: false };
+    const fusion = { WeightedLinear: { dense_weight: 0.2, sparse_weight: 0.8 } };
+    const payload_filter = { Range: { attribute: 'price', min: 1, max: null } };
+    const body = hybridSearchBody('rag.my bucket', { ...q, fusion, payload_filter });
+    const command = tableCommand('HybridSearch', body);
+    expect(command).toMatch(/:gamjavector"[^]* X-Amz-Target:GamjaVector_20260101.HybridSearch [^]*--url "\${AWS_ENDPOINT_URL_DYNAMODB:\?}"/);
+    expect(command).toContain(`'{"TableName":"rag.my bucket","DenseVector":[1e-7],"TextQuery":"it'\\''s $x","TopK":9,"Explain":false,"Fusion":{"WeightedLinear":{"dense_weight":0.2,"sparse_weight":0.8}},"PayloadFilter":{"Range":{"attribute":"price","min":1,"max":null}}}'`);
+    expect(command).not.toMatch(/cookie|csrf|origin|console/i);
   });
 });
 

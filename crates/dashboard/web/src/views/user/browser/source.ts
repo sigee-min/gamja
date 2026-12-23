@@ -1,4 +1,5 @@
-import { fetchJson, jsonPost, ApiError } from '@/lib/api/client';
+import { s3DownloadCommand, tableCommand } from '@/components/shared/dataCommands';
+import { buildBranchHeaders, fetchJson, jsonPost, ApiError } from '@/lib/api/client';
 import { t } from '@/lib/i18n';
 import {
   listRdbContainers,
@@ -6,6 +7,7 @@ import {
   describeRdbTable,
   pageRdbTable,
 } from '@/lib/api/rdb';
+import type { TableOverviewView } from '@/lib/types';
 import type {
   DataSourceContainer as Container,
   DataSourceCollection as Collection,
@@ -132,4 +134,43 @@ export function itemRequest(
     };
   if (service === 'RDB') return { url: root + 'rdb/item', body: { ...rdb(selection), key } };
   return { url: path(service, c.container_id), body: { operation: 'item', collection: c, key } };
+}
+
+/** The rows of both are items of a table. */
+export const isTableRow = ({ source: { service } }: Selection) => service === 'Table' || service === 'Vector';
+
+/**
+ * The key as the table service takes it. The grid calls the key fields `pk` and `sk`; their own
+ * names come from the table and their types from the item. `null` when the three do not agree.
+ */
+function tableKey(table: TableOverviewView | undefined, fields: Page['schema']['fields'], row: Cell[]) {
+  const cells = row.filter((_, i) => fields[i]?.is_key);
+  const item = row.at(-1);
+  const names = [table?.partition_key.name, table?.sort_key?.name].filter((name) => name !== undefined);
+  if (item?.type !== 'json' || !names.length || names.length !== cells.length) return null;
+  const attributes = item.value as Record<string, Record<string, unknown>>;
+  const key = names.map((name, i) => {
+    const value = Object.hasOwn(attributes, name) ? Object.entries(attributes[name]) : [];
+    const [type, text] = value[0] ?? [];
+    const cell = cells[i];
+    return value.length === 1 && /^[SNB]$/.test(type) && cell.type === 'string' && cell.value === text
+      ? [name, { [type]: text }] as const
+      : null;
+  });
+  return key.every((entry) => entry !== null) ? Object.fromEntries(key) : null;
+}
+
+/** The command that reads this row outside the console, or `null` if it cannot name exactly this row. */
+export function rowCommand(
+  { source, collection }: Selection,
+  fields: Page['schema']['fields'],
+  row: Cell[],
+  tables: TableOverviewView[] = [],
+): string | null {
+  const branch = buildBranchHeaders(source.branchName)['x-gamja-branch'];
+  const container = collection.container_id;
+  if (source.service === 'S3')
+    return !branch && row[0].type === 'string' ? s3DownloadCommand(container, row[0].value) : null;
+  const key = tableKey(tables.find((table) => table.name === container), fields, row);
+  return key && tableCommand('GetItem', { TableName: container, ...(branch && { BranchName: branch }), Key: key });
 }

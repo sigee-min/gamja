@@ -9,14 +9,14 @@ import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTit
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useCursorPage } from '@/hooks/useCursorPage';
 import { useResource } from '@/hooks/useResource';
-import { buildBranchHeaders, jsonPost, toError } from '@/lib/api/client';
+import { jsonPost, toError } from '@/lib/api/client';
 import { runRdbSqlQuery } from '@/lib/api/rdb';
-import { putUserTableItem } from '@/lib/api/tables';
+import { getUserTables, putUserTableItem } from '@/lib/api/tables';
 import { t } from '@/lib/i18n';
 import type { RdbSqlRunnerResult } from '@/lib/types/rdb';
 import { BrowserError } from './BrowserError';
 import { CellValue, formatCellValue } from './Cell';
-import { collectionName, itemRequest, page, type Cell, type Page, type Selection } from './source';
+import { collectionName, isTableRow, itemRequest, page, rowCommand, type Cell, type Page, type Selection } from './source';
 
 const summary =
   'inline-flex min-h-9 cursor-pointer items-center rounded-md border border-control px-3 font-medium hover:bg-sunk phone:min-h-11';
@@ -174,8 +174,6 @@ function Detail({ selection, row, fields, close, saved }: {
   const item = data?.item && Object.fromEntries(data.item.map((cell, i) => [names[i], cell.type === 'null' ? null : cell.value]));
   if (kv && item) item.key = row[0];
   const json = JSON.stringify(item, null, 2);
-  const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
-  const cli = `curl -H ${Object.entries(buildBranchHeaders(selection.source.branchName)).map(([n, v]) => `${quote(`${n}: ${v}`)} -H `).join('')}${quote(`Origin: ${window.location.origin}`)} --cookie "$CONSOLE_COOKIE" -H "X-CSRF-Token: $CSRF_TOKEN" --json ${quote(JSON.stringify(body))} ${quote(window.location.origin + url)}`;
   return (
     <Sheet open onOpenChange={(open) => { if (!open) close(); }}>
       <SheetContent>
@@ -192,25 +190,29 @@ function Detail({ selection, row, fields, close, saved }: {
               <CommandBlock label={t('userView.item_json')} copyLabel={t('userView.copy_json')} text={json} />
               {next && next.type === 'string' && <Button onClick={() => setCursor(next.value)}>{t('userView.more_values')}</Button>}
               {selection.source.branchName && !!item.item && <BranchEditor selection={selection} value={item.item} saved={saved} />}
-              {selection.source.service === 'S3' && (
-                <CommandBlock
-                  label={t('userView.download_command')}
-                  copyLabel={t('userView.copy_download')}
-                  text={`aws s3 cp ${quote(`s3://${selection.collection.container_id}/${formatCellValue(row[0])}`)} .`}
-                />
-              )}
-              <details>
-                <summary className={summary}>{t('userView.api_request')}</summary>
-                <div className="mt-2 space-y-2">
-                  <p className="text-ink2">{t('userView.api_request_hint')}</p>
-                  <CommandBlock label={t('userView.curl')} copyLabel={t('userView.copy_cli')} text={cli} />
-                </div>
-              </details>
+              {(selection.source.service === 'S3' || isTableRow(selection)) && <RowCommand selection={selection} fields={fields} row={row} />}
             </>
           )}
         </SheetBody>
       </SheetContent>
     </Sheet>
+  );
+}
+
+/** Reads the row in a terminal. KV and RDB have no service that takes a key from the Credentials page. */
+function RowCommand({ selection, fields, row }: { selection: Selection; fields: Page['schema']['fields']; row: Cell[] }) {
+  const s3 = selection.source.service === 'S3';
+  const { data, error } = useResource(({ signal }) => (s3 ? Promise.resolve([]) : getUserTables({ signal }).then((r) => r.tables)), []);
+  if (error) return <BrowserError error={error} title={t('userView.command_failed')} />;
+  if (!data) return <SkeletonLines lines={2} />;
+  const command = rowCommand(selection, fields, row, data);
+  if (!command) return <p className="text-ink2">{t('userView.no_command')}</p>;
+  return (
+    <div className="space-y-2">
+      <p className="text-ink2">{t('userView.command_key', { scope: t(s3 ? 'userView.scope_s3' : 'userView.scope_dynamodb') })}</p>
+      <a className="inline-flex min-h-6 items-center text-accent underline phone:min-h-11" href="#/credentials">{t('userView.open_credentials')}</a>
+      <CommandBlock label={t(s3 ? 'userView.download_command' : 'userView.read_command')} copyLabel={t('userView.copy_command')} text={command} />
+    </div>
   );
 }
 

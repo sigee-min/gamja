@@ -246,23 +246,13 @@ export function readNumberAttr(
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-export function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
-export function buildHybridSearchCli(
-  tableName: string,
-  payload: HybridSearchRequest,
-  origin: string,
-): string {
-  const url = `${origin}/console/api/user/tables/${encodeURIComponent(tableName)}/hybrid-search`;
-  return [
-    'curl -sS -X POST',
-    `-H ${shellQuote('Content-Type: application/json')}`,
-    `-H ${shellQuote(`Origin: ${origin}`)}`,
-    '-H "X-CSRF-Token: $CSRF_TOKEN"',
-    '--cookie "$CONSOLE_COOKIE"',
-    `--data-raw ${shellQuote(JSON.stringify(payload))}`,
-    shellQuote(url),
-  ].join(' ');
+/** The console's search as the body that the table service reads: the same fields, in its spelling. */
+export function hybridSearchBody(tableName: string, payload: HybridSearchRequest): Record<string, unknown> {
+  const fields = Object.entries(payload).filter(([, value]) => value != null);
+  return {
+    TableName: tableName,
+    ...Object.fromEntries(
+      fields.map(([name, value]) => [name.replace(/(?:^|_)([a-z])/g, (_, c: string) => c.toUpperCase()), value]),
+    ),
+  };
 }
