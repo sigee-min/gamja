@@ -54,11 +54,11 @@ impl Authority {
         )
         .await?;
         if let Principal::External { identity, .. } = &record.principal
-            && !self.owner_unchanged(identity, owner.as_ref()).await
+            && let Err(refused) = self.owner_unchanged(identity, owner.as_ref()).await
         {
             let raw = crate::records::encode(&record)?;
             self.delete_counted(Kind::DavCredential, &key, &raw).await?;
-            return Err(Error::Unauthorized);
+            return Err(refused);
         }
         Ok(Credential {
             username: "oidc",

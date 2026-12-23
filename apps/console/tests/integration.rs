@@ -462,6 +462,9 @@ POST /auth/v1/authz/roles | 200 | {}
         );
     }
 
+    let auth = h.node.authority().unwrap();
+    auth.withdraw_changed_registration(6, &Default::default())
+        .await?;
     // Public Console PUT boundary must reject caller-supplied SCIM bearer tokens or bootstrap_secrets
     // and leave the rotated SCIM token intact.
     let attacker_tok = "scim_attacker_supplied_token_0123456789";
@@ -469,6 +472,7 @@ POST /auth/v1/authz/roles | 200 | {}
         r#"
 PUT /console/api/admin/auth/config | 400 | {{"settings":{{"expected_revision":6,"change":{{"scim":{{"enabled":true,"static_bearer_token":"{attacker_tok}"}}}}}}}}
 PUT /console/api/admin/auth/config | 400 | {{"settings":{{"expected_revision":6,"change":{{"scim":{{"enabled":true}}}},"bootstrap_secrets":{{"scim_static_bearer_token":"{attacker_tok}"}}}}}}
+PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":7,"change":{{"scim":{{"enabled":true}}}}}}}}
 "#
     ))
     .await;

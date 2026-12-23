@@ -260,7 +260,7 @@ impl Authority {
         let principal = issued.principal_id.clone();
         self.check_write_allowed(&principal, Some(&issued.identity.subject))?;
         let non_local = issued.identity.provider != crate::identity::IdentityProvider::Local;
-        let issued_gen = if non_local {
+        let owner = if non_local {
             if self
                 .is_ambiguous_local_idp_identity_live(&issued.identity)
                 .await?
@@ -275,9 +275,9 @@ impl Authority {
                 return Err(Error::Unauthorized);
             }
             issued.user_revocation_gen = Some(rev_gen);
-            rev_gen
+            pre
         } else {
-            0
+            None
         };
         let expires = issued.expires;
         self.create_counted(
@@ -287,25 +287,14 @@ impl Authority {
             self.config.limits.max_credentials,
         )
         .await?;
-        if non_local {
-            // Post-persistence linearization check: if a concurrent suspension or revocation
-            // generation advance committed while this issuance was in flight (even if followed by
-            // reactivation), immediately revoke the just-persisted credential and fail closed.
-            let post = self.scim_enrichment_live(&issued.identity).await;
-            let invalid = match &post {
-                Ok(Some(enrichment)) => {
-                    !enrichment.active || enrichment.revocation_gen != issued_gen
-                }
-                Ok(None) => issued_gen != 0,
-                Err(_) => true,
-            };
-            if invalid {
-                let _ = self.revoke_sts_access_key_internal(&access).await;
-                return match post {
-                    Err(err) => Err(err),
-                    Ok(_) => Err(Error::Unauthorized),
-                };
-            }
+        // Post-persistence linearization check: if a withdrawal, suspension or revocation
+        // generation advance committed while this issuance was in flight (even if followed by
+        // reactivation), immediately revoke the just-persisted credential and fail closed.
+        if non_local
+            && let Err(refused) = self.owner_unchanged(&issued.identity, owner.as_ref()).await
+        {
+            let _ = self.revoke_sts_access_key_internal(&access).await;
+            return Err(refused);
         }
         if expires <= self.authorizer.clock().now_secs() {
             let _ = self.revoke_sts_access_key_internal(&access).await;

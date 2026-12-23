@@ -673,20 +673,22 @@ async fn pinned_jwks_registration_reload_sts_and_invariants() -> Result<()> {
         "system:serviceaccount:gamja-system:gamja-stack"
     );
 
-    auth.replace_workload_oidc_issuers(vec![WorkloadOidcIssuerConfig {
-        enabled: false,
-        ..rotated
-    }])
-    .await?;
-    assert!(matches!(
-        auth.verify_identity(&k2_jwt).await,
-        Err(Error::Unauthorized)
-    ));
-    auth.replace_workload_oidc_issuers(Vec::new()).await?;
-    assert!(matches!(
-        auth.verify_identity(&k2_jwt).await,
-        Err(Error::Unauthorized)
-    ));
+    let interactive = auth::ExternalAuthState {
+        oidc: Some(auth::OidcConfig::new(&trap_issuer, "console")),
+        ..Default::default()
+    };
+    auth.publish_registration(0, &interactive).await?;
+    let mut off = rotated.clone();
+    off.enabled = false;
+    for (issuers, live) in [(vec![rotated], true), (vec![off], false), (vec![], false)] {
+        auth.replace_workload_oidc_issuers(issuers).await?;
+        let verdict = auth.verify_identity(&k2_jwt).await;
+        assert_eq!(matches!(verdict, Err(Error::Unauthorized)), !live);
+        let signing = auth.signing_session(&issued.access_key_id).await?;
+        let resource = "arn:aws:s3:::preview/f";
+        let allowed = signing.is_some_and(|s| s.allows("s3:GetObject", resource).unwrap());
+        assert_eq!(allowed, live);
+    }
     assert_eq!(trap_hits.load(Ordering::SeqCst), 0);
     auth.quiesce(Duration::from_secs(2)).await?;
 

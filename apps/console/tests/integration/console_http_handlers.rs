@@ -304,6 +304,8 @@ async fn browser_million_bucket_pages() {
     let auth = Authority::new(mem_tables(), idp_config(&idp, "console", None))
         .await
         .unwrap();
+    let ext = auth.active_external_auth();
+    auth.publish_registration(0, &ext).await.unwrap();
     seed_role(
         &auth,
         "root",
@@ -351,6 +353,8 @@ async fn catalog_rbac_cursor_sealing_and_folder_pagination() {
     let auth = Authority::new(state.clone(), idp_config(&idp, "console", None))
         .await
         .unwrap();
+    let ext = auth.active_external_auth();
+    auth.publish_registration(0, &ext).await.unwrap();
     let trust = oidc_trust(&idp.issuer, "operators");
     seed_role(
         &auth,
@@ -686,6 +690,7 @@ fn file_and_object_http_streaming_isolation_and_cancel_lease() {
             let auth = Authority::new(mem_tables(), idp_config(&idp, "console", None))
                 .await
                 .unwrap();
+            auth.publish_registration(0, &auth.active_external_auth()).await.unwrap();
             seed_role(
                 &auth,
                 "root",
@@ -849,6 +854,7 @@ fn file_and_object_http_streaming_isolation_and_cancel_lease() {
                 Ok(Box::new(Lease(obs.clone(), n)))
             }));
             let auth = Authority::new(mem_tables(), cfg).await.unwrap();
+            auth.publish_registration(0, &auth.active_external_auth()).await.unwrap();
             seed_role(
                 &auth,
                 "root",
@@ -915,6 +921,40 @@ fn file_and_object_http_streaming_isolation_and_cancel_lease() {
             auth.quiesce(Duration::from_secs(2)).await.unwrap();
             assert_eq!(charged.load(Ordering::SeqCst), 0);
         });
+}
+
+#[tokio::test]
+async fn a_direct_start_registers_static_providers_and_keeps_newer_state() -> Result<()> {
+    let idp = start_idp("person-stable", &["operators"], "console").await;
+    let h = super::common::DirectHarness::start("pw-direct-providers-1", None, None, None).await?;
+    let mut cfg = gamja_console::ConsoleConfig::default();
+    (cfg.public_origin, cfg.allow_insecure_loopback) = (ORIGIN.into(), true);
+    cfg.auth.oidc = serde_json::from_value(
+        json!({"issuer": idp.issuer, "client_id": "console", "allowed_algorithms": ["EdDSA"]}),
+    )
+    .ok();
+    let boot = gamja_console::config::BootstrapSettings {
+        node_id: Some("console-test".into()),
+        agent_addr: Some(h.rpc_server.address().to_string()),
+        tls_dir: Some(h._dir.path().join("direct-tls")),
+        ..Default::default()
+    };
+    cfg.base.bind = "127.0.0.1:0".parse().unwrap();
+    (cfg.base.metrics_bind, cfg.base.bootstrap) = (None, Some(boot));
+    let node = gamja_console::ConsoleAdminNode::start(cfg.clone()).await?;
+    let auth = node.authority().unwrap();
+    let trust = oidc_trust(&idp.issuer, "operators");
+    let deny = r#"{"Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}"#;
+    seed_role(auth, "root", "br", &trust, deny, false);
+    idp.login(auth).await?;
+    let newer = auth.active_external_auth();
+    auth.publish_registration(1, &newer).await?;
+    node.shutdown().await?;
+    let node = gamja_console::ConsoleAdminNode::start(cfg).await?;
+    let auth = node.authority().unwrap();
+    assert!(auth.active_external_auth().oidc.is_none());
+    node.shutdown().await?;
+    h.shutdown().await
 }
 
 #[tokio::test]
@@ -1195,7 +1235,8 @@ GET /console/api/user/catalog | 200 | - | {}",
         ..Default::default()
     };
     auth.reload_external_auth(ext.clone()).await?;
-    aauth.reload_external_auth(ext).await?;
+    aauth.reload_external_auth(ext.clone()).await?;
+    aauth.publish_registration(0, &ext).await?;
     let pol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["tables-console:*","dynamodb:*"],"Resource":"*"},{"Effect":"Deny","Action":"tables-console:Write","Resource":"arn:gamja:table:us-east-1:root:table/ro"},{"Effect":"Allow","Action":"branch:GetBranch","Resource":["arn:gamja:branch::root:stack/stage","arn:gamja:branch::root:stack/absent"]}]}"#;
     let apol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["branch:*","system:Metrics","cluster:EventsRead"],"Resource":"*"}]}"#;
     seed_role(&auth, "root", "br", &trust, pol, false);

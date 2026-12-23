@@ -1,8 +1,8 @@
 use super::{ConsoleSession, Principal, Session};
 use crate::{
-    Authority,
+    Authority, VerificationFreshness,
     authz::RoleRecord,
-    identity::{Identity, IdentityProvider},
+    identity::{Identity, IdentityProvider, Registration, RegistrationDomain},
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -33,18 +33,17 @@ impl Authority {
         .await
     }
 
-    /// Whether the owner a credential was bound to still stands once the credential is stored.
+    /// Whether the registration and the owner a credential was bound to still stand once the
+    /// credential is stored.
     pub(crate) async fn owner_unchanged(
         &self,
         identity: &Identity,
         before: Option<&crate::scim::ScimEnrichment>,
-    ) -> bool {
-        match (self.scim_enrichment_live(identity).await, before) {
-            (Ok(None), None) => true,
-            (Ok(Some(now)), Some(before)) => {
-                now.active && now.revocation_gen == before.revocation_gen
-            }
-            _ => false,
+    ) -> Result<()> {
+        match (self.stored_directory_owner(identity).await?, before) {
+            (None, None) => Ok(()),
+            (Some(now), Some(before)) if now.revocation_gen == before.revocation_gen => Ok(()),
+            _ => Err(Error::Unauthorized),
         }
     }
 
@@ -93,18 +92,33 @@ impl Authority {
         role_arn: &str,
     ) -> Result<(crate::user::Access, Option<Identity>)> {
         identity.validate()?;
-        if !self.external_issuer_matches(identity) {
+        let cached = VerificationFreshness::CachedDataPlane;
+        if !self.provider_served_here(identity) || !self.interactive_registered(identity, cached)? {
             return Err(Error::Unauthorized);
         }
         let scim = self.scim_enrichment(identity).await?;
         if scim.as_ref().is_some_and(|s| !s.active) {
             return Err(Error::Unauthorized);
         }
-        let effective = enrich_identity_with_scim(identity, scim.as_ref());
+        let mut effective = enrich_identity_with_scim(identity, scim.as_ref());
+        effective
+            .registration
+            .get_or_insert(Registration::new(RegistrationDomain::Interactive));
         self.role_access_context(role_arn, effective).await
     }
 
+    /// Whether the registration an identity was verified under still stands.
     pub(crate) fn external_issuer_matches(&self, identity: &Identity) -> bool {
+        self.issuer_registered(
+            identity,
+            Some(RegistrationDomain::Interactive),
+            VerificationFreshness::CachedDataPlane,
+        )
+        .unwrap_or(false)
+    }
+
+    /// This node's own provider settings. They narrow what is registered and never widen it.
+    fn provider_served_here(&self, identity: &Identity) -> bool {
         self.with_external_auth(|ext| match identity.provider {
             IdentityProvider::Oidc => ext
                 .oidc
@@ -116,6 +130,54 @@ impl Authority {
                 .is_some_and(|s| s.core.entity_id == identity.issuer),
             IdentityProvider::Scim | IdentityProvider::Local => false,
         })
+    }
+
+    /// Issuance reads the registration as it stands now, never a cached view. A local identity
+    /// needs none, a mark is judged in its domain, and one stored without a mark as a session is.
+    pub(crate) fn require_live_registration(&self, identity: &Identity) -> Result<()> {
+        let live = VerificationFreshness::LiveControlPlane;
+        if self.issuer_registered(identity, None, live)?
+            || self.interactive_registered(identity, live)?
+        {
+            Ok(())
+        } else {
+            Err(Error::Unauthorized)
+        }
+    }
+
+    /// A console session that enters an administrative authority: an external identity, as stored,
+    /// is served by this node and registered as the registration stands now.
+    pub(crate) fn require_administrative_session(&self, principal: &Principal) -> Result<()> {
+        let live = VerificationFreshness::LiveControlPlane;
+        if let Principal::External { identity, .. } = principal
+            && !(self.provider_served_here(identity)
+                && self.interactive_registered(identity, live)?)
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+
+    /// Sessions and stored passwords need an interactive registration. One stored without a mark
+    /// has a proven origin only while no workload registration shares its issuer.
+    fn interactive_registered(
+        &self,
+        identity: &Identity,
+        freshness: VerificationFreshness,
+    ) -> Result<bool> {
+        let unmarked = match (identity.provider, identity.registration) {
+            (IdentityProvider::Oidc, None) => (!self
+                .workload_registered(&identity.issuer, freshness)?)
+            .then_some(RegistrationDomain::Interactive),
+            (IdentityProvider::Oidc, Some(mark))
+                if mark.domain == RegistrationDomain::Interactive =>
+            {
+                Some(mark.domain)
+            }
+            (IdentityProvider::Saml, _) => Some(RegistrationDomain::Interactive),
+            _ => return Ok(false),
+        };
+        Ok(unmarked.is_some() && self.issuer_registered(identity, unmarked, freshness)?)
     }
 
     async fn role_access_context(
@@ -284,6 +346,7 @@ impl Authority {
         resource: &str,
     ) -> Result<(String, crate::user::Access)> {
         let ctx = self.resolve_checked_session_context(cookie, csrf).await?;
+        self.require_administrative_session(&ctx.session.principal)?;
         require_privileged_access(&ctx.access, action, resource)?;
         Ok((ctx.session_key, ctx.access))
     }

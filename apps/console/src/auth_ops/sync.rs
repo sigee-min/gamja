@@ -8,8 +8,8 @@ use auth::{Authority, ExternalAuthState, OidcConfig, ScimConfig, parse_saml_idp_
 use contracts::ops::ExternalAuthRuntimeConfig;
 #[cfg(feature = "admin")]
 use contracts::ops::{
-    ControllerExternalAuthUpsertReq, ExternalAuthConfig, ExternalAuthSection, ScimRotateTokenResp,
-    auth::PrimaryDecision,
+    ControllerExternalAuthUpsertReq, ExternalAuthConfig, ExternalAuthSection,
+    ScimExternalAuthUpsertReq, ScimRotateTokenResp, auth::PrimaryDecision,
 };
 use model::{Error, Result};
 use std::{sync::Arc, time::Duration};
@@ -152,10 +152,75 @@ impl ExternalAuthSync {
         &self,
         req: ControllerExternalAuthUpsertReq,
     ) -> Result<ExternalAuthConfig> {
+        if self.admin.get().is_some() {
+            Box::pin(self.withdraw_changed(&req)).await?;
+        }
         self.run_controller("auth upsert worker failed", move |c| {
             c.upsert_external_auth(&req)
         })
         .await
+    }
+
+    /// Stop accepting what a proposal replaces before the Controller commits it. A proposal that
+    /// keeps the registration interrupts nobody.
+    #[cfg(feature = "admin")]
+    async fn withdraw_changed(&self, req: &ControllerExternalAuthUpsertReq) -> Result<()> {
+        let current = self.get_runtime_config().await?;
+        let next = req.clone().merge(current.clone(), model::time::now_ms())?;
+        if (&next.config.oidc, &next.config.saml) == (&current.config.oidc, &current.config.saml) {
+            return Ok(());
+        }
+        let (state, ..) = self.state_from_runtime(&next).await?;
+        self.authority
+            .withdraw_changed_registration(current.config.revision, &state)
+            .await
+    }
+
+    /// Register the static providers of a deployment that runs without a Controller. Until that
+    /// succeeds this console offers no external sign-in; everything else goes on.
+    #[cfg(feature = "admin")]
+    pub(crate) async fn register_static(&self) {
+        let active = self.authority.active_external_auth();
+        let Err(err) = self.authority.publish_static_registration(&active).await else {
+            return;
+        };
+        model::log::warn(
+            "gamja-console",
+            "provider registration failed; external sign-in is off until a restart registers",
+            &[model::log::Field::display("error", &err)],
+        );
+        let mut closed = (*active).clone();
+        (closed.oidc, closed.saml) = (None, None);
+        if let Err(err) = self.authority.reload_external_auth(closed).await {
+            model::log::warn(
+                "gamja-console",
+                "static providers could not be turned off",
+                &[model::log::Field::display("error", &err)],
+            );
+        }
+    }
+
+    /// Register the providers of the state applied last, if any.
+    async fn publish_synced(&self) -> Result<()> {
+        let revision = self.last_synced.lock().as_ref().map(|r| r.config.revision);
+        match revision {
+            Some(revision) => {
+                let active = self.authority.active_external_auth();
+                self.publish(revision, &active).await
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Only the admin console registers providers, from a configuration the Controller answered
+    /// for; every other process reads.
+    async fn publish(&self, revision: u64, state: &ExternalAuthState) -> Result<()> {
+        #[cfg(feature = "admin")]
+        if self.admin.get().is_some() {
+            return self.authority.publish_registration(revision, state).await;
+        }
+        let _ = (revision, state);
+        Ok(())
     }
 
     #[cfg(feature = "admin")]
@@ -175,14 +240,16 @@ impl ExternalAuthSync {
         let runtime = self.recover_primary().await?;
         #[cfg(not(feature = "admin"))]
         let runtime = self.get_runtime_config().await?;
-        if runtime.is_uninitialized() {
-            return Ok(false);
+        if self.last_synced.lock().as_ref() != Some(&runtime) {
+            if !runtime.is_uninitialized() {
+                self.apply_runtime_snapshot(runtime).await?;
+                return Ok(true);
+            }
+            // The Controller answered that it has none: the static providers stay.
+            *self.last_synced.lock() = Some(runtime);
         }
-        if self.last_synced.lock().as_ref() == Some(&runtime) {
-            return Ok(false);
-        }
-        self.apply_runtime_snapshot(runtime).await?;
-        Ok(true)
+        self.publish_synced().await?;
+        Ok(false)
     }
 
     // The admin service installs the sole recovery writer. User Console
@@ -214,6 +281,20 @@ impl ExternalAuthSync {
                 }
             }
             self.authority.finish_primary(&runtime).await?;
+        }
+        // A withdrawal at the current revision belongs to a change that may still commit. Consume
+        // the revision, as for an open primary transition, so that it cannot.
+        let revision = runtime.config.revision;
+        if self.authority.registration_change_open(revision)? {
+            let enabled = runtime.config.scim.enabled;
+            self.upsert_config(ControllerExternalAuthUpsertReq {
+                expected_revision: revision,
+                change: ExternalAuthSection::Scim(ScimExternalAuthUpsertReq { enabled }),
+                bootstrap_secrets: None,
+                primary_decision: None,
+            })
+            .await?;
+            runtime = self.get_runtime_config().await?;
         }
         Ok(runtime)
     }
@@ -249,6 +330,19 @@ impl ExternalAuthSync {
             // refresh with a randomized phase, then keep the `±20%` jittered cadence.
             let mut wait = schedule.initial_phase();
             let mut first = true;
+            // Register before the first wait: external sign-in is refused until then.
+            // It registers only; recovery and refresh stay with the ticks below.
+            let registered = {
+                let _gate = svc.sync_gate.lock().await;
+                svc.publish_synced().await
+            };
+            if let Err(err) = registered {
+                model::log::warn(
+                    "gamja-console",
+                    "provider registration failed; external sign-in waits for the next sync",
+                    &[model::log::Field::display("error", &err)],
+                );
+            }
             loop {
                 let wait_tick = async {
                     if first && let Some((release_rx, _)) = &mut gate {
@@ -287,7 +381,10 @@ impl ExternalAuthSync {
         runtime: ExternalAuthRuntimeConfig,
     ) -> Result<()> {
         let (next_state, _oidc_secret, _scim_token) = self.state_from_runtime(&runtime).await?;
-        self.authority.reload_external_auth(next_state).await?;
+        // Boxed: it is held across the registration and then moved into the reload.
+        let next_state = Box::new(next_state);
+        self.publish(runtime.config.revision, &next_state).await?;
+        self.authority.reload_external_auth(*next_state).await?;
         #[cfg(feature = "admin")]
         {
             *self.secrets.lock() = CachedAuthSecrets {

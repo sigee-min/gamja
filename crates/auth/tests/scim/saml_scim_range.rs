@@ -37,6 +37,8 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
     };
 
     let auth = Authority::new(mem_tables(), cfg).await.unwrap();
+    let committed = auth.active_external_auth();
+    auth.publish_registration(0, &committed).await.unwrap();
     seed_role(
         &auth,
         "root",
@@ -56,7 +58,7 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
             }]
         })
         .to_string(),
-        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::finance-ledger"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::finance-ledger/2026/*"},{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::finance-ledger/2026/payroll/*"}]}"#,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::finance-ledger"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::finance-ledger/2026/*"},{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::finance-ledger/2026/payroll/*"},{"Effect":"Allow","Action":"iam:CreateAccessKey","Resource":"*"}]}"#,
         false,
     );
     let server = auth.clone().serve(addr).await.unwrap();
@@ -220,6 +222,23 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
     assert!(!alice_access.allows("s3:ListBucket", "arn:aws:s3:::secrets"));
     assert!(!alice_access.allows_share("share", "dataset-team", ""));
 
+    let csrf = alice["csrf_token"].as_str().unwrap();
+    let request = serde_json::from_value(json!({"name": "ledger"})).unwrap();
+    let key = auth.create_static_key(alice_ck, csrf, request);
+    let key = key.await.unwrap();
+    let configured = (*auth.active_external_auth()).clone();
+    let other = Some(saml.saml_config("https://other.corp.local/saml", None));
+    let now = configured.saml.clone();
+    for (provider, live) in [(other, false), (None, false), (now, true)] {
+        let mut next = configured.clone();
+        next.saml = provider;
+        auth.publish_registration(0, &next).await.unwrap();
+        let signing = auth.signing_session(&key.access_key).await.unwrap();
+        assert_eq!(signing.is_some(), live);
+        let session = auth.resolve_session_access(alice_ck, None).await;
+        assert_eq!(session.is_ok(), live);
+    }
+
     // Purged legacy RBAC/range routes fail closed (404).
     assert_eq!(
         h.post_st("/auth/rbac/simulate", asess, json!({})).await,
@@ -274,6 +293,8 @@ async fn saml_xsw_and_mandatory_subject_confirmation_hardening() {
     let mut cfg = loopback_cfg(origin, Some("super-secret-admin-pass"));
     cfg.providers.saml = Some(saml.saml_config(iss, None));
     let auth = Authority::new(mem_tables(), cfg).await.unwrap();
+    let ext = auth.active_external_auth();
+    auth.publish_registration(0, &ext).await.unwrap();
     seed_role(
         &auth,
         "root",
@@ -517,6 +538,8 @@ async fn sign_in_stores_nothing_until_proven_and_completes_once() {
         node("other").await,
     );
     seed_default_storage_role(&a, &idp.issuer, false);
+    let ext = a.active_external_auth();
+    a.publish_registration(0, &ext).await.unwrap();
     let start = async || {
         let before = writes.load(SeqCst);
         let st = a.saml_start().await.unwrap();

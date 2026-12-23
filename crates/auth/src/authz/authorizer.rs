@@ -146,6 +146,22 @@ impl Authorizer {
         &self.denials
     }
 
+    /// Count a credential refused at authentication in the redacted denial accounting.
+    pub(crate) fn count_refused_credential(&self, principal: &Principal) {
+        let req = AuthzRequest::new("sts:Authenticate", principal.arn());
+        let reason = DenyReason::CREDENTIAL;
+        let kind = reason.kind;
+        self.finalize_deny(principal, &req, reason, self.clock.now_ms(), || {
+            let mut tracer = Recorder::new();
+            tracer.record_stage(
+                EvalStage::Credential,
+                StageOutcome::Denied,
+                "denied at stage Credential",
+            );
+            tracer.into_eval_trace(Decision::Deny(DenyReason::new(kind)))
+        });
+    }
+
     pub fn record_security_sync_at(&self, now_ms: u64) {
         self.last_security_sync_ms
             .fetch_max(now_ms, Ordering::AcqRel);

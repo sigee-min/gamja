@@ -23,6 +23,8 @@ async fn denied_download_replays_as_allow_after_admin_grant() -> Result<()> {
         ..Default::default()
     })
     .await?;
+    auth.publish_registration(1, &auth.active_external_auth())
+        .await?;
 
     let roles = "/auth/v1/authz/roles";
     let role = |statements: Vec<Value>| {

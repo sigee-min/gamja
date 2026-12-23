@@ -228,6 +228,10 @@ impl ConsoleAdminNode {
             })
         })
         .await?;
+        // A deployment bootstrapped without a Controller commits its static providers here.
+        if core.bootstrap.mode() == transport::ActiveBootstrapMode::DirectAgent {
+            core.auth_sync.register_static().await;
+        }
 
         let mut provider = ClusterProvider::new(core.pool.clone(), core.controller.clone())
             .with_usage(Arc::clone(&core.backends.usage_provider) as _);

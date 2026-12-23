@@ -5,10 +5,12 @@ mod readonly;
 pub use readonly::ReadonlyAuthorityOpen;
 
 use crate::{
-    Config, ExternalAuthState, authz, cache, oidc, records, scim, sts,
+    Config, ExternalAuthState, VerificationFreshness, authz, cache, external,
+    identity::{Identity, IdentityProvider, RegistrationDomain},
+    oidc, records, scim, sts,
     table_store::{AuthTable, AuthTableKind},
 };
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::table::{
     EnsurePlatformTablesRequest, PlatformTableClient, platform_specs::auth_sessions_spec,
@@ -88,6 +90,7 @@ pub struct Authority {
     pub(crate) jwt_slots: Arc<Semaphore>,
     pub(crate) sts_cache: sts::StsSessionCache,
     pub(crate) scim_cache: scim::ScimDirectoryCache,
+    pub(crate) registered: ArcSwapOption<(u64, Arc<Option<external::Registered>>)>,
     pub(crate) local_revocation_epoch: Arc<AtomicU64>,
     pub(crate) applied_revocation_epoch: AtomicU64,
     pub(crate) local_authz_epochs: Arc<authz::store::AuthzEpochTracker>,
@@ -258,6 +261,7 @@ impl Authority {
             jwt_slots: Arc::new(Semaphore::new(JWT_SLOTS as usize)),
             sts_cache: sts::StsSessionCache::new(max_credentials),
             scim_cache: scim::ScimDirectoryCache::new(),
+            registered: ArcSwapOption::empty(),
             local_revocation_epoch,
             applied_revocation_epoch: AtomicU64::new(0),
             local_authz_epochs,
@@ -288,6 +292,55 @@ impl Authority {
             authz::bootstrap_from_file(&this.authz_store, &path)?;
         }
         Ok(this)
+    }
+
+    /// The one registration decision for an external identity, at issuance and at use. `unmarked`
+    /// is the domain of an identity stored without a mark where its origin is proven; without
+    /// either, it is refused. An unreadable answer is an error.
+    pub(crate) fn issuer_registered(
+        &self,
+        identity: &Identity,
+        unmarked: Option<RegistrationDomain>,
+        freshness: VerificationFreshness,
+    ) -> Result<bool> {
+        let domain = match identity.provider {
+            IdentityProvider::Local => return Ok(true),
+            IdentityProvider::Scim => return Ok(false),
+            IdentityProvider::Saml => Some(RegistrationDomain::Interactive),
+            IdentityProvider::Oidc => identity.registration.map(|r| r.domain).or(unmarked),
+        };
+        // The signed purpose of a local IdP token, then the issuer this cluster activated.
+        if identity.local_idp_kind.is_some()
+            && self
+                .trusted_local_issuers
+                .read()
+                .contains(identity.issuer.trim_end_matches('/'))
+        {
+            return Ok(true);
+        }
+        match domain {
+            None => Ok(false),
+            Some(RegistrationDomain::Workload) => {
+                self.workload_registered(&identity.issuer, freshness)
+            }
+            Some(RegistrationDomain::Interactive) => Ok(self
+                .registered_providers(freshness)?
+                .as_ref()
+                .as_ref()
+                .is_some_and(|r| r.registers(identity.provider, &identity.issuer))),
+        }
+    }
+
+    pub(crate) fn workload_registered(
+        &self,
+        issuer: &str,
+        freshness: VerificationFreshness,
+    ) -> Result<bool> {
+        let registry = self.idp_oidc.for_authorization(freshness)?;
+        Ok(registry
+            .issuers
+            .iter()
+            .any(|w| w.enabled && w.issuer_url == issuer))
     }
 
     /// Derive a domain-separated 32-byte HMAC key from the cluster-persisted auth master secret

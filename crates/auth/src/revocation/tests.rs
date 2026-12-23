@@ -5,6 +5,7 @@ use crate::{
     records::{COUNTER_STRIPES, Kind, stripe_pk},
     session::Principal,
     static_key::CreateStaticKeyRequest,
+    sts::{IssueUserStsRequest, UserStsScope},
     table_store::{
         AuthRecordMutation, AuthTable, AuthTableKind, CounterStripeState, CounterStripeUpdate,
         RecordCondition, kv_key,
@@ -62,7 +63,7 @@ fn seed_role(auth: &Authority, name: &str, trust_policy_json: &str, inline_polic
                 inline_policy_json: Some(inline_policy_json.into()),
                 permission_boundary: None,
                 max_session_secs: 3600,
-                allow_console_admin: false,
+                allow_console_admin: name.ends_with("admin"),
                 enabled: true,
             },
         )
@@ -70,12 +71,14 @@ fn seed_role(auth: &Authority, name: &str, trust_policy_json: &str, inline_polic
 }
 
 fn seed_revocation_role(auth: &Authority) {
-    seed_role(
-        auth,
-        "revocation-tester",
-        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":["alice","bob"]}}}]}"#,
-        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","iam:CreateAccessKey","iam:PassRole"],"Resource":"*"}]}"#,
-    );
+    for name in ["revocation-tester", "revocation-admin"] {
+        seed_role(
+            auth,
+            name,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":["alice","bob"]}}},{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRole"}]}"#,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sts:AssumeRole","s3:GetObject","iam:CreateAccessKey","iam:PassRole","cluster:ExternalAuthPut","iam:DeleteRole"],"Resource":"*"}]}"#,
+        );
+    }
 }
 
 async fn build_authority(store: PlatformTableClient, idp: &MockOidcIdp) -> Arc<Authority> {
@@ -90,7 +93,10 @@ async fn build_authority(store: PlatformTableClient, idp: &MockOidcIdp) -> Arc<A
         max_users: 1,
         ..ScimConfig::new()
     };
-    Authority::new(store, cfg).await.unwrap()
+    let auth = Authority::new(store, cfg).await.unwrap();
+    let ext = auth.active_external_auth();
+    auth.publish_registration(0, &ext).await.unwrap();
+    auth
 }
 
 async fn issue_web_sts(
@@ -120,6 +126,11 @@ async fn issue_web_sts(
         .credentials)
 }
 
+fn done<T>(issued: impl Future<Output = Result<T>>) -> impl Future<Output = Result<()>> {
+    let issued = Box::pin(issued);
+    async { issued.await.map(drop) }
+}
+
 fn put_quarantine(mem: &MemTable, principal_id: &str, incident_id: &str) -> Result<TableId> {
     let tid = mem
         .ensure_platform_tables(&EnsurePlatformTablesRequest {
@@ -147,6 +158,8 @@ struct FaultTable {
     inner: Arc<MemTable>,
     fail_reads: AtomicBool,
     fail_gets: AtomicBool,
+    fail_registration: AtomicUsize,
+    writes: AtomicUsize,
     fail_table_reads: parking_lot::Mutex<Option<TableId>>,
     fail_delete_transact: AtomicBool,
     fail_write: parking_lot::Mutex<Option<WriteFault>>,
@@ -161,7 +174,10 @@ impl FaultTable {
         let s_tx = Arc::clone(self);
         HookedTable::new(self.inner.clone())
             .on_get(move |port, req| {
-                if s_get.should_fail_read(req.table_id) || s_get.fail_gets.load(Ordering::Acquire) {
+                let outage = s_get.fail_gets.load(Ordering::Acquire)
+                    || s_get.fail_registration.load(Ordering::Acquire) == 1
+                        && format!("{req:?}").contains("registered_providers");
+                if outage || s_get.should_fail_read(req.table_id) {
                     return Err(Error::backend_message("injected live read outage"));
                 }
                 port.get_item(req)
@@ -173,6 +189,8 @@ impl FaultTable {
                 port.query(req)
             })
             .on_transact_write(move |port, req| {
+                s_tx.fail_registration.fetch_min(1, Ordering::AcqRel);
+                s_tx.writes.fetch_add(1, Ordering::AcqRel);
                 let fault = &mut *s_tx.fail_write.lock();
                 if fault.as_mut().is_some_and(|f| f(&format!("{req:?}"))) {
                     return Err(Error::backend_message("injected write failure"));
@@ -493,17 +511,52 @@ async fn traversal_is_bounded_and_reports_incomplete_coverage() -> Result<()> {
     seed_revocation_role(&auth);
     let admin = auth.create_session(Principal::LocalAdmin).await?;
     let token = idp.sign_jwt("alice", &["devs"]);
-    let identity = auth.verify_external_workload_token(&token).await?.0;
+    let mut identity = auth.verify_external_workload_token(&token).await?.0;
+    identity.registration.as_mut().unwrap().generation = 7;
     let login = Principal::External {
         identity: Box::new(identity),
         role_arn: ROLE.into(),
     };
-    let user = auth.create_session(login).await?;
+    let user = auth.create_session(login.clone()).await?;
+    let mut boss = login.clone(); // an administrator stored without a mark
+    if let Principal::External { identity, role_arn } = &mut boss {
+        (identity.registration, *role_arn) = (None, ROLE.replace("tester", "admin"));
+    }
     let request = || serde_json::from_value(serde_json::json!({"name": "k", "role_arn": ROLE}));
     let (cookie, csrf) = (&user.cookie, &user.csrf_token);
     let own = auth.create_static_key(cookie, csrf, request().unwrap());
     let own = own.await?.access_key;
-    auth.create_static_key_as_root(request().unwrap()).await?;
+    let root = auth.create_static_key_as_root(request().unwrap()).await?;
+    // What is derived from a key: a local owner needs no registration and gets no mark, a stored
+    // mark is kept, and a missing one of an external owner is the interactive one.
+    let (none, ext) = (Default::default(), auth.active_external_auth());
+    let stored = format!("{}{own}", crate::static_key::STATIC_KEY_PREFIX);
+    let derive = crate::sts::assume::AssumeRoleRequest {
+        role_arn: ROLE,
+        role_session_name: "derived",
+        ..Default::default()
+    };
+    let local = (&root.access_key, &none, None);
+    for (ak, registered, mark) in [local, (&own, &*ext, Some(7)), (&own, &*ext, Some(0))] {
+        auth.publish_registration(0, registered).await?;
+        if mark == Some(0) {
+            let raw = auth.records.load(&stored)?.unwrap();
+            let marked = r#""registration":{"domain":"interactive","generation":7},"#;
+            let text = String::from_utf8_lossy(&raw).replace(marked, "");
+            let at = RecordCondition::Revision(ChunkId::from_bytes(&raw));
+            let put = AuthRecordMutation::put(stored.as_str(), at, text.into_bytes());
+            auth.records.apply(&[put])?;
+        }
+        auth.sts_cache.invalidate_access(ak);
+        let key = auth.signing_session(ak).await?.unwrap();
+        let made = auth.assume_role_with_session(ak, &key, derive).await?;
+        let made = made.credentials.access_key_id;
+        let session = auth.signing_session(&made).await?.unwrap();
+        assert!(session.allows("s3:GetObject", "arn:aws:s3:::b/o")?);
+        let row = auth.load_signing_session_record(crate::sts::key(&made)?);
+        let owner = row.await?.unwrap().0.identity;
+        assert_eq!(owner.registration.map(|r| r.generation), mark);
+    }
     // One unverifiable entry per class, ahead of the rest.
     let odd = "AKIA0000000000000000";
     let key = format!("{}{odd}", crate::static_key::STATIC_KEY_PREFIX);
@@ -543,6 +596,68 @@ async fn traversal_is_bounded_and_reports_incomplete_coverage() -> Result<()> {
     assert_eq!((again.unresolved, again.deleted), (1, 0), "never complete");
     assert!(auth.records.load(&gone)?.is_none());
     assert!(auth.records.load(&row)?.is_some() && auth.records.load(&key)?.is_some());
+    let writer = build_authority(raw.into_client(), &idp).await;
+    let signing = auth.signing_session(&own).await?.unwrap();
+    let access = auth.principal_access(&login).await?;
+    let temporary = IssueUserStsRequest {
+        cookie,
+        csrf,
+        duration_seconds: 900,
+        scope: UserStsScope::S3,
+        role_session_name: None,
+    };
+    let top = auth.create_session(boss.clone()).await?;
+    let (bc, bx) = (&top.cookie, &top.csrf_token);
+    #[cfg(feature = "scim-admin")]
+    let id = auth.issue_or_rotate_scim_token(bc, bx, "old", None);
+    #[cfg(feature = "scim-admin")]
+    let id = id.await?.id;
+    let path = "/auth/v1/authz/roles/123456789012/revocation-tester";
+    let empty = || http::Request::new(http_body_util::Full::<bytes::Bytes>::default());
+    let issue = async |way| match way {
+        0 => done(auth.create_session(login.clone())).await,
+        1 => done(auth.create_static_key(cookie, csrf, request().unwrap())).await,
+        2 => done(auth.issue_dav_credential(login.clone(), &access, u64::MAX)).await,
+        3 => done(auth.issue_user_sts(temporary)).await,
+        4 => done(auth.assume_role_with_session(&own, &signing, derive)).await,
+        5 => done(issue_web_sts(&auth, &idp, "alice", &["devs"], "web")).await,
+        6 => done(auth.console_action_principal(bc, bx, None)).await,
+        7 => done(auth.handle_authz_route(&http::Method::DELETE, path, "", bc, bx, empty())).await,
+        #[cfg(feature = "scim-admin")]
+        8 | 9 => done(auth.issue_or_rotate_scim_token(bc, bx, "x", (way > 8).then_some(&id))).await,
+        _ => done(auth.revoke_static_key(bc, bx, &root.access_key)).await,
+    };
+    let live = |row: &[u8]| Ok(!String::from_utf8_lossy(row).contains("\"revoked\":true"));
+    let store = &auth.records;
+    let kept = || {
+        ["session", "credential", "static", "davcredential"].map(|kind| {
+            let rows = store.list_records(&format!("auth/v1/{kind}/"), None, 64, live);
+            rows.unwrap().0.into_iter().filter(|live| *live).count()
+        })
+    };
+    // Fault 0: withdrawn elsewhere. 1: unreadable. 2: unreadable once written; from way 6, ambiguous.
+    for (way, fault) in (0..11).flat_map(|way| (0..3).map(move |fault| (way, fault))) {
+        writer.publish_registration(0, &ext).await?;
+        writer.replace_workload_oidc_issuers(vec![]).await?;
+        auth.sync_revocation_epoch()?;
+        auth.principal_access(&boss).await?;
+        let before = kept();
+        raw.fail_registration.store(fault, Ordering::Release);
+        if fault == 0 {
+            writer.publish_registration(0, &none).await?;
+        }
+        if fault == 2 && way > 5 {
+            let workload = idp.workload_issuer_config("w", &["gamja"]);
+            writer.replace_workload_oidc_issuers(vec![workload]).await?;
+        }
+        let written = raw.writes.load(Ordering::Acquire);
+        let failed = issue(way).await.expect_err("admitted");
+        let unauthorized = matches!(failed, Error::Unauthorized);
+        assert_eq!(unauthorized, fault == 0 || fault == 2 && way > 5);
+        assert!(way < 6 || written == raw.writes.load(Ordering::Acquire));
+        raw.fail_registration.store(0, Ordering::Release);
+        assert_eq!(kept(), before, "way {way} fault {fault}");
+    }
     Ok(())
 }
 

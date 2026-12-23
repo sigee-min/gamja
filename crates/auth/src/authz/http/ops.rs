@@ -36,6 +36,7 @@ impl Authority {
         csrf: Option<&str>,
     ) -> Result<CallerAuth> {
         let (_, session, _) = self.checked_session(cookie, csrf).await?;
+        self.require_administrative_session(&session.principal)?;
         match session.principal {
             crate::session::Principal::LocalAdmin => {
                 if self
