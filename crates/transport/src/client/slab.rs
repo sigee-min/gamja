@@ -1,6 +1,6 @@
 //! Direct `1-hop` keep-alive RPC client for immutable `SlabFabric` shard reads and appends.
 
-use super::{ClientConfig, Connection, impl_peer_client};
+use super::{ClientConfig, Connection, check_raw_reply, impl_peer_client, read_bounded_reply};
 pub use contracts::slab::SlabAppendItem;
 use contracts::{replication::ReplicaId, slab::SlabId};
 use model::{
@@ -9,7 +9,7 @@ use model::{
 };
 
 use crate::wire::{
-    MAX_MESSAGE as MAX_BATCH_RPC_BYTES, MAX_SLAB_HEADER_BYTES as MAX_HEADER_BYTES,
+    MAX_ERROR_REPLY, MAX_MESSAGE as MAX_BATCH_RPC_BYTES, MAX_SLAB_HEADER_BYTES as MAX_HEADER_BYTES,
     MAX_SLAB_INLINE_STRIPE_BYTES as MAX_INLINE_STRIPE_BYTES,
 };
 
@@ -32,6 +32,19 @@ impl SlabClient {
 
     pub(crate) fn from_connection(connection: Connection) -> Self {
         Self { connection }
+    }
+
+    /// One slab RPC. A success payload can be smaller than an error frame, so the status
+    /// picks the byte ceiling before the body is read.
+    fn call(&self, path: &str, body: Vec<u8>, success_limit: usize) -> Result<Vec<u8>> {
+        let response = self.connection.post(path, &body)?;
+        let limit = if response.is_success() {
+            success_limit
+        } else {
+            MAX_ERROR_REPLY
+        };
+        let (success_status, reply) = read_bounded_reply(response, limit)?;
+        check_raw_reply(success_status, reply)
     }
 
     /// Returns `true` when `self` and `other` share the same underlying keep-alive transport.
@@ -87,9 +100,7 @@ impl SlabClient {
                 35 + item.segment_header.len() + item.stripe_header.len() + item.data.len(),
             );
             encode_append_item(&mut w, item)?;
-            let reply = self
-                .connection
-                .raw_binary(PATH_SLAB_APPEND_STRIPE, w.into_bytes(), 16)?;
+            let reply = self.call(PATH_SLAB_APPEND_STRIPE, w.into_bytes(), 16)?;
             let mut r = BinaryReader::new(&reply, "slab_append_reply");
             let offset = r.read_u64_be()?;
             r.finish()?;
@@ -121,8 +132,7 @@ impl SlabClient {
             w.as_mut_vec()[..4].copy_from_slice(&count.to_be_bytes());
             let max_reply = usize::try_from(count).unwrap_or(1024) * 8 + 16;
             let reply =
-                self.connection
-                    .raw_binary(PATH_SLAB_APPEND_BATCH, w.into_bytes(), max_reply)?;
+                self.call(PATH_SLAB_APPEND_BATCH, w.into_bytes(), max_reply)?;
             let mut r = BinaryReader::new(&reply, "slab_append_batch_reply");
             for _ in 0..count {
                 all_offsets.push(r.read_u64_be()?);
@@ -145,9 +155,7 @@ impl SlabClient {
         let mut w = slab_prefix(37, replica, slab_id, Some(shard_index));
         w.write_u64_be(offset);
         w.write_u32_be(len_u32);
-        let reply = self
-            .connection
-            .raw_binary(PATH_SLAB_READ_RANGE, w.into_bytes(), len)?;
+        let reply = self.call(PATH_SLAB_READ_RANGE, w.into_bytes(), len)?;
         if reply.len() != len {
             return Err(Error::Corruption(
                 "slab peer read_range returned short payload".into(),
@@ -177,24 +185,20 @@ impl SlabClient {
             "slab_repair_data",
             Endian::Big,
         )?;
-        let _ = self
-            .connection
-            .raw_binary(PATH_SLAB_REPAIR_RANGE, w.into_bytes(), 16)?;
+        let _ = self.call(PATH_SLAB_REPAIR_RANGE, w.into_bytes(), 16)?;
         Ok(())
     }
 
     pub fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
         let w = slab_prefix(25, replica, slab_id, Some(shard_index));
-        let _ = self
-            .connection
-            .raw_binary(PATH_SLAB_DELETE_SHARD, w.into_bytes(), 16)?;
+        let _ = self.call(PATH_SLAB_DELETE_SHARD, w.into_bytes(), 16)?;
         Ok(())
     }
 
     /// Cold `StripeDir` discovery: read encoded `SlabDescribePayload` for `(replica, slab_id)`.
     pub fn describe_slab(&self, replica: ReplicaId, slab_id: SlabId) -> Result<Vec<u8>> {
         let w = slab_prefix(24, replica, slab_id, None);
-        self.connection.raw_binary(
+        self.call(
             PATH_SLAB_DESCRIBE_SLAB,
             w.into_bytes(),
             MAX_DESCRIBE_REPLY_BYTES,
