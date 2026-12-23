@@ -266,14 +266,9 @@ impl AdminOpKind {
                 validate_node_id(target_node_id)?;
                 request.validate()
             }
-            Self::SealSegment {
-                target_node_id,
-                request,
-            } => {
-                validate_node_id(target_node_id)?;
-                request.validate()
+            Self::SealSegment { target_node_id, .. } | Self::DeviceOp { target_node_id, .. } => {
+                validate_node_id(target_node_id)
             }
-            Self::DeviceOp { target_node_id, .. } => validate_node_id(target_node_id),
             Self::AdjustScrubIops {
                 target_node_id,
                 iops_limit,

@@ -125,9 +125,8 @@ const IMPACTS: { [A in Exclude<AdminOpAction, 'device_op'>]: Impact<AdminOpImpac
     ]),
   },
   seal_segment: {
-    fields: { segment: orNull(text), dry_run: flag },
-    say: (i, target) => say(i.dry_run ? 'op.impact.seal_segment_dry' : 'op.impact.seal_segment', { target },
-      i.segment === null ? [] : [fact('op.impact_value.segment', i.segment)]),
+    fields: { dry_run: flag },
+    say: (i, target) => say(i.dry_run ? 'op.impact.seal_segment_dry' : 'op.impact.seal_segment', { target }),
   },
   table_split_partition: {
     fields: { split_key_hex: orNull(text), expected_epoch: orNull(exact) },

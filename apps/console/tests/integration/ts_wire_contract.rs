@@ -841,7 +841,7 @@ const PREVIEWED_OPS: &str = r#"
 {"action":"gc_trigger","target_node_id":"node-2","mark_timeout_ms":600000}
 {"action":"gc_trigger","target_node_id":"node-2","dry_run":true}
 {"action":"seal_segment","target_node_id":"node-2"}
-{"action":"seal_segment","target_node_id":"node-2","segment":"03030303030303030303030303030303","dry_run":true}
+{"action":"seal_segment","target_node_id":"node-2","dry_run":true}
 {"action":"device_op","target_node_id":"node-2","request":{"op":"grow","device":1}}
 {"action":"device_op","target_node_id":"node-2","request":{"op":"grow","device":1,"capacity_bytes":9007199254740993}}
 {"action":"device_op","target_node_id":"node-2","request":{"op":"join","candidate":0}}
@@ -1252,5 +1252,32 @@ async fn console_cluster_snapshot_publishes_no_rate_without_history() -> Result<
     let snapshot = adm.get_j("/console/api/cluster/snapshot").await;
     let none = serde_json::json!({"15m": [], "1h": [], "6h": []});
     assert_eq!(snapshot["read_write_series"], none);
+    h.shutdown().await
+}
+
+#[tokio::test]
+async fn seal_segment_runs_only_with_the_confirmed_node_and_dry_run() -> Result<()> {
+    let h = DirectHarness::start("pw-seal-123456", None, None, None).await?;
+    let adm = Session::login_local(&h.origin, "pw-seal-123456").await;
+    let ops = "/console/api/admin/ops";
+    let op = r#"{"op":{"action":"seal_segment","target_node_id":"direct-agent-1","dry_run":true}"#;
+    let preview = adm
+        .post_j(&format!("{ops}/preview"), &format!("{op}}}"))
+        .await;
+    assert_eq!(preview["impact"], serde_json::json!({"dry_run": true}));
+    let token = &preview["confirmation_token"];
+    let run = format!(r#"{op},"confirmation_token":{token},"confirm_target":"direct-agent-1"}}"#);
+    for (from, to, previewed, ran) in [
+        ("true", "false", 200, 401),
+        ("direct-agent-1", "node-9", 200, 401),
+        ("true", r#"true,"segment":null"#, 400, 400),
+        ("true", r#"true,"scheme":null"#, 400, 400),
+    ] {
+        let (op, run) = (op.replace(from, to), run.replace(from, to));
+        let preview = format!("POST {ops}/preview | {previewed} | {op}}}");
+        adm.run_cases(&format!("{preview}\nPOST {ops} | {ran} | {run}"))
+            .await;
+    }
+    assert_eq!(adm.post_j(ops, &run).await["detail"], "feature not active");
     h.shutdown().await
 }

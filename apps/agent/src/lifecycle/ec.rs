@@ -17,7 +17,6 @@ impl ReplicationCluster {
     }
 
     pub fn seal_segment(&self, req: SealSegmentRequest) -> Result<SealSegmentReport> {
-        req.validate()?;
         self.require_active_primary()?;
         let _maint = (!req.dry_run).then(|| self.enter_maintenance(MaintenanceKind::AutoSealer));
         let _guard = self.locks.auto_seal_lock.lock();
@@ -63,6 +62,25 @@ impl ReplicationCluster {
                 return Err(err);
             }
         };
+        // Counted before compaction, which can fail or already remove the slab just sealed.
+        let sealed_stripes = self
+            .engines
+            .slab_fabric
+            .directory()
+            .slab_stripes(sealed_slab);
+        let segments_sealed = u64::from(!sealed_stripes.is_empty());
+        let bytes_sealed = sealed_stripes.iter().fold(0u64, |acc, rec| {
+            let stripe_bytes = u64::from(rec.header.shard_bytes)
+                .saturating_mul(u64::try_from(rec.location.shards.len()).unwrap_or(0));
+            acc.saturating_add(stripe_bytes)
+        });
+        if segments_sealed > 0 {
+            let mut stats = self.repair.auto_seal_stats.lock();
+            stats.sealed_segments_total =
+                stats.sealed_segments_total.saturating_add(segments_sealed);
+            stats.sealed_bytes_total = stats.sealed_bytes_total.saturating_add(bytes_sealed);
+            stats.last_seal_unix_ms = self.engines.clock.now_ms();
+        }
         let compact = match self.engines.slab_fabric.compact() {
             Ok(rep) => rep,
             Err(err) => {
@@ -70,29 +88,6 @@ impl ReplicationCluster {
                 return Err(err);
             }
         };
-
-        let sealed_stripes = self
-            .engines
-            .slab_fabric
-            .directory()
-            .slab_stripes(sealed_slab);
-        let (segments_sealed, bytes_sealed) = if sealed_stripes.is_empty() {
-            (0u64, 0u64)
-        } else {
-            let bytes = sealed_stripes.iter().fold(0u64, |acc, rec| {
-                let stripe_bytes = u64::from(rec.header.shard_bytes)
-                    .saturating_mul(u64::try_from(rec.location.shards.len()).unwrap_or(0));
-                acc.saturating_add(stripe_bytes)
-            });
-            (1u64, bytes)
-        };
-        if segments_sealed > 0 || compact.compacted_slabs > 0 {
-            let mut stats = self.repair.auto_seal_stats.lock();
-            stats.sealed_segments_total =
-                stats.sealed_segments_total.saturating_add(segments_sealed);
-            stats.sealed_bytes_total = stats.sealed_bytes_total.saturating_add(bytes_sealed);
-            stats.last_seal_unix_ms = self.engines.clock.now_ms();
-        }
         let detail = if segments_sealed > 0 || compact.compacted_slabs > 0 {
             format!(
                 "sealed {segments_sealed} slab(s) ({bytes_sealed} bytes), compacted={} (reclaimed={} bytes)",
