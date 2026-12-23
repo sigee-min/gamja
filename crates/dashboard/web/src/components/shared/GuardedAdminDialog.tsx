@@ -145,7 +145,7 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>{t('op.confirm')}: <span className="font-code">{actionLabel}</span></AlertDialogTitle>
+          <AlertDialogTitle>{t(`op.action.${actionLabel}`, actionLabel)}</AlertDialogTitle>
           <AlertDialogDescription>{impactText}</AlertDialogDescription>
         </AlertDialogHeader>
 

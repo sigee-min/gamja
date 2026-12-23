@@ -1,4 +1,5 @@
 import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
+import { Name } from '@/components/shared/Name';
 import { RowActions } from '@/components/shared/RowActions';
 import * as React from 'react';
 import { Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
@@ -112,8 +113,8 @@ export function TableCard({
                       t('userView.all_events', undefined, locale)
                     )}
                   </TableCell>
-                  <TableCell className="wrap-anywhere">
-                    <div className="font-code">{h.url}</div>
+                  <TableCell className="*:wrap-anywhere!">
+                    <Name>{h.url}</Name>
                     <div className="text-xs text-ink3 capitalize">
                       {h.preset === 'webhook' ? t('webhooks.preset_webhook', undefined, locale) : h.preset}
                     </div>

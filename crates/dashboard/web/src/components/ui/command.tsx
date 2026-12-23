@@ -134,7 +134,7 @@ export function CommandDialog({
         className="top-[10dvh] translate-y-0 overflow-hidden p-0 [&>button]:hidden"
       >
         <DialogTitle className="sr-only">{t('quick_open.title')}</DialogTitle>
-        <Command filter={matchesEveryWord}>
+        <Command label={t('quick_open.placeholder')} filter={matchesEveryWord}>
           <CommandInput placeholder={t('quick_open.placeholder')} />
           <CommandList>
             <CommandEmpty>{t('quick_open.empty')}</CommandEmpty>

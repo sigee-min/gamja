@@ -41,7 +41,7 @@ export function ErrorState({ error, subject, onRetry, retrying, className }: Err
         )}
       </div>
       {error instanceof ApiError && error.denialId && (
-        <a className="break-all text-accent underline" href={denialRoute(error.denialId)}>
+        <a className="break-all text-accent underline phone:py-3" href={denialRoute(error.denialId)}>
           {t('state.request_id', { id: error.denialId })}
         </a>
       )}

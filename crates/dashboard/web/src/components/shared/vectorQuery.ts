@@ -1,4 +1,5 @@
 import { formatTableKey } from '@/lib/format';
+import { t } from '@/lib/i18n';
 import type {
   FusionStrategy,
   HybridSearchRequest,
@@ -95,14 +96,14 @@ export function formatItemPreview(item: Record<string, unknown> | null | undefin
 
 // Accept decimal/scientific notation, not JavaScript-specific coercions such as
 // empty strings or hexadecimal literals.
-function parseFiniteNumber(raw: string, label: string): number {
+function parseFiniteNumber(raw: string, name: string): number {
   const value = raw.trim();
   const number = Number(value);
   if (
     !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value) ||
     !Number.isFinite(number)
   ) {
-    throw new Error(`${label} must be a finite number`);
+    throw new Error(t('vector.err_number', { name }));
   }
   return number;
 }
@@ -113,12 +114,12 @@ function isFiniteVectorElement(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(Math.fround(value));
 }
 
-function validateVector(values: unknown, dimension: number, label: string): number[] {
+function validateVector(values: unknown, dimension: number, name: string): number[] {
   if (!Array.isArray(values) || values.length !== dimension) {
-    throw new Error(`${label} must contain exactly ${dimension} numbers`);
+    throw new Error(t('vector.err_dimension', { name, n: dimension }));
   }
   if (!values.every(isFiniteVectorElement)) {
-    throw new Error(`${label} must contain only finite vector elements`);
+    throw new Error(t('vector.err_elements', { name }));
   }
   return values;
 }
@@ -130,13 +131,13 @@ export function parseVectorInput(
 ): number[] | null {
   if (raw.trim() === '') {
     if (optional) return null;
-    throw new Error('Dense vector is required');
+    throw new Error(t('vector.err_required'));
   }
-  if (dimension === undefined) throw new Error('Select a dense vector index');
+  if (dimension === undefined) throw new Error(t('vector.err_no_index'));
   const values = raw
     .split(',')
-    .map((value, i) => parseFiniteNumber(value, `Dense vector element ${i + 1}`));
-  return validateVector(values, dimension, 'Dense vector');
+    .map((value, i) => parseFiniteNumber(value, t('vector.name_element', { n: i + 1 })));
+  return validateVector(values, dimension, t('vector.name_vector'));
 }
 
 export function parseMultiVectorInput(
@@ -144,7 +145,7 @@ export function parseMultiVectorInput(
   dimension: number | undefined,
   errorMessage: string,
 ): number[][] {
-  if (dimension === undefined) throw new Error('Select a multi-vector index');
+  if (dimension === undefined) throw new Error(t('vector.err_no_multi_index'));
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -154,7 +155,9 @@ export function parseMultiVectorInput(
   if (!Array.isArray(parsed) || parsed.length === 0) {
     throw new Error(errorMessage);
   }
-  return parsed.map((row, i) => validateVector(row, dimension, `Multi-vector row ${i + 1}`));
+  return parsed.map((row, i) =>
+    validateVector(row, dimension, t('vector.name_row', { n: i + 1 })),
+  );
 }
 
 export function buildPayloadFilter(
@@ -166,36 +169,37 @@ export function buildPayloadFilter(
 ): PayloadFilter | null {
   if (op === 'none') return null;
   const fieldType = indexes.find((index) => index.attribute === attr)?.field_type;
-  if (!fieldType) throw new Error('Select an indexed payload attribute');
+  if (!fieldType) throw new Error(t('vector.err_no_attribute'));
 
   if (op === 'eq') {
     if (fieldType === 'Keyword') return { Eq: { attribute: attr, value: val } };
     if (fieldType === 'Numeric') {
-      return { Eq: { attribute: attr, value: parseFiniteNumber(val, 'Payload value') } };
+      const value = parseFiniteNumber(val, t('vector.name_payload_value'));
+      return { Eq: { attribute: attr, value } };
     }
-    throw new Error('Eq requires a Keyword or Numeric payload attribute');
+    throw new Error(t('vector.err_eq_type'));
   }
   if (op === 'booleq') {
-    if (fieldType !== 'Bool') throw new Error('BoolEq requires a Bool payload attribute');
+    if (fieldType !== 'Bool') throw new Error(t('vector.err_bool_type'));
     const value = val.trim().toLowerCase();
     if (value !== 'true' && value !== 'false') {
-      throw new Error('Payload boolean must be true or false');
+      throw new Error(t('vector.err_bool'));
     }
     return { BoolEq: { attribute: attr, value: value === 'true' } };
   }
   if (op === 'range') {
-    if (fieldType !== 'Numeric') throw new Error('Range requires a Numeric payload attribute');
-    const min = val.trim() === '' ? null : parseFiniteNumber(val, 'Payload minimum');
-    const max = maxVal.trim() === '' ? null : parseFiniteNumber(maxVal, 'Payload maximum');
-    if (min === null && max === null) throw new Error('Payload range requires at least one bound');
+    if (fieldType !== 'Numeric') throw new Error(t('vector.err_range_type'));
+    const min = val.trim() === '' ? null : parseFiniteNumber(val, t('vector.name_payload_min'));
+    const max = maxVal.trim() === '' ? null : parseFiniteNumber(maxVal, t('vector.name_payload_max'));
+    if (min === null && max === null) throw new Error(t('vector.err_range_empty'));
     if (min !== null && max !== null && min > max) {
-      throw new Error('Payload minimum cannot exceed maximum');
+      throw new Error(t('vector.err_range_order'));
     }
     return { Range: { attribute: attr, min, max } };
   }
-  if (fieldType !== 'TagSet') throw new Error('TagContainsAny requires a TagSet payload attribute');
+  if (fieldType !== 'TagSet') throw new Error(t('vector.err_tag_type'));
   const tags = val.split(',').map((tag) => tag.trim());
-  if (tags.some((tag) => tag === '')) throw new Error('Payload tags must not be empty');
+  if (tags.some((tag) => tag === '')) throw new Error(t('vector.err_tag_empty'));
   return { TagContainsAny: { attribute: attr, tags } };
 }
 
@@ -208,14 +212,14 @@ export function parseFusionStrategy(
   if (kind === 'rrf') {
     const k = parseFiniteNumber(rrfKRaw, 'RRF k');
     if (!Number.isInteger(k) || k < 1 || k > 10_000) {
-      throw new Error('RRF k must be an integer within 1..=10000');
+      throw new Error(t('vector.err_rrf_k'));
     }
     return { Rrf: { k } };
   }
-  const denseWeight = parseFiniteNumber(denseWeightRaw, 'Dense weight');
-  const sparseWeight = parseFiniteNumber(sparseWeightRaw, 'Sparse weight');
+  const denseWeight = parseFiniteNumber(denseWeightRaw, t('rag_playground.dense_weight'));
+  const sparseWeight = parseFiniteNumber(sparseWeightRaw, t('rag_playground.sparse_weight'));
   if (denseWeight < 0 || sparseWeight < 0 || denseWeight + sparseWeight <= 0) {
-    throw new Error('Weights must be non-negative and sum > 0');
+    throw new Error(t('vector.err_weights'));
   }
   return { WeightedLinear: { dense_weight: denseWeight, sparse_weight: sparseWeight } };
 }

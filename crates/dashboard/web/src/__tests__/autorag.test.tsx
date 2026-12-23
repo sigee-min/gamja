@@ -9,6 +9,7 @@ import * as api from '@/lib/api';
 import * as autoIndexApi from '@/lib/api/storage/autoIndex';
 import * as downloadApi from '@/lib/api/storage/download';
 import { RagPlayground } from '@/components/shared/auto-rag/RagPlayground';
+import { setLocale } from '@/lib/i18n';
 import type { AutoRagStatusReply } from '@/lib/types';
 import { DataView } from '@/views/admin/DataView';
 import { BucketTools } from '@/views/user/browser/BucketTools';
@@ -322,7 +323,9 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
     const view = render(pg('ml-data'));
     await user.type(await screen.findByRole('textbox', { name: 'Lexical Query (BM25)' }), 'raft'); await user.type(screen.getByRole('textbox', { name: 'Dense Vector' }), '0.1, 0.2, 0.3'); await click('Run Search');
     expect(await screen.findByText('Dense vector must contain exactly 4 numbers')).toBeInTheDocument(); expect(api.hybridSearchUserTable).not.toHaveBeenCalled();
-    await user.clear(screen.getByRole('textbox', { name: 'Dense Vector' })); await click('Run Search');
+    const run = screen.getByRole('button', { name: 'Run Search' }); setLocale('ko'); await user.click(run);
+    expect(await screen.findByText('Dense 벡터에는 숫자가 정확히 4개 있어야 합니다')).toBeInTheDocument(); expect(api.hybridSearchUserTable).not.toHaveBeenCalled(); setLocale('en');
+    await user.clear(screen.getByPlaceholderText('0.1, 0.2, 0.3, 0.4')); await user.click(run);
     expect(await screen.findByText('raft consensus')).toBeInTheDocument(); expect(screen.getByText('Cross-bucket source omitted')).toBeInTheDocument(); expect(screen.getAllByText(/no query embedding generated/i).length).toBeGreaterThan(0);
     expect(api.hybridSearchTable).not.toHaveBeenCalled(); expect(api.hybridSearchUserTable).toHaveBeenCalledWith('rag.ml-data', expect.objectContaining({ sparse_index: 'bm25_idx', text_query: 'raft', dense_vector: null, include_item: true }), 'csrf-u', expect.any(Object));
     await click(/docs\/it's\.md/); await waitFor(() => expect(downloadApi.download).toHaveBeenCalledWith('/console/api/user/objects/download?share=ml-data&path=docs%2Fit%27s.md&version=v1', "it's.md"));

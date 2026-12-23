@@ -1,31 +1,36 @@
 import * as React from 'react';
-import { niceMax, splitAtGaps, type TimedValue, type TimeWindow, windowPercent } from './svgScale';
+import { niceMax, type TimedRun, type TimeWindow, windowPercent } from './svgScale';
 
 export interface TimelineLine {
-  samples: readonly TimedValue[];
+  /** The measured parts; the line breaks between them. */
+  runs: readonly TimedRun[];
   className: string;
   dashed?: boolean;
 }
 
-/** One measurement over a shared time window. Hatched spans have no samples. */
+/** One measurement over a shared time window. `gaps` are hatched behind the lines. */
 export function TimelineChart({
   lines,
+  gaps,
   window,
   marks,
+  ceiling = niceMax,
   format,
   label,
 }: {
   lines: readonly TimelineLine[];
+  gaps: readonly TimeWindow[];
   window: TimeWindow;
   /** Times drawn through every chart of the group. */
   marks: readonly number[];
+  /** The end of the scale for the highest value. */
+  ceiling?: (max: number) => number;
   format: (value: number) => string;
   label: string;
 }) {
   const hatch = React.useId();
-  const split = lines.map((line) => ({ ...line, ...splitAtGaps(line.samples, window) }));
-  const values = split.flatMap(({ runs }) => runs.flat().map(({ value }) => value));
-  const top = niceMax(Math.max(...values));
+  const values = lines.flatMap(({ runs }) => runs.flat().map(({ value }) => value));
+  const top = ceiling(Math.max(...values));
   const y = (value: number) => 100 - (Math.max(0, value) / top) * 100;
 
   return (
@@ -42,7 +47,7 @@ export function TimelineChart({
           <pattern id={hatch} width="6" height="6" patternUnits="userSpaceOnUse">
             <path d="M0,6L6,0" className="stroke-ink3" strokeWidth="0.75" />
           </pattern>
-          {split[0]?.gaps.map(({ start, end }) => (
+          {gaps.map(({ start, end }) => (
             <rect
               key={start}
               data-gap
@@ -70,7 +75,7 @@ export function TimelineChart({
               vectorEffect="non-scaling-stroke"
             />
           ))}
-          {split.map(({ runs, className, dashed }) => (
+          {lines.map(({ runs, className, dashed }) => (
             <path
               key={className}
               // A run of one sample is a dot: a zero-length line with a round cap.

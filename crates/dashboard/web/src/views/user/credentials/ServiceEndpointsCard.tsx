@@ -1,4 +1,5 @@
 import { Copy } from 'lucide-react';
+import { Name } from '@/components/shared/Name';
 import { useToast } from '@/components/shared/notifications';
 import { ResourceView, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -42,7 +43,9 @@ export function ServiceEndpointsCard({ endpoints, locale }: ServiceEndpointsCard
               ).map(([name, address]) => (
                 <li key={name} className="flex min-h-11 items-center gap-3 py-1">
                   <span className="w-20 shrink-0 text-ink2">{name}</span>
-                  <span className="min-w-0 flex-1 font-code wrap-anywhere">{address || '-'}</span>
+                  <span className="min-w-0 flex-1 *:wrap-anywhere">
+                    {address ? <Name>{address}</Name> : '-'}
+                  </span>
                   {address && (
                     <Button
                       size="sm"

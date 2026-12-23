@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { buildHeatmapSlots } from '@/components/admin/telemetry/MicroStoreHeatmap';
+import { niceMaxBytes } from '@/components/admin/telemetry/svgScale';
 import { AdminQuickOpenDialog } from '@/components/command/AdminQuickOpenDialog';
 import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
 import { ADMIN_PAGES, USER_PAGES } from '@/components/layout/consoleNav';
@@ -14,7 +15,10 @@ import { DetailActionsSection } from '@/components/shared/detail-sheet/DetailAct
 import { buildPilotContext } from '@/components/shared/detail-sheet/detailTypes';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import { setLocale } from '@/lib/i18n';
+import type { ClusterSnapshot, ClusterTelemetrySummary } from '@/lib/types';
 import { OverviewView } from '@/views/admin/OverviewView';
+import { LoadOverTime } from '@/views/admin/overview/LoadOverTime';
 import { computeOverviewMetrics } from '@/views/admin/overview/overviewMetrics';
 import {
   ADMIN_SESSION,
@@ -216,7 +220,50 @@ describe('ConsoleShell & QuickOpenDialog', () => {
     await user.click(within(dialog).getByText('media-bucket'));
     expect(onSelectBucket).toHaveBeenCalledWith('media-bucket');
   });
+
+  it.each([
+    ['en', 'Go to a page or name'],
+    ['ko', '페이지나 이름으로 이동'],
+  ] as const)('keeps the name of the search box in %s while the keyboard filters', async (locale, name) => {
+    setLocale(locale);
+    const user = userEvent.setup();
+    const [pick, no] = [vi.fn(), vi.fn()];
+    const shared = { open: true, onOpenChange: vi.fn(), onSelectNav: no, onSelectTable: no, onRefresh: no };
+    for (const dialog of [
+      <AdminQuickOpenDialog {...shared} nodes={[SAMPLE_AGENT]} tables={[]} onSelectNode={pick} onOpenDoctor={no} />,
+      <UserQuickOpenDialog {...shared} buckets={['node-1']} onSelectBucket={pick} shares={[]} repos={[]} onSelectShare={no} onSelectRepo={no} />,
+    ]) {
+      const { unmount } = render(dialog);
+      await user.type(screen.getByRole('combobox', { name }), 'node-1');
+      expect(screen.getByRole('combobox', { name })).toHaveValue('node-1');
+      expect(screen.getAllByRole('option')).toHaveLength(1);
+      await user.keyboard('{Enter}');
+      unmount();
+    }
+    expect(pick.mock.calls).toEqual([[SAMPLE_AGENT], ['node-1']]);
+    expect(no).not.toHaveBeenCalled();
+    setLocale('en');
+  });
 });
+
+const overview = (
+  telemetry: ClusterTelemetrySummary,
+  snapshot: ClusterSnapshot = FULL_CLUSTER_SNAPSHOT,
+  onOpenDetail: (target: DetailTarget) => void = vi.fn(),
+) => (
+  <TooltipProvider delayDuration={0}>
+    <OverviewView
+      snapshot={snapshot}
+      telemetry={telemetry}
+      csrfToken="csrf"
+      onOpenDetail={onOpenDetail}
+      onTriggerAdminOp={vi.fn()}
+      onRefresh={vi.fn()}
+      telemetrySync={LIVE_SYNC}
+      onNavigate={vi.fn()}
+    />
+  </TooltipProvider>
+);
 
 describe('OverviewView 3-band visuals & DetailSheet', () => {
   it('renders the current readings, switchable charts, 64-bucket histogram, 64 device squares -> 452px DetailSheet, space & workload mix', async () => {
@@ -228,19 +275,10 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
 
       return (
         <TooltipProvider>
-          <OverviewView
-            snapshot={FULL_CLUSTER_SNAPSHOT}
-            telemetry={FULL_TELEMETRY}
-            csrfToken="csrf"
-            onOpenDetail={(target) => {
-              setDetailTarget(target);
-              setDetailOpen(true);
-            }}
-            onTriggerAdminOp={vi.fn()}
-            onRefresh={vi.fn()}
-            telemetrySync={LIVE_SYNC}
-            onNavigate={vi.fn()}
-          />
+          {overview(FULL_TELEMETRY, FULL_CLUSTER_SNAPSHOT, (target) => {
+            setDetailTarget(target);
+            setDetailOpen(true);
+          })}
           <DetailSheet
             target={detailTarget}
             open={detailOpen}
@@ -388,20 +426,7 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     const metrics = computeOverviewMetrics(snapshot, telemetry, null);
     const onOpenDetail = vi.fn();
     const user = userEvent.setup();
-    render(
-      <TooltipProvider delayDuration={0}>
-        <OverviewView
-          snapshot={snapshot}
-          telemetry={telemetry}
-          csrfToken="csrf"
-          onOpenDetail={onOpenDetail}
-          onTriggerAdminOp={vi.fn()}
-          onRefresh={vi.fn()}
-          telemetrySync={LIVE_SYNC}
-          onNavigate={vi.fn()}
-        />
-      </TooltipProvider>,
-    );
+    render(overview(telemetry, snapshot, onOpenDetail));
 
     const heatmap = within(screen.getByRole('list', { name: 'Devices by memory load' }));
     expect(screen.getByText('Devices shown: 5')).toBeInTheDocument();
@@ -515,20 +540,7 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
       },
     };
 
-    const { rerender } = render(
-      <TooltipProvider>
-        <OverviewView
-          snapshot={FULL_CLUSTER_SNAPSHOT}
-          telemetry={idleTelemetry}
-          csrfToken="csrf"
-          onOpenDetail={vi.fn()}
-          onTriggerAdminOp={vi.fn()}
-          onRefresh={vi.fn()}
-          telemetrySync={LIVE_SYNC}
-          onNavigate={vi.fn()}
-        />
-      </TooltipProvider>,
-    );
+    const { rerender } = render(overview(idleTelemetry));
 
     expect(screen.getByText('0 B/s', { selector: 'p' })).toBeInTheDocument();
     for (const idle of ['Read: 0 B/s', 'Write: 0 B/s', 'Read: 0/s', 'Write: 0/s'])
@@ -536,20 +548,7 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     expect(screen.queryByText('450 MB/s')).toBeNull();
 
     // Provider fallback keeps its nonempty nodes and default-only rollup, attaching the live bands.
-    rerender(
-      <TooltipProvider>
-        <OverviewView
-          snapshot={FULL_CLUSTER_SNAPSHOT}
-          telemetry={placeholderTelemetry}
-          csrfToken="csrf"
-          onOpenDetail={vi.fn()}
-          onTriggerAdminOp={vi.fn()}
-          onRefresh={vi.fn()}
-          telemetrySync={LIVE_SYNC}
-          onNavigate={vi.fn()}
-        />
-      </TooltipProvider>,
-    );
+    rerender(overview(placeholderTelemetry));
 
     expect(screen.getByText('450 MB/s')).toBeInTheDocument();
     for (const rate of ['Read: 300 MB/s', 'Write: 150 MB/s', 'Read: 12k/s', 'Write: 6.5k/s'])
@@ -557,6 +556,43 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     for (const idle of ['Read: 0 B/s', 'Write: 0 B/s', 'Read: 0/s', 'Write: 0/s'])
       expect(screen.queryByText(idle)).toBeNull();
   });
+});
+
+// The minutes of a quarter of an hour without a read or a write sample, and the spans to hatch.
+it.each([
+  ['only writes', [], [5, 6], [[4, 7]]],
+  ['only reads', [5, 6], [], [[4, 7]]],
+  ['both, at overlapping times', [5, 6], [6, 7], [[4, 8]]],
+  ['both, at different times', [2], [10], [[1, 3], [9, 11]]],
+  ['nothing', [], [], []],
+])('hatches each span once when %s went unmeasured', (_, noRead, noWrite, spans) => {
+  const end = FULL_CLUSTER_SNAPSHOT.captured_at_ms;
+  const metrics = computeOverviewMetrics(FULL_CLUSTER_SNAPSHOT, FULL_TELEMETRY, null);
+  const points = Array.from({ length: 16 }, (_, i) => {
+    const [read, write] = [noRead, noWrite].map((missing: number[]) => (missing.includes(i) ? null : i * 10));
+    return { ts_ms: end - (15 - i) * 60_000, read_iops: read, write_iops: write, read_bps: read, write_bps: write };
+  });
+  metrics.history['15m'] = { scope: 'cluster', points };
+  render(<LoadOverTime metrics={metrics} capturedAtMs={end} nodeName={null} marks={[]} />);
+
+  const chart = screen.getByRole('img', { name: /^Operations/ });
+  const hatched = [...chart.parentElement!.querySelectorAll('[data-gap]')].map((rect) => {
+    const [x, width] = ['x', 'width'].map((name) => (parseFloat(rect.getAttribute(name)!) * 15) / 100);
+    return [x, x + width].map(Math.round);
+  });
+  expect(hatched).toEqual(spans);
+  // Each line breaks only where its own samples are missing.
+  const starts = ['read', 'write'].map((line) => chart.querySelector(`.stroke-${line}`)!.getAttribute('d')!.split('M').length - 1);
+  expect(starts).toEqual([noRead, noWrite].map((missing) => (missing.length > 0 ? 2 : 1)));
+  expect(/Shading marks missing samples/.test(chart.getAttribute('aria-label')!)).toBe(spans.length > 0);
+  expect(screen.queryAllByText(/Shading marks missing samples/)).toHaveLength(spans.length > 0 ? 2 : 0);
+});
+
+it('ends a byte scale at a round binary value that holds the highest sample', () => {
+  const [MiB, GiB] = [1024 ** 2, 1024 ** 3];
+  const tops = [8 * GiB, 512 * MiB, 1023 * MiB, GiB, 1.5 * GiB, 300 * GiB].map(niceMaxBytes);
+  expect(tops).toEqual([10 * GiB, 1000 * MiB, GiB, GiB, 2 * GiB, 500 * GiB]);
+  expect(niceMaxBytes(0)).toBeGreaterThan(0);
 });
 
 describe('PaginationBar', () => {

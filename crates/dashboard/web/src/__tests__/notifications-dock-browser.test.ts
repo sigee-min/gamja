@@ -231,7 +231,7 @@ function HarnessApp() {
         await waitFrames(3);
       },
       async submitSamplePrompt() {
-        const panel = document.querySelector('section[aria-label="AI Ops pilot"]');
+        const panel = document.querySelector('section[aria-label="Pilot"]');
         if (!panel) return;
         const input = panel.querySelector('input[aria-label="Ask Pilot"]');
         const form = input?.closest('form');

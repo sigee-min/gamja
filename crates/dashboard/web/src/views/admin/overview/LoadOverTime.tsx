@@ -1,6 +1,12 @@
 import * as React from 'react';
 import { LatencyHistogramSvg } from '@/components/admin/telemetry/LatencyHistogramSvg';
-import { splitAtGaps, type TimedValue, type TimeWindow } from '@/components/admin/telemetry/svgScale';
+import {
+  mergeSpans,
+  niceMaxBytes,
+  splitAtGaps,
+  type TimedValue,
+  type TimeWindow,
+} from '@/components/admin/telemetry/svgScale';
 import { TimelineChart, type TimelineLine } from '@/components/admin/telemetry/TimelineChart';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -8,6 +14,9 @@ import { byteText, compact, latency, number, timeLabel } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { OverviewMetrics, ReadWritePoint, TimeRange } from './overviewMetrics';
 import { placeMarks, type TimeMark } from './timeMarks';
+
+/** What one line shows, before it is split where samples are missing. */
+type Series = Omit<TimelineLine, 'runs'> & { samples: readonly TimedValue[] };
 
 const RANGE_MS: Record<TimeRange, number> = {
   '15m': 15 * 60_000,
@@ -45,11 +54,11 @@ export function LoadOverTime({ metrics: m, capturedAtMs, nodeName, marks }: Load
   const scopeText = history.scope === 'node' ? thisNode : t('opsView.load.all_nodes');
   const series = (pick: (p: ReadWritePoint) => number | null): TimedValue[] =>
     history.points.map((p) => ({ at: p.ts_ms, value: pick(p) }));
-  const readWrite = (read: TimedValue[], write: TimedValue[]): TimelineLine[] => [
+  const readWrite = (read: TimedValue[], write: TimedValue[]): Series[] => [
     { samples: read, className: 'stroke-read' },
     { samples: write, className: 'stroke-write', dashed: true },
   ];
-  const ofNode = (value: (s: (typeof nodeSamples)[number]) => number | null): TimelineLine[] => [
+  const ofNode = (value: (s: (typeof nodeSamples)[number]) => number | null): Series[] => [
     { samples: nodeSamples.map((s) => ({ at: s.at_ms, value: value(s) })), className: 'stroke-ink2' },
   ];
   const chart = { window, marks: placed.map((mark) => mark.at) };
@@ -192,6 +201,7 @@ export function LoadOverTime({ metrics: m, capturedAtMs, nodeName, marks }: Load
               title={t('opsView.memory')}
               scope={thisNode}
               format={byteText}
+              ceiling={niceMaxBytes}
               lines={ofNode((s) => s.accounted_bytes)}
             />
           </Row>
@@ -278,21 +288,25 @@ function Trend({
   lines,
   window,
   marks,
+  ceiling,
   format,
 }: {
   title: string;
   scope: string;
-  lines: TimelineLine[];
+  lines: Series[];
   window: TimeWindow;
   marks: readonly number[];
+  ceiling?: (max: number) => number;
   format: (value: number) => string;
 }) {
-  const measured = lines.flatMap(({ samples }) => splitAtGaps(samples, window).runs.flat());
+  const split = lines.map(({ samples, ...line }) => ({ ...line, ...splitAtGaps(samples, window) }));
+  const measured = split.flatMap(({ runs }) => runs.flat());
   if (new Set(measured.map(({ at }) => at)).size < 2) {
     return <p className="text-ink3 lg:ml-16">{t('opsView.load.no_history')}</p>;
   }
   const values = measured.map(({ value }) => value);
-  const hasGaps = lines.some(({ samples }) => splitAtGaps(samples, window).gaps.length > 0);
+  const gaps = mergeSpans(split.flatMap((line) => line.gaps), window);
+  const gapText = gaps.length > 0 && t('opsView.load.gaps');
   const summary = t('opsView.load.low_high', {
     low: format(Math.min(...values)),
     high: format(Math.max(...values)),
@@ -300,15 +314,17 @@ function Trend({
   return (
     <>
       <TimelineChart
-        lines={lines}
+        lines={split}
+        gaps={gaps}
         window={window}
         marks={marks}
+        ceiling={ceiling}
         format={format}
-        label={[title, scope, summary, hasGaps && t('opsView.load.gaps')].filter(Boolean).join('. ')}
+        label={[title, scope, summary, gapText].filter(Boolean).join('. ')}
       />
       <p className="mt-1 ml-16 text-xs text-ink3 tabular-nums">
         {scope} · {summary}
-        {hasGaps && ` · ${t('opsView.load.gaps')}`}
+        {gapText && ` · ${gapText}`}
       </p>
     </>
   );

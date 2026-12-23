@@ -10,6 +10,7 @@ import {
 } from '@/components/shared/vectorQuery';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
+import { setLocale } from '@/lib/i18n';
 import type { HybridScoredItem, HybridSearchResponse, TableOverviewView } from '@/lib/types';
 import { SAMPLE_TABLE } from './fixtures';
 
@@ -320,10 +321,26 @@ describe('components/shared/vectorQuery helpers', () => {
   });
 
   it.each([
-    ['rrf', '60', '0.5', '0.5', { Rrf: { k: 60 } }, null], ['rrf', '0', '0.5', '0.5', null, /1\.\.=10000/],
-    ['weighted_linear', '60', '0.2', '0.8', { WeightedLinear: { dense_weight: 0.2, sparse_weight: 0.8 } }, null], ['weighted_linear', '60', '0', '0', null, /sum > 0/],
+    ['rrf', '60', '0.5', '0.5', { Rrf: { k: 60 } }, null], ['rrf', '0', '0.5', '0.5', null, /from 1 to 10000/],
+    ['weighted_linear', '60', '0.2', '0.8', { WeightedLinear: { dense_weight: 0.2, sparse_weight: 0.8 } }, null], ['weighted_linear', '60', '0', '0', null, /one must be above 0/],
   ] as const)('validates fusion %s/%s/%s/%s', (m, k, d, s, ok, err) => {
     if (err) expect(() => parseFusionStrategy(m, k, d, s)).toThrow(err); else expect(parseFusionStrategy(m, k, d, s)).toEqual(ok);
+  });
+  it('writes every query error in the language of the console', () => {
+    const bad = [
+      () => parseVectorInput('1, 2, 3', 2, false),
+      () => parseVectorInput('1, x', 2, false),
+      () => parseVectorInput('1, 1e39', 2, false),
+      () => parseMultiVectorInput('[[1, 2], [3]]', 2, ''),
+      () => buildPayloadFilter('price', 'range', '2', '1', PAYLOAD_INDEXES),
+      () => buildPayloadFilter('price', 'range', 'x', '', PAYLOAD_INDEXES),
+      () => parseFusionStrategy('rrf', '0', '', ''),
+      () => parseFusionStrategy('weighted_linear', '', '0', '0'),
+    ];
+    setLocale('ko');
+    for (const run of bad) expect(run).toThrow(/[가-힣]{2}/);
+    setLocale('en');
+    for (const run of bad) expect(run).toThrow(/^[ -~]+$/);
   });
   it('reads chunk attrs and builds shell-safe CLI exports', () => {
     expect([readStringAttr({ object_key: { S: 'docs/a.md' } }, 'object_key'), readNumberAttr({ chunk_index: { N: '2' } }, 'chunk_index')]).toEqual(['docs/a.md', 2]);
@@ -1140,6 +1157,11 @@ describe('admin workbench rejects malformed queries before requests', () => {
       expect(await screen.findByText(error)).toBeInTheDocument();
       expect(multiSearch).not.toHaveBeenCalled();
     }
+    act(() => void setLocale('ko'));
+    await user.click(run);
+    expect(await screen.findByText('멀티 벡터의 2번째 행에는 유한한 숫자만 넣을 수 있습니다')).toBeInTheDocument();
+    expect(multiSearch).not.toHaveBeenCalled();
+    act(() => void setLocale('en'));
 
     fireEvent.change(input, { target: { value: '[[1, 0, -2], [3, 4, 5]]' } });
     await user.click(run);

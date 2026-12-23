@@ -145,7 +145,7 @@ describe('Hash routing (#/user/*, #/credentials) & User/Admin app isolation', ()
     });
     expect(await screen.findByRole('navigation', {name:'Data sources'})).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Open Pilot' })).toBeNull();
-    expect(screen.queryByRole('region', { name: /AI Ops/i })).toBeNull();
+    expect(screen.queryByRole('region', { name: /Pilot/i })).toBeNull();
     expect(api.getClusterSnapshot).not.toHaveBeenCalled();
   });
 
