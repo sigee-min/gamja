@@ -206,6 +206,7 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
   // A preview that this dialog had to ask for again replaces only the one it was opened with.
   const [renewed, setRenewed] = React.useState<{ from: AdminOpPreviewReply; preview: AdminOpPreviewReply } | null>(null);
   const cancelRef = React.useRef<HTMLButtonElement>(null);
+  const contentRef = React.useRef<HTMLDivElement>(null);
   const serverPreview = !isServer ? null : renewed?.from === props.preview ? renewed.preview : props.preview;
   const consequence = isServer ? consequenceOf(props.op, serverPreview!) : null;
   const refused = isServer && !consequence;
@@ -215,6 +216,8 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
   const localTimeoutMs = isServer ? 0 : props.localTimeoutMs;
 
   const [confirmText, setConfirmText] = React.useState('');
+  // The answer to an operation that the server ran and did not complete. It stays until the dialog closes.
+  const [failure, setFailure] = React.useState<AdminOpExecuteReply | null>(null);
   const action = useAsyncAction({
     mapError: (err) => {
       if (err instanceof RequestTimeoutError) return t(isServer ? 'op.err_timeout' : 'op.err_local_timeout');
@@ -230,6 +233,7 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
 
   React.useLayoutEffect(() => {
     setConfirmText('');
+    setFailure(null);
     resetAction();
     if (!open) {
       localDeadlineRef.current = null;
@@ -289,7 +293,12 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
         (signal) => executeAdminOp(props.op, serverPreview!.confirmation_token, confirmText.trim(), props.csrfToken, { signal }),
         {
           onSuccess: (reply) => {
-            onOpenChange(false);
+            if (reply.ok) onOpenChange(false);
+            else {
+              setFailure(reply);
+              // The preview may have been scrolled; its result starts at the top.
+              contentRef.current!.scrollTop = 0;
+            }
             props.onExecuted?.(reply);
           },
           onError,
@@ -312,13 +321,31 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
 
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent>
+      {/* A failure can be long: Close stays in view, and where it would meet its notification, the dialog ends above it. */}
+      <AlertDialogContent ref={contentRef} className={failure ? 'flex flex-col max-[82rem]:top-[calc(50%-4.5rem)] max-[82rem]:max-h-[calc(100dvh-11rem)]' : undefined}>
         <AlertDialogHeader>
           <AlertDialogTitle>{actionLabel}</AlertDialogTitle>
-          <AlertDialogDescription className="wrap-anywhere">{impactText}</AlertDialogDescription>
+          {failure ? (
+            <AlertDialogDescription key="failure" role="alert" className="rounded-lg border border-bad bg-bad-soft px-3 py-2 text-bad">
+              {t('op.incomplete')}
+            </AlertDialogDescription>
+          ) : (
+            <AlertDialogDescription className="wrap-anywhere">{impactText}</AlertDialogDescription>
+          )}
         </AlertDialogHeader>
 
-        {refused ? (
+        {failure ? (
+          <div className="space-y-3 text-sm">
+            <div className="rounded-lg border border-line px-3 py-1">
+              <Detail label={t('op.target')} className="font-code font-semibold">{targetLabel}</Detail>
+              <Detail label={t('op.audit_entry')} className="font-code">#{failure.audit_seq}</Detail>
+            </div>
+            <div>
+              <div className="text-ink3">{t('op.server_detail')}</div>
+              <p lang="en" className="mt-1 rounded-lg bg-sunk px-3 py-2 font-code whitespace-pre-wrap text-ink wrap-anywhere">{failure.detail}</p>
+            </div>
+          </div>
+        ) : refused ? (
           (action.error || renewed?.from === props.preview) && (
             <div role="alert" className="rounded-lg border border-bad bg-bad-soft px-3 py-2 text-sm text-bad">
               {action.error ?? t('op.preview_unfit_again')}
@@ -352,9 +379,13 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
             )}
           </div>
         )}
-        <AlertDialogFooter>
-          <AlertDialogCancel ref={cancelRef} disabled={busy && !refused}>{t('op.cancel')}</AlertDialogCancel>
-          {refused ? (
+        <AlertDialogFooter className={failure ? 'sticky -bottom-6 -mb-6 bg-card pt-2 pb-6' : undefined}>
+          {failure ? (
+            <AlertDialogCancel key="close" autoFocus>{t('common.close')}</AlertDialogCancel>
+          ) : (
+            <AlertDialogCancel ref={cancelRef} disabled={busy && !refused}>{t('op.cancel')}</AlertDialogCancel>
+          )}
+          {failure ? null : refused ? (
             <AlertDialogAction loading={busy} onClick={handleRenew}>{t('op.preview_renew')}</AlertDialogAction>
           ) : (
             <AlertDialogAction variant="danger" disabled={!canSubmit} loading={busy} onClick={handleConfirm}>{actionLabel}</AlertDialogAction>

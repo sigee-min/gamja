@@ -579,6 +579,50 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
     expect(api.executeAdminOp).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['en', /^The operation did not complete as requested\. Part of it may have taken effect/, 'Audit log entry#17', 'Close'],
+    ['ko', /^작업이 요청한 대로 완료되지 않았습니다\. 일부는 이미 반영되었을 수 있으니/, '감사 기록 번호#17', '닫기'],
+  ] as const)('keeps an unsuccessful result in %s until it is dismissed, and nothing of it for the next target', async (locale, sentence, entry, close) => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    setLocale(locale);
+    const detail = 'io error: <b>compaction</b> failed\n  slab=7';
+    vi.mocked(api.executeAdminOp).mockResolvedValue({ ok: false, audit_seq: 17, detail });
+    const onOpExecuted = vi.fn();
+    render(<DiagnosticsHarness onOpExecuted={onOpExecuted} />);
+    const opener = screen.getByRole('button', { name: 'Trigger drain op' });
+    opener.focus();
+    fireEvent.click(opener);
+    const dialog = await screen.findByRole('alertdialog');
+    const input = within(dialog).getByRole('textbox');
+    input.focus();
+    fireEvent.change(input, { target: { value: 'node-7' } });
+    fireEvent.click(within(dialog).getAllByRole('button').at(-1)!);
+    const result = await within(dialog).findByRole('alert');
+    act(() => vi.advanceTimersByTime(46_000));
+
+    expect(within(dialog).getByRole('alert')).toBe(result);
+    expect(result).toHaveTextContent(sentence);
+    expect(dialog).toHaveTextContent(entry);
+    expect(dialog).not.toHaveTextContent(SERVER_PREVIEW.confirmation_digest);
+    expect(within(dialog).getByText((_, element) => element?.tagName === 'P' && element.textContent === detail)).toHaveAttribute('lang', 'en');
+    expect(within(dialog).queryByRole('textbox')).not.toBeInTheDocument();
+    expect(within(dialog).getAllByRole('button').map((button) => button.textContent)).toEqual([close]);
+    expect(within(dialog).getByRole('button')).toHaveFocus();
+    expect(onOpExecuted).toHaveBeenCalledOnce();
+
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(dialog).not.toBeInTheDocument();
+    await vi.waitFor(() => expect(opener).toHaveFocus());
+    vi.mocked(api.previewAdminOp).mockResolvedValue({ ...SERVER_PREVIEW, target: 'node-8', expected_confirmation: 'node-8' });
+    fireEvent.click(opener);
+    const next = await screen.findByRole('alertdialog');
+    expect(within(next).getByRole('textbox')).toHaveValue('');
+    expect(within(next).getByText('45s')).toBeInTheDocument();
+    expect(within(next).queryByRole('alert')).not.toBeInTheDocument();
+    expect(next).not.toHaveTextContent(/node-7|compaction|#17/);
+    expect(api.executeAdminOp).toHaveBeenCalledOnce();
+  });
+
   it('maps local_acknowledgement permission and server errors without referencing confirmation tokens', async () => {
     const onOpenChange = vi.fn();
     const onAcknowledge = vi
