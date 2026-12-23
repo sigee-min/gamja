@@ -1415,16 +1415,430 @@
     "parity_layout": "0 replicas (no parity)",
     "node_tolerance": 0
   },
-  "admin_op_preview_reply": {
-    "action": "node_cordon",
-    "target": "node-02",
-    "expected_confirmation": "node-02",
-    "impact": "marks node-02 cordoned for new placement",
-    "confirmation_token": "tok.v1.signed",
-    "confirmation_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-    "expires_at": 1794582060,
-    "ttl_seconds": 60
-  },
+  "admin_op_previews": [
+    {
+      "action": "join_token_issue",
+      "confirmation_digest": "bc933b5fa30167a4a2a2bb62f57e404d944466a1481cc9e33f86fc318e0da125",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "role:agent",
+      "expires_at": 1794582060,
+      "impact": {
+        "max_uses": 1,
+        "node_bound": false,
+        "role": "agent",
+        "ttl_secs": "3600"
+      },
+      "target": "role:agent",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "join_token_issue",
+      "confirmation_digest": "0769c24610fbfa40a52d501092b9c9672e3cb9445bbb5d157e739de1802da4ba",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-9",
+      "expires_at": 1794582060,
+      "impact": {
+        "max_uses": 3,
+        "node_bound": true,
+        "role": "controller",
+        "ttl_secs": "5400"
+      },
+      "target": "node-9",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "join_token_revoke",
+      "confirmation_digest": "6f38edd99a92fac9256cb98aeea9b0566c3bebd957c50755ce75fbfe3473d735",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+      "expires_at": 1794582060,
+      "impact": {},
+      "target": "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "node_cordon",
+      "confirmation_digest": "1cde2d4294926b87bf71bfadaadf7910aeec9de1afb7c0430120321c03d33cb6",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "reason": "디스크 교체 <b>#12</b> {target}"
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "node_uncordon",
+      "confirmation_digest": "a2071059729ef3738ab155d4e7bdc52ff8090fbf4b83fca11675c7aa11b7ba7b",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "reason": "  "
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "node_drain",
+      "confirmation_digest": "d748b7e6c2efbc9f4e2c19bdedbaa9d097befd875eeccb66f2e21067868e6eb9",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "reason": ""
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "node_maintenance",
+      "confirmation_digest": "e06b637182910562540ee25ff786675f5ff10f939b90bf6fa850db35e8f7ba6d",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "reason": "new power supply"
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "repl_step_down",
+      "confirmation_digest": "77c7f90155b6d999e8edc4245b7bc529c8375cebd245169b36d98d7e8a541367",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "drain_timeout_ms": "10000",
+        "expected_term": "9007199254740993",
+        "group": "01010101010101010101010101010101"
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "repl_promote",
+      "confirmation_digest": "872961dcb1d1d5b9717692b47ac8ae34a61587117aa674ed2740baa5e2b05899",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-3",
+      "expires_at": 1794582060,
+      "impact": {
+        "group": "01010101010101010101010101010101",
+        "min_required_order": "18446744073709551615",
+        "new_term": "9007199254740995",
+        "peers": []
+      },
+      "target": "node-3",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "repl_promote",
+      "confirmation_digest": "d3f9157874473e388c06922d1ce4295c8f752390e51b828bcbe1d881a33fe3b6",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-3",
+      "expires_at": 1794582060,
+      "impact": {
+        "group": "01010101010101010101010101010101",
+        "min_required_order": "0",
+        "new_term": "8",
+        "peers": [
+          "node-4"
+        ]
+      },
+      "target": "node-3",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "repl_reconcile",
+      "confirmation_digest": "e915c5cbdf6d61b5ed7650537deec99ab8ccee9e275fc880385801c9ef044aed",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {},
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "gc_trigger",
+      "confirmation_digest": "20c163eb6fa693f8748b2889610493bd1738950c1b0f84c8553e95bd102c8c71",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "dry_run": false,
+        "mark_timeout_ms": "600000"
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "gc_trigger",
+      "confirmation_digest": "fe2bb660f3998333985fd31f1273b4b27774a475687e890b375829363e64f41a",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "dry_run": true,
+        "mark_timeout_ms": "5000"
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "seal_segment",
+      "confirmation_digest": "2b3edcb5c15f48f24196263ac81e8f7549e530008fafa434254cdf2d23f74798",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "dry_run": false,
+        "segment": null
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "seal_segment",
+      "confirmation_digest": "12501034eb9b413b0f0930904fdc58da5c27dc514e78950dc00bb8ea0b51e5ef",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "dry_run": true,
+        "segment": "03030303030303030303030303030303"
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "device_op",
+      "confirmation_digest": "a67bd4ca377ad9f6147fd8202efb93055238ad104f0a01aefcac0f8603ea11fd",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "capacity_bytes": null,
+        "device": 1,
+        "op": "grow"
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "device_op",
+      "confirmation_digest": "9fb20caf599100a37876e808c97d2daa382571e138a32fa2f8ef7574cbe5241d",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "capacity_bytes": "9007199254740993",
+        "device": 1,
+        "op": "grow"
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "device_op",
+      "confirmation_digest": "43a1dfa69e4910ee267634cea5e0e64233e66a769dcb78824e754957760490eb",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "candidate": "0",
+        "capacity_bytes": null,
+        "op": "join"
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "device_op",
+      "confirmation_digest": "c273ee96e2392805d1746ecac437e8b24d879a492ec12a6a79a8ee556ae22ced",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "candidate": "2",
+        "capacity_bytes": "4000787030016",
+        "op": "join"
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "device_op",
+      "confirmation_digest": "d5cfe8bb1e15a494fca037bbd489dee1bed0326e4d221753fc04cd5e29571649",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "candidate": "1",
+        "capacity_bytes": null,
+        "device": 0,
+        "op": "replace"
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "device_op",
+      "confirmation_digest": "48eed899b051901ce9cbe51f56e113beac73387f3b06e66aac0070770d1e2565",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "device": 4294967295,
+        "op": "remove"
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "device_op",
+      "confirmation_digest": "9e00542e908c980365efe072aaaf281cd494b68b546769185204b5fff50a25a2",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "device": 3,
+        "op": "drain",
+        "timeout_ms": "60000"
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "device_op",
+      "confirmation_digest": "edc51d68c986f69a45e1d6ddf62e4f00db4c70cceead1a574c399a5736ffa422",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "device": null,
+        "op": "drain",
+        "timeout_ms": null
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "device_op",
+      "confirmation_digest": "ac4b525ea195655bd405e1066f8bbdad874ecb88da9408e271b6fb38388aeccd",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "device": null,
+        "op": "drain",
+        "timeout_ms": "60000"
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "table_split_partition",
+      "confirmation_digest": "6362088126b4804ae882e81ac19c6c3ea600ad65aa7fe1fbebf666915cd81d37",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "orders:p9007199254740993",
+      "expires_at": 1794582060,
+      "impact": {
+        "expected_epoch": null,
+        "split_key_hex": null
+      },
+      "target": "orders:p9007199254740993",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "table_split_partition",
+      "confirmation_digest": "3ade6311466f330a1014e2f5a08b731bdfd49a2274d7279794930f42a5b5c141",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "orders:p3",
+      "expires_at": 1794582060,
+      "impact": {
+        "expected_epoch": "12",
+        "split_key_hex": "6d3a"
+      },
+      "target": "orders:p3",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "table_compact_vectors",
+      "confirmation_digest": "a287fd6df3c53f75fa935e12c040917655fa385cf680632a088554bafe702d1c",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "docs:embedding",
+      "expires_at": 1794582060,
+      "impact": {
+        "all_partitions": true
+      },
+      "target": "docs:embedding",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "table_compact_vectors",
+      "confirmation_digest": "683a880b408e2e0bf7680b50d7b1490fec648053ffcf25dce7f9283d5dec5e0c",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "docs:embedding:p3",
+      "expires_at": 1794582060,
+      "impact": {
+        "all_partitions": false
+      },
+      "target": "docs:embedding:p3",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "scrub_iops_set",
+      "confirmation_digest": "0fcb6e61602aacc031cc88b42fd78ddae013bba0fa53d1c4810023d7fc51273b",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "iops_limit": 50000
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "rebalance_throttle_set",
+      "confirmation_digest": "e19f357316fa344a021105be34a20b491dba4a2b80f22be46ab3115424d224bb",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "cluster",
+      "expires_at": 1794582060,
+      "impact": {
+        "mbps": 1000,
+        "whole_cluster": true
+      },
+      "target": "cluster",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "rebalance_throttle_set",
+      "confirmation_digest": "660f2da4b54875fdc536fe188086285be6eb1a56c4dfd3ff21017b51db94e419",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "node-2",
+      "expires_at": 1794582060,
+      "impact": {
+        "mbps": 10,
+        "whole_cluster": false
+      },
+      "target": "node-2",
+      "ttl_seconds": 60
+    },
+    {
+      "action": "rack_drain",
+      "confirmation_digest": "a8f8508bbdd7aef1fb8f6486248e0f117ee8cabc254901f4192d9442fec6fa17",
+      "confirmation_token": "tok.v1.signed",
+      "expected_confirmation": "rack-b1",
+      "expires_at": 1794582060,
+      "impact": {
+        "reason": "floor work"
+      },
+      "target": "rack-b1",
+      "ttl_seconds": 60
+    }
+  ],
   "admin_op_execute_reply": {
     "ok": true,
     "audit_seq": 109,

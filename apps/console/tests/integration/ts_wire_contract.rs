@@ -61,8 +61,8 @@ use dashboard::{
     usage::{StorageSpaceKind, StorageSpaceUsage, StorageUsageSummary},
 };
 use gamja_console::wire::{
-    AdminOpPreviewReply, AgentCardView, AutoRagReplayReply, AutopilotProxy, ClusterView,
-    ErasureSummaryReply, HybridSearchResp, MultiVecSearchResp, ReplicaGroupView, ReplicaMemberView,
+    AgentCardView, AutoRagReplayReply, AutopilotProxy, ClusterView, ErasureSummaryReply,
+    HybridSearchResp, MultiVecSearchResp, ReplicaGroupView, ReplicaMemberView,
     TableClusterTelemetry, TableMetricsView, TableOverviewView, TablePartitionView,
     TableSecondaryIndexView, TableSparseIndexView,
 };
@@ -111,7 +111,7 @@ struct WireContractsFixture {
     preflight_report: PreflightReport,
     erasure_summary_reply: ErasureSummaryReply,
     zero_node_erasure: ErasureSummaryReply,
-    admin_op_preview_reply: AdminOpPreviewReply,
+    admin_op_previews: Vec<serde_json::Value>,
     admin_op_execute_reply: AdminOpReply,
     audit_log_reply: AuditListReply,
     external_auth_config: ExternalAuthConfig,
@@ -759,7 +759,6 @@ fn sample_ops_contracts() -> (
     DoctorReport,
     PreflightReport,
     ErasureSummaryReply,
-    AdminOpPreviewReply,
     AdminOpReply,
     AuditListReply,
 ) {
@@ -797,16 +796,6 @@ fn sample_ops_contracts() -> (
         }),
     };
     let erasure = sample_erasure(3);
-    let preview = AdminOpPreviewReply {
-        action: "node_cordon".to_owned(),
-        target: "node-02".to_owned(),
-        expected_confirmation: "node-02".to_owned(),
-        impact: "marks node-02 cordoned for new placement".to_owned(),
-        confirmation_token: "tok.v1.signed".to_owned(),
-        confirmation_digest: "cc".repeat(32),
-        expires_at: 1_794_582_060,
-        ttl_seconds: 60,
-    };
     let execute = AdminOpReply {
         ok: true,
         audit_seq: 109,
@@ -833,7 +822,59 @@ fn sample_ops_contracts() -> (
         head_hash: [0xDD; 32],
         has_more: false,
     };
-    (doctor, preflight, erasure, preview, execute, audit)
+    (doctor, preflight, erasure, execute, audit)
+}
+
+/// Every guarded action and each variant with its own consequence, as a browser sends it.
+const PREVIEWED_OPS: &str = r#"
+{"action":"join_token_issue","role":"agent"}
+{"action":"join_token_issue","role":"controller","node_hint":"node-9","ttl_secs":5400,"max_uses":3}
+{"action":"join_token_revoke","token_id":"0a1b2c3d4e5f60718293a4b5c6d7e8f9"}
+{"action":"node_cordon","target_node_id":"node-2","reason":"디스크 교체 <b>#12</b> {target}"}
+{"action":"node_uncordon","target_node_id":"node-2","reason":"  "}
+{"action":"node_drain","target_node_id":"node-2"}
+{"action":"node_maintenance","target_node_id":"node-2","reason":"new power supply"}
+{"action":"repl_step_down","target_node_id":"node-2","group":"01010101010101010101010101010101","expected_term":9007199254740993}
+{"action":"repl_promote","target_node_id":"node-3","group":"01010101010101010101010101010101","new_term":9007199254740995,"min_required_order":18446744073709551615}
+{"action":"repl_promote","target_node_id":"node-3","group":"01010101010101010101010101010101","new_term":8,"min_required_order":0,"peers":[{"replica":"02020202020202020202020202020202","node":"node-4","rpc_addr":"10.0.0.4:7000"}]}
+{"action":"repl_reconcile","target_node_id":"node-2"}
+{"action":"gc_trigger","target_node_id":"node-2","mark_timeout_ms":600000}
+{"action":"gc_trigger","target_node_id":"node-2","dry_run":true}
+{"action":"seal_segment","target_node_id":"node-2"}
+{"action":"seal_segment","target_node_id":"node-2","segment":"03030303030303030303030303030303","dry_run":true}
+{"action":"device_op","target_node_id":"node-2","request":{"op":"grow","device":1}}
+{"action":"device_op","target_node_id":"node-2","request":{"op":"grow","device":1,"capacity_bytes":9007199254740993}}
+{"action":"device_op","target_node_id":"node-2","request":{"op":"join","candidate":0}}
+{"action":"device_op","target_node_id":"node-2","request":{"op":"join","candidate":2,"capacity_bytes":4000787030016}}
+{"action":"device_op","target_node_id":"node-2","request":{"op":"replace","device":0,"candidate":1}}
+{"action":"device_op","target_node_id":"node-2","request":{"op":"remove","device":4294967295}}
+{"action":"device_op","target_node_id":"node-2","request":{"op":"drain","device":3,"timeout_ms":60000}}
+{"action":"device_op","target_node_id":"node-2","request":{"op":"drain"}}
+{"action":"device_op","target_node_id":"node-2","request":{"op":"drain","timeout_ms":60000}}
+{"action":"table_split_partition","table":"orders","partition_id":9007199254740993}
+{"action":"table_split_partition","table":"orders","partition_id":3,"split_key_hex":"6d3a","expected_epoch":12}
+{"action":"table_compact_vectors","table":"docs","index_name":"embedding"}
+{"action":"table_compact_vectors","table":"docs","index_name":"embedding","partition_id":3}
+{"action":"scrub_iops_set","target_node_id":"node-2","iops_limit":50000}
+{"action":"rebalance_throttle_set","target":"cluster","mbps":1000}
+{"action":"rebalance_throttle_set","target":"node-2","mbps":10}
+{"action":"rack_drain","rack_id":"rack-b1","reason":"floor work"}
+"#;
+
+/// The replies of the real preview endpoint; only the signed token and the clock are fixed.
+async fn sample_admin_op_previews() -> Result<Vec<serde_json::Value>> {
+    let h = DirectHarness::start("pw-ops-123456", None, None, None).await?;
+    let adm = Session::login_local(&h.origin, "pw-ops-123456").await;
+    let mut previews = Vec::new();
+    for op in PREVIEWED_OPS.trim().lines() {
+        let request = format!(r#"{{"op":{op}}}"#);
+        let mut preview = adm.post_j("/console/api/admin/ops/preview", &request).await;
+        preview["confirmation_token"] = "tok.v1.signed".into();
+        preview["expires_at"] = 1_794_582_060.into();
+        previews.push(preview);
+    }
+    h.shutdown().await?;
+    Ok(previews)
 }
 
 fn sample_auth_and_hooks() -> Result<(
@@ -1131,7 +1172,6 @@ async fn build_fixture() -> Result<WireContractsFixture> {
         doctor_report,
         preflight_report,
         erasure_summary_reply,
-        admin_op_preview_reply,
         admin_op_execute_reply,
         audit_log_reply,
     ) = sample_ops_contracts();
@@ -1163,7 +1203,7 @@ async fn build_fixture() -> Result<WireContractsFixture> {
         preflight_report,
         zero_node_erasure: sample_erasure(0),
         erasure_summary_reply,
-        admin_op_preview_reply,
+        admin_op_previews: sample_admin_op_previews().await?,
         admin_op_execute_reply,
         audit_log_reply,
         external_auth_config,
@@ -1176,7 +1216,7 @@ async fn build_fixture() -> Result<WireContractsFixture> {
 
 #[tokio::test]
 async fn console_wire_contracts_match_committed_ts_fixture() -> Result<()> {
-    let fixture = build_fixture().await?;
+    let fixture = Box::pin(build_fixture()).await?;
     let mut rendered = serde_json::to_string_pretty(&fixture).map_err(Error::backend)?;
     rendered.push('\n');
 

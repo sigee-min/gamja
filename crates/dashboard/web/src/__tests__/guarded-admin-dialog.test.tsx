@@ -13,6 +13,7 @@ import { DiagnosticsModals, useAdminOverlays } from '@/components/modals/Diagnos
 import {
   GuardedAdminDialog,
   type GuardedAdminDialogProps,
+  type GuardedLocalAcknowledgementProps,
 } from '@/components/shared/GuardedAdminDialog';
 import * as notifications from '@/components/shared/notifications';
 import { NotificationProvider } from '@/components/shared/notifications';
@@ -21,12 +22,14 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import { setLocale } from '@/lib/i18n';
 import type {
+  AdminOpAction,
   AdminOpExecuteReply,
   AdminOpPreviewReply,
   ConsoleAdminOp,
   ShieldPolicyReply,
 } from '@/lib/types';
 import { ADMIN_SESSION, FULL_CLUSTER_SNAPSHOT, USER_SESSION } from './fixtures';
+import wireContracts from './rust_wire_contracts.json';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -59,7 +62,7 @@ const SERVER_PREVIEW: AdminOpPreviewReply = {
   action: 'node_drain',
   target: 'node-7',
   expected_confirmation: 'node-7',
-  impact: 'Drain shards from node-7 before maintenance.',
+  impact: { reason: 'operator maintenance' },
   confirmation_token: 'srv-token-abc123',
   confirmation_digest: '0123456789abcdef9876543210fedcba',
   expires_at: 0,
@@ -89,7 +92,7 @@ const QUARANTINED = {
 
 const SERVER_SAYS = {
   en: /^The server checked this action in advance/,
-  ko: /^서버가 이 작업을 미리 확인했고/,
+  ko: /^서버가 이 작업을 미리 확인했습니다/,
 };
 const LOCAL_SAYS = {
   en: /^The server has not checked this in advance/,
@@ -260,13 +263,51 @@ function _typeContractAssertions() {
 }
 void _typeContractAssertions;
 
-function openServerDialog(preview = SERVER_PREVIEW) {
+/** For each preview of the Rust fixture: the consequence, and a detail row, in English and in Korean. */
+const SAID: [AdminOpAction, en: RegExp, ko: RegExp, enRow?: string, koRow?: string][] = [
+  ['join_token_issue', /^Anyone .* role agent, until the token expires/, /^새 토큰을 가진 사람은 누구나 .* agent 역할로/, 'Uses1', '사용 횟수1'],
+  ['join_token_issue', /^Anyone .* as node node-9 in the role controller/, /^새 토큰을 가진 사람은 누구나 .* node-9 노드로, controller 역할로/, 'Valid for90 min', '유효 시간90분'],
+  ['join_token_revoke', /cannot be undone.*already joined stay/, /되돌릴 수 없습니다.*그대로 남습니다/],
+  ['node_cordon', /^No new data .* still answers requests/, /새 데이터를 배치하지 않습니다.*요청도 계속 처리합니다/, 'Reason디스크 교체 <b>#12</b> {target}', '사유디스크 교체 <b>#12</b> {target}'],
+  ['node_uncordon', /^New data can be placed on node-2 again/, /^node-2 노드에 다시 새 데이터를 배치하고/],
+  ['node_drain', /^Replica groups that node-2 leads are unavailable.*is not moved/, /^node-2 노드가 리더인 .* 사용할 수 없습니다.*옮기지 않습니다/],
+  ['node_maintenance', /out of service.*unavailable until.*fewer failures.*503/, /서비스에서 제외합니다.*사용할 수 없습니다.*장애가 줄어듭니다.*503/, 'Reasonnew power supply', '사유new power supply'],
+  ['repl_step_down', /^node-2 is cut off .* refuses writes until/, /^node-2 노드가 격리되어 .* 쓰기를 거부합니다/, 'Only in term9,007,199,254,740,993', '실행 조건: 현재 텀9,007,199,254,740,993'],
+  ['repl_promote', /after order 18,446,744,073,709,551,615 are lost if node-3 .* term 9,007,199,254,740,995,/, /^순서 18,446,744,073,709,551,615 이후.* 사라집니다.* 텀 9,007,199,254,740,995의/, `Group${'01'.repeat(16)}`, `그룹${'01'.repeat(16)}`],
+  ['repl_promote', /^Confirmed writes after order 0 are lost/, /^순서 0 이후에 .* 사라집니다/, 'Voting membersnode-3\nnode-4', '투표 구성원node-3\nnode-4'],
+  ['repl_reconcile', /^node-2 checks .* rebuilds shards/, /^node-2 노드가 .* 샤드를 다시 만듭니다/],
+  ['gc_trigger', /nothing uses any more is deleted for good/, /더 이상 쓰이지 않는 데이터를 영구 삭제/, 'Time limit10 min', '제한 시간10분'],
+  ['gc_trigger', /^Test run: nothing is deleted/, /^시험 실행이므로 아무것도 삭제하지 않습니다/, 'Time limit5 s', '제한 시간5초'],
+  ['seal_segment', /^node-2 closes the data segment .* for good/, /^node-2 노드가 .* 완전히 닫고/],
+  ['seal_segment', /^Test run: no segment is closed/, /^시험 실행이므로 세그먼트를 닫지 않습니다/, `Requested segment${'03'.repeat(16)}`, `요청한 세그먼트${'03'.repeat(16)}`],
+  ['device_op', /^node-2 uses all the space of device 1\./, /장치 1의 전체 공간을 사용합니다/],
+  ['device_op', /^Device 1 of node-2 grows to 9,007,199,254,740,993 bytes/, /장치 1 크기를 9,007,199,254,740,993바이트로 늘립니다/],
+  ['device_op', /spare device 0, which must be blank/, /예비 장치 0에 .* 비어 있어야 합니다/],
+  ['device_op', /creates spare device 2 with 4,000,787,030,016 bytes/, /4,000,787,030,016바이트 크기의 예비 장치\(번호 2\)/],
+  ['device_op', /^node-2 stops serving .* device 0 is copied to spare device 1\..*restart it/, /읽기와 쓰기를 멈춥니다.*장치 0의 .* 예비 장치 1에 복사합니다/],
+  ['device_op', /^node-2 stops serving .* device 4294967295 .* removed/, /멈춥니다.*장치 4294967295의 .* 제거합니다/],
+  ['device_op', /^node-2 stops serving .* device 3 .* removed/, /멈춥니다.*장치 3의 .* 제거합니다/, 'Time limit1 min', '제한 시간1분'],
+  ['device_op', /^Replica groups that node-2 leads are unavailable.*is not moved/, /^node-2 노드가 리더인 .* 사용할 수 없습니다.*옮기지 않습니다/],
+  ['device_op', /^node-2 stops serving reads and writes until you restart it\..*not moved/, /^node-2 노드가 다시 시작할 때까지 .* 멈춥니다.*옮기지 않습니다/, 'Time limit1 min', '제한 시간1분'],
+  ['table_split_partition', /^Writes to the upper part of orders:p9007199254740993 stop/, /^orders:p9007199254740993 파티션의 .* 쓰기가 잠시 멈춥니다/, 'Split at keyMiddle key', '나눌 키가운데 키'],
+  ['table_split_partition', /^Writes to the upper part of orders:p3 stop/, /^orders:p3 파티션의 .* 쓰기가 잠시 멈춥니다/, 'Split at key6d3a', '나눌 키6d3a'],
+  ['table_compact_vectors', /docs:embedding are merged .* in all partitions/, /^docs:embedding에 .* 모든 파티션에서/],
+  ['table_compact_vectors', /docs:embedding:p3 are merged .* in this partition only/, /^docs:embedding:p3에 .* 이 파티션에서만/],
+  ['scrub_iops_set', /at most 50,000 disk operations per second.*finds damage later/, /초당 디스크 작업을 최대 50,000회.*손상을 늦게 찾습니다/],
+  ['rebalance_throttle_set', /at most 1,000 MB per second on every node that has no limit of its own/, /^자체 한도가 없는 모든 노드에서 .* 초당 최대 1,000 MB/],
+  ['rebalance_throttle_set', /on node-2 use at most 10 MB per second.*missing for longer/, /^node-2 노드의 .* 초당 최대 10 MB.*길어집니다/],
+  ['rack_drain', /^All nodes in rack rack-b1 are drained at once.*unavailable until/, /^랙 rack-b1의 모든 노드를 한꺼번에 비웁니다.*사용할 수 없습니다/, 'Reasonfloor work', '사유floor work'],
+];
+
+const expectAlert = (dialog: HTMLElement, text: string) => expect(within(dialog).getByRole('alert')).toHaveTextContent(text);
+
+function openServerDialog(preview = SERVER_PREVIEW, op = SERVER_OP) {
   render(
     <GuardedAdminDialog
       kind="server_confirmation"
       open
       onOpenChange={vi.fn()}
-      op={SERVER_OP}
+      op={op}
       preview={preview}
       csrfToken="csrf-admin"
       onExecuted={vi.fn()}
@@ -275,10 +316,7 @@ function openServerDialog(preview = SERVER_PREVIEW) {
   return screen.getByRole('alertdialog');
 }
 
-function openLocalDialog({
-  localTimeoutMs = SHIELD_LOCAL_ACK_TIMEOUT_MS,
-  onAcknowledge = vi.fn().mockResolvedValue(undefined),
-} = {}) {
+function openLocalDialog(props: Partial<GuardedLocalAcknowledgementProps> = {}) {
   render(
     <GuardedAdminDialog
       kind="local_acknowledgement"
@@ -288,8 +326,9 @@ function openLocalDialog({
       target="worm-lock-42"
       impact="Restore bucket:finance to generation 42."
       expectedText="worm-lock-42"
-      localTimeoutMs={localTimeoutMs}
-      onAcknowledge={onAcknowledge}
+      localTimeoutMs={SHIELD_LOCAL_ACK_TIMEOUT_MS}
+      onAcknowledge={vi.fn().mockResolvedValue(undefined)}
+      {...props}
     />,
   );
   return screen.getByRole('alertdialog');
@@ -380,7 +419,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
 
     expect(dialog).toHaveAccessibleName(title);
     expect(dialog).toHaveAccessibleDescription(
-      server ? SERVER_PREVIEW.impact : 'Restore bucket:finance to generation 42.',
+      server ? /^(Replica groups that node-7 leads|node-7 노드가 리더인 복제 그룹)/ : 'Restore bucket:finance to generation 42.',
     );
     expect(within(dialog).getByText(says)).toBeInTheDocument();
     expect(within(dialog).queryByText(other)).not.toBeInTheDocument();
@@ -390,6 +429,54 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
     const [cancel, run] = within(dialog).getAllByRole('button');
     expect(cancel).toHaveTextContent(/^(Cancel|취소)$/);
     expect(run).toHaveAccessibleName(title);
+  });
+
+  it.each(['en', 'ko'] as const)('says in %s what each action that the server previews does, with exact values', (locale) => {
+    setLocale(locale);
+    const previews = wireContracts.admin_op_previews as AdminOpPreviewReply[];
+    expect(previews.map((preview) => preview.action)).toEqual(SAID.map(([action]) => action));
+    previews.forEach((preview, i) => {
+      const [action, en, ko, enRow = 'Target', koRow = '대상'] = SAID[i];
+      const dialog = openServerDialog({ ...preview, expires_at: 0 }, { action } as ConsoleAdminOp);
+      expect(dialog).toHaveAccessibleDescription(locale === 'en' ? en : ko);
+      expect(dialog.textContent).toContain(locale === 'en' ? enRow : koRow);
+      const run = within(dialog).getAllByRole('button')[1];
+      expect(run).toBeDisabled();
+      fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: preview.target } });
+      expect(run).toBeEnabled();
+      cleanup();
+    });
+  });
+
+  it.each<[string, object]>([
+    ['prose', { impact: 'Drain node-7.' }],
+    ['no impact', { impact: undefined }],
+    ['a missing value', { impact: {} }],
+    ['a value of another type', { impact: { reason: 7 } }],
+    ['a value that this console does not know', { impact: { reason: '', force: true } }],
+    ['another action', { action: 'node_cordon' }],
+    ['an unknown action', { action: 'node_erase' }],
+  ])('refuses a preview with %s and runs only a new one that fits', async (_, wrong) => {
+    const unfit = { ...SERVER_PREVIEW, ...wrong } as AdminOpPreviewReply;
+    vi.mocked(api.previewAdminOp).mockRejectedValueOnce(new api.ApiError(503)).mockResolvedValueOnce(unfit)
+      .mockResolvedValueOnce({ ...SERVER_PREVIEW, confirmation_token: 'new-token' });
+    vi.mocked(api.executeAdminOp).mockRejectedValueOnce(new api.ApiError(409));
+    const dialog = openServerDialog(unfit);
+    const renew = within(dialog).getByRole('button', { name: 'Get a new preview' });
+    expect(dialog).toHaveAccessibleDescription(/cannot be run\. Nothing has been changed\.$/);
+    for (const said of ['Failed to prepare operation preview', 'does not say it either']) {
+      expect(within(dialog).queryByRole('textbox')).not.toBeInTheDocument();
+      expect(within(dialog).queryByRole('button', { name: 'Drain node' })).not.toBeInTheDocument();
+      fireEvent.click(renew);
+      await waitFor(() => expectAlert(dialog, said));
+    }
+    fireEvent.click(renew);
+    await within(dialog).findByRole('textbox');
+    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    expect(api.previewAdminOp).toHaveBeenLastCalledWith(SERVER_OP, 'csrf-admin', { signal: expect.any(AbortSignal) });
+    fireEvent.click(typeTarget(dialog, 'node-7'));
+    await waitFor(() => expectAlert(dialog, 'Operation rejected'));
+    expect(vi.mocked(api.executeAdminOp).mock.calls).toEqual([[SERVER_OP, 'new-token', 'node-7', 'csrf-admin', expect.anything()]]);
   });
 
   it('expires local_acknowledgement with local timeout messaging and blocks submission', () => {
@@ -406,9 +493,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
 
     expect(within(dialog).getByText('0s')).toBeInTheDocument();
     expect(executeBtn).toBeDisabled();
-    expect(within(dialog).getByRole('alert')).toHaveTextContent(
-      'The time to confirm is over. Close this dialog and open it again.',
-    );
+    expectAlert(dialog, 'The time to confirm is over. Close this dialog and open it again.');
     expect(within(dialog).queryByText(/server confirmation has expired/i)).not.toBeInTheDocument();
     fireEvent.click(executeBtn);
     expect(onAcknowledge).not.toHaveBeenCalled();
@@ -440,9 +525,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
 
     expect(within(dialog).getByText('0s')).toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: 'Restore locked snapshot' })).toBeDisabled();
-    expect(within(dialog).getByRole('alert')).toHaveTextContent(
-      'The time to confirm is over. Close this dialog and open it again.',
-    );
+    expectAlert(dialog, 'The time to confirm is over. Close this dialog and open it again.');
   });
 
   it('blocks local_acknowledgement submission against the deadline even if no interval tick fired', () => {
@@ -462,9 +545,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
     expect(onAcknowledge).not.toHaveBeenCalled();
     expect(within(dialog).getByText('0s')).toBeInTheDocument();
     expect(executeBtn).toBeDisabled();
-    expect(within(dialog).getByRole('alert')).toHaveTextContent(
-      'The time to confirm is over. Close this dialog and open it again.',
-    );
+    expectAlert(dialog, 'The time to confirm is over. Close this dialog and open it again.');
   });
 
   it('starts expired when localTimeoutMs is non-positive and blocks submission', () => {
@@ -474,9 +555,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
     const executeBtn = typeTarget(dialog, 'worm-lock-42');
     expect(within(dialog).getByText('0s')).toBeInTheDocument();
     expect(executeBtn).toBeDisabled();
-    expect(within(dialog).getByRole('alert')).toHaveTextContent(
-      'The time to confirm is over. Close this dialog and open it again.',
-    );
+    expectAlert(dialog, 'The time to confirm is over. Close this dialog and open it again.');
     fireEvent.click(executeBtn);
     expect(onAcknowledge).not.toHaveBeenCalled();
   });
@@ -494,9 +573,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
 
     expect(within(dialog).getByText('0s')).toBeInTheDocument();
     expect(executeBtn).toBeDisabled();
-    expect(within(dialog).getByRole('alert')).toHaveTextContent(
-      'The server confirmation has expired. Close this dialog and open it again to get a new one.',
-    );
+    expectAlert(dialog, 'The server confirmation has expired. Close this dialog and open it again to get a new one.');
     expect(within(dialog).queryByText(/time to confirm is over/i)).not.toBeInTheDocument();
     fireEvent.click(executeBtn);
     expect(api.executeAdminOp).not.toHaveBeenCalled();
@@ -509,34 +586,16 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
       .mockRejectedValueOnce(new api.ApiError(403))
       .mockRejectedValueOnce(new api.ApiError(500));
 
-    render(
-      <GuardedAdminDialog
-        kind="local_acknowledgement"
-        open
-        onOpenChange={onOpenChange}
-        action="UnquarantinePrincipal"
-        target="user:mallory"
-        impact="Release quarantine for user:mallory."
-        expectedText="user:mallory"
-        localTimeoutMs={60_000}
-        onAcknowledge={onAcknowledge}
-      />,
-    );
-
-    const dialog = screen.getByRole('alertdialog');
+    const dialog = openLocalDialog({ action: 'UnquarantinePrincipal', target: 'user:mallory', expectedText: 'user:mallory', onOpenChange, onAcknowledge });
     const executeBtn = typeTarget(dialog, 'user:mallory');
 
     fireEvent.click(executeBtn);
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
-      'The server refused this action. You may not have permission, or you may no longer be signed in.',
-    );
+    await waitFor(() => expectAlert(dialog, 'The server refused this action. You may not have permission, or you may no longer be signed in.'));
     expect(within(dialog).getByRole('alert')).not.toHaveTextContent(/token/i);
     expect(onOpenChange).not.toHaveBeenCalled();
 
     fireEvent.click(executeBtn);
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
-      'Action failed. Please try again.',
-    );
+    await waitFor(() => expectAlert(dialog, 'Action failed. Please try again.'));
     expect(onOpenChange).not.toHaveBeenCalled();
   });
 

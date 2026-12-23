@@ -96,10 +96,9 @@ impl GuardedOpPipeline<'_> {
             .signer
             .sign(session_id, actor, &validated.cmd_hash, expires_at)?;
         Ok(AdminOpPreviewReply {
-            action: validated.action.to_owned(),
+            impact: validated.op.impact(),
             target: validated.target.clone(),
             expected_confirmation: validated.target,
-            impact: validated.op.impact_summary(),
             confirmation_token: token,
             confirmation_digest: validated.cmd_hash,
             expires_at,

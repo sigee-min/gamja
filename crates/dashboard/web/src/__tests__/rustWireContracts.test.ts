@@ -131,8 +131,8 @@ const doctorReport = wireContracts.doctor_report satisfies JsonWireShape<DoctorR
 const preflightReport = wireContracts.preflight_report satisfies JsonWireShape<PreflightReport>;
 const erasureSummaryReply =
   wireContracts.erasure_summary_reply satisfies JsonWireShape<ErasureStatus>;
-const adminOpPreviewReply =
-  wireContracts.admin_op_preview_reply satisfies JsonWireShape<AdminOpPreviewReply>;
+const adminOpPreviews =
+  wireContracts.admin_op_previews satisfies JsonWireShape<AdminOpPreviewReply>[];
 const adminOpExecuteReply =
   wireContracts.admin_op_execute_reply satisfies JsonWireShape<AdminOpExecuteReply>;
 const auditLogReply = wireContracts.audit_log_reply satisfies JsonWireShape<AuditLogReply>;
@@ -439,7 +439,7 @@ describe('Rust <-> TypeScript Serde Wire-Contract Parity', () => {
       parity_shards: 1,
     });
 
-    expect(adminOpPreviewReply.ttl_seconds).toBe(60);
+    expect(adminOpPreviews.map((preview) => preview.ttl_seconds)).toEqual(adminOpPreviews.map(() => 60));
     expect(adminOpExecuteReply.ok).toBe(true);
     expect(auditLogReply.entries[0]?.seq).toBe(109);
     expect(auditLogReply.head_hash).toHaveLength(64);
