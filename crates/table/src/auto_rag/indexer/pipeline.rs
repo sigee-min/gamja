@@ -18,6 +18,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{
+    borrow::Cow,
     cell::OnceCell,
     collections::{BTreeMap, HashMap},
     rc::Rc,
@@ -162,7 +163,7 @@ impl AutoRagIndexer<'_> {
 
 /// Embed each uncached distinct body in first-occurrence order using one reused batch.
 fn populate_missing_embeddings(
-    entries: &[BodyEntry],
+    entries: &[BodyEntry<'_>],
     embedder: Option<&dyn Embedder>,
     batch_size: usize,
     expected_dim: usize,
@@ -181,7 +182,7 @@ fn populate_missing_embeddings(
         texts.clear();
         for (id, e) in missing.by_ref().take(batch_size) {
             batch.push(id);
-            texts.push(e.text.as_str());
+            texts.push(e.text);
         }
         if batch.is_empty() {
             return Ok(());
@@ -191,7 +192,7 @@ fn populate_missing_embeddings(
 }
 
 fn assign_vectors(
-    entries: &[BodyEntry],
+    entries: &[BodyEntry<'_>],
     batch: &[usize],
     vecs: Vec<Vec<f32>>,
     expected_dim: usize,
@@ -271,34 +272,23 @@ impl CacheState {
     }
 }
 
-pub(super) struct BodyEntry {
-    pub(super) text: Rc<String>,
+pub(super) struct BodyEntry<'a> {
+    pub(super) text: &'a str,
     pub(super) chunk_hash: Box<str>,
     pub(super) cache: CacheState,
     pub(super) cached_emb: OnceCell<Rc<Vec<f32>>>,
 }
 
-/// Allows probing `HashMap<BodyKey, usize>` with `&str` while sharing `Rc<String>` with
-/// `BodyEntry::text` (`Rc<String>` does not implement `Borrow<str>`).
-#[derive(PartialEq, Eq, Hash)]
-struct BodyKey(Rc<String>);
-
-impl std::borrow::Borrow<str> for BodyKey {
-    fn borrow(&self) -> &str {
-        self.0.as_str()
-    }
-}
-
-struct BodyIndex {
-    by_text: HashMap<BodyKey, usize>,
-    entries: Vec<BodyEntry>,
+struct BodyIndex<'a> {
+    by_text: HashMap<&'a str, usize>,
+    entries: Vec<BodyEntry<'a>>,
 }
 
 fn plan_chunks<'src>(
     req: &IndexObjectRequest<'_>,
     source_chunks: &'src [SourceChunk<'_>],
     dense: Option<DerivationFingerprint>,
-) -> (Vec<PlannedChunk<'src>>, BodyIndex) {
+) -> (Vec<PlannedChunk<'src>>, BodyIndex<'src>) {
     let format = ContentFormat::detect(req.content_type, req.object_key);
     let mut planned = Vec::new();
     let mut body_index = BodyIndex {
@@ -317,30 +307,24 @@ fn plan_chunks<'src>(
             req.policy.chunk_overlap,
             |_, slice, _, _| {
                 // Source chunk count is not emission capacity: non-emitting slices still emit digests.
-                let body_id = match body_index.by_text.get(slice) {
-                    Some(&id) => id,
-                    None => {
-                        let text = Rc::new(slice.to_owned());
-                        // Bind dense rows to the same derivation even if a direct caller
-                        // retries with an in-memory record from before a partial write.
-                        let chunk_hash: Box<str> = match dense {
-                            Some(proof) => blake3::keyed_hash(proof.as_bytes(), text.as_bytes())
-                                .to_hex()
-                                .as_str()
-                                .into(),
-                            None => diff::blake3_hex(text.as_bytes()).into_boxed_str(),
-                        };
-                        let id = body_index.entries.len();
-                        body_index.by_text.insert(BodyKey(Rc::clone(&text)), id);
-                        body_index.entries.push(BodyEntry {
-                            text,
-                            chunk_hash,
-                            cache: CacheState::Miss,
-                            cached_emb: OnceCell::new(),
-                        });
-                        id
-                    }
-                };
+                let body_id = *body_index.by_text.entry(slice).or_insert_with(|| {
+                    // Bind dense rows to the same derivation even if a direct caller
+                    // retries with an in-memory record from before a partial write.
+                    let chunk_hash: Box<str> = match dense {
+                        Some(proof) => blake3::keyed_hash(proof.as_bytes(), slice.as_bytes())
+                            .to_hex()
+                            .as_str()
+                            .into(),
+                        None => diff::blake3_hex(slice.as_bytes()).into_boxed_str(),
+                    };
+                    body_index.entries.push(BodyEntry {
+                        text: slice,
+                        chunk_hash,
+                        cache: CacheState::Miss,
+                        cached_emb: OnceCell::new(),
+                    });
+                    body_index.entries.len() - 1
+                });
                 planned.push(PlannedChunk {
                     body_id,
                     source_chunk_hash: src_hash,
@@ -476,7 +460,7 @@ impl<'a> FastPathTracker<'a> {
         attrs: &ResolvedRagTableAttrs,
         pk: &str,
         planned: &[PlannedChunk<'_>],
-        entries: &[BodyEntry],
+        entries: &[BodyEntry<'_>],
     ) -> bool {
         if self.seen_count == planned.len() || item.len() != self.expected_attr_count {
             return false;
@@ -506,7 +490,7 @@ impl<'a> FastPathTracker<'a> {
             return false;
         }
         if self.writes_body
-            && !matches!(item.get(&attrs.body_attr), Some(AttributeValue::S(body)) if body == &*entry.text)
+            && !matches!(item.get(&attrs.body_attr), Some(AttributeValue::S(body)) if body == entry.text)
         {
             return false;
         }
@@ -536,11 +520,11 @@ impl<'a> FastPathTracker<'a> {
         true
     }
 
-    fn drain_into(
+    fn drain_into<'src>(
         self,
         planned: &[PlannedChunk<'_>],
-        entries: &mut [BodyEntry],
-        by_sk: &mut BTreeMap<String, ExistingItem>,
+        entries: &mut [BodyEntry<'src>],
+        by_sk: &mut BTreeMap<String, ExistingItem<'src>>,
     ) {
         let sparse = self.vectors.is_none().then_some(self.seen_slots);
         let vectors = self
@@ -560,7 +544,7 @@ impl<'a> FastPathTracker<'a> {
             let body = self.writes_body.then(|| {
                 let valid = emb.is_some();
                 record_cached_body(entry, emb.as_ref(), valid);
-                Rc::clone(&entry.text)
+                Cow::Borrowed(entry.text)
             });
             by_sk.insert(
                 sk,
@@ -574,7 +558,7 @@ impl<'a> FastPathTracker<'a> {
     }
 }
 
-fn record_cached_body(entry: &mut BodyEntry, emb: Option<&Rc<Vec<f32>>>, valid_emb: bool) {
+fn record_cached_body(entry: &mut BodyEntry<'_>, emb: Option<&Rc<Vec<f32>>>, valid_emb: bool) {
     if entry.cached_emb.get().is_none() {
         if let (true, Some(emb)) = (valid_emb, emb) {
             entry.cache = CacheState::Vector;
@@ -596,12 +580,12 @@ fn verify_chunk_hash(item: &Item, attrs: &ResolvedRagTableAttrs, expected_hash: 
         )
 }
 
-fn index_existing_item(
+fn index_existing_item<'src>(
     item: Item,
     req: &IndexObjectRequest<'_>,
     attrs: &ResolvedRagTableAttrs,
-    body_index: &mut BodyIndex,
-    by_sk: &mut BTreeMap<String, ExistingItem>,
+    body_index: &mut BodyIndex<'src>,
+    by_sk: &mut BTreeMap<String, ExistingItem<'src>>,
 ) {
     // A row may move to another slot after editing. Reuse a single deduplicated payload
     // template per exact planned text only when the row's source/policy identity and
