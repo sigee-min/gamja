@@ -65,6 +65,7 @@ fn extract_kind_stripes(
         limit: 0,
         draining: false,
         generation: 0,
+        seal: 0,
     }; COUNTER_STRIPES];
     for (idx, slot) in out.iter_mut().enumerate() {
         let pk = stripe_pk(kind, idx);
@@ -209,13 +210,13 @@ pub(super) fn is_valid_for_policy(
     }
 }
 
-fn build_reconcile_updates(
-    kind: Kind,
+/// Where the stripes of one class belong under `limit`, keeping their total.
+pub(super) fn reconcile_target(
     stripes: &[CounterStripeState; COUNTER_STRIPES],
     limit: u64,
     generation: u64,
     total: u64,
-) -> Vec<CounterStripeUpdate> {
+) -> [CounterStripeState; COUNTER_STRIPES] {
     let active = active_stripes(limit);
     let mut target = *stripes;
     if total <= limit {
@@ -257,9 +258,17 @@ fn build_reconcile_updates(
         }
     }
 
-    // Verify exact observed `(cnt, lim, draining, policy_gen)` across ALL 16 stripes in one
-    // atomic tx so concurrent creates, deletes, or overlapping startups cannot slip past this
-    // snapshot.
+    target
+}
+
+/// Verify exact observed `(cnt, lim, draining, policy_gen, seal)` across ALL 16 stripes in one
+/// atomic tx so concurrent creates, deletes, or overlapping startups cannot slip past this
+/// snapshot.
+pub(super) fn swap_stripes(
+    kind: Kind,
+    stripes: &[CounterStripeState; COUNTER_STRIPES],
+    target: &[CounterStripeState; COUNTER_STRIPES],
+) -> Vec<CounterStripeUpdate> {
     (0..COUNTER_STRIPES)
         .map(|s| CounterStripeUpdate::Reconcile {
             pk: stripe_pk(kind, s),
@@ -267,6 +276,17 @@ fn build_reconcile_updates(
             target: target[s],
         })
         .collect()
+}
+
+fn build_reconcile_updates(
+    kind: Kind,
+    stripes: &[CounterStripeState; COUNTER_STRIPES],
+    limit: u64,
+    generation: u64,
+    total: u64,
+) -> Vec<CounterStripeUpdate> {
+    let target = reconcile_target(stripes, limit, generation, total);
+    swap_stripes(kind, stripes, &target)
 }
 
 /// Authoritative boot-time quota policy transition planner across ALL counted families.
@@ -375,6 +395,7 @@ fn load_consistent_policy_set(store: &AuthTable) -> Result<(AllKindStripes, Dura
             limit: 0,
             draining: false,
             generation: 0,
+            seal: 0,
         }; COUNTER_STRIPES]; Kind::ALL.len()];
         for kind in Kind::ALL {
             all_stripes[kind.index()] = extract_kind_stripes(&map, kind)?;

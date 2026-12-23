@@ -2,14 +2,19 @@ use super::*;
 use crate::{
     Config, ScimConfig,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
-    records::Kind,
+    records::{COUNTER_STRIPES, Kind, stripe_pk},
     session::Principal,
     static_key::CreateStaticKeyRequest,
+    table_store::{
+        AuthRecordMutation, AuthTable, AuthTableKind, CounterStripeUpdate, RecordCondition, kv_key,
+    },
     test_support::MockOidcIdp,
 };
 use contracts::table::{
-    EnsurePlatformTablesRequest, PlatformTableClient, PlatformTableEnsurePort, TableId, TablePort,
-    TransactWriteAction,
+    AttributeValue, EnsurePlatformTablesRequest, PartitionDirectoryPort,
+    PartitionDirectorySnapshot, PartitionRange, PlatformTableClient, PlatformTableEnsurePort,
+    ReturnValues, TableId, TableName, TablePort, TableSchema, TransactWriteAction, UpdateExpr,
+    UpdateItemReq,
 };
 use contracts_test_support::{HookedTable, MemTable};
 #[cfg(feature = "scim-admin")]
@@ -542,8 +547,7 @@ async fn traversal_is_bounded_and_reports_incomplete_coverage() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn quota_maintenance_resumes_across_calls() -> Result<()> {
-    use crate::table_store::{AuthRecordMutation, RecordCondition};
-    use contracts::table::{AttributeValue, KeyScalar};
+    use contracts::table::KeyScalar;
     // The first row of every session page read; one read can be held and one can fail.
     let pages = Arc::new(parking_lot::Mutex::new(Vec::<Option<u32>>::new()));
     let (hold, fail_at) = (Arc::<AtomicBool>::default(), Arc::<AtomicUsize>::default());
@@ -553,7 +557,8 @@ async fn quota_maintenance_resumes_across_calls() -> Result<()> {
     let store = HookedTable::new(mem.clone())
         .on_query(move |port, req| {
             let pk = req.key_condition.expr_attr_values.get(":pk");
-            if matches!(pk, Some(AttributeValue::S(pk)) if pk == "session") {
+            let listing = req.projection_expr.as_deref() == Some("full_key");
+            if listing && matches!(pk, Some(AttributeValue::S(pk)) if pk == "session") {
                 let start = req
                     .exclusive_start_key
                     .as_ref()
@@ -584,9 +589,8 @@ async fn quota_maintenance_resumes_across_calls() -> Result<()> {
         cfg
     };
     let auth = Authority::new(store.clone(), config()).await?;
-    let row = |i: u32| format!("auth/v1/session/{i:064}");
     let add = |node: &Arc<Authority>, i: u32, expires: u64| {
-        let (node, key) = (node.clone(), row(i));
+        let (node, key) = (node.clone(), session_key(i));
         async move {
             let value = serde_json::json!({"expires": expires});
             node.create_counted(Kind::Session, key, &value, 2100).await
@@ -620,9 +624,9 @@ async fn quota_maintenance_resumes_across_calls() -> Result<()> {
     fail_at.store(3, Ordering::SeqCst);
     assert!(add(&auth, 3003, u64::MAX).await.is_err());
     // The same call wraps and reclaims a changed row at the front.
-    let condition = RecordCondition::from_raw(auth.records.load(&row(0))?.as_deref());
-    let changed = br#"{"expires":1}"#.to_vec();
-    auth.apply(vec![AuthRecordMutation::put(row(0), condition, changed)])
+    let (key, changed) = (session_key(0), br#"{"expires":1}"#.to_vec());
+    let condition = RecordCondition::from_raw(auth.records.load(&key)?.as_deref());
+    auth.apply(vec![AuthRecordMutation::put(key, condition, changed)])
         .await?;
     pages.lock().clear();
     add(&auth, 3004, u64::MAX).await?;
@@ -634,7 +638,181 @@ async fn quota_maintenance_resumes_across_calls() -> Result<()> {
     let full = add(&restarted, 3005, u64::MAX).await;
     assert!(matches!(full, Err(Error::ResourceExhausted(_))));
     assert_eq!(pages.lock()[0], None);
-    assert!(restarted.records.load(&row(2))?.is_some());
+    assert!(restarted.records.load(&session_key(2))?.is_some());
+    Ok(())
+}
+
+/// The directory of `MemTable`, read as two partitions or under another epoch on demand.
+struct Layout(Arc<MemTable>, Arc<parking_lot::Mutex<&'static str>>);
+
+impl PartitionDirectoryPort for Layout {
+    fn get_table_schema(&self, id: TableId) -> Result<TableSchema> {
+        self.0.get_table_schema(id)
+    }
+    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        self.0.get_table_schema_by_name(name)
+    }
+    fn get_directory(&self, id: TableId) -> Result<PartitionDirectorySnapshot> {
+        let mut directory = self.0.get_directory(id)?;
+        match *self.1.lock() {
+            "two" => directory.partitions.extend(directory.partitions.clone()),
+            "epoch" => directory.epoch += 1,
+            _ => {}
+        }
+        Ok(directory)
+    }
+    fn route_key(&self, id: TableId, pk: &[u8]) -> Result<PartitionRange> {
+        self.0.route_key(id, pk)
+    }
+}
+
+fn session_key(i: u32) -> String {
+    format!("auth/v1/session/{i:064}")
+}
+
+fn delete_row(store: &AuthTable, i: u32) -> Result<AuthRecordMutation> {
+    let condition = RecordCondition::from_raw(store.load(&session_key(i))?.as_deref());
+    Ok(AuthRecordMutation::delete(session_key(i), condition))
+}
+
+/// The session total, and whether every stripe is sealed.
+fn sessions(store: &AuthTable) -> (u64, bool) {
+    let pks: Vec<_> = (0..COUNTER_STRIPES)
+        .map(|s| stripe_pk(Kind::Session, s))
+        .collect();
+    let now = store.load_counter_stripes(&pks).unwrap();
+    let total = now.values().map(|s| s.count).sum();
+    (total, now.values().all(|s| s.draining))
+}
+
+#[tokio::test(start_paused = true)]
+async fn maintenance_and_recount_change_only_what_is_proven() -> Result<()> {
+    let mem = Arc::new(MemTable::default());
+    let plain = PlatformTableClient::from_unified(mem.clone());
+    let side = AuthTable::new(plain, AuthTableKind::Sessions);
+    let event = Arc::<parking_lot::Mutex<&str>>::default();
+    let scans = Arc::<AtomicUsize>::default();
+    let (store, next, seen) = (side.clone(), Arc::clone(&event), scans.clone());
+    let hooked = HookedTable::new(mem.clone())
+        .on_query(move |port, req| {
+            let counting = req.projection_expr.as_deref() == Some("sk, rev, ttl_secs");
+            let pk = req.key_condition.expr_attr_values.get(":pk");
+            let session = matches!(pk, Some(AttributeValue::S(pk)) if pk == "session");
+            let second = counting && req.exclusive_start_key.is_some();
+            seen.fetch_add(usize::from(counting), Ordering::SeqCst);
+            assert!(!counting || sessions(&store).1, "open to creates");
+            let now = *next.lock();
+            if (now == "lost page" && session) || (now == "failed count" && second) {
+                *next.lock() = "";
+                return Err(Error::backend_message("injected page failure"));
+            }
+            match now {
+                "delete" if second => {
+                    *next.lock() = "";
+                    let pk = stripe_pk(Kind::Session, 0);
+                    let one = CounterStripeUpdate::Decrement { pk };
+                    store.apply_with_counters(&[one], &[delete_row(&store, 10)?])?;
+                }
+                "split" if counting => *next.lock() = "two",
+                "move" if counting => *next.lock() = "epoch",
+                _ => {}
+            }
+            port.query(req)
+        })
+        .platform_client(mem.clone())
+        .with_directory(Arc::new(Layout(mem.clone(), event.clone())));
+    let config = || {
+        let mut cfg = Config::new("https://auth.example.test").unwrap();
+        cfg.limits.max_sessions = 140;
+        cfg
+    };
+    let auth = Authority::new(hooked.clone(), config()).await?;
+    let add = |i: u32, expires: u64| {
+        let (auth, key) = (auth.clone(), session_key(i));
+        async move {
+            let value = serde_json::json!({"expires": expires});
+            auth.create_counted(Kind::Session, key, &value, 140).await
+        }
+    };
+    // Scheduled maintenance below capacity: one page per class and tick, a failed page again.
+    for i in 0..130 {
+        add(i, 1).await?;
+    }
+    let (flow, value) = ("auth/v1/flow/a", serde_json::json!({"expires": 1}));
+    auth.create_counted(Kind::Flow, flow.into(), &value, 1024)
+        .await?;
+    *event.lock() = "lost page";
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let run = |node: Arc<Authority>| tokio::spawn(node.run_expiry_maintenance(stopping.clone()));
+    let wait = |millis| tokio::time::sleep(std::time::Duration::from_millis(millis));
+    let first = run(auth.clone());
+    for (millis, left) in [(1, 130), (5000, 2)] {
+        wait(millis).await;
+        assert_eq!(sessions(&side).0, left);
+        assert!(auth.records.load(flow)?.is_none(), "not held back");
+    }
+    // A second writer meets the same rows, and each is released once.
+    for i in 200..330 {
+        add(i, 1).await?;
+    }
+    let second = run(Authority::new(hooked.clone(), config()).await?);
+    wait(10_000).await;
+    assert_eq!(sessions(&side).0, 0);
+    stop.send(true).unwrap();
+    tokio::try_join!(first, second).unwrap();
+    // Full, with a row that does not decode.
+    for i in 0..139 {
+        add(i, u64::MAX).await?;
+    }
+    auth.create_counted(Kind::Session, session_key(139), &serde_json::json!({}), 140)
+        .await?;
+    for i in 0..3 {
+        side.apply(&[delete_row(&side, i)?])?;
+    }
+    let logs = model::log::LogCapture::new(model::log::LogLevel::Warn);
+    for (change, left) in [
+        ("failed count", (140, false)),
+        ("delete", (139, true)),
+        ("move", (140, false)),
+        ("split", (140, false)),
+    ] {
+        *event.lock() = change;
+        assert!(add(500, u64::MAX).await.is_err(), "{change}");
+        assert_eq!(sessions(&side), left, "{change}");
+        *event.lock() = "";
+        if change == "delete" {
+            Authority::new(hooked.clone(), config()).await?;
+            assert_eq!(sessions(&side), (139, false), "a start ends the seal");
+            add(400, u64::MAX).await?;
+        }
+    }
+    assert_eq!(logs.snapshot().matches("not available").count(), 1);
+    add(501, u64::MAX).await?;
+    assert_eq!(sessions(&side), (138, false), "137 rows and the new one");
+    // Really full, then a later pass converges.
+    add(502, u64::MAX).await?;
+    add(503, u64::MAX).await?;
+    mem.update_item(&UpdateItemReq {
+        table_id: side.resolve_ro()?.unwrap(),
+        key: kv_key("session", format!("{:064}", 3)),
+        update: UpdateExpr {
+            expression: "SET ttl_secs = :at".into(),
+            expr_attr_names: Default::default(),
+            expr_attr_values: [(":at".into(), AttributeValue::N("4000000000".into()))].into(),
+        },
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    assert!(add(504, u64::MAX).await.is_err());
+    assert!(!side.count_page("session", None, 128)?.1, "row form");
+    side.apply(&[delete_row(&side, 3)?])?;
+    add(504, u64::MAX).await?;
+    let before = scans.load(Ordering::SeqCst);
+    for (millis, pages) in [(0, 2), (59_000, 2), (1_000, 4)] {
+        wait(millis).await;
+        assert!(add(505, u64::MAX).await.is_err());
+        assert_eq!(scans.load(Ordering::SeqCst), before + pages, "{millis}");
+    }
     Ok(())
 }
 

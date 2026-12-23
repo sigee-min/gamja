@@ -385,6 +385,11 @@ async fn converge_cluster_loop(
         backoff = (backoff * 2).min(max_backoff);
     };
 
+    // Expiry maintenance runs beside the security sync with its own timing. Dropping the set, as
+    // when the drain deadline aborts this task, aborts it.
+    let mut maintenance = tokio::task::JoinSet::new();
+    maintenance.spawn(Arc::clone(&authority).run_expiry_maintenance(stop.clone()));
+
     // Phase 3: Periodic unified quarantine + revocation-epoch + authz-epoch sync.
     // First sync is immediate; later ticks use deadline-bounded jitter (never exceeding the
     // nominal interval) so security-state freshness is preserved while peers desynchronize.
@@ -395,7 +400,7 @@ async fn converge_cluster_loop(
         tokio::select! {
             _ = stop.changed() => {
                 if *stop.borrow() {
-                    return;
+                    break;
                 }
             }
             () = tokio::time::sleep(wait) => {
@@ -413,6 +418,7 @@ async fn converge_cluster_loop(
             }
         }
     }
+    let _ = maintenance.join_next().await;
 }
 
 const SECURITY_SYNC_WARN_INTERVAL: Duration = Duration::from_secs(30);

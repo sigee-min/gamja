@@ -241,6 +241,7 @@ pub(crate) struct ConsoleRuntime {
     ready: Arc<AtomicBool>,
     auth_sync: Option<ExternalAuthSyncHandle>,
     security_sync: Option<(watch::Sender<bool>, JoinHandle<()>)>,
+    maintenance: Option<JoinHandle<()>>,
     router: Option<ConsoleHttpServer>,
     authority: Option<Arc<auth::Authority>>,
     quiesce: Vec<QuiesceStep>,
@@ -302,6 +303,10 @@ impl ConsoleRuntime {
             Arc::clone(&core.authority),
             auth::Authority::replace_quarantine_list,
         );
+        // Its own task and timing; only the stop signal is shared with the security sync.
+        let maintenance = tokio::spawn(
+            Arc::clone(&core.authority).run_expiry_maintenance(security_stop.subscribe()),
+        );
         let ready = Arc::new(AtomicBool::new(true));
         let (metrics, metrics_addr) =
             start_gateway_metrics(config.base.metrics_bind, Arc::clone(&ready), core.pool)?;
@@ -312,6 +317,7 @@ impl ConsoleRuntime {
             ready,
             auth_sync,
             security_sync: Some((security_stop, security_task)),
+            maintenance: Some(maintenance),
             router: Some(router),
             authority: Some(core.authority),
             quiesce,
@@ -345,6 +351,14 @@ impl ConsoleRuntime {
         }
         if let Some((stop, task)) = self.security_sync.take() {
             let _ = stop.send(true);
+            let _ = task.await;
+        }
+        if let Some(mut task) = self.maintenance.take()
+            && tokio::time::timeout(remaining_drain(deadline), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
             let _ = task.await;
         }
         if let Some(router) = self.router.take() {

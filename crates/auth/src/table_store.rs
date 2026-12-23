@@ -3,8 +3,8 @@
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, EnsurePlatformTableSpec,
     GetItemReq, Item, KeyCondition, KeyScalar, MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT,
-    PlatformTableClient, QueryReq, TableId, TableKey, TransactWriteAction, TransactWriteReq,
-    UpdateExpr,
+    PartitionRange, PlatformTableClient, QueryReq, TableId, TableKey, TransactWriteAction,
+    TransactWriteReq, UpdateExpr,
     platform_specs::{auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec},
 };
 use model::{ChunkId, Error, Result};
@@ -16,8 +16,12 @@ const COUNTER_ATTR: &str = "cnt";
 const LIMIT_ATTR: &str = "lim";
 const DRAINING_ATTR: &str = "draining";
 const POLICY_GEN_ATTR: &str = "policy_gen";
+const SEAL_ATTR: &str = "seal";
 
 pub(crate) const INITIAL_POLICY_GENERATION: u64 = 1;
+
+/// Directory epoch and range of a table that is one partition.
+pub(crate) type Placement = (u64, PartitionRange);
 
 pub(crate) type RecordLoader<'a> = &'a dyn Fn(&str) -> Result<Option<Vec<u8>>>;
 pub(crate) type RecordVisitor<'a> = dyn FnMut(RecordLoader<'_>) -> Result<()> + 'a;
@@ -44,7 +48,6 @@ pub(crate) struct AuthRecordMutation {
     pub key: String,
     pub condition: RecordCondition,
     pub value: Option<Vec<u8>>,
-    pub ttl_secs: Option<u64>,
     pub epoch: Option<u64>,
 }
 
@@ -54,7 +57,6 @@ impl AuthRecordMutation {
             key: key.into(),
             condition,
             value: Some(value),
-            ttl_secs: None,
             epoch: None,
         }
     }
@@ -64,7 +66,6 @@ impl AuthRecordMutation {
             key: key.into(),
             condition,
             value: None,
-            ttl_secs: None,
             epoch: None,
         }
     }
@@ -82,6 +83,8 @@ pub(crate) struct CounterStripeState {
     pub limit: u64,
     pub draining: bool,
     pub generation: u64,
+    /// Only ever rises, so a state observed under one seal never matches again after the next.
+    pub seal: u64,
 }
 
 impl CounterStripeState {
@@ -326,13 +329,7 @@ impl AuthTable {
         kv_key(pk, COUNTER_SK)
     }
 
-    fn build_item(
-        &self,
-        key: &str,
-        bytes: &[u8],
-        ttl_secs: Option<u64>,
-        epoch: Option<u64>,
-    ) -> Item {
+    fn build_item(&self, key: &str, bytes: &[u8], epoch: Option<u64>) -> Item {
         let (pk, sk) = self.kind.split_key(key);
         let mut item = attr_map([
             ("pk", attr_s(pk)),
@@ -345,9 +342,6 @@ impl AuthTable {
                 AttributeValue::B(ChunkId::from_bytes(bytes).0.to_vec()),
             ),
         ]);
-        if let Some(ttl) = ttl_secs.or_else(|| infer_ttl_secs(self.kind, key, bytes)) {
-            item.insert("ttl_secs".to_owned(), attr_n(ttl));
-        }
         if let Some(ep) = epoch {
             item.insert("epoch_bucket".to_owned(), attr_s("all"));
             item.insert("epoch".to_owned(), attr_n(ep));
@@ -495,7 +489,9 @@ impl AuthTable {
         self.batch_get_dedup(
             pks,
             Self::counter_key,
-            format!("pk, {COUNTER_ATTR}, {LIMIT_ATTR}, {DRAINING_ATTR}, {POLICY_GEN_ATTR}"),
+            format!(
+                "pk, {COUNTER_ATTR}, {LIMIT_ATTR}, {DRAINING_ATTR}, {POLICY_GEN_ATTR}, {SEAL_ATTR}"
+            ),
             "auth counter",
             Self::take_counter_row,
         )
@@ -538,6 +534,10 @@ impl AuthTable {
                 "auth counter stripe has invalid 'policy_gen' state",
             ));
         }
+        let seal = match item.contains_key(SEAL_ATTR) {
+            true => Self::take_u64_attr(&mut item, SEAL_ATTR)?,
+            false => 0,
+        };
         Ok((
             pk,
             CounterStripeState {
@@ -545,6 +545,7 @@ impl AuthTable {
                 limit,
                 draining,
                 generation,
+                seal,
             },
         ))
     }
@@ -623,9 +624,14 @@ impl AuthTable {
                 expected,
                 target,
             } => {
-                let condition = cond_expr(
+                // A stripe that was never sealed has no seal attribute.
+                let sealed = match expected.seal {
+                    0 => format!("attribute_not_exists({SEAL_ATTR})"),
+                    _ => format!("{SEAL_ATTR} = :exp_seal"),
+                };
+                let mut condition = cond_expr(
                     format!(
-                        "{COUNTER_ATTR} = :exp_cnt AND {LIMIT_ATTR} = :exp_lim AND {DRAINING_ATTR} = :exp_drain AND {POLICY_GEN_ATTR} = :exp_gen"
+                        "{COUNTER_ATTR} = :exp_cnt AND {LIMIT_ATTR} = :exp_lim AND {DRAINING_ATTR} = :exp_drain AND {POLICY_GEN_ATTR} = :exp_gen AND {sealed}"
                     ),
                     [
                         (":exp_cnt", attr_n(expected.count)),
@@ -634,32 +640,119 @@ impl AuthTable {
                         (":exp_gen", attr_n(expected.generation)),
                     ],
                 );
+                if expected.seal > 0 {
+                    let seal = attr_n(expected.seal);
+                    condition.expr_attr_values.insert(":exp_seal".into(), seal);
+                }
                 if expected == target {
-                    TransactWriteAction::ConditionCheck {
+                    return TransactWriteAction::ConditionCheck {
                         table_id,
                         key: Self::counter_key(pk),
                         condition,
-                    }
-                } else {
-                    TransactWriteAction::Update {
-                        table_id,
-                        key: Self::counter_key(pk),
-                        update: update_expr(
-                            format!(
-                                "SET {COUNTER_ATTR} = :cnt, {LIMIT_ATTR} = :lim, {DRAINING_ATTR} = :drain, {POLICY_GEN_ATTR} = :gen"
-                            ),
-                            [
-                                (":cnt", attr_n(target.count)),
-                                (":lim", attr_n(target.limit)),
-                                (":drain", attr_n(target.draining_num())),
-                                (":gen", attr_n(target.generation)),
-                            ],
-                        ),
-                        condition: Some(condition),
-                    }
+                    };
+                }
+                let mut set = format!(
+                    "SET {COUNTER_ATTR} = :cnt, {LIMIT_ATTR} = :lim, {DRAINING_ATTR} = :drain, {POLICY_GEN_ATTR} = :gen"
+                );
+                let mut update = update_expr(
+                    "",
+                    [
+                        (":cnt", attr_n(target.count)),
+                        (":lim", attr_n(target.limit)),
+                        (":drain", attr_n(target.draining_num())),
+                        (":gen", attr_n(target.generation)),
+                    ],
+                );
+                if target.seal != expected.seal {
+                    set.push_str(&format!(", {SEAL_ATTR} = :seal"));
+                    let seal = attr_n(target.seal);
+                    update.expr_attr_values.insert(":seal".into(), seal);
+                }
+                update.expression = set;
+                TransactWriteAction::Update {
+                    table_id,
+                    key: Self::counter_key(pk),
+                    update,
+                    condition: Some(condition),
                 }
             }
         }
+    }
+
+    /// The directory epoch and the range while this table is one partition covering every key, so
+    /// that every create is one atomic write and an ordinary consistent query sees all of it. A
+    /// settled query over the platform table would replace this check.
+    pub(crate) fn sole_placement(&self) -> Result<Option<Placement>> {
+        let (Some(table_id), Some(directory)) = (self.resolve_ro()?, self.client.directory())
+        else {
+            return Ok(None);
+        };
+        let mut directory = directory.get_directory(table_id)?;
+        let sole = directory.partitions.pop();
+        Ok(sole
+            .filter(|range| {
+                directory.partitions.is_empty()
+                    && directory.table_id == table_id
+                    && range.table_id == table_id
+                    && range.start_key.is_empty()
+                    && range.end_key.is_none()
+            })
+            .map(|range| (directory.epoch, range)))
+    }
+
+    /// Count one engine page of the partition `pk`, rewriting any row that is not in the current
+    /// form. Returns the row count, whether a row was rewritten, and where the next page starts.
+    /// Only a page without a continuation is the last one.
+    pub(crate) fn count_page(
+        &self,
+        pk: &str,
+        after: Option<TableKey>,
+        limit: usize,
+    ) -> Result<(u64, bool, Option<TableKey>)> {
+        let table_id = self.ensure_rw()?;
+        let page = self.client.tables().query(&QueryReq {
+            table_id,
+            index_name: None,
+            key_condition: KeyCondition {
+                expression: "pk = :pk".to_owned(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: attr_map([(":pk", attr_s(pk))]),
+            },
+            filter: None,
+            projection_expr: Some("sk, rev, ttl_secs".to_owned()),
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: true,
+            scan_index_forward: true,
+            limit: limit.min(MAX_QUERY_LIMIT),
+            exclusive_start_key: after,
+        })?;
+        let rows = page.items.len() as u64;
+        let mut rewrote = false;
+        for mut item in page.items {
+            if !item.contains_key("ttl_secs") {
+                continue;
+            }
+            rewrote = true;
+            let (Some(AttributeValue::S(sk)), Some(rev)) = (item.remove("sk"), item.remove("rev"))
+            else {
+                continue;
+            };
+            let rewrite = TransactWriteAction::Update {
+                table_id,
+                key: kv_key(pk, sk),
+                update: update_expr("REMOVE ttl_secs", []),
+                condition: Some(cond_expr("rev = :rev", [(":rev", rev)])),
+            };
+            match self.client.tables().transact_write(&TransactWriteReq {
+                client_request_token: None,
+                items: vec![rewrite.into()],
+            }) {
+                // A row changed or removed meanwhile no longer has what was read.
+                Ok(_) | Err(Error::Conflict(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((rows, rewrote, page.last_evaluated_key))
     }
 
     pub(crate) fn read_inline(&self, visit: &mut RecordVisitor<'_>) -> Result<()> {
@@ -703,7 +796,7 @@ impl AuthTable {
         match &change.value {
             Some(bytes) => TransactWriteAction::Put {
                 table_id,
-                item: self.build_item(&change.key, bytes, change.ttl_secs, change.epoch),
+                item: self.build_item(&change.key, bytes, change.epoch),
                 condition,
             },
             None => TransactWriteAction::Delete {
@@ -824,20 +917,4 @@ impl AuthTable {
         }
         Ok((records, next_cursor))
     }
-}
-
-fn infer_ttl_secs(kind: AuthTableKind, key: &str, bytes: &[u8]) -> Option<u64> {
-    if !matches!(kind, AuthTableKind::Sessions) {
-        return None;
-    }
-    if !(key.starts_with("auth/v1/session/")
-        || key.starts_with("auth/v1/flow/")
-        || key.starts_with("auth/v1/credential/"))
-    {
-        return None;
-    }
-    let val: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    val.get("expires")
-        .or_else(|| val.get("expires_at"))
-        .and_then(|v| v.as_u64())
 }
