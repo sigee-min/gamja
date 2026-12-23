@@ -446,6 +446,12 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         ):
             scope = affected.ci_scope([path], self.metadata)
             self.assertEqual((scope["console"], scope["web"]), (console, web), path)
+        yaml, guard = "docs/openapi/gamja-console.yaml", "crates/contracts/tests/console_admin_openapi.rs"
+        for paths, extra in (([yaml], ["gamja-console"]), ([guard], []), ([yaml, guard], ["gamja-console"])):
+            scope = affected.ci_scope(paths, self.metadata)
+            self.assertEqual(scope["targets"]["contracts"], ["test:console_admin_openapi"], paths)
+            self.assertEqual(sorted(scope["targets"]), ["contracts", *extra], paths)
+            self.assertEqual((scope["consumers"], scope["fallback"]), (["gateway-e2e"] if extra else [], ""), paths)
 
     def test_test_support_gates(self):
         for path in ("crates/volume/src/test_support.rs", "crates/volume/src/test_support/store_image.rs",
