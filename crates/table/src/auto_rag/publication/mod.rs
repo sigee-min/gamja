@@ -13,7 +13,7 @@ use super::{
 };
 use crate::engine::{
     TableEngine,
-    codec::{TaggedPayload, release_slab_blob_tx},
+    codec::{TaggedPayload, decode_tagged_or_slab, release_slab_blob_tx},
     write_tx::TableWriteTx,
 };
 pub use bucket::IndexImage;
@@ -21,7 +21,7 @@ pub(super) use bucket::{guard_attempt, guard_bucket_stage, stage_key};
 use contracts::{
     auto_rag::{
         AUTO_RAG_PUBLICATION_PREFIX, AutoRagDocMeta, AutoRagPolicy, DocChunkIndexRecord,
-        codec::{decode_bucket_job, encode_chunk_index},
+        codec::{decode_bucket_job, decode_chunk_index},
     },
     slab::release_intent::new_release_intent_op_id,
     table::{BatchWriteOp, TableId, TableSchema, codec::encode_item_into_with_limit},
@@ -231,6 +231,11 @@ impl Publication<'_> {
         seen: Observation,
         plan: Plan<R>,
     ) -> Result<ActiveIntent> {
+        // Encoded first: an invalid record fails before any row, claim or slab extent.
+        let candidate = plan
+            .record
+            .map(|record| encode_tagged_index(record.borrow()))
+            .transpose()?;
         let mut hash = blake3::Hasher::new();
         let mut bytes = Vec::new();
         for op in &plan.ops {
@@ -248,10 +253,6 @@ impl Publication<'_> {
             hash.update(&(bytes.len() as u64).to_be_bytes());
             hash.update(&bytes);
         }
-        let candidate = plan
-            .record
-            .map(|record| encode_tagged_index(record.borrow()))
-            .transpose()?;
         let intent = Intent {
             policy: self.policy.policy_id.clone(),
             bucket: self.bucket.into(),
@@ -487,8 +488,9 @@ impl Intent {
                 let raw = tx
                     .get(&key)?
                     .ok_or_else(|| Error::corruption("missing Auto-RAG candidate"))?;
-                let record = read_tagged_index_snap(owner.slab_port().as_ref(), &raw)?;
-                if digest(&encode_chunk_index(&record)?) != expected {
+                let body = decode_tagged_or_slab(owner.slab_port().as_ref(), &raw)?;
+                let record = decode_chunk_index(&body)?;
+                if digest(&body) != expected {
                     return Err(Error::corruption("Auto-RAG candidate mismatch"));
                 }
                 tx.guard_key(&key, None)?;

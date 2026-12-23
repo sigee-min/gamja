@@ -10,7 +10,6 @@ use crate::auto_rag::{
     chunker::{self, ContentFormat},
     diff::{self, SourceChunk},
     schema::{ChunkHashProof, ResolvedRagTableAttrs, resolve_table_attrs},
-    store::encode_tagged_index,
 };
 use contracts::{
     auto_rag::{DerivationFingerprint, DocChunkIndexRecord},
@@ -153,15 +152,21 @@ impl AutoRagIndexer<'_> {
                 proven,
             )
         };
+        let record = DocChunkIndexRecord {
+            derivation,
+            committed: true,
+            policy_id: req.policy.policy_id.clone(),
+            bucket: req.bucket.to_owned(),
+            object_key: req.object_key.to_owned(),
+            source_etag: req.etag.map(str::to_owned),
+            source_chunk_hashes: take_source_chunk_hashes(source_chunks),
+            chunk_item_keys,
+            updated_at_ms: req.now_ms,
+        };
         Ok((
             ops,
             IndexedObjectOutcome {
-                record: build_chunk_record(
-                    &req,
-                    derivation,
-                    take_source_chunk_hashes(source_chunks),
-                    chunk_item_keys,
-                )?,
+                record,
                 indexed_chunks,
                 skipped_unchanged_chunks,
             },
@@ -242,29 +247,6 @@ fn take_source_chunk_hashes(source_chunks: Vec<SourceChunk<'_>>) -> Vec<String> 
         hashes.push(chunk.blake3_hex);
     }
     hashes
-}
-
-pub(super) fn build_chunk_record(
-    req: &IndexObjectRequest<'_>,
-    derivation: DerivationFingerprint,
-    source_chunk_hashes: Vec<String>,
-    chunk_item_keys: Vec<(String, String)>,
-) -> Result<DocChunkIndexRecord> {
-    let record = DocChunkIndexRecord {
-        derivation,
-        committed: true,
-        policy_id: req.policy.policy_id.clone(),
-        bucket: req.bucket.to_owned(),
-        object_key: req.object_key.to_owned(),
-        source_etag: req.etag.map(str::to_owned),
-        source_chunk_hashes,
-        chunk_item_keys,
-        updated_at_ms: req.now_ms,
-    };
-    // Validate the final record before either direct writes or backfill can
-    // dispatch even the first delete. Encoding alone allocates no slab extent.
-    encode_tagged_index(&record)?;
-    Ok(record)
 }
 
 #[derive(Clone, Copy)]

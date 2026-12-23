@@ -1050,20 +1050,47 @@ fn deterministic_index_and_retrieval() {
         let err = codec::encode_chunk_index(&bad).unwrap_err();
         assert!(err.to_string().contains(field), "{field}: {err}");
     }
-    let long_etag = "e".repeat(1025);
-    let ovf = IndexObjectRequest {
-        policy: &pol,
-        bucket: "docs",
-        object_key: "ovf",
-        etag: Some(&long_etag),
-        content_type: Some("text/plain"),
-        payload: b"alpha",
-        exact_source_chunks: None,
-        prev_record: None,
-        now_ms: 9,
-    };
-    let ovf_err = ix.index_object(ovf).unwrap_err();
-    assert!(ovf_err.to_string().contains("source_etag") && get(&pk("ovf"), 0).is_none());
+    // A chunk keeps its interior spaces, so this row exceeds the item limit and is invalid:
+    // the record error still wins, and neither failure writes anything.
+    let (long_etag, alpha) = ("e".repeat(1025), [b"alpha".to_vec()]);
+    let huge = [format!("a{}b", " ".repeat(410_000)).into_bytes()];
+    for (etag, chunks, want) in [
+        (long_etag.as_str(), &alpha, "source_etag"),
+        ("e", &huge, "item"),
+        (long_etag.as_str(), &huge, "source_etag"),
+    ] {
+        let ovf = IndexObjectRequest {
+            policy: &pol,
+            bucket: "docs",
+            object_key: "ovf",
+            etag: Some(etag),
+            content_type: Some("text/plain"),
+            payload: b"",
+            exact_source_chunks: Some(chunks),
+            prev_record: None,
+            now_ms: 9,
+        };
+        let err = ix.index_object(ovf).unwrap_err().to_string();
+        assert!(err.contains(want), "{want}: {err}");
+        let record = w.get_index_record_for_generation("p1", 0, "docs", "ovf");
+        assert!(record.unwrap().is_none() && get(&pk("ovf"), 0).is_none());
+        assert!(!w.has_pending_publications(TableId(7)).unwrap());
+    }
+    // 256 chunk keys spill the stored record. Recover a worker publication that staged it
+    // but never committed metadata, then redeliver the same event.
+    assert!(del(&pol, "big-del", "r256").succeeded);
+    let ev = serde_json::json!({"event_id":"big","kind":"put","bucket":"docs","object_key":"r256","etag":"e","content_type":"text/plain","timestamp_ms":2,"source_chunks":cr});
+    let ev: AutoRagObjectEvent = serde_json::from_value(ev).unwrap();
+    let stored = || w.get_index_record_for_generation("p1", 0, "docs", "r256");
+    let staged =
+        lw.stage_backfill_chunk_for_generation(&pol, vec![ev.clone()], TableId(7), 0, false);
+    drop(staged.unwrap());
+    assert!(stored().unwrap().is_none() && lw.recover_publications(16).unwrap() == 1);
+    let mut rec = stored().unwrap().unwrap();
+    rec.updated_at_ms = base_rec.updated_at_ms;
+    assert_eq!(rec, base_rec);
+    let again = lw.process_event_for_policy(&pol, &ev).unwrap().unwrap();
+    assert!(again.succeeded && again.skipped_unchanged_chunks == 256);
 }
 
 #[test]
