@@ -2305,8 +2305,15 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
     }
 }
 
-#[tokio::test]
-async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
+// The engine waits synchronously for storage approval, so no runtime may drive this thread.
+#[test]
+fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _handle = runtime.enter();
+    futures_executor::block_on(rebuild_drill());
+}
+
+async fn rebuild_drill() {
     use crate::support::row_values;
     use contracts::{
         slab::{ContentId, SlabPort},

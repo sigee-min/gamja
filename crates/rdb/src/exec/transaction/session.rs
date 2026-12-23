@@ -55,15 +55,6 @@ impl<'a> StatementSession<'a> {
         })
     }
 
-    pub(super) fn clone_owned(&self) -> StatementSession<'static> {
-        StatementSession {
-            context: Cow::Owned(self.context.as_ref().clone()),
-            param_oids: Cow::Owned(self.param_oids.as_ref().to_vec()),
-            timeout_ms: self.timeout_ms,
-            deadline: self.deadline,
-        }
-    }
-
     #[inline]
     pub(crate) fn param_oids(&self) -> &[u32] {
         self.param_oids.as_ref()

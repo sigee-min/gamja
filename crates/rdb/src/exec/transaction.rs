@@ -317,23 +317,21 @@ impl RdbEngine {
     }
 
     pub(super) async fn commit_write(&self, tx_id: RdbTxId) -> RdbResult<()> {
-        let engine = self.clone();
-        let commit = run_write(move || {
-            let _live = engine.database_lifecycle.read();
-            let (identity, name) = engine.tx_manager.with_tx_mut(tx_id, |tx| {
+        let commit = {
+            let _live = self.database_lifecycle.read();
+            let (identity, name) = self.tx_manager.with_tx_mut(tx_id, |tx| {
                 Ok((tx.database_identity.clone(), tx.database.clone()))
             })?;
             if let Some((cluster, id)) = identity {
-                let live = engine.catalog.get_database(&cluster, &name);
+                let live = self.catalog.get_database(&cluster, &name);
                 if !matches!(&live, Ok(Some(db)) if db.db_id == id) {
-                    engine.tx_manager.rollback(tx_id)?;
+                    self.tx_manager.rollback(tx_id)?;
                     live?;
                     return Err(model::Error::conflict("transaction database changed").into());
                 }
             }
-            engine.commit_durable(tx_id)
-        })
-        .await?;
+            self.commit_durable(tx_id)?
+        };
         commit.dispatch(self.outbox.as_deref()).await;
         Ok(())
     }
@@ -344,36 +342,21 @@ impl RdbEngine {
         stmt: Statement,
         params: &[RdbValue],
     ) -> RdbResult<RdbQueryResult> {
-        let engine = self.clone();
-        let session = session.clone_owned();
-        let params = params.to_vec();
-        let (result, commit) = run_write(move || {
+        let (result, commit) = {
             session.check_timeout()?;
             // Cover the full statement, including template creation while the
             // schema mutex is temporarily released to reserve a branch.
-            let _live = engine.database_lifecycle.read();
+            let _live = self.database_lifecycle.read();
             match stmt {
-                Statement::Insert(ins) => engine.exec_insert(&session, ins, &params),
-                Statement::Update(upd) => engine.exec_update(&session, upd, &params),
-                Statement::Delete(del) => engine.exec_delete(&session, del, &params),
-                ddl => engine.exec_ddl(&session, ddl).map(|result| (result, None)),
-            }
-        })
-        .await?;
+                Statement::Insert(ins) => self.exec_insert(session, ins, params),
+                Statement::Update(upd) => self.exec_update(session, upd, params),
+                Statement::Delete(del) => self.exec_delete(session, del, params),
+                ddl => self.exec_ddl(session, ddl).map(|result| (result, None)),
+            }?
+        };
         if let Some(commit) = commit {
             commit.dispatch(self.outbox.as_deref()).await;
         }
         Ok(result)
     }
-}
-
-// Catalog bootstrap, TOAST preparation and publication wait synchronously for shard approval.
-pub(super) async fn run_write<T: Send + 'static>(
-    write: impl FnOnce() -> RdbResult<T> + Send + 'static,
-) -> RdbResult<T> {
-    tokio::task::spawn_blocking(write).await.map_err(|_| {
-        RdbError::from_model_error(model::Error::OutcomeUnknown(
-            "RDB write worker failed".into(),
-        ))
-    })?
 }

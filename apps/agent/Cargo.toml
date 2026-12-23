@@ -15,6 +15,7 @@ arc-swap.workspace = true
 contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control", "sqs", "rdb"] }
 erasure = { path = "../../crates/erasure" }
 filesystem = { path = "../../crates/filesystem" }
+futures-executor.workspace = true
 gateway-kit = { path = "../../crates/gateway-kit", features = ["function-events"] }
 kvstore = { path = "../../crates/kvstore" }
 model = { path = "../../crates/model" }

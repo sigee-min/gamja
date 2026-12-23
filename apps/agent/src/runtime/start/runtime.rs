@@ -304,13 +304,10 @@ pub(super) fn spawn_background_workers(
     // Supervised RDB maintenance worker: reaps idle-in-transaction sessions (releasing row locks
     // and TOAST extents) and drains committed undelivered SQS outbox records on startup + periodically.
     let rdb_ref = Arc::clone(&data.rdb_engine);
-    let rdb_rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| model::Error::backend_message(format!("rdb maint runtime: {e}")))?;
+    // The drain waits synchronously for storage approval, so this thread must hold no Tokio runtime.
     workers.spawn_periodic("gamja-rdb-maint", Duration::from_secs(2), move || {
         let _ = rdb_ref.reap_idle_transactions();
-        let _ = rdb_rt.block_on(rdb_ref.drain_pending_outbox());
+        let _ = futures_executor::block_on(rdb_ref.drain_pending_outbox());
         Ok(())
     })?;
 

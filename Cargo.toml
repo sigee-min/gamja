@@ -72,6 +72,7 @@ ed25519-dalek = { version = "3", default-features = false }
 fastcdc = "5.0.0"
 # Safe-Rust `miniz_oxide` DEFLATE backend: function bundles are untrusted tenant input.
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+futures-executor = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = "0.3"
 getrandom = "0.4"
 hmac = "0.13"
