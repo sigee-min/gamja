@@ -1832,6 +1832,19 @@ fn graph_ordering_errors_and_bounded_cycle_reporting() {
         err,
         Err(E::Cycle(vec![q("n09998"), q("n09999"), q("n09998")]))
     );
+    // Levels stay exact when the node indices on both ends of an edge pass `u16::MAX`.
+    let wide = |i: usize| format!("w{i:05}");
+    let nodes = (0..65_538).map(|i| match i {
+        65_536 => qn(&wide(i), &[&wide(0)]),
+        65_537 => qn(&wide(i), &[&wide(65_536)]),
+        _ => qn(&wide(i), &[]),
+    });
+    let graph = ResourceGraph::with_spec_digest(nodes.collect(), explicit).unwrap();
+    assert_eq!(graph.levels()[0].len(), 65_536);
+    assert_eq!(
+        &graph.levels()[1..],
+        &[vec![q(&wide(65_536))], vec![q(&wide(65_537))]]
+    );
 }
 
 #[tokio::test]
