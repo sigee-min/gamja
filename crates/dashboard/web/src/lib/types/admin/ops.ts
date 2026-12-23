@@ -85,7 +85,7 @@ export type ConsoleAdminOp =
       peers?: unknown[];
     }
   | { action: 'gc_trigger'; target_node_id: string; mark_timeout_ms?: number; dry_run?: boolean }
-  | { action: 'seal_segment'; target_node_id: string; segment?: string | null; dry_run?: boolean }
+  | { action: 'seal_segment'; target_node_id: string; dry_run?: boolean }
   | { action: 'device_op'; target_node_id: string; request: Record<string, unknown> }
   | {
       action: 'table_split_partition';
@@ -133,7 +133,7 @@ export interface AdminOpImpacts {
   };
   repl_reconcile: Record<never, never>;
   gc_trigger: { mark_timeout_ms: ExactU64; dry_run: boolean };
-  seal_segment: { segment: string | null; dry_run: boolean };
+  seal_segment: { dry_run: boolean };
   device_op: DeviceOpImpact;
   table_split_partition: { split_key_hex: string | null; expected_epoch: ExactU64 | null };
   table_compact_vectors: { all_partitions: boolean };

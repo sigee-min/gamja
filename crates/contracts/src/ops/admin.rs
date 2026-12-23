@@ -87,10 +87,9 @@ pub enum ConsoleAdminOp {
         #[serde(default)]
         dry_run: bool,
     },
+    /// Seals the slab that is active on the node at execution time, then compacts.
     SealSegment {
         target_node_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        segment: Option<String>,
         #[serde(default)]
         dry_run: bool,
     },
@@ -343,12 +342,8 @@ impl ConsoleAdminOp {
             },
             Self::SealSegment {
                 target_node_id: _,
-                segment,
                 dry_run,
-            } => AdminOpImpact::SealSegment {
-                segment: segment.clone(),
-                dry_run: *dry_run,
-            },
+            } => AdminOpImpact::SealSegment { dry_run: *dry_run },
             Self::DeviceOp {
                 target_node_id: _,
                 request,
@@ -438,7 +433,6 @@ pub enum AdminOpImpact {
         dry_run: bool,
     },
     SealSegment {
-        segment: Option<String>,
         dry_run: bool,
     },
     DeviceOp(DeviceOpImpact),

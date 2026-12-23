@@ -1174,3 +1174,65 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
     );
     node2.shutdown()
 }
+
+#[test]
+fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Result<()> {
+    use contracts::{agent::SealSegmentRequest, slab::SlabPort};
+    let pair = super::replicated_pair::K4ReplicatedAgentPair::start("guarded-seal", 84)?;
+    let cluster = pair.primary().replication_cluster().unwrap();
+    let fabric = pair.primary().slab_fabric();
+    let admin = test_pki().admin(pair.primary().rpc_addr())?;
+    let seal = |dry_run| admin.seal_segment(SealSegmentRequest { dry_run });
+    let block = |seed, i| model::ChunkId::from_bytes(&[seed, i]).0;
+    let noise = |seed: u8, n: u8| -> Vec<u8> { (0..n).flat_map(|i| block(seed, i)).collect() };
+    let slabs = || (fabric.active_slab_id(), fabric.directory().slab_count());
+    let stats = || cluster.auto_seal_stats();
+    assert_eq!(seal(false)?.detail, "no unsealed active slab bytes queued");
+    let kept = fabric.put(&noise(1, 255))?;
+    let before = (slabs(), stats());
+    let dry = seal(true)?.detail;
+    assert!(dry.starts_with(&format!("dry_run ok; indexed_slabs={} ", before.0.1)));
+    assert_eq!((slabs(), stats()), before);
+    // The policy keeps one copy on each of the two nodes.
+    let report = seal(false)?;
+    let stripes = fabric.directory().slab_stripes(kept.slab_id);
+    let copies = stripes.iter().map(|s| {
+        assert_eq!(s.header.profile, replication::ErasureProfile::RS_1_1);
+        2 * u64::from(s.header.shard_bytes)
+    });
+    assert_eq!(report.bytes_sealed, copies.sum::<u64>());
+    assert_ne!(fabric.active_slab_id(), kept.slab_id);
+    // Compaction removes this slab at once: it still counts as sealed.
+    let (dead, live) = (fabric.put(&noise(2, 255))?, fabric.put(&noise(3, 64))?);
+    fabric.release(&dead)?;
+    assert_eq!(seal(false)?.segments_sealed, 1);
+    assert!(fabric.directory().slab_stripes(dead.slab_id).is_empty());
+    // Beside automatic sealing each written slab is sealed exactly once.
+    for seed in 4..10 {
+        let ptr = fabric.put(&noise(seed, 255))?;
+        let total = stats().sealed_segments_total + 1;
+        let sealed = thread::scope(|s| {
+            let auto = s.spawn(|| cluster.try_auto_seal_tick().unwrap());
+            let guarded = seal(false).unwrap().segments_sealed;
+            guarded + auto.join().unwrap().map_or(0, |r| r.segments_sealed)
+        });
+        assert_eq!((sealed, stats().sealed_segments_total), (1, total));
+        fabric.release(&ptr)?;
+    }
+    for (ptr, want) in [(kept, noise(1, 255)), (live, noise(3, 64))] {
+        assert_eq!(fabric.get_extent_bypass_cache(&ptr)?.as_ref(), want);
+    }
+    let follower = test_pki().admin(pair.follower().rpc_addr())?;
+    let refused = follower.seal_segment(SealSegmentRequest { dry_run: false });
+    assert!(matches!(refused, Err(Error::Conflict(_))));
+    let dead = fabric.put(&noise(12, 255))?;
+    fabric.put(&noise(13, 64))?;
+    fabric.release(&dead)?;
+    // Compaction fails after the seal: the caller gets the error and the seal still counts.
+    let counts = || (stats().sealed_segments_total, stats().errors_total);
+    let (sealed, errors) = counts();
+    fabric.block_placement();
+    assert!(matches!(seal(false), Err(Error::Corruption(_))));
+    assert_eq!(counts(), (sealed + 1, errors + 1));
+    pair.shutdown()
+}

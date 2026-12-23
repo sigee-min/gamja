@@ -1593,21 +1593,19 @@
       "expected_confirmation": "node-2",
       "expires_at": 1794582060,
       "impact": {
-        "dry_run": false,
-        "segment": null
+        "dry_run": false
       },
       "target": "node-2",
       "ttl_seconds": 60
     },
     {
       "action": "seal_segment",
-      "confirmation_digest": "12501034eb9b413b0f0930904fdc58da5c27dc514e78950dc00bb8ea0b51e5ef",
+      "confirmation_digest": "7beb072cb7ab4affc7ecc5b27b32186d7605fa7ba8c85a90eb4deae1c9ae7344",
       "confirmation_token": "tok.v1.signed",
       "expected_confirmation": "node-2",
       "expires_at": 1794582060,
       "impact": {
-        "dry_run": true,
-        "segment": "03030303030303030303030303030303"
+        "dry_run": true
       },
       "target": "node-2",
       "ttl_seconds": 60

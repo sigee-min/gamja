@@ -29,7 +29,7 @@ macro_rules! for_each_agent_op {
                 95, set_node_state, P0, Control, validated contracts::agent::NodeStateRequest => contracts::agent::NodeState;
                 96, planned_step_down, P0, Control, validated contracts::agent::StepDownRequest => contracts::agent::StepDownReply;
                 97, promote_term, P0, Control, validated contracts::agent::PromoteTermRequest => contracts::agent::PromoteTermReply;
-                98, seal_segment, P2, Background, validated contracts::agent::SealSegmentRequest => contracts::agent::SealSegmentReport;
+                98, seal_segment, P2, Background, raw contracts::agent::SealSegmentRequest => contracts::agent::SealSegmentReport;
                 99, analyze_capacity, P2, Background, empty => contracts::agent::CapacityAnalysisDto;
                 100, device_op, P0, Background, raw contracts::agent::DeviceOpRequest => contracts::agent::DeviceOpOutcome;
             }

@@ -2,8 +2,7 @@
 
 use super::NodeState;
 use crate::replication::{
-    AuthorityTerm, ErasureScheme, MAX_REPLICAS_PER_GROUP, ReplicaGroupId, ReplicaId, SegmentId,
-    valid_domain_id,
+    AuthorityTerm, MAX_REPLICAS_PER_GROUP, ReplicaGroupId, ReplicaId, valid_domain_id,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -200,28 +199,16 @@ pub struct PromoteTermReply {
     pub durable_order: u64,
 }
 
-/// Request to seal immutable segment(s) into Tier 2 erasure-coded stripes.
+/// Request to seal the slab that is active when the agent runs it, then compact.
+///
+/// The caller selects neither the slab nor its erasure scheme; the scheme follows from the
+/// configured placement policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SealSegmentRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub segment: Option<SegmentId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scheme: Option<ErasureScheme>,
+    /// Report the current counts without sealing or compacting.
     #[serde(default)]
     pub dry_run: bool,
-}
-
-impl SealSegmentRequest {
-    pub fn validate(&self) -> Result<()> {
-        if let Some(segment) = self.segment {
-            segment.validate()?;
-        }
-        if let Some(scheme) = self.scheme {
-            scheme.validate()?;
-        }
-        Ok(())
-    }
 }
 
 /// Outcome of a `seal_segment` RPC.

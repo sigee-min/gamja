@@ -11,7 +11,7 @@ use contracts::{
         PromoteTermRequest, SealSegmentRequest, StepDownRequest,
     },
     controller::{AdminOpKind, JoinTokenSpec, PeerRole},
-    replication::{AuthorityTerm, ReplicaGroupId, SegmentId},
+    replication::{AuthorityTerm, ReplicaGroupId},
 };
 use model::{Error, Result};
 use sha2::{Digest, Sha256};
@@ -89,9 +89,11 @@ pub fn admin_op_to_controller(op: &ConsoleAdminOp) -> Result<AdminOpKind> {
         } => gc_trigger_op(target_node_id, *mark_timeout_ms, *dry_run),
         ConsoleAdminOp::SealSegment {
             target_node_id,
-            segment,
             dry_run,
-        } => seal_segment_op(target_node_id, segment.as_deref(), *dry_run)?,
+        } => AdminOpKind::SealSegment {
+            target_node_id: target_node_id.clone(),
+            request: SealSegmentRequest { dry_run: *dry_run },
+        },
         ConsoleAdminOp::DeviceOp {
             target_node_id,
             request,
@@ -224,27 +226,4 @@ fn gc_trigger_op(target_node_id: &str, mark_timeout_ms: u64, dry_run: bool) -> A
             dry_run,
         },
     }
-}
-
-fn seal_segment_op(
-    target_node_id: &str,
-    segment: Option<&str>,
-    dry_run: bool,
-) -> Result<AdminOpKind> {
-    let segment = segment
-        .map(|s| {
-            Ok::<_, Error>(SegmentId(decode_hex::<16>(
-                s,
-                "segment must be 32 lowercase hex digits",
-            )?))
-        })
-        .transpose()?;
-    Ok(AdminOpKind::SealSegment {
-        target_node_id: target_node_id.to_owned(),
-        request: SealSegmentRequest {
-            segment,
-            scheme: None,
-            dry_run,
-        },
-    })
 }

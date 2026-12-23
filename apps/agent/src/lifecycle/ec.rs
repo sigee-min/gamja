@@ -17,7 +17,6 @@ impl ReplicationCluster {
     }
 
     pub fn seal_segment(&self, req: SealSegmentRequest) -> Result<SealSegmentReport> {
-        req.validate()?;
         self.require_active_primary()?;
         let _maint = (!req.dry_run).then(|| self.enter_maintenance(MaintenanceKind::AutoSealer));
         let _guard = self.locks.auto_seal_lock.lock();

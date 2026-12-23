@@ -178,11 +178,10 @@ impl AgentAdmin for MockAdmin {
         })
     }
     fn seal_segment(&self, r: SealSegmentRequest) -> Result<SealSegmentReport> {
-        r.validate()?;
         Ok(SealSegmentReport {
             segments_sealed: 1,
             bytes_sealed: 64 * 1024,
-            detail: "ok".into(),
+            detail: serde_json::to_string(&r).unwrap(),
         })
     }
     fn analyze_capacity(&self) -> Result<CapacityAnalysisDto> {
@@ -1019,4 +1018,18 @@ fn call_for_node_pins_session_and_fails_closed() -> Result<()> {
     }
     s1.shutdown()?;
     s2.shutdown()
+}
+
+#[test]
+fn seal_rpc_carries_only_dry_run_and_never_ignores_a_selector() -> Result<()> {
+    let fx = LoopbackServerFixture::start()?;
+    let cli = AgentClient::with_config(ClientConfig::new(fx.server.address(), BEARER))?;
+    for dry_run in [true, false] {
+        let got = cli.seal_segment(SealSegmentRequest { dry_run })?.detail;
+        assert_eq!(got, format!(r#"{{"dry_run":{dry_run}}}"#));
+    }
+    for old in [r#"{"segment":null}"#, r#"{"scheme":null}"#] {
+        assert!(serde_json::from_str::<SealSegmentRequest>(old).is_err());
+    }
+    fx.server.shutdown()
 }
