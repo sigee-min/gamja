@@ -193,11 +193,12 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
     await user.click(restoreBtn);
     await waitFor(() =>
       expect(api.restoreShieldWorm).toHaveBeenCalledWith(
-        expect.objectContaining({ lock_id: 'worm-lock-42', target_generation: 42 }),
+        { lock_id: 'worm-lock-42', target_scope: 'bucket:finance', target_generation: 42 },
         'csrf-admin',
         { signal: expect.any(AbortSignal) },
       ),
     );
+    expect(vi.mocked(api.restoreShieldWorm).mock.lastCall?.[0]).not.toHaveProperty('reason');
 
     // Guarded Quarantine Release requires typing exact principal_id
     await user.click(screen.getByRole('button', { name: 'Release' }));
