@@ -44,7 +44,6 @@ pub const DEFAULT_MAX_COPY_OUT_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct RdbConfig {
     pub region: String,
-    pub default_cluster: String,
     pub max_active_txs: usize,
     pub idle_in_transaction_timeout_ms: u64,
     pub bootstrap_scram_verifier: Option<String>,
@@ -56,7 +55,6 @@ impl Default for RdbConfig {
     fn default() -> Self {
         Self {
             region: "us-east-1".into(),
-            default_cluster: "default".into(),
             max_active_txs: MAX_ACTIVE_TXS,
             idle_in_transaction_timeout_ms: DEFAULT_IDLE_IN_TX_TIMEOUT_MS,
             bootstrap_scram_verifier: None,

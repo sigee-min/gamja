@@ -91,7 +91,7 @@ pub struct RdbExtensionDeps {
     pub sqs: Arc<dyn SqsPort>,
 }
 
-/// Resolve the RDB engine configuration. Blank region or cluster keeps the default, the password
+/// Resolve the RDB engine configuration. A blank region keeps the default, the password
 /// keeps its exact bytes, and a supplied timeout must be unsigned milliseconds (`0` disables).
 pub fn rdb_config(
     lookup: impl Fn(&'static str) -> std::result::Result<String, VarError>,
@@ -101,9 +101,6 @@ pub fn rdb_config(
     let mut config = RdbConfig::default();
     if let Some(region) = text(model::env::RDB_REGION)? {
         config.region = region;
-    }
-    if let Some(cluster) = text(model::env::RDB_CLUSTER)? {
-        config.default_cluster = cluster;
     }
     let name = model::env::RDB_BOOTSTRAP_PASSWORD;
     if let Some(password) = value(name)?.filter(|v| !v.is_empty()) {

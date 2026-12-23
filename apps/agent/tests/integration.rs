@@ -392,21 +392,15 @@ fn extension_override_contract() -> Result<()> {
             supplied.and_then(|v| v.into_string().map_err(VarError::NotUnicode))
         }
     };
-    let keys = [
-        RDB_REGION,
-        RDB_CLUSTER,
-        SQS_REGION,
-        SQS_ENDPOINT_BASE,
-        TIMEOUT,
-    ];
+    let keys = [RDB_REGION, SQS_REGION, SQS_ENDPOINT_BASE, TIMEOUT];
     let (east, base) = ("us-east-1", "https://sqs.us-east-1.gamja.local");
-    let unset = [east, "default", east, base];
+    let unset = [east, east, base];
     // Supplied values in `keys` order, then the resolved text settings and idle timeout.
-    let rows: [(&[&str], [&str; 4], u64); 4] = [
-        (&[], unset, 300_000),                                      // absent
-        (&[" ", "", "\t", ""], unset, 300_000),                     // blank optional text
-        (&["r", "c", "s", "b", " 15\n"], ["r", "c", "s", "b"], 15), // overrides, padded
-        (&["", "", "", "", "0"], unset, 0),                         // zero disables
+    let rows: [(&[&str], [&str; 3], u64); 4] = [
+        (&[], unset, 300_000),                            // absent
+        (&[" ", "\t", ""], unset, 300_000),               // blank optional text
+        (&["r", "s", "b", " 15\n"], ["r", "s", "b"], 15), // overrides, padded
+        (&["", "", "", "0"], unset, 0),                   // zero disables
     ];
     for (supplied, text, timeout) in rows {
         let pairs: Vec<_> = keys
@@ -414,12 +408,7 @@ fn extension_override_contract() -> Result<()> {
             .zip(supplied.iter().map(|v| v.as_bytes()))
             .collect();
         let (rdb, sqs) = (rdb_config(from(pairs.clone()))?, sqs_config(from(pairs))?);
-        let got = [
-            &*rdb.region,
-            &*rdb.default_cluster,
-            &*sqs.region,
-            &*sqs.endpoint_base,
-        ];
+        let got = [&*rdb.region, &*sqs.region, &*sqs.endpoint_base];
         assert_eq!((got, rdb.idle_in_transaction_timeout_ms), (text, timeout));
     }
     let rdb = rdb_config(from(vec![(RDB_BOOTSTRAP_PASSWORD, b" pw ")]))?; // exact bytes
