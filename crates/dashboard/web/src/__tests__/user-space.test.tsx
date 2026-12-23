@@ -313,6 +313,20 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
       expect(commands()).toEqual(expected);
       expect(screen.getByText(t(reason, undefined, locale))).toBeInTheDocument();
     });
+
+    it.each<[Partial<RegistryQueryResponse>, string[]]>([
+      [{ can_connect: true }, [LOGIN]],
+      [{ can_connect: false }, []],
+      [{}, []],
+      [{ endpoint: null, can_connect: true }, []],
+    ])('show the login in the list: %j', async (answer, expected) => {
+      vi.mocked(api.getRegistry).mockResolvedValue({ ...ANSWER, items: ['ml/inference'], ...answer });
+      render(registry(null, locale));
+      await screen.findByText('ml/inference');
+      expect(commands()).toEqual(expected);
+      const hint = screen.queryAllByText(t('userView.docker_open_repository', undefined, locale));
+      expect(hint).toHaveLength(1 - expected.length);
+    });
   });
 
   describe('ManifestDetailView', () => {

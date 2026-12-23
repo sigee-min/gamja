@@ -423,6 +423,7 @@ export const storage = {
   'userView.registry_off_hint': ['Ask an administrator to turn on the registry.', '관리자에게 레지스트리를 켜 달라고 요청하세요.'],
   'userView.docker_title': ['Use with Docker', 'Docker로 사용하기'],
   'userView.docker_login': ['Sign in with Docker', 'Docker로 로그인'],
+  'userView.docker_open_repository': ['Open a repository to see whether you can use it with Docker.', '저장소를 열면 Docker로 사용할 수 있는지 확인할 수 있습니다.'],
   'userView.docker_pull': ['Pull an image', '이미지 받기'],
   'userView.docker_push': ['Push an image', '이미지 올리기'],
   'userView.docker_no_address': ['The server gave no registry address, so there are no Docker commands.', '서버가 레지스트리 주소를 알려 주지 않아 Docker 명령어가 없습니다.'],

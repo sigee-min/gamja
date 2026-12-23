@@ -115,6 +115,8 @@ export interface RegistryQueryResponse {
   configured: boolean;
   can_catalog?: boolean;
   can_create?: boolean;
+  /** In the repository list only: pull or push is allowed for all repositories. */
+  can_connect?: boolean;
   can_pull?: boolean;
   can_push?: boolean;
   can_delete?: boolean;
