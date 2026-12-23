@@ -120,6 +120,26 @@ impl AsRef<[Access<Resource>]> for Footprint {
     }
 }
 
+/// Bring a Store written before the reference-free marker up to it. This is the only place
+/// that decides whether its journal may be written and reused: a failure leaves every row
+/// readable, keeps the journal read-only and is retried by the next open.
+fn recover_reuse(store: &Store, journal: &ApprovalJournal) {
+    let recovered = crate::block::recovery::materialize_journal_references(store)
+        .and_then(|rows| journal.publish_reference_free().map(|()| rows));
+    match recovered {
+        Ok(rows) => model::log::info(
+            "gamja-pool",
+            "approval journal recovery finished",
+            &[model::log::Field::u64("rows", rows)],
+        ),
+        Err(error) => model::log::error(
+            "gamja-pool",
+            "approval journal is read-only: recovery did not finish",
+            &[model::log::Field::display("error", &error)],
+        ),
+    }
+}
+
 /// One projection and checkpoint owner for the protocols sharing this Store.
 pub struct Shared<D, const SLOTS: usize> {
     pub(crate) projection: slot_window::ProjectionWindow,
@@ -151,6 +171,11 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 "approval lanes belong to another Pool".into(),
             ));
         }
+        if !journal.reference_free() {
+            recover_reuse(&pool.store, &journal);
+        }
+        // A failed later commit only delays reuse; `hold` reports it.
+        let _ = journal.release_payload();
         Ok(Self {
             projection,
             _pin_cache: pin_cache,
@@ -181,9 +206,26 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         )
     }
 
+    pub fn checkpoint(&self, pool: &Pool, mut maximum: usize) -> Result<Checkpoint> {
+        loop {
+            match self.checkpoint_batch(pool, maximum) {
+                // Appended pages are bounded at commit, so a mixed batch can only be split
+                // after the fact. One record always fits.
+                Err(error @ Error::ResourceExhausted(_))
+                    if maximum > 1
+                        && self.executor.reference_free()
+                        && !ApprovalJournal::is_checkpoint_contention(&error) =>
+                {
+                    maximum /= 2;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Resolve Files namespaces before COW. A blocked registry lookup must
     /// never hold the Store writer while a namespace creator waits for it.
-    pub fn checkpoint(&self, pool: &Pool, maximum: usize) -> Result<Checkpoint> {
+    fn checkpoint_batch(&self, pool: &Pool, maximum: usize) -> Result<Checkpoint> {
         self.executor.checkpoint_prepared(
             maximum,
             |through| {

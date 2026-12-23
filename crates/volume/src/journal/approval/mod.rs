@@ -3,8 +3,9 @@ mod executor;
 mod replay;
 pub use executor::{BarrierGuard, BatchOutcomes, BatchPublication, Executor, Work};
 pub use replay::{
-    ApprovalJournal, BatchRecord, Checkpoint, Decision, LaneCheckpoint, LogEntry, LogRead,
-    LogReadCursor, LogReadLimit, Payload, PendingStatus, ProjectionOrigin, ReplicatedRecord,
+    ApprovalJournal, BatchRecord, Checkpoint, Decision, LaneCheckpoint, LanePayload, LogEntry,
+    LogRead, LogReadCursor, LogReadLimit, Payload, PendingStatus, ProjectionOrigin,
+    ReplicatedRecord, ReuseHold,
 };
 
 use crate::{Error, Result};

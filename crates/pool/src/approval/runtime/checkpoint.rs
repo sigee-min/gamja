@@ -90,19 +90,27 @@ impl Runtime {
         self.checkpoint_done.notify_all();
     }
 
-    pub(crate) fn notify_checkpoint_if_needed(&self) {
-        if self
-            .bound
+    /// Pending records fill half the slots of a lane, or half its payload is still protected.
+    fn checkpoint_pressure(&self) -> bool {
+        self.bound
             .shared
             .executor
             .pending_status()
-            .is_ok_and(|status| status.max_occupied() >= status.max_lane / 2)
-        {
+            .is_ok_and(|status| {
+                status.max_occupied() >= status.max_lane / 2
+                    || !status.is_empty() && status.payload.iter().any(|lane| lane.is_half_full())
+            })
+    }
+
+    pub(crate) fn notify_checkpoint_if_needed(&self) {
+        if self.checkpoint_pressure() {
             self.notify_checkpoint();
         }
     }
 
     pub fn wait_checkpoint(&self, timeout: Duration) -> bool {
+        // Payload a reader held back becomes reusable here, with no further append.
+        let _ = self.bound.shared.executor.release_payload();
         let Ok(mut wake) = self.checkpoint_signal.lock() else {
             self.fenced.store(true, Ordering::Release);
             return false;
@@ -110,12 +118,7 @@ impl Runtime {
         if std::mem::take(&mut *wake) {
             return true;
         }
-        if self
-            .bound
-            .shared
-            .executor
-            .pending_status()
-            .is_ok_and(|status| status.max_occupied() >= status.max_lane / 2)
+        if self.checkpoint_pressure()
             || self
                 .bound
                 .shared
@@ -217,6 +220,35 @@ impl Runtime {
             .lock()
             .map_err(|_| self.fence_poisoned("approval checkpoint sync mutex poisoned"))?;
         Ok(state.epoch)
+    }
+
+    /// A full payload ring empties through a checkpoint, so the dispatcher makes room
+    /// instead of refusing the writes. Checkpoint and capacity errors are returned at once.
+    /// The wait is bounded; when it ends without room (a reader stays), publication refuses.
+    pub(super) fn wait_payload_room(&self, has_room: impl Fn() -> Result<bool>) -> Result<()> {
+        const STALL: Duration = Duration::from_secs(2);
+        const LIMIT: Duration = Duration::from_secs(30);
+        let started = Instant::now();
+        let mut progressed = started;
+        let mut backoff =
+            ExponentialBackoff::new(Duration::from_micros(100), Duration::from_millis(5));
+        while !has_room()? && progressed.elapsed() < STALL && started.elapsed() < LIMIT {
+            let epoch = self.checkpoint_epoch()?;
+            // Contention means another caller is working; waiting on it may outlast a stall.
+            let advancing = match self.checkpoint(self.checkpoint_batch_limit()) {
+                Ok(count) => count > 0,
+                Err(error) if ApprovalJournal::is_checkpoint_contention(&error) => true,
+                Err(error) => return Err(error),
+            };
+            // A checkpoint stands even when its payload cannot be released; report why.
+            self.bound.shared.executor.release_payload()?;
+            let step = backoff.next_delay();
+            self.wait_checkpoint_progress(epoch, step, Instant::now() + STALL)?;
+            if advancing {
+                progressed = Instant::now();
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn wait_checkpoint_progress(

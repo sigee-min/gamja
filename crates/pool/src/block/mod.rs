@@ -8,6 +8,7 @@ mod io;
 mod lifecycle;
 mod migration;
 mod pair;
+pub(crate) mod recovery;
 mod scope;
 pub(crate) mod tier;
 
@@ -337,8 +338,10 @@ impl NativeBlockShard {
 /// Canonical per-request block transfer bound derived from a shard's [`volume::Limits`]: one
 /// sector write transaction must fit the store write budget and the transfer cap.
 pub fn max_io_bytes_for(limits: &volume::Limits) -> usize {
-    let transaction_sectors = limits.max_write_operations.saturating_sub(1).min(
-        limits.max_write_bytes.saturating_sub(SCOPE_BYTES) / (SECTOR_BYTES + SECTOR_KEY_BYTES),
+    // Half of each budget stays free for the preimage a pinned branch needs.
+    let transaction_sectors = (limits.max_write_operations.saturating_sub(3) / 2).min(
+        limits.max_write_bytes.saturating_sub(SCOPE_BYTES)
+            / (2 * (SECTOR_BYTES + SECTOR_KEY_BYTES) + 32),
     );
     (limits.max_transfer_bytes.min(MAX_BLOCK_IO_BYTES) / SECTOR_BYTES).min(transaction_sectors)
         * SECTOR_BYTES

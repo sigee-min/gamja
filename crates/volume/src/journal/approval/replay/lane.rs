@@ -139,6 +139,7 @@ impl ApprovalJournal {
 
     fn claim_lane_zero(&self) -> Result<(Lane<'_>, usize)> {
         self.healthy()?;
+        self.require_reference_free()?;
         self.active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current & 1 == 0).then_some(current | 1)
@@ -155,6 +156,7 @@ impl ApprovalJournal {
 
     pub(in crate::journal::approval) fn claim_lane(&self) -> Result<(Lane<'_>, usize)> {
         self.healthy()?;
+        self.require_reference_free()?;
         let mut candidates = (1 << self.lanes.len()) - 1;
         while candidates != 0 {
             let previous = self
@@ -182,6 +184,13 @@ impl ApprovalJournal {
 }
 
 impl Lane<'_> {
+    pub(in crate::journal::approval) fn has_payload_room(
+        &self,
+        sizes: impl Iterator<Item = usize>,
+    ) -> Result<bool> {
+        self.journal.lanes[self.index].has_payload_room(sizes)
+    }
+
     pub(in crate::journal::approval) fn operation_id_at(
         &self,
         offset: usize,

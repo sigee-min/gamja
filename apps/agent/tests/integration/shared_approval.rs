@@ -1,7 +1,11 @@
 //! Real-process `SIGKILL` crash recovery and shared-approval linearizability tests.
 #![allow(clippy::disallowed_methods)]
 
-use super::{ProcessGuard, base_cfg, test_pki};
+use super::{
+    ProcessGuard,
+    asymmetric_replication::{QuorumTcpCluster, open_shared_rt},
+    base_cfg, gid, test_pki,
+};
 use contracts::{
     ObjectService,
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
@@ -10,6 +14,7 @@ use contracts::{
         FileKind, FileSetAttributes, FilesNamespaceReadPort, FilesNamespaceWritePort,
         FilesReadIoPort, FilesWriteIoPort,
     },
+    replication::AuthorityTerm,
     routing::{OwnerEpoch, ShardId},
     table::{
         AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
@@ -17,7 +22,7 @@ use contracts::{
     },
 };
 use gamja_agent::config::{BlockConfig, NfsRootConfig};
-use model::{DatasetId, ObjectCondition};
+use model::{DatasetId, Error, ObjectCondition};
 use std::{
     collections::BTreeMap,
     fs::{self, TryLockError},
@@ -102,9 +107,11 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
         owner_epoch: OwnerEpoch(1),
         attachment: att,
     };
-    let blk_d: Vec<u8> = (0..(8 * SECTOR_BYTES))
-        .map(|i| ((i * 29 + 7) % 251) as u8)
-        .collect();
+    let pattern = |round: usize| -> Vec<u8> {
+        (0..(8 * SECTOR_BYTES))
+            .map(|i| ((i * 29 + 7 + round) % 251) as u8)
+            .collect()
+    };
     let (obj_d, file_d) = (
         b"ack-before-sigkill-obj",
         b"durable-posix-file-before-sigkill",
@@ -113,7 +120,11 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     let mut p1 = ProcessGuard::spawn(&cfg_p);
     let addr = p1.wait_ready_ephemeral(pki.ctrl_tls());
     let blk = pki.block(addr).unwrap();
-    blk.write(acc, 0, &blk_d).unwrap();
+    // Several times the payload of both journal lanes on this image.
+    for round in 0..300 {
+        blk.write(acc, 0, &pattern(round)).unwrap();
+    }
+    let blk_d = pattern(299);
     blk.flush(acc).unwrap();
     let dyn_b = pki
         .catalog(addr)
@@ -233,4 +244,67 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     fs2.remove(r2, "report.dat").unwrap();
     assert!(fs2.lookup(r2, "report.dat").is_err());
     p2.terminate_and_wait();
+}
+
+/// Each replica reuses its own journal. A read snapshot older than a checkpoint keeps the payload
+/// it may still need, so the write is refused until the reader closes.
+#[test]
+fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (term, token) = (AuthorityTerm(1), "gamja-journal-reuse-test-token-32");
+    let c = QuorumTcpCluster::start(dir.path(), gid(9), term, token, 64 << 20, true).unwrap();
+    let acc = Access {
+        volume: VOL_ID,
+        shard: ShardId(1),
+        owner_epoch: OwnerEpoch(1),
+        attachment: Attachment {
+            generation: 1,
+            writer: [7; 16],
+        },
+    };
+    let mut expected = vec![0u8; 4 * 32 * SECTOR_BYTES];
+    let size = (expected.len() + SECTOR_BYTES) as u64;
+    for rt in [&c.rt_p, &c.rt_f1, &c.rt_f2] {
+        let admin = rt.pool().offline_block_owner(ShardId(1));
+        admin.create(VOL_ID, OwnerEpoch(1), size).unwrap();
+        admin.grant(VOL_ID, OwnerEpoch(1), acc.attachment).unwrap();
+    }
+    let blk = c.rt_p.block_owner(ShardId(1));
+    let mut held = Some(c.rt_p.pool().raw_store().snapshot().unwrap());
+    for (round, piece) in (1..=70).zip((0..4).cycle()) {
+        let value = vec![round; 32 * SECTOR_BYTES];
+        let offset = piece * value.len();
+        match blk.write(acc, offset as u64, &value) {
+            Ok(()) => expected[offset..][..value.len()].copy_from_slice(&value),
+            Err(Error::ResourceExhausted(_)) if held.take().is_some() => {
+                let mut got = vec![0u8; expected.len()];
+                blk.read(acc, 0, &mut got).unwrap();
+                assert_eq!(got, expected);
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert!(held.is_none(), "payload was reused under an open reader");
+    // Followers learn that the writes above committed from the one after them.
+    let last = [0; SECTOR_BYTES];
+    blk.write(acc, expected.len() as u64, &last).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while c.rt_f1.last_order().min(c.rt_f2.last_order()) < c.rt_p.last_order() {
+        assert!(
+            Instant::now() < deadline,
+            "a follower stopped taking records"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    for rt in [&c.rt_p, &c.rt_f1, &c.rt_f2] {
+        while rt.checkpoint(rt.checkpoint_batch_limit()).unwrap() > 0 {}
+    }
+    drop(blk);
+    c.shutdown().unwrap();
+    for node in ["p.img", "f1.img", "f2.img"] {
+        let rt = open_shared_rt(&dir.path().join(node)).unwrap();
+        let mut got = vec![0u8; expected.len()];
+        rt.block_owner(ShardId(1)).read(acc, 0, &mut got).unwrap();
+        assert_eq!(got, expected, "{node}");
+    }
 }

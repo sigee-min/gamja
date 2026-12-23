@@ -433,6 +433,16 @@ impl Runtime {
             Some(PreparedPayload::TableKv { cut_guard, .. }) => *cut_guard,
             _ => None,
         };
+        let room = self.wait_payload_room(|| {
+            publication.has_room(survivors.iter().map(|(_, write)| {
+                let (descriptor, body) = write.payload.record_parts();
+                descriptor.len() + body.len()
+            }))
+        });
+        if let Err(error) = room {
+            fail_survivors(outcomes, survivors, &error);
+            return;
+        }
         let commit_result = io::with_class(batch_class, || match active_quorum {
             BatchQuorum::Primary {
                 coord,

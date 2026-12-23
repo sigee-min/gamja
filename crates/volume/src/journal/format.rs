@@ -10,7 +10,11 @@ const RECORD_MAGIC: &[u8; 8] = &model::binary::Magic::VolumeJournalRecord.as_8()
 pub(super) const HEADER: u64 = PAGE_BYTES as u64;
 pub(super) const MAX_PAYLOAD_OFFSET: u64 = i64::MAX as u64;
 pub(in crate::journal) const CHECKPOINT_KEY_BYTES: usize = 20;
-pub(in crate::journal) const CURSOR_VALUE_BYTES: usize = 32;
+/// Incarnation, sequence, tail, then the marker that no durable row refers into the lane.
+pub(in crate::journal) const CURSOR_VALUE_BYTES: usize = 40;
+/// A cursor written before the marker existed: rows may still refer into its lane.
+const UNMARKED_CURSOR_BYTES: usize = 32;
+const REFERENCE_FREE: [u8; 8] = 1u64.to_be_bytes();
 pub(in crate::journal) const BATCH_HEAD_PREFIX_BYTES: usize = 19;
 pub(in crate::journal) const BATCH_HEAD_KEY_BYTES: usize = 27;
 
@@ -205,7 +209,10 @@ impl Identity {
     pub(super) fn read_cursor(self, bytes: Option<&[u8]>) -> Result<Cursor> {
         let bytes =
             bytes.ok_or_else(|| Error::corruption("shard checkpoint binding disappeared"))?;
-        if bytes.len() != 32 || bytes[..16] != self.incarnation {
+        if !(bytes.len() == UNMARKED_CURSOR_BYTES
+            || bytes.len() == CURSOR_VALUE_BYTES && bytes[32..] == REFERENCE_FREE)
+            || bytes[..16] != self.incarnation
+        {
             return Err(Error::corruption(
                 "shard checkpoint belongs to another journal",
             ));
@@ -319,11 +326,17 @@ impl Identity {
     }
 
     pub(super) fn encode_cursor(self, cut: Cursor) -> [u8; CURSOR_VALUE_BYTES] {
-        let mut bytes = [0; 32];
+        let mut bytes = [0; CURSOR_VALUE_BYTES];
         bytes[..16].copy_from_slice(&self.incarnation);
         bytes[16..24].copy_from_slice(&cut.sequence.to_be_bytes());
         bytes[24..32].copy_from_slice(&cut.tail.to_be_bytes());
+        bytes[32..].copy_from_slice(&REFERENCE_FREE);
         bytes
+    }
+
+    /// Whether this stored cursor predates the marker.
+    pub(super) fn unmarked(bytes: &[u8]) -> bool {
+        bytes.len() == UNMARKED_CURSOR_BYTES
     }
 
     pub(super) fn put_cursor(self, tx: &mut Transaction<'_>, cut: Cursor) -> Result<()> {

@@ -227,7 +227,10 @@ impl Runtime {
             fenced: AtomicBool::new(false),
         });
         super::files::install_files_approval(&runtime)?;
-        runtime.settle_merges()?;
+        // A read-only journal cannot checkpoint; its pending merges wait for recovery.
+        if runtime.bound.shared.executor.reference_free() {
+            runtime.settle_merges()?;
+        }
         Ok(runtime)
     }
 
@@ -285,9 +288,8 @@ impl Runtime {
                 Err(error) if ApprovalJournal::needs_checkpoint(&error) && attempts < 8 => {
                     attempts += 1;
                     let limit = self.checkpoint_batch_limit();
-                    if self.checkpoint(limit)? == 0 {
-                        return Err(error);
-                    }
+                    // With nothing left to apply, a checkpoint still releases payload.
+                    self.checkpoint(limit)?;
                 }
                 Err(error) => return Err(error),
             }

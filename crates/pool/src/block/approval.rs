@@ -153,7 +153,8 @@ pub(crate) fn stage_write(
             "Block body length differs from admitted range".into(),
         ));
     }
-    let cost = range_checkpoint_cost(span.count);
+    // A branch may be pinned by the time of the checkpoint.
+    let cost = range_checkpoint_cost(span.count, true);
     if !cost.fits(owner.store.limits().write_limit()) {
         return Err(volume::journal::approval::ApprovalJournal::request_unfit(
             "Block",
@@ -299,22 +300,26 @@ impl Entry {
         } else {
             0
         };
+        let mut bytes = [0; SECTOR_BYTES];
         for index in self.span.first..self.span.end() {
             let key = scope.sector(index);
-            let sector = self.sector(index);
+            // The row takes the bytes themselves: once this commits nothing durable refers
+            // into the journal.
+            match self.sector(index) {
+                Some(reference) => {
+                    reference.read_with(|address, out| tx.read_bytes(address, out), &mut bytes)?
+                }
+                None => bytes.fill(0),
+            }
             if pinned {
-                let change = if sector.is_some() {
-                    branch::keys::HistoryChangeKind::Put
-                } else {
+                let change = if super::io::is_zero_sector(&bytes) {
                     branch::keys::HistoryChangeKind::Delete
+                } else {
+                    branch::keys::HistoryChangeKind::Put
                 };
                 crate::branch::record_main_preimage(tx, &key, write_gen, change)?;
             }
-            if let Some(reference) = sector {
-                tx.put(&key, &reference.encode())?;
-            } else {
-                tx.delete(&key)?;
-            }
+            super::io::write_sector(tx, &key, &bytes)?;
         }
         Ok(())
     }
@@ -327,14 +332,6 @@ pub(in crate::block) struct SectorReference {
 }
 
 impl SectorReference {
-    fn encode(self) -> [u8; REFERENCE_BYTES] {
-        let mut value = [0; REFERENCE_BYTES];
-        value[..4].copy_from_slice(REFERENCE);
-        value[4..4 + Address::ENCODED_BYTES].copy_from_slice(&self.address.encode());
-        value[4 + Address::ENCODED_BYTES..].copy_from_slice(&self.digest);
-        value
-    }
-
     pub fn decode(value: &[u8]) -> Result<Option<Self>> {
         if !value.starts_with(REFERENCE) || value.len() == SECTOR_BYTES {
             return Ok(None);
@@ -491,17 +488,24 @@ pub(crate) fn read(
     Ok(())
 }
 
-fn range_checkpoint_cost(sectors: usize) -> WriteCost {
-    WriteCost {
-        operations: sectors + 3,
-        bytes: sectors * (SECTOR_KEY_BYTES + REFERENCE_BYTES) + 256,
+fn range_checkpoint_cost(sectors: usize, pinned: bool) -> WriteCost {
+    if pinned {
+        // The new value and, where a branch needs it, the previous one.
+        WriteCost {
+            operations: sectors * 2 + 3,
+            bytes: sectors * (SECTOR_KEY_BYTES * 2 + SECTOR_BYTES * 2 + 32) + 256,
+        }
+    } else {
+        WriteCost {
+            operations: sectors + 3,
+            bytes: sectors * (SECTOR_KEY_BYTES + SECTOR_BYTES) + 256,
+        }
     }
 }
 
-/// Materialize the approved range using canonical payload addresses. Both
-/// lane cursors and these edits advance in the executor's same transaction.
-/// Returns `Ok((tx, false))` without mutating `tx` when the next record would
-/// exceed the transaction write budget, allowing clean batch splits.
+/// Write the approved sectors into the tree. Both lane cursors and these edits advance in the
+/// executor's same transaction. Returns `Ok((tx, false))` without mutating `tx` when the next
+/// record would exceed the transaction write budget, allowing clean batch splits.
 pub fn checkpoint<'store>(
     mut tx: Transaction<'store>,
     payload: Payload<'_>,
@@ -510,15 +514,13 @@ pub fn checkpoint<'store>(
 ) -> Result<(Transaction<'store>, bool)> {
     let entry = Entry::decode(&payload, record, decision)?;
     let pinned = crate::branch::has_any_branch_pins_cached_tx(&mut tx)?;
-    let cost = if pinned {
-        WriteCost {
-            operations: entry.span.count * 2 + 3,
-            bytes: entry.span.count * (SECTOR_KEY_BYTES * 2 + REFERENCE_BYTES * 2 + 32) + 256,
-        }
-    } else {
-        range_checkpoint_cost(entry.span.count)
-    };
-    if tx.write_cost().operations > 0 && !(tx.write_cost() + cost).fits(tx.limits().write_limit()) {
+    let cost = range_checkpoint_cost(entry.span.count, pinned);
+    // The commit bounds appended pages by the same byte budget: a sector value is one page,
+    // and the nodes above it need room too.
+    let used = tx.write_cost();
+    let mut pages = used + cost;
+    pages.bytes = pages.bytes.saturating_add(pages.bytes / 8);
+    if used.operations > 0 && !pages.fits(tx.limits().write_limit()) {
         return Ok((tx, false));
     }
     entry.checkpoint(&mut tx, pinned)?;

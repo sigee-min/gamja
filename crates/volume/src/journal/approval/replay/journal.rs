@@ -146,7 +146,11 @@ impl ApprovalJournal {
             })?;
         let (last_order, last_term) = log_end(&lanes, (checkpoint_order, checkpoint_term))?;
         let projected = checkpoint_order.max(last_replayed);
+        let unmarked = lanes.iter().any(|lane| lane.unmarked);
         Ok(Self {
+            unmarked: unmarked.into(),
+            release: Default::default(),
+            hold: Default::default(),
             lanes,
             origins: parking_lot::Mutex::new([[None; SLOTS as usize]; 2]),
             active: AtomicU8::new(0),
@@ -202,6 +206,7 @@ impl ApprovalJournal {
         retire: impl FnOnce(&Checkpoint) -> Result<()>,
     ) -> Result<Checkpoint> {
         self.healthy()?;
+        self.require_reference_free()?;
         let store = &self.lanes[0].store;
         if maximum == 0
             || maximum.saturating_add(HEADROOM.operations) > store.limits().max_write_operations
@@ -457,6 +462,8 @@ impl ApprovalJournal {
             lanes,
             total: lanes[0] + lanes[1],
             max_lane: SLOTS as usize,
+            payload: self.lane_payload(),
+            hold: self.reuse_hold(),
         })
     }
 

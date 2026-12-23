@@ -5,7 +5,9 @@ mod lane;
 mod log;
 mod merge;
 mod origin;
+mod release;
 pub use origin::ProjectionOrigin;
+pub use release::{LanePayload, ReuseHold};
 
 pub use log::{LogEntry, LogRead, LogReadCursor, LogReadLimit};
 
@@ -17,7 +19,7 @@ use merge::derive_operation_id;
 // Deliberate fail-closed panic fences for checkpoint & replication gates.
 use std::sync::{
     Mutex,
-    atomic::{AtomicU8, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
 pub(super) const HEADER: usize = 20;
@@ -68,6 +70,10 @@ pub struct ApprovalJournal {
     /// entries awaiting commit: never visible, never checkpointed, and still removable.
     projected: AtomicU64,
     visible: [AtomicU64; 2],
+    /// A lane predates the reference-free marker: no appends, checkpoints or reuse.
+    unmarked: AtomicBool,
+    release: parking_lot::Mutex<release::Armed>,
+    hold: AtomicU8,
     /// Process-unique identity of this live journal instance, binding read cursors to the
     /// in-memory lifecycle so cursors from before a reopen cannot pass generation checks.
     instance: u64,
@@ -177,6 +183,9 @@ pub struct PendingStatus {
     pub total: usize,
     /// Maximum uncheckpointed records per lane before checkpointing is required.
     pub max_lane: usize,
+    /// Protected payload bytes of each lane.
+    pub payload: [LanePayload; 2],
+    pub hold: ReuseHold,
 }
 
 impl PendingStatus {

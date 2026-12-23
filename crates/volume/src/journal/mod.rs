@@ -112,6 +112,8 @@ impl ShardBarriers {
 
 pub struct Shard {
     identity: Identity,
+    /// Opened from a cursor without the reference-free marker.
+    unmarked: bool,
     io: ShardIo,
     sync: ShardSync,
     barriers: ShardBarriers,
@@ -276,7 +278,7 @@ impl Shard {
     }
 
     fn advance(&self, mut before: Cursor, extent: Extent) -> Result<Cursor> {
-        let expected = self.io.segments.next_position(before.tail, extent.bytes)?;
+        let expected = self.io.segments.position(before.tail, extent.bytes)?;
         if extent.offset != expected {
             return Err(Error::corruption("shard payload sequence has a hole"));
         }
