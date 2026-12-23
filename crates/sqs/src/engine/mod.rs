@@ -233,11 +233,6 @@ impl SqsEngine {
 
     /// Synchronously advance the timing wheel to the current clock and execute any due timer/redrive work.
     pub fn drive_wheel_once(&self) {
-        let mut pending: VecDeque<TimerEntry> =
-            self.wheel.lock().take_due(self.clock.now_ms()).into();
-        if pending.is_empty() {
-            return;
-        }
         struct InFlightGuard<'a> {
             wheel: &'a Mutex<TimingWheel>,
             remaining: VecDeque<TimerEntry>,
@@ -253,78 +248,43 @@ impl SqsEngine {
         }
         let mut guard = InFlightGuard {
             wheel: &self.wheel,
-            remaining: std::mem::take(&mut pending),
+            remaining: self.wheel.lock().take_due(self.clock.now_ms()).into(),
         };
         let mut rearmed_any = false;
         while let Some(entry) = guard.remaining.pop_front() {
-            let queue = match self.catalog.get_queue_by_pk(&entry.queue_pk) {
-                Ok(queue) if queue.generation == entry.queue_generation => queue,
-                Ok(_) => {
-                    self.wheel.lock().finish_dispatch(&entry, true);
-                    continue;
-                }
-                Err(err) if is_retryable_timer_error(&err) => {
-                    if self
+            // `None` is a stale entry. The cell rejects a stale runtime and a fenced writer.
+            let attempt = self
+                .catalog
+                .get_queue_by_pk(&entry.queue_pk)
+                .and_then(|queue| {
+                    if queue.generation != entry.queue_generation {
+                        return Ok(None);
+                    }
+                    let rt = self.get_or_open_runtime(&queue)?;
+                    Ok(match rt.dispatch_timer_event(&queue, &entry)? {
+                        TimerDispatchOutcome::Applied(cand) => Some((queue, rt, cand)),
+                        TimerDispatchOutcome::Obsolete => None,
+                    })
+                });
+            match attempt {
+                Err(SqsError {
+                    code: SqsErrorCode::InternalError | SqsErrorCode::OverLimit,
+                    ..
+                }) => {
+                    rearmed_any |= self
                         .wheel
                         .lock()
                         .rearm_retry(entry, self.clock.now_ms())
-                        .is_some()
-                    {
-                        rearmed_any = true;
-                    }
-                    continue;
+                        .is_some();
                 }
-                Err(_) => {
-                    self.wheel.lock().finish_dispatch(&entry, true);
-                    continue;
-                }
-            };
-            let rt = match self.get_or_open_runtime(&queue) {
-                Ok(rt) if rt.generation == entry.queue_generation && !rt.is_fenced() => rt,
-                Ok(_) => {
-                    self.wheel.lock().finish_dispatch(&entry, true);
-                    continue;
-                }
-                Err(err) if is_retryable_timer_error(&err) => {
-                    if self
-                        .wheel
-                        .lock()
-                        .rearm_retry(entry, self.clock.now_ms())
-                        .is_some()
-                    {
-                        rearmed_any = true;
-                    }
-                    continue;
-                }
-                Err(_) => {
-                    self.wheel.lock().finish_dispatch(&entry, true);
-                    continue;
-                }
-            };
-            match rt.dispatch_timer_event(&queue, &entry) {
-                Ok(TimerDispatchOutcome::Applied(dlq_cand)) => {
-                    self.wheel.lock().finish_dispatch(&entry, false);
-                    if let Some(cand) = dlq_cand
+                done => {
+                    let applied = done.ok().flatten();
+                    self.wheel.lock().finish_dispatch(&entry, applied.is_none());
+                    if let Some((queue, rt, Some(cand))) = applied
                         && let Some(rp) = queue.redrive_policy.as_ref()
                     {
                         let _ = self.redrive_to_dlq(&queue, &rt, &rp.dead_letter_target_arn, *cand);
                     }
-                }
-                Ok(TimerDispatchOutcome::Obsolete) => {
-                    self.wheel.lock().finish_dispatch(&entry, true);
-                }
-                Err(err) if is_retryable_timer_error(&err) => {
-                    if self
-                        .wheel
-                        .lock()
-                        .rearm_retry(entry, self.clock.now_ms())
-                        .is_some()
-                    {
-                        rearmed_any = true;
-                    }
-                }
-                Err(_) => {
-                    self.wheel.lock().finish_dispatch(&entry, true);
                 }
             }
         }
@@ -498,13 +458,6 @@ impl SqsEngine {
         all.retain(|k, _| wanted.iter().any(|w| w == k));
         Ok(all)
     }
-}
-
-fn is_retryable_timer_error(err: &SqsError) -> bool {
-    matches!(
-        err.code,
-        SqsErrorCode::InternalError | SqsErrorCode::OverLimit
-    )
 }
 
 impl Drop for SqsEngine {

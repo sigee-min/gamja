@@ -856,3 +856,48 @@ async fn list_limits_and_continuation_gating() {
     }
     eng.shutdown().await;
 }
+
+#[tokio::test]
+async fn wheel_rearms_an_unreadable_queue_and_discards_a_deleted_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = create_store(dir.path(), "wheel.img", 64);
+    let slab = Arc::<ContentSlab>::default();
+    let table = Arc::new(TableEngine::new(store.clone(), slab.clone()));
+    let clock = model::time::ManualClock::arc(1_000_000);
+    let open = || {
+        let (s, b, t, c) = (store.clone(), slab.clone(), table.clone(), clock.clone());
+        SqsEngine::open_with_clock(s, b, t.clone(), t, Default::default(), c)
+    };
+    let (engine, peer) = (open(), open());
+    engine.shutdown().await; // Only the drives below may fire timers.
+    let mut urls = Vec::new();
+    for name in ["kept", "gone"] {
+        // Tags this large spill the catalog record, so reading it goes through the slab.
+        let req = CreateQueueReq {
+            queue_name: name.into(),
+            attributes: BTreeMap::from([("DelaySeconds".into(), "1".into())]),
+            tags: BTreeMap::from([("pad".into(), "p".repeat(8192))]),
+            ..Default::default()
+        };
+        urls.push(engine.create_queue(&req).await.unwrap().queue_url);
+        send_msg(&engine, urls.last().unwrap(), "due").await;
+    }
+    slab.before_read.fail_io_after(0, "injected catalog read");
+    clock.advance_secs(1);
+    engine.drive_wheel_once();
+    assert_eq!(engine.timer_metrics().pending_retries, 2);
+    slab.before_read.clear();
+    let queue_url = urls.pop().unwrap();
+    let gone = contracts::sqs::DeleteQueueReq { queue_url };
+    peer.delete_queue(&gone).await.unwrap();
+    clock.advance_ms(49);
+    engine.drive_wheel_once();
+    assert_eq!(engine.timer_metrics().pending_retries, 2);
+    clock.advance_ms(1);
+    engine.drive_wheel_once();
+    let m = engine.timer_metrics();
+    let settled = (m.retries_succeeded_total, m.retries_cancelled_total);
+    assert_eq!(settled, (1, 1));
+    let ready = &q_attrs(&engine, &urls[0]).await["ApproximateNumberOfMessages"];
+    assert_eq!(ready, "1");
+}
