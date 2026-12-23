@@ -36,8 +36,8 @@ use transport::{
     AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlockAdminPeer, BlockServices,
     BranchRpcExtension, BranchRpcHandler, ClientConfig, DirectPeerPool, FilesClient, FilesServices,
     LiveEventsRpcExtension, LiveEventsRpcHandler, MetricsSnapshot, MultiplexServices, ObjectClient,
-    ObjectServices, ServerConfig, SlabRpcExtension, SlabRpcHandler, TableClient, TableServices,
-    start_metrics_server, start_multiplex,
+    ObjectServices, ServerConfig, SlabAppendItem, SlabClient, SlabRpcExtension, SlabRpcHandler,
+    TableClient, TableServices, start_metrics_server, start_multiplex,
 };
 
 const BEARER: &str = "multiplex-5a-test-bearer-token-32bytes";
@@ -1074,6 +1074,14 @@ impl Latch {
         assert!(!self.1.lock().unwrap().recv().unwrap(), "latched");
         Err(Error::NotFound)
     }
+    /// Slab 1 waits at the latch, slab 0 succeeds, slab `n` is uncertain with `n` detail bytes.
+    fn slab<T>(&self, slab: SlabId, done: T) -> Result<T> {
+        match slab.0 {
+            0 => Ok(done),
+            1 => self.hold(),
+            n => Err(Error::OutcomeUnknown("u".repeat(n as usize).into())),
+        }
+    }
 }
 impl BranchRpcHandler for Latch {
     fn handle_branch(&self, _: BranchRpcReq) -> Result<BranchRpcResp> {
@@ -1095,22 +1103,22 @@ impl SlabShardIo for Latch {
     fn append_stripe(
         &self,
         _: ReplicaId,
-        _: SlabId,
+        s: SlabId,
         _: u8,
         _: &[u8],
         _: &[u8],
         _: &[u8],
     ) -> Result<u64> {
-        self.hold()
+        self.slab(s, 0)
     }
-    fn read_range(&self, _: ReplicaId, _: SlabId, _: u8, _: u64, _: usize) -> Result<Vec<u8>> {
-        self.hold()
+    fn read_range(&self, _: ReplicaId, s: SlabId, _: u8, at: u64, len: usize) -> Result<Vec<u8>> {
+        self.slab(s, vec![7; len + at as usize]) // The offset pads a success past its bound.
     }
-    fn repair_range(&self, _: ReplicaId, _: SlabId, _: u8, _: u64, _: &[u8]) -> Result<()> {
-        self.hold()
+    fn repair_range(&self, _: ReplicaId, s: SlabId, _: u8, _: u64, _: &[u8]) -> Result<()> {
+        self.slab(s, ())
     }
-    fn delete_shard(&self, _: ReplicaId, _: SlabId, _: u8) -> Result<()> {
-        self.hold()
+    fn delete_shard(&self, _: ReplicaId, s: SlabId, _: u8) -> Result<()> {
+        self.slab(s, ())
     }
 }
 impl SlabRpcHandler for Latch {
@@ -1314,4 +1322,69 @@ fn blocking_route_keeps_its_permit_until_the_job_ends() -> Result<()> {
     })?;
     assert_eq!(held(), [0; 6]);
     Ok(())
+}
+
+#[test]
+fn slab_reply_ceiling_follows_the_status() -> Result<()> {
+    use std::io::{Read, Write};
+    let latch = Arc::new(Latch(channel().0, Mutex::new(channel().1)));
+    let services = MultiplexServices::default().with_extension(&SlabRpcExtension::new(latch))?;
+    let server = start_multiplex(ServerConfig::loopback(0, BEARER), services)?;
+    let client = |addr| SlabClient::with_config(ClientConfig::new(addr, BEARER));
+    let (slabs, replica) = (client(server.address())?, ReplicaId(id16(1)));
+    let item = |slab_id| SlabAppendItem {
+        replica,
+        slab_id,
+        shard_index: 0,
+        segment_header: b"h",
+        stripe_header: b"s",
+        data: b"d",
+    };
+    // A short detail and one the server cuts to the largest it encodes.
+    for (slab, detail) in [(SlabId(28), 28), (SlabId(4096), 2048)] {
+        for got in [
+            slabs.read_range(replica, slab, 0, 0, 1).map(drop),
+            slabs.append_batch(&[item(slab)]).map(drop),
+            slabs.append_batch(&[item(slab), item(slab)]).map(drop),
+            slabs.repair_range(replica, slab, 0, 0, b"d"),
+            slabs.delete_shard(replica, slab, 0),
+        ] {
+            let error = got.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::OutcomeUnknown, "{error}");
+            assert_eq!(error.message(), Some("u".repeat(detail).as_str()));
+        }
+    }
+    let (ok, over) = (SlabId(0), Some("RPC reply exceeds limit"));
+    let error = slabs.read_range(replica, ok, 0, 1, 16).unwrap_err();
+    assert_eq!(error.message(), over);
+    assert_eq!(slabs.read_range(replica, ok, 0, 0, 16)?, [7; 16]);
+    assert_eq!(slabs.append_batch(&[item(ok), item(ok)])?, [0, 0]);
+    let cut = client(relay([server.address(); 2], 1024)?.0)?;
+    let error = cut.delete_shard(replica, SlabId(4096), 0).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::OutcomeUnknown, "{error}");
+    // Replies the server never writes. An unfinished one is answered only by a bounded reader.
+    let ln = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let framed = [&model::binary::Magic::RpcResponse.as_8()[..], &[1, 0, 0]].concat();
+    let unframed = Some("non-success HTTP status carried a successful RPC result");
+    for (status, fin, body, want) in [
+        (200u16, 0x10, vec![0; 16], None),
+        (200, 0, vec![0; 17], over),
+        (503, 0, vec![0; 2065], over),
+        (503, 0x10, framed, unframed),
+    ] {
+        let (peer, mut open) = (client(ln.local_addr()?)?, None);
+        let got = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (stream, mut frame) = (open.insert(ln.accept().unwrap().0), [0; 16]);
+                stream.read_exact(&mut frame).unwrap();
+                let reply = [&[0, 3][..], &status.to_be_bytes(), &[0], &body].concat();
+                frame[4] = 0x05 | fin;
+                frame[10..14].copy_from_slice(&(reply.len() as u32).to_be_bytes());
+                stream.write_all(&[&frame[..], &reply].concat()).unwrap();
+            });
+            peer.delete_shard(replica, SlabId(2), 0)
+        });
+        assert_eq!(got.as_ref().err().and_then(Error::message), want);
+    }
+    server.shutdown()
 }
