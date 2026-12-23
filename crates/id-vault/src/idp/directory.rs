@@ -166,13 +166,14 @@ impl DirectoryService {
             scim_roles: Vec::new(),
             revocation_gen: 0,
         };
-        self.put_user_if_absent(&user)?;
+        let mut user = user;
+        self.put_user_if_absent(&mut user)?;
         Ok(user)
     }
 
     fn put_user_transact(
         &self,
-        user: &UserRecord,
+        user: &mut UserRecord,
         prev: Option<(&UserRecord, &str)>,
         verification: Vec<TransactWriteAction>,
     ) -> Result<()> {
@@ -180,6 +181,11 @@ impl DirectoryService {
         validate_principal_tags(&user.principal_tags)?;
         self.ensure_lookup_index_ready()?;
         let tid = self.store.ids.idp_directory;
+        // The same history rule as the SCIM writer, in this write's transaction.
+        let mut history = Vec::new();
+        let previous = prev.map(|(row, _)| row);
+        let table = self.store.table.as_ref();
+        auth::scim::append_user_history(table, tid, &self.authority, previous, user, &mut history)?;
         let pk = contracts::directory::primary_key("USER", &user.tenant, &user.user_id);
         let entity_sk = contracts::directory::index_key(&user.tenant, &user.user_id);
         let gsi_email = (!user.email.is_empty())
@@ -220,6 +226,7 @@ impl DirectoryService {
             &old_pks,
             &mut actions,
         )?;
+        actions.append(&mut history);
         for action in verification {
             action.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
             actions.push(action.into());
@@ -231,7 +238,7 @@ impl DirectoryService {
         Ok(())
     }
 
-    fn put_user_if_absent(&self, user: &UserRecord) -> Result<()> {
+    fn put_user_if_absent(&self, user: &mut UserRecord) -> Result<()> {
         if user
             .user_id
             .starts_with(auth::identity::LOCAL_IDP_CLIENT_SUBJECT_PREFIX)
@@ -391,7 +398,8 @@ impl DirectoryService {
                     .checked_add(1)
                     .ok_or_else(|| Error::Corruption("user row version exhausted".into()))?,
             );
-            match self.put_user_transact(&user, Some((&prev_snapshot, &raw_prev)), verification) {
+            match self.put_user_transact(&mut user, Some((&prev_snapshot, &raw_prev)), verification)
+            {
                 Ok(()) => return Ok(user),
                 Err(Error::Conflict(_)) => continue,
                 Err(e) => return Err(e),
@@ -479,4 +487,31 @@ fn validated_user_put(
         item: req.item,
         condition: req.condition,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    #[tokio::test]
+    async fn vault_writers_keep_directory_history() -> model::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let group = volume::device::Group::create_image(dir.path().join("v.img"), 64 << 20)?;
+        let limits = volume::Limits::for_memory_budget(64 << 20)?;
+        let vol = Arc::new(volume::Store::new(group, limits)?);
+        let (blocks, held) = (vol.block_container(), Some(vol.clone()));
+        let slab = replication::slab::SlabFabric::open_embedded_container(blocks, held)?;
+        let engine = Arc::new(table::engine::TableEngine::new(vol, Arc::new(slab)));
+        let unseal = Arc::new(crate::crypto::StaticAutoUnseal::from_bytes([47; 32]));
+        let vault = crate::tests::test_vault_on_engine(Some(dir), engine, unseal, None, |_| {});
+        let users = vault.await?.svc.dir.clone();
+        let user = |id| serde_json::json!({"tenant": "root", "user_id": id, "email": "a@x.test"});
+        users.create_user(&serde_json::from_value(user("u1")).unwrap())?;
+        users.update_user_cas("root", "u1", |row| {
+            row.email = "b@x.test".into();
+            Ok(())
+        })?;
+        let next = users.create_user(&serde_json::from_value(user("u2")).unwrap())?;
+        assert_eq!(next.revocation_gen, 1, "starts above the released id");
+        Ok(())
+    }
 }

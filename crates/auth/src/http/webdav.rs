@@ -80,7 +80,8 @@ impl Authority {
             if username.as_deref() == Some("oidc") && token.starts_with("dav1_") {
                 self.dav_credential_access(&token).await?
             } else {
-                let (identity, _) = self.verify_external(&token, None).await?;
+                let (mut identity, _) = self.verify_external(&token, None).await?;
+                self.bind_directory_owner(&mut identity).await?;
                 if username
                     .as_ref()
                     .is_some_and(|name| name != "oidc" && name != &identity.subject)
@@ -148,7 +149,8 @@ impl Authority {
         let (principal, access, expires) = if let Some(ParsedAuthorization::Bearer(tok)) =
             ParsedAuthorization::from_headers(request.headers())?
         {
-            let (identity, expires) = self.verify_external(tok.expose_secret(), None).await?;
+            let (mut identity, expires) = self.verify_external(tok.expose_secret(), None).await?;
+            self.bind_directory_owner(&mut identity).await?;
             let role = self
                 .resolve_role_for_external_identity(
                     &identity,

@@ -19,6 +19,8 @@ use crate::{
     sts::{CREDENTIAL_PREFIX, Issued, key as sts_key},
     table_store::{AuthRecordMutation, RecordCondition},
 };
+#[cfg(feature = "scim-admin")]
+use crate::{identity::Identity, session::Principal, static_key::STATIC_KEY_PREFIX};
 use model::{ChunkId, Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::atomic::Ordering;
@@ -29,7 +31,7 @@ enum EpochStep<T, Out> {
 }
 
 impl Authority {
-    async fn load_epoch_mutation(&self) -> Result<(AuthRecordMutation, u64)> {
+    pub(crate) async fn load_epoch_mutation(&self) -> Result<(AuthRecordMutation, u64)> {
         let local = self.local_revocation_epoch.load(Ordering::Acquire);
         let raw = self.load(AUTH_REVOCATION_EPOCH_KEY.to_owned(), 8).await?;
         let remote = match raw.as_deref() {
@@ -309,13 +311,14 @@ impl Authority {
         let mut remaining = self.config.limits.max_credentials as usize;
         let mut cursor = None;
         let mut revoked_count = 0;
+        let mut failed = None;
         while remaining > 0 {
             let page = self
                 .records
                 .list(CREDENTIAL_PREFIX, cursor.as_deref(), 128)?;
             for key in page.keys.into_iter().take(remaining) {
                 remaining -= 1;
-                let bumped = cas_mutate(&self.records, DEFAULT_CAS_RETRIES, contention, || {
+                let done = cas_mutate(&self.records, DEFAULT_CAS_RETRIES, contention, || {
                     let Some(raw) = self.records.load(&key)? else {
                         return Ok(CasStep::Done(None));
                     };
@@ -335,7 +338,14 @@ impl Authority {
                         changes,
                         output: Some(next),
                     })
-                })?;
+                });
+                let bumped = match done {
+                    Ok(bumped) => bumped,
+                    Err(error) => {
+                        failed.get_or_insert(error);
+                        continue;
+                    }
+                };
                 if let Some(next) = bumped {
                     self.local_revocation_epoch
                         .fetch_max(next, Ordering::AcqRel);
@@ -348,96 +358,157 @@ impl Authority {
             cursor = page.next_cursor;
         }
 
-        Ok(revoked_count)
+        failed.map_or(Ok(revoked_count), Err)
     }
 
+    /// Revoke every credential proven to belong to the removed directory user `id`, in all four
+    /// classes. A row that cannot be read or written never ends the work for the others, and while
+    /// any is left the removal stays pending and can be repeated. A name or e-mail match deletes
+    /// nothing; the owner resolver refuses it at use.
     #[cfg(feature = "scim-admin")]
-    async fn revoke_scim_records<T: Serialize + DeserializeOwned>(
-        &self,
-        prefix: &str,
-        max_items: usize,
-        contention: &'static str,
-        revoke_if_matching: impl Fn(&mut T) -> bool,
-    ) -> Result<()> {
-        let mut cursor = None;
-        let mut remaining = max_items;
-        while remaining > 0 {
-            let page = self.list(prefix, cursor, 128).await?;
-            for key in page.keys.into_iter().take(remaining) {
-                remaining -= 1;
-                match self
-                    .cas_mutate_with_epoch(&key, contention, |existing: Option<T>| {
-                        let Some(mut record) = existing else {
-                            return Ok(EpochStep::Done(()));
-                        };
-                        if !revoke_if_matching(&mut record) {
-                            return Ok(EpochStep::Done(()));
-                        }
-                        Ok(EpochStep::Put(record, ()))
-                    })
-                    .await
-                {
-                    Ok(((), Some(next))) => {
-                        self.local_revocation_epoch
-                            .fetch_max(next, Ordering::AcqRel);
+    pub(crate) async fn revoke_for_removal(&self, id: &str) -> Result<()> {
+        let classes = [
+            (Kind::Credential, CREDENTIAL_PREFIX),
+            (Kind::StaticKey, STATIC_KEY_PREFIX),
+            (Kind::Session, "auth/v1/session/"),
+            (Kind::DavCredential, "auth/v1/davcredential/"),
+        ];
+        let mut left = false;
+        for (kind, prefix) in classes {
+            let mut cursor = None;
+            loop {
+                let Ok(page) = self.list(prefix, cursor, 128).await else {
+                    pending(kind, "listing");
+                    left = true;
+                    break;
+                };
+                for key in &page.keys {
+                    if self.retire_row(kind, key, id).await.is_err() {
+                        pending(kind, &opaque(key));
+                        left = true;
                     }
-                    Ok(((), None)) | Err(Error::ResourceExhausted(_)) => {}
-                    Err(err) => return Err(err),
+                }
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
                 }
             }
-            if page.next_cursor.is_none() {
-                break;
-            }
-            cursor = page.next_cursor;
         }
         self.apply_local_invalidation(LocalInvalidation::All);
+        if left {
+            return Err(Error::backend_message(
+                "removal is not complete; repeat the request",
+            ));
+        }
         Ok(())
     }
 
     #[cfg(feature = "scim-admin")]
-    pub(crate) async fn revoke_sts_for_scim_user(
-        &self,
-        user: &crate::scim::ScimUserRecord,
-    ) -> Result<()> {
-        self.revoke_scim_records::<Issued>(
-            CREDENTIAL_PREFIX,
-            self.config.limits.max_credentials as usize,
-            "sts scim revocation CAS contention",
-            |issued| {
-                if issued.revoked
-                    || issued.identity.provider == IdentityProvider::Local
-                    || !crate::scim::matches_scim_user(user, &issued.identity)
-                {
-                    return false;
-                }
-                issued.revoked = true;
-                true
-            },
-        )
-        .await
+    async fn retire_row(&self, kind: Kind, key: &str, id: &str) -> Result<()> {
+        let Some((header, raw)) = self.json::<OwnerHeader>(key.to_owned()).await? else {
+            return Ok(());
+        };
+        let identity = match (header.identity.or(header.owner_identity), header.principal) {
+            (Some(identity), _) => identity,
+            (None, Some(Principal::External { identity, .. })) => *identity,
+            (None, Some(Principal::LocalAdmin)) => return Ok(()),
+            (None, None) => return Err(Error::corruption("credential row without an owner")),
+        };
+        if !identity.proven_owned_by(id) {
+            return Ok(());
+        }
+        let bumped = match kind {
+            Kind::Credential => {
+                self.cas_mutate_with_epoch(key, "removal contention", |row: Option<Issued>| {
+                    Ok(match row {
+                        Some(mut row) if !row.revoked => {
+                            row.revoked = true;
+                            EpochStep::Put(row, ())
+                        }
+                        _ => EpochStep::Done(()),
+                    })
+                })
+                .await?
+                .1
+            }
+            Kind::StaticKey => {
+                let plan = |row: Option<StaticKeyRecord>| {
+                    Ok(match row {
+                        Some(mut row) if !row.revoked => {
+                            row.revoked = true;
+                            row.disabled = true;
+                            EpochStep::Put(row, ())
+                        }
+                        _ => EpochStep::Done(()),
+                    })
+                };
+                self.cas_mutate_with_epoch(key, "removal contention", plan)
+                    .await?
+                    .1
+            }
+            _ => {
+                self.delete_counted(kind, key, &raw).await?;
+                None
+            }
+        };
+        if let Some(next) = bumped {
+            self.local_revocation_epoch
+                .fetch_max(next, Ordering::AcqRel);
+        }
+        Ok(())
     }
 
-    #[cfg(feature = "scim-admin")]
-    pub(crate) async fn revoke_static_keys_for_scim_user(
+    /// The only way out for a credential row that cannot be decoded. The caller must have checked
+    /// that an administrator holds `iam:DeleteAccessKey`. Removes exactly the revision seen, with
+    /// the epoch step, and returns `false` for a row that is absent or readable. A store error is
+    /// returned and nothing is removed.
+    pub(crate) async fn remove_undecodable<T: DeserializeOwned>(
         &self,
-        user: &crate::scim::ScimUserRecord,
-    ) -> Result<()> {
-        self.revoke_scim_records::<StaticKeyRecord>(
-            crate::static_key::STATIC_KEY_PREFIX,
-            self.config.limits.max_static_keys as usize,
-            "static key scim revocation contention",
-            |record| {
-                if record.revoked
-                    || record.owner_identity.provider == IdentityProvider::Local
-                    || !crate::scim::matches_scim_user(user, &record.owner_identity)
-                {
-                    return false;
-                }
-                record.revoked = true;
-                record.disabled = true;
-                true
-            },
-        )
-        .await
+        kind: Kind,
+        key: &str,
+    ) -> Result<bool> {
+        let Some(raw) = self.load(key.to_owned(), records::MAX_RECORD).await? else {
+            return Ok(false);
+        };
+        if records::decode::<T>(&raw).is_ok() {
+            return Ok(false);
+        }
+        let next = self.delete_counted_with(kind, key, &raw, true).await?;
+        self.local_revocation_epoch
+            .fetch_max(next, Ordering::AcqRel);
+        self.apply_local_invalidation(LocalInvalidation::All);
+        model::log::warn(
+            "auth",
+            &format!(
+                "administrator removed an undecodable credential row: class={} ref={}",
+                kind.stripe_tag(),
+                opaque(key)
+            ),
+            &[],
+        );
+        Ok(true)
     }
+}
+
+/// The owner of a credential row alone, so a row that is otherwise unreadable can still be proven
+/// somebody else's.
+#[cfg(feature = "scim-admin")]
+#[derive(serde::Deserialize)]
+struct OwnerHeader {
+    identity: Option<Identity>,
+    owner_identity: Option<Identity>,
+    principal: Option<Principal>,
+}
+
+fn opaque(key: &str) -> String {
+    model::hex::encode(&ChunkId::from_bytes(key.as_bytes()).0[..8])
+}
+
+#[cfg(feature = "scim-admin")]
+fn pending(kind: Kind, reference: &str) {
+    let message = format!(
+        "removal pending: class={} ref={reference}",
+        kind.stripe_tag()
+    );
+    model::log::warn("auth", &message, &[]);
 }

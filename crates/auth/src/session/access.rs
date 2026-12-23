@@ -21,15 +21,9 @@ impl Authority {
         action: &str,
     ) -> Result<Option<RoleRecord>> {
         identity.validate()?;
-        if self
-            .scim_enrichment_live(identity)
-            .await?
-            .is_some_and(|s| !s.active)
-        {
-            return Err(Error::Unauthorized);
-        }
+        let mut identity = identity.clone();
+        self.bind_directory_owner(&mut identity).await?;
         let authorizer = Arc::clone(&self.authorizer);
-        let identity = identity.clone();
         let action = action.to_owned();
         self.run_state_blocking("role lookup worker failed", move || {
             authorizer
@@ -37,6 +31,21 @@ impl Authority {
                 .select_external_role(&authorizer, &identity, &action)
         })
         .await
+    }
+
+    /// Whether the owner a credential was bound to still stands once the credential is stored.
+    pub(crate) async fn owner_unchanged(
+        &self,
+        identity: &Identity,
+        before: Option<&crate::scim::ScimEnrichment>,
+    ) -> bool {
+        match (self.scim_enrichment_live(identity).await, before) {
+            (Ok(None), None) => true,
+            (Ok(Some(now)), Some(before)) => {
+                now.active && now.revocation_gen == before.revocation_gen
+            }
+            _ => false,
+        }
     }
 
     pub(crate) async fn principal_access(
@@ -95,7 +104,7 @@ impl Authority {
         self.role_access_context(role_arn, effective).await
     }
 
-    fn external_issuer_matches(&self, identity: &Identity) -> bool {
+    pub(crate) fn external_issuer_matches(&self, identity: &Identity) -> bool {
         self.with_external_auth(|ext| match identity.provider {
             IdentityProvider::Oidc => ext
                 .oidc

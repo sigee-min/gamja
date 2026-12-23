@@ -267,10 +267,7 @@ impl Authority {
             {
                 return Err(Error::Unauthorized);
             }
-            let pre = self.scim_enrichment_live(&issued.identity).await?;
-            if pre.as_ref().is_some_and(|s| !s.active) {
-                return Err(Error::Unauthorized);
-            }
+            let pre = self.stored_directory_owner(&issued.identity).await?;
             let rev_gen = pre.as_ref().map_or(0, |s| s.revocation_gen);
             // A chained session inherits its authenticated parent's generation. It may
             // not adopt a new directory generation after the parent was authenticated.

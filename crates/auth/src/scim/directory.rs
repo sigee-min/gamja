@@ -5,13 +5,21 @@ use super::{
     idp_store::TokenSlot,
     types::{ScimEnrichment, ScimUserRecord},
 };
-use crate::{Authority, identity::Identity};
+use crate::{
+    Authority,
+    identity::{DirectoryMark, Identity, IdentityProvider},
+};
 #[cfg(feature = "scim-admin")]
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use model::{Error, Result};
 use std::sync::Arc;
 
-pub(crate) fn matches_scim_user(user: &ScimUserRecord, identity: &Identity) -> bool {
+/// Local identities and local IdP clients never come from the directory: their signed kind says so.
+fn directory_resolvable(identity: &Identity) -> bool {
+    !identity.is_local_idp_client() && identity.provider != IdentityProvider::Local
+}
+
+pub(super) fn matches_scim_user(user: &ScimUserRecord, identity: &Identity) -> bool {
     !identity.is_local_idp_client()
         && (user.external_id.as_deref() == Some(identity.subject.as_str())
             || user.user_name == identity.subject
@@ -85,11 +93,6 @@ impl Authority {
         Ok(())
     }
 
-    pub(crate) async fn load_all_scim_users(&self) -> Result<Vec<ScimUserRecord>> {
-        self.with_idp_directory(|store| store.list_users(4096))
-            .await
-    }
-
     #[cfg(feature = "scim-admin")]
     pub(crate) async fn load_all_scim_groups(&self) -> Result<Vec<ScimGroupRecord>> {
         self.with_idp_directory(|store| store.list_groups(512))
@@ -100,14 +103,19 @@ impl Authority {
         &self,
         identity: &Identity,
     ) -> Result<Option<ScimEnrichment>> {
-        if identity.is_local_idp_client() {
+        if !directory_resolvable(identity) {
             return Ok(None);
         }
         if identity.tenant.is_some() {
             return self.scim_enrichment_live(identity).await;
         }
         let dir = self.scim_directory().await?;
-        Ok(dir.enrichment(identity))
+        if let Some(known) = dir.owner(identity) {
+            return Ok(known);
+        }
+        let owner = self.scim_enrichment_live(identity).await?;
+        dir.remember(identity, owner.clone());
+        Ok(owner)
     }
 
     /// Strongly consistent (`consistent_read: true`) authoritative directory status lookup
@@ -116,12 +124,63 @@ impl Authority {
         &self,
         identity: &Identity,
     ) -> Result<Option<ScimEnrichment>> {
-        if identity.is_local_idp_client() {
+        self.resolve_directory_owner(identity, false).await
+    }
+
+    /// The one place a provenance mark is set, for a fresh sign-in only. It is resolved from
+    /// directory and history, both of which must answer; a marked identity keeps its first binding
+    /// and must still satisfy it. Blocked, removed and ambiguous owners are refused.
+    pub(crate) async fn bind_directory_owner(
+        &self,
+        identity: &mut Identity,
+    ) -> Result<Option<ScimEnrichment>> {
+        if !directory_resolvable(identity) {
             return Ok(None);
         }
-        let identity_owned = identity.clone();
-        self.with_idp_directory(move |store| store.lookup_user_live(&identity_owned))
-            .await
+        let owner = self.resolve_directory_owner(identity, true).await?;
+        if owner.as_ref().is_some_and(|s| !s.active) {
+            return Err(Error::Unauthorized);
+        }
+        if identity.directory.is_none() {
+            identity.directory = Some(match &owner {
+                Some(owner) => DirectoryMark::Managed {
+                    id: owner.user_id.clone(),
+                    generation: owner.revocation_gen,
+                },
+                None => DirectoryMark::Independent,
+            });
+        }
+        Ok(owner)
+    }
+
+    /// The owner of a stored credential that another is derived, renewed or chained from. It is
+    /// judged as stored and keeps its mark or the lack of one: only a fresh sign-in sets a mark.
+    pub(crate) async fn stored_directory_owner(
+        &self,
+        identity: &Identity,
+    ) -> Result<Option<ScimEnrichment>> {
+        let owner = self.scim_enrichment_live(identity).await?;
+        if owner.as_ref().is_some_and(|s| !s.active) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(owner)
+    }
+
+    async fn resolve_directory_owner(
+        &self,
+        identity: &Identity,
+        sign_in: bool,
+    ) -> Result<Option<ScimEnrichment>> {
+        if !directory_resolvable(identity) {
+            return Ok(None);
+        }
+        let identity = identity.clone();
+        let history = super::idp_store::HistoryKey::of(self);
+        let origin = self.external_issuer_matches(&identity);
+        self.with_idp_directory(move |store| {
+            store.lookup_user_live(&history, &identity, sign_in, origin)
+        })
+        .await
     }
 
     #[cfg(feature = "scim-admin")]
@@ -234,11 +293,13 @@ impl Authority {
         validate_scim_id(id)?;
         let id_owned = id.to_owned();
         let updated_at = crate::now()?;
+        let history = super::idp_store::HistoryKey::of(self);
+        let max_users = self.with_external_auth(|ext| ext.scim.max_users);
         self.with_idp_directory(move |store| {
             let (mut record, rev) = store.get_user(&id_owned)?.ok_or(Error::NotFound)?;
             record.active = active;
             record.updated_at = updated_at;
-            store.update_user(&record, &rev)
+            store.update_user(&history, &record, &rev, max_users)
         })
         .await?;
         self.finish_scim_mutation().await?;
