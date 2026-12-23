@@ -73,7 +73,9 @@ impl ExtService for dyn RdbPort {
                         Ok(Bytes::from(encode_rdb_response(&resp)?))
                     })
                 });
-            router.register(extension_route(path, qos, io_class, rbac.clone(), handler))?;
+            let route = extension_route(path, qos, io_class, rbac.clone(), handler)
+                .with_blocking_polls(|| Error::OutcomeUnknown("RPC worker failed".into()));
+            router.register(route)?;
         }
         Ok(())
     }

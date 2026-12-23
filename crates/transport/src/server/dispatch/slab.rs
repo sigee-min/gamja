@@ -74,16 +74,13 @@ where
         Arc::new(move |ctx: ExtensionContext| -> CustomRouteFuture {
             let handler = Arc::clone(&handler);
             let op = Arc::clone(&op);
-            Box::pin(async move {
-                tokio::task::spawn_blocking(move || op(handler.as_ref(), &ctx.body))
-                    .await
-                    .map_err(|_| Error::backend_message("slab RPC worker task failed"))?
-            })
+            Box::pin(async move { op(handler.as_ref(), &ctx.body) })
         });
     ExtensionRoute::new(path, rbac, custom)
         .with_qos(qos)
         .with_io_class(io_class)
         .with_max_body_bytes(max_body_bytes)
+        .with_blocking_polls(|| Error::backend_message("slab RPC worker task failed"))
 }
 
 impl RpcServiceExtension for SlabRpcExtension {

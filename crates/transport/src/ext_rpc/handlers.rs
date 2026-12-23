@@ -106,16 +106,13 @@ where
         Arc::new(move |ctx: ExtensionContext| -> CustomRouteFuture {
             let h = Arc::clone(&handler);
             Box::pin(async move {
-                tokio::task::spawn_blocking(move || {
-                    let req = decode(&ctx.body)?;
-                    encode(&h(ctx.peer.map(|peer| peer.role), req)?)
-                })
-                .await
-                .map_err(|_| Error::OutcomeUnknown("extension RPC blocking task panicked".into()))?
-                .map(Bytes::from)
+                let req = decode(&ctx.body)?;
+                encode(&h(ctx.peer.map(|peer| peer.role), req)?).map(Bytes::from)
             })
         });
-    extension_route(path, qos, io_class, rbac, custom)
+    extension_route(path, qos, io_class, rbac, custom).with_blocking_polls(|| {
+        Error::OutcomeUnknown("extension RPC blocking task panicked".into())
+    })
 }
 
 pub(super) type SyncRouteSpec<Req> = (
