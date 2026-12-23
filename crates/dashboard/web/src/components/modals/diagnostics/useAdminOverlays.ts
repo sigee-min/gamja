@@ -15,11 +15,9 @@ import type { AdminOverlayController } from './types';
 function buildAdminOpFromDetail(action: DetailNodeAction, targetId: string): ConsoleAdminOp {
   switch (action) {
     case 'node_drain':
-      return { action: 'node_drain', target_node_id: targetId, reason: 'operator action' };
     case 'node_cordon':
-      return { action: 'node_cordon', target_node_id: targetId, reason: 'operator action' };
     case 'node_uncordon':
-      return { action: 'node_uncordon', target_node_id: targetId, reason: 'operator action' };
+      return { action, target_node_id: targetId };
     case 'gc_trigger':
       return {
         action: 'gc_trigger',

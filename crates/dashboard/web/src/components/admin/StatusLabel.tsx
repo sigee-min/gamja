@@ -36,7 +36,7 @@ const KO: Record<string, string> = {
   maintenance: '점검 중',
   degraded: '성능 저하',
   running: '실행 중',
-  draining: '비우는 중',
+  draining: '드레인 중',
   fenced: '격리됨',
   growth_detected: '증가 감지',
   pending: '대기 중',
