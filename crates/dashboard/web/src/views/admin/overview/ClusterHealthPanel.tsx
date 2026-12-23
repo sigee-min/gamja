@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { timeLabel } from '@/lib/format';
 import { t } from '@/lib/i18n';
+import { cn } from '@/lib/utils';
 import type { ClusterHealth, HealthIssue } from './clusterHealth';
 
 const MAX_VISIBLE = 5;
@@ -109,7 +110,13 @@ export function ClusterHealthPanel({
         </div>
       )}
       {planned.length > 0 && (
-        <CardContent className="flex flex-wrap items-center gap-x-6 gap-y-1 border-t border-line py-2">
+        <CardContent
+          className={cn(
+            'flex flex-wrap items-center gap-x-6 gap-y-1 py-2',
+            // Right below the header, its line is the separator.
+            (rows.length > 0 || counts.nodesTotal === 0) && 'border-t border-line',
+          )}
+        >
           <span className="text-ink3">{t('opsView.health.planned')}</span>
           {planned.map((issue) => (
             <span key={issue.id} className="inline-flex items-center gap-2">

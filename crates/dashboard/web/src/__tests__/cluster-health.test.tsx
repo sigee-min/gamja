@@ -133,38 +133,33 @@ describe('computeClusterHealth', () => {
   });
 });
 
+function renderPanel(overrides: Partial<ClusterSnapshot>) {
+  const handlers = { onOpenDetail: vi.fn(), onNavigate: vi.fn() };
+  const snapshot = snapshotWith(overrides);
+  render(
+    <ClusterHealthPanel
+      {...handlers}
+      health={computeClusterHealth(snapshot)}
+      capturedAtMs={snapshot.captured_at_ms}
+    />,
+  );
+  return handlers;
+}
+
 describe('ClusterHealthPanel', () => {
   it('shows a healthy summary', () => {
-    render(
-      <ClusterHealthPanel
-        health={computeClusterHealth(snapshotWith({ agents: [agent({})] }))}
-        capturedAtMs={FULL_CLUSTER_SNAPSHOT.captured_at_ms}
-        onOpenDetail={vi.fn()}
-        onNavigate={vi.fn()}
-      />,
-    );
+    renderPanel({ agents: [agent({})] });
     expect(screen.getByText('Nothing needs attention')).toBeInTheDocument();
     expect(screen.queryByRole('list', { name: 'Health issues' })).not.toBeInTheDocument();
   });
 
   it('lists issues by severity and routes node issues to the detail sheet and replica groups to Placement', () => {
-    const onOpenDetail = vi.fn();
-    const onNavigate = vi.fn();
     const degraded = agent({ node_id: 'n-degraded', node_state: 'degraded' });
     const group = FULL_CLUSTER_SNAPSHOT.replica_groups[0];
-    render(
-      <ClusterHealthPanel
-        health={computeClusterHealth(
-          snapshotWith({
-            agents: [degraded],
-            replica_groups: [{ ...group, sub_quorum_fail_closed: true }],
-          }),
-        )}
-        capturedAtMs={FULL_CLUSTER_SNAPSHOT.captured_at_ms}
-        onOpenDetail={onOpenDetail}
-        onNavigate={onNavigate}
-      />,
-    );
+    const { onOpenDetail, onNavigate } = renderPanel({
+      agents: [degraded],
+      replica_groups: [{ ...group, sub_quorum_fail_closed: true }],
+    });
 
     expect(screen.getByText('2 issues need attention')).toBeInTheDocument();
     const items = within(screen.getByRole('list', { name: 'Health issues' })).getAllByRole('listitem');
@@ -178,16 +173,8 @@ describe('ClusterHealthPanel', () => {
   });
 
   it('caps the visible list and expands the rest in place', async () => {
-    const onNavigate = vi.fn();
     const agents = Array.from({ length: 7 }, (_, i) => agent({ node_id: `n${i}`, node_state: 'degraded' }));
-    render(
-      <ClusterHealthPanel
-        health={computeClusterHealth(snapshotWith({ agents }))}
-        capturedAtMs={FULL_CLUSTER_SNAPSHOT.captured_at_ms}
-        onOpenDetail={vi.fn()}
-        onNavigate={onNavigate}
-      />,
-    );
+    const { onNavigate } = renderPanel({ agents });
     expect(screen.getAllByRole('listitem')).toHaveLength(5);
     fireEvent.click(screen.getByRole('button', { name: 'Show 2 more' }));
     expect(screen.getAllByRole('listitem')).toHaveLength(7);

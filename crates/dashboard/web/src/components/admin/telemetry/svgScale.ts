@@ -9,6 +9,9 @@ export interface TimedValue {
   value: number | null;
 }
 
+/** Samples in a row that a line may connect. */
+export type TimedRun = Array<{ at: number; value: number }>;
+
 /** A pause longer than this many usual sample steps is a gap, not a line. */
 const GAP_STEPS = 2.5;
 
@@ -22,7 +25,7 @@ export function splitAtGaps(samples: readonly TimedValue[], window: TimeWindow) 
     .sort((a, b) => a.at - b.at);
   const steps = inWindow.slice(1).map(({ at }, i) => at - inWindow[i]!.at);
   const usual = [...steps].sort((a, b) => a - b)[Math.floor(steps.length / 2)] ?? 0;
-  const runs: Array<Array<{ at: number; value: number }>> = [];
+  const runs: TimedRun[] = [];
   const gaps: TimeWindow[] = [];
   let last = window.start;
   let missing = false;
@@ -42,6 +45,24 @@ export function splitAtGaps(samples: readonly TimedValue[], window: TimeWindow) 
   return { runs, gaps };
 }
 
+/** The spans that lie in the window, in order. Spans that overlap or touch become one. */
+export function mergeSpans(spans: readonly TimeWindow[], window: TimeWindow): TimeWindow[] {
+  const merged: TimeWindow[] = [];
+  const clipped = spans
+    .map(({ start, end }) => ({
+      start: Math.max(start, window.start),
+      end: Math.min(end, window.end),
+    }))
+    .filter(({ start, end }) => end > start)
+    .sort((a, b) => a.start - b.start);
+  for (const span of clipped) {
+    const last = merged.at(-1);
+    if (last && span.start <= last.end) last.end = Math.max(last.end, span.end);
+    else merged.push(span);
+  }
+  return merged;
+}
+
 /** Position inside the window, 0 to 100. */
 export function windowPercent(at: number, { start, end }: TimeWindow): number {
   return ((at - start) / (end - start)) * 100;
@@ -52,6 +73,14 @@ export function niceMax(value: number): number {
   if (!(value > 0)) return 1;
   const unit = 10 ** Math.floor(Math.log10(value));
   return ([1, 2, 5].find((step) => value <= step * unit) ?? 10) * unit;
+}
+
+/** The same in the binary unit that `byteText` shows for it: 8 GiB ends at 10 GiB. */
+export function niceMaxBytes(value: number): number {
+  let unit = 1;
+  while (value >= unit * 1024 && unit < 1024 ** 5) unit *= 1024;
+  const top = niceMax(value / unit);
+  return (top > 1000 && unit < 1024 ** 5 ? 1024 : top) * unit;
 }
 
 export const LATENCY_BUCKET_COUNT = 64;

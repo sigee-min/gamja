@@ -86,7 +86,7 @@ export const adminOps = {
   'opsView.load.this_node': ['This node only ({node})', '이 노드만 ({node})'],
   'opsView.load.unnamed': ['name not reported', '이름 보고되지 않음'],
   'opsView.load.low_high': ['Low {low}, high {high}', '최저 {low}, 최고 {high}'],
-  'opsView.load.gaps': ['Shaded parts have no samples', '음영 구간에는 샘플이 없습니다'],
+  'opsView.load.gaps': ['Shading marks missing samples in one or more series', '음영은 하나 이상의 지표에서 측정값이 누락된 구간을 나타냅니다'],
   'opsView.load.no_history': ['Not enough history in this window to draw a line.', '이 구간에는 추이를 그릴 기록이 부족합니다.'],
   'opsView.load.cache_hits': ['{pct}% of reads from cache', '읽기의 {pct}%를 캐시에서 처리'],
   'opsView.load.no_cache': ['Cache hits not measured', '캐시 적중률 측정되지 않음'],
