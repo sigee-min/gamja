@@ -1,11 +1,12 @@
 import * as React from 'react';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
-import { type Operation, useNotifications } from '@/components/shared/notifications';
+import { type Notice, type Operation, useNotifications } from '@/components/shared/notifications';
+import { doneNotice } from '@/components/shared/notifications/outcome';
 import { Input } from '@/components/ui/input';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { classifyLoadError, executeAdminOp } from '@/lib/api';
 import { t, type TranslationKey } from '@/lib/i18n';
-import type { AdminOpAction, AdminOpImpacts, AdminOpPreviewReply, ConsoleAdminOp, DeviceOpImpact } from '@/lib/types';
+import type { AdminOpAction, AdminOpExecuteReply, AdminOpImpacts, AdminOpPreviewReply, ConsoleAdminOp, DeviceOpImpact, SealSegmentReport } from '@/lib/types';
 
 type ForbiddenProps<K extends PropertyKey> = { readonly [P in K]?: never };
 type ServerOnlyKeys =
@@ -178,22 +179,85 @@ const DEVICE_IMPACTS: { [O in DeviceOpImpact['op']]: Impact<Extract<DeviceOpImpa
   },
 };
 
+/** Whether a value from the server has exactly these fields. */
+function fits(value: unknown, fields: Record<string, Check<unknown>>): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const checks = Object.entries(fields);
+  return Object.keys(value).length === checks.length
+    && checks.every(([name, check]) => Object.hasOwn(value, name) && check((value as Record<string, unknown>)[name]));
+}
+
 /** Null if the preview is not about this action or does not carry exactly the values it needs. */
 export function consequenceOf(op: ConsoleAdminOp, preview: AdminOpPreviewReply): Consequence | null {
   const impact: unknown = preview.impact;
   if (preview.action !== op.action || typeof impact !== 'object' || impact === null) return null;
+  // The text must not call a real run a test run, or the other way round.
+  if ('dry_run' in op && 'dry_run' in impact && impact.dry_run !== op.dry_run) return null;
   const device = 'op' in impact && text(impact.op) && Object.hasOwn(DEVICE_IMPACTS, impact.op) ? (impact.op as DeviceOpImpact['op']) : null;
   const known = op.action !== 'device_op' ? IMPACTS[op.action] : device && DEVICE_IMPACTS[device];
   if (!known) return null;
-  const checks = Object.entries<Check<unknown>>(known.fields);
-  const fits = Object.keys(impact).length === checks.length
-    && checks.every(([name, check]) => Object.hasOwn(impact, name) && check((impact as Record<string, unknown>)[name]));
-  // The checks of this very entry have just proved the type that its text takes.
-  return fits ? known.say(impact as never, preview.target) : null;
+  // The checks of this very entry prove the type that its text takes.
+  return fits(impact, known.fields) ? known.say(impact as never, preview.target) : null;
 }
 
+const actionText = (op: ConsoleAdminOp) => {
+  const action = t(`op.action.${op.action}` satisfies TranslationKey);
+  return 'dry_run' in op && op.dry_run ? t('op.dry_run', { action }) : action;
+};
+
 /** The kind of run that a person has to know about: a test run does not do what its name says. */
-const operationMode = (op: ConsoleAdminOp) => ('dry_run' in op && op.dry_run ? t('notify.mode_test') : undefined);
+function operationMode(op: ConsoleAdminOp): string | undefined {
+  if ('dry_run' in op && op.dry_run) return t('notify.mode_test');
+  // Only a seal is offered as both, so only its real run needs a name.
+  return op.action === 'seal_segment' ? t('opsView.placement.seal_real') : undefined;
+}
+
+const SEAL_INVENTORY = { indexed_slabs: exact, sealed_slabs_total: exact, sealed_bytes_total: exact };
+
+/** Null if the report is missing, malformed, or not one of the submitted mode. */
+function sealReport(dryRun: boolean, json: string | null | undefined): SealSegmentReport | null {
+  const change = dryRun ? tag('0') : exact;
+  try {
+    const report: unknown = JSON.parse(json ?? '');
+    return fits(report, {
+      segments_sealed: change,
+      bytes_sealed: change,
+      compacted_slabs: change,
+      reclaimed_bytes: change,
+      inventory: (v): v is SealSegmentReport['inventory'] => (dryRun ? fits(v, SEAL_INVENTORY) : v === null),
+    }) ? (report as SealSegmentReport) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** What an accepted seal did or found, in the counts of its report. Without one, a person has to check the node. */
+function sealNotice(operation: Operation, dryRun: boolean, { audit_seq: audit, detail, payload_json: json }: AdminOpExecuteReply): Notice {
+  const report = sealReport(dryRun, json);
+  if (!report) return { ...doneNotice(operation, { audit, note: t('op.seal.unavailable'), detail }), tone: 'warning' };
+  if (report.inventory) {
+    return doneNotice(operation, {
+      audit,
+      note: t('op.seal.dry'),
+      rows: [
+        fact('op.seal.indexed', digits(report.inventory.indexed_slabs)),
+        fact('op.seal.closed_total', digits(report.inventory.sealed_slabs_total)),
+        fact('op.seal.bytes_total', digits(report.inventory.sealed_bytes_total)),
+      ],
+    });
+  }
+  const did = (value: string, yes: TranslationKey, no: TranslationKey) => t(BigInt(value) > 0n ? yes : no);
+  return doneNotice(operation, {
+    audit,
+    note: `${did(report.segments_sealed, 'op.seal.closed', 'op.seal.not_closed')} ${did(report.compacted_slabs, 'op.seal.compacted', 'op.seal.not_compacted')}`,
+    rows: [
+      fact('op.seal.closed_now', digits(report.segments_sealed)),
+      fact('op.seal.bytes_now', digits(report.bytes_sealed)),
+      fact('op.seal.compacted_now', digits(report.compacted_slabs)),
+      fact('op.seal.freed_now', digits(report.reclaimed_bytes)),
+    ],
+  });
+}
 
 function Detail({ label, children, className = 'font-code' }: { label: string; children: React.ReactNode; className?: string }) {
   return (
@@ -208,7 +272,7 @@ function Detail({ label, children, className = 'font-code' }: { label: string; c
 export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
   const { open, onOpenChange, kind } = props;
   const isServer = kind === 'server_confirmation';
-  const { done, failed } = useNotifications();
+  const { done, failed, notify } = useNotifications();
   const serverPreview = isServer ? props.preview : null;
   const consequence = isServer ? consequenceOf(props.op, props.preview) : null;
   const localAction = isServer ? null : props.action;
@@ -252,7 +316,7 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
   // Without knowing what it would do, nobody can confirm it.
   if (isServer && !consequence) return null;
 
-  const actionLabel = isServer ? t(`op.action.${props.op.action}` satisfies TranslationKey) : t(`op.action.${props.action}`, props.action);
+  const actionLabel = isServer ? actionText(props.op) : t(`op.action.${props.action}`, props.action);
   const targetLabel = serverPreview?.target ?? props.target;
   const expected = serverPreview?.expected_confirmation ?? props.expectedText ?? '';
   const expired = remainingSecs <= 0;
@@ -271,15 +335,18 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
       else props.onOutcomeUncertain?.();
     };
     if (props.kind === 'server_confirmation') {
-      operation.mode = operationMode(props.op);
+      const { op } = props;
+      operation.mode = operationMode(op);
       await run(
-        (signal) => executeAdminOp(props.op, props.preview.confirmation_token, confirmText.trim(), props.csrfToken, { signal }),
+        (signal) => executeAdminOp(op, props.preview.confirmation_token, confirmText.trim(), props.csrfToken, { signal }),
         {
-          onSuccess: ({ ok, audit_seq: audit, detail }) => {
+          onSuccess: (reply) => {
+            const { ok, audit_seq: audit, detail } = reply;
             onOpenChange(false);
-            // `payload_json` can hold a new token: it never goes into a notification.
-            if (ok) done(operation, { audit, detail });
-            else failed(operation, null, { audit, detail });
+            // `payload_json` can hold a new token: it never goes into a notification as it is.
+            if (!ok) failed(operation, null, { audit, detail });
+            else if (op.action === 'seal_segment') notify(sealNotice(operation, op.dry_run, reply));
+            else done(operation, { audit, detail });
             props.onSettled?.();
           },
           onError,
@@ -338,7 +405,7 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
         </div>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={busy}>{t('op.cancel')}</AlertDialogCancel>
-          <AlertDialogAction variant="danger" disabled={!canSubmit} loading={busy} onClick={handleConfirm}>{actionLabel}</AlertDialogAction>
+          <AlertDialogAction variant={isServer && 'dry_run' in props.op && props.op.dry_run ? 'primary' : 'danger'} disabled={!canSubmit} loading={busy} onClick={handleConfirm}>{actionLabel}</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

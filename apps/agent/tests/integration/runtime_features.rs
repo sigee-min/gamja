@@ -1177,7 +1177,10 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
 
 #[test]
 fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Result<()> {
-    use contracts::{agent::SealSegmentRequest, slab::SlabPort};
+    use contracts::{
+        agent::{SealSegmentReport, SealSegmentRequest},
+        slab::SlabPort,
+    };
     let pair = super::replicated_pair::K4ReplicatedAgentPair::start("guarded-seal", 84)?;
     let cluster = pair.primary().replication_cluster().unwrap();
     let fabric = pair.primary().slab_fabric();
@@ -1187,11 +1190,18 @@ fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Resu
     let noise = |seed: u8, n: u8| -> Vec<u8> { (0..n).flat_map(|i| block(seed, i)).collect() };
     let slabs = || (fabric.active_slab_id(), fabric.directory().slab_count());
     let stats = || cluster.auto_seal_stats();
-    assert_eq!(seal(false)?.detail, "no unsealed active slab bytes queued");
+    // Without work every count is zero.
+    assert_eq!(seal(false)?, SealSegmentReport::default());
     let kept = fabric.put(&noise(1, 255))?;
     let before = (slabs(), stats());
-    let dry = seal(true)?.detail;
-    assert!(dry.starts_with(&format!("dry_run ok; indexed_slabs={} ", before.0.1)));
+    let dry_run_matches_the_source = || {
+        let (indexed, now) = (slabs().1 as u64, stats());
+        let found = seal(true).unwrap().inventory.unwrap();
+        assert_eq!(found.indexed_slabs, indexed);
+        assert_eq!(found.sealed_slabs_total, now.sealed_segments_total);
+        assert_eq!(found.sealed_bytes_total, now.sealed_bytes_total);
+    };
+    dry_run_matches_the_source();
     assert_eq!((slabs(), stats()), before);
     // The policy keeps one copy on each of the two nodes.
     let report = seal(false)?;
@@ -1201,11 +1211,16 @@ fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Resu
         2 * u64::from(s.header.shard_bytes)
     });
     assert_eq!(report.bytes_sealed, copies.sum::<u64>());
+    assert_eq!((report.segments_sealed, report.compacted_slabs), (1, 0));
+    assert_eq!((report.reclaimed_bytes, report.inventory), (0, None));
     assert_ne!(fabric.active_slab_id(), kept.slab_id);
     // Compaction removes this slab at once: it still counts as sealed.
     let (dead, live) = (fabric.put(&noise(2, 255))?, fabric.put(&noise(3, 64))?);
     fabric.release(&dead)?;
-    assert_eq!(seal(false)?.segments_sealed, 1);
+    let report = seal(false)?;
+    assert_eq!((report.segments_sealed, report.compacted_slabs), (1, 1));
+    assert!(report.reclaimed_bytes > 0 && report.inventory.is_none());
+    dry_run_matches_the_source();
     assert!(fabric.directory().slab_stripes(dead.slab_id).is_empty());
     // Beside automatic sealing each written slab is sealed exactly once.
     for seed in 4..10 {

@@ -44,15 +44,10 @@ impl ReplicationCluster {
     fn seal_active_and_compact(&self, dry_run: bool) -> Result<SealSegmentReport> {
         if dry_run {
             let slabs = self.engines.slab_fabric.directory().slab_count();
-            let stats = self.auto_seal_stats();
-            return Ok(SealSegmentReport {
-                segments_sealed: 0,
-                bytes_sealed: 0,
-                detail: format!(
-                    "dry_run ok; indexed_slabs={slabs} sealed_slabs_total={} sealed_bytes_total={}",
-                    stats.sealed_segments_total, stats.sealed_bytes_total
-                ),
-            });
+            return Ok(SealSegmentReport::dry_run(
+                slabs as u64,
+                self.auto_seal_stats(),
+            ));
         }
 
         let sealed_slab = match self.engines.slab_fabric.seal_active_slab() {
@@ -88,18 +83,12 @@ impl ReplicationCluster {
                 return Err(err);
             }
         };
-        let detail = if segments_sealed > 0 || compact.compacted_slabs > 0 {
-            format!(
-                "sealed {segments_sealed} slab(s) ({bytes_sealed} bytes), compacted={} (reclaimed={} bytes)",
-                compact.compacted_slabs, compact.reclaimed_bytes
-            )
-        } else {
-            "no unsealed active slab bytes queued".into()
-        };
         Ok(SealSegmentReport {
             segments_sealed,
             bytes_sealed,
-            detail,
+            compacted_slabs: compact.compacted_slabs as u64,
+            reclaimed_bytes: compact.reclaimed_bytes,
+            inventory: None,
         })
     }
 

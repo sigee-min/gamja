@@ -267,10 +267,10 @@ const section = (agents: AgentCardView[], canOperate = true, clusterId = 'A') =>
   />
 );
 const nodes = (...ids: string[]) => ids.map((node_id) => ({ ...FULL_CLUSTER_SNAPSHOT.agents[0], node_id }));
-const field = () => screen.getByRole('combobox', { name: 'Node for both actions', hidden: true });
+const field = () => screen.getByRole('combobox', { name: 'Node for these actions', hidden: true });
 const button = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name, hidden: true });
-const ACTIONS = ['Scrub and repair', 'Free unused space'];
-const enabled = () => ACTIONS.filter((name) => !button(name).disabled);
+const ACTIONS = ['Scrub and repair', 'Free unused space', 'Start test run'];
+const enabled = () => ACTIONS.filter((name) => !button(name).matches(':disabled'));
 
 /** Opens the list and takes a node with the keyboard alone. */
 function choose(id: string) {
@@ -281,9 +281,9 @@ function choose(id: string) {
 describe('Target node of the repair actions', () => {
   it.each([
     [[], 'Choose a node', 'No node has joined yet'],
-    [['a'], 'a Active', 'Both run on a.'],
+    [['a'], 'a Active', 'All actions here run on a.'],
     [[' '], 'Choose a node', /missing or used more than once: 1/],
-    [['a', 'b'], 'Choose a node', 'Both run only on the node that you choose.'],
+    [['a', 'b'], 'Choose a node', 'All actions here run only on the node that you choose.'],
     [['a', 'a'], 'Choose a node', /missing or used more than once: 2/],
   ])('starts with the nodes %j', (ids, value, note) => {
     render(section(nodes(...ids)));
@@ -353,7 +353,7 @@ describe('Confirmation of a guarded action', () => {
       await server.hold;
       if (!path.endsWith('/preview')) return new Response(JSON.stringify(server.reply));
       const target = body.op.target_node_id;
-      const impact = { gc_trigger: { mark_timeout_ms: '5000', dry_run: false }, repl_reconcile: {} }[String(body.op.action)] ?? { reason: body.op.reason ?? '' };
+      const impact = { gc_trigger: { mark_timeout_ms: '5000', dry_run: false }, repl_reconcile: {}, seal_segment: { dry_run: body.op.dry_run } }[String(body.op.action)] ?? { reason: body.op.reason ?? '' };
       const signed = { confirmation_token: 't', confirmation_digest: 'd', expires_at: 0, ttl_seconds: 60 };
       return new Response(JSON.stringify({ ...body.op, target, impact, expected_confirmation: target, ...signed }));
     });
@@ -379,6 +379,31 @@ describe('Confirmation of a guarded action', () => {
     await act(async () => screen.getByRole('button', { name }).click());
     expect(server.sent.slice(2)).toEqual([{ op, confirmation_token: 't', confirm_target: 'b' }]);
     expect(enabled()).toEqual([]);
+  });
+
+  it('closes a segment only as a test run until a real run is chosen again for this node and this time', async () => {
+    const { server, show, start } = await openConsole();
+    const real = () => screen.getByRole('radio', { name: /^Real run Permanently closes .* active when it runs/, hidden: true });
+    const chosen = (name: string) => (fireEvent.click(real()), expect(button(name)).toBeEnabled());
+    const op = { action: 'seal_segment', target_node_id: 'b', dry_run: false };
+    chosen('Close data segment');
+    await start('Close data segment');
+    expect(screen.getByRole('alertdialog', { name: 'Close data segment' })).toHaveAccessibleDescription(/^b permanently closes/);
+    expect(real()).not.toBeChecked();
+    await start('Cancel');
+    await start('Start test run');
+    const dialog = screen.getByRole('alertdialog', { name: 'Close data segment (test run)', description: /^Test run: no segment is closed/ });
+    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'b' } });
+    await start('Close data segment (test run)');
+    const dry = { op: { ...op, dry_run: true } };
+    chosen('Close data segment');
+    choose('a');
+    expect(real()).not.toBeChecked();
+    chosen('Close data segment');
+    await show('A', ['b', 'c']);
+    expect(real()).toBeDisabled();
+    expect(real()).not.toBeChecked();
+    expect(server.sent).toEqual([{ op }, dry, { ...dry, confirmation_token: 't', confirm_target: 'b' }]);
   });
 
   const row = () => screen.getByRole('button', { name: /^(Unc|C)ordon b$/, hidden: true }).closest('tr')!;

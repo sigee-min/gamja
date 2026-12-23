@@ -85,7 +85,7 @@ export type ConsoleAdminOp =
       peers?: unknown[];
     }
   | { action: 'gc_trigger'; target_node_id: string; mark_timeout_ms?: number; dry_run?: boolean }
-  | { action: 'seal_segment'; target_node_id: string; dry_run?: boolean }
+  | { action: 'seal_segment'; target_node_id: string; dry_run: boolean }
   | { action: 'device_op'; target_node_id: string; request: Record<string, unknown> }
   | {
       action: 'table_split_partition';
@@ -151,6 +151,19 @@ export type AdminOpPreviewReply = {
   confirmation_digest: string;
   expires_at: number;
   ttl_seconds: number;
+}
+
+/** `payload_json` of a `seal_segment` reply: `inventory` after a dry run, the counts after a real one. */
+export interface SealSegmentReport {
+  segments_sealed: ExactU64;
+  bytes_sealed: ExactU64;
+  compacted_slabs: ExactU64;
+  reclaimed_bytes: ExactU64;
+  inventory: {
+    indexed_slabs: ExactU64;
+    sealed_slabs_total: ExactU64;
+    sealed_bytes_total: ExactU64;
+  } | null;
 }
 
 export interface AdminOpExecuteReply {
