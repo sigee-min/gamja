@@ -51,7 +51,12 @@ impl ResourceGraph {
         }
 
         let ordered: Vec<&ResourceNode> = nodes.values().collect();
-        let (levels, dependent_counts) = topological_levels(&ordered)?;
+        // `u32` indices halve both edge arrays; only a larger node set needs native width.
+        let (levels, dependent_counts) = if u32::try_from(ordered.len()).is_ok() {
+            topological_levels::<u32>(&ordered)
+        } else {
+            topological_levels::<usize>(&ordered)
+        }?;
 
         let spec_digest =
             spec_digest.unwrap_or_else(|| canonical_json_digest(&ordered).unwrap_or_default());
@@ -99,9 +104,20 @@ impl ResourceGraph {
     }
 }
 
-fn topological_levels(
+/// Converts a node index into or out of the width selected to hold every node.
+fn node_index<T: TryFrom<F>, F>(index: F) -> T {
+    let Ok(index) = T::try_from(index) else {
+        unreachable!("the selected width holds every node index")
+    };
+    index
+}
+
+fn topological_levels<I: Copy + Default + TryFrom<usize>>(
     ordered: &[&ResourceNode],
-) -> Result<(Vec<Vec<ResourceAddr>>, Vec<usize>), GraphError> {
+) -> Result<(Vec<Vec<ResourceAddr>>, Vec<usize>), GraphError>
+where
+    usize: TryFrom<I>,
+{
     let n = ordered.len();
     let mut in_degree = Vec::with_capacity(n);
     let mut offsets = vec![0usize; n + 2];
@@ -118,18 +134,19 @@ fn topological_levels(
                     missing: dep.clone(),
                 });
             };
-            resolved.push(dep_idx);
+            resolved.push(node_index::<I, _>(dep_idx));
             offsets[dep_idx + 2] += 1;
         }
     }
     for i in 2..offsets.len() {
         offsets[i] += offsets[i - 1];
     }
-    let mut edges = vec![0usize; resolved.len()];
+    let mut edges = vec![I::default(); resolved.len()];
     let mut pos = 0;
     for (idx, &deg) in in_degree.iter().enumerate() {
-        for &dep_idx in &resolved[pos..pos + deg] {
-            edges[offsets[dep_idx + 1]] = idx;
+        for &dep in &resolved[pos..pos + deg] {
+            let dep_idx: usize = node_index(dep);
+            edges[offsets[dep_idx + 1]] = node_index(idx);
             offsets[dep_idx + 1] += 1;
         }
         pos += deg;
@@ -147,7 +164,8 @@ fn topological_levels(
             level.push(ordered[idx].addr.clone());
             let rev = &edges[offsets[idx]..offsets[idx + 1]];
             dependent_counts.push(rev.len());
-            for &rev_idx in rev {
+            for &dependent in rev {
+                let rev_idx: usize = node_index(dependent);
                 in_degree[rev_idx] -= 1;
                 if in_degree[rev_idx] == 0 {
                     next.push(rev_idx);
