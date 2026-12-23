@@ -30,14 +30,28 @@ pub(crate) fn digest<T: Serialize>(value: &T) -> Result<[u8; 32]> {
 
 type Key = Cow<'static, str>;
 
+/// Buffers shared by every depth: an object appends its own tail and truncates it.
+#[derive(Default)]
+struct Scratch {
+    keys: Vec<Key>,
+    order: Vec<usize>,
+    raw: Vec<u8>,
+}
+
 /// Serde lends a field only for the duration of its callback. Index object
 /// keys first, then revisit fields in increasing runs of source positions.
 /// Ordered maps need one replay. Arrays and scalar payloads stream directly.
 pub(crate) fn emit<T: Serialize + ?Sized>(out: &mut dyn Write, value: &T) -> Result<()> {
+    emit_in(out, value, &mut Scratch::default())
+}
+
+fn emit_in<T: Serialize + ?Sized>(out: &mut dyn Write, value: &T, buf: &mut Scratch) -> Result<()> {
+    let (base, ordered) = (buf.keys.len(), buf.order.len());
     let mut json = Json {
         out,
-        keys: Vec::new(),
-        order: Vec::new(),
+        buf,
+        base,
+        ordered,
         pending: None,
         variant: false,
         array: false,
@@ -45,33 +59,40 @@ pub(crate) fn emit<T: Serialize + ?Sized>(out: &mut dyn Write, value: &T) -> Res
         next: None,
     };
     value.serialize(Walk(&mut json))?;
-    if json.keys.is_empty() {
+    if json.buf.keys.len() == base {
         return Ok(());
     }
     // Keep the original key sequence intact for replay verification. For
     // duplicate keys, sort the last occurrence first so it survives dedup.
-    json.order.extend(0..json.keys.len());
-    json.order
-        .sort_unstable_by(|&a, &b| json.keys[a].cmp(&json.keys[b]).then_with(|| b.cmp(&a)));
-    json.order.dedup_by(|a, b| json.keys[*a] == json.keys[*b]);
-    let mut next = 0;
-    while next < json.order.len() {
+    let Scratch { keys, order, .. } = &mut *json.buf;
+    order.extend(base..keys.len());
+    order[ordered..].sort_unstable_by(|&a, &b| keys[a].cmp(&keys[b]).then_with(|| b.cmp(&a)));
+    // Dedup only this object's tail: enclosing objects own the entries before it.
+    let mut last = None;
+    let same = |&mut i: &mut usize| last.replace(i).is_some_and(|l: usize| keys[l] == keys[i]);
+    order.extract_if(ordered.., same).for_each(drop);
+    let (count, end) = (keys.len() - base, order.len());
+    let mut next = ordered;
+    while next < end {
         json.next = Some(next);
         json.index = 0;
         value.serialize(Walk(&mut json))?;
         let advanced = json.next.unwrap_or(next);
-        if advanced == next || json.index != json.keys.len() {
+        if advanced == next || json.index != count {
             return Err(Error::custom("unstable object serialization"));
         }
         next = advanced;
     }
+    json.buf.keys.truncate(base);
+    json.buf.order.truncate(ordered);
     json.finish()
 }
 
 struct Json<'a> {
     out: &'a mut dyn Write,
-    keys: Vec<Key>,
-    order: Vec<usize>,
+    buf: &'a mut Scratch,
+    base: usize,
+    ordered: usize,
     pending: Option<Key>,
     variant: bool,
     array: bool,
@@ -117,7 +138,7 @@ impl Sink for Json<'_> {
             self.raw(b",")?;
         }
         self.index += 1;
-        emit(self.out, value)
+        emit_in(self.out, value, self.buf)
     }
     fn object(&mut self, _: Option<&'static str>, variant: Option<&'static str>) -> Result<()> {
         if self.next.is_none() {
@@ -126,12 +147,16 @@ impl Sink for Json<'_> {
         Ok(())
     }
     fn key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<()> {
-        let raw = serde_json::to_string(key)?;
-        self.pending = Some(match raw.as_bytes().first() {
-            Some(b'"') => Cow::Owned(serde_json::from_str(&raw)?),
-            Some(b'-' | b'0'..=b'9' | b't' | b'f') => Cow::Owned(raw),
+        let raw = &mut self.buf.raw;
+        raw.clear();
+        serde_json::to_writer(&mut *raw, key)?;
+        self.pending = Some(Cow::Owned(match raw.first() {
+            Some(b'"') => serde_json::from_slice(raw)?,
+            Some(b'-' | b'0'..=b'9' | b't' | b'f') => {
+                std::str::from_utf8(raw).map_err(Error::custom)?.to_owned()
+            }
             _ => return Err(Error::custom("key must be a string")),
-        });
+        }));
         Ok(())
     }
     fn field<T: Serialize + ?Sized>(
@@ -146,25 +171,25 @@ impl Sink for Json<'_> {
             .or_else(|| self.pending.take())
             .ok_or_else(|| Error::custom("missing object key"))?;
         let Some(next) = self.next else {
-            self.keys.push(key);
+            self.buf.keys.push(key);
             return Ok(());
         };
-        if self.keys.get(index) != Some(&key) {
+        if self.buf.keys.get(self.base + index) != Some(&key) {
             return Err(Error::custom("unstable object serialization"));
         }
-        if self.order.get(next) == Some(&index) {
-            if next > 0 {
+        if self.buf.order.get(next) == Some(&(self.base + index)) {
+            if next > self.ordered {
                 self.raw(b",")?;
             }
             serde_json::to_writer(&mut self.out, &key)?;
             self.raw(b":")?;
-            emit(self.out, value)?;
+            emit_in(self.out, value, self.buf)?;
             self.next = Some(next + 1);
         }
         Ok(())
     }
     fn end(&mut self) -> Result<()> {
-        if self.keys.is_empty() {
+        if self.buf.keys.len() == self.base {
             self.finish()?;
         }
         Ok(())

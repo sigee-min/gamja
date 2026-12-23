@@ -1065,6 +1065,24 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
     assert!(matches!(stale, Err(EngineError::PlanStale { .. })));
     let (settled, srep) = (rf.plan(&rg2).await, rf.apply_pinned(&rg2).await);
     assert!(!settled.has_changes() && srep.applied.is_empty() && srep.resumed_pending == 0);
+    // An already-absent old identity retires in the plan's projection, not in the stored record.
+    let item = rf.record().await.inventory()[&rfn("v2").addr].clone();
+    let mut old = item.clone();
+    old.id = "function:rf-gone".into();
+    let rl = rf
+        .state
+        .acquire_lease(&rt, "t", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await
+        .unwrap();
+    let addr = rfn("v2").addr;
+    let je = JournalEntry::ReplacementCreated { addr, item, old };
+    rf.state.journal(&rt, &rl, je).await.unwrap();
+    rf.state.release_lease(&rt, &rl).await.unwrap();
+    let gone = rf.plan(&rg2).await;
+    assert_eq!((gone.recovery_entries, gone.retire.len()), (1, 0));
+    assert_eq!(rf.record().await.retiring().len(), 1);
+    rf.apply_pinned(&rg2).await;
+    assert!(rf.record().await.retiring().is_empty());
 
     // 6. Deduplicated wave addrs, multi-identity detach, retiring-only, and removed-only failure/recovery.
     let (fx, d, f) = (RecoveryFixture::new(), Delete, ResourceKind::Function);
@@ -1985,7 +2003,7 @@ async fn cleanup_orphan_blockers_bounded_and_exact() {
 
 #[tokio::test]
 async fn inventory_wire_order_streaming_decode_and_reload_contracts() {
-    use stack::engine::DeletionPolicy::Delete;
+    use stack::engine::{DeletionPolicy::Delete, canonical_json_bytes};
     use std::collections::BTreeMap;
 
     let f = RecoveryFixture::new();
@@ -2026,6 +2044,37 @@ async fn inventory_wire_order_streaming_decode_and_reload_contracts() {
             serde_json::from_slice::<DeploymentRecord>(&bytes).unwrap(),
             rec
         );
+    }
+
+    // Canonical bytes: decoded-key order at every depth, last duplicate wins, scalar keys only.
+    #[derive(serde::Serialize)]
+    struct Nested {
+        b: Vec<BTreeMap<u32, Value>>,
+        a: u8,
+        #[serde(flatten)]
+        rest: BTreeMap<&'static str, u8>,
+    }
+    let nested = Nested {
+        b: vec![BTreeMap::from([(2, json!({"z": [{}], "y": 0})), (10, json!({}))]); 2],
+        a: 1,
+        rest: BTreeMap::from([("a", 2), ("\n", 3), ("A", 4), ("\"", 5)]),
+    };
+    let row = r#"{"10":{},"2":{"y":0,"z":[{}]}}"#;
+    assert_eq!(
+        String::from_utf8(canonical_json_bytes(&nested).unwrap()).unwrap(),
+        format!(r#"{{"\n":3,"\"":5,"A":4,"a":2,"b":[{row},{row}]}}"#)
+    );
+    struct Unstable(AtomicUsize);
+    impl serde::Serialize for Unstable {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.collect_map([(self.0.fetch_add(1, SeqCst), 0)])
+        }
+    }
+    for bad in [
+        canonical_json_bytes(&BTreeMap::from([((1, 2), 0)])),
+        canonical_json_bytes(&[("k", Unstable(AtomicUsize::new(0)))]),
+    ] {
+        assert!(matches!(bad, Err(EngineError::Serialization(_))));
     }
 
     let before = (base_rec, f.cluster.total_mutations());

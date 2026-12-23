@@ -443,16 +443,14 @@ impl DeploymentRecord {
         &self.retiring
     }
 
-    pub(super) fn retirement_probes(
+    pub(super) fn rebind_retirement(
         &mut self,
-    ) -> impl Iterator<Item = (ResourceNode, &PhysicalId, &mut Vec<DependencyBinding>)> {
-        self.retiring.values_mut().map(|row| {
-            (
-                row.old.probe(row.addr.clone()),
-                &row.old.id,
-                &mut row.old.bindings,
-            )
-        })
+        key: &(ResourceAddr, PhysicalId),
+        bindings: Vec<DependencyBinding>,
+    ) {
+        if let Some(row) = self.retiring.get_mut(key) {
+            row.old.bindings = bindings;
+        }
     }
 
     fn unpublish(&mut self, addr: &ResourceAddr) {
