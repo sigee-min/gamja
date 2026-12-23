@@ -177,7 +177,6 @@ export function useShieldState(csrfToken: string, signal: AbortSignal) {
             lock_id: lock.lock_id,
             target_scope: lock.scope,
             target_generation: lock.base_generation,
-            reason: 'operator-approved WORM rollback from SecurityView',
           },
           csrfToken,
           { signal },

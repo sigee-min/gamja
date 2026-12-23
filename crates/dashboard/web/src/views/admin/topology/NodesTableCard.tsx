@@ -25,6 +25,7 @@ import {
 } from '@/components/ui/table';
 import { byteText, latency, number, percent } from '@/lib/format';
 import { t } from '@/lib/i18n';
+import { nodeStateVerbs } from '@/lib/nodeActions';
 import type { AgentCardView, ConsoleAdminOp, NodeState } from '@/lib/types';
 import { type HealthIssue, nodeIssues, NEARLY_FULL_PCT } from '../overview/clusterHealth';
 
@@ -239,7 +240,6 @@ function NodeTableRow({
   const node = agent.node_id;
   const { committed_bytes: used, capacity_bytes: capacity } = agent.disk;
   const usedPct = percent(used, capacity);
-  const cordoned = agent.node_state === 'cordoned';
   // The state has its own column, so the lines under the name only add to it.
   const notes = issues.filter((issue) => issue.id !== `node:${node}:state`);
   return (
@@ -277,25 +277,16 @@ function NodeTableRow({
       </TableCell>
       <TableCell>
         <div className="flex justify-end gap-2">
-          <Button
-            size="sm"
-            aria-label={t(cordoned ? 'opsView.nodes.uncordon_node' : 'opsView.nodes.cordon_node', { node })}
-            onClick={() =>
-              onTriggerAdminOp({
-                action: cordoned ? 'node_uncordon' : 'node_cordon',
-                target_node_id: node,
-              })
-            }
-          >
-            {t(cordoned ? 'opsView.uncordon' : 'opsView.cordon')}
-          </Button>
-          <Button
-            size="sm"
-            aria-label={t('opsView.nodes.drain_node', { node })}
-            onClick={() => onTriggerAdminOp({ action: 'node_drain', target_node_id: node })}
-          >
-            {t('opsView.drain')}
-          </Button>
+          {nodeStateVerbs(agent.node_state).map((verb) => (
+            <Button
+              key={verb}
+              size="sm"
+              aria-label={t(`opsView.nodes.${verb}_node`, { node })}
+              onClick={() => onTriggerAdminOp({ action: `node_${verb}`, target_node_id: node })}
+            >
+              {t(`opsView.${verb}`)}
+            </Button>
+          ))}
         </div>
       </TableCell>
     </TableRow>

@@ -2,8 +2,11 @@ import { ArrowDownToLine, Ban, CircleCheck, Recycle, ScanSearch, Shrink, Split }
 import type * as React from 'react';
 import { Button } from '@/components/ui/button';
 import { t } from '@/lib/i18n';
+import { nodeStateVerbs } from '@/lib/nodeActions';
 import type { TableOverviewView } from '@/lib/types';
 import type { DetailNodeAction, DetailTarget } from './detailTypes';
+
+const STATE_ICONS = { cordon: Ban, uncordon: CircleCheck, drain: ArrowDownToLine };
 
 function ActionBox({ children }: { children: React.ReactNode }) {
   return (
@@ -32,19 +35,18 @@ export function DetailActionsSection({
 }: DetailActionsSectionProps) {
   if (target.kind === 'node' && onNodeAction) {
     const { node_id: node, node_state: state } = target.agent;
-    const cordoned = state === 'cordoned';
     return (
       <ActionBox>
-        <Button
-          size="sm"
-          onClick={() => onNodeAction(cordoned ? 'node_uncordon' : 'node_cordon', node)}
-          icon={cordoned ? CircleCheck : Ban}
-        >
-          {t(cordoned ? 'opsView.uncordon' : 'opsView.cordon')}
-        </Button>
-        <Button size="sm" onClick={() => onNodeAction('node_drain', node)} icon={ArrowDownToLine}>
-          {t('opsView.drain')}
-        </Button>
+        {nodeStateVerbs(state).map((verb) => (
+          <Button
+            key={verb}
+            size="sm"
+            onClick={() => onNodeAction(`node_${verb}`, node)}
+            icon={STATE_ICONS[verb]}
+          >
+            {t(`opsView.${verb}`)}
+          </Button>
+        ))}
         <Button size="sm" onClick={() => onNodeAction('scrub', node)} icon={ScanSearch}>
           {t('cluster.scrub')}
         </Button>

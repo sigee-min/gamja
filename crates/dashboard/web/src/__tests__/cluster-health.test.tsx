@@ -172,6 +172,23 @@ describe('ClusterHealthPanel', () => {
     expect(onNavigate).toHaveBeenCalledWith('topology/tiers');
   });
 
+  it('explains each planned state once, after the urgent issues, and opens its node', () => {
+    const planned = (['cordoned', 'draining', 'maintenance'] as const).map((node_state) => agent({ node_id: `n-${node_state}`, node_state }));
+    const { onOpenDetail } = renderPanel({ agents: [...planned, agent({ node_id: 'n-z', node_state: 'fenced' })] });
+    const [urgent, list] = screen.getAllByRole('list');
+    expect(urgent).toHaveTextContent('n-z');
+    expect(list).toHaveAccessibleName('Taken out on purpose');
+    expect(within(list).getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+      'n-cordonedCordoned. It keeps its data and receives nothing new.',
+      expect.stringMatching(/^n-drainingDraining\. Replica groups that this node leads .* is not moved, so .* safe to remove\.$/),
+      'n-maintenanceIn maintenance. An operator took it out of service.',
+    ]);
+    for (const target of planned) {
+      fireEvent.click(within(list).getByRole('button', { name: target.node_id }));
+      expect(onOpenDetail).toHaveBeenLastCalledWith({ kind: 'node', agent: target });
+    }
+  });
+
   it('caps the visible list and expands the rest in place', async () => {
     const agents = Array.from({ length: 7 }, (_, i) => agent({ node_id: `n${i}`, node_state: 'degraded' }));
     const { onNavigate } = renderPanel({ agents });
