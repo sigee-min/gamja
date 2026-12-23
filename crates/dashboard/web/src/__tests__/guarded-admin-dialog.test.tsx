@@ -270,7 +270,7 @@ const SAID: [AdminOpAction, en: RegExp, ko: RegExp, enRow?: string, koRow?: stri
   ['join_token_revoke', /cannot be undone.*already joined stay/, /되돌릴 수 없습니다.*그대로 남습니다/],
   ['node_cordon', /^No new data .* still answers requests/, /새 데이터를 배치하지 않습니다.*요청도 계속 처리합니다/, 'Reason디스크 교체 <b>#12</b> {target}', '사유디스크 교체 <b>#12</b> {target}'],
   ['node_uncordon', /^New data can be placed on node-2 again/, /^node-2 노드에 다시 새 데이터를 배치하고/],
-  ['node_drain', /^Replica groups that node-2 leads are unavailable.*is not moved/, /^node-2 노드가 리더인 .* 사용할 수 없습니다.*옮기지 않습니다/],
+  ['node_drain', /^Replica groups that node-2 leads are unavailable.*is not moved.*safe to remove/, /^node-2 노드가 리더인 .* 사용할 수 없습니다.*옮기지 않으므로.*아닙니다/],
   ['node_maintenance', /out of service.*unavailable until.*fewer failures.*503/, /서비스에서 제외합니다.*사용할 수 없습니다.*장애가 줄어듭니다.*503/, 'Reasonnew power supply', '사유new power supply'],
   ['repl_step_down', /^node-2 is cut off .* refuses writes until/, /^node-2 노드가 격리되어 .* 쓰기를 거부합니다/, 'Only in term9,007,199,254,740,993', '실행 조건: 현재 텀9,007,199,254,740,993'],
   ['repl_promote', /after order 18,446,744,073,709,551,615 are lost if node-3 .* term 9,007,199,254,740,995,/, /^순서 18,446,744,073,709,551,615 이후.* 사라집니다.* 텀 9,007,199,254,740,995의/, `Group${'01'.repeat(16)}`, `그룹${'01'.repeat(16)}`],
@@ -287,7 +287,7 @@ const SAID: [AdminOpAction, en: RegExp, ko: RegExp, enRow?: string, koRow?: stri
   ['device_op', /^node-2 stops serving .* device 0 is copied to spare device 1\..*restart it/, /읽기와 쓰기를 멈춥니다.*장치 0의 .* 예비 장치 1에 복사합니다/],
   ['device_op', /^node-2 stops serving .* device 4294967295 .* removed/, /멈춥니다.*장치 4294967295의 .* 제거합니다/],
   ['device_op', /^node-2 stops serving .* device 3 .* removed/, /멈춥니다.*장치 3의 .* 제거합니다/, 'Time limit1 min', '제한 시간1분'],
-  ['device_op', /^Replica groups that node-2 leads are unavailable.*is not moved/, /^node-2 노드가 리더인 .* 사용할 수 없습니다.*옮기지 않습니다/],
+  ['device_op', /^Replica groups that node-2 leads are unavailable.*is not moved.*safe to remove/, /^node-2 노드가 리더인 .* 사용할 수 없습니다.*옮기지 않으므로.*아닙니다/],
   ['device_op', /^node-2 stops serving reads and writes until you restart it\..*not moved/, /^node-2 노드가 다시 시작할 때까지 .* 멈춥니다.*옮기지 않습니다/, 'Time limit1 min', '제한 시간1분'],
   ['table_split_partition', /^Writes to the upper part of orders:p9007199254740993 stop/, /^orders:p9007199254740993 파티션의 .* 쓰기가 잠시 멈춥니다/, 'Split at keyMiddle key', '나눌 키가운데 키'],
   ['table_split_partition', /^Writes to the upper part of orders:p3 stop/, /^orders:p3 파티션의 .* 쓰기가 잠시 멈춥니다/, 'Split at key6d3a', '나눌 키6d3a'],
@@ -296,7 +296,7 @@ const SAID: [AdminOpAction, en: RegExp, ko: RegExp, enRow?: string, koRow?: stri
   ['scrub_iops_set', /at most 50,000 disk operations per second.*finds damage later/, /초당 디스크 작업을 최대 50,000회.*손상을 늦게 찾습니다/],
   ['rebalance_throttle_set', /at most 1,000 MB per second on every node that has no limit of its own/, /^자체 한도가 없는 모든 노드에서 .* 초당 최대 1,000 MB/],
   ['rebalance_throttle_set', /on node-2 use at most 10 MB per second.*missing for longer/, /^node-2 노드의 .* 초당 최대 10 MB.*길어집니다/],
-  ['rack_drain', /^All nodes in rack rack-b1 are drained at once.*unavailable until/, /^랙 rack-b1의 모든 노드를 한꺼번에 비웁니다.*사용할 수 없습니다/, 'Reasonfloor work', '사유floor work'],
+  ['rack_drain', /^All nodes in rack rack-b1 are drained at once.*unavailable until.*safe to remove/, /^랙 rack-b1의 모든 노드를 한꺼번에 드레인합니다.*사용할 수 없습니다.*아닙니다/, 'Reasonfloor work', '사유floor work'],
 ];
 
 const expectAlert = (dialog: HTMLElement, text: string) => expect(within(dialog).getByRole('alert')).toHaveTextContent(text);
@@ -408,7 +408,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
 
   it.each([
     ['en', 'server', 'Drain node', SERVER_SAYS.en, 'Server confirmation valid for', '45s'],
-    ['ko', 'server', '노드 비우기', SERVER_SAYS.ko, '서버 확인 유효 시간', '45s'],
+    ['ko', 'server', '노드 드레인', SERVER_SAYS.ko, '서버 확인 유효 시간', '45s'],
     ['en', 'local', 'Restore locked snapshot', LOCAL_SAYS.en, 'Time left to confirm', '60s'],
     ['ko', 'local', '잠긴 스냅샷 복원', LOCAL_SAYS.ko, '남은 확인 시간', '60s'],
   ] as const)('says in %s what a %s confirmation does and who checked it', (locale, kind, title, says, clock, left) => {

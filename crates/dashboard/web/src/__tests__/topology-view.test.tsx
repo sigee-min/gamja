@@ -1,9 +1,11 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import type { AdminPage } from '@/components/layout/consoleNav';
 import { DiagnosticsModals, useAdminOverlays } from '@/components/modals/DiagnosticsModals';
+import { type Locale, setLocale } from '@/lib/i18n';
 import type { AgentCardView, ConsoleAdminOp } from '@/lib/types';
+import { nodeIssues } from '@/views/admin/overview/clusterHealth';
 import wire from './rust_wire_contracts.json';
 import { TopologyView } from '@/views/admin/TopologyView';
 import { ErasureAndTiersSection } from '@/views/admin/topology/ErasureAndTiersSection';
@@ -306,15 +308,19 @@ describe('Target node of the repair actions', () => {
   });
 });
 
+type NodeState = AgentCardView['node_state'];
+
 /** Placement with the real overlays, on a cluster with the given nodes or without a report. */
-function Console({ cluster, ids = ['a', 'b'] }: { cluster?: string; ids?: string[] }) {
-  const snapshot = cluster ? { ...FULL_CLUSTER_SNAPSHOT, cluster_id: cluster, agents: nodes(...ids) } : null;
+function Console({ cluster, ids = ['a', 'b'], state = 'active' }: { cluster?: string; ids?: string[]; state?: NodeState }) {
+  const agents = nodes(...ids).map((agent) => ({ ...agent, node_state: state }));
+  const snapshot = cluster ? { ...FULL_CLUSTER_SNAPSHOT, cluster_id: cluster, agents } : null;
   const overlays = useAdminOverlays({ ...SETUP, clusterId: cluster });
   const trigger = (op: ConsoleAdminOp) => void overlays.triggerAdminOp(op);
   const rest = { session: ADMIN_SESSION, autopilotStatus: null, onOpExecuted: vi.fn(), onRefreshAdminState: vi.fn() };
   return (
     <>
       <button onClick={() => trigger({ action: 'node_drain', target_node_id: 'b' })}>Drain</button>
+      <button onClick={() => overlays.openDetail({ kind: 'node', agent: agents[1] })}>Open b</button>
       {snapshot && <TopologyView {...TOPOLOGY_PROPS} snapshot={snapshot} onTriggerAdminOp={trigger} />}
       <DiagnosticsModals {...rest} overlays={overlays} clusterSnapshot={snapshot} onNavigate={vi.fn()} />
     </>
@@ -322,10 +328,13 @@ function Console({ cluster, ids = ['a', 'b'] }: { cluster?: string; ids?: string
 }
 
 describe('Confirmation of a guarded action', () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    setLocale('en');
+  });
 
   /** Cluster A with node b chosen. `sent` has every write that reaches the server. */
-  async function openConsole() {
+  async function openConsole(state?: NodeState) {
     const server = { sent: [] as unknown[], hold: Promise.resolve() };
     vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
       if (path.endsWith('/erasure')) return new Response(JSON.stringify(ERASURE));
@@ -338,11 +347,11 @@ describe('Confirmation of a guarded action', () => {
       const signed = { confirmation_token: 't', confirmation_digest: 'd', expires_at: 0, ttl_seconds: 60 };
       return new Response(JSON.stringify({ ...body.op, target, impact, expected_confirmation: target, ...signed }));
     });
-    const view = render(<Console cluster="A" />);
+    const view = render(<Console cluster="A" state={state} />);
     const show = (cluster?: string, ids?: string[]) =>
-      act(async () => view.rerender(<Console cluster={cluster} ids={ids} />));
+      act(async () => view.rerender(<Console cluster={cluster} ids={ids} state={state} />));
     await show('A');
-    choose('b');
+    if (!state) choose('b');
     return { server, show, start: (name: string) => act(async () => button(name).click()) };
   }
 
@@ -360,6 +369,45 @@ describe('Confirmation of a guarded action', () => {
     await act(async () => screen.getByRole('button', { name }).click());
     expect(server.sent.slice(2)).toEqual([{ op, confirmation_token: 't', confirm_target: 'b' }]);
     expect(enabled()).toEqual([]);
+  });
+
+  const sheetButton = (name: string) => within(screen.getByRole('dialog')).getByRole('button', { name });
+
+  it.each([
+    ['en', 'Cordon', 'node_cordon', 'active', 'Reason'],
+    ['en', 'Drain', 'node_drain', 'active', 'Reason'],
+    ['ko', '배치 재개', 'node_uncordon', 'cordoned', '사유'],
+    ['ko', '드레인', 'node_drain', 'cordoned', '사유'],
+  ] as const)('%s, %s in the node sheet sends no reason and shows none', async (locale, name, action, state, reason) => {
+    setLocale(locale);
+    const { server, start } = await openConsole(state);
+    await start('Open b');
+    await act(async () => sheetButton(name).click());
+    const op = { action, target_node_id: 'b' };
+    expect(server.sent).toEqual([{ op }]);
+    const dialog = screen.getByRole('alertdialog');
+    expect(within(dialog).queryByText(reason)).toBeNull();
+    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'b' } });
+    await act(async () => within(dialog).getAllByRole('button')[1].click());
+    expect(server.sent.slice(1)).toEqual([{ op, confirmation_token: 't', confirm_target: 'b' }]);
+  });
+
+  it.each<[Locale, string, string, string, RegExp]>([
+    ['en', 'Drain', 'Draining', 'this node', /requests and no new data.* is not moved, so .* not make the node safe to remove\.$/],
+    ['ko', '드레인', '드레인 중', '이 노드', /요청과 새 데이터를 .* 옮기지 않으므로, .* 안전하게 제거할 수 있는 것은 아닙니다\.$/],
+  ])('says the same about draining in the issue, the sheet and the confirmation (%s)', async (locale, name, label, self, says) => {
+    setLocale(locale);
+    const { start } = await openConsole('draining');
+    const [issue] = nodeIssues({ ...nodes('b')[0], node_state: 'draining' }, 0);
+    expect(issue).toMatchObject({ title: label, detail: expect.stringMatching(says) });
+    await start('Open b');
+    const sheet = within(screen.getByRole('dialog'));
+    expect(sheet.getByText(issue.detail)).toBeInTheDocument();
+    expect(sheet.getByText(label)).toBeInTheDocument();
+    await act(async () => sheetButton(name).click());
+    expect(screen.getByRole('alertdialog')).toHaveAccessibleDescription(
+      issue.detail.replace(self, locale === 'en' ? 'b' : 'b 노드'),
+    );
   });
 
   it.each([...ACTIONS, 'Drain'])('%s: only another cluster ends the confirmation', async (name) => {
