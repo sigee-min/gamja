@@ -5,6 +5,7 @@ import type { AdminViewsSharedProps } from '@/components/admin/types';
 import type { AdminPage } from '@/components/layout/consoleNav';
 import { DiagnosticsModals, useAdminOverlays } from '@/components/modals/DiagnosticsModals';
 import { NotificationProvider } from '@/components/shared/notifications';
+import { ControllerContext } from '@/hooks/useConsolePolling';
 import { type Locale, setLocale } from '@/lib/i18n';
 import type { AgentCardView, ConsoleAdminOp } from '@/lib/types';
 import { ClusterHealthPanel } from '@/views/admin/overview/ClusterHealthPanel';
@@ -80,11 +81,16 @@ const OPS = ['Scrub and repair', 'Free unused space', 'Start test run', 'Change 
 
 /** `onCommit` runs each time that the page has changed, before anything else can. */
 function renderTopology(first: Partial<typeof FULL_CLUSTER_SNAPSHOT> = {}, onCommit = () => {}) {
-  const page = (snapshot: typeof first) => (
-    <Profiler id="page" onRender={onCommit}>
-      <TopologyView {...TOPOLOGY_PROPS} snapshot={{ ...FULL_CLUSTER_SNAPSHOT, ...first, ...snapshot }} />
-    </Profiler>
-  );
+  const page = (change: typeof first) => {
+    const snapshot = { ...FULL_CLUSTER_SNAPSHOT, ...first, ...change };
+    return (
+      <Profiler id="page" onRender={onCommit}>
+        <ControllerContext value={snapshot.mode === 'direct' ? null : snapshot.cluster_id}>
+          <TopologyView {...TOPOLOGY_PROPS} snapshot={snapshot} />
+        </ControllerContext>
+      </Profiler>
+    );
+  };
   const view = render(page({}));
   return { ...view, show: (snapshot: typeof first) => view.rerender(page(snapshot)) };
 }

@@ -45,6 +45,14 @@ function syncFailed(prev: SyncState, err: unknown): SyncState {
   return { status: 'error', updatedAt: prev.updatedAt, error: toError(err) };
 }
 
+/**
+ * The cluster whose controller answers. Null: the current cluster report says that this console has
+ * none, so nobody asks for what only a controller gives. That is known only from a report that has
+ * just come: without one, or after one that failed, this is a string. It is decided only here.
+ */
+export const ControllerContext = React.createContext<string | null>('');
+export const useController = () => React.useContext(ControllerContext);
+
 export interface UseConsolePollingOptions {
   phase: ConsolePhase;
   session: Session | null;
@@ -61,6 +69,7 @@ export function useConsolePolling({
   const [clusterSnapshot, setClusterSnapshot] = React.useState<ClusterSnapshot | null>(null);
   const [telemetry, setTelemetry] = React.useState<ClusterTelemetrySummary | null>(null);
   const [autopilotStatus, setAutopilotStatus] = React.useState<AutopilotStatus | null>(null);
+  const [controller, setController] = React.useState<string | null>('');
   const [adminSync, setAdminSync] = React.useState<SyncState>(INITIAL_SYNC);
   const [telemetrySync, setTelemetrySync] = React.useState<SyncState>(INITIAL_SYNC);
   const autopilotControllerRef = React.useRef<PollingController | null>(null);
@@ -85,11 +94,27 @@ export function useConsolePolling({
       return;
     }
 
+    // Undefined until the first report.
+    let current: string | null | undefined;
+    const follow = (next: string | null) => {
+      if (next === current) return;
+      const first = current === undefined;
+      current = next;
+      setController(next);
+      // The telemetry that was asked for together with the first report is from this controller.
+      if (first && next !== null) return;
+      telemetryController.abort();
+      setTelemetry(null);
+      setTelemetrySync(INITIAL_SYNC);
+      if (next !== null) void telemetryController.run();
+    };
+
     const snapshotController = createPollingController({
       fetcher: (signal) => getClusterSnapshot({ signal }),
       onSuccess: (snap) => {
         setClusterSnapshot(snap);
         setAdminSync(syncSucceeded());
+        follow(snap.mode === 'direct' ? null : snap.cluster_id);
       },
       onError: (err) => {
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
@@ -99,6 +124,7 @@ export function useConsolePolling({
         }
         // Keep the last snapshot on screen; the shell marks it stale.
         setAdminSync((prev) => syncFailed(prev, err));
+        if (current === null) follow('');
       },
     });
     const telemetryController = createPollingController({
@@ -129,7 +155,10 @@ export function useConsolePolling({
     });
     const group = createPollingGroup([
       snapshotController,
-      telemetryController,
+      {
+        ...telemetryController,
+        run: async (mode) => current !== null && telemetryController.run(mode),
+      },
       autopilotController,
     ]);
     adminPollGroupRef.current = group;
@@ -178,6 +207,7 @@ export function useConsolePolling({
 
   const clearAdminData = React.useCallback(() => {
     setClusterSnapshot(null);
+    setController('');
     setTelemetry(null);
     setAutopilotStatus(null);
     setAdminSync(INITIAL_SYNC);
@@ -187,6 +217,7 @@ export function useConsolePolling({
 
   return {
     clusterSnapshot,
+    controller,
     telemetry,
     autopilotStatus,
     adminSync,

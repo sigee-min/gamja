@@ -721,7 +721,8 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     // Authoritative refresh runs immediately and updates cluster view without emitting an Audit # reply.
     expect(await screen.findByText('cluster-after-timeout')).toBeInTheDocument();
     expect(api.getClusterSnapshot).toHaveBeenCalledTimes(2);
-    expect(api.getOpsTelemetry).toHaveBeenCalledTimes(2);
+    // Once with the refresh, and once more because it reports another cluster.
+    expect(api.getOpsTelemetry).toHaveBeenCalledTimes(3);
     expect(api.getAutopilotStatus).toHaveBeenCalledTimes(2);
     expect(api.executeAdminOp).toHaveBeenCalledTimes(1);
 

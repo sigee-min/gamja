@@ -1,7 +1,8 @@
 import * as React from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdminApp } from '@/apps/AdminApp';
+import { useConsolePolling } from '@/hooks/useConsolePolling';
 import { createPollingController } from '@/lib/polling';
 import * as api from '@/lib/api';
 import {
@@ -162,6 +163,7 @@ describe('App polling & preload AbortController integration', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   it('passes AbortSignal to admin pollers and aborts in-flight requests on unmount', async () => {
@@ -301,4 +303,92 @@ describe('App polling & preload AbortController integration', () => {
     const lost = screen.getByRole('group', { name: 'Cannot reach the server' });
     expect(lost).not.toHaveAttribute('data-notify-timer');
   });
+
+  const DIRECT = { ...FULL_CLUSTER_SNAPSHOT, mode: 'direct', cluster_id: 'direct-agent' };
+  const CLUSTER = (id: string) => ({ ...FULL_CLUSTER_SNAPSHOT, cluster_id: id });
+  const DOWN = new api.ApiError(503);
+  // The first opening of a page also loads its chunk.
+  const LOADED = { timeout: 20_000 };
+  const tick = (ms = 5_000) => act(async () => vi.advanceTimersByTimeAsync(ms));
+
+  it('takes the mode only from a report that has just come, and keeps telemetry with its controller', async () => {
+    vi.useFakeTimers();
+    const asked: ReturnType<typeof deferred<typeof FULL_TELEMETRY>>[] = [];
+    vi.mocked(api.getOpsTelemetry).mockImplementation(() => (asked.push(deferred()), asked.at(-1)!.promise));
+    const onSessionExpired = vi.fn();
+    vi.mocked(api.getClusterSnapshot).mockRejectedValue(DOWN);
+    const { result } = renderHook(() =>
+      useConsolePolling({ phase: 'ready', session: ADMIN_SESSION, workspace: 'admin', onSessionExpired }));
+    await tick(0);
+    const seen = () => [result.current.controller, asked.length, !!result.current.telemetry, result.current.telemetrySync.status];
+    expect(seen()).toEqual(['', 1, false, 'loading']);
+    for (const [report, ...then] of [
+      [CLUSTER('A'), 'A', 1, true, 'live'],
+      [CLUSTER('A'), 'A', 2, true, 'live'],
+      [DIRECT, null, 3, false, 'loading'],
+      [DIRECT, null, 3, false, 'loading'],
+      [DOWN, '', 4, true, 'live'],
+      [DIRECT, null, 5, false, 'loading'],
+      [CLUSTER('B'), 'B', 6, true, 'live'],
+      [CLUSTER('A'), 'A', 8, true, 'live'],
+      [DOWN, 'A', 9, true, 'live'],
+      [DIRECT, null, 10, false, 'loading'],
+    ] as const) {
+      if (report instanceof Error) vi.mocked(api.getClusterSnapshot).mockRejectedValue(report);
+      else vi.mocked(api.getClusterSnapshot).mockResolvedValue(report);
+      await tick();
+      // Every request is answered now, also those that a change has made void.
+      await act(async () => asked.forEach((request) => request.resolve(FULL_TELEMETRY)));
+      expect([...seen(), vi.getTimerCount()]).toEqual([...then, 1]);
+    }
+    vi.mocked(api.getClusterSnapshot).mockRejectedValue(new api.ApiError(401));
+    await tick();
+    expect([onSessionExpired.mock.calls.length, result.current.controller, asked.length]).toEqual([1, null, 10]);
+  });
+
+  it.each([
+    ['overview', /^Totals for a whole cluster need/, []],
+    ['topology/tiers', /^The protection report needs/, ['ops/erasure', 'ops/preflight']],
+    ['data/storage', /^(Setting limits for a tenant|Moving or deleting old objects by rule) needs/, ['ops/ilm', 'ops/quotas']],
+    ['automation', /^Webhooks and the list/, ['events/outbox', 'hooks', 'hooks/dlq']],
+    ['automation/dlq', /^Keeping the events/, ['hooks', 'hooks/dlq']],
+    ['automation/dr', /^Taking snapshots/, ['ops/backups/schedules']],
+    ['security', /^Changing sign-in providers/, ['admin/auth/config']],
+    ['security/shield', /^Ransomware protection needs/, ['admin/shield/status']],
+    ['Diagnose', /^The checks run on a controller/, ['ops/doctor']],
+  ])('asks no controller from %s without one, says so, and asks at once when there is one', async (page, says, only) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    window.location.hash = `#/admin/${page === 'Diagnose' ? 'topology' : page}`;
+    let sent: string[] = [];
+    let late: ((answer: Response) => void)[] = [];
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      const path = url.replace('/console/api/', '').split('?')[0];
+      if (path === 'snapshot') return Promise.resolve(new Response(null, { status: 503 }));
+      sent.push(path);
+      return new Promise<Response>((resolve) => late.push(resolve));
+    }));
+    vi.mocked(api.getClusterSnapshot).mockResolvedValue(DIRECT);
+    render(React.createElement(AdminApp));
+    if (page === 'Diagnose') fireEvent.click(await screen.findByRole('button', { name: page }, LOADED));
+    const parts = page === 'data/storage' ? 2 : 1;
+    expect(await screen.findAllByText(says, {}, LOADED)).toHaveLength(parts);
+    for (const round of [1, 2]) {
+      vi.mocked(api.getOpsTelemetry).mockClear();
+      await tick(15_000);
+      const failed = screen.queryAllByText(/^Could not load/).filter((it) => !/Node telemetry|Storage use/.test(it.textContent!));
+      expect([sent, vi.mocked(api.getOpsTelemetry).mock.calls.length, failed]).toEqual([[], 0, []]);
+      if (round === 2) break;
+      for (const [id, telemetry] of [['A', 1], ['B', 3]] as const) {
+        sent = [];
+        vi.mocked(api.getClusterSnapshot).mockResolvedValue(CLUSTER(id));
+        await tick();
+        expect([id, sent.sort(), vi.mocked(api.getOpsTelemetry).mock.calls.length]).toEqual([id, only, telemetry]);
+      }
+      expect(screen.queryByText(says)).not.toBeInTheDocument();
+      vi.mocked(api.getClusterSnapshot).mockResolvedValue(DIRECT);
+      await tick();
+      [sent, late] = [[], (late.forEach((answer) => answer(new Response(null, { status: 503 }))), [])];
+      expect(screen.getAllByText(says)).toHaveLength(parts);
+    }
+  }, 30_000);
 });

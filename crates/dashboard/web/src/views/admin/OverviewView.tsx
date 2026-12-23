@@ -3,6 +3,7 @@ import { MicroStoreHeatmap } from '@/components/admin/telemetry/MicroStoreHeatma
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import { StaleNotice } from '@/components/shared/state';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { useController } from '@/hooks/useConsolePolling';
 import { useResource } from '@/hooks/useResource';
 import { getSnapshot } from '@/lib/api';
 import { t } from '@/lib/i18n';
@@ -21,6 +22,7 @@ export function OverviewView({
   onNavigate,
   onRefresh,
 }: AdminViewsSharedProps) {
+  const controller = useController();
   const nodeSnap = useResource(getSnapshot, [], { pollKey: snapshot.captured_at_ms });
 
   const metrics = React.useMemo(
@@ -40,6 +42,9 @@ export function OverviewView({
         onOpenDetail={onOpenDetail}
         onNavigate={onNavigate}
       />
+      {controller === null && (
+        <p className="text-ink2">{t('opsView.needs_controller.totals')}</p>
+      )}
       {telemetrySync.error && (
         <StaleNotice
           error={telemetrySync.error}

@@ -3,6 +3,7 @@ import type { AdminViewsSharedProps } from '@/components/admin/types';
 import { useLoadFailure } from '@/components/shared/notifications';
 import { ageText } from '@/components/shared/state';
 import type { AdminPage } from '@/components/layout/consoleNav';
+import { useController } from '@/hooks/useConsolePolling';
 import type { Resource } from '@/hooks/useResource';
 import { classifyLoadError, getErasureStatus, getOpsPreflight, toError } from '@/lib/api';
 import { t } from '@/lib/i18n';
@@ -25,7 +26,7 @@ const INITIAL_SOURCE: SourceState<never> = {
 };
 
 interface Reports {
-  /** The cluster that the reports are about. Null: the console has no controller to ask. */
+  /** The cluster that the reports are about, as `useController` gives it. */
   cluster: string | null;
   erasure: SourceState<ErasureStatus>;
   preflight: SourceState<PreflightReport>;
@@ -97,8 +98,8 @@ function SourceAge({ subject, source: { error, updatedAt } }: NamedSource) {
 }
 
 /**
- * Why the actions are off, while they are. Only the mode in the cluster report, which the console
- * sets from its own configuration, tells that there is no controller. A failed request does not.
+ * Why the actions are off, while they are. A failed request does not tell that there is no
+ * controller.
  */
 function whyOff(direct: boolean, sources: NamedSource[], preflight?: PreflightReport): ActionsOff {
   if (direct) return { reason: 'direct' };
@@ -144,8 +145,9 @@ function NodesPage({ snapshot, onOpenDetail, onTriggerAdminOp }: AdminViewsShare
 }
 
 function PlacementPage({ snapshot, onTriggerAdminOp }: AdminViewsSharedProps) {
-  const direct = snapshot.mode === 'direct';
-  const { erasure, preflight } = useReports(direct ? null : snapshot.cluster_id);
+  const controller = useController();
+  const direct = controller === null;
+  const { erasure, preflight } = useReports(controller);
 
   const canOperate = Boolean(
     erasure.data && !erasure.error && preflight.data?.ready && !preflight.error,

@@ -17,6 +17,7 @@ import { DlqTab } from './automation/DlqTab';
 import { HooksCard } from './automation/HooksCard';
 import { OutboxStreamCard } from './automation/OutboxStreamCard';
 import { SnapshotsDrTab } from './automation/SnapshotsDrTab';
+import { ControllerPage } from './NeedsController';
 
 export const MAX_STREAMED_EVENTS = 200;
 
@@ -43,9 +44,26 @@ export function AutomationView({
   page,
   ...props
 }: AdminViewsSharedProps & { page: AdminPage }) {
-  if (page === 'automation/dlq') return <FailedDeliveriesPage {...props} />;
-  if (page === 'automation/dr') return <SnapshotsPage {...props} />;
-  return <HooksPage {...props} />;
+  switch (page) {
+    case 'automation/dlq':
+      return (
+        <ControllerPage says="opsView.needs_controller.dlq">
+          <FailedDeliveriesPage {...props} />
+        </ControllerPage>
+      );
+    case 'automation/dr':
+      return (
+        <ControllerPage says="opsView.needs_controller.schedules">
+          <SnapshotsPage {...props} />
+        </ControllerPage>
+      );
+    default:
+      return (
+        <ControllerPage says="opsView.needs_controller.hooks">
+          <HooksPage {...props} />
+        </ControllerPage>
+      );
+  }
 }
 
 function HooksPage({ snapshot, csrfToken }: AdminViewsSharedProps) {
