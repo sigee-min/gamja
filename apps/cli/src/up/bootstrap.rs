@@ -100,23 +100,24 @@ pub fn verify_controller_volume_dir(dir: &Path) -> Result<VolumeInitState> {
         .map(|m| m.file_type().is_file() && m.len() > 0)
         .unwrap_or(false);
     if !seed_ok {
-        return Ok(VolumeInitState::PartialOrCorrupt(
-            "controller volume is missing non-empty pki/ca-seed.json".to_owned(),
-        ));
+        return Ok(VolumeInitState::PartialOrCorrupt {
+            detail: "controller volume is missing non-empty pki/ca-seed.json".to_owned(),
+        });
     }
     let Some(material) = transport::bootstrap::load_committed_pki(&pki_dir)? else {
-        return Ok(VolumeInitState::PartialOrCorrupt(
-            "controller volume has incomplete or unusable committed PKI generation".to_owned(),
-        ));
+        return Ok(VolumeInitState::PartialOrCorrupt {
+            detail: "controller volume has incomplete or unusable committed PKI generation"
+                .to_owned(),
+        });
     };
     if let Err(err) = pki::tls::verify_client_cert_chain(
         &material.ca_pem,
         &material.cert_pem,
         model::time::now_secs(),
     ) {
-        return Ok(VolumeInitState::PartialOrCorrupt(format!(
-            "controller committed PKI failed chain/validity verification: {err}"
-        )));
+        return Ok(VolumeInitState::PartialOrCorrupt {
+            detail: format!("controller committed PKI failed chain/validity verification: {err}"),
+        });
     }
     let ca_pin = cert_pem_sha256_pin(&material.ca_pem)
         .map_err(|_| Error::InvalidArgument("controller ca.crt PEM is invalid".into()))?;
@@ -308,8 +309,8 @@ fn summarize_init_states(inspected: &[InspectedVolume]) -> String {
             Some(VolumeInitState::Empty) => format!("{}=empty", v.logical),
             Some(VolumeInitState::EmptyStorageStub) => format!("{}=empty_stub", v.logical),
             Some(VolumeInitState::Initialized { .. }) => format!("{}=initialized", v.logical),
-            Some(VolumeInitState::PartialOrCorrupt(reason)) => {
-                format!("{}=partial_or_corrupt({reason})", v.logical)
+            Some(VolumeInitState::PartialOrCorrupt { detail }) => {
+                format!("{}=partial_or_corrupt({detail})", v.logical)
             }
         })
         .collect::<Vec<_>>()

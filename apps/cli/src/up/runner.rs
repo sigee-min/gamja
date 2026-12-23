@@ -10,12 +10,11 @@ use super::{
     bootstrap::PkiVerification,
     spec::{InitTargetKind, OptionalService, ServiceSpec, StackProfile},
     state::redact_sensitive_output,
-    volume_probe::VolumeProbeReport,
 };
 use contracts::controller::{IssuedJoinToken, PeerRole};
 pub use docker::DockerComposeRunner;
 use model::{Error, Result};
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{
     collections::BTreeMap,
     env,
@@ -61,13 +60,38 @@ pub struct ProjectContainer {
     pub owner_id: Option<String>,
 }
 
-/// Inspected initialization state of a Docker named volume owned by a Compose project.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Inspected initialization state of a Docker named volume owned by a Compose project, and the
+/// bounded non-secret JSON that `--internal-probe storage|controller` prints.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum VolumeInitState {
     Empty,
     EmptyStorageStub,
-    Initialized { ca_pin: Option<[u8; 32]> },
-    PartialOrCorrupt(String),
+    Initialized {
+        #[serde(rename = "ca_pin_hex", default)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(serialize_with = "encode_ca_pin", deserialize_with = "decode_ca_pin")]
+        ca_pin: Option<[u8; 32]>,
+    },
+    PartialOrCorrupt {
+        detail: String,
+    },
+}
+
+fn encode_ca_pin<S: Serializer>(
+    pin: &Option<[u8; 32]>,
+    out: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    pin.map(|pin| model::hex::encode(&pin)).serialize(out)
+}
+
+fn decode_ca_pin<'de, D: Deserializer<'de>>(
+    raw: D,
+) -> std::result::Result<Option<[u8; 32]>, D::Error> {
+    Option::<String>::deserialize(raw)?
+        .map(|hex| model::hex::decode_array(&hex, "invalid ca_pin_hex"))
+        .transpose()
+        .map_err(de::Error::custom)
 }
 
 /// Container status parsed from `docker compose ps --all --format json`.
@@ -309,13 +333,12 @@ pub(crate) fn parse_container_ls_output(raw: &str) -> Vec<ProjectContainer> {
 }
 
 pub(crate) fn parse_volume_probe_report(raw: &str) -> Result<VolumeInitState> {
-    let report: VolumeProbeReport = serde_json::from_str(raw.trim()).map_err(|err| {
+    serde_json::from_str(raw.trim()).map_err(|err| {
         Error::backend_message(format!(
             "invalid volume probe JSON output: {}",
             redact_sensitive_output(&err.to_string())
         ))
-    })?;
-    report.into_state()
+    })
 }
 
 pub(crate) fn parse_pki_verification_output(raw: &str) -> Result<PkiVerification> {

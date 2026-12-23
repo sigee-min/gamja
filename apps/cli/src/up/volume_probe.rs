@@ -5,12 +5,11 @@
 //! stays strictly inside the probe process; stdout emits only bounded, non-secret JSON results.
 
 use super::{
-    bootstrap::{PkiVerification, verify_committed_pki_dir, verify_controller_volume_dir},
+    bootstrap::{verify_committed_pki_dir, verify_controller_volume_dir},
     runner::VolumeInitState,
 };
 use contracts::controller::PeerRole;
 use model::{Error, Result, binary::Magic};
-use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     ffi::OsString,
@@ -81,52 +80,6 @@ fn sandboxed_mount_args(
     .collect()
 }
 
-/// Bounded non-secret JSON payload printed by `--internal-probe storage|controller`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub(crate) enum VolumeProbeReport {
-    Empty,
-    EmptyStorageStub,
-    Initialized {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        ca_pin_hex: Option<String>,
-    },
-    PartialOrCorrupt {
-        detail: String,
-    },
-}
-
-impl VolumeProbeReport {
-    pub(crate) fn from_state(state: VolumeInitState) -> Self {
-        match state {
-            VolumeInitState::Empty => Self::Empty,
-            VolumeInitState::EmptyStorageStub => Self::EmptyStorageStub,
-            VolumeInitState::Initialized { ca_pin } => Self::Initialized {
-                ca_pin_hex: ca_pin.map(|p| model::hex::encode(&p)),
-            },
-            VolumeInitState::PartialOrCorrupt(detail) => Self::PartialOrCorrupt { detail },
-        }
-    }
-
-    pub(crate) fn into_state(self) -> Result<VolumeInitState> {
-        match self {
-            Self::Empty => Ok(VolumeInitState::Empty),
-            Self::EmptyStorageStub => Ok(VolumeInitState::EmptyStorageStub),
-            Self::Initialized { ca_pin_hex } => {
-                let ca_pin = match ca_pin_hex {
-                    Some(hex) => Some(model::hex::decode_array::<32>(
-                        &hex,
-                        "volume probe returned invalid ca_pin_hex",
-                    )?),
-                    None => None,
-                };
-                Ok(VolumeInitState::Initialized { ca_pin })
-            }
-            Self::PartialOrCorrupt { detail } => Ok(VolumeInitState::PartialOrCorrupt(detail)),
-        }
-    }
-}
-
 /// Read-only verification of a Gamja storage volume directory (`pool.img`).
 ///
 /// Verifies every durable initialization artifact without taking an exclusive flock, mutating
@@ -147,16 +100,16 @@ pub fn inspect_storage_dir(dir: &Path) -> Result<VolumeInitState> {
     let meta = match fs::symlink_metadata(&pool_path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(VolumeInitState::PartialOrCorrupt(
-                "storage volume is non-empty and missing pool.img".to_owned(),
-            ));
+            return Ok(VolumeInitState::PartialOrCorrupt {
+                detail: "storage volume is non-empty and missing pool.img".to_owned(),
+            });
         }
         Err(err) => return Err(err.into()),
     };
     if !meta.file_type().is_file() {
-        return Ok(VolumeInitState::PartialOrCorrupt(
-            "storage volume pool.img is not a regular file".to_owned(),
-        ));
+        return Ok(VolumeInitState::PartialOrCorrupt {
+            detail: "storage volume pool.img is not a regular file".to_owned(),
+        });
     }
     let observed_len = meta.len();
     if observed_len == 0 && first.file_name() == "pool.img" && entries.next().transpose()?.is_none()
@@ -164,10 +117,12 @@ pub fn inspect_storage_dir(dir: &Path) -> Result<VolumeInitState> {
         return Ok(VolumeInitState::EmptyStorageStub);
     }
     if observed_len < (2 * PAGE_BYTES) as u64 {
-        return Ok(VolumeInitState::PartialOrCorrupt(format!(
-            "pool.img is truncated ({observed_len} bytes < {})",
-            2 * PAGE_BYTES
-        )));
+        return Ok(VolumeInitState::PartialOrCorrupt {
+            detail: format!(
+                "pool.img is truncated ({observed_len} bytes < {})",
+                2 * PAGE_BYTES
+            ),
+        });
     }
 
     let mut file = File::open(&pool_path)?;
@@ -180,24 +135,26 @@ pub fn inspect_storage_dir(dir: &Path) -> Result<VolumeInitState> {
         .flatten()
         .max_by_key(|sb| sb.generation)
     else {
-        return Ok(VolumeInitState::PartialOrCorrupt(
-            "pool.img superblock failed validation".to_owned(),
-        ));
+        return Ok(VolumeInitState::PartialOrCorrupt {
+            detail: "pool.img superblock failed validation".to_owned(),
+        });
     };
 
     if observed_len < sb.capacity {
-        return Ok(VolumeInitState::PartialOrCorrupt(format!(
-            "pool.img length ({observed_len} bytes) is smaller than declared capacity ({} bytes)",
-            sb.capacity
-        )));
+        return Ok(VolumeInitState::PartialOrCorrupt {
+            detail: format!(
+                "pool.img length ({observed_len} bytes) is smaller than declared capacity ({} bytes)",
+                sb.capacity
+            ),
+        });
     }
 
     let layout = match sb.layout() {
         Ok(l) => l,
         Err(err) => {
-            return Ok(VolumeInitState::PartialOrCorrupt(format!(
-                "pool.img container layout is invalid: {err}"
-            )));
+            return Ok(VolumeInitState::PartialOrCorrupt {
+                detail: format!("pool.img container layout is invalid: {err}"),
+            });
         }
     };
 
@@ -212,9 +169,9 @@ pub fn inspect_storage_dir(dir: &Path) -> Result<VolumeInitState> {
         &mut idx1,
     )?;
     if SlabSlotIndex::decode(&idx0).is_err() && SlabSlotIndex::decode(&idx1).is_err() {
-        return Ok(VolumeInitState::PartialOrCorrupt(
-            "pool.img slab index region is not initialized".to_owned(),
-        ));
+        return Ok(VolumeInitState::PartialOrCorrupt {
+            detail: "pool.img slab index region is not initialized".to_owned(),
+        });
     }
 
     // Verify Region 2 WAL lanes (OverlayWal & MetaWal formatted; ApprovalLane0 & ApprovalLane1
@@ -226,9 +183,9 @@ pub fn inspect_storage_dir(dir: &Path) -> Result<VolumeInitState> {
         read_exact_at(&mut file, bounds.offset, &mut page0)?;
         read_exact_at(&mut file, bounds.offset + PAGE_BYTES as u64, &mut page1)?;
         if RingWalHeader::decode(&page0).is_err() && RingWalHeader::decode(&page1).is_err() {
-            return Ok(VolumeInitState::PartialOrCorrupt(format!(
-                "pool.img WAL lane `{lane:?}` is not initialized"
-            )));
+            return Ok(VolumeInitState::PartialOrCorrupt {
+                detail: format!("pool.img WAL lane `{lane:?}` is not initialized"),
+            });
         }
     }
     let journal_magic = Magic::VolumeJournalLog.as_bytes();
@@ -236,9 +193,11 @@ pub fn inspect_storage_dir(dir: &Path) -> Result<VolumeInitState> {
         let bounds = layout.lane_bounds(lane);
         read_exact_at(&mut file, bounds.offset, &mut page0)?;
         if &page0[..journal_magic.len()] != journal_magic {
-            return Ok(VolumeInitState::PartialOrCorrupt(format!(
-                "pool.img approval lane `{lane:?}` is not bound (incomplete pool initialization)"
-            )));
+            return Ok(VolumeInitState::PartialOrCorrupt {
+                detail: format!(
+                    "pool.img approval lane `{lane:?}` is not bound (incomplete pool initialization)"
+                ),
+            });
         }
     }
 
@@ -248,9 +207,9 @@ pub fn inspect_storage_dir(dir: &Path) -> Result<VolumeInitState> {
     let header = match DeviceHeader::decode(&page0) {
         Ok(header) => header,
         Err(err) => {
-            return Ok(VolumeInitState::PartialOrCorrupt(format!(
-                "pool.img B-tree device header is not initialized: {err}"
-            )));
+            return Ok(VolumeInitState::PartialOrCorrupt {
+                detail: format!("pool.img B-tree device header is not initialized: {err}"),
+            });
         }
     };
     inspect_storage_btree_snapshot(&mut file, btree_base, layout.btree_region.len, &header)
@@ -269,23 +228,24 @@ pub(crate) fn inspect_storage_btree_snapshot<R: Read + Seek>(
             Ok(root) => root,
             Err(Error::Conflict(msg)) => return Err(Error::Conflict(msg)),
             Err(err) => {
-                return Ok(VolumeInitState::PartialOrCorrupt(format!(
-                    "pool.img B-tree committed root is invalid: {err}"
-                )));
+                return Ok(VolumeInitState::PartialOrCorrupt {
+                    detail: format!("pool.img B-tree committed root is invalid: {err}"),
+                });
             }
         };
         let Some(app_root) = root.app_root else {
-            return Ok(VolumeInitState::PartialOrCorrupt(
-                "pool.img has no committed pool format/metadata root (interrupted initialization)"
-                    .to_owned(),
-            ));
+            return Ok(VolumeInitState::PartialOrCorrupt {
+                detail:
+                    "pool.img has no committed pool format/metadata root (interrupted initialization)"
+                        .to_owned(),
+            });
         };
         let Some(member) = root.members.iter().find(|member| {
             member.id == header.id && member.uuid == header.uuid && root.group == header.group
         }) else {
-            return Ok(VolumeInitState::PartialOrCorrupt(
-                "pool.img committed root does not identify its B-tree device".to_owned(),
-            ));
+            return Ok(VolumeInitState::PartialOrCorrupt {
+                detail: "pool.img committed root does not identify its B-tree device".to_owned(),
+            });
         };
         let end = member.tail.min(btree_len);
         let check_result = {
@@ -301,16 +261,16 @@ pub(crate) fn inspect_storage_btree_snapshot<R: Read + Seek>(
             Ok(after) if after == root => {
                 return match check_result {
                     Ok(()) => Ok(VolumeInitState::Initialized { ca_pin: None }),
-                    Err(err) => Ok(VolumeInitState::PartialOrCorrupt(format!(
-                        "pool.img committed Pool metadata is invalid: {err}"
-                    ))),
+                    Err(err) => Ok(VolumeInitState::PartialOrCorrupt {
+                        detail: format!("pool.img committed Pool metadata is invalid: {err}"),
+                    }),
                 };
             }
             Ok(_) | Err(Error::Conflict(_)) => continue,
             Err(err) => {
-                return Ok(VolumeInitState::PartialOrCorrupt(format!(
-                    "pool.img B-tree committed root is invalid: {err}"
-                )));
+                return Ok(VolumeInitState::PartialOrCorrupt {
+                    detail: format!("pool.img B-tree committed root is invalid: {err}"),
+                });
             }
         }
     }
@@ -361,24 +321,12 @@ pub(crate) fn run_internal_probe(args: &[OsString]) -> Result<()> {
         v.to_str()
             .ok_or_else(|| Error::InvalidArgument("internal probe argument must be UTF-8".into()))
     }
-    match args {
+    let report = match args {
         [kind, dir] if text(kind)? == "storage" => {
-            let state = inspect_storage_dir(Path::new(dir))?;
-            let report = VolumeProbeReport::from_state(state);
-            println!(
-                "{}",
-                serde_json::to_string(&report).map_err(Error::backend)?
-            );
-            Ok(())
+            serde_json::to_string(&inspect_storage_dir(Path::new(dir))?)
         }
         [kind, dir] if text(kind)? == "controller" => {
-            let state = verify_controller_volume_dir(Path::new(dir))?;
-            let report = VolumeProbeReport::from_state(state);
-            println!(
-                "{}",
-                serde_json::to_string(&report).map_err(Error::backend)?
-            );
-            Ok(())
+            serde_json::to_string(&verify_controller_volume_dir(Path::new(dir))?)
         }
         [kind, dir, ca_pin_hex, role_raw, node_id] if text(kind)? == "workload-pki" => {
             let ca_pin = model::hex::decode_array::<32>(
@@ -388,16 +336,19 @@ pub(crate) fn run_internal_probe(args: &[OsString]) -> Result<()> {
             let role = PeerRole::parse(text(role_raw)?).ok_or_else(|| {
                 Error::InvalidArgument("invalid --internal-probe peer role".into())
             })?;
-            let result: PkiVerification =
-                verify_committed_pki_dir(Path::new(dir), &ca_pin, role, text(node_id)?)?;
-            println!(
-                "{}",
-                serde_json::to_string(&result).map_err(Error::backend)?
-            );
-            Ok(())
+            serde_json::to_string(&verify_committed_pki_dir(
+                Path::new(dir),
+                &ca_pin,
+                role,
+                text(node_id)?,
+            )?)
         }
-        _ => Err(Error::InvalidArgument(
-            "invalid --internal-probe arguments".into(),
-        )),
-    }
+        _ => {
+            return Err(Error::InvalidArgument(
+                "invalid --internal-probe arguments".into(),
+            ));
+        }
+    };
+    println!("{}", report.map_err(Error::backend)?);
+    Ok(())
 }
