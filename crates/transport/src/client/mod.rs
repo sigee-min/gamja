@@ -530,8 +530,20 @@ impl Connection {
         decode(&self.raw_binary_async(path, body, limit).await?)
     }
 
-    pub(crate) fn raw_binary(&self, path: &str, body: Vec<u8>, limit: usize) -> Result<Vec<u8>> {
+    /// A success payload can be smaller than an error frame, so the status picks the byte
+    /// ceiling before the body is read.
+    pub(crate) fn raw_binary(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        success_limit: usize,
+    ) -> Result<Vec<u8>> {
         let response = self.post(path, &body)?;
+        let limit = if response.is_success() {
+            success_limit
+        } else {
+            wire::MAX_ERROR_REPLY
+        };
         let (success_status, bytes) = read_bounded_reply(response, limit)?;
         check_raw_reply(success_status, bytes)
     }
