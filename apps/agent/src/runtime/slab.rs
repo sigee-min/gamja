@@ -265,7 +265,7 @@ impl SlabPlane {
         shards.sort_by_key(|s| (s.shard_id, s.replica_id));
         let mut added_extra = false;
         for shard in &shards {
-            if self.register_local_disk_inner(shard) {
+            if self.register_local_disk(shard) {
                 added_extra = true;
             }
         }
@@ -274,13 +274,7 @@ impl SlabPlane {
         }
     }
 
-    pub(crate) fn register_local_disk(&self, shard: &pool::MicroStoreShard) {
-        if self.register_local_disk_inner(shard) {
-            self.refresh_local_targets();
-        }
-    }
-
-    fn register_local_disk_inner(&self, shard: &pool::MicroStoreShard) -> bool {
+    fn register_local_disk(&self, shard: &pool::MicroStoreShard) -> bool {
         if self
             .primary_slab_region
             .upgrade()

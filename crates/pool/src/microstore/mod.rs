@@ -37,12 +37,11 @@ use placement::MediaClass;
 use provision::open_disk_shards;
 use replication::slab::SlabFabric;
 #[allow(clippy::disallowed_types)]
-// Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
+// Deliberate fail-closed panic fence for MicroStoreRouter route pin mutation.
 use std::{
-    collections::BTreeSet,
     ops::Deref,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, atomic::AtomicU32},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 use volume::{
     Limits, Store, StoreRuntimeProfile, block_container::BlockSlabRegion, budget::MemoryBudget,
@@ -212,25 +211,14 @@ impl Deref for ShardSliceGuard {
 }
 
 /// Consistent BLAKE3 router across physical-disk-backed [`MicroStoreShard`] instances with
-/// live hot-disk addition, durable route pinning, single node-wide [`MemoryBudget`], and
-/// per-shard health isolation.
-///
-/// Canonical lock order: `add_lock` -> `route_lock` -> `registered_disks`.
+/// durable route pinning, single node-wide [`MemoryBudget`], and per-shard health isolation.
 pub struct MicroStoreRouter {
     topology: CachePadded<ArcSwap<routing::RouterTopology>>,
     config: MicroStoreConfig,
     memory_budget: Arc<MemoryBudget>,
-    shared_fabric: Option<Arc<SlabFabric>>,
-    next_shard_id: CachePadded<AtomicU32>,
-    #[allow(clippy::disallowed_types)]
-    // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
-    registered_disks: Mutex<BTreeSet<String>>,
     #[allow(clippy::disallowed_types)]
     // Deliberate fail-closed panic fence for MicroStoreRouter route pin mutation.
     route_lock: Mutex<()>,
-    #[allow(clippy::disallowed_types)]
-    // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
-    add_lock: Mutex<()>,
     s3_event_subscribers: OnceLock<Arc<dyn S3EventSubscriberLookup>>,
 }
 
@@ -248,10 +236,6 @@ impl MicroStoreRouter {
         &self,
         port: Arc<dyn contracts::table::decision::BranchWriterPort>,
     ) -> Result<()> {
-        let _guard = self
-            .add_lock
-            .lock()
-            .map_err(|_| Error::conflict("disk registry poisoned"))?;
         for shard in self.shards().iter() {
             shard
                 .runtime()
@@ -344,7 +328,6 @@ impl MicroStoreRouter {
     ) -> Result<Self> {
         let primary_locked_zero = primary.is_some();
         let mut initial_shards = Vec::new();
-        let mut seen_disks = BTreeSet::new();
         let mut next_id = 0u32;
 
         if let Some((primary_disk, primary_owner, primary_replica_id)) = primary {
@@ -354,7 +337,6 @@ impl MicroStoreRouter {
             let replica_id =
                 primary_replica_id.unwrap_or_else(|| ReplicaId(container.replica_id()));
             let slab_region = Arc::clone(container.slab_region());
-            seen_disks.insert(primary_disk.spec.disk_id.clone());
             initial_shards.push(MicroStoreShard {
                 shard_id: 0,
                 disk_id: primary_disk.spec.disk_id.clone(),
@@ -376,7 +358,6 @@ impl MicroStoreRouter {
         }
 
         for disk in remaining_disks {
-            seen_disks.insert(disk.spec.disk_id.clone());
             initial_shards.extend(open_disk_shards(
                 &config,
                 disk,
@@ -386,21 +367,14 @@ impl MicroStoreRouter {
             )?);
         }
 
-        let (topology, next_id) =
-            routing::bootstrap_topology_and_routes(initial_shards, primary_locked_zero)?;
+        let topology = routing::bootstrap_topology_and_routes(initial_shards, primary_locked_zero)?;
 
         Ok(Self {
             topology: CachePadded::new(ArcSwap::from_pointee(topology)),
             config,
             memory_budget,
-            shared_fabric: fabric,
-            next_shard_id: CachePadded::new(AtomicU32::new(next_id)),
-            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
-            registered_disks: Mutex::new(seen_disks),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter route pin mutation.
             route_lock: Mutex::new(()),
-            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
-            add_lock: Mutex::new(()),
             s3_event_subscribers: OnceLock::new(),
         })
     }
@@ -464,15 +438,11 @@ impl MicroStoreRouter {
             .map_err(|_| Error::OutcomeUnknown("micro-store route lock poisoned".into()))
     }
 
-    /// Install the hydrated lookup on every current and future shard before exposing it.
+    /// Install the hydrated lookup on every shard, once.
     pub fn attach_s3_event_subscribers(
         &self,
         lookup: Arc<dyn S3EventSubscriberLookup>,
     ) -> Result<()> {
-        let _add_guard = self
-            .add_lock
-            .lock()
-            .map_err(|_| Error::OutcomeUnknown("micro-store add_disk lock poisoned".into()))?;
         self.s3_event_subscribers
             .set(Arc::clone(&lookup))
             .map_err(|_| {
@@ -588,15 +558,13 @@ mod tests {
     }
 
     #[test]
-    fn open_router_mode_errors_and_expansion() -> Result<()> {
+    fn open_router_modes_order_and_errors() -> Result<()> {
         let (dir, cfg) = (tempfile::tempdir()?, MicroStoreConfig::default());
         let d = |id: &str, n| disk(dir.path(), id, n);
-        let check = |r: &MicroStoreRouter, p, e, n| {
+        let check = |r: &MicroStoreRouter, p, e| {
             let s = r.shards();
             let ids: Vec<_> = s.iter().map(|x| (x.shard_id, x.disk_id.as_str())).collect();
             assert_eq!(ids, [(0, p), (1, p), (2, e)]);
-            create_missing_images(&cfg, &[d(n, 1)], CAP).unwrap();
-            assert_eq!(r.add_disk(d(n, 1)).unwrap(), [3]);
         };
         let dup = |r: Result<MicroStoreRouter>| {
             let want = format!("invalid argument: {DUPLICATE_DISK_ID}");
@@ -608,7 +576,7 @@ mod tests {
         };
         dup(open_f(vec![d("f0", 1), d("f0", 1)]));
         drop(open_f(vec![d("f0", 2), d("f1", 1)])?);
-        check(&open_f(vec![d("f1", 1), d("f0", 2)])?, "f0", "f1", "f2");
+        check(&open_f(vec![d("f1", 1), d("f0", 2)])?, "f0", "f1");
         let (budget, p0) = (Arc::new(MemoryBudget::new(cfg.limits.clone())?), d("p0", 2));
         let open_p = |extra_disks: Vec<DiskSpec>| -> Result<_> {
             let disks = [vec![p0.clone()], extra_disks].concat();
@@ -628,7 +596,7 @@ mod tests {
             })
         };
         dup(open_p(vec![d("p0", 1)]));
-        check(&open_p(vec![d("p1", 1)])?, "p0", "p1", "p2");
+        check(&open_p(vec![d("p1", 1)])?, "p0", "p1");
         Ok(())
     }
 }

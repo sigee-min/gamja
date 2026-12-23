@@ -5,18 +5,12 @@
 //! self-contained `volume::Store` under [`ROUTE_PREFIX`]. Keeping pins co-located with their
 //! owning shard preserves per-disk failure isolation (fencing Shard `0` never blocks writes or
 //! new pins on healthy sibling shards) and prevents disk reordering from retargeting saved pins.
-//!
-//! Canonical lock ordering inside [`MicroStoreRouter`]:
-//! `add_lock` -> `route_lock` -> `registered_disks`.
 #![forbid(unsafe_code)]
 
 mod backfill;
 mod topology;
 
-pub(crate) use backfill::{
-    bootstrap_topology_and_routes, discover_unpinned_routes, persist_discovered_routes,
-    persist_shard_identities,
-};
+pub(crate) use backfill::bootstrap_topology_and_routes;
 pub(crate) use topology::RouterTopology;
 
 use super::{MicroStoreRouter, MicroStoreShard};
@@ -58,7 +52,7 @@ pub(crate) const MAX_ROUTE_KEY_BYTES: usize = 256;
 /// Canonical 13-byte MicroStore route key for an SQS queue (`b"SQS1\0" || blake3(queue_pk)[..8]`).
 ///
 /// Matches the 8-byte `queue_hash` prefix embedded in persisted SQS KV keys (`SQS1\0{m,d}\0<qhash>`)
-/// so cold/live expansion backfill recovers legacy queues with persisted messages.
+/// so expansion backfill recovers legacy queues with persisted messages.
 pub fn sqs_queue_route_key(queue_pk: &[u8]) -> [u8; 13] {
     let digest = blake3::hash(queue_pk);
     let mut out = [0u8; 13];
@@ -265,7 +259,7 @@ impl MicroStoreRouter {
     /// Resolve and durably pin `id` to its assigned healthy [`MicroStoreShard`] for write paths.
     ///
     /// Fast path is wait-free (`ArcSwap` load + `HashMap` lookup, zero locks, zero disk I/O) once
-    /// `id` is pinned. First-ever write serializes under `route_lock` with `add_disk` and persists
+    /// `id` is pinned. First-ever write serializes under `route_lock` and persists
     /// the pin inside the owning healthy shard's own `Store` so fencing Shard `0` never blocks
     /// writes on healthy sibling shards.
     pub fn pin_dataset_healthy(&self, id: DatasetId) -> Result<Arc<MicroStoreShard>> {

@@ -27,7 +27,7 @@ use contracts::{
 use gateway_kit::TaskSupervisor;
 use model::{Error, Result};
 use parking_lot::Mutex;
-use pool::{DiskSpec, MicroStoreRouter, MicroStoreShard, ScrubReport};
+use pool::{MicroStoreRouter, MicroStoreShard, ScrubReport};
 use std::{
     net::SocketAddr,
     sync::Arc,
@@ -258,26 +258,6 @@ impl AgentNode {
 
     pub fn microstore_shard_for_key(&self, key: &[u8]) -> Arc<MicroStoreShard> {
         self.data.microstore.shard_for_key(key)
-    }
-
-    /// Dynamically attach a physical disk to the live [`MicroStoreRouter`] without downtime.
-    pub fn add_microstore_disk(&self, disk: DiskSpec) -> Result<Vec<u32>> {
-        let ids = self.data.microstore.add_disk_prepared(disk, |indices| {
-            if let Some(dispatcher) = &self.data.s3_event_dispatcher {
-                dispatcher.spawn_shard_workers(&self.runtime.workers, indices)?;
-            }
-            Ok(())
-        })?;
-        let shards = self.data.microstore.shards();
-        for &id in &ids {
-            if let Some(shard) = shards.iter().find(|s| s.shard_id == id) {
-                if let Some(workers) = self.runtime.approval_workers.as_ref() {
-                    workers.attach_owner(shard.owner.as_ref(), 2)?;
-                }
-                self.data.slab_plane.register_local_disk(shard);
-            }
-        }
-        Ok(ids)
     }
 
     /// Fence all local shards on `disk_id` in both `MicroStoreRouter` and `SlabPlane` without
