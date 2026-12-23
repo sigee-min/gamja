@@ -69,8 +69,16 @@ const TOPOLOGY_PROPS: AdminViewsSharedProps & { page: AdminPage } = {
 
 const render = (ui: React.ReactElement) => renderUi(ui, { wrapper: NotificationProvider });
 
-function renderTopology() {
-  const props = TOPOLOGY_PROPS;
+/** What the page says about the actions, and only there: one sentence in one status region. */
+const why = () => {
+  const said = screen.getAllByText(/^(They need a controller|Repair, cleanup .* load\.|Your account has no|Could not be loaded|Readiness checks that|The cluster reports)/);
+  expect(said).toHaveLength(1);
+  return said[0].closest('[role=status]')!;
+};
+const OPS = ['Scrub and repair', 'Free unused space', 'Start test run', 'Change leader of group grp-1'];
+
+function renderTopology(snapshot: Partial<typeof FULL_CLUSTER_SNAPSHOT> = {}) {
+  const props = { ...TOPOLOGY_PROPS, snapshot: { ...FULL_CLUSTER_SNAPSHOT, ...snapshot } };
   const view = render(<TopologyView {...props} />);
   return {
     ...view,
@@ -113,8 +121,10 @@ describe('Topology secondary resources', () => {
         requests.preflight[0].respondStatus(status);
       }
     });
-    expect(screen.getByText('Protection is unavailable.')).toBeInTheDocument();
-    expect(screen.getByText('Readiness check is unavailable.')).toBeInTheDocument();
+    expect(why()).toHaveTextContent(status === 403
+      ? /no permission to view: Protection, Readiness check\. Ask an administrator/
+      : /Could not be loaded: Protection, Readiness check\./);
+    expect(screen.queryAllByText('Not loaded once since this page was opened.')).toHaveLength(status === 403 ? 0 : 1);
     expect(screen.queryByText(/node\(s\); new data is kept/)).not.toBeInTheDocument();
     expect(screen.queryByText('Ready')).not.toBeInTheDocument();
     for (const name of ['Scrub and repair', 'Free unused space', 'Change leader of group grp-1']) {
@@ -139,6 +149,49 @@ describe('Topology secondary resources', () => {
     expect(scrub).toBeEnabled();
     await act(async () => requests.erasure[1].respondStatus(403));
     expect(scrub).toBeDisabled();
+  });
+
+  const FAILED = { id: 'preflight.quorum', category: 'consensus', status: 'fail', summary: 'controller quorum active=false' };
+  const unready = (...checks: object[]) => ({ ...PREFLIGHT, ready: false, checks: [...PREFLIGHT.checks, ...checks] });
+
+  it.each<[string, string, object | number, RegExp]>([
+    ['without a controller', 'direct', 503, /need a controller, .*single node\. Open a console that is connected to a controller/],
+    ['with a controller that is down', 'cluster', 503, /Could not be loaded: .*check that the controller is running/],
+    ['without permission', 'cluster', 403, /no permission/],
+    ['with checks that failed', 'cluster', unready(FAILED, { ...FAILED, id: 'new', summary: 'clock skew' }), /not passed: controller quorum, clock skew\. The Protection card/],
+    ['with no check named', 'cluster', unready(), /names no failed check/],
+  ])('says once why the actions are off %s, and nothing when they are on', async (_, mode, answer, says) => {
+    const requests = trackRequests();
+    renderTopology({ mode });
+    const reply = (tick: number, preflight = answer, erasure: object | number = typeof answer === 'number' ? answer : ERASURE) => act(async () => {
+      for (const [request, body] of [[requests.erasure[tick], erasure], [requests.preflight[tick], preflight]] as const) {
+        if (typeof body === 'number') request.respondStatus(body);
+        else request.respond(body);
+      }
+    });
+    const press = () => act(async () => OPS.forEach((name) => screen.getByRole('button', { name }).click()));
+    const region = why();
+    expect(region).toHaveTextContent(mode === 'direct' ? says : /are off while .* load\.$/);
+    await reply(0);
+    expect(why()).toBe(region);
+    expect(region).toHaveTextContent(says);
+    expect(screen.getByRole('combobox', { name: 'Node for these actions' })).toHaveAccessibleDescription(says);
+    const changes = new MutationObserver(() => {});
+    changes.observe(region, { subtree: true, childList: true, characterData: true, attributes: true });
+    for (const tick of [1, 2]) {
+      await advance(5000);
+      await reply(tick);
+    }
+    expect([changes.takeRecords(), screen.queryAllByRole('group', { name: /Protection|Readiness/ }).length]).toEqual([[], typeof answer === 'number' ? 2 : 0]);
+    await press();
+    expect(TOPOLOGY_PROPS.onTriggerAdminOp).not.toHaveBeenCalled();
+    await advance(5000);
+    await reply(3, PREFLIGHT, ERASURE);
+    expect(region).toBeEmptyDOMElement();
+    expect(region.parentElement).toHaveTextContent(/^$/);
+    await press();
+    expect(TOPOLOGY_PROPS.onTriggerAdminOp).toHaveBeenCalledTimes(OPS.length);
+    vi.mocked(TOPOLOGY_PROPS.onTriggerAdminOp).mockClear();
   });
 
   it.each([
@@ -187,7 +240,8 @@ describe('Topology secondary resources', () => {
       requests.preflight[0].respondStatus(503);
     });
     expect(screen.getByText(ERASURE.parity_layout)).toBeInTheDocument();
-    expect(screen.getByText('Readiness check is unavailable.')).toBeInTheDocument();
+    expect(why()).toHaveTextContent(/Could not be loaded: Readiness check\./);
+    expect(screen.getByText('Not loaded once since this page was opened.')).toBeInTheDocument();
     expect(screen.queryByText('Ready')).not.toBeInTheDocument();
 
     await advance(5000);
@@ -195,10 +249,12 @@ describe('Topology secondary resources', () => {
       requests.erasure[1].respondStatus(503);
       requests.preflight[1].respond(PREFLIGHT);
     });
-    expect(screen.getByText('Protection could not be refreshed. Showing data from 5 s ago.')).toBeInTheDocument();
+    expect(why()).toHaveTextContent(/Could not be loaded: Protection\./);
+    expect(screen.getByText('Last loaded 5 s ago.')).toBeInTheDocument();
+    expect(screen.getByText('Protection · Report from 5 s ago')).toBeInTheDocument();
     expect(screen.getByText(ERASURE.parity_layout)).toBeInTheDocument();
     expect(screen.getByText('Ready')).toBeInTheDocument();
-    expect(screen.queryByText('Readiness check is unavailable.')).not.toBeInTheDocument();
+    expect(screen.getByText('Readiness check · Live, updated just now')).toBeInTheDocument();
 
     await advance(5000);
     const updatedErasure = { ...ERASURE, parity_layout: 'LRC(12+2+2)' };
@@ -207,15 +263,16 @@ describe('Topology secondary resources', () => {
       // A report-less 204 must not mark the retained preflight result live.
       requests.preflight[2].respondStatus(204);
     });
-    expect(screen.queryByText(/Protection could not be refreshed/)).not.toBeInTheDocument();
+    expect(screen.getByText('Protection · Live, updated just now')).toBeInTheDocument();
     expect(screen.getByText(updatedErasure.parity_layout)).toBeInTheDocument();
     expect(screen.queryByText(ERASURE.parity_layout)).not.toBeInTheDocument();
-    expect(screen.getByText('Readiness check could not be refreshed. Showing data from 5 s ago.')).toBeInTheDocument();
+    expect(why()).toHaveTextContent(/Could not be loaded: Readiness check\./);
+    expect(screen.getByText('Readiness check · Report from 5 s ago')).toBeInTheDocument();
     expect(screen.getByText('Ready')).toBeInTheDocument();
 
     await advance(5000);
     await act(async () => requests.preflight[3].respond({ ...PREFLIGHT, ready: false }));
-    expect(screen.queryByText(/Readiness check could not be refreshed/)).not.toBeInTheDocument();
+    expect(why()).not.toHaveTextContent(/Could not be loaded/);
     expect(screen.getByText('Readiness check · Live, updated just now')).toBeInTheDocument();
     expect(screen.queryByText('Ready')).not.toBeInTheDocument();
   });
@@ -232,8 +289,7 @@ describe('Topology secondary resources', () => {
     await advance(1);
     expect(requests.erasure[0].signal.aborted).toBe(true);
     expect(requests.preflight[0].signal.aborted).toBe(true);
-    expect(screen.getByText('Protection is unavailable.')).toBeInTheDocument();
-    expect(screen.getByText('Readiness check is unavailable.')).toBeInTheDocument();
+    expect(why()).toHaveTextContent(/Could not be loaded: Protection, Readiness check\./);
 
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
     await advance(3000);
@@ -261,6 +317,7 @@ const section = (agents: AgentCardView[], canOperate = true, clusterId = 'A') =>
     clusterId={clusterId}
     agents={agents}
     canOperate={canOperate}
+    off={canOperate ? null : { reason: 'loading' }}
     resolvedErasure={{ ...wire.zero_node_erasure, policy: 'auto' }}
     preflight={{ ...PREFLIGHT, checks: [] }}
     onTriggerAdminOp={vi.fn()}
