@@ -15,7 +15,7 @@ import { PilotWidget } from '@/components/pilot/PilotWidget';
 import { ErrorState, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
-import { useConsolePolling } from '@/hooks/useConsolePolling';
+import { ControllerContext, useConsolePolling } from '@/hooks/useConsolePolling';
 import type { ReadySession } from '@/hooks/useConsoleSession';
 import { SessionBoundary } from './SessionBoundary';
 import { useSyncNotifications } from '@/hooks/useSyncNotifications';
@@ -124,7 +124,7 @@ function AdminConsoleApp({
   );
 
   return (
-    <>
+    <ControllerContext value={polling.controller}>
       <ConsoleShell
         session={session}
         workspace="admin"
@@ -212,7 +212,7 @@ function AdminConsoleApp({
         onNavigate={navigate}
         onRefreshAdminState={() => void polling.refreshAdminState()}
       />
-    </>
+    </ControllerContext>
   );
 }
 

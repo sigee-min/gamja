@@ -9,6 +9,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { useController } from '@/hooks/useConsolePolling';
 import { useResource } from '@/hooks/useResource';
 import { getOpsDoctor } from '@/lib/api';
 import { utcTimestamp } from '@/lib/format';
@@ -109,13 +110,24 @@ export function DoctorDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
+  const controller = useController();
+  const close = () => onOpenChange(false);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-2xl">
         <DialogHeader>
           <DialogTitle>{t('doctor.aria')}</DialogTitle>
         </DialogHeader>
-        <DoctorReportPanel onClose={() => onOpenChange(false)} />
+        {controller === null ? (
+          <>
+            <p className="text-ink2">{t('opsView.needs_controller.doctor')}</p>
+            <DialogFooter>
+              <Button onClick={close}>{t('common.close')}</Button>
+            </DialogFooter>
+          </>
+        ) : (
+          <DoctorReportPanel key={controller} onClose={close} />
+        )}
       </DialogContent>
     </Dialog>
   );

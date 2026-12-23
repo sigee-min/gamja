@@ -14,6 +14,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { t } from '@/lib/i18n';
+import { ControllerPage } from './NeedsController';
 import { AuditChainTab } from './security/AuditChainTab';
 import { OidcProviderForm } from './security/OidcProviderForm';
 import { PkiMtlsTab } from './security/PkiMtlsTab';
@@ -34,9 +35,17 @@ export function SecurityView({
     case 'security/audit':
       return <AuditChainTab snapshot={snapshot} />;
     case 'security/shield':
-      return <ShieldSection signal={signal} csrfToken={csrfToken} />;
+      return (
+        <ControllerPage says="opsView.needs_controller.shield">
+          <ShieldSection signal={signal} csrfToken={csrfToken} />
+        </ControllerPage>
+      );
     default:
-      return <ExternalAuthEditor key={csrfToken} csrfToken={csrfToken} />;
+      return (
+        <ControllerPage says="opsView.needs_controller.sso">
+          <ExternalAuthEditor key={csrfToken} csrfToken={csrfToken} />
+        </ControllerPage>
+      );
   }
 }
 
