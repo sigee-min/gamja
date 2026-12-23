@@ -773,7 +773,7 @@ async fn ask_operator_fallback_llm_redaction_and_step_cap() {
         allow_keyless_local: true,
         ..Default::default()
     };
-    let mut cap_eng = AutopilotEngine::new(cap_cfg, backend).unwrap();
+    let mut cap_eng = AutopilotEngine::new(cap_cfg, backend.clone()).unwrap();
     let cap_ans = cap_eng
         .ask_operator("Why slow?", "diag", 1_700_000_000_000)
         .await
@@ -787,6 +787,54 @@ async fn ask_operator_fallback_llm_redaction_and_step_cap() {
         cap_mock.captured().len() == 8
             && !cap_mock.captured()[0].headers.contains_key("authorization")
     );
+
+    // Deep is attributed only when a turn ran on it.
+    let calls = |names: &[&str]| {
+        let calls: Vec<_> = (names.iter())
+            .map(|n| json!({"id":n,"type":"function","function":{"name":n,"arguments":"{}"}}))
+            .collect();
+        ok_msg(json!({"choices":[{"message":{"role":"assistant","tool_calls":calls}}]}))
+    };
+    let (esc, health) = ("escalate_deep_rca", "get_cluster_health");
+    let text = || ok_content("needs escalate_deep_rca");
+    for (max_steps, replies, models, audit) in [
+        (1, vec![calls(&[esc])], "F", "cap:F"),
+        (
+            2,
+            vec![calls(&[esc, esc]), calls(&[esc, health])],
+            "FD",
+            "esc:F get:D cap:D",
+        ),
+        (2, vec![text(), text()], "FD", "esc:F"),
+        (1, vec![text()], "F", ""),
+    ] {
+        let mock = MockLlm::start(replies).await;
+        let mut cfg = or_cfg(mock.base_url.clone());
+        cfg.max_steps = max_steps;
+        let mut eng = AutopilotEngine::new(cfg, backend.clone()).unwrap();
+        let ans = eng.ask_operator("Why?", "diag", 1).await.unwrap();
+        let tag = |m: &str| {
+            if m.ends_with("claude-sonnet-4") {
+                "D"
+            } else {
+                "F"
+            }
+        };
+        let wire: String = (mock.captured().iter())
+            .map(|r| tag(r.json_body["model"].as_str().unwrap()))
+            .collect();
+        let log: Vec<_> = (eng.audit_log().entries().iter())
+            .map(|e| {
+                let action = e.action.replace("agent_loop", "cap");
+                format!("{}:{}", &action[..3], tag(&e.actor))
+            })
+            .collect();
+        assert_eq!((wire.as_str(), log.join(" ").as_str()), (models, audit));
+        assert_eq!(
+            (tag(&ans.model_used), ans.escalated_to_deep),
+            (&models[models.len() - 1..], models.ends_with('D'))
+        );
+    }
 }
 
 #[tokio::test]

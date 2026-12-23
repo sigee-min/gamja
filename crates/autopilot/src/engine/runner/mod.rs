@@ -86,7 +86,6 @@ async fn run_loop(
 
     let max_steps = client.config().effective_max_steps();
     let mut tier = initial_tier;
-    let mut escalated_to_deep = tier == ModelTier::Deep;
     let mut messages = vec![
         ChatMessage::system(system_prompt),
         ChatMessage::user(user_prompt.as_str()),
@@ -127,13 +126,15 @@ async fn run_loop(
 
         if !has_calls {
             let content_ref = assistant_msg.content.as_deref().unwrap_or("");
-            if tier == ModelTier::Fast
-                && requests_deep_escalation(content_ref)
-                && steps_taken < max_steps
+            if requests_deep_escalation(content_ref)
+                && escalate(
+                    &mut tier,
+                    steps_taken < max_steps,
+                    &mut host,
+                    now_ms,
+                    &actor,
+                )
             {
-                tier = ModelTier::Deep;
-                escalated_to_deep = true;
-                record_deep_escalation(&mut host, now_ms, &actor);
                 messages.push(assistant_msg);
                 messages.push(ChatMessage::user(
                     "Escalated to deep RCA model. Provide final root-cause analysis and safe recommendation.",
@@ -149,9 +150,13 @@ async fn run_loop(
 
         for tc in calls {
             if tc.function.name == "escalate_deep_rca" {
-                tier = ModelTier::Deep;
-                escalated_to_deep = true;
-                record_deep_escalation(&mut host, now_ms, &actor);
+                escalate(
+                    &mut tier,
+                    steps_taken < max_steps,
+                    &mut host,
+                    now_ms,
+                    &actor,
+                );
                 messages.push(ChatMessage::tool_result(
                     tc.id,
                     tc.function.name,
@@ -165,10 +170,9 @@ async fn run_loop(
 
         if steps_taken == max_steps {
             step_cap_reached = true;
-            let cap_actor = AuditLog::autopilot_actor(tier.model_name(client.config()));
             host.append_audit(
                 now_ms,
-                &cap_actor,
+                &actor,
                 ActionTier::Tier0ReadOnly,
                 "agent_loop".to_owned(),
                 "step_cap_reached",
@@ -181,7 +185,7 @@ async fn run_loop(
     let model_used = tier.model_name(client.config()).to_owned();
     Ok(UnlockedLoopOutcome {
         model_used,
-        escalated_to_deep,
+        escalated_to_deep: tier == ModelTier::Deep,
         steps_taken,
         step_cap_reached,
         final_text,
@@ -192,14 +196,27 @@ async fn run_loop(
     })
 }
 
-fn record_deep_escalation(host: &mut UnlockedRunnerHost, now_ms: u64, actor: &str) {
-    host.append_audit(
-        now_ms,
-        actor,
-        ActionTier::Tier0ReadOnly,
-        "escalate_deep_rca".to_owned(),
-        "escalated_to_deep",
-    );
+/// Move to Deep only when another provider turn will run on it, so `tier` always names an
+/// executed turn once the loop ends.
+fn escalate(
+    tier: &mut ModelTier,
+    another_turn: bool,
+    host: &mut UnlockedRunnerHost,
+    now_ms: u64,
+    actor: &str,
+) -> bool {
+    let moved = *tier == ModelTier::Fast && another_turn;
+    if moved {
+        *tier = ModelTier::Deep;
+        host.append_audit(
+            now_ms,
+            actor,
+            ActionTier::Tier0ReadOnly,
+            "escalate_deep_rca".to_owned(),
+            "escalated_to_deep",
+        );
+    }
+    moved
 }
 
 async fn dispatch_tool_call_on(
