@@ -45,6 +45,7 @@ export function ErasureAndTiersSection(props: ErasureAndTiersSectionProps) {
       <ProtectionCard
         erasure={props.resolvedErasure}
         failed={props.erasureFailed}
+        direct={props.off?.reason === 'direct'}
         preflight={props.preflight}
         ages={props.ages}
       />
@@ -57,11 +58,14 @@ export function ErasureAndTiersSection(props: ErasureAndTiersSectionProps) {
 function ProtectionCard({
   erasure,
   failed,
+  direct,
   preflight,
   ages = [],
 }: {
   erasure: ErasureStatus | undefined;
   failed?: boolean;
+  /** There is no controller, so no report was asked for. */
+  direct: boolean;
   preflight: PreflightReport | null;
   ages?: React.ReactNode[];
 }) {
@@ -103,6 +107,8 @@ function ProtectionCard({
             <dt className="text-ink3">{t('opsView.placement.chosen')}</dt>
             <dd>{t(erasure.policy === 'auto' ? 'opsView.placement.auto' : 'opsView.placement.manual')}</dd>
           </dl>
+        ) : direct ? (
+          <p className="text-ink2">{t('opsView.placement.needs_controller')}</p>
         ) : failed ? (
           <p className="text-ink3">{t('opsView.not_reported')}</p>
         ) : (
