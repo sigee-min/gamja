@@ -16,7 +16,7 @@ use contracts::{
     table::{AttributeValue, BatchWriteOp, Item, TableName, TableSchema},
 };
 use model::{Error, Result};
-use std::{cell::OnceCell, collections::HashMap, rc::Rc};
+use std::{borrow::Cow, cell::OnceCell, collections::HashMap, rc::Rc};
 
 impl AutoRagIndexer<'_> {
     /// Incrementally chunk, diff, optionally embed, and upsert object chunks into `target_table`.
@@ -44,7 +44,8 @@ impl AutoRagIndexer<'_> {
             completion: Completion::Normal,
         };
         let seen = publication.observe()?;
-        let (ops, outcome) = self.plan_object_write_ops(req, schema)?;
+        let prev = req.prev_record.map(Cow::Borrowed);
+        let (ops, outcome) = self.plan_object_write_ops(req, prev, schema)?;
         let intent = publication.publish(
             seen,
             Plan {
@@ -61,9 +62,13 @@ impl AutoRagIndexer<'_> {
 
     /// Plan incremental chunk write operations and resulting [`IndexedObjectOutcome`]
     /// for an explicit `schema` without yet committing the [`BatchWriteOp`]s.
+    ///
+    /// `prev` is the only previous record read here, not `req.prev_record`. A complete proof
+    /// moves the chunk keys out of an owned record and copies them from a borrowed one.
     pub(crate) fn plan_object_write_ops(
         &self,
         req: IndexObjectRequest<'_>,
+        prev: Option<Cow<'_, DocChunkIndexRecord>>,
         schema: &TableSchema,
     ) -> Result<(Vec<BatchWriteOp>, IndexedObjectOutcome)> {
         validate_object_request(&req)?;
@@ -76,8 +81,7 @@ impl AutoRagIndexer<'_> {
             req.exact_source_chunks.is_none().then_some(self.fastcdc),
         );
         // Both reuse paths consume only a record proven to describe this derivation.
-        let mut req = req;
-        req.prev_record = req.prev_record.filter(|prev| {
+        let prev = prev.filter(|prev| {
             prev.permits_reuse(
                 &req.policy.policy_id,
                 req.bucket,
@@ -85,6 +89,7 @@ impl AutoRagIndexer<'_> {
                 derivation,
             )
         });
+        let reuse = prev.is_some();
         let source_chunks: Vec<SourceChunk<'_>> = match req.exact_source_chunks {
             Some(chunks) => diff::from_exact_source_chunks(chunks),
             None => diff::split_fastcdc_source_chunks(req.payload, self.fastcdc),
@@ -96,7 +101,7 @@ impl AutoRagIndexer<'_> {
             &source_chunks,
             attrs.vec_attr_dim.as_ref().map(|_| derivation),
         );
-        let mut fast_path = FastPathTracker::new(&req, &attrs, &pk, &source_chunks, &planned);
+        let mut fast_path = FastPathTracker::new(prev, &attrs, &pk, &source_chunks, &planned);
         let mut existing = Existing::default();
         let mut proven = Proven::default();
         fold_owned_items(
@@ -107,47 +112,49 @@ impl AutoRagIndexer<'_> {
             req.object_key,
             None,
             |mut item| {
-                if let Some(mut fp) = fast_path.take() {
-                    if fp.observe(&mut item, &attrs, &pk, &planned, &body_index.entries) {
-                        fast_path = Some(fp);
-                        return;
-                    }
+                // Checked in place: moving the tracker out and back costs work on every row.
+                if let Some(fp) = &mut fast_path
+                    && fp.observe(&mut item, &attrs, &pk, &planned, &body_index.entries)
+                {
+                    return;
+                }
+                if let Some(fp) = fast_path.take() {
                     proven = fp.into_proven(&planned, &mut body_index.entries);
                 }
                 let (index, len) = (&mut body_index, planned.len());
-                index_existing_item(item, &req, &attrs, index, len, &mut existing);
+                index_existing_item(item, reuse, &attrs, index, len, &mut existing);
             },
         )?;
-        let (ops, chunk_item_keys, indexed_chunks, skipped_unchanged_chunks) = if let Some(ref fp) =
-            fast_path
-            && fp.is_complete(planned.len())
-        {
-            let prev = fp.prev;
-            let skipped = planned.len() as u64;
-            drop((fast_path, body_index, planned));
-            (Vec::new(), prev.chunk_item_keys.clone(), 0, skipped)
-        } else {
-            if let Some(fp) = fast_path {
-                proven = fp.into_proven(&planned, &mut body_index.entries);
+        let (ops, chunk_item_keys, indexed_chunks, skipped_unchanged_chunks) = match fast_path {
+            Some(fp) if fp.is_complete(planned.len()) => {
+                let skipped = planned.len() as u64;
+                // Release the proof scratch before borrowed keys are copied.
+                drop((body_index, planned, fp.seen_slots, fp.vectors));
+                (Vec::new(), fp.keys.into_owned(), 0, skipped)
             }
-            drop(body_index.by_text);
-            if let Some((_, expected_dim)) = &attrs.vec_attr_dim {
-                populate_missing_embeddings(
-                    &body_index.entries,
-                    self.embedder,
-                    self.embed_batch_size,
-                    *expected_dim,
-                )?;
+            partial => {
+                if let Some(fp) = partial {
+                    proven = fp.into_proven(&planned, &mut body_index.entries);
+                }
+                drop(body_index.by_text);
+                if let Some((_, expected_dim)) = &attrs.vec_attr_dim {
+                    populate_missing_embeddings(
+                        &body_index.entries,
+                        self.embedder,
+                        self.embed_batch_size,
+                        *expected_dim,
+                    )?;
+                }
+                build_chunk_write_ops(
+                    &req,
+                    &attrs,
+                    &pk,
+                    planned,
+                    body_index.entries,
+                    existing,
+                    proven,
+                )
             }
-            build_chunk_write_ops(
-                &req,
-                &attrs,
-                &pk,
-                planned,
-                body_index.entries,
-                existing,
-                proven,
-            )
         };
         let record = DocChunkIndexRecord {
             derivation,
@@ -395,7 +402,8 @@ pub(super) fn is_canonical_usize(raw: &str, expected: usize, min_width: usize) -
 }
 
 struct FastPathTracker<'a> {
-    prev: &'a DocChunkIndexRecord,
+    /// The previous record's chunk keys, owned when the record was.
+    keys: Cow<'a, [(String, String)]>,
     expected_attr_count: usize,
     writes_body: bool,
     seen_slots: Vec<bool>,
@@ -405,7 +413,7 @@ struct FastPathTracker<'a> {
 
 impl<'a> FastPathTracker<'a> {
     fn new(
-        req: &IndexObjectRequest<'a>,
+        prev: Option<Cow<'a, DocChunkIndexRecord>>,
         attrs: &ResolvedRagTableAttrs,
         pk: &str,
         source_chunks: &[SourceChunk<'_>],
@@ -414,26 +422,25 @@ impl<'a> FastPathTracker<'a> {
         if attrs.chunk_hash_proof != ChunkHashProof::Available {
             return None;
         }
-        let prev = req.prev_record?;
+        let prev = prev?;
         if !diff::digests_match(&prev.source_chunk_hashes, source_chunks) {
             return None;
         }
+        let keys = match prev {
+            Cow::Borrowed(prev) => Cow::Borrowed(prev.chunk_item_keys.as_slice()),
+            Cow::Owned(prev) => Cow::Owned(prev.chunk_item_keys),
+        };
         let expected_len = planned.len();
-        if prev.chunk_item_keys.len() != expected_len {
+        if keys.len() != expected_len {
             return None;
         }
-        if !prev
-            .chunk_item_keys
-            .iter()
-            .enumerate()
-            .all(|(idx, (rec_pk, rec_sk))| {
-                rec_pk == pk && chunk_slot(rec_sk, expected_len) == Some(idx)
-            })
-        {
+        if !keys.iter().enumerate().all(|(idx, (rec_pk, rec_sk))| {
+            rec_pk == pk && chunk_slot(rec_sk, expected_len) == Some(idx)
+        }) {
             return None;
         }
         Some(Self {
-            prev,
+            keys,
             expected_attr_count: expected_item_attr_count(attrs),
             writes_body: attrs.writes_body(),
             seen_slots: vec![false; expected_len],
@@ -564,7 +571,7 @@ fn verify_chunk_hash(item: &Item, attrs: &ResolvedRagTableAttrs, expected_hash: 
 
 fn index_existing_item<'src>(
     item: Item,
-    req: &IndexObjectRequest<'_>,
+    reuse: bool,
     attrs: &ResolvedRagTableAttrs,
     body_index: &mut BodyIndex<'src>,
     planned_len: usize,
@@ -579,16 +586,14 @@ fn index_existing_item<'src>(
     // Only a key outside the plan is kept: a planned slot's key is its index.
     let slot = chunk_slot(sk, planned_len).ok_or_else(|| sk.clone());
     let vec_attr_dim = attrs.vec_attr_dim.as_ref();
-    let matched_body = req
-        .prev_record
-        .and_then(|_| match item.get(&attrs.body_attr) {
-            Some(AttributeValue::S(body)) => body_index
-                .by_text
-                .get(body.as_str())
-                .copied()
-                .filter(|&id| verify_chunk_hash(&item, attrs, &body_index.entries[id].chunk_hash)),
-            _ => None,
-        });
+    let matched_body = match item.get(&attrs.body_attr) {
+        Some(AttributeValue::S(body)) if reuse => body_index
+            .by_text
+            .get(body.as_str())
+            .copied()
+            .filter(|&id| verify_chunk_hash(&item, attrs, &body_index.entries[id].chunk_hash)),
+        _ => None,
+    };
     let existing = ExistingItem::new(item, &attrs.body_attr, vec_attr_dim);
     if let Some(id) = matched_body {
         let valid_emb = existing.emb.as_ref().filter(|v| {
