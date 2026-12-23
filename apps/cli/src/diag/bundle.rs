@@ -181,8 +181,8 @@ fn collect_cluster_diag(conn: &ConnectionFlags) -> serde_json::Value {
     let out = &mut entry;
     record_probe(out, "cluster_snapshot", ctrl.cluster_snapshot());
     let telemetry = ctrl.cluster_telemetry(RollupWindow::OneMin);
-    if let Ok(summary) = &telemetry {
-        out["telemetry_1m_io_rates"] = heartbeat_rate_note(summary).into();
+    if telemetry.is_ok() {
+        out["telemetry_1m_io_rates"] = heartbeat_rate_note().into();
     }
     record_probe(out, "telemetry_1m", telemetry);
     record_probe(out, "erasure_status", ctrl.get_erasure_status());
