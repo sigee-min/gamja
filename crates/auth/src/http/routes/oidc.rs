@@ -3,7 +3,11 @@
 use super::AuthRouteContext;
 use crate::{
     Authority,
-    http::wire::{body, field, form, json, set_cookie, text},
+    http::{
+        RETRY_AFTER_SECS,
+        wire::{body, field, form, json, set_cookie, text, text_plain_response},
+    },
+    session::FLOW_TTL_SECS,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -108,7 +112,7 @@ impl Authority {
             &start.pending_cookie,
             samesite,
             self.config.network.public_origin.scheme() == "https",
-            300,
+            FLOW_TTL_SECS,
         )?;
         Ok(response)
     }
@@ -149,4 +153,18 @@ impl Authority {
         )?;
         Ok(response)
     }
+}
+
+/// Overload at any step of a sign-in reads the same to the person and says when to try again.
+pub(super) fn or_busy(reply: Result<Response<Full<Bytes>>>) -> Result<Response<Full<Bytes>>> {
+    if !matches!(reply, Err(Error::ResourceExhausted(_))) {
+        return reply;
+    }
+    let mut busy = text_plain_response(
+        429,
+        "too many sign-in attempts; wait a moment and try again",
+    );
+    busy.headers_mut()
+        .insert(http::header::RETRY_AFTER, RETRY_AFTER_SECS.into());
+    Ok(busy)
 }

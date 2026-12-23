@@ -1,58 +1,20 @@
-//! SAML 2.0 Response decoding, single-use flow validation, and XML-DSig verification.
+//! SAML 2.0 Response decoding, request correlation, and XML-DSig verification.
 
 use super::{SamlConfig, xml};
-use crate::{
-    Authority,
-    records::Kind,
-    session::{FLOWS, Flow},
-};
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use crate::Authority;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use model::{Error, Result};
 
 impl Authority {
-    pub(super) async fn consume_saml_flow(
+    /// The response must answer `request_id` successfully and be addressed here.
+    pub(super) fn check_saml_response(
         &self,
         response_el: &xml::Element,
-        relay_state: Option<&str>,
-        pending_cookie: &str,
-    ) -> Result<String> {
-        let in_response_to = response_el
-            .attr("InResponseTo")
-            .ok_or(Error::Unauthorized)?;
-        let state = in_response_to
-            .strip_prefix('_')
-            .ok_or(Error::Unauthorized)?;
-        if state.len() != 43 {
+        request_id: &str,
+    ) -> Result<()> {
+        if response_el.attr("InResponseTo") != Some(request_id) {
             return Err(Error::Unauthorized);
         }
-        if let Some(rs) = relay_state
-            && !rs.is_empty()
-            && rs != state
-        {
-            return Err(Error::Unauthorized);
-        }
-        let flow_key = format!("{FLOWS}{state}");
-        let (flow, raw_flow) = self
-            .json::<Flow>(flow_key.clone())
-            .await?
-            .ok_or(Error::Unauthorized)?;
-        let binding = URL_SAFE_NO_PAD
-            .decode(&flow.binding)
-            .map_err(|_| Error::Unauthorized)?;
-        if flow.expires <= crate::now()? {
-            let _ = self.delete_counted(Kind::Flow, &flow_key, &raw_flow).await;
-            return Err(Error::Unauthorized);
-        }
-        if flow.nonce != in_response_to
-            || !self.verify_signature("saml-browser", pending_cookie.as_bytes(), &binding)
-        {
-            return Err(Error::Unauthorized);
-        }
-        self.delete_counted(Kind::Flow, &flow_key, &raw_flow)
-            .await?;
         if let Some(dest) = response_el.attr("Destination")
             && dest != self.saml_acs_url()?.as_str()
         {
@@ -66,18 +28,12 @@ impl Authority {
         if status_code != "urn:oasis:names:tc:SAML:2.0:status:Success" {
             return Err(Error::Unauthorized);
         }
-        Ok(in_response_to.to_owned())
+        Ok(())
     }
 }
 
-pub(super) fn decode_saml_response(
-    saml_response_b64: &str,
-    pending_cookie: &str,
-) -> Result<xml::Element> {
-    if pending_cookie.len() != 43
-        || saml_response_b64.is_empty()
-        || saml_response_b64.len() > 64 * 1024
-    {
+pub(super) fn decode_saml_response(saml_response_b64: &str) -> Result<xml::Element> {
+    if saml_response_b64.is_empty() || saml_response_b64.len() > 64 * 1024 {
         return Err(Error::Unauthorized);
     }
     let cleaned_b64: String = saml_response_b64

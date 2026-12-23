@@ -1,14 +1,16 @@
-//! Durable, signed console sessions and browser-bound one-use OIDC flows.
+//! Durable, signed console sessions, and interactive sign-ins that the browser carries until they
+//! complete once.
 mod access;
 mod maintenance;
 
 use crate::{
     Authority,
     identity::Identity,
+    oidc::OidcConfig,
     records::{Kind, Unresolved},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use model::{Error, Result};
+use model::{Error, Result, crypto::ct_eq};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -50,16 +52,31 @@ pub struct LoginStart {
     pub authorization_url: String,
     pub pending_cookie: String,
 }
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Flow {
-    pub nonce: String,
-    pub verifier: String,
-    pub binding: String,
-    pub expires: u64,
+/// A started sign-in. Nothing of it is stored: the browser keeps `cookie`, and every other value of
+/// the exchange is derived from it under the authority key. The tag covers the provider, the client
+/// or relying party and the callback address, so the cookie opens only where those still match.
+pub(crate) struct Pending {
+    sealed: Vec<u8>,
+    expires: u64,
+    pub(crate) cookie: String,
+}
+
+/// What a completed sign-in leaves behind, so that it completes once.
+#[derive(Serialize)]
+struct Completed {
+    /// Distinct per attempt: reading these bytes back proves that this attempt wrote them.
+    attempt: String,
+    expires: u64,
+}
+
+/// The provider, client and callback address an OIDC sign-in is bound to.
+fn oidc_binding<'a>(config: &'a OidcConfig, redirect: &'a url::Url) -> [&'a str; 3] {
+    [&config.issuer, &config.client_id, redirect.as_str()]
 }
 const SESSIONS: &str = "auth/v1/session/";
 pub(crate) const FLOWS: &str = "auth/v1/flow/";
+/// How long a started sign-in can be completed.
+pub(crate) const FLOW_TTL_SECS: u64 = 300;
 impl Authority {
     pub(crate) async fn create_session(&self, mut principal: Principal) -> Result<ConsoleSession> {
         let owner = match &mut principal {
@@ -150,6 +167,77 @@ impl Authority {
         self.bump_revocation_epoch_async().await?;
         Ok(())
     }
+    pub(crate) fn begin_pending(&self, seal: &str, context: &impl Serialize) -> Result<Pending> {
+        let expires = self.clock.now_secs().saturating_add(FLOW_TTL_SECS);
+        self.pending(seal, &crate::random(32)?, expires, context)
+    }
+    /// Accept `cookie` only if it was sealed for this `context` and is still fresh.
+    pub(crate) fn open_pending(
+        &self,
+        seal: &str,
+        context: &impl Serialize,
+        cookie: &str,
+    ) -> Result<Pending> {
+        let mut fields = cookie.split('.');
+        let seed = fields.next().unwrap_or_default();
+        let expires = fields.next().and_then(|v| v.parse::<u64>().ok());
+        let expires = expires.ok_or(Error::Unauthorized)?;
+        if cookie.len() > 128 || expires <= self.clock.now_secs() {
+            return Err(Error::Unauthorized);
+        }
+        let pending = self.pending(seal, seed, expires, context)?;
+        if !ct_eq(pending.cookie.as_bytes(), cookie.as_bytes()) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(pending)
+    }
+    fn pending(
+        &self,
+        seal: &str,
+        seed: &str,
+        expires: u64,
+        context: &impl Serialize,
+    ) -> Result<Pending> {
+        let sealed = serde_json::to_vec(&(seed, expires, context)).map_err(Error::backend)?;
+        let tag = URL_SAFE_NO_PAD.encode(self.signature(seal, &sealed));
+        Ok(Pending {
+            cookie: format!("{seed}.{expires}.{tag}"),
+            sealed,
+            expires,
+        })
+    }
+    /// The value of this sign-in for one `purpose`, which only the authority can derive.
+    pub(crate) fn derive(&self, purpose: &str, pending: &Pending) -> String {
+        URL_SAFE_NO_PAD.encode(self.signature(purpose, &pending.sealed))
+    }
+    /// Refuse a completed sign-in before any work at or for the provider.
+    pub(crate) async fn refuse_completed(&self, state: &str) -> Result<()> {
+        match self.load(format!("{FLOWS}{state}"), 256).await? {
+            Some(_) => Err(Error::Unauthorized),
+            None => Ok(()),
+        }
+    }
+    /// Spend the sign-in. Only a confirmed first insert may issue a session, and the row stays even
+    /// if issuing fails.
+    pub(crate) async fn complete_pending(&self, pending: &Pending, state: &str) -> Result<()> {
+        let completed = Completed {
+            attempt: crate::random(16)?,
+            // Outlasts the cookie at a replica whose clock is behind the one that removes the row.
+            expires: pending.expires.saturating_add(pki::CERT_CLOCK_SKEW_SECS),
+        };
+        self.create_counted(
+            Kind::Flow,
+            format!("{FLOWS}{state}"),
+            &completed,
+            self.config.limits.max_sessions,
+        )
+        .await?;
+        // An insert that was slow enough to follow the removal of an earlier row is refused here.
+        if pending.expires <= self.clock.now_secs() {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
     pub async fn oidc_start(&self) -> Result<LoginStart> {
         let _permit = self.enter()?;
         let ext = self.active_external_auth();
@@ -158,33 +246,18 @@ impl Authority {
             .oidc_client
             .metadata(config, self.config.network.allow_insecure_loopback)
             .await?;
-        let state = crate::random(32)?;
-        let nonce = crate::random(32)?;
-        let verifier = crate::random(32)?;
-        let browser = crate::random(32)?;
-        let binding = URL_SAFE_NO_PAD.encode(self.signature("oidc-browser", browser.as_bytes()));
-        self.create_counted(
-            Kind::Flow,
-            format!("{FLOWS}{state}"),
-            &Flow {
-                nonce: nonce.clone(),
-                verifier: verifier.clone(),
-                binding,
-                expires: crate::now()? + 300,
-            },
-            self.config.limits.max_flows,
-        )
-        .await?;
+        let redirect = self.redirect()?;
+        let pending = self.begin_pending("oidc-pending", &oidc_binding(config, &redirect))?;
+        let verifier = self.derive("oidc-verifier", &pending);
         let mut url =
             url::Url::parse(&metadata.authorization_endpoint).map_err(|_| Error::Unauthorized)?;
-        let redirect = self.redirect()?;
         url.query_pairs_mut()
             .append_pair("response_type", "code")
             .append_pair("client_id", &config.client_id)
             .append_pair("redirect_uri", redirect.as_str())
             .append_pair("scope", &config.scopes.join(" "))
-            .append_pair("state", &state)
-            .append_pair("nonce", &nonce)
+            .append_pair("state", &self.derive("oidc-state", &pending))
+            .append_pair("nonce", &self.derive("oidc-nonce", &pending))
             .append_pair(
                 "code_challenge",
                 &URL_SAFE_NO_PAD.encode(crate::digest(verifier.as_bytes())),
@@ -192,7 +265,7 @@ impl Authority {
             .append_pair("code_challenge_method", "S256");
         Ok(LoginStart {
             authorization_url: url.into(),
-            pending_cookie: browser,
+            pending_cookie: pending.cookie,
         })
     }
     fn redirect(&self) -> Result<url::Url> {
@@ -209,54 +282,54 @@ impl Authority {
         browser: &str,
     ) -> Result<ConsoleSession> {
         let _permit = self.enter()?;
-        if state.len() != 43 || browser.len() != 43 || code.is_empty() || code.len() > 4096 {
+        if code.is_empty() || code.len() > 4096 {
             return Err(Error::Unauthorized);
         }
-        let key = format!("{FLOWS}{state}");
-        let (flow, raw) = self
-            .json::<Flow>(key.clone())
-            .await?
-            .ok_or(Error::Unauthorized)?;
-        let binding = URL_SAFE_NO_PAD
-            .decode(&flow.binding)
-            .map_err(|_| Error::Unauthorized)?;
-        if flow.expires <= crate::now()? {
-            let _ = self.delete_counted(Kind::Flow, &key, &raw).await;
-            return Err(Error::Unauthorized);
-        }
-        if !self.verify_signature("oidc-browser", browser.as_bytes(), &binding) {
-            return Err(Error::Unauthorized);
-        }
-        self.delete_counted(Kind::Flow, &key, &raw).await?;
+        let redirect = self.redirect()?;
         let ext = self.active_external_auth();
         let config = ext.oidc.as_ref().ok_or(Error::Unauthorized)?;
-        let redirect = self.redirect()?;
-        let token = self
-            .oidc_client
-            .exchange(
-                config,
-                self.config.network.allow_insecure_loopback,
-                redirect.as_str(),
-                code,
-                &flow.verifier,
-            )
-            .await?;
-        let (identity, _) = self.verify_external(&token, Some(&flow.nonce)).await?;
-        if let Some(role) = self
+        let binding = oidc_binding(config, &redirect);
+        let pending = self.open_pending("oidc-pending", &binding, browser)?;
+        if !ct_eq(
+            self.derive("oidc-state", &pending).as_bytes(),
+            state.as_bytes(),
+        ) {
+            return Err(Error::Unauthorized);
+        }
+        self.refuse_completed(state).await?;
+        let identity = {
+            let _slot = Self::try_acquire_slot(&self.oidc_verify_slots, "OIDC verification busy")?;
+            let token = self
+                .oidc_client
+                .exchange(
+                    config,
+                    self.config.network.allow_insecure_loopback,
+                    redirect.as_str(),
+                    code,
+                    &self.derive("oidc-verifier", &pending),
+                )
+                .await?;
+            let nonce = self.derive("oidc-nonce", &pending);
+            self.verify_external(&token, Some(&nonce)).await?.0
+        };
+        let role = self
             .resolve_role_for_external_identity(
                 &identity,
                 contracts::iam_actions::sts::ASSUME_ROLE_WITH_WEB_IDENTITY,
             )
             .await?
-        {
-            return self
-                .create_session(Principal::External {
-                    identity: Box::new(identity),
-                    role_arn: role.arn(),
-                })
-                .await;
-        }
-        Err(Error::Unauthorized)
+            .ok_or(Error::Unauthorized)?;
+        // The provider took time: the cookie must still be fresh and for the current settings.
+        let ext = self.active_external_auth();
+        let config = ext.oidc.as_ref().ok_or(Error::Unauthorized)?;
+        let pending =
+            self.open_pending("oidc-pending", &oidc_binding(config, &redirect), browser)?;
+        self.complete_pending(&pending, state).await?;
+        self.create_session(Principal::External {
+            identity: Box::new(identity),
+            role_arn: role.arn(),
+        })
+        .await
     }
     /// Bounded maintenance; callers retain the returned cursor between passes.
     pub async fn prune_expired(
@@ -341,7 +414,7 @@ impl Authority {
         let (rows, next) = self
             .read_rows::<ExpiryHeader>(kind, after, limit, unread)
             .await?;
-        let now = crate::now()?;
+        let now = self.clock.now_secs();
         let mut deleted = 0usize;
         for (key, record, raw) in rows {
             if record.expires <= now {

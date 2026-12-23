@@ -133,13 +133,13 @@ pub(super) fn durable_policy(
 /// Coherent cluster-wide quota policy across all counted auth record families.
 ///
 /// Every family shares one monotonic `generation` (matching `AuthSessionLimits::policy_epoch`),
-/// and `Credential` and `DavCredential` always share `max_credentials`.
+/// and `Credential` and `DavCredential` always share `max_credentials`. The `Flow` limit follows
+/// `max_sessions`, so a start may rewrite it without a new generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DurablePolicySet {
     pub(super) generation: u64,
     pub(super) max_sessions: u64,
     pub(super) max_credentials: u64,
-    pub(super) max_flows: u64,
     pub(super) max_static_keys: u64,
 }
 
@@ -147,7 +147,6 @@ impl DurablePolicySet {
     pub(super) fn matches_limits(self, limits: &AuthSessionLimits) -> bool {
         self.max_sessions == limits.max_sessions
             && self.max_credentials == limits.max_credentials
-            && self.max_flows == limits.max_flows
             && self.max_static_keys == limits.max_static_keys
     }
 }
@@ -185,7 +184,6 @@ pub(super) fn durable_policy_set(all_stripes: &AllKindStripes) -> Result<Option<
         generation,
         max_sessions: per_kind[Kind::Session.index()].limit,
         max_credentials: cred_limit,
-        max_flows: per_kind[Kind::Flow.index()].limit,
         max_static_keys: per_kind[Kind::StaticKey.index()].limit,
     }))
 }
@@ -443,7 +441,6 @@ pub(super) fn load_readonly_policy(
     let (_, policy) = load_consistent_policy_set(store)?;
     effective_limits.max_sessions = policy.max_sessions;
     effective_limits.max_credentials = policy.max_credentials;
-    effective_limits.max_flows = policy.max_flows;
     effective_limits.max_static_keys = policy.max_static_keys;
     effective_limits.policy_epoch = policy.generation;
     Ok((policy.generation, effective_limits))

@@ -1,12 +1,26 @@
-#![allow(clippy::unwrap_used, clippy::type_complexity)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::type_complexity,
+    clippy::disallowed_methods
+)]
 use crate::common;
-use auth::{Authority, ScimConfig};
+use auth::{Authority, ScimConfig, test_support::MockOidcIdp};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use common::{
-    Http, TestSaml, form_body, free_addr, iso_offset, loopback_cfg, mem_tables, seed_role,
+    Http, TestSaml, form_body, free_addr, iso_offset, loopback_cfg, mem_tables,
+    seed_default_storage_role, seed_role,
 };
-use model::Error;
+use contracts_test_support::{HookedTable, MemTable};
+use model::{
+    Error,
+    time::{Clock, ManualClock},
+};
 use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+};
+use tokio::sync::Semaphore;
 
 #[tokio::test]
 async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
@@ -415,4 +429,245 @@ async fn saml_xsw_and_mandatory_subject_confirmation_hardening() {
         .await;
         assert_eq!(res.is_ok(), ok);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sign_in_stores_nothing_until_proven_and_completes_once() {
+    let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_token = format!("http://{}", gate.local_addr().unwrap());
+    let token = format!("{slow_token}/token");
+    let idp = MockOidcIdp::builder().discovery(move |i| json!({"issuer":i,"authorization_endpoint":format!("{i}/authorize"),"token_endpoint":token,"jwks_uri":format!("{i}/jwks"),"code_challenge_methods_supported":["S256"]})).start().await;
+    // The token endpoint answers only once `open` has permits.
+    let (open, held) = (Arc::new(Semaphore::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (opened, seen, upstream) = (
+        open.clone(),
+        held.clone(),
+        idp.issuer.replace("http://", ""),
+    );
+    tokio::spawn(async move {
+        loop {
+            let (mut c, _) = gate.accept().await.unwrap();
+            seen.fetch_add(1, SeqCst);
+            let (opened, upstream) = (opened.clone(), upstream.clone());
+            tokio::spawn(async move {
+                let _permit = opened.acquire().await.unwrap();
+                let mut u = tokio::net::TcpStream::connect(upstream).await.unwrap();
+                tokio::io::copy_bidirectional(&mut c, &mut u).await
+            });
+        }
+    });
+    let clock = ManualClock::arc(common::now_secs() * 1000);
+    let (writes, fail_at) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let applied = Arc::<AtomicBool>::default();
+    let (slow, late, racing) = (
+        Arc::<AtomicBool>::default(),
+        Arc::<AtomicBool>::default(),
+        Arc::<AtomicUsize>::default(),
+    );
+    let (mem, barrier) = (Arc::new(MemTable::default()), std::sync::Barrier::new(2));
+    let (w, f, p, s, l, r, at, on) = (
+        writes.clone(),
+        fail_at.clone(),
+        applied.clone(),
+        slow.clone(),
+        late.clone(),
+        racing.clone(),
+        clock.clone(),
+        clock.clone(),
+    );
+    let store = HookedTable::new(mem.clone())
+        .on_get(move |port, req| {
+            if s.swap(false, SeqCst) {
+                at.advance_secs(300);
+            }
+            if r.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                barrier.wait();
+            }
+            port.get_item(req)
+        })
+        .on_transact_write(move |port, req| {
+            if l.swap(false, SeqCst) {
+                on.advance_secs(300);
+            }
+            if f.load(SeqCst) == w.fetch_add(1, SeqCst) + 1 {
+                if p.load(SeqCst) {
+                    port.transact_write(req)?;
+                }
+                return Err(Error::outcome_unknown("lost"));
+            }
+            port.transact_write(req)
+        })
+        .platform_client(mem);
+    let (saml, (addr, origin)) = (TestSaml::new(), free_addr());
+    let node = async |client: &str| {
+        let mut cfg = loopback_cfg(&origin, None);
+        let mut oidc = idp.oidc_config_for(client);
+        oidc.approved_endpoint_origins = vec![slow_token.clone()];
+        cfg.providers.oidc = Some(oidc);
+        let mut relying = saml.saml_config(&idp.issuer, Some("urn:console".into()));
+        relying.core.sso_url = format!("https://idp.corp.local/{client}");
+        cfg.providers.saml = Some(relying);
+        Authority::new_with_clock(store.clone(), cfg, clock.clone())
+            .await
+            .unwrap()
+    };
+    let (a, b, other) = (
+        node("console").await,
+        node("console").await,
+        node("other").await,
+    );
+    seed_default_storage_role(&a, &idp.issuer, false);
+    let start = async || {
+        let before = writes.load(SeqCst);
+        let st = a.saml_start().await.unwrap();
+        assert_eq!(writes.load(SeqCst), before, "a start stored something");
+        let url = url::Url::parse(&st.authorization_url).unwrap();
+        let rs = url
+            .query_pairs()
+            .find(|(k, _)| k == "RelayState")
+            .unwrap()
+            .1;
+        let xml = saml.signed_response(
+            "_a",
+            &format!("_{rs}"),
+            &idp.issuer,
+            &format!("{origin}/auth/saml/acs"),
+            "urn:console",
+            "alice",
+            &["operators"],
+        );
+        (
+            st.pending_cookie,
+            STANDARD.encode(&xml),
+            STANDARD.encode(xml.replace("operators", "admins")),
+        )
+    };
+    // Refused before the insert: expired, expired during verification, other provider, bad proof.
+    let (ck, good, _) = start().await;
+    clock.advance_secs(300);
+    let before = writes.load(SeqCst);
+    assert!(a.saml_acs(&good, None, &ck).await.is_err());
+    let (ck, good, _) = start().await;
+    slow.store(true, SeqCst);
+    assert!(a.saml_acs(&good, None, &ck).await.is_err());
+    let (ck, good, forged) = start().await;
+    assert!(other.saml_acs(&good, None, &ck).await.is_err());
+    assert!(a.oidc_callback("state", "code", &ck).await.is_err());
+    assert!(a.saml_acs(&forged, None, &ck).await.is_err());
+    assert_eq!(writes.load(SeqCst), before);
+    a.saml_acs(&good, None, &ck).await.unwrap();
+    // One row per completed exchange, whatever happens after it.
+    let (ck, good, _) = start().await;
+    let now = clock.now_ms();
+    late.store(true, SeqCst);
+    assert!(
+        a.saml_acs(&good, None, &ck).await.is_err(),
+        "expired in flight"
+    );
+    clock.set_ms(now);
+    assert!(a.saml_acs(&good, None, &ck).await.is_err(), "row kept");
+    // Marker lost, session lost, marker applied but its answer lost: first try, then a reload.
+    for (write, stored, outcomes) in [
+        (1, false, [false, true]),
+        (2, false, [false, false]),
+        (1, true, [true, false]),
+    ] {
+        let (ck, good, _) = start().await;
+        fail_at.store(writes.load(SeqCst) + write, SeqCst);
+        applied.store(stored, SeqCst);
+        let first = a.saml_acs(&good, None, &ck).await.is_ok();
+        assert_eq!(
+            [first, a.saml_acs(&good, None, &ck).await.is_ok()],
+            outcomes
+        );
+    }
+    let (ck, good, _) = start().await;
+    racing.store(2, SeqCst);
+    let (x, y) = tokio::join!(a.saml_acs(&good, None, &ck), b.saml_acs(&good, None, &ck));
+    assert_ne!(x.is_ok(), y.is_ok());
+    assert!(
+        node("console")
+            .await
+            .saml_acs(&good, None, &ck)
+            .await
+            .is_err(),
+        "restart"
+    );
+    // Six held exchanges fill a node; a refusal there leaves the sign-in usable.
+    let server = a.clone().serve(addr).await.unwrap();
+    let begin = async || {
+        let (st, params) = common::start_oidc(&a).await;
+        (st.pending_cookie, params)
+    };
+    let before = writes.load(SeqCst);
+    let ((ck, p), (ck2, p2), (ck3, p3)) = (begin().await, begin().await, begin().await);
+    assert_eq!(writes.load(SeqCst), before, "a start stored something");
+    idp.prepare_flow(p["nonce"].clone(), p["code_challenge"].clone());
+    let mut calls = tokio::task::JoinSet::new();
+    for n in [&a, &a, &a, &a, &a, &a, &b] {
+        let (n, state, ck) = (n.clone(), p["state"].clone(), ck.clone());
+        calls.spawn(async move { n.oidc_callback(&state, "code", &ck).await });
+    }
+    while held.load(SeqCst) < 7 {
+        tokio::task::yield_now().await;
+    }
+    let cli = transport::http_client::HttpClient::new(Default::default()).unwrap();
+    let url = format!(
+        "{origin}/auth/oidc/callback?code=code&state={}",
+        p2["state"]
+    );
+    let request = transport::http_client::HttpRequest::get(url)
+        .header("cookie", &format!("gamja_oidc_pending={ck2}"))
+        .unwrap();
+    let busy = cli.send(request).await.unwrap();
+    assert_eq!(
+        (
+            busy.status.as_u16(),
+            busy.headers["retry-after"].to_str().unwrap()
+        ),
+        (429, "5")
+    );
+    open.add_permits(100);
+    let sessions = calls
+        .join_all()
+        .await
+        .into_iter()
+        .filter(Result::is_ok)
+        .count();
+    assert_eq!(sessions, 1, "one sign-in verified seven times");
+    let exchanges = held.load(SeqCst);
+    assert!(a.oidc_callback(&p["state"], "code", &ck).await.is_err());
+    assert_eq!(
+        held.load(SeqCst),
+        exchanges,
+        "a replay reached the provider"
+    );
+    // Another provider and a wrong proof leave the sign-in usable.
+    let exchanges = held.load(SeqCst);
+    assert!(
+        other
+            .oidc_callback(&p2["state"], "code", &ck2)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        held.load(SeqCst),
+        exchanges,
+        "not refused before the exchange"
+    );
+    for (nonce, ok) in [("wrong", false), (p2["nonce"].as_str(), true)] {
+        idp.prepare_flow(nonce, p2["code_challenge"].clone());
+        assert_eq!(
+            a.oidc_callback(&p2["state"], "code", &ck2).await.is_ok(),
+            ok
+        );
+    }
+    clock.advance_secs(300);
+    assert!(a.oidc_callback(&p3["state"], "code", &ck3).await.is_err());
+    // Rows outlast the cookie for another lifetime, then are released once each.
+    clock.set_ms(now + 599_000);
+    assert_eq!(a.prune_expired("flow", None, 128).await.unwrap().deleted, 0);
+    clock.advance_secs(1);
+    assert_eq!(a.prune_expired("flow", None, 128).await.unwrap().deleted, 8);
+    server.shutdown().await.unwrap();
 }
