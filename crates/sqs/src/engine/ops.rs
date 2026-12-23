@@ -55,6 +55,19 @@ fn batch_err(id: &str, err: SqsError) -> BatchResultErrorEntry {
     }
 }
 
+impl SqsEngine {
+    /// The one catalog mutation path: `effect` runs under the queue's lifecycle read guard.
+    fn mutate_queue<T>(
+        &self,
+        url: &str,
+        effect: impl FnOnce(&str) -> SqsResult<T>,
+    ) -> SqsResult<()> {
+        let (ns, name) = parse_queue_url_parts(url, "root")?;
+        let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
+        self.with_active_queue_lifecycle(&pk, || effect(&pk).map(drop))
+    }
+}
+
 impl SqsPort for SqsEngine {
     fn create_queue<'a>(&'a self, req: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
         self.storage_operation(req.clone(), |engine, req| {
@@ -122,11 +135,8 @@ impl SqsPort for SqsEngine {
     fn set_queue_attributes<'a>(&'a self, req: &'a SetQueueAttributesReq) -> SqsFuture<'a, ()> {
         self.storage_operation(req.clone(), |engine, req| {
             engine.validate_redrive_target(&req.attributes)?;
-            let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
-            let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
-            engine.with_active_queue_lifecycle(&pk, || {
-                engine.catalog.set_queue_attributes(&pk, &req.attributes)?;
-                Ok(())
+            engine.mutate_queue(&req.queue_url, |pk| {
+                engine.catalog.set_queue_attributes(pk, &req.attributes)
             })
         })
     }
@@ -323,31 +333,19 @@ impl SqsPort for SqsEngine {
 
     fn add_permission<'a>(&'a self, req: &'a AddPermissionReq) -> SqsFuture<'a, ()> {
         self.storage_operation(req.clone(), |engine, req| {
-            let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
-            let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
-            engine.with_active_queue_lifecycle(&pk, || {
-                engine.catalog.add_permission(&req)?;
-                Ok(())
-            })
+            engine.mutate_queue(&req.queue_url, |_| engine.catalog.add_permission(&req))
         })
     }
 
     fn remove_permission<'a>(&'a self, req: &'a RemovePermissionReq) -> SqsFuture<'a, ()> {
         self.storage_operation(req.clone(), |engine, req| {
-            let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
-            let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
-            engine.with_active_queue_lifecycle(&pk, || {
-                engine.catalog.remove_permission(&req)?;
-                Ok(())
-            })
+            engine.mutate_queue(&req.queue_url, |_| engine.catalog.remove_permission(&req))
         })
     }
 
     fn tag_queue<'a>(&'a self, req: &'a TagQueueReq) -> SqsFuture<'a, ()> {
         self.storage_operation(req.clone(), |engine, req| {
-            let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
-            let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
-            engine.with_active_queue_lifecycle(&pk, || {
+            engine.mutate_queue(&req.queue_url, |_| {
                 engine.catalog.tag_queue(&req.queue_url, &req.tags)
             })
         })
@@ -355,9 +353,7 @@ impl SqsPort for SqsEngine {
 
     fn untag_queue<'a>(&'a self, req: &'a UntagQueueReq) -> SqsFuture<'a, ()> {
         self.storage_operation(req.clone(), |engine, req| {
-            let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
-            let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
-            engine.with_active_queue_lifecycle(&pk, || {
+            engine.mutate_queue(&req.queue_url, |_| {
                 engine.catalog.untag_queue(&req.queue_url, &req.tag_keys)
             })
         })
