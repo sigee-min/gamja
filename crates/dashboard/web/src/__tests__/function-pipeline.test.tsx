@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
@@ -130,7 +130,7 @@ it('creates a schedule, retains its events, retries late detail and pages throug
     target: { value: 'rate(1 minute)' },
   });
   await user.click(screen.getByText('Create trigger'));
-  await screen.findByText(schedule);
+  await screen.findByRole('row', { name: new RegExp(schedule) });
   expect(calls).toHaveBeenCalledWith('triggers/create', {
     FunctionName: name,
     EventSourceArn: schedule,
@@ -225,6 +225,16 @@ it('manages SQS mappings by UUID and scopes S3 notifications to the selected fun
   expect(calls).toHaveBeenCalledWith('triggers/s3', { bucket: 'photos' });
 });
 
+/** The newest message about the redrive counts what has moved; between two goes the tab does. */
+async function moved(count: number) {
+  await waitFor(() => {
+    for (const button of screen.queryAllByRole('button', { name: 'Show details' })) fireEvent.click(button);
+    const cards = screen.queryAllByRole('group', { name: /^Redrive / }).map((card) => card.textContent);
+    const paused = screen.queryByText(/^Moved \d messages?$/)?.textContent ?? '';
+    expect(paused.startsWith(`Moved ${count} `) || cards.at(-1)?.includes(`Messages moved${count}`)).toBe(true);
+  });
+}
+
 it.each([true, false])(
   'redrives a failed invocation, follows move progress and sees success (all=%s)',
   async (all) => {
@@ -263,7 +273,7 @@ it.each([true, false])(
     await tab('Dead letters');
     await screen.findByText('Unhandled');
     await user.click(screen.getByText(all ? 'Redrive all functions' : 'Redrive worker'));
-    expect(await screen.findByText('Moved 1 message')).toBeVisible();
+    await moved(1);
     expect(await screen.findByText('No dead letters on this page')).toBeVisible();
     expect(calls).toHaveBeenCalledWith(capability, {
       ...(all ? {} : { function: name }),
@@ -296,7 +306,7 @@ it.each([true, false])('checks account redrive when ListFunctions returns 403 (a
   const button = screen.getByText('Redrive all functions');
   if (allowed) {
     await user.click(button);
-    await screen.findByText('Moved 1 message');
+    await moved(1);
     expect(calls).toHaveBeenCalledWith('dead-letters/redrive', { max_messages: 100 });
   } else {
     await screen.findByText('Missing lambda:RedriveDeadLetters');
@@ -368,7 +378,7 @@ it('reports SSE gaps, deduplicates replay and clears events on function change',
     stream.emit('gamja.schedule.fired', 'fired');
     stream.emit('gamja.schedule.fired', 'fired');
   });
-  expect(screen.getByRole('alert')).toHaveTextContent('Some events were missed');
+  expect(screen.getByRole('group', { name: 'Live trace' })).toHaveTextContent('Some events were missed');
   expect(screen.getAllByText('gamja.schedule.fired')).toHaveLength(1);
   await choose(user, 'Function', 'All functions');
   expect(stream.close).toHaveBeenCalledOnce();
@@ -409,14 +419,14 @@ it('bounds sparse pages, resumes from the last cursor and stops on repetition', 
   });
   await tab('Dead letters');
   await user.click(await screen.findByText('Redrive worker'));
-  await screen.findByText('Moved 1 message');
+  await moved(1);
   expect(pages).toEqual([undefined, 'a', 'b']);
   await user.click(screen.getByText('Resume redrive'));
   await screen.findByText(/cursor repeated/);
-  expect(screen.getByText('Moved 2 messages')).toBeVisible();
+  await moved(2);
   expect(pages).toEqual([undefined, 'a', 'b', 'c']);
   await user.click(screen.getByText('Resume redrive'));
-  await screen.findByText('Moved 3 messages');
+  await moved(3);
   expect(pages).toEqual([undefined, 'a', 'b', 'c', 'c']);
 });
 
@@ -431,11 +441,11 @@ it('retains confirmed moves and retries only the failed continuation', async () 
   });
   await tab('Dead letters');
   await user.click(await screen.findByText('Redrive worker'));
-  await screen.findByText('Moved 2 messages');
+  await moved(2);
   await tab('Live trace');
   await tab('Dead letters');
   await user.click(await screen.findByText('Resume redrive'));
-  await screen.findByText('Moved 3 messages');
+  await moved(3);
   expect(pages).toEqual([undefined, 'retry', 'retry']);
 });
 
@@ -461,8 +471,8 @@ it.each(['done', 'more', 'failure'])('settles a %s move after catalog removal', 
   await act(async () => finish(outcome === 'failure' ? ok({}, 500) :
     ok({ redriven_count: 2, next_page: outcome === 'more' ? 'stop' : undefined })));
   expect(selector).toBeEnabled();
-  expect(screen.getByText(outcome === 'failure' ? 'Moved 0 messages' : 'Moved 2 messages')).toBeVisible();
-  if (outcome !== 'done') expect(screen.getByText(/selected function is unavailable/)).toBeVisible();
+  await moved(outcome === 'failure' ? 0 : 2);
+  if (outcome === 'more') expect(screen.getByRole('group', { name: /^Redrive / })).toHaveTextContent('selected function is unavailable');
   expect(calls.mock.calls.filter(([route]) => route === 'dead-letters/redrive')).toEqual([
     ['dead-letters/redrive', { function: name, max_messages: 100 }],
   ]);
@@ -504,7 +514,7 @@ it('skips malformed trace fields and keeps unfamiliar string events newest first
       }));
     }
   });
-  expect(screen.getByRole('alert')).toHaveTextContent('unreadable');
+  expect(screen.getByRole('group', { name: 'Live trace' })).toHaveTextContent('unreadable');
   await user.type(screen.getByLabelText('Event type'), 'future');
   act(() => {
     stream.emit('future.first', 'new');

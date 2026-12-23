@@ -1,28 +1,26 @@
 import { useState } from 'react';
-import { toastFailure, useToast } from '@/components/shared/notifications';
+import { useNotifications } from '@/components/shared/notifications';
 import { useLatestRequest, useRequestScope } from '@/hooks/useLatestRequest';
-import { ApiError, toError } from '@/lib/api/client';
+import { ApiError } from '@/lib/api/client';
 import type { FunctionClient } from '@/lib/api/functions';
 import { t } from '@/lib/i18n';
 
 const pagesPerAction = 3;
 
-type Progress = {
-  moved: number;
-  cursor?: string;
-  warning?: 'functions.stalled' | 'functions.interrupted';
-};
+type Progress = { moved: number; cursor?: string };
 
 // The catalog can retire a selected panel while its last page is still in flight.
 export function useRedrive(api: FunctionClient, name: string, arn?: string) {
   const scope = useRequestScope(arn ?? name);
   const request = useLatestRequest();
-  const { toast } = useToast();
+  const { done, failed } = useNotifications();
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<Progress>();
 
   async function move() {
     const token = request.begin();
+    const operation = { action: name ? t('functions.redrive', { name }) : t('functions.redrive_all') };
+    const sum = () => ({ rows: [[t('functions.moved'), String(moved)] as const] });
     let cursor = progress?.cursor;
     let moved = progress?.cursor ? progress.moved : 0;
     const seen = new Set<string>();
@@ -37,18 +35,17 @@ export function useRedrive(api: FunctionClient, name: string, arn?: string) {
         cursor = result.next_page;
         if (!cursor) {
           setProgress({ moved });
-          toast(
-            t(moved === 1 ? 'functions.redrove_one' : 'functions.redrove_many', { count: moved }),
-            'success',
-          );
+          done(operation, sum());
           return;
         }
         if (!scope.isCurrent()) {
-          setProgress({ moved, warning: 'functions.interrupted' });
+          setProgress({ moved });
+          failed(operation, null, { ...sum(), note: t('functions.interrupted') });
           return;
         }
         if (seen.has(cursor)) {
-          setProgress({ moved, cursor, warning: 'functions.stalled' });
+          setProgress({ moved, cursor });
+          failed(operation, null, { ...sum(), note: t('functions.stalled') });
           return;
         }
         seen.add(cursor);
@@ -56,8 +53,8 @@ export function useRedrive(api: FunctionClient, name: string, arn?: string) {
       }
     } catch (error) {
       if (!request.isCurrent(token)) return;
-      if (!scope.isCurrent()) setProgress({ moved, warning: 'functions.interrupted' });
-      toastFailure(toast, t('functions.stopped', { detail: toError(error).message }), error);
+      if (!scope.isCurrent()) setProgress({ moved });
+      failed(operation, error, sum());
       if (error instanceof ApiError && error.status === 403) return 'denied';
     } finally {
       if (request.isCurrent(token)) setBusy(false);

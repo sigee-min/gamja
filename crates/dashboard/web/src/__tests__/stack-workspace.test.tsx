@@ -1,6 +1,7 @@
 import { render, screen, within, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, it, expect, vi } from 'vitest';
+import { NotificationProvider } from '@/components/shared/notifications';
 import { utcTimestamp } from '@/lib/format';
 import DataBrowser from '@/views/user/browser';
 
@@ -136,7 +137,7 @@ async function mount(
   const page = (stacks: boolean) => (
     <DataBrowser locale="en" csrf="session" bucket={null} table={null} stacks={stacks} />
   );
-  const { rerender } = render(page(true));
+  const { rerender } = render(page(true), { wrapper: NotificationProvider });
   const click = async (name: string) => user.click(await screen.findByRole('button', { name }));
   if (created && mode !== 'denied') await click('trial');
   const select = async (name: string, option: string | RegExp) => {
@@ -169,7 +170,7 @@ it('creates a stack, edits its table in the grid, previews, promotes and reads m
   expect(await screen.findByText(/No conflicts/)).toBeVisible();
   expect(requests.mock.calls.some(([url]) => url.endsWith('/promote'))).toBe(false);
   await click('Promote to main');
-  await screen.findByText(/promoted to main/);
+  await screen.findByRole('group', { name: 'Promote: done' });
   openBrowser();
   await click('Table');
   await click('orders');
@@ -187,15 +188,15 @@ it('blocks default promotion and lists the conflicting key', async () => {
 it('requires a fresh preview after a stale cut', async () => {
   const { click } = await mount('stale');
   await click('Promote');
-  await screen.findByText(/This changed since/);
-  expect(screen.getByText('Promote to main')).toBeDisabled();
-  await click('Check again');
+  expect(await screen.findByRole('group', { name: 'Promote: refused' })).toHaveTextContent('trial · Preview');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  await click('Promote');
   expect(await screen.findByText(/No conflicts/)).toBeVisible();
   expect(screen.getByText('Promote to main')).toBeEnabled();
 });
 it('distinguishes denied listing from an empty workspace', async () => {
   await mount('denied');
-  expect(await screen.findByText('Access denied')).toBeVisible();
+  expect(await screen.findByRole('group', { name: 'No access to Branches' })).toBeVisible();
   expect(screen.queryByText(/No branches/)).toBeNull();
 });
 it('confirms the chosen restore point and exposes the safety stack', async () => {
@@ -231,7 +232,7 @@ it('previews each merge strategy and submits the exact previewed request', async
   await select('If both sides changed', 'Keep main');
   await screen.findByText(/No conflicts · Keep main/);
   await click('Merge into main');
-  await screen.findByText(/merged into main/);
+  await screen.findByRole('group', { name: 'Merge: done' });
   const payloads = requests.mock.calls
     .filter(([url]) => url.endsWith('/preview') || url.endsWith('/merge'))
     .map(([, init]) => JSON.parse(String(init.body)));
@@ -242,17 +243,16 @@ it('previews each merge strategy and submits the exact previewed request', async
   ]);
 });
 
-it('clears a failed merge when switching strategies', async () => {
-  const { select, click, requests } = await mount('rollback');
+it('closes on a refused merge and starts the next one with a new check', async () => {
+  const { click, requests } = await mount('rollback');
   await click('Merge');
   await screen.findByText(/No conflicts/);
   requests.mockResolvedValueOnce(Response.json('StaleCut', { status: 409 }));
   await click('Merge into main');
-  await screen.findByText(/This changed since/);
-  expect(screen.getByText('Merge into main')).toBeDisabled();
-  await select('If both sides changed', 'Keep main');
-  await screen.findByText(/No conflicts · Keep main/);
-  expect(screen.queryByText(/This changed since/)).toBeNull();
+  expect(await screen.findByRole('group', { name: 'Merge: refused' })).toHaveTextContent('trial');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  await click('Merge');
+  await screen.findByText(/No conflicts/);
   expect(screen.getByText('Merge into main')).toBeEnabled();
 });
 

@@ -17,11 +17,10 @@ import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Input } from '@/components/ui/input';
 import { EmptyState, ErrorState, ResourceView } from '@/components/shared/state';
-import { toastFailure, useToast } from '@/components/shared/notifications';
+import { type Operation, useNotifications } from '@/components/shared/notifications';
 import { useResource } from '@/hooks/useResource';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import type { UserInventoryState } from '@/hooks/useUserInventory';
-import { ApiError, toError } from '@/lib/api/client';
 import type { FunctionClient, FunctionRef } from '@/lib/api/functions';
 import { FunctionSelect, Pager } from './Controls';
 
@@ -105,25 +104,21 @@ export function Triggers({ api, fn, buckets }: Props) {
   const [schedule, setSchedule] = useState(true);
   const [busy, setBusy] = useState(false);
   const [deleting, setDeleting] = useState<{ UUID: string; EventSourceArn: string }>();
-  const { toast } = useToast();
+  const { done, failed } = useNotifications();
   const mutation = useLatestRequest();
   const list = useResource(({ signal }) => api.mappings(fn.FunctionName, page, signal), [], {
     key: page,
   });
-  function change(work: () => Promise<unknown>) {
+  function change(operation: Operation, work: () => Promise<unknown>) {
     setBusy(true);
     void mutation.run(
       work,
       () => {
-        toast(t('functions.updated'), 'success');
+        done(operation);
         if (page) go(undefined);
         else void list.reload();
       },
-      (error) => {
-        const detail =
-          error instanceof ApiError && error.code ? error.code : toError(error).message;
-        toastFailure(toast, t('functions.failed', { detail }), error);
-      },
+      (error) => failed(operation, error),
       () => setBusy(false),
     );
   }
@@ -170,7 +165,13 @@ export function Triggers({ api, fn, buckets }: Props) {
                               size="sm"
                               disabled={busy}
                               onClick={() =>
-                                change(() => api.change(enabled ? 'disable' : 'enable', row.UUID))
+                                change(
+                                  {
+                                    action: t(`functions.${enabled ? 'disable' : 'enable'}`),
+                                    target: row.EventSourceArn,
+                                  },
+                                  () => api.change(enabled ? 'disable' : 'enable', row.UUID),
+                                )
                               }
                             >
                               {enabled ? t('functions.disable') : t('functions.enable')}
@@ -200,7 +201,7 @@ export function Triggers({ api, fn, buckets }: Props) {
         onSubmit={(e) => {
           e.preventDefault();
           const fields = new FormData(e.currentTarget);
-          change(() =>
+          change({ action: t('functions.create'), target: String(fields.get('arn')) }, () =>
             api.create({
               FunctionName: fn.FunctionName,
               EventSourceArn: String(fields.get('arn')),
@@ -272,7 +273,11 @@ export function Triggers({ api, fn, buckets }: Props) {
             <AlertDialogAction
               variant="danger"
               onClick={() => {
-                if (deleting) change(() => api.change('delete', deleting.UUID));
+                if (!deleting) return;
+                change(
+                  { action: t('userView.delete_trigger'), target: deleting.EventSourceArn },
+                  () => api.change('delete', deleting.UUID),
+                );
               }}
             >
               {t('userView.delete_trigger')}

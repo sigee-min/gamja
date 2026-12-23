@@ -104,7 +104,7 @@ export default function FunctionsView({
           {fn ? <Triggers key={fn.FunctionArn} api={api} fn={fn} buckets={buckets} /> : choose}
         </TabsContent>
         <TabsContent forceMount={moving || undefined} hidden={tab !== panels[3]} value={panels[3]}>
-          {moved !== undefined && (
+          {moved !== undefined && (moving || progress?.cursor) && (
             <p role="status" className="mb-3">
               {t(
                 moving
@@ -118,7 +118,6 @@ export default function FunctionsView({
               )}
             </p>
           )}
-          {progress?.warning && <p role="alert" className="mb-3 rounded-md bg-warn-soft px-3 py-2 font-semibold text-warn">{t(progress.warning)}</p>}
           {name && !fn ? (
             choose
           ) : (

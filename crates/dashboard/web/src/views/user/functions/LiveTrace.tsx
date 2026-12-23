@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Name } from '@/components/shared/Name';
+import { useNotifications } from '@/components/shared/notifications';
 import { EmptyState } from '@/components/shared/state';
 import {
   traceStream,
@@ -34,11 +35,13 @@ export function LiveTrace({ name, api }: { name: string; api: FunctionClient }) 
   const [type, setType] = useState('');
   const [status, setStatus] = useState('');
   const [connection, setConnection] = useState('functions.connecting');
-  const [warning, setWarning] = useState('');
+  const { notify } = useNotifications();
   const [generation, reconnect] = useState(0);
   const [lookup, open] = useState<InvocationKey>();
   useEffect(() => {
     const stream = traceStream(name);
+    const warn = (key: string) =>
+      notify({ key, tone: 'warning', title: t('functions.live_trace'), target: name, note: t(key) });
     stream.onopen = () => setConnection('functions.live');
     stream.onerror = () =>
       setConnection(
@@ -46,7 +49,7 @@ export function LiveTrace({ name, api }: { name: string; api: FunctionClient }) 
           ? 'functions.disconnected'
           : 'functions.reconnecting',
       );
-    stream.addEventListener('resync', () => setWarning('functions.gap'));
+    stream.addEventListener('resync', () => warn('functions.gap'));
     stream.addEventListener('cloudevent', (message) => {
       try {
         const event: Partial<TraceEvent> | null = JSON.parse((message as MessageEvent<string>).data);
@@ -55,11 +58,11 @@ export function LiveTrace({ name, api }: { name: string; api: FunctionClient }) 
           [event, ...rows.filter((row) => row.id !== event.id)].slice(0, traceLimit),
         );
       } catch {
-        setWarning('functions.unreadable');
+        warn('functions.unreadable');
       }
     });
     return () => stream.close();
-  }, [name, generation]);
+  }, [name, generation, notify]);
   const rows = events.filter((e) => e.type.includes(type) && (!status || e.data.status === status));
   return (
     <div className="space-y-3">
@@ -89,11 +92,6 @@ export function LiveTrace({ name, api }: { name: string; api: FunctionClient }) 
           <Button onClick={() => reconnect((n) => n + 1)}>{t('functions.reconnect')}</Button>
         )}
       </div>
-      {warning && (
-        <p role="alert" className="rounded-md bg-warn-soft px-3 py-2 font-semibold text-warn">
-          {t(warning)}
-        </p>
-      )}
       {lookup && <Detail api={api} lookup={lookup} close={() => open(undefined)} />}
       {!rows.length ? (
         <EmptyState

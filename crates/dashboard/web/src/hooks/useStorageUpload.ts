@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { toastFailure, useToast } from '@/components/shared/notifications';
+import { useNotifications } from '@/components/shared/notifications';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { uploadCommand, uploadFile, type UploadContext } from '@/lib/api';
 import { byteText } from '@/lib/format';
@@ -7,7 +7,6 @@ import { t } from '@/lib/i18n';
 import type { Locale, UploadSession } from '@/lib/types';
 import {
   resumableUpload,
-  SourceMismatchError,
   UploadPublicationPendingError,
   UploadSessionError,
 } from '@/lib/upload';
@@ -37,7 +36,7 @@ interface UploadDisplay {
 type ReportProgress = (ratio: number, statusText: string) => void;
 
 export function useStorageUpload({ canDispatch, onReload, locale }: StorageUploadParams) {
-  const { toast } = useToast();
+  const { notify, done, failed } = useNotifications();
   // Admission and cancellation are synchronous, even before React renders.
   // The same owner holds the slot through transfer/discard and reload settlement.
   const activeRef = React.useRef<UploadOperation | null>(null);
@@ -74,6 +73,7 @@ export function useStorageUpload({ canDispatch, onReload, locale }: StorageUploa
     const controller = new AbortController();
     const objects = target.kind === 'objects';
     const name = { name: file.name };
+    const operation = { action: t('user.upload', undefined, locale), target: file.name };
     const uploading = t('user.upload_uploading', name, locale);
     await runExclusive(
       { kind: 'transfer', controller },
@@ -81,14 +81,9 @@ export function useStorageUpload({ canDispatch, onReload, locale }: StorageUploa
       async (reportProgress) => {
         try {
           if (maxBytes > 0 && file.size > maxBytes) {
-            toast(
-              t(
-                objects ? 'user.upload_too_large' : 'files.upload_too_large',
-                { ...name, max: byteText(maxBytes) },
-                locale,
-              ),
-              'error',
-            );
+            failed(operation, null, {
+              note: t('user.upload_too_large', { max: byteText(maxBytes) }, locale),
+            });
             return;
           }
           if (resumeSession || (resumable && file.size > RESUMABLE_THRESHOLD_BYTES)) {
@@ -104,25 +99,22 @@ export function useStorageUpload({ canDispatch, onReload, locale }: StorageUploa
               onProgress: (ratio) => reportProgress(ratio, uploading),
             });
           }
-          toast(t('user.upload_done', name, locale), 'success');
+          done(operation);
           await onReload();
         } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') {
-            toast(
-              t(objects ? 'user.upload_aborted' : 'files.upload_canceled', undefined, locale),
-              'warning',
-            );
-          } else if (err instanceof SourceMismatchError) {
-            toast(err.message, 'error');
-          } else if (err instanceof UploadPublicationPendingError) {
-            toast(err.message, 'warning');
+          if (err instanceof UploadPublicationPendingError) {
+            notify({
+              tone: 'warning',
+              title: t('user.upload_pending', undefined, locale),
+              target: file.name,
+              detail: err.message,
+            });
             await onReload();
-          } else if (err instanceof UploadSessionError) {
-            toast(err.message, 'error');
-            await onReload();
-          } else {
-            toastFailure(toast, t(objects ? 'user.upload_failed' : 'files.upload_failed', name, locale), err);
+            return;
           }
+          // Cancelling is no event; a part that can be resumed stays in the list of the page.
+          failed(operation, err);
+          if (err instanceof UploadSessionError) await onReload();
         }
       },
     );
@@ -130,13 +122,14 @@ export function useStorageUpload({ canDispatch, onReload, locale }: StorageUploa
 
   async function discardUpload(target: UploadContext, sessionId: string) {
     // A pending session's discard and resume must never overlap.
+    const operation = { action: t('user.upload_discard', undefined, locale), target: sessionId };
     await runExclusive({ kind: 'discard' }, { progress: null, statusText: '' }, async () => {
       try {
         await uploadCommand(target, 'abort', { id: sessionId });
-        toast(t('user.upload_discarded', undefined, locale), 'success');
+        done(operation);
         await onReload();
       } catch (err) {
-        toastFailure(toast, t('user.upload_discard_failed', undefined, locale), err);
+        failed(operation, err);
       }
     });
   }

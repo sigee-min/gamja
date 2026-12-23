@@ -1,12 +1,12 @@
 import * as React from 'react';
 import { FormField } from '@/components/shared/FormField';
 import { validateBrowserFolderName } from '@/components/shared/browserFolderName';
-import { toastFailure, useToast } from '@/components/shared/notifications';
+import { type Operation, useNotifications } from '@/components/shared/notifications';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import { ApiError, mkdir, renameUserFile, storageCommand } from '@/lib/api';
+import { mkdir, renameUserFile, storageCommand } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { FileEntry, Locale } from '@/lib/types';
 
@@ -28,7 +28,7 @@ export function FileActionDialogs({
   selectedShareId, dirPath, csrfToken, locale, mkdirOpen, onMkdirOpenChange,
   renameTarget, onRenameTargetChange, deleteEntryTarget, onDeleteEntryTargetChange, onReloadDirectory,
 }: FileActionDialogsProps) {
-  const { toast } = useToast();
+  const { done, failed } = useNotifications();
   const [folderName, setFolderName] = React.useState('');
   const [renameValue, setRenameValue] = React.useState('');
   const [busy, setBusy] = React.useState(false);
@@ -37,13 +37,15 @@ export function FileActionDialogs({
 
   React.useEffect(() => { setRenameValue(renameTarget?.name ?? ''); }, [renameTarget]);
 
-  async function runAction(fn: () => Promise<void>, onError: (err: unknown) => void) {
+  async function runAction(operation: Operation, fn: () => Promise<void>) {
     if (busy) return;
     setBusy(true);
     try {
       await fn();
+      done(operation);
+      await onReloadDirectory();
     } catch (err) {
-      onError(err);
+      failed(operation, err);
     } finally {
       setBusy(false);
     }
@@ -51,18 +53,12 @@ export function FileActionDialogs({
 
   function handleCreateFolder(event: React.FormEvent) {
     event.preventDefault();
-    if (folder.kind === 'empty') return;
-    if (folder.kind === 'invalid') {
-      toast(t('files.folder_invalid', undefined, locale), 'error');
-      return;
-    }
-    void runAction(async () => {
+    if (folder.kind !== 'valid') return;
+    void runAction({ action: t('user.new_folder', undefined, locale), target: joinPath(folder.name) }, async () => {
       await mkdir(selectedShareId, joinPath(folder.name), csrfToken, 'files');
       onMkdirOpenChange(false);
       setFolderName('');
-      toast(t('files.folder_created', undefined, locale), 'success');
-      await onReloadDirectory();
-    }, (err) => toastFailure(toast, t('files.folder_create_failed', undefined, locale), err));
+    });
   }
 
   function handleRenameEntry(event: React.FormEvent) {
@@ -75,25 +71,21 @@ export function FileActionDialogs({
       onRenameTargetChange(null);
       return;
     }
-    void runAction(async () => {
+    void runAction({ action: t('user.rename', undefined, locale), target: `${renameTarget.name} → ${rawTarget}` }, async () => {
       await renameUserFile({ share: selectedShareId, path: oldPath, target: newPath, version: renameTarget.version }, csrfToken);
-      toast(t('files.renamed', { from: renameTarget.name, to: rawTarget }, locale), 'success');
       onRenameTargetChange(null);
-      await onReloadDirectory();
-    }, (err) => toastFailure(toast, err instanceof ApiError ? t('files.rename_failed_status', { status: err.status }, locale) : t('files.rename_failed', undefined, locale), err));
+    });
   }
 
   function handleDeleteEntry() {
     if (!deleteEntryTarget) return;
-    void runAction(async () => {
+    void runAction({ action: t('user.delete', undefined, locale), target: deleteEntryTarget.name }, async () => {
       await storageCommand({ operation: 'delete', share: selectedShareId, path: joinPath(deleteEntryTarget.name), version: deleteEntryTarget.version }, csrfToken, 'files');
-      toast(t('files.deleted', { name: deleteEntryTarget.name }, locale), 'success');
       onDeleteEntryTargetChange(null);
-      await onReloadDirectory();
-    }, (err) => toastFailure(toast, t(err instanceof ApiError && err.status === 409 ? 'files.delete_conflict' : 'files.delete_failed', undefined, locale), err));
+    });
   }
 
-  const promptDialog = (open: boolean, close: () => void, titleKey: string, label: string, desc: string, onSubmit: React.FormEventHandler, value: string, onChange: (v: string) => void, submitKey: string, submitDisabled: boolean, inputProps: React.ComponentProps<typeof Input>) => (
+  const promptDialog = (open: boolean, close: () => void, titleKey: string, label: string, desc: string, onSubmit: React.FormEventHandler, value: string, onChange: (v: string) => void, submitKey: string, submitDisabled: boolean, inputProps: React.ComponentProps<typeof Input>, error?: string | false) => (
     <Dialog open={open} onOpenChange={(next) => { if (!next) close(); }}>
       <DialogContent>
         <DialogHeader>
@@ -101,7 +93,7 @@ export function FileActionDialogs({
           <DialogDescription className="wrap-anywhere">{desc}</DialogDescription>
         </DialogHeader>
         <form onSubmit={onSubmit} className="space-y-3">
-          <FormField label={label}>
+          <FormField label={label} error={error || null}>
             {(field) => <Input {...field} value={value} onChange={(e) => onChange(e.target.value)} required autoComplete="off" {...inputProps} />}
           </FormField>
           <DialogFooter>
@@ -124,8 +116,9 @@ export function FileActionDialogs({
       {promptDialog(
         mkdirOpen, () => onMkdirOpenChange(false), 'user.new_folder', t('userView.folder_name', undefined, locale),
         t('files.folder_desc', { path: dirPath || '/' }, locale),
-        handleCreateFolder, folderName, setFolderName, 'user.create', folder.kind === 'empty',
+        handleCreateFolder, folderName, setFolderName, 'user.create', folder.kind !== 'valid',
         { placeholder: 'folder-name' },
+        folder.kind === 'invalid' && t('files.folder_invalid', undefined, locale),
       )}
       <AlertDialog open={Boolean(deleteEntryTarget)} onOpenChange={(open) => { if (!open) onDeleteEntryTargetChange(null); }}>
         <AlertDialogContent>

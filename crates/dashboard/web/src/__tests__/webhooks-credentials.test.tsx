@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
-import { t } from '@/lib/i18n';
+import { setLocale, t } from '@/lib/i18n';
 import type { HookConfig, HookDlqEntry, Locale } from '@/lib/types';
 import { CredentialsView } from '@/views/user/CredentialsView';
 import { UserWebhooksView } from '@/views/user/UserWebhooksView';
@@ -75,22 +75,22 @@ describe('UserWebhooksView interactive flows, DLQ pagination, and error handling
 
     expect(await screen.findByText('Ingest Hook')).toBeInTheDocument();
 
-    // First toggle fails with 500 toast
+    // First toggle fails
     const toggle = screen.getByRole('switch', { name: 'Toggle Ingest Hook' });
     await user.click(toggle);
-    expect(await screen.findByText('Update failed (500).')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Turn off webhook: failed' })).toHaveTextContent('Ingest Hook');
 
     // Second toggle succeeds and updates switch state
     await user.click(toggle);
-    expect(await screen.findByText('Disabled Ingest Hook.')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Turn off webhook: done' })).toHaveTextContent('Ingest Hook');
     expect(toggle).toHaveAttribute('data-state', 'unchecked');
 
     // Test delivery: ok true then ok false
     await user.click(screen.getByRole('button', { name: 'Test' }));
-    expect(await screen.findByText('Delivered test event to Ingest Hook.')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Send a test: done' })).toHaveTextContent('Ingest Hook');
 
     await user.click(screen.getByRole('button', { name: 'Test' }));
-    expect(await screen.findByText('Test queued/failed for Ingest Hook.')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Send a test: failed' })).toHaveTextContent('Ingest Hook');
 
     // Delete hook
     const more = await screen.findByRole('button', { name: 'More actions: Ingest Hook' });
@@ -104,7 +104,7 @@ describe('UserWebhooksView interactive flows, DLQ pagination, and error handling
     await user.dblClick(screen.getByRole('button', { name: 'Delete webhook' }));
     await waitFor(() => expect(screen.getByRole('tabpanel')).toHaveFocus());
     expect(api.deleteUserWebhook).toHaveBeenCalledExactlyOnceWith('hook-1', 'csrf-user');
-    expect(await screen.findByText('Deleted Ingest Hook.')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Delete webhook: done' })).toHaveTextContent('Ingest Hook');
   });
 
   it('toggles preset event chips in Create Sheet, preserves form on save error, and saves Slack preset', async () => {
@@ -131,9 +131,9 @@ describe('UserWebhooksView interactive flows, DLQ pagination, and error handling
     await user.click(within(sheet).getByRole('button', { name: 'object.deleted' }));
     await user.click(within(sheet).getByRole('button', { name: 'table.item.*' }));
 
-    // First submit fails (400): sheet stays open with toast
+    // First submit is refused: the sheet stays open
     await user.click(within(sheet).getByRole('button', { name: 'Save Webhook' }));
-    expect(await screen.findByText('Save failed (400).')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Save Webhook: refused' })).toHaveTextContent('Slack Alerts');
     expect(screen.getByRole('dialog')).toBeInTheDocument();
 
     // Retry succeeds and sends exact preset + toggled events
@@ -188,7 +188,7 @@ describe('UserWebhooksView interactive flows, DLQ pagination, and error handling
 
     // Replay All iterates all 6 entries: 4 ok, 2 failed
     await user.click(screen.getByRole('button', { name: 'Replay All' }));
-    expect(await screen.findByText('Replay finished: 4 succeeded, 2 failed.')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Replay finished: 4 succeeded, 2 failed.' })).toBeInTheDocument();
     expect(api.replayUserWebhookDlq).toHaveBeenCalledTimes(6);
   });
 
@@ -198,7 +198,7 @@ describe('UserWebhooksView interactive flows, DLQ pagination, and error handling
     const { unmount } = wrap(<UserWebhooksView csrfToken="csrf-user" locale="en" />);
 
     expect(await screen.findByText('No resource webhooks configured.')).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(document.querySelector('[data-notify-id]')).toBeNull();
     unmount();
 
     vi.mocked(api.getUserWebhooks)
@@ -206,13 +206,11 @@ describe('UserWebhooksView interactive flows, DLQ pagination, and error handling
       .mockResolvedValueOnce({ hooks: [makeHook('hook-recovered', 'Recovered Hook')] });
     wrap(<UserWebhooksView csrfToken="csrf-user" locale="en" />);
 
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('Could not load Webhooks & CDC');
-    expect(alert).toHaveTextContent('(HTTP 500)');
+    expect(await screen.findByRole('group', { name: 'Could not load Webhooks & CDC' })).toBeInTheDocument();
     expect(screen.queryByText('No resource webhooks configured.')).not.toBeInTheDocument();
     expect(screen.queryByText('Failed to load webhooks.')).not.toBeInTheDocument();
 
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('Recovered Hook')).toBeInTheDocument();
   });
 });
@@ -257,9 +255,9 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
       'ci-runner',
     );
 
-    // First attempt returns 403 error toast
+    // First attempt is refused
     await user.click(screen.getByRole('button', { name: 'Create key' }));
-    expect(await screen.findByText('STS issuance failed (403).')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Create key: refused' })).toBeInTheDocument();
 
     // Retry succeeds with exact payload
     await user.click(screen.getByRole('button', { name: 'Create key' }));
@@ -280,7 +278,8 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
     expect(writeTextSpy).toHaveBeenCalledWith(
       expect.stringContaining('export AWS_ACCESS_KEY_ID="GJAS9999"'),
     );
-    expect(await screen.findByText('Copied.')).toBeInTheDocument();
+    expect(await screen.findByText('Copied')).toBeInTheDocument();
+    expect(document.querySelector('section[aria-live]')).not.toHaveTextContent('9999');
   });
 
   it.each([
@@ -368,7 +367,10 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
       await user.click(screen.getByRole('button', { name: /^(Create key|키 만들기)$/ }));
       await screen.findByText(new RegExp(`secret-${id}`));
     }
-    afterEach(() => vi.unstubAllGlobals());
+    afterEach(() => {
+      setLocale('en');
+      vi.unstubAllGlobals();
+    });
 
     it('asks first, sends one exact request and clears the key only after 204', async () => {
       await start(status(204));
@@ -379,13 +381,11 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
       await waitFor(() => expect(button()).toHaveFocus());
       await user.click(button());
       await user.dblClick(button());
-      const notice = await screen.findByRole('status');
-      await waitFor(() => expect(notice).toHaveFocus());
-      expect(notice).toHaveTextContent(/^Revoking key GJAS…1111$/);
+      expect(screen.queryByRole('alertdialog')).toBeNull();
       expect(screen.getByText(/secret-GJASAAAA1111/)).toBeVisible();
       release();
-      await waitFor(() => expect(notice).toHaveTextContent('Key GJAS…1111 is revoked'));
-      expect(notice).toHaveFocus();
+      expect(await screen.findByRole('group', { name: 'Revoke key: done' })).toHaveTextContent('GJAS…1111');
+      await waitFor(() => expect(screen.getByText(t('userView.key_title'))).toHaveFocus());
       expect(screen.queryByText(/GJASAAAA1111/)).toBeNull();
       expect(screen.queryByRole('button', { name: /Copy (variables|check)|Revoke/ })).toBeNull();
       const headers = expect.objectContaining({ 'X-CSRF-Token': ADMIN_SESSION.csrf_token });
@@ -394,23 +394,26 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
     });
 
     it.each([
-      ['en', '403', status(403), /is not revoked.*refused.*2030-03-17.*another administrator.*req-1/],
-      ['en', '401', status(401), /is not revoked.*refused.*2030-03-17.*another admin.*sign in again/],
-      ['ko', '401', status(401), /폐기하지 못했습니다.*거부했습니다.*2030-03-17.*다른 관리자.*다시 로그인/],
-      ['en', 'no answer', lost, /not known whether.*2030-03-17.*revoke it again/],
-      ['ko', 'no answer', lost, /알 수 없습니다.*2030-03-17.*다시 폐기/],
-      ['en', '503', status(503), /not known whether/],
+      ['en', '403', status(403), /: refused.*still works until 2030-03-17.*another administrator.*req-1/],
+      ['en', '401', status(401), /: refused.*still works until 2030-03-17.*another admin.*sign in again/],
+      ['ko', '401', status(401), /: 거부됨.*2030-03-17.*계속 쓸 수 있습니다.*다른 관리자.*다시 로그인/],
+      ['en', 'no answer', lost, /: no answer.*as working until 2030-03-17.*revoke it again/],
+      ['ko', 'no answer', lost, /: 응답 없음.*2030-03-17.*유효하다고 보세요.*다시 폐기/],
+      ['en', '503', status(503), /: failed.*as working until/],
       ...[200, 201, 202].flatMap((code) =>
-        [null, 'null', '{}'].map((body) => ['en', `${code} ${body}`, status(code, body), /not known whether/] as const),
+        [null, 'null', '{}'].map((body) => ['en', `${code} ${body}`, status(code, body), /: failed.*as working until/] as const),
       ),
-      ['en', '205', status(205), /not known whether/],
+      ['en', '205', status(205), /: failed.*as working until/],
     ] as const)('in %s tells an administrator what is known after %s', async (locale, _, answer, text) => {
+      setLocale(locale);
       await start(answer, locale);
       await user.click(button());
       await user.click(button());
       release();
-      await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(text));
-      expect(screen.getByRole('status')).not.toHaveTextContent(/session|expired|세션|만료|권한/);
+      const failure = await screen.findByRole('group', { name: /^(Revoke key|키 폐기): / });
+      await user.click(within(failure).getAllByRole('button')[0]);
+      expect(failure).toHaveTextContent(text);
+      expect(failure).not.toHaveTextContent(/session|expired|세션|만료|권한/);
       expect(screen.getByText(/secret-GJASAAAA1111/)).toBeVisible();
       expect(button()).toBeEnabled();
       expect(send).toHaveBeenCalledOnce();
@@ -444,7 +447,7 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
       await create('GJASBBBB2222');
       expect(button()).toBeDisabled();
       release();
-      await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Key GJAS…1111 is revoked'));
+      expect(await screen.findByRole('group', { name: 'Revoke key: done' })).toHaveTextContent('GJAS…1111');
       expect(screen.getByText(/secret-GJASBBBB2222/)).toBeVisible();
     });
   });
@@ -495,8 +498,7 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
 
     // Clicking Refresh when usage endpoint fails marks last-good data stale inline without a toast
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
-    const stale = await screen.findByRole('status');
-    expect(stale).toHaveTextContent('Storage in use could not be refreshed.');
+    expect(await screen.findByText(/^Storage in use could not be refreshed\./)).toBeInTheDocument();
     expect(screen.getByText('space-6')).toBeInTheDocument();
     expect(screen.queryByText('Usage summary unavailable.')).not.toBeInTheDocument();
   });

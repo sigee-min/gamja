@@ -4,13 +4,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { validateBrowserFolderName } from '@/components/shared/browserFolderName';
 import { FileActionDialogs } from '@/components/user/files/FileActionDialogs';
 import { ShareDirectoryPanel } from '@/components/user/files/ShareDirectoryPanel';
+import { NotificationProvider } from '@/components/shared/notifications';
 import * as api from '@/lib/api';
 
-const toast = vi.hoisted(() => vi.fn());
-vi.mock('@/components/shared/notifications', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/components/shared/notifications')>()),
-  useToast: () => ({ toast }),
-}));
 vi.mock('@/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api')>()),
   mkdir: vi.fn(),
@@ -194,6 +190,7 @@ function folderDialog(parent: string) {
       onDeleteEntryTargetChange={vi.fn()}
       onReloadDirectory={onReload}
     />,
+    { wrapper: NotificationProvider },
   );
   return {
     input: screen.getByPlaceholderText('folder-name'),
@@ -203,10 +200,11 @@ function folderDialog(parent: string) {
   };
 }
 
+const notice = (name: string) => screen.getByRole('group', { name });
+
 describe('files folder creation', () => {
   beforeEach(() => {
     vi.mocked(api.mkdir).mockReset();
-    toast.mockClear();
   });
 
   it('ignores blank submissions and reports invalid nonblank names without dispatching', () => {
@@ -214,13 +212,12 @@ describe('files folder creation', () => {
     fireEvent.change(input, { target: { value: '   ' } });
     expect(create).toBeDisabled();
     fireEvent.submit(input.closest('form')!);
-    expect(toast).not.toHaveBeenCalled();
+    expect(input).not.toHaveAccessibleDescription();
 
     for (const value of ['///', 'a/b']) {
       fireEvent.change(input, { target: { value } });
-      expect(create).toBeEnabled();
-      fireEvent.click(create);
-      expect(toast).toHaveBeenLastCalledWith('Enter a single folder name.', 'error');
+      expect(create).toBeDisabled();
+      expect(input).toHaveAccessibleDescription('Enter a single folder name.');
       expect(input).toHaveValue(value);
     }
     expect(api.mkdir).not.toHaveBeenCalled();
@@ -242,7 +239,8 @@ describe('files folder creation', () => {
     await waitFor(() => expect(onReload).toHaveBeenCalledTimes(1));
     expect(onOpenChange).toHaveBeenCalledWith(false);
     expect(input).toHaveValue('');
-    expect(toast).toHaveBeenCalledWith('Folder created.', 'success');
+    expect(notice('New folder: done')).toHaveTextContent('folder');
+    expect(screen.getAllByRole('group', { name: /New folder/ })).toHaveLength(1);
   });
 
   it('keeps the original name for retry after a failed mkdir and prevents busy submissions', async () => {
@@ -259,7 +257,7 @@ describe('files folder creation', () => {
     expect(api.mkdir).toHaveBeenCalledTimes(1);
 
     await act(async () => reject(new Error('mkdir failed')));
-    expect(toast).toHaveBeenCalledWith('Failed to create folder.', 'error');
+    expect(notice('New folder: failed')).toHaveTextContent('folder');
     expect(input).toHaveValue('//folder/');
     expect(create).toBeEnabled();
     expect(onOpenChange).not.toHaveBeenCalled();

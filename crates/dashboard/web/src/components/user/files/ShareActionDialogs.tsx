@@ -1,13 +1,13 @@
 import * as React from 'react';
 import { FormField } from '@/components/shared/FormField';
-import { toastFailure, useToast } from '@/components/shared/notifications';
+import { useNotifications } from '@/components/shared/notifications';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
-import { ApiError, containerCommand } from '@/lib/api';
+import { containerCommand } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { ContainerRecord, Locale } from '@/lib/types';
 
@@ -43,12 +43,12 @@ export interface ShareActionDialogsProps {
 }
 
 export function ShareActionDialogs({ createOpen, onCreateOpenChange, deleteTarget, onDeleteTargetChange, csrfToken, locale, onRefresh }: ShareActionDialogsProps) {
-  const { toast } = useToast();
+  const { done, failed } = useNotifications();
   const [form, setForm] = React.useState({ name: '', uid: '1000', gid: '1000', mode: '0775', readOnly: false });
+  const invalidId = React.useId();
   const patch = (p: Partial<typeof form>) => setForm((prev) => ({ ...prev, ...p }));
-  const createShare = useAsyncAction({
-    mapError: (err) => t(err instanceof ApiError && err.status === 409 ? 'files.share_exists' : 'files.share_invalid', undefined, locale),
-  });
+  const [invalid, setInvalid] = React.useState<'uid' | 'gid' | 'mode' | null>(null);
+  const createShare = useAsyncAction();
   const deleteShare = useAsyncAction();
   const busy = createShare.loading || deleteShare.loading;
 
@@ -57,34 +57,30 @@ export function ShareActionDialogs({ createOpen, onCreateOpenChange, deleteTarge
     const name = form.name.trim();
     if (!name || busy) return;
     const posix = parseSharePosix(form.uid, form.gid, form.mode);
-    if (!posix.ok) {
-      createShare.setError(
-        posix.field === 'mode'
-          ? t('files.share_mode_invalid', { max: `0${MAX_SHARE_MODE.toString(8)}` }, locale)
-          : t('files.share_id_invalid', { field: posix.field.toUpperCase(), max: MAX_POSIX_ID }, locale),
-      );
-      return;
-    }
+    setInvalid(posix.ok ? null : posix.field);
+    if (!posix.ok) return;
+    const operation = { action: t('user.new_share', undefined, locale), target: name };
     await createShare.run(async () => {
       await containerCommand({ operation: 'create', kind: 'share', name, ...posix.values, read_only: form.readOnly }, csrfToken);
       onCreateOpenChange(false);
       patch({ name: '' });
-      toast(t('files.share_created', { name }, locale), 'success');
+      done(operation);
       await onRefresh();
-    });
+    }, { onError: (err) => failed(operation, err) });
   }
 
   async function handleDeleteShare() {
     if (!deleteTarget || busy) return;
     const target = deleteTarget;
+    const operation = { action: t('files.delete_share_title', undefined, locale), target: target.name };
     await deleteShare.run(
       async () => {
         await containerCommand({ operation: 'delete', kind: 'share', name: target.name, revision: target.revision }, csrfToken);
-        toast(t('files.share_deleted', { name: target.name }, locale), 'success');
+        done(operation);
         onDeleteTargetChange(null);
         await onRefresh();
       },
-      { onError: (err) => toastFailure(toast, t('files.share_not_empty', undefined, locale), err) },
+      { onError: (err) => failed(operation, err) },
     );
   }
 
@@ -111,20 +107,22 @@ export function ShareActionDialogs({ createOpen, onCreateOpenChange, deleteTarge
               <div className="grid grid-cols-3 gap-2">
                 {posixFields.map(([key, label, className]) => (
                   <FormField key={key} label={label}>
-                    {(field) => <Input {...field} inputMode="numeric" value={form[key]} onChange={(e) => patch({ [key]: e.target.value })} className={className} />}
+                    {(field) => <Input {...field} aria-invalid={invalid === key} aria-describedby={invalid === key ? invalidId : undefined} inputMode="numeric" value={form[key]} onChange={(e) => patch({ [key]: e.target.value })} className={className} />}
                   </FormField>
                 ))}
               </div>
+              {invalid && (
+                <p id={invalidId} role="alert" className="text-bad">
+                  {invalid === 'mode'
+                    ? t('files.share_mode_invalid', { max: `0${MAX_SHARE_MODE.toString(8)}` }, locale)
+                    : t('files.share_id_invalid', { field: invalid.toUpperCase(), max: MAX_POSIX_ID }, locale)}
+                </p>
+              )}
             </fieldset>
             <label className="flex min-h-9 items-center justify-between gap-3 font-medium phone:min-h-11">
               {t('files.read_only', undefined, locale)}
               <Switch checked={form.readOnly} onCheckedChange={(readOnly) => patch({ readOnly })} />
             </label>
-            {createShare.error && (
-              <div role="alert" className="rounded-md border border-bad bg-bad-soft px-3 py-2 text-sm text-bad">
-                {createShare.error}
-              </div>
-            )}
             <DialogFooter>
               <Button variant="secondary" onClick={() => onCreateOpenChange(false)}>{t('op.cancel', undefined, locale)}</Button>
               <Button type="submit" variant="primary" disabled={busy || !form.name.trim()}>{t('user.create', undefined, locale)}</Button>

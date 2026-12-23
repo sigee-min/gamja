@@ -1,6 +1,6 @@
-import { Check, TriangleAlert } from 'lucide-react';
 import * as React from 'react';
 import { FormField } from '@/components/shared/FormField';
+import { useNotifications } from '@/components/shared/notifications';
 import { CommandBlock } from '@/components/user/CommandBlock';
 import { Facts } from '@/components/user/Facts';
 import {
@@ -18,12 +18,9 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { ApiError, issueUserStsCredentials, revokeUserStsCredentials } from '@/lib/api';
-import { toError } from '@/lib/api/client';
 import { utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, StsCredentialsResponse, UserEndpointsResponse } from '@/lib/types';
-import { cn } from '@/lib/utils';
-import { BrowserError } from '../browser/BrowserError';
 
 type Scope = 'all' | 's3' | 'dynamodb';
 
@@ -32,11 +29,6 @@ interface Issuance {
   credentials: StsCredentialsResponse;
   scope: Scope;
   csrfToken: string;
-}
-
-interface Revocation {
-  target: Issuance;
-  result: 'pending' | 'done' | Error;
 }
 
 const maskedId = ({ access_key_id: id }: StsCredentialsResponse) => `${id.slice(0, 4)}…${id.slice(-4)}`;
@@ -57,16 +49,16 @@ export function StsCredentialsCard({ csrfToken, locale, endpoints, canRevoke }: 
   const [duration, setDuration] = React.useState('3600');
   const [sessionName, setSessionName] = React.useState('');
   const [busy, setBusy] = React.useState(false);
-  const [error, setError] = React.useState<Error | null>(null);
   const [issued, setIssued] = React.useState<Issuance | null>(null);
-  const [revocation, setRevocation] = React.useState<Revocation | null>(null);
-  const notice = React.useRef<HTMLDivElement>(null);
+  const [revoking, setRevoking] = React.useState<Issuance | null>(null);
+  const title = React.useRef<HTMLHeadingElement>(null);
+  const { done, failed } = useNotifications();
 
   async function handleIssue(e: React.FormEvent) {
     e.preventDefault();
     if (busy) return;
+    const operation = { action: t('userView.key_create', undefined, locale) };
     setBusy(true);
-    setError(null);
     try {
       const credentials = await issueUserStsCredentials(
         {
@@ -77,35 +69,52 @@ export function StsCredentialsCard({ csrfToken, locale, endpoints, canRevoke }: 
         csrfToken,
       );
       setIssued({ credentials, scope, csrfToken });
-      setRevocation((current) => (current?.result === 'pending' ? current : null));
     } catch (err) {
-      setError(toError(err));
+      failed(operation, err);
     } finally {
       setBusy(false);
     }
   }
 
   async function handleRevoke(target: Issuance) {
-    setRevocation({ target, result: 'pending' });
+    const operation = {
+      action: t('userView.key_revoke', undefined, locale),
+      target: maskedId(target.credentials),
+    };
+    setRevoking(target);
     try {
       await revokeUserStsCredentials(target.credentials.access_key_id, target.csrfToken);
-      setRevocation({ target, result: 'done' });
+      done(operation);
       // A newer key may be on the page by now; only the revoked one goes.
       setIssued((current) => (current === target ? null : current));
     } catch (err) {
-      setRevocation({ target, result: toError(err) });
+      // The server answers 401 to an ended session and also to an administrator without the right.
+      const refused = err instanceof ApiError && (err.status === 401 || err.status === 403);
+      failed(operation, err, {
+        note: t(
+          refused ? 'userView.revoke_refused_body' : 'userView.revoke_unknown_body',
+          { time: worksUntil(target.credentials) },
+          locale,
+        ),
+      });
+    } finally {
+      setRevoking(null);
     }
   }
 
   // The revoked key takes its focused control with it.
-  React.useEffect(() => {
-    if (revocation?.result === 'done' && document.activeElement === document.body) notice.current?.focus();
-  }, [revocation]);
+  const focusTitle = () => title.current?.focus({ preventScroll: true });
+  React.useEffect(
+    () => () => {
+      if (issued && document.activeElement === document.body) focusTitle();
+    },
+    [issued],
+  );
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle>{t('userView.key_title', undefined, locale)}</CardTitle>
+        <CardTitle ref={title} tabIndex={-1}>{t('userView.key_title', undefined, locale)}</CardTitle>
       </CardHeader>
       <CardContent className="space-y-6 text-sm">
         <form onSubmit={handleIssue} className="space-y-3">
@@ -159,16 +168,6 @@ export function StsCredentialsCard({ csrfToken, locale, endpoints, canRevoke }: 
             {t('userView.key_create', undefined, locale)}
           </Button>
         </form>
-        {error && (
-          <BrowserError
-            error={error}
-            title={
-              error instanceof ApiError
-                ? t('credentials.sts_failed_status', { status: error.status }, locale)
-                : t('credentials.sts_failed', undefined, locale)
-            }
-          />
-        )}
         {issued && (
           <IssuedKey
             // A newer key or a lost right starts over, without an open question.
@@ -176,12 +175,16 @@ export function StsCredentialsCard({ csrfToken, locale, endpoints, canRevoke }: 
             {...issued}
             endpoints={endpoints}
             locale={locale}
-            pending={revocation?.result === 'pending'}
+            pending={revoking !== null}
             onRevoke={canRevoke ? () => void handleRevoke(issued) : undefined}
-            focusNotice={() => notice.current?.focus()}
+            focusTitle={focusTitle}
           />
         )}
-        {revocation && <RevocationNotice ref={notice} {...revocation} locale={locale} />}
+        {revoking && (
+          <p role="status" className="text-ink2">
+            {t('userView.revoke_pending', { id: maskedId(revoking.credentials) }, locale)}
+          </p>
+        )}
       </CardContent>
     </Card>
   );
@@ -194,7 +197,7 @@ function IssuedKey({
   locale,
   pending,
   onRevoke,
-  focusNotice,
+  focusTitle,
 }: {
   credentials: StsCredentialsResponse;
   scope: Scope;
@@ -204,7 +207,7 @@ function IssuedKey({
   pending: boolean;
   /** Missing for a person who may not revoke. */
   onRevoke?: () => void;
-  focusNotice: () => void;
+  focusTitle: () => void;
 }) {
   const [asking, setAsking] = React.useState(false);
   const confirmed = React.useRef(false);
@@ -240,7 +243,7 @@ function IssuedKey({
   // After Cancel focus returns to the button. A confirmed question leads to its result, and a
   // question that ended with its section leaves focus on the new one.
   function returnFocus(event: Event) {
-    if (confirmed.current) focusNotice();
+    if (confirmed.current) focusTitle();
     else if (revokeButton.current) return;
     event.preventDefault();
   }
@@ -301,36 +304,5 @@ function IssuedKey({
         </AlertDialogContent>
       </AlertDialog>
     </section>
-  );
-}
-
-/** What is known about one revocation. Only a confirmed answer may say that the key is revoked. */
-function RevocationNotice({
-  ref,
-  target,
-  result,
-  locale,
-}: Revocation & { ref: React.Ref<HTMLDivElement>; locale: Locale }) {
-  // The server answers 401 to an ended session and also to an administrator without the right.
-  const refused = result instanceof ApiError && (result.status === 401 || result.status === 403);
-  const state = result instanceof Error ? (refused ? 'refused' : 'unknown') : result;
-  const failed = state === 'refused' || state === 'unknown';
-  const Mark = failed ? TriangleAlert : Check;
-  return (
-    <div
-      ref={ref}
-      tabIndex={-1}
-      role="status"
-      className={cn('space-y-1 rounded-md border px-3 py-2', failed ? 'border-warn bg-warn-soft' : 'border-line')}
-    >
-      <p className={cn('flex items-start gap-2 font-semibold', failed && 'text-warn', state === 'done' && 'text-ok')}>
-        {state !== 'pending' && <Mark aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />}
-        {t(`userView.revoke_${state}`, { id: maskedId(target.credentials) }, locale)}
-      </p>
-      {failed && <p className="text-ink2">{t(`userView.revoke_${state}_body`, { time: worksUntil(target.credentials) }, locale)}</p>}
-      {result instanceof ApiError && result.requestId && (
-        <p className="text-xs text-ink2">{t('state.request_id', { id: result.requestId }, locale)}</p>
-      )}
-    </div>
   );
 }

@@ -2,19 +2,19 @@ import { useState } from 'react';
 import { CommandBlock } from '@/components/user/CommandBlock';
 import { RdbSqlRunnerPanel } from '@/components/user/rdb/RdbSqlRunnerPanel';
 import { Button } from '@/components/ui/button';
-import { SkeletonLines } from '@/components/shared/state';
+import { useNotifications } from '@/components/shared/notifications';
+import { ErrorState, SkeletonLines, StaleNotice } from '@/components/shared/state';
 import { FormField } from '@/components/shared/FormField';
 import { Input } from '@/components/ui/input';
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useCursorPage } from '@/hooks/useCursorPage';
 import { useResource } from '@/hooks/useResource';
-import { jsonPost, toError } from '@/lib/api/client';
+import { jsonPost } from '@/lib/api/client';
 import { runRdbSqlQuery } from '@/lib/api/rdb';
 import { getUserTables, putUserTableItem } from '@/lib/api/tables';
 import { t } from '@/lib/i18n';
 import type { RdbSqlRunnerResult } from '@/lib/types/rdb';
-import { BrowserError } from './BrowserError';
 import { CellValue, formatCellValue } from './Cell';
 import { collectionName, isTableRow, itemRequest, page, rowCommand, type Cell, type Page, type Selection } from './source';
 
@@ -24,16 +24,16 @@ const summary =
 function Sql({ selection: { source, collection } }: { selection: Selection }) {
   const [sql, setSql] = useState('');
   const [result, setResult] = useState<RdbSqlRunnerResult | null>(null);
-  const [error, setError] = useState<Error | null>(null);
   const [running, setRunning] = useState(false);
+  const { failed } = useNotifications();
   async function run() {
+    const operation = { action: t('userView.sql_run'), target: collection.container_id, reads: true };
     setRunning(true);
-    setError(null);
     setResult(null);
     try {
       setResult(await runRdbSqlQuery({ ...source.target!, database: collection.container_id, schema: collection.namespace, sql }, source.csrf));
     } catch (e) {
-      setError(toError(e));
+      failed(operation, e);
     } finally {
       setRunning(false);
     }
@@ -41,7 +41,7 @@ function Sql({ selection: { source, collection } }: { selection: Selection }) {
   return (
     <details>
       <summary className={summary}>{t('userView.sql')}</summary>
-      <RdbSqlRunnerPanel database={collection.container_id} sql={sql} result={result} running={running} error={error} onChangeSql={setSql} onRun={run} />
+      <RdbSqlRunnerPanel database={collection.container_id} sql={sql} result={result} running={running} onChangeSql={setSql} onRun={run} />
     </details>
   );
 }
@@ -52,7 +52,7 @@ export function Grid({ selection }: { selection: Selection }) {
   const [filter, setFilter] = useState('');
   const [hidden, hide] = useState<string[]>([]);
   const [selected, select] = useState<Cell[]>();
-  const { data, error, refreshing, navigation: nav, reload } = useCursorPage(
+  const { data, error, updatedAt, refreshing, navigation: nav, reload } = useCursorPage(
     query,
     (cursor, signal) => page(selection, query, cursor, signal),
     [query],
@@ -104,8 +104,8 @@ export function Grid({ selection }: { selection: Selection }) {
         </details>
         <Button onClick={() => void reload()} loading={refreshing}>{t('nav.refresh')}</Button>
       </div>
-      {error && <BrowserError error={error} />}
-      {error && data && <p className="font-semibold text-warn">{t('userView.last_page_shown')}</p>}
+      {error && data && <StaleNotice error={error} subject={path} updatedAt={updatedAt} onRetry={reload} retrying={refreshing} />}
+      {error && !data && <ErrorState error={error} subject={path} onRetry={reload} retrying={refreshing} />}
       {data?.schema.notice && <p>{data.schema.notice}</p>}
       {data?.truncated && <p className="font-semibold text-warn">{t('userView.page_truncated')}</p>}
       {!data && !error && <SkeletonLines lines={6} />}
@@ -163,7 +163,7 @@ function Detail({ selection, row, fields, close, saved }: {
 }) {
   const [cursor, setCursor] = useState<string>();
   const { url, body } = itemRequest(selection, fields, row, cursor);
-  const { data, error, refreshing } = useResource(
+  const { data, error, refreshing, reload } = useResource(
     ({ signal }) => jsonPost<{ item: Cell[] | null }>(url, body, selection.source.csrf, { signal, timeoutMs: 16000, branchName: selection.source.branchName }),
     [cursor],
     { key: cursor },
@@ -183,7 +183,7 @@ function Detail({ selection, row, fields, close, saved }: {
         </SheetHeader>
         <SheetBody className="space-y-4 text-sm">
           {refreshing && !item && <SkeletonLines lines={6} />}
-          {error && <BrowserError error={error} />}
+          {error && <ErrorState error={error} subject={collectionName(selection.collection)} onRetry={reload} retrying={refreshing} />}
           {data?.item === null && <p>{t('userView.item_gone')}</p>}
           {item && (
             <>
@@ -202,8 +202,9 @@ function Detail({ selection, row, fields, close, saved }: {
 /** Reads the row in a terminal. KV and RDB have no service that takes a key from the Credentials page. */
 function RowCommand({ selection, fields, row }: { selection: Selection; fields: Page['schema']['fields']; row: Cell[] }) {
   const s3 = selection.source.service === 'S3';
-  const { data, error } = useResource(({ signal }) => (s3 ? Promise.resolve([]) : getUserTables({ signal }).then((r) => r.tables)), []);
-  if (error) return <BrowserError error={error} title={t('userView.command_failed')} />;
+  const label = t(s3 ? 'userView.download_command' : 'userView.read_command');
+  const { data, error, reload } = useResource(({ signal }) => (s3 ? Promise.resolve([]) : getUserTables({ signal }).then((r) => r.tables)), []);
+  if (error) return <ErrorState error={error} subject={label} onRetry={reload} />;
   if (!data) return <SkeletonLines lines={2} />;
   const command = rowCommand(selection, fields, row, data);
   if (!command) return <p className="text-ink2">{t('userView.no_command')}</p>;
@@ -211,13 +212,14 @@ function RowCommand({ selection, fields, row }: { selection: Selection; fields: 
     <div className="space-y-2">
       <p className="text-ink2">{t('userView.command_key', { scope: t(s3 ? 'userView.scope_s3' : 'userView.scope_dynamodb') })}</p>
       <a className="inline-flex min-h-6 items-center text-accent underline phone:min-h-11" href="#/credentials">{t('userView.open_credentials')}</a>
-      <CommandBlock label={t(s3 ? 'userView.download_command' : 'userView.read_command')} copyLabel={t('userView.copy_command')} text={command} />
+      <CommandBlock label={label} copyLabel={t('userView.copy_command')} text={command} />
     </div>
   );
 }
 
 function BranchEditor({ selection, value, saved }: { selection: Selection; value: unknown; saved: () => void }) {
-  const [error, setError] = useState<Error>();
+  const [error, setError] = useState<string>();
+  const { done, failed } = useNotifications();
   const [busy, setBusy] = useState(false);
   const { branchName, csrf } = selection.source;
   return (
@@ -226,22 +228,31 @@ function BranchEditor({ selection, value, saved }: { selection: Selection; value
       onSubmit={async (e) => {
         e.preventDefault();
         if (!branchName || busy) return;
-        setBusy(true);
+        let item;
         try {
-          await putUserTableItem(selection.collection.container_id, JSON.parse(String(new FormData(e.currentTarget).get('item'))), csrf, { branchName });
+          item = JSON.parse(String(new FormData(e.currentTarget).get('item')));
+        } catch (err) {
+          setError((err as Error).message);
+          return;
+        }
+        setError(undefined);
+        setBusy(true);
+        const operation = { action: t('userView.save_to_branch'), target: selection.collection.container_id };
+        try {
+          await putUserTableItem(selection.collection.container_id, item, csrf, { branchName });
+          done(operation);
           saved();
         } catch (err) {
-          setError(toError(err));
+          failed(operation, err);
           setBusy(false);
         }
       }}
     >
-      <FormField label={t('userView.branch_item')}>
+      <FormField label={t('userView.branch_item')} error={error}>
         {(field) => (
           <textarea {...field} className="font-code w-full rounded-md border border-control bg-card p-3 text-sm phone:text-base" name="item" rows={12} required defaultValue={JSON.stringify(value, null, 2)} />
         )}
       </FormField>
-      {error && <BrowserError error={error} />}
       <Button type="submit" variant="primary" loading={busy}>{t('userView.save_to_branch')}</Button>
     </form>
   );

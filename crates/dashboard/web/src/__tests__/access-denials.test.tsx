@@ -92,7 +92,7 @@ it('keeps simulation failure separate from the original denial', async () => {
     .mockResolvedValueOnce(json({}, 503));
   open();
   fireEvent.click(await screen.findByText('Simulate again'));
-  expect(await screen.findByRole('alert')).toHaveTextContent('503');
+  expect(await screen.findByRole('group', { name: 'Simulate again: failed' })).toBeVisible();
   expect(screen.getByText('Simulate again')).toBeEnabled();
   expect(screen.getByText(/No statement allows/)).toBeVisible();
 });
@@ -108,7 +108,7 @@ it('resets the cursor on scope changes and never widens a rejected self query', 
   fireEvent.click(screen.getByLabelText('Only my denials'));
   await screen.findByText('body-id');
   fireEvent.click(screen.getByLabelText('Only my denials'));
-  await screen.findByRole('alert');
+  await screen.findByRole('group', { name: /^No access to/ });
   expect(api.mock.calls.map(([url]) => url.split('?')[1])).toEqual([
     'own_only=true&limit=25',
     'own_only=true&limit=25&page=cursor',
@@ -256,7 +256,7 @@ it('keeps filters scoped to the owner and starts a fresh cursor when submitted',
 it('does not retry or replay a forbidden detail', async () => {
   api.mockResolvedValueOnce(json({}, 403));
   open();
-  expect(await screen.findByRole('alert')).toHaveTextContent('403');
+  expect(await screen.findByRole('group', { name: /^No access to/ })).toBeVisible();
   expect(screen.queryByText('Simulate again')).toBeNull();
   expect(api).toHaveBeenCalledTimes(1);
 });

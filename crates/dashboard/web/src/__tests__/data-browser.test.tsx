@@ -163,15 +163,15 @@ it('gives no command for a key or a branch that it could not name exactly', () =
 it.each([
   ['en', 200, 'There is no command for this row: a command cannot name this key exactly.'],
   ['ko', 200, '명령어로는 이 키를 정확히 가리킬 수 없어 명령어를 제공하지 않습니다.'],
-  ['en', 503, 'The command could not be prepared. Close this item and open it again.'],
-  ['ko', 503, '명령어를 준비하지 못했습니다. 이 항목을 닫고 다시 여세요.'],
+  ['en', 503, /^Could not load Read this item with curl/],
+  ['ko', 503, /^curl로 이 항목 읽기/],
 ] as const)('says in %s why there is no command (tables: %i)', async (locale, status, sentence) => {
   const { user, browse } = mount([], status);
   const grid = await browse('Table');
   setLocale(locale);
   await user.click(grid.getByText('9007199254740993'));
   expect(await screen.findByText(sentence)).toBeVisible();
-  expect(screen.queryByText(/curl|aws/)).toBeNull();
+  expect(screen.queryByText(/AWS_/)).toBeNull();
 });
 
 it('names the rows of a bucket or a table in the chosen language and keeps names from the server', () => {
@@ -231,8 +231,8 @@ it('searches unexpanded resources and links a denied request to the debugger', a
   await user.click(screen.getByText('Search'));
   expect(await screen.findByText('Vector-rows')).toBeVisible();
   expect(screen.queryByText('KV-rows')).toBeNull();
-  expect(await screen.findByText('Request ID: r-1495')).toBeVisible();
-  expect(screen.getByRole('link', { name: 'See why it was denied' })).toHaveAttribute(
+  await user.click(await screen.findByRole('button', { name: 'Show details' }));
+  expect(screen.getByRole('link', { name: 'Request ID: r-1495' })).toHaveAttribute(
     'href',
     '#/denials?request_id=r-1495',
   );
@@ -243,11 +243,12 @@ it('retires a failed page on refresh and keeps a stale row visible until retry s
   await browse('S3');
   requests.mockResolvedValueOnce(Response.json({ error: 'Catalog busy' }, { status: 503 }));
   await user.click(screen.getByText('Refresh'));
-  expect(await screen.findByText('Catalog busy')).toBeVisible();
+  expect(await screen.findByText(/could not be refreshed/)).toBeVisible();
+  expect(document.querySelectorAll('[data-notify-id]')).toHaveLength(1);
   expect(screen.getByText('S3-value')).toBeVisible();
   expect(screen.getByText('Next page')).toBeDisabled();
   await user.click(screen.getByText('Refresh'));
-  await waitFor(() => expect(screen.queryByText('Catalog busy')).toBeNull());
+  await waitFor(() => expect(screen.queryByText(/could not be refreshed/)).toBeNull());
   expect(screen.getByText('Next page')).toBeEnabled();
 });
 
