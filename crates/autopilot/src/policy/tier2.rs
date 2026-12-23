@@ -193,7 +193,9 @@ impl Tier2Action {
     pub fn blast_radius(&self) -> String {
         match self {
             Self::DecommissionNode { node_id, .. } => {
-                format!("Permanent node removal and data evacuation for '{node_id}'")
+                format!(
+                    "Request to drain node '{node_id}' (not removal): replica groups that it leads are unavailable until another node leads them; the node gets no more requests and no new data; stored data is not moved, so draining does not make the node safe to remove"
+                )
             }
             Self::ForceFailover {
                 group_id,
@@ -209,7 +211,9 @@ impl Tier2Action {
                 format!("Cluster erasure encoding policy change on '{target}' -> '{policy}'")
             }
             Self::DrainRack { rack_id, .. } => {
-                format!("Multi-node rack-wide evacuation for rack '{rack_id}'")
+                format!(
+                    "Request to drain all nodes in rack '{rack_id}' at once: replica groups that they lead are unavailable until other nodes lead them; the nodes get no more requests and no new data; stored data is not moved, so draining does not make the nodes safe to remove"
+                )
             }
             Self::UpgradeCommit { target_version, .. } => {
                 format!("Irreversible cluster feature-gate commit to '{target_version}'")
@@ -230,9 +234,7 @@ impl Tier2Action {
 
     pub fn rollback_hint(&self) -> String {
         match self {
-            Self::DecommissionNode { node_id, .. } => {
-                format!("Re-join '{node_id}' with fresh join token before shard GC completes")
-            }
+            Self::DecommissionNode { node_id, .. } => drain_recovery(&format!("node '{node_id}'")),
             Self::ForceFailover { group_id, .. } => {
                 format!("Step down leader on '{group_id}' and restore original replica set")
             }
@@ -243,7 +245,7 @@ impl Tier2Action {
                 format!("Revert placement/erasure policy on '{target}' before background restripe")
             }
             Self::DrainRack { rack_id, .. } => {
-                format!("Uncordon nodes in rack '{rack_id}' and cancel pending evacuations")
+                drain_recovery(&format!("each node in rack '{rack_id}'"))
             }
             Self::UpgradeCommit { .. } => {
                 "Feature-gate commit is one-way; restore control-plane snapshot if required"
@@ -259,6 +261,13 @@ impl Tier2Action {
             }
         }
     }
+}
+
+/// Recovery advice after a requested node or rack drain.
+fn drain_recovery(scope: &str) -> String {
+    format!(
+        "Review {scope}: an executed request is not a verified drain. Return a node to service with node_uncordon only where safe (not possible when all its shards are fenced). Verify placement and data safety independently before physical removal"
+    )
 }
 
 /// Lifecycle state of a [`HumanApprovalCard`].
