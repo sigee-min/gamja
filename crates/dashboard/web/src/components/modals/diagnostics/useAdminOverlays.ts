@@ -34,10 +34,13 @@ function buildAdminOpFromDetail(action: DetailNodeAction, targetId: string): Con
 
 export function useAdminOverlays({
   session,
+  clusterId,
   signal,
   onToast,
 }: {
   session: Session | null;
+  /** The cluster in the latest report, if there is one. */
+  clusterId?: string;
   signal: AbortSignal;
   onToast: (message: string, tone?: NotifyTone) => void;
 }): AdminOverlayController {
@@ -52,6 +55,21 @@ export function useAdminOverlays({
   const [attachedPilotTarget, setAttachedPilotTarget] = React.useState<AutopilotContext | null>(
     null,
   );
+
+  // A confirmation counts only for the cluster it was asked for. A report that is missing
+  // for a while is no change; the last known cluster stays.
+  const knownClusterId = React.useRef(clusterId);
+  const clusterChanges = React.useRef(0);
+  React.useLayoutEffect(() => {
+    if (!clusterId || clusterId === knownClusterId.current) return;
+    if (knownClusterId.current) {
+      clusterChanges.current += 1;
+      setGuardedOpen(false);
+      setPendingOp(null);
+      setPendingPreview(null);
+    }
+    knownClusterId.current = clusterId;
+  }, [clusterId]);
 
   React.useEffect(() => {
     if (signal.aborted) return;
@@ -68,14 +86,16 @@ export function useAdminOverlays({
   const triggerAdminOp = React.useCallback(
     async (op: ConsoleAdminOp) => {
       if (!session || signal.aborted) return;
+      const startedAt = clusterChanges.current;
+      const outdated = () => signal.aborted || startedAt !== clusterChanges.current;
       try {
         const preview = await previewAdminOp(op, session.csrf_token, { signal });
-        if (signal.aborted) return;
+        if (outdated()) return;
         setPendingOp(op);
         setPendingPreview(preview);
         setGuardedOpen(true);
       } catch (err) {
-        if (signal.aborted) return;
+        if (outdated()) return;
         onToast(
           err instanceof ApiError && (err.status === 401 || err.status === 403)
             ? t('admin_op.auth_required')
