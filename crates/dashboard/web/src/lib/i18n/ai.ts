@@ -72,6 +72,8 @@ export const ai = {
   'autorag.policy_id_locked': ['Policy ID cannot be changed while updating an existing policy.', '기존 정책을 수정할 때는 정책 ID를 변경할 수 없습니다.'],
   'autorag.bucket': ['Source Bucket', '원본 버킷'],
   'autorag.prefix': ['Prefix Filter', '접두사 필터'],
+  'autorag.prefix_hint': ['Spaces are literal. Leave empty for the whole bucket.', '공백도 접두사의 일부로 취급합니다. 비워 두면 버킷 전체에 적용됩니다.'],
+  'autorag.prefix_control_chars': ['Prefix must not contain control characters (including tabs or line breaks).', '접두사에는 탭이나 줄바꿈 같은 제어 문자를 넣을 수 없습니다.'],
   'autorag.table': ['Target Table', '대상 테이블'],
   'autorag.mode': ['Indexing Mode', '색인 모드'],
   'autorag.mode_bm25': ['Zero-Egress BM25', '제로 이그레스 BM25'],

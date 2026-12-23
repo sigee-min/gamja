@@ -1,3 +1,6 @@
+import { resolve } from 'node:path';
+import * as ts from 'typescript/unstable/ast';
+import { API } from 'typescript/unstable/sync';
 import { describe, expect, it } from 'vitest';
 import {
   MISSING_VALUE,
@@ -18,7 +21,8 @@ import {
   timeLabel,
   utcTimestamp,
 } from '@/lib/format';
-import { DICT, t } from '@/lib/i18n';
+import { ageText } from '@/components/shared/state/loadErrorText';
+import { DICT, setLocale, t } from '@/lib/i18n';
 import { formatTableKey as reExportedVectorFormatTableKey } from '@/components/shared/vectorQuery';
 
 const USER_TABLE_KEY_FORMAT = { separator: ' / ', fallbackToJson: true };
@@ -264,6 +268,17 @@ describe('lib/format.ts SSOT formatters', () => {
   });
 });
 
+it.each([
+  [47 * 3600 + 59 * 60, '47 h ago', '47시간 전'],
+  [48 * 3600, '2 days ago', '2일 전'],
+  [944 * 3600, '39 days ago', '39일 전'],
+])('says how long ago %i seconds are, in days from two days on', (seconds, en, ko) => {
+  setLocale('ko');
+  expect(ageText(0, seconds * 1000)).toBe(ko);
+  setLocale('en');
+  expect(ageText(0, seconds * 1000)).toBe(en);
+});
+
 describe('lib/i18n translation interpolation', () => {
   it('preserves literal replacement patterns, braces, and Unicode in object destinations', () => {
     const dest = "bucket/$$/$&/$`/$'/$1/$<name>/{dest}/{other}/한글";
@@ -307,4 +322,88 @@ describe('lib/i18n translation interpolation', () => {
 
     expect(signatures(DICT.ko)).toEqual(signatures(DICT.en));
   });
+
+  it('has a text in both languages for every key in the code of both consoles', () => {
+    const web = resolve(__dirname, '../..');
+    const api = new API({ cwd: web });
+    const project = api.updateSnapshot({ openProject: `${web}/tsconfig.json` }).getProjects()[0]!;
+    const { checker, program } = project;
+    const entries = Object.keys(DICT.en);
+    const domains = new Set(entries.map((key) => key.split('.')[0]));
+    const isKey = (text: string) => /^\w+\.[\w.]*$/.test(text) && domains.has(text.split('.')[0]);
+    const notKeys = new Set([
+      // A host and an event name.
+      'registry.local',
+      'registry.image.pushed',
+      // Values that the code excludes before it asks: healthy nodes, an average, a shared heading.
+      'opsView.issue.state.active',
+      'opsView.issue.state.active_detail',
+      'opsView.room.saving_nodes',
+      'credentials.col_action',
+    ]);
+
+    const typed = (node: ts.Node) => {
+      const type = checker.getTypeAtLocation(node)!;
+      return (type.isUnionType() ? type.getTypes() : [type]).flatMap((member) =>
+        member.isStringLiteralType() ? [member.value] : [],
+      );
+    };
+    /** The values of a plain string: the list it runs over, or what its file sets it to. */
+    const written = (node: ts.Node) => {
+      const name = ts.isPropertyAccessExpression(node) ? node.name : node;
+      if (!ts.isIdentifier(name)) return [];
+      const declared = checker.getSymbolAtLocation(name)?.declarations[0]?.resolve(project);
+      const call = declared?.parent.parent;
+      if (call && ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)) {
+        const list = call.expression.expression;
+        if (ts.isArrayLiteralExpression(list)) return list.elements.flatMap(typed);
+        const of = ts.isCallExpression(list) && checker.getTypeAtLocation(list.arguments[0]!);
+        return of ? checker.getPropertiesOfType(of).map((property) => property.name) : [];
+      }
+      if (!declared || !(ts.isPropertyAssignment(declared) || ts.isVariableDeclaration(declared))) return [];
+      const set = new RegExp(`\\b${name.getText()}(?::| =) '(\\w+)'`, 'g');
+      return [...node.getSourceFile().text.matchAll(set)].map((match) => match[1]!);
+    };
+    const built = ({ head, templateSpans }: ts.TemplateExpression) =>
+      templateSpans.reduce(
+        (starts, { expression, literal }) => {
+          const known = typed(expression);
+          const values = known.length > 0 ? known : written(expression);
+          return starts.flatMap((start) => values.map((value) => start + value + literal.text));
+        },
+        [head.text],
+      );
+
+    const checked = new Set<string>();
+    const missing = new Set<string>();
+    for (const file of program.getSourceFileNames()) {
+      if (!file.startsWith(`${web}/src/`) || /\/(__tests__|i18n)\//.test(file)) continue;
+      const source = program.getSourceFile(file)!;
+      const visit = (node: ts.Node) => {
+        let keys: string[] = [];
+        if (ts.isCallExpression(node) && node.expression.getText() === 't') keys = typed(node.arguments[0]!);
+        else if (ts.isStringLiteral(node)) keys = [node.text].filter(isKey);
+        else if (ts.isTemplateExpression(node)) {
+          keys = built(node).filter(isKey);
+          // Only the server knows the rest of this key: `t` falls back to the word it sent.
+          if (keys.length === 0 && isKey(node.head.text)) {
+            const family = entries.filter((key) => key.startsWith(node.head.text));
+            const [, word] = ts.isCallExpression(node.parent) ? node.parent.arguments : [];
+            keys = word && !ts.isObjectLiteralExpression(word) && family.length ? family : [node.getText()];
+          }
+        }
+        for (const key of keys.filter((text) => !notKeys.has(text))) {
+          checked.add(key);
+          const texts = [DICT.en, DICT.ko].map((dict: Record<string, string>) => dict[key]?.trim());
+          const { line } = source.getLineAndCharacterOfPosition(node.getStart());
+          if (!texts.every(Boolean)) missing.add(`${key} (${file.slice(web.length + 1)}:${line + 1})`);
+        }
+        node.forEachChild(visit);
+      };
+      visit(source);
+    }
+    api.close();
+    expect([...missing]).toEqual([]);
+    expect(checked.size).toBeGreaterThan(1000);
+  }, 30_000);
 });

@@ -150,11 +150,11 @@ export function AutoRagPolicySheet(props: AutoRagPolicySheetProps) {
                       className="flex h-8 w-full resize-none rounded-lg border border-control bg-card px-3 py-2 font-code text-sm text-ink placeholder:text-ink3"
                     />
                     <p id={`${id}-hint`} className="text-sm text-ink3">
-                      {t('autorag.prefix_hint', 'Spaces are literal. Leave empty for the whole bucket.', locale)}
+                      {t('autorag.prefix_hint', undefined, locale)}
                     </p>
                     {prefixHasControlChars && (
                       <p id={`${id}-error`} role="alert" className="text-sm text-bad">
-                        {t('autorag.prefix_control_chars', 'Prefix must not contain control characters (including tabs or line breaks).', locale)}
+                        {t('autorag.prefix_control_chars', undefined, locale)}
                       </p>
                     )}
                   </>

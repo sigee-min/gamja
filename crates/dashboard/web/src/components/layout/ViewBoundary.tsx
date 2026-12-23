@@ -84,19 +84,19 @@ export class ViewErrorBoundary extends React.Component<
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-bad" />
               <div className="space-y-1">
                 <div className="text-sm font-semibold text-ink">
-                  {needsReload ? t('view.load_failed', 'View failed to load') : t('view.render_failed')}
+                  {needsReload ? t('view.load_failed') : t('view.render_failed')}
                 </div>
                 <div className="font-code text-sm text-ink3">
                   {this.state.error.message ||
                     (needsReload
-                      ? t('view.load_failed_desc', 'Reload the page to retry loading this view.')
+                      ? t('view.load_failed_desc')
                       : t('view.render_failed_desc'))}
                 </div>
               </div>
             </div>
             <div className="flex items-center gap-2">
               <Button variant="secondary" size="sm" onClick={this.handleReset} icon={RefreshCw}>
-                {needsReload ? t('view.reload_page', 'Reload page') : t('state.retry')}
+                {needsReload ? t('view.reload_page') : t('state.retry')}
               </Button>
             </div>
           </CardContent>

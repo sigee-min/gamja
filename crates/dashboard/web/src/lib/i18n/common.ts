@@ -124,6 +124,7 @@ export const common = {
   'state.age.seconds': ['{n} s ago', '{n}초 전'],
   'state.age.minutes': ['{n} min ago', '{n}분 전'],
   'state.age.hours': ['{n} h ago', '{n}시간 전'],
+  'state.age.days': ['{n} days ago', '{n}일 전'],
   'state.stream_disconnected': ['Live stream disconnected. The browser is reconnecting automatically.', '실시간 스트림 연결이 끊겼습니다. 브라우저가 자동으로 다시 연결합니다.'],
   'state.retry': ['Retry', '다시 시도'],
   'state.subject.cluster_snapshot': ['the cluster snapshot', '클러스터 스냅샷'],
@@ -195,4 +196,7 @@ export const common = {
   'view.loading': ['Loading view...', '뷰 불러오는 중...'],
   'view.render_failed': ['View failed to render', '뷰를 렌더링하지 못했습니다'],
   'view.render_failed_desc': ['An unexpected error occurred while rendering this view.', '이 뷰를 렌더링하는 중 예기치 않은 오류가 발생했습니다.'],
+  'view.load_failed': ['View failed to load', '화면을 불러오지 못했습니다'],
+  'view.load_failed_desc': ['Reload the page to retry loading this view.', '페이지를 새로고침하면 이 화면을 다시 불러옵니다.'],
+  'view.reload_page': ['Reload page', '페이지 새로고침'],
 } as const satisfies Record<string, readonly [string, string]>;
