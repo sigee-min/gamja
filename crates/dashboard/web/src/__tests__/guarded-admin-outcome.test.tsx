@@ -42,7 +42,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
 vi.mock('@/views/admin/OverviewView', () => ({
   OverviewView: ({ onTriggerAdminOp, snapshot }: AdminViewsSharedProps) => (
     <>
-      <span>{snapshot.cluster_id}</span>
+      <span>Report {snapshot.revision}</span>
       <button onClick={() => onTriggerAdminOp(OP)}>Cordon test node</button>
     </>
   ),
@@ -143,12 +143,14 @@ describe('guarded audited admin operations', () => {
       vi.mocked(api.executeAdminOp).mockResolvedValue(reply);
       vi.mocked(api.getClusterSnapshot)
         .mockResolvedValueOnce(FULL_CLUSTER_SNAPSHOT)
-        .mockResolvedValue({ ...FULL_CLUSTER_SNAPSHOT, cluster_id: 'cluster-after-audit' });
+        .mockResolvedValue({ ...FULL_CLUSTER_SNAPSHOT, revision: 43 });
 
       await submitConfirmedOperation();
 
-      expect(await screen.findByText('cluster-after-audit')).toBeInTheDocument();
-      expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+      expect(await screen.findByText('Report 43')).toBeInTheDocument();
+      const dialog = screen.queryByRole('alertdialog', { name: 'Cordon node' });
+      if (reply.ok) expect(dialog).not.toBeInTheDocument();
+      else expect(dialog).toHaveTextContent(`Targetnode-1Audit log entry#${reply.audit_seq}`);
       const notifications = screen.getByRole('region', { name: 'Notifications' });
       const result = within(notifications).getByRole(role);
       expect(result).toHaveTextContent(`Audit #${reply.audit_seq}: ${outcome}`);
