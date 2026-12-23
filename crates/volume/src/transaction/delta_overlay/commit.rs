@@ -8,7 +8,7 @@ use crate::{
     Error, Result,
     transaction::{Store, fenced, write::KvPageBudget},
 };
-use std::{sync::atomic::Ordering, time::Duration};
+use std::time::Duration;
 
 impl Store {
     pub(super) fn check_kv_write_preflight(&self, guards: &[KvGuard<'_>]) -> Result<()> {
@@ -17,13 +17,6 @@ impl Store {
         }
         for &guard in guards {
             guard.validate()?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn check_kv_reserve(&self) -> Result<()> {
-        if self.inner.reserve_exhausted.load(Ordering::Acquire) {
-            return Err(Error::segment_reserve_exhausted());
         }
         Ok(())
     }
@@ -57,7 +50,6 @@ impl Store {
         if ops.is_empty() {
             return self.generation();
         }
-        self.check_kv_reserve()?;
         let (added_bytes, wal_bytes) =
             validate_and_measure_ops(ops, self.overlay_wal_body_limit())?;
         let Some(wal_bytes) = wal_bytes else {
@@ -166,7 +158,6 @@ impl Store {
             let snap = self.snapshot()?;
             return Ok(evaluate_guards_snapshot(&snap, guards)?.then_some(snap.generation()));
         }
-        self.check_kv_reserve()?;
         let (added_bytes, wal_bytes) =
             validate_and_measure_ops(ops, self.overlay_wal_body_limit())?;
         let Some(_wal_bytes) = wal_bytes else {

@@ -45,6 +45,7 @@ impl Group {
         self.clear_reader()?;
         self.no_readers()?;
         self.rollback_uncommitted()?;
+        self.pages.clear();
         let epoch = self
             .generation()
             .checked_add(1)

@@ -19,14 +19,39 @@ fn image() -> (tempfile::TempDir, std::path::PathBuf, Group) {
     (dir, path, group)
 }
 
+/// Two small members, so a few hundred pages fill the first one's only extent.
+fn small_pair() -> (tempfile::TempDir, [std::path::PathBuf; 2], Group) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["gc.img", "gc-2.img"].map(|name| dir.path().join(name));
+    let mut group = Group::create_image(&paths[0], 16 << 20).unwrap();
+    group.join_image(&paths[1], 16 << 20).unwrap();
+    (dir, paths, group)
+}
+
+/// Fill the first member; returns the first page placed on the second.
+fn spill(group: &mut Group, byte: u8) -> volume::Address {
+    loop {
+        let address = group.append_page(&[byte; PAGE_BYTES]).unwrap();
+        if address.device != 0 {
+            return address;
+        }
+    }
+}
+
+/// A committed put, with the address and bytes of the tree page it published.
+fn put_page(store: &volume::Store, value: &[u8]) -> (volume::Address, [u8; PAGE_BYTES]) {
+    store.transaction(|tx| tx.put(b"live", value)).unwrap();
+    let address = store.root().unwrap().unwrap();
+    let mut page = [0; PAGE_BYTES];
+    store.read_bytes(address, &mut page).unwrap();
+    (address, page)
+}
+
 #[test]
 fn dead_segments_are_reused_with_new_identity_and_inventory_tracks_reopen() {
-    let (_dir, path, mut group) = image();
-    let old = group
-        .append_bytes(&vec![7; (SEGMENT_BYTES - PAGE_BYTES as u64) as usize])
-        .unwrap();
-    group.commit(None).unwrap();
+    let (_dir, paths, mut group) = small_pair();
     let live = group.append_page(&[3; PAGE_BYTES]).unwrap();
+    let old = spill(&mut group, 7);
     group.commit(Some(live)).unwrap();
     group.commit(None).unwrap();
     assert!(
@@ -36,15 +61,17 @@ fn dead_segments_are_reused_with_new_identity_and_inventory_tracks_reopen() {
             .free_segments
             >= 1
     );
-    let new = group.append_bytes(&[8; 100]).unwrap();
-    assert!(new.segment == old.segment && new.generation > old.generation);
+    let new = group.append_page(&[8; PAGE_BYTES]).unwrap();
+    assert!(
+        (new.device, new.segment) == (old.device, old.segment) && new.generation > old.generation
+    );
     group.commit(None).unwrap();
     assert_eq!(group.read_page(live).unwrap(), [3; PAGE_BYTES]);
     assert!(group.read_at(old, &mut [0; 1]).is_err());
 
     for _ in 0..2 {
         drop(group);
-        group = Group::open(std::slice::from_ref(&path)).unwrap();
+        group = Group::open(&paths).unwrap();
         assert!(group.read_at(old, &mut [0; 1]).is_err());
         assert_eq!(group.read_page(live).unwrap(), [3; PAGE_BYTES]);
         let mut bytes = [0; 100];
@@ -62,7 +89,7 @@ fn dead_segments_are_reused_with_new_identity_and_inventory_tracks_reopen() {
 #[test]
 fn collection_and_reuse_commit_faults_preserve_live_payload_and_reject_bank_corruption() {
     let (_d, _p, mut dry) = image();
-    let address = dry.append_bytes(b"acknowledged").unwrap();
+    let address = dry.append_page(&[b'a'; PAGE_BYTES]).unwrap();
     dry.commit(None).unwrap();
     dry.inject_fault(None).unwrap();
     dry.collect_segments(|_, m| m(address, 12)).unwrap();
@@ -70,7 +97,7 @@ fn collection_and_reuse_commit_faults_preserve_live_payload_and_reject_bank_corr
     drop(dry);
     for event in 1..=events {
         let (_dir, path, mut group) = image();
-        let address = group.append_bytes(b"acknowledged").unwrap();
+        let address = group.append_page(&[b'a'; PAGE_BYTES]).unwrap();
         group.commit(None).unwrap();
         group
             .inject_fault(Some(FaultInjection {
@@ -87,20 +114,20 @@ fn collection_and_reuse_commit_faults_preserve_live_payload_and_reject_bank_corr
         let mut group = Group::open(&[path]).unwrap();
         let mut b = [0; 12];
         group.read_at(address, &mut b).unwrap();
-        assert_eq!(&b, b"acknowledged");
+        assert_eq!(b, [b'a'; 12]);
         group.collect_segments(|_, m| m(address, 12)).unwrap();
     }
     for event in 1..=5 {
-        let (_dir, path, mut group) = image();
-        let dead = group
-            .append_bytes(&vec![4; (SEGMENT_BYTES - PAGE_BYTES as u64) as usize])
-            .unwrap();
-        group.commit(None).unwrap();
+        let (_dir, paths, mut group) = small_pair();
         let live = group.append_page(&[6; PAGE_BYTES]).unwrap();
+        let dead = spill(&mut group, 4);
         group.commit(None).unwrap();
         group.collect_segments(|_, m| m(live, PAGE_BYTES)).unwrap();
-        let payload = group.append_bytes(b"new payload").unwrap();
-        assert_eq!(payload.segment, dead.segment);
+        let payload = group.append_page(&[5; PAGE_BYTES]).unwrap();
+        assert_eq!(
+            (payload.device, payload.segment),
+            (dead.device, dead.segment)
+        );
         let root = group.append_page(&[8; PAGE_BYTES]).unwrap();
         group
             .inject_fault(Some(FaultInjection {
@@ -110,17 +137,13 @@ fn collection_and_reuse_commit_faults_preserve_live_payload_and_reject_bank_corr
             .unwrap();
         assert!(group.commit(Some(root)).is_err());
         drop(group);
-        let mut group = Group::open(&[path]).unwrap();
+        let mut group = Group::open(&paths).unwrap();
         assert_eq!(group.read_page(live).unwrap(), [6; PAGE_BYTES]);
         if group.root() == Some(root) {
-            let mut b = [0; 11];
-            group.read_at(payload, &mut b).unwrap();
-            assert_eq!(&b, b"new payload");
+            assert_eq!(group.read_page(payload).unwrap(), [5; PAGE_BYTES]);
         } else {
-            assert_eq!(
-                group.append_bytes(b"retry bytes").unwrap().segment,
-                dead.segment
-            );
+            let retry = group.append_page(&[9; PAGE_BYTES]).unwrap();
+            assert_eq!((retry.device, retry.segment), (dead.device, dead.segment));
             group.commit(None).unwrap();
             assert_eq!(group.read_page(live).unwrap(), [6; PAGE_BYTES]);
         }
@@ -142,35 +165,19 @@ fn collection_and_reuse_commit_faults_preserve_live_payload_and_reject_bank_corr
 
 #[test]
 fn epoch_deferred_pending_free_and_snapshot_pin_starvation_guard() {
-    let cap = 8 * (format::DATA_START + 6 * SEGMENT_BYTES);
+    let cap = 8 * (format::DATA_START + 3 * SEGMENT_BYTES);
     {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("epoch-reclaim.img");
         let store = create_store(&path, cap, Limits::default());
-        let mut old_addr = None;
-        store
-            .transaction(|tx| {
-                old_addr = Some(tx.append_bytes(b"old-payload-in-seg0")?);
-                tx.put(b"live", b"v1")
-            })
-            .unwrap();
-        let (old_addr, old_seg) = (
-            old_addr.unwrap(),
-            SegmentRef::from_address(old_addr.unwrap()),
-        );
+        let (old_addr, old_page) = put_page(&store, b"v1");
+        let old_seg = SegmentRef::from_address(old_addr);
         let old_snap = store.snapshot().unwrap();
         let g_old = old_snap.generation();
         assert_eq!(store.min_active_reader_gen(), Some(g_old));
 
         store.seal_active_data_segments().unwrap();
-        let mut live_addr = None;
-        store
-            .transaction(|tx| {
-                live_addr = Some(tx.append_bytes(b"surviving-payload")?);
-                tx.put(b"live", b"v2")
-            })
-            .unwrap();
-        let live_addr = live_addr.unwrap();
+        let (live_addr, live_page) = put_page(&store, b"v2");
         assert_ne!(live_addr.segment, old_addr.segment);
 
         let g_retire = store.generation().unwrap();
@@ -200,9 +207,9 @@ fn epoch_deferred_pending_free_and_snapshot_pin_starvation_guard() {
             0
         );
         assert_eq!(store.queued_pending_free_segments(), 1);
-        let mut buf = [0u8; 19];
+        let mut buf = [0u8; PAGE_BYTES];
         old_snap.read_bytes(old_addr, &mut buf).unwrap();
-        assert_eq!(&buf, b"old-payload-in-seg0");
+        assert_eq!(buf, old_page);
 
         store.transaction(|tx| tx.put(b"k2", b"val2")).unwrap();
         let new_snap = store.snapshot().unwrap();
@@ -230,29 +237,27 @@ fn epoch_deferred_pending_free_and_snapshot_pin_starvation_guard() {
         );
         assert!(stats.generation > g_retire);
         assert_eq!(new_snap.get(b"live").unwrap().unwrap().as_ref(), b"v2");
-        let mut live_buf = [0u8; 17];
+        let mut live_buf = [0u8; PAGE_BYTES];
         new_snap.read_bytes(live_addr, &mut live_buf).unwrap();
-        assert_eq!(&live_buf, b"surviving-payload");
+        assert_eq!(live_buf, live_page);
         drop(new_snap);
 
         store.seal_active_data_segments().unwrap();
-        let reused = store
-            .transaction(|tx| tx.append_bytes(b"reused-after-epoch-gc"))
+        store
+            .transaction(|tx| tx.put(b"reused", b"after gc"))
             .unwrap();
+        let reused = store.root().unwrap().unwrap();
         assert!(reused.segment == old_seg.segment && reused.generation > old_seg.generation);
         drop(store);
         let reopened = open_store(&path, Limits::default());
         assert_eq!(reopened.get(b"live").unwrap().unwrap().as_ref(), b"v2");
-        let (mut check, mut live_check) = ([0u8; 21], [0u8; 17]);
-        reopened.read_bytes(reused, &mut check).unwrap();
-        reopened.read_bytes(live_addr, &mut live_check).unwrap();
         assert_eq!(
-            (&check[..], &live_check[..]),
-            (
-                b"reused-after-epoch-gc".as_slice(),
-                b"surviving-payload".as_slice()
-            )
+            reopened.get(b"reused").unwrap().unwrap().as_ref(),
+            b"after gc"
         );
+        let mut live_check = [0u8; PAGE_BYTES];
+        reopened.read_bytes(live_addr, &mut live_check).unwrap();
+        assert_eq!(live_check, live_page);
     }
     {
         let dir = tempfile::tempdir().unwrap();
@@ -268,20 +273,11 @@ fn epoch_deferred_pending_free_and_snapshot_pin_starvation_guard() {
                 high_pressure_disk_usage_pct: 90,
             })
             .unwrap();
-        let mut victim_addr = None;
-        store
-            .transaction(|tx| {
-                victim_addr = Some(tx.append_bytes(b"victim-segment-bytes")?);
-                tx.put(b"doc", b"v1")
-            })
-            .unwrap();
-        let (victim_addr, victim_seg) = (
-            victim_addr.unwrap(),
-            SegmentRef::from_address(victim_addr.unwrap()),
-        );
+        let (victim_addr, _) = put_page(&store, b"v1");
+        let victim_seg = SegmentRef::from_address(victim_addr);
         let zombie = store.snapshot().unwrap();
         store.seal_active_data_segments().unwrap();
-        store.transaction(|tx| tx.put(b"doc", b"v2")).unwrap();
+        store.transaction(|tx| tx.put(b"live", b"v2")).unwrap();
         let g_retire = store.generation().unwrap();
         store
             .retire_closed_segments(&[victim_seg], g_retire)
@@ -317,18 +313,17 @@ fn epoch_deferred_pending_free_and_snapshot_pin_starvation_guard() {
                 .reclaimed_segments,
             1
         );
-        let overwritten = store
-            .transaction(|tx| tx.append_bytes(b"FRESH-OVERWRITTEN!!!"))
-            .unwrap();
+        store.seal_active_data_segments().unwrap();
+        let (overwritten, _) = put_page(&store, b"FRESH-OVERWRITTEN");
         assert_eq!(overwritten.segment, victim_seg.segment);
 
-        let mut out = [0u8; 20];
+        let mut out = [0u8; PAGE_BYTES];
         assert!(matches!(
             zombie.read_bytes(victim_addr, &mut out),
             Err(Error::Conflict(_))
         ));
         assert!(
-            matches!(zombie.get(b"doc"), Err(Error::Conflict(_)))
+            matches!(zombie.get(b"live"), Err(Error::Conflict(_)))
                 && matches!(zombie.scan(None, 8), Err(Error::Conflict(_)))
                 && matches!(zombie.try_clone(), Err(Error::Conflict(_)))
                 && matches!(zombie.space_stats(), Err(Error::Conflict(_)))
@@ -341,33 +336,22 @@ fn epoch_deferred_pending_free_and_snapshot_pin_starvation_guard() {
         cap,
         Limits::default(),
     ));
-    let original = vec![0x5Au8; 8192];
-    let mut addr = None;
-    store
-        .transaction(|tx| {
-            addr = Some(tx.append_bytes(&original)?);
-            tx.put(b"k", b"v1")
-        })
-        .unwrap();
-    let (addr, seg) = (addr.unwrap(), SegmentRef::from_address(addr.unwrap()));
+    let (addr, original) = put_page(&store, b"v1");
+    let seg = SegmentRef::from_address(addr);
     let reader_snap = store.snapshot().unwrap();
     store.seal_active_data_segments().unwrap();
-    store.transaction(|tx| tx.put(b"k", b"v2")).unwrap();
+    store.transaction(|tx| tx.put(b"live", b"v2")).unwrap();
     let g_retire = store.generation().unwrap();
     store.retire_closed_segments(&[seg], g_retire).unwrap();
 
-    let reader_original = original.clone();
     let reader_thread = std::thread::spawn(move || {
-        let mut buf = vec![0u8; reader_original.len()];
+        let mut buf = [0u8; PAGE_BYTES];
         let (mut ok, mut revoked, deadline) =
             (0usize, 0usize, Instant::now() + Duration::from_secs(5));
         while Instant::now() < deadline {
             match reader_snap.read_bytes(addr, &mut buf) {
                 Ok(()) => {
-                    assert_eq!(
-                        buf, reader_original,
-                        "use-after-reclaim data race detected!"
-                    );
+                    assert_eq!(buf, original, "use-after-reclaim data race detected!");
                     ok += 1;
                 }
                 Err(Error::Conflict(_)) => {
@@ -391,13 +375,9 @@ fn epoch_deferred_pending_free_and_snapshot_pin_starvation_guard() {
             .reclaimed_segments,
         1
     );
-    assert_eq!(
-        store
-            .transaction(|tx| tx.append_bytes(&vec![0xA5u8; 8192]))
-            .unwrap()
-            .segment,
-        seg.segment
-    );
+    store.seal_active_data_segments().unwrap();
+    let (reused, _) = put_page(&store, b"v3");
+    assert_eq!(reused.segment, seg.segment);
     let (_ok, revoked) = reader_thread.join().unwrap();
     assert!(
         revoked >= 1,

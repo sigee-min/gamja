@@ -105,7 +105,6 @@ impl Group {
                 "sealing metadata requires drained maintenance capability".into(),
             ));
         }
-        self.flush_pending()?;
         for d in &mut self.devices {
             d.metadata = None;
         }
@@ -120,7 +119,6 @@ impl Group {
                 "retiring data requires drained maintenance capability".into(),
             ));
         }
-        self.flush_pending()?;
         let d = self
             .devices
             .iter_mut()
@@ -144,7 +142,6 @@ impl Group {
                 "sealing segments requires drained maintenance capability".into(),
             ));
         }
-        self.flush_pending()?;
         for d in &mut self.devices {
             d.data = None;
             d.metadata = None;

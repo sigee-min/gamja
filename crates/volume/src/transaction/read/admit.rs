@@ -297,10 +297,10 @@ impl Inner {
         Ok(published.reader.clone())
     }
 
+    /// Publish how many tree pages claims may still take.
     pub(in crate::transaction) fn refresh_reserve_exhausted(&self, group: &Group) {
-        if let Ok(exhausted) = group.is_kv_reserve_exhausted() {
-            self.reserve_exhausted.store(exhausted, Ordering::Release);
-        }
+        // An unreadable inventory keeps the last limit; the allocator still refuses.
+        let _ = self.delta_overlay.claims.publish(group);
     }
 
     // The caller holds the writer mutex. Construct the reader before publishing wait-free via RCU.

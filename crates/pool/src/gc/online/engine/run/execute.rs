@@ -148,7 +148,6 @@ impl OnlineGcEngine {
         loop {
             check()?;
             let snap_verify = self.store.snapshot()?;
-            let g_retire = snap_verify.generation();
             let mut next_cursor = cursor;
             let has_more = snap_verify.allocated_closed_segments_batch(
                 g_mark,
@@ -172,7 +171,8 @@ impl OnlineGcEngine {
             if !scratch.unreachable.is_empty() {
                 newly_retired = newly_retired.saturating_add(
                     self.store
-                        .retire_closed_segments(&scratch.unreachable, g_retire)?,
+                        // The marks prove this as of the mark, not of the verify view.
+                        .retire_closed_segments(&scratch.unreachable, g_mark)?,
                 );
                 if !expired_checked && disk_usage_pct >= HIGH_PRESSURE_DISK_USAGE_PCT {
                     expired_checked = true;

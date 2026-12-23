@@ -137,7 +137,7 @@ impl Store {
         )
     }
 
-    pub(super) fn new_with_overlay_threshold(
+    pub(crate) fn new_with_overlay_threshold(
         mut group: Group,
         limits: Limits,
         overlay_threshold_bytes: usize,
@@ -154,6 +154,9 @@ impl Store {
         let commit_metrics = Arc::new(crate::telemetry::CommitMetrics::default());
         group.set_commit_metrics(commit_metrics.clone());
         let lock_domain = LockDomain::fresh();
+        // Capacity comes before the first write this open may make, the overlay
+        // flush. A full store must find its dead pages before it can recover.
+        group.rebuild_pages_for_open(overlay_threshold_bytes)?;
         let delta_overlay = delta_overlay::DeltaOverlayManager::open(
             &mut group,
             budget.limits(),
@@ -161,8 +164,8 @@ impl Store {
             lock_domain,
             overlay_threshold_bytes,
         )?;
+        delta_overlay.claims.publish(&group)?;
         let published = group.snapshot_reader()?;
-        let reserve_exhausted = group.is_kv_reserve_exhausted()?;
         let cached_stats = ArcSwap::from_pointee(group.stats());
         let max_filter_bytes = crate::tree::filter::max_filter_bytes_for_limits(budget.limits());
         let initial_filter = Arc::new(crate::tree::filter::PrefixFilter::empty(max_filter_bytes));
@@ -210,7 +213,6 @@ impl Store {
                 read_sample_seq: model::CachePadded::new(AtomicU64::new(0)),
                 changed: Condvar::new(),
                 fenced: AtomicBool::new(false),
-                reserve_exhausted: AtomicBool::new(reserve_exhausted),
                 id,
                 block_container,
                 _metadata_pair_lease: metadata_pair_lease,

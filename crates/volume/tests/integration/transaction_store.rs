@@ -27,14 +27,14 @@ fn commits_isolation_aborts_payload_scans_and_prefix_delta() {
     let old = store.snapshot().unwrap();
     let generation = old.generation();
     let mut tx = store.begin_write().unwrap();
-    let payload_addr = tx.append_bytes(b"raw payload").unwrap();
-    let mut pending = [0u8; 11];
-    tx.read_bytes(payload_addr, &mut pending).unwrap();
-    assert_eq!(&pending, b"raw payload");
-    assert!(old.read_bytes(payload_addr, &mut pending).is_err());
+    tx.put(b"payload", b"raw payload").unwrap();
+    assert_eq!(
+        tx.get(b"payload").unwrap().unwrap().as_slice(),
+        b"raw payload"
+    );
+    assert!(old.get(b"payload").unwrap().is_none());
     tx.put(b"key", b"new").unwrap();
     tx.put(b"other", b"after").unwrap();
-    tx.put(b"location", &payload_addr.encode()).unwrap();
     assert_eq!(old.get(b"key").unwrap().unwrap().as_slice(), b"old");
     assert_eq!(tx.get(b"key").unwrap().unwrap().as_slice(), b"new");
 
@@ -103,13 +103,7 @@ fn commits_isolation_aborts_payload_scans_and_prefix_delta() {
     drop((old, during, store));
 
     let reopened = open_store(&path, Limits::default());
-    assert_eq!(
-        volume::Address::decode(&reopened.get(b"location").unwrap().unwrap()).unwrap(),
-        payload_addr
-    );
-    let mut output = [0u8; 11];
-    reopened.read_bytes(payload_addr, &mut output).unwrap();
-    assert_eq!(&output, b"raw payload");
+    assert_eq!(bytes(&reopened, b"payload").unwrap(), b"raw payload");
 
     let delta_store = create(&dir.path().join("delta"), Limits::default());
     delta_store
@@ -396,21 +390,17 @@ fn ambiguous_commit_fences_and_transaction_wait_errors_or_panics_roll_back() {
         drop(held);
         assert_eq!(store.budget_stats().used_bytes, baseline);
 
-        let mut abandoned = None;
         assert!(matches!(
             store.transaction_wait::<()>(Duration::from_secs(1), |tx| {
-                abandoned = Some(tx.append_bytes(b"discard")?);
                 tx.put(b"stable", b"unacked")?;
                 Err(Error::InvalidArgument("injected".into()))
             }),
             Err(Error::InvalidArgument(ref m)) if m == "injected"
         ));
-        assert!(store.read_bytes(abandoned.unwrap(), &mut [0; 7]).is_err());
 
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _ = store.transaction_wait::<()>(Duration::from_secs(1), |tx| {
-                    tx.append_bytes(b"discard")?;
                     tx.put(b"stable", b"unacked")?;
                     panic!("injected waiting callback panic")
                 });

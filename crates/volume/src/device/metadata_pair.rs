@@ -115,26 +115,22 @@ mod tests {
             let reader = group.snapshot_reader().unwrap();
             let next = group.append_page(&[8; PAGE_BYTES]).unwrap();
             assert!(reader.validate_read(next, PAGE_BYTES).is_err());
-            let bytes = group.append_bytes(b"payload").unwrap();
-            assert_eq!(group.staging.metadata_pair.as_ref().unwrap().used, 0);
             group.commit(None).unwrap();
+            assert_eq!(group.staging.metadata_pair.as_ref().unwrap().used, 0);
             drop((reader, group));
             let group = Group::open(&[path]).unwrap();
-            let mut actual = [0; 7];
-            group.read_at(bytes, &mut actual).unwrap();
-            assert_eq!(&actual, b"payload");
+            assert_eq!(group.read_page(next).unwrap(), [8; PAGE_BYTES]);
 
             // Odd buffered metadata page flushes cleanly before segment rollover.
             let roll = dir.path().join("rollover");
             let mut group =
                 Group::create_image(&roll, 16 * (format::DATA_START + 2 * SEGMENT_BYTES)).unwrap();
-            let buffer = [11; 64 * 1024];
-            let mut remaining = SEGMENT_BYTES as usize - 2 * PAGE_BYTES;
-            while remaining != 0 {
-                let count = remaining.min(buffer.len());
-                group.append_bytes(&buffer[..count]).unwrap();
-                remaining -= count;
-            }
+            // Leave the open extent room for exactly one more page.
+            group.append_page(&[11; PAGE_BYTES]).unwrap();
+            let device = &mut group.devices[0];
+            let cursor = device.data.as_mut().unwrap();
+            cursor.used = (SEGMENT_BYTES - PAGE_BYTES as u64) as u32;
+            device.tail = format::DATA_START + (cursor.segment + 1) * SEGMENT_BYTES - 4096;
             group.commit(None).unwrap();
             group.enable_metadata_pair();
             let last = group.append_page(&[4; PAGE_BYTES]).unwrap();

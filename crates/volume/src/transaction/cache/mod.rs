@@ -113,6 +113,28 @@ impl Cache {
         }
     }
 
+    /// Drop every cached copy of pages about to be written again. The caller holds
+    /// the Group lock and has seen the last reader of the old content leave; every
+    /// fill happens under that lock or inside a registered reader's lifetime, so no
+    /// fill of the old content can follow. The epoch drops thread-local copies.
+    pub(super) fn evict(&self, addresses: &[Address]) {
+        if addresses.is_empty() || self.shards.is_empty() {
+            return;
+        }
+        for &address in addresses {
+            let hash = address_hash(address);
+            let shard = &self.shards[(hash as usize) & self.shard_mask];
+            let removed = {
+                let mut guard = shard.lock.write();
+                guard
+                    .get(address, hash)
+                    .and_then(|entry| guard.remove_if_ptr_eq(address, hash, &entry))
+            };
+            drop(removed);
+        }
+        self.clear_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
     pub fn clear(&self) {
         for shard in &self.shards {
             let drained = {

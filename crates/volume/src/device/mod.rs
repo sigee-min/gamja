@@ -1,7 +1,8 @@
 //! Single-owner local device group with immutable extents, quiescent reuse and witnessed COW roots.
 //! Linux uses hard-cut `O_DIRECT` + `io_uring` via `direct_io`; non-Linux uses positional fallback.
 #[forbid(unsafe_code)]
-mod allocation;
+pub(crate) mod allocation;
+pub(crate) use allocation::PageFloors;
 #[forbid(unsafe_code)]
 mod scratch;
 pub(crate) use scratch::scratch_read;
@@ -102,13 +103,6 @@ impl Device {
         self.cache.clear();
     }
 }
-struct Pending {
-    device: usize,
-    offset: u64,
-    used: usize,
-    bytes: AlignedPage,
-}
-
 /// Deterministic I/O fault API for recovery tests. Event numbers are one-based after injection.
 #[derive(Debug, Clone, Copy)]
 pub enum FaultAction {
@@ -124,7 +118,6 @@ pub struct FaultInjection {
 
 struct CommitStaging {
     commit_metrics: Option<Arc<crate::telemetry::CommitMetrics>>,
-    pending: Option<Pending>,
     metadata_pair: Option<metadata_pair::MetadataPair>,
 }
 
@@ -132,7 +125,6 @@ impl CommitStaging {
     fn new() -> Self {
         Self {
             commit_metrics: None,
-            pending: None,
             metadata_pair: None,
         }
     }
@@ -176,6 +168,8 @@ struct GroupMode {
     maintenance: bool,
     writer_revocation: bool,
     metadata_headroom: Option<bool>,
+    /// Payload pages of the openable empty extents, as of a committed generation.
+    empty_pages: std::cell::Cell<Option<(u64, u64)>>,
     excluded: Option<u32>,
 }
 
@@ -185,6 +179,7 @@ impl GroupMode {
             maintenance: false,
             writer_revocation: false,
             metadata_headroom: None,
+            empty_pages: Default::default(),
             excluded: None,
         }
     }
@@ -204,6 +199,7 @@ pub struct Group {
     health: HealthState,
     readers: ReaderState,
     mode: GroupMode,
+    pub(crate) pages: allocation::PageMap,
     bank_history: BankSwapHistory,
     block_container: Arc<crate::block_container::BlockContainer>,
 }

@@ -200,6 +200,7 @@ impl Group {
             health: HealthState::new(),
             readers: ReaderState::new(),
             mode: GroupMode::new(),
+            pages: Default::default(),
             bank_history: BankSwapHistory {
                 prev_root_slot_gen: 0,
                 prev_root_slot_bank_differs: false,
@@ -338,6 +339,7 @@ impl Group {
             health: HealthState::new(),
             readers: ReaderState::new(),
             mode: GroupMode::new(),
+            pages: Default::default(),
             bank_history: BankSwapHistory {
                 prev_root_slot_gen: 0,
                 prev_root_slot_bank_differs: true,

@@ -33,10 +33,7 @@ impl Group {
             .generation()
             .checked_add(1)
             .ok_or_else(|| Error::ResourceExhausted("root generations exhausted".into()))?;
-        self.measure(Stage::PendingWrite, |group| {
-            group.flush_pending()?;
-            group.flush_metadata_pair()
-        })?;
+        self.measure(Stage::PendingWrite, Group::flush_metadata_pair)?;
         if let Some(root) = app_root {
             let mut page = [0; PAGE_BYTES];
             self.read_at(root, &mut page)?;
@@ -90,6 +87,7 @@ impl Group {
         }
         self.committed = next;
         self.root_slot = slot;
+        self.pages.committed();
         *self
             .readers
             .reader
@@ -194,10 +192,11 @@ impl Group {
                 "cannot roll back a membership transition".into(),
             ));
         }
-        self.staging.pending = None;
         if let Some(pair) = &mut self.staging.metadata_pair {
             pair.used = 0;
         }
+        self.pages.roll_back();
+        self.mode.empty_pages.set(None);
         // Rollback discards reachability, while submitted writes still need a flush.
         for (device, member) in self.devices.iter_mut().zip(&base.members) {
             if device.free_cursor != member.free_cursor
@@ -257,12 +256,7 @@ mod tests {
             let before = group.io_events();
             group.commit_app_data(Some(control))?;
             assert_eq!(group.io_events() - before, 5);
-            // Exhaust remaining tail on device 0 so subsequent metadata pages route to device 1.
-            let rem0 = (group.devices[0].capacity - group.devices[0].tail) as usize;
-            if rem0 > 0 {
-                let _ = group.append_bytes(&vec![0u8; rem0.saturating_sub(PAGE_BYTES)])?;
-                group.commit(Some(control))?;
-            }
+            // Exhaust device 0 so subsequent metadata pages route to device 1.
             group.devices[0].tail = group.devices[0].capacity;
             group.devices[0].metadata = None;
             group.devices[0].data = None;

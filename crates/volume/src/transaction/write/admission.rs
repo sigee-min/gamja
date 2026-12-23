@@ -44,6 +44,7 @@ fn trace_wait(stage: RequestStage) -> Option<trace::Span> {
 }
 impl Store {
     pub fn begin_write(&self) -> Result<Transaction<'_>> {
+        self.reclaim_pages_if_short()?;
         let trace = trace_wait(RequestStage::CommitQueue);
         let permit = self
             .inner
@@ -58,12 +59,12 @@ impl Store {
     /// Waits for bounded writer admission on the physical CoW `Transaction` path.
     ///
     /// Pure KV mutations MUST use [`Store::commit_kv_ops`], reserving `begin_write_wait` /
-    /// [`Store::transaction_wait`] for physical extent appends (`append_bytes`), DDL, and atomic
-    /// read-modify-write CoW transactions.
+    /// [`Store::transaction_wait`] for DDL and atomic read-modify-write CoW transactions.
     pub fn begin_write_wait(&self, timeout: Duration) -> Result<Transaction<'_>> {
         if self.is_fenced() {
             return Err(fenced());
         }
+        self.reclaim_pages_if_short()?;
         let permit = self.with_paused_bg_flush(|| {
             let trace = trace_wait(RequestStage::CommitQueue);
             let queued = super::super::queue::probe::now();
@@ -199,7 +200,10 @@ impl Store {
         Ok(permit)
     }
 
-    fn wait_flush_writer_permit(&self, timeout: Duration) -> Result<Permit> {
+    pub(in crate::transaction) fn wait_flush_writer_permit(
+        &self,
+        timeout: Duration,
+    ) -> Result<Permit> {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(Error::InvalidArgument("writer timeout overflow".into()))?;
@@ -371,6 +375,8 @@ impl Store {
             self.inner.fenced.store(true, Ordering::Release);
             return Err(fenced());
         }
+        let mut group = group;
+        self.inner.reclaim_pages(&mut group)?;
         let tree = Tree::new(group.root());
         Ok(Transaction {
             group,
@@ -381,6 +387,9 @@ impl Store {
             logical_bytes: 0,
             reserved: crate::budget::WriteCost::default(),
             appended_bytes: 0,
+            retired: Vec::new(),
+            mandatory: false,
+            reserve: None,
             dirty: false,
             failed: false,
             closed: false,
@@ -401,8 +410,7 @@ impl Store {
     /// Commit errors, including uncertain publication, are never retried.
     ///
     /// Pure KV mutations MUST use [`Store::commit_kv_ops`], reserving `transaction_wait` for
-    /// physical extent appends (`append_bytes`), DDL, and atomic read-modify-write CoW
-    /// transactions.
+    /// DDL and atomic read-modify-write CoW transactions.
     pub fn transaction_wait<T>(
         &self,
         timeout: Duration,

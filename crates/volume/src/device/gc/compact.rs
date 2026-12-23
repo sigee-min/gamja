@@ -52,7 +52,6 @@ impl Group {
     /// Existing committed bytes remain readable; subsequent payload appends open fresh segments.
     pub(crate) fn seal_active_data_segments(&mut self) -> Result<bool> {
         self.healthy()?;
-        self.flush_pending()?;
         let mut closed_any = false;
         for d in &mut self.devices {
             if d.data.take().is_some() {
@@ -92,6 +91,10 @@ impl Group {
             .generation()
             .checked_add(1)
             .ok_or_else(|| Error::ResourceExhausted("GC epoch exhausted".into()))?;
+        // A freed extent leaves page accounting before extent accounting may reuse it.
+        for segment in segments.iter() {
+            self.pages.forget((segment.device, segment.segment));
+        }
         self.rewrite_reclaimed_banks(epoch, &per_device)?;
 
         self.mode.metadata_headroom = None;

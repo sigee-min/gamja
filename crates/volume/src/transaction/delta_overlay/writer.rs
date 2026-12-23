@@ -20,6 +20,7 @@ use crate::{
         LOCK_LEVEL_DELTA_OVERLAY, OverlayWriteGuard, Snapshot, Store, Transaction, fenced,
         lock_error, overlay_wal,
     },
+    tree::Tree,
 };
 
 impl Snapshot {
@@ -63,6 +64,20 @@ pub(super) enum EpochBatch<'a> {
         batch: group_commit::ArenaBatch,
         wal_bytes: usize,
     },
+}
+
+impl EpochBatch<'_> {
+    /// Tree pages the puts can need; removals write only copies.
+    fn claimed_pages(&self) -> u64 {
+        fn cost(op: KvOp<'_>) -> u64 {
+            op.value()
+                .map_or(0, |value| Tree::row_cost(op.key().len(), value.len(), 1))
+        }
+        Tree::pages_for(match self {
+            Self::Borrowed(ops) => ops.iter().map(|&op| cost(op)).sum(),
+            Self::Arena { batch, .. } => batch.iter_ops().map(cost).sum(),
+        })
+    }
 }
 
 impl Store {
@@ -143,6 +158,8 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
+        // Every overlay writer passes here, holding nothing yet.
+        self.reclaim_pages_if_short()?;
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(Error::InvalidArgument(
@@ -223,9 +240,6 @@ impl Store {
         if ops.is_empty() {
             return Ok(());
         }
-        if self.inner.reserve_exhausted.load(Ordering::Acquire) {
-            return Err(Error::segment_reserve_exhausted());
-        }
         let (added_bytes, wal_bytes) =
             validate_and_measure_ops(ops, self.overlay_wal_body_limit())?;
         let Some(wal_bytes) = wal_bytes else {
@@ -242,6 +256,13 @@ impl Store {
     }
 
     pub(super) fn publish_overlay_state(&self, state: &DeltaOverlayState) {
+        if state.is_empty() {
+            // The tree holds every accepted write now.
+            self.inner
+                .delta_overlay
+                .claims
+                .release(state.claimed_pages.swap(0, Ordering::SeqCst));
+        }
         self.inner
             .delta_overlay
             .published
@@ -369,8 +390,13 @@ impl Store {
         op_count: usize,
         added_bytes: usize,
         batch_wal_bytes: usize,
+        pages: u64,
     ) -> std::result::Result<(), KvCommitFailure> {
-        if !state.is_empty() && state.wal.needs_ring_flush(batch_wal_bytes) {
+        // Flushing writes shared leaves once, so it returns most of what is claimed.
+        if !state.is_empty()
+            && (state.wal.needs_ring_flush(batch_wal_bytes)
+                || !self.inner.delta_overlay.claims.fits(pages))
+        {
             // Release incoming staging before preflush so it neither competes
             // with B+Tree workspace budget nor leaks if the preflush fails.
             state
@@ -403,7 +429,14 @@ impl Store {
                 .sum(),
             EpochBatch::Arena { wal_bytes, .. } => *wal_bytes,
         };
-        self.prepare_wal_space(&mut state, op_count, added_bytes, batch_wal_bytes)?;
+        let pages = batch.claimed_pages();
+        self.prepare_wal_space(&mut state, op_count, added_bytes, batch_wal_bytes, pages)?;
+        self.inner
+            .delta_overlay
+            .claims
+            .claim(pages)
+            .map_err(KvCommitFailure::RejectedBeforeDurability)?;
+        state.claimed_pages.fetch_add(pages, Ordering::SeqCst);
         let wal_res = match &batch {
             EpochBatch::Borrowed(ops) => state.wal.append_batch(ops),
             EpochBatch::Arena { batch, wal_bytes } => {
@@ -414,6 +447,9 @@ impl Store {
         };
         if let Err(failure) = wal_res {
             let _ = state.resize_staging_lease(0);
+            // A definite rejection holds no pages; any other failure fences below.
+            self.inner.delta_overlay.claims.abandon(pages);
+            state.claimed_pages.fetch_sub(pages, Ordering::SeqCst);
             // Definite rejections precede the first WAL byte; any other failure may
             // have left a frame that recovery would replay.
             if must_fence(failure.error(), WritePhase::Staged) {

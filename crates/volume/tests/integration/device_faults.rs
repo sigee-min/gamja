@@ -113,7 +113,7 @@ fn failed_data_flush_payload_faults_and_member_retry_preserve_acknowledged_state
             .inject_fault(Some(FaultInjection { event: 1, action }))
             .unwrap();
         assert!(
-            group.append_bytes(&[23; 4 * PAGE_BYTES]).is_err()
+            group.append_page(&[23; PAGE_BYTES]).is_err()
                 && group.is_fenced()
                 && group.commit(None).is_err()
         );

@@ -1,60 +1,19 @@
 use super::*;
 
 impl Group {
-    pub fn append_bytes(&mut self, bytes: &[u8]) -> Result<Address> {
-        self.healthy()?;
-        self.flush_metadata_pair()?;
-        let (index, offset) = self.allocation(bytes.len(), false)?;
-        if self
-            .staging
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.device != index || offset != p.offset + p.used as u64)
-        {
-            self.flush_pending()?;
-        }
-        let address = self.start_allocation(index, offset, false)?;
-        let mut consumed = 0;
-        while consumed < bytes.len() {
-            let pending = match self.staging.pending.as_mut() {
-                Some(pending) => pending,
-                None => {
-                    let at = offset + consumed as u64;
-                    let full = (bytes.len() - consumed) / PAGE_BYTES * PAGE_BYTES;
-                    if full != 0 {
-                        self.write_pages(index, at, &bytes[consumed..consumed + full])?;
-                        consumed += full;
-                        self.finish_allocation(index, at + full as u64);
-                        continue;
-                    }
-                    self.staging.pending.insert(Pending {
-                        device: index,
-                        offset: at,
-                        used: 0,
-                        bytes: AlignedPage::zeroed(),
-                    })
-                }
-            };
-            let count = (PAGE_BYTES - pending.used).min(bytes.len() - consumed);
-            pending.bytes[pending.used..pending.used + count]
-                .copy_from_slice(&bytes[consumed..consumed + count]);
-            pending.used += count;
-            consumed += count;
-            let end = pending.offset + pending.used as u64;
-            let full = pending.used == PAGE_BYTES;
-            self.finish_allocation(index, end);
-            if full {
-                self.flush_pending()?;
-            }
-        }
-        Ok(address)
-    }
     pub fn append_page(&mut self, page: &[u8; PAGE_BYTES]) -> Result<Address> {
         self.healthy()?;
-        self.flush_pending()?;
-        let (index, offset) = self.allocation(PAGE_BYTES, true)?;
-        self.prepare_metadata_pair(index, offset)?;
-        let address = self.start_allocation(index, offset, true)?;
+        let (index, offset, address) = match self.take_hole()? {
+            Some(hole) => {
+                self.prepare_metadata_pair(hole.0, hole.1)?;
+                hole
+            }
+            None => {
+                let (index, offset) = self.allocation(PAGE_BYTES)?;
+                self.prepare_metadata_pair(index, offset)?;
+                (index, offset, self.start_allocation(index, offset)?)
+            }
+        };
         if !self.mode.maintenance
             && self.health.fault.is_none()
             && let Some(pair) = self.staging.metadata_pair.as_mut()
@@ -102,36 +61,14 @@ impl Group {
                 consumed += count;
                 continue;
             }
-            if let Some(pending) = &self.staging.pending
-                && pending.device == index
-                && position >= pending.offset
-                && position < pending.offset + PAGE_BYTES as u64
-            {
-                let from = (position - pending.offset) as usize;
-                let count = (PAGE_BYTES - from).min(output.len() - consumed);
-                output[consumed..consumed + count]
-                    .copy_from_slice(&pending.bytes[from..from + count]);
-                position += count as u64;
-                consumed += count;
-                continue;
-            }
-            let count = if let Some(p) = &self.staging.pending
-                && p.device == index
-                && position < p.offset
-            {
-                (p.offset - position).min((output.len() - consumed) as u64) as usize
-            } else {
-                output.len() - consumed
-            };
-            let count = if let Some(pair) = &self.staging.metadata_pair
+            let mut count = output.len() - consumed;
+            if let Some(pair) = &self.staging.metadata_pair
                 && pair.used != 0
                 && pair.device == index
                 && position < pair.offset
             {
-                count.min((pair.offset - position) as usize)
-            } else {
-                count
-            };
+                count = count.min((pair.offset - position) as usize);
+            }
             io::read(
                 access.file,
                 position,

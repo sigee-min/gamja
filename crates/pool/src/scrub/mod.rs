@@ -215,7 +215,9 @@ pub struct BitRotScrubber {
     store: Arc<volume::Store>,
     config: ScrubConfig,
     dynamic_iops_limit: Arc<AtomicU32>,
-    local_pages: Mutex<Option<volume::tree::PageCursor>>,
+    /// Resume point of the local pass and the generation it was taken at. A reused
+    /// page can give a later tree the same root address.
+    local_pages: Mutex<Option<(u64, volume::tree::PageCursor)>>,
     tier2_progress: Mutex<tier2::Tier2Progress>,
     event_seq: AtomicU64,
 }

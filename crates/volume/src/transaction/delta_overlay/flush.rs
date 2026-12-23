@@ -57,8 +57,8 @@ pub(super) struct DirectFlushError {
 /// Direct `Tree::apply_batch` application into a locked `Group`, outside a `Transaction`.
 ///
 /// Holds the fixed working lease for the whole flush and leases each chunk's batch scratch
-/// through [`reserve_batch_scratch`], halving a chunk the budget cannot cover so every
-/// batch stays inside `MemoryBudget`.
+/// through [`reserve_batch_scratch`], halving a chunk that the budget or the free pages
+/// cannot cover.
 struct DirectApply<'g> {
     group: &'g mut Group,
     budget: &'g Budget,
@@ -67,31 +67,51 @@ struct DirectApply<'g> {
     phase: WritePhase,
     /// A chunk root already reached `commit_app_data`.
     published: bool,
+    /// No reader or cache exists yet, so retired pages can return between chunks.
+    unshared: bool,
 }
 
 impl DirectApply<'_> {
     fn apply(&mut self, chunk: &[Mutation<'_>]) -> Result<()> {
-        let _scratch = match reserve_batch_scratch(self.budget, chunk.len()) {
+        let scratch = match reserve_batch_scratch(self.budget, chunk.len()) {
             Ok(lease) => lease,
-            Err(Error::ResourceExhausted(_)) if chunk.len() > 1 => {
-                let (head, tail) = chunk.split_at(chunk.len() / 2);
-                self.apply(head)?;
-                return self.apply(tail);
-            }
+            Err(Error::ResourceExhausted(_)) if chunk.len() > 1 => return self.halve(chunk),
             Err(error) => {
                 self.phase = WritePhase::Admission;
                 return Err(error);
             }
         };
         self.phase = WritePhase::Staged;
-        let updated = self.tree.apply_batch(&mut *self.group, chunk)?;
+        let mut retired = Vec::new();
+        let updated = match self
+            .tree
+            .apply_batch_retiring(&mut *self.group, chunk, &mut retired)
+        {
+            // As the live flush does: a smaller batch holds fewer copies at once.
+            Err(Error::ResourceExhausted(_)) if chunk.len() > 1 => {
+                self.group.rollback_uncommitted()?;
+                drop(scratch);
+                return self.halve(chunk);
+            }
+            result => result?,
+        };
         if updated.root() != self.tree.root() {
             self.phase = WritePhase::Published;
-            self.group.commit_app_data(updated.root())?;
+            let generation = self.group.commit_app_data(updated.root())?;
             self.published = true;
             self.tree = updated;
+            self.group.pages.retire(generation, retired);
+            if self.unshared {
+                self.group.release_unshared_pages()?;
+            }
         }
         Ok(())
+    }
+
+    fn halve(&mut self, chunk: &[Mutation<'_>]) -> Result<()> {
+        let (head, tail) = chunk.split_at(chunk.len() / 2);
+        self.apply(head)?;
+        self.apply(tail)
     }
 
     fn fail(self, error: Error) -> DirectFlushError {
@@ -116,6 +136,7 @@ fn apply_chunks_into_group<'a>(
     budget: &Budget,
     hint_len: usize,
     entries: impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)>,
+    unshared: bool,
 ) -> std::result::Result<(), DirectFlushError> {
     if hint_len == 0 {
         return Ok(());
@@ -133,6 +154,7 @@ fn apply_chunks_into_group<'a>(
         budget,
         phase: WritePhase::Admission,
         published: false,
+        unshared,
     };
     let result = reserve_working_in(budget).and_then(|_working| {
         for_each_mutation_chunk(entries, hint_len, max_chunk_ops, max_chunk_bytes, |chunk| {
@@ -154,6 +176,7 @@ pub(super) fn flush_recovered_into_group(
         budget,
         entries.len(),
         entries.iter().map(|(k, v)| (k.as_ref(), v.as_deref())),
+        true,
     )
     .map_err(|failure| failure.error)
 }
@@ -165,7 +188,7 @@ pub(super) fn flush_single_recovered_op_into_group(
     key: &[u8],
     value: Option<&[u8]>,
 ) -> Result<()> {
-    apply_chunks_into_group(group, budget, 1, std::iter::once((key, value)))
+    apply_chunks_into_group(group, budget, 1, std::iter::once((key, value)), true)
         .map_err(|failure| failure.error)
 }
 
@@ -179,6 +202,7 @@ fn flush_overlay_into_group(
         budget,
         state.pending_ops(),
         OverlayRawIter::from_state(&state.runs, state.hot.as_deref(), state.flushing.as_deref()),
+        false,
     )
 }
 
@@ -288,12 +312,7 @@ impl Store {
             acquire_flush_permit,
         ) {
             Ok(gen_num) => gen_num,
-            Err(commit_err) => {
-                if commit_err.error.is_reserve_exhausted() {
-                    self.inner.reserve_exhausted.store(true, Ordering::Release);
-                }
-                return Err(commit_err.error);
-            }
+            Err(commit_err) => return Err(commit_err.error),
         };
         self.settle_cleared_overlay(state)?;
         Ok(OverlayFlushStats {

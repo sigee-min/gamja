@@ -215,6 +215,22 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
     }
 }
 
+/// Leave one closed extent that nothing references.
+fn leave_dead_extent(image: &std::path::PathBuf) {
+    let pool = Pool::open(std::slice::from_ref(image), volume::Limits::default()).unwrap();
+    let store = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
+    store.drain(Duration::from_secs(5)).unwrap();
+    store
+        .maintenance(|session| {
+            session.group().seal_active_segments()?;
+            session.group().append_page(&[0xD0; volume::PAGE_BYTES])?;
+            session.group().seal_active_segments()?;
+            let root = session.group().root();
+            session.group().commit(root)
+        })
+        .unwrap();
+}
+
 #[test]
 fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thresholds() {
     {
@@ -226,6 +242,7 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
             volume::Limits::default(),
         )
         .unwrap();
+        leave_dead_extent(&image);
         let pool =
             Arc::new(Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap());
         let objects = pool.offline_user_objects();
@@ -258,9 +275,6 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
                 .transaction(|tx| tx.put(temp_key.as_bytes(), &payload))
                 .unwrap();
         }
-        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
-            .transaction(|tx| tx.append_bytes(&bytes(64 * 1024, 199)).map(|_| ()))
-            .unwrap();
         pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
             .seal_active_data_segments()
             .unwrap();
@@ -384,7 +398,8 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
             volume::Limits::default(),
         )
         .unwrap();
-        let pool = Pool::open(&[image], volume::Limits::default()).unwrap();
+        let open = || Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
+        let pool = open();
         let objects = pool.offline_user_objects();
         let (live60, dead40) = (bytes(600_000, 201), bytes(400_000, 202));
         objects
@@ -441,15 +456,17 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
                 && engine.snapshot().compacted_chunks_total == 0
         );
 
+        drop((engine, objects, pool));
+        leave_dead_extent(&image);
+        let pool = open();
+        let objects = pool.offline_user_objects();
+        let engine = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default()).unwrap();
         for (idx, chunk) in dead40.chunks(64 * 1024).enumerate() {
             let k = format!("online-adaptive/dead40/{idx}");
             pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
                 .transaction(|tx| tx.put(k.as_bytes(), chunk))
                 .unwrap();
         }
-        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
-            .transaction(|tx| tx.append_bytes(&dead40).map(|_| ()))
-            .unwrap();
         pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
             .seal_active_data_segments()
             .unwrap();
@@ -535,15 +552,17 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
         engine
             .run_once_with_usage_override(OnlineGcRequest::default(), Some(80))
             .unwrap();
+        drop((engine, objects, pool));
+        leave_dead_extent(&image);
+        let pool = open();
+        let objects = pool.offline_user_objects();
+        let engine = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default()).unwrap();
         for (idx, chunk) in dead22.chunks(64 * 1024).enumerate() {
             let k = format!("online-adaptive/dead22/{idx}");
             pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
                 .transaction(|tx| tx.put(k.as_bytes(), chunk))
                 .unwrap();
         }
-        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
-            .transaction(|tx| tx.append_bytes(&dead22).map(|_| ()))
-            .unwrap();
         pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
             .seal_active_data_segments()
             .unwrap();

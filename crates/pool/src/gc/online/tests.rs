@@ -145,13 +145,22 @@ fn online_gc_bounded_reclaim_preserves_reader_snapshot_pin_without_self_pinning(
     store.flush_delta_overlay()?;
     store.seal_active_data_segments()?;
 
-    for i in 0..10u8 {
-        store.transaction(|tx| {
-            tx.append_bytes(&[0xD0 + i; 128])?;
-            tx.put(b"dead-seg", &[i])
-        })?;
-        store.seal_active_data_segments()?;
-    }
+    // Ten closed extents that hold one unreferenced page each.
+    store.drain(std::time::Duration::from_secs(2))?;
+    store.maintenance(|session| {
+        for i in 0..10u8 {
+            session.group().seal_active_segments()?;
+            session
+                .group()
+                .append_page(&[0xD0 + i; volume::PAGE_BYTES])?;
+        }
+        session.group().seal_active_segments()?;
+        let root = session.group().root();
+        session.group().commit(root)
+    })?;
+    drop((store, pool));
+    let pool = Pool::open(&[img], Limits::default())?;
+    let store = pool.raw_store();
     store.transaction(|tx| tx.put(b"advance", b"1"))?;
     let g_mark = store.generation()?;
 

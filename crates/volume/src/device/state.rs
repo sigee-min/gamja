@@ -217,11 +217,4 @@ impl Group {
             group.flush_with_mode(0, app_data)
         })
     }
-    pub(super) fn flush_pending(&mut self) -> Result<()> {
-        if let Some(pending) = self.staging.pending.take() {
-            self.write_page(pending.device, pending.offset, &pending.bytes)?;
-            self.finish_allocation(pending.device, pending.offset + PAGE_BYTES as u64);
-        }
-        Ok(())
-    }
 }
