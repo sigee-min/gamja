@@ -12,7 +12,7 @@ use contracts::{
 use model::Result;
 use pool::MicroStoreRouter;
 use rdb::{RdbConfig, RdbEngine, RdbStoreRouter};
-use std::sync::Arc;
+use std::{env::VarError, sync::Arc};
 use transport::RdbRpcExtension;
 use volume::Store;
 
@@ -91,31 +91,40 @@ pub struct RdbExtensionDeps {
     pub sqs: Arc<dyn SqsPort>,
 }
 
+/// Resolve the RDB engine configuration. Blank region or cluster keeps the default, the password
+/// keeps its exact bytes, and a supplied timeout must be unsigned milliseconds (`0` disables).
+pub fn rdb_config(
+    lookup: impl Fn(&'static str) -> std::result::Result<String, VarError>,
+) -> Result<RdbConfig> {
+    let value = |name| super::sqs::override_value(&lookup, name);
+    let text = |name| value(name).map(|v| v.filter(|v| !v.trim().is_empty()));
+    let mut config = RdbConfig::default();
+    if let Some(region) = text(model::env::RDB_REGION)? {
+        config.region = region;
+    }
+    if let Some(cluster) = text(model::env::RDB_CLUSTER)? {
+        config.default_cluster = cluster;
+    }
+    let name = model::env::RDB_BOOTSTRAP_PASSWORD;
+    if let Some(password) = value(name)?.filter(|v| !v.is_empty()) {
+        let verifier = rdb::catalog::scram::hash_scram_sha256(&password)
+            .map_err(|_| model::Error::backend_message(format!("{name}: no SCRAM verifier")))?;
+        config.bootstrap_scram_verifier = Some(verifier);
+    }
+    let name = model::env::RDB_IDLE_TX_TIMEOUT_MS;
+    if let Some(raw) = value(name)? {
+        config.idle_in_transaction_timeout_ms = raw
+            .trim()
+            .parse()
+            .map_err(|_| model::Error::invalid_input(name, "expected unsigned milliseconds"))?;
+    }
+    Ok(config)
+}
+
 /// Build the `:7000` `/v1/rdb/*` RPC extension backed by unconditional [`MicroStoreRouter`],
 /// `SlabFabric`, `_gamja.rdb.*` platform tables, and `SqsEngine` transactional outbox delivery.
 pub fn build_rdb_extension(deps: RdbExtensionDeps) -> Result<(RdbRpcExtension, Arc<RdbEngine>)> {
-    let mut config = RdbConfig::default();
-    if let Ok(region) = std::env::var(model::env::RDB_REGION)
-        && !region.trim().is_empty()
-    {
-        config.region = region;
-    }
-    if let Ok(cluster) = std::env::var(model::env::RDB_CLUSTER)
-        && !cluster.trim().is_empty()
-    {
-        config.default_cluster = cluster;
-    }
-    if let Ok(pw) = std::env::var(model::env::RDB_BOOTSTRAP_PASSWORD)
-        && !pw.is_empty()
-        && let Ok(verifier) = rdb::catalog::scram::hash_scram_sha256(&pw)
-    {
-        config.bootstrap_scram_verifier = Some(verifier);
-    }
-    if let Ok(raw_timeout) = std::env::var(model::env::RDB_IDLE_TX_TIMEOUT_MS)
-        && let Ok(ms) = raw_timeout.trim().parse::<u64>()
-    {
-        config.idle_in_transaction_timeout_ms = ms;
-    }
+    let config = rdb_config(std::env::var)?;
 
     let store_router: Arc<dyn RdbStoreRouter> = Arc::new(MicroStoreRdbRouter {
         router: deps.microstore_router,

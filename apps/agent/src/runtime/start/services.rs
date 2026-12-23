@@ -189,7 +189,7 @@ pub(super) fn init_data_services(
         Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
         Arc::clone(&opened_tables.table_port),
         Arc::clone(&opened_tables.ensure_port),
-    );
+    )?;
     let (rdb_extension, rdb_engine) =
         crate::runtime::rdb::build_rdb_extension(crate::runtime::rdb::RdbExtensionDeps {
             branch_writer: table_router.clone(),
