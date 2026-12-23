@@ -439,3 +439,54 @@ fn both_flushes_apply_a_chunk_in_parts_when_pages_run_short() {
     drop(store);
     assert_eq!(inner.strong_count(), 0);
 }
+
+#[test]
+fn small_stores_fill_to_their_floors_then_remove_write_and_reopen() {
+    // What an agent derives in the chart's 256 MiB pod: 65 % of it.
+    let limits = Limits::for_memory_budget(166 << 20).unwrap();
+    let row = |n: usize| (format!("row-{n:06}").into_bytes(), vec![n as u8; 1024]);
+    let put = |store: &Store, from: usize, count: usize| {
+        let rows: Vec<_> = (from..from + count).map(row).collect();
+        let ops: Vec<_> = rows.iter().map(|(k, v)| KvOp::Put(k, v)).collect();
+        store.commit_kv_ops(&ops, Duration::from_secs(30))
+    };
+    // Replaced pages return once a flush and the page walk are done.
+    let settle = |store: &Store| {
+        store.flush_delta_overlay().unwrap();
+        store.inner.delta_overlay.bg_flush.join_walk();
+    };
+    for mib in [16, 32, 64] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small.img");
+        drop(Group::create_image(&path, mib << 20).unwrap());
+        let open = || Store::open(std::slice::from_ref(&path), limits.clone()).unwrap();
+        let (store, mut rows, mut step) = (open(), 0, 256);
+        while step > 0 {
+            match put(&store, rows, step) {
+                Ok(()) => rows += step,
+                Err(Error::ResourceExhausted(_)) => step /= 2,
+                Err(error) => panic!("{error:?}"),
+            }
+            settle(&store);
+        }
+        let group = store.inner.group.lock().unwrap();
+        // The layout's pages less the floors are usable. Three of them may stay free
+        // (extent header, one refused row) besides those awaiting release.
+        let usable = group.page_capacity() - group.page_floors().total();
+        let live = pages(&group, group.root()).len() as u64;
+        assert!(
+            live + 3 + group.pages.pending_pages() >= usable,
+            "{mib} MiB: {live}"
+        );
+        drop(group);
+        let pinned = store.snapshot().unwrap();
+        (0..rows / 4).for_each(|n| store.delete_kv(&row(n).0).unwrap());
+        assert_eq!(contents(&pinned), (0..rows).map(row).collect());
+        drop(pinned);
+        settle(&store);
+        put(&store, rows, 32).unwrap();
+        drop(store);
+        let kept = (rows / 4..rows + 32).map(row).collect();
+        assert_eq!(contents(&open().snapshot().unwrap()), kept, "{mib} MiB");
+    }
+}

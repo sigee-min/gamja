@@ -68,7 +68,7 @@ fn deterministic_index_and_retrieval() {
         let slab = replication::slab::SlabFabric::open_embedded_container(bc, Some(store.clone()));
         table::engine::TableEngine::new(store, Arc::new(slab.unwrap()))
     };
-    let eng = open(Group::create_image(dir.path().join("t.img"), 64 << 20).unwrap());
+    let eng = open(Group::create_image(dir.path().join("t.img"), 96 << 20).unwrap());
     let mut pol: AutoRagPolicy = serde_json::from_str(r#"{"policy_id":"p1","source_bucket":"docs","target_table":"rag.docs","vector_index_name":"vec","chunk_tokens":16,"chunk_overlap":4,"sparse_bm25":false,"provider_dims":8,"provider_id":"det","max_object_bytes":1048576,"enabled":true,"created_at_ms":0,"updated_at_ms":0}"#).unwrap();
     pol.binding = Some(PolicyBinding::new(PolicyOwner::Operator).unwrap());
     ensure_rag_table(&eng, TableId(7), &pol, "root").unwrap();
@@ -1142,12 +1142,13 @@ fn deterministic_index_and_retrieval() {
     drop((w, lw, pg, eng));
     let eng = open(Group::open(&[dir.path().join("t.img")]).unwrap());
     let emb = DeterministicV1::from_spec(emb.spec().clone()).unwrap();
-    let w = AutoRagWorker::new(eng, Arc::new(emb));
+    let w = AutoRagWorker::new(eng.clone(), Arc::new(emb));
     let o = w
         .process_event_for_policy(&pol, &at(t + 4))
         .unwrap()
         .unwrap();
     assert!(o.indexed_chunks == 0 && o.skipped_unchanged_chunks == 256 && is_at(&w, t + 4));
+    eng.store().flush_delta_overlay().unwrap();
 }
 
 #[test]

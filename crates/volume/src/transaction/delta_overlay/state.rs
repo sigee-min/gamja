@@ -1,6 +1,9 @@
 //! Multi-tier immutable-run overlay state, geometric compaction, and epoch freeze/settle helpers.
 
-use std::sync::{Arc, atomic::AtomicU64};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use super::snapshot::{OverlayRawIter, OverlaySnapshot};
 use super::{HOT_CLONE_CAP, KvOp, MAX_RUNS, OverlayMap, RUN_FANOUT, entry_charge};
@@ -151,8 +154,8 @@ pub(super) struct FlushingEpoch {
     pub(super) runs: Vec<Arc<OverlayRun>>,
     pub(super) unique_entries: usize,
     pub(super) charged: usize,
-    /// Tree pages claimed for this epoch, held until it is in the tree.
-    pub(super) claimed: u64,
+    /// Tree pages still claimed for this epoch's rows that are not in the tree.
+    pub(super) claimed: AtomicU64,
 }
 
 pub(super) struct DeltaOverlayState {
@@ -421,7 +424,7 @@ impl DeltaOverlayState {
             runs: std::mem::take(&mut self.runs),
             unique_entries: std::mem::take(&mut self.active_unique_entries),
             charged: std::mem::take(&mut self.active_charged),
-            claimed: std::mem::take(self.claimed_pages.get_mut()),
+            claimed: std::mem::take(&mut self.claimed_pages),
         });
         self.flushing = Some(Arc::clone(&epoch));
         Some(epoch)
@@ -452,7 +455,7 @@ impl DeltaOverlayState {
     /// before the B+Tree commit started) so `state.flushing` never remains orphaned.
     pub(super) fn restore_aborted_bg_flush(&mut self, epoch: &FlushingEpoch) -> Result<()> {
         self.flushing = None;
-        *self.claimed_pages.get_mut() += epoch.claimed;
+        *self.claimed_pages.get_mut() += epoch.claimed.load(Ordering::SeqCst);
         if self.active_is_empty() {
             self.runs = epoch.runs.clone();
             self.active_unique_entries = epoch.unique_entries;

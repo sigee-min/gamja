@@ -1,8 +1,8 @@
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
     DEFAULT_FLUSH_WAIT, DeltaOverlayState, OverlayFlushStats, OverlayMap, snapshot::OverlayRawIter,
-    state::OverlayRun,
+    state::FlushingEpoch,
 };
 use crate::{
     Error, Result,
@@ -310,6 +310,8 @@ impl Store {
             ),
             flushed_ops,
             acquire_flush_permit,
+            // Writers wait for this flush; the emptied overlay releases the claims.
+            None,
         ) {
             Ok(gen_num) => gen_num,
             Err(commit_err) => return Err(commit_err.error),
@@ -333,12 +335,12 @@ impl Store {
         })
     }
 
-    pub(super) fn commit_overlay_runs(
+    pub(super) fn commit_frozen_epoch(
         &self,
-        runs: &[Arc<OverlayRun>],
-        unique_entries: usize,
+        epoch: &FlushingEpoch,
     ) -> std::result::Result<u64, OverlayCommitError> {
-        self.commit_overlay_iter(OverlayRawIter::from_runs(runs), unique_entries, true)
+        let rows = OverlayRawIter::from_runs(&epoch.runs);
+        self.commit_overlay_iter(rows, epoch.unique_entries, true, Some(&epoch.claimed))
     }
 
     /// Settle the in-memory overlay and its WAL once flushed entries reached the
@@ -364,6 +366,7 @@ impl Store {
         entries: impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)>,
         unique_entries: usize,
         acquire_flush_permit: bool,
+        held: Option<&AtomicU64>,
     ) -> std::result::Result<u64, OverlayCommitError> {
         let limits = self.limits();
         let max_chunk_bytes =
@@ -385,6 +388,7 @@ impl Store {
                 last_generation = self.commit_overlay_chunk_adaptive(
                     chunk,
                     acquire_flush_permit,
+                    held,
                     &mut committed_any,
                 )?;
                 Ok(())
@@ -401,6 +405,7 @@ impl Store {
         &self,
         chunk: &[Mutation<'_>],
         acquire_flush_permit: bool,
+        held: Option<&AtomicU64>,
         committed_any: &mut bool,
     ) -> Result<u64> {
         let tx = if acquire_flush_permit {
@@ -411,6 +416,9 @@ impl Store {
         match tx.commit_overlay_batch(chunk) {
             Ok(gen_num) => {
                 *committed_any = true;
+                if let Some(held) = held {
+                    self.inner.delta_overlay.claims.release_flushed(held, chunk);
+                }
                 Ok(gen_num)
             }
             Err(crate::Error::ResourceExhausted(_)) if chunk.len() > 1 => {
@@ -418,11 +426,13 @@ impl Store {
                 self.commit_overlay_chunk_adaptive(
                     &chunk[..mid],
                     acquire_flush_permit,
+                    held,
                     committed_any,
                 )?;
                 self.commit_overlay_chunk_adaptive(
                     &chunk[mid..],
                     acquire_flush_permit,
+                    held,
                     committed_any,
                 )
             }
