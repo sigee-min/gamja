@@ -4,7 +4,7 @@
 use super::{
     AutoRagIndexer, AutoRagTableTarget, IndexObjectRequest, PlannedChunk, chunk_sort_key,
     object_partition_key,
-    pipeline::{BodyEntry, is_canonical_usize},
+    pipeline::{BodyEntry, Proven, is_canonical_usize},
 };
 use crate::auto_rag::schema::{ChunkHashProof, ResolvedRagTableAttrs, chunk_fields};
 use contracts::{
@@ -16,7 +16,6 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
@@ -150,12 +149,9 @@ pub(super) fn fold_owned_items(
 }
 
 /// A queried row with its body and vector split off and the remaining attributes intact.
-/// An empty `fields` map marks a slot whose metadata was proven by `FastPathTracker::observe`
-/// (`is_owned_row` guarantees every owned row retains `bucket`, `object_key`, and `policy_id`).
-pub(super) struct ExistingItem<'a> {
-    pub(super) fields: Item,
-    /// Owned by a queried row, or the planned text a proven slot was matched against.
-    pub(super) body: Option<Cow<'a, str>>,
+pub(super) struct ExistingItem {
+    fields: Item,
+    body: Option<String>,
     pub(super) emb: Option<Rc<Vec<f32>>>,
 }
 
@@ -186,14 +182,14 @@ fn chunk_meta_fields<'a>(
     ]
 }
 
-impl ExistingItem<'_> {
+impl ExistingItem {
     pub(super) fn new(
         mut fields: Item,
         body_attr: &str,
         vec_attr_dim: Option<&(String, usize)>,
     ) -> Self {
         let body = match fields.remove_entry(body_attr) {
-            Some((_, AttributeValue::S(text))) => Some(Cow::Owned(text)),
+            Some((_, AttributeValue::S(text))) => Some(text),
             other => {
                 fields.extend(other);
                 None
@@ -248,7 +244,8 @@ pub(super) fn build_chunk_write_ops(
     pk: &str,
     planned: Vec<PlannedChunk<'_>>,
     mut entries: Vec<BodyEntry<'_>>,
-    mut by_sk: BTreeMap<String, ExistingItem<'_>>,
+    mut by_sk: BTreeMap<String, ExistingItem>,
+    mut proven: Proven,
 ) -> (Vec<BatchWriteOp>, Vec<(String, String)>, u64, u64) {
     let (mut changed, mut custom_fields) = (Vec::new(), Vec::new());
     let mut chunk_item_keys = Vec::with_capacity(planned.len());
@@ -263,9 +260,8 @@ pub(super) fn build_chunk_write_ops(
         let sk = chunk_sort_key(idx);
         let fields =
             (!distinct_meta).then(|| build_chunk_fields(req, attrs, pk, &sk, idx, chunk, entry));
-        let unchanged_at_slot = by_sk.remove(&sk).is_some_and(|old| {
+        let ordinary = by_sk.remove(&sk).map(|old| {
             let meta_ok = match &fields {
-                None if old.fields.is_empty() => true,
                 None => {
                     let meta = chunk_meta_fields(req, attrs, pk, &sk, idx, chunk, entry);
                     old.fields.len() == meta.len()
@@ -282,6 +278,11 @@ pub(super) fn build_chunk_write_ops(
             meta_ok
                 && old.body.as_deref() == stores_text(attrs, entry).then_some(entry.text)
                 && old.emb.as_ref() == entry.cached_emb.get()
+        });
+        // An ordinary row at this slot followed the proof, so it replaces it.
+        let emb = proven.vectors.get_mut(idx).and_then(Option::take);
+        let unchanged_at_slot = ordinary.unwrap_or_else(|| {
+            proven.seen.get(idx) == Some(&true) && emb.as_ref() == entry.cached_emb.get()
         });
         chunk_item_keys.push((pk.to_owned(), sk));
         if !unchanged_at_slot {
