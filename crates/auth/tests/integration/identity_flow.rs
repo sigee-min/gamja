@@ -421,6 +421,7 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
         .unwrap()
         .item
         .unwrap();
+    assert!(!item.contains_key("ttl_secs"), "current row form");
     let raw = match item.get("val") {
         Some(contracts::table::AttributeValue::B(b)) => b.clone(),
         other => panic!("unexpected val attr: {other:?}"),

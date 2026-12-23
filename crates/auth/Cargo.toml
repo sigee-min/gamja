@@ -47,6 +47,7 @@ contracts-test-support = { path = "../contracts-test-support", features = ["tabl
 contracts = { path = "../contracts", features = ["test-support"] }
 ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]
 name = "scim"

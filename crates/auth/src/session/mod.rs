@@ -1,5 +1,6 @@
 //! Durable, signed console sessions and browser-bound one-use OIDC flows.
 mod access;
+mod maintenance;
 
 use crate::{
     Authority,
@@ -273,6 +274,7 @@ impl Authority {
                 "maintenance batch must be1..=128".into(),
             ));
         }
+        let _permit = self.enter()?;
         let mut unread = Unresolved::default();
         let (next, deleted) = self.prune_page(kind, after, limit, &mut unread).await?;
         if unread.count > 0 {
@@ -289,6 +291,7 @@ impl Authority {
         if kind.ttl_prefix().is_none() {
             return Ok(0);
         }
+        let _permit = self.enter()?;
         let shared = &self.expiry_cursors[kind.index()];
         let (mut turn, start) = shared.lock().clone();
         let mut unread = Unresolved::default();
@@ -323,6 +326,7 @@ impl Authority {
         Ok(deleted)
     }
 
+    /// The caller admits the work: a request holds a request slot, scheduled maintenance none.
     async fn prune_page(
         &self,
         kind: Kind,
@@ -330,7 +334,6 @@ impl Authority {
         limit: usize,
         unread: &mut Unresolved,
     ) -> Result<(Option<String>, usize)> {
-        let _permit = self.enter()?;
         #[derive(Deserialize)]
         struct ExpiryHeader {
             expires: u64,

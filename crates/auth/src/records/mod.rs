@@ -1,6 +1,8 @@
 mod policy;
+mod reconcile;
 
 pub(crate) use policy::{COUNTER_STRIPES, stripe_pk};
+pub(crate) use reconcile::Recounts;
 
 use crate::{
     AuthSessionLimits, Authority,
@@ -335,7 +337,7 @@ impl Authority {
         }
 
         let preferred = stripe_for_key(kind, &key, active);
-        let mut pruned_expired = false;
+        let mut maintained = false;
 
         let increment = |stripe: usize| CounterStripeUpdate::Increment {
             pk: stripe_pk(kind, stripe),
@@ -371,9 +373,9 @@ impl Authority {
             }
             let total = sum_stripes(&stripes)?;
             if total >= limit {
-                if !pruned_expired && kind.ttl_prefix().is_some() {
-                    pruned_expired = true;
-                    if self.prune_expired_for_kind(kind).await? > 0 {
+                if !maintained && kind.ttl_prefix().is_some() {
+                    maintained = true;
+                    if self.prune_expired_for_kind(kind).await? > 0 || self.recount(kind).await? {
                         continue;
                     }
                 }
