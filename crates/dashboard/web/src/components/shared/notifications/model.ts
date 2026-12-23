@@ -40,12 +40,12 @@ export const MAX_VISIBLE_NOTIFICATIONS = 4;
 
 export const stays = ({ tone }: Pick<Notice, 'tone'>) => tone === 'error' || tone === 'warning';
 
-/** A new message and the time it is seen, longer if it has a link. Errors and warnings stay until dismissed. */
+/** A new message and the time it is seen, longer if there are values to read or a link. Errors and warnings stay until dismissed. */
 export const newItem = (notice: Notice, id: number): NotificationItem => ({
   ...notice,
   id,
   count: 1,
-  clock: { left: notice.link ? 10_000 : 4000 },
+  clock: { left: notice.link || notice.rows?.length ? 10_000 : 4000 },
 });
 
 /** Title, target, audit entry and so on, one below the other, as "Copy all" gives them. */

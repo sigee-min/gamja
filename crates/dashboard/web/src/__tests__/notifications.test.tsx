@@ -90,12 +90,13 @@ describe('the stack', () => {
   beforeEach(() => void vi.useFakeTimers());
 
   it.each([
-    ['a plain success', undefined, 4000],
-    ['a success with a link', { label: 'Open', href: '#/branches' }, 10_000],
-  ])('lets %s go after its time, not while pointed at, focused or unseen', (_, link, time) => {
+    ['a plain success', { rows: [] }, 4000],
+    ['a success with a value', { rows: [['Moved', '3']] as const }, 10_000],
+    ['a success with a link', { link: { label: 'Open', href: '#/branches' } }, 10_000],
+  ])('lets %s go after its time, not while pointed at, focused or unseen', (_, more, time) => {
     mount();
-    for (const tone of ['error', 'warning'] as const) act(() => api.notify({ tone, title: tone, link }));
-    act(() => api.notify({ tone: 'success', title: 'Saved', link }));
+    for (const tone of ['error', 'warning'] as const) act(() => api.notify({ tone, title: tone, ...more }));
+    act(() => api.notify({ tone: 'success', title: 'Saved', ...more }));
     const saved = card('Saved');
     const dismiss = within(saved).getByRole('button');
     const see = (hidden: boolean) => () => {
