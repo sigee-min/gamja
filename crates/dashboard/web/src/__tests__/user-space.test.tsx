@@ -6,7 +6,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { parseSharePosix, ShareActionDialogs } from '@/components/user/files/ShareActionDialogs';
 import * as api from '@/lib/api';
 import { setLocale, t } from '@/lib/i18n';
-import type { FileListResponse, Locale, RegistryManifestDetail, SharesResponse } from '@/lib/types';
+import type { FileListResponse, Locale, RegistryManifestDetail, RegistryQueryResponse, SharesResponse } from '@/lib/types';
 import {
   computeSourceFingerprint,
   hashRange,
@@ -86,6 +86,8 @@ const provide = (ui: React.ReactNode) => (
   </TooltipProvider>
 );
 const wrap = (ui: React.ReactNode) => render(provide(ui));
+const registry = (repo: string | null, locale: Locale = 'en') =>
+  provide(<RegistryView csrfToken="csrf" locale={locale} selectedRepo={repo} onSelectRepo={vi.fn()} />);
 
 describe('Share creation POSIX input', () => {
   beforeEach(() => {
@@ -257,53 +259,60 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
     );
   });
 
+  const ANSWER = { configured: true, endpoint: 'https://reg.example.test', items: [] };
+  const IMAGE = 'reg.example.test/ml/inference';
+  const LOGIN = `echo "$OIDC_TOKEN" | docker login 'reg.example.test' -u oauth2 --password-stdin`;
+  const PUSH = `docker push '${IMAGE}:latest'`;
+  const items = [{ reference: 'v1.0', digest: 'sha256:a', media_type: 'json', manifest_bytes: 1 }];
+
   it('4. RegistryView: create repository & docker CLI snippets', async () => {
     const user = userEvent.setup();
     vi.mocked(api.getRegistry)
-      .mockResolvedValueOnce({
-        configured: true,
-        can_create: true,
-        endpoint: 'https://reg.gamja.local',
-        items: ['ml/inference'],
-      })
-      .mockResolvedValue({
-        configured: true,
-        can_create: true,
-        endpoint: 'https://reg.gamja.local',
-        items: [{ reference: 'v1.0', digest: 'sha256:abc', media_type: 'application/vnd.oci.image.manifest.v1+json', manifest_bytes: 512 }],
-      });
+      .mockResolvedValueOnce({ ...ANSWER, can_create: true, items: ['ml/inference'] })
+      .mockResolvedValue({ ...ANSWER, can_pull: true, items });
     vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
     vi.mocked(api.createUserRepository).mockResolvedValue({ ok: true });
 
-    const { rerender } = wrap(
-      <RegistryView
-        csrfToken="csrf-user"
-        locale="en"
-        selectedRepo={null}
-        onSelectRepo={vi.fn()}
-      />,
-    );
+    const { rerender } = render(registry(null));
 
     expect(await screen.findByText('ml/inference')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'New repository' }));
     const dlg = await screen.findByRole('dialog');
     await user.type(within(dlg).getByPlaceholderText('org/app-service'), 'ml/trainer');
     await user.click(within(dlg).getByRole('button', { name: 'Create' }));
-    await waitFor(() => expect(api.createUserRepository).toHaveBeenCalledWith('ml/trainer', 'csrf-user'));
+    await waitFor(() => expect(api.createUserRepository).toHaveBeenCalledWith('ml/trainer', 'csrf'));
 
-    rerender(
-      <TooltipProvider>
-        <NotificationProvider>
-          <RegistryView
-            csrfToken="csrf-user"
-            locale="en"
-            selectedRepo="ml/inference"
-            onSelectRepo={vi.fn()}
-          />
-        </NotificationProvider>
-      </TooltipProvider>,
-    );
-    expect(await screen.findByText(/docker pull 'reg\.gamja\.local\/ml\/inference:v1\.0'/)).toBeInTheDocument();
+    rerender(registry('ml/inference'));
+    expect(await screen.findByText(`docker pull '${IMAGE}:v1.0'`)).toBeInTheDocument();
+    vi.mocked(api.getRegistry).mockRejectedValue(new api.ApiError(503));
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByText(t('userView.docker_unconfirmed'))).toBeInTheDocument();
+    expect(commands()).toEqual([]);
+  });
+
+  describe.each(['en', 'ko'] as const)('Docker commands (%s)', (locale) => {
+    it.each<[string, Partial<RegistryQueryResponse>, string[]]>([
+      ['userView.docker_no_push', { can_pull: true, can_push: false, items }, [LOGIN, `docker pull '${IMAGE}:v1.0'`]],
+      ['userView.docker_no_pull', { can_pull: false, can_push: true }, [LOGIN, PUSH]],
+      ['userView.docker_no_image', { can_pull: true, can_push: true }, [LOGIN, PUSH]],
+      ['userView.docker_denied', { can_pull: false, can_push: false }, []],
+      ['userView.images_denied', { can_pull: false, can_push: false }, []],
+      ['userView.docker_no_address', { endpoint: null, can_pull: true, can_push: true, items }, []],
+      ['empty.registry_unconfigured', { configured: false }, []],
+    ])('follow the answer for this repository: %s', async (reason, answer, expected) => {
+      const pending = deferred<RegistryQueryResponse>();
+      const other = { ...ANSWER, endpoint: 'https://other.test', can_pull: true, can_push: true, items };
+      vi.mocked(api.getRegistry).mockImplementation(async (params) =>
+        params?.repository === 'ml/inference' ? pending.promise : other,
+      );
+      const { rerender } = render(registry('ml/other', locale));
+      await waitFor(() => expect(commands()).toHaveLength(3));
+      rerender(registry('ml/inference', locale));
+      expect(commands()).toEqual([]);
+      await act(async () => pending.resolve({ ...ANSWER, ...answer }));
+      expect(commands()).toEqual(expected);
+      expect(screen.getByText(t(reason, undefined, locale))).toBeInTheDocument();
+    });
   });
 
   describe('ManifestDetailView', () => {
@@ -311,6 +320,7 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
       flags: Pick<RegistryManifestDetail, 'manifest_truncated' | 'descriptors_truncated'>,
       count: number,
       locale: Locale = 'en',
+      answer: Partial<RegistryQueryResponse> = {},
     ) {
       const mediaType = 'application/vnd.oci.image.manifest.v1+json';
       wrap(
@@ -322,8 +332,8 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
             scope: { isCurrent: () => true, invalidate: vi.fn() },
             status: 'ready',
             data: {
-              configured: true,
-              items: [],
+              ...ANSWER,
+              ...answer,
               manifest: {
                 image: { reference: 'v1.0', digest: 'sha256:manifest', media_type: mediaType, manifest_bytes: 512 },
                 image_bytes: null,
@@ -401,6 +411,16 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
       expect(screen.queryByRole('heading', { name: `Returned layers (${count})` })).not.toBeInTheDocument();
       expect(screen.queryByRole('status')).not.toBeInTheDocument();
       if (count === 0) expect(screen.getByText('No layers listed.')).toBeInTheDocument();
+    });
+
+    it.each<[string, Partial<RegistryQueryResponse>, string[]]>([
+      ['userView.docker_pull_exact', { can_pull: true }, [`docker pull '${IMAGE}@sha256:manifest'`]],
+      ['userView.docker_no_pull', { can_pull: false }, []],
+      ['userView.docker_no_address', { endpoint: null, can_pull: true }, []],
+    ])('offers the exact pull or says why not: %s', (text, answer, expected) => {
+      renderManifest({ manifest_truncated: false }, 0, 'ko', answer);
+      expect(commands()).toEqual(expected);
+      expect(screen.getByText(t(text, undefined, 'ko'))).toBeInTheDocument();
     });
 
     it('localizes both the partial notice and returned layer count in Korean', () => {

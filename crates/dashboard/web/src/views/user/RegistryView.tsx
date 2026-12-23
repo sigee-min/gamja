@@ -75,7 +75,6 @@ export function RegistryView({
       locale={locale}
       selectedRepo={selectedRepo}
       mode={state.mode}
-      repoData={state.repoData}
       imagesResource={state.imagesResource}
       deleteTarget={state.deleteTarget}
       mountOpen={state.mountOpen}
