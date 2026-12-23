@@ -8,17 +8,24 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::common;
+use crate::console_e2e::ConsoleCluster;
 
 use common::{
     DataApiClient, LiveRdbStack, PgTestClient, generate_rds_auth_token, mint_akia_key,
     mint_asia_sts_creds, parse_error_fields, send_rds_data_request,
 };
-use contracts::sqs::{CreateQueueReq, ReceiveMessageReq};
+use contracts::{
+    controller::PeerRole,
+    rdb::{RdbPort, RdbSessionContext, RdbValue},
+    sqs::{CreateQueueReq, GetQueueAttributesReq, ReceiveMessageReq, SqsPort},
+};
+use gamja_agent::AgentNode;
 use gamja_gateway::rdb::pgwire::sql_util::{CopyDirection, classify_copy, split_sql_statements};
 use pki::now_secs;
 use serde_json::json;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
+use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
 
 #[tokio::test]
 async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
@@ -2645,4 +2652,74 @@ async fn copy_wire<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     })
     .await
     .expect("pgwire COPY timeout")
+}
+
+#[tokio::test]
+async fn enrolled_agent_answers_first_catalog_write_and_saturating_sends() {
+    let mut config = None;
+    let cluster = ConsoleCluster::start_with_agent_config("rdb-enrolled", 91, |cfg| {
+        config = Some(cfg.clone());
+    })
+    .unwrap();
+    let (cert, key) =
+        ConsoleCluster::sign_leaf_bytes(&cluster.ca, 202, PeerRole::Agent, "rdb").unwrap();
+    let mtls = AgentPoolConfig::mtls(cluster.ca.cert_pem().as_bytes(), &cert, &key).unwrap();
+    let connect = |addr| AgentPool::direct(AgentEndpoint::direct(addr), mtls.clone()).unwrap();
+    let pool = connect(cluster.agent.rpc_addr());
+    let rdb = Arc::new(pool.rdb_client().unwrap());
+    let sqs = pool.sqs_client().unwrap();
+    let session = RdbSessionContext::default();
+    // The first statement bootstraps the catalog and must answer without a retry.
+    for sql in [
+        "SELECT current_database()",
+        "CREATE TABLE t (id INT8 PRIMARY KEY)",
+        "INSERT INTO t VALUES (7)",
+    ] {
+        rdb.execute_statement(&session, sql, &[]).await.expect(sql);
+    }
+
+    let queue = CreateQueueReq {
+        namespace: "rdb".into(),
+        queue_name: "burst".into(),
+        attributes: Default::default(),
+        tags: Default::default(),
+    };
+    let queue_url = sqs.create_queue(&queue).await.unwrap().queue_url;
+    let send = format!("SELECT aws_sqs.send_message('{queue_url}', 'body')");
+    // Far more senders than node credits admit at once; every one must finish, once.
+    let mut burst = tokio::task::JoinSet::new();
+    for _ in 0..48 {
+        let (rdb, session, send) = (rdb.clone(), session.clone(), send.clone());
+        burst.spawn(async move { rdb.execute_statement(&session, &send, &[]).await });
+    }
+    for result in burst.join_all().await {
+        result.unwrap();
+    }
+    let tx = rdb
+        .begin_tx(&session, Default::default(), false)
+        .await
+        .unwrap()
+        .tx_id;
+    let in_tx = RdbSessionContext {
+        tx_id: Some(tx),
+        ..session.clone()
+    };
+    rdb.execute_statement(&in_tx, &send, &[]).await.unwrap();
+    rdb.commit_tx(&in_tx, tx).await.unwrap();
+    let depth = GetQueueAttributesReq {
+        queue_url,
+        attribute_names: vec!["All".into()],
+    };
+    let attributes = sqs.get_queue_attributes(&depth).await.unwrap().attributes;
+    assert_eq!(attributes["ApproximateNumberOfMessages"], "49");
+
+    cluster.agent.shutdown().unwrap();
+    let agent = AgentNode::start(config.unwrap()).unwrap();
+    let rdb = connect(agent.rpc_addr()).rdb_client().unwrap();
+    let rows = rdb
+        .execute_statement(&session, "SELECT id FROM t", &[])
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0].values, [RdbValue::Int8(7)]);
 }

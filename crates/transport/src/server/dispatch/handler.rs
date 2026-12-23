@@ -1,6 +1,6 @@
 use super::super::{
     ResponseBody, ServerState, agent, catalog, rbac,
-    registry::{ExtensionContext, ExtensionRoute},
+    registry::{CustomRouteFuture, ExtensionContext, ExtensionRoute},
     routes::{self, AgentRoute, DispatchTarget, ReplicationRoute},
     work,
 };
@@ -9,9 +9,14 @@ use super::framing::{
     reject_pre_body, reply_error, response, validate_rpc_envelope,
 };
 use crate::metrics::RpcRoute as MetricsRpcRoute;
+use bytes::Bytes;
 use hyper::Response;
-use model::Error;
-use std::sync::Arc;
+use model::{Error, Result};
+use std::{
+    sync::Arc,
+    task::{Context, Poll, Wake, Waker},
+};
+use tokio::{sync::Notify, time::timeout};
 
 async fn reject(request: RpcRequest, error: Error) -> Response<ResponseBody> {
     reject_pre_body(request.into_body(), reply_error(error)).await
@@ -120,7 +125,7 @@ async fn dispatch_extension_route(
         return reply_error(unknown_path());
     }
     let trace = prepared.trace().cloned();
-    prepared.observe_worker_start();
+    let polls_blocking = path.starts_with("/v1/rdb/");
     let ctx = ExtensionContext {
         path,
         headers,
@@ -128,10 +133,21 @@ async fn dispatch_extension_route(
         fingerprint,
         body: payload,
     };
-    let outcome =
-        tokio::time::timeout(state.config.request_timeout, route.handler().handle(ctx)).await;
-    prepared.observe_worker_done();
-    drop(prepared);
+    let future = route.handler().handle(ctx);
+    let limit = state.config.request_timeout;
+    let outcome = if polls_blocking {
+        // The task owns the permit and runs to the end, whoever stops waiting for it.
+        let task = tokio::spawn(poll_on_blocking_pool(prepared, future));
+        timeout(limit, task).await.map(|done| {
+            done.unwrap_or_else(|_| Err(Error::OutcomeUnknown("RPC task failed".into())))
+        })
+    } else {
+        prepared.observe_worker_start();
+        let outcome = timeout(limit, future).await;
+        prepared.observe_worker_done();
+        drop(prepared);
+        outcome
+    };
 
     let resp = match outcome {
         Ok(Ok(bytes)) => response(200, bytes),
@@ -141,6 +157,38 @@ async fn dispatch_extension_route(
         )),
     };
     work::observed_reply(resp, trace.as_ref())
+}
+
+struct PollWake(Notify);
+
+impl Wake for PollWake {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+/// Drives a future whose polls wait synchronously for storage approval. A pending poll gives
+/// its thread back, so blocking tasks the future awaits can run on the same bounded pool.
+async fn poll_on_blocking_pool(
+    mut prepared: work::PreparedMessage,
+    mut future: CustomRouteFuture,
+) -> Result<Bytes> {
+    let wake = Arc::new(PollWake(Notify::new()));
+    loop {
+        let waker = Waker::from(Arc::clone(&wake));
+        let (poll, returned) = tokio::task::spawn_blocking(move || {
+            let poll = prepared.execute(|| future.as_mut().poll(&mut Context::from_waker(&waker)));
+            (poll, (prepared, future))
+        })
+        .await
+        .map_err(|_| Error::OutcomeUnknown("RPC worker failed".into()))?;
+        if let Poll::Ready(result) = poll {
+            return result;
+        }
+        (prepared, future) = returned;
+        // `notify_one` keeps a wake that arrived while the poll was still running.
+        wake.0.notified().await;
+    }
 }
 
 async fn dispatch_authorized_route(

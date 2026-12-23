@@ -21,6 +21,7 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
+futures-executor.workspace = true
 pool = { path = "../pool" }
 contracts-test-support = { path = "../contracts-test-support", features = ["sqs"] }
 table = { path = "../table" }

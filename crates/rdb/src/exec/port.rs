@@ -142,12 +142,9 @@ impl RdbPort for RdbEngine {
         cluster: &'a str,
         role_name: &'a str,
     ) -> RdbFuture<'a, RdbRoleAuthInfo> {
-        let catalog = Arc::clone(&self.catalog);
-        let cluster = cluster.to_owned();
-        let role_name = role_name.to_owned();
-        Box::pin(transaction::run_write(move || {
-            catalog.ensure_bootstrap(&cluster)?;
-            let role = catalog.get_role(&cluster, &role_name)?.ok_or_else(|| {
+        Box::pin(async move {
+            self.catalog.ensure_bootstrap(cluster)?;
+            let role = self.catalog.get_role(cluster, role_name)?.ok_or_else(|| {
                 RdbError::new(
                     RdbErrorCode::InvalidPassword,
                     format!("role \"{role_name}\" does not exist"),
@@ -160,6 +157,6 @@ impl RdbPort for RdbEngine {
                 has_rds_iam: role.has_rds_iam(),
                 scram_verifier: role.scram_verifier,
             })
-        }))
+        })
     }
 }
