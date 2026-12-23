@@ -1,149 +1,180 @@
 import * as React from 'react';
-import { Copy, KeyRound } from 'lucide-react';
-import { toastFailure, useToast } from '@/components/shared/notifications';
+import { FormField } from '@/components/shared/FormField';
+import { CommandBlock } from '@/components/user/CommandBlock';
+import { Facts } from '@/components/user/Facts';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { ApiError, issueUserStsCredentials } from '@/lib/api';
-import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
+import { toError } from '@/lib/api/client';
 import { utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
-import type { Locale, StsCredentialsResponse } from '@/lib/types';
+import type { Locale, StsCredentialsResponse, UserEndpointsResponse } from '@/lib/types';
+import { BrowserError } from '../browser/BrowserError';
+
+type Scope = 'all' | 's3' | 'dynamodb';
 
 export interface StsCredentialsCardProps {
   csrfToken: string;
   locale: Locale;
+  endpoints?: UserEndpointsResponse;
 }
 
-export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProps) {
-  const { toast } = useToast();
-  const { copy } = useCopyToClipboard();
-  const [stsScope, setStsScope] = React.useState<'all' | 's3' | 'dynamodb'>('all');
-  const [stsDuration, setStsDuration] = React.useState('3600');
-  const [stsSessionName, setStsSessionName] = React.useState('');
-  const [stsBusy, setStsBusy] = React.useState(false);
-  const [stsCreds, setStsCreds] = React.useState<StsCredentialsResponse | null>(null);
+export function StsCredentialsCard({ csrfToken, locale, endpoints }: StsCredentialsCardProps) {
+  const [scope, setScope] = React.useState<Scope>('all');
+  const [duration, setDuration] = React.useState('3600');
+  const [sessionName, setSessionName] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState<Error | null>(null);
+  const [issued, setIssued] = React.useState<{ credentials: StsCredentialsResponse; scope: Scope } | null>(null);
 
-  async function handleIssueSts(e: React.FormEvent) {
+  async function handleIssue(e: React.FormEvent) {
     e.preventDefault();
-    if (stsBusy) return;
-    setStsBusy(true);
+    if (busy) return;
+    setBusy(true);
+    setError(null);
     try {
-      const res = await issueUserStsCredentials(
+      const credentials = await issueUserStsCredentials(
         {
-          scope: stsScope,
-          duration_secs: Math.max(900, Number(stsDuration) || 3600),
-          ...(stsSessionName.trim() ? { role_session_name: stsSessionName.trim() } : {}),
+          scope,
+          duration_secs: Number(duration),
+          ...(sessionName.trim() ? { role_session_name: sessionName.trim() } : {}),
         },
         csrfToken,
       );
-      setStsCreds(res);
-      toast(t('credentials.sts_issued', undefined, locale), 'success');
+      setIssued({ credentials, scope });
     } catch (err) {
-      toastFailure(
-        toast,
-        err instanceof ApiError
-          ? t('credentials.sts_failed_status', { status: err.status }, locale)
-          : t('credentials.sts_failed', undefined, locale),
-        err,
-      );
+      setError(toError(err));
     } finally {
-      setStsBusy(false);
+      setBusy(false);
     }
   }
-
-  const stsExportSnippet = stsCreds
-    ? `export AWS_ACCESS_KEY_ID="${stsCreds.access_key_id}"\nexport AWS_SECRET_ACCESS_KEY="${stsCreds.secret_access_key}"\nexport AWS_SESSION_TOKEN="${stsCreds.session_token}"`
-    : '';
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <KeyRound className="h-4 w-4 text-ink3" />
-          <span>{t('credentials.sts_title', undefined, locale)}</span>
-        </CardTitle>
+        <CardTitle>{t('userView.key_title', undefined, locale)}</CardTitle>
       </CardHeader>
-      <CardContent className="space-y-3">
-        <form onSubmit={handleIssueSts} className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-          <Select
-            value={stsScope}
-            onValueChange={(v) => setStsScope(v as 'all' | 's3' | 'dynamodb')}
-          >
-            <SelectTrigger aria-label={t('credentials.sts_scope_aria', undefined, locale)}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">S3 + DynamoDB</SelectItem>
-              <SelectItem value="s3">{t('credentials.s3_only', undefined, locale)}</SelectItem>
-              <SelectItem value="dynamodb">{t('credentials.dynamodb_table', undefined, locale)}</SelectItem>
-            </SelectContent>
-          </Select>
-
-          <Select value={stsDuration} onValueChange={setStsDuration}>
-            <SelectTrigger aria-label={t('credentials.sts_duration_aria', undefined, locale)}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="900">{t('credentials.dur_15m', undefined, locale)}</SelectItem>
-              <SelectItem value="3600">{t('credentials.dur_1h', undefined, locale)}</SelectItem>
-              <SelectItem value="14400">{t('credentials.dur_4h', undefined, locale)}</SelectItem>
-              <SelectItem value="43200">{t('credentials.dur_12h', undefined, locale)}</SelectItem>
-            </SelectContent>
-          </Select>
-
-          <Button type="submit" variant="primary" loading={stsBusy}>
-            {t('user.issue_sts', undefined, locale)}
+      <CardContent className="space-y-6 text-sm">
+        <form onSubmit={handleIssue} className="space-y-3">
+          <p className="text-ink2">{t('userView.key_intro', undefined, locale)}</p>
+          <div className="grid gap-3 md:grid-cols-3">
+            <FormField label={t('userView.key_scope', undefined, locale)}>
+              {(field) => (
+                <Select value={scope} onValueChange={(v) => setScope(v as Scope)}>
+                  <SelectTrigger {...field}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {(['all', 's3', 'dynamodb'] as const).map((v) => (
+                      <SelectItem key={v} value={v}>
+                        {t(`userView.scope_${v}`, undefined, locale)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+            </FormField>
+            <FormField label={t('userView.key_duration', undefined, locale)}>
+              {(field) => (
+                <Select value={duration} onValueChange={setDuration}>
+                  <SelectTrigger {...field}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="900">{t('credentials.dur_15m', undefined, locale)}</SelectItem>
+                    <SelectItem value="3600">{t('credentials.dur_1h', undefined, locale)}</SelectItem>
+                  </SelectContent>
+                </Select>
+              )}
+            </FormField>
+            <FormField label={t('userView.key_name', undefined, locale)}>
+              {(field) => (
+                <Input
+                  {...field}
+                  value={sessionName}
+                  onChange={(e) => setSessionName(e.target.value)}
+                  minLength={2}
+                  maxLength={64}
+                  pattern="[A-Za-z0-9_+=,.@\-]+"
+                  title={t('userView.key_name_rule', undefined, locale)}
+                  placeholder="ci-runner"
+                />
+              )}
+            </FormField>
+          </div>
+          <Button type="submit" variant="primary" loading={busy}>
+            {t('userView.key_create', undefined, locale)}
           </Button>
         </form>
-
-        <Input
-          value={stsSessionName}
-          onChange={(e) => setStsSessionName(e.target.value)}
-          aria-label={t('credentials.session_name_ph', undefined, locale)}
-          placeholder={t('credentials.session_name_ph', undefined, locale)}
-          className="font-code text-sm"
-        />
-
-        {stsCreds && (
-          <div className="space-y-2 rounded-lg border border-line bg-bg p-3 text-sm">
-            <div className="flex items-center justify-between">
-              <span className="font-medium text-ink">{t('credentials.issued', undefined, locale)}</span>
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={() =>
-                  void copy(stsExportSnippet, {
-                    onSuccess: () => toast(t('credentials.export_copied', undefined, locale), 'success'),
-                  })
-                }
-                icon={Copy}
-              >
-                {t('credentials.copy_env', undefined, locale)}
-              </Button>
-            </div>
-            <div className="space-y-1 font-code text-xs">
-              <div className="truncate">AccessKeyId: {stsCreds.access_key_id}</div>
-              <div className="truncate">SecretAccessKey: {stsCreds.secret_access_key}</div>
-              <div className="truncate">SessionToken: {stsCreds.session_token}</div>
-              <div className="text-ink3">
-                {t('credentials.expires', undefined, locale)}{' '}
-                {typeof stsCreds.expiration === 'number'
-                  ? utcTimestamp(stsCreds.expiration * 1000)
-                  : stsCreds.expiration}
-              </div>
-            </div>
-          </div>
+        {error && (
+          <BrowserError
+            error={error}
+            title={
+              error instanceof ApiError
+                ? t('credentials.sts_failed_status', { status: error.status }, locale)
+                : t('credentials.sts_failed', undefined, locale)
+            }
+          />
         )}
+        {issued && <IssuedKey {...issued} endpoints={endpoints} locale={locale} />}
       </CardContent>
     </Card>
+  );
+}
+
+function IssuedKey({
+  credentials,
+  scope,
+  endpoints,
+  locale,
+}: {
+  credentials: StsCredentialsResponse;
+  scope: Scope;
+  endpoints?: UserEndpointsResponse;
+  locale: Locale;
+}) {
+  // The key is what the person waits for: go to it, also with a screen reader.
+  const heading = React.useRef<HTMLHeadingElement>(null);
+  React.useEffect(() => heading.current?.focus(), [credentials]);
+  const s3 = scope !== 'dynamodb' && endpoints?.s3;
+  const table = scope !== 's3' && (endpoints?.table || endpoints?.dynamodb);
+  const env = [
+    `export AWS_ACCESS_KEY_ID="${credentials.access_key_id}"`,
+    `export AWS_SECRET_ACCESS_KEY="${credentials.secret_access_key}"`,
+    `export AWS_SESSION_TOKEN="${credentials.session_token}"`,
+    'export AWS_REGION="us-east-1"',
+    s3 && `export AWS_ENDPOINT_URL_S3="${s3}"`,
+    table && `export AWS_ENDPOINT_URL_DYNAMODB="${table}"`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const until = utcTimestamp(
+    typeof credentials.expiration === 'number' ? credentials.expiration * 1000 : Date.parse(credentials.expiration),
+  );
+
+  return (
+    <section className="space-y-4 border-t border-line pt-4">
+      <h3 ref={heading} tabIndex={-1} className="text-base font-semibold">{t('userView.key_ready', undefined, locale)}</h3>
+      <Facts
+        items={[
+          [t('userView.key_may', undefined, locale), t(`userView.may_${scope}`, undefined, locale)],
+          [t('userView.key_until', undefined, locale), until],
+        ]}
+      />
+      <CommandBlock
+        label={t('userView.key_env', undefined, locale)}
+        copyLabel={t('userView.copy_env', undefined, locale)}
+        text={env}
+      />
+      <p className="text-ink2">{t('userView.key_expiry', { time: until }, locale)}</p>
+      {!s3 && !table && <p className="text-warn">{t('userView.key_no_endpoint', undefined, locale)}</p>}
+      <CommandBlock
+        label={t('userView.key_try', undefined, locale)}
+        copyLabel={t('userView.copy_try', undefined, locale)}
+        text={scope === 'dynamodb' ? 'aws dynamodb list-tables' : 'aws s3 ls'}
+      />
+    </section>
   );
 }

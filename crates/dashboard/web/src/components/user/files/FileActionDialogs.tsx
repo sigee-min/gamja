@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { FormField } from '@/components/shared/FormField';
 import { validateBrowserFolderName } from '@/components/shared/browserFolderName';
 import { toastFailure, useToast } from '@/components/shared/notifications';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
@@ -92,15 +93,17 @@ export function FileActionDialogs({
     }, (err) => toastFailure(toast, t(err instanceof ApiError && err.status === 409 ? 'files.delete_conflict' : 'files.delete_failed', undefined, locale), err));
   }
 
-  const promptDialog = (open: boolean, close: () => void, titleKey: string, desc: string, onSubmit: React.FormEventHandler, value: string, onChange: (v: string) => void, submitKey: string, submitDisabled: boolean, inputProps: React.ComponentProps<typeof Input>) => (
+  const promptDialog = (open: boolean, close: () => void, titleKey: string, label: string, desc: string, onSubmit: React.FormEventHandler, value: string, onChange: (v: string) => void, submitKey: string, submitDisabled: boolean, inputProps: React.ComponentProps<typeof Input>) => (
     <Dialog open={open} onOpenChange={(next) => { if (!next) close(); }}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t(titleKey, undefined, locale)}</DialogTitle>
-          <DialogDescription>{desc}</DialogDescription>
+          <DialogDescription className="wrap-anywhere">{desc}</DialogDescription>
         </DialogHeader>
         <form onSubmit={onSubmit} className="space-y-3">
-          <Input value={value} onChange={(e) => onChange(e.target.value)} required autoComplete="off" {...inputProps} />
+          <FormField label={label}>
+            {(field) => <Input {...field} value={value} onChange={(e) => onChange(e.target.value)} required autoComplete="off" {...inputProps} />}
+          </FormField>
           <DialogFooter>
             <Button variant="secondary" onClick={close}>{t('op.cancel', undefined, locale)}</Button>
             <Button type="submit" variant="primary" disabled={busy || submitDisabled}>{t(submitKey, undefined, locale)}</Button>
@@ -113,13 +116,13 @@ export function FileActionDialogs({
   return (
     <>
       {promptDialog(
-        Boolean(renameTarget), () => onRenameTargetChange(null), 'user.rename',
+        Boolean(renameTarget), () => onRenameTargetChange(null), 'user.rename', t('userView.new_name', undefined, locale),
         t('files.rename_desc', { name: renameTarget?.name ?? '' }, locale),
         handleRenameEntry, renameValue, setRenameValue, 'user.rename', !renameValue.trim(),
-        { className: 'font-code text-sm' },
+        { className: 'font-code' },
       )}
       {promptDialog(
-        mkdirOpen, () => onMkdirOpenChange(false), 'user.new_folder',
+        mkdirOpen, () => onMkdirOpenChange(false), 'user.new_folder', t('userView.folder_name', undefined, locale),
         t('files.folder_desc', { path: dirPath || '/' }, locale),
         handleCreateFolder, folderName, setFolderName, 'user.create', folder.kind === 'empty',
         { placeholder: 'folder-name' },
@@ -128,7 +131,7 @@ export function FileActionDialogs({
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t('files.delete_item_title', undefined, locale)}</AlertDialogTitle>
-            <AlertDialogDescription>{t('files.delete_item_confirm', { name: deleteEntryTarget?.name ?? '' }, locale)}</AlertDialogDescription>
+            <AlertDialogDescription className="wrap-anywhere">{t('files.delete_item_confirm', { name: deleteEntryTarget?.name ?? '' }, locale)}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t('op.cancel', undefined, locale)}</AlertDialogCancel>

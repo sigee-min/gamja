@@ -1,10 +1,10 @@
 import * as React from 'react';
-import { ChevronRight, FolderOpen, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
-import { Card, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import {
   Table,
@@ -85,51 +85,33 @@ export function ShareListPanel({
           retrying={loadingShares}
         />
       )}
+      <div className="flex flex-wrap items-center gap-2">
+        <Input
+          value={shareFilter}
+          onChange={(e) => {
+            setShareFilter(e.target.value);
+            setSharePage(1);
+          }}
+          placeholder={t('files.filter_aria', undefined, locale)}
+          aria-label={t('files.filter_aria', undefined, locale)}
+          className="mr-auto max-w-72"
+        />
+        <Button onClick={() => void onRefresh()} disabled={loadingShares} icon={RefreshCw}>
+          {t('nav.refresh', undefined, locale)}
+        </Button>
+        {canCreateShare && (
+          <Button variant="primary" onClick={() => setCreateShareOpen(true)} icon={Plus}>
+            {t('user.new_share', undefined, locale)}
+          </Button>
+        )}
+      </div>
       <Card className="overflow-hidden">
-        <CardHeader className="flex-wrap">
-          <CardTitle>{t('user.shares', undefined, locale)}</CardTitle>
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative w-56">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-ink3" />
-              <Input
-                value={shareFilter}
-                onChange={(e) => {
-                  setShareFilter(e.target.value);
-                  setSharePage(1);
-                }}
-                placeholder={t('filter.search', undefined, locale)}
-                aria-label={t('files.filter_aria', undefined, locale)}
-                className="pl-8 text-sm"
-              />
-            </div>
-            {canCreateShare && (
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={() => setCreateShareOpen(true)}
-                icon={Plus}
-              >
-                {t('user.new_share', undefined, locale)}
-              </Button>
-            )}
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => void onRefresh()}
-              disabled={loadingShares}
-              icon={RefreshCw}
-            >
-              {t('nav.refresh', undefined, locale)}
-            </Button>
-          </div>
-        </CardHeader>
-
         <Table>
           <TableHeader>
             <TableRow>
               <TableHead>{t('files.col_share', undefined, locale)}</TableHead>
+              <TableHead>{t('userView.access', undefined, locale)}</TableHead>
               <TableHead>{t('files.col_nfs_endpoint', undefined, locale)}</TableHead>
-              <TableHead>{t('files.mode', undefined, locale)}</TableHead>
               <TableHead>{t('files.col_usage', undefined, locale)}</TableHead>
               <TableHead className="text-right">{t('detail.actions', undefined, locale)}</TableHead>
             </TableRow>
@@ -141,7 +123,7 @@ export function ShareListPanel({
                 subject={t('files.shares_subject', undefined, locale)}
                 loading={loadingShares}
                 error={shares.length === 0 ? sharesError : null}
-                emptyMessage={t('files.empty', undefined, locale)}
+                emptyMessage={t(shares.length ? 'userView.no_match_name' : 'files.empty', undefined, locale)}
                 onRetry={() => void onRefresh()}
               />
             ) : (
@@ -150,28 +132,22 @@ export function ShareListPanel({
                 const sp = findUsage(share.name, share.id);
                 return (
                   <TableRow key={share.id}>
-                    <TableCell>
+                    <TableCell className="max-w-96 font-medium">
                       <button
                         type="button"
                         onClick={() => onSelectShareId(share.id)}
-                        className="inline-flex items-center gap-2 text-sm font-medium text-ink hover:underline"
+                        className="text-accent underline wrap-anywhere"
                       >
-                        <FolderOpen className="h-3.5 w-3.5 text-ink3" />
-                        <span>{share.name}</span>
-                        <ChevronRight className="h-3.5 w-3.5 text-ink3" />
+                        {share.name}
                       </button>
                     </TableCell>
-                    <TableCell className="font-code text-sm text-ink3">
+                    <TableCell>
+                      {t(share.read_only ? 'files.read_only' : 'files.read_write', undefined, locale)}
+                    </TableCell>
+                    <TableCell className="font-code text-ink2 wrap-anywhere">
                       {share.host}:{share.port}
                     </TableCell>
-                    <TableCell>
-                      <span className="text-sm text-ink2">
-                        {share.read_only
-                          ? t('files.read_only', undefined, locale)
-                          : t('files.read_write', undefined, locale)}
-                      </span>
-                    </TableCell>
-                    <TableCell className="text-sm tabular-nums">
+                    <TableCell className="tabular-nums">
                       {formatUsageBytes(sp?.logical_bytes ?? null, sp?.truncated)}
                     </TableCell>
                     <TableCell className="text-right">

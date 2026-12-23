@@ -40,11 +40,12 @@ export default function FunctionsView({
     redrive.reset();
     setName(value);
   }
-  const choose = <EmptyState title={t('functions.choose')} />;
+  const choose = (
+    <EmptyState title={t('functions.choose')} description={t('userView.choose_function_hint')} />
+  );
   return (
     <section className="space-y-4 text-sm text-ink">
-      <div className="flex flex-wrap items-center gap-3">
-        <h2 className="text-xl font-semibold">{t('nav.functions')}</h2>
+      <div className="flex flex-wrap items-center gap-2 *:[[role=alert]]:w-full">
         <ResourceView resource={catalog} subject={t('nav.functions')}>
           {(data) => (
             <>
@@ -104,7 +105,7 @@ export default function FunctionsView({
         </TabsContent>
         <TabsContent forceMount={moving || undefined} hidden={tab !== panels[3]} value={panels[3]}>
           {moved !== undefined && (
-            <span role="status">
+            <p role="status" className="mb-3">
               {t(
                 moving
                   ? moved === 1
@@ -115,9 +116,9 @@ export default function FunctionsView({
                     : 'functions.moved_many',
                 { count: moved },
               )}
-            </span>
+            </p>
           )}
-          {progress?.warning && <p role="alert">{t(progress.warning)}</p>}
+          {progress?.warning && <p role="alert" className="mb-3 rounded-md bg-warn-soft px-3 py-2 font-semibold text-warn">{t(progress.warning)}</p>}
           {name && !fn ? (
             choose
           ) : (

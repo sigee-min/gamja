@@ -1,13 +1,18 @@
-import { ApiError } from '@/lib/api/client';
 import { useState, useSyncExternalStore } from 'react';
-import { ResourceView } from '@/components/shared/state';
+import { FormField } from '@/components/shared/FormField';
+import { Pager } from '@/components/shared/CursorPager';
+import { EmptyState, ResourceView } from '@/components/shared/state';
+import { LocalTimeField } from '@/components/user/LocalTimeField';
+import { TimeCell } from '@/components/user/TimeCell';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useResource } from '@/hooks/useResource';
+import { ApiError } from '@/lib/api/client';
 import { getDenial, listDenials } from '@/lib/api/denials';
 import { denialRoute } from '@/lib/denialRoute';
 import { t } from '@/lib/i18n';
-import { DenialDetail } from './DenialDetail';
+import { DenialDetail, reasonWord } from './DenialDetail';
 
 function subscribe(onChange: () => void) {
   window.addEventListener('hashchange', onChange);
@@ -20,29 +25,30 @@ function selectedId() {
 export default function AccessDenialsView({ csrf }: { csrf: string }) {
   const id = useSyncExternalStore(subscribe, selectedId);
   return (
-    <section className="space-y-4 rounded-lg border border-line bg-card p-4 text-sm text-ink">
+    <div className="space-y-4">
+      {id && (
+        <a className="inline-flex min-h-6 items-center text-accent underline phone:min-h-11" href="#/denials">
+          {t('userView.recent_denials')}
+        </a>
+      )}
+      {id ? <Lookup key={id} id={id} csrf={csrf} /> : <Recent />}
       <form
         key={id}
-        className="flex flex-wrap items-end gap-2"
+        className="flex flex-wrap items-end gap-2 border-t border-line pt-4"
         onSubmit={(event) => {
           event.preventDefault();
           const value = String(new FormData(event.currentTarget).get('id')).trim();
           if (value) window.location.hash = denialRoute(value);
         }}
       >
-        <label className="grow">
-          Request ID
-          <Input name="id" defaultValue={id ?? ''} maxLength={128} required />
-        </label>
-        <Button type="submit">Look up</Button>
-        {id && (
-          <a className="p-2 underline" href="#/denials">
-            Recent denials
-          </a>
-        )}
+        <FormField label={t('userView.lookup_id')} className="w-full max-w-md">
+          {(field) => (
+            <Input {...field} name="id" defaultValue={id ?? ''} maxLength={128} required className="font-code" />
+          )}
+        </FormField>
+        <Button type="submit">{t('userView.look_up')}</Button>
       </form>
-      {id ? <Lookup key={id} id={id} csrf={csrf} /> : <Recent />}
-    </section>
+    </div>
   );
 }
 
@@ -51,19 +57,20 @@ function Lookup({ id, csrf }: { id: string; csrf: string }) {
   if (record.error instanceof ApiError && record.error.status === 404) {
     return (
       <div role="alert">
-        Denial not found.{' '}
-        <Button
-          variant="secondary"
-          loading={record.refreshing}
-          onClick={() => void record.reload()}
-        >
-          Try again
-        </Button>
+        <EmptyState
+          title={t('userView.denial_missing')}
+          description={t('userView.denial_missing_hint')}
+          action={
+            <Button loading={record.refreshing} onClick={() => void record.reload()}>
+              {t('state.try_again')}
+            </Button>
+          }
+        />
       </div>
     );
   }
   return (
-    <ResourceView resource={record} subject="Access denial">
+    <ResourceView resource={record} subject={t('userView.denial')}>
       {(data) => <DenialDetail record={data} csrf={csrf} />}
     </ResourceView>
   );
@@ -84,7 +91,7 @@ function Recent() {
   return (
     <>
       <form
-        className="flex flex-wrap items-end gap-3"
+        className="flex flex-wrap items-end gap-x-3 gap-y-7 pb-5 phone:gap-y-3 phone:pb-0"
         onSubmit={(event) => {
           event.preventDefault();
           const values = new FormData(event.currentTarget);
@@ -102,65 +109,75 @@ function Recent() {
           setQuery(next);
         }}
       >
-        <label className="flex items-center gap-2 py-2">
+        <FormField label={t('common.action')}>
+          {(field) => <Input {...field} name="action" placeholder="s3:GetObject" />}
+        </FormField>
+        <FormField label={t('userView.principal_arn')}>
+          {(field) => <Input {...field} name="principal_arn" />}
+        </FormField>
+        <LocalTimeField label={t('userView.since')} name="since_ms" />
+        <Button type="submit">{t('userView.apply_filters')}</Button>
+        <label className="flex min-h-9 items-center gap-2 phone:min-h-11">
           <input
             type="checkbox"
+            className="size-4"
             checked={query.get('own_only') === 'true'}
             onChange={(event) => change('own_only', String(event.target.checked))}
           />
-          Only my denials
+          {t('userView.own_only')}
         </label>
-        <label>
-          Principal ARN
-          <Input name="principal_arn" />
-        </label>
-        <label>
-          Action
-          <Input name="action" />
-        </label>
-        <label>
-          Since (local time)
-          <Input type="datetime-local" name="since_ms" />
-        </label>
-        <Button type="submit" variant="secondary">
-          Apply filters
-        </Button>
       </form>
       <ResourceView
         resource={page}
         subject={t('nav.denials')}
         isEmpty={(data) => data.items.length === 0 && !data.next_page}
-        empty={{ title: 'No access denials' }}
+        empty={{ title: t('userView.no_denials'), description: t('userView.no_denials_hint') }}
       >
-        {(data) => (
-          <>
-            <ul className="divide-y divide-line">
-              {data.items.map((item) => (
-                <li key={item.request_id}>
-                  <a
-                    href={denialRoute(item.request_id)}
-                    className="grid gap-1 break-all p-3 hover:bg-sunk sm:grid-cols-2"
-                  >
-                    <strong>{item.action}</strong>
-                    <span>{item.resource}</span>
-                    <span>{item.principal_arn}</span>
-                    <time>{new Date(item.at_ms).toLocaleString()}</time>
-                    <span className="font-code text-sm underline">{item.request_id}</span>
-                  </a>
-                </li>
-              ))}
-            </ul>
-            {data.next_page && (
-              <Button onClick={() => change('page', data.next_page!)}>Next page</Button>
-            )}
-          </>
-        )}
+        {(data) =>
+          data.items.length === 0 ? (
+            <EmptyState title={t('userView.denials_next_page')} />
+          ) : (
+            <div className="overflow-hidden rounded-lg border border-line bg-card">
+              <Table aria-label={t('nav.denials')}>
+                <TableHeader>
+                  <TableRow>
+                    {['common.action', 'credentials.col_resource', 'userView.reason', 'userView.who', 'userView.time'].map(
+                      (h) => (
+                        <TableHead key={h}>{t(h)}</TableHead>
+                      ),
+                    )}
+                    <TableHead>{t('userView.request')}</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {data.items.map((item) => (
+                    <TableRow key={item.request_id}>
+                      <TableCell className="font-code font-semibold wrap-break-word">{item.action}</TableCell>
+                      <TableCell className="font-code wrap-anywhere">{item.resource}</TableCell>
+                      <TableCell>{reasonWord(item.deny_reason)}</TableCell>
+                      <TableCell className="font-code wrap-anywhere">{item.principal_arn}</TableCell>
+                      <TimeCell ms={item.at_ms} />
+                      <TableCell>
+                        <a
+                          href={denialRoute(item.request_id)}
+                          className="font-code inline-flex min-h-6 items-center text-accent underline wrap-anywhere phone:min-h-11"
+                        >
+                          {item.request_id}
+                        </a>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          )
+        }
       </ResourceView>
-      {query.has('page') && (
-        <Button variant="secondary" onClick={() => change('page', '')}>
-          First page
-        </Button>
-      )}
+      <Pager
+        page={query.get('page') ?? undefined}
+        next={page.data?.next_page}
+        go={(value) => change('page', value ?? '')}
+      />
     </>
   );
 }

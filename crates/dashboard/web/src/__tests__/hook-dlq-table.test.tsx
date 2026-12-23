@@ -319,7 +319,7 @@ describe('Admin DlqTab and User DlqCard integration over HookDlqTable', () => {
         onReplayAll={vi.fn()}
       />,
     );
-    expect(screen.getByText('데드레터 큐')).toBeInTheDocument();
+    expect(screen.getByText('실패한 전달')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '모두 재전송' })).toBeInTheDocument();
     expect(screen.getByRole('navigation', { name: '웹훅 DLQ 페이지 이동' })).toBeInTheDocument();
   });
@@ -340,7 +340,7 @@ describe('Admin DlqTab and User DlqCard integration over HookDlqTable', () => {
       />,
     );
 
-    expect(screen.getByText('Dead-Letter Queue')).toBeInTheDocument();
+    expect(screen.getByText('Failed deliveries')).toBeInTheDocument();
     const nav = screen.getByRole('navigation', { name: 'User webhook DLQ pagination' });
     await user.click(within(nav).getByRole('button', { name: 'Next page' }));
     expect(screen.getByText('dlq-6')).toBeInTheDocument();

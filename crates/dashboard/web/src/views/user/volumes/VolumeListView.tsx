@@ -1,9 +1,9 @@
 import * as React from 'react';
-import { ChevronRight, Disc, RefreshCw, Search } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import {
   Table,
@@ -17,7 +17,7 @@ import type { Resource } from '@/hooks/useResource';
 import { byteText, number } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, UserVolume } from '@/lib/types';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { MountState } from './MountState';
 
 export interface VolumeListViewProps {
   volumes: Resource<UserVolume[]>;
@@ -62,70 +62,49 @@ export function VolumeListView({
         />
       )}
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <Card>
-          <CardContent className="p-4">
-            <div className="text-xs font-medium text-ink3">{t('volumes.csi_volumes', undefined, locale)}</div>
-            <div className="mt-1 text-xl font-semibold tabular-nums">
-              {hasData ? number(volumeList.length) : '-'}
-            </div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-4">
-            <div className="text-xs font-medium text-ink3">{t('volumes.total_provisioned', undefined, locale)}</div>
-            <div className="mt-1 text-xl font-semibold tabular-nums">
-              {hasData ? byteText(volumeList.reduce((acc, v) => acc + (v.capacity_bytes || 0), 0)) : '-'}
-            </div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-4">
-            <div className="text-xs font-medium text-ink3">{t('volumes.mounted', undefined, locale)}</div>
-            <div className="mt-1 text-xl font-semibold tabular-nums">
-              {hasData ? number(mountedCount) : '-'}
-            </div>
-          </CardContent>
-        </Card>
+      <div className="flex flex-wrap items-center gap-2">
+        <Input
+          value={filter}
+          onChange={(e) => {
+            setFilter(e.target.value);
+            setPage(1);
+          }}
+          placeholder={t('volumes.filter_aria', undefined, locale)}
+          aria-label={t('volumes.filter_aria', undefined, locale)}
+          className="max-w-72"
+        />
+        {hasData && (
+          <p className="text-sm text-ink2 tabular-nums">
+            {t(
+              'userView.volumes_summary',
+              {
+                count: number(volumeList.length),
+                size: byteText(volumeList.reduce((sum, v) => sum + (v.capacity_bytes || 0), 0)),
+                mounted: number(mountedCount),
+              },
+              locale,
+            )}
+          </p>
+        )}
+        <Button
+          className="ml-auto"
+          onClick={() => void volumes.reload()}
+          disabled={volumes.refreshing}
+          icon={RefreshCw}
+        >
+          {t('nav.refresh', undefined, locale)}
+        </Button>
       </div>
 
       <Card className="overflow-hidden">
-        <CardHeader className="flex-wrap">
-          <CardTitle>{subject}</CardTitle>
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative w-56">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-ink3" />
-              <Input
-                value={filter}
-                onChange={(e) => {
-                  setFilter(e.target.value);
-                  setPage(1);
-                }}
-                placeholder={t('filter.search', undefined, locale)}
-                aria-label={t('volumes.filter_aria', undefined, locale)}
-                className="pl-8 text-sm"
-              />
-            </div>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => void volumes.reload()}
-              disabled={volumes.refreshing}
-              icon={RefreshCw}
-            >
-              {t('nav.refresh', undefined, locale)}
-            </Button>
-          </div>
-        </CardHeader>
-
         <Table>
           <TableHeader>
             <TableRow>
               <TableHead>{t('volumes.col_volume_pvc', undefined, locale)}</TableHead>
-              <TableHead>{t('volumes.capacity', undefined, locale)}</TableHead>
-              <TableHead>{t('volumes.tier', undefined, locale)}</TableHead>
               <TableHead>{t('volumes.mount_state', undefined, locale)}</TableHead>
+              <TableHead>{t('volumes.capacity', undefined, locale)}</TableHead>
               <TableHead>{t('volumes.col_node', undefined, locale)}</TableHead>
+              <TableHead>{t('volumes.tier', undefined, locale)}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -135,35 +114,28 @@ export function VolumeListView({
                 subject={subject}
                 loading={hasData ? false : volumes.refreshing}
                 error={hasData ? null : volumes.error}
-                emptyMessage={t('empty.volumes', undefined, locale)}
+                emptyMessage={t(volumeList.length ? 'userView.no_match_name' : 'empty.volumes', undefined, locale)}
                 onRetry={() => void volumes.reload()}
               />
             ) : (
               paged.rows.map((vol) => (
                 <TableRow key={vol.id}>
-                  <TableCell>
+                  <TableCell className="max-w-96">
                     <button
                       type="button"
                       onClick={() => onSelectVolumeId(vol.id)}
-                      className="inline-flex items-center gap-2 font-code text-sm font-medium text-ink hover:underline"
+                      className="font-code font-medium text-accent underline wrap-anywhere"
                     >
-                      <Disc className="h-3.5 w-3.5 text-ink3" />
-                      <span>{vol.pvc_name || vol.id}</span>
-                      <ChevronRight className="h-3.5 w-3.5 text-ink3" />
+                      {vol.pvc_name || vol.id}
                     </button>
-                  </TableCell>
-                  <TableCell className="text-sm tabular-nums">
-                    {byteText(vol.capacity_bytes)}
-                  </TableCell>
-                  <TableCell className="font-code text-sm uppercase text-ink3">
-                    {vol.tier || '-'}
+                    {vol.namespace && <span className="block text-xs text-ink3">{vol.namespace}</span>}
                   </TableCell>
                   <TableCell>
-                    <StatusLabel state={(vol.mount_state ?? '').toLowerCase()} label={vol.mount_state || '-'} />
+                    <MountState state={vol.mount_state} />
                   </TableCell>
-                  <TableCell className="font-code text-sm text-ink3">
-                    {vol.attached_node || '-'}
-                  </TableCell>
+                  <TableCell className="tabular-nums">{byteText(vol.capacity_bytes)}</TableCell>
+                  <TableCell className="font-code text-ink2">{vol.attached_node || '-'}</TableCell>
+                  <TableCell className="text-ink2">{vol.tier || '-'}</TableCell>
                 </TableRow>
               ))
             )}

@@ -1,8 +1,12 @@
+import { useEffect, useRef } from 'react';
+import { StatusLabel } from '@/components/admin/StatusLabel';
+import { Facts } from '@/components/user/Facts';
 import { t } from '@/lib/i18n';
 import { Button } from '@/components/ui/button';
 import { EmptyState, ResourceView } from '@/components/shared/state';
 import { useResource } from '@/hooks/useResource';
 import type { FunctionClient, InvocationKey } from '@/lib/api/functions';
+import { number, utcTimestamp } from '@/lib/format';
 import {
   Select,
   SelectTrigger,
@@ -46,7 +50,19 @@ export function FunctionSelect({
   );
 }
 
-export const rowStyle = 'flex flex-wrap items-center gap-3 border-b border-line px-3 py-3 text-sm';
+const TONES: Record<string, string> = {
+  succeeded: 'ok',
+  retrying: 'pending',
+  failed: 'failed',
+  deadlettered: 'failed',
+};
+
+/** The word for an outcome; states this console does not know keep the name of the server. */
+export const outcomeWord = (status: string) => t(`userView.outcome_${status.toLowerCase()}`, status);
+
+export const Outcome = ({ status }: { status: string }) => (
+  <StatusLabel state={TONES[status.toLowerCase()] ?? 'info'} label={outcomeWord(status)} />
+);
 
 export { Pager } from '@/components/shared/CursorPager';
 
@@ -62,28 +78,50 @@ export function Detail({
   const result = useResource(({ signal }) => api.invocation(lookup, signal), [], {
     key: JSON.stringify(lookup),
   });
+  // The list below can be long: bring the details to the reader, and go back to the row after.
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    const origin = document.activeElement;
+    heading.current?.focus();
+    return () => {
+      if (origin instanceof HTMLElement && origin.isConnected) origin.focus();
+    };
+  }, []);
   return (
     <section
-      className="rounded-lg border border-line bg-sunk p-3"
+      className="space-y-3 rounded-lg border border-accent bg-card p-4"
       aria-label={t('functions.details')}
     >
       <header className="flex items-center justify-between gap-2">
-        <strong>{t('functions.details')}</strong>
+        <h2 ref={heading} tabIndex={-1} className="text-base font-semibold wrap-anywhere">
+          {t('functions.details')}
+        </h2>
         <Button onClick={close}>{t('common.close')}</Button>
       </header>
       <ResourceView resource={result} subject={t('functions.invocation')}>
         {(record) =>
           record ? (
-            <dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2">
-              {Object.entries(record).map(([field, value]) => (
-                <div key={field}>
-                  <dt className="text-ink3">{field.replaceAll('_', ' ')}</dt>
-                  <dd className="break-all font-code">
-                    {typeof value === 'object' ? JSON.stringify(value) : value}
-                  </dd>
-                </div>
-              ))}
-            </dl>
+            <>
+              <Outcome status={record.status} />
+              <Facts
+                items={[
+                  [t('functions.function'), record.function_name],
+                  [t('userView.started'), utcTimestamp(record.started_ms)],
+                  [
+                    t('userView.duration'),
+                    `${t('functions.duration', { ms: number(record.duration_ms) })} · ${t('functions.attempts', { count: record.attempts })}`,
+                  ],
+                  [t('userView.error'), record.error_type ?? '-'],
+                  [
+                    t('userView.invoked_by'),
+                    typeof record.source === 'string' ? record.source : JSON.stringify(record.source),
+                    true,
+                  ],
+                  [t('userView.invocation_id'), record.request_id, true],
+                  [t('userView.payload_digest'), record.payload_digest, true],
+                ]}
+              />
+            </>
           ) : (
             <EmptyState
               title={t('functions.missing')}

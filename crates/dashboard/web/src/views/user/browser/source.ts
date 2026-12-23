@@ -1,4 +1,5 @@
 import { fetchJson, jsonPost, ApiError } from '@/lib/api/client';
+import { t } from '@/lib/i18n';
 import {
   listRdbContainers,
   listRdbCollections,
@@ -22,6 +23,14 @@ export type Source = {
   branchName?: string;
 };
 export type Selection = { source: Source; collection: Collection };
+
+/** The rows of a bucket or a table have no name of their own, so the console says what they are. */
+export function collectionName({ kind, name }: Collection) {
+  if (kind === 'objects') return t('user.objects');
+  if (kind === 'items') return t('credentials.col_items');
+  return name;
+}
+
 const root = '/console/api/user/';
 function path(service: Service, id?: string) {
   if (service === 'S3') return root + 'catalog?browser=s3';

@@ -118,7 +118,7 @@ export function FilesView({
   const share = shares.find((s) => s.id === selectedShareId) ?? {
     id: selectedShareId,
     name: selectedShareId,
-    host: 'localhost',
+    host: '',
     port: 2049,
     read_only: false,
   };
@@ -166,7 +166,10 @@ function ShareDirectoryView({
         onBackToShares={onBackToShares}
         onNavigatePath={setDirPath}
       />
-      <ShareMountCards share={share} davEndpoint={davEndpoint} csrfToken={csrfToken} />
+      {/* Without the address of the share the commands would be wrong. */}
+      {share.host && (
+        <ShareMountCards share={share} davEndpoint={davEndpoint} csrfToken={csrfToken} />
+      )}
     </div>
   );
 }

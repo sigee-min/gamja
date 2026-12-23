@@ -3,7 +3,6 @@ import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import * as React from 'react';
 import {
   ArrowLeft,
-  ChevronRight,
   Download,
   FileText,
   Folder,
@@ -16,7 +15,7 @@ import { CursorPaginationBar, cursorEmptyMessage } from '@/components/shared/Pag
 import type { CursorNavigation } from '@/hooks/useCursorPage';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
-import { Card, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import {
   Table,
@@ -29,6 +28,8 @@ import {
 import { byteText, formatUnixUtc } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { FileEntry, FileListResponse, Locale, ShareInfo } from '@/lib/types';
+
+const crumb = 'min-h-8 rounded-md px-1 text-left wrap-anywhere hover:bg-sunk phone:min-h-11';
 
 export interface ShareDirectoryPanelProps {
   share: ShareInfo;
@@ -95,14 +96,14 @@ export function ShareDirectoryPanel({
         onCancelUpload={onCancelUpload}
         onRefresh={onRefresh}
       >
-        <Button variant="secondary" size="sm" onClick={onBackToShares} icon={ArrowLeft}>
+        <Button variant="ghost" size="sm" className="-ml-3" onClick={onBackToShares} icon={ArrowLeft}>
           {t('user.shares', undefined, locale)}
         </Button>
         <span className="text-ink3">/</span>
         <button
           type="button"
           onClick={() => onNavigatePath('')}
-          className="rounded-md px-2 py-0.5 font-semibold text-ink hover:bg-sunk"
+          className={`${crumb} font-semibold`}
         >
           {share.name}
         </button>
@@ -114,7 +115,7 @@ export function ShareDirectoryPanel({
               <button
                 type="button"
                 onClick={() => onNavigatePath(subPath)}
-                className="rounded-md px-2 py-0.5 font-code text-ink hover:bg-sunk"
+                className={`${crumb} font-code`}
               >
                 {part}
               </button>
@@ -134,27 +135,24 @@ export function ShareDirectoryPanel({
       )}
 
       <Card className="overflow-hidden">
-        <CardHeader className="flex-wrap">
-          <CardTitle>{t('user.files', undefined, locale)}</CardTitle>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              onNavigatePath(pathInput);
-            }}
-            className="flex items-center gap-2"
-          >
-            <Input
-              value={pathInput}
-              onChange={(e) => onPathInputChange(e.target.value)}
-              placeholder={t('files.path_placeholder', undefined, locale)}
-              aria-label={t('files.path_aria', undefined, locale)}
-              className="w-56 font-code text-sm"
-            />
-            <Button type="submit" variant="secondary" size="sm" icon={FolderOpen}>
-              {t('files.open', undefined, locale)}
-            </Button>
-          </form>
-        </CardHeader>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            onNavigatePath(pathInput);
+          }}
+          className="flex items-center gap-2 border-b border-line px-4 py-3"
+        >
+          <Input
+            value={pathInput}
+            onChange={(e) => onPathInputChange(e.target.value)}
+            placeholder={t('files.path_placeholder', undefined, locale)}
+            aria-label={t('files.path_aria', undefined, locale)}
+            className="font-code max-w-96"
+          />
+          <Button type="submit" icon={FolderOpen}>
+            {t('files.open', undefined, locale)}
+          </Button>
+        </form>
 
         <Table>
           <TableHeader>
@@ -185,31 +183,34 @@ export function ShareDirectoryPanel({
                 const fullPath = dirPath ? `${dirPath}/${entry.name}` : entry.name;
                 return (
                   <TableRow key={entry.name}>
-                    <TableCell>
-                      {entry.kind === 'directory' ? (
-                        <button
-                          type="button"
-                          onClick={() => onNavigatePath(fullPath)}
-                          className="inline-flex items-center gap-2 font-code text-sm font-medium text-ink hover:underline"
-                        >
-                          <Folder className="h-3.5 w-3.5 text-ink3" />
-                          <span>{entry.name}/</span>
-                          <ChevronRight className="h-3.5 w-3.5 text-ink3" />
-                        </button>
-                      ) : (
-                        <span className="inline-flex items-center gap-2 font-code text-sm text-ink">
-                          <FileText className="h-3.5 w-3.5 text-ink3" />
-                          <span>{entry.name}</span>
-                        </span>
-                      )}
+                    <TableCell className="max-w-96">
+                      <span className="flex items-center gap-2">
+                        {entry.kind === 'directory' ? (
+                          <>
+                            <Folder aria-hidden className="h-4 w-4 text-ink3" />
+                            <button
+                              type="button"
+                              onClick={() => onNavigatePath(fullPath)}
+                              className="font-code text-accent underline wrap-anywhere"
+                            >
+                              {entry.name}/
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <FileText aria-hidden className="h-4 w-4 text-ink3" />
+                            <span className="font-code wrap-anywhere">{entry.name}</span>
+                          </>
+                        )}
+                      </span>
                     </TableCell>
-                    <TableCell className="text-sm tabular-nums">
+                    <TableCell className="tabular-nums">
                       {entry.kind === 'directory' ? '-' : byteText(entry.size)}
                     </TableCell>
-                    <TableCell className="text-sm tabular-nums text-ink3">
+                    <TableCell className="text-ink2 tabular-nums">
                       {formatUnixUtc(entry.modified_unix_seconds)}
                     </TableCell>
-                    <TableCell className="font-code text-sm tabular-nums text-ink3">
+                    <TableCell className="font-code text-ink2">
                       {(entry.mode & 0o7777).toString(8)} / {entry.uid} / {entry.gid}
                     </TableCell>
                     <TableCell className="text-right">
@@ -223,9 +224,9 @@ export function ShareDirectoryPanel({
                             }).toString()}`}
                             download
                             aria-label={t('files.download_aria', { name: entry.name }, locale)}
-                            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-ink3 transition hover:bg-sunk hover:text-ink"
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-ink2 transition hover:bg-sunk hover:text-ink phone:h-11 phone:w-11"
                           >
-                            <Download className="h-3.5 w-3.5" />
+                            <Download aria-hidden className="h-4 w-4" />
                           </DownloadLink>
                         )}
                         {!fileList?.read_only && (entry.can_move ?? entry.can_delete) && (

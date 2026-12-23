@@ -22,17 +22,10 @@ export function formatCellValue(cell: DataSourceValue): string {
 }
 
 export function CellValue({ value }: { value: DataSourceValue }) {
-  if (value.type === 'null') {
-    return <span className="font-code text-sm italic text-ink3">NULL</span>;
-  }
-  if (value.type === 'bool') {
-    return <span className="font-code text-sm text-ink">{value.value ? 'true' : 'false'}</span>;
-  }
-  if (value.type === 'int') {
-    return <span className="font-code text-sm tabular-nums text-ink">{value.value}</span>;
-  }
-  if (value.type === 'float') {
-    return <span className="font-code text-sm tabular-nums text-ink">{String(value.value)}</span>;
-  }
-  return <span className="font-code text-sm text-ink break-all">{formatCellValue(value)}</span>;
+  const empty = value.type === 'null';
+  return (
+    <span className={`font-code wrap-anywhere ${empty ? 'text-ink3 italic' : ''}`}>
+      {formatCellValue(value)}
+    </span>
+  );
 }

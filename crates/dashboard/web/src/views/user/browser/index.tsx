@@ -1,15 +1,18 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { FormField } from '@/components/shared/FormField';
 import { Input } from '@/components/ui/input';
 import { useResource } from '@/hooks/useResource';
+import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
 import type { RdbTargetInput } from '@/lib/types/rdb';
+import { cn } from '@/lib/utils';
 import { BrowserError } from './BrowserError';
 import { BucketTools } from './BucketTools';
 import { Grid } from './Grid';
 import { StackWorkspace, type Picker } from './StackWorkspace';
-import { collections, containers, services, type Collection, type Container, type Selection, type Source } from './source';
+import { collectionName, collections, containers, services, type Collection, type Container, type Selection, type Source } from './source';
 
 type Props = { locale: Locale; csrf: string; bucket: string | null; table: string | null; stacks: boolean };
 type TreeProps = {
@@ -21,11 +24,14 @@ type TreeProps = {
   select: (s: Selection) => void;
 };
 
-const node = 'flex items-center gap-1 text-left w-full rounded-md px-2 py-2 hover:bg-sunk break-all aria-current:bg-sunk aria-current:font-semibold';
-const label = (c: Collection) => (c.namespace ? `${c.namespace}.${c.name}` : c.name);
+const node =
+  'flex min-h-8 w-full items-center gap-2 rounded-md px-2 py-1 text-left wrap-anywhere hover:bg-sunk aria-[current=true]:bg-accent-soft aria-[current=true]:font-semibold phone:min-h-11';
+const note = 'px-2 py-1 text-ink3';
+const Loading = () => <p role="status" className={note}>{t('state.loading')}</p>;
+const label = (c: Collection) => (c.namespace ? `${c.namespace}.${c.name}` : collectionName(c));
 const Disclosure = ({ open }: { open: boolean }) => {
   const Icon = open ? ChevronDown : ChevronRight;
-  return <Icon aria-hidden className="h-3.5 w-3.5 shrink-0 text-ink3" />;
+  return <Icon aria-hidden className="h-4 w-4 text-ink3" />;
 };
 
 // Keep list calls bounded when search expands many containers.
@@ -66,7 +72,7 @@ function Branch({ source, container, load, select, initial, search, current }: T
       </button>
       {expanded && (
         <div className="ml-3 border-l border-line pl-1">
-          {items.refreshing && <span>Loading…</span>}
+          {items.refreshing && <Loading />}
           {items.error && <BrowserError error={items.error} />}
           {visible?.map((c) => (
             <button
@@ -78,7 +84,7 @@ function Branch({ source, container, load, select, initial, search, current }: T
               {label(c)}
             </button>
           ))}
-          {!items.refreshing && !items.error && !items.data?.length && <span>No collections</span>}
+          {!items.refreshing && !items.error && !items.data?.length && <p className={note}>{t('userView.no_collections')}</p>}
         </div>
       )}
     </div>
@@ -100,27 +106,28 @@ function ServiceTree(props: TreeProps) {
       )}
       {expanded && (
         <>
-          {list.refreshing && <span>Loading…</span>}
+          {list.refreshing && <Loading />}
           {list.error && <BrowserError error={list.error} />}
           {list.data
             ?.filter((c) => !picker || !search || c.name.toLowerCase().includes(search))
             .map((c) =>
               source.service === 'RDB' && c.kind === 'cluster' ? (
-                <p className="pl-4 text-ink3" key={c.id}>{c.name}</p>
+                <p className={note} key={c.id}>{c.name}</p>
               ) : picker ? (
                 <label key={c.id} className={node}><input type="checkbox" {...picker(source.service, c.id)} />{c.name}</label>
               ) : (
                 <Branch load={load} key={c.id} {...props} container={c} />
               ),
             )}
-          {!list.refreshing && !list.error && !list.data?.length && <p className="pl-4 text-ink3">No accessible resources</p>}
+          {!list.refreshing && !list.error && !list.data?.length && <p className={note}>{t('userView.no_resources')}</p>}
         </>
       )}
     </div>
   );
 }
 
-function Sources({ csrf, bucket, table, selection, select, picker }: Omit<Props, 'locale' | 'stacks'> & {
+function Sources({ csrf, bucket, table, selection, select, picker, className }: Omit<Props, 'locale' | 'stacks'> & {
+  className?: string;
   selection?: Selection;
   select: (s?: Selection) => void;
   picker?: Picker;
@@ -130,10 +137,10 @@ function Sources({ csrf, bucket, table, selection, select, picker }: Omit<Props,
   const [rdbOpen, setRdbOpen] = useState(false);
   const [connection, reconnect] = useState(0);
   return (
-    <nav aria-label="Data sources" className="space-y-2 rounded-lg border border-line bg-card p-3">
-      <form className="flex gap-1" onSubmit={(e) => { e.preventDefault(); setSearch(String(new FormData(e.currentTarget).get('search')).trim().toLowerCase()); }}>
-        <Input name="search" aria-label="Resource name" placeholder="Resource name" type="search" onChange={(e) => { if (!e.target.value) setSearch(''); }} />
-        <Button size="sm" type="submit">Search</Button>
+    <nav aria-label={t('userView.sources')} className={cn('rounded-lg border border-line bg-card p-2', className)}>
+      <form className="mb-2 flex gap-2" onSubmit={(e) => { e.preventDefault(); setSearch(String(new FormData(e.currentTarget).get('search')).trim().toLowerCase()); }}>
+        <Input name="search" aria-label={t('userView.resource_name')} placeholder={t('userView.resource_name')} type="search" onChange={(e) => { if (!e.target.value) setSearch(''); }} />
+        <Button type="submit">{t('userView.search')}</Button>
       </form>
       {services.map((service) => {
         if (picker && service === 'KV') return null;
@@ -154,7 +161,7 @@ function Sources({ csrf, bucket, table, selection, select, picker }: Omit<Props,
             {(rdbOpen || search) && (
               <div className="pl-3">
                 <form
-                  className="space-y-1"
+                  className="my-2 space-y-3"
                   onSubmit={(e) => {
                     e.preventDefault();
                     const data = new FormData(e.currentTarget);
@@ -167,10 +174,17 @@ function Sources({ csrf, bucket, table, selection, select, picker }: Omit<Props,
                     select(undefined);
                   }}
                 >
-                  <Input name="resource" aria-label="Resource ARN" placeholder="Resource ARN" defaultValue={target?.resource_arn} required />
-                  <Input name="secret" aria-label="Secret ARN" placeholder="Secret ARN" defaultValue={target?.secret_arn} required />
-                  <Input name="database" aria-label="Database" placeholder="postgres" defaultValue={target?.database} />
-                  <Button type="submit" size="sm">Connect</Button>
+                  <p className="text-ink3">{t('userView.rdb_hint')}</p>
+                  <FormField label={t('userView.resource_arn')}>
+                    {(field) => <Input {...field} name="resource" defaultValue={target?.resource_arn} required />}
+                  </FormField>
+                  <FormField label={t('userView.secret_arn')}>
+                    {(field) => <Input {...field} name="secret" defaultValue={target?.secret_arn} required />}
+                  </FormField>
+                  <FormField label={t('userView.database_optional')}>
+                    {(field) => <Input {...field} name="database" placeholder="postgres" defaultValue={target?.database} />}
+                  </FormField>
+                  <Button type="submit">{t('userView.connect')}</Button>
                 </form>
                 {target && <ServiceTree key={connection} {...props} />}
               </div>
@@ -184,7 +198,13 @@ function Sources({ csrf, bucket, table, selection, select, picker }: Omit<Props,
 
 /** The Data browser page, or the Branches page (`stacks`), which picks from the same sources. */
 export default function DataBrowser({ locale, csrf, bucket, table, stacks }: Props) {
-  const [selection, select] = useState<Selection>();
+  const [selection, setSelection] = useState<Selection>();
+  // Below 1024 px the sources and the rows take turns.
+  const [choosing, setChoosing] = useState(false);
+  const select = useCallback((next?: Selection) => {
+    setSelection(next);
+    setChoosing(false);
+  }, []);
   const grid = selection && <Grid key={JSON.stringify([selection.source.service, selection.collection])} selection={selection} />;
   if (stacks) {
     return (
@@ -198,13 +218,28 @@ export default function DataBrowser({ locale, csrf, bucket, table, stacks }: Pro
   }
   return (
     <section className="grid grid-cols-1 items-start gap-4 text-sm lg:grid-cols-[17rem_minmax(0,1fr)]">
-      <Sources csrf={csrf} bucket={bucket} table={table} selection={selection} select={select} />
+      {selection && !choosing && (
+        <Button className="justify-self-start lg:hidden" onClick={() => setChoosing(true)}>{t('userView.other_data')}</Button>
+      )}
+      <Sources
+        className={selection && !choosing ? 'max-lg:hidden' : undefined}
+        csrf={csrf}
+        bucket={bucket}
+        table={table}
+        selection={selection}
+        select={select}
+      />
       {selection?.source.service === 'S3' ? (
         <BucketTools key={selection.collection.container_id} csrfToken={csrf} locale={locale} selectedBucket={selection.collection.container_id}>
           {grid}
         </BucketTools>
       ) : (
-        grid ?? <div className="rounded-lg border border-line bg-card p-8 text-ink3">Select a collection to browse its rows.</div>
+        grid ?? (
+          <div className="max-w-prose space-y-1 px-1 py-2">
+            <h2 className="text-base font-semibold">{t('userView.start_title')}</h2>
+            <p className="text-ink2">{t('userView.start_body')}</p>
+          </div>
+        )
       )}
     </section>
   );

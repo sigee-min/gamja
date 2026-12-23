@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { RefreshCw } from 'lucide-react';
+import { Facts } from '@/components/user/Facts';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -36,26 +37,7 @@ export function UsageBreakdownSection({
   const summary = usage.data?.summary ?? null;
   const totalBytes = summary?.total_logical_bytes ?? null;
   const pagedSpaces = paginateSlice(spaces, usagePage, usagePageSize);
-  const subject = t('credentials.usage_breakdown', undefined, locale);
-
-  const summaryCards = [
-    {
-      label: t('usage.total_logical', undefined, locale),
-      value: formatUsageBytes(totalBytes, summary?.truncated),
-    },
-    {
-      label: t('usage.buckets_logical', undefined, locale),
-      value: formatUsageBytes(summary?.bucket_logical_bytes ?? null, summary?.truncated),
-    },
-    {
-      label: t('usage.shares_logical', undefined, locale),
-      value: formatUsageBytes(summary?.share_logical_bytes ?? null, summary?.truncated),
-    },
-    {
-      label: t('usage.registry_logical', undefined, locale),
-      value: formatUsageBytes(summary?.registry_logical_bytes ?? null, summary?.truncated),
-    },
-  ];
+  const subject = t('userView.usage', undefined, locale);
 
   return (
     <>
@@ -69,19 +51,6 @@ export function UsageBreakdownSection({
         />
       )}
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-        {summaryCards.map((item) => (
-          <Card key={item.label}>
-            <CardContent className="p-4">
-              <div className="text-xs font-medium text-ink3">{item.label}</div>
-              <div className="mt-1 text-xl font-semibold tabular-nums">
-                {item.value}
-              </div>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
-
       <Card className="overflow-hidden">
         <CardHeader>
           <CardTitle>{subject}</CardTitle>
@@ -89,7 +58,24 @@ export function UsageBreakdownSection({
             {t('nav.refresh', undefined, locale)}
           </Button>
         </CardHeader>
-        <Table>
+        {summary && (
+          <CardContent className="text-sm">
+            <Facts
+              items={(
+                [
+                  ['total', summary.total_logical_bytes],
+                  ['buckets', summary.bucket_logical_bytes],
+                  ['shares', summary.share_logical_bytes],
+                  ['registry', summary.registry_logical_bytes],
+                ] as const
+              ).map(([name, bytes]) => [
+                t(`usage.${name}_logical`, undefined, locale),
+                formatUsageBytes(bytes, summary.truncated),
+              ])}
+            />
+          </CardContent>
+        )}
+        <Table aria-label={subject}>
           <TableHeader>
             <TableRow>
               <TableHead>{t('credentials.col_space', undefined, locale)}</TableHead>
@@ -117,17 +103,17 @@ export function UsageBreakdownSection({
                     : null;
                 return (
                   <TableRow key={`${sp.kind}-${sp.id}`}>
-                    <TableCell className="font-code text-sm font-medium">
+                    <TableCell className="font-semibold wrap-anywhere">
                       {sp.name || sp.id}
                     </TableCell>
-                    <TableCell className="text-sm uppercase text-ink3">{sp.kind}</TableCell>
-                    <TableCell className="text-sm tabular-nums">
+                    <TableCell>{t(`userView.kind_${sp.kind}`, sp.kind, locale)}</TableCell>
+                    <TableCell className="tabular-nums">
                       {formatUsageBytes(sp.logical_bytes, sp.truncated)}
                     </TableCell>
-                    <TableCell className="text-sm tabular-nums">
+                    <TableCell className="tabular-nums">
                       {formatUsageCount(sp.item_count, sp.truncated)}
                     </TableCell>
-                    <TableCell className="text-sm tabular-nums">
+                    <TableCell className="tabular-nums">
                       {sharePct !== null ? `${number(sharePct, 1)}%` : '-'}
                     </TableCell>
                   </TableRow>

@@ -7,8 +7,7 @@ import type {
   UserEndpointsResponse,
   UserUsageResponse,
 } from '@/lib/types';
-import { EffectiveRbacRulesCard } from './credentials/EffectiveRbacRulesCard';
-import { IdentityAndRbacCards } from './credentials/IdentityAndRbacCards';
+import { AccessCard } from './credentials/AccessCard';
 import { ServiceEndpointsCard } from './credentials/ServiceEndpointsCard';
 import { StsCredentialsCard } from './credentials/StsCredentialsCard';
 import { UsageBreakdownSection } from './credentials/UsageBreakdownSection';
@@ -29,20 +28,10 @@ export function CredentialsView({ session, locale }: CredentialsViewProps) {
 
   return (
     <div className="space-y-4">
-      <IdentityAndRbacCards session={session} />
-
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <StsCredentialsCard csrfToken={session.csrf_token} locale={locale} />
-        <ServiceEndpointsCard endpoints={endpoints} locale={locale} />
-      </div>
-
-      <UsageBreakdownSection
-        usage={usage}
-        locale={locale}
-        onRefresh={reloadAll}
-      />
-
-      <EffectiveRbacRulesCard rules={session.viewer_range?.rules ?? []} />
+      <StsCredentialsCard csrfToken={session.csrf_token} locale={locale} endpoints={endpoints.data} />
+      <ServiceEndpointsCard endpoints={endpoints} locale={locale} />
+      <AccessCard session={session} />
+      <UsageBreakdownSection usage={usage} locale={locale} onRefresh={reloadAll} />
     </div>
   );
 }

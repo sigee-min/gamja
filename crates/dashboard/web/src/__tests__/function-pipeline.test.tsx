@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
+import { utcTimestamp } from '@/lib/format';
 import { getLocale, setLocale } from '@/lib/i18n';
 import { functionClient } from '@/lib/api/functions';
 import FunctionsView from '@/views/user/functions';
@@ -141,7 +142,7 @@ it('creates a schedule, retains its events, retries late detail and pages throug
   });
   await tab('Live trace');
   expect(screen.getByText('gamja.schedule.fired')).toBeVisible();
-  await choose(user, 'Event status', 'succeeded');
+  await choose(user, 'Event status', 'Succeeded');
   expect(screen.queryByText('gamja.schedule.fired')).toBeNull();
   await user.type(screen.getByLabelText('Event type'), 'invocation');
   await user.click(screen.getByText('Open req1'));
@@ -156,6 +157,9 @@ it('creates a schedule, retains its events, retries late detail and pages throug
   await choose(user, 'Invocation status', 'Succeeded');
   const since = '2026-01-01T12:00';
   fireEvent.change(screen.getByLabelText('From (local)'), { target: { value: since } });
+  expect(screen.getByLabelText('From (local)')).toHaveAccessibleDescription(
+    utcTimestamp(Date.parse(since)),
+  );
   await user.click(await screen.findByText('Next page'));
   expect(await screen.findByText('Attempts 2')).toBeVisible();
   expect(screen.getByText('18 ms')).toBeVisible();
@@ -170,7 +174,6 @@ it('creates a schedule, retains its events, retries late detail and pages throug
 });
 
 it('manages SQS mappings by UUID and scopes S3 notifications to the selected function', async () => {
-  vi.spyOn(window, 'confirm').mockReturnValue(true);
   let state = '';
   const arn = 'arn:aws:sqs:us-west-2:root:jobs';
   const { tab, user, calls } = await mount((route) => {
@@ -200,10 +203,19 @@ it('manages SQS mappings by UUID and scopes S3 notifications to the selected fun
     EventSourceArn: arn,
     FunctionName: name,
   });
-  for (const action of ['Disable', 'Enable', 'Delete']) {
+  for (const action of ['Disable', 'Enable']) {
     await user.click(await screen.findByText(action));
     expect(calls).toHaveBeenCalledWith('triggers/' + action.toLowerCase(), { uuid: 'id' });
   }
+  const deletions = () => calls.mock.calls.filter(([route]) => route === 'triggers/delete');
+  await user.click(await screen.findByText('Delete'));
+  expect(await screen.findByRole('button', { name: 'Cancel' })).toHaveFocus();
+  expect(deletions()).toHaveLength(0);
+  await user.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(deletions()).toHaveLength(0);
+  await user.click(await screen.findByText('Delete'));
+  await user.click(await screen.findByRole('button', { name: 'Delete trigger' }));
+  expect(deletions()).toEqual([['triggers/delete', { uuid: 'id' }]]);
   await choose(user, 'S3 bucket', 'photos');
   expect(await screen.findByText(/s3:ObjectCreated/)).toBeVisible();
   expect(screen.getByText(/s3:ObjectRemoved/)).toBeVisible();
@@ -376,7 +388,7 @@ it('keeps the selected function, tab and stream when switching languages', async
     expect(screen.getByRole('tab', { name: '호출 기록' })).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByRole('combobox', { name: '함수' })).toHaveTextContent(name);
     expect(stream.close).not.toHaveBeenCalled();
-    await choose(user, '호출 상태', 'Succeeded');
+    await choose(user, '호출 상태', '성공');
     await choose(user, '호출 상태', '모든 상태');
     expect(screen.getByRole('combobox', { name: '호출 상태' })).toHaveTextContent('모든 상태');
   } finally {

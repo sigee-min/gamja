@@ -108,6 +108,7 @@ export const common = {
   'login.err_invalid': ['The password is wrong or this account has no access. Check the password and try again.', '비밀번호가 틀렸거나 접근 권한이 없습니다. 비밀번호를 확인하고 다시 시도하세요.'],
   'login.sign_in_with': ['Sign in with {provider}', '{provider}(으)로 로그인'],
   'state.try_again': ['Try again', '다시 시도'],
+  'state.request_id': ['Request ID: {id}', '요청 ID: {id}'],
   'state.loading': ['Loading', '불러오는 중'],
   'state.empty_title': ['Nothing here yet', '아직 항목이 없습니다'],
   'state.load_failed': ['Could not load {subject}', '{subject}을(를) 불러오지 못했습니다'],

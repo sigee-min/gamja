@@ -2,10 +2,12 @@ import { RefreshCw } from 'lucide-react';
 import { HookDlqTable } from '@/components/shared/HookDlqTable';
 import { Button } from '@/components/ui/button';
 import { t } from '@/lib/i18n';
-import type { HookDlqEntry, Locale } from '@/lib/types';
+import type { HookConfig, HookDlqEntry, Locale } from '@/lib/types';
 
 export interface DlqCardProps {
   dlq: HookDlqEntry[];
+  /** Known webhooks, so that a row can say the name. */
+  hooks?: HookConfig[];
   busyDlqId: string | null;
   replayingAll: boolean;
   refreshing?: boolean;
@@ -17,6 +19,7 @@ export interface DlqCardProps {
 
 export function DlqCard({
   dlq,
+  hooks,
   busyDlqId,
   replayingAll,
   refreshing,
@@ -45,8 +48,19 @@ export function DlqCard({
           </Button>
         ) : undefined
       }
+      renderWebhook={(id) => {
+        const name = hooks?.find((hook) => hook.id === id)?.name;
+        return (
+          name && (
+            <>
+              <div className="font-medium">{name}</div>
+              <div className="font-code text-xs text-ink3">{id}</div>
+            </>
+          )
+        );
+      }}
       labels={{
-        title: t('webhooks.dlq_title', undefined, locale),
+        title: t('userView.failed_deliveries', undefined, locale),
         replayAll: t('webhooks.replay_all', undefined, locale),
         replayingAll: t('webhooks.replaying_all', undefined, locale),
         replay: t('webhooks.replay', undefined, locale),

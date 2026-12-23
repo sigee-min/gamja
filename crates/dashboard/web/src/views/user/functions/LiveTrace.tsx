@@ -1,7 +1,9 @@
+import { utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { EmptyState } from '@/components/shared/state';
 import {
   traceStream,
@@ -9,7 +11,7 @@ import {
   type FunctionClient,
   type InvocationKey,
 } from '@/lib/api/functions';
-import { Detail, rowStyle, FunctionSelect } from './Controls';
+import { Detail, FunctionSelect, Outcome, outcomeWord } from './Controls';
 
 const traceLimit = 250;
 
@@ -76,41 +78,73 @@ export function LiveTrace({ name, api }: { name: string; api: FunctionClient }) 
             { value: '', label: t('functions.all_statuses') },
             ...[...new Set([...events.map((e) => e.data.status), status])]
               .filter(Boolean)
-              .map((value) => ({ value, label: value })),
+              .map((value) => ({ value, label: outcomeWord(value) })),
           ]}
         />
-        <span className="text-sm text-ink3" role="status">
+        <span className="text-ink2" role="status">
           {t(connection)} · {t('functions.recent', { count: traceLimit })}
         </span>
         {connection === 'functions.disconnected' && (
           <Button onClick={() => reconnect((n) => n + 1)}>{t('functions.reconnect')}</Button>
         )}
       </div>
-      {warning && <p role="alert">{t(warning)}</p>}
+      {warning && (
+        <p role="alert" className="rounded-md bg-warn-soft px-3 py-2 font-semibold text-warn">
+          {t(warning)}
+        </p>
+      )}
       {lookup && <Detail api={api} lookup={lookup} close={() => open(undefined)} />}
-      {!rows.length && <EmptyState title={t('functions.waiting')} />}
-      {rows.map(({ id, type, time, data }) => {
-        const { invocation_id: request_id, started_ms, function_name } = data;
-        return (
-          <div key={id} className={rowStyle}>
-            <time className="text-ink3">{time}</time>
-            <strong>{function_name}</strong>
-            <span className="font-code break-all">{type}</span>
-            <span>{data.status}</span>
-            {data.error_type}
-            {request_id && started_ms !== undefined ? (
-              <Button
-                size="sm"
-                onClick={() => open({ function: function_name, request_id, started_ms })}
-              >
-                {t('functions.open', { id: request_id })}
-              </Button>
-            ) : (
-              <span>{data.schedule_id ?? data.esm_uuid ?? request_id}</span>
-            )}
-          </div>
-        );
-      })}
+      {!rows.length ? (
+        <EmptyState
+          title={t(connection === 'functions.disconnected' ? 'userView.not_live' : 'functions.waiting')}
+          description={t(connection === 'functions.disconnected' ? 'userView.not_live_hint' : 'userView.waiting_hint')}
+        />
+      ) : (
+        <div className="overflow-hidden rounded-lg border border-line bg-card">
+          <Table aria-label={t('functions.live_trace')}>
+            <TableHeader>
+              <TableRow>
+                {['functions.event_type', 'common.status', 'functions.function', 'userView.time'].map((h) => (
+                  <TableHead key={h}>{t(h)}</TableHead>
+                ))}
+                <TableHead className="text-right">{t('functions.invocation')}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map(({ id, type, time, data }) => {
+                const { invocation_id: request_id, started_ms, function_name } = data;
+                return (
+                  <TableRow key={id}>
+                    <TableCell className="font-code wrap-anywhere">{type}</TableCell>
+                    <TableCell>
+                      <Outcome status={data.status} />
+                      {data.error_type && <span className="block wrap-break-word">{data.error_type}</span>}
+                    </TableCell>
+                    <TableCell className="wrap-break-word">{function_name}</TableCell>
+                    <TableCell className="tabular-nums">
+                      {Number.isNaN(Date.parse(time)) ? time : utcTimestamp(Date.parse(time))}
+                    </TableCell>
+                    <TableCell className="text-right">
+                      {request_id && started_ms !== undefined ? (
+                        <Button
+                          size="sm"
+                          onClick={() => open({ function: function_name, request_id, started_ms })}
+                        >
+                          {t('functions.open', { id: request_id })}
+                        </Button>
+                      ) : (
+                        <span className="font-code">
+                          {data.schedule_id ?? data.esm_uuid ?? request_id ?? '-'}
+                        </span>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        </div>
+      )}
     </div>
   );
 }

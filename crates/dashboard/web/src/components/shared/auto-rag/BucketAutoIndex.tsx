@@ -27,6 +27,7 @@ import {
   type ReconcileBucketAutoIndexResp,
   type SafeEmbeddingProvider,
 } from '@/lib/api/storage/autoIndex';
+import { utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
 
@@ -384,7 +385,7 @@ export function BucketAutoIndex({
               <span>
                 {t('bucket_auto_index.last_reconciled', undefined, locale)}:{' '}
                 {status.last_reconciled_ms
-                  ? new Date(status.last_reconciled_ms).toISOString()
+                  ? utcTimestamp(status.last_reconciled_ms)
                   : t('bucket_auto_index.never', undefined, locale)}
               </span>
             </div>
