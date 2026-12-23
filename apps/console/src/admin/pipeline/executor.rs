@@ -6,12 +6,14 @@ use crate::{
         AdminOpExecuteRequest, AdminOpPreviewReply, CONFIRMATION_TTL_SECS, ConsoleAdminOp,
         admin_op_sha256_hex, admin_op_to_controller, validate_admin_op,
     },
+    encode_hex,
     shared::now_secs,
     table_admin,
 };
-use contracts::controller::{AdminOpReply, AdminOpRequest};
+use contracts::controller::{AdminOpReply, AdminOpRequest, validate_cluster_id};
 use model::{Error, Result};
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use transport::{AgentPool, ControllerClient};
 
 /// Stage 1 output: validated operation + canonical metadata.
@@ -91,10 +93,11 @@ impl GuardedOpPipeline<'_> {
         session_id: &str,
         validated: ValidatedOp,
     ) -> Result<AdminOpPreviewReply> {
+        let cluster = self.cluster_binding()?;
         let expires_at = now_secs().saturating_add(CONFIRMATION_TTL_SECS);
-        let token = self
-            .signer
-            .sign(session_id, actor, &validated.cmd_hash, expires_at)?;
+        let token =
+            self.signer
+                .sign(session_id, actor, &validated.cmd_hash, &cluster, expires_at)?;
         Ok(AdminOpPreviewReply {
             impact: validated.op.impact(),
             target: validated.target.clone(),
@@ -119,9 +122,32 @@ impl GuardedOpPipeline<'_> {
                 "confirmation target does not match requested administrative operation".into(),
             ));
         }
-        self.signer
-            .verify(session_id, actor, &validated.cmd_hash, confirmation_token)?;
+        let signed_cluster =
+            self.signer
+                .verify(session_id, actor, &validated.cmd_hash, confirmation_token)?;
+        if signed_cluster != self.cluster_binding()? {
+            return Err(Error::Unauthorized);
+        }
         Ok(())
+    }
+
+    /// Where the operation would go now: a digest of the configured controller's current
+    /// cluster name and CA, or `direct` without a controller. A failed or unusable lookup is
+    /// an error, never `direct`.
+    fn cluster_binding(&self) -> Result<String> {
+        let Some(controller) = self.controller else {
+            return Ok("direct".into());
+        };
+        let unavailable = || Error::backend_message("controller cluster identity unavailable");
+        let snapshot = controller.cluster_snapshot().map_err(|_| unavailable())?;
+        if validate_cluster_id(&snapshot.cluster_id).is_err() || snapshot.ca_sha256_pin == [0; 32] {
+            return Err(unavailable());
+        }
+        let mut identity = Sha256::new();
+        identity.update(snapshot.cluster_id.as_bytes());
+        identity.update(b"\0");
+        identity.update(snapshot.ca_sha256_pin);
+        Ok(encode_hex(&identity.finalize()))
     }
 
     fn execute(&self, actor: &str, validated: &ValidatedOp) -> Result<ExecutionOutcome> {
