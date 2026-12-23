@@ -332,11 +332,11 @@ pub(crate) async fn plan_with_record<'a>(
         })
         .collect();
     let changes: Vec<_> = changes.into_values().collect();
-    errors.sort_by(|a, b| {
-        a.addr()
-            .cmp(b.addr())
-            .then_with(|| a.to_string().cmp(&b.to_string()))
-    });
+    // Display only breaks address ties; a lone diagnostic is never rendered.
+    errors.sort_by(|a, b| a.addr().cmp(b.addr()));
+    for tie in errors.chunk_by_mut(|a, b| a.addr() == b.addr()) {
+        tie.sort_by_cached_key(ToString::to_string);
+    }
     errors.dedup();
 
     let plan = Plan {
