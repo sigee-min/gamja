@@ -1,3 +1,5 @@
+import type { JoinTokenSummary } from './cluster';
+
 export type ErasureScheme =
   | { kind: 'rs'; data_shards: number; parity_shards: number }
   | { kind: 'lrc'; data_shards: number; local_parities: number; global_parities: number };
@@ -164,6 +166,12 @@ export interface SealSegmentReport {
     sealed_slabs_total: ExactU64;
     sealed_bytes_total: ExactU64;
   } | null;
+}
+
+/** `payload_json` of a `join_token_issue` reply, the only one that ever holds `token`, which is a secret. */
+export interface IssuedJoinToken {
+  token: string;
+  summary: JoinTokenSummary;
 }
 
 export interface AdminOpExecuteReply {

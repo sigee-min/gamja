@@ -97,6 +97,8 @@ export function DiagnosticsModals({
 
           {overlays.pendingOp && overlays.pendingPreview && (
             <GuardedAdminDialog
+              // What it asks, waits for and shows belongs to one sign-in.
+              key={session.csrf_token}
               kind="server_confirmation"
               open={overlays.guardedOpen}
               onOpenChange={overlays.setGuardedOpen}

@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render as renderUi, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render as renderUi, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import type { AdminPage } from '@/components/layout/consoleNav';
@@ -344,16 +344,16 @@ describe('Confirmation of a guarded action', () => {
 
   /** Cluster A with node b chosen. `sent` has every write that reaches the server. */
   async function openConsole(state?: NodeState, page?: AdminPage) {
-    const server = { sent: [] as unknown[], hold: Promise.resolve(), reply: {} };
+    const server = { sent: [] as unknown[], hold: Promise.resolve(), reply: {} as object | string };
     vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
       if (path.endsWith('/erasure')) return new Response(JSON.stringify(ERASURE));
       if (path.endsWith('/preflight')) return new Response(JSON.stringify(PREFLIGHT));
       const body = JSON.parse(String(init.body));
       server.sent.push(body);
       await server.hold;
-      if (!path.endsWith('/preview')) return new Response(JSON.stringify(server.reply));
-      const target = body.op.target_node_id;
-      const impact = { gc_trigger: { mark_timeout_ms: '5000', dry_run: false }, repl_reconcile: {}, seal_segment: { dry_run: body.op.dry_run } }[String(body.op.action)] ?? { reason: body.op.reason ?? '' };
+      if (!path.endsWith('/preview')) return new Response(typeof server.reply === 'string' ? server.reply : JSON.stringify(server.reply));
+      const target = body.op.target_node_id ?? 'role:agent';
+      const impact = { join_token_issue: { role: 'agent', node_bound: false, ttl_secs: '3600', max_uses: 1 }, gc_trigger: { mark_timeout_ms: '5000', dry_run: false }, repl_reconcile: {}, seal_segment: { dry_run: body.op.dry_run } }[String(body.op.action)] ?? { reason: body.op.reason ?? '' };
       const signed = { confirmation_token: 't', confirmation_digest: 'd', expires_at: 0, ttl_seconds: 60 };
       return new Response(JSON.stringify({ ...body.op, target, impact, expected_confirmation: target, ...signed }));
     });
@@ -517,6 +517,73 @@ describe('Confirmation of a guarded action', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(enabled()).toEqual([]);
     expect(server.sent).toHaveLength(2);
+  });
+
+  describe('that issues a join token', () => {
+    const [ID, SECRET] = ['1f'.repeat(16), '5a'.repeat(16)];
+    const TOKEN = `gjt1.${ID}.${SECRET}.${'c3'.repeat(32)}`;
+    const SUMMARY = { token_id: ID, role: 'agent', created_by: 'admin', created_at_ms: 1, expires_at_ms: 3_600_000, max_uses: 1, used_count: 0, revoked: false };
+    const issued = (token: string, other = {}) => ({ ok: true, audit_seq: 42, detail: SECRET, payload_json: JSON.stringify({ token, summary: { ...SUMMARY, ...other } }) });
+    const page = () => document.documentElement.outerHTML;
+    const dialog = () => screen.queryByRole('alertdialog', { name: 'New join token' });
+    const writeText = vi.fn();
+    const issue = async (reply: object | string) => {
+      writeText.mockReset().mockRejectedValueOnce(new Error('denied'));
+      const view = await openConsole('active', 'topology');
+      vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { clipboard: { writeText } }));
+      onSettled.mockClear();
+      view.server.reply = reply;
+      button('Issue join token').focus();
+      await view.start('Issue join token');
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'role:agent' } });
+      for (const run of Array(2).fill(screen.getByRole('button', { name: 'Issue join token' }))) fireEvent.click(run); // Twice, before any answer.
+      await waitFor(() => expect([view.server.sent.length, onSettled.mock.calls.length]).toEqual([2, 1]));
+      return view;
+    };
+
+    it('keeps it hidden until asked, copies it exactly, and forgets it on closing', async () => {
+      const { show, start } = await issue(issued(TOKEN));
+      await waitFor(() => expect(dialog()).toHaveFocus());
+      await show('A', ['c']);
+      expect(dialog()).toHaveTextContent(/The token is hidden.*GAMJA_JOIN_TOKEN.*Roleagent.*nameAny.*01:00:00 UTC.*Uses1/);
+      expect(page()).not.toContain(SECRET);
+      await start('Copy token');
+      expect(dialog()).toHaveTextContent(/did not allow copying\. Try again/);
+      await start('Copy token');
+      expect(dialog()).not.toHaveTextContent(/did not allow/);
+      expect(writeText.mock.calls).toEqual([[TOKEN], [TOKEN]]);
+      await start('Show token');
+      const value = screen.getByRole('textbox', { name: 'New join token' });
+      expect([value.textContent, value.closest('[aria-live], [role=alert], [role=status]')]).toEqual([TOKEN, null]);
+      expect(screen.getByRole('group').textContent).toBe('Issue join token: donerole:agent · audit #42');
+      await start('Close');
+      expect(page()).not.toContain(SECRET);
+      await waitFor(() => expect(button('Issue join token')).toHaveFocus());
+    });
+
+    it.each(['hashchange', 'pagehide', 'another cluster'])('ends with %s', async (way) => {
+      const { show } = await issue(issued(TOKEN));
+      fireEvent.click(await screen.findByRole('button', { name: 'Show token' }));
+      expect(page()).toContain(SECRET);
+      await (way === 'another cluster' ? show('B') : fireEvent(window, new Event(way)));
+      expect([dialog(), page().includes(SECRET)]).toEqual([null, false]);
+    });
+
+    it.each<[string, string, object | string]>([
+      ['no payload', 'done', { ...issued(TOKEN), payload_json: null }],
+      ['a longer token', 'done', issued(`${TOKEN}0`)],
+      ['a token of another entry', 'done', issued(TOKEN, { token_id: SECRET })],
+      ['another number of uses', 'done', issued(TOKEN, { max_uses: 2 })],
+      ['an unknown field', 'done', issued(TOKEN, { secret: SECRET })],
+      ['no result', 'no answer', { payload_json: TOKEN }],
+      ['broken JSON', 'no answer', `{"ok":true,"payload_json":${SECRET}`],
+    ])('warns once and says what to do after a reply with %s', async (_, end, reply) => {
+      const { start } = await issue(reply);
+      expect(screen.getByRole('group').textContent).toMatch(new RegExp(`^Issue join token: ${end}role:agent${end === 'done' ? ' · audit #42' : ''}\\D*issued.* cannot be shown.* revoke it and issue another`));
+      await start('Show details'); // Only a card that stays has it.
+      await start('Copy all');
+      expect(writeText.mock.lastCall![0] + page()).toMatch(/^Issue join token(?!.*(5a5a5a|New join token))/s);
+    });
   });
 });
 
