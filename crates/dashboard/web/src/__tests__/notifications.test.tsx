@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DOCK_CLASS,
   type DockFootprint,
@@ -76,32 +76,56 @@ describe('NotificationProvider', () => {
     expect(within(region()).queryByRole('alert')).not.toBeInTheDocument();
   });
 
-  it('dismisses when the countdown animation ends while visible, and holds while hidden', () => {
-    const { api } = renderWithApi();
-    act(() => api().toast('Copied'));
-    // jsdom has no AnimationEvent, so React listens for the vendor-prefixed name there.
-    const card = within(region()).getByRole('status');
-    expect(card).toHaveAttribute('data-notify-id');
-    expect(card).toHaveAttribute('data-notify-visible', 'true');
-    const timer = screen.getByTestId('notify-timer');
-    fireEvent.animationEnd(timer);
-    fireEvent(timer, new Event('webkitAnimationEnd', { bubbles: true }));
-    expect(within(region()).queryByRole('status')).not.toBeInTheDocument();
-
+  describe('expiry', () => {
+    const item = { id: 'n-1', tone: 'info', title: 'Copied', count: 1, revision: 0 } as const;
     const onDismiss = vi.fn();
-    render(
-      <NotificationCard
-        item={{ id: 'hidden-1', tone: 'info', title: 'Hidden toast', count: 1, revision: 0 }}
-        visible={false}
-        onDismiss={onDismiss}
-      />,
+    const card = (props: object = {}) => <NotificationCard item={item} onDismiss={onDismiss} {...props} />;
+    const pass = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+    beforeEach(() => void vi.useFakeTimers().clearAllMocks());
+    afterEach(() => vi.useRealTimers());
+
+    it.each(Object.entries({ info: 4000, success: 4000, warning: 7000, error: 10_000 }))(
+      'dismisses a visible %s after %i ms without any animation event; a new revision starts over',
+      (tone, ms) => {
+        const { rerender } = render(card({ item: { ...item, tone } }));
+        pass(ms - 1);
+        rerender(card({ item: { ...item, tone, revision: 1 } }));
+        pass(ms - 1);
+        expect(onDismiss).not.toHaveBeenCalled();
+        pass(1);
+        expect(onDismiss).toHaveBeenCalledExactlyOnceWith('n-1');
+      },
     );
-    const hiddenCard = screen.getByRole('status');
-    expect(hiddenCard).toHaveAttribute('data-notify-visible', 'false');
-    const hiddenTimer = screen.getByTestId('notify-timer');
-    fireEvent.animationEnd(hiddenTimer);
-    fireEvent(hiddenTimer, new Event('webkitAnimationEnd', { bubbles: true }));
-    expect(onDismiss).not.toHaveBeenCalled();
+
+    it('holds while hidden, pointed at or focused, and goes on with its rest after the last hold', () => {
+      const { rerender } = render(card());
+      const status = screen.getByRole('status');
+      const dismiss = screen.getByRole('button', { name: 'Dismiss notification' });
+      const holds: [() => void, () => void][] = [
+        [() => fireEvent.pointerEnter(status), () => fireEvent.pointerLeave(status)],
+        [() => act(() => dismiss.focus()), () => act(() => dismiss.blur())],
+      ];
+      for (const [hold, release] of holds) {
+        pass(1000);
+        hold();
+        pass(60_000);
+        rerender(card({ visible: false }));
+        release();
+        expect(status).toHaveAttribute('data-notify-timer', 'paused');
+        pass(60_000);
+        rerender(card());
+      }
+      pass(1999);
+      expect(onDismiss).not.toHaveBeenCalled();
+      pass(1);
+      expect(onDismiss).toHaveBeenCalledOnce();
+    });
+
+    it('never dismisses a persistent notification', () => {
+      render(card({ item: { ...item, persist: true } }));
+      pass(60_000);
+      expect(onDismiss).not.toHaveBeenCalled();
+    });
   });
 
   it('dedups by key: identical repeats count up, a changed message replaces in place', () => {
@@ -133,7 +157,7 @@ describe('NotificationProvider', () => {
     expect(titles[0]).toContain('Pinned');
     expect(titles.some((title) => title.includes('Item 1'))).toBe(false);
     // A persistent notification has no countdown.
-    expect(screen.getAllByTestId('notify-timer')).toHaveLength(MAX_VISIBLE_NOTIFICATIONS - 1);
+    expect(region().querySelectorAll('[data-notify-timer]')).toHaveLength(MAX_VISIBLE_NOTIFICATIONS - 1);
   });
 
   it('dismisses by key and clears everything with Dismiss all', () => {
@@ -250,7 +274,7 @@ describe('useSyncNotifications', () => {
     const alert = within(region()).getByRole('alert');
     expect(alert).toHaveTextContent('Lost connection to the cluster');
     expect(alert).toHaveTextContent('The service is busy or temporarily unavailable.');
-    expect(screen.queryByTestId('notify-timer')).not.toBeInTheDocument();
+    expect(alert).not.toHaveAttribute('data-notify-timer');
     fireEvent.click(within(alert).getByRole('button', { name: 'Try again' }));
     expect(onRetry).toHaveBeenCalledOnce();
 

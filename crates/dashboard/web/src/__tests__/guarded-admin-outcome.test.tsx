@@ -151,9 +151,9 @@ describe('guarded audited admin operations', () => {
       expect(result).toHaveTextContent(`Audit #${reply.audit_seq}: ${outcome}`);
       expect(result).toHaveTextContent(reply.detail);
       if (reply.ok) {
-        expect(within(result).getByTestId('notify-timer')).toBeInTheDocument();
+        expect(result).toHaveAttribute('data-notify-timer', 'running');
       } else {
-        expect(within(result).queryByTestId('notify-timer')).not.toBeInTheDocument();
+        expect(result).not.toHaveAttribute('data-notify-timer');
       }
       expect(
         within(notifications).queryByRole(role === 'alert' ? 'status' : 'alert'),

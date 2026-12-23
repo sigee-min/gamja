@@ -3,6 +3,7 @@ import { Send } from 'lucide-react';
 import { DOCK_CLASS } from '@/components/shared/notifications';
 import { IconButton } from '@/components/ui/icon-button';
 import { Input } from '@/components/ui/input';
+import { Surface } from '@/components/ui/motion';
 import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
 import { cn } from '@/lib/utils';
@@ -54,6 +55,10 @@ export const InputBar = React.memo(function InputBar({
     draftStore.getSnapshot,
   );
 
+  // The first suggestions come with the panel; only later ones appear on their own.
+  const [still, setStill] = React.useState(true);
+  React.useEffect(() => setStill(false), []);
+
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmed = input.trim();
@@ -78,15 +83,16 @@ export const InputBar = React.memo(function InputBar({
       {suggestedChips.length > 0 && (
         <div className={cn(DOCK_CLASS.panelChips, 'flex flex-col items-start')}>
           {suggestedChips.slice(0, 3).map((chip) => (
-            <button
-              key={chip}
-              type="button"
-              disabled={disabled}
-              onClick={() => handleChipClick(chip)}
-              className="min-h-7 text-left text-accent hover:underline disabled:text-ink3 phone:min-h-11"
-            >
-              {promptLabel(chip, locale)}
-            </button>
+            <Surface key={chip} move="suggestion" still={still} className="flex">
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => handleChipClick(chip)}
+                className="min-h-7 text-left text-accent hover:underline disabled:text-ink3 phone:min-h-11"
+              >
+                {promptLabel(chip, locale)}
+              </button>
+            </Surface>
           ))}
         </div>
       )}

@@ -9,6 +9,7 @@ import {
 import { useMediaQuery } from '@/components/layout/useMediaQuery';
 import { StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
+import { Surface } from '@/components/ui/motion';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import { t } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
@@ -203,7 +204,8 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
       {button}
       {isWide ? (
         open && (
-          <div
+          <Surface
+            move="right"
             data-dock-notifications={dockNotifications}
             onKeyDown={(event) => {
               if (event.key === 'Escape' && !event.defaultPrevented) close();
@@ -211,7 +213,7 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
             className={cn(DOCK_CLASS.panel, 'z-20 flex flex-col border-l border-line bg-card')}
           >
             {panel}
-          </div>
+          </Surface>
         )
       ) : (
         <Sheet open={open} onOpenChange={onOpenChange}>
@@ -222,7 +224,8 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
             onOpenAutoFocus={() => session.scrollEndRef.current?.scrollIntoView()}
             onCloseAutoFocus={(event) => {
               event.preventDefault();
-              buttonRef.current?.focus();
+              // A window that became wide shows the panel beside the page: focus stays in it.
+              (panelRef.current ?? buttonRef.current)?.focus();
             }}
             className={cn(DOCK_CLASS.panel, '[&>button]:hidden')}
           >

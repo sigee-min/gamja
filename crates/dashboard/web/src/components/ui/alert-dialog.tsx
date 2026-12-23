@@ -2,42 +2,40 @@ import * as React from 'react';
 import * as AlertDialogPrimitive from '@radix-ui/react-alert-dialog';
 import { cn } from '@/lib/utils';
 import { Button } from './button';
-import { DIALOG_CLASSES, useFocusReturn } from './dialog';
+import { DIALOG_CLASSES, DialogOpen, SCRIM_CLASSES, useFocusReturn, WhileOpen } from './dialog';
+import { Surface } from './motion';
 
-export const AlertDialog = AlertDialogPrimitive.Root;
-const AlertDialogPortal = AlertDialogPrimitive.Portal;
-
-const AlertDialogOverlay = React.forwardRef<
-  React.ElementRef<typeof AlertDialogPrimitive.Overlay>,
-  React.ComponentPropsWithoutRef<typeof AlertDialogPrimitive.Overlay>
->(({ className, ...props }, ref) => (
-  <AlertDialogPrimitive.Overlay
-    ref={ref}
-    className={cn(
-      'motion-fade fixed inset-0 z-50 bg-scrim',
-      className,
-    )}
-    {...props}
-  />
-));
-AlertDialogOverlay.displayName = AlertDialogPrimitive.Overlay.displayName;
+export function AlertDialog(
+  props: React.ComponentPropsWithoutRef<typeof AlertDialogPrimitive.Root> & { open: boolean },
+) {
+  return (
+    <DialogOpen open={props.open}>
+      <AlertDialogPrimitive.Root {...props} />
+    </DialogOpen>
+  );
+}
 
 export const AlertDialogContent = React.forwardRef<
   React.ElementRef<typeof AlertDialogPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof AlertDialogPrimitive.Content>
->(({ className, onOpenAutoFocus, onCloseAutoFocus, ...props }, ref) => (
-  <AlertDialogPortal>
-    <AlertDialogOverlay />
-    <AlertDialogPrimitive.Content
-      ref={ref}
-      {...useFocusReturn({ onOpenAutoFocus, onCloseAutoFocus })}
-      className={cn(
-        DIALOG_CLASSES,
-        className,
-      )}
-      {...props}
-    />
-  </AlertDialogPortal>
+>(({ className, children, onOpenAutoFocus, onCloseAutoFocus, ...props }, ref) => (
+  <WhileOpen>
+    <AlertDialogPrimitive.Portal>
+      <AlertDialogPrimitive.Overlay asChild>
+        <Surface move="scrim" className={SCRIM_CLASSES} />
+      </AlertDialogPrimitive.Overlay>
+      <AlertDialogPrimitive.Content
+        ref={ref}
+        asChild
+        {...useFocusReturn({ onOpenAutoFocus, onCloseAutoFocus })}
+        {...props}
+      >
+        <Surface move="dialog" className={cn(DIALOG_CLASSES, className)}>
+          {children}
+        </Surface>
+      </AlertDialogPrimitive.Content>
+    </AlertDialogPrimitive.Portal>
+  </WhileOpen>
 ));
 AlertDialogContent.displayName = AlertDialogPrimitive.Content.displayName;
 

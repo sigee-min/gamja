@@ -189,7 +189,7 @@ async function waitSettled() {
   await waitFrames(2);
   const entrance = document
     .getAnimations()
-    .filter((anim) => anim.animationName !== 'notify-countdown' && anim.playState === 'running');
+    .filter((anim) => anim.playState === 'running');
   if (entrance.length > 0) {
     await Promise.allSettled(entrance.map((anim) => anim.finished));
   }
@@ -260,14 +260,13 @@ function HarnessApp() {
           (btn) => btn.textContent?.trim() === 'Dismiss all',
         );
         const cards = Array.from(dock.querySelectorAll('[data-notify-id]')).map((card) => {
-          const timer = card.querySelector('[data-testid="notify-timer"]');
           const titleEl = card.querySelector('[title]');
           return {
             id: card.getAttribute('data-notify-id') ?? '',
             title: titleEl?.getAttribute('title') ?? card.textContent?.trim() ?? '',
             rect: rectOf(card),
             visibleAttr: card.getAttribute('data-notify-visible'),
-            timerPlayState: timer ? getComputedStyle(timer).animationPlayState : null,
+            timerPlayState: card.getAttribute('data-notify-timer'),
             hitOk: hitCheck(card).hitOk,
           };
         });

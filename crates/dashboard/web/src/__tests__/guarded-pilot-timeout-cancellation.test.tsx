@@ -729,7 +729,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     const notifications = screen.getByRole('region', { name: 'Notifications' });
     const notice = within(notifications).getByRole('status');
     expect(notice).toHaveTextContent(/outcome uncertain/i);
-    expect(within(notice).queryByTestId('notify-timer')).not.toBeInTheDocument();
+    expect(notice).not.toHaveAttribute('data-notify-timer');
     expect(screen.queryByText(/^Audit #/)).not.toBeInTheDocument();
 
     // Even after the confirmation token TTL expires, the uncertainty alert remains visible.
