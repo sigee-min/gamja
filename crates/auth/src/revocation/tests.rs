@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     Config, ScimConfig,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
+    records::Kind,
     session::Principal,
     static_key::CreateStaticKeyRequest,
     test_support::MockOidcIdp,
@@ -139,6 +140,7 @@ fn put_quarantine(mem: &MemTable, principal_id: &str, incident_id: &str) -> Resu
 struct FaultTable {
     inner: Arc<MemTable>,
     fail_reads: AtomicBool,
+    fail_gets: AtomicBool,
     fail_table_reads: parking_lot::Mutex<Option<TableId>>,
     fail_delete_transact: AtomicBool,
     fail_write: parking_lot::Mutex<Option<WriteFault>>,
@@ -153,7 +155,7 @@ impl FaultTable {
         let s_tx = Arc::clone(self);
         HookedTable::new(self.inner.clone())
             .on_get(move |port, req| {
-                if s_get.should_fail_read(req.table_id) {
+                if s_get.should_fail_read(req.table_id) || s_get.fail_gets.load(Ordering::Acquire) {
                     return Err(Error::backend_message("injected live read outage"));
                 }
                 port.get_item(req)
@@ -474,6 +476,67 @@ async fn public_live_verify_sigv4_and_authorizer_enforce_live_quarantine_and_fai
             .is_err()
     );
     *raw.fail_table_reads.lock() = None;
+    Ok(())
+}
+
+#[tokio::test]
+async fn traversal_is_bounded_and_reports_incomplete_coverage() -> Result<()> {
+    let idp = MockOidcIdp::start().await;
+    let raw = Arc::new(FaultTable::default());
+    let auth = build_authority(raw.into_client(), &idp).await;
+    seed_revocation_role(&auth);
+    let admin = auth.create_session(Principal::LocalAdmin).await?;
+    let token = idp.sign_jwt("alice", &["devs"]);
+    let identity = auth.verify_external_workload_token(&token).await?.0;
+    let login = Principal::External {
+        identity: Box::new(identity),
+        role_arn: ROLE.into(),
+    };
+    let user = auth.create_session(login).await?;
+    let request = || serde_json::from_value(serde_json::json!({"name": "k", "role_arn": ROLE}));
+    let (cookie, csrf) = (&user.cookie, &user.csrf_token);
+    let own = auth.create_static_key(cookie, csrf, request().unwrap());
+    let own = own.await?.access_key;
+    auth.create_static_key_as_root(request().unwrap()).await?;
+    // One unverifiable entry per class, ahead of the rest.
+    let odd = "AKIA0000000000000000";
+    let key = format!("{}{odd}", crate::static_key::STATIC_KEY_PREFIX);
+    let row = format!("auth/v1/session/{}", "-".repeat(43));
+    for (kind, id) in [(Kind::StaticKey, &key), (Kind::Session, &row)] {
+        let limit = kind.limit(&auth.config.limits);
+        auth.create_counted(kind, id.clone(), &serde_json::json!({}), limit)
+            .await?;
+    }
+    let expired = crate::session::Session {
+        principal: Principal::LocalAdmin,
+        expires: 1,
+        csrf: String::new(),
+    };
+    let gone = format!("auth/v1/session/{}", "0".repeat(43));
+    let limit = auth.config.limits.max_sessions;
+    auth.create_counted(Kind::Session, gone.clone(), &expired, limit)
+        .await?;
+
+    let mine = auth.list_static_keys(&user.cookie).await?;
+    assert_eq!(
+        mine.iter().map(|k| &k.access_key).collect::<Vec<_>>(),
+        [&own]
+    );
+    assert_eq!(auth.list_static_keys(&admin.cookie).await?.len(), 2);
+    let strict = auth.get_static_key(&admin.cookie, odd).await;
+    assert!(matches!(strict, Err(Error::Corruption(_))));
+
+    raw.fail_gets.store(true, Ordering::Release);
+    assert!(auth.prune_expired("session", None, 128).await.is_err());
+    raw.fail_gets.store(false, Ordering::Release);
+    let first = auth.prune_expired("session", None, 1).await?;
+    assert_eq!((first.unresolved, first.deleted), (1, 0));
+    let rest = auth.prune_expired("session", first.next, 128).await?;
+    assert_eq!((rest.unresolved, rest.deleted, rest.next), (0, 1, None));
+    let again = auth.prune_expired("session", None, 128).await?;
+    assert_eq!((again.unresolved, again.deleted), (1, 0), "never complete");
+    assert!(auth.records.load(&gone)?.is_none());
+    assert!(auth.records.load(&row)?.is_some() && auth.records.load(&key)?.is_some());
     Ok(())
 }
 

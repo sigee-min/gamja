@@ -2,7 +2,7 @@
 //! Persistent CRUD and secret derivation for AWS-standard `AKIA...` static IAM access keys.
 
 use super::{
-    CreateStaticKeyRequest, STATIC_KEY_PREFIX, StaticKeyCreated, StaticKeyRecord, StaticKeySummary,
+    CreateStaticKeyRequest, StaticKeyCreated, StaticKeyRecord, StaticKeySummary,
     UpdateStaticKeyRequest, compile_policy_json, generate_access_key, generate_secret_salt,
     normalize_namespace, static_storage_key, validate_description, validate_name,
 };
@@ -264,24 +264,33 @@ impl Authority {
         let mut out = Vec::new();
         let mut cursor = None;
         let mut scanned = 0usize;
+        let mut unread = records::Unresolved::default();
         while scanned < max_items {
             let page_limit = (max_items - scanned).min(128);
-            let (records, next_cursor) = self
-                .list_records::<StaticKeyRecord>(STATIC_KEY_PREFIX, cursor, page_limit)
+            let before = unread.count;
+            let (found, next) = self
+                .read_values::<StaticKeyRecord>(
+                    records::Kind::StaticKey,
+                    cursor,
+                    page_limit,
+                    &mut unread,
+                )
                 .await?;
-            for record in records {
-                if scanned >= max_items {
-                    break;
-                }
-                scanned += 1;
-                if access.is_admin || record.is_owned_by(&caller) {
-                    out.push(record.to_summary());
-                }
-            }
-            if next_cursor.is_none() {
+            scanned += found.len() + (unread.count - before);
+            out.extend(
+                found
+                    .into_iter()
+                    .filter(|record| access.is_admin || record.is_owned_by(&caller))
+                    .map(|record| record.to_summary()),
+            );
+            cursor = next;
+            if cursor.is_none() {
                 break;
             }
-            cursor = next_cursor;
+        }
+        // Coverage is reported to the operator log only.
+        if unread.count > 0 || cursor.is_some() {
+            unread.report(records::Kind::StaticKey, cursor.is_some());
         }
         out.sort_by(|a, b| {
             a.created_at
