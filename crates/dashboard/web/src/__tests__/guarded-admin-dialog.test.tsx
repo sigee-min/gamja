@@ -295,10 +295,16 @@ function openLocalDialog({
   return screen.getByRole('alertdialog');
 }
 
+const RUNS: Record<string, string> = {
+  'node-7': 'Drain node',
+  'worm-lock-42': 'Restore locked snapshot',
+  'user:mallory': 'Release blocked account',
+};
+
 /** Types the target and returns the button that runs the action. */
 function typeTarget(dialog: HTMLElement, value: string) {
   fireEvent.change(within(dialog).getByPlaceholderText(value), { target: { value } });
-  return within(dialog).getByRole('button', { name: 'Execute' });
+  return within(dialog).getByRole('button', { name: RUNS[value] });
 }
 
 function DiagnosticsHarness({
@@ -380,8 +386,10 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
     expect(within(dialog).queryByText(other)).not.toBeInTheDocument();
     expect(within(dialog).getByText(clock).nextSibling).toHaveTextContent(left);
     expect(within(dialog).queryAllByText(/^(Digest|다이제스트)$/)).toHaveLength(server ? 1 : 0);
-    expect(within(dialog).queryAllByText('0123456789abcdef...')).toHaveLength(server ? 1 : 0);
-    expect(within(dialog).getAllByRole('button')[0]).toHaveTextContent(/^(Cancel|취소)$/);
+    expect(within(dialog).queryAllByText(SERVER_PREVIEW.confirmation_digest)).toHaveLength(server ? 1 : 0);
+    const [cancel, run] = within(dialog).getAllByRole('button');
+    expect(cancel).toHaveTextContent(/^(Cancel|취소)$/);
+    expect(run).toHaveAccessibleName(title);
   });
 
   it('expires local_acknowledgement with local timeout messaging and blocks submission', () => {
@@ -431,7 +439,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
     });
 
     expect(within(dialog).getByText('0s')).toBeInTheDocument();
-    expect(within(dialog).getByRole('button', { name: 'Execute' })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Restore locked snapshot' })).toBeDisabled();
     expect(within(dialog).getByRole('alert')).toHaveTextContent(
       'The time to confirm is over. Close this dialog and open it again.',
     );
@@ -519,7 +527,9 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
     const executeBtn = typeTarget(dialog, 'user:mallory');
 
     fireEvent.click(executeBtn);
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Permission denied.');
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'The server refused this action. You may not have permission, or you may no longer be signed in.',
+    );
     expect(within(dialog).getByRole('alert')).not.toHaveTextContent(/token/i);
     expect(onOpenChange).not.toHaveBeenCalled();
 
@@ -598,7 +608,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
     );
     expect(within(dialog).getByText(SERVER_SAYS.en)).toBeInTheDocument();
     expect(within(dialog).getByText('Digest')).toBeInTheDocument();
-    expect(within(dialog).getByText('0123456789abcdef...')).toBeInTheDocument();
+    expect(within(dialog).getByText(SERVER_PREVIEW.confirmation_digest)).toBeInTheDocument();
 
     fireEvent.click(typeTarget(dialog, 'node-7'));
 
@@ -630,8 +640,8 @@ describe('Guarded dialog in motion', () => {
   const confirm = async () => {
     expect(button('Cancel')).toHaveFocus();
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'node-7' } });
-    fireEvent.click(button('Execute'));
-    await waitFor(() => expect(button('Execute')).toBeEnabled());
+    fireEvent.click(button('Drain node'));
+    await waitFor(() => expect(button('Drain node')).toBeEnabled());
   };
   beforeEach(() => {
     // jsdom has no transform matrix and reports no paint.
@@ -676,12 +686,12 @@ describe('Guarded dialog in motion', () => {
     rerender(dialog(false));
     expect(within(picture()).getByDisplayValue('node-7')).toBeInTheDocument();
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
-    fireEvent.click(within(picture()).getByText('Execute'));
+    fireEvent.click(within(picture()).getByText('Drain node', { selector: 'button' }));
     expect(api.executeAdminOp).toHaveBeenCalledOnce();
     rerender(dialog(true));
     expect(picture()).toBeNull();
     expect(screen.getByRole('textbox')).toHaveValue('');
-    expect(button('Execute')).toBeDisabled();
+    expect(button('Drain node')).toBeDisabled();
     vi.stubGlobal('matchMedia', (media: string) => ({ media, matches: media.includes('reduced-motion') }));
     rerender(dialog(false));
     expect(document.querySelector('[inert]')).toBeNull();

@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Name } from '@/components/shared/Name';
 import { EmptyState } from '@/components/shared/state';
 import {
   traceStream,
@@ -115,7 +116,7 @@ export function LiveTrace({ name, api }: { name: string; api: FunctionClient }) 
                 const { invocation_id: request_id, started_ms, function_name } = data;
                 return (
                   <TableRow key={id}>
-                    <TableCell className="font-code wrap-anywhere">{type}</TableCell>
+                    <TableCell><Name>{type}</Name></TableCell>
                     <TableCell>
                       <Outcome status={data.status} />
                       {data.error_type && <span className="block wrap-break-word">{data.error_type}</span>}

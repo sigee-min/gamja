@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { ArrowLeft, Plus, RefreshCw, RotateCcw } from 'lucide-react';
+import { Name } from '@/components/shared/Name';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { EmptyState, ResourceView, StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -184,8 +185,8 @@ export function VolumeDetailView({
                 <TableRow key={snap.snap_id}>
                   <TableCell>
                     {snap.name && <span className="block font-medium wrap-anywhere">{snap.name}</span>}
-                    <span className={`font-code wrap-anywhere ${snap.name ? 'text-xs text-ink3' : ''}`}>
-                      {snap.snap_id}
+                    <span className={snap.name ? 'text-xs text-ink3' : undefined}>
+                      <Name>{snap.snap_id}</Name>
                     </span>
                   </TableCell>
                   <TableCell className="tabular-nums">{byteText(snap.size_bytes)}</TableCell>

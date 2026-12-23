@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { CopyHash } from '@/components/admin/shield/PlainValues';
 import { StatusLabel } from '@/components/admin/StatusLabel';
+import { Name } from '@/components/shared/Name';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { ErrorState, StaleNotice } from '@/components/shared/state';
@@ -222,11 +223,11 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
                         <div className="text-xs text-ink3">{entry.actor_role}</div>
                       )}
                     </TableCell>
-                    <TableCell className="font-code wrap-anywhere md:min-w-32">
-                      {entry.action || t('deliverySecurity.not_recorded')}
+                    <TableCell>
+                      {entry.action ? <Name>{entry.action}</Name> : t('deliverySecurity.not_recorded')}
                     </TableCell>
-                    <TableCell className="font-code wrap-anywhere md:min-w-32">
-                      {entry.target || t('deliverySecurity.not_recorded')}
+                    <TableCell>
+                      {entry.target ? <Name>{entry.target}</Name> : t('deliverySecurity.not_recorded')}
                     </TableCell>
                     <TableCell className="*:wrap-anywhere md:min-w-32">
                       <StatusLabel state={(entry.outcome ?? '').toLowerCase()} />

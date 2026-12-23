@@ -3,6 +3,7 @@ import { t } from '@/lib/i18n';
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Name } from '@/components/shared/Name';
 import { EmptyState, ResourceView } from '@/components/shared/state';
 import { useResource } from '@/hooks/useResource';
 import type { useRedrive } from './useRedrive';
@@ -89,7 +90,7 @@ export function DeadLetters({
                 <TableBody>
                   {dead_letters.map((row) => (
                     <TableRow key={row.message_id}>
-                      <TableCell className="font-medium wrap-break-word">{row.function_name}</TableCell>
+                      <TableCell className="font-medium"><Name>{row.function_name}</Name></TableCell>
                       <TableCell className="wrap-anywhere">
                         {row.failure ? (
                           <>
@@ -104,7 +105,7 @@ export function DeadLetters({
                         )}
                       </TableCell>
                       <TableCell className="tabular-nums">{utcTimestamp(row.enqueued_at_ms)}</TableCell>
-                      <TableCell className="font-code wrap-anywhere">{row.request_id}</TableCell>
+                      <TableCell><Name>{row.request_id}</Name></TableCell>
                     </TableRow>
                   ))}
                 </TableBody>

@@ -106,14 +106,20 @@ export function TableCard({
                       aria-label={t('webhooks.toggle_aria', { name: h.name }, locale)}
                     />
                   </TableCell>
-                  <TableCell className="wrap-anywhere">
+                  <TableCell>
                     {h.filter?.event_types?.length ? (
-                      <span className="font-code">{h.filter.event_types.join(', ')}</span>
+                      <ul className="flex flex-wrap gap-x-3">
+                        {h.filter.event_types.map((event) => (
+                          <li key={event}>
+                            <Name>{event}</Name>
+                          </li>
+                        ))}
+                      </ul>
                     ) : (
                       t('userView.all_events', undefined, locale)
                     )}
                   </TableCell>
-                  <TableCell className="*:wrap-anywhere!">
+                  <TableCell className="*:wrap-anywhere! max-md:basis-full!">
                     <Name>{h.url}</Name>
                     <div className="text-xs text-ink3 capitalize">
                       {h.preset === 'webhook' ? t('webhooks.preset_webhook', undefined, locale) : h.preset}

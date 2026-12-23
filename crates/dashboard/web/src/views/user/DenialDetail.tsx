@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
+import { Name } from '@/components/shared/Name';
 import { EmptyState, ErrorState } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -126,7 +127,7 @@ function Statements({ trace }: { trace: Trace }) {
             const name = (
               <TableCell>
                 <span className="block font-semibold">{label(source)}</span>
-                <span className="font-code block wrap-anywhere">{source.policy_arn}</span>
+                {source.policy_arn && <Name>{source.policy_arn}</Name>}
               </TableCell>
             );
             if (!statements.length)

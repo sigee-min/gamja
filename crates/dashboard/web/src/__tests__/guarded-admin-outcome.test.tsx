@@ -48,6 +48,9 @@ vi.mock('@/views/admin/OverviewView', () => ({
   ),
 }));
 
+const REFUSED =
+  'The server refused this action. You may not have permission, or the confirmation may have expired. Close this dialog and open it again to get a new one.';
+
 describe('guarded audited admin operations', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -89,7 +92,7 @@ describe('guarded audited admin operations', () => {
       ADMIN_SESSION.csrf_token,
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
-    const execute = within(dialog).getByRole('button', { name: 'Execute' });
+    const execute = within(dialog).getByRole('button', { name: 'Cordon node' });
     expect(execute).toBeDisabled();
     const input = within(dialog).getByPlaceholderText(PREVIEW.expected_confirmation);
     fireEvent.change(input, { target: { value: 'wrong-node' } });
@@ -166,7 +169,8 @@ describe('guarded audited admin operations', () => {
   );
 
   it.each([
-    [403, 'Permission denied or confirmation token expired.'],
+    [401, REFUSED],
+    [403, REFUSED],
     [503, 'Operation rejected. Verify the exact target ID.'],
   ])('keeps HTTP %i separate from an audited outcome', async (status, message) => {
     vi.mocked(api.executeAdminOp).mockRejectedValue(new api.ApiError(status));

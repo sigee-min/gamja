@@ -1,6 +1,7 @@
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { ArrowLeft, RefreshCw, Trash2 } from 'lucide-react';
+import { Name } from '@/components/shared/Name';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { EmptyState, ResourceView, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -175,12 +176,12 @@ export function ManifestDetailView({
               ) : (
                 pagedLayers.rows.map((layer) => (
                   <TableRow key={layer.digest}>
-                    <TableCell className="font-code wrap-anywhere">{layer.digest}</TableCell>
+                    <TableCell><Name>{layer.digest}</Name></TableCell>
                     <TableCell className="tabular-nums">
                       {byteText(layer.size)}
                     </TableCell>
-                    <TableCell className="font-code text-ink2 wrap-anywhere">
-                      {layer.media_type}
+                    <TableCell className="text-ink2">
+                      <Name>{layer.media_type}</Name>
                     </TableCell>
                   </TableRow>
                 ))

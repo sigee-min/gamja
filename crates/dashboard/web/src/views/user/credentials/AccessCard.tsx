@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
+import { Name } from '@/components/shared/Name';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Facts } from '@/components/user/Facts';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -70,11 +71,11 @@ export function AccessCard({ session }: { session: Session }) {
             <TableBody>
               {paged.rows.map((rule, idx) => (
                 <TableRow key={`${rule.resource}-${rule.action}-${rule.object}-${idx}`}>
-                  <TableCell className="font-code wrap-anywhere">{rule.resource}</TableCell>
-                  <TableCell className="font-code wrap-anywhere">{rule.action}</TableCell>
-                  <TableCell className="font-code wrap-anywhere">{rule.object}</TableCell>
+                  <TableCell><Name>{rule.resource}</Name></TableCell>
+                  <TableCell><Name>{rule.action}</Name></TableCell>
+                  <TableCell><Name>{rule.object}</Name></TableCell>
                   <TableCell>{t(`userView.effect_${rule.effect.toLowerCase()}`, rule.effect)}</TableCell>
-                  <TableCell className="wrap-anywhere">{rule.source || '-'}</TableCell>
+                  <TableCell>{rule.source ? <Name>{rule.source}</Name> : '-'}</TableCell>
                 </TableRow>
               ))}
             </TableBody>

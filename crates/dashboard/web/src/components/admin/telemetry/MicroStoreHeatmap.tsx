@@ -1,3 +1,4 @@
+import { Name } from '@/components/shared/Name';
 import { t } from '@/lib/i18n';
 import {
   Table,
@@ -144,13 +145,13 @@ export function MicroStoreHeatmap({
               .sort((a, b) => b.cell.pressure_pct - a.cell.pressure_pct)
               .map((slot) => (
                 <TableRow key={slot.slotIndex}>
-                  <TableCell className="font-code break-all">
+                  <TableCell>
                     {slot.kind === 'device' ? (
                       <button type="button" onClick={open(slot)} className="text-left hover:underline">
-                        {slot.cell.id}
+                        <Name>{slot.cell.id}</Name>
                       </button>
                     ) : (
-                      slot.cell.id
+                      <Name>{slot.cell.id}</Name>
                     )}
                   </TableCell>
                   <TableCell className="tabular-nums">
