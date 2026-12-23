@@ -16,6 +16,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
@@ -148,12 +149,13 @@ pub(super) fn fold_owned_items(
     }
 }
 
-/// A queried row with shareable payload buffers and the remaining attributes intact.
+/// A queried row with its body and vector split off and the remaining attributes intact.
 /// An empty `fields` map marks a slot whose metadata was proven by `FastPathTracker::observe`
 /// (`is_owned_row` guarantees every owned row retains `bucket`, `object_key`, and `policy_id`).
-pub(super) struct ExistingItem {
+pub(super) struct ExistingItem<'a> {
     pub(super) fields: Item,
-    pub(super) body: Option<Rc<String>>,
+    /// Owned by a queried row, or the planned text a proven slot was matched against.
+    pub(super) body: Option<Cow<'a, str>>,
     pub(super) emb: Option<Rc<Vec<f32>>>,
 }
 
@@ -169,7 +171,7 @@ fn chunk_meta_fields<'a>(
     sk: &'a str,
     idx: usize,
     chunk: &'a PlannedChunk<'_>,
-    entry: &'a BodyEntry,
+    entry: &'a BodyEntry<'_>,
 ) -> [(&'a str, Field<'a>); 8] {
     use chunk_fields::*;
     [
@@ -184,14 +186,14 @@ fn chunk_meta_fields<'a>(
     ]
 }
 
-impl ExistingItem {
+impl ExistingItem<'_> {
     pub(super) fn new(
         mut fields: Item,
         body_attr: &str,
         vec_attr_dim: Option<&(String, usize)>,
     ) -> Self {
         let body = match fields.remove_entry(body_attr) {
-            Some((_, AttributeValue::S(text))) => Some(Rc::new(text)),
+            Some((_, AttributeValue::S(text))) => Some(Cow::Owned(text)),
             other => {
                 fields.extend(other);
                 None
@@ -215,7 +217,7 @@ fn build_chunk_fields(
     sk: &str,
     idx: usize,
     chunk: &PlannedChunk<'_>,
-    entry: &BodyEntry,
+    entry: &BodyEntry<'_>,
 ) -> Item {
     let mut item = Item::new();
     for (k, v) in chunk_meta_fields(req, attrs, pk, sk, idx, chunk, entry) {
@@ -236,7 +238,7 @@ fn build_chunk_fields(
 }
 
 /// Text is stored unless a dense-only vector takes the body slot.
-fn stores_text(attrs: &ResolvedRagTableAttrs, entry: &BodyEntry) -> bool {
+fn stores_text(attrs: &ResolvedRagTableAttrs, entry: &BodyEntry<'_>) -> bool {
     entry.cached_emb.get().is_none() || attrs.writes_body()
 }
 
@@ -245,8 +247,8 @@ pub(super) fn build_chunk_write_ops(
     attrs: &ResolvedRagTableAttrs,
     pk: &str,
     planned: Vec<PlannedChunk<'_>>,
-    mut entries: Vec<BodyEntry>,
-    mut by_sk: BTreeMap<String, ExistingItem>,
+    mut entries: Vec<BodyEntry<'_>>,
+    mut by_sk: BTreeMap<String, ExistingItem<'_>>,
 ) -> (Vec<BatchWriteOp>, Vec<(String, String)>, u64, u64) {
     let (mut changed, mut custom_fields) = (Vec::new(), Vec::new());
     let mut chunk_item_keys = Vec::with_capacity(planned.len());
@@ -278,7 +280,7 @@ pub(super) fn build_chunk_write_ops(
                 Some(expected) => &old.fields == expected,
             };
             meta_ok
-                && old.body.as_deref() == stores_text(attrs, entry).then_some(&*entry.text)
+                && old.body.as_deref() == stores_text(attrs, entry).then_some(entry.text)
                 && old.emb.as_ref() == entry.cached_emb.get()
         });
         chunk_item_keys.push((pk.to_owned(), sk));
@@ -296,7 +298,7 @@ pub(super) fn build_chunk_write_ops(
         })
     };
     if changed.is_empty() {
-        // Release unchanged bodies and occurrence scratch before assembling stale deletes.
+        // Release body entries and occurrence scratch before assembling stale deletes.
         drop((entries, planned, custom_fields, changed));
         let ops = by_sk.into_keys().map(delete_op).collect();
         return (ops, chunk_item_keys, 0, skipped);
@@ -305,18 +307,14 @@ pub(super) fn build_chunk_write_ops(
     for &idx in &changed {
         remaining[planned[idx].body_id] += 1;
     }
-    let empty = Rc::new(String::new());
-    // Before allocating ops, release unchanged-only payloads and text that no op will store.
+    // Before allocating ops, release unchanged-only hashes and vectors.
     for (entry, &count) in entries.iter_mut().zip(&remaining) {
-        if count == 0 || !stores_text(attrs, entry) {
-            entry.text = Rc::clone(&empty);
-        }
         if count == 0 {
             entry.chunk_hash = Box::default();
             let _ = entry.cached_emb.take();
         }
     }
-    // Drop the remaining old rows before taking ownership of changed payloads.
+    // Drop the remaining old rows before allocating changed payloads.
     let stale_keys: Vec<_> = by_sk.into_keys().collect();
     let mut ops = Vec::with_capacity(changed.len() + stale_keys.len());
     let mut custom_fields = custom_fields.into_iter();
@@ -328,10 +326,10 @@ pub(super) fn build_chunk_write_ops(
             build_chunk_fields(req, attrs, pk, &chunk_item_keys[idx].1, idx, chunk, entry)
         });
         let is_last = remaining[chunk.body_id] == 0;
-        insert_payloads(&mut fields, attrs, entry, &empty, is_last);
+        insert_payloads(&mut fields, attrs, entry, is_last);
         ops.push(BatchWriteOp::Put(fields));
     }
-    drop((entries, planned, remaining, empty));
+    drop((entries, planned, remaining));
     ops.extend(stale_keys.into_iter().map(delete_op));
     (ops, chunk_item_keys, indexed_chunks, skipped)
 }
@@ -339,17 +337,12 @@ pub(super) fn build_chunk_write_ops(
 fn insert_payloads(
     fields: &mut Item,
     attrs: &ResolvedRagTableAttrs,
-    entry: &mut BodyEntry,
-    empty: &Rc<String>,
+    entry: &mut BodyEntry<'_>,
     is_last: bool,
 ) {
     if stores_text(attrs, entry) {
-        let text = if is_last {
-            Rc::unwrap_or_clone(std::mem::replace(&mut entry.text, Rc::clone(empty)))
-        } else {
-            entry.text.as_ref().clone()
-        };
-        fields.insert(attrs.body_attr.clone(), AttributeValue::S(text));
+        let text = AttributeValue::S(entry.text.to_owned());
+        fields.insert(attrs.body_attr.clone(), text);
     }
     let emb = if is_last {
         entry.chunk_hash = Box::default();
