@@ -10,14 +10,14 @@ use super::AutopilotError;
 use crate::{
     audit::AuditLog,
     playbooks::ClusterBackend,
-    policy::{ActionTier, HumanApprovalCard, PolicyGate, ToolDefinition},
+    policy::{ActionTier, PolicyGate, ToolDefinition},
     provider::{
         ChatCompletionResponse, ChatMessage, LlmClient, ModelTier, ProviderError, ToolCall,
     },
     scrubber::{ScrubReport, scrub_outbound},
 };
 use std::sync::Arc;
-use strategies::{RunnerHost, UnlockedRunnerHost};
+use strategies::UnlockedRunnerHost;
 
 pub(super) struct LlmLoopPlan {
     pub(super) client: Arc<LlmClient>,
@@ -51,7 +51,6 @@ pub(super) struct LoopRunContext<'a> {
     pub(super) readonly_only: bool,
     pub(super) maintenance_active: bool,
     pub(super) now_ms: u64,
-    pub(super) blocked_cards: Vec<HumanApprovalCard>,
     pub(super) rejected_forbidden_tools: Vec<String>,
     pub(super) total_scrub: ScrubReport,
 }
@@ -100,7 +99,6 @@ async fn run_loop(
         readonly_only,
         maintenance_active,
         now_ms,
-        blocked_cards: Vec::new(),
         rejected_forbidden_tools: Vec::new(),
         total_scrub: ScrubReport::default(),
     };
@@ -194,7 +192,7 @@ async fn run_loop(
     })
 }
 
-fn record_deep_escalation<H: RunnerHost>(host: &mut H, now_ms: u64, actor: &str) {
+fn record_deep_escalation(host: &mut UnlockedRunnerHost, now_ms: u64, actor: &str) {
     host.append_audit(
         now_ms,
         actor,
@@ -204,8 +202,8 @@ fn record_deep_escalation<H: RunnerHost>(host: &mut H, now_ms: u64, actor: &str)
     );
 }
 
-async fn dispatch_tool_call_on<H: RunnerHost + Send>(
-    host: &mut H,
+async fn dispatch_tool_call_on(
+    host: &mut UnlockedRunnerHost,
     tc: ToolCall,
     actor: &str,
     ctx: &mut LoopRunContext<'_>,

@@ -1,4 +1,4 @@
-//! Policy-decision dispatch, runner hosts and audit recording for the LLM runner.
+//! Policy-decision dispatch, staged effects and audit recording for the LLM runner.
 
 use super::LoopRunContext;
 use crate::{
@@ -30,51 +30,6 @@ pub(in crate::engine) struct ApprovalCardDraft {
     pub(in crate::engine) now_ms: u64,
 }
 
-/// Host abstraction allowing decision dispatch to execute either directly against `&mut AutopilotEngine`
-/// or lock-free against [`UnlockedRunnerHost`] with Phase-3 commit.
-pub(super) trait RunnerHost {
-    fn backend(&self) -> &dyn ClusterBackend;
-
-    fn append_audit(
-        &mut self,
-        timestamp_ms: u64,
-        actor: &str,
-        tier: ActionTier,
-        action: String,
-        status: &'static str,
-    );
-
-    fn queue_approval_card(
-        &mut self,
-        draft: ApprovalCardDraft,
-    ) -> (String, Option<HumanApprovalCard>);
-}
-
-impl RunnerHost for AutopilotEngine {
-    fn backend(&self) -> &dyn ClusterBackend {
-        self.backend.as_ref()
-    }
-
-    fn append_audit(
-        &mut self,
-        timestamp_ms: u64,
-        actor: &str,
-        tier: ActionTier,
-        action: String,
-        status: &'static str,
-    ) {
-        self.audit.append(timestamp_ms, actor, tier, action, status);
-    }
-
-    fn queue_approval_card(
-        &mut self,
-        draft: ApprovalCardDraft,
-    ) -> (String, Option<HumanApprovalCard>) {
-        let card = self.push_approval_card_draft(draft);
-        (card.card_id.clone(), Some(card))
-    }
-}
-
 /// Lock-free Phase 2 host that executes backend I/O directly and buffers engine mutations for Phase 3.
 pub(super) struct UnlockedRunnerHost {
     backend: Arc<dyn ClusterBackend>,
@@ -90,14 +45,8 @@ impl UnlockedRunnerHost {
             pending_cards: Vec::new(),
         }
     }
-}
 
-impl RunnerHost for UnlockedRunnerHost {
-    fn backend(&self) -> &dyn ClusterBackend {
-        self.backend.as_ref()
-    }
-
-    fn append_audit(
+    pub(super) fn append_audit(
         &mut self,
         timestamp_ms: u64,
         actor: &str,
@@ -114,19 +63,16 @@ impl RunnerHost for UnlockedRunnerHost {
         });
     }
 
-    fn queue_approval_card(
-        &mut self,
-        draft: ApprovalCardDraft,
-    ) -> (String, Option<HumanApprovalCard>) {
-        let idx = self.pending_cards.len() + 1;
+    /// Returns the provisional ID; the Phase-3 commit assigns the real card.
+    fn queue_approval_card(&mut self, draft: ApprovalCardDraft) -> String {
         self.pending_cards.push(draft);
-        (format!("pending-card-{idx}"), None)
+        format!("pending-card-{}", self.pending_cards.len())
     }
 }
 
 /// Execute one [`PolicyDecision`], record its BLAKE3 audit entry, and return the tool payload.
-pub(super) async fn dispatch_policy_decision<H: RunnerHost + Send>(
-    host: &mut H,
+pub(super) async fn dispatch_policy_decision(
+    host: &mut UnlockedRunnerHost,
     decision: PolicyDecision,
     actor: &str,
     ctx: &mut LoopRunContext<'_>,
@@ -147,7 +93,7 @@ pub(super) async fn dispatch_policy_decision<H: RunnerHost + Send>(
             )
         }
         PolicyDecision::ExecuteTier0(tool) => {
-            let res = host.backend().execute_tier0(&tool).await;
+            let res = host.backend.execute_tier0(&tool).await;
             let (status, payload) = finalize_backend_result(res, &mut ctx.total_scrub);
             (
                 ActionTier::Tier0ReadOnly,
@@ -164,7 +110,9 @@ pub(super) async fn dispatch_policy_decision<H: RunnerHost + Send>(
                 )
             } else {
                 let exec_ctx = ExecutionContext::new(actor, actor, "autonomous tier-1 execution");
-                let res = action.dispatch_backend(host.backend(), &exec_ctx).await;
+                let res = action
+                    .dispatch_backend(host.backend.as_ref(), &exec_ctx)
+                    .await;
                 finalize_backend_result(res, &mut ctx.total_scrub)
             };
             (
@@ -215,7 +163,7 @@ pub(super) async fn dispatch_policy_decision<H: RunnerHost + Send>(
             let summary = ctx
                 .evidence_summary
                 .get_or_insert_with(|| Arc::from(scrub_outbound(ctx.user_prompt).sanitized));
-            let (card_id, card) = host.queue_approval_card(ApprovalCardDraft {
+            let card_id = host.queue_approval_card(ApprovalCardDraft {
                 incident_id: ctx.incident_id.as_deref().map(str::to_owned),
                 action,
                 blast_radius,
@@ -223,7 +171,6 @@ pub(super) async fn dispatch_policy_decision<H: RunnerHost + Send>(
                 evidence_summary: summary.as_ref().to_owned(),
                 now_ms: ctx.now_ms,
             });
-            ctx.blocked_cards.extend(card);
             let payload = serde_json::json!({
                 "status": "blocked_requires_human_approval",
                 "card_id": card_id,
