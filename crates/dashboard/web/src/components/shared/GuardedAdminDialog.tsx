@@ -1,18 +1,19 @@
 import * as React from 'react';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
+import { type Operation, useNotifications } from '@/components/shared/notifications';
 import { Input } from '@/components/ui/input';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
-import { ApiError, executeAdminOp, previewAdminOp, RequestTimeoutError } from '@/lib/api';
+import { classifyLoadError, executeAdminOp } from '@/lib/api';
 import { t, type TranslationKey } from '@/lib/i18n';
-import type { AdminOpAction, AdminOpExecuteReply, AdminOpImpacts, AdminOpPreviewReply, ConsoleAdminOp, DeviceOpImpact } from '@/lib/types';
+import type { AdminOpAction, AdminOpImpacts, AdminOpPreviewReply, ConsoleAdminOp, DeviceOpImpact } from '@/lib/types';
 
 type ForbiddenProps<K extends PropertyKey> = { readonly [P in K]?: never };
 type ServerOnlyKeys =
-  | 'op' | 'preview' | 'csrfToken' | 'onExecuted' | 'expected_confirmation'
+  | 'op' | 'preview' | 'csrfToken' | 'onSettled' | 'expected_confirmation'
   | 'confirmation_token' | 'confirmation_digest' | 'expires_at' | 'ttl_seconds';
 type LocalOnlyKeys =
   | 'action' | 'target' | 'impact' | 'expectedText' | 'localTimeoutMs'
-  | 'onAcknowledge' | 'onAcknowledged' | 'reconciliationMessage';
+  | 'onAcknowledge' | 'onAcknowledged' | 'onOutcomeUncertain' | 'reconciliationMessage';
 
 export interface GuardedServerConfirmationProps extends ForbiddenProps<LocalOnlyKeys | 'onConfirmOverride'> {
   kind: 'server_confirmation';
@@ -21,8 +22,8 @@ export interface GuardedServerConfirmationProps extends ForbiddenProps<LocalOnly
   op: ConsoleAdminOp;
   preview: AdminOpPreviewReply;
   csrfToken: string;
-  onExecuted?: (reply: AdminOpExecuteReply) => void;
-  onOutcomeUncertain?: () => void;
+  /** The server has run it, or may have. */
+  onSettled?: () => void;
 }
 
 export interface GuardedLocalAcknowledgementProps extends ForbiddenProps<ServerOnlyKeys | 'onConfirmOverride'> {
@@ -178,7 +179,7 @@ const DEVICE_IMPACTS: { [O in DeviceOpImpact['op']]: Impact<Extract<DeviceOpImpa
 };
 
 /** Null if the preview is not about this action or does not carry exactly the values it needs. */
-function consequenceOf(op: ConsoleAdminOp, preview: AdminOpPreviewReply): Consequence | null {
+export function consequenceOf(op: ConsoleAdminOp, preview: AdminOpPreviewReply): Consequence | null {
   const impact: unknown = preview.impact;
   if (preview.action !== op.action || typeof impact !== 'object' || impact === null) return null;
   const device = 'op' in impact && text(impact.op) && Object.hasOwn(DEVICE_IMPACTS, impact.op) ? (impact.op as DeviceOpImpact['op']) : null;
@@ -191,6 +192,9 @@ function consequenceOf(op: ConsoleAdminOp, preview: AdminOpPreviewReply): Conseq
   return fits ? known.say(impact as never, preview.target) : null;
 }
 
+/** The kind of run that a person has to know about: a test run does not do what its name says. */
+const operationMode = (op: ConsoleAdminOp) => ('dry_run' in op && op.dry_run ? t('notify.mode_test') : undefined);
+
 function Detail({ label, children, className = 'font-code' }: { label: string; children: React.ReactNode; className?: string }) {
   return (
     <div className="flex items-center justify-between gap-4 border-b border-line py-2 text-ink last:border-b-0">
@@ -200,32 +204,20 @@ function Detail({ label, children, className = 'font-code' }: { label: string; c
   );
 }
 
+/** Asks before an action runs. How it ended is told by the notifications, never in here. */
 export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
   const { open, onOpenChange, kind } = props;
   const isServer = kind === 'server_confirmation';
-  // A preview that this dialog had to ask for again replaces only the one it was opened with.
-  const [renewed, setRenewed] = React.useState<{ from: AdminOpPreviewReply; preview: AdminOpPreviewReply } | null>(null);
-  const cancelRef = React.useRef<HTMLButtonElement>(null);
-  const contentRef = React.useRef<HTMLDivElement>(null);
-  const serverPreview = !isServer ? null : renewed?.from === props.preview ? renewed.preview : props.preview;
-  const consequence = isServer ? consequenceOf(props.op, serverPreview!) : null;
-  const refused = isServer && !consequence;
+  const { done, failed } = useNotifications();
+  const serverPreview = isServer ? props.preview : null;
+  const consequence = isServer ? consequenceOf(props.op, props.preview) : null;
   const localAction = isServer ? null : props.action;
   const localTarget = isServer ? null : props.target;
   const localExpectedText = isServer ? null : props.expectedText;
   const localTimeoutMs = isServer ? 0 : props.localTimeoutMs;
 
   const [confirmText, setConfirmText] = React.useState('');
-  // The answer to an operation that the server ran and did not complete. It stays until the dialog closes.
-  const [failure, setFailure] = React.useState<AdminOpExecuteReply | null>(null);
-  const action = useAsyncAction({
-    mapError: (err) => {
-      if (err instanceof RequestTimeoutError) return t(isServer ? 'op.err_timeout' : 'op.err_local_timeout');
-      const denied = err instanceof ApiError && (err.status === 401 || err.status === 403);
-      return t(isServer ? (denied ? 'op.err_permission' : 'op.err_rejected') : (denied ? 'op.err_local_permission' : 'op.err_local_failed'));
-    },
-  });
-  const { reset: resetAction } = action;
+  const { loading: busy, reset: resetAction, run } = useAsyncAction();
   const localDeadlineRef = React.useRef<number | null>(open && !isServer ? localDeadlineMs(props.localTimeoutMs) : null);
   const [remainingSecs, setRemainingSecs] = React.useState(() =>
     !open ? 0 : serverPreview ? serverRemainingSecs(serverPreview) : remainingFromDeadline(localDeadlineRef.current),
@@ -233,7 +225,6 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
 
   React.useLayoutEffect(() => {
     setConfirmText('');
-    setFailure(null);
     resetAction();
     if (!open) {
       localDeadlineRef.current = null;
@@ -258,48 +249,38 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
     return () => clearInterval(timer);
   }, [open, kind, serverPreview, localAction, localTarget, localExpectedText, localTimeoutMs, resetAction]);
 
+  // Without knowing what it would do, nobody can confirm it.
+  if (isServer && !consequence) return null;
+
   const actionLabel = isServer ? t(`op.action.${props.op.action}` satisfies TranslationKey) : t(`op.action.${props.action}`, props.action);
   const targetLabel = serverPreview?.target ?? props.target;
-  const impactText = !isServer ? props.impact : consequence ? consequence.text : t('op.preview_unfit');
   const expected = serverPreview?.expected_confirmation ?? props.expectedText ?? '';
   const expired = remainingSecs <= 0;
-  const busy = action.loading;
   const reconciliationMessage = isServer ? undefined : props.reconciliationMessage;
-  const requiresReconciliation = action.timedOut || Boolean(reconciliationMessage);
-  const error = reconciliationMessage ?? action.error;
-  const canSubmit = !refused && !busy && !expired && !requiresReconciliation && expected.length > 0 && confirmText.trim() === expected;
-
-  async function handleRenew(event: React.MouseEvent<HTMLButtonElement>) {
-    event.preventDefault();
-    if (props.kind !== 'server_confirmation' || busy) return;
-    const from = props.preview;
-    await action.run((signal) => previewAdminOp(props.op, props.csrfToken, { signal }), {
-      mapError: (err) => t(err instanceof ApiError && (err.status === 401 || err.status === 403) ? 'admin_op.auth_required' : 'admin_op.preview_failed'),
-      onSuccess: (preview) => {
-        setRenewed({ from, preview });
-        cancelRef.current?.focus();
-      },
-    });
-  }
+  const canSubmit = !busy && !expired && !reconciliationMessage && expected.length > 0 && confirmText.trim() === expected;
 
   async function handleConfirm(event: React.MouseEvent<HTMLButtonElement>) {
     event.preventDefault();
     if (!canSubmit) return;
-    const onError = (err: unknown) => {
-      if (err instanceof RequestTimeoutError) props.onOutcomeUncertain?.();
+    const operation: Operation = { action: actionLabel, target: targetLabel };
+    const onError = (error: unknown) => {
+      onOpenChange(false);
+      failed(operation, error);
+      if (classifyLoadError(error) !== 'network') return;
+      if (props.kind === 'server_confirmation') props.onSettled?.();
+      else props.onOutcomeUncertain?.();
     };
     if (props.kind === 'server_confirmation') {
-      await action.run(
-        (signal) => executeAdminOp(props.op, serverPreview!.confirmation_token, confirmText.trim(), props.csrfToken, { signal }),
+      operation.mode = operationMode(props.op);
+      await run(
+        (signal) => executeAdminOp(props.op, props.preview.confirmation_token, confirmText.trim(), props.csrfToken, { signal }),
         {
-          onSuccess: (reply) => {
-            if (reply.ok) onOpenChange(false);
-            else {
-              setFailure(reply);
-              // The preview may have been scrolled; its result starts at the top.
-              contentRef.current!.scrollTop = 0;
-            }
-            props.onExecuted?.(reply);
+          onSuccess: ({ ok, audit_seq: audit, detail }) => {
+            onOpenChange(false);
+            // `payload_json` can hold a new token: it never goes into a notification.
+            if (ok) done(operation, { audit, detail });
+            else failed(operation, null, { audit, detail });
+            props.onSettled?.();
           },
           onError,
         },
@@ -310,86 +291,54 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
       setRemainingSecs(0);
       return;
     }
-    await action.run((signal) => props.onAcknowledge(signal), {
+    await run((signal) => props.onAcknowledge(signal), {
       onSuccess: () => {
-        props.onAcknowledged?.();
         onOpenChange(false);
+        done(operation);
+        props.onAcknowledged?.();
       },
       onError,
     });
   }
 
   return (
-    <AlertDialog open={open} onOpenChange={onOpenChange}>
-      {/* A failure can be long: Close stays in view, and where it would meet its notification, the dialog ends above it. */}
-      <AlertDialogContent ref={contentRef} className={failure ? 'flex flex-col max-[82rem]:top-[calc(50%-4.5rem)] max-[82rem]:max-h-[calc(100dvh-11rem)]' : undefined}>
+    // Once it runs, only its end closes the dialog.
+    <AlertDialog open={open} onOpenChange={(next) => (next || !busy) && onOpenChange(next)}>
+      <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{actionLabel}</AlertDialogTitle>
-          {failure ? (
-            <AlertDialogDescription key="failure" role="alert" className="rounded-lg border border-bad bg-bad-soft px-3 py-2 text-bad">
-              {t('op.incomplete')}
-            </AlertDialogDescription>
-          ) : (
-            <AlertDialogDescription className="wrap-anywhere">{impactText}</AlertDialogDescription>
-          )}
+          <AlertDialogDescription className="wrap-anywhere">{consequence?.text ?? props.impact}</AlertDialogDescription>
         </AlertDialogHeader>
 
-        {failure ? (
-          <div className="space-y-3 text-sm">
-            <div className="rounded-lg border border-line px-3 py-1">
-              <Detail label={t('op.target')} className="font-code font-semibold">{targetLabel}</Detail>
-              <Detail label={t('op.audit_entry')} className="font-code">#{failure.audit_seq}</Detail>
-            </div>
-            <div>
-              <div className="text-ink3">{t('op.server_detail')}</div>
-              <p lang="en" className="mt-1 rounded-lg bg-sunk px-3 py-2 font-code whitespace-pre-wrap text-ink wrap-anywhere">{failure.detail}</p>
-            </div>
+        <div className="space-y-3">
+          <div className={isServer ? 'text-sm text-ink2' : 'rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn'}>
+            {t(isServer ? 'op.assurance_server' : 'op.assurance_local')}
           </div>
-        ) : refused ? (
-          (action.error || renewed?.from === props.preview) && (
-            <div role="alert" className="rounded-lg border border-bad bg-bad-soft px-3 py-2 text-sm text-bad">
-              {action.error ?? t('op.preview_unfit_again')}
-            </div>
-          )
-        ) : (
-          <div className="space-y-3">
-            <div className={isServer ? 'text-sm text-ink2' : 'rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn'}>
-              {t(isServer ? 'op.assurance_server' : 'op.assurance_local')}
-            </div>
-            <div className="rounded-lg border border-line px-3 py-1 text-sm">
-              <Detail label={t('op.target')} className="font-code font-semibold">{targetLabel}</Detail>
-              {consequence?.facts.map(([label, value]) => (
-                <Detail key={label} label={label} className="whitespace-pre-wrap tabular-nums">{value}</Detail>
-              ))}
-              {serverPreview && <Detail label={t('op.digest')}>{serverPreview.confirmation_digest}</Detail>}
-              <Detail label={t(isServer ? 'op.token_ttl' : 'op.local_timeout')} className={expired ? 'tabular-nums font-semibold text-bad' : 'tabular-nums font-semibold'}>
-                {remainingSecs}s
-              </Detail>
-            </div>
-            <div className="space-y-2">
-              <label htmlFor="guarded-admin-confirm-input" className="block text-sm font-medium text-ink">
-                {t('op.type_target')}: <code className="font-code wrap-anywhere">{expected}</code>
-              </label>
-              <Input id="guarded-admin-confirm-input" value={confirmText} onChange={(e) => setConfirmText(e.target.value)} placeholder={expected} autoComplete="off" spellCheck={false} disabled={busy} />
-            </div>
-            {(expired || error) && (
-              <div role="alert" className={requiresReconciliation ? 'rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn' : 'rounded-lg border border-bad bg-bad-soft px-3 py-2 text-sm text-bad'}>
-                {requiresReconciliation ? error : expired ? t(isServer ? 'op.token_expired' : 'op.local_timeout_expired') : error}
-              </div>
-            )}
+          <div className="rounded-lg border border-line px-3 py-1 text-sm">
+            <Detail label={t('op.target')} className="font-code font-semibold">{targetLabel}</Detail>
+            {consequence?.facts.map(([label, value]) => (
+              <Detail key={label} label={label} className="whitespace-pre-wrap tabular-nums">{value}</Detail>
+            ))}
+            {serverPreview && <Detail label={t('op.digest')}>{serverPreview.confirmation_digest}</Detail>}
+            <Detail label={t(isServer ? 'op.token_ttl' : 'op.local_timeout')} className={expired ? 'tabular-nums font-semibold text-bad' : 'tabular-nums font-semibold'}>
+              {remainingSecs}s
+            </Detail>
           </div>
-        )}
-        <AlertDialogFooter className={failure ? 'sticky -bottom-6 -mb-6 bg-card pt-2 pb-6' : undefined}>
-          {failure ? (
-            <AlertDialogCancel key="close" autoFocus>{t('common.close')}</AlertDialogCancel>
-          ) : (
-            <AlertDialogCancel ref={cancelRef} disabled={busy && !refused}>{t('op.cancel')}</AlertDialogCancel>
+          <div className="space-y-2">
+            <label htmlFor="guarded-admin-confirm-input" className="block text-sm font-medium text-ink">
+              {t('op.type_target')}: <code className="font-code wrap-anywhere">{expected}</code>
+            </label>
+            <Input id="guarded-admin-confirm-input" value={confirmText} onChange={(e) => setConfirmText(e.target.value)} placeholder={expected} autoComplete="off" spellCheck={false} disabled={busy} />
+          </div>
+          {(expired || reconciliationMessage) && (
+            <div role="alert" className="rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn">
+              {reconciliationMessage ?? t(isServer ? 'op.token_expired' : 'op.local_timeout_expired')}
+            </div>
           )}
-          {failure ? null : refused ? (
-            <AlertDialogAction loading={busy} onClick={handleRenew}>{t('op.preview_renew')}</AlertDialogAction>
-          ) : (
-            <AlertDialogAction variant="danger" disabled={!canSubmit} loading={busy} onClick={handleConfirm}>{actionLabel}</AlertDialogAction>
-          )}
+        </div>
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={busy}>{t('op.cancel')}</AlertDialogCancel>
+          <AlertDialogAction variant="danger" disabled={!canSubmit} loading={busy} onClick={handleConfirm}>{actionLabel}</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

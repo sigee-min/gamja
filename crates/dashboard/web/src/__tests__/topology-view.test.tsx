@@ -1,8 +1,9 @@
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render as renderUi, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import type { AdminPage } from '@/components/layout/consoleNav';
 import { DiagnosticsModals, useAdminOverlays } from '@/components/modals/DiagnosticsModals';
+import { NotificationProvider } from '@/components/shared/notifications';
 import { type Locale, setLocale } from '@/lib/i18n';
 import type { AgentCardView, ConsoleAdminOp } from '@/lib/types';
 import { ClusterHealthPanel } from '@/views/admin/overview/ClusterHealthPanel';
@@ -65,6 +66,8 @@ const TOPOLOGY_PROPS: AdminViewsSharedProps & { page: AdminPage } = {
   onRefresh: vi.fn(),
   onNavigate: vi.fn(),
 };
+
+const render = (ui: React.ReactElement) => renderUi(ui, { wrapper: NotificationProvider });
 
 function renderTopology() {
   const props = TOPOLOGY_PROPS;
@@ -311,7 +314,7 @@ describe('Target node of the repair actions', () => {
 
 type NodeState = AgentCardView['node_state'];
 
-const onOpExecuted = vi.fn();
+const onSettled = vi.fn();
 
 /** A page with the real overlays, on a cluster with the given nodes or without a report. Nodes come with Status. */
 function Console({ cluster, ids = ['a', 'b'], state = 'active', page = 'topology/tiers' }: { cluster?: string; ids?: string[]; state?: NodeState; page?: AdminPage }) {
@@ -319,7 +322,7 @@ function Console({ cluster, ids = ['a', 'b'], state = 'active', page = 'topology
   const snapshot = cluster ? { ...FULL_CLUSTER_SNAPSHOT, cluster_id: cluster, agents } : null;
   const overlays = useAdminOverlays({ ...SETUP, clusterId: cluster });
   const trigger = (op: ConsoleAdminOp) => void overlays.triggerAdminOp(op);
-  const rest = { session: ADMIN_SESSION, autopilotStatus: null, onOpExecuted, onRefreshAdminState: vi.fn() };
+  const rest = { session: ADMIN_SESSION, autopilotStatus: null, onRefreshAdminState: onSettled };
   return (
     <>
       <button onClick={() => trigger({ action: 'node_drain', target_node_id: 'b' })}>Drain</button>
@@ -428,15 +431,17 @@ describe('Confirmation of a guarded action', () => {
     ['accepted', { ok: true, audit_seq: 1, outcome: 'ok', detail: 'node state transitioned to active' }],
   ])('shows a node as draining until a report says otherwise when Uncordon is %s', async (_, reply) => {
     const { server, show, start } = await openConsole('draining', 'topology');
-    const status = () => screen.getByRole('region', { name: 'Cluster health', hidden: true });
+    const status = () => screen.getByRole('region', { name: /^Cluster health/, hidden: true });
     server.reply = reply;
+    onSettled.mockClear();
     await start('Uncordon b');
     const dialog = screen.getByRole('alertdialog');
     expect(dialog).toHaveAccessibleDescription(/If all of its storage is fenced, the node refuses and keeps its state\.$/);
     fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'b' } });
     await start('Uncordon node');
     expect(server.sent).toHaveLength(2);
-    expect(onOpExecuted).toHaveBeenLastCalledWith(reply);
+    expect(onSettled).toHaveBeenCalledOnce();
+    expect(screen.getByRole('group', { name: `Uncordon node: ${reply.ok ? 'done' : 'failed'}` })).toBeInTheDocument();
     expect(row()).toHaveTextContent('Draining');
     expect(status()).toHaveTextContent('0 of 2 nodes active');
     expect(status()).toHaveTextContent(/bDraining\./);

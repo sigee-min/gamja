@@ -1,5 +1,5 @@
 import { createDeferred } from './deferred';
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render as renderUi, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { DEFAULT_SHIELD_POLICY } from './shieldFixture';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SessionBoundary } from '@/apps/SessionBoundary';
@@ -15,8 +15,7 @@ import {
   type GuardedAdminDialogProps,
   type GuardedLocalAcknowledgementProps,
 } from '@/components/shared/GuardedAdminDialog';
-import * as notifications from '@/components/shared/notifications';
-import { NotificationProvider } from '@/components/shared/notifications';
+import { NotificationProvider, useNotifications } from '@/components/shared/notifications';
 import { MotionRoot } from '@/components/ui/motion';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
@@ -299,6 +298,9 @@ const SAID: [AdminOpAction, en: RegExp, ko: RegExp, enRow?: string, koRow?: stri
   ['rack_drain', /^All nodes in rack rack-b1 are drained at once.*unavailable until.*safe to remove/, /^랙 rack-b1의 모든 노드를 한꺼번에 드레인합니다.*사용할 수 없습니다.*아닙니다/, 'Reasonfloor work', '사유floor work'],
 ];
 
+const render = (ui: React.ReactElement) => renderUi(ui, { wrapper: NotificationProvider });
+const card = (name: string) => screen.findByRole('group', { name });
+
 const expectAlert = (dialog: HTMLElement, text: string) => expect(within(dialog).getByRole('alert')).toHaveTextContent(text);
 
 function openServerDialog(preview = SERVER_PREVIEW, op = SERVER_OP) {
@@ -310,7 +312,6 @@ function openServerDialog(preview = SERVER_PREVIEW, op = SERVER_OP) {
       op={op}
       preview={preview}
       csrfToken="csrf-admin"
-      onExecuted={vi.fn()}
     />,
   );
   return screen.getByRole('alertdialog');
@@ -346,16 +347,8 @@ function typeTarget(dialog: HTMLElement, value: string) {
   return within(dialog).getByRole('button', { name: RUNS[value] });
 }
 
-function DiagnosticsHarness({
-  onOpExecuted,
-}: {
-  onOpExecuted: (reply: AdminOpExecuteReply) => void;
-}) {
-  const overlays = useAdminOverlays({
-    session: ADMIN_SESSION,
-    signal: new AbortController().signal,
-    onToast: vi.fn(),
-  });
+function DiagnosticsHarness({ onSettled = vi.fn() }: { onSettled?: () => void }) {
+  const overlays = useAdminOverlays({ session: ADMIN_SESSION, signal: new AbortController().signal });
 
   return (
     <>
@@ -368,8 +361,7 @@ function DiagnosticsHarness({
         autopilotStatus={null}
         overlays={overlays}
         onNavigate={vi.fn()}
-        onOpExecuted={onOpExecuted}
-        onRefreshAdminState={vi.fn()}
+        onRefreshAdminState={onSettled}
       />
     </>
   );
@@ -456,27 +448,20 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
     ['a value that this console does not know', { impact: { reason: '', force: true } }],
     ['another action', { action: 'node_cordon' }],
     ['an unknown action', { action: 'node_erase' }],
-  ])('refuses a preview with %s and runs only a new one that fits', async (_, wrong) => {
-    const unfit = { ...SERVER_PREVIEW, ...wrong } as AdminOpPreviewReply;
-    vi.mocked(api.previewAdminOp).mockRejectedValueOnce(new api.ApiError(503)).mockResolvedValueOnce(unfit)
-      .mockResolvedValueOnce({ ...SERVER_PREVIEW, confirmation_token: 'new-token' });
-    vi.mocked(api.executeAdminOp).mockRejectedValueOnce(new api.ApiError(409));
-    const dialog = openServerDialog(unfit);
-    const renew = within(dialog).getByRole('button', { name: 'Get a new preview' });
-    expect(dialog).toHaveAccessibleDescription(/cannot be run\. Nothing has been changed\.$/);
-    for (const said of ['Failed to prepare operation preview', 'does not say it either']) {
-      expect(within(dialog).queryByRole('textbox')).not.toBeInTheDocument();
-      expect(within(dialog).queryByRole('button', { name: 'Drain node' })).not.toBeInTheDocument();
-      fireEvent.click(renew);
-      await waitFor(() => expectAlert(dialog, said));
+  ])('refuses a preview with %s and asks only with a new one that fits', async (_, wrong) => {
+    vi.mocked(api.previewAdminOp).mockRejectedValueOnce(new api.ApiError(503))
+      .mockResolvedValueOnce({ ...SERVER_PREVIEW, ...wrong } as AdminOpPreviewReply);
+    render(<DiagnosticsHarness />);
+    const start = () => fireEvent.click(screen.getByRole('button', { name: 'Trigger drain op' }));
+    for (const count of [1, 2]) {
+      start();
+      await waitFor(() => expect(screen.getAllByRole('group', { name: 'Drain node: failed' })).toHaveLength(count));
+      expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
     }
-    fireEvent.click(renew);
-    await within(dialog).findByRole('textbox');
-    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus();
-    expect(api.previewAdminOp).toHaveBeenLastCalledWith(SERVER_OP, 'csrf-admin', { signal: expect.any(AbortSignal) });
-    fireEvent.click(typeTarget(dialog, 'node-7'));
-    await waitFor(() => expectAlert(dialog, 'Operation rejected'));
-    expect(vi.mocked(api.executeAdminOp).mock.calls).toEqual([[SERVER_OP, 'new-token', 'node-7', 'csrf-admin', expect.anything()]]);
+    expect(screen.getAllByRole('group')[1]).toHaveTextContent(/cannot be run\. Nothing has been changed\.$/);
+    start();
+    expect(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    expect(api.executeAdminOp).not.toHaveBeenCalled();
   });
 
   it('expires local_acknowledgement with local timeout messaging and blocks submission', () => {
@@ -580,75 +565,59 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
   });
 
   it.each([
-    ['en', /^The operation did not complete as requested\. Part of it may have taken effect/, 'Audit log entry#17', 'Close'],
-    ['ko', /^작업이 요청한 대로 완료되지 않았습니다\. 일부는 이미 반영되었을 수 있으니/, '감사 기록 번호#17', '닫기'],
-  ] as const)('keeps an unsuccessful result in %s until it is dismissed, and nothing of it for the next target', async (locale, sentence, entry, close) => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    ['en', 'Drain node: failed', /Part of it may have taken effect/, 'audit #17'],
+    ['ko', '노드 드레인: 실패', /일부가 이미 반영되었을 수 있습니다/, '감사 기록 #17'],
+  ] as const)('closes on an unsuccessful result, tells it on a card in %s, and keeps nothing of it for the next target', async (locale, title, warning, entry) => {
     setLocale(locale);
     const detail = 'io error: <b>compaction</b> failed\n  slab=7';
     vi.mocked(api.executeAdminOp).mockResolvedValue({ ok: false, audit_seq: 17, detail });
-    const onOpExecuted = vi.fn();
-    render(<DiagnosticsHarness onOpExecuted={onOpExecuted} />);
+    const onSettled = vi.fn();
+    render(<DiagnosticsHarness onSettled={onSettled} />);
     const opener = screen.getByRole('button', { name: 'Trigger drain op' });
     opener.focus();
     fireEvent.click(opener);
     const dialog = await screen.findByRole('alertdialog');
-    const input = within(dialog).getByRole('textbox');
-    input.focus();
-    fireEvent.change(input, { target: { value: 'node-7' } });
+    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'node-7' } });
     fireEvent.click(within(dialog).getAllByRole('button').at(-1)!);
-    const result = await within(dialog).findByRole('alert');
-    act(() => vi.advanceTimersByTime(46_000));
-
-    expect(within(dialog).getByRole('alert')).toBe(result);
-    expect(result).toHaveTextContent(sentence);
-    expect(dialog).toHaveTextContent(entry);
-    expect(dialog).not.toHaveTextContent(SERVER_PREVIEW.confirmation_digest);
-    expect(within(dialog).getByText((_, element) => element?.tagName === 'P' && element.textContent === detail)).toHaveAttribute('lang', 'en');
-    expect(within(dialog).queryByRole('textbox')).not.toBeInTheDocument();
-    expect(within(dialog).getAllByRole('button').map((button) => button.textContent)).toEqual([close]);
-    expect(within(dialog).getByRole('button')).toHaveFocus();
-    expect(onOpExecuted).toHaveBeenCalledOnce();
-
-    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    const result = await card(title);
     expect(dialog).not.toBeInTheDocument();
-    await vi.waitFor(() => expect(opener).toHaveFocus());
+    await waitFor(() => expect(opener).toHaveFocus());
+    expect(result).toHaveTextContent(warning);
+    expect(result).toHaveTextContent(`node-7 · ${entry}`);
+    fireEvent.click(within(result).getAllByRole('button')[0]);
+    expect(within(result).getByText((_, element) => element?.textContent === detail)).toBeInTheDocument();
+    expect(onSettled).toHaveBeenCalledOnce();
+
     vi.mocked(api.previewAdminOp).mockResolvedValue({ ...SERVER_PREVIEW, target: 'node-8', expected_confirmation: 'node-8' });
     fireEvent.click(opener);
     const next = await screen.findByRole('alertdialog');
     expect(within(next).getByRole('textbox')).toHaveValue('');
-    expect(within(next).getByText('45s')).toBeInTheDocument();
-    expect(within(next).queryByRole('alert')).not.toBeInTheDocument();
     expect(next).not.toHaveTextContent(/node-7|compaction|#17/);
+    expect(result).toBeInTheDocument();
     expect(api.executeAdminOp).toHaveBeenCalledOnce();
   });
 
-  it('maps local_acknowledgement permission and server errors without referencing confirmation tokens', async () => {
+  it.each([
+    [403, 'Release blocked account: refused', false],
+    [500, 'Release blocked account: failed', true],
+  ])('closes a local acknowledgement on HTTP %i and claims an effect only where there may be one', async (status, title, effect) => {
     const onOpenChange = vi.fn();
-    const onAcknowledge = vi
-      .fn()
-      .mockRejectedValueOnce(new api.ApiError(403))
-      .mockRejectedValueOnce(new api.ApiError(500));
-
-    const dialog = openLocalDialog({ action: 'UnquarantinePrincipal', target: 'user:mallory', expectedText: 'user:mallory', onOpenChange, onAcknowledge });
-    const executeBtn = typeTarget(dialog, 'user:mallory');
-
-    fireEvent.click(executeBtn);
-    await waitFor(() => expectAlert(dialog, 'The server refused this action. You may not have permission, or you may no longer be signed in.'));
-    expect(within(dialog).getByRole('alert')).not.toHaveTextContent(/token/i);
-    expect(onOpenChange).not.toHaveBeenCalled();
-
-    fireEvent.click(executeBtn);
-    await waitFor(() => expectAlert(dialog, 'Action failed. Please try again.'));
-    expect(onOpenChange).not.toHaveBeenCalled();
+    const dialog = openLocalDialog({
+      action: 'UnquarantinePrincipal', target: 'user:mallory', expectedText: 'user:mallory', onOpenChange,
+      onAcknowledge: vi.fn().mockRejectedValue(new api.ApiError(status)),
+    });
+    fireEvent.click(typeTarget(dialog, 'user:mallory'));
+    const result = await card(title);
+    expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+    expect(result).toHaveTextContent('user:mallory');
+    expect(/Part of it/.test(result.textContent!)).toBe(effect);
+    expect(result).not.toHaveTextContent(/token/i);
   });
 
   it('dispatch boundary: Shield calls only its action endpoint and never admin ops preview/execute', async () => {
     render(
       <TooltipProvider>
-        <NotificationProvider>
-          <ShieldSection csrfToken="csrf-admin" signal={new AbortController().signal} />
-        </NotificationProvider>
+        <ShieldSection csrfToken="csrf-admin" signal={new AbortController().signal} />
       </TooltipProvider>,
     );
 
@@ -691,15 +660,8 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
   });
 
   it('dispatch boundary: Diagnostics calls previewAdminOp then executeAdminOp with backend preview token', async () => {
-    const onOpExecuted = vi.fn();
-
-    render(
-      <TooltipProvider>
-        <NotificationProvider>
-          <DiagnosticsHarness onOpExecuted={onOpExecuted} />
-        </NotificationProvider>
-      </TooltipProvider>,
-    );
+    const onSettled = vi.fn();
+    render(<DiagnosticsHarness onSettled={onSettled} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Trigger drain op' }));
     const dialog = await screen.findByRole('alertdialog');
@@ -724,7 +686,8 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
         { signal: expect.any(AbortSignal) },
       ),
     );
-    expect(onOpExecuted).toHaveBeenCalledExactlyOnceWith(SERVER_EXEC_REPLY);
+    expect(await card('Drain node: done')).toHaveTextContent('node-7 · audit #91');
+    expect(onSettled).toHaveBeenCalledOnce();
     expect(api.restoreShieldWorm).not.toHaveBeenCalled();
     expect(api.unquarantineShieldPrincipal).not.toHaveBeenCalled();
   });
@@ -747,8 +710,7 @@ describe('Guarded dialog in motion', () => {
     await waitFor(() => expect(button('Drain node')).toBeEnabled());
   };
   beforeEach(() => {
-    // jsdom has no transform matrix and reports no paint.
-    vi.stubGlobal('DOMMatrixReadOnly', Object.bind(null, { e: 0, f: 0 }));
+    // jsdom reports no paint.
     const Paints = vi.fn(function (report: (list: object) => void) {
       queueMicrotask(() => report({ getEntriesByName: () => ['paint'] }));
       return { observe() {}, disconnect() {} };
@@ -817,11 +779,6 @@ describe('Console session ownership', () => {
 
   it.each(['success', 'failure'])('ignores delayed Shield save %s after logout and another login', async (outcome) => {
     const pending = createDeferred<ShieldPolicyReply>();
-    const toast = vi.fn();
-    // Observe calls even to the previous, unmounted provider.
-    const spy = vi.spyOn(notifications, 'useToast').mockReturnValue({
-      toast, notify: vi.fn(), dismiss: vi.fn(), dismissAll: vi.fn(),
-    });
     const next = { ...ADMIN_SESSION, principal: 'juniper-482', csrf_token: 'fresh' };
     vi.mocked(api.getSession).mockResolvedValueOnce(ADMIN_SESSION).mockResolvedValueOnce(next);
     vi.mocked(api.logout).mockResolvedValue(null);
@@ -855,16 +812,14 @@ describe('Console session ownership', () => {
       if (outcome === 'success') pending.resolve({ policy: DEFAULT_SHIELD_POLICY, policy_revision: 8 });
       else pending.reject(new api.ApiError(409));
     });
-    expect(toast).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-notify-id]')).toBeNull();
     expect(screen.getByRole('button', { name: 'Save rules' })).toBeEnabled();
-    spy.mockRestore();
   });
 
   it.each(['logout', 'expiry'])('discards delayed reads and writes after %s', async (exit) => {
     const confirmation = createDeferred<typeof ADMIN_SESSION>();
     const preview = createDeferred<AdminOpPreviewReply>();
     const signOut = createDeferred<null>();
-    const toast = vi.fn();
     const next = { ...ADMIN_SESSION, principal: 'juniper-482', csrf_token: 'fresh' };
     vi.mocked(api.getSession)
       .mockResolvedValueOnce(ADMIN_SESSION)
@@ -873,16 +828,13 @@ describe('Console session ownership', () => {
     vi.mocked(api.logout).mockReturnValueOnce(signOut.promise);
 
     function Workspace({ state }: { state: ReadySession }) {
-      const overlays = useAdminOverlays({
-        session: state.session,
-        signal: state.signal,
-        onToast: toast,
-      });
+      const overlays = useAdminOverlays({ session: state.session, signal: state.signal });
+      const { failed } = useNotifications();
       return (
         <>
           <span>{state.session.principal}</span>
           <input aria-label="draft" />
-          <button onClick={() => overlays.setDoctorOpen(true)}>Open</button>
+          <button onClick={() => { overlays.setDoctorOpen(true); failed({ action: 'Old' }, null); }}>Open</button>
           <button onClick={() => void overlays.triggerAdminOp(SERVER_OP)}>Preview</button>
           <button onClick={exit === 'logout' ? state.handleSignOut : state.handleSessionExpired}>
             Exit
@@ -916,7 +868,7 @@ describe('Console session ownership', () => {
     expect(screen.getByLabelText('draft')).toHaveValue('');
     expect(screen.queryByText('Old diagnostics')).toBeNull();
     expect(screen.queryByText('Old preview')).toBeNull();
-    expect(toast).not.toHaveBeenCalled();
+    expect(screen.queryByRole('group')).not.toBeInTheDocument();
   });
 
   it('revokes a user session on inventory 401 and ignores late catalog results', async () => {

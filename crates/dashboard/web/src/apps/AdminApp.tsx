@@ -12,7 +12,6 @@ import {
 import { lazyView, ViewErrorBoundary, ViewLoadingFallback } from '@/components/layout/ViewBoundary';
 import { DiagnosticsModals, useAdminOverlays } from '@/components/modals/DiagnosticsModals';
 import { PilotWidget } from '@/components/pilot/PilotWidget';
-import { useToast } from '@/components/shared/notifications';
 import { ErrorState, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -78,7 +77,6 @@ function AdminConsoleApp({
   onPortalRedirect: (url: string) => void;
   initialPage: AdminPage;
 }) {
-  const { toast, notify } = useToast();
   const [activePage, setActivePage] = React.useState(initialPage);
   const { phase, session } = sessionState;
   const polling = useConsolePolling({
@@ -87,12 +85,11 @@ function AdminConsoleApp({
     workspace: 'admin',
     onSessionExpired: sessionState.handleSessionExpired,
   });
-  useSyncNotifications(polling.adminSync, polling.refreshAdminState);
+  useSyncNotifications(polling.adminSync);
   const overlays = useAdminOverlays({
     session,
     clusterId: polling.clusterSnapshot?.cluster_id,
     signal: sessionState.signal,
-    onToast: toast,
   });
 
   React.useEffect(() => {
@@ -213,24 +210,6 @@ function AdminConsoleApp({
         autopilotStatus={polling.autopilotStatus}
         overlays={overlays}
         onNavigate={navigate}
-        onOpExecuted={(reply) => {
-          notify({
-            tone: reply.ok ? 'success' : 'error',
-            title: `Audit #${reply.audit_seq}: ${reply.outcome ?? (reply.ok ? 'ok' : 'failed')}`,
-            detail: reply.detail,
-            persist: !reply.ok,
-          });
-          void polling.refreshAdminState();
-        }}
-        onOpOutcomeUncertain={() => {
-          notify({
-            tone: 'warning',
-            title: t('op.timeout_notify_title', undefined, sessionState.locale),
-            detail: t('op.err_timeout', undefined, sessionState.locale),
-            persist: true,
-          });
-          void polling.refreshAdminState();
-        }}
         onRefreshAdminState={() => void polling.refreshAdminState()}
       />
     </>

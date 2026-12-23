@@ -132,8 +132,7 @@ describe('DoctorDialog', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Re-run' }));
 
-    const stale = await screen.findByText(/Diagnostics could not be refreshed/);
-    expect(stale.parentElement).toHaveTextContent('Your account does not have permission');
+    expect(await screen.findByText(/Diagnostics could not be refreshed/)).toBeInTheDocument();
     expect(screen.getByText('nodes.reachable')).toBeInTheDocument();
     expect(getOpsPreflight).not.toHaveBeenCalled();
   });

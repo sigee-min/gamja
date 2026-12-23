@@ -1,6 +1,6 @@
 import { t } from '@/lib/i18n';
 import * as React from 'react';
-import { useToast } from '@/components/shared/notifications';
+import { useNotifications } from '@/components/shared/notifications';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {
   ApiError,
@@ -23,7 +23,7 @@ type ShieldTarget = Pick<ShieldLocalAcknowledgement, 'action' | 'target'>;
 export type UnreconciledShieldTarget = ShieldTarget & { outcome: 'acknowledged' | 'uncertain' };
 
 export function useShieldState(csrfToken: string, signal: AbortSignal) {
-  const { toast } = useToast();
+  const { done, failed } = useNotifications();
   const [status, setStatus] = React.useState<ShieldStatusReply | null>(null);
   const [draftBase, setDraftBase] = React.useState<number | null>(null);
   const [rejected, setRejected] = React.useState(false);
@@ -126,6 +126,7 @@ export function useShieldState(csrfToken: string, signal: AbortSignal) {
     const request = saveReq.begin();
     const current = () => !signal.aborted && saveReq.isCurrent(request);
     const submittedDraftVersion = draftRevision.current.version;
+    const operation = { action: t('deliverySecurity.save_rules') };
     setSavingPolicy(true);
     try {
       const nextPolicy: ShieldPolicy = {
@@ -140,7 +141,7 @@ export function useShieldState(csrfToken: string, signal: AbortSignal) {
       if (!current()) return;
       if (!hasConfirmedPolicy(reply) || reply.policy_revision <= draftBase) {
         setRejected(true);
-        throw new Error(t('shield.toast_save_failed'));
+        throw new Error(t('deliverySecurity.save_unconfirmed'));
       }
       const saved = normalizeShieldPolicy(reply.policy);
       setDraftBase(reply.policy_revision);
@@ -153,20 +154,15 @@ export function useShieldState(csrfToken: string, signal: AbortSignal) {
       setStatus((prev) => prev && prev.policy_revision <= reply.policy_revision
         ? { ...prev, policy: saved, policy_revision: reply.policy_revision }
         : prev);
-      toast(t('shield.toast_saved'), 'success');
+      done(operation);
     } catch (err) {
       if (!current()) return;
       if (err instanceof ApiError && err.status === 409) setRejected(true);
-      toast(
-        err instanceof ApiError
-          ? t('shield.toast_save_failed_status', { status: err.status })
-          : t('shield.toast_save_failed'),
-        'error',
-      );
+      failed(operation, err);
     } finally {
       if (current()) setSavingPolicy(false);
     }
-  }, [signal, saveReq, canEditPolicy, savingPolicy, draftBase, policyDraft, exemptPrincipalsText, exemptBucketsText, csrfToken, syncPolicyDraft, toast]);
+  }, [signal, saveReq, canEditPolicy, savingPolicy, draftBase, policyDraft, exemptPrincipalsText, exemptBucketsText, csrfToken, syncPolicyDraft, done, failed]);
 
   const executeGuardedAction = React.useCallback(
     async (action: GuardedShieldAction, signal?: AbortSignal) => {
@@ -189,18 +185,6 @@ export function useShieldState(csrfToken: string, signal: AbortSignal) {
     [csrfToken],
   );
 
-  const onGuardedActionAcknowledged = React.useCallback(
-    (acknowledgement: ShieldTarget) => {
-      reconcileGuardedAction(acknowledgement, 'acknowledged');
-      if (acknowledgement.action === 'RestoreWormSnapshot') {
-        toast(t('shield.toast_restored', { lock: acknowledgement.target }), 'success');
-      } else {
-        toast(t('shield.toast_released', { principal: acknowledgement.target }), 'success');
-      }
-    },
-    [toast, reconcileGuardedAction],
-  );
-
   return {
     status,
     canEditPolicy,
@@ -220,6 +204,5 @@ export function useShieldState(csrfToken: string, signal: AbortSignal) {
     unreconciledTargets,
     reconcileGuardedAction,
     executeGuardedAction,
-    onGuardedActionAcknowledged,
   };
 }

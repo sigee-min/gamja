@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdminApp } from '@/apps/AdminApp';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
@@ -34,6 +34,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getAutopilotStatus: vi.fn(),
     previewAdminOp: vi.fn(),
     executeAdminOp: vi.fn(),
+    logout: vi.fn(),
   };
 });
 
@@ -47,9 +48,6 @@ vi.mock('@/views/admin/OverviewView', () => ({
     </>
   ),
 }));
-
-const REFUSED =
-  'The server refused this action. You may not have permission, or the confirmation may have expired. Close this dialog and open it again to get a new one.';
 
 describe('guarded audited admin operations', () => {
   beforeEach(() => {
@@ -110,82 +108,71 @@ describe('guarded audited admin operations', () => {
     );
   }
 
-  it.each<{ reply: AdminOpExecuteReply; role: 'alert' | 'status'; outcome: string }>([
-    {
-      reply: { ok: false, audit_seq: 41, outcome: 'failed', detail: 'Node rejected maintenance' },
-      role: 'alert',
-      outcome: 'failed',
-    },
-    {
-      reply: { ok: true, audit_seq: 42, outcome: 'ok', detail: 'Node cordoned' },
-      role: 'status',
-      outcome: 'ok',
-    },
-    {
-      reply: { ok: false, audit_seq: 43, detail: 'Operation did not complete' },
-      role: 'alert',
-      outcome: 'failed',
-    },
-    {
-      // The wire outcome is an opaque string, independent of the success flag.
-      reply: {
-        ok: false,
-        audit_seq: 44,
-        outcome: 'partial_failure',
-        detail: 'Maintenance did not finish',
-      },
-      role: 'alert',
-      outcome: 'partial_failure',
-    },
-  ])(
-    'reports audit $reply.audit_seq as $role and refreshes state',
-    async ({ reply, role, outcome }) => {
-      vi.mocked(api.executeAdminOp).mockResolvedValue(reply);
-      vi.mocked(api.getClusterSnapshot)
-        .mockResolvedValueOnce(FULL_CLUSTER_SNAPSHOT)
-        .mockResolvedValue({ ...FULL_CLUSTER_SNAPSHOT, revision: 43 });
+  const card = (name: string) => screen.findByRole('group', { name });
 
-      await submitConfirmedOperation();
+  it.each<AdminOpExecuteReply>([
+    { ok: false, audit_seq: 41, outcome: 'failed', detail: 'Node rejected maintenance' },
+    { ok: true, audit_seq: 42, outcome: 'ok', detail: 'Node cordoned' },
+    { ok: false, audit_seq: 43, detail: 'Operation did not complete' },
+    // The wire outcome is an opaque string, independent of the success flag.
+    { ok: false, audit_seq: 44, outcome: 'partial_failure', detail: 'Maintenance did not finish' },
+  ])('tells audit $audit_seq on one card and refreshes state', async (reply) => {
+    vi.mocked(api.executeAdminOp).mockResolvedValue(reply);
+    vi.mocked(api.getClusterSnapshot)
+      .mockResolvedValueOnce(FULL_CLUSTER_SNAPSHOT)
+      .mockResolvedValue({ ...FULL_CLUSTER_SNAPSHOT, revision: 43 });
 
-      expect(await screen.findByText('Report 43')).toBeInTheDocument();
-      const dialog = screen.queryByRole('alertdialog', { name: 'Cordon node' });
-      if (reply.ok) expect(dialog).not.toBeInTheDocument();
-      else expect(dialog).toHaveTextContent(`Targetnode-1Audit log entry#${reply.audit_seq}`);
-      const notifications = screen.getByRole('region', { name: 'Notifications' });
-      const result = within(notifications).getByRole(role);
-      expect(result).toHaveTextContent(`Audit #${reply.audit_seq}: ${outcome}`);
-      expect(result).toHaveTextContent(reply.detail);
-      if (reply.ok) {
-        expect(result).toHaveAttribute('data-notify-timer', 'running');
-      } else {
-        expect(result).not.toHaveAttribute('data-notify-timer');
-      }
-      expect(
-        within(notifications).queryByRole(role === 'alert' ? 'status' : 'alert'),
-      ).not.toBeInTheDocument();
-      expect(api.getClusterSnapshot).toHaveBeenCalledTimes(2);
-      expect(api.getOpsTelemetry).toHaveBeenCalledTimes(2);
-      expect(api.getAutopilotStatus).toHaveBeenCalledTimes(2);
-      expect(api.executeAdminOp).toHaveBeenCalledTimes(1);
-    },
-  );
+    await submitConfirmedOperation();
+
+    expect(await screen.findByText('Report 43')).toBeInTheDocument();
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    const result = await card(reply.ok ? 'Cordon node: done' : 'Cordon node: failed');
+    if (reply.ok) expect(result).toHaveAttribute('data-notify-timer', 'running');
+    else {
+      expect(result).not.toHaveAttribute('data-notify-timer');
+      expect(result).toHaveTextContent('Part of it may have taken effect.');
+      fireEvent.click(within(result).getByRole('button', { name: 'Show details' }));
+    }
+    expect(result).toHaveTextContent(`node-1 · audit #${reply.audit_seq}`);
+    expect(result).toHaveTextContent(reply.detail);
+    expect(screen.getAllByRole('group')).toEqual([result]);
+    expect(api.getClusterSnapshot).toHaveBeenCalledTimes(2);
+    expect(api.getOpsTelemetry).toHaveBeenCalledTimes(2);
+    expect(api.getAutopilotStatus).toHaveBeenCalledTimes(2);
+    expect(api.executeAdminOp).toHaveBeenCalledTimes(1);
+  });
 
   it.each([
-    [401, REFUSED],
-    [403, REFUSED],
-    [503, 'Operation rejected. Verify the exact target ID.'],
-  ])('keeps HTTP %i separate from an audited outcome', async (status, message) => {
+    [401, 'refused'],
+    [403, 'refused'],
+    [503, 'failed'],
+  ])('keeps HTTP %i separate from an audited outcome', async (status, end) => {
     vi.mocked(api.executeAdminOp).mockRejectedValue(new api.ApiError(status));
 
     await submitConfirmedOperation();
 
-    const dialog = screen.getByRole('alertdialog');
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent(message);
-    expect(dialog).toBeInTheDocument();
-    expect(screen.queryByText(/^Audit #/)).not.toBeInTheDocument();
+    const result = await card(`Cordon node: ${end}`);
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(result).not.toHaveTextContent('audit #');
+    expect(screen.getAllByRole('group')).toEqual([result]);
     expect(api.getClusterSnapshot).toHaveBeenCalledTimes(1);
     expect(api.getOpsTelemetry).toHaveBeenCalledTimes(1);
     expect(api.getAutopilotStatus).toHaveBeenCalledTimes(1);
     expect(api.executeAdminOp).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the failure in another view and forgets it on sign-out', async () => {
+    vi.mocked(api.executeAdminOp).mockRejectedValue(new api.ApiError(503));
+    vi.mocked(api.logout).mockResolvedValue(null);
+    await submitConfirmedOperation();
+    await card('Cordon node: failed');
+
+    fireEvent.click(screen.getByRole('link', { name: 'Certificates' }));
+    expect(await screen.findByRole('heading', { name: 'Certificates', level: 1 })).toBeInTheDocument();
+    expect(await card('Cordon node: failed')).toBeInTheDocument();
+
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Account menu' }), { key: 'Enter' });
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
+    await waitFor(() => expect(document.querySelector('[data-notify-id]')).toBeNull());
   });
 });

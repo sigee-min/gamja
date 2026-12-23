@@ -1,6 +1,7 @@
+import { render } from '@/__tests__/renderWithNotifications';
 import { createDeferred } from './deferred';
 import { DEFAULT_SHIELD_POLICY } from './shieldFixture';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdminApp } from '@/apps/AdminApp';
@@ -135,7 +136,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     vi.useRealTimers();
   });
 
-  it('Pilot Tier-2 mode timeout exposes uncertain-result alert, reconciles via refresh, and does not auto-retry', async () => {
+  it('Pilot Tier-2 mode timeout leaves an uncertain notification, reconciles via refresh, and does not auto-retry', async () => {
     const user = userEvent.setup();
     const onAfterAction = vi.fn();
     let capturedSignal: AbortSignal | undefined;
@@ -171,10 +172,10 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     await user.click(modeTrigger);
     await user.click(await screen.findByRole('option', { name: 'Advisory' }));
 
-    const alert = await within(panel).findByRole('alert');
-    expect(alert).toHaveTextContent(/timed out/i);
-    expect(alert).toHaveTextContent(/may still have applied/i);
-    expect(alert).not.toHaveTextContent(/^Failed to update Decision AI Tier-2 mode$/);
+    const card = await screen.findByRole('group', { name: 'Risky actions: no answer' });
+    expect(card).toHaveTextContent('Advisory');
+    expect(card).toHaveTextContent('It may have run.');
+    expect(document.querySelectorAll('[data-notify-id]')).toHaveLength(1);
     expect(capturedSignal).toBeInstanceOf(AbortSignal);
     expect(capturedSignal?.aborted).toBe(false);
     expect(onAfterAction).toHaveBeenCalledTimes(1);
@@ -201,7 +202,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     expect(within(panel).getByRole('combobox', { name: 'Decision AI Tier-2 Mode' })).toHaveTextContent(
       'Advisory',
     );
-    expect(within(panel).getByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(screen.getByRole('group', { name: 'Risky actions: no answer' })).toBeVisible();
   });
 
   it('Pilot Tier-2 mode forwards hook signal and aborts on unmount without applying stale settlement', async () => {
@@ -351,7 +352,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     await act(async () => {
       pending.reject(new RequestTimeoutError(12_000));
     });
-    expect(within(panel).getByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(screen.getByRole('group', { name: 'Risky actions: no answer' })).toBeVisible();
     expect(modeTrigger).toHaveTextContent('Advisory');
     expect(onAfterAction).toHaveBeenCalledTimes(1);
 
@@ -367,17 +368,15 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
       action: 'approve' as const,
       buttonName: 'Approve',
       resolvedStatus: 'approved' as const,
-      genericFailure: /^Approve failed/,
     },
     {
       action: 'reject' as const,
       buttonName: 'Reject',
       resolvedStatus: 'rejected' as const,
-      genericFailure: /^Reject failed/,
     },
   ])(
-    'DecisionAiCardDrawer $action timeout shows uncertain outcome, triggers refresh, and reconciles without closing',
-    async ({ action, buttonName, resolvedStatus, genericFailure }) => {
+    'DecisionAiCardDrawer $action timeout closes, leaves one uncertain notification and triggers a refresh',
+    async ({ action, buttonName, resolvedStatus }) => {
       const onOpenChange = vi.fn();
       const onAfterDecision = vi.fn();
       let capturedSignal: AbortSignal | undefined;
@@ -413,15 +412,14 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
       const drawer = screen.getByRole('dialog');
       fireEvent.click(within(drawer).getByRole('button', { name: buttonName }));
 
-      const alert = await within(drawer).findByRole('alert');
-      expect(alert).toHaveTextContent(/timed out/i);
-      expect(alert).toHaveTextContent(/may still have applied/i);
-      expect(alert).not.toHaveTextContent(genericFailure);
+      const notice = await screen.findByRole('group', { name: `${buttonName}: no answer`, hidden: true });
+      expect(notice).toHaveTextContent(pendingCard.card_id);
+      expect(notice).toHaveTextContent('It may have run.');
       expect(capturedSignal).toBeInstanceOf(AbortSignal);
-      expect(onOpenChange).not.toHaveBeenCalled();
+      expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
       expect(onAfterDecision).toHaveBeenCalledTimes(1);
 
-      // Authoritative status refresh resolves the card: action buttons disappear while uncertainty stays visible.
+      // Authoritative status refresh resolves the card: the action buttons disappear and the card stays.
       rerender(
         <DecisionAiCardDrawer
           open
@@ -437,7 +435,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
 
       expect(within(drawer).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
       expect(within(drawer).queryByRole('button', { name: 'Reject' })).not.toBeInTheDocument();
-      expect(within(drawer).getByRole('alert')).toHaveTextContent(/timed out/i);
+      expect(notice).toBeInTheDocument();
     },
   );
 
@@ -464,7 +462,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     const approve = () => within(drawer).getByRole('button', { name: 'Approve' });
     const reject = () => within(drawer).getByRole('button', { name: 'Reject' });
     fireEvent.click(approve());
-    expect(await within(drawer).findByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(await within(drawer).findByText(/^The last decision got no answer/)).toBeVisible();
     expect(onAfterDecision).toHaveBeenCalledTimes(1);
     expect(approve()).toBeDisabled();
     expect(reject()).toBeDisabled();
@@ -478,19 +476,19 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     rerender(<DecisionAiCardDrawer {...props} open={false} />);
     rerender(<DecisionAiCardDrawer {...props} />);
     drawer = screen.getByRole('dialog');
-    expect(within(drawer).getByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(within(drawer).getByText(/^The last decision got no answer/)).toBeVisible();
     expect(approve()).toBeDisabled();
 
     rerender(<DecisionAiCardDrawer {...props} card={otherCard} prescription={null} />);
-    expect(within(drawer).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(drawer).queryByText(/^The last decision got no answer/)).not.toBeInTheDocument();
     expect(approve()).toBeEnabled();
 
     const failedSync = { ...props.autopilotSync, status: 'error' as const, error: new Error('poll unavailable') };
     rerender(<DecisionAiCardDrawer {...props} autopilotSync={failedSync} />);
-    expect(within(drawer).getByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(within(drawer).getByText(/^The last decision got no answer/)).toBeVisible();
     expect(approve()).toBeDisabled();
     expect(reject()).toBeDisabled();
-    expect(within(drawer).getByRole('status')).toBeInTheDocument();
+    expect(within(drawer).getByText(/could not be refreshed/)).toBeVisible();
 
     // Manual retry requests only a read. Even a same-valued successful poll can
     // reconcile the target; a stale/failed poll must never enable a mutation.
@@ -529,14 +527,15 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     fireEvent.click(within(panel).getByRole('button', { name: 'See evidence' }));
     const drawer = await screen.findByRole('dialog');
     fireEvent.click(within(drawer).getByRole('button', { name: 'Approve' }));
-    expect(await within(drawer).findByRole('alert')).toHaveTextContent(/timed out/i);
+    await waitFor(() => expect(drawer).not.toBeInTheDocument());
 
     rerender(<PilotWidget {...props} open={false} />);
     expect(screen.getByRole('button', { name: 'Open Pilot' })).toBeInTheDocument();
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     rerender(<PilotWidget {...props} open />);
+    fireEvent.click(screen.getByRole('button', { name: 'See evidence' }));
     const reopened = await screen.findByRole('dialog');
-    expect(within(reopened).getByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(within(reopened).getByText(/^The last decision got no answer/)).toBeVisible();
     expect(within(reopened).getByRole('button', { name: 'Approve' })).toBeDisabled();
 
     rerender(
@@ -603,16 +602,16 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     expect(api.getAutopilotStatus).toHaveBeenCalledTimes(3);
     expect(publishedSync?.requestOrder?.sequence).toBe(2);
     expect(publishedSync?.updatedAt).toBe(initialSync?.updatedAt);
-    expect(screen.getByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(screen.getByText(/^The last decision got no answer/)).toBeVisible();
     expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled();
 
     rerender(<Harness open={false} />);
     rerender(<Harness open />);
-    expect(screen.getByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(screen.getByText(/^The last decision got no answer/)).toBeVisible();
     expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
     await act(async () => { reconciliation.reject(new Error('poll unavailable')); });
-    expect(screen.getByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(screen.getByText(/^The last decision got no answer/)).toBeVisible();
     expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled();
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
@@ -621,7 +620,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     await act(async () => { retry.resolve({ ...CONFIGURED_AUTOPILOT_STATUS }); });
     expect(publishedSync?.requestOrder?.sequence).toBe(4);
     expect(publishedSync?.updatedAt).toBe(initialSync?.updatedAt);
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(/^The last decision got no answer/)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Reject' })).toBeEnabled();
     expect(api.approveAutopilotCard).toHaveBeenCalledTimes(1);
@@ -686,12 +685,12 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
       await Promise.resolve();
     });
 
-    expect(within(drawer).queryByRole('alert')).not.toBeInTheDocument();
+    expect(document.querySelector('[data-notify-id]')).toBeNull();
     expect(onAfterDecision).not.toHaveBeenCalled();
     expect(onOpenChange).not.toHaveBeenCalled();
   });
 
-  it('GuardedAdminDialog server_confirmation timeout reports uncertain outcome, reconciles state, persists notice across TTL expiry, and blocks duplicate submit', async () => {
+  it('GuardedAdminDialog server_confirmation timeout closes, leaves one uncertain notification without an audit number and refreshes once', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     let capturedSignal: AbortSignal | undefined;
     vi.mocked(api.executeAdminOp).mockImplementation((_op, _token, _target, _csrf, options) => {
@@ -712,12 +711,12 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     const executeBtn = within(dialog).getByRole('button', { name: 'Cordon node' });
     fireEvent.click(executeBtn);
 
-    const dialogAlert = await within(dialog).findByRole('alert');
-    expect(dialogAlert).toHaveTextContent(/timed out/i);
-    expect(dialogAlert).toHaveTextContent(/may still have executed/i);
-    expect(dialogAlert).not.toHaveTextContent(/Operation rejected/i);
+    const card = await screen.findByRole('group', { name: 'Cordon node: no answer' });
+    expect(card).toHaveTextContent('node-1');
+    expect(card).toHaveTextContent('It may have run.');
+    expect(card).not.toHaveTextContent(/audit/i);
+    expect(dialog).not.toBeInTheDocument();
     expect(capturedSignal).toBeInstanceOf(AbortSignal);
-    expect(executeBtn).toBeDisabled();
 
     // Authoritative refresh runs immediately and updates cluster view without emitting an Audit # reply.
     expect(await screen.findByText('cluster-after-timeout')).toBeInTheDocument();
@@ -726,24 +725,12 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     expect(api.getAutopilotStatus).toHaveBeenCalledTimes(2);
     expect(api.executeAdminOp).toHaveBeenCalledTimes(1);
 
-    const notifications = screen.getByRole('region', { name: 'Notifications' });
-    const notice = within(notifications).getByRole('status');
-    expect(notice).toHaveTextContent(/outcome uncertain/i);
-    expect(notice).not.toHaveAttribute('data-notify-timer');
-    expect(screen.queryByText(/^Audit #/)).not.toBeInTheDocument();
-
-    // Even after the confirmation token TTL expires, the uncertainty alert remains visible.
-    act(() => {
-      vi.advanceTimersByTime(6_000);
-    });
-    expect(within(dialog).getByRole('alert')).toHaveTextContent(/timed out/i);
-    expect(within(dialog).getByRole('alert')).not.toHaveTextContent(/confirmation (token|has) expired/i);
+    expect(document.querySelectorAll('[data-notify-id]')).toHaveLength(1);
   });
 
   it('GuardedAdminDialog aborts in-flight server_confirmation on close and ignores stale settlement', async () => {
     const onOpenChange = vi.fn();
-    const onExecuted = vi.fn();
-    const onOutcomeUncertain = vi.fn();
+    const onSettled = vi.fn();
     const pending = createDeferred<AdminOpExecuteReply>();
     let capturedSignal: AbortSignal | undefined;
 
@@ -760,8 +747,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
         op={ADMIN_OP}
         preview={ADMIN_PREVIEW}
         csrfToken="csrf-admin"
-        onExecuted={onExecuted}
-        onOutcomeUncertain={onOutcomeUncertain}
+        onSettled={onSettled}
       />,
     );
 
@@ -782,8 +768,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
         op={ADMIN_OP}
         preview={ADMIN_PREVIEW}
         csrfToken="csrf-admin"
-        onExecuted={onExecuted}
-        onOutcomeUncertain={onOutcomeUncertain}
+        onSettled={onSettled}
       />,
     );
 
@@ -793,8 +778,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
       pending.resolve({ ok: true, audit_seq: 99, outcome: 'ok', detail: 'late' });
       await Promise.resolve();
     });
-    expect(onExecuted).not.toHaveBeenCalled();
-    expect(onOutcomeUncertain).not.toHaveBeenCalled();
+    expect(onSettled).not.toHaveBeenCalled();
     expect(onOpenChange).not.toHaveBeenCalled();
   });
 
@@ -852,48 +836,6 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     );
   });
 
-  it('Shield ignores a late successful acknowledgement after closing and selecting another target', async () => {
-    const pending = createDeferred<UnquarantineReply>();
-    let signal: AbortSignal | undefined;
-    vi.mocked(api.unquarantineShieldPrincipal).mockImplementation((_id, _csrf, options) => {
-      signal = options?.signal;
-      return pending.promise;
-    });
-
-    render(
-      <TooltipProvider>
-        <NotificationProvider>
-          <ShieldSection csrfToken="csrf-admin" signal={new AbortController().signal} />
-        </NotificationProvider>
-      </TooltipProvider>,
-    );
-    fireEvent.click(await screen.findByRole('button', { name: 'Release' }));
-    const releaseDialog = await screen.findByRole('alertdialog');
-    fireEvent.change(within(releaseDialog).getByPlaceholderText('user:mallory'), {
-      target: { value: 'user:mallory' },
-    });
-    fireEvent.click(within(releaseDialog).getByRole('button', { name: 'Release blocked account' }));
-    expect(signal?.aborted).toBe(false);
-    fireEvent.keyDown(releaseDialog, { key: 'Escape' });
-    await waitFor(() => expect(signal?.aborted).toBe(true));
-
-    const policyDraft = screen.getByLabelText('Accounts that are never checked');
-    fireEvent.change(policyDraft, { target: { value: 'svc:unsaved-draft' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
-    const restoreDialog = await screen.findByRole('alertdialog');
-
-    await act(async () => {
-      pending.resolve({ unquarantined: true, principal: SHIELD_STATUS.quarantined_principals[0]! });
-    });
-
-    expect(restoreDialog).toBeInTheDocument();
-    expect(within(restoreDialog).getByPlaceholderText('worm-lock-42')).toBeInTheDocument();
-    expect(screen.queryByText('Released user:mallory')).not.toBeInTheDocument();
-    expect(api.getShieldStatus).toHaveBeenCalledTimes(1);
-    fireEvent.click(within(restoreDialog).getByRole('button', { name: 'Cancel' }));
-    expect(policyDraft).toHaveValue('svc:unsaved-draft');
-  });
-
   it('Shield blocks a successful action target until its delayed read reconciles without overwriting policy edits', async () => {
     const reconciliation = createDeferred<ShieldStatusReply>();
     vi.mocked(api.getShieldStatus)
@@ -923,11 +865,9 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
     expect(api.getShieldStatus).toHaveBeenCalledTimes(2);
     expect(api.unquarantineShieldPrincipal).toHaveBeenCalledTimes(1);
-    expect(screen.getByText('Released user:mallory')).toBeInTheDocument();
-    const notice = screen.getByRole('alert');
-    expect(notice).toHaveTextContent('user:mallory');
-    expect(notice).toHaveTextContent(/action was accepted/i);
-    expect(within(notice).getByRole('button', { name: 'Refresh' })).toBeDisabled();
+    expect(screen.getByRole('group', { name: 'Release blocked account: done' })).toHaveTextContent('user:mallory');
+    expect(screen.getByText(/action was accepted/)).toHaveTextContent('user:mallory');
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeDisabled();
 
     // Other targets remain actionable, but the old principal row cannot replay.
     fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
@@ -957,7 +897,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     });
     expect(execute).toBeDisabled();
     fireEvent.click(within(staleSelection).getByRole('button', { name: 'Cancel' }));
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(/action was accepted/)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Release' })).not.toBeInTheDocument();
     expect(principalsDraft).toHaveValue('svc:new-draft,  svc:other');
     expect(bucketsDraft).toHaveValue('bucket:new-draft');
@@ -987,14 +927,11 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
       target: { value: 'worm-lock-42' },
     });
     fireEvent.click(within(firstDialog).getByRole('button', { name: 'Restore locked snapshot' }));
-    expect(await within(firstDialog).findByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(await screen.findByRole('group', { name: 'Restore locked snapshot: no answer' })).toHaveTextContent('worm-lock-42');
+    expect(firstDialog).not.toBeInTheDocument();
     expect(api.getShieldStatus).toHaveBeenCalledTimes(2);
-    fireEvent.click(within(firstDialog).getByRole('button', { name: 'Cancel' }));
-
-    const uncertainty = screen.getByRole('alert');
-    expect(uncertainty).toHaveTextContent('worm-lock-42');
-    expect(uncertainty).toHaveTextContent(/may still have applied/i);
-    expect(within(uncertainty).getByRole('button', { name: 'Refresh' })).toBeDisabled();
+    expect(screen.getByText(/The last action got no answer/)).toHaveTextContent('worm-lock-42');
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeDisabled();
 
     // The uncertainty is scoped to the lock, not unrelated guarded targets.
     fireEvent.click(screen.getByRole('button', { name: 'Release' }));
@@ -1012,7 +949,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     });
     const execute = within(reopened).getByRole('button', { name: 'Restore locked snapshot' });
     expect(execute).toBeDisabled();
-    expect(within(reopened).getByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(within(reopened).getByRole('alert')).toHaveTextContent(/The last action got no answer/);
     await act(async () => {
       reconciliation.reject(new Error('Shield status unavailable'));
     });
@@ -1020,11 +957,11 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     expect(api.restoreShieldWorm).toHaveBeenCalledTimes(1);
     fireEvent.click(within(reopened).getByRole('button', { name: 'Cancel' }));
 
-    expect(screen.getByRole('alert')).toHaveTextContent('worm-lock-42');
-    expect(screen.getByRole('status')).toHaveTextContent(/Ransomware protection could not be refreshed/i);
-    fireEvent.click(within(uncertainty).getByRole('button', { name: 'Refresh' }));
+    expect(screen.getByText(/The last action got no answer/)).toHaveTextContent('worm-lock-42');
+    expect(screen.getByText(/^Ransomware protection could not be refreshed/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(api.getShieldStatus).toHaveBeenCalledTimes(3);
-    expect(screen.getByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(screen.getByText(/The last action got no answer/)).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
     const staleSelection = await screen.findByRole('alertdialog');
     fireEvent.change(within(staleSelection).getByPlaceholderText('worm-lock-42'), {
@@ -1039,7 +976,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     });
     expect(within(staleSelection).getByRole('button', { name: 'Restore locked snapshot' })).toBeDisabled();
     fireEvent.click(within(staleSelection).getByRole('button', { name: 'Cancel' }));
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(/The last action got no answer/)).not.toBeInTheDocument();
     expect(screen.queryByText(/Ransomware protection could not be refreshed/i)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
     const verified = await screen.findByRole('alertdialog');
@@ -1050,7 +987,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     expect(api.restoreShieldWorm).toHaveBeenCalledTimes(1);
   });
 
-  it('Shield local_acknowledgement forwards signal, reconciles on timeout, and aborts on close', async () => {
+  it('Shield local_acknowledgement forwards signal, reconciles on timeout, and cannot be closed while it runs', async () => {
     let restoreSignal: AbortSignal | undefined;
     vi.mocked(api.restoreShieldWorm).mockImplementation((_req, _csrf, options) => {
       restoreSignal = options?.signal;
@@ -1073,17 +1010,12 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     const executeBtn = within(restoreDialog).getByRole('button', { name: 'Restore locked snapshot' });
     fireEvent.click(executeBtn);
 
-    const alert = await within(restoreDialog).findByRole('alert');
-    expect(alert).toHaveTextContent(/timed out/i);
-    expect(alert).toHaveTextContent(/may still have applied/i);
-    expect(alert).not.toHaveTextContent(/token/i);
+    const card = await screen.findByRole('group', { name: 'Restore locked snapshot: no answer' });
+    expect(card).toHaveTextContent('It may have run.');
     expect(restoreSignal).toBeInstanceOf(AbortSignal);
-    expect(executeBtn).toBeDisabled();
+    expect(executeBtn).not.toBeInTheDocument();
     await waitFor(() => expect(api.getShieldStatus).toHaveBeenCalledTimes(2));
     expect(api.restoreShieldWorm).toHaveBeenCalledTimes(1);
-
-    // Close restore dialog, then verify cancellation signal aborts when closing an in-flight release.
-    fireEvent.click(within(restoreDialog).getByRole('button', { name: 'Cancel' }));
 
     const pendingRelease = createDeferred<UnquarantineReply>();
     let releaseSignal: AbortSignal | undefined;
@@ -1102,14 +1034,14 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     await waitFor(() => expect(releaseSignal).toBeInstanceOf(AbortSignal));
     expect(releaseSignal?.aborted).toBe(false);
 
-    // Simulate Escape / close while in flight.
     fireEvent.keyDown(releaseDialog, { key: 'Escape' });
-    await waitFor(() => expect(releaseSignal?.aborted).toBe(true));
+    expect(releaseDialog).toBeInTheDocument();
+    expect(releaseSignal?.aborted).toBe(false);
 
-    await act(async () => {
-      pendingRelease.reject(new RequestTimeoutError(12_000));
-      await Promise.resolve();
-    });
+    // A refusal is certain: nothing to read again.
+    await act(async () => pendingRelease.reject(new api.ApiError(403)));
+    expect(releaseDialog).not.toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'Release blocked account: refused' })).toHaveTextContent('user:mallory');
     expect(api.getShieldStatus).toHaveBeenCalledTimes(2);
   });
 });
