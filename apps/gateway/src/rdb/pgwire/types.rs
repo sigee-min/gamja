@@ -270,11 +270,16 @@ fn decode_scalar_binary(bytes: &[u8], oid: u32) -> RdbResult<RdbValue> {
             }
             Ok(RdbValue::Vector(out))
         }
-        _ => {
+        // text, varchar, bpchar, name, json and unknown: PostgreSQL's binary form of these is
+        // their text. OID 0 (no declared type) is read as text too.
+        25 | 1043 | 1042 | 19 | 114 | 705 | 0 => {
             let s = std::str::from_utf8(bytes)
                 .map_err(|_| RdbError::invalid_text_rep("invalid binary text parameter"))?;
             Ok(RdbValue::Text(s.to_owned()))
         }
+        _ => Err(RdbError::feature_not_supported(format!(
+            "binary parameters of type OID {oid} are not supported"
+        ))),
     }
 }
 
