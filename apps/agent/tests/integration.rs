@@ -48,6 +48,7 @@ use contracts::{
         FileKind, FileSetAttributes, FilesNamespaceReadPort, FilesNamespaceWritePort,
         FilesReadIoPort, FilesWriteIoPort,
     },
+    rdb::scram::ScramVerifier,
     table::{
         AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
         TableKey, platform_specs::s3_multipart_spec,
@@ -60,9 +61,12 @@ use placement::{MediaClass, TierRole, default_primary_affinity, replication::Rep
 use serde::de::DeserializeOwned;
 use std::{
     collections::BTreeMap,
+    env::VarError,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -303,6 +307,9 @@ pub(crate) struct ProcessGuard {
 }
 impl ProcessGuard {
     pub(crate) fn spawn(cfg: &Path) -> Self {
+        Self::spawn_with(cfg, None)
+    }
+    fn spawn_with(cfg: &Path, setting: Option<(&str, &OsStr)>) -> Self {
         let stderr_path = cfg.with_extension("stderr.log");
         let stderr_file = File::create(&stderr_path).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_gamja-agent"))
@@ -311,6 +318,7 @@ impl ProcessGuard {
             .env("GAMJA_METRICS_BIND", "off")
             .env("GAMJA_LOG_FORMAT", "text")
             .env("GAMJA_LOG_LEVEL", "info")
+            .envs(setting)
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file))
             .spawn()
@@ -368,6 +376,94 @@ impl Drop for ProcessGuard {
             }
         }
     }
+}
+
+#[test]
+fn extension_override_contract() -> Result<()> {
+    use gamja_agent::runtime::{rdb::rdb_config, sqs::sqs_config};
+    use model::env::{RDB_IDLE_TX_TIMEOUT_MS as TIMEOUT, *};
+    let from = |pairs: Vec<(&'static str, &'static [u8])>| {
+        move |name: &str| {
+            let found = pairs
+                .iter()
+                .find(|p| p.0 == name)
+                .ok_or(VarError::NotPresent);
+            let supplied = found.map(|p| OsString::from_vec(p.1.to_vec()));
+            supplied.and_then(|v| v.into_string().map_err(VarError::NotUnicode))
+        }
+    };
+    let keys = [
+        RDB_REGION,
+        RDB_CLUSTER,
+        SQS_REGION,
+        SQS_ENDPOINT_BASE,
+        TIMEOUT,
+    ];
+    let (east, base) = ("us-east-1", "https://sqs.us-east-1.gamja.local");
+    let unset = [east, "default", east, base];
+    // Supplied values in `keys` order, then the resolved text settings and idle timeout.
+    let rows: [(&[&str], [&str; 4], u64); 4] = [
+        (&[], unset, 300_000),                                      // absent
+        (&[" ", "", "\t", ""], unset, 300_000),                     // blank optional text
+        (&["r", "c", "s", "b", " 15\n"], ["r", "c", "s", "b"], 15), // overrides, padded
+        (&["", "", "", "", "0"], unset, 0),                         // zero disables
+    ];
+    for (supplied, text, timeout) in rows {
+        let pairs: Vec<_> = keys
+            .into_iter()
+            .zip(supplied.iter().map(|v| v.as_bytes()))
+            .collect();
+        let (rdb, sqs) = (rdb_config(from(pairs.clone()))?, sqs_config(from(pairs))?);
+        let got = [
+            &*rdb.region,
+            &*rdb.default_cluster,
+            &*sqs.region,
+            &*sqs.endpoint_base,
+        ];
+        assert_eq!((got, rdb.idle_in_transaction_timeout_ms), (text, timeout));
+    }
+    let rdb = rdb_config(from(vec![(RDB_BOOTSTRAP_PASSWORD, b" pw ")]))?; // exact bytes
+    let verifier = ScramVerifier::parse(&rdb.bootstrap_scram_verifier.unwrap()).unwrap();
+    assert!(verifier.verify_cleartext(" pw ") && !verifier.verify_cleartext("pw"));
+    let empty = rdb_config(from(vec![(RDB_BOOTSTRAP_PASSWORD, b"")]))?;
+    assert!(empty.bootstrap_scram_verifier.is_none());
+
+    // The whole message is fixed text after the setting name, so no supplied data can leak.
+    let refused = |key, supplied, why| {
+        let lookup = from(vec![(key, supplied)]);
+        let error = rdb_config(&lookup)
+            .err()
+            .or_else(|| sqs_config(&lookup).err());
+        let want = Error::invalid_input(key, why).to_string();
+        assert_eq!(error.map(|e| e.to_string()), Some(want));
+    };
+    for key in keys.into_iter().chain([RDB_BOOTSTRAP_PASSWORD]) {
+        refused(key, b"hunter2\xff", "not valid Unicode");
+    }
+    for raw in ["", " ", "30s", "-1", "18446744073709551616"] {
+        refused(TIMEOUT, raw.as_bytes(), "expected unsigned milliseconds");
+    }
+
+    let dir = tempfile::tempdir()?;
+    let (img, cfg) = (dir.path().join("a.img"), dir.path().join("a.toml"));
+    drop(pool::Pool::create_image(
+        &img,
+        32 << 20,
+        volume::Limits::default(),
+    )?);
+    fs::write(&cfg, toml::to_string(&base_cfg(&img, false)).unwrap())?;
+    for (key, supplied) in [(TIMEOUT, &b"30s"[..]), (SQS_REGION, b"\xff")] {
+        let mut agent = ProcessGuard::spawn_with(&cfg, Some((key, OsStr::from_bytes(supplied))));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while agent.child.try_wait()?.is_none() {
+            assert!(Instant::now() < deadline, "{}", agent.drain_stderr());
+            thread::sleep(Duration::from_millis(20));
+        }
+        let (status, log) = (agent.child.wait()?, agent.drain_stderr());
+        let named = !log.contains(" gamja-agent ready ") && log.contains(key);
+        assert!(!status.success() && named, "{log}");
+    }
+    Ok(())
 }
 
 #[test]
