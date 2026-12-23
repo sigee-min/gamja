@@ -8,6 +8,7 @@ use crate::aws::{
     types::{Architecture, SupportedRuntime},
     validation::validate_tag_count,
 };
+use serde::de::{IntoDeserializer, value::Error as NameError};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
@@ -257,13 +258,7 @@ impl InvocationStatus {
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "Succeeded" => Some(Self::Succeeded),
-            "Failed" => Some(Self::Failed),
-            "Retrying" => Some(Self::Retrying),
-            "DeadLettered" => Some(Self::DeadLettered),
-            _ => None,
-        }
+        Self::deserialize(IntoDeserializer::<NameError>::into_deserializer(raw)).ok()
     }
 }
 
@@ -289,18 +284,11 @@ impl InvocationSource {
     }
 
     pub fn decode_attr(raw: &str) -> Option<Self> {
-        match raw {
-            "Sync" => Some(Self::Sync),
-            "Async" => Some(Self::Async),
-            "S3" => Some(Self::S3),
-            "Schedule" => Some(Self::Schedule),
-            other => other
-                .strip_prefix("Esm{")
-                .and_then(|s| s.strip_suffix('}'))
-                .map(|id| Self::Esm {
-                    mapping_id: id.to_owned(),
-                }),
+        if let Some(id) = raw.strip_prefix("Esm{").and_then(|s| s.strip_suffix('}')) {
+            let mapping_id = id.to_owned();
+            return Some(Self::Esm { mapping_id });
         }
+        Self::deserialize(IntoDeserializer::<NameError>::into_deserializer(raw)).ok()
     }
 }
 
