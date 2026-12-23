@@ -157,6 +157,7 @@ export const adminOps = {
   'opsView.placement.protection': ['Protection', '데이터 보호'],
   'opsView.placement.preflight': ['Readiness check', '준비 상태 점검'],
   'opsView.placement.not_ready': ['Not ready', '준비되지 않음'],
+  'opsView.placement.needs_controller': ['The protection report needs a controller.', '데이터 보호 보고를 보려면 컨트롤러가 필요합니다.'],
   'opsView.placement.survives': ['Survives losing', '견딜 수 있는 장애'],
   'opsView.placement.survives_value': ['{nodes} node(s); new data is kept {replicas} times', '노드 {nodes}개, 새 데이터는 {replicas}벌 보관'],
   'opsView.placement.scheme': ['Scheme', '보호 방식'],

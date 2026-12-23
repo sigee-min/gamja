@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render as renderUi, screen, waitFor, within } from '@testing-library/react';
+import { Profiler } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import type { AdminPage } from '@/components/layout/consoleNav';
@@ -77,19 +78,19 @@ const why = () => {
 };
 const OPS = ['Scrub and repair', 'Free unused space', 'Start test run', 'Change leader of group grp-1'];
 
-function renderTopology(snapshot: Partial<typeof FULL_CLUSTER_SNAPSHOT> = {}) {
-  const props = { ...TOPOLOGY_PROPS, snapshot: { ...FULL_CLUSTER_SNAPSHOT, ...snapshot } };
-  const view = render(<TopologyView {...props} />);
-  return {
-    ...view,
-    capture: (elapsedMs: number) => view.rerender(
-      <TopologyView
-        {...props}
-        snapshot={{ ...props.snapshot, captured_at_ms: props.snapshot.captured_at_ms + elapsedMs }}
-      />,
-    ),
-  };
+/** `onCommit` runs each time that the page has changed, before anything else can. */
+function renderTopology(first: Partial<typeof FULL_CLUSTER_SNAPSHOT> = {}, onCommit = () => {}) {
+  const page = (snapshot: typeof first) => (
+    <Profiler id="page" onRender={onCommit}>
+      <TopologyView {...TOPOLOGY_PROPS} snapshot={{ ...FULL_CLUSTER_SNAPSHOT, ...first, ...snapshot }} />
+    </Profiler>
+  );
+  const view = render(page({}));
+  return { ...view, show: (snapshot: typeof first) => view.rerender(page(snapshot)) };
 }
+/** All that the Protection card says. */
+const protection = () => screen.getByText(/^(Protection|데이터 보호)$/, { selector: 'h3' }).parentElement!.parentElement!.textContent;
+const cards = () => screen.queryAllByRole('group', { name: /Protection|Readiness/ }).length;
 
 async function advance(ms: number) {
   await act(async () => vi.advanceTimersByTimeAsync(ms));
@@ -155,23 +156,24 @@ describe('Topology secondary resources', () => {
   const unready = (...checks: object[]) => ({ ...PREFLIGHT, ready: false, checks: [...PREFLIGHT.checks, ...checks] });
 
   it.each<[string, string, object | number, RegExp]>([
-    ['without a controller', 'direct', 503, /need a controller, .*single node\. Open a console that is connected to a controller/],
+    ['without a controller', 'direct', {}, /need a controller, .*single node\. Open a console that is connected to a controller/],
     ['with a controller that is down', 'cluster', 503, /Could not be loaded: .*check that the controller is running/],
     ['without permission', 'cluster', 403, /no permission/],
     ['with checks that failed', 'cluster', unready(FAILED, { ...FAILED, id: 'new', summary: 'clock skew' }), /not passed: controller quorum, clock skew\. The Protection card/],
     ['with no check named', 'cluster', unready(), /names no failed check/],
   ])('says once why the actions are off %s, and nothing when they are on', async (_, mode, answer, says) => {
     const requests = trackRequests();
-    renderTopology({ mode });
+    const { show } = renderTopology({ mode });
+    const direct = mode === 'direct';
     const reply = (tick: number, preflight = answer, erasure: object | number = typeof answer === 'number' ? answer : ERASURE) => act(async () => {
       for (const [request, body] of [[requests.erasure[tick], erasure], [requests.preflight[tick], preflight]] as const) {
         if (typeof body === 'number') request.respondStatus(body);
-        else request.respond(body);
+        else request?.respond(body);
       }
     });
     const press = () => act(async () => OPS.forEach((name) => screen.getByRole('button', { name }).click()));
     const region = why();
-    expect(region).toHaveTextContent(mode === 'direct' ? says : /are off while .* load\.$/);
+    expect(region).toHaveTextContent(direct ? says : /are off while .* load\.$/);
     await reply(0);
     expect(why()).toBe(region);
     expect(region).toHaveTextContent(says);
@@ -182,16 +184,54 @@ describe('Topology secondary resources', () => {
       await advance(5000);
       await reply(tick);
     }
-    expect([changes.takeRecords(), screen.queryAllByRole('group', { name: /Protection|Readiness/ }).length]).toEqual([[], typeof answer === 'number' ? 2 : 0]);
+    expect([changes.takeRecords(), cards()]).toEqual([[], typeof answer === 'number' ? 2 : 0]);
+    expect([requests.erasure.length, requests.preflight.length]).toEqual(direct ? [0, 0] : [3, 3]);
+    if (direct) expect(protection()).toBe('ProtectionThe protection report needs a controller.');
     await press();
     expect(TOPOLOGY_PROPS.onTriggerAdminOp).not.toHaveBeenCalled();
-    await advance(5000);
-    await reply(3, PREFLIGHT, ERASURE);
+    await (direct ? act(async () => show({ mode: 'cluster' })) : advance(5000));
+    await reply(direct ? 0 : 3, PREFLIGHT, ERASURE);
     expect(region).toBeEmptyDOMElement();
     expect(region.parentElement).toHaveTextContent(/^$/);
     await press();
     expect(TOPOLOGY_PROPS.onTriggerAdminOp).toHaveBeenCalledTimes(OPS.length);
     vi.mocked(TOPOLOGY_PROPS.onTriggerAdminOp).mockClear();
+  });
+
+  it.each([
+    ['no controller', { mode: 'direct', cluster_id: 'direct-agent' }, 0],
+    ['another cluster', { cluster_id: 'B' }, 1],
+  ])('keeps nothing of the reports through %s and back', async (_, other, asked) => {
+    const requests = trackRequests();
+    const on: number[] = [];
+    const view = renderTopology({}, () => on.push(OPS.filter((name) => !screen.getByRole('button', { name }).matches(':disabled')).length));
+    const sent = () => [requests.erasure.length, requests.preflight.length];
+    const reply = (tick: number) => (requests.erasure[tick].respond(ERASURE), requests.preflight[tick].respond(PREFLIGHT));
+    await act(async () => reply(0));
+    expect(on.at(-1)).toBe(OPS.length);
+    const timers = vi.getTimerCount();
+    await advance(5000);
+    on.length = 0;
+    await act(async () => (view.show(other), requests.erasure[1].respond(ERASURE), requests.preflight[1].respondStatus(503)));
+    expect(sent()).toEqual([2 + asked, 2 + asked]);
+    await advance(2500);
+    await act(async () => (view.show({}), asked && reply(2)));
+    expect(sent()).toEqual([3 + asked, 3 + asked]);
+    expect([on.length > 1, Math.max(...on), cards()]).toEqual([true, 0, 0]);
+    await act(async () => reply(2 + asked));
+    // Only changing the leader is on: the others need a node, to be chosen again.
+    expect([on.at(-1), vi.getTimerCount()]).toEqual([1, timers]);
+    for (const [ms, more] of [[4999, 0], [1, 1]]) {
+      await advance(ms);
+      expect(sent()).toEqual([3 + asked + more, 3 + asked + more]);
+    }
+  });
+
+  it('says in Korean that the report needs a controller', () => {
+    setLocale('ko');
+    renderTopology({ mode: 'direct' });
+    setLocale('en');
+    expect(protection()).toBe('데이터 보호데이터 보호 보고를 보려면 컨트롤러가 필요합니다.');
   });
 
   it.each([
@@ -214,7 +254,7 @@ describe('Topology secondary resources', () => {
       await advance(5000);
       expect(requests[fast]).toHaveLength(tick + 1);
       expect(requests[slow]).toHaveLength(1);
-      view.capture(tick * 5000);
+      view.show({ captured_at_ms: FULL_CLUSTER_SNAPSHOT.captured_at_ms + tick * 5000 });
       expect(requests[fast]).toHaveLength(tick + 1);
       expect(requests[slow][0].signal.aborted).toBe(false);
       await act(async () => requests[fast][tick].respond(SOURCES[fast].report));

@@ -24,15 +24,64 @@ const INITIAL_SOURCE: SourceState<never> = {
   updatedAt: null,
 };
 
-function createTopologySource<T>(
-  fetcher: (signal: AbortSignal) => Promise<T>,
-  setSource: React.Dispatch<React.SetStateAction<SourceState<T>>>,
-) {
-  return createPollingController({
-    fetcher,
-    onSuccess: (data) => setSource({ data, error: null, updatedAt: Date.now() }),
-    onError: (err) => setSource((prev) => ({ ...prev, error: toError(err) })),
-  });
+interface Reports {
+  /** The cluster that the reports are about. Null: the console has no controller to ask. */
+  cluster: string | null;
+  erasure: SourceState<ErasureStatus>;
+  preflight: SourceState<PreflightReport>;
+}
+
+const noReports = (cluster: string | null): Reports => ({
+  cluster,
+  erasure: INITIAL_SOURCE,
+  preflight: INITIAL_SOURCE,
+});
+
+/**
+ * The two reports that only a controller gives, for one cluster at a time. Another cluster, or
+ * none, starts without them in the same render, so that no earlier answer can enable an action.
+ */
+function useReports(cluster: string | null): Reports {
+  const [held, setReports] = React.useState(() => noReports(cluster));
+  const reports = held.cluster === cluster ? held : noReports(cluster);
+  if (reports !== held) setReports(reports);
+
+  React.useEffect(() => {
+    if (cluster === null) return;
+    const source = <K extends 'erasure' | 'preflight'>(
+      name: K,
+      fetcher: (signal: AbortSignal) => Promise<NonNullable<Reports[K]['data']>>,
+    ) => {
+      // An answer can still come between the render for another cluster and the end of this poll.
+      const settle = (next: Partial<SourceState<unknown>>) =>
+        setReports((prev) =>
+          prev.cluster === cluster ? { ...prev, [name]: { ...prev[name], ...next } } : prev,
+        );
+      return createPollingController({
+        fetcher,
+        onSuccess: (data) => settle({ data, error: null, updatedAt: Date.now() }),
+        onError: (err) => settle({ error: toError(err) }),
+      });
+    };
+    const group = createPollingGroup([
+      source('erasure', (signal) => getErasureStatus({ signal })),
+      source('preflight', (signal) => getOpsPreflight({ signal })),
+    ]);
+
+    // Poll on the view's own cadence. A tick skips only the source still in
+    // flight, so neither a slow sibling nor a new base capture delays a result.
+    void group.run('single-flight');
+    const timer = setInterval(() => {
+      if (!document.hidden) void group.run('single-flight');
+    }, TOPOLOGY_REFRESH_MS);
+
+    return () => {
+      clearInterval(timer);
+      group.dispose();
+    };
+  }, [cluster]);
+
+  return reports;
 }
 
 interface NamedSource {
@@ -51,8 +100,8 @@ function SourceAge({ subject, source: { error, updatedAt } }: NamedSource) {
  * Why the actions are off, while they are. Only the mode in the cluster report, which the console
  * sets from its own configuration, tells that there is no controller. A failed request does not.
  */
-function whyOff(mode: string, sources: NamedSource[], preflight?: PreflightReport): ActionsOff {
-  if (mode === 'direct') return { reason: 'direct' };
+function whyOff(direct: boolean, sources: NamedSource[], preflight?: PreflightReport): ActionsOff {
+  if (direct) return { reason: 'direct' };
   const failed = sources.filter(({ source }) => source.error);
   const denied = failed.filter(({ source }) => classifyLoadError(source.error) === 'forbidden');
   if (denied.length > 0) return { reason: 'denied', subjects: denied.map((s) => s.subject) };
@@ -95,27 +144,8 @@ function NodesPage({ snapshot, onOpenDetail, onTriggerAdminOp }: AdminViewsShare
 }
 
 function PlacementPage({ snapshot, onTriggerAdminOp }: AdminViewsSharedProps) {
-  const [erasure, setErasure] = React.useState<SourceState<ErasureStatus>>(INITIAL_SOURCE);
-  const [preflight, setPreflight] = React.useState<SourceState<PreflightReport>>(INITIAL_SOURCE);
-
-  React.useEffect(() => {
-    const group = createPollingGroup([
-      createTopologySource((signal) => getErasureStatus({ signal }), setErasure),
-      createTopologySource((signal) => getOpsPreflight({ signal }), setPreflight),
-    ]);
-
-    // Poll on the view's own cadence. A tick skips only the source still in
-    // flight, so neither a slow sibling nor a new base capture delays a result.
-    void group.run('single-flight');
-    const timer = setInterval(() => {
-      if (!document.hidden) void group.run('single-flight');
-    }, TOPOLOGY_REFRESH_MS);
-
-    return () => {
-      clearInterval(timer);
-      group.dispose();
-    };
-  }, []);
+  const direct = snapshot.mode === 'direct';
+  const { erasure, preflight } = useReports(direct ? null : snapshot.cluster_id);
 
   const canOperate = Boolean(
     erasure.data && !erasure.error && preflight.data?.ready && !preflight.error,
@@ -139,8 +169,8 @@ function PlacementPage({ snapshot, onTriggerAdminOp }: AdminViewsSharedProps) {
         resolvedErasure={erasure.data}
         erasureFailed={Boolean(erasure.error)}
         canOperate={canOperate}
-        off={canOperate ? null : whyOff(snapshot.mode, sources, preflight.data)}
-        ages={sources
+        off={canOperate ? null : whyOff(direct, sources, preflight.data)}
+        ages={(direct ? [] : sources)
           .filter(({ source }) => source.updatedAt !== null || !source.error)
           .map((source) => <SourceAge key={source.subject} {...source} />)}
         preflight={preflight.data ?? null}
