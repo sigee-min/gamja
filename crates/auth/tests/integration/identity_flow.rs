@@ -544,9 +544,10 @@ async fn stack_iam_publication_reauthorizes_once_and_denies_when_permission_expi
     use contracts::{
         headers::STACK_MUTATION,
         stack_rpc::{
-            self, Lease, StackTarget,
+            self, Lease, StackTarget, iam,
             mutation::{
-                Action, Effect, Kind, MutationContext, ServiceCall, ServiceOwner, ServiceReply,
+                Action, Effect, EpochGuards, Evaluated, Kind, MutationContext, ServiceCall,
+                ServiceOwner, ServiceReply,
             },
         },
         table::platform_specs::{
@@ -572,6 +573,7 @@ async fn stack_iam_publication_reauthorizes_once_and_denies_when_permission_expi
         ExpireOnceThenPublish,
         AlwaysExpireSecondBoundary,
         GenericUnauthorized,
+        Work(u64),
     }
 
     struct ControlledOwner {
@@ -580,9 +582,31 @@ async fn stack_iam_publication_reauthorizes_once_and_denies_when_permission_expi
         iam_calls: AtomicUsize,
         committed: AtomicUsize,
         seen_op_ids: parking_lot::Mutex<Vec<String>>,
+        renewable: parking_lot::Mutex<Option<bool>>,
+    }
+
+    impl ControlledOwner {
+        /// The owner's entry and final deadline checks around its own work.
+        fn work(&self, guards: &EpochGuards) -> model::Result<()> {
+            let Mode::Work(work_ms) = *self.mode.lock() else {
+                return Err(Error::Unauthorized);
+            };
+            *self.renewable.lock() = Some(guards.sole_second_boundary_deadline(u64::MAX).is_some());
+            guards.check_deadline(self.clock.as_ref())?;
+            self.clock.advance_ms(work_ms);
+            guards.check_deadline(self.clock.as_ref())
+        }
     }
 
     impl ServiceOwner for ControlledOwner {
+        fn observe_iam(
+            &self,
+            read: Evaluated<iam::Observe>,
+        ) -> model::Result<Option<iam::Observation<Vec<u8>>>> {
+            self.iam_calls.fetch_add(1, Ordering::SeqCst);
+            self.work(&read.guards).map(|()| None)
+        }
+
         fn execute(&self, request: ServiceCall) -> model::Result<ServiceReply> {
             match request.effect {
                 Effect::InspectReceipt => Ok(ServiceReply::Missing),
@@ -608,6 +632,9 @@ async fn stack_iam_publication_reauthorizes_once_and_denies_when_permission_expi
                             Ok(ServiceReply::SecondBoundaryExpired)
                         }
                         Mode::GenericUnauthorized => Err(Error::Unauthorized),
+                        Mode::Work(_) => self
+                            .work(&request.evaluation.guards)
+                            .map(|()| ServiceReply::Published("iam-inc-1".into())),
                     }
                 }
                 _ => Err(Error::Unauthorized),
@@ -641,35 +668,43 @@ async fn stack_iam_publication_reauthorizes_once_and_denies_when_permission_expi
             },
         )
         .unwrap();
-    let valid_key = bootstrap
-        .create_static_key_as_root(CreateStaticKeyRequest {
-            name: "stack-iam-valid".into(),
-            description: "valid across second boundary".into(),
+    let scoped_key = |name: &str, policy_json: &str| {
+        bootstrap.create_static_key_as_root(CreateStaticKeyRequest {
+            name: name.into(),
+            description: name.into(),
             namespace: Some("root".into()),
             role_arn: None,
-            policy_json: Some(
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:CreatePolicy","Resource":"*"}]}"#
-                    .into(),
-            ),
+            policy_json: Some(policy_json.into()),
             expires_at: None,
         })
-        .await
-        .unwrap();
+    };
+    let valid_key = scoped_key(
+        "stack-iam-valid",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:CreatePolicy","iam:GetPolicy"],"Resource":"*"}]}"#,
+    )
+    .await
+    .unwrap();
     // 2023-11-14T22:13:21Z == 1_700_000_001s (the exact second boundary).
-    let expiring_key = bootstrap
-        .create_static_key_as_root(CreateStaticKeyRequest {
-            name: "stack-iam-expiring".into(),
-            description: "permission expires at second boundary".into(),
-            namespace: Some("root".into()),
-            role_arn: None,
-            policy_json: Some(
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:CreatePolicy","Resource":"*","Condition":{"DateLessThan":{"aws:CurrentTime":"2023-11-14T22:13:21Z"}}}]}"#
-                    .into(),
-            ),
-            expires_at: None,
-        })
-        .await
-        .unwrap();
+    let expiring_key = scoped_key(
+        "stack-iam-expiring",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:CreatePolicy","iam:GetPolicy"],"Resource":"*","Condition":{"DateLessThan":{"aws:CurrentTime":"2023-11-14T22:13:21Z"}}}]}"#,
+    )
+    .await
+    .unwrap();
+    // A deny that never matches still makes the evidence depend on time.
+    let deny_key = scoped_key(
+        "stack-iam-time-deny",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:CreatePolicy","iam:GetPolicy"],"Resource":"*"},{"Effect":"Deny","Action":"iam:*","Resource":"*","Condition":{"NumericLessThan":{"aws:EpochTime":"0"}}}]}"#,
+    )
+    .await
+    .unwrap();
+    // Allows the exact entity but not the collection route's wildcard.
+    let narrow_key = scoped_key(
+        "stack-iam-narrow",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:CreatePolicy","Resource":"arn:gamja:iam::root:policy/app-read"}]}"#,
+    )
+    .await
+    .unwrap();
     bootstrap.quiesce(Duration::from_secs(2)).await.unwrap();
 
     let clock = ManualClock::arc(START_MS);
@@ -709,6 +744,7 @@ async fn stack_iam_publication_reauthorizes_once_and_denies_when_permission_expi
         iam_calls: AtomicUsize::new(0),
         committed: AtomicUsize::new(0),
         seen_op_ids: parking_lot::Mutex::new(Vec::new()),
+        renewable: parking_lot::Mutex::new(None),
     });
     let services = MultiplexServices::default()
         .with_publications(owner.clone())
@@ -730,7 +766,10 @@ async fn stack_iam_publication_reauthorizes_once_and_denies_when_permission_expi
     )
     .unwrap();
 
+    // (GET observation, gateway sync limit, signing time)
+    let wire = parking_lot::Mutex::new((false, START_MS + 60_000, SIGN_SECS));
     let send_publish = |key: &auth::static_key::StaticKeyCreated, op_id: &str| {
+        let (observe, sync_deadline_ms, signed_secs) = *wire.lock();
         let auth = auth.clone();
         let pool = pool.clone();
         let access_key = key.access_key.clone();
@@ -760,12 +799,26 @@ async fn stack_iam_publication_reauthorizes_once_and_denies_when_permission_expi
                 dependencies: Default::default(),
                 payload: model::ChunkId::from_bytes(&body).0,
             };
+            let (mut method, mut uri) = (http::Method::POST, "/auth/v1/authz/policies");
+            let (mut header, mut body) = (ctx.encode(&body).unwrap(), body);
+            let (mut action, mut resource) = ("iam:CreatePolicy", "*");
+            if observe {
+                let read = iam::Observe {
+                    target: ctx.target,
+                    lease: ctx.lease,
+                    kind: ctx.kind,
+                    name: ctx.name,
+                };
+                (method, uri) = (http::Method::GET, "/auth/v1/authz/policies/root/app-read");
+                (header, body) = (read.encode().unwrap(), Bytes::new());
+                (action, resource) = ("iam:GetPolicy", "arn:gamja:iam::root:policy/app-read");
+            }
             let mut signed = http::Request::builder()
-                .method(http::Method::POST)
-                .uri("/auth/v1/authz/policies")
+                .method(method)
+                .uri(uri)
                 .header("host", "127.0.0.1:33333")
                 .header("origin", ORG)
-                .header(STACK_MUTATION, ctx.encode(&body).unwrap())
+                .header(STACK_MUTATION, header)
                 .body(body.clone())
                 .unwrap();
             sign_request(
@@ -778,17 +831,17 @@ async fn stack_iam_publication_reauthorizes_once_and_denies_when_permission_expi
                 },
                 "us-east-1",
                 "iam",
-                SIGN_SECS,
+                signed_secs,
             )
             .unwrap();
             let (mut parts, body) = signed.into_parts();
             let transport = FrontDoorTransport::direct_plaintext(IpAddr::V4(Ipv4Addr::LOCALHOST));
             parts.extensions.insert(StackIamGate {
-                action: "iam:CreatePolicy",
-                resource: "*".into(),
+                action,
+                resource: resource.into(),
                 region: "us-east-1".into(),
                 transport,
-                sync_deadline_ms: START_MS + 60_000,
+                sync_deadline_ms,
             });
             parts.extensions.insert(pool);
             let req = http::Request::from_parts(parts, Full::new(body));
@@ -841,6 +894,47 @@ async fn stack_iam_publication_reauthorizes_once_and_denies_when_permission_expi
     assert_eq!(resp.status(), 401);
     assert_eq!(owner.iam_calls.load(Ordering::SeqCst), 1);
     assert_eq!(owner.committed.load(Ordering::SeqCst), 0);
+
+    // Evidence age (#2861). Samples sit 999 ms into their second (START_MS) or on it (`x`).
+    // Columns: key, GET, sample, sync limit, signed at, owner work, status, and whether the
+    // deadline is renewable (never for a GET; `None`: the owner is never reached).
+    let (x, far, soon) = (START_MS - 999, START_MS + 60_000, START_MS + 500);
+    let stale = SIGN_SECS - 300; // The signature expires 1 ms after START_MS.
+    let (age, time, deny, narrow) = (&valid_key, &expiring_key, &deny_key, &narrow_key);
+    let rows = [
+        (age, false, START_MS, far, SIGN_SECS, 5, 200, Some(false)),
+        (age, false, START_MS, far, SIGN_SECS, 999, 200, Some(false)),
+        (age, false, START_MS, far, SIGN_SECS, 1000, 401, Some(false)),
+        (age, true, START_MS, far, SIGN_SECS, 5, 200, Some(false)),
+        (age, true, START_MS, far, SIGN_SECS, 999, 200, Some(false)),
+        (age, true, START_MS, far, SIGN_SECS, 1000, 401, Some(false)),
+        (age, false, x, far, SIGN_SECS, 999, 200, Some(false)),
+        (age, false, x, far, SIGN_SECS, 1000, 401, Some(false)),
+        (time, false, x, far, SIGN_SECS, 999, 200, Some(true)),
+        (time, true, START_MS, far, SIGN_SECS, 5, 401, Some(false)),
+        (deny, false, START_MS, far, SIGN_SECS, 5, 401, Some(true)),
+        (deny, true, START_MS, far, SIGN_SECS, 5, 401, Some(false)),
+        (narrow, false, START_MS, far, SIGN_SECS, 0, 401, None),
+        (age, false, START_MS, soon, SIGN_SECS, 499, 200, Some(false)),
+        (age, false, START_MS, soon, SIGN_SECS, 500, 401, Some(false)),
+        (age, false, START_MS, far, stale, 0, 200, Some(false)),
+        (age, false, START_MS, far, stale, 1, 401, Some(false)),
+    ];
+    for (row, (key, get, sample, sync, signed, work, status, renewable)) in
+        rows.into_iter().enumerate()
+    {
+        clock.set_ms(sample);
+        *wire.lock() = (get, sync, signed);
+        *owner.mode.lock() = Mode::Work(work);
+        *owner.renewable.lock() = None;
+        owner.iam_calls.store(0, Ordering::SeqCst);
+        let got = send_publish(key, &format!("{row:064}")).await.status();
+        let seen = (got.as_u16(), *owner.renewable.lock());
+        assert_eq!(seen, (status, renewable), "row {row}");
+        // One authorization and one owner attempt: nothing is retried.
+        let calls = owner.iam_calls.load(Ordering::SeqCst);
+        assert_eq!(calls, usize::from(renewable.is_some()), "row {row}");
+    }
 
     server.shutdown().unwrap();
     auth.quiesce(Duration::from_secs(2)).await.unwrap();

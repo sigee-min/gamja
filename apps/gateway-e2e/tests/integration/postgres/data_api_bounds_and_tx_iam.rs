@@ -930,7 +930,7 @@ async fn catalog_fixture() {
     struct Vault {
         version: Arc<AtomicUsize>,
         clock: Arc<CatalogClock>,
-        expire: std::sync::atomic::AtomicBool,
+        lookup_ms: AtomicU64,
     }
     impl SecretResolver for Vault {
         fn resolve_db_secret<'a>(
@@ -941,9 +941,8 @@ async fn catalog_fixture() {
         {
             assert_eq!(arn, ADMIN);
             // The challenge carries the evidence issued before this lookup.
-            if self.expire.swap(false, Ordering::SeqCst) {
-                assert_eq!(self.clock.0.fetch_add(1, Ordering::SeqCst) % 1000, 999);
-            }
+            let elapsed = self.lookup_ms.swap(0, Ordering::SeqCst);
+            self.clock.0.fetch_add(elapsed, Ordering::SeqCst);
             Box::pin(async {
                 Ok(ResolvedDbSecret {
                     username: "postgres".into(),
@@ -1031,7 +1030,7 @@ async fn catalog_fixture() {
     let vault = Arc::new(Vault {
         version: Arc::new(AtomicUsize::new(1)),
         clock: clock.clone(),
-        expire: false.into(),
+        lookup_ms: 0.into(),
     });
     let app = RdsDataApiApp::new(
         Arc::new(NoopRdbPort),
@@ -1149,14 +1148,16 @@ async fn catalog_fixture() {
     observe.action = Action::Recover;
     observe.operation_id = "cd".repeat(32);
     let read = json!({"type":"observe","passwordSecretArn":ROLE});
+    let start = clock.now_ms();
+    vault.lookup_ms.store(999, Ordering::SeqCst);
     let state = send(observe.clone(), read.clone(), StatusCode::OK).await;
+    assert_eq!(clock.now_ms() - start, 999);
     assert_eq!(state["applied"]["versionId"], "version-1");
     assert_eq!(state["currentVersionId"], "version-1");
-    // The same authorized read succeeds at deadline - 1 ms, but must
-    // fail when the agent receives the challenge at the exclusive deadline.
-    vault.expire.store(true, Ordering::SeqCst);
+    let start = clock.now_ms();
+    vault.lookup_ms.store(1000, Ordering::SeqCst);
     send(observe.clone(), read.clone(), StatusCode::FORBIDDEN).await;
-    assert_eq!(clock.now_ms() % 1000, 0);
+    assert_eq!(clock.now_ms() - start, 1000);
     vault.version.store(2, Ordering::SeqCst);
     let state = send(observe.clone(), read.clone(), StatusCode::OK).await;
     assert_eq!(state["applied"]["versionId"], "version-1");

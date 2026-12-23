@@ -441,11 +441,17 @@ pub struct ContextNeeds {
     pub needs_existing_object_tags: bool,
     pub existing_object_tag_keys: BTreeSet<String>,
     pub needs_leading_keys: bool,
+    /// A statement in scope reads the evaluation clock.
+    pub needs_current_time: bool,
 }
 
 impl ContextNeeds {
     pub fn record_key(&mut self, key: &ConditionKey) {
+        // Exhaustive on purpose: a new key must say here whether it reads the clock.
         match key {
+            ConditionKey::AwsCurrentTime | ConditionKey::AwsEpochTime => {
+                self.needs_current_time = true;
+            }
             ConditionKey::AwsResourceTag(k) => {
                 self.needs_resource_tags = true;
                 self.resource_tag_keys.insert(k.clone());
@@ -457,7 +463,34 @@ impl ContextNeeds {
             ConditionKey::DynamoDbLeadingKeys => {
                 self.needs_leading_keys = true;
             }
-            _ => {}
+            ConditionKey::AwsSourceIp
+            | ConditionKey::AwsSourceArn
+            | ConditionKey::AwsSourceAccount
+            | ConditionKey::AwsSecureTransport
+            | ConditionKey::AwsPrincipalArn
+            | ConditionKey::AwsPrincipalTag(_)
+            | ConditionKey::AwsRequestTag(_)
+            | ConditionKey::AwsTagKeys
+            | ConditionKey::AwsUserId
+            | ConditionKey::GamjaNamespace
+            | ConditionKey::GamjaIssuer
+            | ConditionKey::GamjaSub
+            | ConditionKey::GamjaAud
+            | ConditionKey::GamjaClaim(_)
+            | ConditionKey::GamjaTargetRoleName
+            | ConditionKey::GamjaAuthMethod
+            | ConditionKey::GamjaAllowConsoleAdmin
+            | ConditionKey::GamjaEmailVerified
+            | ConditionKey::GamjaBranchId
+            | ConditionKey::S3Prefix
+            | ConditionKey::S3Delimiter
+            | ConditionKey::S3MaxKeys
+            | ConditionKey::StsExternalId
+            | ConditionKey::StsRoleSessionName
+            | ConditionKey::StsSourceIdentity
+            | ConditionKey::IamPassedToService
+            | ConditionKey::OidcIssuerSub(_)
+            | ConditionKey::OidcIssuerAud(_) => {}
         }
     }
 }

@@ -637,9 +637,9 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
                     Err(Error::Unauthorized)
                 ));
                 if self.expire.swap(false, SeqCst) {
-                    // Cross the IAM second after authorization, before the gateway
+                    // Age the evidence out after authorization, before the gateway
                     // receives the reply. Check both edges against this exact proof.
-                    let deadline = (self.clock.now_secs() + 1) * 1000;
+                    let deadline = self.clock.now_ms() + 1000;
                     self.clock.0.store(deadline - 1, SeqCst);
                     guards.check_deadline(self.clock.as_ref())?;
                     self.clock.0.store(deadline, SeqCst);
