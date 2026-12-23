@@ -325,13 +325,7 @@ impl Authority {
             if self.is_ambiguous_local_idp_identity_live(&identity).await? {
                 return Err(Error::Unauthorized);
             }
-            if self
-                .scim_enrichment_live(&identity)
-                .await?
-                .is_some_and(|s| !s.active)
-            {
-                return Err(Error::Unauthorized);
-            }
+            self.bind_directory_owner(&mut identity).await?;
         }
         let now_secs = crate::now()?;
         let expires = now_secs
@@ -625,6 +619,12 @@ impl Authority {
         let _permit = self.enter()?;
         self.authorize_privileged_action(cookie, Some(csrf), "iam:DeleteAccessKey", access)
             .await?;
+        if self
+            .remove_undecodable::<Issued>(crate::records::Kind::Credential, &key(access)?)
+            .await?
+        {
+            return Ok(());
+        }
         self.commit_sts_session_revocation(access).await
     }
 }

@@ -177,6 +177,184 @@ pub(super) fn scim_lookup_pks(row: &UserRow<String>) -> BTreeSet<String> {
     )
 }
 
+/// Deprovisioning history, one partition. A row holds the keyed hash of one scoped identifier and
+/// the lowest generation that identifier may start from again, and is never removed. A row for a
+/// directory id whose user row still exists marks a pending removal. While no live row matches, an
+/// identity with a history row is refused: it cannot become independent again.
+pub(super) const HISTORY_PK: &str = "SCIM_HISTORY";
+
+/// Cluster-wide key that keeps names and addresses out of the history.
+#[derive(Clone)]
+pub(crate) struct HistoryKey(zeroize::Zeroizing<[u8; 32]>);
+
+impl HistoryKey {
+    pub(crate) fn of(authority: &crate::Authority) -> Self {
+        Self(authority.derive_domain_key(b"directory-history"))
+    }
+
+    pub(super) fn row(&self, identifier: &str) -> String {
+        model::hex::encode(&model::crypto::hmac_sha256(&*self.0, identifier.as_bytes()))
+    }
+}
+
+pub(super) fn scoped_identifiers(
+    tenant: &str,
+    user_id: &str,
+    external_id: Option<&str>,
+    user_name: Option<&str>,
+    email: &str,
+) -> BTreeSet<String> {
+    let mut ids = scim_lookup_pks_for(tenant, user_id, external_id, user_name, email);
+    if tenant == SCIM_TENANT {
+        ids.insert(contracts::directory::primary_key("USER", tenant, user_id));
+    }
+    ids
+}
+
+fn history_generation(
+    table: &dyn TablePort,
+    table_id: TableId,
+    row: String,
+) -> Result<Option<u64>> {
+    let item = table
+        .get_item(&GetItemReq {
+            table_id,
+            key: crate::table_store::kv_key(HISTORY_PK, row),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })?
+        .item;
+    item.map(|item| match item.get("gen") {
+        Some(AttributeValue::S(v)) => v
+            .parse()
+            .map_err(|_| Error::corruption("invalid directory history row")),
+        _ => Err(Error::corruption("invalid directory history row")),
+    })
+    .transpose()
+}
+
+/// The highest generation recorded for any of `identifiers`, or `None` without history.
+pub(super) fn history_floor(
+    table: &dyn TablePort,
+    table_id: TableId,
+    key: &HistoryKey,
+    identifiers: &BTreeSet<String>,
+) -> Result<Option<u64>> {
+    let mut floor = None;
+    for id in identifiers {
+        floor = floor.max(history_generation(table, table_id, key.row(id))?);
+    }
+    Ok(floor)
+}
+
+/// Transaction actions that record `identifiers` at `generation`, never lowering a stored one.
+fn append_history_actions(
+    table: &dyn TablePort,
+    table_id: TableId,
+    key: &HistoryKey,
+    identifiers: &BTreeSet<String>,
+    generation: u64,
+    actions: &mut Vec<Arc<TransactWriteAction>>,
+) -> Result<()> {
+    for id in identifiers {
+        let row = key.row(id);
+        let previous = history_generation(table, table_id, row.clone())?;
+        let condition = match previous {
+            None => absent_condition(),
+            Some(old) => number_condition("gen", old),
+        };
+        let next = generation.max(previous.unwrap_or(0));
+        actions.push(Arc::new(TransactWriteAction::Put {
+            table_id,
+            item: BTreeMap::from([
+                ("pk".to_owned(), AttributeValue::S(HISTORY_PK.to_owned())),
+                ("sk".to_owned(), AttributeValue::S(row)),
+                ("gen".to_owned(), AttributeValue::S(next.to_string())),
+            ]),
+            condition: Some(condition),
+        }));
+    }
+    Ok(())
+}
+
+pub(super) fn number_condition(attribute: &str, old: u64) -> ConditionExpr {
+    ConditionExpr {
+        expression: format!("{attribute} = :old"),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([(":old".to_owned(), AttributeValue::S(old.to_string()))]),
+    }
+}
+
+pub(super) fn row_identifiers<S>(row: &UserRow<S>) -> BTreeSet<String> {
+    scoped_identifiers(
+        &row.tenant,
+        &row.user_id,
+        row.external_id.as_deref(),
+        row.user_name.as_deref(),
+        &row.email,
+    )
+}
+
+/// [`record_user_history`] for a writer outside this crate, which only creates and edits rows.
+pub fn append_user_history<S>(
+    table: &dyn TablePort,
+    table_id: TableId,
+    authority: &crate::Authority,
+    previous: Option<&UserRow<S>>,
+    next: &mut UserRow<S>,
+    actions: &mut Vec<Arc<TransactWriteAction>>,
+) -> Result<()> {
+    let key = HistoryKey::of(authority);
+    record_user_history(table, table_id, &key, previous, next, false, actions).map(|_| ())
+}
+
+/// The one history rule for every writer of a user row, applied in the writer's transaction.
+/// A row whose removal is pending cannot change. Identifiers the row newly takes start it above
+/// every generation revoked under them; released ones are recorded. `retire` records the row's
+/// own identifiers as the first step of its removal. Returns the newly taken identifiers.
+pub(super) fn record_user_history<S>(
+    table: &dyn TablePort,
+    table_id: TableId,
+    key: &HistoryKey,
+    previous: Option<&UserRow<S>>,
+    next: &mut UserRow<S>,
+    retire: bool,
+    actions: &mut Vec<Arc<TransactWriteAction>>,
+) -> Result<BTreeSet<String>> {
+    if let Some(row) = previous
+        && !retire
+        && row.tenant == SCIM_TENANT
+    {
+        let own = contracts::directory::primary_key("USER", &row.tenant, &row.user_id);
+        let removed = history_floor(table, table_id, key, &BTreeSet::from([own]))?;
+        if removed.is_some_and(|floor| floor >= row.revocation_gen) {
+            return Err(Error::Conflict("user removal is pending".into()));
+        }
+    }
+    let ids = row_identifiers(next);
+    let old = previous.map(row_identifiers).unwrap_or_default();
+    let taken: BTreeSet<String> = ids.difference(&old).cloned().collect();
+    let floor = history_floor(table, table_id, key, &taken)?;
+    next.revocation_gen = next.revocation_gen.max(floor.unwrap_or(0));
+    // A new row under a removed id starts above its floor, so it is never taken for the row whose
+    // removal is pending.
+    if previous.is_none() && next.tenant == SCIM_TENANT {
+        let own = contracts::directory::primary_key("USER", &next.tenant, &next.user_id);
+        if let Some(removed) = history_floor(table, table_id, key, &BTreeSet::from([own]))? {
+            let above = next_user_revocation_gen(removed, true, false)?;
+            next.revocation_gen = next.revocation_gen.max(above);
+        }
+    }
+    let released = old.difference(&ids).cloned().collect();
+    let unissued = next_user_revocation_gen(next.revocation_gen, true, false)?;
+    append_history_actions(table, table_id, key, &released, unissued, actions)?;
+    if retire {
+        append_history_actions(table, table_id, key, &ids, next.revocation_gen, actions)?;
+    }
+    Ok(taken)
+}
+
 /// A random generation avoids reusing a counter after deletion or restore.
 fn directory_revision(
     table_id: TableId,

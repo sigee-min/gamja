@@ -1,6 +1,7 @@
 use super::{
     SCIM_SCHEMA_PATCH, SCIM_SCHEMA_USER,
     http::{ScimError, scim_empty, scim_json, validate_scim_id, validate_scim_text},
+    idp_store::HistoryKey,
     types::{ScimGroupRecord, ScimPatchRequest, ScimUserInput, ScimUserRecord},
 };
 use crate::Authority;
@@ -55,10 +56,11 @@ impl Authority {
             validate_scim_text(ext, 256)?;
         }
         let max_users = self.with_external_auth(|ext| ext.scim.max_users);
+        let history = HistoryKey::of(self);
         let Some(record) = self
             .with_idp_directory(move |store| {
                 let user_name = input.user_name.clone();
-                store.create_user(&user_name, max_users, || {
+                store.create_user(&history, &user_name, max_users, || {
                     let id = format!("usr_{}", &crate::random(12)?[..12]);
                     input_to_user_record(id, input, crate::now()?)
                 })
@@ -88,8 +90,12 @@ impl Authority {
         validate_scim_text(&input.user_name, 256)?;
         let record = input_to_user_record(id.to_owned(), input, crate::now()?)?;
         let to_store = record.clone();
-        self.with_idp_directory(move |store| store.update_user(&to_store, &rev))
-            .await?;
+        let history = HistoryKey::of(self);
+        let max_users = self.with_external_auth(|ext| ext.scim.max_users);
+        self.with_idp_directory(move |store| {
+            store.update_user(&history, &to_store, &rev, max_users)
+        })
+        .await?;
         self.finish_scim_mutation().await?;
         let groups = self.load_all_scim_groups().await?;
         scim_json(200, &single_user_to_scim(&record, &groups))
@@ -189,27 +195,32 @@ impl Authority {
         }
         record.updated_at = crate::now()?;
         let to_store = record.clone();
-        self.with_idp_directory(move |store| store.update_user(&to_store, &rev))
-            .await?;
+        let history = HistoryKey::of(self);
+        let max_users = self.with_external_auth(|ext| ext.scim.max_users);
+        self.with_idp_directory(move |store| {
+            store.update_user(&history, &to_store, &rev, max_users)
+        })
+        .await?;
         self.finish_scim_mutation().await?;
         let groups = self.load_all_scim_groups().await?;
         scim_json(200, &single_user_to_scim(&record, &groups))
     }
 
+    /// Block the user, revoke its credentials, then remove the row. Until the row is gone the same
+    /// request finishes the remaining work, on any node.
     pub(super) async fn scim_delete_user(&self, id: &str) -> Result<Response<Full<Bytes>>> {
         validate_scim_id(id)?;
-        let id_owned = id.to_owned();
-        let user = self
-            .with_idp_directory(move |store| {
-                let (user, rev) = store.get_user(&id_owned)?.ok_or(Error::NotFound)?;
-                store.delete_user(&id_owned, &rev)?;
-                Ok(user)
-            })
+        let (id_owned, history, now) = (id.to_owned(), HistoryKey::of(self), crate::now()?);
+        let blocked = self
+            .with_idp_directory(move |store| store.block_for_removal(&history, &id_owned, now))
+            .await;
+        // Also without a row: a removal interrupted before its last epoch bump is published here.
+        self.finish_scim_mutation().await?;
+        let (user, payload) = blocked?.ok_or(Error::NotFound)?;
+        self.revoke_for_removal(&user.id).await?;
+        self.with_idp_directory(move |store| store.delete_user(&user.id, &payload))
             .await?;
-        self.invalidate_scim_cache();
-        self.revoke_sts_for_scim_user(&user).await?;
-        self.revoke_static_keys_for_scim_user(&user).await?;
-        self.bump_revocation_epoch_async().await?;
+        self.finish_scim_mutation().await?;
         Ok(scim_empty(204))
     }
 }

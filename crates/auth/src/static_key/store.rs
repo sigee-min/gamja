@@ -200,13 +200,15 @@ impl Authority {
     async fn persist_static_key(&self, input: PersistStaticKeyInput) -> Result<StaticKeyCreated> {
         let access_key = generate_access_key()?;
         let secret_salt = generate_secret_salt()?;
+        let owner_identity = input.owner_identity;
+        let owner = self.stored_directory_owner(&owner_identity).await?;
         let record = StaticKeyRecord {
             access_key: access_key.clone(),
             name: input.name,
             description: input.description,
             namespace: input.namespace,
-            owner_subject: input.owner_identity.subject.clone(),
-            owner_identity: input.owner_identity,
+            owner_subject: owner_identity.subject.clone(),
+            owner_identity,
             role_arn: input.role_arn,
             policy_json: input.policy_json,
             secret_salt,
@@ -218,11 +220,19 @@ impl Authority {
         let key = static_storage_key(&record.access_key)?;
         self.create_counted(
             records::Kind::StaticKey,
-            key,
+            key.clone(),
             &record,
             self.config.limits.max_static_keys,
         )
         .await?;
+        if !self
+            .owner_unchanged(&record.owner_identity, owner.as_ref())
+            .await
+        {
+            self.commit_static_key_revocation(&key, &access_key, |_| Ok(()))
+                .await?;
+            return Err(Error::Unauthorized);
+        }
 
         let secret = self.derive_static_key_secret(&record.access_key, &record.secret_salt);
         Ok(StaticKeyCreated {
@@ -364,6 +374,19 @@ impl Authority {
         let caller = Self::static_key_owner_identity(&access, identity_opt);
 
         let key = static_storage_key(access_key)?;
+        // Ownership of an undecodable row cannot be checked, so only an administrator with the
+        // explicit right may remove it; an owner's request fails as before.
+        if access.is_admin
+            && self
+                .authorize_privileged_action(cookie, Some(csrf), "iam:DeleteAccessKey", access_key)
+                .await
+                .is_ok()
+            && self
+                .remove_undecodable::<StaticKeyRecord>(records::Kind::StaticKey, &key)
+                .await?
+        {
+            return Ok(());
+        }
         self.commit_static_key_revocation(&key, access_key, |record| {
             if !access.is_admin && !record.is_owned_by(&caller) {
                 return Err(Error::Unauthorized);

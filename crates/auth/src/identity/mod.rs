@@ -37,6 +37,30 @@ pub enum LocalIdpIdentityKind {
     Client,
 }
 
+/// What the server's directory resolver found when a credential was made. Only the resolver sets
+/// it, for a fresh sign-in, and derived credentials keep it or its absence; it is not a claim, so no
+/// policy, trust condition or explain output reads it. Without a mark the identity is a sign-in
+/// being verified, or a row written before marks existed or derived from one, which is not the same
+/// as independent.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum DirectoryMark {
+    /// Owned by exactly this directory id, bound at this revocation generation. A removal of the
+    /// id at a higher generation refuses the credential.
+    Managed { id: String, generation: u64 },
+    /// Resolved against directory and history, and found in neither.
+    Independent,
+}
+
+impl std::fmt::Debug for DirectoryMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Managed { .. } => "Managed(..)",
+            Self::Independent => "Independent",
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
@@ -47,6 +71,10 @@ pub struct Identity {
     pub subject: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_idp_kind: Option<LocalIdpIdentityKind>,
+    /// Absent or a mark: any other stored value, `null` included, does not decode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "stored_mark")]
+    pub directory: Option<DirectoryMark>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub email: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -60,6 +88,13 @@ pub struct Identity {
     #[serde(deserialize_with = "Option::deserialize")]
     pub source_identity: Option<String>,
 }
+
+fn stored_mark<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> std::result::Result<Option<DirectoryMark>, D::Error> {
+    DirectoryMark::deserialize(value).map(Some)
+}
+
 impl Identity {
     pub fn is_local_idp_client(&self) -> bool {
         self.local_idp_kind == Some(LocalIdpIdentityKind::Client)

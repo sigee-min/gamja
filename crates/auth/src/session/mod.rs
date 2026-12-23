@@ -49,7 +49,11 @@ pub(crate) struct Flow {
 const SESSIONS: &str = "auth/v1/session/";
 pub(crate) const FLOWS: &str = "auth/v1/flow/";
 impl Authority {
-    pub(crate) async fn create_session(&self, principal: Principal) -> Result<ConsoleSession> {
+    pub(crate) async fn create_session(&self, mut principal: Principal) -> Result<ConsoleSession> {
+        let owner = match &mut principal {
+            Principal::LocalAdmin => None,
+            Principal::External { identity, .. } => self.bind_directory_owner(identity).await?,
+        };
         let (access, identity_opt) = self.principal_access_with_identity(&principal).await?;
         let provider = identity_opt
             .as_ref()
@@ -59,17 +63,26 @@ impl Authority {
             .checked_add(self.config.limits.session_ttl.as_secs())
             .ok_or(Error::Unauthorized)?;
         let csrf = crate::random(32)?;
+        let key = format!("{SESSIONS}{id}");
+        let session = Session {
+            principal,
+            expires,
+            csrf: csrf.clone(),
+        };
         self.create_counted(
             Kind::Session,
-            format!("{SESSIONS}{id}"),
-            &Session {
-                principal,
-                expires,
-                csrf: csrf.clone(),
-            },
+            key.clone(),
+            &session,
             self.config.limits.max_sessions,
         )
         .await?;
+        if let Principal::External { identity, .. } = &session.principal
+            && !self.owner_unchanged(identity, owner.as_ref()).await
+        {
+            let raw = crate::records::encode(&session)?;
+            self.delete_counted(Kind::Session, &key, &raw).await?;
+            return Err(Error::Unauthorized);
+        }
         let payload = format!("v1.{id}.{expires}");
         let signature =
             URL_SAFE_NO_PAD.encode(self.signature("console-session", payload.as_bytes()));

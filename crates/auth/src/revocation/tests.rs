@@ -11,10 +11,14 @@ use contracts::table::{
     TransactWriteAction,
 };
 use contracts_test_support::{HookedTable, MemTable};
+#[cfg(feature = "scim-admin")]
+use serde_json::{Value, json};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+#[cfg(feature = "scim-admin")]
+use transport::http_client::{HttpClient, HttpRequest};
 
 const ROLE: &str = "arn:aws:iam::123456789012:role/revocation-tester";
 const SCIM_BEARER: &str = "scim-test-static-bearer-token-0123456789";
@@ -76,6 +80,7 @@ async fn build_authority(store: PlatformTableClient, idp: &MockOidcIdp) -> Arc<A
     cfg.providers.scim = ScimConfig {
         enabled: true,
         static_bearer_token: Some(zeroize::Zeroizing::new(SCIM_BEARER.into())),
+        max_users: 1,
         ..ScimConfig::new()
     };
     Authority::new(store, cfg).await.unwrap()
@@ -136,7 +141,10 @@ struct FaultTable {
     fail_reads: AtomicBool,
     fail_table_reads: parking_lot::Mutex<Option<TableId>>,
     fail_delete_transact: AtomicBool,
+    fail_write: parking_lot::Mutex<Option<WriteFault>>,
 }
+
+type WriteFault = Box<dyn FnMut(&str) -> bool + Send>;
 
 impl FaultTable {
     fn into_client(self: &Arc<Self>) -> PlatformTableClient {
@@ -157,6 +165,10 @@ impl FaultTable {
                 port.query(req)
             })
             .on_transact_write(move |port, req| {
+                let fault = &mut *s_tx.fail_write.lock();
+                if fault.as_mut().is_some_and(|f| f(&format!("{req:?}"))) {
+                    return Err(Error::backend_message("injected write failure"));
+                }
                 if s_tx.fail_delete_transact.load(Ordering::Acquire)
                     && req
                         .items
@@ -462,5 +474,287 @@ async fn public_live_verify_sigv4_and_authorizer_enforce_live_quarantine_and_fai
             .is_err()
     );
     *raw.fail_table_reads.lock() = None;
+    Ok(())
+}
+
+#[cfg(feature = "scim-admin")]
+async fn scim(
+    node: &Arc<Authority>,
+    request: fn(String) -> HttpRequest,
+    path: &str,
+    body: &Value,
+) -> Result<(u16, Value)> {
+    let server = node.clone().serve("127.0.0.1:0".parse().unwrap()).await?;
+    let addr = server.local_addr();
+    let request = request(format!("http://{addr}/scim/v2/Users{path}"));
+    let request = request.bearer_auth(SCIM_BEARER).unwrap().json(body);
+    let client = HttpClient::new(Default::default()).unwrap();
+    let reply = client.send(request.unwrap()).await.unwrap();
+    server.shutdown().await?;
+    Ok((reply.status.as_u16(), reply.json().unwrap_or_default()))
+}
+
+#[cfg(feature = "scim-admin")]
+async fn usable(node: &Authority, cookie: &str, dav: &str, keys: [&str; 2]) -> Result<[bool; 4]> {
+    Ok([
+        node.user_session(cookie).await.is_ok(),
+        node.dav_credential_access(dav).await.is_ok(),
+        node.signing_session(keys[0]).await?.is_some(),
+        node.signing_session(keys[1]).await?.is_some(),
+    ])
+}
+
+#[cfg(feature = "scim-admin")]
+async fn remove(node: &Arc<Authority>, path: &str) -> Result<u16> {
+    Ok(scim(node, HttpRequest::delete, path, &Value::Null).await?.0)
+}
+
+#[cfg(feature = "scim-admin")]
+async fn provision(node: &Arc<Authority>, name: &str) -> Result<(u16, String)> {
+    let user = json!({"userName": name, "externalId": name, "displayName": name, "active": true});
+    let (status, user) = scim(node, HttpRequest::post, "", &user).await?;
+    Ok((
+        status,
+        format!("/{}", user["id"].as_str().unwrap_or_default()),
+    ))
+}
+
+#[cfg(feature = "scim-admin")]
+async fn sign_in(auth: &Arc<Authority>, token: &str) -> Result<([Principal; 2], String, String)> {
+    let identity = auth.verify_external_workload_token(token).await?.0;
+    assert!(identity.directory.is_none(), "no input sets the mark");
+    assert!(serde_json::to_value(&identity).unwrap()["directory"].is_null());
+    let identity = Box::new(identity);
+    let login = Principal::External {
+        identity,
+        role_arn: ROLE.into(),
+    };
+    let session = auth.create_session(login.clone()).await?;
+    let request = serde_json::from_value(json!({"name": "k", "role_arn": ROLE}));
+    let (cookie, csrf) = (&session.cookie, &session.csrf_token);
+    let key = auth
+        .create_static_key(cookie, csrf, request.unwrap())
+        .await?;
+    let identity = Box::new(auth.session_identity(cookie).await?.unwrap());
+    let held = Principal::External {
+        identity,
+        role_arn: ROLE.into(),
+    };
+    Ok(([login, held], session.cookie, key.access_key))
+}
+
+#[cfg(feature = "scim-admin")]
+#[tokio::test]
+async fn removal_completes_after_interruption() -> Result<()> {
+    let idp = MockOidcIdp::start().await;
+    let token = idp.sign_jwt("alice", &["devs"]);
+    let cached = VerificationFreshness::CachedDataPlane;
+    let bad_id = "ASIA0000000000000000";
+    for step in 0.. {
+        let raw = Arc::new(FaultTable::default());
+        let first = build_authority(raw.into_client(), &idp).await;
+        seed_revocation_role(&first);
+        let observer = build_authority(raw.into_client(), &idp).await;
+        let path = provision(&first, "alice").await?.1;
+        let one = issue_web_sts(&first, &idp, "alice", &["devs"], "one").await?;
+        let two = issue_web_sts(&first, &idp, "alice", &["devs"], "two").await?;
+        let ([login, held], _, static_key) = sign_in(&first, &token).await?;
+        let keys = [one.access_key_id, two.access_key_id, static_key];
+        let access = first.principal_access(&held).await?;
+        first.issue_dav_credential(held, &access, u64::MAX).await?;
+        for key in &keys {
+            assert!(observer.signing_session(key).await?.is_some());
+        }
+        // Step 0: an unwritable and an undecodable row, sorted first. Step n: dies at write n.
+        let (kind, bad) = (crate::records::Kind::Credential, crate::sts::key(bad_id)?);
+        if step == 0 {
+            let (id, limit) = (bad.clone(), first.config.limits.max_credentials);
+            first.create_counted(kind, id, &json!({}), limit).await?;
+        }
+        let (mut left, row) = (step, keys[0].clone());
+        *raw.fail_write.lock() = Some(Box::new(move |write: &str| match step {
+            0 => write.contains(&row),
+            _ if left > 1 => {
+                left -= 1;
+                false
+            }
+            _ => true,
+        }));
+        let done = remove(&first, &path).await? == 204;
+        if step == 0 {
+            assert!(!done, "work is left");
+            let kept = scim(&first, HttpRequest::get, &path, &Value::Null).await?;
+            assert_eq!((kept.0, &kept.1["active"]), (200, &false.into()));
+            for key in &keys[1..] {
+                assert!(first.signing_session(key).await?.is_none());
+            }
+            for prefix in ["auth/v1/davcredential/", "auth/v1/session/"] {
+                assert!(first.records.list(prefix, None, 8)?.keys.is_empty());
+            }
+            let on = json!({"Operations": [{"op": "replace", "path": "active", "value": true}]});
+            assert_eq!(scim(&first, HttpRequest::patch, &path, &on).await?.0, 409);
+        }
+        *raw.fail_write.lock() = None;
+        let restarted = build_authority(raw.into_client(), &idp).await;
+        if step == 0 {
+            assert_ne!(remove(&restarted, &path).await?, 204, "unreadable row");
+            let admin = restarted.create_session(Principal::LocalAdmin).await?;
+            let stale = restarted.delete_counted_with(kind, &bad, b"old", true);
+            assert!(stale.await.is_err(), "another revision is never removed");
+            let epoch = restarted.local_revocation_epoch();
+            restarted
+                .revoke(&admin.cookie, &admin.csrf_token, bad_id)
+                .await?;
+            assert_eq!(restarted.local_revocation_epoch(), epoch + 1);
+        }
+        let again = remove(&restarted, &path).await?;
+        assert!(again == 404 || (!done && again == 204), "{again}");
+        observer.sync_revocation_epoch()?;
+        for node in [&restarted, &observer] {
+            for key in &keys {
+                let live = node.signing_session_with_freshness(key, cached).await;
+                assert!(!matches!(live, Ok(Some(_))), "step {step}");
+            }
+            assert!(node.create_session(login.clone()).await.is_err());
+        }
+        issue_web_sts(&restarted, &idp, "bob", &["devs"], "bob").await?;
+        if done && step > 0 {
+            assert_eq!(provision(&restarted, "alice").await?.0, 201);
+            assert!(restarted.signing_session(&keys[1]).await?.is_none());
+            issue_web_sts(&restarted, &idp, "alice", &["devs"], "new").await?;
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "scim-admin")]
+#[tokio::test]
+async fn directory_names_never_delete_and_replacement_fits() -> Result<()> {
+    use crate::{identity::DirectoryMark::Managed, scim::append_user_history as history};
+    use contracts::table::AttributeValue;
+    let idp = MockOidcIdp::start().await;
+    let faults = Arc::new(FaultTable::default());
+    let client = faults.into_client();
+    let auth = build_authority(client.clone(), &idp).await;
+    let peer = build_authority(client.clone(), &idp).await;
+    seed_revocation_role(&auth);
+    let mut claims = idp.default_claims();
+    claims["sub"] = "bob".into();
+    claims["directory"] = json!({"managed": "usr_other"});
+    let ([login, held], cookie, key) = sign_in(&auth, &idp.sign_claims(&claims)).await?;
+    let stored = format!("{}{key}", crate::static_key::STATIC_KEY_PREFIX);
+    let access = auth.principal_access(&held).await?;
+    let old = auth.create_session(login).await?;
+    let dav = auth.issue_dav_credential(held, &access, u64::MAX).await?;
+    let dav = serde_json::to_value(dav).unwrap();
+    let password = dav["password"].as_str().unwrap();
+    let temporary = issue_web_sts(&auth, &idp, "bob", &["devs"], "bob").await?;
+    let keys = [key.as_str(), temporary.access_key_id.as_str()];
+    let path = provision(&auth, "bob").await?.1;
+    // A row alone can only block an independent credential: it lends nothing.
+    assert_eq!(usable(&peer, &cookie, password, keys).await?, [true; 4]);
+    let effective = auth.session_access_with_context(&cookie, None).await?.1;
+    assert_eq!(effective.unwrap().display_name, None, "nothing is lent");
+    // What is derived from a session stored without a mark gets none either.
+    let session = format!("auth/v1/session/{}", old.cookie.split('.').nth(1).unwrap());
+    let raw = auth.records.load(&session)?.unwrap();
+    let text = String::from_utf8_lossy(&raw).replace("\"directory\":\"independent\",", "");
+    let at = RecordCondition::Revision(ChunkId::from_bytes(&raw));
+    let put = AuthRecordMutation::put(session, at, text.into_bytes());
+    auth.records.apply(&[put])?;
+    let request = serde_json::from_value(json!({"name": "d", "role_arn": ROLE})).unwrap();
+    let derived = auth.create_static_key(&old.cookie, &old.csrf_token, request);
+    let derived = derived.await?.access_key;
+    let kept = format!("{}{derived}", crate::static_key::STATIC_KEY_PREFIX);
+    let kept = auth.records.load(&kept)?.unwrap();
+    assert!(!String::from_utf8_lossy(&kept).contains("\"directory\""));
+    let id = path[1..].to_owned();
+    let payload = auth.idp_directory.get_user(&id)?.unwrap().1;
+    let foreign = build_authority(client.clone(), &MockOidcIdp::start().await).await;
+    assert!(foreign.signing_session(&key).await?.is_none(), "origin");
+    for active in [false, true] {
+        let op = json!({"Operations": [{"op": "replace", "path": "active", "value": active}]});
+        scim(&auth, HttpRequest::patch, &path, &op).await?;
+        assert!(auth.signing_session(&key).await?.is_none(), "moved");
+    }
+    assert_eq!(remove(&auth, &path).await?, 204);
+    let raw = auth.records.load(&stored)?.unwrap();
+    let mut row: crate::static_key::StaticKeyRecord = crate::records::decode(&raw)?;
+    assert!(!row.revoked, "a name alone deletes nothing");
+    assert!(auth.signing_session(&key).await?.is_none(), "but it blocks");
+    let mut path = provision(&auth, "bob").await?.1;
+    peer.sync_revocation_epoch()?;
+    let restarted = build_authority(client.clone(), &idp).await;
+    for node in [&auth, &peer, &restarted] {
+        assert_eq!(usable(node, &cookie, password, keys).await?, [false; 4]);
+        for again in [&key, &derived] {
+            let live = VerificationFreshness::LiveControlPlane;
+            let session = node.signing_session_with_freshness(again, live).await?;
+            assert!(session.is_none());
+        }
+    }
+    // The id is used again, as the ID vault can, and the new row takes later edits.
+    let users = client.ensure_table(&contracts::table::platform_specs::idp_directory_spec())?;
+    let mut user: contracts::directory::UserRow<String> = serde_json::from_str(&payload).unwrap();
+    let (table, mut log) = (client.tables().as_ref(), Vec::new());
+    history(table, users, &auth, None, &mut user, &mut log)?;
+    history(
+        table,
+        users,
+        &auth,
+        Some(&user.clone()),
+        &mut user,
+        &mut log,
+    )?;
+    let pk = contracts::directory::primary_key("USER", "root", &id);
+    let text = serde_json::to_string(&user).unwrap();
+    let item = [("pk", pk), ("sk", "META".into()), ("payload", text)];
+    table.put_item(&contracts::table::PutItemReq {
+        table_id: users,
+        item: item.map(|(k, v)| (k.into(), AttributeValue::S(v))).into(),
+        condition: None,
+        return_values: contracts::table::ReturnValues::None,
+    })?;
+    // Without a mark the row is as the version before marks encoded it.
+    let mark = |generation| {
+        Some(Managed {
+            id: id.clone(),
+            generation,
+        })
+    };
+    let now = user.revocation_gen;
+    for (directory, works) in [(None, false), (mark(now - 2), false), (mark(now), true)] {
+        row.owner_identity.directory = directory;
+        let raw = auth.records.load(&stored)?.unwrap();
+        let at = RecordCondition::Revision(ChunkId::from_bytes(&raw));
+        let put = AuthRecordMutation::put(stored.clone(), at, crate::records::encode(&row)?);
+        auth.records.apply(&[put])?;
+        assert_eq!(restarted.signing_session(&key).await?.is_some(), works);
+    }
+    // An unreadable history is not an empty one, and a mark that does not decode is not absent.
+    *faults.fail_table_reads.lock() = Some(users);
+    let live = VerificationFreshness::LiveControlPlane;
+    let unread = restarted.signing_session_with_freshness(&key, live).await;
+    assert!(!matches!(unread, Ok(Some(_))));
+    *faults.fail_table_reads.lock() = None;
+    let raw = auth.records.load(&stored)?.unwrap();
+    let mark = serde_json::to_string(&row.owner_identity.directory).unwrap();
+    for bad in ["null", "{}"] {
+        let bytes = String::from_utf8_lossy(&raw).replace(&mark, bad);
+        let read = crate::records::decode::<crate::static_key::StaticKeyRecord>(bytes.as_bytes());
+        assert!(read.is_err(), "{bad}");
+    }
+    for turn in 0.. {
+        let (one, two) = tokio::join!(remove(&auth, &path), remove(&peer, &path));
+        assert!([one?, two?].contains(&204), "turn {turn}");
+        assert_eq!(remove(&peer, &path).await?, 404);
+        let (status, next) = provision(&auth, &format!("u{turn}")).await?;
+        if status != 201 {
+            assert!(turn > 5, "history holds many replacements: {turn} {status}");
+            break;
+        }
+        path = next;
+    }
     Ok(())
 }

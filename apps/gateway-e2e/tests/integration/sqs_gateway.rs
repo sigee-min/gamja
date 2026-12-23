@@ -372,6 +372,7 @@ async fn tenant_a_session(authority: &auth::Authority, role: &str, resource: &st
                 issuer: "https://idp.gamja.test".into(),
                 tenant: None,
                 local_idp_kind: None,
+                directory: None,
                 subject: format!("workload-{role}"),
                 display_name: None,
                 email: None,

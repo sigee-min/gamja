@@ -41,13 +41,25 @@ impl Authority {
         }
         let password = format!("dav1_{}", crate::random(32)?);
         let key = self.dav_credential_key(&password)?;
+        let owner = match &principal {
+            Principal::LocalAdmin => None,
+            Principal::External { identity, .. } => self.stored_directory_owner(identity).await?,
+        };
+        let record = Issued { principal, expires };
         self.create_counted(
             Kind::DavCredential,
-            key,
-            &Issued { principal, expires },
+            key.clone(),
+            &record,
             self.config.limits.max_credentials,
         )
         .await?;
+        if let Principal::External { identity, .. } = &record.principal
+            && !self.owner_unchanged(identity, owner.as_ref()).await
+        {
+            let raw = crate::records::encode(&record)?;
+            self.delete_counted(Kind::DavCredential, &key, &raw).await?;
+            return Err(Error::Unauthorized);
+        }
         Ok(Credential {
             username: "oidc",
             password: contracts::SecretString::new(password),

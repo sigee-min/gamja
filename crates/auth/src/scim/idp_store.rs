@@ -7,26 +7,46 @@
 //! - Groups: `pk = "GROUP#root#{id}"`, `sk = "META"`, `entity_kind = "GROUP"`, `entity_sk = "root#{id}"`,
 //!   `gsi_tenant_group_pk = "root#{display_name}"`, JSON `payload` compatible with `GroupRecord`.
 //! - SCIM Tokens: `pk = "SCIM_TOKEN"`, `sk = stable slot key`, JSON `payload` (`ScimTokenRecord`).
+//!
+//! Ownership of an external identity, one rule for live use, cache and removal:
+//! - A credential carries the server's mark: one directory id, or independent. A managed one needs
+//!   exactly that live row. Only the mark, or tenant `root` with the id as subject, proves ownership.
+//! - Without a tenant, rows match by id, external id, user name or e-mail. Rows carry no issuer, so
+//!   the same name or e-mail from another provider counts as the same person. Such a match can only
+//!   block: it deletes nothing, and two different rows refuse.
+//! - Removed and released identifiers stay in the history. They refuse every stored credential
+//!   without a managed mark, whatever rows exist; only a new sign-in is bound to the present row.
+//!   A managed mark is refused when its id was removed above the generation it was bound at.
+//! - A matching row can only block a stored independent credential, never lend to it: a suspended
+//!   row, a moved generation or an origin that is not live refuses. A live origin is a configured
+//!   primary OIDC or SAML issuer; workload issuers have no registration for this yet.
+//! - Independent means a local identity kind, or a sign-in found in neither directory nor history.
+//! - A derived credential keeps the mark of the one it comes from, or its lack of one.
 
 mod rows;
 
+pub(super) use self::rows::HistoryKey;
 use self::rows::{
-    DirectoryState, absent_condition, decode_payload, directory_state, extract_rev, rev_condition,
-    scim_enrichment_from_user, scim_lookup_pks, user_row_from_scim, user_row_into_scim,
+    DirectoryState, HISTORY_PK, absent_condition, decode_payload, directory_state, extract_rev,
+    number_condition, rev_condition, scim_enrichment_from_user, scim_lookup_pks,
+    user_row_from_scim, user_row_into_scim,
 };
 pub use self::rows::{
-    append_scim_lookup_actions, ensure_scim_lookup_index_ready, next_user_revocation_gen,
-    scim_lookup_pks_for, user_row_condition,
+    append_scim_lookup_actions, append_user_history, ensure_scim_lookup_index_ready,
+    next_user_revocation_gen, scim_lookup_pks_for, user_row_condition,
 };
 #[cfg(feature = "scim-admin")]
 use self::rows::{group_row_from_scim, group_row_into_scim};
+use self::rows::{history_floor, record_user_history, scoped_identifiers};
 #[cfg(feature = "scim-admin")]
 use super::types::ScimGroupRecord;
 use super::{
     directory::matches_scim_user,
     types::{ScimEnrichment, ScimTokenRecord, ScimUserRecord},
 };
-use crate::identity::Identity;
+#[cfg(feature = "scim-admin")]
+use crate::identity::IdentityProvider;
+use crate::identity::{DirectoryMark, Identity};
 #[cfg(feature = "scim-admin")]
 use contracts::directory::GroupRow;
 use contracts::directory::UserRow;
@@ -53,6 +73,21 @@ const GSI_KIND: &str = "gsi_kind";
 const KIND_USER: &str = "USER";
 #[cfg(feature = "scim-admin")]
 const KIND_GROUP: &str = "GROUP";
+/// History identifiers per allowed user. Admission reserves them, so a removal never needs room.
+const HISTORY_PER_USER: u64 = 32;
+const HISTORY_USED: &str = "used";
+
+#[cfg(feature = "scim-admin")]
+impl Identity {
+    /// Proof that a credential belongs to the directory id: the server's mark, or the exact
+    /// directory tenant and subject. A name or e-mail match is never proof.
+    pub(crate) fn proven_owned_by(&self, id: &str) -> bool {
+        !self.is_local_idp_client()
+            && self.provider != IdentityProvider::Local
+            && (matches!(&self.directory, Some(DirectoryMark::Managed { id: own, .. }) if own == id)
+                || (self.tenant.as_deref() == Some(SCIM_TENANT) && self.subject == id))
+    }
+}
 
 /// The key is stable across rotation. The payload's public id changes on every issue.
 pub(super) struct TokenSlot {
@@ -150,6 +185,7 @@ impl IdpDirectoryStore {
     #[cfg(feature = "scim-admin")]
     pub(in crate::scim) fn create_user(
         &self,
+        history: &HistoryKey,
         user_name: &str,
         quota: u64,
         build: impl FnOnce() -> Result<ScimUserRecord>,
@@ -159,17 +195,129 @@ impl IdpDirectoryStore {
             |u| u.user_name == user_name,
             quota,
             build,
-            |user| self.put_user_row(&user_row_from_scim(user, None)?, None),
+            |user| {
+                let row = user_row_from_scim(user, None)?;
+                self.put_user_row(history, row, None, Some(quota))
+                    .map(|_| ())
+            },
         )
     }
 
-    pub(crate) fn update_user(&self, user: &ScimUserRecord, expected_payload: &str) -> Result<()> {
+    /// Reserve history room for identifiers a row newly takes, atomically with the row write.
+    /// The counter only grows: each identifier is either reserved for a live row or recorded.
+    fn reserve(
+        &self,
+        history: &HistoryKey,
+        taken: &BTreeSet<String>,
+        max_users: u64,
+        actions: &mut Vec<Arc<TransactWriteAction>>,
+    ) -> Result<()> {
+        let tid = self.table_id()?;
+        let tables = self.tables.tables();
+        let mut need = 0u64;
+        for id in taken {
+            let one = BTreeSet::from([id.clone()]);
+            need += u64::from(history_floor(tables.as_ref(), tid, history, &one)?.is_none());
+        }
+        if need == 0 {
+            return Ok(());
+        }
+        let previous = match self.get_item(tid, HISTORY_PK, HISTORY_USED)? {
+            None => None,
+            Some(item) => match item.get("used") {
+                Some(AttributeValue::S(v)) => Some(
+                    v.parse::<u64>()
+                        .map_err(|_| Error::corruption("invalid directory history counter"))?,
+                ),
+                _ => return Err(Error::corruption("invalid directory history counter")),
+            },
+        };
+        // The first reservation counts the users and records that already exist.
+        let held = match previous {
+            Some(used) => used,
+            None => {
+                let mut used = 0u64;
+                self.query_pk(tid, HISTORY_PK, usize::MAX, 256, |_| {
+                    used += 1;
+                    Ok(())
+                })?;
+                for user in self.list_users(4096)? {
+                    used += scoped_identifiers(
+                        SCIM_TENANT,
+                        &user.id,
+                        user.external_id.as_deref(),
+                        Some(&user.user_name),
+                        user.email.as_deref().unwrap_or_default(),
+                    )
+                    .len() as u64;
+                }
+                used
+            }
+        };
+        let (used, cap) = (
+            held.saturating_add(need),
+            max_users.saturating_mul(HISTORY_PER_USER),
+        );
+        if used > cap {
+            return Err(Error::ResourceExhausted(
+                "SCIM identity history capacity reached".into(),
+            ));
+        }
+        if used > cap - cap / 10 {
+            let message = format!(
+                "scim identity history is above 90 percent of capacity: used={used} cap={cap}"
+            );
+            model::log::warn("auth", &message, &[]);
+        }
+        actions.push(Arc::new(TransactWriteAction::Put {
+            table_id: tid,
+            item: BTreeMap::from([
+                ("pk".to_owned(), AttributeValue::S(HISTORY_PK.to_owned())),
+                ("sk".to_owned(), AttributeValue::S(HISTORY_USED.to_owned())),
+                ("used".to_owned(), AttributeValue::S(used.to_string())),
+            ]),
+            condition: Some(match previous {
+                None => absent_condition(),
+                Some(old) => number_condition("used", old),
+            }),
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn update_user(
+        &self,
+        history: &HistoryKey,
+        user: &ScimUserRecord,
+        expected_payload: &str,
+        max_users: u64,
+    ) -> Result<()> {
         let (existing, raw) = self.get_user_row(&user.id)?.ok_or(Error::NotFound)?;
         if raw != expected_payload {
             return Err(Error::Conflict("concurrent user update conflict".into()));
         }
         let row = user_row_from_scim(user, Some(existing.clone()))?;
-        self.put_user_row(&row, Some((&existing, &raw)))
+        self.put_user_row(history, row, Some((&existing, &raw)), Some(max_users))
+            .map(|_| ())
+    }
+
+    /// First step of a removal: block the row and record its identifiers in one transaction.
+    /// Returns the blocked user and payload, or `None` when no row is left.
+    #[cfg(feature = "scim-admin")]
+    pub(crate) fn block_for_removal(
+        &self,
+        history: &HistoryKey,
+        id: &str,
+        now: u64,
+    ) -> Result<Option<(ScimUserRecord, String)>> {
+        let Some((existing, raw)) = self.get_user_row(id)? else {
+            return Ok(None);
+        };
+        let mut user = user_row_into_scim(existing.clone());
+        user.active = false;
+        user.updated_at = now;
+        let row = user_row_from_scim(&user, Some(existing.clone()))?;
+        let payload = self.put_user_row(history, row, Some((&existing, &raw)), None)?;
+        Ok(Some((user, payload)))
     }
 
     #[cfg(feature = "scim-admin")]
@@ -199,17 +347,51 @@ impl IdpDirectoryStore {
         Ok(())
     }
 
+    /// Writes a row and its history. `quota` charges newly taken identifiers against the history
+    /// capacity; `None` is the first step of a removal, which never needs room. Writes that only
+    /// lost a race for the shared counter or a history record are tried again; a changed row and a
+    /// pending removal answer at once.
     fn put_user_row(
         &self,
-        row: &UserRow<String>,
+        history: &HistoryKey,
+        row: UserRow<String>,
         prev: Option<(&UserRow<String>, &str)>,
-    ) -> Result<()> {
+        quota: Option<u64>,
+    ) -> Result<String> {
+        for _ in 0..16 {
+            if let Some(payload) = self.write_user_row(history, row.clone(), prev, quota)? {
+                return Ok(payload);
+            }
+        }
+        Err(Error::Conflict("concurrent directory write".into()))
+    }
+
+    /// `None` when the transaction was refused although the row is still the one that was read.
+    fn write_user_row(
+        &self,
+        history: &HistoryKey,
+        mut row: UserRow<String>,
+        prev: Option<(&UserRow<String>, &str)>,
+        quota: Option<u64>,
+    ) -> Result<Option<String>> {
         let tid = self.table_id()?;
+        let tables = self.tables.tables();
+        let mut records = Vec::new();
+        let taken = record_user_history(
+            tables.as_ref(),
+            tid,
+            history,
+            prev.map(|(row, _)| row),
+            &mut row,
+            quota.is_none(),
+            &mut records,
+        )?;
+        let row = &row;
         let condition = Some(user_row_condition(prev.map(|(_, raw)| raw)));
         let payload = serde_json::to_string(row).map_err(Error::backend)?;
         let pk = contracts::directory::primary_key("USER", &row.tenant, &row.user_id);
         let mut item = BTreeMap::from([
-            ("pk".to_owned(), AttributeValue::S(pk)),
+            ("pk".to_owned(), AttributeValue::S(pk.clone())),
             ("sk".to_owned(), AttributeValue::S(SK_META.to_owned())),
             (
                 "entity_kind".to_owned(),
@@ -219,7 +401,7 @@ impl IdpDirectoryStore {
                 "entity_sk".to_owned(),
                 AttributeValue::S(contracts::directory::index_key(&row.tenant, &row.user_id)),
             ),
-            ("payload".to_owned(), AttributeValue::S(payload)),
+            ("payload".to_owned(), AttributeValue::S(payload.clone())),
         ]);
         if !row.email.is_empty() {
             item.insert(
@@ -246,15 +428,39 @@ impl IdpDirectoryStore {
             condition,
         }));
         append_scim_lookup_actions(tid, &row.user_id, &new_pks, &old_pks, &mut actions)?;
-        self.tables.tables().transact_write(&TransactWriteReq {
+        actions.append(&mut records);
+        // A removal records what was reserved at admission, so capacity never stops it.
+        if let Some(max_users) = quota {
+            self.reserve(history, &taken, max_users, &mut actions)?;
+        }
+        match tables.transact_write(&TransactWriteReq {
             client_request_token: None,
             items: actions,
-        })?;
-        Ok(())
+        }) {
+            Ok(_) => Ok(Some(payload)),
+            Err(Error::Conflict(message)) => {
+                let stored = self.get_item(tid, &pk, SK_META)?;
+                let stored = stored.as_ref().and_then(|item| item.get("payload"));
+                let read = prev.map(|(_, raw)| AttributeValue::S(raw.to_owned()));
+                if stored == read.as_ref() {
+                    Ok(None)
+                } else {
+                    Err(Error::Conflict(message))
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Strongly consistent (`consistent_read: true`) authoritative user status lookup.
-    pub(crate) fn lookup_user_live(&self, identity: &Identity) -> Result<Option<ScimEnrichment>> {
+    /// `origin_live`: the identity's issuer is a configured primary provider.
+    pub(crate) fn lookup_user_live(
+        &self,
+        history: &HistoryKey,
+        identity: &Identity,
+        sign_in: bool,
+        origin_live: bool,
+    ) -> Result<Option<ScimEnrichment>> {
         let inactive_stub = || ScimEnrichment {
             user_id: identity.subject.clone(),
             active: false,
@@ -268,7 +474,48 @@ impl IdpDirectoryStore {
             return Ok(identity.tenant.is_some().then(inactive_stub));
         };
 
+        // A mark names one directory id; nothing else can stand in for it.
+        let marked = match &identity.directory {
+            Some(DirectoryMark::Managed { id, .. }) => Some(id.as_str()),
+            _ => None,
+        };
+        let mut lookup_pks = vec![
+            contracts::directory::lookup_external(&identity.subject),
+            contracts::directory::lookup_name(&identity.subject),
+        ];
+        if let Some(email) = identity.email.as_deref().filter(|e| !e.is_empty()) {
+            lookup_pks.push(contracts::directory::lookup_email(email));
+        }
+        let own = |id: &str| contracts::directory::primary_key("USER", SCIM_TENANT, id);
+        let ids = lookup_pks
+            .iter()
+            .cloned()
+            .chain([own(&identity.subject)])
+            .collect();
+        let floor = |ids: &BTreeSet<String>| {
+            history_floor(self.tables.tables().as_ref(), tid, history, ids)
+        };
+        let recorded = || floor(&ids).map(|floor| floor.is_some());
+        // The one history rule: a stored credential never passes to whoever holds an identifier or
+        // an id now. A managed one is from before a removal of its id when the floor of that id is
+        // above its generation; any other one as soon as one of its identifiers is recorded. Other
+        // tenants have no history.
+        let new_sign_in = sign_in && identity.directory.is_none();
+        let root = identity.tenant.as_deref().is_none_or(|t| t == SCIM_TENANT);
+        let outlived = root
+            && match &identity.directory {
+                Some(DirectoryMark::Managed { id, generation }) => {
+                    floor(&BTreeSet::from([own(id)]))? > Some(*generation)
+                }
+                _ => !new_sign_in && recorded()?,
+            };
+        if outlived {
+            return Ok(Some(inactive_stub()));
+        }
         if let Some(tenant) = identity.tenant.as_deref() {
+            if marked.is_some_and(|id| id != identity.subject) {
+                return Ok(Some(inactive_stub()));
+            }
             let pk = contracts::directory::primary_key("USER", tenant, &identity.subject);
             let Some(item) = self.get_item(tid, &pk, SK_META)? else {
                 return Ok(Some(inactive_stub()));
@@ -277,18 +524,20 @@ impl IdpDirectoryStore {
             return Ok(Some(scim_enrichment_from_user(&user_row_into_scim(row))));
         }
 
+        if let Some(id) = marked {
+            let pk = contracts::directory::primary_key("USER", SCIM_TENANT, id);
+            let Some(item) = self.get_item(tid, &pk, SK_META)? else {
+                return Ok(Some(inactive_stub()));
+            };
+            let row: UserRow<String> = decode_payload(&item)?;
+            let owner = scim_enrichment_from_user(&user_row_into_scim(row));
+            return Ok(Some(owner));
+        }
         if directory_state(self.tables.tables().as_ref(), tid)? == DirectoryState::Empty {
             return Ok(None);
         }
 
         let mut candidate_ids = BTreeSet::new();
-        let mut lookup_pks = vec![
-            contracts::directory::lookup_external(&identity.subject),
-            contracts::directory::lookup_name(&identity.subject),
-        ];
-        if let Some(email) = identity.email.as_deref().filter(|e| !e.is_empty()) {
-            lookup_pks.push(contracts::directory::lookup_email(email));
-        }
         for pk in &lookup_pks {
             self.query_pk(tid, pk, usize::MAX, 64, |item| {
                 if let Some(AttributeValue::S(uid)) = item.get("sk")
@@ -301,7 +550,7 @@ impl IdpDirectoryStore {
         }
         candidate_ids.insert(identity.subject.clone());
 
-        let mut active_match: Option<ScimEnrichment> = None;
+        let mut owners = Vec::new();
         for user_id in candidate_ids {
             let pk = contracts::directory::primary_key("USER", SCIM_TENANT, &user_id);
             let Some(item) = self.get_item(tid, &pk, SK_META)? else {
@@ -312,21 +561,23 @@ impl IdpDirectoryStore {
                 continue;
             }
             let rec = user_row_into_scim(row);
-            if !matches_scim_user(&rec, identity) && rec.id != identity.subject {
-                continue;
-            }
-            let enrichment = scim_enrichment_from_user(&rec);
-            if !enrichment.active {
-                return Ok(Some(enrichment));
-            }
-            match &mut active_match {
-                Some(best) => {
-                    best.revocation_gen = best.revocation_gen.max(enrichment.revocation_gen)
-                }
-                None => active_match = Some(enrichment),
+            if matches_scim_user(&rec, identity) || rec.id == identity.subject {
+                owners.push(scim_enrichment_from_user(&rec));
             }
         }
-        Ok(active_match)
+        // Two rows are no owner. No row is independent only without history.
+        if owners.len() > 1 {
+            return Ok(Some(inactive_stub()));
+        }
+        match owners.pop() {
+            None if new_sign_in => Ok(recorded()?.then(inactive_stub)),
+            None => Ok(None),
+            Some(owner) if identity.directory.is_none() => Ok(Some(owner)),
+            // Independent stays independent. A generation above zero means the row moved
+            // since any sign-in that could have found no row.
+            Some(owner) if owner.active && owner.revocation_gen == 0 && origin_live => Ok(None),
+            Some(_) => Ok(Some(inactive_stub())),
+        }
     }
 
     #[cfg(feature = "scim-admin")]

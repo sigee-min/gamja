@@ -379,42 +379,60 @@ impl Authority {
         key: &str,
         raw: &[u8],
         rev: ChunkId,
-    ) -> Result<bool> {
-        match self
-            .apply_with_counters(
-                vec![CounterStripeUpdate::Decrement {
-                    pk: stripe_pk(kind, stripe),
-                }],
-                vec![AuthRecordMutation::delete(
-                    key,
-                    RecordCondition::Revision(rev),
-                )],
-            )
-            .await
-        {
-            Ok(()) => Ok(true),
+        epoch: bool,
+    ) -> Result<Option<u64>> {
+        let mut changes = vec![AuthRecordMutation::delete(
+            key,
+            RecordCondition::Revision(rev),
+        )];
+        // Read again for every attempt, so a stale epoch is recomputed and never written.
+        let mut next = 0;
+        if epoch {
+            let (bump, value) = self.load_epoch_mutation().await?;
+            changes.push(bump);
+            next = value;
+        }
+        let decrement = CounterStripeUpdate::Decrement {
+            pk: stripe_pk(kind, stripe),
+        };
+        match self.apply_with_counters(vec![decrement], changes).await {
+            Ok(()) => Ok(Some(next)),
             Err(Error::Conflict(_)) => match self.load(key.into(), MAX_RECORD).await? {
                 None => Err(Error::Conflict("authority record already consumed".into())),
                 Some(current) if current.as_slice() != raw => {
                     Err(Error::Conflict("authority record modified".into()))
                 }
-                Some(_) => Ok(false),
+                Some(_) => Ok(None),
             },
             Err(error) => Err(error),
         }
     }
 
     pub(crate) async fn delete_counted(&self, kind: Kind, key: &str, raw: &[u8]) -> Result<()> {
+        self.delete_counted_with(kind, key, raw, false)
+            .await
+            .map(|_| ())
+    }
+
+    /// Delete exactly the revision `raw` and lower its counter; with `epoch`, step the revocation
+    /// epoch in the same transaction and return it.
+    pub(crate) async fn delete_counted_with(
+        &self,
+        kind: Kind,
+        key: &str,
+        raw: &[u8],
+        epoch: bool,
+    ) -> Result<u64> {
         let active = active_stripes(kind.limit(&self.config.limits));
         let preferred = stripe_for_key(kind, key, active);
         let rev = ChunkId::from_bytes(raw);
 
         // Fast path: 0-read single-stripe decrement paired atomically with the record delete.
-        if self
-            .try_delete_on_stripe(kind, preferred, key, raw, rev)
+        if let Some(next) = self
+            .try_delete_on_stripe(kind, preferred, key, raw, rev, epoch)
             .await?
         {
-            return Ok(());
+            return Ok(next);
         }
 
         // Slow path: find any non-zero stripe across all stripes (draining out-of-range stripes first).
@@ -433,11 +451,11 @@ impl Authority {
                 }
                 return Err(Error::Corruption("authority count underflow".into()));
             };
-            if self
-                .try_delete_on_stripe(kind, chosen, key, raw, rev)
+            if let Some(next) = self
+                .try_delete_on_stripe(kind, chosen, key, raw, rev, epoch)
                 .await?
             {
-                return Ok(());
+                return Ok(next);
             }
         }
         Err(Error::ResourceExhausted(

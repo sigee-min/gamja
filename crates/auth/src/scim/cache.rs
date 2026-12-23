@@ -1,14 +1,17 @@
-//! Epoch-synced, wait-free `ArcSwapOption` cache for SCIM directory lookups and bearer tokens.
+//! Epoch-synced cache of directory owner answers and SCIM bearer token hashes.
 //!
-//! Eliminates O(N) serial `StateStore` scans on `scim_enrichment()`, `scim_enrichment_by_id()`,
-//! and `verify_scim_bearer()` hot paths while guaranteeing immediate local invalidation on every
-//! SCIM mutation and sub-second cross-gateway invalidation via `Authority::sync_revocation_epoch()`.
+//! Saves the `StateStore` reads of `scim_enrichment()` and `verify_scim_bearer()` on hot paths
+//! while guaranteeing immediate local invalidation on every SCIM mutation and cross-gateway
+//! invalidation via `Authority::sync_revocation_epoch()`.
 
-use super::types::{ScimEnrichment, ScimUserRecord};
-use crate::{Authority, identity::Identity};
+use super::types::ScimEnrichment;
+use crate::{
+    Authority,
+    identity::{DirectoryMark, Identity},
+};
 use arc_swap::ArcSwapOption;
 use model::Result;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::{
     collections::HashMap,
     fmt,
@@ -48,55 +51,43 @@ impl TokenKeys {
     }
 }
 
-/// Immutable point-in-time snapshot of SCIM users and active
-/// bearer token hashes for O(1) wait-free lookups on authentication hot paths.
+/// The active bearer token hashes and the answers of the one owner resolver, kept for one
+/// revocation epoch and TTL. Finding the snapshot is wait-free; reading an answer takes a short
+/// lock.
 pub(crate) struct CachedScimDirectory {
     epoch: u64,
     loaded_at: Instant,
-    users: Vec<Arc<ScimUserRecord>>,
-    by_external_id: HashMap<String, usize>,
-    by_user_name: HashMap<String, usize>,
-    by_email: HashMap<String, usize>,
+    owners: Mutex<HashMap<OwnerQuery, Option<ScimEnrichment>>>,
     token_keys: TokenKeys,
 }
+
+/// The identity fields the resolver reads for an identity without a tenant.
+type OwnerQuery = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<DirectoryMark>,
+);
+const CACHED_OWNERS: usize = 4096;
 
 impl fmt::Debug for CachedScimDirectory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CachedScimDirectory")
             .field("epoch", &self.epoch)
             .field("loaded_at", &self.loaded_at)
-            .field("users", &self.users.len())
+            .field("owners", &self.owners.lock().len())
             .field("active_tokens", &self.token_keys.0.len())
             .finish()
     }
 }
 
 impl CachedScimDirectory {
-    fn build(epoch: u64, users: Vec<ScimUserRecord>, token_keys: TokenKeys) -> Self {
-        let len = users.len();
-        let mut arc_users = Vec::with_capacity(len);
-        let mut by_external_id = HashMap::with_capacity(len);
-        let mut by_user_name = HashMap::with_capacity(len);
-        let mut by_email = HashMap::with_capacity(len);
-
-        for (idx, user) in users.into_iter().enumerate() {
-            if let Some(ext) = &user.external_id {
-                by_external_id.entry(ext.clone()).or_insert(idx);
-            }
-            by_user_name.entry(user.user_name.clone()).or_insert(idx);
-            if let Some(email) = &user.email {
-                by_email.entry(email.clone()).or_insert(idx);
-            }
-            arc_users.push(Arc::new(user));
-        }
-
+    fn build(epoch: u64, token_keys: TokenKeys) -> Self {
         Self {
             epoch,
             loaded_at: Instant::now(),
-            users: arc_users,
-            by_external_id,
-            by_user_name,
-            by_email,
+            owners: Mutex::new(HashMap::new()),
             token_keys,
         }
     }
@@ -109,54 +100,32 @@ impl CachedScimDirectory {
         self.epoch == current_epoch && now.saturating_duration_since(self.loaded_at) < ttl
     }
 
-    /// O(1) lookup by `external_id` -> `user_name` -> `email`, preserving exact matching and
-    /// active-status semantics of [`super::matches_scim_user`], failing closed if any matching
-    /// record is inactive and preserving the highest `revocation_gen` across matches.
-    pub(crate) fn enrichment(&self, identity: &Identity) -> Option<ScimEnrichment> {
-        let candidates = [
-            self.by_external_id.get(identity.subject.as_str()).copied(),
-            self.by_user_name.get(identity.subject.as_str()).copied(),
-            identity
-                .email
-                .as_deref()
-                .and_then(|email| self.by_email.get(email).copied()),
-        ];
-        let mut best: Option<ScimEnrichment> = None;
-        for idx in candidates.into_iter().flatten() {
-            let enrichment = self.enrichment_at(idx);
-            if !enrichment.active {
-                return Some(enrichment);
-            }
-            match &mut best {
-                Some(current) => {
-                    if enrichment.revocation_gen > current.revocation_gen {
-                        current.revocation_gen = enrichment.revocation_gen;
-                    }
-                }
-                None => best = Some(enrichment),
-            }
-        }
-        best
+    pub(crate) fn owner(&self, identity: &Identity) -> Option<Option<ScimEnrichment>> {
+        let query = owner_query(identity);
+        self.owners.lock().get(&query).cloned()
     }
 
-    fn enrichment_at(&self, idx: usize) -> ScimEnrichment {
-        let user = &self.users[idx];
-        // WP2 role-only model: SCIM provisioning is strictly an active/inactive kill-switch
-        // and user metadata record; SCIM groups/roles never enrich RBAC permissions.
-        ScimEnrichment {
-            user_id: user.id.clone(),
-            active: user.active,
-            revocation_gen: user.revocation_gen,
-            display_name: user.display_name.clone(),
-            email: user.email.clone(),
-            groups: Vec::new(),
-            roles: Vec::new(),
+    pub(crate) fn remember(&self, identity: &Identity, owner: Option<ScimEnrichment>) {
+        let query = owner_query(identity);
+        let mut owners = self.owners.lock();
+        // A full map starts over, so no identity is left uncached for the rest of the TTL.
+        if owners.len() >= CACHED_OWNERS {
+            owners.clear();
         }
+        owners.insert(query, owner);
     }
 }
 
-/// Wait-free `ArcSwapOption` SCIM directory cache with single-flight coalesced refresh and
-/// race-free epoch/generation invalidation.
+fn owner_query(identity: &Identity) -> OwnerQuery {
+    (
+        identity.provider.as_str().to_owned(),
+        identity.issuer.clone(),
+        identity.subject.clone(),
+        identity.email.clone(),
+        identity.directory.clone(),
+    )
+}
+
 pub(crate) struct ScimDirectoryCache {
     snapshot: ArcSwapOption<CachedScimDirectory>,
     refresh_lock: tokio::sync::Mutex<()>,
@@ -260,13 +229,8 @@ impl Authority {
         let expected_gen = self.scim_cache.generation();
         let expected_epoch = current_epoch;
 
-        let users = self.load_all_scim_users().await?;
         let token_keys = TokenKeys::active(self.token_slots().await?);
-        let snapshot = Arc::new(CachedScimDirectory::build(
-            expected_epoch,
-            users,
-            token_keys,
-        ));
+        let snapshot = Arc::new(CachedScimDirectory::build(expected_epoch, token_keys));
         self.scim_cache.store_if_current(
             Arc::clone(&snapshot),
             expected_gen,
