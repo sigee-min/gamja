@@ -1969,7 +1969,8 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual((rc, calls, files), (0, [], []), report)
 
     def test_pr_archive_execution_requires_fast_discovery_and_junit(self):
-        scope = affected.ci_scope(["crates/volume/src/journal/approval/mod.rs"], _metadata())
+        scope = affected.ci_scope(["crates/volume/src/journal/approval/mod.rs", *(
+            f"crates/contracts/tests/{name}.rs" for name in ("architecture", "decision_evidence"))], _metadata())
         plan = planning.create_plan(scope)
         rc, _, report, root, _ = self._build_archive(plan)
         self.assertEqual(rc, 0, report)
@@ -2004,11 +2005,18 @@ class ExecutionTests(unittest.TestCase):
             if "--partition" in cmd:
                 offset = int(cmd[cmd.index("--partition") + 1].split(":")[1].split("/")[0]) - 1
                 names = {key: cases[offset::2] for key, cases in names.items()}
+            if omit == "bare lib":
+                names["volume"] = []
+            if omit == "empty":
+                names[evidence] = []
+            skipped = {evidence} if omit == "filtered" else set()
             if stdout_path:
-                if omit == "inventory" and name.startswith("inventory"):
-                    ids.clear()
+                if omit == "missing" and name.startswith("inventory"):
+                    ids.remove(evidence)
                 case = {"ignored": False, "filter-match": {"status": "matches"}}
-                suites = {key: {"status": "listed", "testcases": dict.fromkeys(names[key], case)} for key in ids}
+                suites = {key: {"status": "listed", "testcases": dict.fromkeys(
+                    names[key], {**case, "filter-match": {"status": "mismatch"}} if key in skipped else case)}
+                    for key in ids}
                 if name.startswith("inventory"):
                     for binary, prefix in tiers.modules("heavy"):
                         if binary in suites:
@@ -2019,15 +2027,20 @@ class ExecutionTests(unittest.TestCase):
                 path = overlay / "target/nextest/fast/junit.xml"
                 path.parent.mkdir(exist_ok=True)
                 rows = "".join(f'<testcase classname="{key}" name="{name}" time="0.1"/>'
-                               for key in ids for name in names[key])
+                               for key in ids - skipped for name in names[key])
                 path.write_text(f"<testsuite>{rows}</testsuite>")
             return 0
 
-        for omit in ("inventory", "junit", None):
+        evidence = "contracts::decision_evidence"
+        for omit, rc in (("missing", 1), ("empty", 1), ("junit", 1), ("filtered", 0), ("bare lib", 0), (None, 0)):
+            output.unlink(missing_ok=True)
             with mock.patch.dict(os.environ, GITHUB_OUTPUT=str(output), CI_PLAN_DIGEST=planning.digest(plan)), \
-                    mock.patch.object(runner.JobRunner, "phase", side_effect=phase):
-                self.assertEqual(execution.cmd_run_job(args), int(bool(omit)))
-                self.assertEqual(output.exists(), not omit)
+                    mock.patch.object(runner.JobRunner, "phase", side_effect=phase), \
+                    redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(execution.cmd_run_job(args), rc, omit)
+                self.assertEqual(output.exists(), not rc, omit)
+            if omit in ("missing", "empty"):
+                self.assertIn(f"discovery evidence: {evidence}", stderr.getvalue())
         self.assertTrue(any("run" in cmd for cmd in calls))
 
     def test_sandbox_setup_needs_success_on_the_owner(self):
