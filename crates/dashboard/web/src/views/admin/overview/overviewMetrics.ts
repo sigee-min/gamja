@@ -16,7 +16,7 @@ export interface ReadWritePoint {
   write_iops: number | null;
 }
 
-/** Samples of one source with at least two different times; without one, no scope and no points. */
+/** Samples of one source with at least two different measured times; without one, no scope and no points. */
 export interface ReadWriteHistory {
   scope: 'cluster' | 'node' | null;
   points: readonly ReadWritePoint[];
@@ -69,7 +69,7 @@ const firstNonNeg = (...xs: Array<number | null | undefined>) => {
 };
 const avg = (xs: number[]) => (xs.length > 0 ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
 const mapPoints = (samples: readonly TelemetrySample[]): ReadWritePoint[] =>
-  samples.filter(hasIops).map((s) => ({
+  samples.map((s) => ({
     ts_ms: s.at_ms,
     read_bps: null,
     write_bps: null,
