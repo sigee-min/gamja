@@ -222,6 +222,11 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
         {t('adminDataView.vector.explain')}
         <Switch checked={state.explain} onCheckedChange={state.setExplain} />
       </label>
+      {state.inputError && (
+        <p role="alert" className="text-sm wrap-anywhere text-bad">
+          {state.inputError}
+        </p>
+      )}
       <Button
         type="submit"
         variant="primary"

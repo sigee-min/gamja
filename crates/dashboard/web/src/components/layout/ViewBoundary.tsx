@@ -1,5 +1,6 @@
 import { AlertCircle, RefreshCw } from 'lucide-react';
 import * as React from 'react';
+import { NotificationContext } from '@/components/shared/notifications/context';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { t } from '@/lib/i18n';
@@ -50,10 +51,20 @@ export class ViewErrorBoundary extends React.Component<
   ViewErrorBoundaryProps,
   ViewErrorBoundaryState
 > {
+  static contextType = NotificationContext;
+  declare context: React.ContextType<typeof NotificationContext>;
   state: ViewErrorBoundaryState = { error: null };
 
   static getDerivedStateFromError(error: Error): ViewErrorBoundaryState {
     return { error };
+  }
+
+  componentDidCatch(error: Error) {
+    this.context?.notify({
+      tone: 'error',
+      title: t(error instanceof ViewImportError ? 'view.load_failed' : 'view.render_failed'),
+      detail: error.message || undefined,
+    });
   }
 
   componentDidUpdate(prevProps: ViewErrorBoundaryProps) {
@@ -78,20 +89,12 @@ export class ViewErrorBoundary extends React.Component<
     if (this.state.error) {
       const needsReload = this.state.error instanceof ViewImportError;
       return (
-        <Card role="alert">
+        <Card>
           <CardContent className="flex flex-col gap-3 p-6 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-start gap-3">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-bad" />
-              <div className="space-y-1">
-                <div className="text-sm font-semibold text-ink">
-                  {needsReload ? t('view.load_failed') : t('view.render_failed')}
-                </div>
-                <div className="font-code text-sm wrap-anywhere text-ink3">
-                  {this.state.error.message ||
-                    (needsReload
-                      ? t('view.load_failed_desc')
-                      : t('view.render_failed_desc'))}
-                </div>
+              <div className="text-sm font-semibold text-ink">
+                {needsReload ? t('view.load_failed') : t('view.render_failed')}
               </div>
             </div>
             <div className="flex items-center gap-2">

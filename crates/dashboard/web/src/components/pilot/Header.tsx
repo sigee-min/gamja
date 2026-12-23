@@ -1,6 +1,5 @@
 import { X } from 'lucide-react';
 import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
-import { DOCK_CLASS } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import {
   Select,
@@ -42,7 +41,7 @@ export function Header({
   return (
     <header
       className={cn(
-        DOCK_CLASS.panelHeader,
+        'dock-panel-header',
         'flex shrink-0 items-center justify-between gap-2 border-b border-line px-4 py-2',
       )}
     >
@@ -91,8 +90,6 @@ export function Header({
 interface PilotDecisionBarProps {
   tier2Mode: Tier2ApprovalMode;
   modeBusy: boolean;
-  modeError: string;
-  modeTimedOut?: boolean;
   breaker: CircuitBreakerStatus;
   locale: Locale;
   onTier2ModeChange: (nextMode: Tier2ApprovalMode) => void;
@@ -101,8 +98,6 @@ interface PilotDecisionBarProps {
 export function PilotDecisionBar({
   tier2Mode,
   modeBusy,
-  modeError,
-  modeTimedOut = false,
   breaker,
   locale,
   onTier2ModeChange,
@@ -111,7 +106,7 @@ export function PilotDecisionBar({
     <div
       tabIndex={-1}
       className={cn(
-        DOCK_CLASS.panelDecisionBar,
+        'dock-panel-decision-bar',
         'shrink-0 border-b border-line px-4 py-2',
       )}
     >
@@ -167,11 +162,6 @@ export function PilotDecisionBar({
           <span className="text-ink2 tabular-nums">{`${breaker.count} / ${breaker.limit}`}</span>
         </span>
       </div>
-      {modeError && (
-        <div role="alert" className={cn('mt-1', modeTimedOut ? 'text-warn' : 'text-bad')}>
-          {modeError}
-        </div>
-      )}
     </div>
   );
 }

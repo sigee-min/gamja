@@ -1,12 +1,12 @@
 import { t } from '@/lib/i18n';
 import * as React from 'react';
-import { useToast } from '@/components/shared/notifications';
+import { useNotifications } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
-import { ApiError, upsertHook } from '@/lib/api';
+import { upsertHook } from '@/lib/api';
 import type { HookPreset, HookSeverity } from '@/lib/types';
 
 const INITIAL = {
@@ -26,7 +26,7 @@ export function HookCreateSheet({ open, onOpenChange, takenIds, csrfToken, onSav
   csrfToken: string;
   onSaved: () => void;
 }) {
-  const { toast } = useToast();
+  const { done, failed } = useNotifications();
   const [form, setForm] = React.useState(INITIAL);
   const [busy, setBusy] = React.useState(false);
   const patch = (p: Partial<typeof INITIAL>) => setForm((prev) => ({ ...prev, ...p }));
@@ -44,6 +44,7 @@ export function HookCreateSheet({ open, onOpenChange, takenIds, csrfToken, onSav
     const name = form.name.trim();
     const url = form.url.trim();
     if (!id || !name || !url) return;
+    const operation = { action: t('deliverySecurity.save_hook'), target: name };
     setBusy(true);
     try {
       await upsertHook({
@@ -52,12 +53,12 @@ export function HookCreateSheet({ open, onOpenChange, takenIds, csrfToken, onSav
         ...(form.secret.trim() ? { secret: form.secret.trim() } : {}),
         filter: { event_types: form.eventFilter.split(',').map((s) => s.trim()).filter(Boolean), min_severity: form.severity, subjects: [] },
       }, csrfToken);
-      toast(t('deliverySecurity.hook_saved', { name }), 'success');
+      done(operation);
       setForm((prev) => ({ ...prev, id: '', name: '', url: '', eventFilter: '', secret: '' }));
       onOpenChange(false);
       onSaved();
     } catch (err) {
-      toast(err instanceof ApiError ? t('common.save_failed_status', { status: err.status }) : t('deliverySecurity.hook_save_failed'), 'error');
+      failed(operation, err);
     } finally {
       setBusy(false);
     }

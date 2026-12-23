@@ -17,12 +17,6 @@ import { FilesView } from '@/views/user/FilesView';
 import { RegistryView } from '@/views/user/RegistryView';
 import { useCursorPage } from '@/hooks/useCursorPage';
 
-const toast = vi.hoisted(() => vi.fn());
-vi.mock('@/components/shared/notifications', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/components/shared/notifications')>()),
-  useToast: () => ({ toast }),
-}));
-
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
   return {
@@ -266,7 +260,7 @@ describe('Server cursor pagination (#1343)', () => {
     await screen.findByText('No items on this page. More results may be available.');
     expect(api.listFiles).toHaveBeenCalledTimes(1);
     fireEvent.click(pageButton('Files pagination', 'Next page'));
-    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load Files');
+    expect(await screen.findByRole('group', { name: 'Could not load Files' })).toBeInTheDocument();
     expect(screen.queryByText('This directory is empty.')).not.toBeInTheDocument();
     expect(pageButton('Files pagination', 'Previous page')).toBeEnabled();
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }));

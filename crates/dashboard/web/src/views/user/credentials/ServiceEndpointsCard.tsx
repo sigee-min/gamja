@@ -1,6 +1,5 @@
-import { Copy } from 'lucide-react';
+import { Check, Copy } from 'lucide-react';
 import { Name } from '@/components/shared/Name';
-import { useToast } from '@/components/shared/notifications';
 import { ResourceView, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -15,8 +14,7 @@ export interface ServiceEndpointsCardProps {
 }
 
 export function ServiceEndpointsCard({ endpoints, locale }: ServiceEndpointsCardProps) {
-  const { toast } = useToast();
-  const { copy } = useCopyToClipboard();
+  const { copiedKey, copy } = useCopyToClipboard();
   const subject = t('userView.endpoints', undefined, locale);
 
   return (
@@ -50,13 +48,8 @@ export function ServiceEndpointsCard({ endpoints, locale }: ServiceEndpointsCard
                     <Button
                       size="sm"
                       title={t('userView.copy_endpoint', { name }, locale)}
-                      onClick={() =>
-                        void copy(address, {
-                          onSuccess: () => toast(t('credentials.endpoint_copied', { name }, locale)),
-                          onError: () => toast(t('userView.copy_failed', undefined, locale), 'error'),
-                        })
-                      }
-                      icon={Copy}
+                      onClick={() => void copy(address, name)}
+                      icon={copiedKey === name ? Check : Copy}
                     >
                       {t('user.copy', undefined, locale)}
                     </Button>

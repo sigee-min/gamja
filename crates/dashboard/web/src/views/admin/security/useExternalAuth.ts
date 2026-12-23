@@ -5,8 +5,8 @@ import {
   saveExternalAuthState,
   testOidcDiscovery,
 } from '@/components/admin/adminApi';
-import type { NormalizedExternalAuthState, OidcDiscoveryTestResp } from '@/components/admin/types';
-import { useToast } from '@/components/shared/notifications';
+import type { NormalizedExternalAuthState } from '@/components/admin/types';
+import { useNotifications } from '@/components/shared/notifications';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { useResource } from '@/hooks/useResource';
@@ -23,21 +23,18 @@ interface Draft {
 // The editor is mounted once per CSRF session. Only the resource owns confirmed
 // settings and issuers. Refreshes never replace a draft, even at the same revision.
 export function useExternalAuth(csrfToken: string) {
-  const { toast } = useToast();
+  const { done, failed } = useNotifications();
   const resource = useResource(loadExternalAuthState, [], { key: csrfToken });
   const current = resource.data?.settings;
   const [draft, setDraft] = React.useState<Draft | null>(null);
   const [oidcSecretInput, setOidcSecretInput] = React.useState('');
   const discovery = useLatestRequest();
-  const [discoveryResult, setDiscoveryResult] = React.useState<OidcDiscoveryTestResp | null>(null);
+  const [issuerMissing, setIssuerMissing] = React.useState(false);
   const [discoveryBusy, setDiscoveryBusy] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [rotatedToken, setRotatedToken] = React.useState<string | null>(null);
   const [rotateBusy, setRotateBusy] = React.useState(false);
-  const { copiedKey, copy } = useCopyToClipboard({
-    onSuccess: () => toast(t('security.toast_copied'), 'success'),
-    onError: () => toast(t('security.toast_clipboard_unavailable'), 'error'),
-  });
+  const { copiedKey, copy } = useCopyToClipboard();
   const busy = saving || rotateBusy;
   const ready = resource.status === 'ready' && !resource.refreshing && !busy;
   const conflict = !!draft && (draft.conflict || current?.revision !== draft.settings.revision);
@@ -46,7 +43,7 @@ export function useExternalAuth(csrfToken: string) {
   function clearDiscovery() {
     discovery.invalidate();
     setDiscoveryBusy(false);
-    setDiscoveryResult(null);
+    setIssuerMissing(false);
   }
 
   function close() {
@@ -96,30 +93,29 @@ export function useExternalAuth(csrfToken: string) {
   function handleTestDiscovery() {
     if (!editable || draft?.section !== 'oidc') return;
     const issuer = draft.settings.oidc.issuer_url.trim();
-    if (!issuer) {
-      toast(t('security.toast_enter_issuer'), 'warning');
-      return;
-    }
+    setIssuerMissing(!issuer);
+    if (!issuer) return;
+    const operation = {
+      action: t('deliverySecurity.check_issuer'),
+      target: issuer,
+      reads: true,
+    };
     setDiscoveryBusy(true);
-    setDiscoveryResult(null);
     void discovery.run(
       () => testOidcDiscovery(issuer, csrfToken),
       resp => {
-        setDiscoveryResult(resp);
-        toast(
-          resp.ok
-            ? t('security.toast_discovery_verified')
-            : t('security.toast_discovery_failed', { error: resp.error || t('security.unknown_error') }),
-          resp.ok ? 'success' : 'error',
-        );
-      },
-      err => {
-        setDiscoveryResult({
-          ok: false,
-          error: err instanceof ApiError ? `HTTP ${err.status}` : t('security.discovery_request_failed'),
+        if (!resp.ok) {
+          failed(operation, null, { note: t('deliverySecurity.issuer_bad'), detail: resp.error ?? undefined });
+          return;
+        }
+        done(operation, {
+          rows: [
+            [t('deliverySecurity.issuer_name'), resp.issuer || '-'],
+            [t('deliverySecurity.issuer_keys'), resp.jwks_uri || '-'],
+          ],
         });
-        toast(t('security.toast_oidc_discovery_request_failed'), 'error');
       },
+      err => failed(operation, err),
       () => setDiscoveryBusy(false),
     );
   }
@@ -127,25 +123,20 @@ export function useExternalAuth(csrfToken: string) {
   async function save() {
     if (!editable || !draft || !resource.scope.isCurrent()) return;
     const { section, settings } = draft;
+    const operation = { action: t('deliverySecurity.save_provider'), target: section.toUpperCase() };
     setSaving(true);
     try {
       const updated = await saveExternalAuthState(section, settings, oidcSecretInput, csrfToken);
       if (!resource.scope.isCurrent()) return;
       resource.mutate(() => updated);
       close();
-      toast(t('security.toast_saved_section', { section: section.toUpperCase() }), 'success');
+      done(operation);
     } catch (err) {
       if (!resource.scope.isCurrent()) return;
       if (err instanceof ApiError && (err.status === 409 || err.status === 412)) {
         setDraft({ ...draft, conflict: true });
-      } else {
-        toast(
-          err instanceof ApiError
-            ? t('common.save_failed_status', { status: err.status })
-            : t('security.toast_save_section_failed', { section: section.toUpperCase() }),
-          'error',
-        );
       }
+      failed(operation, err);
       // A failed response can follow a committed write. Read before any retry.
       await resource.reload();
     } finally {
@@ -155,21 +146,17 @@ export function useExternalAuth(csrfToken: string) {
 
   async function handleRotateScim() {
     if (!editable || draft?.section !== 'scim' || !resource.scope.isCurrent()) return;
+    const operation = { action: t('confirm.scim_action'), target: 'SCIM' };
     setRotateBusy(true);
     try {
       const resp = await rotateScimToken(csrfToken);
       if (!resource.scope.isCurrent()) return;
       setRotatedToken(resp.token);
-      toast(t('security.toast_rotated'), 'success');
+      done(operation);
       await resource.reload();
     } catch (err) {
       if (!resource.scope.isCurrent()) return;
-      toast(
-        err instanceof ApiError
-          ? t('security.toast_rotate_failed_status', { status: err.status })
-          : t('security.toast_rotate_failed'),
-        'error',
-      );
+      failed(operation, err);
     } finally {
       if (resource.scope.isCurrent()) setRotateBusy(false);
     }
@@ -177,7 +164,7 @@ export function useExternalAuth(csrfToken: string) {
 
   return {
     resource, draft, edit, change, close, save, busy, saving, ready, editable, conflict, reconcile,
-    oidcSecretInput, setOidcSecretInput, discoveryResult, discoveryBusy, handleTestDiscovery,
+    oidcSecretInput, setOidcSecretInput, issuerMissing, discoveryBusy, handleTestDiscovery,
     rotatedToken, rotateBusy, handleRotateScim, copiedKey, copy,
   };
 }

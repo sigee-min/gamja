@@ -1,8 +1,8 @@
 import * as React from 'react';
+import { useNotifications } from '@/components/shared/notifications';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {
-  ApiError,
   askAutopilot,
   RequestTimeoutError,
   runAutopilotDecide,
@@ -23,7 +23,6 @@ import {
   derivePrescriptionSnapshot,
   deriveSuggestedChips,
   formatAnalyzePrescriptionText,
-  formatPilotApiError,
   makePilotMessageId,
   resolveInspectorTarget,
 } from './pilotDerivedState';
@@ -77,20 +76,10 @@ export function usePilotSession({
   const [breakerStatus, setBreakerStatus] = React.useState<CircuitBreakerStatus | null>(
     () => autopilotStatus?.circuit_breaker ?? null,
   );
-  const modeAction = useAsyncAction({
-    mapError: (err) => {
-      if (err instanceof RequestTimeoutError) {
-        return t('decision_ai.mode_update_timeout', undefined, locale);
-      }
-      return err instanceof ApiError
-        ? `${t('decision_ai.mode_update_failed', undefined, locale)} (${err.status})`
-        : t('decision_ai.mode_update_failed', undefined, locale);
-    },
-  });
+  const { done, failed } = useNotifications();
+  const modeAction = useAsyncAction();
   const { reset: resetModeAction } = modeAction;
   const modeBusy = modeAction.loading;
-  const modeError = modeAction.error ?? '';
-  const modeTimedOut = modeAction.timedOut;
   const [inspectorTarget, setInspectorTarget] = React.useState<PilotInspectorTarget | null>(null);
   const [transient, setTransient] = React.useState<AnchoredTransientDecisions | null>(null);
   const statusSnapshotRef = React.useRef<{
@@ -177,11 +166,16 @@ export function usePilotSession({
 
   async function handleTier2ModeChange(nextMode: Tier2ApprovalMode) {
     if (modeBusy || nextMode === tier2Mode) return;
+    const operation = {
+      action: t('opsView.pilot.risky_actions', undefined, locale),
+      target: t(`decision_ai.mode_${nextMode}`, undefined, locale),
+    };
     const generation = statusSnapshotRef.current.generation;
     await modeAction.run(
       (signal) => setDecisionAiMode(nextMode, csrfToken, { signal }),
       {
         onSuccess: (value) => {
+          done(operation);
           if (statusSnapshotRef.current.generation === generation) {
             setTier2Mode(normalizeTier2Mode(value.tier2_approval_mode));
             if (value.circuit_breaker) {
@@ -191,6 +185,7 @@ export function usePilotSession({
           void onAfterAction();
         },
         onError: (err) => {
+          failed(operation, err);
           setTier2Mode(normalizeTier2Mode(statusSnapshotRef.current.status?.tier2_approval_mode));
           if (err instanceof RequestTimeoutError) {
             void onAfterAction();
@@ -214,6 +209,10 @@ export function usePilotSession({
     const trimmed = promptText.trim();
     if (!trimmed || busy) return;
 
+    const operation = {
+      action: t('autopilot.ask_submit', undefined, locale),
+      target: attachedTarget?.id,
+    };
     const token = promptReq.begin();
     const requestGeneration = statusSnapshotRef.current.generation;
     setMessages((prev) =>
@@ -255,15 +254,12 @@ export function usePilotSession({
       void onAfterAction();
     } catch (err) {
       if (!promptReq.isCurrent(token)) return;
+      failed(operation, err);
       setMessages((prev) =>
         appendBoundedPilotMessage(prev, {
           id: makePilotMessageId('e'),
           role: 'assistant',
-          text: formatPilotApiError(
-            err,
-            t('pilot.request_failed', undefined, locale),
-            t('pilot.request_unavailable', undefined, locale),
-          ),
+          text: t('pilot.no_answer', undefined, locale),
         }),
       );
     } finally {
@@ -275,6 +271,10 @@ export function usePilotSession({
 
   async function handleRunAnalyze() {
     if (busy || analyzing) return;
+    const operation = {
+      action: t('autopilot.analyze', undefined, locale),
+      target: attachedTarget?.id ?? activeViewLabel,
+    };
     const token = analyzeReq.begin();
     const requestGeneration = statusSnapshotRef.current.generation;
     setAnalyzing(true);
@@ -315,17 +315,7 @@ export function usePilotSession({
       void onAfterAction();
     } catch (err) {
       if (!analyzeReq.isCurrent(token)) return;
-      setMessages((prev) =>
-        appendBoundedPilotMessage(prev, {
-          id: makePilotMessageId('de'),
-          role: 'assistant',
-          text: formatPilotApiError(
-            err,
-            t('pilot.native_failed', undefined, locale),
-            t('pilot.native_unavailable', undefined, locale),
-          ),
-        }),
-      );
+      failed(operation, err);
     } finally {
       if (analyzeReq.isCurrent(token)) {
         setAnalyzing(false);
@@ -371,8 +361,6 @@ export function usePilotSession({
     analyzing,
     tier2Mode,
     modeBusy,
-    modeError,
-    modeTimedOut,
     effectiveBreaker: breakerStatus ?? DEFAULT_CIRCUIT_BREAKER,
     drawerOpen: inspectorTarget !== null,
     setDrawerOpen,

@@ -106,7 +106,7 @@ describe('Admin projection list resource states', () => {
     expect(screen.queryByText(EMPTY)).not.toBeInTheDocument();
 
     await act(async () => rejectLoad(new api.ApiError(503, 'Unavailable')));
-    expect(screen.getByRole('alert')).toHaveTextContent('Could not load Projections');
+    expect(screen.getByText('Could not load Projections', { selector: 'div' })).toBeVisible();
     expect(screen.queryByText(EMPTY)).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Try again' }));
@@ -114,7 +114,7 @@ describe('Admin projection list resource states', () => {
     await act(async () => resolveRetry([]));
 
     expect(screen.getByText(EMPTY)).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Could not load/, { selector: 'div' })).not.toBeInTheDocument();
     expect(screen.queryByRole('status', { name: 'Loading' })).not.toBeInTheDocument();
     expect(api.listAdminProjections).toHaveBeenCalledTimes(2);
   });
@@ -180,12 +180,12 @@ describe('Admin projection list resource states', () => {
 
     await user.click(button);
     expect(writeText).toHaveBeenNthCalledWith(1, path.textContent);
-    expect(await screen.findByRole('alert')).toHaveTextContent('Could not copy export path.');
-    expect(screen.queryByText('Copied /s3/ml-data')).not.toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Not copied' })).toBeInTheDocument();
+    expect(screen.queryByText('Copied', { selector: 'p' })).not.toBeInTheDocument();
 
     await user.click(button);
     expect(writeText).toHaveBeenNthCalledWith(2, path.textContent);
-    expect(await screen.findByText('Copied /s3/ml-data')).toBeInTheDocument();
+    expect(await screen.findByText('Copied', { selector: 'p' })).toBeInTheDocument();
   });
 
   it('marks the last projection snapshot stale if the post-unmount reload fails', async () => {
@@ -203,13 +203,13 @@ describe('Admin projection list resource states', () => {
     await user.click(await screen.findByRole('button', { name: 'Unmount proj-s3-ml-data' }));
     await user.click(screen.getByRole('button', { name: 'Unmount projection' }));
     expect(await screen.findByText(/Projections could not be refreshed/)).toBeInTheDocument();
-    expect(screen.getByText(S3_PROJECTION.projection_id)).toBeInTheDocument();
+    expect(screen.getByRole('row', { name: /proj-s3-ml-data/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' })).toBeDisabled();
     expect(api.deleteAdminProjection).toHaveBeenCalledTimes(1);
 
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText(EMPTY)).toBeInTheDocument();
-    expect(screen.queryByText(S3_PROJECTION.projection_id)).not.toBeInTheDocument();
+    expect(screen.queryByRole('row', { name: /proj-s3-ml-data/ })).not.toBeInTheDocument();
     expect(api.deleteAdminProjection).toHaveBeenCalledTimes(1);
   });
 });
@@ -284,23 +284,23 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
     expect(screen.queryByText('No active unified projections.')).not.toBeInTheDocument();
 
     await act(async () => rejectLoad(new api.ApiError(503)));
-    expect(screen.getByRole('alert')).toHaveTextContent('Could not load Unified Projections');
+    expect(screen.getByText('Could not load Unified Projections', { selector: 'div' })).toBeVisible();
     expect(screen.queryByText('No active unified projections.')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(screen.getByRole('button', { name: 'Try again' })).toBeDisabled();
     await act(async () => resolveRetry([S3_PROJECTION]));
-    expect(screen.getByText(S3_PROJECTION.projection_id)).toBeInTheDocument();
+    expect(screen.getByRole('row', { name: /proj-s3-ml-data/ })).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' }));
     await user.click(screen.getByRole('button', { name: 'Unmount projection' }));
     expect(await screen.findByText(/Unified Projections could not be refreshed/)).toBeInTheDocument();
-    expect(screen.getByText(S3_PROJECTION.projection_id)).toBeInTheDocument();
+    expect(screen.getByRole('row', { name: /proj-s3-ml-data/ })).toBeInTheDocument();
     expect(screen.queryByText('No active unified projections.')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Copy export path proj-s3-ml-data' })).toBeEnabled();
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('No active unified projections.')).toBeInTheDocument();
-    expect(screen.queryByText(S3_PROJECTION.projection_id)).not.toBeInTheDocument();
+    expect(screen.queryByRole('row', { name: /proj-s3-ml-data/ })).not.toBeInTheDocument();
     expect(screen.queryByText(/Unified Projections could not be refreshed/)).not.toBeInTheDocument();
     expect(api.deleteUserProjection).toHaveBeenCalledTimes(1);
   });
@@ -327,11 +327,11 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
 
     await user.click(button);
     expect(writeText).toHaveBeenNthCalledWith(1, path.textContent);
-    expect(await screen.findByText('Copied /s3/ml-data')).toBeInTheDocument();
+    expect(await screen.findByText('Copied', { selector: 'p' })).toBeInTheDocument();
 
     await act(async () => rejectHints(new api.ApiError(503)));
     expect(screen.getByText(/Service Endpoints.*unavailable/i)).toBeInTheDocument();
-    expect(screen.getByText(S3_PROJECTION.projection_id)).toBeInTheDocument();
+    expect(screen.getByRole('row', { name: /proj-s3-ml-data/ })).toBeInTheDocument();
     expect(screen.queryByText(/Unified Projections could not be refreshed/)).not.toBeInTheDocument();
     await user.click(button);
     expect(writeText).toHaveBeenNthCalledWith(2, path.textContent);
@@ -369,12 +369,12 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
 
     await user.click(button);
     expect(writeText).toHaveBeenNthCalledWith(1, path.textContent);
-    expect(await screen.findByRole('alert')).toHaveTextContent('Could not copy export path.');
-    expect(screen.queryByText('Copied /oci/team-a/app')).not.toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Not copied' })).toBeInTheDocument();
+    expect(screen.queryByText('Copied', { selector: 'p' })).not.toBeInTheDocument();
 
     await user.click(button);
     expect(writeText).toHaveBeenNthCalledWith(2, path.textContent);
-    expect(await screen.findByText('Copied /oci/team-a/app')).toBeInTheDocument();
+    expect(await screen.findByText('Copied', { selector: 'p' })).toBeInTheDocument();
   });
 
   it.each([
@@ -398,13 +398,13 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
     await waitFor(() => expect(api.listUserProjections).toHaveBeenCalledTimes(2));
     rerender(<ProjectionMountSection {...props} sourceKind={kind} defaultTarget={{ kind, bucketOrRepo: target, prefixOrRef: '' }} />);
     expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
-    expect(screen.queryByText(S3_PROJECTION.projection_id)).not.toBeInTheDocument();
+    expect(screen.queryByRole('row', { name: /proj-s3-ml-data/ })).not.toBeInTheDocument();
     await act(async () => resolveOld([S3_PROJECTION]));
     expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
     await act(async () => rejectNew(new api.ApiError(403)));
-    expect(screen.getByRole('alert')).toHaveTextContent('No access to Unified Projections');
+    expect(screen.getByText('No access to Unified Projections', { selector: 'div' })).toBeVisible();
     expect(screen.queryByText('No active unified projections.')).not.toBeInTheDocument();
-    expect(screen.queryByText(S3_PROJECTION.projection_id)).not.toBeInTheDocument();
+    expect(screen.queryByRole('row', { name: /proj-s3-ml-data/ })).not.toBeInTheDocument();
   });
 
   it.each([true, false])(
@@ -456,7 +456,7 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
       expect(api.deleteUserProjection).toHaveBeenCalledTimes(1);
       rerender(section('team-b/app'));
       await screen.findByText(other.projection_id);
-      expect(screen.queryByText(OCI_PROJECTION.projection_id)).not.toBeInTheDocument();
+      expect(screen.queryByRole('row', { name: /proj-oci-team-a-app/ })).not.toBeInTheDocument();
       if (returnToA) {
         rerender(section('team-a/app'));
         await screen.findByText(OCI_PROJECTION.projection_id);
@@ -478,7 +478,7 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
         expect(screen.getByRole('button', { name: 'Unmount proj-oci-team-a-app' })).toBeDisabled();
         await act(async () => resolveRefresh([other]));
         expect(screen.getByText('No active unified projections.')).toBeInTheDocument();
-        expect(screen.queryByText(OCI_PROJECTION.projection_id)).not.toBeInTheDocument();
+        expect(screen.queryByRole('row', { name: /proj-oci-team-a-app/ })).not.toBeInTheDocument();
       } else {
         expect(list).toHaveBeenCalledTimes(2);
         expect(screen.getByText(other.projection_id)).toBeInTheDocument();
@@ -565,7 +565,7 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
 
     await user.click(screen.getByRole('button', { name: 'Copy export path proj-s3-cow' }));
     expect(writeText).toHaveBeenCalledExactlyOnceWith('/s3/ml-cow');
-    expect(await screen.findByText('Copied /s3/ml-cow')).toBeInTheDocument();
+    expect(await screen.findByText('Copied', { selector: 'p' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Unmount proj-s3-cow' }));
     await user.click(screen.getByRole('button', { name: 'Unmount projection' }));
     await waitFor(() =>
@@ -598,11 +598,11 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
     expect(await screen.findByText('proj-oci-team-a-app')).toBeInTheDocument();
     expect(container.querySelector('[data-testid="pilot-widget"]')).toBeNull();
 
-    // Attempt mount -> 403 RBAC denial shows toast and keeps dialog open / does not mount
+    // Attempt mount -> 403 RBAC denial is one notification, nothing is mounted
     await user.click(screen.getByRole('button', { name: 'Mount repository team-a/app' }));
     const dlg = await screen.findByRole('dialog');
     await user.click(within(dlg).getByRole('button', { name: 'Mount' }));
-    expect(await screen.findByText('Access denied for projection source.')).toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: /: refused$/ })).toHaveTextContent('team-a/app');
   });
 
   it('Admin DataView: renders Unified Projections table, filters by source kind, and unmounts', async () => {

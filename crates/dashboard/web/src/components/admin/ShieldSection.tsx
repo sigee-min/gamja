@@ -39,7 +39,6 @@ export function ShieldSection({ csrfToken, signal }: ShieldSectionProps) {
     unreconciledTargets,
     reconcileGuardedAction,
     executeGuardedAction,
-    onGuardedActionAcknowledged,
   } = useShieldState(csrfToken, signal);
 
   const [pending, setPending] = React.useState<{
@@ -64,7 +63,7 @@ export function ShieldSection({ csrfToken, signal }: ShieldSectionProps) {
   }
 
   function reconciliationMessage(outcome: UnreconciledShieldTarget['outcome']) {
-    return t(outcome === 'acknowledged' ? 'shield.reconciliation_required' : 'op.err_local_timeout');
+    return t(outcome === 'acknowledged' ? 'shield.reconciliation_required' : 'shield.unconfirmed');
   }
 
   if (!status) {
@@ -86,7 +85,7 @@ export function ShieldSection({ csrfToken, signal }: ShieldSectionProps) {
         />
       )}
       {unreconciledTargets.length > 0 && (
-        <div role="alert" className="rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn">
+        <div className="rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn">
           <ul className="my-2 list-inside list-disc">
             {unreconciledTargets.map(({ action, target, outcome }) => (
               <li key={JSON.stringify([action, target])}>
@@ -117,10 +116,7 @@ export function ShieldSection({ csrfToken, signal }: ShieldSectionProps) {
       />
 
       {policyConflict && (
-        <div
-          role="alert"
-          className="space-y-2 rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn"
-        >
+        <div className="space-y-2 rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn">
           <p>{t('deliverySecurity.rules_conflict')}</p>
           <Button disabled={refreshingStatus || savingPolicy} onClick={() => void refreshStatus(true)}>
             {t('deliverySecurity.rules_discard')}
@@ -157,7 +153,7 @@ export function ShieldSection({ csrfToken, signal }: ShieldSectionProps) {
           localTimeoutMs={pending.acknowledgement.localTimeoutMs}
           reconciliationMessage={pending.reconciliationMessage}
           onAcknowledge={(signal) => executeGuardedAction(pending.action, signal)}
-          onAcknowledged={() => onGuardedActionAcknowledged(pending.acknowledgement)}
+          onAcknowledged={() => reconcileGuardedAction(pending.acknowledgement, 'acknowledged')}
           onOutcomeUncertain={() => reconcileGuardedAction(pending.acknowledgement, 'uncertain')}
         />
       )}

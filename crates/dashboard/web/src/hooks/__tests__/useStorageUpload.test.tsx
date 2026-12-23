@@ -104,8 +104,8 @@ describe.each(['objects', 'files'] as const)('storage upload lifecycle (%s)', (k
     }
     expect(onReload).toHaveBeenCalledTimes(transport === 'none' ? 0 : 1);
     expectIdle(result.current);
-    expect(screen.getByText(transport === 'none' ? /report.txt exceeds/ : 'report.txt uploaded.'))
-      .toBeInTheDocument();
+    expect(screen.getByRole('group', { name: transport === 'none' ? 'Upload: failed' : 'Upload: done' }))
+      .toHaveTextContent('report.txt');
   });
 
   it.each([false, true])('keeps single-flight ownership until cancellation settles (resumable=%s)', async (resumable) => {
@@ -159,8 +159,7 @@ describe.each(['objects', 'files'] as const)('storage upload lifecycle (%s)', (k
     });
     expectIdle(result.current);
     expect(onReload).not.toHaveBeenCalled();
-    expect(screen.getByText(kind === 'objects' ? 'Upload paused or canceled.' : 'Upload canceled.'))
-      .toBeInTheDocument();
+    expect(screen.queryByRole('group')).not.toBeInTheDocument();
 
     act(() => { owner = idle.performUpload(file, options); });
     const active = calls(1);
@@ -198,8 +197,7 @@ describe.each(['objects', 'files'] as const)('storage upload lifecycle (%s)', (k
     canDispatch.mockReturnValue(true);
     vi.mocked(api.uploadFile).mockRejectedValueOnce(new Error('network failed'));
     await act(async () => result.current.performUpload(file, { target }));
-    expect(screen.getByText(kind === 'objects' ? 'Upload failed for report.txt.' : 'Failed to upload report.txt.'))
-      .toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'Upload: failed' })).toHaveTextContent('report.txt');
     expect(onReload).not.toHaveBeenCalled();
     expectIdle(result.current);
 
@@ -256,6 +254,6 @@ it('dispatches FilesView uploads to the current directory and keeps cancel wired
   await act(async () => transfer.reject(new DOMException('Canceled', 'AbortError')));
   expect(upload).toBeEnabled();
   expect(screen.queryByRole('progressbar', { name: 'Upload' })).not.toBeInTheDocument();
-  expect(screen.getByText('Upload canceled.')).toBeInTheDocument();
+  expect(screen.queryByRole('group')).not.toBeInTheDocument();
   expect(api.listFiles).toHaveBeenCalledTimes(2);
 });

@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { KeyRound } from 'lucide-react';
-import { toastFailure, useToast } from '@/components/shared/notifications';
+import { useNotifications } from '@/components/shared/notifications';
 import { ErrorState, SkeletonLines } from '@/components/shared/state';
 import { CommandBlock } from '@/components/user/CommandBlock';
 import { Button } from '@/components/ui/button';
@@ -94,7 +94,7 @@ function WebdavMount({
   endpoint: string;
   csrfToken: string;
 }) {
-  const { toast } = useToast();
+  const { failed } = useNotifications();
   const scope = useRequestScope(shareId);
   const [credentials, setCredentials] = React.useState<DavCredentialsResponse | null>(null);
   const [issuing, setIssuing] = React.useState(false);
@@ -104,7 +104,7 @@ function WebdavMount({
     try {
       setCredentials(await createDavCredentials(csrfToken));
     } catch (err) {
-      if (scope.isCurrent()) toastFailure(toast, t('files.dav_failed'), err);
+      if (scope.isCurrent()) failed({ action: t('files.issue_password'), target: shareId }, err);
     } finally {
       setIssuing(false);
     }

@@ -2,7 +2,8 @@ import * as React from 'react';
 import { Plus, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { FormField } from '@/components/shared/FormField';
-import { useToast } from '@/components/shared/notifications';
+import { type Operation, useNotifications } from '@/components/shared/notifications';
+import { ErrorState, StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -13,19 +14,19 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { ApiError } from '@/lib/api/client';
+import { classifyLoadError } from '@/lib/api';
+import { ApiError, toError } from '@/lib/api/client';
 import {
   getBucketAutoIndex,
   isAutoIndexUnsupportedError,
   listSafeEmbeddingProviders,
-  ProviderListFormatError,
   putBucketAutoIndex,
   reconcileBucketAutoIndex,
   type BucketAutoIndexPhase,
   type BucketAutoIndexStatus,
   type PutBucketAutoIndexReq,
-  type ReconcileBucketAutoIndexResp,
   type SafeEmbeddingProvider,
+  ProviderListFormatError,
 } from '@/lib/api/storage/autoIndex';
 import { utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
@@ -35,8 +36,14 @@ type ProviderSelection = { kind: 'keep' } | { kind: 'provider'; providerId: stri
 type ProviderCatalogState =
   | { kind: 'loading' }
   | { kind: 'ready'; providers: SafeEmbeddingProvider[] }
-  | { kind: 'failed' }
-  | { kind: 'invalid' };
+  | { kind: 'failed'; error: Error };
+
+/** The words of the server can name the credentials of a provider: only what went wrong goes on. */
+function withoutProviderText(error: Error): Error {
+  if (error instanceof ApiError) return new ApiError(error.status, undefined, error.code, error.requestId);
+  if (error instanceof ProviderListFormatError || classifyLoadError(error) === 'network') return error;
+  return new Error(t('state.error.unknown'));
+}
 
 const KEEP_OPTION_VALUE = 'keep';
 const PROVIDER_VALUE_PREFIX = 'id:';
@@ -86,17 +93,17 @@ export function BucketAutoIndex({
   onStatusChange,
   refreshNonce = 0,
 }: BucketAutoIndexProps) {
-  const { toast } = useToast();
+  const { done, failed } = useNotifications();
   const [status, setStatus] = React.useState<BucketAutoIndexStatus | null>(null);
   const [providerCatalog, setProviderCatalog] = React.useState<ProviderCatalogState>({
     kind: 'loading',
   });
-  const [report, setReport] = React.useState<ReconcileBucketAutoIndexResp | null>(null);
   const [pending, setPending] = React.useState<{ op: PendingOp; bucket: string } | null>({
     op: 'loading',
     bucket,
   });
-  const [error, setError] = React.useState<string | null>(null);
+  const [loadError, setLoadError] = React.useState<Error | null>(null);
+  const [loadedAt, setLoadedAt] = React.useState<number | null>(null);
   const [unsupported, setUnsupported] = React.useState(false);
   const [providerSelection, setProviderSelection] = React.useState<ProviderSelection>({
     kind: 'keep',
@@ -123,6 +130,7 @@ export function BucketAutoIndex({
   const applyStatus = React.useCallback(
     (next: BucketAutoIndexStatus) => {
       setStatus(next);
+      setLoadedAt(Date.now());
       onStatusChange?.(next);
       setProviderSelection(
         next.provider_id ? { kind: 'provider', providerId: next.provider_id } : { kind: 'keep' },
@@ -136,10 +144,8 @@ export function BucketAutoIndex({
   const runOp = React.useCallback(
     async (
       op: PendingOp,
-      fallbackKey:
-        | 'bucket_auto_index.load_failed'
-        | 'bucket_auto_index.save_failed'
-        | 'bucket_auto_index.reconcile_failed',
+      /** Null for a load. */
+      operation: Operation | null,
       task: (signal: AbortSignal, isCurrent: () => boolean) => Promise<void>,
     ) => {
       abortRef.current?.abort();
@@ -151,30 +157,21 @@ export function BucketAutoIndex({
         activeBucketRef.current === target && reqSeqRef.current === seq && !controller.signal.aborted;
 
       setPending({ op, bucket: target });
-      setError(null);
+      if (!operation) setLoadError(null);
       if (op !== 'reconciling') setUnsupported(false);
 
       try {
         await task(controller.signal, isCurrent);
       } catch (err) {
         if (!isCurrent()) return;
-        if (isAutoIndexUnsupportedError(err)) {
-          setUnsupported(true);
-          setError(t('bucket_auto_index.unsupported_body', undefined, locale));
-        } else {
-          setError(
-            err instanceof ApiError && err.status === 403
-              ? t('bucket_auto_index.denied', undefined, locale)
-              : err instanceof Error && err.message
-                ? err.message
-                : t(fallbackKey, undefined, locale),
-          );
-        }
+        if (isAutoIndexUnsupportedError(err)) setUnsupported(true);
+        else if (operation) failed(operation, err);
+        else setLoadError(toError(err));
       } finally {
         if (activeBucketRef.current === target && reqSeqRef.current === seq) setPending(null);
       }
     },
-    [bucket, locale],
+    [bucket, failed],
   );
 
   const fetchProviders = React.useCallback(
@@ -197,9 +194,7 @@ export function BucketAutoIndex({
         setProviderCatalog({ kind: 'ready', providers: list });
       } catch (err) {
         if (!isCurrent()) return;
-        setProviderCatalog({
-          kind: err instanceof ProviderListFormatError ? 'invalid' : 'failed',
-        });
+        setProviderCatalog({ kind: 'failed', error: withoutProviderText(toError(err)) });
       } finally {
         parentSignal?.removeEventListener('abort', onParentAbort);
       }
@@ -209,7 +204,7 @@ export function BucketAutoIndex({
 
   const loadBucket = React.useCallback(
     () =>
-      runOp('loading', 'bucket_auto_index.load_failed', async (signal, isCurrent) => {
+      runOp('loading', null, async (signal, isCurrent) => {
         const [next] = await Promise.all([
           getBucketAutoIndex(bucket, csrfToken, { signal }).catch((err) => {
             providerAbortRef.current?.abort();
@@ -228,8 +223,7 @@ export function BucketAutoIndex({
     setStatus(null);
     onStatusChange?.(null);
     setProviderCatalog({ kind: 'loading' });
-    setReport(null);
-    setError(null);
+    setLoadError(null);
     setUnsupported(false);
     setProviderSelection({ kind: 'keep' });
     setPrefixes([]);
@@ -268,22 +262,36 @@ export function BucketAutoIndex({
         req.include_suffixes = nextSuffixes;
       }
     }
-    return runOp('saving', 'bucket_auto_index.save_failed', async (signal, isCurrent) => {
+    const label = includeEdits ? 'save' : enabled ? 'enable' : 'disable';
+    const operation = { action: t(`bucket_auto_index.${label}`, undefined, locale), target: bucket };
+    return runOp('saving', operation, async (signal, isCurrent) => {
       const next = await putBucketAutoIndex(req, csrfToken, { signal });
       if (!isCurrent()) return;
       applyStatus(next);
-      toast(labelPhase(next.state), 'success');
+      done(operation, { rows: [[t('bucket_auto_index.state', undefined, locale), labelPhase(next.state)]] });
     });
   };
 
-  const handleReconcile = () =>
-    runOp('reconciling', 'bucket_auto_index.reconcile_failed', async (signal, isCurrent) => {
-      const nextReport = await reconcileBucketAutoIndex(bucket, csrfToken, { signal });
+  const handleReconcile = () => {
+    const operation = { action: t('bucket_auto_index.reconcile', undefined, locale), target: bucket };
+    return runOp('reconciling', operation, async (signal, isCurrent) => {
+      const report = await reconcileBucketAutoIndex(bucket, csrfToken, { signal });
       if (!isCurrent()) return;
-      setReport(nextReport);
+      done(operation, {
+        note: t(
+          'bucket_auto_index.reconcile_summary',
+          {
+            gen: report.generation,
+            enqueued: report.enqueued_missing_or_stale,
+            deleted: report.deleted_orphans,
+          },
+          locale,
+        ),
+      });
       const refreshed = await getBucketAutoIndex(bucket, csrfToken, { signal });
       if (isCurrent()) applyStatus(refreshed);
     });
+  };
 
   const isBusy = pending !== null && pending.bucket === bucket;
   const formDisabled = isBusy || unsupported || !status;
@@ -344,24 +352,36 @@ export function BucketAutoIndex({
           </div>
         )}
 
-        {error && (
-          <div
-            role="alert"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-bad bg-bad-soft px-3 py-2 text-sm text-bad"
-          >
+        {unsupported && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-sunk px-3 py-2 text-sm text-ink2">
             <div className="space-y-0.5">
-              {unsupported && (
-                <div className="font-medium">
-                  {t('bucket_auto_index.unsupported_title', undefined, locale)}
-                </div>
-              )}
-              <div>{error}</div>
+              <div className="font-medium text-ink">
+                {t('bucket_auto_index.unsupported_title', undefined, locale)}
+              </div>
+              <div>{t('bucket_auto_index.unsupported_body', undefined, locale)}</div>
             </div>
             <Button size="sm" variant="secondary" disabled={isBusy} onClick={() => void loadBucket()}>
-              {t('state.retry', undefined, locale)}
+              {t('state.try_again', undefined, locale)}
             </Button>
           </div>
         )}
+        {loadError &&
+          (status ? (
+            <StaleNotice
+              error={loadError}
+              subject={t('bucket_auto_index.title', undefined, locale)}
+              updatedAt={loadedAt}
+              onRetry={() => void loadBucket()}
+              retrying={isBusy}
+            />
+          ) : (
+            <ErrorState
+              error={loadError}
+              subject={t('bucket_auto_index.title', undefined, locale)}
+              onRetry={() => void loadBucket()}
+              retrying={isBusy}
+            />
+          ))}
 
         {status && (
           <>
@@ -389,19 +409,6 @@ export function BucketAutoIndex({
                   : t('bucket_auto_index.never', undefined, locale)}
               </span>
             </div>
-            {report && report.bucket === bucket && (
-              <div className="rounded-md border border-line bg-sunk/50 px-3 py-2 text-sm text-ink">
-                {t(
-                  'bucket_auto_index.reconcile_summary',
-                  {
-                    gen: report.generation,
-                    enqueued: report.enqueued_missing_or_stale,
-                    deleted: report.deleted_orphans,
-                  },
-                  locale,
-                )}
-              </div>
-            )}
             {status.other_policies && status.other_policies.length > 0 && (
               <div className="text-sm text-ink3">
                 {t('bucket_auto_index.other_policies', { ids: status.other_policies.join(', ') }, locale)}
@@ -464,32 +471,14 @@ export function BucketAutoIndex({
                   {t('bucket_auto_index.providers_empty', undefined, locale)}
                 </p>
               )}
-            {status &&
-              !unsupported &&
-              (providerCatalog.kind === 'failed' || providerCatalog.kind === 'invalid') && (
-                <div
-                  role="alert"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-bad bg-bad-soft px-3 py-2 text-sm text-bad"
-                >
-                  <span>
-                    {t(
-                      providerCatalog.kind === 'invalid'
-                        ? 'bucket_auto_index.providers_invalid'
-                        : 'bucket_auto_index.providers_failed',
-                      undefined,
-                      locale,
-                    )}
-                  </span>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => void fetchProviders(bucket)}
-                  >
-                    {t('state.retry', undefined, locale)}
-                  </Button>
-                </div>
-              )}
+            {status && !unsupported && providerCatalog.kind === 'failed' && (
+              <StaleNotice
+                error={providerCatalog.error}
+                subject={t('bucket_auto_index.providers', undefined, locale)}
+                updatedAt={null}
+                onRetry={() => void fetchProviders(bucket)}
+              />
+            )}
           </div>
 
           <div className="space-y-2">

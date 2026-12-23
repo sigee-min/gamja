@@ -1,300 +1,241 @@
-import * as React from 'react';
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ErrorState, StaleNotice } from '@/components/shared/state';
 import {
-  DOCK_CLASS,
-  type DockFootprint,
-  type DockNotificationState,
   NotificationProvider,
-  type NotifyInput,
-  useDockFootprint,
+  type Notifications,
+  type NotifyTone,
   useNotifications,
 } from '@/components/shared/notifications';
-import { MAX_VISIBLE_NOTIFICATIONS } from '@/components/shared/notifications/model';
-import { NotificationCard } from '@/components/shared/notifications/NotificationCard';
+import { type Box, placeStack } from '@/components/shared/notifications/placement';
 import type { SyncState } from '@/hooks/useConsolePolling';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { useSyncNotifications } from '@/hooks/useSyncNotifications';
 import { ApiError } from '@/lib/api';
+import { setLocale } from '@/lib/i18n';
 
-type Api = ReturnType<typeof useNotifications>;
-
-function renderWithApi(children?: React.ReactNode) {
-  const ref: { current: Api | null } = { current: null };
-  function Capture() {
-    ref.current = useNotifications();
-    return null;
-  }
-  const utils = render(
+let api: Notifications;
+function Capture() {
+  api = useNotifications();
+  return null;
+}
+const mount = (children?: React.ReactNode) => {
+  const page = (inner: React.ReactNode) => (
     <NotificationProvider>
       <Capture />
-      {children}
-    </NotificationProvider>,
+      <main id="main-content" tabIndex={-1}>{inner}</main>
+    </NotificationProvider>
   );
-  const api = () => {
-    if (!ref.current) throw new Error('notifications not mounted');
-    return ref.current;
-  };
-  return { ...utils, api };
-}
+  const view = render(page(children));
+  return { ...view, update: (inner: React.ReactNode) => view.rerender(page(inner)) };
+};
+const card = (name: string | RegExp) => screen.getByRole('group', { name });
+const cards = () => screen.queryAllByRole('group').map((group) => group.getAttribute('aria-label'));
+const press = (name: string, inside: HTMLElement = document.body) =>
+  fireEvent.click(within(inside).getByRole('button', { name }));
+const pass = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+const tell = (tone: NotifyTone, title: string) => act(() => api.notify({ tone, title }));
 
-function region() {
-  return screen.getByRole('region', { name: 'Notifications' });
-}
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  setLocale('en');
+});
 
-describe('NotificationProvider', () => {
-  it('keeps the toast() shorthand: title-only with canonical NotifyTone defaulting to info', () => {
-    const { api } = renderWithApi();
-    act(() => api().toast('Saved bucket policy', 'success'));
-    act(() => api().toast('Cluster healthy', 'info'));
-    act(() => api().toast('Heads up'));
+describe('one operation, one card', () => {
+  const drain = { action: 'Drain node', target: 'node-7', mode: 'Preview' };
 
-    const cards = within(region()).getAllByRole('status');
-    expect(cards.map((c) => c.textContent)).toEqual([
-      expect.stringContaining('Saved bucket policy'),
-      expect.stringContaining('Cluster healthy'),
-      expect.stringContaining('Heads up'),
-    ]);
-  });
-
-  it('announces errors assertively and shows detail and action', () => {
-    const onRetry = vi.fn();
-    const { api } = renderWithApi();
-    act(() =>
-      api().notify({
-        tone: 'error',
-        title: 'Failed to delete bucket',
-        detail: 'Bucket is not empty.',
-        action: { label: 'Retry', onClick: onRetry },
-      }),
-    );
-
-    const alert = within(region()).getByRole('alert');
-    expect(alert).toHaveTextContent('Failed to delete bucket');
-    expect(alert).toHaveTextContent('Bucket is not empty.');
-    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
-    expect(onRetry).toHaveBeenCalledOnce();
-    expect(within(region()).queryByRole('alert')).not.toBeInTheDocument();
-  });
-
-  describe('expiry', () => {
-    const item = { id: 'n-1', tone: 'info', title: 'Copied', count: 1, revision: 0 } as const;
-    const onDismiss = vi.fn();
-    const card = (props: object = {}) => <NotificationCard item={item} onDismiss={onDismiss} {...props} />;
-    const pass = (ms: number) => act(() => vi.advanceTimersByTime(ms));
-    beforeEach(() => void vi.useFakeTimers().clearAllMocks());
-    afterEach(() => vi.useRealTimers());
-
-    it.each(Object.entries({ info: 4000, success: 4000, warning: 7000, error: 10_000 }))(
-      'dismisses a visible %s after %i ms without any animation event; a new revision starts over',
-      (tone, ms) => {
-        const { rerender } = render(card({ item: { ...item, tone } }));
-        pass(ms - 1);
-        rerender(card({ item: { ...item, tone, revision: 1 } }));
-        pass(ms - 1);
-        expect(onDismiss).not.toHaveBeenCalled();
-        pass(1);
-        expect(onDismiss).toHaveBeenCalledExactlyOnceWith('n-1');
-      },
-    );
-
-    it('holds while hidden, pointed at or focused, and goes on with its rest after the last hold', () => {
-      const { rerender } = render(card());
-      const status = screen.getByRole('status');
-      const dismiss = screen.getByRole('button', { name: 'Dismiss notification' });
-      const holds: [() => void, () => void][] = [
-        [() => fireEvent.pointerEnter(status), () => fireEvent.pointerLeave(status)],
-        [() => act(() => dismiss.focus()), () => act(() => dismiss.blur())],
-      ];
-      for (const [hold, release] of holds) {
-        pass(1000);
-        hold();
-        pass(60_000);
-        rerender(card({ visible: false }));
-        release();
-        expect(status).toHaveAttribute('data-notify-timer', 'paused');
-        pass(60_000);
-        rerender(card());
-      }
-      pass(1999);
-      expect(onDismiss).not.toHaveBeenCalled();
-      pass(1);
-      expect(onDismiss).toHaveBeenCalledOnce();
-    });
-
-    it('never dismisses a persistent notification', () => {
-      render(card({ item: { ...item, persist: true } }));
-      pass(60_000);
-      expect(onDismiss).not.toHaveBeenCalled();
-    });
-  });
-
-  it('dedups by key: identical repeats count up, a changed message replaces in place', () => {
-    const { api } = renderWithApi();
-    const failure: NotifyInput = { key: 'upload', tone: 'error', title: 'Upload failed' };
-    act(() => api().notify(failure));
-    act(() => api().notify(failure));
-
-    expect(within(region()).getAllByRole('alert')).toHaveLength(1);
-    expect(screen.getByText('×2')).toBeInTheDocument();
-
-    act(() => api().notify({ key: 'upload', tone: 'success', title: 'Upload finished' }));
-    expect(within(region()).queryByRole('alert')).not.toBeInTheDocument();
-    expect(within(region()).getByRole('status')).toHaveTextContent('Upload finished');
-    expect(screen.queryByText(/^×/)).not.toBeInTheDocument();
-  });
-
-  it('caps the stack and evicts the oldest non-persistent notification first', () => {
-    const { api } = renderWithApi();
-    act(() => api().notify({ tone: 'error', title: 'Pinned', persist: true }));
-    for (let i = 1; i <= MAX_VISIBLE_NOTIFICATIONS; i += 1) {
-      act(() => api().toast(`Item ${i}`));
+  it.each([
+    ['a refusal claims nothing about effects', new ApiError(409, 'Quorum would be lost'), 'Drain node: refused', null, 'Quorum would be lost'],
+    ['a server failure may have left a part', new ApiError(502, 'peer reset'), 'Drain node: failed', 'Part of it may have taken effect', 'peer reset'],
+    ['no answer may have run', new TypeError('Failed to fetch'), 'Drain node: no answer', 'It may have run', null],
+  ])('%s', (_, error, title, note, detail) => {
+    mount();
+    act(() => api.failed(drain, error));
+    press('Show details', card(title));
+    expect(card(title)).toHaveTextContent('node-7 · Preview');
+    for (const claim of ['Part of it', 'may have run']) {
+      expect(card(title).textContent!.includes(claim)).toBe(Boolean(note?.includes(claim)));
     }
-
-    const titles = Array.from(region().querySelectorAll('[role="status"], [role="alert"]')).map(
-      (c) => c.textContent ?? '',
-    );
-    expect(titles).toHaveLength(MAX_VISIBLE_NOTIFICATIONS);
-    expect(titles[0]).toContain('Pinned');
-    expect(titles.some((title) => title.includes('Item 1'))).toBe(false);
-    // A persistent notification has no countdown.
-    expect(region().querySelectorAll('[data-notify-timer]')).toHaveLength(MAX_VISIBLE_NOTIFICATIONS - 1);
+    if (detail) expect(within(card(title)).getByText(detail)).toBeInTheDocument();
   });
 
-  it('dismisses by key and clears everything with Dismiss all', () => {
-    const { api } = renderWithApi();
-    act(() => api().notify({ key: 'sync', tone: 'error', title: 'Lost', persist: true }));
-    act(() => api().toast('Other'));
-    act(() => api().dismiss('sync'));
-    expect(within(region()).queryByRole('alert')).not.toBeInTheDocument();
+  it('says nothing about a cancelled request', () => {
+    mount();
+    act(() => api.failed(drain, new DOMException('', 'AbortError')));
+    expect(cards()).toEqual([]);
+  });
 
-    act(() => api().toast('Another'));
-    fireEvent.click(screen.getByRole('button', { name: 'Dismiss all' }));
-    expect(within(region()).queryByRole('status')).not.toBeInTheDocument();
+  it('copies exactly what the card says, and stays readable when the browser refuses', async () => {
+    const detail = `replica ${'x'.repeat(300)} 복제본 <b>지연</b>`;
+    const writeText = vi.fn().mockRejectedValueOnce(new Error('denied')).mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { clipboard: { writeText } }));
+    mount();
+    act(() => api.failed({ ...drain, mode: undefined }, null, { audit: '18446744073709551615', note: 'Check it.', detail }));
+    const error = card('Drain node: failed');
+    press('Show details', error);
+    press('Copy all', error);
+    expect(await within(error).findByRole('alert')).toHaveTextContent('did not allow copying');
+    press('Copy all', error);
+    expect(await screen.findByText('Copied', { selector: 'section > p' })).toBeInTheDocument();
+    expect(within(error).queryByRole('alert')).not.toBeInTheDocument();
+    expect(writeText).toHaveBeenLastCalledWith(
+      `Drain node: failed\nTarget: node-7\nAudit log entry: #18446744073709551615\nWarning: Check it.\nMessage from the server: ${detail}`,
+    );
+    expect(cards()).toEqual(['Drain node: failed']);
   });
 });
 
-describe('notification dock', () => {
-  function Reporter({
-    footprint,
-    onState,
-  }: {
-    footprint: DockFootprint;
-    onState?: (state: DockNotificationState) => void;
-  }) {
-    const state = useDockFootprint(footprint);
-    React.useEffect(() => {
-      onState?.(state);
-    }, [onState, state]);
-    return <span data-testid="dock-observer">{state}</span>;
-  }
+describe('the stack', () => {
+  beforeEach(() => void vi.useFakeTimers());
 
-  it('tracks panel and idle footprints using the shared dock classes without inline styles', () => {
-    const { rerender } = render(
-      <NotificationProvider>
-        <Reporter footprint="none" />
-      </NotificationProvider>,
-    );
-    expect(region()).toHaveClass(DOCK_CLASS.notifications);
-    expect(region()).toHaveAttribute('data-dock', 'none');
-    expect(region()).toHaveAttribute('data-dock-notifications', 'idle');
-    expect(region()).not.toHaveAttribute('style');
-
-    rerender(
-      <NotificationProvider>
-        <Reporter footprint="panel" />
-      </NotificationProvider>,
-    );
-    expect(region()).toHaveAttribute('data-dock', 'panel');
-    expect(region()).toHaveAttribute('data-dock-notifications', 'idle');
-
-    rerender(<NotificationProvider>{null}</NotificationProvider>);
-    expect(region()).toHaveAttribute('data-dock', 'none');
+  it.each([
+    ['a plain success', undefined, 4000],
+    ['a success with a link', { label: 'Open', href: '#/branches' }, 10_000],
+  ])('lets %s go after its time, not while pointed at, focused or unseen', (_, link, time) => {
+    mount();
+    for (const tone of ['error', 'warning'] as const) act(() => api.notify({ tone, title: tone, link }));
+    act(() => api.notify({ tone: 'success', title: 'Saved', link }));
+    const saved = card('Saved');
+    const dismiss = within(saved).getByRole('button');
+    const see = (hidden: boolean) => () => {
+      vi.spyOn(document, 'hidden', 'get').mockReturnValue(hidden);
+      fireEvent(document, new Event('visibilitychange'));
+    };
+    const holds: [() => void, () => void][] = [
+      [() => fireEvent.pointerEnter(saved), () => fireEvent.pointerLeave(saved)],
+      [() => act(() => dismiss.focus()), () => act(() => dismiss.blur())],
+      [see(true), see(false)],
+    ];
+    for (const [hold, release] of holds) {
+      pass(1000);
+      hold();
+      expect(saved).toHaveAttribute('data-notify-timer', 'paused');
+      pass(60_000);
+      release();
+    }
+    pass(time - 3001);
+    expect(cards()).toEqual(['error', 'warning', 'Saved']);
+    pass(1);
+    expect(cards()).toEqual(['error', 'warning']);
   });
 
-  it('broadcasts active/idle notification state to docked widgets and keeps Dismiss all pinned above the scrollable list', () => {
-    const { api } = renderWithApi(<Reporter footprint="panel" />);
-    expect(screen.getByTestId('dock-observer')).toHaveTextContent('idle');
-    expect(region()).toHaveAttribute('data-dock-notifications', 'idle');
-
-    act(() => api().toast('First notice'));
-    expect(screen.getByTestId('dock-observer')).toHaveTextContent('active');
-    expect(region()).toHaveAttribute('data-dock-notifications', 'active');
-
-    act(() => api().toast('Second notice'));
-    const dismissAll = within(region()).getByRole('button', { name: 'Dismiss all' });
-    const list = region().querySelector(`.${DOCK_CLASS.notificationsList}`);
-    expect(list).not.toBeNull();
-    expect(list).not.toContainElement(dismissAll);
-    expect(within(list as HTMLElement).getAllByRole('status')).toHaveLength(2);
-
-    fireEvent.click(dismissAll);
-    expect(screen.getByTestId('dock-observer')).toHaveTextContent('idle');
-    expect(region()).toHaveAttribute('data-dock-notifications', 'idle');
+  it('keeps every error until its own ×, four at a time and the rest in the list', () => {
+    mount();
+    for (let n = 1; n <= 60; n += 1) tell(n % 2 ? 'error' : 'warning', `Event ${n}`);
+    act(() => api.failed({ action: 'Drain node', reads: false }, new ApiError(500)));
+    tell('success', 'Saved');
+    // What the newest error may have done stays readable beside a later success.
+    expect(screen.getByText(/^Part of it may have/, { selector: 'section p' })).toBeVisible();
+    act(() => api.copied());
+    press('Dismiss notification', card('Drain node: failed'));
+    pass(600_000);
+    expect(cards()).toEqual(['Event 57', 'Event 58', 'Event 59', 'Event 60']);
+    press('56 more');
+    expect(cards()).toHaveLength(60);
+    press('Dismiss notification', card('Event 1'));
+    press('Dismiss notification', card('Event 60'));
+    press('Show fewer');
+    expect(cards()).toEqual(['Event 56', 'Event 57', 'Event 58', 'Event 59']);
+    expect(screen.getByRole('button', { name: '54 more' })).toBeInTheDocument();
   });
 
-  it('is a safe no-op returning idle outside the provider', () => {
-    expect(() => render(<Reporter footprint="panel" />)).not.toThrow();
-    expect(screen.getByTestId('dock-observer')).toHaveTextContent('idle');
+  it('says each message once: urgent as alert, the rest as status', () => {
+    vi.stubGlobal('innerWidth', 390);
+    mount();
+    tell('error', 'Lost');
+    expect(screen.getByRole('button')).toHaveTextContent(/^Lost1 message$/);
+    tell('success', 'Saved');
+    pass(100);
+    expect(screen.getByRole('alert')).toHaveTextContent(/^Lost$/);
+    expect(screen.getByRole('status')).toHaveTextContent(/^Saved$/);
+    pass(1000);
+    act(() => api.copied());
+    pass(100);
+    expect(screen.getByRole('alert')).toBeEmptyDOMElement();
+    expect(screen.getByRole('status')).toHaveTextContent(/^Copied$/);
+  });
+
+  it('is reached and left by F8 and Escape, and gives the focus on when a card is dismissed', () => {
+    mount(<input aria-label="Name" />);
+    const field = screen.getByRole('textbox');
+    act(() => field.focus());
+    tell('error', 'First');
+    tell('error', 'Second');
+    expect(field).toHaveFocus();
+    fireEvent.keyDown(field, { key: 'F8' });
+    expect(card('Second')).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(field).toHaveFocus();
+    fireEvent.keyDown(field, { key: 'F8' });
+    for (const name of ['Second', 'First']) {
+      const dismiss = within(card(name)).getByRole('button', { name: 'Dismiss notification' });
+      act(() => dismiss.focus());
+      fireEvent.click(dismiss);
+    }
+    expect(field).toHaveFocus();
+  });
+});
+
+describe('loads', () => {
+  const Failed = ({ error, subject }: { error: Error; subject: string }) => <ErrorState error={error} subject={subject} />;
+
+  it('one card speaks for all loads that got no answer; an answer has its own', () => {
+    const offline = () => new TypeError('Failed to fetch');
+    const { update } = mount([
+      <Failed key="a" subject="tables" error={offline()} />,
+      <Failed key="b" subject="hooks" error={offline()} />,
+      <Failed key="c" subject="shares" error={new ApiError(500, 'Catalog busy', undefined, 'r-1')} />,
+    ]);
+    expect(cards()).toEqual(['Cannot reach the server', expect.stringMatching(/shares/)]);
+    expect(within(screen.getByRole('main')).queryByText('Catalog busy')).not.toBeInTheDocument();
+    update(null);
+    expect(cards()).toHaveLength(2);
+  });
+
+  it('counts the same failure while polling, and does not bring back a dismissed one', () => {
+    const poll = () => <StaleNotice error={new ApiError(503, 'busy')} subject="hooks" updatedAt={1} />;
+    const { update } = mount(poll());
+    update(poll());
+    expect(screen.getByText('×2')).toBeInTheDocument();
+    press('Dismiss notification');
+    update(poll());
+    expect(cards()).toEqual([]);
+  });
+
+  it('tells a lost connection and its return, and the return removes nothing', () => {
+    const Sync = ({ sync }: { sync: SyncState }) => (useSyncNotifications(sync), null);
+    const live = { status: 'live', updatedAt: 1, error: null } as const;
+    const { update } = mount(<Sync sync={live} />);
+    update(<Sync sync={{ status: 'error', updatedAt: 1, error: new TypeError('Failed to fetch') }} />);
+    update(<Sync sync={live} />);
+    expect(cards()).toEqual(['Cannot reach the server', 'Connection to the cluster restored']);
   });
 });
 
-describe('useSyncNotifications', () => {
-  const LIVE: SyncState = { status: 'live', updatedAt: 1, error: null };
-  const LOADING: SyncState = { status: 'loading', updatedAt: null, error: null };
-  const errorSync = (updatedAt: number | null): SyncState => ({
-    status: 'error',
-    updatedAt,
-    error: new ApiError(503),
-  });
-
-  function Harness({ sync, onRetry }: { sync: SyncState; onRetry: () => void }) {
-    useSyncNotifications(sync, onRetry);
-    return null;
-  }
-
-  function mount(initial: SyncState, onRetry = vi.fn()) {
-    const view = render(
-      <NotificationProvider>
-        <Harness sync={initial} onRetry={onRetry} />
-      </NotificationProvider>,
-    );
-    const update = (sync: SyncState) =>
-      view.rerender(
-        <NotificationProvider>
-          <Harness sync={sync} onRetry={onRetry} />
-        </NotificationProvider>,
-      );
-    return { update, onRetry };
-  }
-
-  it('raises a persistent error when a live connection drops and replaces it on recovery', () => {
-    const { update, onRetry } = mount(LIVE);
-    update(errorSync(1));
-
-    const alert = within(region()).getByRole('alert');
-    expect(alert).toHaveTextContent('Lost connection to the cluster');
-    expect(alert).toHaveTextContent('The service is busy or temporarily unavailable.');
-    expect(alert).not.toHaveAttribute('data-notify-timer');
-    fireEvent.click(within(alert).getByRole('button', { name: 'Try again' }));
-    expect(onRetry).toHaveBeenCalledOnce();
-
-    update(LIVE);
-    expect(within(region()).queryByRole('alert')).not.toBeInTheDocument();
-    expect(within(region()).getByRole('status')).toHaveTextContent('Connection to the cluster restored');
-  });
-
-  it('leaves a failed first load to the inline error state', () => {
-    const { update } = mount(LOADING);
-    update(errorSync(null));
-    update(LIVE);
-    expect(within(region()).queryByRole('alert')).not.toBeInTheDocument();
-    expect(within(region()).queryByRole('status')).not.toBeInTheDocument();
-  });
-
-  it('drops the lost-connection notice when the workspace resets', () => {
-    const { update } = mount(LIVE);
-    update(errorSync(1));
-    update(LOADING);
-    expect(within(region()).queryByRole('alert')).not.toBeInTheDocument();
-  });
+it('shows the copied value nowhere', async () => {
+  const Secret = () => {
+    const { copy } = useCopyToClipboard();
+    return <button onClick={() => void copy('s3cr3t')}>Copy</button>;
+  };
+  vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { clipboard: { writeText: vi.fn() } }));
+  mount(<Secret />);
+  press('Copy');
+  await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Copied'));
+  expect(document.body).not.toHaveTextContent('s3cr3t');
 });
+
+it.each<[string, Box, Box[], Box[], object]>([
+  ['stands in the corner', box(0, 0, 1440, 900), [], [], { right: 16, bottom: 16, width: 384, folded: false, reserve: false }],
+  ['goes beside an open panel', box(0, 0, 1440, 900), [box(1080, 0, 1440, 900)], [], { right: 372, width: 384, folded: false, reserve: false }],
+  ['is one line below a dialog without room beside it', box(0, 0, 800, 600), [box(144, 80, 656, 520)], [], { folded: true, reserve: true }],
+  ['ends below the controls of a short page', box(0, 0, 1024, 768), [], [box(900, 100, 990, 132)], { height: 608, folded: false }],
+  ['is one line where a control would lie under it', box(0, 0, 1024, 768), [], [box(900, 660, 990, 692)], { folded: true }],
+  ['is one line on a phone', box(0, 0, 390, 844), [], [], { folded: true, width: 358 }],
+])('%s', (_, view, layers, controls, place) => {
+  expect(placeStack(view, layers, controls)).toMatchObject(place);
+});
+
+function box(left: number, top: number, right: number, bottom: number): Box {
+  return { left, top, right, bottom };
+}

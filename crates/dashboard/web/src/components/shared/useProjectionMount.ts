@@ -1,16 +1,14 @@
 import * as React from 'react';
-import { toastFailure, useToast } from '@/components/shared/notifications';
-import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
+import { useNotifications } from '@/components/shared/notifications';
 import { useResource } from '@/hooks/useResource';
 import {
-  ApiError,
   createUserProjection,
   deleteUserProjection,
   getUserEndpoints,
   listUserProjections,
 } from '@/lib/api';
 import { t } from '@/lib/i18n';
-import type { Locale, ProjectionMode, ProjectionSource } from '@/lib/types';
+import type { ProjectionMode, ProjectionSource } from '@/lib/types';
 
 export interface ProjectionMountTarget {
   kind: 's3_bucket' | 'oci_repository_tag';
@@ -47,15 +45,6 @@ export function formatProjectionSource(source: ProjectionSource): string {
   return `oci://${source.repository}:${source.reference}`;
 }
 
-export function useCopyProjectionExportPath(locale?: Locale) {
-  const { toast } = useToast();
-  const { copy } = useCopyToClipboard({
-    onSuccess: (value) => toast(t('common.copied', { value }, locale), 'success'),
-    onError: () => toast(t('projections.toast_copy_failed', undefined, locale), 'error'),
-  });
-  return (exportPath: string) => void copy(exportPath);
-}
-
 export interface UseProjectionMountParams {
   csrfToken: string;
   sourceKind: 's3_bucket' | 'oci_repository_tag';
@@ -71,7 +60,7 @@ export function useProjectionMount({
   mountOpen,
   onMountOpenChange,
 }: UseProjectionMountParams) {
-  const { toast } = useToast();
+  const { done, failed } = useNotifications();
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(5);
   // Serialize server mutations across the mounted section's scope transitions.
@@ -115,6 +104,11 @@ export function useProjectionMount({
   async function handleMount(event: React.FormEvent) {
     event.preventDefault();
     if (!projectionId.trim() || !exportPath.trim() || !targetName.trim() || busy) return;
+    const operation = {
+      action: t('projections.mount_submit'),
+      target: `${projectionId.trim()} → ${exportPath.trim()}`,
+      mode: t(modeKind === 'read_only' ? 'projections.mode_ro' : 'projections.mode_cow'),
+    };
     setBusy(true);
     try {
       const source: ProjectionSource =
@@ -145,20 +139,11 @@ export function useProjectionMount({
         },
         csrfToken,
       );
-      toast(
-        t('projections.toast_mounted', { id: projectionId.trim(), path: exportPath.trim() }),
-        'success',
-      );
+      done(operation);
       if (projections.scope.isCurrent()) onMountOpenChange(false);
       await projections.scope.invalidate(affectsProjectionKey(source));
     } catch (err) {
-      if (err instanceof ApiError && err.status === 403) {
-        toastFailure(toast, t('projections.toast_source_denied'), err);
-      } else if (err instanceof ApiError && err.status === 409) {
-        toastFailure(toast, t('projections.toast_exists'), err);
-      } else {
-        toastFailure(toast, t('projections.toast_mount_failed'), err);
-      }
+      failed(operation, err);
     } finally {
       setBusy(false);
     }
@@ -167,19 +152,14 @@ export function useProjectionMount({
   async function handleUnmount(id: string) {
     const projection = projections.data?.find((p) => p.projection_id === id);
     if (busy || !projection) return;
+    const operation = { action: t('confirm.projection_action'), target: id };
     setBusy(true);
     try {
       await deleteUserProjection(id, csrfToken);
-      toast(t('projections.toast_unmounted', { id }), 'success');
+      done(operation);
       await projections.scope.invalidate(affectsProjectionKey(projection.source));
     } catch (err) {
-      toastFailure(
-        toast,
-        err instanceof ApiError && err.status === 403
-          ? t('projections.toast_unmount_denied')
-          : t('projections.toast_unmount_projection_failed'),
-        err,
-      );
+      failed(operation, err);
     } finally {
       setBusy(false);
     }

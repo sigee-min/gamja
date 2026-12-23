@@ -110,12 +110,9 @@ export function BranchMergeDialog({
 function MergeConflictDetails({ report }: { report: MergeReport }) {
   return (
     <div className="space-y-2">
-      <p role="alert" className="rounded-md bg-warn-soft px-3 py-2 text-sm text-ink">
-        {t('adminDataView.branches.not_merged', {
-          source: report.source_branch,
-          target: report.target_branch,
-        })}
-      </p>
+      <h3 className="text-sm font-medium text-ink">
+        {t('adminDataView.branches.conflicts', { n: number(report.conflicts.length) })}
+      </h3>
       {report.conflicts.length > 0 && (
         <div
           className="@container max-h-[40dvh] overflow-auto rounded-lg border border-line [&_th]:whitespace-normal"

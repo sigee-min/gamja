@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 import { type FeatureBundle, type HTMLMotionProps, LazyMotion, m, MotionConfig } from 'motion/react';
 import { cn } from '@/lib/utils';
 
+type Features = typeof import('./features');
+
 /*
  * All movement of both consoles.
  * - Until the feature chunk is there, and with reduced motion, nothing moves: things simply appear.
@@ -143,7 +145,19 @@ class Stage {
   /** Until the next frame, what comes and goes only changes its place for the new window size. */
   private resized = false;
 
-  constructor(private readonly show: (pictures: readonly Picture[]) => void) {}
+  constructor(
+    private readonly show: (pictures: readonly Picture[]) => void,
+    private readonly animate: Features['animate'],
+  ) {}
+
+  /** From where it stood to where it stands now. */
+  slide(node: Element, fromY: number) {
+    this.animate(
+      node,
+      { transform: [`translateY(${fromY}px)`, 'translateY(0)'] },
+      { duration: STATE_SECONDS, ease: EASE },
+    );
+  }
 
   readonly resize = () => {
     this.resized = true;
@@ -187,9 +201,9 @@ const NO_FEATURES = {} as FeatureBundle;
 
 /** The one motion setup of a console, around its root. */
 export function MotionRoot({ children }: { children: React.ReactNode }) {
-  const [features, setFeatures] = React.useState<FeatureBundle>();
+  const [features, setFeatures] = React.useState<Features>();
   const [pictures, setPictures] = React.useState<readonly Picture[]>([]);
-  const stage = React.useMemo(() => (features ? new Stage(setPictures) : null), [features]);
+  const stage = React.useMemo(() => (features ? new Stage(setPictures, features.animate) : null), [features]);
 
   React.useEffect(() => {
     // The chunk waits for the first content on the screen.
@@ -197,7 +211,7 @@ export function MotionRoot({ children }: { children: React.ReactNode }) {
       if (!list.getEntriesByName('first-contentful-paint').length) return;
       paints.disconnect();
       import('./features').then(
-        (chunk) => setFeatures(chunk.default),
+        setFeatures,
         () => {}, // Nothing moves; everything works.
       );
     });
@@ -213,7 +227,7 @@ export function MotionRoot({ children }: { children: React.ReactNode }) {
 
   return (
     <MotionConfig reducedMotion="user">
-      <LazyMotion strict features={features ?? NO_FEATURES}>
+      <LazyMotion strict features={features?.default ?? NO_FEATURES}>
         <StageContext value={stage}>{children}</StageContext>
         {pictures.map((picture) =>
           createPortal(
@@ -245,26 +259,32 @@ export interface SurfaceProps extends HTMLMotionProps<'div'> {
   move: Move;
   /** Already there when its surroundings appear. */
   still?: boolean;
+  /** Asked when it goes; without a picture it only gives its place to something else. */
+  leaves?: () => boolean;
 }
 
 /** A box that comes and goes; also the child of a Radix part with `asChild`. */
 export const Surface = React.forwardRef<HTMLDivElement, SurfaceProps>(
-  ({ move, still = false, ...props }, ref) => {
+  ({ move, still = false, leaves, ...props }, ref) => {
     const stage = React.useContext(StageContext);
     const nodeRef = React.useRef<HTMLDivElement>(null);
     React.useImperativeHandle(ref, () => nodeRef.current!, []);
     // Decided once: features that arrive later must not replay the opening.
     const [opening] = React.useState(() => (!still && stage?.canMove() ? stage.start(move) : null));
     const stageRef = React.useRef(stage);
+    const leavesRef = React.useRef(leaves);
     React.useLayoutEffect(() => {
       stageRef.current = stage;
-    }, [stage]);
+      leavesRef.current = leaves;
+    }, [stage, leaves]);
     React.useLayoutEffect(() => {
       const node = nodeRef.current!;
       // Radix also renders the options of a closed Select, outside the document.
       if (!node.isConnected) return undefined;
       if (opening?.takesOver) stageRef.current?.remove(opening.takesOver);
-      return () => stageRef.current?.leave(node, move);
+      return () => {
+        if (leavesRef.current?.() ?? true) stageRef.current?.leave(node, move);
+      };
     }, [move, opening]);
     return (
       <m.div
@@ -278,6 +298,30 @@ export const Surface = React.forwardRef<HTMLDivElement, SurfaceProps>(
   },
 );
 Surface.displayName = 'Surface';
+
+/** A list that stands on its lower edge: when entries come or go, the others slide to their new place. */
+export const SlidingList = React.forwardRef<HTMLDivElement, React.ComponentPropsWithoutRef<'div'>>(
+  (props, ref) => {
+    const stage = React.useContext(StageContext);
+    const nodeRef = React.useRef<HTMLDivElement>(null);
+    const heightsRef = React.useRef(new Map<Element, number>());
+    React.useImperativeHandle(ref, () => nodeRef.current!, []);
+    React.useLayoutEffect(() => {
+      const list = nodeRef.current!;
+      const before = heightsRef.current;
+      heightsRef.current = new Map(
+        [...list.children].map((node) => [node, list.scrollHeight - (node as HTMLElement).offsetTop]),
+      );
+      if (!stage?.canMove()) return;
+      for (const [node, height] of heightsRef.current) {
+        const last = before.get(node);
+        if (last !== undefined && last !== height) stage.slide(node, height - last);
+      }
+    });
+    return <div ref={nodeRef} {...props} />;
+  },
+);
+SlidingList.displayName = 'SlidingList';
 
 /** A list that has just become longer: it grows from the height `from` to its own. */
 export const GrowingList = React.forwardRef<

@@ -1,8 +1,9 @@
 import * as React from 'react';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MessageList } from '@/components/pilot/MessageList';
+import { render } from '@/__tests__/renderWithNotifications';
 import { PilotWidget } from '@/components/pilot/PilotWidget';
 import {
   appendBoundedPilotMessage,
@@ -127,7 +128,7 @@ describe('Pilot transcript retention policy and render isolation (#1316)', () =>
     vi.mocked(api.askAutopilot).mockRejectedValueOnce(new Error('network down'));
     fireEvent.change(input, { target: { value: 'Prompt error check' } });
     fireEvent.submit(form!);
-    await within(panel).findByText(t('pilot.request_unavailable', undefined, 'en'));
+    await within(panel).findByText(t('pilot.no_answer', undefined, 'en'));
 
     // Trigger an analyze outcome append as well.
     await user.click(within(panel).getByRole('button', { name: 'Analyze' }));

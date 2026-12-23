@@ -14,11 +14,12 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { byteText } from '@/lib/format';
 import type { Resource } from '@/hooks/useResource';
 import { t } from '@/lib/i18n';
 import type { Locale, ProjectionRef, UserEndpointsResponse } from '@/lib/types';
-import { formatProjectionSource, useCopyProjectionExportPath } from './useProjectionMount';
+import { formatProjectionSource } from './useProjectionMount';
 
 export interface ProjectionStatusCardProps {
   locale: Locale;
@@ -49,7 +50,7 @@ export function ProjectionStatusCard({
   const { data, error, updatedAt, refreshing, reload } = resource;
   const projections = data ?? [];
   const endpoints = endpointHints.data;
-  const copyExportPath = useCopyProjectionExportPath(locale);
+  const { copy } = useCopyToClipboard();
   const paged = paginateSlice(projections, page, pageSize);
   const subject = t('projections.title', undefined, locale);
 
@@ -131,7 +132,7 @@ export function ProjectionStatusCard({
                       icon={Copy}
                       label={t('projections.copy_export', undefined, locale)}
                       aria-label={t('projections.copy_export_label', { id: p.projection_id }, locale)}
-                      onClick={() => copyExportPath(p.export_path)}
+                      onClick={() => void copy(p.export_path)}
                     />
                   </div>
                 </TableCell>

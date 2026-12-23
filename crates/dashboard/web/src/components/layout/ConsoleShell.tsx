@@ -144,7 +144,7 @@ export function ConsoleShell({
           ref={mainRef}
           id="main-content"
           tabIndex={-1}
-          className="px-4 pt-4 pb-12 outline-none lg:px-6 lg:pt-0"
+          className="px-4 pt-4 pb-[calc(3rem+var(--dock-room,0px))] outline-none lg:px-6 lg:pt-0"
         >
           <div className="mx-auto max-w-7xl">{children}</div>
         </main>

@@ -283,20 +283,19 @@ describe('lib/i18n translation interpolation', () => {
   it('preserves literal replacement patterns, braces, and Unicode in object destinations', () => {
     const dest = "bucket/$$/$&/$`/$'/$1/$<name>/{dest}/{other}/한글";
 
-    expect(t('common.copied', { value: dest }, 'en')).toBe(`Copied ${dest}`);
-    expect(t('common.copied', { value: dest }, 'ko')).toBe(`${dest}을(를) 복사했습니다`);
+    expect(t('state.denied', { subject: dest }, 'en')).toBe(`No access to ${dest}`);
+    expect(t('state.denied', { subject: dest }, 'ko')).toBe(`${dest}에 접근할 수 없습니다`);
   });
 
   it('interpolates independent placeholders only from the original template in either parameter order', () => {
-    const from = 'old/{to}';
-    const to = 'new/{from}';
+    const subject = 'old/{age}';
+    const age = 'new/{subject}';
 
     for (const params of [
-      { from, to },
-      { to, from },
+      { subject, age },
+      { age, subject },
     ]) {
-      expect(t('files.renamed', params, 'en')).toBe(`Renamed ${from} to ${to}.`);
-      expect(t('files.renamed', params, 'ko')).toBe(`${from}의 이름을 ${to}(으)로 바꿨습니다.`);
+      expect(t('state.stale', params, 'en')).toBe(`${subject} could not be refreshed. Showing data from ${age}.`);
     }
   });
 

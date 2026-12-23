@@ -1,10 +1,4 @@
-import { classifyLoadError } from '@/lib/api';
 import { t } from '@/lib/i18n';
-
-/** Operator-facing explanation for a failed load, keyed by the error class. */
-export function loadErrorDetail(error: unknown): string {
-  return t(`state.error.${classifyLoadError(error)}`);
-}
 
 /** Short relative age, "12 s ago" to "39 days ago". */
 export function ageText(updatedAt: number, now: number = Date.now()): string {

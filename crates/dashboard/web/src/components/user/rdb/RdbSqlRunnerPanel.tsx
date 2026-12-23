@@ -7,14 +7,12 @@ import { number } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { RdbSqlRunnerResult } from '@/lib/types/rdb';
 import { CellValue } from '@/views/user/browser/Cell';
-import { BrowserError } from '@/views/user/browser/BrowserError';
 
 export interface RdbSqlRunnerPanelProps {
   database: string;
   sql: string;
   running: boolean;
   result: RdbSqlRunnerResult | null;
-  error: Error | null;
   onChangeSql: (sql: string) => void;
   onRun: () => void;
 }
@@ -24,7 +22,6 @@ export function RdbSqlRunnerPanel({
   sql,
   running,
   result,
-  error,
   onChangeSql,
   onRun,
 }: RdbSqlRunnerPanelProps) {
@@ -55,7 +52,6 @@ export function RdbSqlRunnerPanel({
         <span className="text-ink3">{t('userView.sql_limits')}</span>
       </div>
 
-      {error && <BrowserError error={error} />}
       {result?.truncated && (
         <p role="status" className="rounded-md bg-warn-soft px-3 py-2 font-semibold text-warn">
           {result.truncation_notice ?? t('userView.sql_truncated')}

@@ -4,12 +4,7 @@ import { isAutopilotActive } from '@/components/pilot/pilotTypes';
 import { DetailSheet } from '@/components/shared/DetailSheet';
 import { GuardedAdminDialog } from '@/components/shared/GuardedAdminDialog';
 import { t } from '@/lib/i18n';
-import type {
-  AdminOpExecuteReply,
-  AutopilotStatus,
-  ClusterSnapshot,
-  Session,
-} from '@/lib/types';
+import type { AutopilotStatus, ClusterSnapshot, Session } from '@/lib/types';
 import { nodeIssues } from '@/views/admin/overview/clusterHealth';
 import { DoctorDialog } from './diagnostics/DoctorDialog';
 import type { AdminOverlayController } from './diagnostics/types';
@@ -23,8 +18,6 @@ export interface DiagnosticsModalsProps {
   autopilotStatus: AutopilotStatus | null;
   overlays: AdminOverlayController;
   onNavigate: (page: AdminPage) => void;
-  onOpExecuted: (reply: AdminOpExecuteReply) => void;
-  onOpOutcomeUncertain?: () => void;
   onRefreshAdminState: () => void | Promise<void>;
 }
 
@@ -34,8 +27,6 @@ export function DiagnosticsModals({
   autopilotStatus,
   overlays,
   onNavigate,
-  onOpExecuted,
-  onOpOutcomeUncertain,
   onRefreshAdminState,
 }: DiagnosticsModalsProps) {
   // An open node sheet follows the node in the latest report, but only if exactly one matches.
@@ -112,8 +103,7 @@ export function DiagnosticsModals({
               op={overlays.pendingOp}
               preview={overlays.pendingPreview}
               csrfToken={session.csrf_token}
-              onExecuted={onOpExecuted}
-              onOutcomeUncertain={onOpOutcomeUncertain ?? (() => void onRefreshAdminState())}
+              onSettled={() => void onRefreshAdminState()}
             />
           )}
         </>

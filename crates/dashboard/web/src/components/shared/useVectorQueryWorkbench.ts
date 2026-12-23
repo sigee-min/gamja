@@ -1,6 +1,9 @@
 import * as React from 'react';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
+import { useNotifications } from '@/components/shared/notifications';
 import type { ValidatedBranchOptions } from '@/hooks/useBranchRequestScope';
+import { toError } from '@/lib/api/client';
+import { t } from '@/lib/i18n';
 import type { hybridSearchTable, multiVecSearchTable } from '@/lib/api';
 import type {
   HybridSearchResponse,
@@ -28,7 +31,6 @@ interface VectorQueryWorkbenchParams<Mode extends WorkbenchQueryMode> {
   initialMode: Mode;
   hybridSearch: typeof hybridSearchTable;
   multiVecSearch: typeof multiVecSearchTable;
-  mapError: (error: unknown) => string;
   multiVectorError: string;
 }
 
@@ -42,7 +44,6 @@ export function useVectorQueryWorkbench<Mode extends WorkbenchQueryMode>({
   initialMode,
   hybridSearch,
   multiVecSearch,
-  mapError,
   multiVectorError,
 }: VectorQueryWorkbenchParams<Mode>) {
   const [mode, setModeValue] = React.useState(initialMode);
@@ -65,7 +66,9 @@ export function useVectorQueryWorkbench<Mode extends WorkbenchQueryMode>({
   const [topK, setTopK] = React.useState('10');
   const [explain, setExplain] = React.useState(true);
 
-  const queryAction = useAsyncAction({ mapError });
+  const queryAction = useAsyncAction();
+  const { failed } = useNotifications();
+  const [inputError, setInputError] = React.useState<string | null>(null);
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(5);
 
@@ -219,6 +222,7 @@ export function useVectorQueryWorkbench<Mode extends WorkbenchQueryMode>({
   // before the new form becomes interactive. useAsyncAction also aborts on unmount.
   React.useLayoutEffect(() => {
     reset();
+    setInputError(null);
     setSubmission(null);
     setPage(1);
   }, [query, reset]);
@@ -226,62 +230,56 @@ export function useVectorQueryWorkbench<Mode extends WorkbenchQueryMode>({
   async function handleRun(event: React.FormEvent) {
     event.preventDefault();
     if (query.table === null || !activeTable || !query.branchValid) return;
-    const targetTable = query.table;
-    setSubmission({ query, result: null });
+    const operation = { action: t('adminDataView.vector.run'), target: query.table, reads: true };
+    setInputError(null);
     setPage(1);
+    let search: ReturnType<typeof prepare>;
+    try {
+      search = prepare(query.table, activeTable);
+    } catch (error) {
+      setSubmission(null);
+      setInputError(toError(error).message);
+      return;
+    }
+    setSubmission({ query, result: null });
+    await queryAction.run(search, {
+      onSuccess: (result) => setSubmission({ query, result }),
+      onError: (error) => failed(operation, error),
+    });
+  }
 
-    await queryAction.run(
-      async (signal) => {
-        const options = { ...branchRequestOptions, signal };
-        const parsedTopK = clampTopK(query.topK);
-        const filter = buildPayloadFilter(
-          query.payloadAttr,
-          query.payloadOp,
-          query.payloadVal,
-          query.payloadMax,
-          activeTable.payload_indexes,
-        );
-        if (query.mode === 'colbert_maxsim') {
-          const parsedMulti = parseMultiVectorInput(
-            query.multiVecRaw,
-            query.multiVecDimension,
-            multiVectorError,
-          );
-          return multiVecSearch(
-            targetTable,
-            {
-              index_name: query.multiVecIndex,
-              query_vectors: parsedMulti,
-              payload_filter: filter,
-              top_k: parsedTopK,
-              explain: query.explain,
-              include_item: true,
-            },
-            csrfToken,
-            options,
-          );
-        }
-        const useSparse = query.mode === 'bm25_rrf';
-        const vec = parseVectorInput(query.denseVecRaw, query.denseDimension, useSparse);
-        return hybridSearch(
-          targetTable,
-          {
-            dense_index: vec === null ? null : query.denseIndex,
-            dense_vector: vec,
-            sparse_index: useSparse && query.sparseIndex ? query.sparseIndex : null,
-            text_query: useSparse && query.textQuery.trim() ? query.textQuery.trim() : null,
-            fusion: useSparse ? { Rrf: { k: 60 } } : null,
-            payload_filter: filter,
-            top_k: parsedTopK,
-            explain: query.explain,
-            include_item: true,
-          },
-          csrfToken,
-          options,
-        );
-      },
-      { onSuccess: (result) => setSubmission({ query, result }) },
+  /** Reads the form; throws what is wrong with it before anything is sent. */
+  function prepare(targetTable: string, { payload_indexes }: TableOverviewView) {
+    const parsedTopK = clampTopK(query.topK);
+    const filter = buildPayloadFilter(
+      query.payloadAttr,
+      query.payloadOp,
+      query.payloadVal,
+      query.payloadMax,
+      payload_indexes,
     );
+    const shared = { payload_filter: filter, top_k: parsedTopK, explain: query.explain, include_item: true };
+    if (query.mode === 'colbert_maxsim') {
+      const request = {
+        ...shared,
+        index_name: query.multiVecIndex,
+        query_vectors: parseMultiVectorInput(query.multiVecRaw, query.multiVecDimension, multiVectorError),
+      };
+      return (signal: AbortSignal) =>
+        multiVecSearch(targetTable, request, csrfToken, { ...branchRequestOptions, signal });
+    }
+    const useSparse = query.mode === 'bm25_rrf';
+    const vec = parseVectorInput(query.denseVecRaw, query.denseDimension, useSparse);
+    const request = {
+      ...shared,
+      dense_index: vec === null ? null : query.denseIndex,
+      dense_vector: vec,
+      sparse_index: useSparse && query.sparseIndex ? query.sparseIndex : null,
+      text_query: useSparse && query.textQuery.trim() ? query.textQuery.trim() : null,
+      fusion: useSparse ? { Rrf: { k: 60 } } : null,
+    };
+    return (signal: AbortSignal) =>
+      hybridSearch(targetTable, request, csrfToken, { ...branchRequestOptions, signal });
   }
 
   return {
@@ -311,7 +309,7 @@ export function useVectorQueryWorkbench<Mode extends WorkbenchQueryMode>({
     explain,
     setExplain,
     busy: current !== null && queryAction.loading,
-    error: current ? queryAction.error : null,
+    inputError,
     result: current?.result ?? null,
     page,
     setPage,

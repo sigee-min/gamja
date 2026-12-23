@@ -1,8 +1,4 @@
-import type {
-  NormalizedExternalAuthState,
-  OidcDiscoveryTestResp,
-  OidcPreset,
-} from '@/components/admin/types';
+import type { NormalizedExternalAuthState, OidcPreset } from '@/components/admin/types';
 import { Button } from '@/components/ui/button';
 import {
   Select,
@@ -12,7 +8,6 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { t } from '@/lib/i18n';
-import { cn } from '@/lib/utils';
 import { FormField } from '@/components/shared/FormField';
 import { ProviderSwitch, TextField } from './ProviderFields';
 
@@ -21,7 +16,7 @@ type OidcSettings = NormalizedExternalAuthState['oidc'];
 interface OidcProviderFormProps {
   oidc: OidcSettings;
   secretInput: string;
-  discoveryResult: OidcDiscoveryTestResp | null;
+  issuerMissing: boolean;
   discoveryBusy: boolean;
   onChange: (updater: (prev: OidcSettings) => OidcSettings) => void;
   onSecretInputChange: (value: string) => void;
@@ -31,7 +26,7 @@ interface OidcProviderFormProps {
 export function OidcProviderForm({
   oidc,
   secretInput,
-  discoveryResult,
+  issuerMissing,
   discoveryBusy,
   onChange,
   onSecretInputChange,
@@ -66,6 +61,7 @@ export function OidcProviderForm({
       <div className="space-y-2">
         <TextField
           label={t('security.issuer_url')}
+          error={issuerMissing ? t('security.toast_enter_issuer') : null}
           type="url"
           value={oidc.issuer_url}
           onChange={(issuer_url) => patch({ issuer_url })}
@@ -74,30 +70,6 @@ export function OidcProviderForm({
         <Button size="sm" onClick={onTestDiscovery} loading={discoveryBusy}>
           {t('deliverySecurity.check_issuer')}
         </Button>
-        {discoveryResult && (
-          <div
-            role="status"
-            className={cn(
-              'space-y-1 rounded-lg border p-3 text-sm wrap-anywhere',
-              discoveryResult.ok ? 'border-line' : 'border-bad bg-bad-soft',
-            )}
-          >
-            {discoveryResult.ok ? (
-              <>
-                <div className="font-medium">{t('deliverySecurity.issuer_ok')}</div>
-                <div>{t('security.discovery_issuer', { value: discoveryResult.issuer ?? '' })}</div>
-                <div>
-                  {t('deliverySecurity.issuer_keys', { value: discoveryResult.jwks_uri || '-' })}
-                </div>
-              </>
-            ) : (
-              <>
-                <div className="font-medium text-bad">{t('deliverySecurity.issuer_bad')}</div>
-                <div>{discoveryResult.error || t('security.unknown_error')}</div>
-              </>
-            )}
-          </div>
-        )}
       </div>
 
       <TextField

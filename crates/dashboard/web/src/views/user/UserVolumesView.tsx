@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { toastFailure, useToast } from '@/components/shared/notifications';
+import { useNotifications } from '@/components/shared/notifications';
 import { useResource } from '@/hooks/useResource';
 import { loadUserVolumesInventory } from '@/hooks/useUserInventory';
 import {
@@ -28,7 +28,7 @@ export function UserVolumesView({
   onSelectVolumeId,
   onVolumesLoaded,
 }: UserVolumesViewProps) {
-  const { toast } = useToast();
+  const { done, failed } = useNotifications();
   const [busy, setBusy] = React.useState(false);
   const onVolumesLoadedRef = React.useRef(onVolumesLoaded);
   onVolumesLoadedRef.current = onVolumesLoaded;
@@ -60,20 +60,18 @@ export function UserVolumesView({
 
   async function handleCreateSnapshot(name: string): Promise<boolean> {
     if (!selectedVolumeId || !name || busy) return false;
+    const operation = {
+      action: t('volumes.create_snapshot', undefined, locale),
+      target: `${selectedVolumeId} / ${name}`,
+    };
     setBusy(true);
     try {
       await createUserVolumeSnapshot(selectedVolumeId, name, csrfToken);
-      toast(t('volumes.snapshot_created', { name }, locale), 'success');
+      done(operation);
       await snapshotsResource.scope.invalidate();
       return true;
     } catch (err) {
-      toastFailure(
-        toast,
-        err instanceof ApiError
-          ? t('volumes.snapshot_failed_status', { status: err.status }, locale)
-          : t('volumes.snapshot_failed', undefined, locale),
-        err,
-      );
+      failed(operation, err);
       return false;
     } finally {
       setBusy(false);
@@ -82,21 +80,19 @@ export function UserVolumesView({
 
   async function handleRestoreSnapshot(target: VolumeSnapshot): Promise<boolean> {
     if (!selectedVolumeId || busy) return false;
+    const operation = {
+      action: t('volumes.restore_title', undefined, locale),
+      target: `${selectedVolumeId} / ${target.snap_id}`,
+    };
     setBusy(true);
     try {
       await restoreUserVolumeSnapshot(selectedVolumeId, target.snap_id, csrfToken);
-      toast(t('volumes.restored', { id: target.snap_id }, locale), 'success');
+      done(operation);
       await snapshotsResource.scope.invalidate();
       await volumesResource.reload();
       return true;
     } catch (err) {
-      toastFailure(
-        toast,
-        err instanceof ApiError
-          ? t('volumes.restore_failed_status', { status: err.status }, locale)
-          : t('volumes.restore_failed', undefined, locale),
-        err,
-      );
+      failed(operation, err);
       return false;
     } finally {
       setBusy(false);

@@ -1,7 +1,8 @@
 import * as React from 'react';
 import type { DetailNodeAction, DetailTarget } from '@/components/shared/DetailSheet';
-import type { NotifyTone } from '@/components/shared/notifications';
-import { ApiError, previewAdminOp } from '@/lib/api';
+import { consequenceOf } from '@/components/shared/GuardedAdminDialog';
+import { useNotifications } from '@/components/shared/notifications';
+import { previewAdminOp } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type {
   AdminOpPreviewReply,
@@ -30,18 +31,24 @@ function buildAdminOpFromDetail(action: DetailNodeAction, targetId: string): Con
   }
 }
 
+/** What the action is about, before the server has said it. */
+function targetOf(op: ConsoleAdminOp): string | undefined {
+  const { target_node_id, table, token_id, target, rack_id, node_hint } = op as Record<string, unknown>;
+  const name = target_node_id ?? table ?? token_id ?? target ?? rack_id ?? node_hint;
+  return typeof name === 'string' ? name : undefined;
+}
+
 export function useAdminOverlays({
   session,
   clusterId,
   signal,
-  onToast,
 }: {
   session: Session | null;
   /** The cluster in the latest report, if there is one. */
   clusterId?: string;
   signal: AbortSignal;
-  onToast: (message: string, tone?: NotifyTone) => void;
 }): AdminOverlayController {
+  const { failed } = useNotifications();
   const [quickOpen, setQuickOpen] = React.useState(false);
   const [doctorOpen, setDoctorOpen] = React.useState(false);
   const [detailTarget, setDetailTarget] = React.useState<DetailTarget | null>(null);
@@ -57,11 +64,12 @@ export function useAdminOverlays({
   // A confirmation counts only for the cluster it was asked for. A report that is missing
   // for a while is no change; the last known cluster stays.
   const knownClusterId = React.useRef(clusterId);
-  const clusterChanges = React.useRef(0);
+  // Counts up with every new request and every other cluster: what was asked for before is void.
+  const lastRequest = React.useRef(0);
   React.useLayoutEffect(() => {
     if (!clusterId || clusterId === knownClusterId.current) return;
     if (knownClusterId.current) {
-      clusterChanges.current += 1;
+      lastRequest.current += 1;
       setGuardedOpen(false);
       setPendingOp(null);
       setPendingPreview(null);
@@ -84,25 +92,30 @@ export function useAdminOverlays({
   const triggerAdminOp = React.useCallback(
     async (op: ConsoleAdminOp) => {
       if (!session || signal.aborted) return;
-      const startedAt = clusterChanges.current;
-      const outdated = () => signal.aborted || startedAt !== clusterChanges.current;
+      const request = ++lastRequest.current;
+      const outdated = () => signal.aborted || request !== lastRequest.current;
+      const operation = {
+        action: t(`op.action.${op.action}`),
+        target: targetOf(op),
+        mode: t('notify.mode_preview'),
+        reads: true,
+      };
       try {
         const preview = await previewAdminOp(op, session.csrf_token, { signal });
         if (outdated()) return;
+        if (!consequenceOf(op, preview)) {
+          failed({ ...operation, target: preview.target }, null, { note: t('op.preview_unfit') });
+          return;
+        }
         setPendingOp(op);
         setPendingPreview(preview);
         setGuardedOpen(true);
       } catch (err) {
         if (outdated()) return;
-        onToast(
-          err instanceof ApiError && (err.status === 401 || err.status === 403)
-            ? t('admin_op.auth_required')
-            : t('admin_op.preview_failed'),
-          'error',
-        );
+        failed(operation, err);
       }
     },
-    [onToast, session, signal],
+    [failed, session, signal],
   );
 
   const openDetail = React.useCallback((target: DetailTarget) => {

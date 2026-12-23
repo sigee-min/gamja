@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdminApp } from '@/apps/AdminApp';
 import { createPollingController } from '@/lib/polling';
@@ -268,11 +268,10 @@ describe('App polling & preload AbortController integration', () => {
 
     render(React.createElement(AdminApp));
 
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('Could not load the cluster snapshot');
+    expect(await screen.findByRole('group', { name: 'Could not load the cluster snapshot' })).toBeInTheDocument();
     expect(screen.getByText('Cannot reach the cluster')).toBeInTheDocument();
 
-    fireEvent.click(within(alert).getByRole('button', { name: /Try again/ }));
+    fireEvent.click(screen.getAllByRole('button', { name: /Try again/ })[0]!);
 
     expect(await screen.findByText(/^1 of 1 nodes active/)).toBeInTheDocument();
     await waitFor(() => expect(screen.getByText(/^Live, updated/)).toBeInTheDocument());
@@ -298,9 +297,8 @@ describe('App polling & preload AbortController integration', () => {
     await waitFor(() => expect(screen.getByText(/^Connection lost, data from/)).toBeInTheDocument());
     expect(screen.getByText('Space')).toBeInTheDocument();
     expect(screen.queryByText('Could not load the cluster snapshot')).not.toBeInTheDocument();
-    // The drop from live raises one persistent notification with a retry action.
-    const notice = screen.getByRole('alert');
-    expect(notice).toHaveTextContent('Lost connection to the cluster');
-    expect(within(notice).getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+    // The drop from live raises one notification that stays.
+    const lost = screen.getByRole('group', { name: 'Cannot reach the server' });
+    expect(lost).not.toHaveAttribute('data-notify-timer');
   });
 });

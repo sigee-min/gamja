@@ -1,7 +1,8 @@
 import * as React from 'react';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { render } from '@/__tests__/renderWithNotifications';
 import { PilotWidget } from '@/components/pilot/PilotWidget';
 import {
   derivePrescriptionSnapshot,
@@ -359,9 +360,8 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
       />,
     );
     const unavailablePanel = screen.getByRole('region', { name: 'Pilot' });
-    const unavailableBanner = within(unavailablePanel).getByRole('status');
-    expect(unavailableBanner).toHaveTextContent('Pilot is unavailable.');
-    await user.click(within(unavailableBanner).getByRole('button', { name: 'Try again' }));
+    expect(within(unavailablePanel).getByText('Pilot is unavailable.')).toBeVisible();
+    await user.click(within(unavailablePanel).getByRole('button', { name: 'Try again' }));
     expect(onAfterAction).toHaveBeenCalledTimes(1);
 
     // 2) Stale refresh after prior success marks panel, launcher, and open inspector stale.
@@ -382,25 +382,19 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
       />,
     );
     const stalePanel = screen.getByRole('region', { name: 'Pilot' });
-    expect(within(stalePanel).getByRole('status')).toHaveTextContent(
-      /Pilot could not be refreshed/,
-    );
+    expect(within(stalePanel).getByText(/^Pilot could not be refreshed/)).toBeVisible();
 
     // Running Analyze while status refresh stays in error must NOT promote stale state to live.
     await user.click(within(stalePanel).getByRole('button', { name: 'Analyze' }));
     expect(
       await within(stalePanel).findByText('Local analyze result while refresh fails'),
     ).toBeInTheDocument();
-    expect(within(stalePanel).getByRole('status')).toHaveTextContent(
-      /Pilot could not be refreshed/,
-    );
+    expect(within(stalePanel).getByText(/^Pilot could not be refreshed/)).toBeVisible();
 
     // Open inspector also displays the stale warning while autopilotSync is in error.
     await user.click(within(stalePanel).getByRole('button', { name: 'See evidence' }));
     const staleDrawer = await screen.findByRole('dialog');
-    expect(within(staleDrawer).getByRole('status')).toHaveTextContent(
-      /Pilot could not be refreshed/,
-    );
+    expect(within(staleDrawer).getByText(/^Pilot could not be refreshed/)).toBeVisible();
 
     // 3) Once a fresh status arrives and sync returns to live, notice clears and transient local
     //    analyze result is superseded by the authoritative status snapshot.
@@ -420,8 +414,8 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
         locale="en"
       />,
     );
-    expect(within(stalePanel).queryByRole('status')).toBeNull();
-    expect(within(screen.getByRole('dialog')).queryByRole('status')).toBeNull();
+    expect(within(stalePanel).queryByText(/^Pilot could not be refreshed/)).toBeNull();
+    expect(within(screen.getByRole('dialog')).queryByText(/^Pilot could not be refreshed/)).toBeNull();
     expect(within(stalePanel).queryByText('Local analyze result while refresh fails')).toBeNull();
     expect(within(stalePanel).getByText('Drain degraded node-2 (updated)')).toBeInTheDocument();
     expect(Object.keys(api)).not.toContain('getAutopilotPrescriptions');
@@ -513,16 +507,14 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     await user.click(within(panel).getByRole('button', { name: 'Approve card-001' }));
     await waitFor(() => expect(api.askAutopilot).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(api.getAutopilotStatus).toHaveBeenCalledTimes(2));
-    expect(within(panel).getByRole('status')).toHaveTextContent(
-      /Pilot could not be refreshed/,
-    );
+    expect(within(panel).getByText(/^Pilot could not be refreshed/)).toBeVisible();
     expect(within(panel).queryByRole('button', { name: 'Approve card-001' })).toBeNull();
     expect(within(panel).getByText('Approved')).toBeInTheDocument();
 
     // Retry via StaleNotice converges on getAutopilotStatus and clears stale state.
     await user.click(within(panel).getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(api.getAutopilotStatus).toHaveBeenCalledTimes(3));
-    expect(within(panel).queryByRole('status')).toBeNull();
+    expect(within(panel).queryByText(/^Pilot could not be refreshed/)).toBeNull();
     expect(within(panel).getByText('Drain degraded node-2 (updated)')).toBeInTheDocument();
 
     // Analyze converges on getAutopilotStatus and replaces transient record with server snapshot.
@@ -784,9 +776,7 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     expect(within(panel).queryByText('Pending approval')).toBeNull();
     expect(within(panel).queryByRole('button', { name: 'Approve card-001' })).toBeNull();
     expect(within(panel).queryByRole('button', { name: 'reject card-001' })).toBeNull();
-    expect(within(panel).getByRole('status')).toHaveTextContent(
-      /Pilot could not be refreshed/,
-    );
+    expect(within(panel).getByText(/^Pilot could not be refreshed/)).toBeVisible();
 
     // Repeat the same race for Analyze (runAutopilotDecide) settling after a newer status arrives.
     await user.click(within(panel).getByRole('button', { name: 'Analyze' }));

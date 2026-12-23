@@ -870,7 +870,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     await user.click(run);
     expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
     await act(async () => failed.reject(new api.ApiError(500)));
-    expect(screen.getByText('Query failed (500)')).toBeInTheDocument();
+    expect(screen.getByText('Search: failed')).toBeInTheDocument();
     expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
     expect(screen.queryByText('IvfRaBitQ4')).not.toBeInTheDocument();
     expect(screen.queryByText('No row matched.')).not.toBeInTheDocument();
@@ -899,7 +899,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
     expect(screen.queryByText('IvfRaBitQ4')).not.toBeInTheDocument();
     await act(async () => failed.reject(new api.ApiError(500)));
-    expect(screen.getByText('Query failed (500)')).toBeInTheDocument();
+    expect(screen.getByText('Search: failed')).toBeInTheDocument();
     expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
 
     await user.click(run);
@@ -907,8 +907,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     await user.click(screen.getByRole('switch', { name: 'Show how the search ran' }));
     expect(signal?.aborted).toBe(true);
     await act(async () => stale.reject(new api.ApiError(429)));
-    expect(screen.queryByText('Query failed (429)')).not.toBeInTheDocument();
-    expect(screen.queryByText('Query failed (500)')).not.toBeInTheDocument();
+    expect(screen.queryByText('Search: refused')).not.toBeInTheDocument();
     expect(run).toBeEnabled();
   });
 
@@ -920,7 +919,9 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
       items: makeHits(1),
       plan: null,
     });
-    const { rerender } = render(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
+    const { rerender } = render(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />, {
+      wrapper: NotificationProvider,
+    });
     await user.click(screen.getByRole('button', { name: 'Search' }));
     expect(await screen.findByText('doc#1')).toBeInTheDocument();
 
@@ -960,13 +961,13 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     expect(screen.queryByText('IvfRaBitQ4')).not.toBeInTheDocument();
   });
 
-  it('displays API error banner on 500 failure and disables Run Search when tables list is empty', async () => {
+  it('reports a 500 failure and disables Run Search when tables list is empty', async () => {
     const user = userEvent.setup();
     vi.mocked(api.hybridSearchTable).mockRejectedValueOnce(new api.ApiError(500));
 
     const { rerender } = wrap(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
     await user.click(screen.getByRole('button', { name: 'Search' }));
-    expect(await screen.findByText('Query failed (500)')).toBeInTheDocument();
+    expect(await screen.findByText('Search: failed')).toBeInTheDocument();
 
     rerender(
       <TooltipProvider>

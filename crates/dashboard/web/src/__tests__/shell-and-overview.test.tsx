@@ -14,6 +14,7 @@ import { DetailSheet, type DetailTarget } from '@/components/shared/DetailSheet'
 import { DetailActionsSection } from '@/components/shared/detail-sheet/DetailActionsSection';
 import { buildPilotContext } from '@/components/shared/detail-sheet/detailTypes';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { setLocale } from '@/lib/i18n';
 import type { ClusterSnapshot, ClusterTelemetrySummary } from '@/lib/types';
@@ -673,14 +674,15 @@ describe('PaginationBar', () => {
       <ViewErrorBoundary resetKey="admin:security" onReset={onReset}>
         <Bomb label="Security ok" />
       </ViewErrorBoundary>,
+      { wrapper: NotificationProvider },
     );
 
-    const alert = screen.getByRole('alert');
-    expect(within(alert).getByText('View failed to render')).toBeInTheDocument();
-    expect(within(alert).getByText('boom from view')).toBeInTheDocument();
+    const card = screen.getByRole('group', { name: 'View failed to render' });
+    fireEvent.click(within(card).getByRole('button', { name: 'Show details' }));
+    expect(within(card).getByText('boom from view')).toBeInTheDocument();
 
     shouldThrow = false;
-    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
     expect(screen.getByText('Security ok')).toBeInTheDocument();
     expect(onReset).toHaveBeenCalledTimes(1);
 
@@ -690,7 +692,7 @@ describe('PaginationBar', () => {
         <Bomb label="Security ok" />
       </ViewErrorBoundary>,
     );
-    expect(screen.getByRole('alert')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
 
     shouldThrow = false;
     rerender(
@@ -726,17 +728,14 @@ describe('Lazy view recovery', () => {
             <FailedView />
           </React.Suspense>
         </ViewErrorBoundary>,
+        { wrapper: NotificationProvider },
       );
-      const alert = await screen.findByRole('alert');
-      expect(within(alert).getByText('View failed to load')).toBeInTheDocument();
-      expect(
-        within(alert).getByText(
-          rejection instanceof Error
-            ? rejection.message
-            : rejection ?? 'Reload the page to retry loading this view.',
-        ),
-      ).toBeInTheDocument();
-      expect(within(alert).queryByRole('button', { name: 'Retry' })).toBeNull();
+      const card = await screen.findByRole('group', { name: 'View failed to load' });
+      if (rejection) {
+        fireEvent.click(within(card).getByRole('button', { name: 'Show details' }));
+        expect(card).toHaveTextContent(rejection instanceof Error ? rejection.message : rejection);
+      }
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
       expect(reload).not.toHaveBeenCalled();
 
       // Leaving the failed view still clears the local boundary.
@@ -769,6 +768,7 @@ describe('Lazy view recovery', () => {
             <FreshView />
           </React.Suspense>
         </ViewErrorBoundary>,
+        { wrapper: NotificationProvider },
       );
       expect(await screen.findByText('View loaded')).toBeInTheDocument();
       expect(load).toHaveBeenCalledTimes(2);
@@ -799,12 +799,12 @@ describe('Lazy view recovery', () => {
             <LazyView />
           </React.Suspense>
         </ViewErrorBoundary>,
+        { wrapper: NotificationProvider },
       );
-      const alert = await screen.findByRole('alert');
-      expect(within(alert).getByText('View failed to render')).toBeInTheDocument();
-      expect(within(alert).queryByRole('button', { name: 'Reload page' })).toBeNull();
+      await screen.findByRole('group', { name: 'View failed to render' });
+      expect(screen.queryByRole('button', { name: 'Reload page' })).toBeNull();
       shouldThrow = false;
-      fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
       expect(screen.getByText('View rendered')).toBeInTheDocument();
       expect(onReset).toHaveBeenCalledTimes(1);
       expect(load).toHaveBeenCalledTimes(1);

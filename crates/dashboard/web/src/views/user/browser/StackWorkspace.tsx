@@ -3,7 +3,8 @@ import { ArrowLeft, Plus } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { FormField } from '@/components/shared/FormField';
 import { Name } from '@/components/shared/Name';
-import { EmptyState, SkeletonLines } from '@/components/shared/state';
+import { useNotifications } from '@/components/shared/notifications';
+import { EmptyState, ErrorState, SkeletonLines } from '@/components/shared/state';
 import { LocalTimeField } from '@/components/user/LocalTimeField';
 import { TimeCell } from '@/components/user/TimeCell';
 import { Button } from '@/components/ui/button';
@@ -21,11 +22,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { CursorPaginationBar, cursorEmptyMessage } from '@/components/shared/PaginationBar';
 import { useCursorPage } from '@/hooks/useCursorPage';
 import { useResource } from '@/hooks/useResource';
-import { ApiError, toError } from '@/lib/api/client';
 import { byteText, utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
-import { BrowserError } from './BrowserError';
 import { Grid } from './Grid';
 import { collections, services, type Service } from './source';
 import {
@@ -100,22 +99,6 @@ const PickerSelect = ({ label, children, ...props }: SelectProps & { label: stri
   </Select>
 );
 
-function Failure({ error, retry }: { error: Error; retry: () => void }) {
-  const status = error instanceof ApiError ? error.status : 0;
-  const title =
-    status === 401 || status === 403
-      ? 'userView.err_denied'
-      : status === 409
-        ? 'userView.err_changed'
-        : 'userView.err_unavailable';
-  return (
-    <div className="space-y-2">
-      <BrowserError error={error} title={t(title)} />
-      <Button onClick={retry}>{t('userView.check_again')}</Button>
-    </div>
-  );
-}
-
 /** Focus starts on Cancel when the action changes main. */
 function Modal({ busy, close, title, description, children, action, cancelFirst }: {
   busy: boolean;
@@ -187,7 +170,7 @@ function Points({ csrf, locale, members, point, choose }: {
     (cursor, signal) => stacks(csrf).points(members, cursor, signal),
     [],
   );
-  if (points.error) return <Failure error={points.error} retry={points.reload} />;
+  if (points.error) return <ErrorState error={points.error} subject={t('userView.restore_point')} onRetry={points.reload} />;
   if (!points.data) return <SkeletonLines lines={2} />;
   return (
     <>
@@ -213,12 +196,11 @@ export function StackWorkspace(props: Props) {
   const { csrf, locale } = props;
   const [name, open] = useState(props.initialStack ?? '');
   const [creating, create] = useState(false);
-  const [notice, setNotice] = useState<{ message: string; safety: string; pending?: boolean }>({ message: '', safety: '' });
+  const { done } = useNotifications();
   const list = useCursorPage('stacks', stacks(csrf).list, []);
   const detail = useStack(csrf, name);
   const stack = detail.data;
-  const changed = (message: string, safety = '', pending = false) => {
-    setNotice({ message, safety, pending });
+  const changed = (pending = false) => {
     if (pending) void detail.reload();
     else open('');
     void list.restart();
@@ -226,23 +208,13 @@ export function StackWorkspace(props: Props) {
 
   return (
     <section className="space-y-4 text-sm">
-      {notice.message && (
-        <div role="status" className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-line bg-card px-4 py-3">
-          <StatusLabel state={notice.pending ? 'running' : 'ready'} label={notice.message} className="whitespace-normal" />
-          {notice.safety && (
-            <a className="inline-flex min-h-6 items-center text-accent underline wrap-anywhere phone:min-h-11" href={`#/branches?stack=${encodeURIComponent(notice.safety)}`} target="_blank" rel="noreferrer">
-              {t('userView.open_safety', { name: notice.safety })}
-            </a>
-          )}
-        </div>
-      )}
       {name ? (
         <>
           <Button variant="ghost" icon={ArrowLeft} className="-ml-3" onClick={() => { open(''); void list.reload(); }}>
             {t('userView.all_branches')}
           </Button>
           {detail.error ? (
-            <Failure error={detail.error} retry={detail.reload} />
+            <ErrorState error={detail.error} subject={name} onRetry={detail.reload} />
           ) : !stack ? (
             <SkeletonLines lines={4} />
           ) : (
@@ -259,7 +231,7 @@ export function StackWorkspace(props: Props) {
             </div>
           </div>
           {list.error ? (
-            <Failure error={list.error} retry={list.reload} />
+            <ErrorState error={list.error} subject={t('nav.branches')} onRetry={list.reload} />
           ) : !list.data ? (
             <SkeletonLines lines={5} />
           ) : (
@@ -309,7 +281,12 @@ export function StackWorkspace(props: Props) {
             <Create
               {...props}
               close={() => create(false)}
-              done={(s) => { create(false); setNotice({ message: '', safety: '' }); open(s.name); void list.restart(); }}
+              done={(s) => {
+                create(false);
+                done({ action: t('userView.create_branch'), target: s.name });
+                open(s.name);
+                void list.restart();
+              }}
             />
           )}
         </>
@@ -325,8 +302,7 @@ function Create({ resources, csrf, locale, done, close }: Props & { done: (s: St
   const [time, setTime] = useState('');
   const [point, choose] = useState<Point>();
   const [busy, setBusy] = useState(false);
-  const [error, fail] = useState<Error>();
-  const [revision, refresh] = useState(0);
+  const { failed } = useNotifications();
   const picker: Picker = (service, resource) => {
     const member = { service: service.toLowerCase() as Member['service'], resource };
     const match = members.find((m) => m.service === member.service && m.resource === resource);
@@ -343,7 +319,7 @@ function Create({ resources, csrf, locale, done, close }: Props & { done: (s: St
     try {
       done(await stacks(csrf).create(name.trim(), members, mode === 'time' ? time : '', point));
     } catch (e) {
-      fail(toError(e));
+      failed({ action: t('userView.create_branch'), target: name.trim() }, e);
       setBusy(false);
     }
   }
@@ -356,7 +332,7 @@ function Create({ resources, csrf, locale, done, close }: Props & { done: (s: St
       close={close}
       title={t('userView.create_branch')}
       description={t('userView.create_desc')}
-      action={!error && <Button variant="primary" disabled={disabled} onClick={submit}>{t('userView.create_branch')}</Button>}
+      action={<Button variant="primary" disabled={disabled} onClick={submit}>{t('userView.create_branch')}</Button>}
     >
       {busy && <Progress name={name.trim()} csrf={csrf} />}
       <fieldset className="grid min-w-0 gap-4" disabled={busy}>
@@ -365,7 +341,7 @@ function Create({ resources, csrf, locale, done, close }: Props & { done: (s: St
         </FormField>
         <div className="space-y-2">
           <p className="font-medium">{t('userView.resources')}</p>
-          <div key={revision} className="max-h-72 overflow-y-auto">{resources(picker)}</div>
+          <div className="max-h-72 overflow-y-auto">{resources(picker)}</div>
           <p className="text-ink2 wrap-anywhere" role="status">
             {members.length ? t('userView.selected', { names: memberNames(members) }) : t('userView.none_selected')}
           </p>
@@ -384,7 +360,6 @@ function Create({ resources, csrf, locale, done, close }: Props & { done: (s: St
             ? <Points key={JSON.stringify(members)} {...{ members, csrf, locale, point, choose }} />
             : <p className="text-ink2">{t('userView.none_selected')}</p>)}
         </div>
-        {error && <Failure error={error} retry={() => { fail(undefined); choose(undefined); setMembers([]); refresh(revision + 1); }} />}
       </fieldset>
     </Modal>
   );
@@ -395,7 +370,8 @@ type DetailProps = {
   locale: Locale;
   refreshStack: () => void;
   stack: Stack;
-  changed: (message: string, safety?: string, pending?: boolean) => void;
+  /** `pending`: the work has only started. */
+  changed: (pending?: boolean) => void;
 };
 
 function StackDetail(props: DetailProps & { refreshing: boolean; loadedAt: number | null }) {
@@ -451,7 +427,7 @@ function StackDetail(props: DetailProps & { refreshing: boolean; loadedAt: numbe
             <div className="space-y-3 p-4">
               <div className={controls}>{picker}</div>
               {branchTables.error ? (
-                <Failure error={branchTables.error} retry={branchTables.reload} />
+                <ErrorState error={branchTables.error} subject={memberName(m)} onRetry={branchTables.reload} />
               ) : branchTables.data?.[0] ? (
                 <Grid selection={{ source: branchSource, collection: branchTables.data[0] }} />
               ) : branchTables.refreshing ? (
@@ -488,7 +464,7 @@ function Diff({ stack, csrf, locale, member, children }: DetailProps & { member:
         </PickerSelect>
       </div>
       {diff.error ? (
-        <div className="px-4 pb-4"><Failure error={diff.error} retry={diff.restart} /></div>
+        <div className="px-4 pb-4"><ErrorState error={diff.error} subject={t('userView.member_changes')} onRetry={diff.restart} /></div>
       ) : !diff.data ? (
         <SkeletonLines lines={4} className="px-4 pb-4" />
       ) : (
@@ -536,7 +512,7 @@ function Confirm({ action, stack, csrf, locale, changed, refreshStack, close }: 
   const [id] = useState(() => crypto.randomUUID());
   const [point, choose] = useState<Point>();
   const [busy, setBusy] = useState(false);
-  const [error, fail] = useState<Error>();
+  const { notify, done, failed } = useNotifications();
   const rollback = action === 'Rollback';
   const merge = action === 'Merge' ? { merge_id: id, strategy } : undefined;
   const api = stacks(csrf);
@@ -550,22 +526,39 @@ function Confirm({ action, stack, csrf, locale, changed, refreshStack, close }: 
   const allowed = rollback
     ? !!point
     : current && p.eligible && (strategy !== 'fail_on_conflict' || p.conflict_count === 0);
-  const problem = error ?? preview.error;
+  const operation = { action: t(`userView.ask_${action}`), target: stack.name };
+  // The next try starts from the branch as it is then, with a new check.
+  const end = (error: unknown, reads = false) => {
+    failed(reads ? { ...operation, mode: t('notify.mode_preview'), reads } : operation, error);
+    close();
+    refreshStack();
+  };
+  useEffect(() => {
+    if (preview.error) end(preview.error, true);
+  }, [preview.error]);
   async function apply() {
-    if (!allowed || busy || preview.refreshing || problem) return;
+    if (!allowed || busy || preview.refreshing) return;
     setBusy(true);
     try {
       if (rollback && point) {
         const result = await api.rollback(stack, point);
-        changed(t('userView.rolled_back', { point: point.name }), result.safety_stack);
+        changed();
+        done(operation, {
+          note: t('userView.rolled_back', { point: point.name }),
+          link: {
+            label: t('userView.open_safety', { name: result.safety_stack }),
+            href: `#/branches?stack=${encodeURIComponent(result.safety_stack)}`,
+          },
+        });
       } else {
         const result = await api.apply(stack, merge);
-        if (result && result.state !== 'Ready') changed(t('userView.merge_started', { name: stack.name }), '', true);
-        else changed(t(merge ? 'userView.merged' : 'userView.promoted', { name: stack.name }));
+        const pending = !!result && result.state !== 'Ready';
+        changed(pending);
+        if (pending) notify({ tone: 'info', title: t('userView.merge_started', { name: stack.name }) });
+        else done(operation);
       }
     } catch (e) {
-      fail(toError(e));
-      setBusy(false);
+      end(e);
     }
   }
   const names = { name: stack.name, members: memberNames(stack.members), point: point?.name ?? '' };
@@ -577,7 +570,7 @@ function Confirm({ action, stack, csrf, locale, changed, refreshStack, close }: 
       title={t(`userView.title_${action}`, names)}
       description={t(`userView.desc_${action}`, names)}
       action={
-        <Button variant={rollback ? 'danger' : 'primary'} disabled={!allowed || !!problem || preview.refreshing} loading={busy} onClick={apply}>
+        <Button variant={rollback ? 'danger' : 'primary'} disabled={!allowed || preview.refreshing} loading={busy} onClick={apply}>
           {t(rollback && point ? 'userView.do_Rollback_to' : `userView.do_${action}`, names)}
         </Button>
       }
@@ -586,19 +579,20 @@ function Confirm({ action, stack, csrf, locale, changed, refreshStack, close }: 
       {action === 'Merge' && (
         <div className="space-y-2">
           <p className="font-medium">{t('userView.strategy')}</p>
-          <PickerSelect label={t('userView.strategy')} disabled={busy} value={strategy} onValueChange={(v) => { fail(undefined); setStrategy(v as Strategy); }}>
+          <PickerSelect label={t('userView.strategy')} disabled={busy} value={strategy} onValueChange={(v) => setStrategy(v as Strategy)}>
             {STRATEGIES.map((s) => <SelectItem key={s} value={s}>{t(`userView.${s}`)}</SelectItem>)}
           </PickerSelect>
         </div>
       )}
-      {problem ? (
-        <Failure error={problem} retry={() => { fail(undefined); choose(undefined); void preview.reload(); }} />
-      ) : rollback ? (
+      {rollback ? (
         <Points members={membersOf(stack)} {...{ csrf, locale, point, choose }} />
       ) : preview.refreshing ? (
         <p role="status">{t('userView.checking')}</p>
       ) : !current ? (
-        <Failure error={new Error(t('userView.preview_old'))} retry={refreshStack} />
+        <div className="space-y-2">
+          <p className="text-warn">{t('userView.preview_old')}</p>
+          <Button onClick={refreshStack}>{t('userView.check_again')}</Button>
+        </div>
       ) : (
         <>
           <StatusLabel

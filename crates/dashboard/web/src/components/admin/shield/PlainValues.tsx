@@ -70,6 +70,11 @@ export function CopyButton({
   name: string;
   onCopy: () => void;
 }) {
-  const label = t(copied ? 'deliverySecurity.copied' : 'deliverySecurity.copy', { name });
-  return <IconButton icon={copied ? Check : Copy} label={label} onClick={onCopy} />;
+  return (
+    <IconButton
+      icon={copied ? Check : Copy}
+      label={t('deliverySecurity.copy', { name })}
+      onClick={onCopy}
+    />
+  );
 }

@@ -244,21 +244,19 @@
   }
 }
 
-/*
- * Bottom-right notifications and the Pilot panel share this geometry, so they never
- * overlap: beside the panel when there is room, above it on small screens.
- */
+/* Whatever gets the focus by keyboard comes to rest above the notifications. */
+html {
+  scroll-padding-bottom: var(--dock-room, 0px);
+}
+
+/* `--dock-line` is the height of the one line of notifications that a layer leaves free. */
 :root {
-  --dock-edge: 1rem;
-  --dock-gap: 0.75rem;
   --dock-panel-width: 22.5rem;
-  --dock-stack-max-width: 24rem;
-  --dock-compact-notify-max-height: clamp(4.5rem, 24vh, 8.5rem);
 }
 
 .dock-panel {
   position: fixed;
-  inset: 0 0 0 auto;
+  inset: 0 0 var(--dock-line, 0px) auto;
   width: min(var(--dock-panel-width), 100vw);
   container-type: size;
   container-name: dock-panel;
@@ -285,33 +283,13 @@
   overflow-y: auto;
 }
 
+/* Its place comes from `shared/notifications/placement.ts`; this is where it starts. */
 .dock-notifications {
   position: fixed;
-  right: var(--dock-edge);
-  bottom: var(--dock-edge);
+  right: 1rem;
+  bottom: 1rem;
   z-index: 60;
-  width: min(var(--dock-stack-max-width), calc(100vw - 2 * var(--dock-edge)));
-  max-height: calc(100vh - 2 * var(--dock-edge));
-}
-
-@media (width < 64rem) {
-  .dock-panel[data-dock-notifications='active'] {
-    top: calc(var(--dock-gap) * 2 + var(--dock-compact-notify-max-height));
-  }
-
-  .dock-notifications[data-dock='panel'] {
-    top: var(--dock-gap);
-    right: var(--dock-gap);
-    bottom: auto;
-    width: min(var(--dock-panel-width), calc(100vw - 2 * var(--dock-gap)));
-    max-height: var(--dock-compact-notify-max-height);
-  }
-}
-
-@media (width >= 64rem) {
-  .dock-notifications[data-dock='panel'] {
-    right: calc(var(--dock-panel-width) + var(--dock-edge));
-  }
+  width: min(24rem, calc(100vw - 2rem));
 }
 
 /* The page keeps its own space beside the open panel. */

@@ -1,5 +1,6 @@
 import * as React from 'react';
-import { toastFailure, useToast } from '@/components/shared/notifications';
+import { hookFailureReason } from '@/components/shared/HookDlqTable';
+import { useNotifications } from '@/components/shared/notifications';
 import { useResource } from '@/hooks/useResource';
 import {
   ApiError,
@@ -49,7 +50,7 @@ async function loadOptionalWebhookDlq(cursor?: string): ReturnType<typeof getUse
 }
 
 export function useUserWebhooks(csrfToken: string) {
-  const { toast } = useToast();
+  const { notify, done, failed } = useNotifications();
   const [busyHookId, setBusyHookId] = React.useState<string | null>(null);
   const [busyDlqId, setBusyDlqId] = React.useState<string | null>(null);
   const [replayingAll, setReplayingAll] = React.useState(false);
@@ -68,6 +69,7 @@ export function useUserWebhooks(csrfToken: string) {
   const saveHook = React.useCallback(
     async (input: CreateUserWebhookInput): Promise<boolean> => {
       if (!input.id.trim() || !input.name.trim() || !input.url.trim() || saving) return false;
+      const operation = { action: t('webhooks.save'), target: input.name.trim() };
       setSaving(true);
       try {
         const eventTypes = input.eventFilter
@@ -91,27 +93,25 @@ export function useUserWebhooks(csrfToken: string) {
           },
           csrfToken,
         );
-        toast(t('webhooks.saved', { name: input.name.trim() }), 'success');
+        done(operation);
         await loadAll();
         return true;
       } catch (err) {
-        toastFailure(
-          toast,
-          err instanceof ApiError
-            ? t('webhooks.save_failed_status', { status: err.status })
-            : t('webhooks.save_failed'),
-          err,
-        );
+        failed(operation, err);
         return false;
       } finally {
         setSaving(false);
       }
     },
-    [csrfToken, loadAll, saving, toast],
+    [csrfToken, loadAll, saving, done, failed],
   );
 
   const toggleHook = React.useCallback(
     async (hook: HookConfig, nextEnabled: boolean) => {
+      const operation = {
+        action: t(`deliverySecurity.${nextEnabled ? 'turn_on' : 'turn_off'}`),
+        target: hook.name,
+      };
       setBusyHookId(hook.id);
       try {
         await upsertUserWebhook(
@@ -129,94 +129,69 @@ export function useUserWebhooks(csrfToken: string) {
         hooksResource.mutate((prev) =>
           (prev ?? []).map((h) => (h.id === hook.id ? { ...h, enabled: nextEnabled } : h)),
         );
-        toast(
-          t(nextEnabled ? 'webhooks.toggled_on' : 'webhooks.toggled_off', { name: hook.name }),
-          'success',
-        );
+        done(operation);
       } catch (err) {
-        toastFailure(
-          toast,
-          err instanceof ApiError
-            ? t('webhooks.update_failed_status', { status: err.status })
-            : t('webhooks.update_failed'),
-          err,
-        );
+        failed(operation, err);
       } finally {
         setBusyHookId(null);
       }
     },
-    [csrfToken, hooksResource.mutate, toast],
+    [csrfToken, hooksResource.mutate, done, failed],
   );
 
   const testHook = React.useCallback(
     async (hook: HookConfig) => {
+      const operation = { action: t('deliverySecurity.send_test'), target: hook.name, reads: true };
       setBusyHookId(hook.id);
       try {
-        const res = await testUserWebhook(hook.id, csrfToken);
-        toast(
-          res.ok
-            ? t('webhooks.test_delivered', { name: hook.name })
-            : t('webhooks.test_queued', { name: hook.name }),
-          res.ok ? 'success' : 'warning',
+        const res: { ok: boolean; record?: { error?: string | null } } = await testUserWebhook(
+          hook.id,
+          csrfToken,
         );
+        if (res.ok) done(operation);
+        else failed(operation, null, { detail: hookFailureReason(res.record?.error) });
         await loadAll();
       } catch (err) {
-        toastFailure(
-          toast,
-          err instanceof ApiError
-            ? t('webhooks.test_failed_status', { status: err.status })
-            : t('webhooks.test_failed'),
-          err,
-        );
+        failed(operation, err);
       } finally {
         setBusyHookId(null);
       }
     },
-    [csrfToken, loadAll, toast],
+    [csrfToken, loadAll, done, failed],
   );
 
   const deleteHook = React.useCallback(
     async (hook: HookConfig) => {
+      const operation = { action: t('confirm.hook_action'), target: hook.name };
       setBusyHookId(hook.id);
       try {
         await deleteUserWebhook(hook.id, csrfToken);
-        toast(t('webhooks.deleted', { name: hook.name }), 'success');
+        done(operation);
         await loadAll();
       } catch (err) {
-        toastFailure(
-          toast,
-          err instanceof ApiError
-            ? t('webhooks.delete_failed_status', { status: err.status })
-            : t('webhooks.delete_failed'),
-          err,
-        );
+        failed(operation, err);
       } finally {
         setBusyHookId(null);
       }
     },
-    [csrfToken, loadAll, toast],
+    [csrfToken, loadAll, done, failed],
   );
 
   const replayOne = React.useCallback(
     async (entryId: string) => {
+      const operation = { action: t('webhooks.replay'), target: entryId };
       setBusyDlqId(entryId);
       try {
         await replayUserWebhookDlq(entryId, csrfToken);
-        toast(t('webhooks.replayed', { id: entryId }), 'success');
+        done(operation);
         await loadAll();
       } catch (err) {
-        toastFailure(
-          toast,
-          err instanceof ApiError
-            ? t('webhooks.replay_failed_status', { status: err.status })
-            : t('webhooks.replay_failed'),
-          err,
-        );
+        failed(operation, err);
       } finally {
         setBusyDlqId(null);
       }
     },
-    [csrfToken, loadAll, toast],
+    [csrfToken, loadAll, done, failed],
   );
 
   const replayAll = React.useCallback(async () => {
@@ -224,21 +199,21 @@ export function useUserWebhooks(csrfToken: string) {
     if (entries.length === 0 || replayingAll) return;
     setReplayingAll(true);
     try {
-      const { succeeded, failed } = await replayHookPages(
+      const result = await replayHookPages(
         (cursor) => getUserWebhookDlq(undefined, cursor),
         (id) => replayUserWebhookDlq(id, csrfToken),
       );
-      toast(
-        t('webhooks.replay_finished', { ok: succeeded, failed }),
-        failed > 0 ? 'warning' : 'success',
-      );
+      notify({
+        tone: result.failed > 0 ? 'warning' : 'success',
+        title: t('webhooks.replay_finished', { ok: result.succeeded, failed: result.failed }),
+      });
     } catch (err) {
-      toastFailure(toast, t('webhooks.replay_failed'), err);
+      failed({ action: t('webhooks.replay_all') }, err);
     } finally {
       await loadAll();
       setReplayingAll(false);
     }
-  }, [csrfToken, dlqResource.data, loadAll, replayingAll, toast]);
+  }, [csrfToken, dlqResource.data, loadAll, replayingAll, notify, failed]);
 
   return {
     hooksResource,

@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { toastFailure, useToast } from '@/components/shared/notifications';
+import { useNotifications } from '@/components/shared/notifications';
 import { useCursorPage } from '@/hooks/useCursorPage';
 import { useResource } from '@/hooks/useResource';
 import { createUserRepository, getRegistry, getUserUsage, registryCommand } from '@/lib/api';
@@ -15,7 +15,7 @@ export function useRegistryState({
   selectedRepo: string | null;
   onReposLoaded?: (repos: string[]) => void;
 }) {
-  const { toast } = useToast();
+  const { done, failed } = useNotifications();
 
   const [prefixInput, setPrefixInput] = React.useState('');
   const [submittedPrefix, setSubmittedPrefix] = React.useState('');
@@ -124,15 +124,16 @@ export function useRegistryState({
     event.preventDefault();
     const trimmed = newRepoName.trim();
     if (!trimmed || busy) return;
+    const operation = { action: t('userView.new_repository'), target: trimmed };
     setBusy(true);
     try {
       await createUserRepository(trimmed, csrfToken);
       setCreateRepoOpen(false);
       setNewRepoName('');
-      toast(t('registry.repo_created', { name: trimmed }), 'success');
+      done(operation);
       await Promise.all([reposResource.scope.invalidate(() => true), usageResource.reload()]);
     } catch (err) {
-      toastFailure(toast, t('registry.repo_create_failed'), err);
+      failed(operation, err);
     } finally {
       setBusy(false);
     }
@@ -140,6 +141,10 @@ export function useRegistryState({
 
   async function handleDeleteImage() {
     if (!selectedRepo || !deleteTarget || busy) return;
+    const operation = {
+      action: t('registry.delete_ref_title'),
+      target: `${selectedRepo}:${deleteTarget.reference}`,
+    };
     setBusy(true);
     try {
       await registryCommand(
@@ -151,7 +156,7 @@ export function useRegistryState({
         },
         csrfToken,
       );
-      toast(t('registry.ref_deleted', { ref: deleteTarget.reference }), 'success');
+      done(operation);
       setDeleteTarget((current) => (current === deleteTarget ? null : current));
       // Retire the deleted reference even if it was reopened while the command was pending.
       setSelectedManifestScope((current) =>
@@ -160,7 +165,7 @@ export function useRegistryState({
       // A deletion affects this repository in either list mode, even after navigation.
       await imagesResource.scope.invalidate((key) => key?.startsWith(repositoryScopePrefix) ?? false);
     } catch (err) {
-      toastFailure(toast, t('registry.ref_delete_failed'), err);
+      failed(operation, err);
     } finally {
       setBusy(false);
     }

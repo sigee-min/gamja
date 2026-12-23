@@ -103,6 +103,17 @@ const SAMPLE_DLQ: HookDlqEntry = {
   event: { type: 'object.created' },
 };
 
+/** What the page itself says about data that is missing or old. */
+const MISSING = /^Could not load /;
+const STALE = / could not be refreshed\./;
+/** The page says that it is missing, the card says why. */
+async function expectFailure(user: ReturnType<typeof userEvent.setup>, subject: string, status: number) {
+  const failure = await screen.findByRole('group', { name: `Could not load ${subject}` });
+  expect(screen.getByText(`Could not load ${subject}`, { selector: 'div' })).toBeInTheDocument();
+  await user.click(within(failure).getByRole('button', { name: 'Show details' }));
+  expect(failure).toHaveTextContent(`HTTP${status}`);
+}
+
 describe('UserVolumesView persistent error, stale refresh, and authoritative empty states', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -127,26 +138,23 @@ describe('UserVolumesView persistent error, stale refresh, and authoritative emp
       />,
     );
 
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('Could not load Block volumes');
-    expect(alert).toHaveTextContent('(HTTP 500)');
+    await expectFailure(user, 'Block volumes', 500);
     expect(screen.queryByText('No CSI volumes found in this scope.')).not.toBeInTheDocument();
     expect(screen.queryByText('Failed to load block volumes.')).not.toBeInTheDocument();
 
     // Retry recovers initial load
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('pg-data')).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(MISSING, { selector: 'div' })).not.toBeInTheDocument();
 
     // Refresh failure retains last-good volume row with stale notice
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
-    const stale = await screen.findByRole('status');
-    expect(stale).toHaveTextContent('Block volumes could not be refreshed.');
+    expect(await screen.findByText(/^Block volumes could not be refreshed\./)).toBeInTheDocument();
     expect(screen.getByText('pg-data')).toBeInTheDocument();
 
     // Retrying from stale notice clears it
-    await user.click(within(stale).getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(screen.queryByText(STALE)).not.toBeInTheDocument());
     expect(screen.getByText('pg-data')).toBeInTheDocument();
   });
 
@@ -163,8 +171,8 @@ describe('UserVolumesView persistent error, stale refresh, and authoritative emp
     );
 
     expect(await screen.findByText('No CSI volumes found in this scope.')).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.queryByText(MISSING, { selector: 'div' })).not.toBeInTheDocument();
+    expect(screen.queryByText(STALE)).not.toBeInTheDocument();
   });
 
   it('loads direct-route snapshots independently of missing inventory metadata and recovers on retry', async () => {
@@ -190,22 +198,20 @@ describe('UserVolumesView persistent error, stale refresh, and authoritative emp
     expect(screen.queryByText('Tier')).not.toBeInTheDocument();
 
     await act(async () => rejectInventory(new api.ApiError(500)));
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('Could not load Block volumes');
-    expect(alert).toHaveTextContent('(HTTP 500)');
+    await expectFailure(user, 'Block volumes', 500);
     expect(screen.getByText('snap-1')).toBeInTheDocument();
     expect(screen.queryByText('Capacity')).not.toBeInTheDocument();
     expect(screen.queryByText('Tier')).not.toBeInTheDocument();
     expect(screen.queryByText('Kubernetes PVC YAML')).not.toBeInTheDocument();
     expect(screen.queryByText('Selected volume was not found.')).not.toBeInTheDocument();
 
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('pg-data')).toBeInTheDocument();
     expect(screen.getByText('20.0 GiB')).toBeInTheDocument();
     expect(screen.getByText('nvme')).toBeInTheDocument();
     expect(screen.getByText('Kubernetes PVC YAML')).toBeInTheDocument();
     expect(screen.getByText('snap-1')).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(MISSING, { selector: 'div' })).not.toBeInTheDocument();
     expect(api.getUserVolumeSnapshots).toHaveBeenCalledTimes(1);
   });
 
@@ -227,20 +233,17 @@ describe('UserVolumesView persistent error, stale refresh, and authoritative emp
       />,
     );
 
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('Could not load COW Snapshots');
-    expect(alert).toHaveTextContent('(HTTP 500)');
+    await expectFailure(user, 'COW Snapshots', 500);
     expect(screen.queryByText('No COW snapshots created.')).not.toBeInTheDocument();
     expect(screen.queryByText('Failed to load COW snapshots.')).not.toBeInTheDocument();
 
     // Retry loads snapshot
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('snap-1')).toBeInTheDocument();
 
     // Refresh fails on same volume: retains snap-1 with stale notice
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
-    const stale = await screen.findByRole('status');
-    expect(stale).toHaveTextContent('COW Snapshots could not be refreshed.');
+    expect(await screen.findByText(/^COW Snapshots could not be refreshed\./)).toBeInTheDocument();
     expect(screen.getByText('snap-1')).toBeInTheDocument();
 
     // Switching to another volume clears stale data/notice and treats 404 as authoritative empty
@@ -262,8 +265,8 @@ describe('UserVolumesView persistent error, stale refresh, and authoritative emp
     expect(screen.queryByText('Capacity')).not.toBeInTheDocument();
     expect(screen.queryByText('Kubernetes PVC YAML')).not.toBeInTheDocument();
     expect(screen.queryByText('snap-1')).not.toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.queryByText(MISSING, { selector: 'div' })).not.toBeInTheDocument();
+    expect(screen.queryByText(STALE)).not.toBeInTheDocument();
   });
 });
 
@@ -283,25 +286,20 @@ describe('CredentialsView persistent error, stale refresh, and optional endpoint
 
     wrap(<CredentialsView session={USER_SESSION} locale="en" />);
 
-    const alerts = await screen.findAllByRole('alert');
-    expect(alerts).toHaveLength(2);
-    expect(alerts[0]).toHaveTextContent('Could not load Service addresses');
-    expect(alerts[0]).toHaveTextContent('(HTTP 502)');
-    expect(alerts[1]).toHaveTextContent('Could not load Storage in use');
-    expect(alerts[1]).toHaveTextContent('(HTTP 500)');
+    await expectFailure(user, 'Service addresses', 502);
+    await expectFailure(user, 'Storage in use', 500);
     expect(screen.queryByText('No storage spaces recorded.')).not.toBeInTheDocument();
     expect(screen.queryByText('Usage summary unavailable.')).not.toBeInTheDocument();
 
     // Retrying endpoints recovers and shows configured S3 + unconfigured dashes for optional protocols
-    await user.click(within(alerts[0]).getByRole('button', { name: 'Try again' }));
+    await user.click(screen.getAllByRole('button', { name: 'Try again' })[0]);
     expect(await screen.findByText('https://s3.gamja.local')).toBeInTheDocument();
     expect(screen.getAllByText('-').length).toBeGreaterThanOrEqual(4);
 
     // Retrying usage recovers and shows authoritative empty spaces
-    const remainingAlert = screen.getByRole('alert');
-    await user.click(within(remainingAlert).getByRole('button', { name: 'Try again' }));
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('No storage spaces recorded.')).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(MISSING, { selector: 'div' })).not.toBeInTheDocument();
   });
 
   it('retains last-good endpoints and usage marked stale on refresh failures and recovers on retry', async () => {
@@ -339,18 +337,16 @@ describe('CredentialsView persistent error, stale refresh, and optional endpoint
 
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
 
-    const notices = await screen.findAllByRole('status');
-    expect(notices).toHaveLength(2);
-    expect(notices[0]).toHaveTextContent('Service addresses could not be refreshed.');
-    expect(notices[1]).toHaveTextContent('Storage in use could not be refreshed.');
+    expect(await screen.findByText(/^Service addresses could not be refreshed\./)).toBeInTheDocument();
+    expect(await screen.findByText(/^Storage in use could not be refreshed\./)).toBeInTheDocument();
     expect(screen.getByText('https://s3.gamja.local')).toBeInTheDocument();
     expect(screen.getByText('analytics')).toBeInTheDocument();
 
     // Retry both stale notices
-    await user.click(within(notices[0]).getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(screen.getAllByRole('status')).toHaveLength(1));
-    await user.click(within(screen.getByRole('status')).getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+    await user.click(screen.getAllByRole('button', { name: 'Try again' })[0]);
+    await waitFor(() => expect(screen.getAllByText(STALE)).toHaveLength(1));
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(screen.queryByText(STALE)).not.toBeInTheDocument());
   });
 });
 
@@ -598,25 +594,22 @@ describe('RegistryView image list and manifest detail error, stale, and empty st
       />,
     );
 
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('Could not load Tags');
-    expect(alert).toHaveTextContent('(HTTP 404)');
+    await expectFailure(user, 'Tags', 404);
     expect(screen.queryByText('No tags or manifests found.')).not.toBeInTheDocument();
     expect(screen.queryByText('Repository ml/app not found.')).not.toBeInTheDocument();
 
     // Retry succeeds
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('v1.0')).toBeInTheDocument();
 
     // Refresh fails: retains v1.0 with stale notice
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
-    const stale = await screen.findByRole('status');
-    expect(stale).toHaveTextContent('Tags could not be refreshed.');
+    expect(await screen.findByText(/^Tags could not be refreshed\./)).toBeInTheDocument();
     expect(screen.getByText('v1.0')).toBeInTheDocument();
 
     // Retry clears stale notice
-    await user.click(within(stale).getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(screen.queryByText(STALE)).not.toBeInTheDocument());
   });
 
   it('distinguishes unconfigured and authoritative empty repository image responses from errors', async () => {
@@ -637,7 +630,7 @@ describe('RegistryView image list and manifest detail error, stale, and empty st
     );
 
     expect(await screen.findByText('OCI Registry is not configured on this cluster.')).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(MISSING, { selector: 'div' })).not.toBeInTheDocument();
     unmount();
 
     vi.mocked(api.getRegistry).mockResolvedValue({ configured: true, items: [] });
@@ -651,7 +644,7 @@ describe('RegistryView image list and manifest detail error, stale, and empty st
     );
 
     expect(await screen.findByText('No tags or manifests found.')).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(MISSING, { selector: 'div' })).not.toBeInTheDocument();
   });
 
   it('surfaces inline error with retry on manifest detail failure and retains stale manifest on refresh failure', async () => {
@@ -684,25 +677,22 @@ describe('RegistryView image list and manifest detail error, stale, and empty st
 
     // Click reference v1.0 -> initial manifest load fails inline (does not silently stay on list)
     await user.click(await screen.findByRole('button', { name: 'v1.0' }));
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('Could not load Image Manifest');
-    expect(alert).toHaveTextContent('(HTTP 500)');
+    await expectFailure(user, 'Image Manifest', 500);
     expect(screen.queryByText('Failed to load manifest details.')).not.toBeInTheDocument();
 
     // Retry loads manifest & layers
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('sha256:layer1')).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(MISSING, { selector: 'div' })).not.toBeInTheDocument();
 
     // Refresh fails: retains manifest & layers with stale notice
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
-    const stale = await screen.findByRole('status');
-    expect(stale).toHaveTextContent('Image Manifest could not be refreshed.');
+    expect(await screen.findByText(/^Image Manifest could not be refreshed\./)).toBeInTheDocument();
     expect(screen.getByText('sha256:layer1')).toBeInTheDocument();
 
     // Retry clears stale notice
-    await user.click(within(stale).getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(screen.queryByText(STALE)).not.toBeInTheDocument());
   });
 
   it.each([
@@ -723,13 +713,12 @@ describe('RegistryView image list and manifest detail error, stale, and empty st
     await user.click(await screen.findByRole('button', { name: 'v1.0' }));
     expect(await screen.findByText(emptyTitle)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
-    const stale = await screen.findByRole('status');
-    expect(stale).toHaveTextContent('Image Manifest could not be refreshed.');
+    expect(await screen.findByText(/^Image Manifest could not be refreshed\./)).toBeInTheDocument();
     expect(screen.getByText(emptyTitle)).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(MISSING, { selector: 'div' })).not.toBeInTheDocument();
 
-    await user.click(within(stale).getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(screen.queryByText(STALE)).not.toBeInTheDocument());
     expect(screen.getByText(emptyTitle)).toBeInTheDocument();
     expect(manifestCalls).toBe(3);
   });
@@ -754,13 +743,12 @@ describe('UserWebhooksView persistent error, stale refresh, and authoritative em
     expect(await screen.findByText('Ingest Hook')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
-    const stale = await screen.findByRole('status');
-    expect(stale).toHaveTextContent('Webhooks & CDC could not be refreshed.');
+    expect(await screen.findByText(/^Webhooks & CDC could not be refreshed\./)).toBeInTheDocument();
     expect(screen.getByText('Ingest Hook')).toBeInTheDocument();
     expect(screen.queryByText('Failed to load webhooks.')).not.toBeInTheDocument();
 
-    await user.click(within(stale).getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(screen.queryByText(STALE)).not.toBeInTheDocument());
   });
 
   it('surfaces inline error with retry on DLQ load failure, retains stale entries on refresh failure, and treats 404 as empty', async () => {
@@ -774,25 +762,22 @@ describe('UserWebhooksView persistent error, stale refresh, and authoritative em
     const { unmount } = wrap(<UserWebhooksView csrfToken="csrf-user" locale="en" />);
 
     await user.click(screen.getByRole('tab', { name: 'Failed deliveries' }));
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('Could not load Failed deliveries');
-    expect(alert).toHaveTextContent('(HTTP 500)');
+    await expectFailure(user, 'Failed deliveries', 500);
     expect(screen.queryByText('Dead-letter queue is empty.')).not.toBeInTheDocument();
 
     // Retry loads DLQ entry
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('dlq-1')).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(MISSING, { selector: 'div' })).not.toBeInTheDocument();
 
     // Refresh fails: retains dlq-1 with stale notice
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
-    const stale = await screen.findByRole('status');
-    expect(stale).toHaveTextContent('Failed deliveries could not be refreshed.');
+    expect(await screen.findByText(/^Failed deliveries could not be refreshed\./)).toBeInTheDocument();
     expect(screen.getByText('dlq-1')).toBeInTheDocument();
 
     // Retry clears stale notice
-    await user.click(within(stale).getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(screen.queryByText(STALE)).not.toBeInTheDocument());
     unmount();
 
     // 404 on optional DLQ endpoint renders authoritative empty state without error
@@ -800,6 +785,6 @@ describe('UserWebhooksView persistent error, stale refresh, and authoritative em
     wrap(<UserWebhooksView csrfToken="csrf-user" locale="en" />);
     await user.click(screen.getByRole('tab', { name: 'Failed deliveries' }));
     expect(await screen.findByText('Dead-letter queue is empty.')).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(MISSING, { selector: 'div' })).not.toBeInTheDocument();
   });
 });

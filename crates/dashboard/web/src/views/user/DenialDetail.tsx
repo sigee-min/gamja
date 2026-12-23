@@ -1,13 +1,13 @@
 import { useState } from 'react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { Name } from '@/components/shared/Name';
-import { EmptyState, ErrorState } from '@/components/shared/state';
+import { useNotifications } from '@/components/shared/notifications';
+import { EmptyState } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { CommandBlock } from '@/components/user/CommandBlock';
 import { Facts } from '@/components/user/Facts';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
-import { toError } from '@/lib/api/client';
 import { replayDenial, type Denial, type Replay, type Trace, type Source } from '@/lib/api/denials';
 import { utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
@@ -191,15 +191,15 @@ function Simulate({ id, csrf }: { id: string; csrf: string }) {
   const latest = useLatestRequest();
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<Replay>();
-  const [error, setError] = useState<Error | null>(null);
+  const { failed } = useNotifications();
   function run() {
     setBusy(true);
     setResult(undefined);
-    setError(null);
+    const operation = { action: t('userView.simulate'), target: id, reads: true };
     void latest.run(
       () => replayDenial(id, csrf),
       setResult,
-      (e) => setError(toError(e)),
+      (e) => failed(operation, e),
       () => setBusy(false),
     );
   }
@@ -210,7 +210,6 @@ function Simulate({ id, csrf }: { id: string; csrf: string }) {
       <Button variant="primary" loading={busy} onClick={run}>
         {t('userView.simulate')}
       </Button>
-      {error && <ErrorState subject={t('userView.simulate_result')} error={error} />}
       {result && (
         <div aria-live="polite" className="space-y-3">
           <StatusLabel

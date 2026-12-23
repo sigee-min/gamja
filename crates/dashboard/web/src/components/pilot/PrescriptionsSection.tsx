@@ -1,7 +1,6 @@
 import type * as React from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
-import { DOCK_CLASS } from '@/components/shared/notifications';
 import { ageText } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { t } from '@/lib/i18n';
@@ -145,13 +144,13 @@ export function PrescriptionsSection({
   };
 
   return (
-    <div className={cn(DOCK_CLASS.panelPrescriptionsSection, 'border-b border-line')}>
+    <div className={cn('dock-panel-prescriptions-section', 'border-b border-line')}>
       <button
         type="button"
         onClick={onToggleOpen}
         aria-expanded={open}
         className={cn(
-          DOCK_CLASS.panelPrescriptionsToggle,
+          'dock-panel-prescriptions-toggle',
           'flex w-full shrink-0 items-center justify-between px-4 py-2 text-left font-semibold transition hover:bg-sunk phone:min-h-11',
         )}
       >
@@ -170,7 +169,7 @@ export function PrescriptionsSection({
         // Tall windows give the reasons more room than the shared dock height, until an answer needs it.
         <div
           className={cn(
-            DOCK_CLASS.panelPrescriptions,
+            'dock-panel-prescriptions',
             'px-4 pb-2',
             !talking && '[@media(min-height:48rem)]:max-h-[52vh]!',
           )}

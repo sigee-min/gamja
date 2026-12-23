@@ -115,6 +115,8 @@ describe('useResource scope identity', () => {
   });
 });
 
+const STALE = /could not be refreshed/;
+
 describe('ResourceView', () => {
   it('shows a skeleton while the first load is in flight', () => {
     renderView(resource({ status: 'loading', refreshing: true }));
@@ -125,9 +127,7 @@ describe('ResourceView', () => {
     const res = resource<string[]>({ status: 'error', error: new ApiError(403) });
     renderView(res);
 
-    const alert = screen.getByRole('alert');
-    expect(alert).toHaveTextContent('No access to Hooks');
-    expect(alert).toHaveTextContent('Your account does not have permission to view this.');
+    expect(screen.getByText('No access to Hooks')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Try again/ }));
     expect(res.reload).toHaveBeenCalledTimes(1);
   });
@@ -176,14 +176,13 @@ describe('ResourceView', () => {
       }
       fireEvent.change(input, { target: { value: 'unsaved draft' } });
       expect(input).toHaveValue('unsaved draft');
-      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+      expect(screen.queryByText(STALE)).not.toBeInTheDocument();
 
       rerender(view({ ...ready, refreshing: true }));
       expect(screen.getByRole('textbox')).toBe(input);
 
       rerender(view(stale));
-      expect(screen.getByRole('status')).toHaveTextContent(/Hooks could not be refreshed/);
-      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.getByText(STALE)).toBeInTheDocument();
       expect(screen.getByRole('textbox')).toBe(input);
       expect(input).toHaveValue('unsaved draft');
       expect(mounted).toHaveBeenCalledTimes(1);
@@ -196,7 +195,7 @@ describe('ResourceView', () => {
       fireEvent.change(input, { target: { value: 'edited while stale' } });
 
       rerender(view(ready));
-      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+      expect(screen.queryByText(STALE)).not.toBeInTheDocument();
       expect(screen.getByRole('textbox')).toBe(input);
       expect(input).toHaveValue('edited while stale');
       expect(mounted).toHaveBeenCalledTimes(1);
@@ -220,7 +219,7 @@ describe('ResourceView', () => {
     );
     expect(screen.getByText('Loading hooks...').parentElement).toHaveClass('space-y-3');
     expect(children).not.toHaveBeenCalled();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Could not load/)).not.toBeInTheDocument();
   });
 
   it('keeps an explicit empty result distinct from a load failure across refreshes', () => {
@@ -242,17 +241,17 @@ describe('ResourceView', () => {
 
     const { rerender } = render(view(ready));
     expect(screen.getByText('No hooks yet.')).toBeInTheDocument();
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(STALE)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Could not load/)).not.toBeInTheDocument();
 
     rerender(view({ ...ready, status: 'error', error: new ApiError(503) }));
     expect(screen.getByText('No hooks yet.')).toBeInTheDocument();
-    expect(screen.getByRole('status')).toHaveTextContent(/Hooks could not be refreshed/);
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByText(STALE)).toBeInTheDocument();
+    expect(screen.queryByText(/^Could not load/)).not.toBeInTheDocument();
 
     rerender(view(ready));
     expect(screen.getByText('No hooks yet.')).toBeInTheDocument();
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.queryByText(STALE)).not.toBeInTheDocument();
     expect(children).not.toHaveBeenCalled();
   });
 
@@ -287,7 +286,7 @@ describe('TableStateRow', () => {
 
     const onRetry = vi.fn();
     const errored = renderRow({ error: new TypeError('Failed to fetch'), onRetry });
-    expect(screen.getByRole('alert')).toHaveTextContent('Could not load Buckets');
+    expect(screen.getByText('Could not load Buckets')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Try again/ }));
     expect(onRetry).toHaveBeenCalledTimes(1);
     errored.unmount();
@@ -367,14 +366,13 @@ describe('admin panels keep a failed load apart from an empty result', () => {
       const retry = () => userEvent.click(screen.getByRole('button', { name: t('state.try_again') }));
       const emptyRow = (key: typeof emptyKey) => screen.queryByRole('cell', { name: t(key) });
       const subject = t(subjectKey);
-      const failed = t('state.load_failed', { subject });
+      const failure = (key: 'state.load_failed' | 'state.denied') => screen.findByRole('group', { name: t(key, { subject }) });
+      const failed = () => screen.queryByText(t('state.load_failed', { subject }), { selector: 'div' });
       const stale = () => screen.queryByText(t('state.stale', { subject, age: t('state.age.just_now') }));
       render(<AdminApp />);
-      expect(
-        await screen.findByText(t('state.error.server'), {}, { timeout: 4000 }),
-      ).toBeInTheDocument();
+      await failure('state.load_failed');
       expect(emptyRow(emptyKey)).not.toBeInTheDocument();
-      expect(screen.getByText(failed)).toBeInTheDocument();
+      expect(failed()).toBeInTheDocument();
       expect(within(screen.getByRole('main')).queryByText('0')).not.toBeInTheDocument();
       for (const [otherPage, other, , otherEmpty] of panels) {
         if (otherPage === page && other !== endpoint) {
@@ -384,13 +382,13 @@ describe('admin panels keep a failed load apart from an empty result', () => {
 
       status = 403;
       await retry();
-      expect(await screen.findByText(t('state.error.forbidden'))).toBeInTheDocument();
+      await failure('state.denied');
       expect(emptyRow(emptyKey)).not.toBeInTheDocument();
 
       status = 200;
       await retry();
       await waitFor(() => expect(emptyRow(emptyKey)).toBeInTheDocument());
-      expect(screen.queryByText(failed)).not.toBeInTheDocument();
+      expect(failed()).not.toBeInTheDocument();
 
       replies.set(endpoint, filled);
       await poll();

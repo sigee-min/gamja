@@ -3,12 +3,12 @@ import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { FormField } from '@/components/shared/FormField';
 import { Input } from '@/components/ui/input';
+import { ErrorState } from '@/components/shared/state';
 import { useResource } from '@/hooks/useResource';
 import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
 import type { RdbTargetInput } from '@/lib/types/rdb';
 import { cn } from '@/lib/utils';
-import { BrowserError } from './BrowserError';
 import { BucketTools } from './BucketTools';
 import { Grid } from './Grid';
 import { StackWorkspace, type Picker } from './StackWorkspace';
@@ -73,7 +73,7 @@ function Branch({ source, container, load, select, initial, search, current }: T
       {expanded && (
         <div className="ml-3 border-l border-line pl-1">
           {items.refreshing && <Loading />}
-          {items.error && <BrowserError error={items.error} />}
+          {items.error && <ErrorState error={items.error} subject={container.name} onRetry={items.reload} retrying={items.refreshing} />}
           {visible?.map((c) => (
             <button
               key={c.id}
@@ -107,7 +107,7 @@ function ServiceTree(props: TreeProps) {
       {expanded && (
         <>
           {list.refreshing && <Loading />}
-          {list.error && <BrowserError error={list.error} />}
+          {list.error && <ErrorState error={list.error} subject={source.service} onRetry={list.reload} retrying={list.refreshing} />}
           {list.data
             ?.filter((c) => !picker || !search || c.name.toLowerCase().includes(search))
             .map((c) =>

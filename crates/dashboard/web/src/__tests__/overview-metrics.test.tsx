@@ -959,7 +959,6 @@ describe('OverviewView node snapshot failure visibility', () => {
     );
 
     expect(await screen.findByText('Node telemetry is unavailable.')).toBeInTheDocument();
-    expect(screen.getByText(/temporarily unavailable/)).toBeInTheDocument();
     expect(screen.getByText('Space')).toBeInTheDocument();
 
     vi.mocked(api.getSnapshot).mockResolvedValueOnce(makeNodeSnapshot());

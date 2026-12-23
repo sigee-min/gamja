@@ -1,5 +1,4 @@
 import * as React from 'react';
-import { DOCK_CLASS } from '@/components/shared/notifications';
 import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
 import { cn } from '@/lib/utils';
@@ -62,7 +61,7 @@ export const MessageList = React.memo(function MessageList({
   return (
     <div
       className={cn(
-        DOCK_CLASS.panelMessages,
+        'dock-panel-messages',
         'min-h-0 flex-1 space-y-3 overflow-y-auto p-4',
       )}
     >

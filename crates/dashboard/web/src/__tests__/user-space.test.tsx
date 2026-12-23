@@ -533,7 +533,7 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
         if (outcome === 'empty') {
           expect(await screen.findByText('Selected volume was not found.')).toBeInTheDocument();
         } else {
-          expect(await screen.findByRole('alert')).toHaveTextContent('Could not load');
+          expect(await screen.findByRole('group', { name: /^Could not load/ })).toBeInTheDocument();
           expect(screen.queryByText('Selected volume was not found.')).not.toBeInTheDocument();
         }
         expect(screen.queryByText('Kubernetes StorageClass YAML')).not.toBeInTheDocument();
@@ -1286,19 +1286,19 @@ describe('FilesView directory identity', () => {
     expectNoRow('root.txt');
 
     selectShare('other-files');
-    expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 403');
+    expect(await screen.findByRole('group', { name: 'No access to Files' })).toBeInTheDocument();
     expect(screen.getByLabelText('Directory path')).toHaveValue('');
     expectNoRow('root.txt');
     expect(screen.queryByRole('button', { name: 'Upload' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'New folder' })).not.toBeInTheDocument();
 
     await act(async () => stale.reject(new api.ApiError(500)));
-    expect(screen.getByRole('alert')).toHaveTextContent('HTTP 403');
-    expect(screen.getByRole('alert')).not.toHaveTextContent('HTTP 500');
+    expect(screen.getAllByRole('group')).toHaveLength(1);
+    expect(screen.getByText('No access to Files', { selector: 'div' })).toBeInTheDocument();
     selectShare('team-files');
     await screen.findByText('restored.txt');
     expectDirectory('team-files', '', 'restored.txt', 'v1');
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText('No access to Files', { selector: 'div' })).not.toBeInTheDocument();
   });
 
   it('ignores an old picker and delayed upload even after returning to the same directory', async () => {
