@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
+import { t } from '@/lib/i18n';
 import type { HookConfig, HookDlqEntry, Locale } from '@/lib/types';
 import { CredentialsView } from '@/views/user/CredentialsView';
 import { UserWebhooksView } from '@/views/user/UserWebhooksView';
@@ -223,7 +224,7 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
       configurable: true,
       value: { writeText: vi.fn().mockResolvedValue(undefined) },
     });
-    vi.mocked(api.getUserEndpoints).mockResolvedValue({
+    vi.mocked(api.getUserEndpoints).mockReset().mockResolvedValue({
       s3: 'https://s3.gamja.local',
       table: 'https://table.gamja.local',
     });
@@ -280,6 +281,64 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
       expect.stringContaining('export AWS_ACCESS_KEY_ID="GJAS9999"'),
     );
     expect(await screen.findByText('Copied.')).toBeInTheDocument();
+  });
+
+  it.each([
+    // Services that the key can try with both addresses, the S3 address alone, the table address alone.
+    ['en', 'all', ['S3', 'DYNAMODB'], ['S3'], ['DYNAMODB']],
+    ['ko', 'all', ['S3', 'DYNAMODB'], ['S3'], ['DYNAMODB']],
+    ['en', 's3', ['S3'], ['S3'], []],
+    ['ko', 's3', ['S3'], ['S3'], []],
+    ['en', 'dynamodb', ['DYNAMODB'], [], ['DYNAMODB']],
+    ['ko', 'dynamodb', ['DYNAMODB'], [], ['DYNAMODB']],
+  ] as const)('in %s tries only what a %s key can reach', async (locale, scope, both, s3Only, tableOnly) => {
+    type Run = (file: string, args: string[], options: object) => { stdout: string };
+    const { spawnSync } = await vi.importActual<{ spawnSync: Run }>('node:child_process');
+    const sent = (script: string) =>
+      spawnSync('/bin/sh', ['-c', `aws() { echo "$@"; }\n${script}`], { env: {}, encoding: 'utf8' }).stdout;
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText');
+    const url = { S3: 'https://s3.gamja.local', DYNAMODB: 'https://table.gamja.local' };
+    const check = { S3: 'aws s3 ls', DYNAMODB: 'aws dynamodb list-tables' };
+    const named = (key: string) => screen.queryByRole('button', { name: t(key, undefined, locale) })!;
+    const copied = async (key: string) => {
+      await user.click(named(key));
+      return writeText.mock.lastCall![0];
+    };
+    vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
+    const key = { access_key_id: 'GJAS9999', secret_access_key: 's', session_token: 't' };
+    vi.mocked(api.issueUserStsCredentials).mockResolvedValue({ ...key, expiration: 1_900_000_000 });
+    vi.mocked(api.getUserEndpoints)
+      .mockReturnValueOnce(new Promise(() => {}))
+      .mockRejectedValueOnce(new api.ApiError(503))
+      .mockResolvedValueOnce({ s3: ' ', table: '' })
+      .mockResolvedValueOnce({ s3: url.S3, table: null })
+      .mockResolvedValueOnce({ s3: '', dynamodb: url.DYNAMODB })
+      .mockResolvedValueOnce({ s3: url.S3, table: url.DYNAMODB });
+    wrap(<CredentialsView session={USER_SESSION} locale={locale} />);
+    await user.click(screen.getByRole('combobox', { name: t('userView.key_scope', undefined, locale) }));
+    await user.click(screen.getByRole('option', { name: t(`userView.scope_${scope}`, undefined, locale) }));
+    await user.click(named('userView.key_create'));
+
+    for (const [step, services] of [[], [], [], s3Only, tableOnly, both].entries()) {
+      if (step) await user.click(named('nav.refresh'));
+      const env = await copied('userView.copy_env');
+      const exported = services.map((name) => `AWS_ENDPOINT_URL_${name}="${url[name]}"`);
+      expect(env.match(/AWS_ENDPOINT_URL_\w+="[^"]*"/g) ?? []).toEqual(exported);
+      const missing = screen.queryByText(/service address is not known|서비스 주소를 알 수 없습니다/);
+      expect(Boolean(missing)).toBe(!services.length);
+      if (!services.length) {
+        expect(named('userView.copy_try')).toBeNull();
+        expect(screen.queryByText(/^aws /)).toBeNull();
+        continue;
+      }
+      const [first] = services;
+      const command = await copied('userView.copy_try');
+      expect(command).toBe(`${check[first]} --endpoint-url "\${AWS_ENDPOINT_URL_${first}:?}"`);
+      expect(sent(command)).toBe('');
+      expect(sent(`${env}\n${command}`)).toBe(`${check[first].slice(4)} --endpoint-url ${url[first]}\n`);
+    }
+    expect(api.issueUserStsCredentials).toHaveBeenCalledOnce();
   });
 
   describe('revoking the created key', () => {
