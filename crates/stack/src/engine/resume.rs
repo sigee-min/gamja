@@ -18,36 +18,38 @@ pub(crate) async fn project_pending<'a>(
     drivers: &DriverRegistry,
     fence: Option<&dyn super::MutationFence>,
 ) -> Result<Recovery<'a>, EngineError> {
-    if record.pending().is_empty() && record.retiring().is_empty() {
-        return Ok(Recovery {
-            record: Cow::Borrowed(record),
-            entries: Vec::new(),
-        });
-    }
-    let mut projected = record.clone();
+    // Copy the record only when a journal transition or a rebound row changes it.
+    let mut projected = Cow::Borrowed(record);
     let mut entries = Vec::new();
     let names = std::cell::LazyCell::new(|| super::state::binding_names(record.inventory()));
     for pending in record.pending().values() {
         let entry = resolve_one(pending, record, drivers, fence, &names).await?;
-        projected.apply_journal(entry.clone())?;
+        projected.to_mut().apply_journal(entry.clone())?;
         entries.push(entry);
     }
-    // Defer removals until the ordered pass releases its mutable borrow.
+    // Defer changes until the ordered pass releases its borrow of the rows.
     let start = entries.len();
-    for (probe, id, recorded) in projected.retirement_probes() {
-        match describe(&probe, id, drivers, record, &names, fence).await? {
+    let mut rebound = Vec::new();
+    for (key, row) in projected.retiring() {
+        let probe = row.old.probe(row.addr.clone());
+        match describe(&probe, &row.old.id, drivers, record, &names, fence).await? {
             Live::Absent => entries.push(JournalEntry::Retired {
                 addr: probe.addr,
-                id: id.clone(),
+                id: row.old.id.clone(),
             }),
-            Live::Present { bindings, .. } => *recorded = bindings,
+            Live::Present { bindings, .. } => {
+                rebound.extend((bindings != row.old.bindings).then(|| (key.clone(), bindings)));
+            }
         }
     }
+    for (key, bindings) in rebound {
+        projected.to_mut().rebind_retirement(&key, bindings);
+    }
     for entry in &entries[start..] {
-        projected.apply_journal(entry.clone())?;
+        projected.to_mut().apply_journal(entry.clone())?;
     }
     Ok(Recovery {
-        record: Cow::Owned(projected),
+        record: projected,
         entries,
     })
 }
