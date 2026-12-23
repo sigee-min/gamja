@@ -268,8 +268,8 @@ describe('lib/i18n translation interpolation', () => {
   it('preserves literal replacement patterns, braces, and Unicode in object destinations', () => {
     const dest = "bucket/$$/$&/$`/$'/$1/$<name>/{dest}/{other}/한글";
 
-    expect(t('buckets.copied', { dest }, 'en')).toBe(`Copied to ${dest}.`);
-    expect(t('buckets.copied', { dest }, 'ko')).toBe(`${dest}(으)로 복사했습니다.`);
+    expect(t('common.copied', { value: dest }, 'en')).toBe(`Copied ${dest}`);
+    expect(t('common.copied', { value: dest }, 'ko')).toBe(`${dest}을(를) 복사했습니다`);
   });
 
   it('interpolates independent placeholders only from the original template in either parameter order', () => {

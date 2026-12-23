@@ -9,8 +9,6 @@ export const data = {
   'usage.buckets_logical': ['S3 buckets', 'S3 버킷'],
   'usage.shares_logical': ['File shares', '파일 공유'],
   'usage.registry_logical': ['Registry', '레지스트리'],
-  'buckets.copied': ['Copied to {dest}.', '{dest}(으)로 복사했습니다.'],
-  'buckets.back': ['All buckets', '모든 버킷'],
   'buckets.sections': ['Bucket sections', '버킷 섹션'],
   'buckets.tab_projections': ['Projections', '프로젝션'],
   'buckets.tab_autorag': ['Auto-RAG', 'Auto-RAG'],
