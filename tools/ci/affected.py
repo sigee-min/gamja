@@ -78,13 +78,17 @@ class InputOwner:
     units: tuple[str, ...] = ()
     # Runtime inputs require tests without Clippy or reverse expansion.
     runtime_tests: tuple[str, ...] = ()
+    # (package, source) integration tests that read this input, selected in CI as if edited.
+    tests: tuple[tuple[str, str], ...] = ()
 
 
 # One owner table for files (exact) and directories (trailing slash). An empty
 # owner is intentional; an unrecognized path still fails closed in CI.
 NON_RUST_PACKAGE_INPUTS = {
     ".agents/": InputOwner(),
-    "docs/openapi/gamja-console.yaml": InputOwner(packages=(CONSOLE_PACKAGE,)),
+    "docs/openapi/gamja-console.yaml": InputOwner(
+        packages=(CONSOLE_PACKAGE,), tests=(("contracts", "tests/console_admin_openapi.rs"),),
+    ),
     "crates/dashboard/web/": InputOwner(runtime_tests=("dashboard",)),
     # crates/id-vault/src/tests_verify_email.rs::emailed_confirmation_flow_passes_public_ingress_routing_boundary
     "tools/deploy/helm/templates/ingress.yaml": InputOwner(units=("helm",), runtime_tests=("id-vault",)),
@@ -336,6 +340,8 @@ def select(paths, graphs, *, local=False, changed_only=False):
             for name in owner.packages:
                 reasons[name] = path
             if not local:
+                for name, source in owner.tests:
+                    tests.setdefault(name, set()).add(source)
                 continue
         matched = False
         for folders in roots:
