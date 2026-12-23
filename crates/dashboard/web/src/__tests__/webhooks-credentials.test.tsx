@@ -1,13 +1,13 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
-import type { HookConfig, HookDlqEntry } from '@/lib/types';
+import type { HookConfig, HookDlqEntry, Locale } from '@/lib/types';
 import { CredentialsView } from '@/views/user/CredentialsView';
 import { UserWebhooksView } from '@/views/user/UserWebhooksView';
-import { USER_SESSION } from './fixtures';
+import { ADMIN_SESSION, USER_SESSION } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -26,11 +26,13 @@ vi.mock('@/lib/api', async (importOriginal) => {
 });
 
 function wrap(ui: React.ReactNode) {
-  return render(
-    <TooltipProvider>
-      <NotificationProvider>{ui}</NotificationProvider>
-    </TooltipProvider>,
-  );
+  return render(ui, {
+    wrapper: ({ children }) => (
+      <TooltipProvider>
+        <NotificationProvider>{children}</NotificationProvider>
+      </TooltipProvider>
+    ),
+  });
 }
 
 function makeHook(id: string, name: string, enabled = true): HookConfig {
@@ -270,6 +272,7 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
     expect(
       screen.getByText(/works until 2030-03-17 17:46:40 UTC; signing out does not end it earlier/),
     ).toBeVisible();
+    expect(screen.queryByRole('button', { name: /Revoke/ })).toBeNull();
     expect(screen.queryByText(/CSRF_TOKEN|CONSOLE_COOKIE/)).toBeNull();
 
     await user.click(screen.getByRole('button', { name: 'Copy variables' }));
@@ -277,6 +280,103 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
       expect.stringContaining('export AWS_ACCESS_KEY_ID="GJAS9999"'),
     );
     expect(await screen.findByText('Copied.')).toBeInTheDocument();
+  });
+
+  describe('revoking the created key', () => {
+    const lost = () => Promise.reject(new TypeError('Failed to fetch'));
+    const answered = { headers: { 'x-amzn-requestid': 'req-1' } };
+    const status = (code: number) => async () => new Response(null, { ...answered, status: code });
+    const button = () => screen.queryByRole('button', { name: /^(Revoke key|키 폐기)$/ })!;
+    const user = userEvent.setup();
+    let release: () => void;
+    let send: ReturnType<typeof vi.fn<typeof fetch>>;
+    let show: (now: object) => void;
+
+    async function start(answer: () => Promise<Response>, locale: Locale = 'en') {
+      const released = new Promise<void>((resolve) => (release = resolve));
+      send = vi.fn<typeof fetch>(() => released.then(answer));
+      vi.stubGlobal('fetch', send);
+      vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
+      const { rerender } = wrap(<CredentialsView session={ADMIN_SESSION} locale={locale} />);
+      show = (now) => rerender(<CredentialsView session={{ ...ADMIN_SESSION, ...now }} locale={locale} />);
+      await create('GJASAAAA1111');
+      show({ csrf_token: 'csrf-later' }); // The key keeps the token of the session that created it.
+    }
+    async function create(id: string) {
+      const key = { access_key_id: id, secret_access_key: `secret-${id}`, session_token: 'token' };
+      vi.mocked(api.issueUserStsCredentials).mockResolvedValueOnce({ ...key, expiration: 1_900_000_000 });
+      await user.click(screen.getByRole('button', { name: /^(Create key|키 만들기)$/ }));
+      await screen.findByText(new RegExp(`secret-${id}`));
+    }
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('asks first, sends one exact request and clears the key only after 204', async () => {
+      await start(status(204));
+      await user.click(button());
+      expect(screen.getByRole('alertdialog', { name: 'Revoke key GJAS…1111?' })).toBeVisible();
+      expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+      await user.keyboard('{Enter}');
+      await waitFor(() => expect(button()).toHaveFocus());
+      await user.click(button());
+      await user.dblClick(button());
+      const notice = await screen.findByRole('status');
+      await waitFor(() => expect(notice).toHaveFocus());
+      expect(notice).toHaveTextContent(/^Revoking key GJAS…1111$/);
+      expect(screen.getByText(/secret-GJASAAAA1111/)).toBeVisible();
+      release();
+      await waitFor(() => expect(notice).toHaveTextContent('Key GJAS…1111 is revoked'));
+      expect(notice).toHaveFocus();
+      expect(screen.queryByText(/GJASAAAA1111/)).toBeNull();
+      expect(screen.queryByRole('button', { name: /Copy (variables|check)|Revoke/ })).toBeNull();
+      const headers = expect.objectContaining({ 'X-CSRF-Token': ADMIN_SESSION.csrf_token });
+      const init = { method: 'POST', body: '{"access_key_id":"GJASAAAA1111"}', headers };
+      expect(send).toHaveBeenCalledExactlyOnceWith('/auth/revoke', expect.objectContaining(init));
+    });
+
+    it.each([
+      ['en', '403', status(403), /is not revoked.*refused.*2030-03-17.*another administrator.*req-1/],
+      ['en', '401', status(401), /is not revoked.*refused.*2030-03-17.*another admin.*sign in again/],
+      ['ko', '401', status(401), /폐기하지 못했습니다.*거부했습니다.*2030-03-17.*다른 관리자.*다시 로그인/],
+      ['en', 'no answer', lost, /not known whether.*2030-03-17.*revoke it again/],
+      ['ko', 'no answer', lost, /알 수 없습니다.*2030-03-17.*다시 폐기/],
+      ['en', '503', status(503), /not known whether/],
+      ['en', '200', async () => Response.json({}), /not known whether/],
+    ] as const)('in %s tells an administrator what is known after %s', async (locale, _, answer, text) => {
+      await start(answer, locale);
+      await user.click(button());
+      await user.click(button());
+      release();
+      await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(text));
+      expect(screen.getByRole('status')).not.toHaveTextContent(/session|expired|세션|만료|권한/);
+      expect(screen.getByText(/secret-GJASAAAA1111/)).toBeVisible();
+      expect(button()).toBeEnabled();
+      expect(send).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ['en', false, /2030-03-17.*signing out does not.*administrator.*AWS_ACCESS_KEY_ID.*never the secret/],
+      ['ko', undefined, /2030-03-17.*로그아웃해도.*관리자.*AWS_ACCESS_KEY_ID.*비밀 키는/],
+    ] as const)('in %s offers no Revoke while is_admin is %s', async (locale, is_admin, text) => {
+      await start(status(204), locale);
+      await user.click(button());
+      show({ is_admin });
+      await waitFor(() => expect(button()).toBeNull());
+      expect(screen.getByText(text)).toBeVisible();
+      show({ is_admin: true });
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('leaves a newer key alone when the answer for the earlier one is late', async () => {
+      await start(status(204));
+      await user.click(button());
+      await user.click(button());
+      await create('GJASBBBB2222');
+      expect(button()).toBeDisabled();
+      release();
+      await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Key GJAS…1111 is revoked'));
+      expect(screen.getByText(/secret-GJASBBBB2222/)).toBeVisible();
+    });
   });
 
   it('paginates >5 usage spaces, displays truncated summary bytes, and degrades gracefully on usage error', async () => {

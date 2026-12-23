@@ -28,7 +28,12 @@ export function CredentialsView({ session, locale }: CredentialsViewProps) {
 
   return (
     <div className="space-y-4">
-      <StsCredentialsCard csrfToken={session.csrf_token} locale={locale} endpoints={endpoints.data} />
+      <StsCredentialsCard
+        csrfToken={session.csrf_token}
+        locale={locale}
+        endpoints={endpoints.data}
+        canRevoke={session.is_admin === true}
+      />
       <ServiceEndpointsCard endpoints={endpoints} locale={locale} />
       <AccessCard session={session} />
       <UsageBreakdownSection usage={usage} locale={locale} onRefresh={reloadAll} />
