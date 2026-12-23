@@ -193,7 +193,6 @@ fn enrolled_profile_sync_gates_startup_and_keeps_complete_snapshots() -> Result<
             primary_disk_id: "disk-0".into(),
             primary_media_class: MediaClass::Nvme,
             extra_disks: Vec::new(),
-            image_capacity: 64 << 20,
             fabric: Some(Arc::clone(&fabric)),
         },
     )?);

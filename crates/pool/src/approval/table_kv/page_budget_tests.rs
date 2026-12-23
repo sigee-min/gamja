@@ -212,20 +212,19 @@ impl RoutedCluster {
         let open_replica = |replica| -> Result<_> {
             let path = dir.join(format!("replica-{replica}"));
             std::fs::create_dir_all(&path)?;
-            let router = Arc::new(crate::MicroStoreRouter::open_with_image_capacity(
-                crate::MicroStoreConfig {
-                    limits: limits.clone(),
-                    ..crate::MicroStoreConfig::default()
-                },
-                vec![crate::DiskSpec {
-                    disk_id: format!("disk-{replica}"),
-                    control_path: path.join("disk.img"),
-                    devices: Vec::new(),
-                    media_class: placement::MediaClass::Nvme,
-                    shards_override: Some(4),
-                }],
-                32 << 20,
-            )?);
+            let disks = vec![crate::DiskSpec {
+                disk_id: format!("disk-{replica}"),
+                control_path: path.join("disk.img"),
+                devices: Vec::new(),
+                media_class: placement::MediaClass::Nvme,
+                shards_override: Some(4),
+            }];
+            let config = crate::MicroStoreConfig {
+                limits: limits.clone(),
+                ..crate::MicroStoreConfig::default()
+            };
+            crate::microstore::create_missing_images(&config, &disks, 32 << 20)?;
+            let router = Arc::new(crate::MicroStoreRouter::open(config, disks)?);
             router.install_shard_replication_router();
             Ok(router)
         };

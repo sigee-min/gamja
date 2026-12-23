@@ -98,7 +98,8 @@ impl MultiShardEnv {
                 media_class: MediaClass::Nvme,
                 shards_override: Some(1),
             })
-            .collect();
+            .collect::<Vec<_>>();
+        pool::microstore::create_missing_images(&Default::default(), &extra_disks, 16 << 20)?;
         let router = Arc::new(MicroStoreRouter::open_with_primary_and_fabric(
             PrimaryMicroStoreSpec {
                 config: MicroStoreConfig {
@@ -109,7 +110,6 @@ impl MultiShardEnv {
                 primary_disk_id: "disk-0".into(),
                 primary_media_class: MediaClass::Nvme,
                 extra_disks,
-                image_capacity: 16 << 20,
                 fabric: Some(fabric),
             },
         )?);

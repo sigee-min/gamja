@@ -37,13 +37,13 @@ impl RetireFixture {
         if expanded {
             disks.push(disk("new", 1));
         }
+        pool::microstore::create_missing_images(&Default::default(), &disks, 32 << 20)?;
         let router = Arc::new(pool::MicroStoreRouter::open_with_fabric(
             pool::MicroStoreConfig {
                 limits,
                 ..Default::default()
             },
             disks,
-            32 << 20,
             Some(Arc::clone(&slab)),
         )?);
         let shards = router.shards();

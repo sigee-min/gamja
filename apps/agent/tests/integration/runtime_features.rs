@@ -147,6 +147,7 @@ fn agent_zero_knob_telemetry_ring_microstore_and_scrubber() -> Result<()> {
         (222, 444, 6)
     );
 
+    gamja_agent::test_support::create_storage_images(&cfg, 64 << 20)?;
     let node = AgentNode::start(cfg)?;
     let router = node.microstore_router();
     assert_eq!(router.shards().len(), 4);
@@ -154,13 +155,19 @@ fn agent_zero_knob_telemetry_ring_microstore_and_scrubber() -> Result<()> {
         node.microstore_shard_for_key(b"k").shard_id,
         router.shard_for_key(b"k").shard_id
     );
-    let added = node.add_microstore_disk(DiskSpec {
+    let disk = DiskSpec {
         disk_id: "nvme-1".into(),
         control_path: dir.path().join("nvme1"),
         devices: vec![],
         media_class: MediaClass::Nvme,
         shards_override: None,
-    })?;
+    };
+    pool::microstore::create_missing_images(
+        router.config(),
+        std::slice::from_ref(&disk),
+        64 << 20,
+    )?;
+    let added = node.add_microstore_disk(disk)?;
     assert_eq!((added.len(), router.shards().len()), (3, 7));
 
     assert!(
@@ -333,9 +340,6 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
 fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("primary.img");
-    let lim = Limits::for_memory_budget(32 << 20)?;
-    drop(Pool::create_self_contained_image(&img, 32 << 20, lim)?);
-
     let mut cfg = base_cfg(&img, false);
     cfg.datasets.buckets_enabled = true;
     cfg.storage.microstore_disks = vec![
@@ -363,6 +367,7 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
         },
     ];
 
+    gamja_agent::test_support::create_storage_images(&cfg, 64 << 20)?;
     let node = AgentNode::start(cfg)?;
     let router = node.microstore_router();
     assert_eq!(router.shards().len(), 2);
@@ -413,13 +418,19 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
     }
 
     // Live add_microstore_disk registers disk-2 into both MicroStoreRouter & BlockTransport.
-    let added = node.add_microstore_disk(DiskSpec {
+    let disk = DiskSpec {
         disk_id: "disk-2".into(),
         control_path: dir.path().join("disk-2.img"),
         devices: vec![],
         media_class: MediaClass::Nvme,
         shards_override: Some(1),
-    })?;
+    };
+    pool::microstore::create_missing_images(
+        router.config(),
+        std::slice::from_ref(&disk),
+        64 << 20,
+    )?;
+    let added = node.add_microstore_disk(disk)?;
     assert_eq!(added.len(), 1);
     let r2 = router.shards()[2].replica_id;
     assert!(node.local_backend().owns_replica(r2));
@@ -797,7 +808,6 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
                 primary_disk_id: "disk-0".into(),
                 primary_media_class: MediaClass::Nvme,
                 extra_disks: Vec::new(),
-                image_capacity: 64 << 20,
                 fabric: Some(Arc::clone(&fab)),
             },
         )?);
@@ -1082,11 +1092,6 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
     // 5. Live agent restart backing_devices (no node-wide broadcast, shard aliases share ID) + incarnation isolation.
     let (agent_dir, img) = (dir.path().join("agent"), dir.path().join("agent/pool.img"));
     fs::create_dir_all(&agent_dir)?;
-    drop(Pool::create_self_contained_image(
-        &img,
-        64 << 20,
-        Limits::default(),
-    )?);
     let mk_agent_cfg = || {
         let mut c = base_cfg(&img, false);
         c.identity.node_id = "n-ilm".into();
@@ -1116,6 +1121,7 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
         }];
         c
     };
+    gamja_agent::test_support::create_storage_images(&mk_agent_cfg(), 64 << 20)?;
     let node = AgentNode::start(mk_agent_cfg())?;
     let tgts1 = node.slab_fabric().targets_snapshot();
     assert!(

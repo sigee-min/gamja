@@ -301,9 +301,23 @@ impl Group {
         ))
     }
 
+    /// Open members that are already locked, with the repair of [`Self::open`].
+    pub fn open_locked(members: Vec<LockedMember>) -> Result<Self> {
+        let physicals = members.into_iter().map(|member| member.physical);
+        Self::open_physicals(physicals.collect(), Repair::Apply)
+    }
+
     fn open_with_repair(paths: &[PathBuf], repair: Repair) -> Result<Self> {
         direct_io::verify_io_backend()?;
-        let (mut devices, block_container) = open_member_devices(paths, repair)?;
+        let open = |path: &PathBuf| match repair {
+            Repair::Inspect => Physical::open_image_for_inspection(path),
+            Repair::Apply | Repair::Refuse => Physical::open(path),
+        };
+        Self::open_physicals(paths.iter().map(open).collect::<Result<_>>()?, repair)
+    }
+
+    fn open_physicals(physicals: Vec<Physical>, repair: Repair) -> Result<Self> {
+        let (mut devices, block_container) = open_member_devices(physicals)?;
         let RootSelection {
             root_slot,
             committed,
@@ -423,32 +437,87 @@ fn default_disk_id(path: &Path) -> String {
         .map_or_else(|| "disk-00".to_owned(), str::to_owned)
 }
 
-fn open_member_devices(
-    paths: &[PathBuf],
-    repair: Repair,
-) -> Result<(Vec<Device>, Arc<crate::block_container::BlockContainer>)> {
-    if paths.is_empty() || paths.len() > format::MAX_DEVICES {
+/// How many members one group may have, asked before any of them is read further.
+pub(super) fn check_member_count(count: usize) -> Result<()> {
+    if count == 0 || count > format::MAX_DEVICES {
         return Err(Error::InvalidArgument(
             "open requires 1..=32 local devices".into(),
         ));
     }
-    let mut devices = Vec::with_capacity(paths.len());
-    let mut block_container = None;
-    let inventory = Arc::new(crate::space::BankCache::default());
-    for path in paths {
-        let mut physical = if repair == Repair::Inspect {
-            Physical::open_image_for_inspection(path)?
-        } else {
-            Physical::open(path)?
+    Ok(())
+}
+
+/// What the headers of one group's members have to agree on. Writes nothing.
+#[derive(Default)]
+pub(super) struct Headers {
+    seen: Vec<DeviceHeader>,
+    container: bool,
+}
+
+impl Headers {
+    /// Add one member; `container` says whether it holds a block container.
+    pub(super) fn add(
+        &mut self,
+        header: &DeviceHeader,
+        capacity: u64,
+        container: bool,
+    ) -> Result<()> {
+        if container && self.container {
+            return Err(Error::Conflict(
+                "multiple block container control devices in device group".into(),
+            ));
+        }
+        self.container |= container;
+        if header.control && !container {
+            return Err(Error::Corruption(
+                "control device is missing mandatory 4-region BlockContainer superblock".into(),
+            ));
+        }
+        if capacity < header.initial_capacity {
+            return Err(Error::Corruption(
+                "device shrank below formatted capacity".into(),
+            ));
+        }
+        if self
+            .seen
+            .iter()
+            .any(|seen| seen.uuid == header.uuid || seen.id == header.id)
+        {
+            return Err(Error::Conflict("duplicate device UUID or ID".into()));
+        }
+        self.seen.push(header.clone());
+        Ok(())
+    }
+
+    /// Require one control with ID `0` and one group.
+    pub(super) fn finish(&self) -> Result<()> {
+        let mut controls = self.seen.iter().filter(|header| header.control);
+        let (Some(control @ DeviceHeader { id: 0, .. }), None) = (controls.next(), controls.next())
+        else {
+            return Err(Error::Corruption(
+                "exactly one control device is required".into(),
+            ));
         };
+        if self.seen.iter().any(|header| header.group != control.group) {
+            return Err(Error::Conflict("devices belong to different groups".into()));
+        }
+        Ok(())
+    }
+}
+
+fn open_member_devices(
+    physicals: Vec<Physical>,
+) -> Result<(Vec<Device>, Arc<crate::block_container::BlockContainer>)> {
+    check_member_count(physicals.len())?;
+    let mut devices = Vec::with_capacity(physicals.len());
+    let mut block_container = None;
+    let mut headers = Headers::default();
+    let inventory = Arc::new(crate::space::BankCache::default());
+    for mut physical in physicals {
         let mut bytes = AlignedPage::zeroed();
         io::read(&physical.file, 0, bytes.as_mut_slice())?;
-        if &bytes[..8] == model::binary::Magic::VolumeBlockSuperblock.as_bytes() {
-            if block_container.is_some() {
-                return Err(Error::Conflict(
-                    "multiple block container control devices in device group".into(),
-                ));
-            }
+        let contains = &bytes[..8] == model::binary::Magic::VolumeBlockSuperblock.as_bytes();
+        if contains {
             let container = Arc::new(crate::block_container::BlockContainer::open_with_file(
                 Arc::clone(&physical.file),
                 physical.capacity,
@@ -460,22 +529,7 @@ fn open_member_devices(
             block_container = Some(container);
         }
         let header = DeviceHeader::decode(&bytes)?;
-        if header.control && block_container.is_none() {
-            return Err(Error::Corruption(
-                "control device is missing mandatory 4-region BlockContainer superblock".into(),
-            ));
-        }
-        if physical.capacity < header.initial_capacity {
-            return Err(Error::Corruption(
-                "device shrank below formatted capacity".into(),
-            ));
-        }
-        if devices
-            .iter()
-            .any(|d: &Device| d.header.uuid == header.uuid || d.header.id == header.id)
-        {
-            return Err(Error::Conflict("duplicate device UUID or ID".into()));
-        }
+        headers.add(&header, physical.capacity, contains)?;
         devices.push(Device {
             capacity: physical.capacity,
             tail: format::DATA_START,
@@ -491,19 +545,8 @@ fn open_member_devices(
             inventory: inventory.clone(),
         });
     }
+    headers.finish()?;
     devices.sort_by_key(|d| d.header.id);
-    if !devices[0].header.control
-        || devices[0].header.id != 0
-        || devices.iter().skip(1).any(|d| d.header.control)
-    {
-        return Err(Error::Corruption(
-            "exactly one control device is required".into(),
-        ));
-    }
-    let group = devices[0].header.group;
-    if devices.iter().any(|d| d.header.group != group) {
-        return Err(Error::Conflict("devices belong to different groups".into()));
-    }
     let block_container = block_container.ok_or_else(|| {
         Error::Corruption("missing mandatory 4-region BlockContainer on control device".into())
     })?;

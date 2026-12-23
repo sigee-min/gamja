@@ -256,7 +256,6 @@ fn profile_publication_identity_actual_layouts_rotation_and_recovery() -> Result
                 primary_disk_id: "disk-0".into(),
                 primary_media_class: MediaClass::Nvme,
                 extra_disks: Vec::new(),
-                image_capacity: 64 << 20,
                 fabric: Some(Arc::clone(&fab)),
             },
         )?);

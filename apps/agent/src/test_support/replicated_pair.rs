@@ -217,7 +217,7 @@ pub fn k4_agent_cfg(
     metrics: bool,
     memory_mib: usize,
 ) -> AgentConfig {
-    k4_storage::agent_config(
+    let cfg = k4_storage::agent_config(
         node_id,
         rack,
         data_dir,
@@ -225,7 +225,9 @@ pub fn k4_agent_cfg(
         metrics,
         memory_mib,
         test_pki().tls_dir_str(),
-    )
+    );
+    super::create_storage_images(&cfg, 64 << 20).unwrap();
+    cfg
 }
 
 pub struct ReplSpec<'a> {

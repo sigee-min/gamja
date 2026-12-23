@@ -23,20 +23,15 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
 
 fn measure_for_table_size(total_rows: i64, changed_rows: i64) -> Result<(u64, u64)> {
     let dir = tempfile::tempdir()?;
-    let stores = pool::MicroStoreRouter::open_with_image_capacity(
-        pool::MicroStoreConfig {
-            nvme_shards_per_disk: 4,
-            ..Default::default()
-        },
-        vec![pool::DiskSpec {
-            disk_id: "scale".into(),
-            control_path: dir.path().join("scale"),
-            devices: vec![],
-            media_class: placement::MediaClass::Nvme,
-            shards_override: Some(4),
-        }],
-        4 << 30,
-    )?;
+    let disks = vec![pool::DiskSpec {
+        disk_id: "scale".into(),
+        control_path: dir.path().join("scale"),
+        devices: vec![],
+        media_class: placement::MediaClass::Nvme,
+        shards_override: Some(4),
+    }];
+    pool::microstore::create_missing_images(&Default::default(), &disks, 4 << 30)?;
+    let stores = pool::MicroStoreRouter::open(Default::default(), disks)?;
     assert_eq!(stores.shards().len(), 4);
     let tid = TableId(506);
     let shard = stores.shard_for_key_healthy(&tid.0.to_be_bytes())?;
