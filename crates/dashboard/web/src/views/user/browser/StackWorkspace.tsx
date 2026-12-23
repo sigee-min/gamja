@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, Plus } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { FormField } from '@/components/shared/FormField';
+import { Name } from '@/components/shared/Name';
 import { EmptyState, SkeletonLines } from '@/components/shared/state';
 import { LocalTimeField } from '@/components/user/LocalTimeField';
 import { TimeCell } from '@/components/user/TimeCell';
@@ -46,8 +47,10 @@ const controls = 'flex flex-wrap items-center gap-2';
 const STRATEGIES = ['fail_on_conflict', 'prefer_main', 'prefer_branch'] as const;
 const CHANGES = { added: '+', modified: '~', deleted: '-' } as const;
 
+const serviceName = (service: string) =>
+  services.find((name) => name.toLowerCase() === service) ?? service;
 const memberName = ({ service, resource }: { service: string; resource: string }) =>
-  `${services.find((name) => name.toLowerCase() === service) ?? service} / ${resource}`;
+  `${serviceName(service)} / ${resource}`;
 const memberNames = (members: readonly { service: string; resource: string }[]) =>
   members.map(memberName).join(', ');
 const keyLabel = (k: Key) =>
@@ -278,7 +281,15 @@ export function StackWorkspace(props: Props) {
                           <BranchState {...s} />
                           {s.error && <span className="block text-ink2">{s.error}</span>}
                         </TableCell>
-                        <TableCell className="wrap-anywhere">{memberNames(s.members)}</TableCell>
+                        <TableCell>
+                          <ul>
+                            {s.members.map((m) => (
+                              <li key={m.branch_id}>
+                                {serviceName(m.service)} / <Name>{m.resource}</Name>
+                              </li>
+                            ))}
+                          </ul>
+                        </TableCell>
                         <TimeCell ms={s.as_of_ms} />
                         <TableCell className="wrap-break-word">{s.owner_principal}</TableCell>
                       </TableRow>
@@ -492,7 +503,7 @@ function Diff({ stack, csrf, locale, member, children }: DetailProps & { member:
               <TableBody>
                 {diff.data.page.entries.map((e, i) => matches(e) && (
                   <TableRow key={i} className="align-top">
-                    <TableCell className="font-code align-top wrap-anywhere">{keyLabel(e.key)}</TableCell>
+                    <TableCell className="align-top"><Name>{keyLabel(e.key)}</Name></TableCell>
                     <TableCell className="align-top whitespace-nowrap">
                       <span aria-hidden className="font-code mr-2 font-semibold text-accent">{CHANGES[e.change]}</span>
                       {t(`userView.change_${e.change}`)}

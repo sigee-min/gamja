@@ -5,6 +5,7 @@ import {
   leftText,
 } from '@/components/admin/shield/PlainValues';
 import { StatusLabel } from '@/components/admin/StatusLabel';
+import { Name } from '@/components/shared/Name';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -139,7 +140,7 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
                       max: number(token.max_uses),
                     })}
                   </TableCell>
-                  <TableCell className="font-code wrap-anywhere">{token.token_id}</TableCell>
+                  <TableCell><Name>{token.token_id}</Name></TableCell>
                 </TableRow>
               ))
             )}

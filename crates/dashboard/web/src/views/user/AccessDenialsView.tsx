@@ -1,6 +1,7 @@
 import { useState, useSyncExternalStore } from 'react';
 import { FormField } from '@/components/shared/FormField';
 import { Pager } from '@/components/shared/CursorPager';
+import { Name } from '@/components/shared/Name';
 import { EmptyState, ResourceView } from '@/components/shared/state';
 import { LocalTimeField } from '@/components/user/LocalTimeField';
 import { TimeCell } from '@/components/user/TimeCell';
@@ -152,10 +153,10 @@ function Recent() {
                 <TableBody>
                   {data.items.map((item) => (
                     <TableRow key={item.request_id}>
-                      <TableCell className="font-code font-semibold wrap-break-word">{item.action}</TableCell>
-                      <TableCell className="font-code wrap-anywhere">{item.resource}</TableCell>
+                      <TableCell className="font-semibold"><Name>{item.action}</Name></TableCell>
+                      <TableCell><Name>{item.resource}</Name></TableCell>
                       <TableCell>{reasonWord(item.deny_reason)}</TableCell>
-                      <TableCell className="font-code wrap-anywhere">{item.principal_arn}</TableCell>
+                      <TableCell><Name>{item.principal_arn}</Name></TableCell>
                       <TimeCell ms={item.at_ms} />
                       <TableCell>
                         <a

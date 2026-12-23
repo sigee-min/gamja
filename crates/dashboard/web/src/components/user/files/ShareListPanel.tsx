@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Name } from '@/components/shared/Name';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -144,8 +145,8 @@ export function ShareListPanel({
                     <TableCell>
                       {t(share.read_only ? 'files.read_only' : 'files.read_write', undefined, locale)}
                     </TableCell>
-                    <TableCell className="font-code text-ink2 wrap-anywhere">
-                      {share.host}:{share.port}
+                    <TableCell className="text-ink2">
+                      <Name>{`${share.host}:${share.port}`}</Name>
                     </TableCell>
                     <TableCell className="tabular-nums">
                       {formatUsageBytes(sp?.logical_bytes ?? null, sp?.truncated)}

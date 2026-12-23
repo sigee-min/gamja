@@ -1,5 +1,6 @@
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { ArrowLeft, Layers, RefreshCw, Trash2 } from 'lucide-react';
+import { Name } from '@/components/shared/Name';
 import { CursorPaginationBar, cursorEmptyMessage } from '@/components/shared/PaginationBar';
 import { ProjectionMountSection } from '@/components/shared/ProjectionMountSection';
 import { CommandBlock } from '@/components/user/CommandBlock';
@@ -168,8 +169,8 @@ export function RepositoryImagesView({
                       {img.reference}
                     </button>
                   </TableCell>
-                  <TableCell className="font-code text-ink2 wrap-anywhere">
-                    {manifests ? img.media_type : img.digest}
+                  <TableCell className="text-ink2 xl:*:max-w-none!">
+                    <Name>{manifests ? img.media_type : img.digest}</Name>
                   </TableCell>
                   <TableCell className="text-right">
                     {repoImagesData?.can_delete && (

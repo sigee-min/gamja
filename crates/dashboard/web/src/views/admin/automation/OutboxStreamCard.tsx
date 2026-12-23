@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { Pause, Play } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
+import { Name } from '@/components/shared/Name';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Button } from '@/components/ui/button';
@@ -54,16 +55,15 @@ export function OutboxStreamCard({ events, streaming, onToggleStreaming }: Outbo
           ) : (
             paged.rows.map((rec) => {
               const ev = rec.event ?? rec;
+              const type = ev.type || ev.event_type;
               const summary = typeof ev.data?.summary === 'string' ? ev.data.summary : ev.source;
               return (
                 <TableRow key={rec.seq}>
                   <TableCell className="*:wrap-anywhere">
-                    <div className="font-code">
-                      {ev.type || ev.event_type || t('deliverySecurity.event_missing')}
-                    </div>
+                    {type ? <Name>{type}</Name> : <div>{t('deliverySecurity.event_missing')}</div>}
                     {summary && <div className="text-ink2">{summary}</div>}
                   </TableCell>
-                  <TableCell className="font-code wrap-anywhere">{ev.subject || '-'}</TableCell>
+                  <TableCell>{ev.subject ? <Name>{ev.subject}</Name> : '-'}</TableCell>
                   <TableCell>
                     <StatusLabel state={ev.severity || 'info'} />
                   </TableCell>
