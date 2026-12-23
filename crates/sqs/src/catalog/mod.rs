@@ -313,29 +313,6 @@ impl SqsCatalog {
         }
     }
 
-    /// Persist `deleting = true` in `_gamja.sqs.queues` so concurrent
-    /// opens and restarts fail closed while purge and route unpinning complete (retryable if
-    /// already marked `deleting = true`).
-    pub fn mark_queue_deleting_by_url(
-        &self,
-        queue_url: &str,
-        default_ns: &str,
-    ) -> SqsResult<QueueRecord> {
-        let (ns, name) = parse_queue_url_parts(queue_url, default_ns)?;
-        let pk = Self::queue_pk(&ns, &name);
-        let mut rec = self
-            .get_queue_by_pk_uncached_raw(&pk)?
-            .ok_or_else(SqsError::non_existent_queue)?;
-        if !rec.deleting {
-            let condition = rec.advance(self.clock.now_secs())?;
-            rec.deleting = true;
-            if !self.save_queue_conditional(&rec, condition)? {
-                return Err(SqsError::non_existent_queue());
-            }
-        }
-        Ok(rec)
-    }
-
     /// Resolve a queue by an `arn:{aws,gamja}:sqs:...` ARN through its canonical `arn:gamja:` key.
     pub fn get_queue_by_arn(&self, arn: &str) -> SqsResult<QueueRecord> {
         let (region, ns, name) = parse_queue_arn(arn)?;

@@ -1,13 +1,16 @@
-//! Generation-conditioned catalog mutations for active SQS queues.
+//! Generation-conditioned catalog mutations for SQS queues.
 
 use super::{QueueRecord, SqsCatalog, record::apply_attributes};
-use contracts::sqs::{AddPermissionReq, RemovePermissionReq, SqsError, SqsResult, wire_queue_arn};
+use contracts::sqs::{
+    AddPermissionReq, RemovePermissionReq, SqsError, SqsResult, parse_queue_url_parts,
+    wire_queue_arn,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// Saves one settings edit may lose to other revisions before it gives up. With eight writers
-/// saturating one queue, 5 of 8000 release-probe calls reached it.
-const SETTINGS_SAVE_ATTEMPTS: u32 = 128;
+/// Saves one settings edit or deletion may lose to other revisions before it gives up. With eight
+/// writers saturating one queue, 5 of 8000 release-probe calls of an edit reached it.
+const SAVE_ATTEMPTS: u32 = 128;
 
 impl SqsCatalog {
     pub fn set_queue_attributes(
@@ -15,9 +18,7 @@ impl SqsCatalog {
         pk: &str,
         attrs: &BTreeMap<String, String>,
     ) -> SqsResult<QueueRecord> {
-        self.mutate_active_queue(pk, SETTINGS_SAVE_ATTEMPTS, |rec| {
-            apply_attributes(rec, attrs, false)
-        })
+        self.mutate_active_queue(pk, SAVE_ATTEMPTS, |rec| apply_attributes(rec, attrs, false))
     }
 
     pub fn record_purge(&self, pk: &str, ts_ms: u64) -> SqsResult<()> {
@@ -38,7 +39,7 @@ impl SqsCatalog {
                 "AWSAccountId and ActionName are required",
             ));
         }
-        self.mutate_active_queue(pk, SETTINGS_SAVE_ATTEMPTS, |rec| {
+        self.mutate_active_queue(pk, SAVE_ATTEMPTS, |rec| {
             // The queue `Policy` attribute is an AWS-shaped document echoed on the SQS wire.
             let wire_arn = wire_queue_arn(&rec.queue_arn)?;
             let mut doc: Value = match &rec.policy {
@@ -87,7 +88,7 @@ impl SqsCatalog {
     }
 
     pub fn remove_permission(&self, pk: &str, req: &RemovePermissionReq) -> SqsResult<QueueRecord> {
-        self.mutate_active_queue(pk, SETTINGS_SAVE_ATTEMPTS, |rec| {
+        self.mutate_active_queue(pk, SAVE_ATTEMPTS, |rec| {
             let Some(ref p) = rec.policy else {
                 return Err(SqsError::invalid_param("Queue policy does not exist"));
             };
@@ -113,7 +114,7 @@ impl SqsCatalog {
     }
 
     pub fn tag_queue(&self, pk: &str, tags: &BTreeMap<String, String>) -> SqsResult<()> {
-        self.mutate_active_queue(pk, SETTINGS_SAVE_ATTEMPTS, |rec| {
+        self.mutate_active_queue(pk, SAVE_ATTEMPTS, |rec| {
             for (k, v) in tags {
                 rec.tags.insert(k.clone(), v.clone());
             }
@@ -126,7 +127,7 @@ impl SqsCatalog {
     }
 
     pub fn untag_queue(&self, pk: &str, keys: &[String]) -> SqsResult<()> {
-        self.mutate_active_queue(pk, SETTINGS_SAVE_ATTEMPTS, |rec| {
+        self.mutate_active_queue(pk, SAVE_ATTEMPTS, |rec| {
             for k in keys {
                 rec.tags.remove(k);
             }
@@ -135,25 +136,58 @@ impl SqsCatalog {
         Ok(())
     }
 
-    /// Apply `mutate` to the current record of the generation first read. A save that loses to
-    /// another revision is applied again to the reloaded record, so it is validated afresh.
+    /// Persist `deleting = true` in `_gamja.sqs.queues` so concurrent
+    /// opens and restarts fail closed while purge and route unpinning complete (retryable if
+    /// already marked `deleting = true`).
+    pub fn mark_queue_deleting_by_url(
+        &self,
+        queue_url: &str,
+        default_ns: &str,
+    ) -> SqsResult<QueueRecord> {
+        let (ns, name) = parse_queue_url_parts(queue_url, default_ns)?;
+        let pk = Self::queue_pk(&ns, &name);
+        // The raw lookup: a tombstone of this generation is a committed deletion to finish.
+        let lookup = Self::get_queue_by_pk_uncached_raw;
+        self.mutate_queue(&pk, lookup, SAVE_ATTEMPTS, |rec| {
+            rec.deleting = true;
+            Ok(())
+        })
+    }
+
     fn mutate_active_queue(
         &self,
         pk: &str,
         attempts: u32,
         mutate: impl Fn(&mut QueueRecord) -> SqsResult<()>,
     ) -> SqsResult<QueueRecord> {
-        let load = || {
-            self.get_queue_by_pk_uncached_active(pk)?
-                .ok_or_else(SqsError::non_existent_queue)
-        };
+        let lookup = Self::get_queue_by_pk_uncached_active;
+        self.mutate_queue(pk, lookup, attempts, mutate)
+    }
+
+    /// Apply `mutate` to the current record of the generation first read. A save that loses to
+    /// another revision is applied again to the reloaded record, so it is validated afresh.
+    /// A tombstone, which only the raw `lookup` returns, is final and is returned unsaved.
+    fn mutate_queue(
+        &self,
+        pk: &str,
+        lookup: fn(&Self, &str) -> SqsResult<Option<QueueRecord>>,
+        mut attempts: u32,
+        mutate: impl Fn(&mut QueueRecord) -> SqsResult<()>,
+    ) -> SqsResult<QueueRecord> {
+        let load = || lookup(self, pk)?.ok_or_else(SqsError::non_existent_queue);
         let mut rec = load()?;
         let generation = rec.generation;
-        for _ in 0..attempts {
+        while !rec.deleting {
+            if attempts == 0 {
+                return Err(SqsError::internal(
+                    "The queue changed concurrently; retry the request.",
+                ));
+            }
+            attempts -= 1;
             let condition = rec.advance(self.clock.now_secs())?;
             mutate(&mut rec)?;
             if self.save_queue_conditional(&rec, condition)? {
-                return Ok(rec);
+                break;
             }
             // Reload after the last attempt too: a gone queue is not contention.
             rec = load()?;
@@ -161,8 +195,6 @@ impl SqsCatalog {
                 return Err(SqsError::non_existent_queue());
             }
         }
-        Err(SqsError::internal(
-            "The queue changed concurrently; retry the request.",
-        ))
+        Ok(rec)
     }
 }

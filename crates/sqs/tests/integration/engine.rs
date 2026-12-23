@@ -20,6 +20,7 @@ use model::time::ManualClock;
 use parking_lot::Mutex;
 use sqs::{
     SqsConfig, SqsEngine,
+    catalog::SqsCatalog,
     cell::{NUM_CELLS, QueueRuntime, store::CellDurableStore, wheel::TimingWheel},
     extended::PayloadS3Pointer,
 };
@@ -1090,7 +1091,7 @@ async fn edit(engine: &SqsEngine, url: &str, step: &str) -> SqsResult<()> {
 }
 
 #[tokio::test]
-async fn settings_edits_reapply_after_a_lost_revision_and_never_reach_a_replacement() {
+async fn settings_edits_and_deletion_reapply_after_a_lost_revision_and_spare_a_replacement() {
     use SqsErrorCode::PurgeQueueInProgress as Cooling;
     use SqsErrorCode::{InternalError, InvalidParameterValue, NonExistentQueue};
     let dir = tempfile::tempdir().unwrap();
@@ -1102,6 +1103,7 @@ async fn settings_edits_reapply_after_a_lost_revision_and_never_reach_a_replacem
     // (saves by `engine`, edits of `url` that `peer` commits ahead of them, last first)
     let state = Arc::new(Mutex::new((0, String::new(), Vec::<&str>::new())));
     let (hook_state, by) = (state.clone(), peer.clone());
+    let marker = SqsCatalog::new(table.clone(), table.clone(), "local", "http://sqs");
     let hooked = HookedTable::new(table.clone()).on_put(move |port, req| {
         let (url, step) = {
             let mut state = hook_state.lock();
@@ -1111,6 +1113,7 @@ async fn settings_edits_reapply_after_a_lost_revision_and_never_reach_a_replacem
         match step {
             Some("unknown") => return Err(model::Error::OutcomeUnknown("lost".into())),
             Some("locked") => return Err(TableConflict::ItemLocked.into()),
+            Some("mark") => drop(marker.mark_queue_deleting_by_url(&url, "root").unwrap()),
             Some(step) => Handle::current().block_on(edit(&by, &url, step)).unwrap(),
             None => {}
         }
@@ -1120,6 +1123,7 @@ async fn settings_edits_reapply_after_a_lost_revision_and_never_reach_a_replacem
     let engine = SqsEngine::open(store, slab.clone(), hooked, table, cfg.clone());
     let url = create_q(&engine, "q", BTreeMap::new()).await.queue_url;
     let gone = create_q(&engine, "gone", BTreeMap::new()).await.queue_url;
+    let doomed = create_q(&engine, "doomed", BTreeMap::new()).await.queue_url;
     let run = async |url: &str, step: &str, rivals: Vec<&'static str>, want, saves| {
         *state.lock() = (0, url.to_owned(), rivals);
         let got = edit(&engine, url, step).await.err().map(|e| e.code);
@@ -1144,6 +1148,25 @@ async fn settings_edits_reapply_after_a_lost_revision_and_never_reach_a_replacem
     run(&url, "tag late y", busy, failed, 128).await;
     for (rival, saves) in [("recreate gone", 1), ("delete", 1), ("delete", 0)] {
         run(&gone, "tag late y", vec![rival], absent, saves).await;
+    }
+    for (rivals, want, saves) in [
+        (vec!["unknown"], failed, 1),
+        (vec!["locked"], failed, 1),
+        (vec!["tag busy y"; 128], failed, 128),
+        (vec!["recreate doomed"], absent, 1),
+        // The replacement is still there: it takes an edit ahead of its own deletion.
+        (vec!["tag late y"], None, 2),
+    ] {
+        run(&doomed, "delete", rivals, want, saves).await;
+    }
+    for (rivals, want) in [
+        (vec![], None),
+        (vec!["mark"], None),
+        (vec!["delete"], absent),
+    ] {
+        // Creation also proves that the deletion before it removed its tombstone.
+        create_q(&engine, "doomed", BTreeMap::new()).await;
+        run(&doomed, "delete", rivals, want, 1).await;
     }
     engine.shutdown().await;
     peer.shutdown().await;
