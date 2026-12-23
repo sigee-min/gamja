@@ -239,7 +239,7 @@ pub(super) fn run_one_bg_flush_cycle(store: &Store) -> bool {
         epoch
     };
 
-    if let Err(commit_err) = store.commit_overlay_runs(&epoch.runs, epoch.unique_entries) {
+    if let Err(commit_err) = store.commit_frozen_epoch(&epoch) {
         let is_closing = !commit_err.committed_any
             && (store.is_draining()
                 || matches!(
@@ -267,7 +267,8 @@ pub(super) fn run_one_bg_flush_cycle(store: &Store) -> bool {
         return false;
     };
     // The epoch is durable in the tree; the claims of the active part stay.
-    store.inner.delta_overlay.claims.release(epoch.claimed);
+    let held = epoch.claimed.swap(0, Ordering::SeqCst);
+    store.inner.delta_overlay.claims.release(held);
     let lease_res = state.finish_bg_flush_state();
     store.publish_overlay_state(&state);
     let Ok(more_work) = store.settle_after_tree_commit(|| {
@@ -319,5 +320,13 @@ mod tests {
         let epoch = state.begin_bg_flush().unwrap();
         state.restore_aborted_bg_flush(&epoch).unwrap();
         assert_eq!(*state.claimed_pages.get_mut(), second);
+        drop(state);
+        // Rows the tree holds stop counting before their epoch ends.
+        let _pause = overlay.bg_flush.pause_and_wait(&store.inner).unwrap();
+        put(b"c", &[3; 52 << 10]);
+        let epoch = overlay.lock_state(&store.inner).unwrap().begin_bg_flush();
+        let epoch = epoch.unwrap();
+        assert!(store.commit_frozen_epoch(&epoch).is_ok());
+        assert!(overlay.claims.claimed() <= second + 1);
     }
 }

@@ -12,7 +12,7 @@ use crate::{
     Error, Result, Store,
     device::{Group, PageFloors},
     transaction::{Transaction, fenced},
-    tree::Tree,
+    tree::{Mutation, Tree},
 };
 
 /// Claimed pages against the limit the writer last published. Claiming takes no lock.
@@ -89,6 +89,20 @@ impl PageClaims {
 
     pub(super) fn release(&self, pages: u64) {
         self.claimed.fetch_sub(pages, Ordering::SeqCst);
+    }
+
+    /// Release what a flushed chunk's rows claimed, out of the `held` claim of its
+    /// epoch: the commit already published a limit without their pages. Rounded down
+    /// per chunk, so what stays claimed covers every row not yet in the tree.
+    pub(super) fn release_flushed(&self, held: &AtomicU64, chunk: &[Mutation<'_>]) {
+        let cost = chunk
+            .iter()
+            .filter_map(|m| Some(Tree::row_cost(m.key.len(), m.value?.len(), 1)))
+            .sum();
+        let rows = Tree::pages_for(cost).saturating_sub(1);
+        let pages = rows.min(held.load(Ordering::SeqCst));
+        held.fetch_sub(pages, Ordering::SeqCst);
+        self.release(pages);
     }
 
     /// A commit that adds to the live set must leave every claim and floor whole;
