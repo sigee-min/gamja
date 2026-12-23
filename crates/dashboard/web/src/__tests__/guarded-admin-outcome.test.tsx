@@ -1,9 +1,11 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdminApp } from '@/apps/AdminApp';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
+import { MotionRoot } from '@/components/ui/motion';
 import * as api from '@/lib/api';
 import type { AdminOpExecuteReply, AdminOpPreviewReply, ConsoleAdminOp } from '@/lib/types';
+import { createDeferred } from './deferred';
 import {
   ADMIN_SESSION,
   CONFIGURED_AUTOPILOT_STATUS,
@@ -45,6 +47,7 @@ vi.mock('@/views/admin/OverviewView', () => ({
     <>
       <span>Report {snapshot.revision}</span>
       <button onClick={() => onTriggerAdminOp(OP)}>Cordon test node</button>
+      <button onClick={() => onTriggerAdminOp({ action: 'join_token_issue', role: 'agent' })}>Issue</button>
     </>
   ),
 }));
@@ -78,6 +81,7 @@ describe('guarded audited admin operations', () => {
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
     vi.useRealTimers();
   });
 
@@ -174,5 +178,34 @@ describe('guarded audited admin operations', () => {
     fireEvent.keyDown(screen.getByRole('button', { name: 'Account menu' }), { key: 'Enter' });
     fireEvent.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
     await waitFor(() => expect(document.querySelector('[data-notify-id]')).toBeNull());
+  });
+
+  it.each(['shown', 'on its way'])('leaves nothing of a join token that is %s at sign-out', async (when) => {
+    const [id, secret] = ['1f'.repeat(16), '5a'.repeat(16)];
+    const summary = { token_id: id, role: 'agent', created_by: 'admin', created_at_ms: 1, expires_at_ms: 2, max_uses: 1, used_count: 0, revoked: false };
+    const payload_json = JSON.stringify({ token: `gjt1.${id}.${secret}.${'c3'.repeat(32)}`, summary });
+    const reply = createDeferred<AdminOpExecuteReply>();
+    const arrive = () => act(async () => reply.resolve({ ok: true, audit_seq: 7, detail: '', payload_json }));
+    vi.mocked(api.previewAdminOp).mockResolvedValue({ ...PREVIEW, action: 'join_token_issue', impact: { role: 'agent', node_bound: false, ttl_secs: '3600', max_uses: 1 } });
+    vi.mocked(api.executeAdminOp).mockReturnValue(reply.promise);
+    vi.stubGlobal('PerformanceObserver', function (report: (list: object) => void) {
+      return { observe: () => report({ getEntriesByName: () => ['paint'] }), disconnect() {} };
+    });
+    render(<MotionRoot><AdminApp /></MotionRoot>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Issue' }));
+    fireEvent.change(await screen.findByRole('textbox'), { target: { value: 'node-1' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Issue join token' }));
+    if (when === 'shown') {
+      await arrive();
+      fireEvent.click(await screen.findByRole('button', { name: 'Show token' }));
+      expect(document.body.innerHTML).toContain(secret);
+    }
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Account menu', hidden: true }), { key: 'Enter' });
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Sign out', hidden: true }));
+    // The copy that a closing dialog leaves on the screen for a moment.
+    expect(document.querySelectorAll('[inert] code')).toHaveLength(1);
+    expect(document.body.innerHTML).not.toContain(secret);
+    await arrive();
+    expect(document.body.innerHTML).not.toMatch(new RegExp(`${secret}|"alertdialog"|data-notify-id`));
   });
 });

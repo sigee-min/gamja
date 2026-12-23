@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { IssuedJoinTokenDialog } from '@/components/modals/IssuedJoinTokenDialog';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { type Notice, type Operation, useNotifications } from '@/components/shared/notifications';
 import { doneNotice } from '@/components/shared/notifications/outcome';
@@ -6,7 +7,7 @@ import { Input } from '@/components/ui/input';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { classifyLoadError, executeAdminOp } from '@/lib/api';
 import { t, type TranslationKey } from '@/lib/i18n';
-import type { AdminOpAction, AdminOpExecuteReply, AdminOpImpacts, AdminOpPreviewReply, ConsoleAdminOp, DeviceOpImpact, SealSegmentReport } from '@/lib/types';
+import type { AdminOpAction, AdminOpExecuteReply, AdminOpImpacts, AdminOpPreviewReply, ConsoleAdminOp, DeviceOpImpact, IssuedJoinToken, SealSegmentReport } from '@/lib/types';
 
 type ForbiddenProps<K extends PropertyKey> = { readonly [P in K]?: never };
 type ServerOnlyKeys =
@@ -68,7 +69,7 @@ const flag: Check<boolean> = (v): v is boolean => typeof v === 'boolean';
 const count: Check<number> = (v): v is number => Number.isSafeInteger(v) && Number(v) >= 0;
 const exact: Check<string> = (v): v is string => text(v) && /^\d{1,20}$/.test(v);
 const texts: Check<string[]> = (v): v is string[] => Array.isArray(v) && v.every(text);
-const tag = <const T extends string>(name: T): Check<T> => (v): v is T => v === name;
+const tag = <const T extends string | number | boolean>(name: T): Check<T> => (v): v is T => v === name;
 const orNull = <T,>(check: Check<T>): Check<T | null> => (v): v is T | null => v === null || check(v);
 
 const say = (key: TranslationKey, values: Record<string, string> = {}, facts: Fact[] = []): Consequence => ({ text: t(key, values), facts });
@@ -214,21 +215,26 @@ function operationMode(op: ConsoleAdminOp): string | undefined {
 
 const SEAL_INVENTORY = { indexed_slabs: exact, sealed_slabs_total: exact, sealed_bytes_total: exact };
 
-/** Null if the report is missing, malformed, or not one of the submitted mode. */
-function sealReport(dryRun: boolean, json: string | null | undefined): SealSegmentReport | null {
-  const change = dryRun ? tag('0') : exact;
+/** Null if `payload_json` is missing, malformed or has other fields. */
+function payloadOf<T>(json: string | null | undefined, fields: { [K in keyof T]-?: Check<unknown> }): T | null {
   try {
-    const report: unknown = JSON.parse(json ?? '');
-    return fits(report, {
-      segments_sealed: change,
-      bytes_sealed: change,
-      compacted_slabs: change,
-      reclaimed_bytes: change,
-      inventory: (v): v is SealSegmentReport['inventory'] => (dryRun ? fits(v, SEAL_INVENTORY) : v === null),
-    }) ? (report as SealSegmentReport) : null;
+    const payload: unknown = JSON.parse(json ?? '');
+    return fits(payload, fields) ? (payload as T) : null;
   } catch {
     return null;
   }
+}
+
+/** Null if there is no report of the submitted mode. */
+function sealReport(dryRun: boolean, json: string | null | undefined): SealSegmentReport | null {
+  const change = dryRun ? tag('0') : exact;
+  return payloadOf<SealSegmentReport>(json, {
+    segments_sealed: change,
+    bytes_sealed: change,
+    compacted_slabs: change,
+    reclaimed_bytes: change,
+    inventory: (v): v is SealSegmentReport['inventory'] => (dryRun ? fits(v, SEAL_INVENTORY) : v === null),
+  });
 }
 
 /** What an accepted seal did or found, in the counts of its report. Without one, a person has to check the node. */
@@ -259,6 +265,41 @@ function sealNotice(operation: Operation, dryRun: boolean, { audit_seq: audit, d
   });
 }
 
+const isHex = (value: string | undefined, length: number) =>
+  value?.length === length && [...value].every((digit) => '0123456789abcdef'.includes(digit));
+
+/** Null if there is no token that was issued as submitted. */
+function issuedJoinToken(op: ConsoleAdminOp & { action: 'join_token_issue' }, json: string | null | undefined): IssuedJoinToken | null {
+  const summary = {
+    token_id: text,
+    role: tag(op.role),
+    ...(op.node_hint && { node_hint: tag(op.node_hint) }),
+    created_by: text,
+    created_at_ms: count,
+    expires_at_ms: count,
+    max_uses: op.max_uses === undefined ? count : tag(op.max_uses),
+    used_count: tag(0),
+    revoked: tag(false),
+  };
+  const issued = payloadOf<IssuedJoinToken>(json, { token: text, summary: (v): v is IssuedJoinToken['summary'] => fits(v, summary) });
+  if (!issued) return null;
+  // Not with a regular expression: `RegExp.input` would keep the token.
+  const [form, id, secret, pin, ...more] = issued.token.split('.');
+  const whole = form === 'gjt1' && isHex(id, 32) && isHex(secret, 32) && isHex(pin, 64) && !more.length;
+  return whole && id === issued.summary.token_id ? issued : null;
+}
+
+/** An unreadable answer to a token request is no answer: the token may exist, and the error could quote it. */
+async function readable(answer: Promise<AdminOpExecuteReply>): Promise<AdminOpExecuteReply> {
+  try {
+    const reply = await answer;
+    if (typeof reply?.ok === 'boolean') return reply;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  throw new TypeError('Unreadable answer');
+}
+
 function Detail({ label, children, className = 'font-code' }: { label: string; children: React.ReactNode; className?: string }) {
   return (
     <div className="flex items-center justify-between gap-4 border-b border-line py-2 text-ink last:border-b-0">
@@ -281,6 +322,9 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
   const localTimeoutMs = isServer ? 0 : props.localTimeoutMs;
 
   const [confirmText, setConfirmText] = React.useState('');
+  // A new token waits in the ref until the confirmation has closed and given the focus back.
+  const issuedRef = React.useRef<IssuedJoinToken | null>(null);
+  const [issued, setIssued] = React.useState<IssuedJoinToken | null>(null);
   const { loading: busy, reset: resetAction, run } = useAsyncAction();
   const localDeadlineRef = React.useRef<number | null>(open && !isServer ? localDeadlineMs(props.localTimeoutMs) : null);
   const [remainingSecs, setRemainingSecs] = React.useState(() =>
@@ -327,10 +371,12 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
     event.preventDefault();
     if (!canSubmit) return;
     const operation: Operation = { action: actionLabel, target: targetLabel };
+    const issues = props.kind === 'server_confirmation' && props.op.action === 'join_token_issue';
     const onError = (error: unknown) => {
+      const uncertain = classifyLoadError(error) === 'network';
       onOpenChange(false);
-      failed(operation, error);
-      if (classifyLoadError(error) !== 'network') return;
+      failed(operation, error, issues && uncertain ? { note: t('op.join_token.uncertain') } : undefined);
+      if (!uncertain) return;
       if (props.kind === 'server_confirmation') props.onSettled?.();
       else props.onOutcomeUncertain?.();
     };
@@ -338,14 +384,21 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
       const { op } = props;
       operation.mode = operationMode(op);
       await run(
-        (signal) => executeAdminOp(op, props.preview.confirmation_token, confirmText.trim(), props.csrfToken, { signal }),
+        (signal) => {
+          const answer = executeAdminOp(op, props.preview.confirmation_token, confirmText.trim(), props.csrfToken, { signal });
+          return issues ? readable(answer) : answer;
+        },
         {
           onSuccess: (reply) => {
             const { ok, audit_seq: audit, detail } = reply;
             onOpenChange(false);
             // `payload_json` can hold a new token: it never goes into a notification as it is.
             if (!ok) failed(operation, null, { audit, detail });
-            else if (op.action === 'seal_segment') notify(sealNotice(operation, op.dry_run, reply));
+            else if (op.action === 'join_token_issue') {
+              issuedRef.current = issuedJoinToken(op, reply.payload_json);
+              if (issuedRef.current) done(operation, { audit });
+              else notify({ ...doneNotice(operation, { audit, note: t('op.join_token.unavailable') }), tone: 'warning' });
+            } else if (op.action === 'seal_segment') notify(sealNotice(operation, op.dry_run, reply));
             else done(operation, { audit, detail });
             props.onSettled?.();
           },
@@ -369,45 +422,53 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
   }
 
   return (
-    // Once it runs, only its end closes the dialog.
-    <AlertDialog open={open} onOpenChange={(next) => (next || !busy) && onOpenChange(next)}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{actionLabel}</AlertDialogTitle>
-          <AlertDialogDescription className="wrap-anywhere">{consequence?.text ?? props.impact}</AlertDialogDescription>
-        </AlertDialogHeader>
+    <>
+      {/* Once it runs, only its end closes the dialog. */}
+      <AlertDialog open={open} onOpenChange={(next) => (next || !busy) && onOpenChange(next)}>
+        <AlertDialogContent
+          onCloseAutoFocus={() => {
+            setIssued(issuedRef.current);
+            issuedRef.current = null;
+          }}
+        >
+          <AlertDialogHeader>
+            <AlertDialogTitle>{actionLabel}</AlertDialogTitle>
+            <AlertDialogDescription className="wrap-anywhere">{consequence?.text ?? props.impact}</AlertDialogDescription>
+          </AlertDialogHeader>
 
-        <div className="space-y-3">
-          <div className={isServer ? 'text-sm text-ink2' : 'rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn'}>
-            {t(isServer ? 'op.assurance_server' : 'op.assurance_local')}
-          </div>
-          <div className="rounded-lg border border-line px-3 py-1 text-sm">
-            <Detail label={t('op.target')} className="font-code font-semibold">{targetLabel}</Detail>
-            {consequence?.facts.map(([label, value]) => (
-              <Detail key={label} label={label} className="whitespace-pre-wrap tabular-nums">{value}</Detail>
-            ))}
-            {serverPreview && <Detail label={t('op.digest')}>{serverPreview.confirmation_digest}</Detail>}
-            <Detail label={t(isServer ? 'op.token_ttl' : 'op.local_timeout')} className={expired ? 'tabular-nums font-semibold text-bad' : 'tabular-nums font-semibold'}>
-              {remainingSecs}s
-            </Detail>
-          </div>
-          <div className="space-y-2">
-            <label htmlFor="guarded-admin-confirm-input" className="block text-sm font-medium text-ink">
-              {t('op.type_target')}: <code className="font-code wrap-anywhere">{expected}</code>
-            </label>
-            <Input id="guarded-admin-confirm-input" value={confirmText} onChange={(e) => setConfirmText(e.target.value)} placeholder={expected} autoComplete="off" spellCheck={false} disabled={busy} />
-          </div>
-          {(expired || reconciliationMessage) && (
-            <div role="alert" className="rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn">
-              {reconciliationMessage ?? t(isServer ? 'op.token_expired' : 'op.local_timeout_expired')}
+          <div className="space-y-3">
+            <div className={isServer ? 'text-sm text-ink2' : 'rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn'}>
+              {t(isServer ? 'op.assurance_server' : 'op.assurance_local')}
             </div>
-          )}
-        </div>
-        <AlertDialogFooter>
-          <AlertDialogCancel disabled={busy}>{t('op.cancel')}</AlertDialogCancel>
-          <AlertDialogAction variant={isServer && 'dry_run' in props.op && props.op.dry_run ? 'primary' : 'danger'} disabled={!canSubmit} loading={busy} onClick={handleConfirm}>{actionLabel}</AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+            <div className="rounded-lg border border-line px-3 py-1 text-sm">
+              <Detail label={t('op.target')} className="font-code font-semibold">{targetLabel}</Detail>
+              {consequence?.facts.map(([label, value]) => (
+                <Detail key={label} label={label} className="whitespace-pre-wrap tabular-nums">{value}</Detail>
+              ))}
+              {serverPreview && <Detail label={t('op.digest')}>{serverPreview.confirmation_digest}</Detail>}
+              <Detail label={t(isServer ? 'op.token_ttl' : 'op.local_timeout')} className={expired ? 'tabular-nums font-semibold text-bad' : 'tabular-nums font-semibold'}>
+                {remainingSecs}s
+              </Detail>
+            </div>
+            <div className="space-y-2">
+              <label htmlFor="guarded-admin-confirm-input" className="block text-sm font-medium text-ink">
+                {t('op.type_target')}: <code className="font-code wrap-anywhere">{expected}</code>
+              </label>
+              <Input id="guarded-admin-confirm-input" value={confirmText} onChange={(e) => setConfirmText(e.target.value)} placeholder={expected} autoComplete="off" spellCheck={false} disabled={busy} />
+            </div>
+            {(expired || reconciliationMessage) && (
+              <div role="alert" className="rounded-lg border border-warn bg-warn-soft px-3 py-2 text-sm text-warn">
+                {reconciliationMessage ?? t(isServer ? 'op.token_expired' : 'op.local_timeout_expired')}
+              </div>
+            )}
+          </div>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy}>{t('op.cancel')}</AlertDialogCancel>
+            <AlertDialogAction variant={isServer && 'dry_run' in props.op && props.op.dry_run ? 'primary' : 'danger'} disabled={!canSubmit} loading={busy} onClick={handleConfirm}>{actionLabel}</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      {issued && <IssuedJoinTokenDialog issued={issued} onClose={() => setIssued(null)} />}
+    </>
   );
 }
