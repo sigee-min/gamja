@@ -90,6 +90,7 @@ function AdminConsoleApp({
   useSyncNotifications(polling.adminSync, polling.refreshAdminState);
   const overlays = useAdminOverlays({
     session,
+    clusterId: polling.clusterSnapshot?.cluster_id,
     signal: sessionState.signal,
     onToast: toast,
   });
