@@ -1,11 +1,13 @@
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import type { AdminPage } from '@/components/layout/consoleNav';
+import { DiagnosticsModals, useAdminOverlays } from '@/components/modals/DiagnosticsModals';
+import type { AgentCardView, ConsoleAdminOp } from '@/lib/types';
 import wire from './rust_wire_contracts.json';
 import { TopologyView } from '@/views/admin/TopologyView';
 import { ErasureAndTiersSection } from '@/views/admin/topology/ErasureAndTiersSection';
-import { FULL_CLUSTER_SNAPSHOT, LIVE_SYNC } from './fixtures';
+import { ADMIN_SESSION, FULL_CLUSTER_SNAPSHOT, LIVE_SYNC } from './fixtures';
 
 const ERASURE = wire.erasure_summary_reply;
 const PREFLIGHT = wire.preflight_report;
@@ -48,18 +50,21 @@ function trackRequests() {
   return requests;
 }
 
+const SETUP = { session: ADMIN_SESSION, signal: new AbortController().signal, onToast: vi.fn() };
+const TOPOLOGY_PROPS: AdminViewsSharedProps & { page: AdminPage } = {
+  page: 'topology/tiers',
+  snapshot: FULL_CLUSTER_SNAPSHOT,
+  telemetry: null,
+  telemetrySync: LIVE_SYNC,
+  csrfToken: 'csrf',
+  onOpenDetail: vi.fn(),
+  onTriggerAdminOp: vi.fn(),
+  onRefresh: vi.fn(),
+  onNavigate: vi.fn(),
+};
+
 function renderTopology() {
-  const props: AdminViewsSharedProps & { page: AdminPage } = {
-    page: 'topology/tiers',
-    snapshot: FULL_CLUSTER_SNAPSHOT,
-    telemetry: null,
-    telemetrySync: LIVE_SYNC,
-    csrfToken: 'csrf',
-    onOpenDetail: vi.fn(),
-    onTriggerAdminOp: vi.fn(),
-    onRefresh: vi.fn(),
-    onNavigate: vi.fn(),
-  };
+  const props = TOPOLOGY_PROPS;
   const view = render(<TopologyView {...props} />);
   return {
     ...view,
@@ -245,72 +250,156 @@ describe('Topology secondary resources', () => {
   });
 });
 
+const section = (agents: AgentCardView[], canOperate = true, clusterId = 'A') => (
+  <ErasureAndTiersSection
+    clusterId={clusterId}
+    agents={agents}
+    canOperate={canOperate}
+    resolvedErasure={{ ...wire.zero_node_erasure, policy: 'auto' }}
+    preflight={{ ...PREFLIGHT, checks: [] }}
+    onTriggerAdminOp={vi.fn()}
+  />
+);
+const nodes = (...ids: string[]) => ids.map((node_id) => ({ ...FULL_CLUSTER_SNAPSHOT.agents[0], node_id }));
+const field = () => screen.getByRole('combobox', { name: 'Node for both actions', hidden: true });
+const button = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name, hidden: true });
+const ACTIONS = ['Scrub and repair', 'Free unused space'];
+const enabled = () => ACTIONS.filter((name) => !button(name).disabled);
+
+/** Opens the list and takes a node with the keyboard alone. */
+function choose(id: string) {
+  fireEvent.keyDown(field(), { key: 'Enter' });
+  fireEvent.keyDown(screen.getByRole('option', { name: `${id} Active` }), { key: 'Enter' });
+}
+
+describe('Target node of the repair actions', () => {
+  it.each([
+    [[], 'Choose a node', 'No node has joined yet'],
+    [['a'], 'a Active', 'Both run on a.'],
+    [[' '], 'Choose a node', /missing or used more than once: 1/],
+    [['a', 'b'], 'Choose a node', 'Both run only on the node that you choose.'],
+    [['a', 'a'], 'Choose a node', /missing or used more than once: 2/],
+  ])('starts with the nodes %j', (ids, value, note) => {
+    render(section(nodes(...ids)));
+    expect(screen.getByText(note)).toBeInTheDocument();
+    expect(field()).toHaveTextContent(value);
+    expect(enabled()).toEqual(value === 'a Active' ? ACTIONS : []);
+  });
+
+  it.each([
+    ['is gone', nodes('a', 'c'), 'A', /b is not in the latest report/],
+    ['shares its ID', nodes('a', 'b', 'b'), 'A', /More than one node now reports the ID b/],
+    ['is on another cluster', nodes('b'), 'B', /now shows a different cluster/],
+  ])('keeps the choice by ID and drops it for good when the node %s', (_, next, cluster, reason) => {
+    const view = render(section(nodes('a', 'b')));
+    choose('b');
+    view.rerender(section(nodes('c', 'b', 'a'), false));
+    expect(field()).toHaveTextContent('b Active');
+    expect(enabled()).toEqual([]);
+    view.rerender(section(next, true, cluster));
+    expect(screen.getByText(reason)).toBeInTheDocument();
+    view.rerender(section(nodes('a', 'b'), true, cluster));
+    expect(field()).toHaveTextContent('Choose a node');
+    expect(enabled()).toEqual([]);
+    choose('b');
+    expect(enabled()).toEqual(ACTIONS);
+  });
+});
+
+/** Placement with the real overlays, on a cluster with the given nodes or without a report. */
+function Console({ cluster, ids = ['a', 'b'] }: { cluster?: string; ids?: string[] }) {
+  const snapshot = cluster ? { ...FULL_CLUSTER_SNAPSHOT, cluster_id: cluster, agents: nodes(...ids) } : null;
+  const overlays = useAdminOverlays({ ...SETUP, clusterId: cluster });
+  const trigger = (op: ConsoleAdminOp) => void overlays.triggerAdminOp(op);
+  const rest = { session: ADMIN_SESSION, autopilotStatus: null, onOpExecuted: vi.fn(), onRefreshAdminState: vi.fn() };
+  return (
+    <>
+      <button onClick={() => trigger({ action: 'node_drain', target_node_id: 'b' })}>Drain</button>
+      {snapshot && <TopologyView {...TOPOLOGY_PROPS} snapshot={snapshot} onTriggerAdminOp={trigger} />}
+      <DiagnosticsModals {...rest} overlays={overlays} clusterSnapshot={snapshot} onNavigate={vi.fn()} />
+    </>
+  );
+}
+
+describe('Confirmation of a guarded action', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** Cluster A with node b chosen. `sent` has every write that reaches the server. */
+  async function openConsole() {
+    const server = { sent: [] as unknown[], hold: Promise.resolve() };
+    vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+      if (path.endsWith('/erasure')) return new Response(JSON.stringify(ERASURE));
+      if (path.endsWith('/preflight')) return new Response(JSON.stringify(PREFLIGHT));
+      const body = JSON.parse(String(init.body));
+      server.sent.push(body);
+      await server.hold;
+      const target = body.op.target_node_id;
+      const signed = { confirmation_token: 't', confirmation_digest: 'd', expires_at: 0, ttl_seconds: 60 };
+      return new Response(JSON.stringify({ ...body.op, target, expected_confirmation: target, ...signed }));
+    });
+    const view = render(<Console cluster="A" />);
+    const show = (cluster?: string, ids?: string[]) =>
+      act(async () => view.rerender(<Console cluster={cluster} ids={ids} />));
+    await show('A');
+    choose('b');
+    return { server, show, start: (name: string) => act(async () => button(name).click()) };
+  }
+
+  it.each([
+    ['Scrub and repair', { action: 'repl_reconcile', target_node_id: 'b' }],
+    ['Free unused space', { action: 'gc_trigger', target_node_id: 'b', dry_run: false }],
+  ])('%s runs on the chosen node only, whatever a refresh brings', async (name, op) => {
+    const { server, show, start } = await openConsole();
+    await start(name);
+    button('Cancel').click();
+    await start(name);
+    expect(server.sent).toEqual([{ op }, { op }]);
+    await show('A', ['c', 'a']);
+    fireEvent.change(screen.getByPlaceholderText('b'), { target: { value: 'b' } });
+    await start('Execute');
+    expect(server.sent.slice(2)).toEqual([{ op, confirmation_token: 't', confirm_target: 'b' }]);
+    expect(enabled()).toEqual([]);
+  });
+
+  it.each([...ACTIONS, 'Drain'])('%s: only another cluster ends the confirmation', async (name) => {
+    const { server, show, start } = await openConsole();
+    await start(name);
+    await show();
+    await show('A');
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    await show();
+    await show('B');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(enabled()).toEqual([]);
+
+    let release = () => {};
+    server.hold = new Promise((resolve) => (release = resolve));
+    choose('b');
+    await start(name);
+    await show('A');
+    await show('B');
+    await act(async () => release());
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(enabled()).toEqual([]);
+    expect(server.sent).toHaveLength(2);
+  });
+});
+
 describe('ErasureAndTiersSection tier capacity distribution', () => {
-  afterEach(() => {
-    cleanup();
-  });
-
-  const baseAgent = FULL_CLUSTER_SNAPSHOT.agents[0];
-  const baseReplication = baseAgent.replication ?? {
-    role: 'primary',
-    term: 1,
-    fenced: false,
-    committed_order: 0,
-    applied_order: 0,
-    local_shards: 0,
-    stripe_manifests: 0,
-    local_shard_bytes: 0,
-    last_reconcile: null,
-  };
-
-  it('renders 0% hot and 0% cold segments when total committed bytes is zero', () => {
-    const emptyAgent = {
-      ...baseAgent,
-      disk: { ...baseAgent.disk, committed_bytes: 0 },
-      replication: { ...baseReplication, local_shard_bytes: 0 },
-    };
-
-    const { container } = render(
-      <ErasureAndTiersSection
-        agents={[emptyAgent]}
-        canOperate
-        resolvedErasure={{ ...wire.zero_node_erasure, policy: 'auto' }}
-        preflight={{ ...PREFLIGHT, checks: [] }}
-        onTriggerAdminOp={vi.fn()}
-      />,
-    );
-
+  it.each([
+    ['no share of 0 bytes', 0, 0, ['0', '0', '0'], ['0 B (0.0%)', '0 B (0.0%)']],
+    ['each share of 1000 bytes', 1000, 250, ['80', '80', '240'], ['250 B (25.0%)', '750 B (75.0%)']],
+  ])('renders %s', (_, committed_bytes, local_shard_bytes, [hot, coldStart, cold], texts) => {
+    const [agent] = nodes('a');
+    const disk = { ...agent.disk, committed_bytes };
+    const replication = { ...agent.replication!, local_shard_bytes };
+    const { container } = render(section([{ ...agent, disk, replication }]));
     const hotBar = container.querySelector('svg rect.fill-ink');
     const coldBar = container.querySelector('svg rect.fill-read');
-    expect(hotBar).toHaveAttribute('width', '0');
-    expect(coldBar).toHaveAttribute('width', '0');
+    expect(hotBar).toHaveAttribute('width', hot);
+    expect(coldBar).toHaveAttribute('x', coldStart);
+    expect(coldBar).toHaveAttribute('width', cold);
+    expect(screen.getAllByText(/ B \(/).map((value) => value.textContent)).toEqual(texts);
     expect(screen.queryByText(/100/)).not.toBeInTheDocument();
-    expect(screen.getAllByText('0 B (0.0%)')).toHaveLength(2);
-  });
-
-  it('renders accurate hot and cold percentages and bar widths for positive committed bytes', () => {
-    const populatedAgent = {
-      ...baseAgent,
-      disk: { ...baseAgent.disk, committed_bytes: 1000 },
-      replication: { ...baseReplication, local_shard_bytes: 250 },
-    };
-
-    const { container } = render(
-      <ErasureAndTiersSection
-        agents={[populatedAgent]}
-        canOperate
-        resolvedErasure={{ ...wire.zero_node_erasure, policy: 'auto' }}
-        preflight={{ ...PREFLIGHT, checks: [] }}
-        onTriggerAdminOp={vi.fn()}
-      />,
-    );
-
-    const hotBar = container.querySelector('svg rect.fill-ink');
-    const coldBar = container.querySelector('svg rect.fill-read');
-    expect(hotBar).toHaveAttribute('width', '80');
-    expect(coldBar).toHaveAttribute('x', '80');
-    expect(coldBar).toHaveAttribute('width', '240');
-    expect(screen.getByText('250 B (25.0%)')).toBeInTheDocument();
-    expect(screen.getByText('750 B (75.0%)')).toBeInTheDocument();
   });
 });

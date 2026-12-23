@@ -1,12 +1,16 @@
+import * as React from 'react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
+import { FormField } from '@/components/shared/FormField';
 import { SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { byteText, number, percent } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { AgentCardView, ConsoleAdminOp, ErasureStatus, PreflightReport } from '@/lib/types';
 
 export interface ErasureAndTiersSectionProps {
+  clusterId: string;
   agents: AgentCardView[];
   resolvedErasure: ErasureStatus | undefined;
   /** Without a report: it failed, rather than being on its way. */
@@ -88,9 +92,64 @@ function ProtectionCard({
   );
 }
 
+interface NodeChoice {
+  clusterId: string;
+  id: string;
+  /** The last choice, and why it no longer counts. */
+  dropped?: { id: string; reason: 'gone' | 'shared' | 'cluster' };
+}
+
+/**
+ * The node that an operator chose for the repair actions. It is held by ID, so a new order does
+ * not move it. When the ID stops naming exactly one node of the same cluster, the choice is
+ * dropped and stays dropped: nothing but a new choice sets a target again.
+ */
+function useTargetNode(clusterId: string, agents: AgentCardView[]) {
+  const reports = (id: string) => agents.filter((agent) => agent.node_id === id).length;
+  const nodes = agents
+    .filter(({ node_id: id }) => id.trim() && reports(id) === 1)
+    .sort((a, b) => a.node_id.localeCompare(b.node_id, undefined, { numeric: true }));
+  const [choice, setChoice] = React.useState<NodeChoice>({
+    clusterId,
+    id: agents.length === 1 && nodes.length === 1 ? nodes[0].node_id : '',
+  });
+  const { id } = choice;
+  const target = nodes.find((node) => node.node_id === id);
+  const moved = choice.clusterId !== clusterId;
+  if (id && (moved || !target)) {
+    const reason = moved ? 'cluster' : reports(id) > 1 ? 'shared' : 'gone';
+    setChoice({ clusterId, id: '', dropped: { id, reason } });
+  }
+  return {
+    nodes,
+    target,
+    dropped: choice.dropped,
+    choose: (next: string) => setChoice({ clusterId, id: next }),
+  };
+}
+
+/** A long ID wraps in the list. The closed field has one line and cuts it; the note has it in full. */
+function NodeName({ node }: { node: AgentCardView }) {
+  return (
+    <span className="flex min-w-0 items-center gap-3">
+      <span className="min-w-0 overflow-hidden font-code text-ellipsis wrap-anywhere">
+        {node.node_id}
+      </span>{' '}
+      <StatusLabel state={node.node_state} />
+    </span>
+  );
+}
+
 /** Copies that need repair, and where the bytes lie. */
-function RepairCard({ agents, canOperate, onTriggerAdminOp }: ErasureAndTiersSectionProps) {
-  const target = agents[0]?.node_id;
+function RepairCard({
+  clusterId,
+  agents,
+  canOperate,
+  onTriggerAdminOp,
+}: ErasureAndTiersSectionProps) {
+  const { nodes, target, dropped, choose } = useTargetNode(clusterId, agents);
+  const unlisted = agents.length - nodes.length;
+  const noteId = React.useId();
   const sum = (pick: (agent: AgentCardView) => number | undefined) =>
     agents.reduce((total, agent) => total + (pick(agent) ?? 0), 0);
 
@@ -128,28 +187,66 @@ function RepairCard({ agents, canOperate, onTriggerAdminOp }: ErasureAndTiersSec
         ) : (
           <p className="text-ink3">{t('opsView.placement.never_scrubbed')}</p>
         )}
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            disabled={!canOperate || !target}
-            onClick={() =>
-              target && onTriggerAdminOp({ action: 'repl_reconcile', target_node_id: target })
-            }
-          >
-            {t('opsView.placement.scrub')}
-          </Button>
-          <Button
-            disabled={!canOperate || !target}
-            onClick={() =>
-              target &&
-              onTriggerAdminOp({ action: 'gc_trigger', target_node_id: target, dry_run: false })
-            }
-          >
-            {t('opsView.placement.gc')}
-          </Button>
-          <p className="basis-full text-xs text-ink3">
-            {target && t('opsView.placement.runs_on', { node: target })}{' '}
-            {!canOperate && t('opsView.placement.blocked')}
-          </p>
+        <div className="space-y-3 border-t border-line pt-4">
+          <FormField label={t('opsView.placement.node')}>
+            {(control) => (
+              <Select
+                value={target?.node_id ?? ''}
+                onValueChange={choose}
+                disabled={nodes.length === 0}
+              >
+                <SelectTrigger {...control} aria-describedby={noteId}>
+                  <SelectValue placeholder={t('opsView.placement.choose_node')}>
+                    {target && <NodeName node={target} />}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent className="max-w-(--radix-select-content-available-width)">
+                  {nodes.map((node) => (
+                    <SelectItem key={node.node_id} value={node.node_id}>
+                      <NodeName node={node} />
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+          </FormField>
+          <div id={noteId} role="status" className="space-y-1 wrap-anywhere text-ink2">
+            {target ? (
+              <p>{t('opsView.placement.runs_on', { node: target.node_id })}</p>
+            ) : dropped ? (
+              <p className="rounded-lg border border-warn bg-warn-soft px-3 py-2 text-warn">
+                {t(`opsView.placement.dropped_${dropped.reason}`, { node: dropped.id })}
+              </p>
+            ) : (
+              <p>{t(agents.length > 0 ? 'opsView.placement.runs_on_choice' : 'opsView.health.no_nodes')}</p>
+            )}
+            {unlisted > 0 && <p>{t('opsView.placement.unlisted', { n: unlisted })}</p>}
+            {!canOperate && <p>{t('opsView.placement.blocked')}</p>}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              disabled={!canOperate || !target}
+              onClick={() =>
+                target &&
+                onTriggerAdminOp({ action: 'repl_reconcile', target_node_id: target.node_id })
+              }
+            >
+              {t('opsView.placement.scrub')}
+            </Button>
+            <Button
+              disabled={!canOperate || !target}
+              onClick={() =>
+                target &&
+                onTriggerAdminOp({
+                  action: 'gc_trigger',
+                  target_node_id: target.node_id,
+                  dry_run: false,
+                })
+              }
+            >
+              {t('opsView.placement.gc')}
+            </Button>
+          </div>
         </div>
 
         <div className="space-y-2 border-t border-line pt-4">

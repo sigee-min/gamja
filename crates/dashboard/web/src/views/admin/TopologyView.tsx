@@ -120,6 +120,7 @@ function PlacementPage({ snapshot, onTriggerAdminOp }: AdminViewsSharedProps) {
         onTriggerAdminOp={onTriggerAdminOp}
       />
       <ErasureAndTiersSection
+        clusterId={snapshot.cluster_id}
         agents={snapshot.agents}
         resolvedErasure={erasure.data}
         erasureFailed={Boolean(erasure.error)}
