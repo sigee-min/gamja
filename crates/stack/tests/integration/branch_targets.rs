@@ -1507,7 +1507,7 @@ trust = { kubernetesServiceAccount = { namespace = "shop", name = "worker" } }
         name: n.into(),
         stack_id: sid.into(),
     };
-    client.journal_entry(&tb, e).await;
+    client.journal_entry(&tb, e.clone()).await;
     let sbb = fake_stack_ref_with_id(n, sid, m);
     let rb = BranchTarget::resolve(s, &main_rec, &sbb).unwrap();
     let gb = lower(s, &rb).unwrap();
@@ -1544,6 +1544,61 @@ trust = { kubernetesServiceAccount = { namespace = "shop", name = "worker" } }
         assert!(matches!(r, Err(EngineError::PlanStale { .. })));
     }
     assert_eq!(client.live_ids(ResourceKind::IamPolicy).len(), pol0);
+    // Statements that grant no member are not rebound; both compile checks and the digest still decide.
+    let preview = BranchTarget::resolve_with_options(s, &main_rec, &bb, REGION, ACCOUNT, None, o);
+    let pg = lower(s, &preview).unwrap();
+    let send = json!({ "Effect": "Allow", "Action": "sqs:SendMessage", "Resource": "*" });
+    let mut held = send.clone();
+    held["Condition"] =
+        json!({ "StringEquals": { "aws:userid": vec!["<pending-branch-id>"; 64] } });
+    let (v12, v08) = ("2012-10-17", "2008-10-17");
+    // (version, statements, adds a member grant, stale digest, pending create, accepted)
+    for (version, stmts, grant, stale, pending, ok) in [
+        (v12, vec![send.clone()], false, false, false, true),
+        (v12, vec![send.clone()], true, false, false, true),
+        (v08, vec![send.clone()], false, false, false, false),
+        (v12, vec![held.clone()], false, false, false, true),
+        // Fits the size limit as written, not once the preview ID replaces each placeholder.
+        (v12, vec![held; 32], false, false, false, false),
+        (v12, vec![send.clone()], false, true, false, false),
+        // The pending-create retry compares without substitutions, so it takes the digest as stored.
+        (v12, vec![send], false, true, true, true),
+    ] {
+        let graph = |g: &ResourceGraph| {
+            let mut stmts = stmts.clone();
+            stmts.extend(grant.then(|| g.nodes()[&ba].desired["Statement"][0].clone()));
+            let mut node = g.nodes()[&ba].clone();
+            node.desired = json!({ "Version": version, "Statement": stmts });
+            node.desired_digest = if stale {
+                "0".into()
+            } else {
+                cjd(&node.desired).unwrap()
+            };
+            node.deps.clear();
+            ResourceGraph::with_spec_digest(vec![node], gb.spec_digest().clone()).unwrap()
+        };
+        let cl = InMemoryDeployClient::new();
+        if pending {
+            let entry = json!({ "entry": "stackBranchPendingCreate", "name": n, "members": m,
+                "creation_token": "t", "as_of": AsOfPoint::Latest });
+            cl.journal_entry(&tb, serde_json::from_value(entry).unwrap())
+                .await;
+        }
+        let before = cl.recorded_binding(&tb).await;
+        let (s2, d2, po) = (&cl.state, &cl.drivers, PlanOptions::default());
+        let prior = graph(&pg);
+        let pre = engine::plan::plan_with_branch(&tb, &prior, s2, d2, &po, Some(&bc.plan)).await;
+        let opts = ApplyOptions::with_expected_plan(&pre.unwrap());
+        cl.journal_entry(&tb, e.clone()).await;
+        let proof = OwnedBranchTransition::new(before, n.into(), sid.into()).unwrap();
+        let ctx = BranchApplyContext {
+            plan: bc.plan.clone(),
+            transition: proof.with_receipt(&sbb, REGION, rb.branch_members().to_vec()),
+        };
+        let got = apply_with_branch(&tb, &graph(&gb), s2, d2, &opts, Some(&ctx)).await;
+        assert_eq!(got.is_ok(), ok, "{got:?}");
+        assert!(matches!(got, Ok(_) | Err(EngineError::PlanStale { .. })));
+    }
     // Receipt binding and plan-member equivalence: duplicates, wrong service/prefix, missing IDs, shuffled, >64.
     let bm = rb.branch_members().to_vec();
     let (mut db, mut dk, mut wp) = (sbb.clone(), sbb.clone(), sbb.clone());

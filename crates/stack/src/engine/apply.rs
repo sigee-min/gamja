@@ -205,14 +205,14 @@ impl OwnedBranchTransition {
                     &receipt.members,
                 )?;
                 let digest = canonical_json_digest(&prior_desired).ok()?;
-                let unchanged = prior_desired == node.desired
+                let unchanged = *prior_desired == node.desired
                     && digest == node.desired_digest
                     && evaluated
                         .prepared
                         .get(addr)
-                        .is_none_or(|p| p.desired == prior_desired && p.desired_digest == digest);
+                        .is_none_or(|p| p.desired == *prior_desired && p.desired_digest == digest);
                 if !unchanged {
-                    prior_policies.insert(addr.clone(), (prior_desired, digest));
+                    prior_policies.insert(addr.clone(), (prior_desired.into_owned(), digest));
                 }
             }
         }
