@@ -333,28 +333,28 @@ impl SqsPort for SqsEngine {
 
     fn add_permission<'a>(&'a self, req: &'a AddPermissionReq) -> SqsFuture<'a, ()> {
         self.storage_operation(req.clone(), |engine, req| {
-            engine.mutate_queue(&req.queue_url, |_| engine.catalog.add_permission(&req))
+            engine.mutate_queue(&req.queue_url, |pk| engine.catalog.add_permission(pk, &req))
         })
     }
 
     fn remove_permission<'a>(&'a self, req: &'a RemovePermissionReq) -> SqsFuture<'a, ()> {
         self.storage_operation(req.clone(), |engine, req| {
-            engine.mutate_queue(&req.queue_url, |_| engine.catalog.remove_permission(&req))
+            engine.mutate_queue(&req.queue_url, |pk| {
+                engine.catalog.remove_permission(pk, &req)
+            })
         })
     }
 
     fn tag_queue<'a>(&'a self, req: &'a TagQueueReq) -> SqsFuture<'a, ()> {
         self.storage_operation(req.clone(), |engine, req| {
-            engine.mutate_queue(&req.queue_url, |_| {
-                engine.catalog.tag_queue(&req.queue_url, &req.tags)
-            })
+            engine.mutate_queue(&req.queue_url, |pk| engine.catalog.tag_queue(pk, &req.tags))
         })
     }
 
     fn untag_queue<'a>(&'a self, req: &'a UntagQueueReq) -> SqsFuture<'a, ()> {
         self.storage_operation(req.clone(), |engine, req| {
-            engine.mutate_queue(&req.queue_url, |_| {
-                engine.catalog.untag_queue(&req.queue_url, &req.tag_keys)
+            engine.mutate_queue(&req.queue_url, |pk| {
+                engine.catalog.untag_queue(pk, &req.tag_keys)
             })
         })
     }
