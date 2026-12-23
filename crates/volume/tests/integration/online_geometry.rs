@@ -1,37 +1,34 @@
 use crate::support::create_store;
 use std::os::unix::fs::FileExt;
 use volume::{
-    Error, Limits, PAGE_BYTES, SEGMENT_BYTES, Store,
+    Error, Limits, PAGE_BYTES, Store,
     device::{FaultAction, FaultInjection, Group},
 };
 
 #[test]
-fn online_expansion_spreads_segments_preserves_views_rejects_bad_media_and_fences_on_fault()
+fn online_expansion_uses_the_new_member_preserves_views_rejects_bad_media_and_fences_on_fault()
 -> volume::Result<()> {
     {
         let dir = tempfile::tempdir()?;
         let (first, second) = (dir.path().join("first"), dir.path().join("second"));
-        let mut group = Group::create_image(&first, 1024 << 20)?;
-        let original = group.append_bytes(b"before growth")?;
-        let block = vec![0u8; 1024 * 1024];
-        let mut remaining = SEGMENT_BYTES as usize - PAGE_BYTES - b"before growth".len();
-        while remaining > 0 {
-            let size = remaining.min(block.len());
-            assert_eq!(group.append_bytes(&block[..size])?.device, 0);
-            remaining -= size;
+        let mut group = Group::create_image(&first, 16 << 20)?;
+        let original = group.append_page(&[1; PAGE_BYTES])?;
+        let room = group.stats().devices[0].capacity - volume::format::DATA_START;
+        for _ in 2..room / PAGE_BYTES as u64 {
+            assert_eq!(group.append_page(&[0; PAGE_BYTES])?.device, 0);
         }
         group.commit(None)?;
         assert_eq!(group.join_image(&second, 64 << 20)?, 1);
-        let added = group.append_bytes(b"after growth")?;
+        let added = group.append_page(&[2; PAGE_BYTES])?;
         assert_eq!((original.device, added.device), (0, 1));
         group.commit(None)?;
         drop(group);
         let reopened = Store::new(Group::open(&[first, second])?, Limits::default())?;
         let snapshot = reopened.snapshot()?;
-        let (mut old, mut new) = ([0; 13], [0; 12]);
+        let (mut old, mut new) = ([0; PAGE_BYTES], [0; PAGE_BYTES]);
         snapshot.read_bytes(original, &mut old)?;
         snapshot.read_bytes(added, &mut new)?;
-        assert_eq!((&old, &new), (b"before growth", b"after growth"));
+        assert_eq!((old, new), ([1; PAGE_BYTES], [2; PAGE_BYTES]));
     }
     {
         let dir = tempfile::tempdir()?;

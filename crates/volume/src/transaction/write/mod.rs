@@ -1,4 +1,4 @@
-use super::{Inner, LOCK_LEVEL_GROUP, Permit, Value};
+use super::{Inner, LOCK_LEVEL_GROUP, PageReserve, Permit, Value};
 use crate::{
     Address, Error, Result,
     budget::{Lease, WriteCost},
@@ -68,6 +68,11 @@ pub struct Transaction<'a> {
     logical_bytes: usize,
     reserved: WriteCost,
     appended_bytes: usize,
+    /// Pages the applied tree no longer reaches, queued once it is durable.
+    retired: Vec<Address>,
+    /// Writes data accepted before this transaction, so every floor is usable.
+    mandatory: bool,
+    reserve: Option<&'a mut PageReserve>,
     dirty: bool,
     failed: bool,
     closed: bool,
@@ -197,25 +202,6 @@ impl Transaction<'_> {
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
         self.run(key.len(), |transaction| {
             transaction.overlay.set(transaction.inner, key, None)
-        })
-    }
-
-    pub fn append_bytes(&mut self, bytes: &[u8]) -> Result<Address> {
-        self.run(bytes.len(), |transaction| {
-            if bytes.len() > transaction.inner.budget.limits().max_transfer_bytes {
-                return Err(Error::InvalidArgument(
-                    "raw append transfer exceeds configured bound".into(),
-                ));
-            }
-            commit::count_append(
-                &mut transaction.appended_bytes,
-                bytes.len(),
-                transaction.inner.budget.limits().max_write_bytes,
-                commit::appended_budget_exhausted,
-            )?;
-            let address = transaction.group.append_bytes(bytes)?;
-            transaction.dirty = true;
-            Ok(address)
         })
     }
 

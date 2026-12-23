@@ -1,6 +1,6 @@
 use super::super::node::{Child, Entry, Key, Value};
 use super::{Forest, Mutation, pack, unchanged};
-use crate::{Result, page::PageWrite};
+use crate::{Address, Result, page::PageWrite};
 use std::cmp::Ordering;
 
 pub(super) fn apply<W: PageWrite + ?Sized>(
@@ -8,6 +8,7 @@ pub(super) fn apply<W: PageWrite + ?Sized>(
     original: Option<Child>,
     entries: Vec<Entry>,
     mutations: &[Mutation<'_>],
+    retired: &mut Vec<Address>,
 ) -> Result<Forest> {
     let append_tail = match entries.last() {
         Some(entry) => entry.key.compare(writer, mutations[0].key)? == Ordering::Less,
@@ -39,10 +40,21 @@ pub(super) fn apply<W: PageWrite + ?Sized>(
             let Some(mut entry) = old.next() else {
                 break;
             };
+            let mut retire = |page| {
+                retired.push(page);
+                Ok(())
+            };
             match mutation.value {
-                None => changed = true,
+                // Separators are rebuilt from the surviving minima, so a deleted
+                // entry's key chain goes with it.
+                None => {
+                    entry.key.visit(writer, &mut retire)?;
+                    entry.value.visit(writer, &mut retire)?;
+                    changed = true;
+                }
                 Some(bytes) => {
                     if !entry.value.equals(writer, bytes)? {
+                        entry.value.visit(writer, &mut retire)?;
                         entry.value = Value::create(writer, bytes)?;
                         changed = true;
                     }

@@ -30,12 +30,48 @@ impl Tree {
             .and_then(|bytes| bytes.checked_add(WORKING_BYTES))
             .ok_or_else(|| Error::ResourceExhausted("tree batch scratch bound overflow".into()))
     }
+    /// Page-body bytes that hold `rows` rows of adjacent keys, their out-of-line
+    /// pages and the leaves that carry them after a split.
+    pub(crate) fn row_cost(key_len: usize, value_len: usize, rows: usize) -> u64 {
+        let out_of_line = |len: usize| {
+            if len <= crate::tree::WISK_KEY_INLINE_MAX_BYTES {
+                0
+            } else if len == crate::PAGE_BYTES {
+                1
+            } else {
+                len.div_ceil(super::overflow::DATA)
+            }
+        };
+        // Entry tags, lengths and an address for each out-of-line part.
+        let entry = 72
+            + key_len.min(crate::tree::WISK_KEY_INLINE_MAX_BYTES)
+            + value_len.min(crate::tree::WISK_KEY_INLINE_MAX_BYTES);
+        let own = (out_of_line(key_len) + out_of_line(value_len)) * super::codec::BODY_BYTES;
+        (rows as u64).saturating_mul((own + 2 * entry) as u64)
+    }
+
+    /// Pages that a [`Self::row_cost`] total occupies.
+    pub(crate) fn pages_for(cost: u64) -> u64 {
+        cost.div_ceil(super::codec::BODY_BYTES as u64)
+    }
+
     /// Apply a sorted unique bounded batch; each touched leaf/ancestor is reconstructed once.
     /// Callers must bound/lease the input and reserve batch_working_bytes before invoking this method.
     pub fn apply_batch<W: PageWrite + ?Sized>(
         &self,
         writer: &mut W,
         mutations: &[Mutation<'_>],
+    ) -> Result<Self> {
+        self.apply_batch_retiring(writer, mutations, &mut Vec::new())
+    }
+
+    /// [`Self::apply_batch`] that also appends to `retired` every page of this tree
+    /// that the returned tree no longer reaches.
+    pub(crate) fn apply_batch_retiring<W: PageWrite + ?Sized>(
+        &self,
+        writer: &mut W,
+        mutations: &[Mutation<'_>],
+        retired: &mut Vec<Address>,
     ) -> Result<Self> {
         Self::batch_working_bytes(mutations.len())?;
         for mutation in mutations {
@@ -64,10 +100,13 @@ impl Tree {
                 Bounds::default(),
                 None,
                 mutations,
-                &mut Vec::with_capacity(MAX_DEPTH),
+                &mut Trail {
+                    ancestors: Vec::with_capacity(MAX_DEPTH),
+                    retired,
+                },
             )?
         } else {
-            leaf::apply(writer, None, Vec::new(), mutations)?
+            leaf::apply(writer, None, Vec::new(), mutations, retired)?
         };
         if !forest.changed {
             return Ok(*self);
@@ -93,43 +132,55 @@ impl Tree {
     }
 }
 
+/// The nodes above the one being applied, and the replaced pages found so far.
+struct Trail<'a> {
+    ancestors: Vec<Address>,
+    retired: &'a mut Vec<Address>,
+}
+
 fn apply<W: PageWrite + ?Sized>(
     writer: &mut W,
     address: Address,
     bounds: Bounds,
     expected: Option<u8>,
     mutations: &[Mutation<'_>],
-    ancestors: &mut Vec<Address>,
+    trail: &mut Trail<'_>,
 ) -> Result<Forest> {
     let (frame, node) = path::load(
         writer,
         address,
         bounds,
         expected,
-        ancestors.iter().copied(),
-        ancestors.len(),
+        trail.ancestors.iter().copied(),
+        trail.ancestors.len(),
     )?;
     let original = Child {
         min: node.min().clone(),
         address,
         level: node.level(),
     };
-    match node {
-        Node::Leaf(entries) => leaf::apply(writer, Some(original), entries, mutations),
+    let forest = match node {
+        Node::Leaf(entries) => {
+            leaf::apply(writer, Some(original), entries, mutations, trail.retired)
+        }
         Node::Branch { children, .. } => {
             let bounds = frame.bounds;
             let level = frame.level;
             // Owned node descriptors have already been checked; don't retain duplicate raw bytes
             // while descending. This pays for the bounded deferred branch tail buffer.
             drop(frame.page);
-            ancestors.push(address);
-            let result = branch::apply(
-                writer, &bounds, level, original, children, mutations, ancestors,
-            );
-            ancestors.pop();
+            trail.ancestors.push(address);
+            let result =
+                branch::apply(writer, &bounds, level, original, children, mutations, trail);
+            trail.ancestors.pop();
             result
         }
+    }?;
+    // A rewritten node is replaced; an unchanged one is shared with the new tree.
+    if forest.changed {
+        trail.retired.push(address);
     }
+    Ok(forest)
 }
 pub(super) fn unchanged(original: Option<Child>) -> Forest {
     Forest {

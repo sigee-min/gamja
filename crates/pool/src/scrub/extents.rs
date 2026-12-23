@@ -43,13 +43,16 @@ impl BitRotScrubber {
     pub(super) fn scrub_snapshot(
         &self,
         snap: &Snapshot,
-        continuation: &mut Option<PageCursor>,
+        continuation: &mut Option<(u64, PageCursor)>,
         read_bytes: impl FnMut(Address, &mut [u8]) -> Result<()>,
     ) -> Result<ScrubReport> {
         let mut report = ScrubReport::default();
         let mut cursor = continuation
             .take()
-            .filter(|pages| pages.root() == snap.root())
+            .filter(|(generation, pages)| {
+                *generation == snap.generation() && pages.root() == snap.root()
+            })
+            .map(|(_, pages)| pages)
             .unwrap_or_else(|| Tree::new(snap.root()).page_cursor());
         if snap.is_pin_revoked() {
             log_incomplete(None, &"snapshot pin revoked");
@@ -120,7 +123,7 @@ impl BitRotScrubber {
                 });
                 self.record_finding(&mut report, finding)?;
             }
-            Ok(false) => *continuation = Some(cursor),
+            Ok(false) => *continuation = Some((snap.generation(), cursor)),
         }
         Ok(report)
     }

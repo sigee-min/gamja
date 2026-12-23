@@ -2,8 +2,8 @@ use super::super::{
     node::{Child, Key},
     path::Bounds,
 };
-use super::{Forest, Mutation, apply as apply_child, pack, unchanged};
-use crate::{Address, Result, page::PageWrite};
+use super::{Forest, Mutation, Trail, apply as apply_child, pack, unchanged};
+use crate::{Result, page::PageWrite};
 use std::borrow::Cow;
 
 pub(super) fn apply<W: PageWrite + ?Sized>(
@@ -13,7 +13,7 @@ pub(super) fn apply<W: PageWrite + ?Sized>(
     original: Child,
     children: Vec<Child>,
     mutations: &[Mutation<'_>],
-    ancestors: &mut Vec<Address>,
+    trail: &mut Trail<'_>,
 ) -> Result<Forest> {
     let mut start = 0;
     let mut emitter = None::<pack::Branches>;
@@ -49,7 +49,7 @@ pub(super) fn apply<W: PageWrite + ?Sized>(
             bounds.child(&children, index),
             Some(child.level),
             &mutations[start..end],
-            ancestors,
+            trail,
         )?;
         start = end;
         if result.changed {

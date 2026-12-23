@@ -85,7 +85,6 @@ pub(crate) struct Inner {
     pub(crate) read_sample_seq: model::CachePadded<AtomicU64>,
     pub changed: Condvar,
     pub fenced: AtomicBool,
-    pub(crate) reserve_exhausted: AtomicBool,
     pub id: [u8; 16],
     pub(crate) block_container: Arc<crate::block_container::BlockContainer>,
     pub(super) _metadata_pair_lease: Option<crate::budget::Lease>,

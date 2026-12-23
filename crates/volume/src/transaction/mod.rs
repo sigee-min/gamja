@@ -27,6 +27,7 @@ pub use delta_overlay::{
     DEFAULT_KV_COMMIT_TIMEOUT, DeadlineReceipt, KvCommitFailure, KvGuard, KvOp, OverlayFlushStats,
     staging_entry_bytes,
 };
+pub use delta_overlay::{PageReserve, row_pages};
 pub use export::{Export, Row};
 pub use inner::OverlayWriteGuard;
 pub use maintenance::Maintenance;

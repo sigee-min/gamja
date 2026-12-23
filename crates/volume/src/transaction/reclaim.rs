@@ -1,10 +1,10 @@
 use std::{
     collections::{BTreeMap, btree_map},
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
-use super::{Store, fenced, reserve_working};
+use super::{Inner, Snapshot, Store, fenced, reserve_working};
 use crate::{
     Error, Result,
     device::{Group, OnlineReclaimStats, SegmentRef, SnapshotReader},
@@ -14,6 +14,78 @@ use crate::{
 /// batch. Bounds peak scratch memory in [`Store::reclaim_eligible_segments`] and
 /// [`Group::reclaim_closed_segments_online`] regardless of total pending-free queue depth.
 pub const MAX_RECLAIM_BATCH_SEGMENTS: usize = 1024;
+
+/// Retired pages released together: each release empties the thread-local caches.
+const RELEASE_BATCH_PAGES: u64 = 1024;
+
+impl Inner {
+    fn pages_short(&self, group: &Group) -> Result<bool> {
+        Ok(self
+            .delta_overlay
+            .claims
+            .is_short(group.writable_pages()?, group.page_floors().total()))
+    }
+
+    /// The writer's page step, under the Group lock. It releases in batches, and
+    /// makes the root commit that passes both slots only when pages are short.
+    pub(in crate::transaction) fn reclaim_pages(&self, group: &mut Group) -> Result<()> {
+        let Some(oldest) = group.pages.oldest_pending() else {
+            return Ok(());
+        };
+        let short = self.pages_short(group)?;
+        if !short && group.pages.pending_pages() < RELEASE_BATCH_PAGES {
+            return Ok(());
+        }
+        let min_reader = self.reads.views.min_active_reader_gen();
+        if short
+            && min_reader.is_none_or(|reader| reader > oldest)
+            && group.retired_pages_need_root_commit()
+        {
+            let root = group.root();
+            let commit = group.commit(root);
+            self.finish_online_commit(group, commit, None)?;
+        }
+        self.release_pages(group)
+    }
+
+    /// Order: both root slots past the retirement, that root published, the last
+    /// reader of it gone (revoked pins stay registered until they drain), every
+    /// cached copy evicted, and only then a hole.
+    fn release_pages(&self, group: &mut Group) -> Result<()> {
+        if self.fenced.load(Ordering::Acquire) || self.admission.is_poisoned() {
+            return Ok(());
+        }
+        let Some(published) = self
+            .reads
+            .published
+            .load()
+            .as_ref()
+            .map(|view| view.reader.generation())
+        else {
+            return Ok(());
+        };
+        // Publication precedes this scan; a reader registering now sees it.
+        let min_reader = self.reads.views.min_active_reader_gen();
+        let oldest = group.pages.oldest_pending();
+        let held = oldest
+            .zip(min_reader)
+            .is_some_and(|(oldest, reader)| reader <= oldest);
+        let ready = group.releasable_pages(|retired_at| {
+            published >= retired_at && min_reader.is_none_or(|reader| reader > retired_at)
+        });
+        group.pages.note_release(held, !ready.is_empty());
+        if ready.is_empty() {
+            return Ok(());
+        }
+        match ready.addresses() {
+            Some(pages) => self.cache.evict(pages),
+            None => self.cache.clear(),
+        }
+        group.pages.offer(ready);
+        self.refresh_reserve_exhausted(group);
+        Ok(())
+    }
+}
 
 /// Epoch-deferred closed-segment retirement queue indexed by both physical segment order and
 /// retirement generation histogram so pinned-reader eligibility checks are O(1) instead of
@@ -100,11 +172,70 @@ impl PendingFreeQueue {
 }
 
 impl Store {
+    /// The writer's step while pages are short: release what may be released and
+    /// leave the search for more to its own thread. Call it holding no Store lock.
+    pub(in crate::transaction) fn reclaim_pages_if_short(&self) -> Result<()> {
+        if !self.inner.delta_overlay.claims.marked_short() {
+            return Ok(());
+        }
+        let mut group = self.inner.lock_group()?;
+        if group.is_fenced() {
+            return Ok(());
+        }
+        self.inner.reclaim_pages(&mut group)?;
+        if self.inner.delta_overlay.claims.take_abandoned() {
+            group.pages.wake();
+        }
+        if self.inner.pages_short(&group)? && group.pages.walk_due(group.generation()) {
+            self.inner.delta_overlay.bg_flush.walk(&self.inner);
+        }
+        Ok(())
+    }
+
+    /// One walk for dead pages. It holds a snapshot pin, not the writer, so writes
+    /// continue under it.
+    pub(in crate::transaction) fn walk_pages(&self, cancel: &AtomicBool) -> Result<()> {
+        let (mut walk, pinned) = {
+            let mut group = self.inner.lock_group()?;
+            if group.is_fenced()
+                || !self.inner.pages_short(&group)?
+                || !group.pages.walk_due(group.generation())
+            {
+                return Ok(());
+            }
+            let reader = group.snapshot_reader()?;
+            let pinned = Snapshot::from_reader(self.inner.clone(), reader)?;
+            let Some(walk) = group.begin_walk() else {
+                return Ok(());
+            };
+            (walk, pinned)
+        };
+        let result = walk.run(&pinned.reader, cancel);
+        // A revoked pin no longer protected what the walk read.
+        let revoked = pinned.is_pin_revoked();
+        drop(pinned);
+        let mut group = self.inner.lock_group()?;
+        if group.is_fenced() || revoked || cancel.load(Ordering::Relaxed) {
+            group.pages.end_walk();
+            return Ok(());
+        }
+        group.finish_walk(walk, result);
+        self.inner.reclaim_pages(&mut group)?;
+        // Short although every page was looked at: only removing data helps now.
+        if !group.pages.walk_due(group.generation()) && self.inner.pages_short(&group)? {
+            let claimed = self.inner.delta_overlay.claims.claimed();
+            group.warn_pages_short(group.writable_pages()?, claimed);
+        }
+        Ok(())
+    }
+
     /// Enqueue verified unreachable closed physical segments into the epoch-deferred `pending_free`
     /// queue at `retired_at_gen`. Active write cursors are conservatively excluded.
     ///
     /// Segments remain un-freed until [`Self::reclaim_eligible_segments`] observes
     /// `min_active_reader_gen > retired_at_gen` (or no active un-revoked readers hold `<= retired_at_gen`).
+    /// `retired_at_gen` is the generation that proved them unreachable: a segment whose
+    /// page hole was filled in that generation or later stays allocated.
     pub fn retire_closed_segments(
         &self,
         segments: &[SegmentRef],
@@ -130,10 +261,20 @@ impl Store {
             .map(|view| SnapshotReader::active_cursor_segments(&view.reader))
             .unwrap_or_default();
 
+        let mut group = self.inner.lock_group()?;
         let mut queue = self.inner.lock_pending_free()?;
         let mut newly_queued = 0usize;
         for &seg in segments {
             if seg.generation == 0 || seg.generation > retired_at_gen {
+                continue;
+            }
+            // A hole filled since the proof made the extent reachable again.
+            let extent = (seg.device, seg.segment);
+            if group
+                .pages
+                .filled_at(extent)
+                .is_some_and(|filled| filled >= retired_at_gen)
+            {
                 continue;
             }
             if active_cursors
@@ -142,6 +283,7 @@ impl Store {
             {
                 continue;
             }
+            group.pages.retire_extent(seg);
             if queue.insert(seg, retired_at_gen) {
                 newly_queued += 1;
             }

@@ -1,5 +1,6 @@
 use super::super::read::CommittedPageReader;
 use super::Transaction;
+use crate::transaction::PageReserve;
 use crate::{
     Address, Error, PAGE_BYTES, Result, Store,
     device::Group,
@@ -48,10 +49,6 @@ impl AppendedPageBudgetExceeded {
     }
 }
 
-pub(super) fn appended_budget_exhausted() -> Error {
-    Error::resource_exhausted("raw write payload exceeds appended-byte budget")
-}
-
 pub(super) fn count_append(
     current: &mut usize,
     bytes: usize,
@@ -73,9 +70,18 @@ pub(super) struct Writer<'a> {
     pub limit: usize,
 }
 
+impl Writer<'_> {
+    /// Committed content, safe to read through the cache. A hole this write filled
+    /// lies inside the committed bounds but holds uncommitted bytes.
+    fn committed(&self, address: Address) -> Result<bool> {
+        Ok(!self.group.pages.is_taken(address)
+            && self.committed.reader.committed_page_candidate(address)?)
+    }
+}
+
 impl PageRead for Writer<'_> {
     fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
-        if self.committed.reader.committed_page_candidate(address)? {
+        if self.committed(address)? {
             self.committed.read_page(address)
         } else {
             // New pages can be read during root collapse/key comparison, but remain unACKed.
@@ -84,7 +90,7 @@ impl PageRead for Writer<'_> {
     }
 
     fn read_verified_page(&self, address: Address) -> Result<crate::page::VerifiedPage> {
-        if self.committed.reader.committed_page_candidate(address)? {
+        if self.committed(address)? {
             self.committed.read_verified_page(address)
         } else {
             self.group.read_verified_page(address)
@@ -133,7 +139,7 @@ impl Store {
     }
 }
 
-impl Transaction<'_> {
+impl<'a> Transaction<'a> {
     fn apply_mutations(&mut self, borrowed: Option<&[Mutation<'_>]>, limit: usize) -> Result<()> {
         let count = borrowed.map_or_else(|| self.overlay.len(), <[_]>::len);
         if count == 0 {
@@ -158,10 +164,38 @@ impl Transaction<'_> {
             appended: &mut self.appended_bytes,
             limit,
         };
-        let updated = self.tree.apply_batch(&mut writer, mutations)?;
+        let updated = self
+            .tree
+            .apply_batch_retiring(&mut writer, mutations, &mut self.retired)?;
         self.dirty |= updated.root() != self.tree.root();
         self.tree = updated;
         Ok(())
+    }
+
+    /// Classify this write as data already accepted: a checkpoint or conversion of
+    /// journal records must not be refused for the sake of later growth.
+    pub(crate) fn mandatory(&mut self) {
+        self.mandatory = true;
+    }
+
+    pub(in crate::transaction) fn use_reserve(&mut self, reserve: &'a mut PageReserve) {
+        self.mandatory();
+        self.reserve = Some(reserve);
+    }
+
+    /// Before publication: what the applied tree leaves writable still covers the
+    /// claims and floors. Refusing here rolls every page back.
+    fn admit_applied(&self) -> Result<()> {
+        if self.mandatory || !self.dirty {
+            return Ok(());
+        }
+        // Retired pages return only after later commits, so they do not count yet.
+        let grows = self.appended_bytes / PAGE_BYTES > self.retired.len();
+        self.inner.delta_overlay.claims.admit_commit(
+            self.group.writable_pages()?,
+            self.group.page_floors(),
+            grows,
+        )
     }
     pub fn commit(self) -> Result<u64> {
         self.commit_with_page_budget_error()
@@ -245,6 +279,8 @@ impl Transaction<'_> {
         mut self,
         mutations: &[Mutation<'_>],
     ) -> Result<u64> {
+        // The overlay claimed these pages when it accepted the writes.
+        self.mandatory();
         let bytes = mutations
             .iter()
             .try_fold(self.logical_bytes, |sum, mutation| {
@@ -296,9 +332,14 @@ impl Transaction<'_> {
             ));
         }
         let inner = self.inner;
-        if let Err(error) = inner.metrics.commit.measure(Stage::OverlayApply, || {
-            self.apply_mutations(borrowed, limit)
-        }) {
+        if let Err(error) = inner
+            .metrics
+            .commit
+            .measure(Stage::OverlayApply, || {
+                self.apply_mutations(borrowed, limit)
+            })
+            .and_then(|()| self.admit_applied())
+        {
             // Applying mutations writes uncommitted tree pages; nothing is published
             // until `commit_app_data`, and the rollback below discards them.
             let fence = AppendedPageBudgetExceeded::from_error(&error).is_none()
@@ -317,6 +358,14 @@ impl Transaction<'_> {
         }
         self.closed = true;
         let result = self.group.commit_app_data(self.tree.root());
+        if let Ok(generation) = result {
+            self.group
+                .pages
+                .retire(generation, std::mem::take(&mut self.retired));
+            if let Some(reserve) = self.reserve.take() {
+                reserve.spend();
+            }
+        }
         let own_mutations;
         let mutations = match borrowed {
             Some(mutations) => mutations,

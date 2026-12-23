@@ -52,9 +52,12 @@ fn interrupted_data_member_recovery_and_active_target_protection() -> volume::Re
         let mut group = Group::create_image(&control, 16 << 20)?;
         let cap0 = group.stats().devices[0].capacity;
         let fill = (cap0 - format::DATA_START - PAGE_BYTES as u64) as usize;
-        group.append_bytes(&vec![1; fill])?;
+        for _ in 0..fill / PAGE_BYTES {
+            group.append_page(&[1; PAGE_BYTES])?;
+        }
         group.commit(None)?;
-        assert_eq!(group.join_image(&source, 1 << 20)?, 1);
+        // Room enough that the open does not look for reusable pages on the full control.
+        assert_eq!(group.join_image(&source, 256 << 20)?, 1);
         let store = Store::new(group, Limits::default())?;
         store.transaction(|tx| tx.put(b"key", b"acknowledged on the data member"))?;
         store.drain(Duration::from_secs(1))?;
@@ -66,7 +69,7 @@ fn interrupted_data_member_recovery_and_active_target_protection() -> volume::Re
                         action: FaultAction::FailBefore,
                     }))?;
                     m.group()
-                        .replace_device(1, &target, Some(1 << 20), |_, _| Ok(()))
+                        .replace_device(1, &target, Some(256 << 20), |_, _| Ok(()))
                 })
                 .is_err()
         );
@@ -211,24 +214,25 @@ fn execute(fault: Option<FaultInjection>) -> usize {
 fn control_replacement_fences_source_skips_free_extents_and_rejects_target_revival() {
     let d = tempfile::tempdir().unwrap();
     let (a, b) = (d.path().join("a"), d.path().join("b"));
+    // One closed extent nothing references, ahead of everything written next.
     let store = create_store(&a, 1024 << 20, Limits::default());
-    let (payload, mut last) = (vec![7u8; 512 * 1024], None);
-    for _ in 0..140 {
-        last = Some(
-            store
-                .transaction(|tx| {
-                    let addr = tx.append_bytes(&payload)?;
-                    tx.put(b"last", &addr.encode())?;
-                    Ok(addr)
-                })
-                .unwrap(),
-        );
-    }
-    let last = last.unwrap();
     store.drain(Duration::from_secs(2)).unwrap();
     store
-        .collect_segments(|_, emit| emit(last, payload.len()))
+        .maintenance(|m| {
+            m.group().append_page(&[1; PAGE_BYTES])?;
+            m.group().seal_active_segments()?;
+            let root = m.group().root();
+            m.group().commit(root)
+        })
         .unwrap();
+    drop(store);
+    let store = open_store(&a, Limits::default());
+    let payload = vec![7u8; 64 * 1024];
+    store
+        .transaction(|tx| (0u8..8).try_for_each(|key| tx.put(&[key], &payload)))
+        .unwrap();
+    store.drain(Duration::from_secs(2)).unwrap();
+    store.collect_segments(|_, _| Ok(())).unwrap();
     let tail = store.stats().unwrap().devices[0].committed_tail;
     let (mut planned, mut verified) = (None, 0);
     let copied = store
@@ -254,9 +258,9 @@ fn control_replacement_fences_source_skips_free_extents_and_rejects_target_reviv
     drop(store);
 
     let store = open_store(&b, Limits::default());
-    let mut read = vec![0; payload.len()];
-    store.read_bytes(last, &mut read).unwrap();
-    assert_eq!(read, payload);
+    for key in 0u8..8 {
+        assert_eq!(store.get(&[key]).unwrap().unwrap().as_slice(), payload);
+    }
     store
         .transaction(|tx| tx.put(b"key", b"new acknowledged"))
         .unwrap();

@@ -35,7 +35,7 @@ impl Error {
     const DATASET_RETIRING_MESSAGE: &str = "dataset is retiring";
     const FEATURE_NOT_ACTIVE_MESSAGE: &str = "feature not active";
     const SEGMENT_RESERVE_MESSAGE: &str =
-        "emergency collection segment reserve reached; drain/collect or grow";
+        "emergency collection segment reserve reached; delete data, drain/collect, or grow";
 
     /// Construct a client/operator input error that preserves the underlying
     /// parse or validation cause alongside a static context label.

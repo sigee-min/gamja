@@ -161,7 +161,6 @@ impl Store {
         timeout: Duration,
     ) -> Result<bool> {
         self.check_kv_write_preflight(guards)?;
-        self.check_kv_reserve()?;
         let mut receipt = DeadlineReceipt::new(scope, deadline, guards, ops);
         let _memory = self.reserve_memory((ops.len() + 1) * size_of::<KvOp<'_>>())?;
         let mut edits = Vec::with_capacity(ops.len() + 1);
@@ -189,7 +188,7 @@ impl Store {
         let _writer = self.begin_overlay_write_wait(timeout)?;
         let state = self.inner.delta_overlay.lock_state(&self.inner)?;
         let mut state = self.ensure_epoch_lease(state, edits.len(), bytes)?;
-        self.prepare_wal_space(&mut state, edits.len(), bytes, wal)
+        self.prepare_wal_space(&mut state, edits.len(), bytes, wal, 0)
             .map_err(KvCommitFailure::into_error)?;
         enum Checked {
             Retained(bool),

@@ -26,12 +26,7 @@ fn commit_metrics_record_barriers_noop_admission_errors_and_faulted_stages() {
         Limits::default(),
     );
     assert_eq!(store.telemetry().commit, Default::default());
-    store
-        .transaction(|tx| {
-            tx.append_bytes(b"bounded payload")?;
-            tx.put(b"key", b"value")
-        })
-        .unwrap();
+    store.transaction(|tx| tx.put(b"key", b"value")).unwrap();
     let first = store.telemetry().commit;
     for timing in [
         &first.writer_admission,
@@ -110,12 +105,15 @@ fn commit_metrics_record_barriers_noop_admission_errors_and_faulted_stages() {
         ) == (5, 2, 3, 2, 0)
     );
 
-    for event in 1..=5 {
+    // The tree page, then root, payload flush and both witness pages.
+    for event in 1..=6 {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fault");
         let store = create_store(&path, 32 << 20, Limits::default());
+        // Open the tree's extent first, so the faulted commit writes one buffered page.
+        store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
         let mut tx = store.begin_write().unwrap();
-        tx.append_bytes(&[5; PAGE_BYTES]).unwrap();
+        tx.put(b"key", b"new").unwrap();
         tx.inject_fault(Some(FaultInjection {
             event,
             action: FaultAction::FailBefore,
@@ -123,6 +121,7 @@ fn commit_metrics_record_barriers_noop_admission_errors_and_faulted_stages() {
         .unwrap();
         assert!(tx.commit().is_err() && store.is_fenced());
         let c = store.telemetry().commit;
+        let reached = |stage: usize| u64::from(event >= stage);
         assert_eq!(
             (
                 c.device_commit.errors,
@@ -130,7 +129,7 @@ fn commit_metrics_record_barriers_noop_admission_errors_and_faulted_stages() {
                 c.root_publish.count,
                 c.root_publish.errors
             ),
-            (1, 1, 1, u64::from(event == 1))
+            (reached(2), 1, 1 + reached(2), u64::from(event == 2))
         );
         assert_eq!(
             (
@@ -140,10 +139,10 @@ fn commit_metrics_record_barriers_noop_admission_errors_and_faulted_stages() {
                 c.witness_a.errors
             ),
             (
-                u64::from(event >= 2),
-                u64::from(event == 2),
-                u64::from(event >= 3),
-                u64::from(event == 3)
+                1 + reached(3),
+                u64::from(event == 3),
+                reached(4),
+                u64::from(event == 4)
             )
         );
         assert_eq!(
@@ -153,12 +152,7 @@ fn commit_metrics_record_barriers_noop_admission_errors_and_faulted_stages() {
                 c.io.flush_calls,
                 c.io.flush_errors
             ),
-            (
-                u64::from(event >= 4),
-                u64::from(event >= 4),
-                u64::from(event >= 3),
-                0
-            )
+            (1 + reached(5), reached(5), 2 + reached(4), 0)
         );
         drop(store);
         assert!(!open_store(&path, Limits::default()).is_fenced());

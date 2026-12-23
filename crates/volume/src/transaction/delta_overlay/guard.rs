@@ -1,9 +1,6 @@
 //! `OverlayWriteGuard` commit orchestration and oversized-batch CoW upgrade.
 
-use std::{
-    sync::atomic::Ordering,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use super::{
     KvCommitFailure, KvGuard, KvOp, entry_charge,
@@ -112,11 +109,6 @@ impl<'a> OverlayWriteGuard<'a> {
             return evaluate_guards_snapshot(&snap, guards)
                 .map(|allowed| allowed.then_some(snap.generation()))
                 .map_err(KvCommitFailure::RejectedBeforeDurability);
-        }
-        if self.store.inner.reserve_exhausted.load(Ordering::Acquire) {
-            return Err(KvCommitFailure::RejectedBeforeDurability(
-                Error::segment_reserve_exhausted(),
-            ));
         }
         let (added_bytes, wal_bytes) =
             validate_and_measure_ops(ops, self.store.overlay_wal_body_limit())

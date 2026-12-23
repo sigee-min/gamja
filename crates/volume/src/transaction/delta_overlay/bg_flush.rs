@@ -4,7 +4,10 @@
 //! `Drop`, and joins cleanly on `Store::drain` or last `Store` handle drop.
 
 use std::{
-    sync::{Arc, Weak, atomic::Ordering},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
 };
 
@@ -18,6 +21,8 @@ use crate::{
 
 struct BgFlushState {
     worker: Option<JoinHandle<()>>,
+    /// The page walk, apart from `worker` so that neither waits for the other.
+    walker: Option<JoinHandle<()>>,
     pending_work: bool,
     flushing_active: bool,
     pause_count: usize,
@@ -28,6 +33,8 @@ pub(crate) struct BgFlusher {
     state: Mutex<BgFlushState>,
     work_cv: Condvar,
     done_cv: Condvar,
+    /// Set for good at shutdown, so that a long walk ends early.
+    closing: AtomicBool,
 }
 
 pub(crate) struct BgFlushOwner {
@@ -81,6 +88,7 @@ impl BgFlusher {
         Self {
             state: Mutex::new(BgFlushState {
                 worker: None,
+                walker: None,
                 pending_work: false,
                 flushing_active: false,
                 pause_count: 0,
@@ -88,6 +96,7 @@ impl BgFlusher {
             }),
             work_cv: Condvar::new(),
             done_cv: Condvar::new(),
+            closing: AtomicBool::new(false),
         }
     }
 
@@ -112,6 +121,44 @@ impl BgFlusher {
         self.work_cv.notify_one();
     }
 
+    /// Start a walk of the tree for dead pages, unless one is running. No client
+    /// waits for it.
+    pub(crate) fn walk(&self, inner: &Arc<Inner>) {
+        let mut guard = self.state.lock();
+        if guard.shutdown || guard.walker.as_ref().is_some_and(|w| !w.is_finished()) {
+            return;
+        }
+        let weak_inner = Arc::downgrade(inner);
+        let flusher = Arc::clone(&inner.delta_overlay.bg_flush);
+        guard.walker = thread::Builder::new()
+            .name("gamja-vol-walk".into())
+            .spawn(move || {
+                let Some(inner) = weak_inner.upgrade() else {
+                    return;
+                };
+                let store = Store {
+                    _bg_owner: None,
+                    inner,
+                };
+                if let Err(error) = store.walk_pages(&flusher.closing) {
+                    model::log::warn(
+                        "volume.pages",
+                        "the walk for dead metadata pages failed",
+                        &[model::log::Field::display("error", &error)],
+                    );
+                }
+            })
+            .ok();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn join_walk(&self) {
+        let walker = self.state.lock().walker.take();
+        if let Some(walker) = walker {
+            walker.join().unwrap();
+        }
+    }
+
     pub(super) fn pause_and_wait(&self, inner: &Inner) -> Result<BgFlushPauseGuard<'_>> {
         let mut guard = self.state.lock();
         guard.pause_count += 1;
@@ -126,17 +173,18 @@ impl BgFlusher {
     }
 
     pub(crate) fn shutdown_and_join(&self) {
-        let handle = {
+        self.closing.store(true, Ordering::Relaxed);
+        let handles = {
             let mut guard = self.state.lock();
             guard.shutdown = true;
             self.work_cv.notify_all();
             self.done_cv.notify_all();
-            guard.worker.take()
+            [guard.worker.take(), guard.walker.take()]
         };
-        if let Some(handle) = handle
-            && handle.thread().id() != thread::current().id()
-        {
-            let _ = handle.join();
+        for handle in handles.into_iter().flatten() {
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -218,6 +266,8 @@ pub(super) fn run_one_bg_flush_cycle(store: &Store) -> bool {
     let Ok(mut state) = store.inner.delta_overlay.lock_state(&store.inner) else {
         return false;
     };
+    // The epoch is durable in the tree; the claims of the active part stay.
+    store.inner.delta_overlay.claims.release(epoch.claimed);
     let lease_res = state.finish_bg_flush_state();
     store.publish_overlay_state(&state);
     let Ok(more_work) = store.settle_after_tree_commit(|| {
@@ -233,4 +283,41 @@ pub(super) fn run_one_bg_flush_cycle(store: &Store) -> bool {
         return false;
     };
     more_work
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{KvOp, Limits, Store, device::Group};
+    use std::time::Duration;
+
+    #[test]
+    fn a_frozen_epoch_keeps_its_claims_until_it_is_in_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let group = Group::create_image(dir.path().join("claims.img"), 32 << 20).unwrap();
+        let store = Store::new(group, Limits::default()).unwrap();
+        store.set_overlay_flush_threshold_bytes(64 << 10).unwrap();
+        let overlay = &store.inner.delta_overlay;
+        let state = || overlay.lock_state(&store.inner).unwrap();
+        let wait = Duration::from_secs(30);
+        let put = |key: &[u8], value: &[u8]| {
+            store.commit_kv_ops(&[KvOp::Put(key, value)], wait).unwrap();
+            overlay.claims.claimed()
+        };
+        // The flush takes its epoch and then waits for the writer's turn.
+        let writer = store.wait_flush_writer_permit(wait).unwrap();
+        let first = put(b"a", &[1; 52 << 10]);
+        while state().flushing.is_none() {
+            std::thread::yield_now();
+        }
+        let second = put(b"b", &[2; 200]) - first;
+        assert!(first > 0 && second > 0);
+        drop(writer);
+        drop(overlay.bg_flush.pause_and_wait(&store.inner).unwrap());
+        assert_eq!(overlay.claims.claimed(), second);
+        // An epoch given back keeps them.
+        let mut state = state();
+        let epoch = state.begin_bg_flush().unwrap();
+        state.restore_aborted_bg_flush(&epoch).unwrap();
+        assert_eq!(*state.claimed_pages.get_mut(), second);
+    }
 }

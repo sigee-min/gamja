@@ -237,7 +237,8 @@ impl ApprovalJournal {
         }
         let _memory = store.reserve_memory(self.lanes.len() * BUFFER_CHARGE)?;
         let context = prepare(visible)?;
-        let tx = store.begin_write()?;
+        let mut tx = store.begin_write()?;
+        tx.mandatory();
         let limit = store.limits().write_limit();
         let mut pending_heads = [
             self.lanes[0].pending_heads_through(&tx, visible[0])?,

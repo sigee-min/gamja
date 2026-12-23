@@ -2,6 +2,9 @@
 //! `MemoryLease`-bounded buffering, background CoW B+Tree merge, and RPO=0 WAL recovery.
 
 mod bg_flush;
+mod claims;
+pub(crate) use claims::PageClaims;
+pub use claims::{PageReserve, row_pages};
 mod commit;
 mod deadline;
 pub use deadline::DeadlineReceipt;
@@ -16,7 +19,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -29,7 +32,7 @@ use crate::{
     Error, Limits, Result,
     budget::{Budget, Class},
     device::Group,
-    tree,
+    tree::{self, Tree},
 };
 
 pub(crate) use bg_flush::BgFlushOwner;
@@ -188,9 +191,10 @@ pub(super) type OverlayMap = BTreeMap<Arc<[u8]>, Option<Arc<[u8]>>>;
 pub(super) type OverlayEntry<'a> = (&'a Arc<[u8]>, &'a Option<Arc<[u8]>>);
 
 pub(crate) struct DeltaOverlayManager {
+    pub(crate) claims: Arc<PageClaims>,
     state: OrderedMutex<LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
     group_committer: group_commit::GroupCommitter,
-    pub(super) bg_flush: Arc<bg_flush::BgFlusher>,
+    pub(crate) bg_flush: Arc<bg_flush::BgFlusher>,
     published: ArcSwap<OverlaySnapshot>,
     pending_count: AtomicUsize,
     pending_bytes: AtomicUsize,
@@ -270,12 +274,23 @@ impl DeltaOverlayManager {
             let control_lease = budget.reserve(0, Class::Control)?;
             let pending_count = recovered.len();
             let run_lease = state::OverlayLease::from_leases(general_lease, control_lease);
+            // Accepted before this open, so claimed whatever the limit is.
+            let claims = Arc::new(PageClaims::default());
+            let recovered_pages = Tree::pages_for(
+                recovered
+                    .iter()
+                    .filter_map(|(key, value)| Some((key, value.as_deref()?)))
+                    .map(|(key, value)| Tree::row_cost(key.len(), value.len(), 1))
+                    .sum(),
+            );
+            claims.claim_recovered(recovered_pages);
             let runs = vec![Arc::new(state::OverlayRun::new(
                 recovered, charged, run_lease,
             ))];
             let staging_lease = state::OverlayLease::empty(budget)?;
             let snapshot = OverlaySnapshot::from_runs(runs.clone());
             return Ok(Self {
+                claims,
                 state: OrderedMutex::new_in(
                     lock_domain,
                     DeltaOverlayState {
@@ -284,6 +299,7 @@ impl DeltaOverlayManager {
                         active_charged: charged,
                         active_unique_entries: pending_count,
                         flushing: None,
+                        claimed_pages: AtomicU64::new(recovered_pages),
                         staging_lease,
                         wal,
                     },
@@ -301,6 +317,7 @@ impl DeltaOverlayManager {
         let staging_lease = state::OverlayLease::empty(budget)?;
         let snapshot = Arc::new(OverlaySnapshot::empty());
         Ok(Self {
+            claims: Default::default(),
             state: OrderedMutex::new_in(
                 lock_domain,
                 DeltaOverlayState {
@@ -309,6 +326,7 @@ impl DeltaOverlayManager {
                     active_charged: charged,
                     active_unique_entries: 0,
                     flushing: None,
+                    claimed_pages: AtomicU64::new(0),
                     staging_lease,
                     wal,
                 },

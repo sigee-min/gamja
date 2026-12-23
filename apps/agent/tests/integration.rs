@@ -708,6 +708,17 @@ mod online_gc {
             768 << 20,
             volume::Limits::default(),
         )?);
+        // Leave one closed extent that nothing references.
+        let raw = volume::Store::open(std::slice::from_ref(&img), volume::Limits::default())?;
+        raw.drain(Duration::from_secs(5))?;
+        raw.maintenance(|session| {
+            let group = session.group();
+            group.seal_active_segments()?;
+            group.append_page(&[0xD0; volume::PAGE_BYTES])?;
+            group.seal_active_segments()?;
+            group.commit(group.root())
+        })?;
+        drop(raw);
         let (pki, is) = (test_pki(), img.to_str().unwrap());
         let cfg = env_cfg(&[
             ("GAMJA_NODE_ID", "agent-gc-1"),
@@ -771,15 +782,6 @@ mod online_gc {
             *b = s as u8;
         }
         let live = vec![0x42u8; 256 * 1024];
-        let dead_row_keys: Vec<Vec<u8>> = (0..dead.chunks(64 * 1024).count())
-            .map(|i| format!("test/gc-dead-seg/{i:02}").into_bytes())
-            .collect();
-        store.transaction(|tx| {
-            for (k, chunk) in dead_row_keys.iter().zip(dead.chunks(64 * 1024)) {
-                tx.put(k, chunk)?;
-            }
-            tx.append_bytes(&dead).map(|_| ())
-        })?;
         objs.put_object(
             data_ds,
             "dead",
@@ -793,12 +795,6 @@ mod online_gc {
             .into_info();
         let pinned = store.snapshot()?;
         objs.delete_object(data_ds, "dead", ObjectCondition::Any)?;
-        store.transaction(|tx| {
-            for k in &dead_row_keys {
-                tx.delete(k)?;
-            }
-            Ok(())
-        })?;
         let prt = node.pool_runtime().unwrap();
         while prt.checkpoint(prt.checkpoint_batch_limit())? != 0 {}
         drop(prt);

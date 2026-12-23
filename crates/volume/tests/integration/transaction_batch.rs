@@ -53,15 +53,8 @@ fn native_batch_overlay_packing_leases_minimal_pages_and_commit_fault_atomicity(
             }
         }
         tx.put(b"repeat", b"one")?;
-        let first = tx.append_bytes(b"first")?;
         tx.put(b"repeat", b"two")?;
         tx.delete(b"repeat")?;
-        let second = tx.append_bytes(b"second")?;
-        assert!(
-            (first.device, first.segment, first.offset + 5)
-                == (second.device, second.segment, second.offset)
-                && tx.appended_bytes() == 11
-        );
         tx.put(b"repeat", b"last")?;
         model.insert(b"repeat".to_vec(), b"last".to_vec());
         assert!(
@@ -79,9 +72,6 @@ fn native_batch_overlay_packing_leases_minimal_pages_and_commit_fault_atomicity(
             store.get(b"repeat")?.unwrap().as_slice() == b"last"
                 && old.get(&0u16.to_be_bytes())?.unwrap().as_slice() == [0; 7]
         );
-        let mut data = [0; 11];
-        store.read_bytes(first, &mut data)?;
-        assert_eq!(&data, b"firstsecond");
     }
     {
         let directory = tempfile::tempdir()?;
