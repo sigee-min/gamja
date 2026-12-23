@@ -54,6 +54,8 @@ export class RequestTimeoutError extends Error {
 export interface RequestOptions extends Omit<RequestInit, 'headers' | 'signal'> {
   timeoutMs?: number;
   responseType?: 'json' | 'text';
+  /** The only status that counts as success, for a caller whose answer has no body to tell. */
+  successStatus?: number;
   headers?: Record<string, string>;
   csrf?: string;
   branchName?: string | null;
@@ -83,6 +85,7 @@ export async function request<T = unknown>(
   const {
     timeoutMs = 12_000,
     responseType = 'json',
+    successStatus,
     csrf: _csrf,
     branchName,
     asOfMs,
@@ -114,6 +117,9 @@ export async function request<T = unknown>(
       signal: controller.signal,
     });
     if (!response.ok) throw await buildApiError(response);
+    if (successStatus && response.status !== successStatus) {
+      throw new Error(`Expected HTTP ${successStatus}, got ${response.status}`);
+    }
     if (response.status === 204) return null as T;
     if (responseType === 'text') return (await response.text()) as T;
     return (await response.json()) as T;

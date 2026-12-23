@@ -344,7 +344,8 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
   describe('revoking the created key', () => {
     const lost = () => Promise.reject(new TypeError('Failed to fetch'));
     const answered = { headers: { 'x-amzn-requestid': 'req-1' } };
-    const status = (code: number) => async () => new Response(null, { ...answered, status: code });
+    const status = (code: number, body: string | null = null) => async () =>
+      new Response(body, { ...answered, status: code });
     const button = () => screen.queryByRole('button', { name: /^(Revoke key|키 폐기)$/ })!;
     const user = userEvent.setup();
     let release: () => void;
@@ -399,7 +400,10 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
       ['en', 'no answer', lost, /not known whether.*2030-03-17.*revoke it again/],
       ['ko', 'no answer', lost, /알 수 없습니다.*2030-03-17.*다시 폐기/],
       ['en', '503', status(503), /not known whether/],
-      ['en', '200', async () => Response.json({}), /not known whether/],
+      ...[200, 201, 202].flatMap((code) =>
+        [null, 'null', '{}'].map((body) => ['en', `${code} ${body}`, status(code, body), /not known whether/] as const),
+      ),
+      ['en', '205', status(205), /not known whether/],
     ] as const)('in %s tells an administrator what is known after %s', async (locale, _, answer, text) => {
       await start(answer, locale);
       await user.click(button());
@@ -410,6 +414,13 @@ describe('CredentialsView STS options, error paths, and usage pagination', () =>
       expect(screen.getByText(/secret-GJASAAAA1111/)).toBeVisible();
       expect(button()).toBeEnabled();
       expect(send).toHaveBeenCalledOnce();
+    });
+
+    it('asks no other JSON caller for an exact status', async () => {
+      for (const [code, body] of [[200, 'null'], [201, 'null'], [204, null]] as const) {
+        vi.stubGlobal('fetch', status(code, body));
+        await expect(api.fetchJson('/console/api/nullable')).resolves.toBeNull();
+      }
     });
 
     it.each([
