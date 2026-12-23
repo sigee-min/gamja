@@ -26,6 +26,7 @@ impl ConfirmationSigner {
         session_id: &str,
         actor: &str,
         cmd_hash: &str,
+        cluster: &str,
         expires_at: u64,
     ) -> Result<Hmac<Sha256>> {
         let mut mac = Hmac::<Sha256>::new_from_slice(self.hmac_key.as_ref())
@@ -37,6 +38,8 @@ impl ConfirmationSigner {
         mac.update(b"\0");
         mac.update(cmd_hash.as_bytes());
         mac.update(b"\0");
+        mac.update(cluster.as_bytes());
+        mac.update(b"\0");
         mac.update(&expires_at.to_be_bytes());
         Ok(mac)
     }
@@ -46,25 +49,28 @@ impl ConfirmationSigner {
         session_id: &str,
         actor: &str,
         cmd_hash: &str,
+        cluster: &str,
         expires_at: u64,
     ) -> Result<String> {
-        let mac = self.build_mac(session_id, actor, cmd_hash, expires_at)?;
+        let mac = self.build_mac(session_id, actor, cmd_hash, cluster, expires_at)?;
         let tag = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-        Ok(format!("v1.{expires_at}.{cmd_hash}.{tag}"))
+        Ok(format!("v1.{expires_at}.{cmd_hash}.{cluster}.{tag}"))
     }
 
-    pub(super) fn verify(
+    /// Verify everything the token proves by itself and return the cluster it was signed for,
+    /// which the caller compares with the current one.
+    pub(super) fn verify<'t>(
         &self,
         session_id: &str,
         actor: &str,
         cmd_hash: &str,
-        token: &str,
-    ) -> Result<()> {
+        token: &'t str,
+    ) -> Result<&'t str> {
         if token.len() > 256 {
             return Err(Error::Unauthorized);
         }
         let parts: Vec<&str> = token.split('.').collect();
-        if parts.len() != 4 || parts[0] != "v1" || parts[2] != cmd_hash {
+        if parts.len() != 5 || parts[0] != "v1" || parts[2] != cmd_hash {
             return Err(Error::Unauthorized);
         }
         let expires_at = parts[1].parse::<u64>().map_err(|_| Error::Unauthorized)?;
@@ -73,9 +79,10 @@ impl ConfirmationSigner {
             return Err(Error::Unauthorized);
         }
         let tag = URL_SAFE_NO_PAD
-            .decode(parts[3])
+            .decode(parts[4])
             .map_err(|_| Error::Unauthorized)?;
-        let mac = self.build_mac(session_id, actor, cmd_hash, expires_at)?;
-        mac.verify_slice(&tag).map_err(|_| Error::Unauthorized)
+        let mac = self.build_mac(session_id, actor, cmd_hash, parts[3], expires_at)?;
+        mac.verify_slice(&tag).map_err(|_| Error::Unauthorized)?;
+        Ok(parts[3])
     }
 }
