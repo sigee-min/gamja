@@ -174,7 +174,7 @@ fn availability_rules() -> Vec<DecisionRule> {
             root_cause: "Critical rack-level connectivity or power fault detected",
             priority: 95,
             confidence_pct: 90,
-            rollback_hint: "Uncordon nodes in rack and cancel pending evacuations",
+            rollback_hint: "",
         }
         .build(
             all(vec![kind("rack"), min_severity(EventSeverity::Critical)]),
@@ -190,7 +190,7 @@ fn availability_rules() -> Vec<DecisionRule> {
             root_cause: "Storage node offline or degraded beyond autonomous recovery threshold",
             priority: 90,
             confidence_pct: 88,
-            rollback_hint: "Re-join node before shard garbage collection completes",
+            rollback_hint: "",
         }
         .build(
             any(vec![
@@ -200,8 +200,9 @@ fn availability_rules() -> Vec<DecisionRule> {
             ]),
             tier2_action(Tier2Template::DecommissionNode {
                 node_id: None,
-                reason: "Node offline/degraded; human approval required before drain/decommission"
-                    .to_owned(),
+                reason:
+                    "Node offline/degraded; human approval required before a drain is requested"
+                        .to_owned(),
             }),
         ),
     ]

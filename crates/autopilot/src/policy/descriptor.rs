@@ -259,7 +259,7 @@ define_actions! {
     DecommissionNode => tier2(
         "decommission_node",
         "nodes:Decommission",
-        "Decommission and evacuate a node after human operator approval.",
+        "Request a node drain after human operator approval; no data is moved and the node is not removed.",
     )
     .maintenance(MaintenanceScopeKind::TargetNode),
     ForceFailover => tier2(
@@ -281,7 +281,7 @@ define_actions! {
     DrainRack => tier2(
         "drain_rack",
         "cluster:RackDrain",
-        "Drain all nodes in a rack after human approval.",
+        "Request a drain of all nodes in a rack after human approval; no data is moved.",
     ),
     UpgradeCommit => tier2(
         "upgrade_commit",

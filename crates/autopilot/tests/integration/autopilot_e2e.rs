@@ -569,6 +569,40 @@ async fn plane1_zero_llm_coalescer_maintenance_rollback_and_human_approval() {
         .unwrap()
         .status;
     assert_eq!(rx_st, PrescriptionStatus::Approved);
+
+    // 5. Node and rack drain advice promises a state request only, never removal or moved data.
+    for (subject, kind, action) in [
+        ("node-09", "io.gamja.node_degraded", "DecommissionNode"),
+        ("rack-7", "io.gamja.rack.power_fault", "DrainRack"),
+    ] {
+        let alert = ev(subject, subject, kind, 1_700_000_030_000, "f", json!({}));
+        let d = run_done(&mut e3, alert).await;
+        let card = &d.cards[0];
+        assert_eq!(card.action_name, action);
+        assert_eq!(card.status, ApprovalCardStatus::Pending);
+        let advice = format!("{} {}", card.blast_radius, d.rx.rollback_hint);
+        let reason = card.action.to_args_json()["reason"].to_string();
+        let shown = format!("{advice} {reason} {}", card.action.descriptor().description);
+        for word in "evacuat permanent cancel join decommission".split(' ') {
+            assert!(!shown.to_lowercase().contains(word), "{word}: {shown}");
+        }
+        for must in [
+            subject,
+            "not moved",
+            "not a verified drain",
+            "node_uncordon",
+        ] {
+            assert!(advice.contains(must), "{must}: {advice}");
+        }
+        assert!(advice.contains("fenced") && advice.contains("before physical removal"));
+        assert_eq!(d.rx.rollback_hint, card.rollback_hint);
+        let ran = b2.tier2.lock().unwrap().len();
+        let approval = e3.approve_card(&card.card_id, "bob", 1_700_000_040_000);
+        approval.await.unwrap();
+        let executed = b2.tier2.lock().unwrap();
+        assert!(executed.len() == ran + 1 && executed[ran] == card.action);
+    }
+
     assert!(e3.audit_log().verify_chain().is_ok());
     let mut tampered: Vec<_> = e3.audit_log().entries().iter().cloned().collect();
     tampered[0].status = "tampered".into();
