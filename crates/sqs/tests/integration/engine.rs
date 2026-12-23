@@ -947,7 +947,7 @@ fn spilled_records_keep_one_charge_through_expiry_refill_and_reopen() {
         h.clock.set_ms(1_000_000);
         for i in 0..=cap {
             h.queue.delay_seconds = if i < cap { resident } else { spill };
-            h.send(&rt, &format!("msg-{i:04}"), Some("g"));
+            h.send(&rt, &format!("msg-{i:04}"), Some(["g", "p15"][i / cap])); // one cell
         }
         if let Some(at) = reopen {
             if at == 60 {
@@ -982,6 +982,105 @@ fn spilled_records_keep_one_charge_through_expiry_refill_and_reopen() {
         }
         assert_eq!(rt.approximate_counts(), (0, 0, delayed), "{row:?}");
     }
+}
+
+#[test]
+fn fifo_group_order_outlives_a_clock_that_ran_ahead() {
+    // Cap, DelaySeconds of both early sends, receive size, a lease, reopened. "p15" is g's cell.
+    for row @ (cap, one, two, max, leased, reopen) in [
+        (256, 0, 0, 10, false, true),
+        (2, 0, 0, 1, false, true),
+        (1, 0, 0, 1, false, true),
+        (256, 900, 900, 10, false, true),
+        (1, 900, 900, 10, false, true),
+        (256, 0, 0, 10, true, true),
+        (3, 0, 0, 1, true, true),
+        (2, 900, 0, 1, false, false), // no other writer: only the refill raises the floor
+        (2, 900, 10, 1, false, false),
+        (1, 10, 900, 1, false, false),
+    ] {
+        let mut h = CellHarness::new("order.fifo", true, 32, None);
+        h.queue.delay_seconds = one;
+        h.clock.set_ms(4_600_000);
+        let (rt, wheel) = capped(&h, cap);
+        h.send(&rt, "ahead-01", Some("g"));
+        h.queue.delay_seconds = two;
+        h.send(&rt, "ahead-02", Some("g"));
+        let _lease = leased.then(|| h.receive(&rt, 1).unwrap());
+        h.clock.set_ms(1_000_000);
+        let (rt, wheel) = if reopen { capped(&h, cap) } else { (rt, wheel) };
+        h.queue.delay_seconds = 0;
+        h.send(&rt, "right-01", Some("g"));
+        h.send(&rt, "peer-001", Some("p15"));
+        h.send(&rt, "right-02", Some("g"));
+        let receive = |at| {
+            h.clock.set_ms(at);
+            h.fire_due(&rt, &wheel);
+            let got = h.receive(&rt, max).unwrap().into_iter();
+            let acked = got.inspect(|m| rt.delete_message(&h.queue, &m.receipt_handle).unwrap());
+            acked.map(|m| m.body).collect::<Vec<_>>()
+        };
+        let drain = |at| (0..8).flat_map(|_| receive(at)).collect::<Vec<_>>();
+        let held = one > 0 || leased;
+        let first = receive(1_000_000); // what a long poll finds at once
+        assert!(!held || first == ["peer-001"], "{row:?} {first:?}");
+        let now = [first, drain(1_000_000)].concat();
+        assert!(rt.resident_message_count() <= cap + usize::from(leased));
+        assert_eq!(now.len(), if held { 1 } else { 5 }, "{row:?} {now:?}");
+        let mut all = [now, drain(5_000_000), drain(5_500_000)].concat();
+        all.retain(|body| body != "peer-001");
+        let sent = ["ahead-01", "ahead-02", "right-01", "right-02"];
+        assert_eq!(all, sent, "{row:?}");
+        assert_eq!(rt.approximate_counts(), (0, 0, 0), "{row:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_group_leaves_its_cell_to_a_peer() {
+    let h = CellHarness::new("writers.fifo", true, 64, None);
+    // Another writer's message is unfinished: its successors free their slots for the peer.
+    let ((other, _), (rt, _)) = (capped(&h, 2), capped(&h, 2));
+    h.send(&other, "other-01", Some("g"));
+    h.send(&rt, "mine-001", Some("g"));
+    h.send(&rt, "mine-002", Some("g"));
+    h.send(&rt, "peer-001", Some("p15"));
+    assert_eq!(h.receive(&rt, 1).unwrap()[0].body, "peer-001");
+    let done = h.receive(&other, 1).unwrap().remove(0).receipt_handle;
+    other.delete_message(&h.queue, &done).unwrap();
+    let mine = h.receive(&rt, 10).unwrap().into_iter().map(|m| m.body);
+    assert_eq!(mine.collect::<Vec<_>>(), ["mine-001", "mine-002"]);
+    // A long poll takes a peer redriven from a queue stamped ahead, past a delayed group.
+    let table = Arc::new(TableEngine::new(h.store.clone(), h.slab.clone()));
+    let open = || {
+        let (s, b) = (h.store.clone(), h.slab.clone());
+        let (t, c) = (table.clone(), h.clock.clone());
+        SqsEngine::open_with_clock(s, b, t.clone(), t, Default::default(), c)
+    };
+    h.clock.set_ms(4_600_000);
+    let engine = open();
+    let attributes = BTreeMap::from([("FifoQueue".into(), "true".into())]);
+    let dlq = create_q(&engine, "d.fifo", attributes).await;
+    let mut attributes = redrive_attrs(&dlq.queue_arn, 1, true);
+    attributes.insert("DelaySeconds".into(), "900".into());
+    let src = create_q(&engine, "s.fifo", attributes).await;
+    send_fifo(&engine, &src.queue_url, "g", Some("1"), "held").await;
+    send_fifo(&engine, &dlq.queue_url, "g", Some("2"), "behind").await;
+    send_fifo(&engine, &dlq.queue_url, "p15", Some("3"), "peer").await;
+    engine.shutdown().await;
+    h.clock.set_ms(1_000_000);
+    let engine = open();
+    let redrive = StartMessageMoveTaskReq {
+        source_arn: dlq.queue_arn,
+        ..Default::default()
+    };
+    engine.start_message_move_task(&redrive).await.unwrap();
+    let poll = ReceiveMessageReq {
+        queue_url: src.queue_url,
+        wait_time_seconds: Some(20),
+        ..Default::default()
+    };
+    let got = engine.receive_message(&poll).await.unwrap().messages;
+    assert_eq!(got[0].body, "peer");
 }
 
 async fn counts(engine: &SqsEngine, url: &str) -> [String; 3] {
