@@ -1,6 +1,6 @@
 const PHONE = "(max-width: 480px)";
 const ALT =
-  "The gamja admin console on its status page, with example data. The cluster is healthy: 5 of 6 nodes are active and an operator took one out of placement. Capacity and load follow below.";
+  "The gamja admin console on its status page, with example data. Nothing needs attention: 5 of 6 nodes are active and an operator took one out on purpose. The load of the last 15 minutes follows below.";
 
 const file = (size: string, theme: string) => `/console/status-${size}-${theme}.avif`;
 
@@ -23,8 +23,8 @@ export function ConsoleView() {
       <div className="console-view">
         {["light", "dark"].map((theme) => (
           <picture key={theme} data-theme={theme}>
-            <source media={PHONE} srcSet={file("phone", theme)} width={350} height={564} />
-            <img src={file("desktop", theme)} width={1216} height={688} alt={ALT} loading="lazy" fetchPriority="high" />
+            <source media={PHONE} srcSet={file("phone", theme)} width={350} height={659} />
+            <img src={file("desktop", theme)} width={1216} height={772} alt={ALT} loading="lazy" fetchPriority="high" />
           </picture>
         ))}
       </div>
