@@ -188,6 +188,11 @@ pub struct QueueRuntime {
     pub(crate) move_claim_epoch: AtomicU64,
     pub(crate) fenced: AtomicBool,
     pub(crate) write_fence: parking_lot::RwLock<bool>,
+    /// The clock sample cold open classified this queue's records with.
+    pub(crate) recovered_at_ms: u64,
+    /// Held across a cell's refill or exact claim, so a spilled record is accounted once.
+    /// Taken before `msg_ops` and the cell shard.
+    pub(crate) refill_gates: [Mutex<()>; NUM_CELLS],
 }
 
 #[derive(Clone, Debug)]
@@ -537,12 +542,15 @@ impl QueueRuntime {
                     );
                 } else {
                     shard.record_spill(seq);
+                    let charge = if refill::spill_is_delayed(&stored, self.recovered_at_ms) {
+                        &self.delayed_count
+                    } else {
+                        &self.ready_count
+                    };
+                    charge.fetch_add(1, Ordering::Relaxed);
                     if delay_secs > 0 {
-                        self.delayed_count.fetch_add(1, Ordering::Relaxed);
                         wake_wheel |=
                             self.schedule_refill_if_earlier(&mut shard, cell, visible_at_ms);
-                    } else {
-                        self.ready_count.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }

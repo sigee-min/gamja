@@ -2,13 +2,13 @@
 
 use super::{
     CellShard, EXPIRED_DELETE_BATCH_SIZE, MsgIndex, MsgState, NUM_CELLS, QueueRuntime,
-    codec::{MoveClaim, PayloadStorage},
+    codec::{MoveClaim, PayloadStorage, StoredMessageRecordRef, initial_receipt_gen},
     enqueue_ready_in_shard,
     store::{CellDurableStore, msg_key, queue_hash},
     wheel::{TimerKind, TimerSpec, TimingWheel},
 };
 use crate::catalog::QueueRecord;
-use contracts::sqs::SqsResult;
+use contracts::sqs::{SqsError, SqsResult};
 use model::time::Clock;
 use parking_lot::Mutex;
 use std::sync::{
@@ -29,8 +29,30 @@ struct ExpiredRecord {
     seq: u64,
     key: Vec<u8>,
     payload: PayloadStorage,
-    was_ready: bool,
-    was_delayed: bool,
+    delayed: bool,
+}
+
+/// Which count holds a record outside the resident set: delayed only while it was never delivered
+/// or claimed and becomes eligible after both its send and this runtime's recovery, else ready.
+pub(super) fn spill_is_delayed(msg: &StoredMessageRecordRef<'_>, recovered_at_ms: u64) -> bool {
+    msg.receive_count == 0
+        && msg.receipt_gen == initial_receipt_gen()
+        && msg.visible_at_ms > msg.sent_ts_ms.max(recovered_at_ms)
+}
+
+/// Removes one charge. An empty count no longer matches its records.
+pub(super) fn uncharge(count: &AtomicUsize) -> SqsResult<()> {
+    count
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .map(drop)
+        .map_err(|_| SqsError::internal("SQS message count does not cover a spilled record"))
+}
+
+/// Moves one charge to the record's new class, which is charged even when the old count is empty.
+pub(super) fn recharge(from: &AtomicUsize, to: &AtomicUsize) -> SqsResult<()> {
+    let taken = uncharge(from);
+    to.fetch_add(1, Ordering::Relaxed);
+    taken
 }
 
 fn flush_cold_open_expired(
@@ -52,10 +74,10 @@ fn flush_cold_open_expired(
         // Durable delete failed: never release slab extents; preserve spill retry state.
         for rec in expired.drain(..) {
             cells[rec.cell_idx].lock().record_spill(rec.seq);
-            if rec.was_ready {
-                *ready_cnt += 1;
-            } else if rec.was_delayed {
+            if rec.delayed {
                 *delayed_cnt += 1;
+            } else {
+                *ready_cnt += 1;
             }
         }
     }
@@ -133,16 +155,14 @@ impl QueueRuntime {
                 max_fifo_seq = max_fifo_seq.max(n);
             }
             let cell_idx = (msg.cell as usize) % NUM_CELLS;
+            let delayed = spill_is_delayed(&(&msg).into(), now);
             if msg.sent_ts_ms.saturating_add(retention_ms) <= now {
-                let was_ready = msg.visible_at_ms <= now;
-                let was_delayed = msg.is_delayed(now);
                 expired.push(ExpiredRecord {
                     cell_idx,
                     seq: msg.seq,
                     key: msg_key(&qhash, msg.cell, msg.seq),
                     payload: msg.payload,
-                    was_ready,
-                    was_delayed,
+                    delayed,
                 });
                 if expired.len() >= EXPIRED_DELETE_BATCH_SIZE {
                     flush_cold_open_expired(
@@ -236,10 +256,12 @@ impl QueueRuntime {
                         .spill_cursor_seq
                         .map_or(msg.seq, |cur| cur.min(msg.seq)),
                 );
-                if msg.visible_at_ms <= now {
-                    ready_cnt += 1;
-                } else {
+                if delayed {
                     delayed_cnt += 1;
+                } else {
+                    ready_cnt += 1;
+                }
+                if msg.visible_at_ms > now {
                     shard.earliest_spilled_delay_ms = Some(
                         shard
                             .earliest_spilled_delay_ms
@@ -301,6 +323,8 @@ impl QueueRuntime {
             move_claim_epoch: AtomicU64::new(0),
             fenced: AtomicBool::new(false),
             write_fence: parking_lot::RwLock::new(false),
+            recovered_at_ms: now,
+            refill_gates: std::array::from_fn(|_| Mutex::new(())),
         })
     }
 
@@ -333,6 +357,7 @@ impl QueueRuntime {
         cell_idx: usize,
         firing_refill_timer: Option<u64>,
     ) -> SqsResult<RefillTimerResult> {
+        let _gate = self.refill_gates[cell_idx].lock();
         let now = self.clock.now_ms();
         let (start_seq, free_slots, evictable_delayed, due_delayed) = {
             let mut shard = self.cells[cell_idx].lock();
@@ -433,6 +458,9 @@ impl QueueRuntime {
         let mut old_refill_timer: Option<u64> = None;
         let mut new_refill_tid: Option<u64> = None;
         let mut wake_wheel = false;
+        let mut evicted = Vec::new();
+        // A mismatch is reported only after every committed change of this refill is complete.
+        let mut accounting = Ok(());
 
         {
             let mut shard = self.cells[cell_idx].lock();
@@ -460,15 +488,13 @@ impl QueueRuntime {
                 if shard.msgs.contains_key(&msg.seq) {
                     continue;
                 }
-                let was_ready = msg.visible_at_ms <= now;
-                let was_delayed = msg.is_delayed(now);
+                let delayed = spill_is_delayed(&(&msg).into(), self.recovered_at_ms);
                 expired_to_delete.push(ExpiredRecord {
                     cell_idx,
                     seq: msg.seq,
                     key: msg_key(&self.qhash, msg.cell, msg.seq),
                     payload: msg.payload,
-                    was_ready,
-                    was_delayed,
+                    delayed,
                 });
             }
 
@@ -488,6 +514,7 @@ impl QueueRuntime {
                     if let Some(tid) = evict_tid {
                         timers_to_cancel.push(tid);
                     }
+                    evicted.push(evict_seq);
                     if evict_vis_ms <= now {
                         next_cursor = Some(next_cursor.map_or(evict_seq, |cur| cur.min(evict_seq)));
                     } else {
@@ -497,6 +524,9 @@ impl QueueRuntime {
                                 .map_or(evict_vis_ms, |cur| cur.min(evict_vis_ms)),
                         );
                     }
+                }
+                if spill_is_delayed(&(&msg).into(), self.recovered_at_ms) {
+                    accounting = accounting.and(recharge(&self.delayed_count, &self.ready_count));
                 }
                 let recovered_gen = msg.recovered_ready_gen();
                 enqueue_ready_in_shard(&mut shard, queue.fifo, msg.seq, msg.group_id.as_deref());
@@ -527,6 +557,10 @@ impl QueueRuntime {
                             .map_or(msg.visible_at_ms, |cur| cur.min(msg.visible_at_ms)),
                     );
                     continue;
+                }
+                // Resident state wins: after a clock rollback this spill was charged ready.
+                if !spill_is_delayed(&(&msg).into(), self.recovered_at_ms) {
+                    accounting = accounting.and(recharge(&self.ready_count, &self.delayed_count));
                 }
                 let recovered_gen = msg.receipt_gen.max(1);
                 delay_timers_to_schedule.push((msg.seq, recovered_gen, msg.visible_at_ms));
@@ -597,6 +631,12 @@ impl QueueRuntime {
             }
         }
 
+        // Outside the shard lock: only a refill or an exact claim moves these charges, and both
+        // wait for this refill's gate.
+        for seq in evicted {
+            accounting = accounting.and(self.charge_evicted(cell_idx as u16, seq));
+        }
+
         if wake_wheel {
             self.wheel_wake.notify_one();
         }
@@ -614,11 +654,11 @@ impl QueueRuntime {
                     Ok(()) => {
                         for rec in chunk {
                             self.durable.release_payload(&rec.payload);
-                            if rec.was_ready {
-                                self.ready_count.fetch_sub(1, Ordering::Relaxed);
-                            } else if rec.was_delayed {
-                                self.delayed_count.fetch_sub(1, Ordering::Relaxed);
-                            }
+                            accounting = accounting.and(uncharge(if rec.delayed {
+                                &self.delayed_count
+                            } else {
+                                &self.ready_count
+                            }));
                         }
                     }
                     Err(err) => {
@@ -642,7 +682,17 @@ impl QueueRuntime {
             }
         }
 
-        Ok(RefillTimerResult::Applied(loaded_ready))
+        accounting.map(|()| RefillTimerResult::Applied(loaded_ready))
+    }
+
+    /// An evicted delayed entry returns to spill, where its record decides the charge.
+    fn charge_evicted(&self, cell: u16, seq: u64) -> SqsResult<()> {
+        match self.durable.get_message_raw(&self.qhash, cell, seq)? {
+            Some((msg, _)) if !spill_is_delayed(&(&msg).into(), self.recovered_at_ms) => {
+                recharge(&self.delayed_count, &self.ready_count)
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn cancel_all_timers(&self) {
