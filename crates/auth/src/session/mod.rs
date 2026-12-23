@@ -1,7 +1,11 @@
 //! Durable, signed console sessions and browser-bound one-use OIDC flows.
 mod access;
 
-use crate::{Authority, identity::Identity, records::Kind};
+use crate::{
+    Authority,
+    identity::Identity,
+    records::{Kind, Unresolved},
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -33,6 +37,13 @@ pub struct ConsoleSession {
     pub cookie: String,
     pub csrf_token: String,
     pub expires_at: u64,
+}
+/// What one maintenance page did. A pass is complete only when the last `next` is `None` and no
+/// page of it reported an unresolved row.
+pub struct Maintenance {
+    pub next: Option<String>,
+    pub deleted: usize,
+    pub unresolved: usize,
 }
 pub struct LoginStart {
     pub authorization_url: String,
@@ -252,72 +263,75 @@ impl Authority {
         prefix: &str,
         after: Option<String>,
         limit: usize,
-    ) -> Result<Option<String>> {
-        self.prune_expired_page_counted(prefix, after, limit)
-            .await
-            .map(|(cursor, _)| cursor)
-    }
-
-    pub(crate) async fn prune_expired_for_kind(&self, kind: Kind) -> Result<usize> {
-        let Some(prefix) = kind.ttl_prefix() else {
-            return Ok(0);
-        };
-        let mut cursor = None;
-        let mut deleted = 0usize;
-        for _ in 0..16 {
-            let (next, page_deleted) = self.prune_expired_page_counted(prefix, cursor, 128).await?;
-            deleted = deleted.saturating_add(page_deleted);
-            if deleted > 0 || next.is_none() {
-                break;
-            }
-            cursor = next;
-        }
-        Ok(deleted)
-    }
-
-    async fn prune_expired_page_counted(
-        &self,
-        prefix: &str,
-        after: Option<String>,
-        limit: usize,
-    ) -> Result<(Option<String>, usize)> {
-        let _permit = self.enter()?;
-        let kind = match prefix {
-            "session" => Kind::Session,
-            "flow" => Kind::Flow,
-            "credential" => Kind::Credential,
-            "davcredential" => Kind::DavCredential,
-            _ => {
-                return Err(Error::InvalidArgument(
-                    "invalid authority maintenance table".into(),
-                ));
-            }
-        };
+    ) -> Result<Maintenance> {
+        let kind = Kind::ALL
+            .into_iter()
+            .find(|kind| kind.ttl_prefix() == Some(prefix))
+            .ok_or_else(|| Error::InvalidArgument("invalid authority maintenance table".into()))?;
         if limit == 0 || limit > 128 {
             return Err(Error::InvalidArgument(
                 "maintenance batch must be1..=128".into(),
             ));
         }
+        let mut unread = Unresolved::default();
+        let (next, deleted) = self.prune_page(kind, after, limit, &mut unread).await?;
+        if unread.count > 0 {
+            unread.report(kind, next.is_some());
+        }
+        Ok(Maintenance {
+            next,
+            deleted,
+            unresolved: unread.count,
+        })
+    }
+
+    pub(crate) async fn prune_expired_for_kind(&self, kind: Kind) -> Result<usize> {
+        if kind.ttl_prefix().is_none() {
+            return Ok(0);
+        }
+        let mut unread = Unresolved::default();
+        let mut cursor = None;
+        let mut deleted = 0usize;
+        for _ in 0..16 {
+            let (next, page_deleted) = self.prune_page(kind, cursor, 128, &mut unread).await?;
+            deleted = deleted.saturating_add(page_deleted);
+            cursor = next;
+            if deleted > 0 || cursor.is_none() {
+                break;
+            }
+        }
+        if unread.count > 0 {
+            unread.report(kind, deleted == 0 && cursor.is_some());
+        }
+        Ok(deleted)
+    }
+
+    async fn prune_page(
+        &self,
+        kind: Kind,
+        after: Option<String>,
+        limit: usize,
+        unread: &mut Unresolved,
+    ) -> Result<(Option<String>, usize)> {
+        let _permit = self.enter()?;
         #[derive(Deserialize)]
         struct ExpiryHeader {
             expires: u64,
         }
-        let page = self
-            .list(&format!("auth/v1/{prefix}/"), after, limit)
+        let (rows, next) = self
+            .read_rows::<ExpiryHeader>(kind, after, limit, unread)
             .await?;
         let now = crate::now()?;
         let mut deleted = 0usize;
-        for key in &page.keys {
-            if let Some((record, raw)) = self.json::<ExpiryHeader>(key.clone()).await?
-                && record.expires <= now
-            {
-                match self.delete_counted(kind, key, &raw).await {
+        for (key, record, raw) in rows {
+            if record.expires <= now {
+                match self.delete_counted(kind, &key, &raw).await {
                     Ok(()) => deleted += 1,
                     Err(Error::Conflict(_)) => {}
                     Err(error) => return Err(error),
                 }
             }
         }
-        Ok((page.next_cursor, deleted))
+        Ok((next, deleted))
     }
 }

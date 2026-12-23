@@ -24,6 +24,7 @@ pub(crate) const MASTER: &str = "auth/v1/master";
 // the old 60 KiB limit can be upgraded without dropping a live credential.
 pub(crate) const MAX_RECORD: usize = 61 * 1024;
 const MAX_COUNTER_RETRIES: usize = 16;
+const REPORTED_REFS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -42,6 +43,10 @@ impl Kind {
         Self::Flow,
         Self::StaticKey,
     ];
+
+    fn prefix(self) -> String {
+        format!("{PREFIX}{}/", self.stripe_tag())
+    }
 
     pub(crate) fn ttl_prefix(self) -> Option<&'static str> {
         match self {
@@ -186,6 +191,39 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
         return Err(Error::Corruption("oversized authority record".into()));
     }
     serde_json::from_slice(bytes).map_err(|_| Error::Corruption("invalid authority record".into()))
+}
+
+/// The opaque reference of a record in operator logs.
+pub(crate) fn opaque(key: &str) -> String {
+    model::hex::encode(&ChunkId::from_bytes(key.as_bytes()).0[..8])
+}
+
+/// The rows one bounded traversal could not decode. Such a row is never returned, changed or
+/// deleted, and it counts against the bound of the traversal. A store error is never counted here.
+#[derive(Default)]
+pub(crate) struct Unresolved {
+    pub(crate) count: usize,
+    refs: Vec<String>,
+}
+
+impl Unresolved {
+    fn add(&mut self, key: &str) {
+        self.count += 1;
+        if self.refs.len() < REPORTED_REFS {
+            self.refs.push(opaque(key));
+        }
+    }
+
+    /// One summary for a whole traversal that is not complete.
+    pub(crate) fn report(&self, kind: Kind, bounded: bool) {
+        let message = format!(
+            "incomplete traversal: class={} unresolved={} bounded={bounded} refs={}",
+            kind.stripe_tag(),
+            self.count,
+            self.refs.join(",")
+        );
+        model::log::warn("auth", &message, &[]);
+    }
 }
 
 impl Authority {
@@ -463,6 +501,7 @@ impl Authority {
         ))
     }
 
+    #[cfg(feature = "scim-admin")]
     pub(crate) async fn list(
         &self,
         prefix: &str,
@@ -477,17 +516,58 @@ impl Authority {
         .await
     }
 
-    pub(crate) async fn list_records<T: DeserializeOwned + Send + 'static>(
+    /// One page of `kind`, each row read and decoded on its own. Returns the decoded rows with
+    /// their key and stored bytes, and the cursor behind every row of the page.
+    pub(crate) async fn read_rows<T: DeserializeOwned + Send + 'static>(
         &self,
-        prefix: &str,
+        kind: Kind,
         after: Option<String>,
         limit: usize,
+        unresolved: &mut Unresolved,
+    ) -> Result<(Vec<(String, T, Vec<u8>)>, Option<String>)> {
+        let store = self.records.clone();
+        let (rows, next, unread) = self
+            .run_state_blocking("authority list worker failed", move || {
+                let page = store.list(&kind.prefix(), after.as_deref(), limit)?;
+                let (mut rows, mut unread) = (Vec::new(), Vec::new());
+                for key in page.keys {
+                    let Some(raw) = store.load(&key)? else {
+                        continue;
+                    };
+                    match decode::<T>(&raw) {
+                        Ok(value) => rows.push((key, value, raw)),
+                        Err(_) => unread.push(key),
+                    }
+                }
+                Ok((rows, page.next_cursor, unread))
+            })
+            .await?;
+        unread.iter().for_each(|key| unresolved.add(key));
+        Ok((rows, next))
+    }
+
+    /// [`Self::read_rows`] for a caller that changes nothing: the page is read at once, and row by
+    /// row only when it holds a row that does not decode.
+    pub(crate) async fn read_values<T: DeserializeOwned + Send + 'static>(
+        &self,
+        kind: Kind,
+        after: Option<String>,
+        limit: usize,
+        unresolved: &mut Unresolved,
     ) -> Result<(Vec<T>, Option<String>)> {
         let store = self.records.clone();
-        let prefix = prefix.to_owned();
-        self.run_state_blocking("authority list worker failed", move || {
-            store.list_records(&prefix, after.as_deref(), limit, decode::<T>)
-        })
-        .await
+        let from = after.clone();
+        let page = self
+            .run_state_blocking("authority list worker failed", move || {
+                store.list_records(&kind.prefix(), from.as_deref(), limit, decode::<T>)
+            })
+            .await;
+        match page {
+            Err(Error::Corruption(_)) => {
+                let (rows, next) = self.read_rows(kind, after, limit, unresolved).await?;
+                Ok((rows.into_iter().map(|(_, value, _)| value).collect(), next))
+            }
+            page => page,
+        }
     }
 }

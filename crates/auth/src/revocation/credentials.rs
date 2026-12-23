@@ -14,7 +14,7 @@ use crate::{
     Authority,
     cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate, cas_mutate_authority},
     identity::IdentityProvider,
-    records::{self, Kind},
+    records::{self, Kind, opaque},
     static_key::{StaticKeyRecord, StaticKeySummary},
     sts::{CREDENTIAL_PREFIX, Issued, key as sts_key},
     table_store::{AuthRecordMutation, RecordCondition},
@@ -498,10 +498,6 @@ struct OwnerHeader {
     identity: Option<Identity>,
     owner_identity: Option<Identity>,
     principal: Option<Principal>,
-}
-
-fn opaque(key: &str) -> String {
-    model::hex::encode(&ChunkId::from_bytes(key.as_bytes()).0[..8])
 }
 
 #[cfg(feature = "scim-admin")]
