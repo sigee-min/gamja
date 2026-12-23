@@ -5,7 +5,8 @@ import type { AdminPage } from '@/components/layout/consoleNav';
 import { DiagnosticsModals, useAdminOverlays } from '@/components/modals/DiagnosticsModals';
 import { type Locale, setLocale } from '@/lib/i18n';
 import type { AgentCardView, ConsoleAdminOp } from '@/lib/types';
-import { nodeIssues } from '@/views/admin/overview/clusterHealth';
+import { ClusterHealthPanel } from '@/views/admin/overview/ClusterHealthPanel';
+import { computeClusterHealth, nodeIssues } from '@/views/admin/overview/clusterHealth';
 import wire from './rust_wire_contracts.json';
 import { TopologyView } from '@/views/admin/TopologyView';
 import { ErasureAndTiersSection } from '@/views/admin/topology/ErasureAndTiersSection';
@@ -310,18 +311,23 @@ describe('Target node of the repair actions', () => {
 
 type NodeState = AgentCardView['node_state'];
 
-/** Placement with the real overlays, on a cluster with the given nodes or without a report. */
-function Console({ cluster, ids = ['a', 'b'], state = 'active' }: { cluster?: string; ids?: string[]; state?: NodeState }) {
+const onOpExecuted = vi.fn();
+
+/** A page with the real overlays, on a cluster with the given nodes or without a report. Nodes come with Status. */
+function Console({ cluster, ids = ['a', 'b'], state = 'active', page = 'topology/tiers' }: { cluster?: string; ids?: string[]; state?: NodeState; page?: AdminPage }) {
   const agents = nodes(...ids).map((agent) => ({ ...agent, node_state: state }));
   const snapshot = cluster ? { ...FULL_CLUSTER_SNAPSHOT, cluster_id: cluster, agents } : null;
   const overlays = useAdminOverlays({ ...SETUP, clusterId: cluster });
   const trigger = (op: ConsoleAdminOp) => void overlays.triggerAdminOp(op);
-  const rest = { session: ADMIN_SESSION, autopilotStatus: null, onOpExecuted: vi.fn(), onRefreshAdminState: vi.fn() };
+  const rest = { session: ADMIN_SESSION, autopilotStatus: null, onOpExecuted, onRefreshAdminState: vi.fn() };
   return (
     <>
       <button onClick={() => trigger({ action: 'node_drain', target_node_id: 'b' })}>Drain</button>
       <button onClick={() => overlays.openDetail({ kind: 'node', agent: agents[1] })}>Open b</button>
-      {snapshot && <TopologyView {...TOPOLOGY_PROPS} snapshot={snapshot} onTriggerAdminOp={trigger} />}
+      {snapshot && <TopologyView {...TOPOLOGY_PROPS} page={page} snapshot={snapshot} onTriggerAdminOp={trigger} />}
+      {snapshot && page === 'topology' && (
+        <ClusterHealthPanel health={computeClusterHealth(snapshot)} capturedAtMs={0} onOpenDetail={vi.fn()} onNavigate={vi.fn()} />
+      )}
       <DiagnosticsModals {...rest} overlays={overlays} clusterSnapshot={snapshot} onNavigate={vi.fn()} />
     </>
   );
@@ -334,22 +340,23 @@ describe('Confirmation of a guarded action', () => {
   });
 
   /** Cluster A with node b chosen. `sent` has every write that reaches the server. */
-  async function openConsole(state?: NodeState) {
-    const server = { sent: [] as unknown[], hold: Promise.resolve() };
+  async function openConsole(state?: NodeState, page?: AdminPage) {
+    const server = { sent: [] as unknown[], hold: Promise.resolve(), reply: {} };
     vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
       if (path.endsWith('/erasure')) return new Response(JSON.stringify(ERASURE));
       if (path.endsWith('/preflight')) return new Response(JSON.stringify(PREFLIGHT));
       const body = JSON.parse(String(init.body));
       server.sent.push(body);
       await server.hold;
+      if (!path.endsWith('/preview')) return new Response(JSON.stringify(server.reply));
       const target = body.op.target_node_id;
       const impact = { gc_trigger: { mark_timeout_ms: '5000', dry_run: false }, repl_reconcile: {} }[String(body.op.action)] ?? { reason: body.op.reason ?? '' };
       const signed = { confirmation_token: 't', confirmation_digest: 'd', expires_at: 0, ttl_seconds: 60 };
       return new Response(JSON.stringify({ ...body.op, target, impact, expected_confirmation: target, ...signed }));
     });
-    const view = render(<Console cluster="A" state={state} />);
-    const show = (cluster?: string, ids?: string[]) =>
-      act(async () => view.rerender(<Console cluster={cluster} ids={ids} state={state} />));
+    const view = render(<Console cluster="A" state={state} page={page} />);
+    const show = (cluster?: string, ids?: string[], next = state) =>
+      act(async () => view.rerender(<Console cluster={cluster} ids={ids} state={next} page={page} />));
     await show('A');
     if (!state) choose('b');
     return { server, show, start: (name: string) => act(async () => button(name).click()) };
@@ -371,6 +378,7 @@ describe('Confirmation of a guarded action', () => {
     expect(enabled()).toEqual([]);
   });
 
+  const row = () => screen.getByRole('button', { name: /^(Unc|C)ordon b$/, hidden: true }).closest('tr')!;
   const sheetButton = (name: string) => within(screen.getByRole('dialog')).getByRole('button', { name });
 
   it.each([
@@ -378,6 +386,7 @@ describe('Confirmation of a guarded action', () => {
     ['en', 'Drain', 'node_drain', 'active', 'Reason'],
     ['ko', '배치 재개', 'node_uncordon', 'cordoned', '사유'],
     ['ko', '드레인', 'node_drain', 'cordoned', '사유'],
+    ['en', 'Uncordon', 'node_uncordon', 'draining', 'Reason'],
   ] as const)('%s, %s in the node sheet sends no reason and shows none', async (locale, name, action, state, reason) => {
     setLocale(locale);
     const { server, start } = await openConsole(state);
@@ -392,10 +401,57 @@ describe('Confirmation of a guarded action', () => {
     expect(server.sent.slice(1)).toEqual([{ op, confirmation_token: 't', confirm_target: 'b' }]);
   });
 
-  it.each<[Locale, string, string, string, RegExp]>([
-    ['en', 'Drain', 'Draining', 'this node', /requests and no new data.* is not moved, so .* not make the node safe to remove\.$/],
-    ['ko', '드레인', '드레인 중', '이 노드', /요청과 새 데이터를 .* 옮기지 않으므로, .* 안전하게 제거할 수 있는 것은 아닙니다\.$/],
-  ])('says the same about draining in the issue, the sheet and the confirmation (%s)', async (locale, name, label, self, says) => {
+  it.each<[NodeState, ...string[]]>([
+    ['active', 'Cordon', 'Drain'],
+    ['cordoned', 'Uncordon', 'Drain'],
+    ['draining', 'Uncordon'],
+    ['maintenance', 'Cordon', 'Drain'],
+    ['degraded', 'Cordon', 'Drain'],
+    ['fenced', 'Cordon', 'Drain'],
+  ])('offers the same for a node that is %s in the table and in the sheet', async (state, ...names) => {
+    const { server, start } = await openConsole(state, 'topology');
+    const offered = (root: HTMLElement) =>
+      within(root).getAllByRole('button', { name: /^(Uncordon|Cordon|Drain)/ }).map((found) => found.textContent);
+    expect(offered(row())).toEqual(names);
+    for (const name of names) {
+      await start(`${name} b`);
+      expect(server.sent.splice(0)).toEqual([{ op: { action: `node_${name.toLowerCase()}`, target_node_id: 'b' } }]);
+      await start('Cancel');
+      expect(server.sent).toEqual([]);
+    }
+    await start('Open b');
+    expect(offered(screen.getByRole('dialog'))).toEqual(names);
+  });
+
+  it.each([
+    ['refused', { ok: false, audit_seq: 1, outcome: 'failed', detail: 'conflict: fenced storage store' }],
+    ['accepted', { ok: true, audit_seq: 1, outcome: 'ok', detail: 'node state transitioned to active' }],
+  ])('shows a node as draining until a report says otherwise when Uncordon is %s', async (_, reply) => {
+    const { server, show, start } = await openConsole('draining', 'topology');
+    const status = () => screen.getByRole('region', { name: 'Cluster health', hidden: true });
+    server.reply = reply;
+    await start('Uncordon b');
+    const dialog = screen.getByRole('alertdialog');
+    expect(dialog).toHaveAccessibleDescription(/If all of its storage is fenced, the node refuses and keeps its state\.$/);
+    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'b' } });
+    await start('Uncordon node');
+    expect(server.sent).toHaveLength(2);
+    expect(onOpExecuted).toHaveBeenLastCalledWith(reply);
+    expect(row()).toHaveTextContent('Draining');
+    expect(status()).toHaveTextContent('0 of 2 nodes active');
+    expect(status()).toHaveTextContent(/bDraining\./);
+    await start('Open b');
+    expect(within(screen.getByRole('dialog')).getByText('Draining')).toBeInTheDocument();
+    await show('A', undefined, 'active');
+    expect(row()).toHaveTextContent('Active');
+    expect(status()).not.toHaveTextContent('Draining');
+    expect(within(screen.getByRole('dialog')).getByText('Active')).toBeInTheDocument();
+  });
+
+  it.each<[Locale, string, string, RegExp]>([
+    ['en', 'Draining', 'this node', /requests and no new data.* is not moved, so .* not make the node safe to remove\.$/],
+    ['ko', '드레인 중', '이 노드', /요청과 새 데이터를 .* 옮기지 않으므로, .* 안전하게 제거할 수 있는 것은 아닙니다\.$/],
+  ])('says the same about draining in the issue, the sheet and the confirmation (%s)', async (locale, label, self, says) => {
     setLocale(locale);
     const { start } = await openConsole('draining');
     const [issue] = nodeIssues({ ...nodes('b')[0], node_state: 'draining' }, 0);
@@ -404,7 +460,7 @@ describe('Confirmation of a guarded action', () => {
     const sheet = within(screen.getByRole('dialog'));
     expect(sheet.getByText(issue.detail)).toBeInTheDocument();
     expect(sheet.getByText(label)).toBeInTheDocument();
-    await act(async () => sheetButton(name).click());
+    await start('Drain');
     expect(screen.getByRole('alertdialog')).toHaveAccessibleDescription(
       issue.detail.replace(self, locale === 'en' ? 'b' : 'b 노드'),
     );
