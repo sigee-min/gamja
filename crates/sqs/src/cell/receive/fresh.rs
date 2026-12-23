@@ -7,8 +7,10 @@ use super::{
 use crate::{
     catalog::QueueRecord,
     cell::{
-        CellShard, MsgState, NUM_CELLS, QueueRuntime, TentativePopGuard, attempt::AttemptItem,
+        CellShard, MsgState, NUM_CELLS, QueueRuntime, TentativePopGuard,
+        attempt::AttemptItem,
         codec::MoveClaim,
+        refill::{recharge, spill_is_delayed, uncharge},
     },
 };
 use contracts::sqs::{ReceiveMessageReq, ReceiveResponseBudget, SqsError, SqsMessage, SqsResult};
@@ -24,6 +26,26 @@ fn account_popped(rt: &QueueRuntime, shard: &mut CellShard, count: usize, moving
     if moving {
         rt.move_claim_count.fetch_add(count, Ordering::SeqCst);
     }
+}
+
+/// Requeue after a failed claim. An exact claim of a delayed record that returns to spill takes
+/// its delayed charge back. A caller holding the message's op gate keeps it across this call: the
+/// requeue wakes receivers, and one that deleted the message would make it look spilled.
+fn requeue_claim(
+    rt: &QueueRuntime,
+    cell_idx: usize,
+    selection: (bool, bool),
+    items: &[(u64, u64, Option<String>)],
+    reservation: &mut TentativePopGuard<'_>,
+    delayed_seq: Option<u64>,
+) -> SqsResult<()> {
+    requeue_uncommitted(rt, cell_idx, selection, items, reservation);
+    if let Some(seq) = delayed_seq
+        && !rt.cells[cell_idx].lock().msgs.contains_key(&seq)
+    {
+        recharge(&rt.ready_count, &rt.delayed_count)?;
+    }
+    Ok(())
 }
 
 pub(super) struct FreshReceivePlan<'a> {
@@ -62,10 +84,12 @@ pub(super) fn receive_fresh(
             break;
         }
         let cell_idx = (start_cell + offset) % NUM_CELLS;
+        // Set when an exact claim selects a record that spills as delayed.
+        let mut delayed_seq = None;
         macro_rules! abort_cell {
             ($rest:expr, $res:expr, $err:expr) => {{
                 let mut res = $res;
-                requeue_uncommitted(rt, cell_idx, selection, $rest, &mut res);
+                requeue_claim(rt, cell_idx, selection, $rest, &mut res, delayed_seq)?;
                 return if out.is_empty() {
                     Err($err)
                 } else {
@@ -74,6 +98,7 @@ pub(super) fn receive_fresh(
             }};
         }
         // Exact selection can reach spilled records behind unrelated resident entries.
+        let _refill_gate = plan.exact.map(|_| rt.refill_gates[cell_idx].lock());
         let exact_gate = plan
             .exact
             .map(|((cell, seq), _)| rt.msg_ops.lock(usize::from(cell), seq));
@@ -91,7 +116,18 @@ pub(super) fn receive_fresh(
         let (mut popped, needs_refill) = {
             let mut shard = rt.cells[cell_idx].lock();
             let items = if let Some(stored) = selected.as_ref() {
-                ack::pop_exact_standard(&mut shard, stored, plan.move_claim)
+                let delayed = spill_is_delayed(&stored.into(), rt.recovered_at_ms);
+                delayed_seq = delayed.then_some(stored.seq);
+                let spilled = !shard.msgs.contains_key(&stored.seq);
+                let items = ack::pop_exact_standard(&mut shard, stored, plan.move_claim);
+                if spilled && delayed {
+                    if let Err(err) = uncharge(&rt.delayed_count) {
+                        shard.msgs.remove(&stored.seq);
+                        return Err(err);
+                    }
+                    rt.ready_count.fetch_add(1, Ordering::Relaxed);
+                }
+                items
             } else {
                 ack::pop_from_shard(
                     &mut shard,
@@ -154,7 +190,6 @@ pub(super) fn receive_fresh(
             let stored = match rt.durable.get_message_raw(&rt.qhash, cell_idx as u16, seq) {
                 Ok(stored) => stored,
                 Err(err) => {
-                    drop(op_guard);
                     abort_cell!(&popped[idx_pos..], reservation, err);
                 }
             };
@@ -165,14 +200,14 @@ pub(super) fn receive_fresh(
             if plan.exact.is_some_and(|(_, id)| stored.message_id != id)
                 || (moving && stored.visible_at_ms > now)
             {
-                drop(op_guard);
-                requeue_uncommitted(
+                requeue_claim(
                     rt,
                     cell_idx,
                     selection,
                     &popped[idx_pos..],
                     &mut reservation,
-                );
+                    delayed_seq,
+                )?;
                 return Ok((now, out, delivered));
             }
             if stored.sent_ts_ms.saturating_add(retention_ms) <= now {
@@ -184,7 +219,6 @@ pub(super) fn receive_fresh(
                         Ok(deleted) => deleted,
                         Err(err) => {
                             // Preserve retry state without releasing the slab payload.
-                            drop(op_guard);
                             abort_cell!(&popped[idx_pos..], reservation, err);
                         }
                     };
@@ -225,7 +259,6 @@ pub(super) fn receive_fresh(
             ) {
                 Ok(c) => c,
                 Err(err) => {
-                    drop(op_guard);
                     abort_cell!(&popped[idx_pos..], reservation, err);
                 }
             };
@@ -248,7 +281,6 @@ pub(super) fn receive_fresh(
                 Err(err) => Some(err),
             };
             if let Some(err) = err {
-                drop(op_guard);
                 abort_cell!(&popped[idx_pos..], reservation, err);
             }
 

@@ -3,17 +3,19 @@
 //! DelaySeconds/VisibilityTimeout timing wheel, MD5 checksums, DLQ redrive & move tasks.
 
 use crate::support::{
-    create_q, create_store, del_msg, make_queue, open_engine, open_store, q_attrs, recv_msgs,
-    redrive_attrs, send_fifo, send_msg,
+    CellHarness, create_q, create_store, del_msg, make_queue, open_engine, open_store, q_attrs,
+    recv_msgs, redrive_attrs, send_fifo, send_msg,
 };
 use contracts::sqs::{
-    AddPermissionReq, CancelMessageMoveTaskReq, CreateQueueReq, GetQueueUrlReq,
-    ListDeadLetterSourceQueuesReq, ListMessageMoveTasksReq, ListQueueTagsReq, ListQueuesReq,
-    PurgeQueueReq, ReceiveMessageReq, RemovePermissionReq, SendMessageBatchEntry,
-    SendMessageBatchReq, SendMessageReq, SetQueueAttributesReq, SqsErrorCode,
-    SqsMessageAttributeValue, SqsPort, StartMessageMoveTaskReq, TagQueueReq, UntagQueueReq,
+    AddPermissionReq, CancelMessageMoveTaskReq, ChangeMessageVisibilityReq,
+    ClaimMessageByCursorReq, CreateQueueReq, GetQueueUrlReq, ListDeadLetterSourceQueuesReq,
+    ListMessageMoveTasksReq, ListQueueTagsReq, ListQueuesReq, PeekMessagesReq, PurgeQueueReq,
+    ReceiveMessageReq, RemovePermissionReq, SendMessageBatchEntry, SendMessageBatchReq,
+    SendMessageReq, SetQueueAttributesReq, SqsErrorCode, SqsMessageAttributeValue, SqsPort,
+    StartMessageMoveTaskReq, TagQueueReq, UntagQueueReq,
 };
 use contracts_test_support::ContentSlab;
+use model::time::ManualClock;
 use sqs::{
     SqsConfig, SqsEngine,
     cell::{NUM_CELLS, QueueRuntime, store::CellDurableStore, wheel::TimingWheel},
@@ -900,4 +902,160 @@ async fn wheel_rearms_an_unreadable_queue_and_discards_a_deleted_one() {
     assert_eq!(settled, (1, 1));
     let ready = &q_attrs(&engine, &urls[0]).await["ApproximateNumberOfMessages"];
     assert_eq!(ready, "1");
+}
+
+type Capped = (QueueRuntime, Arc<parking_lot::Mutex<TimingWheel>>);
+
+fn capped(h: &CellHarness, cap: usize) -> Capped {
+    let wheel = Arc::new(parking_lot::Mutex::new(TimingWheel::new(1_000_000)));
+    let (store, slab) = (h.store.clone(), h.slab.clone());
+    let kv = CellDurableStore::with_durability(store, slab, h.durability.clone());
+    let (w, clock) = (wheel.clone(), h.clock.clone());
+    let rt = QueueRuntime::open_with_resident_cap(&h.queue, kv, w, Default::default(), clock, cap);
+    (rt.unwrap(), wheel)
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // The commit hook blocks a plain OS thread.
+fn spilled_records_keep_one_charge_through_expiry_refill_and_reopen() {
+    // Resident cap (all filled), resident delay, spill delay, retention, first drain at,
+    // reopened at, delayed left. A first drain at 10 means both were sent after a clock rollback.
+    for row in [
+        (256, 900, 60, 60, 60, None, 256),    // expiry at eligibility
+        (1, 900, 90, 60, 60, None, 1),        // before it
+        (1, 900, 30, 60, 60, None, 1),        // after it
+        (1, 0, 60, 60, 60, None, 0),          // behind a ready resident
+        (1, 900, 0, 60, 60, None, 1),         // immediate spill
+        (1, 900, 45, 60, 60, Some(30), 1),    // reopened before eligibility
+        (1, 900, 10, 60, 60, Some(30), 1),    // reopened after it
+        (1, 0, 900, 60, 80, Some(60), 0),     // cold cleanup of an in-flight record fails
+        (300, 900, 900, 60, 60, Some(60), 0), // and of its second delete chunk
+        (1, 0, 30, 600, 60, None, 0),         // demand refill promotes
+        (1, 900, 30, 600, 60, None, 1),       // timer refill promotes
+        (1, 0, 10, 600, 60, Some(30), 0),     // reopened as ready, not promoted again
+        (1, 0, 30, 600, 10, None, 0),         // rolled back: loaded delayed, then promoted
+        (1, 30, 10, 600, 10, None, 0),        // rolled back: the delayed resident is evicted
+    ] {
+        let (cap, resident, spill, retention, first, reopen, delayed) = row;
+        let mut h = CellHarness::new("spill.fifo", true, 32, None);
+        h.queue.message_retention_period = retention;
+        h.advance_secs(if first == 10 { 100 } else { 0 });
+        let (mut rt, mut wheel) = capped(&h, cap);
+        h.clock.set_ms(1_000_000);
+        for i in 0..=cap {
+            h.queue.delay_seconds = if i < cap { resident } else { spill };
+            h.send(&rt, &format!("msg-{i:04}"), Some("g"));
+        }
+        if let Some(at) = reopen {
+            if at == 60 {
+                h.advance_secs(40);
+                h.receive(&rt, 1).unwrap();
+                let done = usize::from(cap > 256);
+                h.durability.before.fail_io_after(done, "cold delete");
+            }
+            h.clock.set_ms(1_000_000 + at * 1000);
+            (rt, wheel) = capped(&h, cap);
+            h.durability.before.clear();
+            let due = usize::from(u64::from(resident) <= at) + usize::from(u64::from(spill) <= at);
+            assert_eq!(rt.approximate_counts().0, due, "{row:?}");
+        }
+        // Slow commits keep a second receiver inside every cleanup of the first.
+        h.durability.before.arm(|| {
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(())
+        });
+        for at in [first, 80] {
+            h.clock.set_ms(1_000_000 + at * 1000);
+            for _ in 0..3 {
+                h.fire_due(&rt, &wheel);
+                let got = std::thread::scope(|s| {
+                    let other = s.spawn(|| h.receive(&rt, 10).unwrap());
+                    [h.receive(&rt, 10).unwrap(), other.join().unwrap()].concat()
+                });
+                for m in got {
+                    rt.delete_message(&h.queue, &m.receipt_handle).unwrap();
+                }
+            }
+        }
+        assert_eq!(rt.approximate_counts(), (0, 0, delayed), "{row:?}");
+    }
+}
+
+async fn counts(engine: &SqsEngine, url: &str) -> [String; 3] {
+    let all = q_attrs(engine, url).await;
+    ["", "NotVisible", "Delayed"].map(|k| all[&format!("ApproximateNumberOfMessages{k}")].clone())
+}
+
+#[tokio::test]
+async fn cursor_claims_move_a_due_delayed_spill_exactly_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = create_store(dir.path(), "claim.img", 64);
+    let (slab, clock) = (Arc::<ContentSlab>::default(), ManualClock::arc(1_000_000));
+    let table = Arc::new(TableEngine::new(store.clone(), slab.clone()));
+    let (s, t, c) = (slab.clone(), table.clone(), clock.clone());
+    let engine = SqsEngine::open_with_clock(store, s, t, table, Default::default(), c);
+    engine.shutdown().await;
+    let attributes = BTreeMap::from([("DelaySeconds".into(), "900".into())]);
+    let url = create_q(&engine, "claims", attributes).await.queue_url;
+    // Each empty receive advances the cell cursor, so every send lands in the first cell.
+    let send = async |body: String| {
+        let id = send_msg(&engine, &url, body).await;
+        for _ in 1..NUM_CELLS {
+            recv_msgs(&engine, &url, 1, None, None).await;
+        }
+        id
+    };
+    for _ in 0..256 {
+        send("resident".into()).await;
+    }
+    let attributes = BTreeMap::from([("DelaySeconds".into(), "60".into())]);
+    let (queue_url, mut cursor, mut seen) = (url.clone(), None, Vec::new());
+    let set = SetQueueAttributesReq {
+        queue_url,
+        attributes,
+    };
+    engine.set_queue_attributes(&set).await.unwrap();
+    let ids = [send("p".repeat(5000)).await, send("s".repeat(5000)).await];
+    clock.advance_secs(60);
+    for _ in 0..3 {
+        let queue_url = url.clone();
+        let req = PeekMessagesReq {
+            queue_url,
+            max_number_of_messages: Some(100),
+            cursor,
+        };
+        let page = engine.peek_messages(&req).await.unwrap();
+        (cursor, seen) = (page.next_cursor, [seen, page.messages].concat());
+    }
+    let [promoted, spilled] = ids.map(|message_id| {
+        let found = seen
+            .iter()
+            .find(|m| m.message.message_id == message_id)
+            .unwrap();
+        let (queue_url, cursor) = (url.clone(), found.cursor.clone());
+        let visibility_timeout = Some(30);
+        ClaimMessageByCursorReq {
+            queue_url,
+            cursor,
+            message_id,
+            visibility_timeout,
+        }
+    });
+    // Attribute reads drive the wheel, so the spilled claims come before the first one.
+    slab.before_read.fail_io_after(0, "payload read");
+    assert!(engine.claim_message_by_cursor(&spilled).await.is_err());
+    slab.before_read.clear();
+    let claimed = engine.claim_message_by_cursor(&spilled).await.unwrap();
+    assert_eq!(counts(&engine, &url).await, ["1", "1", "256"]); // the other was promoted
+    // Into the full cell the released claim spills again, with no receive count.
+    let release = ChangeMessageVisibilityReq {
+        queue_url: url.clone(),
+        receipt_handle: claimed.message.unwrap().receipt_handle,
+        ..Default::default()
+    };
+    engine.change_message_visibility(&release).await.unwrap();
+    assert_eq!(counts(&engine, &url).await, ["2", "0", "256"]);
+    engine.claim_message_by_cursor(&spilled).await.unwrap();
+    engine.claim_message_by_cursor(&promoted).await.unwrap();
+    assert_eq!(counts(&engine, &url).await, ["0", "2", "256"]);
 }
