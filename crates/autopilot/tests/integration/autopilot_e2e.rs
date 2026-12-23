@@ -634,6 +634,7 @@ async fn ask_operator_fallback_llm_redaction_and_step_cap() {
             {"id":"c4","type":"function","function":{"name":"adjust_scrub_iops","arguments":"{\"node_id\":\"node-04\",\"iops_limit\":500}"}},
             {"id":"c5","type":"function","function":{"name":"adjust_scrub_iops","arguments":"{\"node_id\":\"node-04\",\"iops_limit\":0}"}},
             {"id":"c6","type":"function","function":{"name":"force_failover","arguments":"{\"group_id\":\"rg-99\",\"target_replica_id\":\"rep-2\"}"}},
+            {"id":"c7","type":"function","function":{"name":"force_failover","arguments":"{\"group_id\":\"rg-01\",\"target_replica_id\":\"rep-2\"}"}},
             {"id":"c3","type":"function","function":{"name":"escalate_deep_rca","arguments":"{\"reason\":\"deep\"}"}}
         ]}}]})),
         ok_content("Prescription rx-000001 queued card-000001; run `confirm card-000001`."),
@@ -658,11 +659,38 @@ async fn ask_operator_fallback_llm_redaction_and_step_cap() {
     else {
         panic!("expected an LLM plan");
     };
+    let entries = eng.audit_log().len();
     // Spawning keeps the dispatch future `Send`.
     let done = tokio::spawn(plan.execute()).await.unwrap().unwrap();
+    // Until commit (or if the caller drops `done`), nothing is staged on the engine.
+    assert_eq!(
+        (eng.audit_log().len(), eng.pending_cards().len()),
+        (entries, 1)
+    );
     let ans = eng.commit_ask(done).unwrap();
     assert_eq!(backend.tier1.lock().unwrap().len(), tier1_ran);
-    assert_eq!(ans.blocked_cards[0].action_name, "ForceFailover");
+    let cards: Vec<_> = (ans.blocked_cards.iter())
+        .map(|c| {
+            (
+                c.card_id.as_str(),
+                c.action.to_args_json()["group_id"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        cards,
+        [
+            ("card-000002", json!("rg-99")),
+            ("card-000003", json!("rg-01"))
+        ]
+    );
+    assert!(ans.blocked_cards.iter().all(|c| {
+        c.created_at_ms == 1_700_000_020_000
+            && c.status == ApprovalCardStatus::Pending
+            && c.evidence_summary
+                .contains("Operator question: Explain; token=[REDACTED")
+    }));
+    assert_eq!(eng.pending_cards().len(), 3);
     let replies: Vec<_> = mock.captured()[1].json_body["messages"]
         .as_array()
         .unwrap()
@@ -672,6 +700,7 @@ async fn ask_operator_fallback_llm_redaction_and_step_cap() {
         .collect();
     assert_eq!(replies[2], r#"{"error":"read_only_mode"}"#);
     assert!(replies[3].contains("denied_bounds") && replies[4].contains(r#""pending-card-1""#));
+    assert!(replies[5].contains(r#""pending-card-2""#));
     let audit: Vec<_> = (eng.audit_log().entries().iter())
         .filter(|e| e.timestamp_ms == 1_700_000_020_000)
         .map(|e| (e.action.as_str(), e.tier, e.status.as_str()))
@@ -685,6 +714,7 @@ async fn ask_operator_fallback_llm_redaction_and_step_cap() {
             ("get_node_metrics", T0, "executed"),
             ("AdjustScrubIops", T1, "rejected_readonly_mode"),
             ("AdjustScrubIops", T1, "denied_bounds"),
+            ("ForceFailover", t2, "blocked_requires_human_approval"),
             ("ForceFailover", t2, "blocked_requires_human_approval"),
             ("escalate_deep_rca", T0, "escalated_to_deep"),
         ]
