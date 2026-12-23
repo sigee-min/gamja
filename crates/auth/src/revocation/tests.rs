@@ -16,7 +16,7 @@ use contracts_test_support::{HookedTable, MemTable};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 #[cfg(feature = "scim-admin")]
 use transport::http_client::{HttpClient, HttpRequest};
@@ -537,6 +537,104 @@ async fn traversal_is_bounded_and_reports_incomplete_coverage() -> Result<()> {
     assert_eq!((again.unresolved, again.deleted), (1, 0), "never complete");
     assert!(auth.records.load(&gone)?.is_none());
     assert!(auth.records.load(&row)?.is_some() && auth.records.load(&key)?.is_some());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quota_maintenance_resumes_across_calls() -> Result<()> {
+    use crate::table_store::{AuthRecordMutation, RecordCondition};
+    use contracts::table::{AttributeValue, KeyScalar};
+    // The first row of every session page read; one read can be held and one can fail.
+    let pages = Arc::new(parking_lot::Mutex::new(Vec::<Option<u32>>::new()));
+    let (hold, fail_at) = (Arc::<AtomicBool>::default(), Arc::<AtomicUsize>::default());
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let (seen, held, fails, wait) = (pages.clone(), hold.clone(), fail_at.clone(), gate.clone());
+    let mem = Arc::new(MemTable::default());
+    let store = HookedTable::new(mem.clone())
+        .on_query(move |port, req| {
+            let pk = req.key_condition.expr_attr_values.get(":pk");
+            if matches!(pk, Some(AttributeValue::S(pk)) if pk == "session") {
+                let start = req
+                    .exclusive_start_key
+                    .as_ref()
+                    .and_then(|key| match &key.sk {
+                        Some(KeyScalar::String(sk)) => sk.parse().ok(),
+                        _ => None,
+                    });
+                let read = {
+                    let mut seen = seen.lock();
+                    seen.push(start);
+                    seen.len()
+                };
+                if held.swap(false, Ordering::SeqCst) {
+                    wait.wait();
+                    wait.wait();
+                }
+                let once = fails.compare_exchange(read, 0, Ordering::SeqCst, Ordering::SeqCst);
+                if once.is_ok() {
+                    return Err(Error::backend_message("injected page failure"));
+                }
+            }
+            port.query(req)
+        })
+        .platform_client(mem);
+    let config = || {
+        let mut cfg = Config::new("https://auth.example.test").unwrap();
+        (cfg.limits.max_sessions, cfg.limits.max_flows) = (2100, 1);
+        cfg
+    };
+    let auth = Authority::new(store.clone(), config()).await?;
+    let row = |i: u32| format!("auth/v1/session/{i:064}");
+    let add = |node: &Arc<Authority>, i: u32, expires: u64| {
+        let (node, key) = (node.clone(), row(i));
+        async move {
+            let value = serde_json::json!({"expires": expires});
+            node.create_counted(Kind::Session, key, &value, 2100).await
+        }
+    };
+    // The expired row is last, beyond the reach of one call.
+    for i in 0..2100 {
+        add(&auth, i, if i < 2099 { u64::MAX } else { 1 }).await?;
+    }
+    pages.lock().clear();
+    hold.store(true, Ordering::SeqCst);
+    let late = tokio::spawn(add(&auth, 3000, u64::MAX));
+    gate.wait();
+    let full = add(&auth, 3001, u64::MAX).await;
+    assert!(matches!(full, Err(Error::ResourceExhausted(_))));
+    assert_eq!(pages.lock().len(), 1 + 16);
+    fail_at.store(1 + 16 + 1, Ordering::SeqCst);
+    gate.wait();
+    assert!(late.await.unwrap().is_err());
+    // Another class in between has its own position.
+    for id in ["auth/v1/flow/a", "auth/v1/flow/b"] {
+        let value = serde_json::json!({"expires": 1});
+        auth.create_counted(Kind::Flow, id.into(), &value, 1)
+            .await?;
+    }
+    pages.lock().clear();
+    add(&auth, 3002, u64::MAX).await?;
+    assert_eq!(*pages.lock(), [Some(2047)], "late caller set it back");
+    // Completed pages are kept when a later one fails.
+    pages.lock().clear();
+    fail_at.store(3, Ordering::SeqCst);
+    assert!(add(&auth, 3003, u64::MAX).await.is_err());
+    // The same call wraps and reclaims a changed row at the front.
+    let condition = RecordCondition::from_raw(auth.records.load(&row(0))?.as_deref());
+    let changed = br#"{"expires":1}"#.to_vec();
+    auth.apply(vec![AuthRecordMutation::put(row(0), condition, changed)])
+        .await?;
+    pages.lock().clear();
+    add(&auth, 3004, u64::MAX).await?;
+    let read = pages.lock().clone();
+    assert_eq!((read.len(), read[0], read[15]), (16, Some(255), None));
+    // A restart reads from the first row again, and every release was counted once.
+    let restarted = Authority::new(store, config()).await?;
+    pages.lock().clear();
+    let full = add(&restarted, 3005, u64::MAX).await;
+    assert!(matches!(full, Err(Error::ResourceExhausted(_))));
+    assert_eq!(pages.lock()[0], None);
+    assert!(restarted.records.load(&row(2))?.is_some());
     Ok(())
 }
 

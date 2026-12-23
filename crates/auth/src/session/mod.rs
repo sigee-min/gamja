@@ -289,19 +289,36 @@ impl Authority {
         if kind.ttl_prefix().is_none() {
             return Ok(0);
         }
+        let shared = &self.expiry_cursors[kind.index()];
+        let (mut turn, start) = shared.lock().clone();
         let mut unread = Unresolved::default();
-        let mut cursor = None;
-        let mut deleted = 0usize;
+        let mut cursor = start.clone();
+        let (mut wrapped, mut covered, mut deleted) = (false, false, 0usize);
         for _ in 0..16 {
             let (next, page_deleted) = self.prune_page(kind, cursor, 128, &mut unread).await?;
             deleted = deleted.saturating_add(page_deleted);
             cursor = next;
-            if deleted > 0 || cursor.is_none() {
+            {
+                // A caller that lost the turn never publishes again, so a late completion cannot
+                // move the position back. A published `None` is where a full rotation ends.
+                let mut latest = shared.lock();
+                if latest.0 == turn {
+                    turn += 1;
+                    *latest = (turn, cursor.clone());
+                }
+            }
+            // Past the last row, go on from the first one until the start is passed.
+            covered = match cursor {
+                None => wrapped || start.is_none(),
+                Some(_) => wrapped && cursor >= start,
+            };
+            wrapped |= cursor.is_none();
+            if covered || deleted > 0 {
                 break;
             }
         }
         if unread.count > 0 {
-            unread.report(kind, deleted == 0 && cursor.is_some());
+            unread.report(kind, !covered && deleted == 0);
         }
         Ok(deleted)
     }
