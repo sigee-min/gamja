@@ -6,7 +6,7 @@ import { PilotWidget } from '@/components/pilot/PilotWidget';
 import { DOCK_CLASS, NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
-import type { AutopilotStatus } from '@/lib/types';
+import type { AutopilotStatus, Locale } from '@/lib/types';
 import { AutomationView } from '@/views/admin/AutomationView';
 import { SecurityView } from '@/views/admin/SecurityView';
 import { createDeferred } from './deferred';
@@ -153,7 +153,7 @@ describe('Admin-only pure conversational PilotWidget', () => {
     render(<PilotHarness />);
     await user.click(screen.getByRole('button', { name: 'Pilot 열기' }));
 
-    const panel = await screen.findByRole('region', { name: 'AI Ops 파일럿' });
+    const panel = await screen.findByRole('region', { name: 'Pilot' });
     expect(panel.parentElement).toHaveClass(DOCK_CLASS.panel);
     expect(panel.parentElement).toHaveAttribute('data-dock-notifications', 'idle');
     expect(within(panel).getByText('device-00')).toBeInTheDocument();
@@ -223,23 +223,9 @@ describe('Admin-only pure conversational PilotWidget', () => {
       suppressed_by_maintenance: false,
     });
 
-    render(
-      <PilotWidget
-        workspace="admin"
-        isAdmin
-        autopilotStatus={NATIVE_ONLY_AUTOPILOT_STATUS}
-        activeViewLabel="Overview"
-        attachedTarget={null}
-        open
-        onOpenChange={vi.fn()}
-        onClearAttachedTarget={vi.fn()}
-        onAfterAction={onAfterAction}
-        csrfToken="csrf-admin"
-        locale="en"
-      />,
-    );
+    renderPilot(NATIVE_ONLY_AUTOPILOT_STATUS, onAfterAction);
 
-    const panel = await screen.findByRole('region', { name: 'AI Ops pilot' });
+    const panel = await screen.findByRole('region', { name: 'Pilot' });
     expect(within(panel).getByText('Rules only')).toBeInTheDocument();
     expect(within(panel).getByText('Suggestions')).toBeInTheDocument();
     expect(within(panel).getByText('Drain degraded node-2')).toBeInTheDocument();
@@ -278,7 +264,7 @@ describe('Admin-only pure conversational PilotWidget', () => {
     expect(decideBubble.querySelectorAll('button')).toHaveLength(0);
   });
 
-  function renderPilot(autopilotStatus: AutopilotStatus, onAfterAction: () => void) {
+  function renderPilot(autopilotStatus: AutopilotStatus, onAfterAction: () => void, locale: Locale = 'en') {
     return render(
       <PilotWidget
         workspace="admin"
@@ -291,10 +277,19 @@ describe('Admin-only pure conversational PilotWidget', () => {
         onClearAttachedTarget={vi.fn()}
         onAfterAction={onAfterAction}
         csrfToken="csrf-admin"
-        locale="en"
+        locale={locale}
       />,
     );
   }
+
+  it.each([
+    ['응답이 유독 느린 요청 진단', 'Diagnose high tail latency'],
+    ['데이터 보호와 스크럽 상태 확인', 'Check durability & scrub status'],
+  ])('offers "%s" in Korean and sends the prompt that the server knows', async (label, prompt) => {
+    renderPilot(NATIVE_ONLY_AUTOPILOT_STATUS, vi.fn(), 'ko');
+    await userEvent.click(await screen.findByRole('button', { name: label }));
+    await waitFor(() => expect(api.askAutopilot).toHaveBeenCalledWith(prompt, 'csrf-admin', null));
+  });
 
   it('switches Tier2ApprovalMode via Decision AI selector, shows Hourly Breaker, and inspects Tier2EvidenceDossier + OpenRouter verdict', async () => {
     const user = userEvent.setup();
@@ -311,7 +306,7 @@ describe('Admin-only pure conversational PilotWidget', () => {
 
     renderPilot(CONFIGURED_AUTOPILOT_STATUS, onAfterAction);
 
-    const panel = await screen.findByRole('region', { name: 'AI Ops pilot' });
+    const panel = await screen.findByRole('region', { name: 'Pilot' });
     expect(within(panel).getByText('2 / 12')).toBeInTheDocument();
 
     const modeTrigger = within(panel).getByRole('combobox', { name: 'Decision AI Tier-2 Mode' });
@@ -383,7 +378,7 @@ describe('Admin-only pure conversational PilotWidget', () => {
       />,
     );
 
-    const panel = await screen.findByRole('region', { name: 'AI Ops pilot' });
+    const panel = await screen.findByRole('region', { name: 'Pilot' });
     expect(within(panel).getByText('0 / 12')).toBeInTheDocument();
     expect(within(panel).getByText('llm_unconfigured')).toBeInTheDocument();
 

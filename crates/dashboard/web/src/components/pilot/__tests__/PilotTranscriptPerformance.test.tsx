@@ -110,7 +110,7 @@ describe('Pilot transcript retention policy and render isolation (#1316)', () =>
     }
 
     render(<PilotHarness />);
-    const panel = await screen.findByRole('region', { name: 'AI Ops pilot' });
+    const panel = await screen.findByRole('region', { name: 'Pilot' });
 
     const turns = Math.ceil(PILOT_TRANSCRIPT_MAX_MESSAGES / 2) + 3;
     const input = within(panel).getByRole('textbox');
@@ -148,12 +148,12 @@ describe('Pilot transcript retention policy and render isolation (#1316)', () =>
     await user.click(
       within(panel).getByRole('button', { name: t('pilot.close', undefined, 'en') }),
     );
-    expect(screen.queryByRole('region', { name: 'AI Ops pilot' })).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Pilot' })).toBeNull();
     expect(scrollIntoViewSpy).not.toHaveBeenCalled();
 
     // Reopen widget: bounded transcript and unsent draft are preserved and scrolled into view.
     await user.click(screen.getByRole('button', { name: t('pilot.open', undefined, 'en') }));
-    const reopenedPanel = await screen.findByRole('region', { name: 'AI Ops pilot' });
+    const reopenedPanel = await screen.findByRole('region', { name: 'Pilot' });
     expect(reopenedPanel.querySelectorAll('[data-pilot-message-id]')).toHaveLength(
       PILOT_TRANSCRIPT_MAX_MESSAGES,
     );
@@ -212,7 +212,7 @@ describe('Pilot transcript retention policy and render isolation (#1316)', () =>
       />,
     );
 
-    const panel = await screen.findByRole('region', { name: 'AI Ops pilot' });
+    const panel = await screen.findByRole('region', { name: 'Pilot' });
     const input = within(panel).getByRole('textbox');
 
     // Seed history with one turn first.

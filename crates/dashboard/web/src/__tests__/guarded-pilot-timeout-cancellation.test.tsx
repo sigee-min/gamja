@@ -166,7 +166,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
       />,
     );
 
-    const panel = screen.getByRole('region', { name: 'AI Ops pilot' });
+    const panel = screen.getByRole('region', { name: 'Pilot' });
     const modeTrigger = within(panel).getByRole('combobox', { name: 'Decision AI Tier-2 Mode' });
     await user.click(modeTrigger);
     await user.click(await screen.findByRole('option', { name: 'Advisory' }));
@@ -231,7 +231,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
       />,
     );
 
-    const panel = screen.getByRole('region', { name: 'AI Ops pilot' });
+    const panel = screen.getByRole('region', { name: 'Pilot' });
     await user.click(within(panel).getByRole('combobox', { name: 'Decision AI Tier-2 Mode' }));
     await user.click(await screen.findByRole('option', { name: 'Advisory' }));
 
@@ -281,7 +281,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     };
     const { rerender } = render(<PilotWidget {...props} open />);
 
-    const panel = screen.getByRole('region', { name: 'AI Ops pilot' });
+    const panel = screen.getByRole('region', { name: 'Pilot' });
     await user.click(within(panel).getByRole('combobox', { name: 'Decision AI Tier-2 Mode' }));
     await user.click(await screen.findByRole('option', { name: 'Advisory' }));
     expect(capturedSignal?.aborted).toBe(false);
@@ -338,7 +338,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
       locale: 'en' as const,
     };
     const { rerender } = render(<PilotWidget {...props} />);
-    const panel = screen.getByRole('region', { name: 'AI Ops pilot' });
+    const panel = screen.getByRole('region', { name: 'Pilot' });
     const modeTrigger = within(panel).getByRole('combobox', { name: 'Decision AI Tier-2 Mode' });
     await user.click(modeTrigger);
     await user.click(await screen.findByRole('option', { name: 'Advisory' }));
@@ -525,7 +525,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
       locale: 'en' as const,
     };
     const { rerender } = render(<PilotWidget {...props} open />);
-    const panel = screen.getByRole('region', { name: 'AI Ops pilot' });
+    const panel = screen.getByRole('region', { name: 'Pilot' });
     fireEvent.click(within(panel).getByRole('button', { name: 'See evidence' }));
     const drawer = await screen.findByRole('dialog');
     fireEvent.click(within(drawer).getByRole('button', { name: 'Approve' }));

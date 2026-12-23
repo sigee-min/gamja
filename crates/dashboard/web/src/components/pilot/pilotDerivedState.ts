@@ -1,4 +1,5 @@
 import { ApiError } from '@/lib/api';
+import { t, type TranslationKey } from '@/lib/i18n';
 import type {
   AutopilotApprovalCard,
   AutopilotContext,
@@ -271,6 +272,17 @@ function isSuggestedPromptValidForSnapshot(
   return true;
 }
 
+/** The prompts that are always offered. The words are sent as they are; only the label is translated. */
+const BUILT_IN_PROMPTS: ReadonlyMap<string, TranslationKey> = new Map([
+  ['Diagnose high tail latency', 'pilot.ask_latency'],
+  ['Check durability & scrub status', 'pilot.ask_durability'],
+]);
+
+export function promptLabel(prompt: string, locale: PilotWidgetProps['locale']): string {
+  const key = BUILT_IN_PROMPTS.get(prompt);
+  return key ? t(key, undefined, locale) : prompt;
+}
+
 export function deriveSuggestedChips(
   snapshot: PilotPrescriptionSnapshot,
   prescriptionsOpen: boolean,
@@ -305,8 +317,7 @@ export function deriveSuggestedChips(
       ...snapshot.pendingCards.slice(0, 2).map((c) => `${confirmVerb} ${c.card_id}`),
       ...snapshot.visiblePrescriptions.slice(0, 1).map((rx) => `Explain ${rx.prescription_id}`),
       ...reconciledServerPrompts,
-      'Diagnose high tail latency',
-      'Check durability & scrub status',
+      ...BUILT_IN_PROMPTS.keys(),
     ]),
   ).filter((chip) => !stripChipLabels.has(chip));
 

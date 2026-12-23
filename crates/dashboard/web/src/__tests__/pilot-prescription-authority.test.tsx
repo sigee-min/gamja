@@ -145,7 +145,7 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     rerender(
       <ControlledPilot status={CONFIGURED_AUTOPILOT_STATUS} open onOpenChange={onOpenChange} />,
     );
-    const panel = screen.getByRole('region', { name: 'AI Ops pilot' });
+    const panel = screen.getByRole('region', { name: 'Pilot' });
     expect(within(panel).getByText('Drain degraded node-2')).toBeInTheDocument();
     expect(within(panel).getByText('Pending approval')).toBeInTheDocument();
     expect(within(panel).getByRole('button', { name: 'Approve card-001' })).toBeInTheDocument();
@@ -210,7 +210,7 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
       />,
     );
 
-    const panel = screen.getByRole('region', { name: 'AI Ops pilot' });
+    const panel = screen.getByRole('region', { name: 'Pilot' });
     await user.click(within(panel).getByRole('button', { name: 'See evidence' }));
     expect(within(screen.getByRole('dialog')).getByRole('button', { name: 'Approve' })).toBeInTheDocument();
 
@@ -358,9 +358,9 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
         locale="en"
       />,
     );
-    const unavailablePanel = screen.getByRole('region', { name: 'AI Ops pilot' });
+    const unavailablePanel = screen.getByRole('region', { name: 'Pilot' });
     const unavailableBanner = within(unavailablePanel).getByRole('status');
-    expect(unavailableBanner).toHaveTextContent('AI Ops pilot is unavailable.');
+    expect(unavailableBanner).toHaveTextContent('Pilot is unavailable.');
     await user.click(within(unavailableBanner).getByRole('button', { name: 'Try again' }));
     expect(onAfterAction).toHaveBeenCalledTimes(1);
 
@@ -381,9 +381,9 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
         locale="en"
       />,
     );
-    const stalePanel = screen.getByRole('region', { name: 'AI Ops pilot' });
+    const stalePanel = screen.getByRole('region', { name: 'Pilot' });
     expect(within(stalePanel).getByRole('status')).toHaveTextContent(
-      /AI Ops pilot could not be refreshed/,
+      /Pilot could not be refreshed/,
     );
 
     // Running Analyze while status refresh stays in error must NOT promote stale state to live.
@@ -392,14 +392,14 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
       await within(stalePanel).findByText('Local analyze result while refresh fails'),
     ).toBeInTheDocument();
     expect(within(stalePanel).getByRole('status')).toHaveTextContent(
-      /AI Ops pilot could not be refreshed/,
+      /Pilot could not be refreshed/,
     );
 
     // Open inspector also displays the stale warning while autopilotSync is in error.
     await user.click(within(stalePanel).getByRole('button', { name: 'See evidence' }));
     const staleDrawer = await screen.findByRole('dialog');
     expect(within(staleDrawer).getByRole('status')).toHaveTextContent(
-      /AI Ops pilot could not be refreshed/,
+      /Pilot could not be refreshed/,
     );
 
     // 3) Once a fresh status arrives and sync returns to live, notice clears and transient local
@@ -505,7 +505,7 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     }
 
     render(<PollingPilotHarness />);
-    const panel = await screen.findByRole('region', { name: 'AI Ops pilot' });
+    const panel = await screen.findByRole('region', { name: 'Pilot' });
     expect(within(panel).getByText('Pending approval')).toBeInTheDocument();
 
     // Ask confirms card-001 -> transiently reconciles card status AND triggers status refresh,
@@ -514,7 +514,7 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     await waitFor(() => expect(api.askAutopilot).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(api.getAutopilotStatus).toHaveBeenCalledTimes(2));
     expect(within(panel).getByRole('status')).toHaveTextContent(
-      /AI Ops pilot could not be refreshed/,
+      /Pilot could not be refreshed/,
     );
     expect(within(panel).queryByRole('button', { name: 'Approve card-001' })).toBeNull();
     expect(within(panel).getByText('Approved')).toBeInTheDocument();
@@ -574,7 +574,7 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
       />,
     );
 
-    const panel = screen.getByRole('region', { name: 'AI Ops pilot' });
+    const panel = screen.getByRole('region', { name: 'Pilot' });
 
     // Trigger an ask while card-001 is pending so the server returns confirm/reject suggestions.
     await user.click(within(panel).getByRole('button', { name: 'Explain rx-001' }));
@@ -700,7 +700,7 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
       />,
     );
 
-    const panel = screen.getByRole('region', { name: 'AI Ops pilot' });
+    const panel = screen.getByRole('region', { name: 'Pilot' });
 
     // Dispatch an ask request while the initial pending snapshot (generation 0) is active.
     await user.click(within(panel).getByRole('button', { name: 'Explain rx-001' }));
@@ -785,7 +785,7 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     expect(within(panel).queryByRole('button', { name: 'Approve card-001' })).toBeNull();
     expect(within(panel).queryByRole('button', { name: 'reject card-001' })).toBeNull();
     expect(within(panel).getByRole('status')).toHaveTextContent(
-      /AI Ops pilot could not be refreshed/,
+      /Pilot could not be refreshed/,
     );
 
     // Repeat the same race for Analyze (runAutopilotDecide) settling after a newer status arrives.
@@ -917,7 +917,7 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
       />,
     );
 
-    const panel = screen.getByRole('region', { name: 'AI Ops pilot' });
+    const panel = screen.getByRole('region', { name: 'Pilot' });
 
     // The 7th prescription is outside the 6-row visible window, so its card renders as an extra row.
     expect(within(panel).queryByText('Overflow linked prescription')).toBeNull();

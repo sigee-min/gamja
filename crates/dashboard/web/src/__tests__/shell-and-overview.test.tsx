@@ -15,6 +15,7 @@ import { DetailActionsSection } from '@/components/shared/detail-sheet/DetailAct
 import { buildPilotContext } from '@/components/shared/detail-sheet/detailTypes';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import { setLocale } from '@/lib/i18n';
 import type { ClusterSnapshot, ClusterTelemetrySummary } from '@/lib/types';
 import { OverviewView } from '@/views/admin/OverviewView';
 import { LoadOverTime } from '@/views/admin/overview/LoadOverTime';
@@ -218,6 +219,30 @@ describe('ConsoleShell & QuickOpenDialog', () => {
 
     await user.click(within(dialog).getByText('media-bucket'));
     expect(onSelectBucket).toHaveBeenCalledWith('media-bucket');
+  });
+
+  it.each([
+    ['en', 'Go to a page or name'],
+    ['ko', '페이지나 이름으로 이동'],
+  ] as const)('keeps the name of the search box in %s while the keyboard filters', async (locale, name) => {
+    setLocale(locale);
+    const user = userEvent.setup();
+    const [pick, no] = [vi.fn(), vi.fn()];
+    const shared = { open: true, onOpenChange: vi.fn(), onSelectNav: no, onSelectTable: no, onRefresh: no };
+    for (const dialog of [
+      <AdminQuickOpenDialog {...shared} nodes={[SAMPLE_AGENT]} tables={[]} onSelectNode={pick} onOpenDoctor={no} />,
+      <UserQuickOpenDialog {...shared} buckets={['node-1']} onSelectBucket={pick} shares={[]} repos={[]} onSelectShare={no} onSelectRepo={no} />,
+    ]) {
+      const { unmount } = render(dialog);
+      await user.type(screen.getByRole('combobox', { name }), 'node-1');
+      expect(screen.getByRole('combobox', { name })).toHaveValue('node-1');
+      expect(screen.getAllByRole('option')).toHaveLength(1);
+      await user.keyboard('{Enter}');
+      unmount();
+    }
+    expect(pick.mock.calls).toEqual([[SAMPLE_AGENT], ['node-1']]);
+    expect(no).not.toHaveBeenCalled();
+    setLocale('en');
   });
 });
 

@@ -12,6 +12,7 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { FormField } from '@/components/shared/FormField';
+import { Name } from '@/components/shared/Name';
 import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Input } from '@/components/ui/input';
@@ -85,7 +86,9 @@ function Notifications({ api, fn, buckets }: Props) {
                         .filter(Boolean)
                         .join(' · ') || t('userView.all_objects')}
                     </TableCell>
-                    <TableCell className="font-code wrap-anywhere">{rule.function_arn}</TableCell>
+                    <TableCell className="*:wrap-anywhere!">
+                      <Name>{rule.function_arn}</Name>
+                    </TableCell>
                   </TableRow>
                 ))}
               </TableBody>
@@ -146,7 +149,9 @@ export function Triggers({ api, fn, buckets }: Props) {
                     const enabled = row.State === 'Enabled';
                     return (
                       <TableRow key={row.UUID}>
-                        <TableCell className="font-code wrap-anywhere">{row.EventSourceArn}</TableCell>
+                        <TableCell className="*:wrap-anywhere!">
+                          <Name>{row.EventSourceArn}</Name>
+                        </TableCell>
                         <TableCell>
                           <StatusLabel
                             state={{ Enabled: 'ok', Disabled: 'disabled' }[row.State] ?? 'info'}

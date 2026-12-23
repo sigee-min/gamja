@@ -55,7 +55,7 @@ export const common = {
   'space.workspace': ['Workspace', '워크스페이스'],
   'space.user_short': ['User', '사용자'],
   'detail.select_item': ['Select an item from the list', '목록에서 항목을 선택하세요'],
-  'detail.ask_pilot': ['Ask Pilot', '파일럿에 질문'],
+  'detail.ask_pilot': ['Ask Pilot', 'Pilot에 질문'],
   'detail.latency': ['Latency', '지연 시간'],
   'detail.maintenance': ['In-flight maintenance', '진행 중인 유지보수'],
   'detail.memory_lease': ['Memory lease', '메모리 리스'],

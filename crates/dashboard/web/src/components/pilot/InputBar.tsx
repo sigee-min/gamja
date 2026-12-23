@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/input';
 import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
 import { cn } from '@/lib/utils';
+import { promptLabel } from './pilotDerivedState';
 
 export interface PilotDraftStore {
   getSnapshot: () => string;
@@ -84,7 +85,7 @@ export const InputBar = React.memo(function InputBar({
               onClick={() => handleChipClick(chip)}
               className="min-h-7 text-left text-accent hover:underline disabled:text-ink3 phone:min-h-11"
             >
-              {chip}
+              {promptLabel(chip, locale)}
             </button>
           ))}
         </div>

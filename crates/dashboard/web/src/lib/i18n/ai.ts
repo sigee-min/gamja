@@ -8,6 +8,8 @@ export const ai = {
   'pilot.detach_target': ['Detach target', '대상 분리'],
   'pilot.close': ['Close Pilot', 'Pilot 닫기'],
   'pilot.open': ['Open Pilot', 'Pilot 열기'],
+  'pilot.ask_latency': ['Diagnose high tail latency', '응답이 유독 느린 요청 진단'],
+  'pilot.ask_durability': ['Check durability & scrub status', '데이터 보호와 스크럽 상태 확인'],
   'decision_ai.approve_failed_status': ['Approve failed ({status})', '승인 실패 ({status})'],
   'decision_ai.approve_failed': ['Approve failed', '승인 실패'],
   'decision_ai.approve_timeout': ['Approval request timed out. The server may still have applied this decision. Refreshing status; verify the card state before retrying.', '승인 요청이 시간 초과되었습니다. 서버에 결정이 반영되었을 수 있으므로 상태를 다시 확인합니다. 재시도 전에 카드 상태를 확인하세요.'],
