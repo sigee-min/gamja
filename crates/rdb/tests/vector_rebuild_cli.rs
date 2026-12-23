@@ -50,23 +50,31 @@ async fn vector_rebuild_cli_rejects_malformed_args_and_runs_valid_lifecycle() {
         assert!(needles.split(',').all(|n| err.contains(n)), "{spec} {err}");
     };
     for (spec, code, needles) in [
-        ("INV --mod certified", 3, "--mod"),
-        ("INV --mode", 3, "--mode"),
-        ("INV --mode bogus", 3, "--mode"),
-        ("INV --report", 3, "--report"),
-        ("inventory --source --catalog M", 3, "--source,--catalog"),
-        ("INV --source M", 3, "--source"),
-        ("INV --dest D", 3, "--dest"),
-        ("INV extra", 3, "extra"),
-        ("inventory --catalog M", 2, "--source"),
-        ("REB --dest M", 3, "--dest"),
-        ("REB --report", 3, "--report"),
-        ("REB --capacity-bytes", 3, "--capacity-bytes"),
-        ("REB --capacity-bytes abc", 3, "--capacity-bytes"),
-        ("REB --mode certified", 3, "--mode"),
-        ("verify --dest M --catalog M --report R", 3, "--report"),
-        ("verify --dest M --source M --catalog M", 3, "--source"),
-        ("help extra", 3, "extra"),
+        ("INV --mod certified", 3, "unknown flag: --mod"),
+        ("INV --mode", 3, "value for flag --mode"),
+        ("INV --mode bogus", 3, "--mode value: bogus"),
+        ("INV --report", 3, "value for flag --report"),
+        ("inventory --source --catalog M", 3, "(got --catalog)"),
+        ("INV --source", 3, "duplicate flag --source"),
+        ("INV --dest", 3, "--dest is not valid"),
+        ("INV extra --mod", 3, "argument: extra"),
+        ("inventory --catalog M", 2, "required flag --source"),
+        ("inventory --mode x", 2, "required flag --source"),
+        ("REB --dest M", 3, "duplicate flag --dest"),
+        ("REB --report", 3, "value for flag --report"),
+        ("REB --capacity-bytes", 3, "for flag --capacity"),
+        ("REB --capacity-bytes abc", 3, "bytes: abc"),
+        (
+            "REB --capacity-bytes 18446744073709551616",
+            3,
+            "bytes: 1844",
+        ),
+        ("rebuild --capacity-bytes x", 2, "flag --source"),
+        ("REB --mode x", 3, "--mode is not valid"),
+        ("verify", 2, "required flag --dest"),
+        ("verify --dest M --report", 3, "--report is not valid"),
+        ("verify --dest M --source M", 3, "--source is not valid"),
+        ("help extra", 3, "argument: extra"),
     ] {
         run(spec, code, needles);
     }
@@ -91,15 +99,16 @@ async fn vector_rebuild_cli_rejects_malformed_args_and_runs_valid_lifecycle() {
     legacy_vector_fixture::rekey_store_to_legacy(&store, &pin, slab.as_ref());
     pin.write_to_file(&p[1]).unwrap();
     drop((eng, store));
-    run("inventory --source S --catalog P --report I", 0, "");
+    run("inventory --report I --catalog P --source S", 0, "");
     let pre = (hash(&p[0]), hash(&p[1]), hash(&p[3]), dir(&out));
     for spec in ["R2 --dest M", "R2 --report", "R2 --capacity-bytes"] {
         run(spec, 3, "");
         assert_eq!((hash(&p[0]), hash(&p[1]), hash(&p[3]), dir(&out)), pre);
     }
-    run("R2 --report R --capacity-bytes 33554432", 0, "");
+    let permuted = "rebuild --capacity-bytes 33554432 --dest D --report R --inventory I";
+    run(&format!("{permuted} --catalog P --source S"), 0, "");
     run("C2 --mode certified --report K", 0, "");
-    run("verify --dest D --catalog P", 0, "");
+    run("verify --catalog P --dest D", 0, "");
     let h_cert = hash(&p[6]);
     run("C2 --mod certified --report K", 3, "--mod");
     run("verify --dest D --catalog P --report M", 3, "--report");

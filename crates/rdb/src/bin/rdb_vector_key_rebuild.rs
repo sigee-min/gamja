@@ -9,7 +9,7 @@ use rdb::maintenance::vector_key_rebuild::{
     CatalogPin, DEFAULT_MAX_MAPPINGS_PER_SCOPE, ExitCode, InspectionMode, InventoryReport,
     MaintenanceError, RebuildConfig, inventory_image, rebuild_store, verify_store,
 };
-use std::{collections::BTreeMap, io::Read, path::PathBuf, process::ExitCode as ProcessExitCode};
+use std::{io::Read, path::PathBuf, process::ExitCode as ProcessExitCode};
 
 struct InlineOnlySlab;
 
@@ -68,59 +68,15 @@ fn usage() {
     );
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Flag {
-    Source,
-    Catalog,
-    Inventory,
-    Dest,
-    Report,
-    Mode,
-    CapacityBytes,
-}
+/// One subcommand's flags: the required names, then the optional ones.
+type Spec<const R: usize, const O: usize> = ([&'static str; R], [&'static str; O]);
 
-impl Flag {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Source => "--source",
-            Self::Catalog => "--catalog",
-            Self::Inventory => "--inventory",
-            Self::Dest => "--dest",
-            Self::Report => "--report",
-            Self::Mode => "--mode",
-            Self::CapacityBytes => "--capacity-bytes",
-        }
-    }
-
-    fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "--source" => Some(Self::Source),
-            "--catalog" => Some(Self::Catalog),
-            "--inventory" => Some(Self::Inventory),
-            "--dest" => Some(Self::Dest),
-            "--report" => Some(Self::Report),
-            "--mode" => Some(Self::Mode),
-            "--capacity-bytes" => Some(Self::CapacityBytes),
-            _ => None,
-        }
-    }
-}
-
-const INVENTORY_FLAGS: &[(Flag, bool)] = &[
-    (Flag::Source, true),
-    (Flag::Catalog, true),
-    (Flag::Report, false),
-    (Flag::Mode, false),
-];
-const REBUILD_FLAGS: &[(Flag, bool)] = &[
-    (Flag::Source, true),
-    (Flag::Catalog, true),
-    (Flag::Inventory, true),
-    (Flag::Dest, true),
-    (Flag::Report, false),
-    (Flag::CapacityBytes, false),
-];
-const VERIFY_FLAGS: &[(Flag, bool)] = &[(Flag::Dest, true), (Flag::Catalog, true)];
+const INVENTORY: Spec<2, 2> = (["--source", "--catalog"], ["--report", "--mode"]);
+const REBUILD: Spec<4, 2> = (
+    ["--source", "--catalog", "--inventory", "--dest"],
+    ["--report", "--capacity-bytes"],
+);
+const VERIFY: Spec<2, 0> = (["--dest", "--catalog"], []);
 
 enum Command {
     Inventory {
@@ -144,72 +100,64 @@ enum Command {
     Help,
 }
 
-fn parse_flags<'a>(
+fn parse_flags<'a, const R: usize, const O: usize>(
     cmd: &str,
     args: &'a [String],
-    spec: &[(Flag, bool)],
-) -> std::result::Result<BTreeMap<Flag, &'a str>, MaintenanceError> {
-    let mut values = BTreeMap::new();
+    spec: &Spec<R, O>,
+) -> std::result::Result<([&'a str; R], [Option<&'a str>; O]), MaintenanceError> {
+    let (mut required, mut optional) = ([None; R], [None; O]);
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        let Some(flag) = Flag::parse(arg) else {
-            let kind = if arg.starts_with('-') {
-                "unknown flag"
+        let mut slots = (spec.0.iter().zip(&mut required)).chain(spec.1.iter().zip(&mut optional));
+        let Some((_, slot)) = slots.find(|(name, _)| **name == *arg) else {
+            let specs = [
+                &INVENTORY.0[..],
+                &INVENTORY.1,
+                &REBUILD.0,
+                &REBUILD.1,
+                &VERIFY.0,
+                &VERIFY.1,
+            ];
+            let known = specs.iter().any(|names| names.contains(&arg.as_str()));
+            let message = if known {
+                format!("flag {arg} is not valid for {cmd}")
+            } else if arg.starts_with('-') {
+                format!("unknown flag: {arg}")
             } else {
-                "unexpected argument"
+                format!("unexpected argument: {arg}")
             };
-            return Err(MaintenanceError::new(
-                ExitCode::InvalidInput,
-                format!("{kind}: {arg}"),
-            ));
+            return Err(MaintenanceError::new(ExitCode::InvalidInput, message));
         };
-        if !spec.iter().any(|(allowed, _)| *allowed == flag) {
+        if slot.is_some() {
             return Err(MaintenanceError::new(
                 ExitCode::InvalidInput,
-                format!("flag {} is not valid for {cmd}", flag.name()),
-            ));
-        }
-        if values.contains_key(&flag) {
-            return Err(MaintenanceError::new(
-                ExitCode::InvalidInput,
-                format!("duplicate flag {}", flag.name()),
+                format!("duplicate flag {arg}"),
             ));
         }
         let Some(value) = iter.next() else {
             return Err(MaintenanceError::new(
                 ExitCode::InvalidInput,
-                format!("missing value for flag {}", flag.name()),
+                format!("missing value for flag {arg}"),
             ));
         };
         if value.is_empty() || value.starts_with('-') {
             return Err(MaintenanceError::new(
                 ExitCode::InvalidInput,
-                format!("missing value for flag {} (got {value})", flag.name()),
+                format!("missing value for flag {arg} (got {value})"),
             ));
         }
-        values.insert(flag, value.as_str());
+        *slot = Some(value.as_str());
     }
-    for (flag, required) in spec {
-        if *required && !values.contains_key(flag) {
-            return Err(MaintenanceError::new(
+    let mut values = [""; R];
+    for ((value, slot), name) in values.iter_mut().zip(required).zip(spec.0) {
+        *value = slot.ok_or_else(|| {
+            MaintenanceError::new(
                 ExitCode::MissingInput,
-                format!("missing required flag {}", flag.name()),
-            ));
-        }
+                format!("missing required flag {name}"),
+            )
+        })?;
     }
-    Ok(values)
-}
-
-fn require_path(
-    flags: &BTreeMap<Flag, &str>,
-    flag: Flag,
-) -> std::result::Result<PathBuf, MaintenanceError> {
-    flags.get(&flag).map(PathBuf::from).ok_or_else(|| {
-        MaintenanceError::new(
-            ExitCode::MissingInput,
-            format!("missing required flag {}", flag.name()),
-        )
-    })
+    Ok((values, optional))
 }
 
 fn parse_command(args: &[String]) -> std::result::Result<Command, MaintenanceError> {
@@ -217,8 +165,8 @@ fn parse_command(args: &[String]) -> std::result::Result<Command, MaintenanceErr
     let rest = if args.is_empty() { &[] } else { &args[1..] };
     match cmd {
         "inventory" => {
-            let flags = parse_flags(cmd, rest, INVENTORY_FLAGS)?;
-            let mode = match flags.get(&Flag::Mode).copied() {
+            let ([source, catalog], [report, mode]) = parse_flags(cmd, rest, &INVENTORY)?;
+            let mode = match mode {
                 None | Some("legacy") => InspectionMode::SourceLegacy,
                 Some("certified") => InspectionMode::CertifiedTarget,
                 Some(other) => {
@@ -229,15 +177,16 @@ fn parse_command(args: &[String]) -> std::result::Result<Command, MaintenanceErr
                 }
             };
             Ok(Command::Inventory {
-                source: require_path(&flags, Flag::Source)?,
-                catalog_path: require_path(&flags, Flag::Catalog)?,
-                report_path: flags.get(&Flag::Report).map(PathBuf::from),
+                source: source.into(),
+                catalog_path: catalog.into(),
+                report_path: report.map(PathBuf::from),
                 mode,
             })
         }
         "rebuild" => {
-            let flags = parse_flags(cmd, rest, REBUILD_FLAGS)?;
-            let capacity_bytes = match flags.get(&Flag::CapacityBytes).copied() {
+            let ([source, catalog, inventory, dest], [report, capacity]) =
+                parse_flags(cmd, rest, &REBUILD)?;
+            let capacity_bytes = match capacity {
                 None => None,
                 Some(raw_cap) => Some(raw_cap.parse::<u64>().map_err(|_| {
                     MaintenanceError::new(
@@ -247,19 +196,19 @@ fn parse_command(args: &[String]) -> std::result::Result<Command, MaintenanceErr
                 })?),
             };
             Ok(Command::Rebuild {
-                source: require_path(&flags, Flag::Source)?,
-                catalog_path: require_path(&flags, Flag::Catalog)?,
-                inventory_path: require_path(&flags, Flag::Inventory)?,
-                dest: require_path(&flags, Flag::Dest)?,
-                report_path: flags.get(&Flag::Report).map(PathBuf::from),
+                source: source.into(),
+                catalog_path: catalog.into(),
+                inventory_path: inventory.into(),
+                dest: dest.into(),
+                report_path: report.map(PathBuf::from),
                 capacity_bytes,
             })
         }
         "verify" => {
-            let flags = parse_flags(cmd, rest, VERIFY_FLAGS)?;
+            let ([dest, catalog], []) = parse_flags(cmd, rest, &VERIFY)?;
             Ok(Command::Verify {
-                dest: require_path(&flags, Flag::Dest)?,
-                catalog_path: require_path(&flags, Flag::Catalog)?,
+                dest: dest.into(),
+                catalog_path: catalog.into(),
             })
         }
         "-h" | "--help" | "help" => {
