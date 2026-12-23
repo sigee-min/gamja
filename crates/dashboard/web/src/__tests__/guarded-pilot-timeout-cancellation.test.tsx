@@ -737,7 +737,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
       vi.advanceTimersByTime(6_000);
     });
     expect(within(dialog).getByRole('alert')).toHaveTextContent(/timed out/i);
-    expect(within(dialog).getByRole('alert')).not.toHaveTextContent(/Confirmation token expired/i);
+    expect(within(dialog).getByRole('alert')).not.toHaveTextContent(/confirmation (token|has) expired/i);
   });
 
   it('GuardedAdminDialog aborts in-flight server_confirmation on close and ignores stale settlement', async () => {

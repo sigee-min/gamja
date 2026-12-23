@@ -500,7 +500,7 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
     await user.click(await screen.findByRole('menuitem', { name: 'Delete Ops Slack' }));
     expect(screen.getByRole('alertdialog')).toHaveTextContent('hook-ops');
     expect(api.deleteHook).not.toHaveBeenCalled();
-    await user.dblClick(screen.getByRole('button', { name: 'Delete hook' }));
+    await user.dblClick(screen.getByRole('button', { name: 'Delete webhook' }));
     expect(api.deleteHook).toHaveBeenCalledExactlyOnceWith('hook-ops', 'csrf-admin');
 
     // Failed deliveries page -> replay
