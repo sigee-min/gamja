@@ -79,9 +79,9 @@ impl Kind {
 
     pub(crate) fn limit(self, limits: &AuthSessionLimits) -> u64 {
         match self {
-            Kind::Session => limits.max_sessions,
+            // A flow row marks a completed sign-in, and each sign-in opens one session.
+            Kind::Session | Kind::Flow => limits.max_sessions,
             Kind::Credential | Kind::DavCredential => limits.max_credentials,
-            Kind::Flow => limits.max_flows,
             Kind::StaticKey => limits.max_static_keys,
         }
     }

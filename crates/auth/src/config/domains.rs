@@ -49,14 +49,13 @@ impl AuthNetworkConfig {
     }
 }
 
-/// Session, temporary credential, login flow, and static access key capacity and TTL bounds.
+/// Session, temporary credential, and static access key capacity and TTL bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AuthSessionLimits {
     pub session_ttl: Duration,
     pub credential_max_ttl: Duration,
     pub max_sessions: u64,
     pub max_credentials: u64,
-    pub max_flows: u64,
     pub max_static_keys: u64,
     /// Monotonic authoritative quota-policy epoch (`>= 1`).
     ///
@@ -75,7 +74,6 @@ impl Default for AuthSessionLimits {
             credential_max_ttl: Duration::from_secs(Self::DEFAULT_CREDENTIAL_MAX_TTL_SECS),
             max_sessions: 4096,
             max_credentials: 4096,
-            max_flows: 1024,
             max_static_keys: 2048,
             policy_epoch: Self::DEFAULT_POLICY_EPOCH,
         }
@@ -104,8 +102,6 @@ impl AuthSessionLimits {
             || self.max_sessions > 65536
             || self.max_credentials == 0
             || self.max_credentials > 65536
-            || self.max_flows == 0
-            || self.max_flows > 8192
             || self.max_static_keys == 0
             || self.max_static_keys > 65536
             || self.policy_epoch < crate::table_store::INITIAL_POLICY_GENERATION

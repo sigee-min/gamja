@@ -43,9 +43,11 @@ impl Authority {
             }
             ("GET", "/auth/saml/metadata")
             | ("GET", "/auth/saml/start")
-            | ("POST", "/auth/saml/acs") => self.handle_saml_route(request, &ctx).await,
+            | ("POST", "/auth/saml/acs") => {
+                oidc::or_busy(self.handle_saml_route(request, &ctx).await)
+            }
             ("GET", "/auth/oidc/start") | ("GET", "/auth/oidc/callback") => {
-                self.handle_oidc_route(&ctx).await
+                oidc::or_busy(self.handle_oidc_route(&ctx).await)
             }
             ("GET", "/auth/status")
             | ("GET", "/auth/session")

@@ -6,13 +6,9 @@ pub(crate) mod xml;
 
 use crate::{
     Authority, LoginStart,
-    records::Kind,
-    session::{FLOWS, Flow, Principal},
+    session::{Pending, Principal},
 };
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use model::{Error, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{cell::Cell, io::Write};
@@ -258,14 +254,27 @@ impl Authority {
         ))
     }
 
+    /// The provider, relying party and callback address a SAML sign-in is bound to.
+    fn saml_binding(&self, config: &SamlConfig) -> Result<[String; 4]> {
+        Ok([
+            config.core.entity_id.clone(),
+            config.core.sso_url.clone(),
+            config.resolved_sp_entity_id(&self.config.network.public_origin),
+            self.saml_acs_url()?.into(),
+        ])
+    }
+
+    fn open_saml_pending(&self, config: &SamlConfig, cookie: &str) -> Result<Pending> {
+        self.open_pending("saml-pending", &self.saml_binding(config)?, cookie)
+    }
+
     pub async fn saml_start(&self) -> Result<LoginStart> {
         let _permit = self.enter()?;
         let ext = self.active_external_auth();
         let config = ext.saml.as_ref().ok_or(Error::Unauthorized)?;
-        let state = crate::random(32)?;
+        let pending = self.begin_pending("saml-pending", &self.saml_binding(config)?)?;
+        let state = self.derive("saml-state", &pending);
         let request_id = format!("_{state}");
-        let browser = crate::random(32)?;
-        let binding = URL_SAFE_NO_PAD.encode(self.signature("saml-browser", browser.as_bytes()));
         let issue_instant = crate::http::iso8601(crate::now()?);
         let sp_id = config.resolved_sp_entity_id(&self.config.network.public_origin);
         let acs = self.saml_acs_url()?;
@@ -289,21 +298,9 @@ AssertionConsumerServiceURL=\"{}\">\
                 .core
                 .request_binding
                 .encode(endpoint, &authn_request, &state)?;
-        self.create_counted(
-            Kind::Flow,
-            format!("{FLOWS}{state}"),
-            &Flow {
-                nonce: request_id.clone(),
-                verifier: String::new(),
-                binding,
-                expires: crate::now()? + 300,
-            },
-            self.config.limits.max_flows,
-        )
-        .await?;
         Ok(LoginStart {
             authorization_url,
-            pending_cookie: browser,
+            pending_cookie: pending.cookie,
         })
     }
 
@@ -316,14 +313,24 @@ AssertionConsumerServiceURL=\"{}\">\
         let _permit = self.enter()?;
         let ext = self.active_external_auth();
         let config = ext.saml.as_ref().ok_or(Error::Unauthorized)?;
-        let response_el = verify::decode_saml_response(saml_response_b64, pending_cookie)?;
-        let in_response_to = self
-            .consume_saml_flow(&response_el, relay_state, pending_cookie)
-            .await?;
-        let (assertion, issuer) = verify::verify_saml_signature_and_issuer(config, &response_el)?;
-        let subject =
-            self.validate_saml_conditions_and_subject(config, assertion, &in_response_to)?;
-        let identity = self.build_saml_identity(config, assertion, issuer, subject)?;
+        // The cookie is checked before the response is read, so anything else costs one HMAC.
+        let pending = self.open_saml_pending(config, pending_cookie)?;
+        let state = self.derive("saml-state", &pending);
+        if relay_state.is_some_and(|relay| !relay.is_empty() && relay != state) {
+            return Err(Error::Unauthorized);
+        }
+        self.refuse_completed(&state).await?;
+        let identity = {
+            let _slot = Self::try_acquire_slot(&self.saml_verify_slots, "SAML verification busy")?;
+            let request_id = format!("_{state}");
+            let response_el = verify::decode_saml_response(saml_response_b64)?;
+            self.check_saml_response(&response_el, &request_id)?;
+            let (assertion, issuer) =
+                verify::verify_saml_signature_and_issuer(config, &response_el)?;
+            let subject =
+                self.validate_saml_conditions_and_subject(config, assertion, &request_id)?;
+            self.build_saml_identity(config, assertion, issuer, subject)?
+        };
         let role = self
             .resolve_role_for_external_identity(
                 &identity,
@@ -331,6 +338,11 @@ AssertionConsumerServiceURL=\"{}\">\
             )
             .await?
             .ok_or(Error::Unauthorized)?;
+        // Verification took time: the cookie must still be fresh and for the current settings.
+        let ext = self.active_external_auth();
+        let config = ext.saml.as_ref().ok_or(Error::Unauthorized)?;
+        let pending = self.open_saml_pending(config, pending_cookie)?;
+        self.complete_pending(&pending, &state).await?;
         self.create_session(Principal::External {
             identity: Box::new(identity),
             role_arn: role.arn(),

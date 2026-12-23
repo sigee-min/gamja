@@ -6,7 +6,8 @@ use crate::{
     session::Principal,
     static_key::CreateStaticKeyRequest,
     table_store::{
-        AuthRecordMutation, AuthTable, AuthTableKind, CounterStripeUpdate, RecordCondition, kv_key,
+        AuthRecordMutation, AuthTable, AuthTableKind, CounterStripeState, CounterStripeUpdate,
+        RecordCondition, kv_key,
     },
     test_support::MockOidcIdp,
 };
@@ -585,7 +586,7 @@ async fn quota_maintenance_resumes_across_calls() -> Result<()> {
         .platform_client(mem);
     let config = || {
         let mut cfg = Config::new("https://auth.example.test").unwrap();
-        (cfg.limits.max_sessions, cfg.limits.max_flows) = (2100, 1);
+        (cfg.limits.max_sessions, cfg.limits.max_credentials) = (2100, 1);
         cfg
     };
     let auth = Authority::new(store.clone(), config()).await?;
@@ -611,9 +612,9 @@ async fn quota_maintenance_resumes_across_calls() -> Result<()> {
     gate.wait();
     assert!(late.await.unwrap().is_err());
     // Another class in between has its own position.
-    for id in ["auth/v1/flow/a", "auth/v1/flow/b"] {
+    for id in ["auth/v1/credential/a", "auth/v1/credential/b"] {
         let value = serde_json::json!({"expires": 1});
-        auth.create_counted(Kind::Flow, id.into(), &value, 1)
+        auth.create_counted(Kind::Credential, id.into(), &value, 1)
             .await?;
     }
     pages.lock().clear();
@@ -739,7 +740,7 @@ async fn maintenance_and_recount_change_only_what_is_proven() -> Result<()> {
         add(i, 1).await?;
     }
     let (flow, value) = ("auth/v1/flow/a", serde_json::json!({"expires": 1}));
-    auth.create_counted(Kind::Flow, flow.into(), &value, 1024)
+    auth.create_counted(Kind::Flow, flow.into(), &value, 140)
         .await?;
     *event.lock() = "lost page";
     let (stop, stopping) = tokio::sync::watch::channel(false);
@@ -1095,5 +1096,101 @@ async fn directory_names_never_delete_and_replacement_fits() -> Result<()> {
         }
         path = next;
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_moves_flow_stripes_to_the_session_limit_and_keeps_their_rows() -> Result<()> {
+    let (lose, race) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
+    let (mem, gate) = (Arc::new(MemTable::default()), std::sync::Barrier::new(2));
+    let (l, r) = (lose.clone(), race.clone());
+    let store = HookedTable::new(mem.clone())
+        .on_transact_write(move |port, req| {
+            if l.swap(0, Ordering::SeqCst) == 1 {
+                return Err(Error::outcome_unknown("lost"));
+            }
+            if r.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                gate.wait();
+            }
+            port.transact_write(req)
+        })
+        .platform_client(mem.clone());
+    let side = AuthTable::new(
+        PlatformTableClient::from_unified(mem),
+        AuthTableKind::Sessions,
+    );
+    let pks: Vec<_> = (0..COUNTER_STRIPES)
+        .map(|s| stripe_pk(Kind::Flow, s))
+        .collect();
+    let flows = || side.load_counter_stripes(&pks).unwrap();
+    let reshape = |limit: u64, draining: bool, seal: u64| {
+        let updates: Vec<_> = flows()
+            .into_iter()
+            .map(|(pk, expected)| {
+                let target = CounterStripeState {
+                    limit,
+                    draining,
+                    seal,
+                    ..expected
+                };
+                CounterStripeUpdate::Reconcile {
+                    pk,
+                    expected,
+                    target,
+                }
+            })
+            .collect();
+        side.apply_with_counters(&updates, &[])
+    };
+    let config = |max_credentials: u64| {
+        let mut cfg = Config::new("https://auth.example.test").unwrap();
+        (cfg.limits.max_sessions, cfg.limits.max_credentials) = (4, max_credentials);
+        cfg
+    };
+    // As a release with a flow limit of its own left it, in the middle of a recount.
+    let old = Authority::new(store.clone(), config(4096)).await?;
+    reshape(1024, false, 0)?;
+    for i in 0..6u64 {
+        let value = serde_json::json!({"expires": if i < 3 { 1 } else { u64::MAX }});
+        old.create_counted(Kind::Flow, format!("auth/v1/flow/{i}"), &value, 1024)
+            .await?;
+    }
+    reshape(1024, true, 3)?;
+    let before = flows();
+    Authority::open_readonly(store.clone(), config(4096)).await?;
+    let conflict = Authority::new(store.clone(), config(5000)).await;
+    assert!(matches!(conflict, Err(Error::Conflict(_))));
+    lose.store(1, Ordering::SeqCst);
+    assert!(Authority::new(store.clone(), config(4096)).await.is_err());
+    assert_eq!(
+        flows(),
+        before,
+        "read, refused and lost starts write nothing"
+    );
+    race.store(2, Ordering::SeqCst);
+    let (a, b) = tokio::join!(
+        Authority::new(store.clone(), config(4096)),
+        Authority::new(store.clone(), config(4096))
+    );
+    let (a, _b) = (a?, b?);
+    let totals = || {
+        let now = flows();
+        assert!(now.values().all(|s| s.limit == 4 && s.seal >= 3));
+        now.values().map(|s| s.count).sum::<u64>()
+    };
+    assert_eq!(totals(), 6);
+    assert!(flows().values().all(|s| s.draining));
+    // Full: the expired rows are released once, then one more fits.
+    let value = serde_json::json!({"expires": u64::MAX});
+    a.create_counted(Kind::Flow, "auth/v1/flow/new".into(), &value, 4)
+        .await?;
+    let full = a
+        .create_counted(Kind::Flow, "auth/v1/flow/more".into(), &value, 4)
+        .await;
+    assert!(matches!(full, Err(Error::ResourceExhausted(_))));
+    assert_eq!(a.prune_expired("flow", None, 128).await?.deleted, 0);
+    assert_eq!(totals(), 4);
     Ok(())
 }

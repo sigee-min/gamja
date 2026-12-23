@@ -32,6 +32,8 @@ const ATTEMPT_SHARDS: usize = 16;
 const TOTAL_ATTEMPTS_CAPACITY: usize = 1024;
 const REQUEST_SLOTS: u32 = 8;
 const ARGON_SLOTS: u32 = 1;
+// A slow provider must not take every request slot; a quarter stays free for other requests.
+const VERIFY_SLOTS: u32 = REQUEST_SLOTS * 3 / 4;
 const HTTP_SLOTS: u32 = 8;
 const STATE_SLOTS: u32 = 8;
 const CATALOG_SLOTS: u32 = 2;
@@ -71,6 +73,11 @@ pub struct Authority {
     pub(crate) policy_gen: u64,
     pub(crate) requests: Arc<Semaphore>,
     pub(crate) argon: Arc<Semaphore>,
+    /// Code exchanges and token verification in flight.
+    pub(crate) oidc_verify_slots: Arc<Semaphore>,
+    /// Signed responses being verified.
+    pub(crate) saml_verify_slots: Arc<Semaphore>,
+    pub(crate) clock: Arc<dyn model::time::Clock>,
     pub(crate) attempts: [CachePadded<Mutex<cache::Attempts>>; ATTEMPT_SHARDS],
     pub(crate) oidc_client: oidc::Client,
     pub(crate) jwks_revision: tokio::sync::RwLock<Option<String>>,
@@ -177,7 +184,7 @@ impl Authority {
                 config.authz.effective_cache_bytes,
             )
             // Install the clock before attaching the shared freshness watermark.
-            .with_clock(clock)
+            .with_clock(clock.clone())
             .with_shared_epochs(
                 last_security_sync_ms.clone(),
                 local_revocation_epoch.clone(),
@@ -234,6 +241,9 @@ impl Authority {
             policy_gen,
             requests: Arc::new(Semaphore::new(REQUEST_SLOTS as usize)),
             argon: Arc::new(Semaphore::new(ARGON_SLOTS as usize)),
+            oidc_verify_slots: Arc::new(Semaphore::new(VERIFY_SLOTS as usize)),
+            saml_verify_slots: Arc::new(Semaphore::new(VERIFY_SLOTS as usize)),
+            clock,
             attempts: std::array::from_fn(|_| {
                 CachePadded::new(Mutex::new(cache::Attempts::with_capacity(
                     TOTAL_ATTEMPTS_CAPACITY / ATTEMPT_SHARDS,
@@ -328,7 +338,7 @@ impl Authority {
         model::crypto::ct_eq(&expected, tag)
     }
 
-    fn try_acquire_slot(
+    pub(crate) fn try_acquire_slot(
         sem: &Arc<Semaphore>,
         busy: &'static str,
     ) -> Result<tokio::sync::OwnedSemaphorePermit> {

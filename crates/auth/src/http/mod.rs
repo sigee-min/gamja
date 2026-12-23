@@ -46,6 +46,9 @@ use tokio::{
 use wire::body;
 use wire::{json, request_cookie, text};
 
+/// When a refused caller may try again.
+const RETRY_AFTER_SECS: u64 = 5;
+
 /// Boxed streaming HTTP response body returned by [`Authority::handle_http_request`].
 pub type HttpReply = Response<UnsyncBoxBody<Bytes, io::Error>>;
 
@@ -248,7 +251,10 @@ impl Authority {
         B::Error: std::error::Error + Send + Sync + 'static,
     {
         let Ok(_permit) = self.http_slots.clone().try_acquire_owned() else {
-            return route.denial(503, "busy");
+            let mut busy = route.denial(503, "busy");
+            busy.headers_mut()
+                .insert(http::header::RETRY_AFTER, RETRY_AFTER_SECS.into());
+            return busy;
         };
         let Ok(transport) = transport.require_https_or_loopback(true) else {
             return route.denial(403, "untrusted transport");
