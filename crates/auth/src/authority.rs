@@ -85,6 +85,8 @@ pub struct Authority {
     pub(crate) applied_revocation_epoch: AtomicU64,
     pub(crate) local_authz_epochs: Arc<authz::store::AuthzEpochTracker>,
     pub(crate) applied_authz_epochs: authz::store::AuthzEpochTracker,
+    /// Where quota maintenance of each kind resumes, and the turn that published it. Advisory.
+    pub(crate) expiry_cursors: [Mutex<(u64, Option<String>)>; records::Kind::ALL.len()],
     closing: AtomicBool,
 }
 
@@ -249,6 +251,7 @@ impl Authority {
             applied_revocation_epoch: AtomicU64::new(0),
             local_authz_epochs,
             applied_authz_epochs: authz::store::AuthzEpochTracker::new(),
+            expiry_cursors: Default::default(),
             closing: AtomicBool::new(false),
         });
         let (cur_policy_epoch, cur_resource_epoch) = this.authz_store.epoch_pair()?;
