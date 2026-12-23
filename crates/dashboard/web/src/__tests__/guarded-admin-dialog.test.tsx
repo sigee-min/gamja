@@ -440,6 +440,46 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
     });
   });
 
+  const NONE = { segments_sealed: '0', bytes_sealed: '0', compacted_slabs: '0', reclaimed_bytes: '0', inventory: null };
+  const FOUND = { indexed_slabs: '48', sealed_slabs_total: '9007199254740993', sealed_bytes_total: '18446744073709551615' };
+  const askToSeal = (dry_run: boolean, previewed = dry_run) =>
+    openServerDialog({ ...SERVER_PREVIEW, action: 'seal_segment', impact: { dry_run: previewed } }, { action: 'seal_segment', target_node_id: 'node-7', dry_run });
+  const seal = async (dryRun: boolean, payload: unknown) => {
+    vi.mocked(api.executeAdminOp).mockResolvedValue({ ok: true, audit_seq: 7, detail: 'sealed segments=5', payload_json: typeof payload === 'object' ? JSON.stringify(payload) : (payload as undefined) });
+    const dialog = askToSeal(dryRun);
+    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'node-7' } });
+    fireEvent.click(within(dialog).getAllByRole('button')[1]);
+    return screen.findByRole('group');
+  };
+
+  it.each<['en' | 'ko', boolean, object, string, string]>([
+    ['en', true, { ...NONE, inventory: FOUND }, 'Close data segment (test run): donenode-7 · Test run · audit #7Test run: nothing was closed or compacted. The totals count from the start of the node.', '48|9,007,199,254,740,993|18,446,744,073,709,551,615'],
+    ['ko', true, { ...NONE, inventory: FOUND }, '데이터 세그먼트 닫기 (시험 실행): 완료node-7 · 시험 실행 · 감사 기록 #7시험 실행이므로 아무것도 닫거나 정리하지 않았습니다. 누적값은 노드가 시작한 뒤부터 셉니다.', '48|9,007,199,254,740,993|18,446,744,073,709,551,615'],
+    ['en', false, NONE, 'Close data segment: donenode-7 · Real run · audit #7The active segment held no data, so nothing was closed. No closed segment needed compacting.', '0|0|0|0'],
+    ['en', false, { ...NONE, segments_sealed: '1', bytes_sealed: '9007199254740993' }, 'Close data segment: donenode-7 · Real run · audit #7The active segment was closed. No closed segment needed compacting.', '1|9,007,199,254,740,993|0|0'],
+    ['ko', false, { ...NONE, segments_sealed: '1', bytes_sealed: '8', compacted_slabs: '2', reclaimed_bytes: '6' }, '데이터 세그먼트 닫기: 완료node-7 · 실제 실행 · 감사 기록 #7활성 세그먼트를 닫았습니다. 닫힌 세그먼트를 정리했습니다.', '1|8|2|6'],
+  ])('says in %s with dry_run %s what closing a segment did, in exact counts: %j', async (locale, dryRun, report, said, values) => {
+    setLocale(locale);
+    const result = await seal(dryRun, report);
+    expect(result.textContent!.startsWith(said)).toBe(true);
+    expect(result).not.toHaveTextContent('sealed segments');
+    expect(result).toHaveAttribute('data-notify-timer');
+    expect(within(result).getAllByRole('definition').map((value) => value.textContent).join('|')).toBe(values);
+  });
+
+  it.each<[boolean, unknown]>([
+    [true, undefined], [false, null], [false, 'sealed segments=5'], [false, []], [true, NONE], [false, { ...NONE, inventory: FOUND }],
+    [true, { ...NONE, segments_sealed: '1', inventory: FOUND }], [true, { ...NONE, inventory: { ...FOUND, indexed_slabs: 48 } }],
+    [false, { ...NONE, bytes_sealed: undefined }], [false, { ...NONE, compacted_slabs: '-1' }], [false, { ...NONE, detail: '' }],
+  ])('invents no count when a reply with dry_run %s has the report %j', async (dryRun, payload) => {
+    const result = await seal(dryRun, payload);
+    fireEvent.click(within(result).getByRole('button', { name: 'Show details' })); // Only a card that stays has it.
+    expect(result).toHaveTextContent(/^Close data segment.*: donenode-7.*audit #7.*report of the node is unavailable.*sealed segments=5Copy all$/);
+    expect(within(result).queryByRole('definition')).not.toBeInTheDocument();
+  });
+
+  it('does not ask for a real run with the preview of a test run', () => expect(() => askToSeal(false, true)).toThrow(/alertdialog/));
+
   it.each<[string, object]>([
     ['prose', { impact: 'Drain node-7.' }],
     ['no impact', { impact: undefined }],

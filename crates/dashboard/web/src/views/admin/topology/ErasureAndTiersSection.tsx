@@ -140,6 +140,49 @@ function NodeName({ node }: { node: AgentCardView }) {
   );
 }
 
+/**
+ * Closing a segment starts as a test run. A real run has to be chosen each time: the choice ends
+ * when it is used, and with the node, which is the key of this form.
+ */
+function SealForm({ disabled, onStart }: { disabled: boolean; onStart: (dryRun: boolean) => void }) {
+  const [dryRun, setDryRun] = React.useState(true);
+  const name = React.useId();
+  const modes = [
+    { dry: true, label: t('notify.mode_test'), hint: t('opsView.placement.seal_dry_hint') },
+    { dry: false, label: t('opsView.placement.seal_real'), hint: t('opsView.placement.seal_real_hint') },
+  ];
+  return (
+    <fieldset disabled={disabled} className="border-t border-line pt-4">
+      <legend className="float-left mb-1 font-medium">{t('op.action.seal_segment')}</legend>
+      <div className="clear-both">
+        {modes.map(({ dry, label, hint }) => (
+          <label key={label} className="flex cursor-pointer gap-3 py-2 has-disabled:cursor-not-allowed">
+            <input
+              type="radio"
+              name={name}
+              checked={dryRun === dry}
+              onChange={() => setDryRun(dry)}
+              className="mt-0.5 shrink-0"
+            />
+            <span>
+              {label} <span className="block text-ink2">{hint}</span>
+            </span>
+          </label>
+        ))}
+      </div>
+      <Button
+        className="mt-2"
+        onClick={() => {
+          onStart(dryRun);
+          setDryRun(true);
+        }}
+      >
+        {t(dryRun ? 'opsView.placement.seal_dry_start' : 'op.action.seal_segment')}
+      </Button>
+    </fieldset>
+  );
+}
+
 /** Copies that need repair, and where the bytes lie. */
 function RepairCard({
   clusterId,
@@ -248,6 +291,14 @@ function RepairCard({
             </Button>
           </div>
         </div>
+        <SealForm
+          key={target?.node_id ?? ''}
+          disabled={!canOperate || !target}
+          onStart={(dry_run) =>
+            target &&
+            onTriggerAdminOp({ action: 'seal_segment', target_node_id: target.node_id, dry_run })
+          }
+        />
 
         <div className="space-y-2 border-t border-line pt-4">
           <svg
