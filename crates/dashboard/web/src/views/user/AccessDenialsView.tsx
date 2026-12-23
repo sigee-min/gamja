@@ -153,7 +153,8 @@ function Recent() {
                 <TableBody>
                   {data.items.map((item) => (
                     <TableRow key={item.request_id}>
-                      <TableCell className="font-semibold"><Name>{item.action}</Name></TableCell>
+                      {/* Below 1280 px a long action breaks, so that the time stays clear of the request. */}
+                      <TableCell className="font-semibold max-xl:*:wrap-anywhere!"><Name>{item.action}</Name></TableCell>
                       <TableCell><Name>{item.resource}</Name></TableCell>
                       <TableCell>{reasonWord(item.deny_reason)}</TableCell>
                       <TableCell><Name>{item.principal_arn}</Name></TableCell>
