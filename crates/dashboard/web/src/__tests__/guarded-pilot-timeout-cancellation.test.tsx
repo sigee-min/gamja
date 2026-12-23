@@ -38,7 +38,7 @@ const ADMIN_PREVIEW: AdminOpPreviewReply = {
   action: 'node_cordon',
   target: 'node-1',
   expected_confirmation: 'node-1',
-  impact: 'Cordon node-1',
+  impact: { reason: '' },
   confirmation_token: 'single-use-timeout-token',
   confirmation_digest: 'abcdef0123456789abcdef0123456789',
   expires_at: 0,

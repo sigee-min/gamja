@@ -104,11 +104,49 @@ export type ConsoleAdminOp =
   | { action: 'rebalance_throttle_set'; target: string; mbps: number }
   | { action: 'rack_drain'; rack_id: string; reason?: string };
 
-export interface AdminOpPreviewReply {
-  action: string;
+export type AdminOpAction = ConsoleAdminOp['action'];
+
+/** A 64-bit value as decimal digits: a JSON number above 2^53 would arrive rounded. */
+export type ExactU64 = string;
+
+export type DeviceOpImpact =
+  | { op: 'grow'; device: number; capacity_bytes: ExactU64 | null }
+  | { op: 'join'; candidate: ExactU64; capacity_bytes: ExactU64 | null }
+  | { op: 'replace'; device: number; candidate: ExactU64; capacity_bytes: ExactU64 | null }
+  | { op: 'remove'; device: number }
+  | { op: 'drain'; device: number | null; timeout_ms: ExactU64 | null };
+
+/** What the server adds to action and target, so that this console can say what will happen. */
+export interface AdminOpImpacts {
+  join_token_issue: { role: string; node_bound: boolean; ttl_secs: ExactU64; max_uses: number };
+  join_token_revoke: Record<never, never>;
+  node_cordon: { reason: string };
+  node_uncordon: { reason: string };
+  node_drain: { reason: string };
+  node_maintenance: { reason: string };
+  repl_step_down: { group: string; expected_term: ExactU64; drain_timeout_ms: ExactU64 };
+  repl_promote: {
+    group: string;
+    new_term: ExactU64;
+    min_required_order: ExactU64;
+    peers: string[];
+  };
+  repl_reconcile: Record<never, never>;
+  gc_trigger: { mark_timeout_ms: ExactU64; dry_run: boolean };
+  seal_segment: { segment: string | null; dry_run: boolean };
+  device_op: DeviceOpImpact;
+  table_split_partition: { split_key_hex: string | null; expected_epoch: ExactU64 | null };
+  table_compact_vectors: { all_partitions: boolean };
+  scrub_iops_set: { iops_limit: number };
+  rebalance_throttle_set: { whole_cluster: boolean; mbps: number };
+  rack_drain: { reason: string };
+}
+
+export type AdminOpPreviewReply = {
+  [A in AdminOpAction]: { action: A; impact: AdminOpImpacts[A] };
+}[AdminOpAction] & {
   target: string;
   expected_confirmation: string;
-  impact: string;
   confirmation_token: string;
   confirmation_digest: string;
   expires_at: number;

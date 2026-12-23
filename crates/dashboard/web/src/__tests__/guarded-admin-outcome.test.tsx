@@ -16,7 +16,7 @@ const PREVIEW: AdminOpPreviewReply = {
   action: 'node_cordon',
   target: 'node-1',
   expected_confirmation: 'node-1',
-  impact: 'Cordon node-1',
+  impact: { reason: '' },
   confirmation_token: 'single-use-test-token',
   confirmation_digest: 'test-confirmation-digest',
   expires_at: 0,

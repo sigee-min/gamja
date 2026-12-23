@@ -334,8 +334,9 @@ describe('Confirmation of a guarded action', () => {
       server.sent.push(body);
       await server.hold;
       const target = body.op.target_node_id;
+      const impact = { gc_trigger: { mark_timeout_ms: '5000', dry_run: false }, repl_reconcile: {} }[String(body.op.action)] ?? { reason: body.op.reason ?? '' };
       const signed = { confirmation_token: 't', confirmation_digest: 'd', expires_at: 0, ttl_seconds: 60 };
-      return new Response(JSON.stringify({ ...body.op, target, expected_confirmation: target, ...signed }));
+      return new Response(JSON.stringify({ ...body.op, target, impact, expected_confirmation: target, ...signed }));
     });
     const view = render(<Console cluster="A" />);
     const show = (cluster?: string, ids?: string[]) =>

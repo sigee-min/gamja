@@ -269,103 +269,254 @@ impl ConsoleAdminOp {
         }
     }
 
-    pub fn impact_summary(&self) -> String {
+    /// Project the values of this operation that a person must see before confirming it.
+    ///
+    /// Exhaustive at compile time across all variants and their fields.
+    pub fn impact(&self) -> AdminOpImpact {
         match self {
             Self::JoinTokenIssue {
                 role,
+                node_hint,
                 ttl_secs,
                 max_uses,
-                ..
-            } => format!(
-                "Issue join token for role={} (max_uses={}, ttl={}s) via controller CA.",
-                role.as_str(),
-                max_uses,
-                ttl_secs
-            ),
-            Self::JoinTokenRevoke { token_id } => {
-                format!("Permanently revoke join token {token_id} in controller quorum state.")
-            }
-            Self::NodeCordon { target_node_id, .. } => {
-                format!("Cordon agent {target_node_id}: stop placing new workloads on this node.")
-            }
-            Self::NodeUncordon { target_node_id, .. } => {
-                format!("Return agent {target_node_id} to active schedulable state.")
-            }
-            Self::NodeDrain { target_node_id, .. } => {
-                format!("Transition agent {target_node_id} to draining state for maintenance.")
-            }
-            Self::NodeMaintenance { target_node_id, .. } => format!(
-                "Enter maintenance mode on agent {target_node_id} (/readyz will return 503)."
-            ),
+            } => AdminOpImpact::JoinTokenIssue {
+                role: *role,
+                node_bound: node_hint.is_some(),
+                ttl_secs: ExactU64(*ttl_secs),
+                max_uses: *max_uses,
+            },
+            Self::JoinTokenRevoke { token_id: _ } => AdminOpImpact::JoinTokenRevoke {},
+            Self::NodeCordon {
+                target_node_id: _,
+                reason,
+            } => AdminOpImpact::NodeCordon {
+                reason: reason.clone(),
+            },
+            Self::NodeUncordon {
+                target_node_id: _,
+                reason,
+            } => AdminOpImpact::NodeUncordon {
+                reason: reason.clone(),
+            },
+            Self::NodeDrain {
+                target_node_id: _,
+                reason,
+            } => AdminOpImpact::NodeDrain {
+                reason: reason.clone(),
+            },
+            Self::NodeMaintenance {
+                target_node_id: _,
+                reason,
+            } => AdminOpImpact::NodeMaintenance {
+                reason: reason.clone(),
+            },
             Self::ReplStepDown {
-                target_node_id,
+                target_node_id: _,
+                group,
                 expected_term,
-                ..
-            } => format!(
-                "Step down primary agent {target_node_id} from term {expected_term} and fence writes."
-            ),
+                drain_timeout_ms,
+            } => AdminOpImpact::ReplStepDown {
+                group: group.clone(),
+                expected_term: ExactU64(*expected_term),
+                drain_timeout_ms: ExactU64(*drain_timeout_ms),
+            },
             Self::ReplPromote {
-                target_node_id,
+                target_node_id: _,
+                group,
                 new_term,
                 min_required_order,
-                ..
-            } => format!(
-                "Promote agent {target_node_id} to authority term {new_term} (min order {min_required_order})."
-            ),
-            Self::ReplReconcile { target_node_id } => {
-                format!("Run Tier-2 erasure reconciliation sweep on agent {target_node_id}.")
-            }
+                peers,
+            } => AdminOpImpact::ReplPromote {
+                group: group.clone(),
+                new_term: ExactU64(*new_term),
+                min_required_order: ExactU64(*min_required_order),
+                peers: peers.iter().map(|peer| peer.node.clone()).collect(),
+            },
+            Self::ReplReconcile { target_node_id: _ } => AdminOpImpact::ReplReconcile {},
             Self::GcTrigger {
-                target_node_id,
+                target_node_id: _,
+                mark_timeout_ms,
                 dry_run,
-                ..
-            } => format!(
-                "Run bounded online segment-GC sweep on agent {target_node_id} (dry_run={dry_run})."
-            ),
+            } => AdminOpImpact::GcTrigger {
+                mark_timeout_ms: ExactU64(*mark_timeout_ms),
+                dry_run: *dry_run,
+            },
             Self::SealSegment {
-                target_node_id,
+                target_node_id: _,
+                segment,
                 dry_run,
-                ..
-            } => format!(
-                "Seal immutable segment(s) into Tier-2 EC stripes on agent {target_node_id} (dry_run={dry_run})."
-            ),
-            Self::DeviceOp { target_node_id, .. } => {
-                format!("Execute device lifecycle operation on agent {target_node_id}.")
-            }
-            Self::ScrubIopsSet {
-                target_node_id,
-                iops_limit,
-            } => format!(
-                "Set background scrub IOPS limit on agent {target_node_id} to {iops_limit} IOPS."
-            ),
-            Self::RebalanceThrottleSet { target, mbps } => {
-                format!("Set rebalance bandwidth throttle for {target} to {mbps} MiB/s.")
-            }
-            Self::RackDrain { rack_id, reason } => {
-                if reason.trim().is_empty() {
-                    format!("Drain all agents in rack {rack_id} for safe maintenance.")
-                } else {
-                    format!("Drain all agents in rack {rack_id} ({reason}).")
-                }
-            }
+            } => AdminOpImpact::SealSegment {
+                segment: segment.clone(),
+                dry_run: *dry_run,
+            },
+            Self::DeviceOp {
+                target_node_id: _,
+                request,
+            } => AdminOpImpact::DeviceOp(request.into()),
             Self::TableSplitPartition {
-                table,
-                partition_id,
-                ..
-            } => format!(
-                "Online-split partition {partition_id} of table {table} and rebalance upper range."
-            ),
+                table: _,
+                partition_id: _,
+                split_key_hex,
+                expected_epoch,
+            } => AdminOpImpact::TableSplitPartition {
+                split_key_hex: split_key_hex.clone(),
+                expected_epoch: expected_epoch.map(ExactU64),
+            },
             Self::TableCompactVectors {
-                table,
-                index_name,
+                table: _,
+                index_name: _,
                 partition_id,
-            } => match partition_id {
-                Some(pid) => format!(
-                    "Compact hot vec_delta embeddings into sealed IVF segments for {table}.{index_name} (partition {pid})."
-                ),
-                None => format!(
-                    "Compact hot vec_delta embeddings into sealed IVF segments across all partitions of {table}.{index_name}."
-                ),
+            } => AdminOpImpact::TableCompactVectors {
+                all_partitions: partition_id.is_none(),
+            },
+            Self::ScrubIopsSet {
+                target_node_id: _,
+                iops_limit,
+            } => AdminOpImpact::ScrubIopsSet {
+                iops_limit: *iops_limit,
+            },
+            Self::RebalanceThrottleSet { target, mbps } => AdminOpImpact::RebalanceThrottleSet {
+                whole_cluster: target == "cluster",
+                mbps: *mbps,
+            },
+            Self::RackDrain { rack_id: _, reason } => AdminOpImpact::RackDrain {
+                reason: reason.clone(),
+            },
+        }
+    }
+}
+
+/// A 64-bit value for display, sent as decimal digits: a browser rounds large JSON numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExactU64(pub u64);
+
+impl Serialize for ExactU64 {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.0)
+    }
+}
+
+/// The action of a preview with the display values that its target does not already give.
+///
+/// The console words the consequence from these values in the language of the reader.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", content = "impact", rename_all = "snake_case")]
+pub enum AdminOpImpact {
+    JoinTokenIssue {
+        role: PeerRole,
+        node_bound: bool,
+        ttl_secs: ExactU64,
+        max_uses: u32,
+    },
+    JoinTokenRevoke {},
+    NodeCordon {
+        reason: String,
+    },
+    NodeUncordon {
+        reason: String,
+    },
+    NodeDrain {
+        reason: String,
+    },
+    NodeMaintenance {
+        reason: String,
+    },
+    ReplStepDown {
+        group: String,
+        expected_term: ExactU64,
+        drain_timeout_ms: ExactU64,
+    },
+    ReplPromote {
+        group: String,
+        new_term: ExactU64,
+        min_required_order: ExactU64,
+        peers: Vec<String>,
+    },
+    ReplReconcile {},
+    GcTrigger {
+        mark_timeout_ms: ExactU64,
+        dry_run: bool,
+    },
+    SealSegment {
+        segment: Option<String>,
+        dry_run: bool,
+    },
+    DeviceOp(DeviceOpImpact),
+    TableSplitPartition {
+        split_key_hex: Option<String>,
+        expected_epoch: Option<ExactU64>,
+    },
+    TableCompactVectors {
+        all_partitions: bool,
+    },
+    ScrubIopsSet {
+        iops_limit: u32,
+    },
+    RebalanceThrottleSet {
+        whole_cluster: bool,
+        mbps: u32,
+    },
+    RackDrain {
+        reason: String,
+    },
+}
+
+/// Display values of a [`DeviceOpRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DeviceOpImpact {
+    Grow {
+        device: u32,
+        capacity_bytes: Option<ExactU64>,
+    },
+    Join {
+        candidate: ExactU64,
+        capacity_bytes: Option<ExactU64>,
+    },
+    Replace {
+        device: u32,
+        candidate: ExactU64,
+        capacity_bytes: Option<ExactU64>,
+    },
+    Remove {
+        device: u32,
+    },
+    Drain {
+        device: Option<u32>,
+        timeout_ms: Option<ExactU64>,
+    },
+}
+
+impl From<&DeviceOpRequest> for DeviceOpImpact {
+    fn from(request: &DeviceOpRequest) -> Self {
+        match *request {
+            DeviceOpRequest::Grow {
+                device,
+                capacity_bytes,
+            } => Self::Grow {
+                device,
+                capacity_bytes: capacity_bytes.map(ExactU64),
+            },
+            DeviceOpRequest::Join {
+                candidate,
+                capacity_bytes,
+            } => Self::Join {
+                candidate: ExactU64(candidate as u64),
+                capacity_bytes: capacity_bytes.map(ExactU64),
+            },
+            DeviceOpRequest::Replace {
+                device,
+                candidate,
+                capacity_bytes,
+            } => Self::Replace {
+                device,
+                candidate: ExactU64(candidate as u64),
+                capacity_bytes: capacity_bytes.map(ExactU64),
+            },
+            DeviceOpRequest::Remove { device } => Self::Remove { device },
+            DeviceOpRequest::Drain { device, timeout_ms } => Self::Drain {
+                device,
+                timeout_ms: timeout_ms.map(ExactU64),
             },
         }
     }
@@ -377,13 +528,13 @@ pub struct AdminOpPreviewRequest {
     pub op: ConsoleAdminOp,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize)]
 pub struct AdminOpPreviewReply {
-    pub action: String,
+    /// Sent as the fields `action` and `impact`.
+    #[serde(flatten)]
+    pub impact: AdminOpImpact,
     pub target: String,
     pub expected_confirmation: String,
-    pub impact: String,
     pub confirmation_token: String,
     pub confirmation_digest: String,
     pub expires_at: u64,
