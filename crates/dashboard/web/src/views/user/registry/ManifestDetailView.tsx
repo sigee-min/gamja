@@ -118,11 +118,23 @@ export function ManifestDetailView({
           </div>
         )}
         <Card className="space-y-4 p-4 text-sm">
-          {data?.endpoint && (
+          {data?.endpoint && data.can_pull && !manifestResource.error ? (
             <CommandBlock
               label={t('userView.docker_pull_exact', undefined, locale)}
               text={`docker pull '${imageName(data.endpoint, selectedRepo, m.image.digest)}'`}
             />
+          ) : (
+            <p>
+              {t(
+                manifestResource.error
+                  ? 'userView.docker_unconfirmed'
+                  : data?.can_pull
+                    ? 'userView.docker_no_address'
+                    : 'userView.docker_no_pull',
+                undefined,
+                locale,
+              )}
+            </p>
           )}
           <Facts
             items={[

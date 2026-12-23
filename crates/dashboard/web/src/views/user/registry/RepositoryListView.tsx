@@ -218,12 +218,16 @@ export function RepositoryListView({
         />
       </Card>
 
-      {configured && repoData?.endpoint && (
+      {configured && repoData && (
         <Card className="p-4 text-sm">
-          <CommandBlock
-            label={t('userView.docker_login', undefined, locale)}
-            text={dockerLogin(repoData.endpoint)}
-          />
+          {repoData.endpoint && repoData.can_connect === true && !reposError ? (
+            <CommandBlock
+              label={t('userView.docker_login', undefined, locale)}
+              text={dockerLogin(repoData.endpoint)}
+            />
+          ) : (
+            <p>{t('userView.docker_open_repository', undefined, locale)}</p>
+          )}
         </Card>
       )}
 

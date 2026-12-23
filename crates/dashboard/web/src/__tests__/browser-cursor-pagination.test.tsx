@@ -88,7 +88,8 @@ describe('Server cursor pagination (#1343)', () => {
       shares: [
         { id: 'share-1', name: 'shared-docs', host: 'localhost', port: 2049, read_only: false },
       ],
-      dav_endpoint: null,
+      webdav_endpoint: null,
+      webdav_shares: [],
     });
   });
 
@@ -145,6 +146,9 @@ describe('Server cursor pagination (#1343)', () => {
         const reference = params.manifests ? 'sha256:manifest' : params.after ? 'v2' : 'v1';
         return {
           configured: true,
+          can_pull: true,
+          can_push: true,
+          endpoint: 'https://r.test',
           items: [
             {
               reference,
@@ -221,6 +225,8 @@ describe('Server cursor pagination (#1343)', () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole('tab', { name: 'Manifests' }));
     await screen.findByRole('button', { name: 'sha256:manifest' });
+    expect(screen.getByText("docker pull 'r.test/org/repo@sha256:manifest'")).toBeInTheDocument();
+    expect(screen.getByText("docker push 'r.test/org/repo:latest'")).toBeInTheDocument();
     expect(api.getRegistry).toHaveBeenLastCalledWith(
       { repository: 'org/repo', manifests: true },
       expect.objectContaining({ csrf: 'csrf-user' }),

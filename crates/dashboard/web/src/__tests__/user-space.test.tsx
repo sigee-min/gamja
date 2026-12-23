@@ -5,7 +5,8 @@ import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { parseSharePosix, ShareActionDialogs } from '@/components/user/files/ShareActionDialogs';
 import * as api from '@/lib/api';
-import type { FileListResponse, Locale, RegistryManifestDetail } from '@/lib/types';
+import { setLocale, t } from '@/lib/i18n';
+import type { FileListResponse, Locale, RegistryManifestDetail, RegistryQueryResponse, SharesResponse } from '@/lib/types';
 import {
   computeSourceFingerprint,
   hashRange,
@@ -38,6 +39,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getUserEndpoints: vi.fn(),
     getShares: vi.fn(),
     listFiles: vi.fn(),
+    createDavCredentials: vi.fn(),
     renameUserFile: vi.fn(),
     mkdir: vi.fn(),
     storageCommand: vi.fn(),
@@ -58,13 +60,34 @@ vi.mock('@/lib/api', async (importOriginal) => {
   };
 });
 
-function wrap(ui: React.ReactNode) {
-  return render(
-    <TooltipProvider>
-      <NotificationProvider>{ui}</NotificationProvider>
-    </TooltipProvider>,
-  );
+beforeEach(() => {
+  setLocale('en');
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText: vi.fn().mockResolvedValue(undefined) },
+  });
+});
+
+const commands = () => [...document.querySelectorAll('pre')].map((block) => block.textContent);
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
+
+const provide = (ui: React.ReactNode) => (
+  <TooltipProvider>
+    <NotificationProvider>{ui}</NotificationProvider>
+  </TooltipProvider>
+);
+const wrap = (ui: React.ReactNode) => render(provide(ui));
+const registry = (repo: string | null, locale: Locale = 'en') =>
+  provide(<RegistryView csrfToken="csrf" locale={locale} selectedRepo={repo} onSelectRepo={vi.fn()} />);
 
 describe('Share creation POSIX input', () => {
   beforeEach(() => {
@@ -194,10 +217,6 @@ describe('Share creation POSIX input', () => {
 describe('User Space 7 menus + SHA-256 upload chunking', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: { writeText: vi.fn().mockResolvedValue(undefined) },
-    });
   });
 
   it('3. FilesView: mount snippet & file rename', async () => {
@@ -240,53 +259,74 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
     );
   });
 
+  const ANSWER = { configured: true, endpoint: 'https://reg.example.test', items: [] };
+  const IMAGE = 'reg.example.test/ml/inference';
+  const LOGIN = `echo "$OIDC_TOKEN" | docker login 'reg.example.test' -u oauth2 --password-stdin`;
+  const PUSH = `docker push '${IMAGE}:latest'`;
+  const items = [{ reference: 'v1.0', digest: 'sha256:a', media_type: 'json', manifest_bytes: 1 }];
+
   it('4. RegistryView: create repository & docker CLI snippets', async () => {
     const user = userEvent.setup();
     vi.mocked(api.getRegistry)
-      .mockResolvedValueOnce({
-        configured: true,
-        can_create: true,
-        endpoint: 'https://reg.gamja.local',
-        items: ['ml/inference'],
-      })
-      .mockResolvedValue({
-        configured: true,
-        can_create: true,
-        endpoint: 'https://reg.gamja.local',
-        items: [{ reference: 'v1.0', digest: 'sha256:abc', media_type: 'application/vnd.oci.image.manifest.v1+json', manifest_bytes: 512 }],
-      });
+      .mockResolvedValueOnce({ ...ANSWER, can_create: true, items: ['ml/inference'] })
+      .mockResolvedValue({ ...ANSWER, can_pull: true, items });
     vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
     vi.mocked(api.createUserRepository).mockResolvedValue({ ok: true });
 
-    const { rerender } = wrap(
-      <RegistryView
-        csrfToken="csrf-user"
-        locale="en"
-        selectedRepo={null}
-        onSelectRepo={vi.fn()}
-      />,
-    );
+    const { rerender } = render(registry(null));
 
     expect(await screen.findByText('ml/inference')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'New repository' }));
     const dlg = await screen.findByRole('dialog');
     await user.type(within(dlg).getByPlaceholderText('org/app-service'), 'ml/trainer');
     await user.click(within(dlg).getByRole('button', { name: 'Create' }));
-    await waitFor(() => expect(api.createUserRepository).toHaveBeenCalledWith('ml/trainer', 'csrf-user'));
+    await waitFor(() => expect(api.createUserRepository).toHaveBeenCalledWith('ml/trainer', 'csrf'));
 
-    rerender(
-      <TooltipProvider>
-        <NotificationProvider>
-          <RegistryView
-            csrfToken="csrf-user"
-            locale="en"
-            selectedRepo="ml/inference"
-            onSelectRepo={vi.fn()}
-          />
-        </NotificationProvider>
-      </TooltipProvider>,
-    );
-    expect(await screen.findByText(/docker pull 'reg\.gamja\.local\/ml\/inference:v1\.0'/)).toBeInTheDocument();
+    rerender(registry('ml/inference'));
+    expect(await screen.findByText(`docker pull '${IMAGE}:v1.0'`)).toBeInTheDocument();
+    vi.mocked(api.getRegistry).mockRejectedValue(new api.ApiError(503));
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByText(t('userView.docker_unconfirmed'))).toBeInTheDocument();
+    expect(commands()).toEqual([]);
+  });
+
+  describe.each(['en', 'ko'] as const)('Docker commands (%s)', (locale) => {
+    it.each<[string, Partial<RegistryQueryResponse>, string[]]>([
+      ['userView.docker_no_push', { can_pull: true, can_push: false, items }, [LOGIN, `docker pull '${IMAGE}:v1.0'`]],
+      ['userView.docker_no_pull', { can_pull: false, can_push: true }, [LOGIN, PUSH]],
+      ['userView.docker_no_image', { can_pull: true, can_push: true }, [LOGIN, PUSH]],
+      ['userView.docker_denied', { can_pull: false, can_push: false }, []],
+      ['userView.images_denied', { can_pull: false, can_push: false }, []],
+      ['userView.docker_no_address', { endpoint: null, can_pull: true, can_push: true, items }, []],
+      ['empty.registry_unconfigured', { configured: false }, []],
+    ])('follow the answer for this repository: %s', async (reason, answer, expected) => {
+      const pending = deferred<RegistryQueryResponse>();
+      const other = { ...ANSWER, endpoint: 'https://other.test', can_pull: true, can_push: true, items };
+      vi.mocked(api.getRegistry).mockImplementation(async (params) =>
+        params?.repository === 'ml/inference' ? pending.promise : other,
+      );
+      const { rerender } = render(registry('ml/other', locale));
+      await waitFor(() => expect(commands()).toHaveLength(3));
+      rerender(registry('ml/inference', locale));
+      expect(commands()).toEqual([]);
+      await act(async () => pending.resolve({ ...ANSWER, ...answer }));
+      expect(commands()).toEqual(expected);
+      expect(screen.getByText(t(reason, undefined, locale))).toBeInTheDocument();
+    });
+
+    it.each<[Partial<RegistryQueryResponse>, string[]]>([
+      [{ can_connect: true }, [LOGIN]],
+      [{ can_connect: false }, []],
+      [{}, []],
+      [{ endpoint: null, can_connect: true }, []],
+    ])('show the login in the list: %j', async (answer, expected) => {
+      vi.mocked(api.getRegistry).mockResolvedValue({ ...ANSWER, items: ['ml/inference'], ...answer });
+      render(registry(null, locale));
+      await screen.findByText('ml/inference');
+      expect(commands()).toEqual(expected);
+      const hint = screen.queryAllByText(t('userView.docker_open_repository', undefined, locale));
+      expect(hint).toHaveLength(1 - expected.length);
+    });
   });
 
   describe('ManifestDetailView', () => {
@@ -294,6 +334,7 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
       flags: Pick<RegistryManifestDetail, 'manifest_truncated' | 'descriptors_truncated'>,
       count: number,
       locale: Locale = 'en',
+      answer: Partial<RegistryQueryResponse> = {},
     ) {
       const mediaType = 'application/vnd.oci.image.manifest.v1+json';
       wrap(
@@ -305,8 +346,8 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
             scope: { isCurrent: () => true, invalidate: vi.fn() },
             status: 'ready',
             data: {
-              configured: true,
-              items: [],
+              ...ANSWER,
+              ...answer,
               manifest: {
                 image: { reference: 'v1.0', digest: 'sha256:manifest', media_type: mediaType, manifest_bytes: 512 },
                 image_bytes: null,
@@ -384,6 +425,16 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
       expect(screen.queryByRole('heading', { name: `Returned layers (${count})` })).not.toBeInTheDocument();
       expect(screen.queryByRole('status')).not.toBeInTheDocument();
       if (count === 0) expect(screen.getByText('No layers listed.')).toBeInTheDocument();
+    });
+
+    it.each<[string, Partial<RegistryQueryResponse>, string[]]>([
+      ['userView.docker_pull_exact', { can_pull: true }, [`docker pull '${IMAGE}@sha256:manifest'`]],
+      ['userView.docker_no_pull', { can_pull: false }, []],
+      ['userView.docker_no_address', { endpoint: null, can_pull: true }, []],
+    ])('offers the exact pull or says why not: %s', (text, answer, expected) => {
+      renderManifest({ manifest_truncated: false }, 0, 'ko', answer);
+      expect(commands()).toEqual(expected);
+      expect(screen.getByText(t(text, undefined, 'ko'))).toBeInTheDocument();
     });
 
     it('localizes both the partial notice and returned layer count in Korean', () => {
@@ -951,16 +1002,6 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
 });
 
 describe('FilesView directory identity', () => {
-  function deferred<T>() {
-    let resolve!: (value: T) => void;
-    let reject!: (reason: unknown) => void;
-    const promise = new Promise<T>((res, rej) => {
-      resolve = res;
-      reject = rej;
-    });
-    return { promise, resolve, reject };
-  }
-
   function listing(name: string, version = 'v1'): FileListResponse {
     return {
       entries: [
@@ -984,9 +1025,9 @@ describe('FilesView directory identity', () => {
 
   function renderDirectory() {
     const onSelectShareId = vi.fn();
-    const view = (selectedShareId: string | null) => (
+    const view = (selectedShareId: string | null, csrfToken = 'csrf-user') => (
       <FilesView
-        csrfToken="csrf-user"
+        csrfToken={csrfToken}
         locale="en"
         selectedShareId={selectedShareId}
         onSelectShareId={onSelectShareId}
@@ -995,12 +1036,8 @@ describe('FilesView directory identity', () => {
     const result = wrap(view('team-files'));
     return {
       ...result,
-      selectShare: (id: string | null) =>
-        result.rerender(
-          <TooltipProvider>
-            <NotificationProvider>{view(id)}</NotificationProvider>
-          </TooltipProvider>,
-        ),
+      selectShare: (id: string | null, csrfToken?: string) =>
+        result.rerender(provide(view(id, csrfToken))),
     };
   }
 
@@ -1081,6 +1118,53 @@ describe('FilesView directory identity', () => {
       fetchMock.mockRestore();
       vi.mocked(api.listFiles).mockReset();
     }
+  });
+
+  it.each(['en', 'ko'] as const)('binds WebDAV to server address, share and session (%s)', async (locale) => {
+    setLocale(locale);
+    const { shares } = await api.getShares();
+    const dav = { shares, webdav_endpoint: 'https://files.example.test/dav/', webdav_shares: ['team-files'] };
+    let answer = deferred<SharesResponse>();
+    vi.mocked(api.getShares).mockImplementation(() => (answer = deferred<SharesResponse>()).promise);
+    vi.mocked(api.listFiles).mockResolvedValue(listing('root.txt'));
+    const late = deferred<Awaited<ReturnType<typeof api.createDavCredentials>>>();
+    vi.mocked(api.createDavCredentials)
+      .mockResolvedValueOnce({ username: 'oidc', password: 'one-time' })
+      .mockReturnValueOnce(late.promise);
+    const issue = () => screen.queryByRole('button', { name: t('files.issue_password') });
+    const mount = "sudo mount -t davfs 'https://files.example.test/dav/team-files/' '/mnt/team-files'";
+    const nfs = (id: string) =>
+      `sudo mount -t nfs -o vers=4.0,proto=tcp,sec=sys,port=2049 'nfs.gamja.local:/' '/mnt/${id}'`;
+
+    const { selectShare } = renderDirectory();
+    expect(commands()).toEqual([]);
+    await act(async () => answer.resolve(dav));
+    await act(async () => fireEvent.click(issue()!));
+    expect(commands()).toEqual([nfs('team-files'), mount, 'one-time']);
+    fireEvent.click(screen.getByRole('button', { name: t('userView.copy_webdav') }));
+    expect(navigator.clipboard.writeText).toHaveBeenCalledExactlyOnceWith(mount);
+
+    selectShare('other-files');
+    expect(commands()).toEqual([nfs('other-files')]);
+    expect(screen.getByText(t('userView.webdav_denied'))).toBeInTheDocument();
+    expect(issue()).not.toBeInTheDocument();
+    selectShare('team-files');
+    expect(commands()).toEqual([nfs('team-files'), mount]);
+    fireEvent.click(issue()!);
+    selectShare('team-files', 'csrf-next');
+    await act(async () => late.resolve({ username: 'oidc', password: 'too late' }));
+    expect(commands()).toEqual([nfs('team-files')]);
+    await act(async () => answer.resolve(dav));
+    expect(commands()).toEqual([nfs('team-files'), mount]);
+
+    selectShare('team-files', 'csrf-last');
+    await act(async () => answer.reject(new api.ApiError(503)));
+    expect(commands()).toEqual([nfs('team-files')]);
+    fireEvent.click(screen.getByRole('button', { name: t('state.try_again') }));
+    await act(async () => answer.resolve({ ...dav, webdav_endpoint: null, webdav_shares: [] }));
+    expect(screen.getByText(t('userView.webdav_off'))).toBeInTheDocument();
+    expect(commands()).toEqual([nfs('team-files')]);
+    expect(issue()).not.toBeInTheDocument();
   });
 
   it('clears rows and permissions immediately and ignores out-of-order directory responses', async () => {

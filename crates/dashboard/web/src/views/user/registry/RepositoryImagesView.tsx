@@ -22,12 +22,14 @@ import type { Locale, RegistryImage, RegistryQueryResponse } from '@/lib/types';
 import { dockerLogin, imageName } from './docker';
 import { DeleteReferenceDialog } from './DeleteReferenceDialog';
 
+/** A digest is no tag: Docker can pull it, but not push to it. */
+const TAG = /^\w[\w.-]{0,127}$/;
+
 interface RepositoryImagesViewProps {
   csrfToken: string;
   locale: Locale;
   selectedRepo: string;
   mode: 'tags' | 'manifests';
-  repoData: RegistryQueryResponse | null;
   imagesResource: CursorResource<RegistryQueryResponse>;
   deleteTarget: RegistryImage | null;
   mountOpen: boolean;
@@ -47,7 +49,6 @@ export function RepositoryImagesView({
   locale,
   selectedRepo,
   mode,
-  repoData,
   imagesResource,
   deleteTarget,
   mountOpen,
@@ -67,10 +68,8 @@ export function RepositoryImagesView({
   const images = (repoImagesData?.items ?? []).filter(
     (x): x is RegistryImage => typeof x === 'object' && x !== null && 'reference' in x,
   );
-  const endpoint = repoImagesData?.endpoint || repoData?.endpoint || 'registry.local';
   const manifests = mode === 'manifests';
   const sampleTag = images[0]?.reference || 'latest';
-  const image = imageName(endpoint, selectedRepo, sampleTag);
   const imagesSubject =
     manifests
       ? t('registry.tab_manifests', undefined, locale)
@@ -148,7 +147,11 @@ export function RepositoryImagesView({
                 error={hasImages ? null : imagesResource.error}
                 emptyMessage={cursorEmptyMessage(
                   imagesResource.navigation,
-                  t('empty.images', undefined, locale),
+                  t(
+                    repoImagesData?.can_pull === false ? 'userView.images_denied' : 'empty.images',
+                    undefined,
+                    locale,
+                  ),
                   locale,
                 )}
                 onRetry={() => void imagesResource.reload()}
@@ -192,25 +195,16 @@ export function RepositoryImagesView({
         />
       </Card>
 
-      {repoImagesData?.configured !== false && (
+      {repoImagesData && repoImagesData.configured !== false && (
         <Card>
           <CardHeader>
             <CardTitle>{t('userView.docker_title', undefined, locale)}</CardTitle>
           </CardHeader>
           <CardContent className="space-y-4 text-sm">
-            <CommandBlock
-              label={t('userView.docker_login', undefined, locale)}
-              text={dockerLogin(endpoint)}
-            />
-            <CommandBlock
-              label={t('userView.docker_pull', undefined, locale)}
-              text={`docker pull '${image}'`}
-            />
-            {!manifests && (
-              <CommandBlock
-                label={t('userView.docker_push', undefined, locale)}
-                text={`docker push '${image}'`}
-              />
+            {imagesResource.error ? (
+              <p>{t('userView.docker_unconfirmed', undefined, locale)}</p>
+            ) : (
+              <DockerCommands data={repoImagesData} repo={selectedRepo} images={images} locale={locale} />
             )}
           </CardContent>
         </Card>
@@ -238,5 +232,48 @@ export function RepositoryImagesView({
         onConfirm={onDeleteImage}
       />
     </div>
+  );
+}
+
+/** One command for each thing the server allows here, and a sentence for each it does not. */
+function DockerCommands({
+  data: { endpoint, can_pull: canPull, can_push: canPush },
+  repo,
+  images,
+  locale,
+}: {
+  data: RegistryQueryResponse;
+  repo: string;
+  images: RegistryImage[];
+  locale: Locale;
+}) {
+  if (!endpoint) return <p>{t('userView.docker_no_address', undefined, locale)}</p>;
+  if (!canPull && !canPush) return <p>{t('userView.docker_denied', undefined, locale)}</p>;
+  const pullable = images[0]?.reference;
+  // Whoever pushes names the tag. Without one in the list, use the tag that Docker itself uses.
+  const pushTag = images.find((image) => TAG.test(image.reference))?.reference ?? 'latest';
+  return (
+    <>
+      <CommandBlock
+        label={t('userView.docker_login', undefined, locale)}
+        text={dockerLogin(endpoint)}
+      />
+      {canPull && pullable ? (
+        <CommandBlock
+          label={t('userView.docker_pull', undefined, locale)}
+          text={`docker pull '${imageName(endpoint, repo, pullable)}'`}
+        />
+      ) : (
+        <p>{t(canPull ? 'userView.docker_no_image' : 'userView.docker_no_pull', undefined, locale)}</p>
+      )}
+      {canPush ? (
+        <CommandBlock
+          label={t('userView.docker_push', undefined, locale)}
+          text={`docker push '${imageName(endpoint, repo, pushTag)}'`}
+        />
+      ) : (
+        <p>{t('userView.docker_no_push', undefined, locale)}</p>
+      )}
+    </>
   );
 }

@@ -2,7 +2,7 @@ import * as React from 'react';
 import { FileActionDialogs } from '@/components/user/files/FileActionDialogs';
 import { ShareDirectoryPanel } from '@/components/user/files/ShareDirectoryPanel';
 import { ShareListPanel } from '@/components/user/files/ShareListPanel';
-import { ShareMountCards } from '@/components/user/files/ShareMountCards';
+import { ShareMountCards, type WebdavAccess } from '@/components/user/files/ShareMountCards';
 import { useLatestRequest, useRequestScope, type RequestScope } from '@/hooks/useLatestRequest';
 import { useCursorPage } from '@/hooks/useCursorPage';
 import { useStorageUpload } from '@/hooks/useStorageUpload';
@@ -42,7 +42,7 @@ export function FilesView({
   const [shares, setShares] = React.useState<ShareInfo[]>([]);
   const [containers, setContainers] = React.useState<ContainerRecord[]>([]);
   const [canCreateShare, setCanCreateShare] = React.useState(false);
-  const [davEndpoint, setDavEndpoint] = React.useState<string | null>(null);
+  const [webdav, setWebdav] = React.useState<(WebdavAccess & { csrfToken: string }) | null>(null);
   const [usage, setUsage] = React.useState<UserUsageResponse | null>(null);
   const [loadingShares, setLoadingShares] = React.useState(true);
   const [sharesError, setSharesError] = React.useState<Error | null>(null);
@@ -60,7 +60,11 @@ export function FilesView({
       setShares(res.shares ?? []);
       setSharesError(null);
       setSharesUpdatedAt(Date.now());
-      setDavEndpoint(res.dav_endpoint ?? null);
+      setWebdav({
+        csrfToken,
+        endpoint: res.webdav_endpoint ?? null,
+        shareIds: res.webdav_shares ?? [],
+      });
       if (usageRes.ok) setUsage(usageRes.value);
       setUsageError(usageRes.ok ? null : usageRes.error);
       onSharesLoaded?.(res.shares ?? []);
@@ -83,6 +87,7 @@ export function FilesView({
     } catch (err) {
       if (!sharesReq.isCurrent(token)) return;
       setSharesError(toError(err));
+      setWebdav(null);
     } finally {
       if (sharesReq.isCurrent(token)) {
         setLoadingShares(false);
@@ -129,7 +134,11 @@ export function FilesView({
       share={share}
       csrfToken={csrfToken}
       locale={locale}
-      davEndpoint={davEndpoint}
+      // An answer for an earlier session says nothing about this one.
+      webdav={webdav?.csrfToken === csrfToken ? webdav : null}
+      sharesError={sharesError}
+      loadingShares={loadingShares}
+      onReloadShares={loadShares}
       onBackToShares={() => onSelectShareId(null)}
     />
   );
@@ -139,7 +148,10 @@ interface ShareDirectoryViewProps {
   share: ShareInfo;
   csrfToken: string;
   locale: Locale;
-  davEndpoint: string | null;
+  webdav: WebdavAccess | null;
+  sharesError: Error | null;
+  loadingShares: boolean;
+  onReloadShares: () => Promise<void>;
   onBackToShares: () => void;
 }
 
@@ -147,7 +159,10 @@ function ShareDirectoryView({
   share,
   csrfToken,
   locale,
-  davEndpoint,
+  webdav,
+  sharesError,
+  loadingShares,
+  onReloadShares,
   onBackToShares,
 }: ShareDirectoryViewProps) {
   const [dirPath, setDirPath] = React.useState('');
@@ -166,10 +181,14 @@ function ShareDirectoryView({
         onBackToShares={onBackToShares}
         onNavigatePath={setDirPath}
       />
-      {/* Without the address of the share the commands would be wrong. */}
-      {share.host && (
-        <ShareMountCards share={share} davEndpoint={davEndpoint} csrfToken={csrfToken} />
-      )}
+      <ShareMountCards
+        share={share}
+        webdav={webdav}
+        error={sharesError}
+        retrying={loadingShares}
+        onRetry={onReloadShares}
+        csrfToken={csrfToken}
+      />
     </div>
   );
 }
