@@ -1,13 +1,28 @@
 import * as React from 'react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { FormField } from '@/components/shared/FormField';
-import { SkeletonLines } from '@/components/shared/state';
+import { ageText, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { byteText, number, percent } from '@/lib/format';
 import { t } from '@/lib/i18n';
-import type { AgentCardView, ConsoleAdminOp, ErasureStatus, PreflightReport } from '@/lib/types';
+import type {
+  AgentCardView,
+  ConsoleAdminOp,
+  DoctorCheckItem,
+  ErasureStatus,
+  PreflightReport,
+} from '@/lib/types';
+import { cn } from '@/lib/utils';
+
+/** Why repair, cleanup and leader changes are off, for the one place that says so. */
+export type ActionsOff =
+  | { reason: 'direct' | 'loading' }
+  | { reason: 'denied'; subjects: string[] }
+  /** `loadedAt` is the oldest of the reports, null if one never came. */
+  | { reason: 'failed'; subjects: string[]; loadedAt: number | null }
+  | { reason: 'unready'; checks: DoctorCheckItem[] };
 
 export interface ErasureAndTiersSectionProps {
   clusterId: string;
@@ -16,6 +31,10 @@ export interface ErasureAndTiersSectionProps {
   /** Without a report: it failed, rather than being on its way. */
   erasureFailed?: boolean;
   canOperate: boolean;
+  /** Set as long as `canOperate` is not. */
+  off: ActionsOff | null;
+  /** How old the reports behind the protection card are, for those that came or are on their way. */
+  ages?: React.ReactNode[];
   preflight: PreflightReport | null;
   onTriggerAdminOp: (op: ConsoleAdminOp) => void;
 }
@@ -27,6 +46,7 @@ export function ErasureAndTiersSection(props: ErasureAndTiersSectionProps) {
         erasure={props.resolvedErasure}
         failed={props.erasureFailed}
         preflight={props.preflight}
+        ages={props.ages}
       />
       <RepairCard {...props} />
     </div>
@@ -38,10 +58,12 @@ function ProtectionCard({
   erasure,
   failed,
   preflight,
+  ages = [],
 }: {
   erasure: ErasureStatus | undefined;
   failed?: boolean;
   preflight: PreflightReport | null;
+  ages?: React.ReactNode[];
 }) {
   const failing = preflight?.checks.filter((check) => check.status !== 'pass') ?? [];
   const hint = erasure?.resolution.upgrade_blocked_reason || erasure?.resolution.next_upgrade_hint;
@@ -87,6 +109,7 @@ function ProtectionCard({
           <SkeletonLines />
         )}
         {hint && <p className="text-ink2">{hint}</p>}
+        {ages.length > 0 && <div className="text-xs text-ink3">{ages}</div>}
       </CardContent>
     </Card>
   );
@@ -183,16 +206,60 @@ function SealForm({ disabled, onStart }: { disabled: boolean; onStart: (dryRun: 
   );
 }
 
+/** The checks of the controller by name; one that this console does not know keeps its own words. */
+const checkName = ({ id, summary }: DoctorCheckItem) => t(`opsView.check.${id}`, summary);
+
+/**
+ * Says why the actions are off and what to do. The region stays, and only its sentences change
+ * with the reason, so that a refresh is not read out again. The age, which every refresh
+ * changes, stands outside of it.
+ */
+function OffNote({ id, off }: { id: string; off: ActionsOff | null }) {
+  const values = {
+    subjects: off && 'subjects' in off ? off.subjects.join(', ') : '',
+    checks: off?.reason === 'unready' ? off.checks.map(checkName).join(', ') : '',
+  };
+  const unnamed = off?.reason === 'unready' && !values.checks;
+  const loud = off?.reason === 'failed' || off?.reason === 'unready';
+  const boxed = off && off.reason !== 'loading';
+  return (
+    <div
+      id={id}
+      className={cn(
+        !off && 'mb-0',
+        boxed && 'rounded-lg border px-3 py-2 wrap-anywhere',
+        boxed && (loud ? 'border-warn bg-warn-soft' : 'border-line bg-sunk'),
+      )}
+    >
+      <div role="status">
+        {boxed && (
+          <p className={cn('font-semibold', loud && 'text-warn')}>{t('opsView.placement.off')}</p>
+        )}
+        {off && <p>{t(`opsView.placement.off_${unnamed ? 'unnamed' : off.reason}`, values)}</p>}
+      </div>
+      {off?.reason === 'failed' && (
+        <p className="text-ink2">
+          {off.loadedAt === null
+            ? t('opsView.placement.off_never')
+            : t('opsView.placement.off_age', { age: ageText(off.loadedAt) })}
+        </p>
+      )}
+    </div>
+  );
+}
+
 /** Copies that need repair, and where the bytes lie. */
 function RepairCard({
   clusterId,
   agents,
   canOperate,
+  off,
   onTriggerAdminOp,
 }: ErasureAndTiersSectionProps) {
   const { nodes, target, dropped, choose } = useTargetNode(clusterId, agents);
   const unlisted = agents.length - nodes.length;
   const noteId = React.useId();
+  const offId = React.useId();
   const sum = (pick: (agent: AgentCardView) => number | undefined) =>
     agents.reduce((total, agent) => total + (pick(agent) ?? 0), 0);
 
@@ -231,6 +298,7 @@ function RepairCard({
           <p className="text-ink3">{t('opsView.placement.never_scrubbed')}</p>
         )}
         <div className="space-y-3 border-t border-line pt-4">
+          <OffNote id={offId} off={off} />
           <FormField label={t('opsView.placement.node')}>
             {(control) => (
               <Select
@@ -238,7 +306,7 @@ function RepairCard({
                 onValueChange={choose}
                 disabled={nodes.length === 0}
               >
-                <SelectTrigger {...control} aria-describedby={noteId}>
+                <SelectTrigger {...control} aria-describedby={`${offId} ${noteId}`}>
                   <SelectValue placeholder={t('opsView.placement.choose_node')}>
                     {target && <NodeName node={target} />}
                   </SelectValue>
@@ -264,7 +332,6 @@ function RepairCard({
               <p>{t(agents.length > 0 ? 'opsView.placement.runs_on_choice' : 'opsView.health.no_nodes')}</p>
             )}
             {unlisted > 0 && <p>{t('opsView.placement.unlisted', { n: unlisted })}</p>}
-            {!canOperate && <p>{t('opsView.placement.blocked')}</p>}
           </div>
           <div className="flex flex-wrap gap-2">
             <Button

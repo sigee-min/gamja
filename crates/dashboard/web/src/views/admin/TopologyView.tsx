@@ -1,14 +1,15 @@
 import * as React from 'react';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
-import { ageText, StaleNotice } from '@/components/shared/state';
+import { useLoadFailure } from '@/components/shared/notifications';
+import { ageText } from '@/components/shared/state';
 import type { AdminPage } from '@/components/layout/consoleNav';
 import type { Resource } from '@/hooks/useResource';
-import { getErasureStatus, getOpsPreflight, toError } from '@/lib/api';
+import { classifyLoadError, getErasureStatus, getOpsPreflight, toError } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import { createPollingController, createPollingGroup } from '@/lib/polling';
 import type { ErasureStatus, PreflightReport } from '@/lib/types';
 import { ControllersCard } from './topology/ControllersCard';
-import { ErasureAndTiersSection } from './topology/ErasureAndTiersSection';
+import { type ActionsOff, ErasureAndTiersSection } from './topology/ErasureAndTiersSection';
 import { JoinTokensCard } from './topology/JoinTokensCard';
 import { NodesTableCard } from './topology/NodesTableCard';
 import { ReplicaGroupsCard } from './topology/ReplicaGroupsCard';
@@ -34,15 +35,37 @@ function createTopologySource<T>(
   });
 }
 
-function SourceAge({ subject, updatedAt }: { subject: string; updatedAt: number | null }) {
-  return (
-    <div role="status">
-      {subject} ·{' '}
-      {updatedAt === null
-        ? t('state.loading')
-        : t('sync.live', { age: ageText(updatedAt) })}
-    </div>
-  );
+interface NamedSource {
+  subject: string;
+  source: SourceState<unknown>;
+}
+
+/** How old a report is, beside its data. */
+function SourceAge({ subject, source: { error, updatedAt } }: NamedSource) {
+  if (updatedAt === null) return <p>{`${subject} · ${t('state.loading')}`}</p>;
+  const age = t(error ? 'opsView.placement.old_report' : 'sync.live', { age: ageText(updatedAt) });
+  return <p className={error ? 'text-warn' : undefined}>{`${subject} · ${age}`}</p>;
+}
+
+/**
+ * Why the actions are off, while they are. Only the mode in the cluster report, which the console
+ * sets from its own configuration, tells that there is no controller. A failed request does not.
+ */
+function whyOff(mode: string, sources: NamedSource[], preflight?: PreflightReport): ActionsOff {
+  if (mode === 'direct') return { reason: 'direct' };
+  const failed = sources.filter(({ source }) => source.error);
+  const denied = failed.filter(({ source }) => classifyLoadError(source.error) === 'forbidden');
+  if (denied.length > 0) return { reason: 'denied', subjects: denied.map((s) => s.subject) };
+  if (failed.length > 0) {
+    const loaded = failed.map(({ source }) => source.updatedAt ?? 0);
+    return {
+      reason: 'failed',
+      subjects: failed.map((s) => s.subject),
+      loadedAt: Math.min(...loaded) || null,
+    };
+  }
+  if (sources.some(({ source }) => source.data === undefined)) return { reason: 'loading' };
+  return { reason: 'unready', checks: preflight?.checks.filter((c) => c.status === 'fail') ?? [] };
 }
 
 export function TopologyView({
@@ -101,19 +124,10 @@ function PlacementPage({ snapshot, onTriggerAdminOp }: AdminViewsSharedProps) {
     { subject: t('opsView.placement.protection'), source: erasure },
     { subject: t('opsView.placement.preflight'), source: preflight },
   ];
+  useLoadFailure(erasure.error, sources[0].subject);
+  useLoadFailure(preflight.error, sources[1].subject);
   return (
     <div className="space-y-6">
-      {sources.map(
-        ({ subject, source }) =>
-          source.error && (
-            <StaleNotice
-              key={subject}
-              error={source.error}
-              subject={subject}
-              updatedAt={source.updatedAt}
-            />
-          ),
-      )}
       <ReplicaGroupsCard
         groups={snapshot.replica_groups}
         canOperate={canOperate}
@@ -125,17 +139,13 @@ function PlacementPage({ snapshot, onTriggerAdminOp }: AdminViewsSharedProps) {
         resolvedErasure={erasure.data}
         erasureFailed={Boolean(erasure.error)}
         canOperate={canOperate}
+        off={canOperate ? null : whyOff(snapshot.mode, sources, preflight.data)}
+        ages={sources
+          .filter(({ source }) => source.updatedAt !== null || !source.error)
+          .map((source) => <SourceAge key={source.subject} {...source} />)}
         preflight={preflight.data ?? null}
         onTriggerAdminOp={onTriggerAdminOp}
       />
-      <div className="text-xs text-ink3">
-        {sources.map(
-          ({ subject, source }) =>
-            !source.error && (
-              <SourceAge key={subject} subject={subject} updatedAt={source.updatedAt} />
-            ),
-        )}
-      </div>
     </div>
   );
 }
