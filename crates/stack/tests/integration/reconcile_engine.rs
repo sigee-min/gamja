@@ -863,13 +863,36 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
         |n: &str| ResourceAddr::new(ResourceKind::Trigger, n),
         old.addr.clone(),
     );
-    let mut dup = node(ResourceKind::Queue, "b", json!({}), vec![], Delete);
-    dup.physical = "phys-a".into();
-    let g_dup = graph_from(vec![
-        node(ResourceKind::Queue, "a", json!({}), vec![], Delete),
-        dup,
-    ]);
-    assert!(f.plan(&g_dup).await.errors.iter().any(|e| matches!(e, PlanError::PhysicalConflict { addr, other } if addr.logical == "b" && other.logical == "a")));
+    let q = |name, physical: &str| {
+        let mut queue = node(ResourceKind::Queue, name, json!({}), vec![], Delete);
+        queue.physical = physical.into();
+        queue
+    };
+    let conflicts = |plan: Plan| -> Vec<(String, String)> {
+        let pair = |e| match e {
+            PlanError::PhysicalConflict { addr, other } => Some((addr.logical, other.logical)),
+            _ => None,
+        };
+        plan.errors.into_iter().filter_map(pair).collect()
+    };
+    let ba = [("b".to_owned(), "a".to_owned())];
+    // One axis changes: a rename keeps the ID, then a live ID swap keeps the name.
+    let g_ab = graph_from(vec![q("a", "phys-a"), q("b", "phys-b")]);
+    assert!(f.apply(&g_ab).await.is_success());
+    let renamed = graph_from(vec![q("a", "phys-a"), q("b", "phys-a")]);
+    assert_eq!(conflicts(f.plan(&renamed).await), ba);
+    f.cluster.delete_live(&"queue:phys-b".into());
+    (f.cluster).seed_live(ResourceKind::Queue, "phys-b", "queue:phys-a", json!({}));
+    assert_eq!(conflicts(f.plan(&g_ab).await), ba);
+    // Live-only claims repeat per loser and source; another kind may hold the same name.
+    let f = RecoveryFixture::new();
+    (f.cluster).seed_live(ResourceKind::Queue, "phys-a", "queue:phys-a", json!({}));
+    let mut other_kind = node(ResourceKind::Function, "a", json!({}), vec![], Delete);
+    other_kind.physical = "phys-a".into();
+    let shared = vec![q("c", "phys-a"), q("a", "phys-a"), q("b", "phys-a")];
+    let g_dup = graph_from([shared, vec![other_kind]].concat());
+    let both = [ba[0].clone(), ("c".into(), "a".into())];
+    assert_eq!(conflicts(f.plan(&g_dup).await), both);
 
     let f = RecoveryFixture::new();
     let mut live_ret = node(
@@ -908,7 +931,7 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
     (live_ret.deps, live_ret.adopt) = (vec![], true);
     let p_prec = f.plan(&graph_from(vec![new.clone(), live_ret])).await;
     assert!(p_prec.errors.iter().any(|e| matches!(e, PlanError::RetainedDependentDetach { addr, dependent } if addr == &qa && dependent.logical == "live")));
-    assert!(p_prec.errors.iter().any(|e| matches!(e, PlanError::PhysicalConflict { addr, other } if addr == &mid.addr && other.logical == "live")));
+    assert_eq!(conflicts(p_prec), [("mid".into(), "live".into())]);
 
     let f = RecoveryFixture::new();
     let l = f

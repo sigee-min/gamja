@@ -7,8 +7,8 @@ use crate::engine::state::{DeploymentRecord, InventoryItem};
 use crate::engine::types::{
     Change, ChangeAction, ChangeReason, DeletionPolicy, FieldDiff, Live, ResourceAddr,
 };
-use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) type Changes = BTreeMap<ResourceAddr, Change>;
 
@@ -20,8 +20,8 @@ pub(super) fn validate_unique_ownership(
     existing: &BTreeMap<ResourceAddr, InventoryItem>,
     errors: &mut Vec<PlanError>,
 ) {
-    fn claim<'a, K: Ord>(
-        claims: &mut BTreeMap<K, &'a ResourceAddr>,
+    fn claim<'a, K: std::hash::Hash + Eq>(
+        claims: &mut HashMap<K, &'a ResourceAddr>,
         key: K,
         addr: &'a ResourceAddr,
         errors: &mut Vec<PlanError>,
@@ -41,8 +41,8 @@ pub(super) fn validate_unique_ownership(
             }
         }
     }
-    let mut ids = BTreeMap::new();
-    let mut names = BTreeMap::new();
+    let mut ids = HashMap::with_capacity(record.inventory().len());
+    let mut names = HashMap::with_capacity(record.inventory().len().max(graph.nodes().len()));
     for (addr, item) in record
         .inventory()
         .iter()
