@@ -342,6 +342,7 @@ fn build_token_identity(input: TokenIdentityInput) -> VerifiedTokenIdentity {
         tenant: input.tenant,
         local_idp_kind: Some(input.kind),
         directory: None,
+        registration: None,
         subject: input.sub,
         email: input.email,
         display_name: None,

@@ -19,7 +19,7 @@ pub use trust::TrustEvalParams;
 pub use user::{IssueUserStsRequest, UserStsCredentials, UserStsScope};
 
 use crate::{
-    Authority,
+    Authority, VerificationFreshness,
     authz::{DEFAULT_SESSION_SECS, MAX_SESSION_SECS, MIN_SESSION_SECS, RoleRecord},
     records,
 };
@@ -143,7 +143,9 @@ pub struct VerifiedWebIdentityInput<'a> {
     pub source_identity: Option<&'a str>,
 }
 
-fn build_inline_sts_principal(access: &str, issued: &Issued) -> Result<Principal> {
+/// `active` is false for a temporary key whose directory owner or registration no longer stands:
+/// authorization then denies it and records the denial.
+fn build_inline_sts_principal(access: &str, issued: &Issued, active: bool) -> Result<Principal> {
     Principal::authenticated(AuthenticatedPrincipalSpec {
         kind: PrincipalKind::StaticKey,
         arn: format!("arn:gamja:iam::root:static/{access}"),
@@ -161,7 +163,7 @@ fn build_inline_sts_principal(access: &str, issued: &Issued) -> Result<Principal
         auth_method: AuthMethod::SigV4,
         expires_at: Some(issued.expires),
         revocation_epoch: issued.revocation_epoch,
-        scim_active: true,
+        scim_active: active,
         access_key_id: Some(access.to_owned()),
         service_account_id: None,
         peer_node_id: None,
@@ -321,6 +323,10 @@ impl Authority {
         email_verified: Option<bool>,
     ) -> Result<(crate::identity::Identity, Principal, u64)> {
         let effective_duration = validated.effective_duration(role)?;
+        let freshness = VerificationFreshness::LiveControlPlane;
+        if !self.issuer_registered(&identity, None, freshness)? {
+            return Err(Error::Unauthorized);
+        }
         if identity.provider != crate::identity::IdentityProvider::Local {
             if self.is_ambiguous_local_idp_identity_live(&identity).await? {
                 return Err(Error::Unauthorized);
@@ -374,8 +380,25 @@ impl Authority {
     }
 
     pub async fn signing_session(&self, access: &str) -> Result<Option<SigningSession>> {
-        let _request = self.enter()?;
-        self.signing_session_inner(access).await
+        self.signing_session_with_freshness(access, VerificationFreshness::CachedDataPlane)
+            .await
+    }
+
+    /// A refused static key answers like a suspended owner and is counted.
+    pub(crate) fn admit_static_session(
+        &self,
+        session: SigningSession,
+        freshness: VerificationFreshness,
+    ) -> Result<Option<SigningSession>> {
+        if let Some(identity) = session.payload.identity.as_ref()
+            && !self.issuer_registered(identity, None, freshness)?
+        {
+            if let Some(principal) = session.authz_principal() {
+                self.authorizer.count_refused_credential(principal);
+            }
+            return Ok(None);
+        }
+        Ok(Some(session))
     }
 
     pub(crate) async fn signing_session_inner(
@@ -421,7 +444,9 @@ impl Authority {
                 return Ok(None);
             }
         }
-        let cached = self.build_cached_sts_session(access, issued, authz_role.as_ref())?;
+        let freshness = VerificationFreshness::CachedDataPlane;
+        let cached =
+            self.build_cached_sts_session(access, issued, authz_role.as_ref(), freshness)?;
         self.sts_cache
             .insert_if_epoch(access, Arc::clone(&cached), cache_epoch);
         Ok(Some(self.signing_session_from_cached(&cached)))
@@ -432,10 +457,12 @@ impl Authority {
         access: &str,
         issued: Issued,
         authz_role: Option<&RoleRecord>,
+        freshness: VerificationFreshness,
     ) -> Result<Arc<CachedSigningSession>> {
+        let registered = self.issuer_registered(&issued.identity, None, freshness)?;
         let authz_principal = match authz_role {
-            Some(role) => trust::build_sts_authz_principal(access, &issued, role, true)?,
-            None => build_inline_sts_principal(access, &issued)?,
+            Some(role) => trust::build_sts_authz_principal(access, &issued, role, registered)?,
+            None => build_inline_sts_principal(access, &issued, registered)?,
         };
         let wire_caller_arn = issued.wire_caller_arn()?;
         let account_id = issued.wire_role.account;
@@ -581,8 +608,10 @@ impl Authority {
         {
             return Ok(false);
         }
+        let freshness = VerificationFreshness::CachedDataPlane;
+        let registered = self.issuer_registered(&issued.identity, None, freshness)?;
         if let Some(inline_json) = issued.inline_policy_json.as_deref() {
-            let authz_p = build_inline_sts_principal(access, &issued)?;
+            let authz_p = build_inline_sts_principal(access, &issued, registered)?;
             let mut req =
                 crate::authz::AuthzRequest::new(action, resource).with_inline_policy(inline_json);
             req.email_verified = issued.email_verified;
@@ -606,7 +635,8 @@ impl Authority {
         } else {
             true
         };
-        let authz_p = trust::build_sts_authz_principal(access, &issued, &role, scim_active)?;
+        let active = scim_active && registered;
+        let authz_p = trust::build_sts_authz_principal(access, &issued, &role, active)?;
         let mut req = crate::authz::AuthzRequest::new(action, resource);
         req.email_verified = issued.email_verified;
         if let Some(sp_json) = issued.session_policy_json.as_deref() {

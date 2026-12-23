@@ -160,6 +160,8 @@ async fn browse(keys: usize, limit: usize, max_pages: usize) -> Result<()> {
     seed(&stack, keys).await;
     let console = start(&stack, &idp).await?;
     let auth = console.authority().ok_or("console authority")?;
+    let ext = auth.active_external_auth();
+    auth.publish_registration(0, &ext).await?;
     let role = |hidden: &str| {
         set_role(
             auth,

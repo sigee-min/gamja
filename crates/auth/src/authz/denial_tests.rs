@@ -10,7 +10,7 @@ use super::{
 use crate::{
     AuthNetworkConfig, Authority, Config,
     http::front_door::FrontDoorTransport,
-    identity::{Identity, IdentityProvider},
+    identity::{Identity, IdentityProvider, Registration, RegistrationDomain},
     session::Principal as SessionPrincipal,
 };
 use bytes::Bytes;
@@ -310,6 +310,8 @@ async fn denial_http_isolation_redaction_budget_cursor_and_replay() -> Result<()
     let events_sink = Arc::clone(&cloud_events);
     cfg.ports.authz_denial_sink = Some(Arc::new(move |ev| events_sink.lock().push(ev)));
     let auth = Authority::new(tables.clone(), cfg).await?;
+    auth.publish_registration(0, &auth.active_external_auth())
+        .await?;
     let store = auth.authz_store();
 
     for ns in ["acme", "beta"] {
@@ -386,6 +388,7 @@ async fn denial_http_isolation_redaction_budget_cursor_and_replay() -> Result<()
                 provider: IdentityProvider::Oidc,
                 issuer: "https://idp.test".into(),
                 subject: "alice-subj".into(),
+                registration: Some(Registration::new(RegistrationDomain::Interactive)),
                 ..Identity::default()
             },
             token_exp: model::time::now_secs() + 3600,

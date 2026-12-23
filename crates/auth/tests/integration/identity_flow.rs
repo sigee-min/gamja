@@ -95,6 +95,15 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
         .unwrap();
     seed_default_storage_role(&auth, &idp.issuer, true);
     let role = "arn:aws:iam::123456789012:role/storage";
+    let early = issue_web_identity(&auth, &idp.sign_token(), role, "early", 900).await;
+    assert!(early.is_err());
+    let committed = auth.active_external_auth();
+    let removed = auth::ExternalAuthState::default();
+    auth.publish_registration(1, &removed).await.unwrap();
+    auth.publish_registration(1, &removed).await.unwrap();
+    assert_eq!(auth.local_revocation_epoch(), 1);
+    assert!(auth.publish_registration(0, &committed).await.is_err());
+    auth.publish_registration(1, &committed).await.unwrap();
 
     let (login, f) = start_oidc(&auth).await;
     idp.prepare_flow(f["nonce"].clone(), f["code_challenge"].clone());
@@ -132,6 +141,31 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
         );
     }
     let restored = Authority::new(state, idp_config(&idp)).await.unwrap();
+    // A peer with its own settings follows: (change still open, revision, providers, accepted).
+    let current = (*auth.active_external_auth()).clone();
+    let mut other_client = current.clone();
+    other_client.oidc.as_mut().unwrap().client_id = "other".into();
+    for (open, revision, state, live) in [
+        (false, 1, &removed, false),
+        (false, 2, &current, true),
+        (true, 2, &current, true),
+        (true, 2, &other_client, false),
+        (false, 2, &current, false),
+        (false, 3, &current, true),
+    ] {
+        if open {
+            auth.withdraw_changed_registration(revision, state).await
+        } else {
+            auth.publish_registration(revision, state).await
+        }
+        .ok();
+        restored.sync_revocation_epoch().unwrap();
+        let signing = restored.signing_session(&cred.access_key_id).await.unwrap();
+        let object = "arn:aws:s3:::data/f";
+        let allowed = signing.unwrap().allows("s3:GetObject", object);
+        assert_eq!(allowed.unwrap(), live);
+    }
+    assert!(auth.publish_registration(1, &removed).await.is_err());
     let sig = restored.lookup(&cred.access_key_id).await.unwrap().unwrap();
     assert!(sig.secret_key == cred.secret_access_key && sig.principal == cred.principal);
     assert!(
@@ -351,6 +385,8 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
     let idp = MockOidcIdp::start().await;
     let st = mem_tables();
     let auth = Authority::new(st.clone(), idp_config(&idp)).await.unwrap();
+    let ext = auth.active_external_auth();
+    auth.publish_registration(0, &ext).await.unwrap();
     seed_default_storage_role(&auth, &idp.issuer, true);
     let (s0, f0) = start_oidc(&auth).await;
     idp.prepare_flow("wrong", f0["code_challenge"].clone());

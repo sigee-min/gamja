@@ -225,13 +225,13 @@ impl Authority {
             self.config.limits.max_static_keys,
         )
         .await?;
-        if !self
+        if let Err(refused) = self
             .owner_unchanged(&record.owner_identity, owner.as_ref())
             .await
         {
             self.commit_static_key_revocation(&key, &access_key, |_| Ok(()))
                 .await?;
-            return Err(Error::Unauthorized);
+            return Err(refused);
         }
 
         let secret = self.derive_static_key_secret(&record.access_key, &record.secret_salt);
@@ -327,7 +327,11 @@ impl Authority {
         req: UpdateStaticKeyRequest,
     ) -> Result<StaticKeySummary> {
         let _permit = self.enter()?;
-        let (access, identity_opt) = self.session_access_with_context(cookie, Some(csrf)).await?;
+        let ctx = self
+            .resolve_checked_session_context(cookie, Some(csrf))
+            .await?;
+        self.require_administrative_session(&ctx.session.principal)?;
+        let (access, identity_opt) = (ctx.access, ctx.identity);
         self.check_write_allowed(&access.principal, Some(&access.upload_owner))?;
         let caller = Self::static_key_owner_identity(&access, identity_opt);
 
@@ -378,7 +382,11 @@ impl Authority {
         access_key: &str,
     ) -> Result<()> {
         let _permit = self.enter()?;
-        let (access, identity_opt) = self.session_access_with_context(cookie, Some(csrf)).await?;
+        let ctx = self
+            .resolve_checked_session_context(cookie, Some(csrf))
+            .await?;
+        self.require_administrative_session(&ctx.session.principal)?;
+        let (access, identity_opt) = (ctx.access, ctx.identity);
         self.check_write_allowed(&access.principal, Some(&access.upload_owner))?;
         let caller = Self::static_key_owner_identity(&access, identity_opt);
 
@@ -386,10 +394,7 @@ impl Authority {
         // Ownership of an undecodable row cannot be checked, so only an administrator with the
         // explicit right may remove it; an owner's request fails as before.
         if access.is_admin
-            && self
-                .authorize_privileged_action(cookie, Some(csrf), "iam:DeleteAccessKey", access_key)
-                .await
-                .is_ok()
+            && access.allows("iam:DeleteAccessKey", access_key)
             && self
                 .remove_undecodable::<StaticKeyRecord>(records::Kind::StaticKey, &key)
                 .await?

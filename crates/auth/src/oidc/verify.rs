@@ -1,5 +1,8 @@
 use super::{IssuerSpec, JwksSource, OidcConfig, parse_workload_algorithms};
-use crate::{Authority, identity::Identity};
+use crate::{
+    Authority,
+    identity::{Identity, Registration, RegistrationDomain},
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::ops::WorkloadOidcIssuerConfig;
 use jsonwebtoken::{Algorithm, Validation};
@@ -46,6 +49,13 @@ impl<'a> ProviderMatch<'a> {
         match self {
             Self::Primary(cfg) => IssuerSpec::from_oidc(cfg),
             Self::Workload { cfg, .. } => IssuerSpec::from_workload(cfg),
+        }
+    }
+
+    fn domain(&self) -> RegistrationDomain {
+        match self {
+            Self::Primary(_) => RegistrationDomain::Interactive,
+            Self::Workload { .. } => RegistrationDomain::Workload,
         }
     }
 
@@ -263,7 +273,7 @@ impl Authority {
         };
         let candidates = collect_provider_candidates(&ext, workload, &unverified_iss, nonce)?;
         let (header, kid) = decode_and_validate_jwt_header(token)?;
-        let claims = self
+        let (claims, domain) = self
             .verify_candidate_claims(token, &header, &kid, &candidates, nonce)
             .await?;
         self.check_registry_revision(&registry).await?;
@@ -290,7 +300,8 @@ impl Authority {
             }
             _ => None,
         };
-        let (identity, expires) = self.build_oidc_identity(&ext, claims)?;
+        let (mut identity, expires) = self.build_oidc_identity(&ext, claims)?;
+        identity.registration = Some(Registration::new(domain));
         let proof = if let Some((revision, role)) = enrollment {
             Some(crate::sts::WorkloadProof {
                 revision,
@@ -322,7 +333,7 @@ impl Authority {
         kid: &str,
         candidates: &[ProviderMatch<'_>],
         nonce: Option<&str>,
-    ) -> Result<Claims> {
+    ) -> Result<(Claims, RegistrationDomain)> {
         for (idx, candidate) in candidates.iter().enumerate() {
             let has_more = idx + 1 < candidates.len();
             let allowed_algs = candidate.allowed_algorithms();
@@ -373,7 +384,7 @@ impl Authority {
                 }
                 return Err(Error::Unauthorized);
             }
-            return Ok(claims);
+            return Ok((claims, candidate.domain()));
         }
         Err(Error::Unauthorized)
     }
@@ -448,6 +459,7 @@ impl Authority {
             tenant: None,
             local_idp_kind: None,
             directory: None,
+            registration: None,
             subject: claims.sub,
             email,
             display_name,

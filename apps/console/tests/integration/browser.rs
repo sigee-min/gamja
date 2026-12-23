@@ -171,6 +171,8 @@ async fn browser_five_stores_one_session() -> Result<()> {
         ..Default::default()
     })
     .await?;
+    auth.publish_registration(1, &auth.active_external_auth())
+        .await?;
     let policy = json!({"Version":"2012-10-17","Statement":[
         {"Effect":"Allow","Action":["tables-console:List","tables-console:Describe","tables-console:Query","s3:ListAllMyBuckets","rds-data:*","secretsmanager:GetSecretValue","kvstore:*"],"Resource":"*"},
         {"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject"],"Resource":["arn:aws:s3:::bucket-a","arn:aws:s3:::bucket-a/*"]}

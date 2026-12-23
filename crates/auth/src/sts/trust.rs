@@ -86,6 +86,10 @@ pub(super) fn build_sigv4_trust_caller(
     request_tags: &BTreeMap<String, String>,
 ) -> Result<Principal> {
     if let Some(p) = caller.authz_principal() {
+        // Nothing is derived from a credential that authorization would deny outright.
+        if !p.scim_active() {
+            return Err(Error::Unauthorized);
+        }
         let mut tags = p.tags().clone();
         for (k, v) in request_tags {
             if tags.len() < MAX_PRINCIPAL_TAGS || tags.contains_key(k) {

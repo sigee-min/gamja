@@ -1252,6 +1252,7 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let http = edge.clone();
         let (cc, ccs) = login_admin(&http, &con_o).await;
         for (path, body) in [
+            ("/console/api/admin/auth/config", json!({"settings":{"expected_revision":0,"change":{"oidc":{"enabled":true,"issuer_url":idp.issuer,"client_id":"gamja-registry","client_secret":"msa-secret"}}}})),
             ("/auth/v1/authz/namespaces/root", json!({"display_name": "Root"})),
             ("/auth/v1/authz/roles/root/stack-cli", json!({"trust_policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRole"}]},"inline_policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","stack:*"],"Resource":"*"}]},"enabled":true})),
             ("/auth/v1/authz/policies/root/publisher-pol", json!({"policy_json": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["registry:*"], "Resource": "*"}]}})),

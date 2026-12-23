@@ -404,6 +404,8 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         cfg.build_auth_config()?,
     )
     .await?;
+    let ext = authority.active_external_auth();
+    authority.publish_registration(0, &ext).await?;
     let vault = gateway_kit::http::test_support::id_vault::MockIdVault::spawn(
         authority,
         gateway_kit::http::test_support::peer_tls_slot(

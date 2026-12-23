@@ -81,7 +81,10 @@ impl Authority {
     pub(crate) async fn create_session(&self, mut principal: Principal) -> Result<ConsoleSession> {
         let owner = match &mut principal {
             Principal::LocalAdmin => None,
-            Principal::External { identity, .. } => self.bind_directory_owner(identity).await?,
+            Principal::External { identity, .. } => {
+                self.require_live_registration(identity)?;
+                self.bind_directory_owner(identity).await?
+            }
         };
         let (access, identity_opt) = self.principal_access_with_identity(&principal).await?;
         let provider = identity_opt
@@ -106,11 +109,11 @@ impl Authority {
         )
         .await?;
         if let Principal::External { identity, .. } = &session.principal
-            && !self.owner_unchanged(identity, owner.as_ref()).await
+            && let Err(refused) = self.owner_unchanged(identity, owner.as_ref()).await
         {
             let raw = crate::records::encode(&session)?;
             self.delete_counted(Kind::Session, &key, &raw).await?;
-            return Err(Error::Unauthorized);
+            return Err(refused);
         }
         let payload = format!("v1.{id}.{expires}");
         let signature =

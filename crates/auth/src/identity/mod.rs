@@ -61,6 +61,32 @@ impl std::fmt::Debug for DirectoryMark {
     }
 }
 
+/// The kind of registration under which an external identity was verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationDomain {
+    Interactive,
+    Workload,
+}
+
+/// Set only by the server, where the identity was verified, and kept by derived credentials; it is
+/// not a claim. The generation is stored and not compared yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registration {
+    pub domain: RegistrationDomain,
+    pub generation: u64,
+}
+
+impl Registration {
+    pub(crate) fn new(domain: RegistrationDomain) -> Self {
+        Self {
+            domain,
+            generation: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
@@ -73,8 +99,12 @@ pub struct Identity {
     pub local_idp_kind: Option<LocalIdpIdentityKind>,
     /// Absent or a mark: any other stored value, `null` included, does not decode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(deserialize_with = "stored_mark")]
+    #[serde(deserialize_with = "present")]
     pub directory: Option<DirectoryMark>,
+    /// Absent or a mark, like `directory`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "present")]
+    pub registration: Option<Registration>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub email: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -89,10 +119,10 @@ pub struct Identity {
     pub source_identity: Option<String>,
 }
 
-fn stored_mark<'de, D: serde::Deserializer<'de>>(
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     value: D,
-) -> std::result::Result<Option<DirectoryMark>, D::Error> {
-    DirectoryMark::deserialize(value).map(Some)
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(value).map(Some)
 }
 
 impl Identity {

@@ -257,6 +257,9 @@ async fn make_sqs_test_authority_with_tables(
     cfg.network.allow_insecure_loopback = true;
     cfg.providers.bootstrap_admin_password = Some("GwSqs-Test-Admin-1234!".to_owned().into());
     let authority = auth::Authority::new(tables, cfg).await.unwrap();
+    let mut ext = (*authority.active_external_auth()).clone();
+    ext.oidc = Some(auth::OidcConfig::new("https://idp.gamja.test", "gamja-sts"));
+    authority.publish_registration(0, &ext).await.unwrap();
     let (ak, sk) = crate::common::auth_helpers::mint_akia_key_root(
         &authority,
         "gw-sqs-test-key",
@@ -373,6 +376,8 @@ async fn tenant_a_session(authority: &auth::Authority, role: &str, resource: &st
                 tenant: None,
                 local_idp_kind: None,
                 directory: None,
+                registration: serde_json::from_str(r#"{"domain":"interactive","generation":0}"#)
+                    .ok(),
                 subject: format!("workload-{role}"),
                 display_name: None,
                 email: None,

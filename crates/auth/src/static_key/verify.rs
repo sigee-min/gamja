@@ -5,7 +5,7 @@ use super::{StaticKeyRecord, compile_policy_json, is_static_access_key, static_s
 use crate::{
     Authority,
     authz::AuthzStore,
-    identity::IdentityProvider,
+    identity::{IdentityProvider, Registration, RegistrationDomain},
     records,
     sts::{CachedSigningSession, SigningCredential, SigningSession, SigningSessionPayload},
     table_store::AuthTable,
@@ -91,6 +91,18 @@ impl Authority {
         let secret = self.derive_static_key_secret(&record.access_key, &record.secret_salt);
         let role_arn = record.role_arn.clone().unwrap_or_default();
         let account_id = crate::sts::role_account_id(&role_arn);
+        // A key is owned by a local identity or by the external identity of the console session
+        // that made it. Only the external one stored without a mark gets the interactive mark,
+        // here, before the session is shared, so that everything derived from it keeps it.
+        let mut owner = record.owner_identity.clone();
+        if matches!(
+            owner.provider,
+            IdentityProvider::Oidc | IdentityProvider::Saml
+        ) {
+            owner
+                .registration
+                .get_or_insert(Registration::new(RegistrationDomain::Interactive));
+        }
         Arc::new(CachedSigningSession {
             credential: SigningCredential {
                 secret_key: contracts::SecretString::new(secret.as_str().to_owned()),
@@ -102,7 +114,7 @@ impl Authority {
                 operator_revision: None,
                 inline_policy_json: resolved.inline_policy_json,
                 session_policy_json: resolved.session_policy_json,
-                identity: Some(record.owner_identity.clone()),
+                identity: Some(owner),
                 authz_principal: Some(resolved.authz_principal),
                 user_revocation_gen,
                 chain_depth: 0,

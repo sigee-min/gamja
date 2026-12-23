@@ -155,10 +155,12 @@ impl Authority {
 
     /// The owner of a stored credential that another is derived, renewed or chained from. It is
     /// judged as stored and keeps its mark or the lack of one: only a fresh sign-in sets a mark.
+    /// Only issuance asks, so the registration has to stand now, directory entry or not.
     pub(crate) async fn stored_directory_owner(
         &self,
         identity: &Identity,
     ) -> Result<Option<ScimEnrichment>> {
+        self.require_live_registration(identity)?;
         let owner = self.scim_enrichment_live(identity).await?;
         if owner.as_ref().is_some_and(|s| !s.active) {
             return Err(Error::Unauthorized);

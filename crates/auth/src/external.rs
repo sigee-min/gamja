@@ -2,15 +2,89 @@
 
 use crate::{
     Authority,
+    cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate},
+    identity::IdentityProvider,
     oidc::{OidcConfig, algorithm_name},
+    revocation::{LocalInvalidation, VerificationFreshness, append_epoch_bump},
     saml::{SamlConfig, SamlCore, xml},
     scim::ScimConfig,
+    table_store::{AuthRecordMutation, AuthTable, RecordCondition},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use contracts::{authz::MAX_PRINCIPAL_TAGS, events::mask_secret, ops::OidcDiscoveryTestResp};
-use model::{Error, Result};
-use serde::Serialize;
-use std::sync::Arc;
+use model::{ChunkId, Error, Result};
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, atomic::Ordering};
+
+const REGISTERED_KEY: &str = "auth/registered_providers";
+
+/// What the committed configuration registers for interactive sign-in: a projection bound to the
+/// revision it was taken from, read by every verifier.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Registered {
+    revision: u64,
+    /// A registration was withdrawn for a change whose commit is not registered yet.
+    withdrawn: bool,
+    oidc: Slot,
+    saml: Slot,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Slot {
+    issuer: Option<String>,
+    scope: Option<String>,
+    /// Stored and not compared yet.
+    generation: u64,
+}
+
+impl Slot {
+    /// A different registration where one already stands.
+    fn replaces(&self, stored: &Self) -> bool {
+        self.issuer.is_some() && stored.issuer.is_some() && self != stored
+    }
+}
+
+impl Registered {
+    fn from_state(revision: u64, state: &ExternalAuthState) -> Self {
+        let slot = |issuer: Option<&String>, scope: Option<&String>| Slot {
+            issuer: issuer.cloned(),
+            scope: scope.cloned(),
+            generation: 0,
+        };
+        let (oidc, saml) = (state.oidc.as_ref(), state.saml.as_ref());
+        Self {
+            revision,
+            withdrawn: false,
+            oidc: slot(oidc.map(|o| &o.issuer), oidc.map(|o| &o.client_id)),
+            saml: slot(
+                saml.map(|s| &s.core.entity_id),
+                saml.and_then(|s| s.core.sp_entity_id.as_ref()),
+            ),
+        }
+    }
+
+    pub(crate) fn registers(&self, provider: IdentityProvider, issuer: &str) -> bool {
+        let slot = match provider {
+            IdentityProvider::Oidc => &self.oidc,
+            IdentityProvider::Saml => &self.saml,
+            IdentityProvider::Scim | IdentityProvider::Local => return false,
+        };
+        slot.issuer.as_deref() == Some(issuer)
+    }
+}
+
+fn load_registered(records: &AuthTable) -> Result<Option<(Registered, Vec<u8>)>> {
+    records
+        .load(REGISTERED_KEY)?
+        .map(|raw| {
+            serde_json::from_slice(&raw)
+                .map(|registered| (registered, raw))
+                .map_err(|_| Error::Corruption("corrupt provider registration record".into()))
+        })
+        .transpose()
+}
 
 /// Maximum number of arbitrary JWT claims captured into `Principal.claims` (`${gamja:claim/<name>}`).
 pub const MAX_CLAIM_CAPTURE: usize = 16;
@@ -246,6 +320,155 @@ impl Authority {
         self.oidc_client.clear_caches().await;
         self.external_auth.store(Arc::new(next));
         Ok(())
+    }
+
+    /// Register the providers of a committed configuration. Only the synchronizer that owns that
+    /// configuration calls this; `revision` is zero only while it has none committed.
+    pub async fn publish_registration(
+        &self,
+        revision: u64,
+        state: &ExternalAuthState,
+    ) -> Result<()> {
+        let next = Registered::from_state(revision, state);
+        self.write_registration(move |_| Ok(next.clone())).await
+    }
+
+    /// The same for a deployment that is configured to have no Controller: revision zero, refused
+    /// while a change is open.
+    pub async fn publish_static_registration(&self, state: &ExternalAuthState) -> Result<()> {
+        let open = || Error::Conflict("a provider registration change is open".into());
+        if self.pending_primary().await?.is_some() {
+            return Err(open());
+        }
+        let next = Registered::from_state(0, state);
+        self.write_registration(move |stored| match stored.withdrawn {
+            true => Err(open()),
+            false => Ok(next.clone()),
+        })
+        .await
+    }
+
+    /// Before a change is proposed, stop accepting every registration that is not proven to stay.
+    pub async fn withdraw_changed_registration(
+        &self,
+        revision: u64,
+        proposed: &ExternalAuthState,
+    ) -> Result<()> {
+        let proposed = Registered::from_state(revision, proposed);
+        self.write_registration(move |stored| {
+            // A record that lags behind the committed revision proves nothing about it.
+            let current = stored.revision == revision;
+            let keep = |stored: &Slot, proposed: &Slot| Slot {
+                issuer: stored.issuer.clone().filter(|_| {
+                    current && stored.issuer == proposed.issuer && stored.scope == proposed.scope
+                }),
+                ..stored.clone()
+            };
+            let (oidc, saml) = (
+                keep(&stored.oidc, &proposed.oidc),
+                keep(&stored.saml, &proposed.saml),
+            );
+            let closed = oidc.issuer != stored.oidc.issuer || saml.issuer != stored.saml.issuer;
+            Ok(Registered {
+                revision,
+                withdrawn: stored.withdrawn || closed,
+                oidc,
+                saml,
+            })
+        })
+        .await
+    }
+
+    /// Whether a change withdrawn at `revision` is still unsettled: it may yet commit, so only a
+    /// later revision registers again.
+    pub fn registration_change_open(&self, revision: u64) -> Result<bool> {
+        let registered = self.registered_providers(VerificationFreshness::LiveControlPlane)?;
+        Ok(revision != 0
+            && registered
+                .as_ref()
+                .as_ref()
+                .is_some_and(|r| r.withdrawn && r.revision == revision))
+    }
+
+    /// One transaction with the revocation epoch, so that no node keeps an older answer. An older
+    /// revision never overwrites a newer one, one committed revision names one registration, and a
+    /// withdrawal is not undone at its own revision.
+    async fn write_registration(
+        &self,
+        next: impl Fn(&Registered) -> Result<Registered> + Send + 'static,
+    ) -> Result<()> {
+        let records = self.records.clone();
+        let local = self.local_revocation_epoch.load(Ordering::Acquire);
+        let written = self
+            .run_state_blocking("provider registration worker failed", move || {
+                cas_mutate(
+                    &records,
+                    DEFAULT_CAS_RETRIES,
+                    "provider registration CAS contention",
+                    || {
+                        let stored = load_registered(&records)?;
+                        let (old, condition) = match &stored {
+                            Some((old, raw)) => (
+                                Some(old),
+                                RecordCondition::Revision(ChunkId::from_bytes(raw)),
+                            ),
+                            None => (None, RecordCondition::Missing),
+                        };
+                        let next = next(old.unwrap_or(&Registered::default()))?;
+                        if let Some(old) = old {
+                            if next.revision < old.revision
+                                || (next.revision == old.revision
+                                    && next.revision != 0
+                                    && ((old.withdrawn && !next.withdrawn)
+                                        || next.oidc.replaces(&old.oidc)
+                                        || next.saml.replaces(&old.saml)))
+                            {
+                                return Err(Error::Conflict(
+                                    "stale or inconsistent provider registration".into(),
+                                ));
+                            }
+                            if *old == next {
+                                return Ok(CasStep::Done(None));
+                            }
+                        } else if next == Registered::default() {
+                            return Ok(CasStep::Done(None));
+                        }
+                        let value = serde_json::to_vec(&next).map_err(Error::backend)?;
+                        let mut changes =
+                            vec![AuthRecordMutation::put(REGISTERED_KEY, condition, value)];
+                        let epoch = append_epoch_bump(&records, local, &mut changes)?;
+                        Ok(CasStep::Apply {
+                            changes,
+                            output: Some(epoch),
+                        })
+                    },
+                )
+            })
+            .await?;
+        if let Some(epoch) = written {
+            self.local_revocation_epoch
+                .fetch_max(epoch, Ordering::AcqRel);
+            self.apply_local_invalidation(LocalInvalidation::All);
+        }
+        Ok(())
+    }
+
+    /// The registration record, cached until the revocation epoch moves.
+    pub(crate) fn registered_providers(
+        &self,
+        freshness: VerificationFreshness,
+    ) -> Result<Arc<Option<Registered>>> {
+        let epoch = self.local_revocation_epoch.load(Ordering::Acquire);
+        if freshness == VerificationFreshness::CachedDataPlane
+            && let Some(cached) = self.registered.load().as_deref()
+            && cached.0 == epoch
+        {
+            return Ok(Arc::clone(&cached.1));
+        }
+        let registered = Arc::new(load_registered(&self.records)?.map(|(value, _)| value));
+        self.registered
+            .store(Some(Arc::new((epoch, Arc::clone(&registered)))));
+        Ok(registered)
     }
 
     /// Safely fetch and validate `{issuer_url}/.well-known/openid-configuration`.

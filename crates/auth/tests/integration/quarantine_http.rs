@@ -21,6 +21,8 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_and_allows_unquarant
     cfg.providers.oidc = Some(idp.oidc_config());
 
     let auth = Authority::new(mem_tables(), cfg).await?;
+    auth.publish_registration(0, &auth.active_external_auth())
+        .await?;
     seed_role(
         &auth,
         "gamja",

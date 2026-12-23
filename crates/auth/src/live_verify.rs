@@ -117,11 +117,17 @@ impl Authority {
         access: &str,
         freshness: VerificationFreshness,
     ) -> Result<Option<SigningSession>> {
-        match freshness {
+        let session = match freshness {
             VerificationFreshness::CachedDataPlane => self.signing_session_inner(access).await,
             VerificationFreshness::LiveControlPlane => {
                 self.signing_session_live_inner(access).await
             }
+        }?;
+        match session {
+            Some(session) if is_static_access_key(access) => {
+                self.admit_static_session(session, freshness)
+            }
+            session => Ok(session),
         }
     }
 
@@ -159,7 +165,9 @@ impl Authority {
                 return Ok(None);
             }
         }
-        let cached = self.build_cached_sts_session(access, issued, authz_role.as_ref())?;
+        let freshness = VerificationFreshness::LiveControlPlane;
+        let cached =
+            self.build_cached_sts_session(access, issued, authz_role.as_ref(), freshness)?;
         Ok(Some(self.signing_session_from_cached(&cached)))
     }
 

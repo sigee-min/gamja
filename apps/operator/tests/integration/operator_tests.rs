@@ -845,6 +845,8 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
     ensure_auth_platform_tables(tables)?;
     drop(setup);
     let authority = Authority::new(platform_tables.clone(), auth_cfg).await?;
+    let ext = authority.active_external_auth();
+    authority.publish_registration(0, &ext).await?;
     if case != Enrollment::Primary {
         let bindings = if case == Enrollment::Unbound {
             vec![]
