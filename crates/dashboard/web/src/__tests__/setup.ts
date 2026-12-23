@@ -15,6 +15,11 @@ if (typeof window !== 'undefined') {
     };
   }
 
+  window.DOMMatrixReadOnly ??= class {
+    e = 0;
+    f = 0;
+  } as unknown as typeof DOMMatrixReadOnly;
+
   // A wide, light desktop screen.
   if (!window.matchMedia) {
     window.matchMedia = vi.fn().mockImplementation((query: string) => ({

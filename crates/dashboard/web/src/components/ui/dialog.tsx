@@ -34,11 +34,11 @@ export const SCRIM_CLASSES = 'fixed inset-0 z-50 bg-scrim';
 
 /** Shared by Dialog and AlertDialog; tall content scrolls inside, so 844x390 still works. */
 export const DIALOG_CLASSES =
-  'fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 grid-cols-1 gap-4 overflow-y-auto rounded-lg border border-line bg-card p-6 text-ink shadow-float';
+  'fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100dvh-2rem-2*var(--dock-line,0px))] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 grid-cols-1 gap-4 overflow-y-auto rounded-lg border border-line bg-card p-6 text-ink shadow-float';
 
 /** Notifications sit above open dialogs and sheets; using one must not close what is below. */
-export function keepOpenForNotifications(event: CustomEvent<{ originalEvent: Event }>) {
-  const target = event.detail.originalEvent.target;
+export function keepOpenForNotifications(event: Event) {
+  const target = event instanceof CustomEvent ? event.detail.originalEvent.target : event.target;
   if (target instanceof Element && target.closest('.dock-notifications')) event.preventDefault();
 }
 
@@ -87,6 +87,7 @@ export const DialogLayer = React.forwardRef<
         ref={ref}
         asChild
         onInteractOutside={keepOpenForNotifications}
+        onEscapeKeyDown={keepOpenForNotifications}
         {...props}
       >
         <Surface move={move} className={className}>

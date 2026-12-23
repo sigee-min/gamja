@@ -8,7 +8,7 @@ import { setImmediate } from 'node:timers/promises';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { createServer, type Plugin, type ViteDevServer } from 'vite';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { SAMPLE_PRESCRIPTIONS } from './fixtures';
 
 const WEB_ROOT = resolve(__dirname, '../..');
@@ -25,63 +25,15 @@ interface RectBox {
   height: number;
 }
 
-interface ControlSnapshot {
-  rect: RectBox;
-  hitOk: boolean;
-  hitTag: string | null;
-}
-
-interface CardSnapshot {
-  id: string;
-  title: string;
-  rect: RectBox;
-  visibleAttr: string | null;
-  timerPlayState: string | null;
-  hitOk: boolean;
-}
-
-interface LayoutSnapshot {
+interface Layout {
   viewport: { width: number; height: number };
-  dock: {
-    rect: RectBox;
-    footprint: string | null;
-    state: string | null;
-    dismissAll: ControlSnapshot | null;
-    listRect: RectBox | null;
-    listScrollHeight: number;
-    listClientHeight: number;
-    listScrollTop: number;
-    cards: CardSnapshot[];
-  };
-  launcher: ControlSnapshot | null;
-  panel: {
-    rect: RectBox;
-    state: string | null;
-    controls: {
-      close: ControlSnapshot;
-      analyze: ControlSnapshot;
-      tier2Mode: ControlSnapshot;
-      prescriptionsToggle: ControlSnapshot;
-      askInput: ControlSnapshot;
-      askSubmit: ControlSnapshot;
-    };
-    prescriptionsList: {
-      rect: RectBox;
-      scrollHeight: number;
-      clientHeight: number;
-      itemCount: number;
-    } | null;
-    messages: {
-      rect: RectBox;
-      scrollHeight: number;
-      clientHeight: number;
-    };
-    chips: {
-      rect: RectBox;
-      visible: boolean;
-      count: number;
-    } | null;
-  } | null;
+  stack: RectBox;
+  /** The one line of the folded stack, if it is folded. */
+  line: string | null;
+  cards: { title: string; rect: RectBox; timer: string | null; free: boolean }[];
+  panel: RectBox | null;
+  /** Everything a person can press or type into outside of the stack, and whether they can. */
+  controls: { name: string; rect: RectBox; free: boolean }[];
 }
 
 function findChromiumBinary(): string {
@@ -134,222 +86,68 @@ import * as React from 'react';
 import { createRoot } from 'react-dom/client';
 import '@/styles/globals.css';
 import { PilotWidget } from '@/components/pilot/PilotWidget';
-import {
-  DOCK_CLASS,
-  NotificationProvider,
-  useNotifications,
-} from '@/components/shared/notifications';
+import { NotificationProvider, useNotifications } from '@/components/shared/notifications';
+import { Button } from '@/components/ui/button';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { CONFIGURED_AUTOPILOT_STATUS } from '@/__tests__/fixtures';
 
-function rectOf(el) {
-  const r = el.getBoundingClientRect();
-  return {
-    top: r.top,
-    right: r.right,
-    bottom: r.bottom,
-    left: r.left,
-    width: r.width,
-    height: r.height,
-  };
+const rectOf = (el) => el.getBoundingClientRect().toJSON();
+const frame = () => new Promise(requestAnimationFrame);
+async function settled() {
+  for (let i = 0; i < 4; i += 1) await frame();
+  await Promise.allSettled(document.getAnimations().map((animation) => animation.finished));
+  for (let i = 0; i < 4; i += 1) await frame();
 }
-
-function hitCheck(el) {
-  const r = el.getBoundingClientRect();
-  if (r.width <= 0 || r.height <= 0) {
-    return { rect: rectOf(el), hitOk: false, hitTag: null };
-  }
-  const cx = r.left + r.width / 2;
-  const cy = r.top + r.height / 2;
-  const hit = document.elementFromPoint(cx, cy);
-  const hitOk = Boolean(hit && (hit === el || el.contains(hit) || hit.contains(el)));
-  return {
-    rect: rectOf(el),
-    hitOk,
-    hitTag: hit ? hit.tagName.toLowerCase() + (hit.getAttribute('aria-label') ? '[' + hit.getAttribute('aria-label') + ']' : '') : null,
-  };
-}
-
-function waitFrames(count = 2) {
-  return new Promise((resolve) => {
-    let remaining = count;
-    const step = () => {
-      remaining -= 1;
-      if (remaining <= 0) {
-        resolve();
-      } else {
-        requestAnimationFrame(step);
-      }
-    };
-    requestAnimationFrame(step);
-  });
-}
-
-async function waitSettled() {
-  await waitFrames(2);
-  const entrance = document
-    .getAnimations()
-    .filter((anim) => anim.playState === 'running');
-  if (entrance.length > 0) {
-    await Promise.allSettled(entrance.map((anim) => anim.finished));
-  }
-  await waitFrames(2);
+/** Whether a press on its middle reaches it. */
+function free(el) {
+  const { left, top, width, height } = el.getBoundingClientRect();
+  return el.contains(document.elementFromPoint(left + width / 2, top + height / 2));
 }
 
 function HarnessApp() {
-  const [open, setOpen] = React.useState(true);
-  const [resetEpoch, setResetEpoch] = React.useState(0);
-  const notifications = useNotifications();
-
+  const [open, setOpen] = React.useState(false);
+  const [rows, setRows] = React.useState(2);
+  const api = useNotifications();
   React.useEffect(() => {
     window.__dockHarness = {
-      async setOpen(nextOpen) {
-        setOpen(nextOpen);
-        await waitSettled();
-      },
-      async notify(input) {
-        notifications.notify(input);
-        await waitSettled();
-      },
-      async toast(title, tone) {
-        notifications.toast(title, tone);
-        await waitSettled();
-      },
-      async dismiss(idOrKey) {
-        notifications.dismiss(idOrKey);
-        await waitSettled();
-      },
-      async dismissAll() {
-        notifications.dismissAll();
-        await waitSettled();
-      },
-      async scrollNotifications(top) {
-        const list = document.querySelector('.' + DOCK_CLASS.notificationsList);
-        if (list) {
-          list.scrollTop = top;
-        }
-        await waitFrames(3);
-      },
-      async submitSamplePrompt() {
-        const panel = document.querySelector('section[aria-label="Pilot"]');
-        if (!panel) return;
-        const input = panel.querySelector('input[aria-label="Ask Pilot"]');
-        const form = input?.closest('form');
-        if (!input || !form) return;
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-        setter?.call(input, 'Check cluster quorum status');
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        await waitFrames(2);
-        form.requestSubmit();
-        await waitSettled();
-      },
-      async reset(nextOpen = true) {
-        notifications.dismissAll();
-        setOpen(nextOpen);
-        setResetEpoch((n) => n + 1);
-        await waitSettled();
-      },
-      async waitForLayout() {
-        await waitSettled();
+      waitForLayout: settled,
+      async run(change) {
+        change({ ...api, setOpen, setRows });
+        await settled();
       },
       measure() {
-        const dock = document.querySelector('section[aria-label="Notifications"]');
-        if (!dock) throw new Error('Notifications dock not mounted');
-        const list = dock.querySelector('.' + DOCK_CLASS.notificationsList);
-        const dismissBtn = Array.from(dock.querySelectorAll('button')).find(
-          (btn) => btn.textContent?.trim() === 'Dismiss all',
-        );
-        const cards = Array.from(dock.querySelectorAll('[data-notify-id]')).map((card) => {
-          const titleEl = card.querySelector('[title]');
-          return {
-            id: card.getAttribute('data-notify-id') ?? '',
-            title: titleEl?.getAttribute('title') ?? card.textContent?.trim() ?? '',
-            rect: rectOf(card),
-            visibleAttr: card.getAttribute('data-notify-visible'),
-            timerPlayState: card.getAttribute('data-notify-timer'),
-            hitOk: hitCheck(card).hitOk,
-          };
-        });
-
-        const launcherBtn = document.querySelector('button[aria-label="Open Pilot"]');
-        const panelEl = document.querySelector('.' + DOCK_CLASS.panel);
-
-        let panel = null;
-        if (panelEl) {
-          const closeBtn = panelEl.querySelector('button[aria-label="Close Pilot"]');
-          const analyzeBtn = Array.from(panelEl.querySelectorAll('button')).find(
-            (btn) => btn.textContent?.trim() === 'Analyze',
-          );
-          const tier2Mode = panelEl.querySelector('button[aria-label="Decision AI Tier-2 Mode"]');
-          const prescriptionsToggle = panelEl.querySelector('.' + DOCK_CLASS.panelPrescriptionsToggle);
-          const prescriptionsListEl = panelEl.querySelector('.' + DOCK_CLASS.panelPrescriptions);
-          const messagesEl = panelEl.querySelector('.' + DOCK_CLASS.panelMessages);
-          const chipsEl = panelEl.querySelector('.' + DOCK_CLASS.panelChips);
-          const askInput = panelEl.querySelector('input[aria-label="Ask Pilot"]');
-          const askSubmit = panelEl.querySelector('button[aria-label="Ask Pilot"]');
-          if (!closeBtn || !analyzeBtn || !tier2Mode || !prescriptionsToggle || !messagesEl || !askInput || !askSubmit) {
-            throw new Error('Expected Pilot panel controls were not rendered');
-          }
-
-          panel = {
-            rect: rectOf(panelEl),
-            state: panelEl.getAttribute('data-dock-notifications'),
-            controls: {
-              close: hitCheck(closeBtn),
-              analyze: hitCheck(analyzeBtn),
-              tier2Mode: hitCheck(tier2Mode),
-              prescriptionsToggle: hitCheck(prescriptionsToggle),
-              askInput: hitCheck(askInput),
-              askSubmit: hitCheck(askSubmit),
-            },
-            prescriptionsList: prescriptionsListEl
-              ? {
-                  rect: rectOf(prescriptionsListEl),
-                  scrollHeight: prescriptionsListEl.scrollHeight,
-                  clientHeight: prescriptionsListEl.clientHeight,
-                  itemCount: prescriptionsListEl.querySelectorAll('article').length,
-                }
-              : null,
-            messages: {
-              rect: rectOf(messagesEl),
-              scrollHeight: messagesEl.scrollHeight,
-              clientHeight: messagesEl.clientHeight,
-            },
-            chips: chipsEl
-              ? {
-                  rect: rectOf(chipsEl),
-                  visible: getComputedStyle(chipsEl).display !== 'none',
-                  count: chipsEl.querySelectorAll('button').length,
-                }
-              : null,
-          };
-        }
-
+        const stack = document.querySelector('.dock-notifications');
+        const panel = document.querySelector('.dock-panel');
+        const line = stack.querySelector(':scope > button');
         return {
-          viewport: { width: window.innerWidth, height: window.innerHeight },
-          dock: {
-            rect: rectOf(dock),
-            footprint: dock.getAttribute('data-dock'),
-            state: dock.getAttribute('data-dock-notifications'),
-            dismissAll: dismissBtn ? hitCheck(dismissBtn) : null,
-            listRect: list ? rectOf(list) : null,
-            listScrollHeight: list ? list.scrollHeight : 0,
-            listClientHeight: list ? list.clientHeight : 0,
-            listScrollTop: list ? list.scrollTop : 0,
-            cards,
-          },
-          launcher: launcherBtn ? hitCheck(launcherBtn) : null,
-          panel,
+          viewport: { width: innerWidth, height: innerHeight },
+          stack: rectOf(stack),
+          line: stack.querySelector('[data-notify-id]') ? null : line.textContent,
+          cards: [...stack.querySelectorAll('[data-notify-id]')].map((card) => ({
+            title: card.ariaLabel,
+            rect: rectOf(card),
+            timer: card.dataset.notifyTimer ?? null,
+            free: free(card.querySelector('button:last-of-type')),
+          })),
+          panel: panel && rectOf(panel),
+          controls: [...(panel ?? document).querySelectorAll('button:enabled, input')]
+            .filter((el) => !stack.contains(el) && el.checkVisibility() && !el.closest('.dock-panel-prescriptions'))
+            .map((el) => ({ name: el.ariaLabel ?? el.textContent, rect: rectOf(el), free: free(el) })),
         };
       },
     };
-  }, [notifications]);
+  }, [api]);
 
   return (
-    <main className="min-h-screen bg-bg p-4 text-ink">
-      <h1 className="text-sm font-semibold">Dock layout harness</h1>
+    <>
+      <main className="bg-bg p-4 pb-[calc(3rem+var(--dock-room,0px))] text-ink">
+        {Array.from({ length: rows }, (_, row) => (
+          <div key={row} className="flex justify-end py-2">
+            <Button>Row {row}</Button>
+          </div>
+        ))}
+      </main>
       <PilotWidget
-        key={resetEpoch}
         workspace="admin"
         isAdmin
         autopilotStatus={CONFIGURED_AUTOPILOT_STATUS}
@@ -362,7 +160,7 @@ function HarnessApp() {
         csrfToken="csrf-browser-test"
         locale="en"
       />
-    </main>
+    </>
   );
 }
 
@@ -830,31 +628,8 @@ function expectInsideViewport(box: RectBox, vw: number, vh: number, label: strin
   expectInside(box, { top: 0, left: 0, right: vw, bottom: vh, width: vw, height: vh }, label);
 }
 
-function expectPanelControlsUsable(snapshot: LayoutSnapshot, label: string) {
-  const { panel, viewport } = snapshot;
-  expect(panel, `${label}: panel mounted`).not.toBeNull();
-  if (!panel) return;
-
-  expectInsideViewport(panel.rect, viewport.width, viewport.height, `${label}: panel`);
-  const entries = Object.entries(panel.controls) as Array<[string, ControlSnapshot]>;
-  for (const [name, control] of entries) {
-    expectInside(control.rect, panel.rect, `${label}: control.${name}`);
-    expect(control.hitOk, `${label}: control.${name} hit-test (hit=${control.hitTag})`).toBe(true);
-  }
-  expectInside(panel.messages.rect, panel.rect, `${label}: messages`);
-  expect(panel.messages.clientHeight, `${label}: messages visible height`).toBeGreaterThanOrEqual(24);
-  expect(panel.prescriptionsList, `${label}: populated prescriptions list`).not.toBeNull();
-  if (panel.prescriptionsList) {
-    expect(panel.prescriptionsList.itemCount, `${label}: populated prescriptions`).toBeGreaterThan(
-      0,
-    );
-    expectInside(panel.prescriptionsList.rect, panel.rect, `${label}: prescriptionsList`);
-  }
-  if (panel.chips?.visible) {
-    expect(panel.chips.count, `${label}: suggested chips`).toBeGreaterThan(0);
-    expectInside(panel.chips.rect, panel.rect, `${label}: suggested chips`);
-  }
-}
+const apart = (a: RectBox, b: RectBox) =>
+  a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom;
 
 class NavigationRejectingSocket extends EventTarget implements DevToolsSocket {
   readonly readyState = WebSocket.OPEN;
@@ -1052,315 +827,76 @@ describe('Notification dock & Pilot rendered browser layout (#1327)', () => {
     }
   });
 
-  it.each([
-    [360, 420],
-    [1023, 480],
-  ])(
-    'keeps compact open panel controls unclipped and strictly separated from single/multiple notifications at %ix%i',
-    async (vw, vh) => {
-      await browser.setViewport(vw, vh);
-      await browser.evaluate('window.__dockHarness.reset(true)');
-      await browser.evaluate('window.__dockHarness.submitSamplePrompt()');
-
-      const idle = await browser.evaluate<LayoutSnapshot>('window.__dockHarness.measure()');
-      expect(idle.dock.footprint).toBe('panel');
-      expect(idle.dock.state).toBe('idle');
-      expect(idle.panel?.state).toBe('idle');
-      expectPanelControlsUsable(idle, `${vw}x${vh} idle`);
-
-      // Single notification active on compact screen.
-      await browser.evaluate(`window.__dockHarness.toast('Node drain started', 'success')`);
-      const single = await browser.evaluate<LayoutSnapshot>('window.__dockHarness.measure()');
-      expect(single.dock.state).toBe('active');
-      expect(single.panel?.state).toBe('active');
-      expectInsideViewport(single.dock.rect, vw, vh, `${vw}x${vh} single dock`);
-      expect(single.dock.rect.bottom).toBeLessThanOrEqual((single.panel?.rect.top ?? 0) - 10);
-      expect(single.dock.cards).toHaveLength(1);
-      expect(single.dock.cards[0]?.hitOk).toBe(true);
-      expectPanelControlsUsable(single, `${vw}x${vh} single notification`);
-
-      // Multiple notifications including persistent detailed error + transient feedback.
-      await browser.evaluate(`(async () => {
-        await window.__dockHarness.notify({
-          tone: 'error',
-          title: 'Lost connection to the cluster',
-          detail: 'The service is busy or temporarily unavailable while quorum re-elects a leader.',
-          persist: true,
-        });
-        await window.__dockHarness.notify({
-          tone: 'warning',
-          title: 'Scrub deferred while recovery completes',
-          persist: true,
-        });
-        await window.__dockHarness.toast('Policy saved', 'success');
+  const run = (change: string) => browser.evaluate(`window.__dockHarness.run((stack) => { ${change} })`);
+  const measure = async () => {
+    const layout = await browser.evaluate<Layout>('window.__dockHarness.measure()');
+    expectInsideViewport(layout.stack, layout.viewport.width, layout.viewport.height, 'stack');
+    return layout;
+  };
+  const FOUR_ERRORS = `for (const target of ['a', 'b', 'c', 'd']) {
+    stack.failed({ action: 'Drain node', target }, new Error('quorum '.repeat(60)));
+  }`;
+  const start = async (width: number, height: number, change: string) => {
+    await browser.setViewport(width, height);
+    await browser.evaluate('window.__dockHarness.waitForLayout(scrollTo(0, 0))');
+    await run(change);
+  };
+  // Leaves nothing for the next test.
+  afterEach(async () => {
+    await run('stack.setOpen(false); stack.setRows(2)');
+    for (;;) {
+      const left = await browser.evaluate<boolean>(`(() => {
+        const button = document.querySelector('[aria-label="Dismiss notification"]') ?? document.querySelector('.dock-notifications > button');
+        button?.click();
+        return Boolean(button);
       })()`);
-      const multi = await browser.evaluate<LayoutSnapshot>('window.__dockHarness.measure()');
-      expectInsideViewport(multi.dock.rect, vw, vh, `${vw}x${vh} multi dock`);
-      expect(multi.dock.rect.bottom).toBeLessThanOrEqual((multi.panel?.rect.top ?? 0) - 10);
-      expect(multi.dock.dismissAll).not.toBeNull();
-      if (multi.dock.dismissAll && multi.dock.listRect) {
-        expectInside(multi.dock.dismissAll.rect, multi.dock.rect, `${vw}x${vh} dismiss all`);
-        expect(multi.dock.dismissAll.hitOk).toBe(true);
-        expect(multi.dock.dismissAll.rect.bottom).toBeLessThanOrEqual(multi.dock.listRect.top + 1);
-        expectInside(multi.dock.listRect, multi.dock.rect, `${vw}x${vh} notifications list`);
-      }
-      expectPanelControlsUsable(multi, `${vw}x${vh} multi notifications`);
-    },
-    20_000,
-  );
-
-  it(
-    'keeps newly arriving transient notifications visible and pauses off-viewport countdowns on compact open panel (900x420)',
-    async () => {
-      await browser.setViewport(900, 420);
-      await browser.evaluate('window.__dockHarness.reset(true)');
-
-      // Fill the compact notification band with a detailed persistent card.
-      await browser.evaluate(`window.__dockHarness.notify({
-        key: 'cluster-sync',
-        tone: 'error',
-        title: 'Lost connection to the cluster',
-        detail: 'The service is busy or temporarily unavailable. Retrying with exponential backoff while quorum stabilizes.',
-        persist: true,
-      })`);
-      // Push a transient toast after the persistent error.
-      await browser.evaluate(`window.__dockHarness.toast('Policy saved', 'success')`);
-
-      const afterToast = await browser.evaluate<LayoutSnapshot>('window.__dockHarness.measure()');
-      expect(afterToast.dock.listRect).not.toBeNull();
-      expect(afterToast.dock.dismissAll?.hitOk).toBe(true);
-      expect(afterToast.dock.listScrollHeight).toBeGreaterThan(afterToast.dock.listClientHeight);
-
-      const persistentCard = afterToast.dock.cards.find((c) =>
-        c.title.includes('Lost connection to the cluster'),
-      );
-      const savedCard = afterToast.dock.cards.find((c) => c.title === 'Policy saved');
-      expect(persistentCard).toBeDefined();
-      expect(savedCard).toBeDefined();
-
-      // Newly arrived transient toast must already be visible inside the scroll viewport and running its timer.
-      if (afterToast.dock.listRect && savedCard) {
-        expectInside(savedCard.rect, afterToast.dock.listRect, 'incoming Policy saved toast', 2);
-        expect(savedCard.hitOk).toBe(true);
-        expect(savedCard.visibleAttr).toBe('true');
-        expect(savedCard.timerPlayState).toBe('running');
-      }
-
-      // Older persistent notice remains reachable by scrolling up, while Dismiss all stays pinned.
-      await browser.evaluate('window.__dockHarness.scrollNotifications(0)');
-      const scrolledTop = await browser.evaluate<LayoutSnapshot>('window.__dockHarness.measure()');
-      const persistentAtTop = scrolledTop.dock.cards.find((c) =>
-        c.title.includes('Lost connection to the cluster'),
-      );
-      const savedWhenScrolledAway = scrolledTop.dock.cards.find((c) => c.title === 'Policy saved');
-      expect(scrolledTop.dock.dismissAll?.hitOk).toBe(true);
-      expect(persistentAtTop?.rect.top).toBeGreaterThanOrEqual(
-        (scrolledTop.dock.listRect?.top ?? 0) - 2,
-      );
-      // While scrolled out of view, the transient toast pauses its countdown instead of expiring unseen.
-      expect(savedWhenScrolledAway?.visibleAttr).toBe('false');
-      expect(savedWhenScrolledAway?.timerPlayState).toBe('paused');
-
-      // Pushing newer transient feedback reveals the newest toast and pauses out-of-view transient items.
-      await browser.evaluate(`(async () => {
-        await window.__dockHarness.toast('Bucket versioning enabled', 'info');
-        await window.__dockHarness.toast('Lifecycle rule applied', 'success');
-      })()`);
-      const stacked = await browser.evaluate<LayoutSnapshot>('window.__dockHarness.measure()');
-      const newest = stacked.dock.cards.find((c) => c.title === 'Lifecycle rule applied');
-      const olderTransient = stacked.dock.cards.find((c) => c.title === 'Policy saved');
-      if (stacked.dock.listRect && newest) {
-        expectInside(newest.rect, stacked.dock.listRect, 'newest transient toast', 2);
-        expect(newest.hitOk).toBe(true);
-        expect(newest.visibleAttr).toBe('true');
-        expect(newest.timerPlayState).toBe('running');
-      }
-      expect(olderTransient?.visibleAttr).toBe('false');
-      expect(olderTransient?.timerPlayState).toBe('paused');
-
-      // Dismissing newer cards brings the older transient card back into view and resumes its timer.
-      await browser.evaluate(`(async () => {
-        const snapshot = window.__dockHarness.measure();
-        for (const card of snapshot.dock.cards) {
-          if (card.title === 'Lifecycle rule applied' || card.title === 'Bucket versioning enabled') {
-            await window.__dockHarness.dismiss(card.id);
-          }
-        }
-      })()`);
-      const resumed = await browser.evaluate<LayoutSnapshot>('window.__dockHarness.measure()');
-      const resumedSaved = resumed.dock.cards.find((c) => c.title === 'Policy saved');
-      if (resumed.dock.listRect && resumedSaved) {
-        expectInside(resumedSaved.rect, resumed.dock.listRect, 'resumed Policy saved toast', 2);
-        expect(resumedSaved.visibleAttr).toBe('true');
-        expect(resumedSaved.timerPlayState).toBe('running');
-      }
-
-      // Updating an older keyed notification scrolls it back into view immediately.
-      await browser.evaluate(`window.__dockHarness.notify({
-        key: 'cluster-sync',
-        tone: 'success',
-        title: 'Connection to the cluster restored',
-      })`);
-      const updatedKeyed = await browser.evaluate<LayoutSnapshot>('window.__dockHarness.measure()');
-      const restored = updatedKeyed.dock.cards.find(
-        (c) => c.title === 'Connection to the cluster restored',
-      );
-      if (updatedKeyed.dock.listRect && restored) {
-        expectInside(restored.rect, updatedKeyed.dock.listRect, 'updated keyed toast', 2);
-        expect(restored.hitOk).toBe(true);
-        expect(restored.visibleAttr).toBe('true');
-        expect(restored.timerPlayState).toBe('running');
-      }
-    },
-    20_000,
-  );
-
-  it('pauses and resumes a partially scrolled detailed transient card at the actual visibility boundary', async () => {
-    await browser.setViewport(900, 420);
-    await browser.evaluate('window.__dockHarness.reset(true)');
-    await browser.evaluate(`(async () => {
-      await window.__dockHarness.notify({ tone: 'info', title: 'Earlier notice', persist: true });
-      await window.__dockHarness.notify({
-        tone: 'error',
-        title: 'Cluster update could not complete: verify that the services are running and reachable',
-        detail: 'The service is busy. Retry after recovery completes.',
-      });
-      await window.__dockHarness.notify({
-        tone: 'info',
-        title: 'Later notice',
-        detail: 'A separate maintenance operation is pending while the cluster recovers. Review this notice for details.',
-        persist: true,
-      });
-    })()`);
-
-    const measure = async () => {
-      const snapshot = await browser.evaluate<LayoutSnapshot>('window.__dockHarness.measure()');
-      const list = snapshot.dock.listRect;
-      const card = snapshot.dock.cards.find((c) => c.title.startsWith('Cluster update could not complete'));
-      expect(list).not.toBeNull();
-      expect(card).toBeDefined();
-      if (!list || !card) throw new Error('Detailed transient notification and scrolling list must be mounted');
-      const overlap = Math.max(0, Math.min(card.rect.bottom, list.bottom) - Math.max(card.rect.top, list.top));
-      return {
-        card,
-        list,
-        overlap,
-        requiredHeight: Math.min(card.rect.height, list.height) / 2,
-        scrollTop: snapshot.dock.listScrollTop,
-      };
-    };
-    const initial = await measure();
-    expect(initial.card.rect.height).toBeGreaterThan(initial.list.height);
-
-    // Clip the top of the card to just either side of half the viewport, without
-    // crossing any of the old 25%-spaced intersection-ratio thresholds.
-    const bottom = initial.scrollTop + initial.card.rect.bottom - initial.list.top;
-    const scrollToOverlap = async (height: number) => {
-      await browser.evaluate(`window.__dockHarness.scrollNotifications(${Math.round(bottom - height)})`);
-      return measure();
-    };
-    const visible = await scrollToOverlap(initial.requiredHeight + 3);
-    expect(visible.overlap).toBeGreaterThan(visible.requiredHeight);
-    expect(visible.overlap).toBeLessThan(visible.list.height);
-    expect(visible.card.visibleAttr).toBe('true');
-    expect(visible.card.timerPlayState).toBe('running');
-
-    const hidden = await scrollToOverlap(initial.requiredHeight - 3);
-    expect(hidden.overlap).toBeGreaterThan(0);
-    expect(hidden.overlap).toBeLessThan(hidden.requiredHeight);
-    expect(Math.floor(4 * hidden.overlap / hidden.card.rect.height)).toBe(
-      Math.floor(4 * visible.overlap / visible.card.rect.height),
-    );
-    expect(hidden.card.visibleAttr).toBe('false');
-    expect(hidden.card.timerPlayState).toBe('paused');
-
-    const resumed = await scrollToOverlap(initial.requiredHeight + 3);
-    expect(resumed.overlap).toBeGreaterThan(resumed.requiredHeight);
-    expect(resumed.card.visibleAttr).toBe('true');
-    expect(resumed.card.timerPlayState).toBe('running');
-
-    // Changing only the list height moves the visibility boundary, even when
-    // the card's partial intersection and scroll position remain unchanged.
-    await browser.setViewport(900, 480);
-    const resized = await measure();
-    expect(resized.scrollTop).toBe(resumed.scrollTop);
-    expect(resized.overlap).toBeCloseTo(resumed.overlap, 0);
-    expect(resized.overlap).toBeLessThan(resized.requiredHeight);
-    expect(resized.card.visibleAttr).toBe('false');
-    expect(resized.card.timerPlayState).toBe('paused');
-
-    await browser.setViewport(900, 420);
-    const restored = await measure();
-    expect(restored.scrollTop).toBe(resumed.scrollTop);
-    expect(restored.overlap).toBeGreaterThan(restored.requiredHeight);
-    expect(restored.card.visibleAttr).toBe('true');
-    expect(restored.card.timerPlayState).toBe('running');
+      if (!left) break;
+      await browser.evaluate('window.__dockHarness.waitForLayout()');
+    }
   }, 20_000);
 
   it.each([
-    [1024, 480],
-    [1280, 800],
-  ])(
-    'docks notifications cleanly to the left of the open panel without shrinking or clipping at %ix%i (wide)',
-    async (vw, vh) => {
-      await browser.setViewport(vw, vh);
-      await browser.evaluate('window.__dockHarness.reset(true)');
+    [360, 640, 'below'],
+    [900, 480, 'beside'],
+    [1280, 800, 'beside'],
+  ])('covers no control of the open Pilot at %ix%i and stands %s it', async (width, height, where) => {
+    await start(width, height, `stack.setOpen(true); ${FOUR_ERRORS}`);
+    const { panel, stack, line, controls, cards } = await measure();
+    expect(apart(stack, panel!)).toBe(true);
+    if (where === 'beside') {
+      expect(stack.right).toBeLessThan(panel!.left);
+      expect(cards.at(-1)).toMatchObject({ title: 'Drain node: failed', free: true });
+    } else {
+      expect(stack.top).toBeGreaterThan(panel!.bottom);
+      expect(line).toBe('Drain node: failed4 messages');
+    }
+    expect(controls.length).toBeGreaterThan(5);
+    for (const { name, rect, free } of controls) {
+      expectInside(rect, panel!, name);
+      expect(free, name).toBe(true);
+    }
+  }, 20_000);
 
-      const idle = await browser.evaluate<LayoutSnapshot>('window.__dockHarness.measure()');
-      expectPanelControlsUsable(idle, `${vw}x${vh} wide idle`);
+  it('lets a page be scrolled until its last button is free, and folds where nothing scrolls', async () => {
+    await start(1280, 800, `stack.setRows(30); ${FOUR_ERRORS}`);
+    expect((await measure()).controls.some(({ free }) => !free)).toBe(true);
+    await browser.evaluate('window.__dockHarness.waitForLayout(scrollTo(0, 1e6))');
+    const end = await measure();
+    expect(end.cards).toHaveLength(4);
+    expect(end.controls.find(({ name }) => name === 'Row 29')).toMatchObject({ free: true });
 
-      await browser.evaluate(`(async () => {
-        await window.__dockHarness.notify({
-          tone: 'warning',
-          title: 'Rebalance queued',
-          detail: 'Waiting for maintenance window.',
-          persist: true,
-        });
-        await window.__dockHarness.toast('Policy saved', 'success');
-      })()`);
-      const active = await browser.evaluate<LayoutSnapshot>('window.__dockHarness.measure()');
-      expectInsideViewport(active.dock.rect, vw, vh, `${vw}x${vh} wide dock`);
-      expect(active.dock.rect.right).toBeLessThanOrEqual((active.panel?.rect.left ?? 0) - 10);
-      expect(Math.abs((active.panel?.rect.height ?? 0) - (idle.panel?.rect.height ?? 0))).toBeLessThan(
-        1,
-      );
-      expect(active.dock.dismissAll?.hitOk).toBe(true);
-      expect(active.dock.cards.every((card) => card.hitOk)).toBe(true);
-      expectPanelControlsUsable(active, `${vw}x${vh} wide active`);
-    },
-    20_000,
-  );
+    await start(1280, 800, 'stack.setRows(14)');
+    const short = await measure();
+    expect(short.line).toContain('4 messages');
+    expect(short.controls.filter(({ name, free }) => name.startsWith('Row') && !free)).toEqual([]);
+  }, 20_000);
 
-  it.each([
-    [375, 600],
-    [1280, 800],
-  ])(
-    'keeps the Pilot button and notifications strictly separated and clickable at %ix%i',
-    async (vw, vh) => {
-      await browser.setViewport(vw, vh);
-      await browser.evaluate('window.__dockHarness.reset(false)');
-      await browser.evaluate(`(async () => {
-        await window.__dockHarness.notify({
-          tone: 'info',
-          title: 'Cluster snapshot exported',
-          persist: true,
-        });
-        await window.__dockHarness.toast('Diagnostics copied', 'success');
-      })()`);
-
-      const snapshot = await browser.evaluate<LayoutSnapshot>('window.__dockHarness.measure()');
-      expect(snapshot.panel).toBeNull();
-      expect(snapshot.dock.footprint).toBe('none');
-      expect(snapshot.launcher).not.toBeNull();
-      if (snapshot.launcher) {
-        expectInsideViewport(snapshot.launcher.rect, vw, vh, `${vw}x${vh} launcher`);
-        expect(snapshot.launcher.hitOk).toBe(true);
-        expectInsideViewport(snapshot.dock.rect, vw, vh, `${vw}x${vh} dock`);
-        expect(snapshot.dock.rect.top).toBeGreaterThanOrEqual(snapshot.launcher.rect.bottom + 14);
-      }
-      expect(snapshot.dock.dismissAll?.hitOk).toBe(true);
-      expect(snapshot.dock.cards.every((card) => card.hitOk)).toBe(true);
-    },
-    20_000,
-  );
+  it('runs the time of a message only while it is shown', async () => {
+    await start(1280, 800, `stack.done({ action: 'Save rules' }); ${FOUR_ERRORS}`);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 4500));
+    const titles = async () => (await measure()).cards.map(({ title, timer }) => [title, timer]);
+    expect(await titles()).toEqual(Array(4).fill(['Drain node: failed', null]));
+    await browser.evaluate(`window.__dockHarness.waitForLayout(document.querySelector('[aria-label="Dismiss notification"]').click())`);
+    expect((await titles())[0]).toEqual(['Save rules: done', 'running']);
+  }, 20_000);
 });

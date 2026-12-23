@@ -1,66 +1,71 @@
+import { t } from '@/lib/i18n';
+
 export type NotifyTone = 'info' | 'success' | 'warning' | 'error';
 
-export interface NotifyAction {
-  label: string;
-  onClick: () => void;
-}
+/** One fact of a result: its label and its exact value. */
+export type NoticeRow = readonly [label: string, value: string];
 
-export interface NotifyInput {
+/** What has just happened, once. Everything is plain text; nothing secret may be in it. */
+export interface Notice {
   tone: NotifyTone;
-  /** Headline; clamped to two lines. */
+  /** What happened, in one line. */
   title: string;
-  /** Supporting text such as the failure cause; clamped to three lines. */
+  target?: string;
+  mode?: string;
+  /** The number of the audit entry, exactly as the server gave it. */
+  audit?: string | number;
+  /** What it may have changed, and what to check. */
+  note?: string;
+  /** The words of the server, complete. */
   detail?: string;
-  action?: NotifyAction;
-  /**
-   * Dedup key. A notification with the same key replaces the existing one in place and
-   * restarts its countdown; an identical repeat bumps its count instead of stacking.
-   */
+  rows?: readonly NoticeRow[];
+  /** A refused request, which has its own page in the list of access denials. */
+  denialId?: string;
+  /** Where to go on from here; it opens beside this page. */
+  link?: { label: string; href: string };
+  /** Only for what happens in the background: its identical repeats count up on one card. */
   key?: string;
-  /** Stay until dismissed (manually or by key) instead of counting down. */
-  persist?: boolean;
 }
 
-export interface NotificationItem extends NotifyInput {
-  id: string;
-  /** How many identical notifications this item stands for. */
+export interface NotificationItem extends Notice {
+  /** Counts up, so that a later message has a higher one. */
+  id: number;
+  /** How many identical events this item stands for. */
   count: number;
-  /** Bumped on every replacement; remounts the countdown so it restarts. */
-  revision: number;
+  /** The rest of its time on the screen; it goes on where it stopped. */
+  clock: { left: number };
 }
 
+/** The time a passing message is seen. Errors and warnings have none: they stay until dismissed. */
+export const LIFETIME_MS = 4000;
 export const MAX_VISIBLE_NOTIFICATIONS = 4;
 
-/** Pure stack update for a new notification: dedup by key, then cap the visible count. */
-export function pushNotification(
-  items: NotificationItem[],
-  input: NotifyInput,
-  newId: () => string,
-): NotificationItem[] {
-  const existing = input.key ? items.find((item) => item.key === input.key) : undefined;
-  if (existing) {
-    const identical = existing.tone === input.tone && existing.title === input.title;
-    return items.map((item) =>
-      item === existing
-        ? {
-            ...input,
-            id: existing.id,
-            count: identical ? existing.count + 1 : 1,
-            revision: existing.revision + 1,
-          }
-        : item,
-    );
-  }
+export const stays = ({ tone }: Pick<Notice, 'tone'>) => tone === 'error' || tone === 'warning';
 
-  const next = [...items, { ...input, id: newId(), count: 1, revision: 0 }];
-  while (next.length > MAX_VISIBLE_NOTIFICATIONS) {
-    const evictable = next.findIndex((item) => !item.persist);
-    next.splice(evictable === -1 ? 0 : evictable, 1);
-  }
-  return next;
+/** Title, target, audit entry and so on, one below the other, as "Copy all" gives them. */
+export function noticeText(notice: Notice): string {
+  const { title, target, mode, audit, note, detail, rows = [], denialId } = notice;
+  const facts: (readonly [string, string | undefined])[] = [
+    [t('op.target'), target],
+    [t('notify.mode'), mode],
+    [t('op.audit_entry'), audit === undefined ? undefined : `#${audit}`],
+    ...rows,
+    [t('notify.request_id'), denialId],
+    [t('notify.warning'), note],
+    [t('op.server_detail'), detail],
+  ];
+  return [title, ...facts.filter(([, value]) => value).map(([label, value]) => `${label}: ${value}`)].join('\n');
 }
 
-/** Remove by item id or dedup key. */
-export function removeNotification(items: NotificationItem[], idOrKey: string): NotificationItem[] {
-  return items.filter((item) => item.id !== idOrKey && item.key !== idOrKey);
+/** Nothing leaves to make room. `repeat` only counts on a card that is still there. */
+export function pushNotification(
+  items: NotificationItem[],
+  notice: Notice,
+  id: number,
+  repeat = false,
+): NotificationItem[] {
+  const text = noticeText(notice);
+  const same = notice.key && items.find((item) => item.key === notice.key && noticeText(item) === text);
+  if (same) return items.map((item) => (item === same ? { ...item, count: item.count + 1 } : item));
+  return repeat ? items : [...items, { ...notice, id, count: 1, clock: { left: LIFETIME_MS } }];
 }

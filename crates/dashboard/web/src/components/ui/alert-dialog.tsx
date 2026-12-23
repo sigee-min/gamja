@@ -2,7 +2,14 @@ import * as React from 'react';
 import * as AlertDialogPrimitive from '@radix-ui/react-alert-dialog';
 import { cn } from '@/lib/utils';
 import { Button } from './button';
-import { DIALOG_CLASSES, DialogOpen, SCRIM_CLASSES, useFocusReturn, WhileOpen } from './dialog';
+import {
+  DIALOG_CLASSES,
+  DialogOpen,
+  keepOpenForNotifications,
+  SCRIM_CLASSES,
+  useFocusReturn,
+  WhileOpen,
+} from './dialog';
 import { Surface } from './motion';
 
 export function AlertDialog(
@@ -27,6 +34,7 @@ export const AlertDialogContent = React.forwardRef<
       <AlertDialogPrimitive.Content
         ref={ref}
         asChild
+        onEscapeKeyDown={keepOpenForNotifications}
         {...useFocusReturn({ onOpenAutoFocus, onCloseAutoFocus })}
         {...props}
       >

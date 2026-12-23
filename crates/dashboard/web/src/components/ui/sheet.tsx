@@ -9,8 +9,8 @@ export type SheetSide = 'right' | 'left';
 export type SheetSize = 'default' | 'master-detail';
 
 const SIDE_CLASSES: Record<SheetSide, string> = {
-  right: 'inset-y-0 right-0 border-l',
-  left: 'inset-y-0 left-0 border-r',
+  right: 'top-0 bottom-(--dock-line,0px) right-0 border-l',
+  left: 'top-0 bottom-(--dock-line,0px) left-0 border-r',
 };
 
 const SIZE_CLASSES: Record<SheetSize, string> = {
