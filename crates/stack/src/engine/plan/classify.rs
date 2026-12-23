@@ -10,7 +10,7 @@ use crate::engine::types::{
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-pub(super) type Changes = BTreeMap<ResourceAddr, Change>;
+pub(super) type Changes<'a> = BTreeMap<&'a ResourceAddr, Change>;
 
 /// Ensures no two distinct logical addresses claim the same `(kind, physical_id)` or
 /// `(kind, physical_name)` across inventory, observed live items, retiring items, and desired nodes.
@@ -64,14 +64,14 @@ pub(super) fn validate_unique_ownership(
 
 /// Classifies all desired graph nodes in topological order and removed inventory items
 /// into [`Change`] entries.
-pub(super) fn classify(
-    graph: &ResourceGraph,
-    record: &DeploymentRecord,
+pub(super) fn classify<'a>(
+    graph: &'a ResourceGraph,
+    record: &'a DeploymentRecord,
     existing: &BTreeMap<ResourceAddr, InventoryItem>,
     observations: &BTreeMap<ResourceAddr, Live>,
     drivers: &DriverRegistry,
     errors: &mut Vec<PlanError>,
-) -> Result<Changes, EngineError> {
+) -> Result<Changes<'a>, EngineError> {
     let mut changes = Changes::new();
 
     let mut changing_ids = BTreeSet::new();
@@ -140,7 +140,7 @@ pub(super) fn classify(
                 changing_ids.insert(addr);
             }
             changes.insert(
-                addr.clone(),
+                addr,
                 Change {
                     addr: addr.clone(),
                     physical: node.physical.clone(),
@@ -164,7 +164,7 @@ pub(super) fn classify(
                 DeletionPolicy::Retain => (ChangeAction::Orphan, ChangeReason::Retained),
             };
             changes.insert(
-                addr.clone(),
+                addr,
                 Change {
                     addr: addr.clone(),
                     physical: item.physical.clone(),
