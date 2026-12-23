@@ -58,15 +58,17 @@ fn streaming_alloc_count_independent_of_segments() {
 #[test]
 fn deterministic_index_and_retrieval() {
     let dir = tempfile::tempdir().unwrap();
-    let grp = Group::create_image(dir.path().join("t.img"), 64 << 20).unwrap();
-    let lim = volume::Limits {
-        max_write_operations: 8192,
-        ..Default::default()
+    let open = |grp| {
+        let lim = volume::Limits {
+            max_write_operations: 8192,
+            ..Default::default()
+        };
+        let store = Arc::new(Store::new(grp, lim).unwrap());
+        let bc = store.block_container();
+        let slab = replication::slab::SlabFabric::open_embedded_container(bc, Some(store.clone()));
+        table::engine::TableEngine::new(store, Arc::new(slab.unwrap()))
     };
-    let store = Arc::new(Store::new(grp, lim).unwrap());
-    let bc = store.block_container();
-    let slab = replication::slab::SlabFabric::open_embedded_container(bc, Some(store.clone()));
-    let eng = table::engine::TableEngine::new(store, Arc::new(slab.unwrap()));
+    let eng = open(Group::create_image(dir.path().join("t.img"), 64 << 20).unwrap());
     let mut pol: AutoRagPolicy = serde_json::from_str(r#"{"policy_id":"p1","source_bucket":"docs","target_table":"rag.docs","vector_index_name":"vec","chunk_tokens":16,"chunk_overlap":4,"sparse_bm25":false,"provider_dims":8,"provider_id":"det","max_object_bytes":1048576,"enabled":true,"created_at_ms":0,"updated_at_ms":0}"#).unwrap();
     pol.binding = Some(PolicyBinding::new(PolicyOwner::Operator).unwrap());
     ensure_rag_table(&eng, TableId(7), &pol, "root").unwrap();
@@ -1109,6 +1111,43 @@ fn deterministic_index_and_retrieval() {
     assert_eq!(rec, base_rec);
     let again = lw.process_event_for_policy(&pol, &ev).unwrap().unwrap();
     assert!(again.succeeded && again.skipped_unchanged_chunks == 256);
+    // A far-future event pins the clock: a proven replay changes only the stored timestamp.
+    let at = |t| AutoRagObjectEvent {
+        timestamp_ms: t,
+        ..ev.clone()
+    };
+    let is_at = |w: &AutoRagWorker, updated_at_ms| {
+        let rec = w.get_index_record_for_generation("p1", 0, "docs", "r256");
+        let base = base_rec.clone();
+        let want = codec::encode_chunk_index(&DocChunkIndexRecord {
+            updated_at_ms,
+            ..base
+        });
+        codec::encode_chunk_index(&rec.unwrap().unwrap()).unwrap() == want.unwrap()
+    };
+    let rows = || (0..256).map(|i| get(&pk("r256"), i)).collect::<Vec<_>>();
+    let (before, t) = (rows(), 1 << 50);
+    pg.5.store(0, Ordering::SeqCst);
+    let o = w.process_event_for_policy(&pol, &at(t)).unwrap().unwrap();
+    assert!(o.indexed_chunks == 0 && o.skipped_unchanged_chunks == 256 && is_at(&w, t));
+    assert!(pg.5.load(Ordering::SeqCst) == 0 && rows() == before);
+    let run_in = |g, t| lw.process_event_for_generation(&pol, &at(t), Some(TableId(7)), g, false);
+    assert!(run_in(1, t + 1).is_err() && is_at(&w, t));
+    // A staged publication makes the next one fail; recovery then commits the staged record.
+    let staged =
+        lw.stage_backfill_chunk_for_generation(&pol, vec![at(t + 2)], TableId(7), 0, false);
+    drop(staged.unwrap());
+    assert!(!run_in(0, t + 3).unwrap().succeeded && is_at(&w, t));
+    assert!(lw.recover_publications(16).unwrap() == 1 && is_at(&w, t + 2) && rows() == before);
+    drop((w, lw, pg, eng));
+    let eng = open(Group::open(&[dir.path().join("t.img")]).unwrap());
+    let emb = DeterministicV1::from_spec(emb.spec().clone()).unwrap();
+    let w = AutoRagWorker::new(eng, Arc::new(emb));
+    let o = w
+        .process_event_for_policy(&pol, &at(t + 4))
+        .unwrap()
+        .unwrap();
+    assert!(o.indexed_chunks == 0 && o.skipped_unchanged_chunks == 256 && is_at(&w, t + 4));
 }
 
 #[test]

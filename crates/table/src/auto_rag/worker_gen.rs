@@ -24,6 +24,7 @@ use contracts::{
     table::{TableId, TableName},
 };
 use model::{Error, Result, io, time::now_ms};
+use std::borrow::Cow;
 
 pub struct StagedBackfillChunk {
     committed: Vec<ExecutedOutcome>,
@@ -349,9 +350,10 @@ impl AutoRagWorker {
                         content_type: event.content_type.as_deref(),
                         payload: event.payload.as_deref().unwrap_or_default(),
                         exact_source_chunks: event.source_chunks.as_deref(),
-                        prev_record: prev.as_ref(),
+                        prev_record: None,
                         now_ms: timestamp,
                     },
+                    prev.map(Cow::Owned),
                     &schema,
                 )?;
                 Plan {
