@@ -282,14 +282,13 @@ fn extract_lsi_sk(item: &Item, lsi: &LocalSecondaryIndex) -> Result<Option<KeySc
     }
 }
 
-fn project_index_item<'a>(
-    item: Cow<'a, Item>,
-    schema: &TableSchema,
-    index_keys: &[&str],
-    projection: &Projection,
-) -> Cow<'a, Item> {
+pub(super) fn index_projection_names<'a>(
+    schema: &'a TableSchema,
+    index_keys: &[&'a str],
+    projection: &'a Projection,
+) -> Option<BTreeSet<&'a str>> {
     let extra = match projection {
-        Projection::All => return item,
+        Projection::All => return None,
         Projection::KeysOnly => &[][..],
         Projection::Include(extra) => extra.as_slice(),
     };
@@ -299,6 +298,18 @@ fn project_index_item<'a>(
     }
     names.extend(index_keys.iter().copied());
     names.extend(extra.iter().map(String::as_str));
+    Some(names)
+}
+
+fn project_index_item<'a>(
+    item: Cow<'a, Item>,
+    schema: &TableSchema,
+    index_keys: &[&str],
+    projection: &Projection,
+) -> Cow<'a, Item> {
+    let Some(names) = index_projection_names(schema, index_keys, projection) else {
+        return item;
+    };
     Cow::Owned(match item {
         Cow::Borrowed(item) => names
             .into_iter()
@@ -536,18 +547,29 @@ pub fn validate_key_against_schema(
     }
 }
 
-/// Resolve pointer entries through the same projection used to encode inline values.
+/// Filters see the declared image. Only matching inline entries need an
+/// additional decode, and a pointer can reuse its already loaded row.
 pub(super) fn resolve_lsi_value(
     schema: &TableSchema,
     lsi: &LocalSecondaryIndex,
     raw: &[u8],
-    load: impl FnOnce() -> Result<Option<Item>>,
+    expand: bool,
+    load: impl FnOnce() -> Result<Item>,
+    accept: impl FnOnce(&Item) -> Result<bool>,
 ) -> Result<Option<Item>> {
-    match decode_lsi_value_with_limit(raw, schema.max_item_bytes())? {
-        Some(item) => Ok(Some(item)),
-        None => {
-            Ok(load()?.map(|item| project_lsi_item(Cow::Owned(item), schema, lsi).into_owned()))
+    if let Some(image) = decode_lsi_value_with_limit(raw, schema.max_item_bytes())? {
+        if !accept(&image)? {
+            return Ok(None);
         }
+        return Ok(Some(if expand { load()? } else { image }));
+    }
+    let row = load()?;
+    if expand {
+        let image = project_lsi_item(Cow::Borrowed(&row), schema, lsi);
+        Ok(accept(&image)?.then_some(row))
+    } else {
+        let image = project_lsi_item(Cow::Owned(row), schema, lsi).into_owned();
+        Ok(accept(&image)?.then_some(image))
     }
 }
 
