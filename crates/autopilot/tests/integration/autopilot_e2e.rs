@@ -789,24 +789,35 @@ async fn ask_operator_fallback_llm_redaction_and_step_cap() {
     );
 
     // Deep is attributed only when a turn ran on it.
-    let calls = |names: &[&str]| {
-        let calls: Vec<_> = (names.iter())
-            .map(|n| json!({"id":n,"type":"function","function":{"name":n,"arguments":"{}"}}))
-            .collect();
+    let call = |id: &str, name: &str| json!({"id":id,"type":"function","function":{"name":name,"arguments":"{}"}});
+    let calls = |calls: &[Value]| {
         ok_msg(json!({"choices":[{"message":{"role":"assistant","tool_calls":calls}}]}))
     };
-    let (esc, health) = ("escalate_deep_rca", "get_cluster_health");
+    let esc = |id| call(id, "escalate_deep_rca");
+    let health = call("health", "get_cluster_health");
+    let results: &[(&str, &str)] = &[
+        ("a", r#"{"status":"escalated_to_deep"}"#),
+        ("b", r#"{"status":"noop"}"#),
+    ];
     let text = || ok_content("needs escalate_deep_rca");
-    for (max_steps, replies, models, audit) in [
-        (1, vec![calls(&[esc])], "F", "cap:F"),
+    for (max_steps, replies, models, audit, expected) in [
+        (1, vec![calls(&[esc("a")])], "F", "cap:F", &[][..]),
+        (
+            3,
+            vec![calls(&[esc("a")]), calls(&[esc("b")]), ok_content("done")],
+            "FDD",
+            "esc:F",
+            results,
+        ),
         (
             2,
-            vec![calls(&[esc, esc]), calls(&[esc, health])],
+            vec![calls(&[esc("a"), esc("b")]), calls(&[esc("c"), health])],
             "FD",
             "esc:F get:D cap:D",
+            results,
         ),
-        (2, vec![text(), text()], "FD", "esc:F"),
-        (1, vec![text()], "F", ""),
+        (2, vec![text(), text()], "FD", "esc:F", &[]),
+        (1, vec![text()], "F", "", &[]),
     ] {
         let mock = MockLlm::start(replies).await;
         let mut cfg = or_cfg(mock.base_url.clone());
@@ -820,7 +831,9 @@ async fn ask_operator_fallback_llm_redaction_and_step_cap() {
                 "F"
             }
         };
-        let wire: String = (mock.captured().iter())
+        let requests = mock.captured();
+        let wire: String = requests
+            .iter()
             .map(|r| tag(r.json_body["model"].as_str().unwrap()))
             .collect();
         let log: Vec<_> = (eng.audit_log().entries().iter())
@@ -830,6 +843,19 @@ async fn ask_operator_fallback_llm_redaction_and_step_cap() {
             })
             .collect();
         assert_eq!((wire.as_str(), log.join(" ").as_str()), (models, audit));
+        let tools: Vec<_> = requests.last().unwrap().json_body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| {
+                (
+                    m["tool_call_id"].as_str().unwrap(),
+                    m["content"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(tools, expected, "{models}");
         assert_eq!(
             (tag(&ans.model_used), ans.escalated_to_deep),
             (&models[models.len() - 1..], models.ends_with('D'))

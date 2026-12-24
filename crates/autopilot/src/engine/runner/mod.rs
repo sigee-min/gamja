@@ -150,18 +150,18 @@ async fn run_loop(
 
         for tc in calls {
             if tc.function.name == "escalate_deep_rca" {
-                escalate(
+                let payload = if escalate(
                     &mut tier,
                     steps_taken < max_steps,
                     &mut host,
                     now_ms,
                     &actor,
-                );
-                messages.push(ChatMessage::tool_result(
-                    tc.id,
-                    tc.function.name,
-                    r#"{"status":"escalated_to_deep"}"#,
-                ));
+                ) {
+                    r#"{"status":"escalated_to_deep"}"#
+                } else {
+                    r#"{"status":"noop"}"#
+                };
+                messages.push(ChatMessage::tool_result(tc.id, tc.function.name, payload));
                 continue;
             }
             let result_msg = dispatch_tool_call_on(&mut host, tc, &actor, &mut ctx).await;
