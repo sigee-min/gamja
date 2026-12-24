@@ -31,9 +31,9 @@ use crate::runtime::ActiveMaintenanceTracker;
 use contracts::{
     replication::ReplicaGroupId,
     table::{
-        CompactVectorsReq, CompactVectorsResp, GetItemReq, GetItemResp, PartitionId, PutItemReq,
-        QueryReq, QueryResp, TableId, TableName, TablePort, TableSchema, TableTelemetrySummary,
-        TransactWriteReq, VectorSearchPort,
+        CompactVectorsReq, CompactVectorsResp, GetItemReq, GetItemResp, PartitionId,
+        PartitionRange, PutItemReq, QueryReq, QueryResp, SplitSealRole, TableId, TableName,
+        TablePort, TableSchema, TableTelemetrySummary, TransactWriteReq, VectorSearchPort,
     },
 };
 use model::Result;
@@ -371,8 +371,53 @@ impl VectorSearchPort for TableRuntime {
     contracts::for_each_table_port_op!(timed, vector, timed_vector_query);
 
     fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
+        req.validate()?;
+        self.compact_vectors_at(req, None)
+    }
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
+        Some(Arc::new(self.with_fences(fences)))
+    }
+}
+
+impl TableRuntime {
+    pub(crate) fn compact_vectors_at(
+        &self,
+        req: &CompactVectorsReq,
+        placement: Option<PartitionRange>,
+    ) -> Result<CompactVectorsResp> {
+        if let Some(id) = req.partition_id {
+            if self.config.enrolled {
+                let part = placement.ok_or_else(|| {
+                    model::Error::resource_exhausted("partition placement unavailable")
+                })?;
+                let fence = self.engine.split_state(req.table_id)?;
+                if part.id != id
+                    || part.table_id != req.table_id
+                    || part.group_id != self.config.group_id
+                    || fence.owner_token != 0
+                    || matches!(
+                        fence.role,
+                        SplitSealRole::TargetAbort | SplitSealRole::SourceAcquire
+                    )
+                    || part.start_key != fence.start_pk
+                    || part.end_key != fence.end_pk
+                {
+                    return Err(contracts::table::partition_out_of_split_range(
+                        req.table_id,
+                        part.epoch,
+                    ));
+                }
+            } else if id != self.config.partition_id {
+                return Err(model::Error::NotFound);
+            }
+            // Admission only. A move after this check can still commit:
+            // crates/table/src/engine/ddl/lifecycle.rs:300 excludes VectorCompact.
+            self.recover_owner_indexes()?;
+        }
         let started = Instant::now();
-        let res = self.engine.compact_vectors(req);
+        let res = table::workers::SpfreshMaintainer::new(&self.engine)
+            .maintain_once(req.table_id, &req.index_name);
         let compacted = res.as_ref().map_or(0, |r| r.compacted_vectors);
         self.metrics.record_vector_compaction(
             compacted,
@@ -384,9 +429,5 @@ impl VectorSearchPort for TableRuntime {
             self.metrics.refresh_inventory(&self.engine);
         }
         res
-    }
-
-    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
-        Some(Arc::new(self.with_fences(fences)))
     }
 }

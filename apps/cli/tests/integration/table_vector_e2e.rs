@@ -349,7 +349,7 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
         // 3. Online SplitPartition under live concurrent traffic with zero lost writes.
         let _a3 = spawn_agent(dir.path(), "agent-3", "rack-3", a[6], a[7], &co, &t3, &logs);
         wait_until(15, "3 agents", || (cc.cluster_snapshot().ok()?.agents.len() >= 3).then_some(()));
-        dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.CreateTable", &serde_json::from_str(r#"{"TableName":"split_tbl","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}]}"#).unwrap()).await;
+        dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.CreateTable", &serde_json::from_str(r#"{"TableName":"split_tbl","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}],"VectorIndexes":[{"IndexName":"emb_idx","VectorAttribute":"emb","Dimension":32,"DistanceMetric":"COSINE","Quantization":"INT8","Nlist":4}]}"#).unwrap()).await;
         let mut expected = Vec::new();
         for i in 0..40 {
             let pk = format!("k-{i:03}");
@@ -402,9 +402,31 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
         let live_keys = bg.await.unwrap();
         assert!(live_keys.len() >= 10);
         for pk in ["a-post-split", "z-post-split"] {
-            dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.PutItem", &json!({"TableName":"split_tbl","Item":{"pk":{"S":pk},"sk":{"N":"1"},"gen":{"N":"999"}}})).await;
+            dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.PutItem", &json!({"TableName":"split_tbl","Item":{"pk":{"S":pk},"sk":{"N":"1"},"gen":{"N":"999"},"emb":{"V":vecs_a[0]}}})).await;
             expected.push(pk.into());
         }
+        use contracts::table::{CompactVectorsReq, PartitionDirectorySnapshot, PartitionId, VectorSearchPort};
+        let directory: PartitionDirectorySnapshot = serde_json::from_value(sp["directory"].clone()).unwrap();
+        let upper = &directory.partitions[1];
+        assert_ne!(upper.id, PartitionId(1));
+        let cluster = cc.cluster_snapshot().unwrap();
+        let group = cluster.replica_groups.iter().find(|g| g.group_id == upper.group_id).unwrap();
+        let agent = cluster.agents.iter().find(|a| a.replica_id == group.leader_replica).unwrap();
+        let peers = transport::DirectPeerPool::new_mtls(&pk.ca_pem, &pk.cert_pem, &pk.key_pem).unwrap();
+        let ep = transport::bootstrap::resolve_socket_addr(&agent.rpc_addr).unwrap();
+        let client = peers.table_client(ep, Duration::from_secs(10)).unwrap();
+        let compact = |id| client.compact_vectors(&CompactVectorsReq {
+            table_id: directory.table_id, index_name: "emb_idx".into(), partition_id: Some(id),
+        });
+        let admin = peers.agent_client(ep, Duration::from_secs(10)).unwrap();
+        let compacted = || contracts::agent::AgentAdmin::telemetry(&admin).unwrap().table.unwrap().vector_compacted_delta_total;
+        let before = compacted();
+        let absent = compact(PartitionId(u64::MAX));
+        assert!(matches!(absent, Err(model::Error::NotFound)), "{absent:?}");
+        assert!(contracts::table::is_partition_moved_error(&compact(directory.partitions[0].id).unwrap_err()));
+        assert_eq!(compacted(), before);
+        assert_eq!(compact(upper.id).unwrap().compacted_vectors, 1);
+        assert_eq!(cli_tbl("compact-vectors split_tbl emb_idx", &co, &pki)["compacted_vectors"], 2);
         expected.extend(live_keys);
         for pk in &expected {
             let g = dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.GetItem", &json!({"TableName":"split_tbl","Key":{"pk":{"S":pk},"sk":{"N":"1"}},"ConsistentRead":true})).await;

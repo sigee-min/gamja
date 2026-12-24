@@ -5,8 +5,8 @@
 use crate::{
     runtime::ActiveMaintenanceTracker,
     table_runtime::{
-        AutoRagObjectReader, DynamicGsiPartitionRouter, GsiPartitionRouter, RoutedGsiRecordSink,
-        TableRuntime, TableRuntimeConfig,
+        AutoRagObjectReader, DynamicGsiPartitionRouter, GsiPartitionRouter, GsiPartitionTarget,
+        RoutedGsiRecordSink, TableRuntime, TableRuntimeConfig,
     },
 };
 use arc_swap::ArcSwapOption;
@@ -598,7 +598,48 @@ impl VectorSearchPort for MicroStoreTableRouter {
     contracts::for_each_table_port_op!(routed, vector, runtime_for_table);
 
     fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-        self.runtime_for_table(req.table_id)?.compact_vectors(req)
+        let Some(id) = req.partition_id else {
+            return self.runtime_for_table(req.table_id)?.compact_vectors(req);
+        };
+        req.validate()?;
+        let table = req.table_id;
+        let placement = if self.config.enrolled {
+            let router = self
+                .partition_router()
+                .ok_or_else(|| Error::resource_exhausted("partition directory unavailable"))?;
+            let directory = router.current_directory(table)?;
+            directory.validate()?;
+            let moved = || partition_out_of_split_range(table, directory.epoch);
+            if directory.table_id != table {
+                return Err(moved());
+            }
+            let part = directory
+                .partitions
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or(Error::NotFound)?;
+            // A local index covers the whole table on this primary. It cannot
+            // isolate two ranges hosted by the same group.
+            let mut local = directory
+                .partitions
+                .iter()
+                .filter(|p| p.group_id == part.group_id);
+            if self
+                .decision_authority()?
+                .is_none_or(|owner| owner.group != part.group_id)
+                || local.nth(1).is_some()
+                || !matches!(router.target_for_range(part)?, GsiPartitionTarget::Local(pid) if pid == id)
+            {
+                return Err(moved());
+            }
+            Some(part.clone())
+        } else {
+            None
+        };
+        let shard = self.shard_for_table(table)?;
+        // Resolving the runtime normally can recover indexes before the split check.
+        let rt = self.apply_fences(self.prepare_shard_engine(&shard)?);
+        rt.compact_vectors_at(req, placement)
     }
 
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
