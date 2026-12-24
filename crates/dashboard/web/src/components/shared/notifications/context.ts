@@ -11,8 +11,8 @@ export interface Notifications {
    * `outcome` what went wrong. Says nothing about a request that was only cancelled.
    */
   failed: (operation: Operation, error: unknown, outcome?: Outcome) => void;
-  /** Something could not be loaded; `repeat` for the next one in an unbroken row of the same failure. */
-  loadFailed: (error: Error, subject?: string, repeat?: boolean) => void;
+  /** A mounted load reports its current failure, or null when it recovers or leaves. */
+  loadFailed: (source: symbol, error: Error | null, subject?: string, manual?: boolean) => void;
   /** One line without the value. The next one takes its place. */
   copied: () => void;
 }

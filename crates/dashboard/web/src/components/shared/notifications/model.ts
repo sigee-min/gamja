@@ -40,7 +40,7 @@ export const MAX_VISIBLE_NOTIFICATIONS = 4;
 
 export const stays = ({ tone }: Pick<Notice, 'tone'>) => tone === 'error' || tone === 'warning';
 
-/** A new message and the time it is seen, longer if there are values to read or a link. Errors and warnings stay until dismissed. */
+/** A new message and the time it is seen, longer if there are values to read or a link. Load failures can also resolve. */
 export const newItem = (notice: Notice, id: number): NotificationItem => ({
   ...notice,
   id,
@@ -63,15 +63,15 @@ export function noticeText(notice: Notice): string {
   return [title, ...facts.filter(([, value]) => value).map(([label, value]) => `${label}: ${value}`)].join('\n');
 }
 
-/** Nothing leaves to make room. `repeat` only counts on a card that is still there. */
+/** Nothing leaves to make room. */
 export function pushNotification(
   items: NotificationItem[],
   notice: Notice,
   id: number,
-  repeat = false,
 ): NotificationItem[] {
-  const text = noticeText(notice);
-  const same = notice.key && items.find((item) => item.key === notice.key && noticeText(item) === text);
-  if (same) return items.map((item) => (item === same ? { ...item, count: item.count + 1 } : item));
-  return repeat ? items : [...items, newItem(notice, id)];
+  const same = notice.key && items.find((item) =>
+    item.id === id || (item.key === notice.key && noticeText(item) === noticeText(notice)),
+  );
+  if (same) return items.map((item) => (item === same ? { ...item, ...notice, count: item.count + 1 } : item));
+  return [...items, newItem(notice, id)];
 }

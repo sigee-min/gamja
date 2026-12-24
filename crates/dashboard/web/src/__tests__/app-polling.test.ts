@@ -264,8 +264,11 @@ describe('App polling & preload AbortController integration', () => {
     expect(screen.getByText('Devices shown: 64')).toBeInTheDocument();
   });
   it('shows a retryable error instead of an endless loader when the first snapshot fails', async () => {
+    const retry = deferred<typeof FULL_CLUSTER_SNAPSHOT>();
     vi.mocked(api.getClusterSnapshot)
       .mockRejectedValueOnce(new api.ApiError(503))
+      .mockReturnValueOnce(retry.promise)
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
       .mockResolvedValue(FULL_CLUSTER_SNAPSHOT);
 
     render(React.createElement(AdminApp));
@@ -273,11 +276,20 @@ describe('App polling & preload AbortController integration', () => {
     expect(await screen.findByRole('group', { name: 'Could not load the cluster snapshot' })).toBeInTheDocument();
     expect(screen.getByText('Cannot reach the cluster')).toBeInTheDocument();
 
-    fireEvent.click(screen.getAllByRole('button', { name: /Try again/ })[0]!);
+    const again = () => fireEvent.click(screen.getAllByRole('button', { name: /Try again/ }).at(-1)!);
+    again();
 
+    expect(screen.getByRole('group', { name: 'Could not load the cluster snapshot' })).toBeInTheDocument();
+    again();
+    const newer = await screen.findByRole('group', { name: 'Cannot reach the server' });
+    expect(screen.queryByRole('group', { name: 'Could not load the cluster snapshot' })).toBeNull();
+    await act(async () => retry.resolve(FULL_CLUSTER_SNAPSHOT));
+    expect(newer).toBeInTheDocument();
+    again();
     expect(await screen.findByText(/^1 of 1 nodes active/)).toBeInTheDocument();
     await waitFor(() => expect(screen.getByText(/^Live, updated/)).toBeInTheDocument());
     expect(screen.queryByText('Cannot reach the cluster')).not.toBeInTheDocument();
+    expect(newer).not.toBeInTheDocument();
   });
 
   it('keeps the last snapshot on screen and marks it stale when a later poll fails', async () => {
@@ -385,10 +397,15 @@ describe('App polling & preload AbortController integration', () => {
         expect([id, sent.sort(), vi.mocked(api.getOpsTelemetry).mock.calls.length]).toEqual([id, only, telemetry]);
       }
       expect(screen.queryByText(says)).not.toBeInTheDocument();
+      if (page === 'data/storage') {
+        await act(async () => late.splice(0).forEach((answer) => answer(new Response(null, { status: 503 }))));
+        expect(screen.getByRole('group', { name: 'Could not load Tenant quotas' })).toBeInTheDocument();
+      }
       vi.mocked(api.getClusterSnapshot).mockResolvedValue(DIRECT);
       await tick();
       [sent, late] = [[], (late.forEach((answer) => answer(new Response(null, { status: 503 }))), [])];
       expect(screen.getAllByText(says)).toHaveLength(parts);
+      expect(screen.queryByRole('group', { name: 'Could not load Tenant quotas' })).toBeNull();
     }
   }, 30_000);
 });

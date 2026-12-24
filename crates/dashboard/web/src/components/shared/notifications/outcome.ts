@@ -74,12 +74,12 @@ export function failedNotice(
 }
 
 /** Every load that got no answer tells the same: one card speaks for all of them. */
-export function loadFailedNotice(error: Error, subject?: string): Notice {
+export function loadFailedNotice(error: Error, subject?: string): Notice & { key: string } {
   const kind = classifyLoadError(error);
   if (kind === 'network') return { key: 'connection', tone: 'error', title: t('notify.unreachable') };
   const key = kind === 'forbidden' ? 'state.denied' : 'state.load_failed';
   return {
-    key: `load:${subject ?? ''}`,
+    key: JSON.stringify([subject, kind, error instanceof ApiError && error.status, serverText(error)]),
     tone: kind === 'forbidden' ? 'warning' : 'error',
     title: subject ? t(key, { subject }) : t(`${key}_generic`),
     detail: serverText(error) ?? t(`state.error.${kind}`),
