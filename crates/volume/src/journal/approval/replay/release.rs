@@ -75,8 +75,8 @@ impl ApprovalJournal {
     /// Writers that predate the marker cannot open a marked lane.
     pub fn publish_reference_free(&self) -> Result<()> {
         self.healthy()?;
+        // Admitted like any write: refused, it leaves the old cursor form for a later open.
         self.store().transaction(|tx| {
-            tx.mandatory();
             for lane in &self.lanes {
                 let cut = lane.state()?.checkpointed;
                 lane.identity.put_cursor(tx, cut, false)?;
@@ -150,10 +150,8 @@ impl ApprovalJournal {
             if !idle && !self.lane_payload().iter().any(|lane| lane.is_half_full()) {
                 return Ok(());
             }
-            let committed = store.transaction(|tx| {
-                tx.mandatory();
-                tx.put(&release_key(&self.lanes), &after.to_be_bytes())
-            });
+            let committed =
+                store.transaction(|tx| tx.put(&release_key(&self.lanes), &after.to_be_bytes()));
             if let Err(error) = committed {
                 if Store::is_raw_writer_contention(&error) {
                     // Another writer's turn; its commit or the next round serves.

@@ -22,7 +22,8 @@ use contracts::{
     },
 };
 use gamja_agent::config::{BlockConfig, NfsRootConfig};
-use model::{DatasetId, Error, ObjectCondition};
+use model::{DatasetId, Error, ObjectCondition, binary::Magic};
+use replication::ApprovalApplyPort;
 use std::{
     collections::BTreeMap,
     fs::{self, TryLockError},
@@ -306,7 +307,7 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
         }
     }
     assert!(held.is_none(), "payload was reused under an open reader");
-    blk.write(acc, expected.len() as u64, &[0; SECTOR_BYTES])
+    blk.write(acc, expected.len() as u64, &[255; SECTOR_BYTES])
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     while c.rt_f1.last_order().min(c.rt_f2.last_order()) < c.rt_p.last_order() {
@@ -318,10 +319,37 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
     }
     drop(blk);
     c.shutdown().unwrap();
-    for node in ["p.img", "f1.img", "f2.img"] {
+    // With older cursors, one damaged referring row keeps that journal read-only and unled.
+    for (node, hold) in [("p.img", 4), ("f2.img", 0)] {
+        unmark(&dir.path().join(node), hold != 0);
         let rt = open_shared_rt(&dir.path().join(node)).unwrap();
-        let mut got = vec![0u8; expected.len()];
-        rt.block_owner(ShardId(1)).read(acc, 0, &mut got).unwrap();
-        assert_eq!(got, expected, "{node}");
+        assert_eq!(rt.pending_status().unwrap().hold as u8, hold, "{node}");
+        assert_eq!(rt.require_leadable().is_ok(), hold == 0, "{node}");
+        let (blk, weak) = (rt.clone().block_owner(ShardId(1)), Arc::downgrade(&rt));
+        thread::spawn(move || {
+            while let Some(rt) = weak.upgrade() {
+                let _ = rt.dispatch_batch(Duration::from_millis(10));
+            }
+        });
+        assert!(hold == 0 || blk.write(acc, 0, &[0; SECTOR_BYTES]).is_err());
     }
+}
+
+/// Cut an image's cursors to their old length and, if asked, damage the sector of 255s.
+fn unmark(image: &Path, damage: bool) {
+    wait_for_device_lock_release(image);
+    let group = volume::device::Group::open(&[image.to_path_buf()]).unwrap();
+    let store = pool::Pool::open_store(group, volume::Limits::default()).unwrap();
+    let snap = store.snapshot().unwrap();
+    let cut = |tx: &mut volume::Transaction<'_>| {
+        for (key, value) in snap.scan_prefix_iter(b"", 128).map(Result::unwrap) {
+            if value.len() == 40 && value[32..] == 1u64.to_be_bytes() {
+                tx.put(&key, &value[..32])?;
+            } else if damage && value == [255; SECTOR_BYTES] {
+                tx.put(&key, &Magic::PoolBlockApprovalRef.as_4())?;
+            }
+        }
+        Ok(())
+    };
+    store.transaction(cut).unwrap();
 }

@@ -13,9 +13,9 @@ use model::Result;
 use parking_lot::Mutex;
 use pool::{MicroStoreRouter, approval::Runtime};
 use replication::{
-    CatchupLog, Clock, MultiShardQuorumReplica, OrphanShardGc, OrphanShardGcConfig, QuorumConfig,
-    QuorumCoordinator, QuorumPeer, ReplMeta, ReplState, ReplicaApplier, SelfHealer, SlabFabric,
-    SystemClock, derive_shard_group_id,
+    ApprovalApplyPort, CatchupLog, Clock, MultiShardQuorumReplica, OrphanShardGc,
+    OrphanShardGcConfig, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplMeta, ReplState,
+    ReplicaApplier, SelfHealer, SlabFabric, SystemClock, derive_shard_group_id,
 };
 use std::{
     collections::BTreeMap,
@@ -87,8 +87,8 @@ fn prepare_shard_lanes(
 
 /// Determine live initial role safely across ALL shard lanes `0..K-1`:
 /// - Follower boots every shard in Follower mode (rejecting direct client writes on all shards).
-/// - Primary whose durable `ReplMeta` on ANY shard OR live peers report a strictly higher term
-///   is fenced immediately and steps down permanently to Follower on all shards before serving.
+/// - Primary whose durable `ReplMeta` on ANY shard OR live peers report a strictly higher term,
+///   or with a read-only journal, steps down to Follower on all shards before serving.
 fn resolve_initial_role(
     config: &ReplicationConfig,
     prepared: &[PreparedShardLane],
@@ -129,6 +129,16 @@ fn resolve_initial_role(
                 ],
             );
             effective_term = higher_term;
+            live_role = ReplicationRole::Follower;
+        } else if prepared
+            .iter()
+            .any(|p| p.runtime.require_leadable().is_err())
+        {
+            model::log::warn(
+                "gamja-agent",
+                "an approval journal is read-only; booting as Follower",
+                &[],
+            );
             live_role = ReplicationRole::Follower;
         }
     }
