@@ -339,8 +339,19 @@ impl Identity {
         bytes.len() == UNMARKED_CURSOR_BYTES
     }
 
-    pub(super) fn put_cursor(self, tx: &mut Transaction<'_>, cut: Cursor) -> Result<()> {
-        tx.put(&self.checkpoint_key(), &self.encode_cursor(cut))
+    /// A lane that rows may still refer into keeps the form written before the marker.
+    pub(super) fn put_cursor(
+        self,
+        tx: &mut Transaction<'_>,
+        cut: Cursor,
+        unmarked: bool,
+    ) -> Result<()> {
+        let len = if unmarked {
+            UNMARKED_CURSOR_BYTES
+        } else {
+            CURSOR_VALUE_BYTES
+        };
+        tx.put(&self.checkpoint_key(), &self.encode_cursor(cut)[..len])
     }
 }
 

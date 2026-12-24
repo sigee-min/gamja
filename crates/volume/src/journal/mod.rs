@@ -112,8 +112,8 @@ impl ShardBarriers {
 
 pub struct Shard {
     identity: Identity,
-    /// Opened from a cursor without the reference-free marker.
-    unmarked: bool,
+    /// Opened from a cursor without the reference-free marker, and not converted since.
+    unmarked: AtomicBool,
     io: ShardIo,
     sync: ShardSync,
     barriers: ShardBarriers,
@@ -169,7 +169,7 @@ impl Shard {
             }
             bind(tx)?;
             for shard in &prepared {
-                shard.identity.put_cursor(tx, Cursor::EMPTY)?;
+                shard.identity.put_cursor(tx, Cursor::EMPTY, false)?;
             }
             Ok(())
         })?;
@@ -377,7 +377,8 @@ impl Shard {
         if cursor == start {
             return Ok(());
         }
-        self.identity.put_cursor(tx, cursor)
+        let unmarked = self.unmarked.load(Ordering::Acquire);
+        self.identity.put_cursor(tx, cursor, unmarked)
     }
 
     fn lock_writer(&self) -> Result<MutexGuard<'_, ()>> {

@@ -234,9 +234,9 @@ impl Runtime {
         Ok(runtime)
     }
 
-    /// False while the recovery of rows that refer into the journal has not finished.
+    /// False while the rows that refer into the journal are unproven.
     pub(crate) fn journal_writable(&self) -> bool {
-        self.bound.shared.executor.reference_free()
+        self.bound.shared.executor.writable()
     }
 
     pub fn set_shard_id(&self, shard_id: u32) {

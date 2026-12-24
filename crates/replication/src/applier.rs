@@ -89,6 +89,10 @@ impl ReplicaApplier {
         *self.on_step_down.lock() = Some(hook);
     }
 
+    pub(crate) fn require_leadable(&self) -> Result<()> {
+        self.runtime.require_leadable()
+    }
+
     pub fn group(&self) -> ReplicaGroupId {
         self.group
     }
@@ -166,6 +170,7 @@ impl ReplicaApplier {
         let _guard = self.log.apply_lock.lock();
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _hold = probe.acquired();
+        self.runtime.require_leadable()?;
 
         let meta = self
             .state

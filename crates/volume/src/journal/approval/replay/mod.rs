@@ -72,8 +72,8 @@ pub struct ApprovalJournal {
     /// entries awaiting commit: never visible, never checkpointed, and still removable.
     projected: AtomicU64,
     visible: [AtomicU64; 2],
-    /// A lane predates the reference-free marker: no appends, checkpoints or reuse.
-    unmarked: AtomicBool,
+    /// Every referring row was checked at this open, so records may be taken before conversion.
+    proven: AtomicBool,
     release: parking_lot::Mutex<release::Armed>,
     hold: AtomicU8,
     pages: pages::Ledger,

@@ -122,16 +122,32 @@ impl AsRef<[Access<Resource>]> for Footprint {
 }
 
 /// Bring a Store written before the reference-free marker up to it. This is the only place
-/// that decides whether its journal may be written and reused: a failure leaves every row
-/// readable, keeps the journal read-only and is retried by the next open.
+/// that decides what its journal may do until then. Every referring row is checked first; a
+/// Store that is only short of metadata space then takes records without reusing its lanes,
+/// and any other failure keeps them read-only. Each open decides again from the start.
 fn recover_reuse(store: &Store, journal: &ApprovalJournal) {
-    let recovered = crate::block::recovery::materialize_journal_references(store)
-        .and_then(|rows| journal.publish_reference_free().map(|()| rows));
+    use crate::block::recovery;
+    let recovered = recovery::prove_journal_references(store).and_then(|pages| {
+        let converted = store
+            .reserve_pages(pages)
+            .map(drop)
+            .and_then(|()| recovery::materialize_journal_references(store))
+            .and_then(|rows| journal.publish_reference_free().map(|()| rows));
+        if matches!(&converted, Err(error) if error.is_reserve_exhausted()) {
+            journal.serve_unconverted();
+        }
+        converted
+    });
     match recovered {
         Ok(rows) => model::log::info(
             "gamja-pool",
             "approval journal recovery finished",
             &[model::log::Field::u64("rows", rows)],
+        ),
+        Err(error) if journal.writable() => model::log::warn(
+            "gamja-pool",
+            "approval journal is not reused: conversion waits for metadata space",
+            &[model::log::Field::display("error", &error)],
         ),
         Err(error) => model::log::error(
             "gamja-pool",
@@ -249,7 +265,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 // after the fact. One record always fits.
                 Err(error @ Error::ResourceExhausted(_))
                     if maximum > 1
-                        && self.executor.reference_free()
+                        && self.executor.writable()
                         && !ApprovalJournal::is_checkpoint_contention(&error) =>
                 {
                     maximum /= 2;

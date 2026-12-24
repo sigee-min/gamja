@@ -17,12 +17,14 @@ pub(super) type Armed = Option<([u64; 2], u64)>;
 pub enum ReuseHold {
     #[default]
     None,
-    /// Durable rows may still refer into the lanes; the journal takes no new records.
+    /// Old rows still refer into the lanes until metadata space frees; nothing is reused.
     References,
     /// The later root could not be committed, typically for lack of metadata space.
     Barrier,
     /// A read snapshot older than the checkpoint is still open.
     Reader,
+    /// The old rows could not be proven; the journal takes no new records.
+    Unproven,
 }
 
 /// Protected payload bytes and ring size of one lane.
@@ -39,17 +41,31 @@ impl LanePayload {
 }
 
 impl ApprovalJournal {
-    /// Appends and checkpoints are refused while durable rows may refer into the lanes.
+    /// Appends and checkpoints are refused while the rows referring into the lanes are unproven.
     pub const REFERENCES_UNPROVEN: &'static str =
         "approval journal is read-only until no durable row refers into it";
 
     /// Whether this Store's lanes carry the marker that no durable row refers into them.
     pub fn reference_free(&self) -> bool {
-        !self.unmarked.load(Ordering::Acquire)
+        !self
+            .lanes
+            .iter()
+            .any(|lane| lane.unmarked.load(Ordering::Acquire))
     }
 
-    pub(super) fn require_reference_free(&self) -> Result<()> {
-        if self.reference_free() {
+    /// Whether records may be appended, checkpointed and led by this replica.
+    pub fn writable(&self) -> bool {
+        self.reference_free() || self.proven.load(Ordering::Acquire)
+    }
+
+    /// The caller read and checked every referring row: take records, with no reuse, until a
+    /// later open converts them.
+    pub fn serve_unconverted(&self) {
+        self.proven.store(true, Ordering::Release);
+    }
+
+    pub fn require_writable(&self) -> Result<()> {
+        if self.writable() {
             return Ok(());
         }
         Err(Error::ResourceExhausted(Self::REFERENCES_UNPROVEN.into()))
@@ -63,11 +79,13 @@ impl ApprovalJournal {
             tx.mandatory();
             for lane in &self.lanes {
                 let cut = lane.state()?.checkpointed;
-                lane.identity.put_cursor(tx, cut)?;
+                lane.identity.put_cursor(tx, cut, false)?;
             }
             Ok(())
         })?;
-        self.unmarked.store(false, Ordering::Release);
+        for lane in &self.lanes {
+            lane.unmarked.store(false, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -79,6 +97,9 @@ impl ApprovalJournal {
     }
 
     pub(super) fn reuse_hold(&self) -> ReuseHold {
+        if !self.writable() {
+            return ReuseHold::Unproven;
+        }
         if !self.reference_free() {
             return ReuseHold::References;
         }

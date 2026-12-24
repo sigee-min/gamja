@@ -82,7 +82,8 @@ impl MetricsSource for AgentMetricsSource {
 }
 
 /// Protected and total payload bytes of each approval lane, and what holds reuse back:
-/// 0 nothing, 1 old rows, 2 no later commit (metadata space), 3 an open reader.
+/// 0 nothing, 1 old rows waiting for metadata space (writes go on), 2 no later commit
+/// (metadata space), 3 an open reader, 4 old rows not proven (the journal is read-only).
 fn render_journal_usage(router: &pool::MicroStoreRouter, out: &mut String) {
     use std::fmt::Write as _;
     out.push_str(

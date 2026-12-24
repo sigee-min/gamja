@@ -41,6 +41,12 @@ pub struct RoutedShardItem<'a> {
 
 /// Narrow hexagonal port onto the local approval journal (`pool::approval::Runtime`).
 pub trait ApprovalApplyPort: Send + Sync {
+    /// Refused while this replica's journal may not take records; it must not lead then.
+    /// A journal that cannot hold unproven older data never refuses.
+    fn require_leadable(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Highest durable approval order held on this local replica (committed or not).
     fn last_order(&self) -> u64;
 

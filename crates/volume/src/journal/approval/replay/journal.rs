@@ -150,9 +150,8 @@ impl ApprovalJournal {
             })?;
         let (last_order, last_term) = log_end(&lanes, (checkpoint_order, checkpoint_term))?;
         let projected = checkpoint_order.max(last_replayed);
-        let unmarked = lanes.iter().any(|lane| lane.unmarked);
         Ok(Self {
-            unmarked: unmarked.into(),
+            proven: Default::default(),
             release: Default::default(),
             hold: Default::default(),
             pages: Default::default(),
@@ -211,7 +210,7 @@ impl ApprovalJournal {
         retire: impl FnOnce(&Checkpoint) -> Result<()>,
     ) -> Result<Checkpoint> {
         self.healthy()?;
-        self.require_reference_free()?;
+        self.require_writable()?;
         let store = &self.lanes[0].store;
         if maximum == 0
             || maximum.saturating_add(HEADROOM.operations) > store.limits().max_write_operations

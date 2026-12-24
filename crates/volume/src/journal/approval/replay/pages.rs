@@ -115,7 +115,7 @@ impl ApprovalJournal {
         &self,
         records: impl Iterator<Item = (&'r [u8], u64)>,
     ) -> Result<Claim<'_>> {
-        self.require_reference_free()?;
+        self.require_writable()?;
         let mut claim = Claim {
             journal: self,
             records: [0; MAX_BATCH],

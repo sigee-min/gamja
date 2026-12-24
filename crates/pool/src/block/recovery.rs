@@ -9,7 +9,7 @@ use super::approval::{ApprovedSector, ROOT_PREFIX, checkpointed_reference};
 use branch::keys::{self, OverlayHistoryEntry};
 use model::{Error, Result};
 use std::time::Duration;
-use volume::{Snapshot, Store};
+use volume::{Snapshot, Store, row_pages};
 
 /// Rows examined per page, which bounds both one transaction and the memory it holds.
 const PAGE: usize = 64;
@@ -83,6 +83,22 @@ fn corrupt() -> Error {
     Error::Corruption("Block journal recovery did not hold".into())
 }
 
+/// Read and check every referring row, changing nothing. Returns the tree pages that
+/// rewriting them takes.
+pub(crate) fn prove_journal_references(store: &Store) -> Result<u64> {
+    let mut pages = 0;
+    visit_pages(store, |view, keyspace, found| {
+        let longest = found.iter().map(|(key, _)| key.len()).max().unwrap_or(0);
+        let value = stored_value(keyspace, &[0; SECTOR_BYTES])?.len();
+        pages += row_pages(longest, value, found.len());
+        for (_, reference) in found {
+            reference.read(view, &mut [0; SECTOR_BYTES])?;
+        }
+        Ok(())
+    })?;
+    Ok(pages)
+}
+
 /// Rewrite every referring row and prove that none is left. Returns how many were rewritten.
 /// Any failure leaves the rows readable and the caller must not mark the journal reusable.
 pub(crate) fn materialize_journal_references(store: &Store) -> Result<u64> {
@@ -95,9 +111,8 @@ pub(crate) fn materialize_journal_references(store: &Store) -> Result<u64> {
             reference.read(view, &mut sector)?;
             values.push((key, stored_value(keyspace, &sector)?));
         }
-        // Data already accepted: the floors are its to use.
-        let mut none = store.reserve_pages(0)?;
-        let mut tx = store.begin_write_reserved(&mut none, WAIT)?;
+        // Admitted like any write: a Store without room keeps the pages reserved for removals.
+        let mut tx = store.begin_write_wait(WAIT)?;
         for (key, value) in &values {
             tx.put(key, value)?;
         }

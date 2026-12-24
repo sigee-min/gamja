@@ -360,6 +360,10 @@ fn kv_commit_status(applied: bool) -> Result<contracts::storage::KvCommitStatus>
 }
 
 impl replication::ApprovalApplyPort for Runtime {
+    fn require_leadable(&self) -> Result<()> {
+        self.bound.shared.executor.require_writable()
+    }
+
     fn last_order(&self) -> u64 {
         Runtime::last_order(self)
     }
