@@ -83,6 +83,7 @@ impl RecordedReads {
 #[derive(Default)]
 struct MultiPartStub {
     dir: Option<PartitionDirectorySnapshot>,
+    scan_resps: Vec<ScanResp>,
     vector_resps: Vec<VectorQueryResp>,
     hybrid_resps: Vec<HybridQueryResp>,
     dense_leg_resps: Vec<HybridQueryResp>,
@@ -198,6 +199,11 @@ impl TableScanPort for RecordingBackend {
     fn scan(&self, req: &ScanReq) -> model::Result<ScanResp> {
         if req.table_id == self.schema.id {
             self.recorded.lock().scans.push(req.clone());
+        }
+        if let Some(stub) = self.multi_part.lock().as_mut()
+            && let Some(page) = stub.scan_resps.pop()
+        {
+            return Ok(page);
         }
         self.mem.scan(req)
     }
@@ -324,6 +330,9 @@ impl BranchRpcHandler for RecordingBackend {
                 Ok(BranchTableRpcResp::TableSchema(Box::new(
                     self.schema.clone(),
                 )))
+            }
+            BranchTableRpcReq::Query { req, .. } => {
+                Ok(BranchTableRpcResp::Query(self.query(&req)?))
             }
             BranchTableRpcReq::Scan { req, .. } => {
                 self.recorded.lock().branch_scans.push(req.clone());
@@ -617,6 +626,11 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
         json!({"ConsistentRead": "true"}),
         json!({"ConsistentRead": null}),
         json!({"FilterExpression": 123}),
+        json!({"Select": null}),
+        json!({"Select": "SPECIFIC_ATTRIBUTES"}),
+        json!({"Select": "ALL_PROJECTED_ATTRIBUTES"}),
+        json!({"Select": "COUNT", "ProjectionExpression": "pk"}),
+        json!({"Select": "COUNT", "AttributesToGet": ["pk"]}),
     ];
     let hit_seg = scan_segment(
         &backend.hit_key().unwrap().encode_partition_key().unwrap(),
@@ -628,60 +642,48 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
             None => json!({"TableName": TABLE}),
         };
         let scope = branch.unwrap_or("main");
+        let scan = "DynamoDB_20120810.Scan";
         for extra in &scan_bad {
+            let body = with_fields(base.clone(), extra.clone());
+            let label = format!("Scan[{scope}] {extra}");
             client
-                .assert_validation_err(
-                    &backend,
-                    DDB,
-                    "DynamoDB_20120810.Scan",
-                    with_fields(base.clone(), extra.clone()),
-                    &format!("Scan[{scope}] {extra}"),
-                )
+                .assert_validation_err(&backend, DDB, scan, body, &label)
                 .await;
         }
+        let specific = json!({"Select":"SPECIFIC_ATTRIBUTES","ProjectionExpression":"pk"});
+        let legacy = json!({"Select":"SPECIFIC_ATTRIBUTES","AttributesToGet":["pk"]});
         for (label, extra, expected) in [
-            ("defaults", json!({}), (0, 1, 100, false, true)),
+            ("count", json!({"Select":"COUNT"}), (0, 1, 100)),
+            ("specific", specific, (0, 1, 100)),
+            ("legacy", legacy, (0, 1, 100)),
+            ("defaults", json!({}), (0, 1, 100)),
             (
                 "segmented",
-                json!({"Segment": hit_seg, "TotalSegments": 2, "Limit": 5, "ConsistentRead": false}),
-                (hit_seg, 2, 5, false, true),
+                json!({"Segment": hit_seg, "TotalSegments": 2, "Limit": 5, "ConsistentRead": false, "Select": "ALL_ATTRIBUTES"}),
+                (hit_seg, 2, 5),
             ),
         ] {
             backend.clear();
+            let body = with_fields(base.clone(), extra);
             let resp = client
-                .call_ok(
-                    DDB,
-                    "DynamoDB_20120810.Scan",
-                    with_fields(base.clone(), extra),
-                    &format!("Scan[{scope}] {label}"),
-                )
+                .call_ok(DDB, scan, body, &format!("Scan[{scope}] {label}"))
                 .await;
             assert_eq!(resp["Count"], 1);
+            assert_eq!(resp.get("Items").is_none(), label == "count");
+            if matches!(label, "specific" | "legacy") {
+                assert_eq!(resp["Items"], json!([{"pk":{"S":"p1"}}]));
+            }
             let rec = backend.recorded.lock();
             let s = if branch.is_some() {
                 &rec.branch_scans[0]
             } else {
                 &rec.scans[0]
             };
-            assert_eq!(
-                (
-                    s.segment,
-                    s.total_segments,
-                    s.limit,
-                    s.consistent_read,
-                    s.filter.is_none()
-                ),
-                expected
-            );
+            assert_eq!((s.segment, s.total_segments, s.limit), expected);
+            assert!(!s.consistent_read && s.filter.is_none());
         }
-        let other = client
-            .call_ok(
-                DDB,
-                "DynamoDB_20120810.Scan",
-                with_fields(base, json!({"Segment": 1 - hit_seg, "TotalSegments": 2})),
-                &format!("Scan[{scope}] other-segment"),
-            )
-            .await;
+        let body = with_fields(base, json!({"Segment": 1 - hit_seg, "TotalSegments": 2}));
+        let other = client.call_ok(DDB, scan, body, "other-segment").await;
         assert_eq!(other["Count"], 0);
     }
     let scan_b = json!({"TableName": TABLE, "BranchName": BRANCH});
@@ -734,6 +736,9 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
                 json!({"Limit": "5"}),
                 json!({"ConsistentRead": "true"}),
                 json!({"ScanIndexForward": "false"}),
+                json!({"Select": "count"}),
+                json!({"Select": "COUNT", "ProjectionExpression": "pk"}),
+                json!({"Select": "ALL_ATTRIBUTES", "ProjectionExpression": "pk"}),
                 json!({"FilterExpression": true}),
             ],
         ),
@@ -747,14 +752,10 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
         ),
     ] {
         for extra in bad {
+            let label = format!("{target} {extra}");
+            let body = with_fields(base.clone(), extra);
             client
-                .assert_validation_err(
-                    &backend,
-                    DDB,
-                    target,
-                    with_fields(base.clone(), extra.clone()),
-                    &format!("{target} {extra}"),
-                )
+                .assert_validation_err(&backend, DDB, target, body, &label)
                 .await;
         }
     }
@@ -1214,7 +1215,7 @@ async fn verify_write_condition_expressions(client: &SignedTableClient) {
 }
 
 #[tokio::test]
-async fn signed_gateway_hybrid_search_preserves_dense_order_across_partitions() {
+async fn signed_gateway_preserves_read_pages_and_dense_order_across_partitions() {
     use contracts::{
         replication::ReplicaGroupId,
         table::{ExecutionPath, KeyScalar, PartitionId, QueryPlanInfo},
@@ -1249,7 +1250,15 @@ async fn signed_gateway_hybrid_search_preserves_dense_order_across_partitions() 
         .unwrap();
     authority.quiesce(Duration::from_secs(2)).await.unwrap();
 
-    let schema = user_table_spec().into_schema(TableId(2002));
+    let mut schema = user_table_spec().into_schema(TableId(2002));
+    schema.gsis.push(contracts::table::GlobalSecondaryIndex {
+        name: "by_sk".into(),
+        key_schema: KeySchema {
+            partition_key: schema.key_schema.sort_key.clone().unwrap(),
+            sort_key: None,
+        },
+        projection: contracts::table::Projection::Include(vec!["body".into()]),
+    });
     mem.create_table(&schema).unwrap();
     let seeded_item = Item::from([
         ("pk".into(), AttributeValue::S("a_near".into())),
@@ -1362,6 +1371,57 @@ async fn signed_gateway_hybrid_search_preserves_dense_order_across_partitions() 
         },
         http: HttpClient::new(HttpClientConfig::default()).unwrap(),
     };
+
+    // Five rows precede the partition boundary. The sixth is n_top, then p_mid matches.
+    let end =
+        contracts::table::json_codec::decode_key(&key_json("n_top"), &backend.schema.key_schema)
+            .unwrap();
+    let pages = [(1, Some(end)), (5, None)].map(|(scanned_count, last_evaluated_key)| ScanResp {
+        items: vec![],
+        scanned_count,
+        last_evaluated_key,
+    });
+    *backend.multi_part.lock() = Some(MultiPartStub {
+        dir: Some(two_part_dir.clone()),
+        scan_resps: [pages.clone(), pages].concat(),
+        ..Default::default()
+    });
+    let query = "DynamoDB_20120810.Query";
+    let index = json!({"IndexName":"by_sk","KeyConditionExpression":"sk = :s",
+        "ExpressionAttributeValues":{":s":{"S":"s1"},":p":{"S":"p_mid"}}});
+    let branch = json!({"BranchName":BRANCH,"Select":"ALL_PROJECTED_ATTRIBUTES"});
+    for (target, extra) in [
+        (query, index.clone()),
+        (query, with_fields(index, branch)),
+        ("DynamoDB_20120810.Scan", json!({})),
+    ] {
+        let mut body = with_fields(
+            json!({"TableName":TABLE,"Limit":6,"FilterExpression":"body = :p","ExpressionAttributeValues":{":p":{"S":"p_mid"}}}),
+            extra,
+        );
+        for (matches, scanned) in [(0, 6), (1, 4)] {
+            let mut page = client.call_ok(DDB, target, body.clone(), target).await;
+            assert_eq!(page.get("LastEvaluatedKey").is_some(), matches == 0);
+            let items = vec![item_json("p_mid", "p_mid"); matches];
+            assert_eq!(page["Items"], json!(items));
+            let count = with_fields(body.clone(), json!({"Select":"COUNT"}));
+            let count = client.call_ok(DDB, target, count, target).await;
+            page.as_object_mut().unwrap().remove("Items");
+            assert_eq!(count, page);
+            assert_eq!(count["Count"], matches);
+            assert_eq!(count["ScannedCount"], scanned);
+            if matches == 0 {
+                body["ExclusiveStartKey"] = count["LastEvaluatedKey"].clone();
+            }
+        }
+        if target == query {
+            assert!(body["ExclusiveStartKey"]["GamjaGsiPosition"]["B"].is_string());
+            body["Select"] = json!("ALL_ATTRIBUTES");
+            client
+                .assert_validation_err(&backend, DDB, target, body, "partial GSI")
+                .await;
+        }
+    }
 
     let hitem = |pk: &str, score: f32, dr: Option<u32>, sr: Option<u32>| HybridScoredItem {
         key: TableKey {
