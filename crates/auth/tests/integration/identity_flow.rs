@@ -412,7 +412,7 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
                 )]),
             },
             filter: None,
-            projection_expr: None,
+            selection: Default::default(),
             expr_attr_names: Default::default(),
             consistent_read: true,
             scan_index_forward: true,

@@ -72,7 +72,7 @@ fn index_eq_query(
             expr_attr_values: BTreeMap::from([(":v".into(), AttributeValue::S(key_val.into()))]),
         },
         filter: None,
-        projection_expr: None,
+        selection: Default::default(),
         expr_attr_names: BTreeMap::new(),
         consistent_read: false,
         scan_index_forward,

@@ -303,7 +303,7 @@ pub fn list_upload_keys(t: &PlatformTableClient, prefix: &str) -> Vec<String> {
                 expr_attr_values: vals,
             },
             filter: None,
-            projection_expr: None,
+            selection: Default::default(),
             expr_attr_names: BTreeMap::new(),
             consistent_read: true,
             scan_index_forward: true,

@@ -247,7 +247,7 @@ impl PlatformFunctionMetadataStore {
                 expr_attr_values: [(":pk".into(), AttributeValue::S(pk.to_owned()))].into(),
             },
             filter: None,
-            projection_expr: None,
+            selection: Default::default(),
             expr_attr_names: Default::default(),
             scan_index_forward: true,
             limit: max_items.saturating_add(1).clamp(1, MAX_QUERY_LIMIT),

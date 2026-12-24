@@ -224,7 +224,7 @@ fn count_repo_rows(
                 )]),
             },
             filter: None,
-            projection_expr: None,
+            selection: Default::default(),
             expr_attr_names: BTreeMap::new(),
             consistent_read: true,
             scan_index_forward: true,

@@ -227,7 +227,7 @@ impl contracts_test_support::TestTablePort for ShardedEsmTables {
     }
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
         if req.index_name.as_deref() == Some(ESM_BY_POLL_STATE_INDEX)
-            && req.projection_expr.is_none()
+            && req.selection.expression().is_none()
         {
             self.unprojected_discovery_queries
                 .fetch_add(1, Ordering::SeqCst);

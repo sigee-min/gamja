@@ -438,7 +438,7 @@ impl PlatformFunctionMetadataStore {
             key_condition,
             index_name: Some(ESM_BY_POLL_STATE_INDEX.into()),
             filter: None,
-            projection_expr: Some(format!(
+            selection: contracts::table::QuerySelection::Specific(format!(
                 "namespace, uuid, {POLL_STATE_ATTR}, {FUNCTION_ROW_PAYLOAD_ATTR}, row_etag, {LEASE_OWNER_ATTR}, {LEASE_EXPIRES_ATTR}"
             )),
             expr_attr_names: Default::default(),
@@ -807,7 +807,7 @@ impl PlatformFunctionMetadataStore {
                         },
                         index_name: None,
                         filter: None,
-                        projection_expr: None,
+                        selection: Default::default(),
                         expr_attr_names: Default::default(),
                         consistent_read: true,
                         scan_index_forward: true,

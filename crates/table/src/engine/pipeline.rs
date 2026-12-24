@@ -617,7 +617,7 @@ mod w22_table_tests {
                         expr_attr_names: BTreeMap::new(),
                         expr_attr_values: BTreeMap::from([(":x".into(), s(v))]),
                     }),
-                    projection_expr: Some("sk".into()),
+                    selection: contracts::table::QuerySelection::Specific("sk".into()),
                     expr_attr_names: BTreeMap::new(),
                     scan_index_forward: true,
                     consistent_read: false,

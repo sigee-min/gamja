@@ -315,7 +315,7 @@ async fn recover_dispatches(mappings: usize) {
             },
             index_name: Some(ESM_BY_POLL_STATE_INDEX.into()),
             filter: None,
-            projection_expr: None,
+            selection: Default::default(),
             expr_attr_names: Default::default(),
             consistent_read: false,
             scan_index_forward: true,

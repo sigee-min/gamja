@@ -725,3 +725,35 @@ pub const fn frame_cap_for_item_limit(max_item_bytes: usize) -> usize {
         MAX_PLATFORM_WIRE_FRAME_BYTES
     }
 }
+
+#[test]
+fn query_selection_wire() -> Result<()> {
+    use super::QuerySelection::{All, Declared, Specific};
+    use crate::binary_serde::{WireInput, decode_prefix, encode_into};
+    use std::collections::BTreeMap;
+    let config = frame::table_wire_config(MAX_ITEM_BYTES);
+    for selection in [Declared, Specific("#n".into()), All] {
+        let mut bytes = Vec::new();
+        let names = BTreeMap::from([("#n".to_owned(), "note".to_owned())]);
+        let tail = (names, true, false, 7u32, None::<super::TableKey>);
+        encode_into(&mut bytes, &(&selection, &tail), config)?;
+        let binary = decode_prefix::<Option<String>>(&mut WireInput::from_slice(&bytes), config);
+        let json = serde_json::to_value(&selection).unwrap();
+        let old = serde_json::from_value::<Option<String>>(json.clone());
+        assert_eq!(
+            serde_json::from_value::<super::QuerySelection>(json).unwrap(),
+            selection
+        );
+        if selection == All {
+            assert!(binary.is_err() && old.is_err());
+        } else {
+            let expr = old.unwrap();
+            assert_eq!(expr.as_deref(), selection.expression());
+            let mut expected = Vec::new();
+            encode_into(&mut expected, &(expr, tail), config)?;
+            assert_eq!(bytes, expected);
+            assert_eq!(binary?.as_deref(), selection.expression());
+        }
+    }
+    Ok(())
+}

@@ -136,7 +136,7 @@ fn query_req(
             expr_attr_values: BTreeMap::from([(kc.1.into(), AttributeValue::S(kc.2.into()))]),
         },
         filter,
-        projection_expr: None,
+        selection: Default::default(),
         expr_attr_names: BTreeMap::new(),
         consistent_read: cr,
         scan_index_forward: true,
@@ -322,7 +322,7 @@ impl contracts_test_support::TestTablePort for TableRpcBoundary {
             r.limit,
             r.scan_index_forward,
             r.filter.as_ref(),
-            r.projection_expr.as_deref(),
+            r.selection.expression(),
         )?;
         Ok(QueryResp {
             items,
@@ -1062,7 +1062,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     }
     (qreq.table_id, qreq.limit, qreq.filter) = (ms.id, 1, keep);
     qreq.index_name = Some("by_lsi".into());
-    qreq.projection_expr = sreq.projection_expr.clone();
+    qreq.selection = QuerySelection::Specific(sreq.projection_expr.clone().unwrap());
     qreq.key_condition
         .expr_attr_values
         .insert(":pk".into(), AttributeValue::S("p1".into()));
@@ -1091,7 +1091,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         }
     }
     (qreq.index_name, qreq.consistent_read) = (None, false);
-    qreq.projection_expr = Some("#k, #f, #o".into());
+    qreq.selection = QuerySelection::Specific("#k, #f, #o".into());
     qreq.key_condition.expr_attr_names =
         BTreeMap::from([("#k".into(), "pk".into()), ("#o".into(), "pk".into())]);
     for w in [["lsi", "pk", "val"], ["pk", "sk", "val"]] {
@@ -1611,7 +1611,8 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
         });
         let p = proj.then(|| "val".into());
         (sr.limit, sr.filter, sr.projection_expr) = (lim, f.clone(), p.clone());
-        (qr.limit, qr.filter, qr.projection_expr) = (lim, f, p);
+        (qr.limit, qr.filter, qr.selection) =
+            (lim, f, p.map(QuerySelection::Specific).unwrap_or_default());
         for b in [&b1, &b2] {
             *b.ctl.lock().unwrap() = Default::default();
         }

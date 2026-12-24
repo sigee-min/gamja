@@ -440,7 +440,9 @@ pub(super) fn handle_query(
         index_name,
         key_condition,
         filter,
-        projection_expr,
+        selection: projection_expr
+            .map(contracts::table::QuerySelection::Specific)
+            .unwrap_or_default(),
         expr_attr_names: names,
         consistent_read,
         scan_index_forward,

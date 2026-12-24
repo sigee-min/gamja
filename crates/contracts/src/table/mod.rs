@@ -148,8 +148,8 @@ pub use dto_hybrid::{
 pub use expr::{
     ConditionExpr, DeleteItemReq, DeleteItemResp, FilterExpr, GetItemReq, GetItemResp,
     KeyCondition, MAX_EXPR_ATTR_NAMES, MAX_EXPR_ATTR_VALUES, MAX_EXPR_BYTES, MAX_EXPR_DEPTH,
-    MAX_QUERY_LIMIT, MAX_SCAN_SEGMENTS, PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues,
-    ScanReq, ScanResp, UpdateExpr, UpdateItemReq, UpdateItemResp,
+    MAX_QUERY_LIMIT, MAX_SCAN_SEGMENTS, PutItemReq, PutItemResp, QueryReq, QueryResp,
+    QuerySelection, ReturnValues, ScanReq, ScanResp, UpdateExpr, UpdateItemReq, UpdateItemResp,
 };
 pub use id_authority::{
     EmbeddedTableIdCatalog, LocalTableIds, TableIdAuthorityPort, UnreachableTableIdAuthority,
