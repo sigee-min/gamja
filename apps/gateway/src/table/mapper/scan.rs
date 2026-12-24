@@ -1,6 +1,6 @@
 //! `Scan` mapper (single- and multi-partition) for DynamoDB JSON 1.0.
 
-use super::{as_obj, item::encode_item_page, opt_bool, opt_str, opt_uint, require_table_name};
+use super::{as_obj, item::Selection, opt_bool, opt_str, opt_uint, require_table_name};
 use crate::table::{
     admission::{TableAdmissionController, read_cost_rcu},
     coordinator_2pc::PartitionExecutor,
@@ -24,7 +24,7 @@ pub(super) fn handle_scan(
     };
     let consistent_read = opt_bool(obj, &["ConsistentRead"])?.unwrap_or(false);
     let limit = opt_uint(obj, &["Limit"])?.unwrap_or(100);
-    let names = decode_attr_names(obj.get("ExpressionAttributeNames"))?;
+    let mut names = decode_attr_names(obj.get("ExpressionAttributeNames"))?;
     let values = decode_attr_values(obj.get("ExpressionAttributeValues"))?;
     let filter = opt_str(obj, &["FilterExpression"])?.map(|expression| FilterExpr {
         expression,
@@ -35,11 +35,14 @@ pub(super) fn handle_scan(
         .get("ExclusiveStartKey")
         .map(|v| decode_key(v, &schema.key_schema))
         .transpose()?;
+    let index_name = opt_str(obj, &["IndexName"])?;
+    let (selection, projection_expr) =
+        Selection::decode(obj, &schema, index_name.as_deref(), &mut names)?;
     let mut req = ScanReq {
         table_id: schema.id,
-        index_name: opt_str(obj, &["IndexName"])?,
+        index_name,
         filter,
-        projection_expr: opt_str(obj, &["ProjectionExpression"])?,
+        projection_expr,
         expr_attr_names: names,
         consistent_read,
         segment: opt_uint(obj, &["Segment"])?.unwrap_or(0),
@@ -115,5 +118,5 @@ pub(super) fn handle_scan(
         .last_evaluated_key
         .as_ref()
         .map(|k| Value::Object(encode_key(k, &schema.key_schema)));
-    encode_item_page(&resp.items, resp.scanned_count, lek)
+    selection.encode_page(&resp.items, resp.scanned_count, lek)
 }

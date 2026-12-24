@@ -20,7 +20,7 @@ use contracts::table::{
     json_codec::QueryCursor,
 };
 use serde_json::{Map, Value};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Execute `run` against `initial_schema`, retrying once against a refreshed schema when the
 /// retired `TableId` fails with a definitive `ResourceNotFoundException` (e.g. table recreated
@@ -136,24 +136,99 @@ fn exec_keyed_op<R: KeyedReq, T>(
     Ok(resp)
 }
 
-pub(super) fn encode_item_page(
-    items: &[Item],
-    scanned_count: usize,
-    last_evaluated_key: Option<Value>,
-) -> Result<Value, DynamoError> {
-    let encoded: Vec<Value> = items
-        .iter()
-        .map(|it| encode_item(it).map(Value::Object))
-        .collect::<Result<_, _>>()?;
-    let mut out = serde_json::json!({
-        "Items": encoded,
-        "Count": items.len(),
-        "ScannedCount": scanned_count,
-    });
-    if let Some(lek) = last_evaluated_key {
-        out["LastEvaluatedKey"] = lek;
+pub(super) enum Selection {
+    Items,
+    Count,
+}
+
+impl Selection {
+    pub(super) fn decode(
+        obj: &Map<String, Value>,
+        schema: &TableSchema,
+        index: Option<&str>,
+        names: &mut BTreeMap<String, String>,
+    ) -> Result<(Self, Option<String>), DynamoError> {
+        let projection = opt_str(obj, &["ProjectionExpression"])?;
+        let attrs = obj.get("AttributesToGet");
+        let projected = projection.is_some() || attrs.is_some();
+        match opt_str(obj, &["Select"])?.as_deref() {
+            Some("COUNT") if !projected => return Ok((Self::Count, None)),
+            Some("ALL_ATTRIBUTES") if !projected => {
+                if schema.gsis.iter().any(|gsi| {
+                    Some(gsi.name.as_str()) == index
+                        && gsi.projection != contracts::table::Projection::All
+                }) {
+                    return Err(DynamoError::validation(
+                        "ALL_ATTRIBUTES requires a global index that projects all attributes",
+                    ));
+                }
+            }
+            Some("ALL_PROJECTED_ATTRIBUTES") if !projected && index.is_some() => {}
+            Some("SPECIFIC_ATTRIBUTES") if projected => {}
+            None => {}
+            _ => {
+                return Err(DynamoError::validation(
+                    "Invalid Select for index or projection",
+                ));
+            }
+        }
+        let Some(attrs) = attrs else {
+            return Ok((Self::Items, projection));
+        };
+        if projection.is_some() {
+            return Err(DynamoError::validation(
+                "Cannot combine AttributesToGet and ProjectionExpression",
+            ));
+        }
+        let invalid = || {
+            DynamoError::validation("AttributesToGet requires a nonempty list of attribute names")
+        };
+        let attrs = attrs
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or_else(invalid)?;
+        // Attribute names are literal, including dots and commas.
+        let mut aliases = Vec::with_capacity(attrs.len());
+        let mut next = 0;
+        for attr in attrs {
+            let name = attr
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)?;
+            while names.contains_key(&format!("#attr{next}")) {
+                next += 1;
+            }
+            let alias = format!("#attr{next}");
+            names.insert(alias.clone(), name.to_owned());
+            aliases.push(alias);
+            next += 1;
+        }
+        Ok((Self::Items, Some(aliases.join(","))))
     }
-    Ok(out)
+
+    pub(super) fn encode_page(
+        self,
+        items: &[Item],
+        scanned_count: usize,
+        last_evaluated_key: Option<Value>,
+    ) -> Result<Value, DynamoError> {
+        let mut out = serde_json::json!({
+            "Count": items.len(),
+            "ScannedCount": scanned_count,
+        });
+        if let Self::Items = self {
+            out["Items"] = Value::Array(
+                items
+                    .iter()
+                    .map(|it| encode_item(it).map(Value::Object))
+                    .collect::<Result<_, _>>()?,
+            );
+        }
+        if let Some(lek) = last_evaluated_key {
+            out["LastEvaluatedKey"] = lek;
+        }
+        Ok(out)
+    }
 }
 
 pub(super) fn handle_put_item(
@@ -340,7 +415,7 @@ pub(super) fn handle_query(
     let limit = opt_uint(obj, &["Limit"])?.unwrap_or(100);
     let rcu = read_cost_rcu(consistent_read, 4096);
 
-    let names = decode_attr_names(obj.get("ExpressionAttributeNames"))?;
+    let mut names = decode_attr_names(obj.get("ExpressionAttributeNames"))?;
     let values = decode_attr_values(obj.get("ExpressionAttributeValues"))?;
     let key_cond_expr = obj
         .get("KeyConditionExpression")
@@ -356,7 +431,8 @@ pub(super) fn handle_query(
         expr_attr_names: names.clone(),
         expr_attr_values: values,
     };
-    let projection_expr = opt_str(obj, &["ProjectionExpression"])?;
+    let (selection, projection_expr) =
+        Selection::decode(obj, &schema, index_name.as_deref(), &mut names)?;
     let scan_index_forward = opt_bool(obj, &["ScanIndexForward"])?.unwrap_or(true);
 
     let mut req = QueryReq {
@@ -417,7 +493,7 @@ pub(super) fn handle_query(
         .last_evaluated_key
         .as_ref()
         .map(|k| last_key_schema.encode(k));
-    encode_item_page(&resp.items, resp.scanned_count, lek)
+    selection.encode_page(&resp.items, resp.scanned_count, lek)
 }
 
 fn query_cursor_schema<'a>(
