@@ -388,6 +388,12 @@ impl VectorSearchPort for TableEngine {
 
     fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
         req.validate()?;
+        if req
+            .partition_id
+            .is_some_and(|id| id != self.default_partition_id)
+        {
+            return Err(model::Error::NotFound);
+        }
         SpfreshMaintainer::new(self).maintain_once(req.table_id, &req.index_name)
     }
 

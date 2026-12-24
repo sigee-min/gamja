@@ -90,6 +90,42 @@ fn deterministic_index_and_retrieval() {
         })
         .unwrap();
     assert_eq!(out.indexed_chunks, exp.len() as u64);
+    let compact = |engine: &table::engine::TableEngine, valid, absent| {
+        let table_id = TableId(7);
+        let id = table::keys::deterministic_index_id("vec");
+        let prefix = table::keys::vec_delta_index_prefix(table_id, id).unwrap();
+        let key = table::engine::codec::VecIndexManifest::meta_key(table_id, id).unwrap();
+        let store = engine.store();
+        let pending = || {
+            store
+                .scan_prefix(&prefix, None, volume::tree::MAX_SCAN)
+                .unwrap()
+                .into_entries()
+                .collect::<Vec<_>>()
+        };
+        let manifest = || store.get(&key).unwrap().map(|v| v.to_vec());
+        let run = |partition_id| {
+            engine.compact_vectors(&CompactVectorsReq {
+                table_id,
+                index_name: "vec".into(),
+                partition_id,
+            })
+        };
+        let writes = || (store.generation().unwrap(), store.overlay_pending_ops());
+        let before = (writes(), manifest(), pending());
+        assert!(!before.2.is_empty());
+        let rejected = run(Some(PartitionId(absent)));
+        assert!(
+            matches!(rejected, Err(model::Error::NotFound)),
+            "{rejected:?}"
+        );
+        assert_eq!((writes(), manifest(), pending()), before);
+        let count = run(Some(PartitionId(valid))).unwrap().compacted_vectors;
+        assert!(count > 0 && pending().is_empty() && manifest().is_some());
+        assert_ne!(writes(), before.0);
+        assert_eq!(run(None).unwrap().compacted_vectors, count);
+    };
+    compact(&eng, 1, 2);
     let get_t = |t, k: &str, i| {
         let j = format!(
             r#"{{"table_id":{t},"key":{{"pk":{{"String":"{k}"}},"sk":{{"String":"{}"}}}},"consistent_read":true,"projection_expr":null,"expr_attr_names":{{}}}}"#,
@@ -175,6 +211,13 @@ fn deterministic_index_and_retrieval() {
     for (k, ex) in [("e.txt", true), ("f.txt", false)] {
         let pk = object_partition_key("docs", k);
         let mut pr = run(&ix, &pol, k, ex, &vc(seq[0]), None).unwrap().record;
+        if ex {
+            compact(
+                &eng.clone().with_partition_id(PartitionId(7)).unwrap(),
+                7,
+                1,
+            );
+        }
         for (i, ids) in seq.iter().enumerate() {
             ce.1.store(0, Ordering::SeqCst);
             let o = run(&ix, &pol, k, ex, &vc(ids), Some(&pr)).unwrap();
