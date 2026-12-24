@@ -249,11 +249,6 @@ impl Store {
             }
         } else {
             let mut state = self.inner.delta_overlay.lock_state(&self.inner)?;
-            if state.flushing.is_some() {
-                return Err(Error::Conflict(
-                    "background overlay flush active while paused".into(),
-                ));
-            }
             if !state.is_empty() {
                 self.flush_overlay_state_inner(&mut state, false)?;
             }
@@ -293,6 +288,13 @@ impl Store {
         state: &mut DeltaOverlayState,
         acquire_flush_permit: bool,
     ) -> Result<OverlayFlushStats> {
+        // The background flush owns a frozen epoch; a synchronous flush does not run
+        // beside it.
+        if state.flushing.is_some() {
+            return Err(Error::Conflict(
+                "background overlay flush holds an epoch".into(),
+            ));
+        }
         if state.is_empty() {
             return Ok(OverlayFlushStats {
                 flushed_ops: 0,
@@ -303,11 +305,7 @@ impl Store {
         let flushed_ops = state.pending_ops();
         let flushed_bytes = state.charged();
         let generation = match self.commit_overlay_iter(
-            OverlayRawIter::from_state(
-                &state.runs,
-                state.hot.as_deref(),
-                state.flushing.as_deref(),
-            ),
+            OverlayRawIter::from_state(&state.runs, state.hot.as_deref(), None),
             flushed_ops,
             acquire_flush_permit,
             // Writers wait for this flush; the emptied overlay releases the claims.

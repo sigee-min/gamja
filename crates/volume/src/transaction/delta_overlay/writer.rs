@@ -67,6 +67,23 @@ pub(super) enum EpochBatch<'a> {
 }
 
 impl EpochBatch<'_> {
+    fn op_count(&self) -> usize {
+        match self {
+            Self::Borrowed(ops) => ops.len(),
+            Self::Arena { batch, .. } => batch.op_count(),
+        }
+    }
+
+    fn wal_bytes(&self) -> usize {
+        match self {
+            Self::Borrowed(ops) => ops
+                .iter()
+                .filter_map(|&op| overlay_wal::wal_op_bytes(op))
+                .sum(),
+            Self::Arena { wal_bytes, .. } => *wal_bytes,
+        }
+    }
+
     /// Tree pages the puts can need; removals write only copies.
     fn claimed_pages(&self) -> u64 {
         fn cost(op: KvOp<'_>) -> u64 {
@@ -327,19 +344,36 @@ impl Store {
         self.commit_overlay_epoch_inner(EpochBatch::Arena { batch, wal_bytes }, added_bytes)
     }
 
+    /// Make room for `batch`, or for any part of it appended instead: staging, ring
+    /// space and page claims. The lock can be dropped to wait for the background flush,
+    /// so callers decide their guards after this returns and keep the lock until the
+    /// append.
     pub(super) fn ensure_epoch_lease<'a>(
         &'a self,
         mut state: OrderedMutexGuard<'a, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
-        op_count: usize,
+        batch: &EpochBatch<'_>,
         added_bytes: usize,
     ) -> Result<OrderedMutexGuard<'a, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>> {
-        let staging_needed = state.staging_bytes_for_batch(op_count, added_bytes)?;
-        if state.resize_staging_lease(staging_needed).is_ok() {
+        let (op_count, wal_bytes, pages) =
+            (batch.op_count(), batch.wal_bytes(), batch.claimed_pages());
+        let ready = |state: &mut DeltaOverlayState| -> Result<bool> {
+            let needed = state.staging_bytes_for_batch(op_count, added_bytes)?;
+            // Flushing writes shared leaves once, so it returns most of what is claimed.
+            let full = !state.is_empty()
+                && (state.wal.needs_ring_flush(wal_bytes)
+                    || !self.inner.delta_overlay.claims.fits(pages));
+            Ok(!full && state.resize_staging_lease(needed).is_ok())
+        };
+        if ready(&mut state)? {
             return Ok(state);
         }
+        // Release incoming staging so it neither competes with the flush's workspace
+        // nor leaks if the flush fails.
+        state.resize_staging_lease(0)?;
+        let _pause;
         if state.flushing.is_some() {
             drop(state);
-            let _pause = self
+            _pause = self
                 .inner
                 .delta_overlay
                 .bg_flush
@@ -348,10 +382,10 @@ impl Store {
             if self.is_fenced() {
                 return Err(fenced());
             }
-            let refreshed = state.staging_bytes_for_batch(op_count, added_bytes)?;
-            if state.resize_staging_lease(refreshed).is_ok() {
+            if ready(&mut state)? {
                 return Ok(state);
             }
+            state.resize_staging_lease(0)?;
         }
         if !state.is_empty() {
             self.flush_overlay_state(&mut state)?;
@@ -369,68 +403,23 @@ impl Store {
         if self.is_fenced() {
             return Err(KvCommitFailure::RejectedBeforeDurability(fenced()));
         }
-        let op_count = match &batch {
-            EpochBatch::Borrowed(ops) => ops.len(),
-            EpochBatch::Arena { batch, .. } => batch.op_count(),
-        };
         let state = self
             .inner
             .delta_overlay
             .lock_state(&self.inner)
             .map_err(KvCommitFailure::RejectedBeforeDurability)?;
         let state = self
-            .ensure_epoch_lease(state, op_count, added_bytes)
+            .ensure_epoch_lease(state, &batch, added_bytes)
             .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-        self.commit_locked_overlay_epoch(state, batch, op_count, added_bytes)
-    }
-
-    pub(super) fn prepare_wal_space(
-        &self,
-        state: &mut DeltaOverlayState,
-        op_count: usize,
-        added_bytes: usize,
-        batch_wal_bytes: usize,
-        pages: u64,
-    ) -> std::result::Result<(), KvCommitFailure> {
-        // Flushing writes shared leaves once, so it returns most of what is claimed.
-        if !state.is_empty()
-            && (state.wal.needs_ring_flush(batch_wal_bytes)
-                || !self.inner.delta_overlay.claims.fits(pages))
-        {
-            // Release incoming staging before preflush so it neither competes
-            // with B+Tree workspace budget nor leaks if the preflush fails.
-            state
-                .resize_staging_lease(0)
-                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-            self.flush_overlay_state(state)
-                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-            let needed = state
-                .staging_bytes_for_batch(op_count, added_bytes)
-                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-            state
-                .resize_staging_lease(needed)
-                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-        }
-
-        Ok(())
+        self.commit_locked_overlay_epoch(state, batch)
     }
 
     pub(super) fn commit_locked_overlay_epoch(
         &self,
         mut state: OrderedMutexGuard<'_, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
         batch: EpochBatch<'_>,
-        op_count: usize,
-        added_bytes: usize,
     ) -> std::result::Result<u64, KvCommitFailure> {
-        let batch_wal_bytes = match &batch {
-            EpochBatch::Borrowed(ops) => ops
-                .iter()
-                .filter_map(|&op| overlay_wal::wal_op_bytes(op))
-                .sum(),
-            EpochBatch::Arena { wal_bytes, .. } => *wal_bytes,
-        };
         let pages = batch.claimed_pages();
-        self.prepare_wal_space(&mut state, op_count, added_bytes, batch_wal_bytes, pages)?;
         self.inner
             .delta_overlay
             .claims

@@ -169,8 +169,8 @@ impl Store {
         // encoded length is independent of its outcome.
         let key = receipt.key;
         edits.push(KvOp::Put(&key, &[0; VALUE]));
-        let (bytes, wal) = validate_and_measure_ops(&edits, self.overlay_wal_body_limit())?;
-        let Some(wal) = wal else {
+        let (bytes, Some(_)) = validate_and_measure_ops(&edits, self.overlay_wal_body_limit())?
+        else {
             return self.transaction_wait(timeout, |tx| {
                 if let Some(old) = tx.get(&receipt.key)? {
                     return receipt
@@ -187,9 +187,7 @@ impl Store {
         };
         let _writer = self.begin_overlay_write_wait(timeout)?;
         let state = self.inner.delta_overlay.lock_state(&self.inner)?;
-        let mut state = self.ensure_epoch_lease(state, edits.len(), bytes)?;
-        self.prepare_wal_space(&mut state, edits.len(), bytes, wal, 0)
-            .map_err(KvCommitFailure::into_error)?;
+        let mut state = self.ensure_epoch_lease(state, &EpochBatch::Borrowed(&edits), bytes)?;
         enum Checked {
             Retained(bool),
             Fresh(bool),
@@ -221,7 +219,7 @@ impl Store {
             edits.clear();
         }
         edits.push(KvOp::Put(&receipt.key, &receipt.value));
-        self.commit_locked_overlay_epoch(state, EpochBatch::Borrowed(&edits), edits.len(), bytes)
+        self.commit_locked_overlay_epoch(state, EpochBatch::Borrowed(&edits))
             .map_err(|failure| match failure {
                 KvCommitFailure::MayBeDurable(err) => {
                     Error::outcome_unknown(format!("deadline commit: {err}"))
