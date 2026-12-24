@@ -133,7 +133,7 @@ impl<'a> OverlayWriteGuard<'a> {
             .map_err(KvCommitFailure::RejectedBeforeDurability)?;
         let mut state = self
             .store
-            .ensure_epoch_lease(state, ops.len(), added_bytes)
+            .ensure_epoch_lease(state, &EpochBatch::Borrowed(ops), added_bytes)
             .map_err(KvCommitFailure::RejectedBeforeDurability)?;
         let allowed = match self.store.snapshot() {
             Ok(snap) => evaluate_guards_snapshot(&snap, guards),
@@ -142,12 +142,7 @@ impl<'a> OverlayWriteGuard<'a> {
         match allowed {
             Ok(true) => self
                 .store
-                .commit_locked_overlay_epoch(
-                    state,
-                    EpochBatch::Borrowed(ops),
-                    ops.len(),
-                    added_bytes,
-                )
+                .commit_locked_overlay_epoch(state, EpochBatch::Borrowed(ops))
                 .map(Some),
             Ok(false) => {
                 let _ = state.resize_staging_lease(0);

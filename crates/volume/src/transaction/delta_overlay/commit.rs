@@ -174,7 +174,7 @@ impl Store {
         };
         let _guard = self.begin_overlay_write_wait(timeout)?;
         let state = self.inner.delta_overlay.lock_state(&self.inner)?;
-        let mut state = self.ensure_epoch_lease(state, ops.len(), added_bytes)?;
+        let mut state = self.ensure_epoch_lease(state, &EpochBatch::Borrowed(ops), added_bytes)?;
         let allowed = match self.snapshot() {
             Ok(snap) => evaluate_guards_snapshot(&snap, guards),
             Err(err) => Err(err),
@@ -182,25 +182,13 @@ impl Store {
         match allowed {
             Ok(true) => {
                 let generation = self
-                    .commit_locked_overlay_epoch(
-                        state,
-                        EpochBatch::Borrowed(ops),
-                        ops.len(),
-                        added_bytes,
-                    )
+                    .commit_locked_overlay_epoch(state, EpochBatch::Borrowed(ops))
                     .map_err(KvCommitFailure::into_error)?;
                 Ok(Some(generation))
             }
             Ok(false) if !on_mismatch.is_empty() => {
-                let (bytes, _) =
-                    validate_and_measure_ops(on_mismatch, self.overlay_wal_body_limit())?;
-                self.commit_locked_overlay_epoch(
-                    state,
-                    EpochBatch::Borrowed(on_mismatch),
-                    on_mismatch.len(),
-                    bytes,
-                )
-                .map_err(KvCommitFailure::into_error)?;
+                self.commit_locked_overlay_epoch(state, EpochBatch::Borrowed(on_mismatch))
+                    .map_err(KvCommitFailure::into_error)?;
                 Ok(None)
             }
             Ok(false) => {

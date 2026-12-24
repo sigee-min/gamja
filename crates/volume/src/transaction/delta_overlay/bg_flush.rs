@@ -165,6 +165,8 @@ impl BgFlusher {
         let pause_guard = BgFlushPauseGuard { flusher: self };
         while guard.flushing_active {
             if inner.fenced.load(Ordering::Acquire) {
+                // The pause guard's drop takes this lock.
+                drop(guard);
                 return Err(fenced());
             }
             self.done_cv.wait(&mut guard);
@@ -328,5 +330,35 @@ mod tests {
         let epoch = epoch.unwrap();
         assert!(store.commit_frozen_epoch(&epoch).is_ok());
         assert!(overlay.claims.claimed() <= second + 1);
+    }
+
+    #[test]
+    fn a_frozen_epoch_is_flushed_by_its_owner_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let group = Group::create_image(dir.path().join("owner.img"), 32 << 20).unwrap();
+        let store = Store::new(group, Limits::default()).unwrap();
+        store.put_kv(b"k", b"first").unwrap();
+        let epoch = {
+            let mut state = store.inner.delta_overlay.lock_state(&store.inner).unwrap();
+            let epoch = state.begin_bg_flush().unwrap();
+            store.publish_overlay_state(&state);
+            epoch
+        };
+        store.put_kv(b"k", b"second").unwrap();
+        // Every put takes a page of the ring.
+        let root = store.generation().unwrap();
+        let no_room = (0..4096).any(|_| match store.put_kv(b"f", b"f") {
+            Ok(()) => store.generation().unwrap() != root,
+            Err(crate::Error::Conflict(reason))
+                if reason.as_ref() == "background overlay flush holds an epoch" =>
+            {
+                true
+            }
+            Err(error) => panic!("unexpected: {error}"),
+        });
+        assert!(no_room, "no put found the ring full");
+        assert!(store.commit_frozen_epoch(&epoch).is_ok());
+        let value = store.snapshot().unwrap().get(b"k").unwrap().unwrap();
+        assert_eq!(value.as_slice(), b"second");
     }
 }
