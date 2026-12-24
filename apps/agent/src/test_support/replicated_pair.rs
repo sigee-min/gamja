@@ -393,6 +393,7 @@ impl K4ReplicatedAgentPair {
     /// Boot an empty replacement and let normal startup catch-up hydrate its lanes.
     pub fn replace_follower(&mut self, id: u8, root: &Path) -> Result<()> {
         self.follower_cfg.datasets.devices = vec![root.join("data")];
+        super::create_storage_images(&self.follower_cfg, 64 << 20)?;
         self.follower_cfg.identity.replica_id = Some(rid(id));
         let follower = self.follower_cfg.replication.as_mut().unwrap();
         follower.replica_id = rid(id);
