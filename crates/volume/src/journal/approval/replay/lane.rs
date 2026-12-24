@@ -139,7 +139,6 @@ impl ApprovalJournal {
 
     fn claim_lane_zero(&self) -> Result<(Lane<'_>, usize)> {
         self.healthy()?;
-        self.require_reference_free()?;
         self.active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current & 1 == 0).then_some(current | 1)
@@ -156,7 +155,6 @@ impl ApprovalJournal {
 
     pub(in crate::journal::approval) fn claim_lane(&self) -> Result<(Lane<'_>, usize)> {
         self.healthy()?;
-        self.require_reference_free()?;
         let mut candidates = (1 << self.lanes.len()) - 1;
         while candidates != 0 {
             let previous = self
@@ -184,11 +182,14 @@ impl ApprovalJournal {
 }
 
 impl Lane<'_> {
-    pub(in crate::journal::approval) fn has_payload_room(
+    /// Ring bytes and tree pages for records given as their mutation and payload length.
+    pub(in crate::journal::approval) fn has_room<'r>(
         &self,
-        sizes: impl Iterator<Item = usize>,
+        records: impl Iterator<Item = (&'r [u8], u64)> + Clone,
     ) -> Result<bool> {
-        self.journal.lanes[self.index].has_payload_room(sizes)
+        let sizes = records.clone().map(|(_, bytes)| bytes as usize);
+        Ok(self.journal.lanes[self.index].has_payload_room(sizes)?
+            && self.journal.has_page_room(records)?)
     }
 
     pub(in crate::journal::approval) fn operation_id_at(
@@ -244,8 +245,13 @@ impl Lane<'_> {
                 payload: r.payload,
             };
         }
+        let claim = self.journal.claim_pages(staged[..count].iter().map(|r| {
+            let bytes = (r.descriptor.len() + r.payload.len()) as u64;
+            (&r.encoded[REPLICATED_HEADER..], bytes)
+        }))?;
         let published =
             self.publish_and_fence(&mut staged[..count], phase, |_| self.journal.healthy())?;
+        claim.keep(self.index, &published);
         self.journal.term.store(final_term, Ordering::Release);
         self.journal.order.store(final_order, Ordering::Release);
         Ok(published)
@@ -263,6 +269,10 @@ impl Lane<'_> {
                 ));
             }
         }
+        let claim = self.journal.claim_pages(records.iter().map(|r| {
+            let bytes = (r.descriptor.len() + r.payload.len()) as u64;
+            (&r.encoded[HEADER..], bytes)
+        }))?;
         let published = self.publish_and_fence(records, "publish", |staged| {
             let count_u64 = staged.len() as u64;
             let base_order = self
@@ -279,6 +289,7 @@ impl Lane<'_> {
             }
             self.journal.healthy()
         })?;
+        claim.keep(self.index, &published);
         let last_order = published
             .last()
             .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))
@@ -311,6 +322,12 @@ impl Lane<'_> {
     ) -> Result<()> {
         let shard = &self.journal.lanes[self.index];
         for (idx, record) in published.iter().enumerate() {
+            self.journal.release_projected(
+                self.index,
+                record.sequence(),
+                &Decision::decode(record)?,
+                record.payload_bytes(),
+            );
             project(
                 idx,
                 Payload {

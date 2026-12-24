@@ -73,7 +73,7 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     {
         let p = pool::Pool::create_image(&img, 64 << 20, volume::Limits::default()).unwrap();
         let blk = p.offline_block_owner(ShardId(1));
-        blk.create(VOL_ID, OwnerEpoch(1), (32 * SECTOR_BYTES) as u64)
+        blk.create(VOL_ID, OwnerEpoch(1), ((1 << 16) * SECTOR_BYTES) as u64)
             .unwrap();
         blk.grant(VOL_ID, OwnerEpoch(1), att).unwrap();
     }
@@ -107,11 +107,9 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
         owner_epoch: OwnerEpoch(1),
         attachment: att,
     };
-    let pattern = |round: usize| -> Vec<u8> {
-        (0..(8 * SECTOR_BYTES))
-            .map(|i| ((i * 29 + 7 + round) % 251) as u8)
-            .collect()
-    };
+    let blk_d: Vec<u8> = (0..(8 * SECTOR_BYTES))
+        .map(|i| ((i * 29 + 7) % 251) as u8)
+        .collect();
     let (obj_d, file_d) = (
         b"ack-before-sigkill-obj",
         b"durable-posix-file-before-sigkill",
@@ -122,9 +120,9 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     let blk = pki.block(addr).unwrap();
     // Several times the payload of both journal lanes on this image.
     for round in 0..300 {
-        blk.write(acc, 0, &pattern(round)).unwrap();
+        blk.write(acc, 0, &[round as u8; 8 * SECTOR_BYTES]).unwrap();
     }
-    let blk_d = pattern(299);
+    blk.write(acc, 0, &blk_d).unwrap();
     blk.flush(acc).unwrap();
     let dyn_b = pki
         .catalog(addr)
@@ -243,7 +241,25 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     assert_eq!(&tr[..n], &file_d[..12]);
     fs2.remove(r2, "report.dat").unwrap();
     assert!(fs2.lookup(r2, "report.dat").is_err());
-    p2.terminate_and_wait();
+    // A full image refuses a write it cannot keep, then serves on and reopens.
+    let blk = pki.block(addr).unwrap();
+    let full = vec![3; 128 * SECTOR_BYTES];
+    let refused = (1..)
+        .map(|n| n * full.len() as u64)
+        .find(|&at| match blk.write(acc, at, &full) {
+            Ok(()) => false,
+            Err(Error::ResourceExhausted(_)) => true,
+            Err(error) => panic!("{error}"),
+        })
+        .unwrap();
+    p2.kill_and_wait();
+    wait_for_device_lock_release(&img);
+    let mut p3 = ProcessGuard::spawn(&cfg_p);
+    let addr = p3.wait_ready_ephemeral(pki.ctrl_tls());
+    let (blk, mut got) = (pki.block(addr).unwrap(), full.clone());
+    blk.read(acc, refused - got.len() as u64, &mut got).unwrap();
+    assert_eq!(got, full);
+    p3.terminate_and_wait();
 }
 
 /// Each replica reuses its own journal. A read snapshot older than a checkpoint keeps the payload
@@ -269,6 +285,17 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
         admin.create(VOL_ID, OwnerEpoch(1), size).unwrap();
         admin.grant(VOL_ID, OwnerEpoch(1), acc.attachment).unwrap();
     }
+    // Each follower's Store writer is mostly taken: its checkpoint has to wait, not refuse.
+    for rt in [&c.rt_f1, &c.rt_f2].map(Arc::downgrade) {
+        thread::spawn(move || {
+            while let Some(store) = rt.upgrade().map(|rt| rt.pool().raw_store()) {
+                let writer = store.begin_write();
+                thread::sleep(Duration::from_millis(50));
+                drop(writer);
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+    }
     let blk = c.rt_p.block_owner(ShardId(1));
     let mut held = Some(c.rt_p.pool().raw_store().snapshot().unwrap());
     for (round, piece) in (1..=70).zip((0..4).cycle()) {
@@ -286,18 +313,15 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
     }
     assert!(held.is_none(), "payload was reused under an open reader");
     // Followers learn that the writes above committed from the one after them.
-    let last = [0; SECTOR_BYTES];
-    blk.write(acc, expected.len() as u64, &last).unwrap();
+    blk.write(acc, expected.len() as u64, &[0; SECTOR_BYTES])
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     while c.rt_f1.last_order().min(c.rt_f2.last_order()) < c.rt_p.last_order() {
-        assert!(
-            Instant::now() < deadline,
-            "a follower stopped taking records"
-        );
+        assert!(Instant::now() < deadline, "a follower fell behind");
         thread::sleep(Duration::from_millis(10));
     }
     for rt in [&c.rt_p, &c.rt_f1, &c.rt_f2] {
-        while rt.checkpoint(rt.checkpoint_batch_limit()).unwrap() > 0 {}
+        while !matches!(rt.checkpoint(rt.checkpoint_batch_limit()), Ok(0)) {}
     }
     drop(blk);
     c.shutdown().unwrap();

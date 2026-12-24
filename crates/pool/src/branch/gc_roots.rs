@@ -6,7 +6,7 @@ use crate::{
     roots::{PinBounds, RootReason, RootReference, visit_pinned_stage_receipts},
     scan_prefix_paged,
 };
-use branch::keys::{self, OverlayEntry, OverlayHistoryEntry};
+use branch::keys::{self, OverlayHistoryEntry};
 use contracts::branch_cow::pins::{self, HistoryPinKind};
 use model::{Error, Result};
 use std::collections::HashSet;
@@ -78,22 +78,6 @@ pub(crate) fn visit_branch_owned_receipts(
         visit_overlay_receipts(source, keys::OHIST, None, emit)?;
     }
     Ok(())
-}
-
-/// Emit any checkpointed block journal segment addresses inside `\x82br/` overlays.
-pub fn visit_branch_block_references(
-    source: &Snapshot,
-    emit: &mut dyn FnMut(volume::Address) -> Result<()>,
-) -> Result<()> {
-    scan_prefix_paged(source, keys::OVERLAY).visit(|key, value| {
-        let (_, user_key) = keys::decode_branch_overlay_key(key)?;
-        if let OverlayEntry::Live(bytes) = keys::decode_overlay_value(value)?
-            && let Some(addr) = crate::block::approval::checkpointed_reference(user_key, bytes)?
-        {
-            emit(addr)?;
-        }
-        Ok(())
-    })
 }
 
 fn visit_overlay_receipts(

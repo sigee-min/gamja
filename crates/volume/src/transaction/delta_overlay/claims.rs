@@ -183,6 +183,25 @@ impl PageReserve {
         Ok(())
     }
 
+    /// Release part of the claim, for data a commit has written or nothing will write.
+    pub(crate) fn release(&mut self, pages: u64) {
+        let pages = pages.min(self.pages);
+        self.pages -= pages;
+        self.claims.release(pages);
+    }
+
+    /// Hold exactly `pages` for data accepted earlier, whatever the limit is now.
+    pub(crate) fn set_accepted(&mut self, pages: u64) {
+        self.claims
+            .claim_recovered(pages.saturating_sub(self.pages));
+        self.claims.release(self.pages.saturating_sub(pages));
+        self.pages = pages;
+    }
+
+    pub(crate) fn fits(&self, pages: u64) -> bool {
+        self.claims.fits(pages)
+    }
+
     pub(crate) fn spend(&mut self) {
         self.claims.release(std::mem::take(&mut self.pages));
     }

@@ -8,10 +8,12 @@ use super::SECTOR_BYTES;
 use super::approval::{ApprovedSector, ROOT_PREFIX, checkpointed_reference};
 use branch::keys::{self, OverlayHistoryEntry};
 use model::{Error, Result};
+use std::time::Duration;
 use volume::{Snapshot, Store};
 
 /// Rows examined per page, which bounds both one transaction and the memory it holds.
 const PAGE: usize = 64;
+const WAIT: Duration = Duration::from_secs(10);
 /// Every keyspace that can hold a Block sector value: main, its preimages, branch overlays and
 /// their history.
 const KEYSPACES: [&[u8]; 4] = [ROOT_PREFIX, keys::HIST, keys::OVERLAY, keys::OHIST];
@@ -93,12 +95,13 @@ pub(crate) fn materialize_journal_references(store: &Store) -> Result<u64> {
             reference.read(view, &mut sector)?;
             values.push((key, stored_value(keyspace, &sector)?));
         }
-        store.transaction(|tx| {
-            for (key, value) in &values {
-                tx.put(key, value)?;
-            }
-            Ok(())
-        })?;
+        // Data already accepted: the floors are its to use.
+        let mut none = store.reserve_pages(0)?;
+        let mut tx = store.begin_write_reserved(&mut none, WAIT)?;
+        for (key, value) in &values {
+            tx.put(key, value)?;
+        }
+        tx.commit()?;
         let committed = store.snapshot()?;
         for (key, value) in &values {
             if committed.get(key)?.as_deref() != Some(value.as_slice()) {

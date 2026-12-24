@@ -6,7 +6,7 @@
 //! retired projection entry has closed. Nothing here waits for either.
 
 use super::ApprovalJournal;
-use crate::{Error, Result};
+use crate::{Error, Result, Store};
 use std::sync::atomic::Ordering;
 
 /// Lane floors waiting for a later durable root and for readers older than `after`.
@@ -60,6 +60,7 @@ impl ApprovalJournal {
     pub fn publish_reference_free(&self) -> Result<()> {
         self.healthy()?;
         self.store().transaction(|tx| {
+            tx.mandatory();
             for lane in &self.lanes {
                 let cut = lane.state()?.checkpointed;
                 lane.identity.put_cursor(tx, cut)?;
@@ -128,9 +129,15 @@ impl ApprovalJournal {
             if !idle && !self.lane_payload().iter().any(|lane| lane.is_half_full()) {
                 return Ok(());
             }
-            let committed =
-                store.transaction(|tx| tx.put(&release_key(&self.lanes), &after.to_be_bytes()));
+            let committed = store.transaction(|tx| {
+                tx.mandatory();
+                tx.put(&release_key(&self.lanes), &after.to_be_bytes())
+            });
             if let Err(error) = committed {
+                if Store::is_raw_writer_contention(&error) {
+                    // Another writer's turn; its commit or the next round serves.
+                    return Ok(());
+                }
                 self.hold.store(1, Ordering::Release);
                 return Err(error);
             }

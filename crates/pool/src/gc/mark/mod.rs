@@ -146,12 +146,6 @@ pub(crate) fn segment(address: volume::Address) -> Key {
     key
 }
 
-pub(crate) fn pinned_block_segment(address: volume::Address) -> Key {
-    let mut key = segment(address);
-    key[0] = 6;
-    key
-}
-
 pub(crate) fn tree_segment(address: volume::Address) -> Key {
     let mut key = segment(address);
     key[0] = 7;

@@ -225,7 +225,10 @@ impl Runtime {
     /// A full payload ring empties through a checkpoint, so the dispatcher makes room
     /// instead of refusing the writes. Checkpoint and capacity errors are returned at once.
     /// The wait is bounded; when it ends without room (a reader stays), publication refuses.
-    pub(super) fn wait_payload_room(&self, has_room: impl Fn() -> Result<bool>) -> Result<()> {
+    pub(super) fn wait_payload_room(
+        &self,
+        mut has_room: impl FnMut() -> Result<bool>,
+    ) -> Result<()> {
         const STALL: Duration = Duration::from_secs(2);
         const LIMIT: Duration = Duration::from_secs(30);
         let started = Instant::now();

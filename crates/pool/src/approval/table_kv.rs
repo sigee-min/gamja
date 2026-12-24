@@ -29,7 +29,11 @@ use volume::{
         Record,
         approval::{Decision, Payload, ProjectionOrigin},
     },
-    tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES, max_appended_pages},
+    row_pages,
+    tree::{
+        MAX_KEY_BYTES, MAX_VALUE_BYTES, WISK_KEY_INLINE_MAX_BYTES as MAX_INLINE_BYTES,
+        max_appended_pages,
+    },
 };
 
 pub(super) type ProjectObserverSlot = parking_lot::RwLock<Option<TableKvProjectObserver>>;
@@ -79,6 +83,15 @@ pub(crate) fn is_allowed_tkv1_kv_key(key: &[u8]) -> bool {
 
 pub(crate) fn matches(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(TKV1_MAGIC)
+}
+
+/// Pages the projection of this batch claims at most, from its header: the entries, their
+/// bytes twice over, and a page for each value too long for its leaf.
+pub(super) fn projection_pages(decision: &Decision<'_>) -> u64 {
+    decode_mutation_header(decision.mutation).map_or(0, |(_, bytes, ops)| {
+        let long = ops.min(bytes / MAX_INLINE_BYTES);
+        row_pages(0, 0, ops) + 3 * bytes.div_ceil(PAGE_BYTES) as u64 + long as u64 + 8
+    })
 }
 
 pub(super) fn tkv1_limits_for_store(store: &Store) -> Tkv1Limits {

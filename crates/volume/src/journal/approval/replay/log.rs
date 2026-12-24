@@ -186,6 +186,8 @@ impl ApprovalJournal {
                 let order = decision.order;
                 if !decision.is_barrier() {
                     let origin = super::ProjectionOrigin::from_decision(&decision)?;
+                    let bytes = record.payload_bytes();
+                    self.release_projected(lane, record.sequence(), &decision, bytes);
                     project(payload, record, decision)?;
                     self.index_origin(lane, record.sequence(), origin);
                 }
@@ -396,6 +398,7 @@ impl ApprovalJournal {
                     )
                 })?;
         }
+        self.recount_pages()?;
         let (last_order, last_term) = log_end(&self.lanes, self.checkpoint_cursor()?)?;
         self.term.store(last_term, Ordering::Release);
         self.order.store(last_order, Ordering::Release);

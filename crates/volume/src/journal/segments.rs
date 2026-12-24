@@ -245,29 +245,6 @@ impl Segments {
         }
         self.read(absolute, output)
     }
-
-    fn segment_bytes(&self, address: Address) -> Result<u64> {
-        if self.address(address.segment, address.offset) != address {
-            return Err(Error::corruption(
-                "journal locator belongs to another segment",
-            ));
-        }
-        if u64::from(address.offset) < HEADER || u64::from(address.offset) >= HEADER + self.capacity
-        {
-            return Err(Error::corruption("journal segment bounds differ"));
-        }
-        let ring_off = u64::from(address.offset) - HEADER;
-        let abs = address
-            .segment
-            .checked_mul(self.capacity)
-            .and_then(|start| start.checked_add(u64::from(address.offset)))
-            .ok_or_else(|| Error::corruption("journal locator address overflow"))?;
-        let tail = self.tail.load(Ordering::Acquire);
-        if abs >= tail {
-            return Err(Error::corruption("journal segment bounds differ"));
-        }
-        Ok((tail - abs).min(self.capacity - ring_off))
-    }
 }
 
 impl Store {
@@ -280,15 +257,6 @@ impl Store {
 }
 
 impl crate::transaction::Inner {
-    pub(crate) fn journal_segment_bytes(&self, address: Address) -> Result<u64> {
-        self.journal
-            .segments
-            .get(index(address.device))
-            .and_then(|slot| slot.get())
-            .ok_or_else(|| Error::corruption("journal segment address space is unbound"))?
-            .segment_bytes(address)
-    }
-
     pub(crate) fn read_journal_segment(&self, address: Address, output: &mut [u8]) -> Result<()> {
         self.journal.segments[index(address.device)]
             .get()

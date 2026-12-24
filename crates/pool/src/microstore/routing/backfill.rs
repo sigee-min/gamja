@@ -140,7 +140,8 @@ pub(crate) fn discover_unpinned_routes(current: &RouterTopology) -> Result<Disco
     let budget = MAX_PINNED_ROUTES.saturating_sub(current.total_pins());
     for shard in &current.shards {
         let rt = shard.owner.runtime();
-        if !shard.is_fenced() && !rt.is_follower() {
+        // Records a read-only journal holds stay projected: reads are served until it recovers.
+        if !shard.is_fenced() && !rt.is_follower() && rt.journal_writable() {
             rt.settle_pending(|| Ok(!rt.pending_status()?.is_empty()))?;
         }
         let snap = shard.snapshot()?;

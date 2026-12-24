@@ -55,10 +55,14 @@ impl ApprovalJournal {
     /// No lane has a free slot until a checkpoint runs (capacity).
     pub const LANES_NEED_CHECKPOINT_SPACE: &'static str =
         "Store approval lanes need checkpoint space";
+    /// The records need more tree pages than are free of claims until a checkpoint runs.
+    pub const PAGES_NEED_CHECKPOINT_SPACE: &'static str =
+        "Store approval needs metadata pages; delete data or grow if a checkpoint frees none";
     /// Not even the oldest pending approval fits one checkpoint transaction (permanent:
     /// retrying the same checkpoint cannot make progress).
     pub const CHECKPOINT_UNFIT: &'static str = "first approval does not fit a checkpoint";
-    const NEEDS_CHECKPOINT: [&'static str; 3] = [
+    const NEEDS_CHECKPOINT: [&'static str; 4] = [
+        Self::PAGES_NEED_CHECKPOINT_SPACE,
         Self::LANE_NEEDS_CHECKPOINT_SPACE,
         Self::LANES_NEED_CHECKPOINT_SPACE,
         Shard::NEEDS_CHECKPOINT,
@@ -151,6 +155,7 @@ impl ApprovalJournal {
             unmarked: unmarked.into(),
             release: Default::default(),
             hold: Default::default(),
+            pages: Default::default(),
             lanes,
             origins: parking_lot::Mutex::new([[None; SLOTS as usize]; 2]),
             active: AtomicU8::new(0),
@@ -349,6 +354,9 @@ impl ApprovalJournal {
                 self.fence_with("checkpoint_commit", &error);
             }
             return Err(error);
+        }
+        for (lane, (start, end)) in starts.iter().zip(ends).enumerate() {
+            self.release_pages(lane, start.sequence + 1, end.sequence);
         }
         let cut = self.checkpoint_result(ends, count);
         // The root is durable, but neither proof ring may reuse the committed

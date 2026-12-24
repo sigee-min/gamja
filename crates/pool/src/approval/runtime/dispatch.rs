@@ -436,7 +436,10 @@ impl Runtime {
         let room = self.wait_payload_room(|| {
             publication.has_room(survivors.iter().map(|(_, write)| {
                 let (descriptor, body) = write.payload.record_parts();
-                descriptor.len() + body.len()
+                (
+                    &write.encoded.as_slice()[Decision::HEADER_BYTES..],
+                    (descriptor.len() + body.len()) as u64,
+                )
             }))
         });
         if let Err(error) = room {

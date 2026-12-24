@@ -3,31 +3,6 @@ use super::super::*;
 use crate::roots::RootReference;
 use model::{DatasetId, OperationId};
 
-pub(super) fn mark_block_pin(
-    source: &Snapshot,
-    marks: &mut OnlineMarks,
-    address: volume::Address,
-) -> Result<()> {
-    let key = gc_mark::pinned_block_segment(address);
-    let bytes = match marks.get(&key)? {
-        Some(bytes) => bytes,
-        None => {
-            let bytes = source.journal_segment_bytes(address)?;
-            marks.insert(&key, bytes)?;
-            bytes
-        }
-    };
-    let offset = u64::from(address.offset);
-    if offset < PAGE_BYTES as u64
-        || offset + contracts::block::SECTOR_BYTES as u64 > bytes + PAGE_BYTES as u64
-    {
-        return Err(Error::corruption(
-            "Block reference exceeds its journal segment",
-        ));
-    }
-    Ok(())
-}
-
 pub(super) fn mark_root_receipt(
     source: &Snapshot,
     marks: &mut OnlineMarks,

@@ -5,8 +5,10 @@ mod lane;
 mod log;
 mod merge;
 mod origin;
+mod pages;
 mod release;
 pub use origin::ProjectionOrigin;
+pub use pages::{PageCost, RecordPages};
 pub use release::{LanePayload, ReuseHold};
 
 pub use log::{LogEntry, LogRead, LogReadCursor, LogReadLimit};
@@ -74,6 +76,7 @@ pub struct ApprovalJournal {
     unmarked: AtomicBool,
     release: parking_lot::Mutex<release::Armed>,
     hold: AtomicU8,
+    pages: pages::Ledger,
     /// Process-unique identity of this live journal instance, binding read cursors to the
     /// in-memory lifecycle so cursors from before a reopen cannot pass generation checks.
     instance: u64,

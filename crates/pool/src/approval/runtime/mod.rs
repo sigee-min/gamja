@@ -228,10 +228,15 @@ impl Runtime {
         });
         super::files::install_files_approval(&runtime)?;
         // A read-only journal cannot checkpoint; its pending merges wait for recovery.
-        if runtime.bound.shared.executor.reference_free() {
+        if runtime.journal_writable() {
             runtime.settle_merges()?;
         }
         Ok(runtime)
+    }
+
+    /// False while the recovery of rows that refer into the journal has not finished.
+    pub(crate) fn journal_writable(&self) -> bool {
+        self.bound.shared.executor.reference_free()
     }
 
     pub fn set_shard_id(&self, shard_id: u32) {
@@ -281,19 +286,7 @@ impl Runtime {
             mutation: entry.mutation,
             payload: entry.payload,
         };
-        let mut attempts = 0usize;
-        loop {
-            match self.append_replicated_batch(std::slice::from_ref(&record)) {
-                Ok(_) => break,
-                Err(error) if ApprovalJournal::needs_checkpoint(&error) && attempts < 8 => {
-                    attempts += 1;
-                    let limit = self.checkpoint_batch_limit();
-                    // With nothing left to apply, a checkpoint still releases payload.
-                    self.checkpoint(limit)?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        self.append_replicated_batch(std::slice::from_ref(&record))?;
         self.project_through(next_order)?;
         Ok(())
     }
@@ -330,7 +323,16 @@ impl Runtime {
     /// Durably append a pre-ordered Tier 1 replicated batch onto lane 0 as uncommitted log
     /// entries. Nothing becomes visible until [`Self::project_through`] learns the commit.
     pub fn append_replicated_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
-        self.bound.shared.executor.append_replicated(records)
+        let mut appended = Ok(0);
+        // Room returns only through this node's checkpoint, which may already be running: an
+        // answer of "busy" from two followers would cost the leader its quorum.
+        self.wait_payload_room(|| {
+            appended = self.bound.shared.executor.append_replicated(records);
+            Ok(!appended
+                .as_ref()
+                .is_err_and(ApprovalJournal::needs_checkpoint))
+        })?;
+        appended
     }
 
     /// Durably append an uncommitted leadership barrier created in `term`, returning its order.

@@ -174,7 +174,7 @@ impl PendingFreeQueue {
 impl Store {
     /// The writer's step while pages are short: release what may be released and
     /// leave the search for more to its own thread. Call it holding no Store lock.
-    pub(in crate::transaction) fn reclaim_pages_if_short(&self) -> Result<()> {
+    pub(crate) fn reclaim_pages_if_short(&self) -> Result<()> {
         if !self.inner.delta_overlay.claims.marked_short() {
             return Ok(());
         }

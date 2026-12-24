@@ -4,8 +4,8 @@ mod replay;
 pub use executor::{BarrierGuard, BatchOutcomes, BatchPublication, Executor, Work};
 pub use replay::{
     ApprovalJournal, BatchRecord, Checkpoint, Decision, LaneCheckpoint, LanePayload, LogEntry,
-    LogRead, LogReadCursor, LogReadLimit, Payload, PendingStatus, ProjectionOrigin,
-    ReplicatedRecord, ReuseHold,
+    LogRead, LogReadCursor, LogReadLimit, PageCost, Payload, PendingStatus, ProjectionOrigin,
+    RecordPages, ReplicatedRecord, ReuseHold,
 };
 
 use crate::{Error, Result};
@@ -58,7 +58,7 @@ impl<T> BatchItems<T> {
         self.len == 0
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &T> {
+    pub fn iter(&self) -> impl Iterator<Item = &T> + Clone {
         self.items[..self.len].iter().flatten()
     }
 

@@ -20,6 +20,7 @@ use volume::{
         Record,
         approval::{Access as RangeAccess, BatchPublication, Decision, Payload},
     },
+    row_pages,
 };
 
 const MAX_SECTORS: usize = MAX_BLOCK_IO_BYTES / SECTOR_BYTES;
@@ -34,6 +35,15 @@ pub(super) use SectorReference as ApprovedSector;
 /// Route a durable Store decision to the Block projection and checkpoint codec.
 pub fn matches(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(KIND)
+}
+
+/// A page for each written sector, and two more for the preimage a pinned branch keeps.
+pub(crate) fn checkpoint_pages(decision: &Decision<'_>, written: bool, pinned: bool) -> u64 {
+    let sectors = model::binary::read_u32_be(decision.mutation.get(32..36).unwrap_or_default())
+        .map_or(MAX_SECTORS, |count| (count as usize).min(MAX_SECTORS));
+    let value = written.then(|| row_pages(SECTOR_KEY_BYTES, SECTOR_BYTES, sectors));
+    let preimage = pinned.then(|| row_pages(2 * SECTOR_KEY_BYTES, SECTOR_BYTES + 1, sectors));
+    value.unwrap_or(0) + preimage.unwrap_or(0)
 }
 
 pub(crate) const ROOT_PREFIX: &[u8] = super::format::PREFIX;

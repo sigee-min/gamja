@@ -22,12 +22,13 @@ use crate::{Files, Pool, block, files_approval, object_approval};
 use model::{DatasetId, Error, Result};
 use std::{cmp::Ordering, sync::Arc};
 use volume::{
-    Store,
+    PAGE_BYTES, Store,
     budget::MemoryLease,
     journal::{
         Record, Shard,
-        approval::{Access, ApprovalJournal, Checkpoint, Decision, Executor, Payload},
+        approval::{Access, ApprovalJournal, Checkpoint, Decision, Executor, Payload, RecordPages},
     },
+    row_pages,
 };
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -140,6 +141,32 @@ fn recover_reuse(store: &Store, journal: &ApprovalJournal) {
     }
 }
 
+/// Tree pages each kind of decision adds. Block and metadata rows are written by the
+/// checkpoint, table KV rows by the projection; a routed entry belongs to its shard's Store.
+fn record_pages(decision: &Decision<'_>, payload_bytes: u64, pinned: bool) -> RecordPages {
+    let pages = if block::approval::matches(decision) {
+        block::approval::checkpoint_pages(decision, payload_bytes != 0, pinned)
+    } else if table_kv::matches(decision) {
+        return RecordPages {
+            pages: table_kv::projection_pages(decision),
+            at_projection: true,
+        };
+    } else if files_approval::matches(decision) {
+        // Inode, extent and blob identity rows of each 4 KiB fragment; its data is not a row.
+        let fragments = payload_bytes.div_ceil(PAGE_BYTES as u64);
+        row_pages(64, 128, 16 + 8 * fragments as usize)
+    } else if object_approval::matches(decision) || object_merge::matches(decision) {
+        // At most one row for every pointer of the descriptor.
+        row_pages(64, 128, 16 + payload_bytes as usize / 32)
+    } else {
+        0
+    };
+    RecordPages {
+        pages,
+        at_projection: false,
+    }
+}
+
 /// One projection and checkpoint owner for the protocols sharing this Store.
 pub struct Shared<D, const SLOTS: usize> {
     pub(crate) projection: slot_window::ProjectionWindow,
@@ -171,6 +198,15 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 "approval lanes belong to another Pool".into(),
             ));
         }
+        let (store, pins) = (pool.store.clone(), pin_cache.clone());
+        journal.claim_pages_with(Box::new(move |decision, payload_bytes| {
+            // A branch pinned between this and the checkpoint draws on the floors.
+            let pinned = block::approval::matches(decision)
+                && pins
+                    .has_any_pins_with(|| branch::has_any_branch_pins_snap(&store.snapshot()?))
+                    .unwrap_or(true);
+            record_pages(decision, payload_bytes, pinned)
+        }))?;
         if !journal.reference_free() {
             recover_reuse(&pool.store, &journal);
         }

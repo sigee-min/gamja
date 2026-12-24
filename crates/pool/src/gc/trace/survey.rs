@@ -5,7 +5,6 @@ pub(crate) struct Survey {
     pub rows: u64,
     pub stages: u64,
     pub shared_manifests: u64,
-    pub block_references: u64,
     pub branch_pins: u64,
 }
 
@@ -13,7 +12,6 @@ impl Survey {
     pub(crate) fn mark_bound(&self, slack: u64) -> Result<u64> {
         self.stages
             .checked_add(self.shared_manifests)
-            .and_then(|c| c.checked_add(self.block_references))
             .and_then(|c| c.checked_add(self.branch_pins))
             .and_then(|c| c.checked_add(slack))
             .ok_or(Error::InvalidArgument("GC mark bound overflow".into()))
@@ -29,9 +27,6 @@ pub(crate) fn survey_snapshot(source: &Snapshot, check: &dyn Fn() -> Result<()>)
             check()?;
         }
         add(&mut survey.rows, 1)?;
-        if crate::block::approval::checkpointed_reference(row.key(), row.value())?.is_some() {
-            add(&mut survey.block_references, 1)?;
-        }
         if row.key().starts_with(contracts::branch_cow::pins::PREFIX)
             || row.key().starts_with(crate::backup::WORM_PIN_PREFIX)
         {

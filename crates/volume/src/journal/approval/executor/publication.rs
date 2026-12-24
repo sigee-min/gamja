@@ -34,9 +34,12 @@ impl<'a> BatchPublication<'a> {
         std::ptr::eq(self.journal.store(), store)
     }
 
-    /// Whether the lane can take records of these sizes now; a checkpoint makes room.
-    pub fn has_room(&self, sizes: impl Iterator<Item = usize>) -> Result<bool> {
-        self.lane.has_payload_room(sizes)
+    /// Whether records, given as mutation and payload length, fit now; a checkpoint makes room.
+    pub fn has_room<'r>(
+        &self,
+        records: impl Iterator<Item = (&'r [u8], u64)> + Clone,
+    ) -> Result<bool> {
+        self.lane.has_room(records)
     }
 
     pub fn healthy(&self) -> Result<()> {
