@@ -104,7 +104,7 @@ impl PageClaims {
             .map_err(|_| Error::segment_reserve_exhausted())
     }
 
-    /// Account for data that was accepted before this open.
+    /// Account for data already accepted, whatever the limit is.
     pub(super) fn claim_recovered(&self, pages: u64) {
         self.claimed.fetch_add(pages, Ordering::SeqCst);
     }
@@ -199,7 +199,7 @@ impl PageReserve {
     }
 
     pub(crate) fn fits(&self, pages: u64) -> bool {
-        self.claims.fits(pages)
+        self.claims.fits(pages, false)
     }
 
     pub(crate) fn spend(&mut self) {

@@ -435,6 +435,7 @@ impl Store {
     }
 
     /// Run a CoW transaction for an already approved replicated mutation.
+    /// The caller claimed its pages when it accepted it, so a shortage does not refuse.
     /// Its page budget is a replica-agreed constant. Return a typed budget
     /// error after rollback so the approval owner can report an invariant trip.
     pub fn approved_cow_transaction_wait<T>(
@@ -452,8 +453,10 @@ impl Store {
         timeout: Duration,
         operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
     ) -> Result<(T, u64)> {
+        let mut transaction = self.begin_write_wait(timeout)?;
+        transaction.mandatory();
         Self::finish_transaction_with_generation(
-            self.begin_write_wait(timeout)?,
+            transaction,
             operation,
             Transaction::commit_with_replicated_page_budget,
         )

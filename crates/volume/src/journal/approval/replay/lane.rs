@@ -322,12 +322,6 @@ impl Lane<'_> {
     ) -> Result<()> {
         let shard = &self.journal.lanes[self.index];
         for (idx, record) in published.iter().enumerate() {
-            self.journal.release_projected(
-                self.index,
-                record.sequence(),
-                &Decision::decode(record)?,
-                record.payload_bytes(),
-            );
             project(
                 idx,
                 Payload {
@@ -344,6 +338,12 @@ impl Lane<'_> {
                     format!("approval is durable but needs projection replay: {error}").into(),
                 )
             })?;
+            self.journal.release_projected(
+                self.index,
+                record.sequence(),
+                Decision::decode(record)?.mutation,
+                record.payload_bytes(),
+            );
         }
         if index_origins {
             for record in published {

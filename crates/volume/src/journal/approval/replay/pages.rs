@@ -163,16 +163,16 @@ impl ApprovalJournal {
         Ok(true)
     }
 
-    /// Called right before a projection, which claims for its own write.
+    /// Called after a projection: until then the record's claim covers what it writes.
     pub(super) fn release_projected(
         &self,
         lane: usize,
         sequence: u64,
-        decision: &Decision<'_>,
+        mutation: &[u8],
         bytes: u64,
     ) {
         if let Some((cost, _)) = self.pages.0.get()
-            && cost(decision, bytes).at_projection
+            && cost(&decision(mutation), bytes).at_projection
         {
             self.release_pages(lane, sequence, sequence);
         }

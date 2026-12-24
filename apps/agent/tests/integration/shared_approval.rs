@@ -118,7 +118,6 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     let mut p1 = ProcessGuard::spawn(&cfg_p);
     let addr = p1.wait_ready_ephemeral(pki.ctrl_tls());
     let blk = pki.block(addr).unwrap();
-    // Several times the payload of both journal lanes on this image.
     for round in 0..300 {
         blk.write(acc, 0, &[round as u8; 8 * SECTOR_BYTES]).unwrap();
     }
@@ -244,26 +243,22 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     // A full image refuses a write it cannot keep, then serves on and reopens.
     let blk = pki.block(addr).unwrap();
     let full = vec![3; 128 * SECTOR_BYTES];
-    let refused = (1..)
+    let (end, error) = (1..)
         .map(|n| n * full.len() as u64)
-        .find(|&at| match blk.write(acc, at, &full) {
-            Ok(()) => false,
-            Err(Error::ResourceExhausted(_)) => true,
-            Err(error) => panic!("{error}"),
-        })
+        .find_map(|at| blk.write(acc, at, &full).err().map(|e| (at, e)))
         .unwrap();
+    assert!(matches!(error, Error::ResourceExhausted(_)));
     p2.kill_and_wait();
     wait_for_device_lock_release(&img);
     let mut p3 = ProcessGuard::spawn(&cfg_p);
     let addr = p3.wait_ready_ephemeral(pki.ctrl_tls());
     let (blk, mut got) = (pki.block(addr).unwrap(), full.clone());
-    blk.read(acc, refused - got.len() as u64, &mut got).unwrap();
+    blk.read(acc, end - got.len() as u64, &mut got).unwrap();
     assert_eq!(got, full);
     p3.terminate_and_wait();
 }
 
-/// Each replica reuses its own journal. A read snapshot older than a checkpoint keeps the payload
-/// it may still need, so the write is refused until the reader closes.
+/// Replicas reuse their own journals; an older read snapshot holds a payload until it closes.
 #[test]
 fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -289,10 +284,9 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
     for rt in [&c.rt_f1, &c.rt_f2].map(Arc::downgrade) {
         thread::spawn(move || {
             while let Some(store) = rt.upgrade().map(|rt| rt.pool().raw_store()) {
-                let writer = store.begin_write();
-                thread::sleep(Duration::from_millis(50));
-                drop(writer);
                 thread::sleep(Duration::from_millis(1));
+                let _writer = store.begin_write();
+                thread::sleep(Duration::from_millis(50));
             }
         });
     }
@@ -312,7 +306,6 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
         }
     }
     assert!(held.is_none(), "payload was reused under an open reader");
-    // Followers learn that the writes above committed from the one after them.
     blk.write(acc, expected.len() as u64, &[0; SECTOR_BYTES])
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
