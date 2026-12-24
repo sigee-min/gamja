@@ -53,13 +53,12 @@ impl Node {
                 media_class: Default::default(),
                 shards_override: Some(1),
             })
-            .collect();
-        let router = Arc::new(MicroStoreRouter::open_with_fabric(
-            MicroStoreConfig::default(),
-            disks,
-            32 << 20,
-            fabric,
-        )?);
+            .collect::<Vec<_>>();
+        let cfg = MicroStoreConfig::default();
+        if !disks.iter().any(|d| d.control_path.exists()) {
+            pool::microstore::create_missing_images(&cfg, &disks, 32 << 20)?;
+        }
+        let router = Arc::new(MicroStoreRouter::open_with_fabric(cfg, disks, fabric)?);
         assert_eq!(router.shards().len(), 4);
         router.project_secondary_tails()?;
         router.install_shard_replication_router();
