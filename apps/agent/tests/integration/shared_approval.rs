@@ -241,7 +241,6 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     assert_eq!(&tr[..n], &file_d[..12]);
     fs2.remove(r2, "report.dat").unwrap();
     assert!(fs2.lookup(r2, "report.dat").is_err());
-    // A full image refuses a write it cannot keep, then serves on and reopens.
     let blk = pki.block(addr).unwrap();
     let full = vec![3; 128 * SECTOR_BYTES];
     let (end, error) = (1..)
@@ -259,7 +258,6 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     p3.terminate_and_wait();
 }
 
-/// Replicas reuse their own journals; an older read snapshot holds a payload until it closes.
 #[test]
 fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -319,37 +317,39 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
     }
     drop(blk);
     c.shutdown().unwrap();
-    // With older cursors, one damaged referring row keeps that journal read-only and unled.
+    for node in ["p.img", "f1.img", "f2.img"] {
+        let rt = open_shared_rt(&dir.path().join(node)).unwrap();
+        let mut got = vec![0u8; expected.len()];
+        rt.block_owner(ShardId(1)).read(acc, 0, &mut got).unwrap();
+        assert_eq!(got, expected, "{node}");
+    }
     for (node, hold) in [("p.img", 4), ("f2.img", 0)] {
         unmark(&dir.path().join(node), hold != 0);
         let rt = open_shared_rt(&dir.path().join(node)).unwrap();
         assert_eq!(rt.pending_status().unwrap().hold as u8, hold, "{node}");
         assert_eq!(rt.require_leadable().is_ok(), hold == 0, "{node}");
-        let (blk, weak) = (rt.clone().block_owner(ShardId(1)), Arc::downgrade(&rt));
-        thread::spawn(move || {
-            while let Some(rt) = weak.upgrade() {
-                let _ = rt.dispatch_batch(Duration::from_millis(10));
-            }
-        });
-        assert!(hold == 0 || blk.write(acc, 0, &[0; SECTOR_BYTES]).is_err());
+        assert_eq!(rt.append_leadership_barrier(2).is_err(), hold != 0);
     }
 }
 
-/// Cut an image's cursors to their old length and, if asked, damage the sector of 255s.
 fn unmark(image: &Path, damage: bool) {
     wait_for_device_lock_release(image);
     let group = volume::device::Group::open(&[image.to_path_buf()]).unwrap();
     let store = pool::Pool::open_store(group, volume::Limits::default()).unwrap();
     let snap = store.snapshot().unwrap();
+    let mut touched = [0, 0];
     let cut = |tx: &mut volume::Transaction<'_>| {
         for (key, value) in snap.scan_prefix_iter(b"", 128).map(Result::unwrap) {
             if value.len() == 40 && value[32..] == 1u64.to_be_bytes() {
                 tx.put(&key, &value[..32])?;
+                touched[0] += 1;
             } else if damage && value == [255; SECTOR_BYTES] {
                 tx.put(&key, &Magic::PoolBlockApprovalRef.as_4())?;
+                touched[1] += 1;
             }
         }
         Ok(())
     };
     store.transaction(cut).unwrap();
+    assert_eq!(touched, [2, usize::from(damage)], "cursors, sectors");
 }
