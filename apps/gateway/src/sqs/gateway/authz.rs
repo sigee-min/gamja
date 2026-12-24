@@ -3,12 +3,9 @@
 //! request, so the authorized resource is exactly the one backend execution operates on.
 
 use crate::sqs::auth_sigv4::SqsAuthContext;
-use contracts::{
-    authz::arn::normalize_account_to_namespace,
-    sqs::{
-        SqsError, SqsErrorCode, SqsPort, SqsResult, SqsRpcRequest, parse_queue_arn,
-        parse_queue_url_parts, queue_gamja_arn,
-    },
+use contracts::sqs::{
+    SqsError, SqsErrorCode, SqsPort, SqsResult, SqsRpcRequest, parse_queue_arn,
+    parse_queue_url_parts, queue_gamja_arn,
 };
 use gateway_kit::security::FrontDoorTransport;
 
@@ -52,10 +49,9 @@ pub(crate) async fn authz_context(
     };
     let target = match req {
         SqsRpcRequest::CreateQueue(r) => Some((r.namespace.clone(), r.queue_name.clone())),
-        SqsRpcRequest::GetQueueUrl(r) => Some((
-            get_queue_url_namespace(&r.namespace, r.queue_owner_aws_account_id.as_deref()),
-            r.queue_name.clone(),
-        )),
+        SqsRpcRequest::GetQueueUrl(r) => {
+            Some((r.effective_namespace()?.to_owned(), r.queue_name.clone()))
+        }
         SqsRpcRequest::StartMessageMoveTask(r) => {
             // The move writes into the destination queue: it must sit in the caller namespace too.
             if let Some(destination_arn) = r.destination_arn.as_deref() {
@@ -94,14 +90,6 @@ fn ensure_caller_namespace(caller_ns: Option<&str>, namespace: &str) -> SqsResul
             "cross-namespace SQS queue access is not allowed",
         )),
         _ => Ok(()),
-    }
-}
-
-/// Effective `GetQueueUrl` namespace, mirroring backend resolution: owner account, else caller.
-fn get_queue_url_namespace(namespace: &str, owner: Option<&str>) -> String {
-    match owner.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(owner) => normalize_account_to_namespace(owner).to_owned(),
-        None => namespace.to_owned(),
     }
 }
 

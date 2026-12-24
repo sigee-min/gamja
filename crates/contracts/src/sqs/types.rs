@@ -46,6 +46,27 @@ pub struct GetQueueUrlReq {
     pub queue_owner_aws_account_id: Option<String>,
 }
 
+impl GetQueueUrlReq {
+    /// The namespace used for authorization, shard placement and catalog lookup.
+    pub fn effective_namespace(&self) -> super::SqsResult<&str> {
+        let owner = self
+            .queue_owner_aws_account_id
+            .as_deref()
+            .unwrap_or_default();
+        for ns in [self.namespace.as_str(), owner] {
+            if !ns.is_empty() && ns != super::SYSTEM_QUEUE_NAMESPACE {
+                crate::authz::validate_namespace(ns)
+                    .map_err(|_| super::SqsError::invalid_param("Invalid queue namespace"))?;
+            }
+        }
+        Ok(match owner {
+            "" if self.namespace.is_empty() => "root",
+            "" => &self.namespace,
+            account => crate::authz::arn::normalize_account_to_namespace(account),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetQueueUrlResp {
     pub queue_url: String,

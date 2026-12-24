@@ -752,6 +752,20 @@ async fn sqs_namespace_sts_cross_namespace_and_queue_policy_authz() {
     );
 
     // 3. JSON & Query GetQueueUrl and SendMessage deny cross-namespace access.
+    let calls = || h.backend.get_queue_url_calls.load(Ordering::Relaxed);
+    for (key, owner, status, path) in [
+        (&h.root_scoped, "000000000000", 200, "000000000000/existing"),
+        (&h.tenant_scoped, "", 200, "tenant-a/existing"),
+        (&h.tenant_scoped, "tenant-a", 200, "tenant-a/existing"),
+        (&h.tenant_scoped, "000000000000", 403, "AccessDenied"),
+        (&h.root_scoped, " root ", 400, "InvalidParameterValue"),
+    ] {
+        let before = calls();
+        let payload = serde_json::json!({"QueueName":"existing","QueueOwnerAWSAccountId":owner});
+        let (st, body) = h.json(key, "GetQueueUrl", payload).await;
+        assert!(st == status && body.contains(path), "{owner}: {st} {body}");
+        assert_eq!(calls() - before, usize::from(status == 200));
+    }
     for (key, op, payload, expected) in [
         (&h.root_scoped, "GetQueueUrl", existing.clone(), 200),
         (
@@ -983,7 +997,6 @@ async fn sqs_namespace_sts_cross_namespace_and_queue_policy_authz() {
 
     // 6. Authz backend failure returns retryable 500 InternalError without leaking detail;
     //    explicit policy deny remains 403 AccessDeniedException; healthy allowed succeeds.
-    let calls = || h.backend.get_queue_url_calls.load(Ordering::Relaxed);
     let base_calls = calls();
     let secret = "injected-sqs-authz-rpc-saturation-detail";
     let capture = model::log::LogCapture::new(model::log::LogLevel::Error);

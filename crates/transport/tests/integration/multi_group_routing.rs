@@ -19,7 +19,7 @@ use contracts::{
     projection_rpc::{ProjectionRpcReq as PQ, ProjectionRpcResp as PR},
     rdb::RdbPort,
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
-    sqs::{ListQueuesReq, SqsErrorCode, SqsPort},
+    sqs::{GetQueueUrlReq, ListQueuesReq, SqsErrorCode, SqsPort},
     unified_view::{CreateProjectionReq, MountProjectionSpec, ProjectionId},
 };
 use dispatch::GroupMockExtension;
@@ -473,6 +473,12 @@ fn verify_sqs_list_coverage(
         let d = d.sqs_client(b.address, Duration::from_secs(5)).unwrap();
         for cli in [d, u.sqs_client().unwrap()] {
             assert_eq!(list(&cli, None, None).await.unwrap().queue_urls, want);
+            let req = GetQueueUrlReq {
+                namespace: "root".into(),
+                queue_name: "b-1".into(),
+                queue_owner_aws_account_id: Some("000000000000".into()),
+            };
+            assert_eq!(cli.get_queue_url(&req).await.unwrap().queue_url, want[0]);
         }
     });
     let (d, u) = direct(PeerRole::Console, "console-direct")?;

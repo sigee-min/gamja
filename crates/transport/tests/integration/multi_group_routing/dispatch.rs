@@ -105,7 +105,7 @@ fn register_sqs(
                 })
             }
             Q::GetQueueUrl(r) => {
-                let url = url_for(&r.namespace, &r.queue_name);
+                let url = url_for(r.effective_namespace().unwrap(), &r.queue_name);
                 if queues.contains_key(&url) {
                     R::GetQueueUrl(GetQueueUrlResp { queue_url: url })
                 } else {
