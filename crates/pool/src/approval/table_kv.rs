@@ -30,10 +30,7 @@ use volume::{
         approval::{Decision, Payload, ProjectionOrigin},
     },
     row_pages,
-    tree::{
-        MAX_KEY_BYTES, MAX_VALUE_BYTES, WISK_KEY_INLINE_MAX_BYTES as MAX_INLINE_BYTES,
-        max_appended_pages,
-    },
+    tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES, max_appended_pages},
 };
 
 pub(super) type ProjectObserverSlot = parking_lot::RwLock<Option<TableKvProjectObserver>>;
@@ -85,12 +82,12 @@ pub(crate) fn matches(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(TKV1_MAGIC)
 }
 
-/// Pages the projection of this batch claims at most, from its header: the entries, their
-/// bytes twice over, and a page for each value too long for its leaf.
+/// Pages to claim for this batch, from its header: its entries and its whole payload pages,
+/// no more than the commit counts. That commit is not refused for claims, so asking for more
+/// here would only refuse a batch sooner.
 pub(super) fn projection_pages(decision: &Decision<'_>) -> u64 {
     decode_mutation_header(decision.mutation).map_or(0, |(_, bytes, ops)| {
-        let long = ops.min(bytes / MAX_INLINE_BYTES);
-        row_pages(0, 0, ops) + 3 * bytes.div_ceil(PAGE_BYTES) as u64 + long as u64 + 8
+        row_pages(0, 0, ops) - 1 + (bytes / PAGE_BYTES) as u64
     })
 }
 

@@ -237,7 +237,7 @@ fn commits_isolation_aborts_payload_scans_and_prefix_delta() {
     }
     assert_eq!(count, 150);
     assert!(scan_store.scan(None, 0).is_err() && scan_store.scan(None, 129).is_err());
-    // An approved write already holds its pages: what others claimed must not refuse it.
+    // An approved write is not refused for claimed pages. Relies on this put claiming one.
     let full = create(&dir.path().join("claims"), Limits::default());
     let mut rest = full.reserve_pages(0).unwrap();
     while rest.grow(1).is_ok() {}
