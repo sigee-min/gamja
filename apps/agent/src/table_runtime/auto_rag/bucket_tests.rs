@@ -989,7 +989,7 @@ mod scale {
         }
         // C4h: independent lane rearm, bounded revisit, error/prune recovery, and restart.
         {
-            use super::super::reconcile::DEFAULT_DISCOVERY_BUDGET as B;
+            use super::super::reconcile::{DEFAULT_DISCOVERY_BUDGET as B, DiscoveryLaneKind};
             let bnd = 2 * (4usize.div_ceil((B - 1) / 4) + 1);
             let now = model::time::now_ms();
             let pth = dir.path().join("c4h.img");
@@ -1043,6 +1043,9 @@ mod scale {
                 tx.put(&pk, v)?;
                 tx.commit().map(|_| ())
             };
+            // Start Jobs at the wrapped three-row page while prune reads b3.
+            // On the next turn Creations leaves Jobs enough budget to reach b3.
+            rt.repair_scheduler.lock().next_lane = DiscoveryLaneKind::Jobs;
             raw(b"corrupt")?;
             let r0 = rt.discovery_stats().raw_scanned_total;
             assert!((0..2).all(|_| matches!(rt.step_bucket_jobs(1), Err(Error::Corruption(_)))));
