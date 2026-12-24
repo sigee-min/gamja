@@ -99,16 +99,7 @@ impl SqsPort for SqsEngine {
 
     fn get_queue_url<'a>(&'a self, req: &'a GetQueueUrlReq) -> SqsFuture<'a, GetQueueUrlResp> {
         self.storage_operation(req.clone(), |engine, req| {
-            let ns_owned = req
-                .queue_owner_aws_account_id
-                .as_deref()
-                .map(contracts::authz::arn::normalize_account_to_namespace)
-                .filter(|s| !s.is_empty());
-            let ns = match ns_owned {
-                Some(s) => s,
-                None if req.namespace.is_empty() => "root",
-                None => req.namespace.as_str(),
-            };
+            let ns = req.effective_namespace()?;
             let pk = crate::catalog::SqsCatalog::queue_pk(ns, &req.queue_name);
             let queue = engine.catalog.get_queue_by_pk(&pk)?;
             Ok(GetQueueUrlResp {

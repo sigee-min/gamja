@@ -145,15 +145,47 @@ pub(super) fn verify_sqs(
                 ..Default::default()
             };
             let created = sqs.create_queue(&cq).await.unwrap();
-            let gq = GetQueueUrlReq {
+            let frames = || [state_a, state_b].map(|s| s.sqs_frames.lock().len());
+            let tenant = sqs
+                .create_queue(&CreateQueueReq {
+                    namespace: "tenant".into(),
+                    ..cq
+                })
+                .await
+                .unwrap();
+            let mut gq = GetQueueUrlReq {
                 namespace: "root".into(),
                 queue_name: name,
                 queue_owner_aws_account_id: None,
             };
-            assert_eq!(
-                created.queue_url,
-                sqs.get_queue_url(&gq).await.unwrap().queue_url
-            );
+            for (owner, expected) in [
+                (None, &created),
+                (Some("root"), &created),
+                (Some("000000000000"), &created),
+                (Some(""), &created),
+                (Some("tenant"), &tenant),
+            ] {
+                let on_a = state_a.sqs_queues.lock().contains_key(&expected.queue_url);
+                gq.queue_owner_aws_account_id = owner.map(String::from);
+                let [a, b] = frames();
+                let result = sqs.get_queue_url(&gq).await;
+                let [x, y] = frames();
+                assert_eq!(
+                    [x - a, y - b],
+                    [usize::from(on_a), usize::from(!on_a)],
+                    "{gq:?}"
+                );
+                assert_eq!(result.unwrap().queue_url, expected.queue_url);
+            }
+            let before = frames();
+            for owner in [" ", "root ", "root/tenant", "root\0"] {
+                gq.queue_owner_aws_account_id = Some(owner.into());
+                assert_eq!(
+                    sqs.get_queue_url(&gq).await.unwrap_err().code,
+                    SqsErrorCode::InvalidParameterValue
+                );
+            }
+            assert_eq!(frames(), before);
             let sq = SendMessageReq {
                 queue_url: created.queue_url.clone(),
                 message_body: "hello".into(),

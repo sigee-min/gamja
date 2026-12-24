@@ -42,7 +42,7 @@ impl SqsRpcClient {
         extract: impl FnOnce(SqsRpcResponse) -> Option<T>,
     ) -> SqsResult<T> {
         let payload = encode_rpc_request_ref(req).map_err(SqsError::from_model_error)?;
-        let conn = match sqs_shard_key(&req) {
+        let conn = match sqs_shard_key(&req)? {
             Some(key) => self.target.for_key(&key),
             None => self.target.primary(),
         }
@@ -86,10 +86,7 @@ macro_rules! sqs_client_from_inventory {
     (@route url, $r:ident) => { Some(sqs_url_shard_key(&$r.queue_url)) };
     (@route msg_url, $r:ident) => { Some(sqs_url_shard_key(&$r.message.queue_url)) };
     (@route ns_name, $r:ident) => { Some(format_sqs_shard_key(&$r.namespace, &$r.queue_name)) };
-    (@route owner_name, $r:ident) => {{
-        let ns = $r.queue_owner_aws_account_id.as_deref().filter(|s| !s.is_empty()).unwrap_or(&$r.namespace);
-        Some(format_sqs_shard_key(ns, &$r.queue_name))
-    }};
+    (@route owner_name, $r:ident) => { Some(format_sqs_shard_key($r.effective_namespace()?, &$r.queue_name)) };
     (@route source_arn, $r:ident) => { Some(sqs_arn_shard_key(&$r.source_arn)) };
     (@route task_handle, $r:ident) => { Some($r.task_handle.as_bytes().to_vec()) };
     (@route fanout, $r:ident) => {{ let _ = $r; None }};
@@ -105,11 +102,11 @@ macro_rules! sqs_client_from_inventory {
         }
     };
     ($(($v:ident, $m:ident, $req:ident, $resp:tt, $path:literal, $owns:literal, $vis:ident, $iam:ident, $write:literal, $cp:literal, $rk:ident, $cm:ident),)+) => {
-        fn sqs_shard_key(req: &SqsRpcRequestRef<'_>) -> Option<Vec<u8>> {
-            match req {
+        fn sqs_shard_key(req: &SqsRpcRequestRef<'_>) -> SqsResult<Option<Vec<u8>>> {
+            Ok(match req {
                 $(SqsRpcRequestRef::$v(r) => sqs_client_from_inventory!(@route $rk, r),)+
                 SqsRpcRequestRef::GetQueueAuthzInfo { queue_url } => Some(sqs_url_shard_key(queue_url)),
-            }
+            })
         }
 
         impl SqsPort for SqsRpcClient {

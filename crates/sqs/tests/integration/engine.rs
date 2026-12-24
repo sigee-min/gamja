@@ -82,11 +82,31 @@ async fn standard_queue_crud_md5_batch_permissions_tags_and_purge() {
         .unwrap();
     assert_eq!(created.queue_arn, "arn:gamja:sqs:us-east-1:root:orders-q");
     let url = &created.queue_url;
-    let q_req = GetQueueUrlReq {
-        queue_name: "orders-q".into(),
-        ..Default::default()
-    };
-    assert_eq!(engine.get_queue_url(&q_req).await.unwrap().queue_url, *url);
+    let invalid = Err(SqsErrorCode::InvalidParameterValue);
+    let missing = Err(SqsErrorCode::NonExistentQueue);
+    for (caller, owner, expected) in [
+        ("", None, Ok(url.as_str())),
+        ("", Some(""), Ok(url.as_str())),
+        ("tenant", Some("000000000000"), Ok(url.as_str())),
+        ("tenant", Some(""), missing),
+        ("root", Some("tenant"), missing),
+        ("root", Some(" "), invalid),
+        ("root", Some("root/tenant"), invalid),
+        (" root", None, invalid),
+    ] {
+        let req = GetQueueUrlReq {
+            namespace: caller.into(),
+            queue_name: "orders-q".into(),
+            queue_owner_aws_account_id: owner.map(String::from),
+        };
+        let got = engine.get_queue_url(&req).await;
+        assert_eq!(
+            got.as_ref()
+                .map(|r| r.queue_url.as_str())
+                .map_err(|e| e.code),
+            expected
+        );
+    }
 
     // Tagging + Permissions
     let tags = BTreeMap::from([("team".into(), "core".into())]);
