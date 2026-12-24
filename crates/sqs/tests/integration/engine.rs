@@ -1229,6 +1229,7 @@ async fn settings_edits_and_deletion_reapply_after_a_lost_revision_and_spare_a_r
         assert_eq!((got, state.lock().0), (want, saves), "{step}");
     };
     let (failed, absent) = (Some(InternalError), Some(NonExistentQueue));
+    send_msg(&engine, &url, crate::support::body('p')).await;
     for (step, rival, want, saves) in [
         ("set VisibilityTimeout 10", "tag team core", None, 2),
         ("tag env prod", "set DelaySeconds 5", None, 2),
@@ -1237,11 +1238,15 @@ async fn settings_edits_and_deletion_reapply_after_a_lost_revision_and_spare_a_r
         ("revoke a", "revoke a", Some(InvalidParameterValue), 1),
         ("tag late y", "unknown", failed, 1),
         ("tag late y", "locked", failed, 1),
-        ("purge", "tag p y", failed, 1),
     ] {
         run(&url, step, vec![rival], want, saves).await;
     }
-    run(&url, "purge", vec![], None, 1).await;
+    for rival in ["unknown", "locked"] {
+        run(&url, "purge", vec![rival], failed, 1).await;
+        assert_eq!(slab.releases(), 0);
+    }
+    run(&url, "purge", vec!["tag p y"], None, 2).await;
+    assert_eq!(slab.releases(), 1);
     run(&url, "purge", vec![], Some(Cooling), 0).await;
     let busy = vec!["tag busy y"; 128];
     run(&url, "tag late y", busy, failed, 128).await;
@@ -1278,4 +1283,88 @@ async fn settings_edits_and_deletion_reapply_after_a_lost_revision_and_spare_a_r
     let tags = reopened.list_queue_tags(&req).await.unwrap().tags;
     assert!(tags.keys().eq(["busy", "env", "p", "team"]));
     reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn purge_admission_is_durable_and_scoped_to_one_generation() {
+    use SqsErrorCode::{NonExistentQueue, PurgeQueueInProgress};
+    for (pause, op, expected, timestamp) in [
+        ("overlap", "purge", Some(PurgeQueueInProgress), 1_000_000),
+        ("before admission", "recreate q", Some(NonExistentQueue), 0),
+        ("after effect", "recreate q", None, 0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let slab = Arc::new(ContentSlab::tracking_attempts());
+        let disk = || {
+            let store = create_store(dir.path(), "sqs-test.img", 64);
+            let table = Arc::new(TableEngine::new(store.clone(), slab.clone()));
+            (store, table)
+        };
+        let (store, table) = disk();
+        let clock = ManualClock::arc(1_000_000);
+        let open = |s,
+                    t: Arc<TableEngine>,
+                    port: Arc<dyn contracts::table::TablePort>,
+                    purge_cooldown_secs| {
+            let cfg = SqsConfig {
+                purge_cooldown_secs,
+                ..Default::default()
+            };
+            SqsEngine::open_with_clock(s, slab.clone(), port, t, cfg, clock.clone())
+        };
+        let peer = open(store.clone(), table.clone(), table.clone(), 7);
+        let url = create_q(&peer, "q", BTreeMap::new()).await.queue_url;
+        let (by, key, payloads) = (peer.clone(), url.clone(), slab.clone());
+        let armed = Arc::new(Mutex::new(false));
+        let ready = armed.clone();
+        let hook = HookedTable::new(table.clone()).on_get_settled(move |port, req| {
+            let after = pause == "after effect";
+            if (after && payloads.releases() == 0) || !std::mem::take(&mut *ready.lock()) {
+                return port.get_settled_item(req);
+            }
+            // Freeze the first snapshot, or intercept the first read after durable removal
+            // (the old timestamp write's lookup, now the caller's next request).
+            let snapshot = (!after).then(|| port.get_settled_item(req));
+            Handle::current().block_on(async {
+                edit(&by, &key, op).await.unwrap();
+                send_msg(&by, &key, "survivor").await;
+            });
+            snapshot.unwrap_or_else(|| port.get_settled_item(req))
+        });
+        let engine = open(store.clone(), table.clone(), Arc::new(hook), 7);
+        send_msg(&engine, &url, crate::support::body('a')).await;
+        *armed.lock() = true;
+        let got = edit(&engine, &url, "purge").await.err().map(|e| e.code);
+        q_attrs(&engine, &url).await;
+        assert_eq!(got, expected, "{pause}");
+        assert_eq!(slab.releases(), 1);
+        engine.shutdown().await;
+        peer.shutdown().await;
+        drop((engine, peer, store, table));
+        let (store, table) = disk();
+        let catalog = SqsCatalog::new(table.clone(), table.clone(), "local", "http://sqs");
+        let saved = catalog.get_queue_by_url(&url, "root").unwrap();
+        assert_eq!(saved.last_purge_ms, timestamp, "{pause}");
+        let restarted = open(store.clone(), table.clone(), table.clone(), 7);
+        let messages = recv_msgs(&restarted, &url, 2, None, None).await;
+        assert_eq!(messages.len(), 1, "{pause}");
+        assert_eq!(messages[0].body, "survivor");
+        if pause != "overlap" {
+            edit(&restarted, &url, "purge").await.unwrap();
+        }
+        for now in [990_000, 1_006_999] {
+            clock.set_ms(now);
+            let err = edit(&restarted, &url, "purge").await.unwrap_err();
+            assert_eq!(err.code, PurgeQueueInProgress);
+            assert!(err.message.contains("7 seconds"));
+        }
+        clock.set_ms(1_007_000);
+        edit(&restarted, &url, "purge").await.unwrap();
+        restarted.shutdown().await;
+        let disabled = open(store, table.clone(), table, 0);
+        for _ in 0..2 {
+            edit(&disabled, &url, "purge").await.unwrap();
+        }
+        disabled.shutdown().await;
+    }
 }

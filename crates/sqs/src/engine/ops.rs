@@ -164,20 +164,13 @@ impl SqsPort for SqsEngine {
     fn purge_queue<'a>(&'a self, req: &'a PurgeQueueReq) -> SqsFuture<'a, ()> {
         self.storage_operation(req.clone(), |engine, req| {
             let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
-            let now = engine.clock.now_ms();
-            if engine.config.purge_cooldown_secs > 0
-                && queue.last_purge_ms > 0
-                && now.saturating_sub(queue.last_purge_ms)
-                    < engine.config.purge_cooldown_secs.saturating_mul(1000)
-            {
-                return Err(SqsError::new(
-                    SqsErrorCode::PurgeQueueInProgress,
-                    "Only one PurgeQueue operation on a queue is allowed every 60 seconds.",
-                ));
-            }
-            engine.with_active_queue_lifecycle(&queue.pk, || {
-                rt.purge()?;
-                engine.catalog.record_purge(&queue.pk, now)
+            engine.with_active_queue_lifecycle(&rt.pk, || {
+                // Failed or uncertain admission skips the purge, and a purge error
+                // leaves callers subject to the cooldown without an automatic retry.
+                engine
+                    .catalog
+                    .admit_purge(queue, engine.config.purge_cooldown_secs)?;
+                rt.purge()
             })
         })
     }

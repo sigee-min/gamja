@@ -2,13 +2,13 @@
 
 use super::{QueueRecord, SqsCatalog, record::apply_attributes};
 use contracts::sqs::{
-    AddPermissionReq, RemovePermissionReq, SqsError, SqsResult, parse_queue_url_parts,
-    wire_queue_arn,
+    AddPermissionReq, RemovePermissionReq, SqsError, SqsErrorCode, SqsResult,
+    parse_queue_url_parts, wire_queue_arn,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// Saves one settings edit or deletion may lose to other revisions before it gives up. With eight
+/// Limit on conditional saves per queue mutation. With eight
 /// writers saturating one queue, 5 of 8000 release-probe calls of an edit reached it.
 const SAVE_ATTEMPTS: u32 = 128;
 
@@ -18,13 +18,20 @@ impl SqsCatalog {
         pk: &str,
         attrs: &BTreeMap<String, String>,
     ) -> SqsResult<QueueRecord> {
-        self.mutate_active_queue(pk, SAVE_ATTEMPTS, |rec| apply_attributes(rec, attrs, false))
+        self.mutate_active_queue(pk, |rec| apply_attributes(rec, attrs, false))
     }
 
-    pub fn record_purge(&self, pk: &str, ts_ms: u64) -> SqsResult<()> {
-        // One save only: the purge this records has already run and is never replayed.
-        self.mutate_active_queue(pk, 1, |rec| {
-            rec.last_purge_ms = ts_ms;
+    pub(crate) fn admit_purge(&self, queue: QueueRecord, cooldown_secs: u64) -> SqsResult<()> {
+        self.mutate_queue(queue, Self::get_queue_by_pk_uncached_active, |rec| {
+            // Zero is the stored sentinel for a queue that has never been purged.
+            let now = self.clock.now_ms().max(1);
+            if rec.last_purge_ms != 0 && now.saturating_sub(rec.last_purge_ms) / 1000 < cooldown_secs {
+                return Err(SqsError::new(
+                    SqsErrorCode::PurgeQueueInProgress,
+                    format!("Only one PurgeQueue operation on a queue is allowed every {cooldown_secs} seconds."),
+                ));
+            }
+            rec.last_purge_ms = now;
             Ok(())
         })?;
         Ok(())
@@ -39,7 +46,7 @@ impl SqsCatalog {
                 "AWSAccountId and ActionName are required",
             ));
         }
-        self.mutate_active_queue(pk, SAVE_ATTEMPTS, |rec| {
+        self.mutate_active_queue(pk, |rec| {
             // The queue `Policy` attribute is an AWS-shaped document echoed on the SQS wire.
             let wire_arn = wire_queue_arn(&rec.queue_arn)?;
             let mut doc: Value = match &rec.policy {
@@ -88,7 +95,7 @@ impl SqsCatalog {
     }
 
     pub fn remove_permission(&self, pk: &str, req: &RemovePermissionReq) -> SqsResult<QueueRecord> {
-        self.mutate_active_queue(pk, SAVE_ATTEMPTS, |rec| {
+        self.mutate_active_queue(pk, |rec| {
             let Some(ref p) = rec.policy else {
                 return Err(SqsError::invalid_param("Queue policy does not exist"));
             };
@@ -114,7 +121,7 @@ impl SqsCatalog {
     }
 
     pub fn tag_queue(&self, pk: &str, tags: &BTreeMap<String, String>) -> SqsResult<()> {
-        self.mutate_active_queue(pk, SAVE_ATTEMPTS, |rec| {
+        self.mutate_active_queue(pk, |rec| {
             for (k, v) in tags {
                 rec.tags.insert(k.clone(), v.clone());
             }
@@ -127,7 +134,7 @@ impl SqsCatalog {
     }
 
     pub fn untag_queue(&self, pk: &str, keys: &[String]) -> SqsResult<()> {
-        self.mutate_active_queue(pk, SAVE_ATTEMPTS, |rec| {
+        self.mutate_active_queue(pk, |rec| {
             for k in keys {
                 rec.tags.remove(k);
             }
@@ -148,7 +155,8 @@ impl SqsCatalog {
         let pk = Self::queue_pk(&ns, &name);
         // The raw lookup: a tombstone of this generation is a committed deletion to finish.
         let lookup = Self::get_queue_by_pk_uncached_raw;
-        self.mutate_queue(&pk, lookup, SAVE_ATTEMPTS, |rec| {
+        let queue = lookup(self, &pk)?.ok_or_else(SqsError::non_existent_queue)?;
+        self.mutate_queue(queue, lookup, |rec| {
             rec.deleting = true;
             Ok(())
         })
@@ -157,11 +165,10 @@ impl SqsCatalog {
     fn mutate_active_queue(
         &self,
         pk: &str,
-        attempts: u32,
         mutate: impl Fn(&mut QueueRecord) -> SqsResult<()>,
     ) -> SqsResult<QueueRecord> {
         let lookup = Self::get_queue_by_pk_uncached_active;
-        self.mutate_queue(pk, lookup, attempts, mutate)
+        self.mutate_queue(self.get_queue_by_pk(pk)?, lookup, mutate)
     }
 
     /// Apply `mutate` to the current record of the generation first read. A save that loses to
@@ -169,13 +176,11 @@ impl SqsCatalog {
     /// A tombstone, which only the raw `lookup` returns, is final and is returned unsaved.
     fn mutate_queue(
         &self,
-        pk: &str,
+        mut rec: QueueRecord,
         lookup: fn(&Self, &str) -> SqsResult<Option<QueueRecord>>,
-        mut attempts: u32,
         mutate: impl Fn(&mut QueueRecord) -> SqsResult<()>,
     ) -> SqsResult<QueueRecord> {
-        let load = || lookup(self, pk)?.ok_or_else(SqsError::non_existent_queue);
-        let mut rec = load()?;
+        let mut attempts = SAVE_ATTEMPTS;
         let generation = rec.generation;
         while !rec.deleting {
             if attempts == 0 {
@@ -190,7 +195,7 @@ impl SqsCatalog {
                 break;
             }
             // Reload after the last attempt too: a gone queue is not contention.
-            rec = load()?;
+            rec = lookup(self, &rec.pk)?.ok_or_else(SqsError::non_existent_queue)?;
             if rec.generation != generation {
                 return Err(SqsError::non_existent_queue());
             }
