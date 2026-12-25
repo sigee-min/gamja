@@ -322,6 +322,34 @@ fn extent_that_is_queued_changing_or_newly_written_is_left_alone() {
 }
 
 #[test]
+fn writable_pages_follow_eligible_members_at_one_generation() -> crate::Result<()> {
+    use crate::SEGMENT_BYTES;
+
+    let payload = SEGMENT_BYTES as usize - PAGE_BYTES;
+    let capacity = format::DATA_START + SEGMENT_BYTES * 3 / 2;
+    for (segments, full) in [(9, 4), (7, 3)] {
+        let dir = tempfile::tempdir()?;
+        let mut group = Group::create_image(dir.path().join("control"), segments * SEGMENT_BYTES)?;
+        let member = group.join_image(dir.path().join("member"), capacity)?;
+        let generation = group.generation();
+        let both = group.writable_pages()?;
+        group.maintenance_mode(true);
+        group.exclude_device(member)?;
+        assert_eq!(group.empty_segment_capacity(payload)?, full);
+        let warm = group.writable_pages()?;
+        group.rollback_uncommitted()?;
+        let cold = group.writable_pages()?;
+        assert_eq!(group.writable_pages()?, cold);
+        let aborted = group.finish_remove_device(member, |_| Err(Error::NotFound));
+        assert!(matches!(aborted, Err(Error::NotFound)));
+        group.maintenance_mode(false);
+        assert_eq!(group.generation(), generation);
+        assert_eq!((warm, group.writable_pages()?), (cold, both));
+    }
+    Ok(())
+}
+
+#[test]
 fn another_walk_waits_for_commits_unless_capacity_changed_without_one() {
     let mut pages = PageMap::default();
     assert!(pages.start_walk() && !pages.start_walk(), "one at a time");
