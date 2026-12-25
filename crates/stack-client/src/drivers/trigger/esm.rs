@@ -247,6 +247,7 @@ async fn rpc(
             ResourceKind::Function,
             call.fn_name.as_str(),
         ),
+        Action::DisableRetain(_) => return Err(invalid()),
         Action::Recover => {
             let uuid = call.recover_uuid.ok_or_else(invalid)?;
             (

@@ -595,6 +595,9 @@ async fn execute(
     if let Some(failure) = report.failed {
         return Err(apply_failed_error(&failure));
     }
+    for retained in &report.retained_indexes {
+        println!("{retained}");
+    }
     if destroying {
         state.delete(&target).await.map_err(state_error)?;
     }
@@ -608,6 +611,9 @@ async fn execute(
 }
 
 fn show(plan: &Plan) {
+    for retained in &plan.retained_indexes {
+        println!("{retained}");
+    }
     for change in &plan.changes {
         println!(
             "{:?} {} → {} ({:?})",

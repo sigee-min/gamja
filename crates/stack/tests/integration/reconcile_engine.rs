@@ -1294,6 +1294,24 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
 async fn prune_orphans_retain_nodes_deletes_reverse_order_and_absent_data_kinds() {
     use stack::engine::DeletionPolicy::{Delete, Retain};
     let f = RecoveryFixture::new();
+    for (kind, name) in [
+        (ResourceKind::Bucket, "phys-docs"),
+        (ResourceKind::Table, "rag.phys-docs"),
+    ] {
+        let case = RecoveryFixture::new();
+        let mut drop = node(kind, "docs", json!({}), vec![], Delete);
+        drop.physical = name.into();
+        let index = node(ResourceKind::AutoIndex, "docs", json!({}), vec![], Delete);
+        let initial = graph_from(vec![drop, index]);
+        assert!(case.apply(&initial).await.is_success());
+        let before = case.record().await;
+        let err = case
+            .apply_opts(&graph_from(vec![]), &ApplyOptions::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Preserve the Auto-Index"));
+        assert_eq!(case.record().await, before);
+    }
     let keep = node(ResourceKind::Bucket, "keep", json!({}), vec![], Retain);
     let root = node(ResourceKind::Bucket, "drop-root", json!({}), vec![], Delete);
     let mid = node(

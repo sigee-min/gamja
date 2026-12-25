@@ -209,7 +209,10 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
                 strategy: driver.replace_strategy(),
             }
         }
-        ChangeAction::NoOp | ChangeAction::Delete | ChangeAction::Orphan => {
+        ChangeAction::NoOp
+        | ChangeAction::Delete
+        | ChangeAction::DisableRetain
+        | ChangeAction::Orphan => {
             return Ok(Err(failed(
                 &node.addr,
                 "unexpected action for service mutation",
@@ -309,69 +312,76 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
     }))
 }
 
-pub(crate) async fn execute_prune_item<S: StackStatePort + ?Sized>(
+pub(crate) async fn execute_cleanup<S: StackStatePort + ?Sized>(
     ctx: ExecContext<'_, S>,
-    addr: ResourceAddr,
-    action: ChangeAction,
-    item: InventoryItem,
+    task: super::plan::Cleanup,
 ) -> Result<Result<AppliedChange, FailedChange>, EngineError> {
+    let super::plan::Cleanup {
+        addr,
+        item,
+        prune,
+        pending,
+    } = task;
+    let action = if addr.kind == super::ResourceKind::AutoIndex {
+        ChangeAction::DisableRetain
+    } else {
+        prune.unwrap_or(ChangeAction::Delete)
+    };
     let op = match action {
+        ChangeAction::DisableRetain => PendingOp::DisableRetain {
+            id: item.id.clone(),
+        },
         ChangeAction::Delete => PendingOp::Delete {
             id: item.id.clone(),
         },
         ChangeAction::Orphan => PendingOp::Orphan,
         _ => return Ok(Err(failed(&addr, "invalid prune action"))),
     };
-    let probe = item.probe(addr.clone());
-    let pending = ctx.pending(&probe, item.bindings.clone(), op)?;
-    let operation = pending.operation_id.clone();
-    ctx.journal(JournalEntry::Pending(pending)).await?;
-    if action == ChangeAction::Delete {
+    let mut probe = item.probe(addr.clone());
+    let operation = if let Some(original) = pending {
+        if original.desired["publication"]["destroy"] != ctx.state.destroying() {
+            return Ok(Err(failed(
+                &addr,
+                "Retry the original Auto-Index retirement scope",
+            )));
+        }
+        probe = original.node();
+        Some(original.operation_id)
+    } else if prune.is_none() && action == ChangeAction::Delete {
+        // Ordinary retirements already have a durable record.
+        None
+    } else {
+        if action == ChangeAction::DisableRetain {
+            probe.desired["publication"]["destroy"] = ctx.state.destroying().into();
+        }
+        let pending = ctx.pending(&probe, item.bindings.clone(), op)?;
+        let operation = pending.operation_id.clone();
+        ctx.journal(JournalEntry::Pending(pending)).await?;
+        Some(operation)
+    };
+    if action != ChangeAction::Orphan {
         ctx.checkpoint().await?;
         if let Err(err) = ctx
             .drivers
             .get(addr.kind)?
-            .delete(&probe, &item.id, Some(&operation), &ctx)
+            .delete(&probe, &item.id, operation.as_ref(), &ctx)
             .await
         {
             return Ok(Err(driver_failed(&addr, err)));
         }
     }
-    ctx.journal(JournalEntry::Removed { addr: addr.clone() })
-        .await?;
-    Ok(Ok(AppliedChange {
-        addr,
-        action,
-        id: Some(item.id),
-    }))
-}
-
-pub(crate) async fn execute_retirement<S: StackStatePort + ?Sized>(
-    ctx: ExecContext<'_, S>,
-    addr: ResourceAddr,
-    item: InventoryItem,
-) -> Result<Result<AppliedChange, FailedChange>, EngineError> {
-    let probe = item.probe(addr.clone());
-    let id = item.id;
-    // The durable retirement record was written before dependent reconciliation. Check the
-    // live lease again immediately before dispatching cleanup, not just at that earlier write.
-    ctx.checkpoint().await?;
-    if let Err(err) = ctx
-        .drivers
-        .get(addr.kind)?
-        .delete(&probe, &id, None, &ctx)
-        .await
-    {
-        return Ok(Err(driver_failed(&addr, err)));
-    }
-    ctx.journal(JournalEntry::Retired {
-        addr: addr.clone(),
-        id: id.clone(),
+    ctx.journal(if prune.is_none() {
+        JournalEntry::Retired {
+            addr: addr.clone(),
+            id: item.id.clone(),
+        }
+    } else {
+        JournalEntry::Removed { addr: addr.clone() }
     })
     .await?;
     Ok(Ok(AppliedChange {
         addr,
-        action: ChangeAction::Delete,
-        id: Some(id),
+        action,
+        id: Some(item.id),
     }))
 }

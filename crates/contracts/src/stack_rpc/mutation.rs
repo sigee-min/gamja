@@ -35,7 +35,9 @@ macro_rules! define_kinds {
             }
             fn permission(self, action: &Action) -> Result<&'static str> {
                 match self {
-                    $( Self::$v => match action { $( define_kinds!(@act $p) => $perm, )+ }, )+
+                    $( Self::$v => match action {
+                        Action::DisableRetain(_) => if self == Kind::AutoIndex { Ok(s3::PUT_BUCKET_AUTO_INDEX) } else { Err(Error::Unauthorized) },
+                        $( define_kinds!(@act $p) => $perm, )+ }, )+
                 }
             }
             pub fn iam_read_permission(self) -> Result<&'static str> {
@@ -100,6 +102,7 @@ define_kinds! {
 pub enum Action {
     Create,
     Update(String),
+    DisableRetain(String),
     Delete(String),
     Recover,
 }
@@ -121,6 +124,24 @@ pub struct MutationContext {
 }
 
 impl MutationContext {
+    pub fn retains_index(&self) -> bool {
+        matches!(self.action, Action::DisableRetain(_))
+            || (self.kind == Kind::AutoIndex && self.dependencies.contains_key("targetTable"))
+    }
+
+    pub fn disable_index(bucket: &str) -> crate::auto_rag::PutBucketAutoIndexReq {
+        crate::auto_rag::PutBucketAutoIndexReq {
+            bucket: bucket.into(),
+            enabled: false,
+            provider_id: None,
+            target_table: None,
+            sparse_bm25: None,
+            include_prefixes: None,
+            include_suffixes: None,
+            max_object_bytes: None,
+        }
+    }
+
     /// Check the same signed parent at gateway admission and at the catalog owner.
     pub fn check_bucket_binding(&self, instance: crate::containers::BucketInstance) -> Result<()> {
         let id = instance.id();
@@ -130,7 +151,7 @@ impl MutationContext {
             || (matches!(self.kind, Kind::AutoIndex | Kind::Trigger)
                 && self.dependencies.get("bucketGeneration")
                     != Some(&instance.owner_generation.to_string()))
-            || matches!(&self.action, Action::Delete(other) | Action::Update(other) if other != &id)
+            || matches!(&self.action, Action::Delete(other) | Action::Update(other) | Action::DisableRetain(other) if other != &id)
         {
             return Err(Error::Unauthorized);
         }
@@ -169,7 +190,31 @@ impl MutationContext {
                     .ok_or(Error::Unauthorized)?,
             )?;
         }
-        let is_mutation = matches!(self.action, Action::Update(_) | Action::Delete(_));
+        let is_mutation = matches!(
+            self.action,
+            Action::Update(_) | Action::Delete(_) | Action::DisableRetain(_)
+        );
+        if self.retains_index() {
+            let id = match &self.action {
+                Action::DisableRetain(id) | Action::Update(id) => id,
+                _ => return Err(Error::Unauthorized),
+            };
+            if self.dependencies.len() != 5
+                || self.dependencies.get("bucket") != Some(id)
+                || !self.dependencies.contains_key("incarnation")
+                || !self.dependencies.contains_key("bucketGeneration")
+                || !self.dependencies.contains_key("targetTable")
+                || !self.dependencies.contains_key("generation")
+                || self.payload
+                    != ChunkId::from_bytes(
+                        &serde_json::to_vec(&Self::disable_index(&self.name))
+                            .map_err(Error::backend)?,
+                    )
+                    .0
+            {
+                return Err(Error::Unauthorized);
+            }
+        }
         if matches!(self.kind, Kind::Function | Kind::FunctionCode)
             && self.dependencies.contains_key("RevisionId") != is_mutation
         {
@@ -781,5 +826,12 @@ fn storage_stack_service_and_permission_are_kind_bound() -> Result<()> {
         c.dependencies.insert("cluster".into(), "other".into());
         assert_ne!(original, c.intent_digest()?);
     }
+    c.action = Action::DisableRetain("physical".into());
+    for kind in [Kind::Bucket, Kind::Trigger, Kind::Table, Kind::RdbDatabase] {
+        c.kind = kind;
+        assert!(c.permission().is_err());
+    }
+    c.kind = Kind::AutoIndex;
+    assert_eq!(c.permission()?, s3::PUT_BUCKET_AUTO_INDEX);
     Ok(())
 }

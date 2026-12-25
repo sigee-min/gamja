@@ -15,6 +15,7 @@ pub(super) fn request(node: &ResourceNode, action: &Action) -> Result<Wire> {
             json!({"tls_enabled":d["tls"],"tags":d["tags"]}),
         ),
         Action::Delete(_) => return Request::delete(path).body(Bytes::new()).map_err(failed),
+        Action::DisableRetain(_) => return Err(invalid()),
         Action::Recover => return Request::get(path).body(Bytes::new()).map_err(failed),
     };
     builder

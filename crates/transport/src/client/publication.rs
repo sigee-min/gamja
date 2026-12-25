@@ -42,6 +42,7 @@ pub(crate) fn destination<P: std::borrow::Borrow<ServiceCall>>(
                 Action::Create => SqsOperation::CreateQueue.rpc_path(),
                 Action::Update(_) => SqsOperation::SetQueueAttributes.rpc_path(),
                 Action::Delete(_) => SqsOperation::DeleteQueue.rpc_path(),
+                Action::DisableRetain(_) => return Err(model::Error::Unauthorized),
                 Action::Recover => SqsOperation::GetQueueAttributes.rpc_path(),
             },
         ),

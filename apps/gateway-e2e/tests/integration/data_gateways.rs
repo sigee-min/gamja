@@ -58,6 +58,7 @@ attributes = { VisibilityTimeout = "42" }
 struct Log(
     Mutex<Vec<(String, Option<MutationContext>)>>,
     Mutex<Option<Arc<PublicClient>>>,
+    std::sync::atomic::AtomicBool,
 );
 impl RequestSigner for Log {
     fn sign(
@@ -89,7 +90,14 @@ impl RequestSigner for Log {
                 .unwrap();
             }
         }
+        let interrupt = context
+            .as_ref()
+            .is_some_and(|c| matches!(c.action, Action::DisableRetain(_)))
+            && self.2.swap(false, SeqCst);
         self.0.lock().push((op.into(), context));
+        if interrupt {
+            return Err(PublicApiError::Signing);
+        }
         auth::sigv4::SigV4Signer.sign(req, creds, region, service, seconds)
     }
 }
@@ -268,19 +276,6 @@ stream = "newAndOldImages"
             )
         }
     };
-
-    async fn dynamo_call(
-        api: &PublicClient,
-        op: &str,
-        body: Value,
-    ) -> Result<transport::http_client::HttpResponse, PublicApiError> {
-        let req = http::Request::post("/")
-            .header(headers::amz::TARGET, format!("DynamoDB_20120810.{op}"))
-            .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
-            .body(Bytes::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
-        api.call(ServiceId::DynamoDb, req).await
-    }
 
     let table_gw = start_table_gw(gateway_clock.clone()).await?;
     let edge = EdgeUnderTest::start(
@@ -670,12 +665,12 @@ stream = "newAndOldImages"
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_data_lifecycle() -> TestResult {
-    Box::pin(exercise(None, None)).await
+    Box::pin(exercise(None, false)).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retained_bucket_auto_index() -> TestResult {
-    Box::pin(exercise(None, Some(Standalone::Adopted))).await
+    Box::pin(exercise(None, true)).await
 }
 
 const CHILD: &str = "STACK_TEST_REPLICA_ROOT";
@@ -684,7 +679,7 @@ const LOST: i32 = 73;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_recovery_after_process_exit_and_promotion() -> TestResult {
     if let Some(root) = std::env::var_os(CHILD) {
-        return Box::pin(exercise(Some((root.as_ref(), false)), None)).await;
+        return Box::pin(exercise(Some((root.as_ref(), false)), false)).await;
     }
     let dir = tempfile::tempdir()?;
     let status = std::process::Command::new(std::env::current_exe()?)
@@ -697,7 +692,7 @@ async fn signed_recovery_after_process_exit_and_promotion() -> TestResult {
         .env("TMPDIR", dir.path())
         .status()?;
     assert_eq!(status.code(), Some(LOST));
-    Box::pin(exercise(Some((dir.path(), true)), None)).await
+    Box::pin(exercise(Some((dir.path(), true)), false)).await
 }
 
 fn sync_follower(pair: &K4ReplicatedAgentPair) -> model::Result<()> {
@@ -714,14 +709,7 @@ fn sync_follower(pair: &K4ReplicatedAgentPair) -> model::Result<()> {
     Ok(())
 }
 
-enum Standalone {
-    Adopted,
-}
-
-async fn exercise(
-    restart: Option<(&std::path::Path, bool)>,
-    standalone: Option<Standalone>,
-) -> TestResult {
+async fn exercise(restart: Option<(&std::path::Path, bool)>, standalone: bool) -> TestResult {
     // Simulate setup taking a full lease term even with fast sync.
     let start = now_ms() / 1000 * 1000 - DEFAULT_LEASE_TTL.as_secs() * 1000;
     let gateway = Arc::new(FixtureTime::new(start));
@@ -744,10 +732,11 @@ async fn exercise(
         "controller_seeds=[{seed:?}]
 pki_dir={pki_agent:?}"
     ))?);
-    if standalone.is_some() {
+    if standalone {
         cfg.cluster = None;
         cfg.security.tls_dir = Some(pki_agent.clone());
     }
+    let mut restart_cfg = cfg.clone();
     let mut single = None;
     let mut pair = None;
     let addr = if let Some((root, promoted)) = restart {
@@ -932,6 +921,26 @@ pki_dir={pki_agent:?}"
     let target = StackTarget::new("root", "shop", "main");
     let shop = graph(&spec);
     let opts = ApplyOptions::default();
+    if standalone {
+        restart_cfg.network.rpc_bind = addr;
+        let step = |restart| {
+            if restart {
+                single.take().unwrap().shutdown()?;
+                single = Some(gamja_agent::AgentNode::start_with_clock(
+                    restart_cfg.clone(),
+                    storage.clone(),
+                )?);
+            }
+            let agent = single.as_ref().unwrap();
+            agent.retire_pending_datasets(256)?;
+            agent.table_router().unwrap().step_auto_rag()?;
+            Ok(())
+        };
+        Box::pin(adopted_lifecycle(
+            &api, &state, &drivers, &target, &log, step,
+        ))
+        .await?;
+    }
     let shutdown = async move |pair: Option<K4ReplicatedAgentPair>| -> TestResult {
         registry_server.shutdown().await?;
         edge.stop().await;
@@ -962,10 +971,7 @@ pki_dir={pki_agent:?}"
         .await??;
         Ok(())
     };
-    if let Some(case) = standalone {
-        if matches!(case, Standalone::Adopted) {
-            Box::pin(adopted_lifecycle(&api, &state, &drivers, &target)).await?;
-        }
+    if standalone {
         return shutdown(pair).await;
     }
     if let Some((root, _)) = restart {
@@ -1557,54 +1563,79 @@ async fn lost_reply(
     Ok(node.clone())
 }
 
+async fn dynamo_call(
+    api: &PublicClient,
+    op: &str,
+    body: serde_json::Value,
+) -> Result<transport::http_client::HttpResponse, PublicApiError> {
+    let req = http::Request::post("/")
+        .header(headers::amz::TARGET, format!("DynamoDB_20120810.{op}"))
+        .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
+        .body(Bytes::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    api.call(ServiceId::DynamoDb, req).await
+}
+
 async fn adopted_lifecycle(
     api: &PublicClient,
     state: &StackRegistryClient,
     drivers: &DriverRegistry,
     target: &StackTarget,
+    log: &Log,
+    mut step: impl FnMut(bool) -> model::Result<()>,
 ) -> TestResult {
     use contracts::{
         auto_rag::{BucketAutoIndexStatus, PutBucketAutoIndexReq},
         stack_rpc::mutation::Kind,
     };
     const PATH: &str = "/shop-docs?gamja-auto-index";
-    let desired = graph(
-        r#"apiVersion="stack.gamja.io/v1alpha1"
+    let spec = r#"apiVersion="stack.gamja.io/v1alpha1"
 name="shop"
 [buckets.docs]
 name="shop-docs"
 adopt=true
 deletionPolicy="retain"
-"#,
-    );
-    let status = async || -> TestResult<BucketAutoIndexStatus> {
+"#;
+    let desired = graph(spec);
+    use http::Method;
+    let s3 = async |method: Method, path: &str, data: &'static [u8]| {
+        api.call(
+            ServiceId::S3,
+            http::Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Bytes::from_static(data))
+                .unwrap(),
+        )
+        .await
+    };
+    let status = async |path: &str| -> TestResult<BucketAutoIndexStatus> {
         Ok(serde_json::from_slice(
-            &api.call(ServiceId::S3, http::Request::get(PATH).body(Bytes::new())?)
-                .await?
-                .body,
+            &s3(Method::GET, path, b"").await?.body,
         )?)
     };
     let put = async |c: &MutationContext, body: &Bytes| {
-        api.stack_resource(c, http::Request::put(PATH).body(body.clone()).unwrap())
-            .await
-    };
-    api.call(
-        ServiceId::S3,
-        http::Request::put("/shop-docs").body(Bytes::new())?,
-    )
-    .await?;
-    let object = "/shop-docs/kept";
-    api.call(
-        ServiceId::S3,
-        http::Request::put(object).body(Bytes::from_static(b"retained"))?,
-    )
-    .await?;
-    let head = api
-        .call(
-            ServiceId::S3,
-            http::Request::head("/shop-docs").body(Bytes::new())?,
+        api.stack_resource(
+            c,
+            http::Request::put(format!("/{}?gamja-auto-index", c.name))
+                .body(body.clone())
+                .unwrap(),
         )
-        .await?;
+        .await
+    };
+    let denied = async |c: &MutationContext, body: &Bytes| {
+        assert!(matches!(
+            put(c, body).await,
+            Err(PublicApiError::Response {
+                status: http::StatusCode::FORBIDDEN,
+                ..
+            })
+        ));
+    };
+    s3(Method::PUT, "/shop-docs", b"").await?;
+    let object = "/shop-docs/kept";
+    s3(Method::PUT, object, b"retained").await?;
+    let head = s3(Method::HEAD, "/shop-docs", b"").await?;
     let id = head.headers[headers::RESOURCE_INCARNATION]
         .to_str()?
         .to_owned();
@@ -1635,21 +1666,13 @@ deletionPolicy="retain"
         .into(),
         payload: model::ChunkId::from_bytes(&body).0,
     };
-    let res = put(&c, &body).await;
-    assert!(
-        matches!(
-            res,
-            Err(PublicApiError::Response {
-                status: http::StatusCode::FORBIDDEN,
-                ..
-            })
-        ),
-        "unexpected pre-adopt put: {res:?}"
-    );
-    assert_eq!(status().await?.revision, 0);
+    denied(&c, &body).await;
+    assert_eq!(status(PATH).await?.revision, 0);
     state.release_lease(target, &c.lease).await?;
-    let opts = ApplyOptions::default();
-    let report = apply(target, &desired, state, drivers, &opts).await?;
+    let run = async |g: &ResourceGraph, registry: &StackRegistryClient| {
+        apply(target, g, registry, drivers, &Default::default()).await
+    };
+    let report = run(&desired, state).await?;
     assert!(report.is_success(), "{report:?}");
     let record = state.load(target).await?;
     let item = &record.inventory()[&ResourceAddr::new(ResourceKind::Bucket, "docs")];
@@ -1657,34 +1680,18 @@ deletionPolicy="retain"
     c.lease = acquire().await?;
     let mut foreign = c.clone();
     foreign.target.account = "other".into();
-    assert!(matches!(
-        put(&foreign, &body).await,
-        Err(PublicApiError::Response {
-            status: http::StatusCode::FORBIDDEN,
-            ..
-        })
-    ));
+    denied(&foreign, &body).await;
     c.dependencies.insert(
         "bucketGeneration".into(),
         (generation.parse::<u64>()? + 1).to_string(),
     );
-    let res = put(&c, &body).await;
-    assert!(
-        matches!(
-            res,
-            Err(PublicApiError::Response {
-                status: http::StatusCode::FORBIDDEN,
-                ..
-            })
-        ),
-        "unexpected pre-adopt put: {res:?}"
-    );
+    denied(&c, &body).await;
     c.dependencies.insert("bucketGeneration".into(), generation);
-    assert_eq!(status().await?.revision, 0);
+    assert_eq!(status(PATH).await?.revision, 0);
     let (a, b) = tokio::join!(put(&c, &body), put(&c, &body));
     assert!(a.is_ok() || b.is_ok(), "{a:?} {b:?}");
     put(&c, &body).await?;
-    let mut live = status().await?;
+    let mut live = status(PATH).await?;
     assert!(live.revision == 1 && live.enabled);
     for (op, enabled) in [("13", true), ("14", false)] {
         req.include_prefixes = Some(vec!["docs/".into()]);
@@ -1697,33 +1704,151 @@ deletionPolicy="retain"
             .insert("incarnation".into(), live.incarnation.unwrap().to_string());
         c.payload = model::ChunkId::from_bytes(&body).0;
         put(&c, &body).await?;
-        live = status().await?;
+        live = status(PATH).await?;
         assert_eq!(
             (live.enabled, live.revision),
             (enabled, c.expected_revision.unwrap() + 1)
         );
     }
     state.release_lease(target, &c.lease).await?;
-    assert!(
-        apply(target, &ResourceGraph::new(vec![])?, state, drivers, &opts)
-            .await?
-            .is_success()
-    );
+    let empty = ResourceGraph::new(vec![])?;
+    assert!(run(&empty, state).await?.is_success());
     assert!(state.load(target).await?.inventory().is_empty());
     assert_eq!(
-        api.call(
-            ServiceId::S3,
-            http::Request::get(object).body(Bytes::new())?
-        )
-        .await?
-        .body
-        .as_ref(),
+        s3(Method::GET, object, b"").await?.body.as_ref(),
         b"retained"
     );
-    assert_eq!(status().await?.revision, 3);
+    assert_eq!(status(PATH).await?.revision, 3);
     for p in [PATH, object, "/shop-docs"] {
-        api.call(ServiceId::S3, http::Request::delete(p).body(Bytes::new())?)
-            .await?;
+        s3(Method::DELETE, p, b"").await?;
+    }
+    const ARCHIVE: &str = "/shop-archive?gamja-auto-index";
+    s3(Method::PUT, "/shop-archive", b"").await?;
+    let indexed = format!(
+        "{}autoIndex={{enabled=true}}",
+        spec.replace("shop-docs", "shop-archive")
+    );
+    let both = graph(&format!(
+        "{indexed}\n[buckets.prune]\nname='shop-prune'\nadopt=true\nautoIndex={{enabled=true}}"
+    ));
+    s3(Method::PUT, "/shop-prune", b"").await?;
+    assert!(run(&both, state).await?.is_success());
+    let indexed = graph(&indexed);
+    let destroy = state.clone().managed("cli".into(), false, true);
+    assert!(run(&indexed, state).await?.is_success());
+    let pruned = "/shop-prune?gamja-auto-index";
+    assert!(!status(pruned).await?.enabled);
+    for p in [pruned, "/shop-prune"] {
+        s3(Method::DELETE, p, b"").await?;
+    }
+    let source = "/shop-archive/seed.txt";
+    s3(Method::PUT, source, b"retained documents").await?;
+    s3(Method::POST, ARCHIVE, b"").await?;
+    step(false)?;
+    let live = status(ARCHIVE).await?;
+    let rows = async || {
+        dynamo_call(
+            api,
+            "Scan",
+            serde_json::json!({"TableName":live.target_table,"ConsistentRead":true}),
+        )
+        .await
+        .map(|r| r.body)
+    };
+    let before = rows().await?;
+    let scan: serde_json::Value = serde_json::from_slice(&before)?;
+    assert!(scan["Count"].as_u64().unwrap() > 0);
+    log.2.store(true, SeqCst);
+    assert!(!run(&empty, &destroy).await?.is_success());
+    let mut retry = log.0.lock().last().unwrap().1.clone().unwrap();
+    let request = MutationContext::disable_index(&retry.name);
+    let disable = Bytes::from(serde_json::to_vec(&request)?);
+    denied(&retry, &disable).await;
+    retry.lease = acquire().await?;
+    denied(&retry, &disable).await;
+    state.release_lease(target, &retry.lease).await?;
+    retry.lease = destroy
+        .acquire_lease(target, "resume", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await?;
+    for bad in [
+        r#"{"bucket":"shop-archive","enabled":true}"#,
+        r#"{"bucket":"shop-archive","enabled":false,"include_prefixes":[]}"#,
+    ] {
+        let mut changed = retry.clone();
+        changed.payload = model::ChunkId::from_bytes(bad.as_bytes()).0;
+        assert!(changed.encode(bad.as_bytes()).is_err());
+    }
+    let mut wrong = retry.clone();
+    wrong.action = Action::Create;
+    wrong.expected_revision = None;
+    wrong.dependencies.retain(|k, _| k.starts_with("bucket"));
+    denied(&wrong, &disable).await;
+    wrong = retry.clone();
+    wrong.action = Action::Update(retry.dependencies["bucket"].clone());
+    denied(&wrong, &disable).await;
+    let bad = http::Request::delete(ARCHIVE).body(disable.clone())?;
+    assert!(api.stack_resource(&retry, bad).await.is_err());
+    let _ = tokio::join!(put(&retry, &disable), s3(Method::POST, ARCHIVE, b""));
+    put(&retry, &disable).await?;
+    wrong = retry.clone();
+    wrong.dependencies.remove("targetTable");
+    assert!(wrong.encode(&disable).is_err());
+    wrong.dependencies.insert("targetTable".into(), "x".into());
+    denied(&wrong, &disable).await;
+    destroy.release_lease(target, &retry.lease).await?;
+    let record = state.load(target).await?;
+    assert_eq!(record.inventory().len(), 2);
+    let pending = record.pending().values().next().unwrap();
+    assert_eq!(pending.operation_id.0, retry.operation_id);
+    let planned = plan(target, &empty, &destroy, drivers, &Default::default()).await?;
+    let reviewed = ApplyOptions::with_expected_plan(&planned);
+    let report = apply(target, &empty, &destroy, drivers, &reviewed).await?;
+    assert!(report.is_success(), "{report:?}");
+    assert_eq!(planned.retained_indexes, report.retained_indexes);
+    assert_eq!(report.retained_indexes[0].table, live.target_table);
+    assert!(run(&empty, &destroy).await?.applied.is_empty());
+    s3(Method::PUT, "/shop-archive/later.txt", b"later documents").await?;
+    for restart in [false, true] {
+        step(restart)?;
+        let after = status(ARCHIVE).await?;
+        assert!(!after.enabled);
+        assert_eq!(
+            (after.incarnation, after.generation, after.revision),
+            (live.incarnation, live.generation, live.revision + 1)
+        );
+        assert_eq!(before, rows().await?);
+        assert_eq!(
+            s3(Method::GET, source, b"").await?.body.as_ref(),
+            b"retained documents"
+        );
+    }
+    for p in [ARCHIVE, source, "/shop-archive/later.txt", "/shop-archive"] {
+        s3(Method::DELETE, p, b"").await?;
+    }
+    step(false)?;
+    s3(Method::PUT, "/shop-archive", b"").await?;
+    s3(Method::PUT, ARCHIVE, br#"{"enabled":true}"#).await?;
+    retry.lease = destroy
+        .acquire_lease(target, "retry", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await?;
+    assert!(put(&retry, &disable).await.is_err());
+    assert!(status(ARCHIVE).await?.enabled);
+    let mut trigger = pending.clone();
+    trigger.addr.kind = ResourceKind::Trigger;
+    trigger.op = PendingOp::Create;
+    trigger.desired = serde_json::json!({"source":{"s3":{}}});
+    let addr = trigger.addr.clone();
+    destroy
+        .journal(target, &retry.lease, JournalEntry::Pending(trigger))
+        .await?;
+    let veto = destroy.load(target).await.unwrap_err();
+    assert!(veto.to_string().contains("S3 triggers"));
+    destroy
+        .journal(target, &retry.lease, JournalEntry::Removed { addr })
+        .await?;
+    destroy.release_lease(target, &retry.lease).await?;
+    for p in [ARCHIVE, "/shop-archive"] {
+        s3(Method::DELETE, p, b"").await?;
     }
     Ok(())
 }

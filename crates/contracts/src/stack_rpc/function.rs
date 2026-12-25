@@ -628,7 +628,7 @@ impl EsmProjection {
                     }
                 }
             }
-            Action::Recover => return Err(Error::Unauthorized),
+            Action::Recover | Action::DisableRetain(_) => return Err(Error::Unauthorized),
         }
         Ok(actions)
     }

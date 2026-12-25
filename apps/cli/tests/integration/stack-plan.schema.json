@@ -3,7 +3,7 @@
   "title": "gamja.stack.plan/v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["format", "baseGeneration", "specDigest", "planDigest", "changes", "errors", "detach", "retire", "recoveryEntries"],
+  "required": ["format", "baseGeneration", "specDigest", "planDigest", "changes", "errors", "detach", "retire", "retainedIndexes", "recoveryEntries"],
   "properties": {
     "format": { "const": "gamja.stack.plan/v1" },
     "baseGeneration": { "type": "integer", "minimum": 0 },
@@ -13,6 +13,10 @@
     "errors": { "type": "array", "items": { "$ref": "#/$defs/error" } },
     "detach": { "type": "array", "items": { "$ref": "#/$defs/addresses" } },
     "retire": { "type": "array", "items": { "$ref": "#/$defs/retirement" } },
+    "retainedIndexes": { "type": "array", "items": {
+      "type": "object", "additionalProperties": false, "required": ["bucket", "index", "table"],
+      "properties": { "bucket": { "type": "string" }, "index": { "type": "string" }, "table": { "type": "string" } }
+    } },
     "recoveryEntries": { "type": "integer", "minimum": 0 }
   },
   "$defs": {
@@ -34,7 +38,7 @@
       "properties": {
         "addr": { "$ref": "#/$defs/addr" },
         "physical": { "type": "string" },
-        "action": { "enum": ["create", "update", "replace", "delete", "orphan", "adopt", "noOp"] },
+        "action": { "enum": ["create", "update", "replace", "delete", "disableRetain", "orphan", "adopt", "noOp"] },
         "reason": { "enum": ["missing", "driftedDeleted", "fieldChanged", "immutableFieldChanged", "pruned", "retained", "adopted", "inSync", "dependencyChanged"] },
         "fields": {
           "type": "array",

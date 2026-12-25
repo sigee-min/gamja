@@ -54,6 +54,15 @@ impl AutoRagWorker {
             .unwrap_or(false))
     }
 
+    pub fn matches_index(&self, id: &str, image: &IndexImage) -> Result<bool> {
+        let snap = self.engine.store().snapshot()?;
+        Ok(snap
+            .get_with(&disabled_reservation_key(id), |value| {
+                Ok(value == image.stamp(true))
+            })?
+            .unwrap_or(false))
+    }
+
     pub fn stage_index(&self, bucket: &str, attempt: &[u8; 32], image: &IndexImage) -> Result<()> {
         let id = bucket_auto_index_policy_id(bucket)?;
         for policy in image.observed.iter().chain(&image.next) {

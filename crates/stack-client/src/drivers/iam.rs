@@ -68,6 +68,7 @@ pub(super) fn request(
     let name = node.physical.as_str();
     let item = format!("{base}/{account}/{name}");
     let builder = match action {
+        Action::DisableRetain(_) => return Err(invalid()),
         Action::Recover => return Request::get(item).body(Bytes::new()).map_err(failed),
         Action::Create => Request::post(base),
         Action::Update(_) => Request::put(item),

@@ -14,6 +14,77 @@ use contracts::{
 };
 use model::{ChunkId, Error, Result};
 
+pub(super) fn verify_retirement(
+    db: &super::super::Db<'_>,
+    c: &super::MutationContext,
+    intent: &super::Intent,
+    destroy: bool,
+) -> Result<()> {
+    use stack::{
+        engine::{DeletionPolicy, PendingOp, ResourceAddr, ResourceKind},
+        registry::{Key, Row},
+    };
+    let read = |key: Key| -> Result<Option<Row>> {
+        let row = db
+            .get(&key.sk(&c.target))
+            .map_err(unknown)?
+            .map(|data| super::super::unpack(&data))
+            .transpose()
+            .map_err(unknown)?;
+        if row.as_ref().is_some_and(|r| !key.matches_row(r)) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(row)
+    };
+    let addr = &intent.address;
+    let Some(Row::Pending(p)) = read(Key::Pending(addr.clone()))? else {
+        return Err(Error::Unauthorized);
+    };
+    let PendingOp::DisableRetain { id } = p.op else {
+        return Err(Error::Unauthorized);
+    };
+    let parent = ResourceAddr::new(ResourceKind::Bucket, &c.logical);
+    let Some(Row::Inventory(_, bucket)) = read(Key::Inventory(parent.clone()))? else {
+        return Err(Error::Unauthorized);
+    };
+    let item = match read(Key::Inventory(addr.clone()))? {
+        Some(Row::Inventory(_, i)) if i.id == id => i,
+        _ => match read(Key::Retirement(addr.clone(), id.clone()))? {
+            Some(Row::Retirement(r)) => r.old,
+            _ => return Err(Error::Unauthorized),
+        },
+    };
+    let evidence = &p.desired["publication"];
+    if p.operation_id != intent.operation_id
+        || p.physical != intent.name
+        || item.physical != intent.name
+        || bucket.physical != intent.name
+        || bucket.id != id
+        || (destroy && bucket.deletion != DeletionPolicy::Retain)
+        || p.bindings != item.bindings
+        || !matches!(p.bindings.as_slice(), [b] if b.addr == parent && b.id == id)
+        || evidence["destroy"] != destroy
+        || evidence["bucket"] != id.as_str()
+        || evidence["revision"].as_u64() != c.expected_revision
+        || c.dependencies["bucket"] != id.as_str()
+        || evidence["incarnation"] != c.dependencies["incarnation"]
+        || evidence["targetTable"] != c.dependencies["targetTable"]
+        || evidence["generation"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .as_ref()
+            != c.dependencies.get("generation")
+        || evidence["bucketGeneration"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .as_ref()
+            != c.dependencies.get("bucketGeneration")
+    {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}
+
 struct BucketImage<'a>(&'a Projection, TableId, &'a EpochGuards);
 
 impl BucketOwnership for BucketImage<'_> {
@@ -55,7 +126,10 @@ pub(super) fn execute(
         let request = match (&c.action, &effect) {
             (Action::Recover, Effect::Recover) => None,
             (Action::Delete(_), Effect::Delete) if c.payload == ChunkId::from_bytes(b"").0 => None,
-            (Action::Create | Action::Update(_), Effect::AutoIndex(req)) => {
+            (
+                Action::Create | Action::Update(_) | Action::DisableRetain(_),
+                Effect::AutoIndex(req),
+            ) => {
                 req.validate()?;
                 if req.bucket != c.name || json_digest(req)? != c.payload {
                     return Err(Error::Unauthorized);
@@ -65,6 +139,17 @@ pub(super) fn execute(
             _ => return Err(Error::Unauthorized),
         };
         if let Some(receipt) = prior {
+            if c.retains_index() {
+                let owner = call
+                    .registry
+                    .bucket_owner(catalog)
+                    .index_plan(scope, intent, c, request, true)?;
+                if receipt.incarnation != owner.descriptor()?.incarnation {
+                    return Err(Error::Unauthorized);
+                }
+                call.check_deadline()?;
+                return Ok(ServiceReply::Published(receipt.incarnation.0));
+            }
             let id = bucket_dep()?;
             let (_, parent) = catalog.bound_parent(scope, intent, id)?;
             let instance = parent.container.bucket_instance();
@@ -83,7 +168,7 @@ pub(super) fn execute(
         let owner = call
             .registry
             .bucket_owner(catalog)
-            .index_plan(scope, intent, c, request)?;
+            .index_plan(scope, intent, c, request, false)?;
         return Ok(ServiceReply::Published(
             call.registry
                 .attempt(scope, call.lease, owner.descriptor()?, &owner)?

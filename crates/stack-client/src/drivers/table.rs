@@ -13,6 +13,7 @@ fn stream(node: &ResourceNode) -> Result<Value> {
 pub(super) fn request(node: &ResourceNode, action: &Action, account: &str) -> Result<Wire> {
     let name = &node.physical.0;
     let (op, body) = match action {
+        Action::DisableRetain(_) => return Err(invalid()),
         Action::Recover => ("DescribeTable", json!({"TableName":name})),
         Action::Delete(_) => ("DeleteTable", json!({"TableName":name})),
         Action::Update(_) => (

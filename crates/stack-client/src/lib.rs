@@ -302,6 +302,9 @@ impl StackRegistryClient {
 
 #[async_trait]
 impl StackStatePort for StackRegistryClient {
+    fn destroying(&self) -> bool {
+        self.destroy
+    }
     fn publication_lock(&self) -> Option<&tokio::sync::Mutex<()>> {
         Some(&self.writes)
     }

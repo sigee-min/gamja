@@ -209,6 +209,8 @@ pub(super) async fn exercise(
         assert_eq!(event["message"], expected, "{stack_name}");
     }
     cluster.lock().cr = original;
+    cluster.lock().cr["spec"]["buckets"] =
+        json!({"docs":{"name":"operator-docs","adopt":true,"autoIndex":{"enabled":true}}});
     let target = StackTarget::new("acme", "shop", "main");
     let sqs = agent.queues.sqs_client()?;
     let delay = async || {
@@ -332,7 +334,12 @@ pub(super) async fn exercise(
     let c = cluster.lock();
     assert_eq!(c.cr["metadata"]["finalizers"], json!([]));
     assert!(c.outputs.is_empty());
-    assert!(!c.events.is_empty());
+    assert!(c.events.iter().any(|event| {
+        event["reason"] == "IndexRetained"
+            && event["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("rag.operator-docs"))
+    }));
     assert!(
         !json!([c.events, c.cr, c.outputs])
             .to_string()

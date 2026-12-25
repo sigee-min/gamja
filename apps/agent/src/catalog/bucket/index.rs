@@ -184,6 +184,7 @@ impl<'a> Buckets<'a> {
         intent: &Intent,
         context: &MutationContext,
         request: Option<&PutBucketAutoIndexReq>,
+        replay: bool,
     ) -> Result<Self> {
         let id = context
             .dependencies
@@ -205,7 +206,7 @@ impl<'a> Buckets<'a> {
             instance.owner_generation,
         ))?)
         .0;
-        let (observed, next) = runtime.plan_index(context, request, &owner)?;
+        let (observed, next) = runtime.plan_index(context, request, &owner, replay)?;
         let mut image = IndexImage {
             owner,
             observed,
@@ -215,6 +216,21 @@ impl<'a> Buckets<'a> {
             ddl: None,
         };
         index.plan_generation(&mut image, &intent.target.account)?;
+        if context.retains_index() {
+            let policy = image.observed.as_ref().ok_or_else(changed)?;
+            let generation = image
+                .prior_job
+                .as_ref()
+                .map_or(0, |job| job.active_generation);
+            if context.dependencies.get("targetTable") != Some(&policy.target_table)
+                || context.dependencies.get("generation") != Some(&generation.to_string())
+                || (replay
+                    && !runtime
+                        .with_index_owner(false, |w| w.matches_index(&policy.policy_id, &image))?)
+            {
+                return Err(changed());
+            }
+        }
         let descriptor = Descriptor {
             intent: intent.clone(),
             region: scope.region.into(),

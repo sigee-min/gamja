@@ -17,6 +17,7 @@ pub(super) fn request(node: &ResourceNode, action: &Action, account: &str) -> Re
             json!({"QueueUrl":url,"Attributes":node.desired["attributes"]}),
         ),
         Action::Delete(_) => ("DeleteQueue", json!({"QueueUrl":url})),
+        Action::DisableRetain(_) => return Err(invalid()),
         Action::Recover => (
             "GetQueueAttributes",
             json!({"QueueUrl":url,"AttributeNames":["All"]}),

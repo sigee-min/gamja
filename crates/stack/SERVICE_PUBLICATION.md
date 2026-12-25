@@ -119,9 +119,20 @@ and incarnation. For updates and deletes, set `expected_revision` to that
 revision and include the configuration's `incarnation` in the dependencies.
 Filter edits and disabling also advance the revision.
 
-Remove Auto-Index from the spec and apply before destroying a stack. Apply sends
-a signed Update PUT with `enabled=false` before orphaning to retain indexed data.
-Destroy leases cannot authorize this update. An explicit empty DELETE removes exclusively owned toggle resources.
+Destroy retires managed Auto-Index with action `{"disableRetain":"<bucket physical ID>"}`.
+Apply pruning uses signed Update. Both sign exactly `{"bucket":"shop-docs","enabled":false}`
+for the example bucket, with `targetTable` and decimal `generation` added to the
+three existing dependencies. Neither permits configuration edits. The plan and
+successful result identify the retained bucket, disabled policy and backing table.
+The original objects, chunks, vectors and active generation remain available.
+
+Set the parent bucket and any managed backing table to `deletionPolicy = "retain"`
+and apply that policy before destroy. A conflicting deletion blocks the plan.
+On interruption, retry the same command with the original target and credentials.
+A fresh lease reauthorizes the journaled operation, its original revision and its
+exact signed body. If an identity changed, inspect status and inventory and
+resolve ownership before retrying. Never recreate by name to clear a pending entry.
+An ordinary explicit DELETE removes exclusively owned toggle resources.
 Enrolled clusters support reads only on this signed route.
 
 Use an empty GET with `Recover` only for a lost create reply. For a lost

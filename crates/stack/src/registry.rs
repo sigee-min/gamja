@@ -176,6 +176,10 @@ impl JournalEntry {
         };
         std::iter::once(Key::Inventory(addr.clone()))
             .chain(
+                (addr.kind == ResourceKind::AutoIndex && matches!(self, Self::Retired { .. }))
+                    .then(|| Key::Pending(addr.clone())),
+            )
+            .chain(
                 self.identities()
                     .into_iter()
                     .map(|id| Key::Retirement(addr.clone(), id.clone())),
@@ -194,7 +198,7 @@ impl JournalEntry {
             Self::Pending(_) => (true, false),
             Self::Committed { .. } | Self::Removed { .. } => (true, true),
             Self::ReplacementCreated { .. } => (publishing, publishing),
-            Self::Retired { .. } => (false, false),
+            Self::Retired { addr, .. } => (addr.kind == ResourceKind::AutoIndex, false),
             Self::StackBranchPendingCreate { .. }
             | Self::StackBranchOwned { .. }
             | Self::StackBranchCleared => unreachable!(),

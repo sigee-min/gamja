@@ -362,6 +362,7 @@ pub enum ChangeAction {
     Update,
     Replace,
     Delete,
+    DisableRetain,
     Orphan,
     Adopt,
     NoOp,
@@ -393,6 +394,23 @@ pub struct Change {
     pub reason: ChangeReason,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedIndex {
+    pub bucket: PhysicalName,
+    pub index: String,
+    pub table: String,
+}
+
+impl fmt::Display for RetainedIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Retain bucket {}, disabled index {} and table {}",
+            self.bucket, self.index, self.table
+        )
+    }
+}
+
 /// Deterministic, versioned reconcile plan (`gamja.stack.plan/v1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -407,6 +425,7 @@ pub struct Plan {
     pub detach: Vec<Vec<ResourceAddr>>,
     /// Superseded identities whose cleanup is still outstanding.
     pub retire: Vec<crate::engine::state::Retirement>,
+    pub retained_indexes: Vec<RetainedIndex>,
     pub recovery_entries: usize,
 }
 
@@ -535,6 +554,7 @@ pub struct ApplyReport {
     pub plan_digest: Digest,
     pub applied: Vec<AppliedChange>,
     pub failed: Option<FailedChange>,
+    pub retained_indexes: Vec<RetainedIndex>,
     pub resumed_pending: usize,
 }
 

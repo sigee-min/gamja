@@ -5,7 +5,7 @@ pub(super) fn request(node: &ResourceNode, action: &Action) -> Result<Wire> {
         Action::Create => Request::put(format!("/{name}")),
         Action::Delete(_) => Request::delete(format!("/{name}")),
         Action::Recover => Request::get(format!("/{name}?location")),
-        Action::Update(_) => return Err(invalid()),
+        Action::Update(_) | Action::DisableRetain(_) => return Err(invalid()),
     };
     req.body(Bytes::new()).map_err(failed)
 }

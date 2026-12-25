@@ -4,11 +4,9 @@ use crate::branch_policy::unbind_created_branch_iam_policy;
 use crate::engine::digest::canonical_json_digest;
 use crate::engine::driver::{DriverRegistry, MutationFence};
 use crate::engine::error::{EngineError, StateError};
-use crate::engine::execute::{
-    ExecContext, NodeExecInput, execute_node_change, execute_prune_item, execute_retirement,
-};
+use crate::engine::execute::{ExecContext, NodeExecInput, execute_cleanup, execute_node_change};
 use crate::engine::graph::ResourceGraph;
-use crate::engine::plan::{BranchPlanContext, Cleanup, EvaluatedPlan, PriorView, plan_with_record};
+use crate::engine::plan::{BranchPlanContext, EvaluatedPlan, PriorView, plan_with_record};
 use crate::engine::state::{
     DeploymentRecord, StackBranchBinding, StackStatePort, StackTarget, validate_pending_create,
 };
@@ -352,6 +350,9 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
 ) -> Result<AttemptOutcome, EngineError> {
     let concurrency = opts.concurrency.max(1);
     let mut original = ctx.state.load(ctx.target).await?;
+    if !original.pending().is_empty() {
+        super::plan::check_preservation(graph, &original)?;
+    }
     // A journaled, possibly partially reclaimed delete is irrevocable. Only
     // replay of its exact intent can settle it, even if the name is reused.
     let mut settled = Vec::new();
@@ -440,9 +441,9 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
     } = evaluated;
     drop(observations);
     // Take only the used fields and free the rest of the plan.
-    let (plan_digest, changes, errors) = {
+    let (plan_digest, changes, errors, retained_indexes) = {
         let p = plan;
-        (p.plan_digest, p.changes, p.errors)
+        (p.plan_digest, p.changes, p.errors, p.retained_indexes)
     };
     let record = match record {
         Cow::Owned(projected) => {
@@ -491,6 +492,7 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
         generation: record.generation,
         plan_digest,
         applied: Vec::new(),
+        retained_indexes: Vec::new(),
         failed: None,
         resumed_pending: resumed + recovery.len(),
     };
@@ -642,6 +644,7 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
         }
     }
 
+    report.retained_indexes = retained_indexes;
     if !report.applied.is_empty()
         || report.resumed_pending > 0
         || metadata_synced
@@ -664,16 +667,6 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
             .await?;
     }
     Ok(AttemptOutcome::Done(report))
-}
-
-async fn execute_cleanup<S: StackStatePort + ?Sized>(
-    ctx: ExecContext<'_, S>,
-    task: Cleanup,
-) -> Result<Result<AppliedChange, FailedChange>, EngineError> {
-    match task.prune {
-        Some(action) => execute_prune_item(ctx, task.addr, action, task.item).await,
-        None => execute_retirement(ctx, task.addr, task.item).await,
-    }
 }
 
 /// Stop scheduling on the first failure, but drain every already-dispatched task.
