@@ -480,6 +480,33 @@ async fn dlq_redrive_and_start_message_move_task_roundtrip() {
     let moved = recv_msgs(&engine, &src.queue_url, 10, None, None).await;
     assert_eq!((moved.len(), moved[0].body.as_str()), (1, "next"));
     assert_eq!(counts(&engine, &dlq.queue_url).await, ["0", "0", "0"]);
+
+    let destination = PeekMessagesReq {
+        queue_url: src.queue_url.clone(),
+        ..Default::default()
+    };
+    let snapshot = async || {
+        (
+            engine.list_message_move_tasks(&list).await.unwrap().results,
+            engine.peek_messages(&peek).await.unwrap(),
+            engine.peek_messages(&destination).await.unwrap(),
+        )
+    };
+    for (invalid, valid) in [(501, 500), (0, 1)] {
+        send_msg(&engine, &dlq.queue_url, "rate boundary").await;
+        let before = snapshot().await;
+        let mut request = start.clone();
+        request.max_number_of_messages_per_second = Some(invalid);
+        let error = engine.start_message_move_task(&request).await.unwrap_err();
+        assert_eq!(error.code, SqsErrorCode::InvalidParameterValue);
+        assert_eq!(snapshot().await, before);
+
+        request.max_number_of_messages_per_second = Some(valid);
+        let task = engine.start_message_move_task(&request).await.unwrap();
+        assert_eq!(wait(&task.task_handle, "COMPLETED").await, 1);
+        let history = engine.list_message_move_tasks(&list).await.unwrap().results;
+        assert_eq!(history[0].max_number_of_messages_per_second, Some(valid));
+    }
     engine
         .set_queue_attributes(&SetQueueAttributesReq {
             queue_url: src.queue_url.clone(),
