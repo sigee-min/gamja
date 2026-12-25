@@ -14,6 +14,7 @@ use std::{
 
 use parking_lot::{Condvar, Mutex};
 
+use super::DEFAULT_FLUSH_WAIT;
 use crate::{
     Error, Result,
     fault::{WritePhase, must_fence},
@@ -189,6 +190,22 @@ impl BgFlusher {
         }
     }
 
+    /// Wait once for the walk that runs now, holding no Store lock and until
+    /// `deadline` at the latest. False if shutdown or a pause ended the wait.
+    fn yield_to_walk(&self, deadline: Instant) -> bool {
+        let mut guard = self.state.lock();
+        let walk = guard.walks_started;
+        while guard.walks_ended < walk {
+            if guard.shutdown || guard.pause_count > 0 {
+                return false;
+            }
+            if self.walk_cv.wait_until(&mut guard, deadline).timed_out() {
+                break;
+            }
+        }
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn join_walk(&self) {
         let walker = self.state.lock().walker.take();
@@ -200,6 +217,7 @@ impl BgFlusher {
     pub(super) fn pause_and_wait(&self, inner: &Inner) -> Result<BgFlushPauseGuard<'_>> {
         let mut guard = self.state.lock();
         guard.pause_count += 1;
+        self.walk_cv.notify_all();
         let pause_guard = BgFlushPauseGuard { flusher: self };
         while guard.flushing_active {
             if inner.fenced.load(Ordering::Acquire) {
@@ -260,6 +278,17 @@ fn bg_flush_loop(weak_inner: &Weak<Inner>, flusher: &BgFlusher) {
 }
 
 pub(super) fn run_one_bg_flush_cycle(store: &Store) -> bool {
+    // The walk for dead pages pins what was replaced since it began, and a set that is
+    // partly written cannot be given back. So when pages are short, wait for the walk
+    // here, before anything is frozen, and only then look at the store.
+    let overlay = &store.inner.delta_overlay;
+    if overlay.claims.marked_short()
+        && !overlay
+            .bg_flush
+            .yield_to_walk(Instant::now() + DEFAULT_FLUSH_WAIT)
+    {
+        return true;
+    }
     if store.is_fenced() {
         return false;
     }
@@ -336,7 +365,36 @@ pub(super) fn run_one_bg_flush_cycle(store: &Store) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::{KvOp, Limits, Store, device::Group};
-    use std::time::Duration;
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    // The waiter has to be asleep before the pause or the shutdown arrives.
+    #[allow(clippy::disallowed_methods)]
+    fn a_wait_for_a_walk_ends_at_its_deadline_a_pause_or_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let group = Group::create_image(dir.path().join("walk.img"), 32 << 20).unwrap();
+        let store = Store::new(group, Limits::default()).unwrap();
+        let flusher = &store.inner.delta_overlay.bg_flush;
+        // A walk that never ends.
+        flusher.state.lock().walks_started += 1;
+        let after = |wait| Instant::now() + Duration::from_millis(wait);
+        assert!(flusher.yield_to_walk(after(20)));
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| flusher.yield_to_walk(after(60_000)));
+            thread::sleep(Duration::from_millis(20));
+            let _pause = flusher.pause_and_wait(&store.inner).unwrap();
+            assert!(!waiting.join().unwrap());
+        });
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| flusher.yield_to_walk(after(60_000)));
+            thread::sleep(Duration::from_millis(20));
+            flusher.shutdown_and_join();
+            assert!(!waiting.join().unwrap());
+        });
+    }
 
     #[test]
     fn a_frozen_epoch_keeps_its_claims_until_it_is_in_the_tree() {
