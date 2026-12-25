@@ -6,10 +6,13 @@ use super::{
 };
 use contracts::{
     BlobPort, PreparedBlob,
-    slab::{ExtentPtr, release_intent::build_release_intent_entry},
+    slab::{ScopedSlabWrite, StagedExtents, release_intent::build_release_intent_entry},
 };
 use model::{ChunkId, DatasetId, Error, OperationDecision, OperationId, PreparedReceipt, Result};
-use std::io::{Read, Write};
+use std::{
+    io::{Read, Write},
+    sync::Arc,
+};
 use volume::Snapshot;
 
 /// Upper bound on manifest blocks one aborted-cleanup transaction may delete.
@@ -22,6 +25,8 @@ pub struct Cleanup {
     pub removed_blocks: usize,
     pub more: bool,
 }
+
+const RETRY_NOT_HELD: &str = "native retry body is not held intact";
 
 pub(crate) fn transaction_stage(
     tx: &mut dyn volume::kv::RawKv,
@@ -52,6 +57,10 @@ impl NativeBlob {
             StageKind::Aborted => {
                 return Err(Error::Conflict("native operation was aborted".into()));
             }
+            // Refused before the epoch moves or a receipt leaves.
+            _ if stage.chunks != 0 && !stage.releases_extents() => {
+                return Err(Error::corruption(RETRY_NOT_HELD));
+            }
             StageKind::Prepared | StageKind::Committed => {
                 tx.abort()?;
                 return Ok(stage);
@@ -60,6 +69,9 @@ impl NativeBlob {
                 stage.epoch = stage.epoch.checked_add(1).ok_or_else(|| {
                     Error::ResourceExhausted("native operation epoch exhausted".into())
                 })?;
+                // Only reached with no stored batch or with held ones. The new epoch
+                // refuses whoever claimed the stage before.
+                stage.held_batches = true;
             }
         }
         tx.put(&keys::stage(dataset, operation), &stage.encode())?;
@@ -67,14 +79,23 @@ impl NativeBlob {
         Ok(stage)
     }
 
+    /// Moves a freshly staged batch into the owner that its commit takes over.
+    pub(super) fn hold(&self, staged: ScopedSlabWrite<'_>) -> StagedExtents {
+        StagedExtents::from_extents(
+            Arc::clone(&self.inner.slab),
+            staged.disarm_after_kv_commit(),
+        )
+    }
+
     pub(super) fn flush_batch(
         &self,
         dataset: DatasetId,
         operation: OperationId,
         expected: &mut Stage,
-        ptrs: &[ExtentPtr],
+        held: StagedExtents,
         final_hash: Option<ChunkId>,
     ) -> Result<u64> {
+        let ptrs = held.extents();
         if ptrs.is_empty() {
             return Ok(0);
         }
@@ -82,6 +103,7 @@ impl NativeBlob {
         let current = transaction_stage(&mut tx, dataset, operation)?
             .ok_or_else(|| Error::corruption("native pending stage disappeared"))?;
         if current.kind != StageKind::Pending
+            || !current.held_batches
             || current.epoch != expected.epoch
             || current.logical != expected.logical
             || current.chunks != expected.chunks
@@ -106,8 +128,10 @@ impl NativeBlob {
             expected.hash = hash;
         }
         tx.put(&keys::stage(dataset, operation), &expected.encode())?;
+        let stored_bytes = super::stored_bytes(ptrs);
+        tx.attach_commit_guard(Box::new(held));
         tx.commit()?;
-        Ok(super::stored_bytes(ptrs))
+        Ok(stored_bytes)
     }
 
     fn finish(
@@ -121,6 +145,7 @@ impl NativeBlob {
         let mut stage = transaction_stage(&mut tx, dataset, operation)?
             .ok_or_else(|| Error::corruption("native stage disappeared before preparation"))?;
         if stage.kind != StageKind::Pending
+            || !stage.held_batches
             || stage.epoch != expected.epoch
             || stage.logical != expected.logical
             || stage.chunks != expected.chunks
@@ -194,7 +219,10 @@ impl NativeBlob {
                 break;
             }
             let block = Block::decode(value)?;
-            released_ptrs.extend(block.ptrs);
+            // An unmarked batch may already have lost its share on an interrupted write.
+            if stage.releases_extents() {
+                released_ptrs.extend(block.ptrs);
+            }
             keys.push(key.clone());
         }
         drop(page);
@@ -224,10 +252,11 @@ impl NativeBlob {
         dataset: DatasetId,
         operation: OperationId,
         state: &mut Stage,
-        ptrs: &[ExtentPtr],
+        held: StagedExtents,
         position: u64,
         hash: ChunkId,
     ) -> Result<PreparedBlob> {
+        let ptrs = held.extents();
         let tail_bytes = ptrs.iter().map(|ptr| u64::from(ptr.raw_len)).sum::<u64>();
         if state.logical.checked_add(tail_bytes) != Some(position) {
             return Err(Error::corruption(
@@ -241,7 +270,7 @@ impl NativeBlob {
             })
         } else {
             // Only clean EOF permits the final payload/Manifest and PREPARED proof in one root.
-            let stored_bytes = self.flush_batch(dataset, operation, state, ptrs, Some(hash))?;
+            let stored_bytes = self.flush_batch(dataset, operation, state, held, Some(hash))?;
             Ok(PreparedBlob {
                 receipt: state.receipt(dataset, operation)?,
                 stored_bytes,
@@ -286,10 +315,8 @@ impl NativeBlob {
                 verified += 1;
             } else {
                 if batcher.should_flush_before(raw.len()) {
-                    let guard = batcher.flush_into_scoped(self.inner.slab.as_ref())?;
-                    stored_bytes +=
-                        self.flush_batch(dataset, operation, &mut state, guard.extents(), None)?;
-                    let _ = guard.disarm_after_kv_commit();
+                    let held = self.hold(batcher.flush_into_scoped(self.inner.slab.as_ref())?);
+                    stored_bytes += self.flush_batch(dataset, operation, &mut state, held, None)?;
                 }
                 batcher.push(raw, sketch);
             }
@@ -326,17 +353,10 @@ impl NativeBlob {
             });
         }
         drop(snapshot);
-        let guard = batcher.flush_into_scoped(self.inner.slab.as_ref())?;
+        let held = self.hold(batcher.flush_into_scoped(self.inner.slab.as_ref())?);
         let hash = ChunkId(*hasher.finalize().as_bytes());
-        let mut prepared = self.finalize_pending_stream(
-            dataset,
-            operation,
-            &mut state,
-            guard.extents(),
-            position,
-            hash,
-        )?;
-        let _ = guard.disarm_after_kv_commit();
+        let mut prepared =
+            self.finalize_pending_stream(dataset, operation, &mut state, held, position, hash)?;
         prepared.stored_bytes += stored_bytes;
         Ok(prepared)
     }
@@ -419,6 +439,14 @@ impl NativeBlob {
                         "operation ID reused with different content".into(),
                     ));
                 }
+                // Equal pointers prove no body: the extent must still be held and read intact.
+                let mut held = ScopedSlabWrite::with_capacity(self.inner.slab.as_ref(), 1);
+                held.pin(ptr)
+                    .and_then(|_| self.inner.slab.get(ptr))
+                    .map_err(|error| match error {
+                        Error::NotFound => Error::corruption(RETRY_NOT_HELD),
+                        other => other,
+                    })?;
                 return Ok(super::stored_bytes(std::slice::from_ref(ptr)));
             }
             at = at

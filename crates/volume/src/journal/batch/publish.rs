@@ -9,6 +9,12 @@ use crate::{
 };
 use std::{borrow::Cow, sync::atomic::Ordering};
 
+fn hand_over(held: approval::Held<'_>) {
+    for guard in held.into_iter().flatten() {
+        guard.hand_over();
+    }
+}
+
 pub(super) struct BatchPlan {
     pub(super) cursor: Cursor,
     pub(super) sizes: [u64; approval::MAX_BATCH],
@@ -71,8 +77,9 @@ impl Shard {
 
         fill_fused_payload_buf(items, plan, payload_buf.as_mut_slice(), group_padded);
 
-        let prepared = stamp(items)
-            .and_then(|()| self.healthy())
+        let stamped = stamp(items).and_then(|()| self.healthy());
+        let held = approval::BatchRecord::take_held(items);
+        let prepared = stamped
             .and_then(|()| self.build_batch_records(items, plan))
             .and_then(|(records, running_cut)| {
                 proof::encode_batch_into(&records, proof_buf.as_mut_slice())?;
@@ -87,6 +94,8 @@ impl Shard {
             }
         };
 
+        // Commit border: the chain below can leave this batch durable.
+        hand_over(held);
         let submit_result = self.submit_fused_io(
             &segment,
             self.io.segments.file_offset(first_offset),
@@ -189,6 +198,7 @@ impl Shard {
         stamp: impl FnOnce(&mut [approval::BatchRecord<'_>]) -> Result<()>,
         reply_memories: &mut [Option<MemoryLease>; approval::MAX_BATCH],
     ) -> Result<(Vec<PublishedRecord>, Cursor)> {
+        let mut held = approval::BatchRecord::take_held(items);
         let mut pos = 0usize;
         while pos < plan.non_empty_len {
             let first_idx = plan.non_empty[pos];
@@ -218,6 +228,8 @@ impl Shard {
                     let item = &items[idx];
                     [item.descriptor, item.payload, &ZERO_PAGE[..pad]]
                 });
+                // Commit border: from the first payload byte the batch can be durable.
+                hand_over(std::mem::take(&mut held));
                 if group_padded <= segment.max_transfer() as u64 {
                     segment.observe_journal_phase(JournalPhase::Payload, || {
                         frames::write_durable(&segment, at, slices)
@@ -241,6 +253,8 @@ impl Shard {
         self.healthy()?;
 
         let (records, running_cut) = self.build_batch_records(items, plan)?;
+        // The same border for a batch without any payload byte.
+        hand_over(held);
         if let Err(e) = self.write_approval_batch(&records) {
             self.fence_io("proof", &e);
             return Err(Error::OutcomeUnknown(

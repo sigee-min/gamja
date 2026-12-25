@@ -482,7 +482,8 @@ impl ReplicaApplier {
             })
             .collect();
         if !records.is_empty() {
-            self.runtime.append_replicated_batch(&records)?;
+            self.runtime
+                .append_replicated_batch(&records, &mut volume::CommitGuards::new())?;
         }
 
         let matched_through = batch.last_order();

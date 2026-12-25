@@ -6,6 +6,7 @@ use crate::{
 use bytes::Bytes;
 use model::{Error, Result};
 use std::sync::{Arc, atomic::Ordering};
+use volume::CommitGuards;
 
 impl Runtime {
     pub(super) fn quorum_mode(&self) -> Result<QuorumMode> {
@@ -163,7 +164,7 @@ impl Runtime {
         table_id: u64,
         encoded_ops: Bytes,
     ) -> Result<bool> {
-        self.project_guarded_batch(table_id, encoded_ops, None)
+        self.project_guarded_batch(table_id, encoded_ops, None, &mut CommitGuards::new())
             .map(|generation| generation.is_some())
     }
 
@@ -172,6 +173,7 @@ impl Runtime {
         table_id: u64,
         encoded_ops: Bytes,
         cut_guard: Option<contracts::branch_stack::StackCutProof>,
+        held: &mut CommitGuards,
     ) -> Result<Option<u64>> {
         self.require_writable()?;
         let store = &self.bound.pool.store;
@@ -179,10 +181,12 @@ impl Runtime {
             if cut_guard.is_some() {
                 return Err(Error::Conflict("stack cut lost quorum authority".into()));
             }
-            return table_kv::apply_tkv1_with_generation(store, &encoded_ops);
+            return table_kv::apply_tkv1_with_generation(store, &encoded_ops, held);
         }
         let mut batch = table_kv::ValidatedTableKvBatch::new(store, encoded_ops)?;
         batch.cut_guard = cut_guard;
+        // The pending submission owns them from here; a refusal drops and releases.
+        batch.held = std::mem::take(held);
         self.submit_kv_batch(table_id, batch)
     }
 
@@ -295,8 +299,14 @@ impl contracts::storage::KvDurabilityPort for Runtime {
         self.reconcile_table_acquisitions()
     }
 
-    fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
-        self.commit_table_kv_batch(scope_id, Bytes::copy_from_slice(encoded_ops))?;
+    fn commit_kv_ops(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+        held: &mut CommitGuards,
+    ) -> Result<bool> {
+        let ops = Bytes::copy_from_slice(encoded_ops);
+        self.project_guarded_batch(scope_id, ops, None, held)?;
         Ok(true)
     }
 
@@ -305,8 +315,9 @@ impl contracts::storage::KvDurabilityPort for Runtime {
         scope_id: u64,
         encoded_ops: &[u8],
     ) -> Result<Option<u64>> {
+        let ops = Bytes::copy_from_slice(encoded_ops);
         let generation = self
-            .project_guarded_batch(scope_id, Bytes::copy_from_slice(encoded_ops), None)?
+            .project_guarded_batch(scope_id, ops, None, &mut CommitGuards::new())?
             .ok_or_else(|| Error::Conflict("KV projection precondition failed".into()))?;
         Ok(Some(generation))
     }
@@ -316,6 +327,7 @@ impl contracts::storage::KvDurabilityPort for Runtime {
         scope_id: u64,
         encoded_ops: &[u8],
         deadline: model::KvCommitDeadline,
+        held: &mut CommitGuards,
     ) -> Result<contracts::storage::KvCommitStatus> {
         self.require_writable()?;
         let standalone = matches!(self.quorum_mode()?, QuorumMode::Standalone);
@@ -326,6 +338,7 @@ impl contracts::storage::KvDurabilityPort for Runtime {
             deadline,
             standalone,
             None,
+            held,
         )?)
     }
 
@@ -333,10 +346,11 @@ impl contracts::storage::KvDurabilityPort for Runtime {
         &self,
         scope_id: u64,
         encoded_ops: &[u8],
+        held: &mut CommitGuards,
     ) -> Result<contracts::storage::KvCommitStatus> {
-        kv_commit_status(
-            self.commit_table_kv_batch_conditional(scope_id, Bytes::copy_from_slice(encoded_ops))?,
-        )
+        let ops = Bytes::copy_from_slice(encoded_ops);
+        let applied = self.project_guarded_batch(scope_id, ops, None, held)?;
+        kv_commit_status(applied.is_some())
     }
 }
 
@@ -369,8 +383,9 @@ impl replication::ApprovalApplyPort for Runtime {
     fn append_replicated_batch(
         &self,
         records: &[volume::journal::approval::ReplicatedRecord<'_>],
+        held: &mut dyn volume::CommitGuard,
     ) -> Result<usize> {
-        self.bound.shared.executor.append_replicated(records)
+        self.bound.shared.executor.append_replicated(records, held)
     }
 
     fn wait_for_append(&self, attempt: &mut dyn FnMut() -> Result<bool>) -> Result<()> {

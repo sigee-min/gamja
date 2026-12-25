@@ -21,11 +21,15 @@ impl From<OperationId> for ManifestId {
 }
 
 pub(crate) const STAGE_FLAG_MERKLE_DIGEST: u8 = 0x80;
+/// Every stored batch of the stage was committed with its extents handed over. A retry
+/// answers from stored batches only when this is set.
+pub(crate) const STAGE_FLAG_HELD_BATCHES: u8 = 0x40;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Stage {
     pub kind: StageKind,
     pub merkle_digest: bool,
+    pub held_batches: bool,
     pub epoch: u64,
     pub logical: u64,
     pub chunks: u64,
@@ -52,12 +56,19 @@ impl Stage {
         Self {
             kind: StageKind::Pending,
             merkle_digest: false,
+            held_batches: false,
             epoch,
             logical: 0,
             chunks: 0,
             hash: ChunkId([0; 32]),
             shared: None,
         }
+    }
+
+    // Ordinary committed journal checkpoints have no prepare mark. Only unfinished
+    // unmarked stages lack authority to debit a share during cleanup.
+    pub(super) fn releases_extents(&self) -> bool {
+        self.kind == StageKind::Committed || self.held_batches
     }
 
     pub fn manifest_id(&self, operation: OperationId) -> ManifestId {
@@ -73,12 +84,10 @@ impl Stage {
             StageKind::Committed => 2,
             StageKind::Aborted => 3,
         };
+        let flag = |set: bool, bit: u8| if set { bit } else { 0 };
         b[4] = kind
-            | if self.merkle_digest {
-                STAGE_FLAG_MERKLE_DIGEST
-            } else {
-                0
-            };
+            | flag(self.merkle_digest, STAGE_FLAG_MERKLE_DIGEST)
+            | flag(self.held_batches, STAGE_FLAG_HELD_BATCHES);
         b[5..13].copy_from_slice(&self.epoch.to_be_bytes());
         b[13..21].copy_from_slice(&self.logical.to_be_bytes());
         b[21..29].copy_from_slice(&self.chunks.to_be_bytes());
@@ -96,7 +105,8 @@ impl Stage {
             return Err(Error::corruption("invalid native stage format"));
         }
         let merkle_digest = (b[4] & STAGE_FLAG_MERKLE_DIGEST) != 0;
-        let kind = match b[4] & !STAGE_FLAG_MERKLE_DIGEST {
+        let held_batches = (b[4] & STAGE_FLAG_HELD_BATCHES) != 0;
+        let kind = match b[4] & !(STAGE_FLAG_MERKLE_DIGEST | STAGE_FLAG_HELD_BATCHES) {
             0 => StageKind::Pending,
             1 => StageKind::Prepared,
             2 => StageKind::Committed,
@@ -107,6 +117,7 @@ impl Stage {
         let stage = Self {
             kind,
             merkle_digest,
+            held_batches,
             epoch: model::binary::read_u64_be(&b[5..13])?,
             logical: model::binary::read_u64_be(&b[13..21])?,
             chunks: model::binary::read_u64_be(&b[21..29])?,

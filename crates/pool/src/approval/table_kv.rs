@@ -23,7 +23,8 @@ use std::{
 };
 use volume::transaction::DeadlineReceipt;
 use volume::{
-    AppendedPageBudgetExceeded, KvGuard, KvOp, PAGE_BYTES, Store, Transaction,
+    AppendedPageBudgetExceeded, CommitGuards, KvGuard, KvOp, KvWrite, PAGE_BYTES, Store,
+    Transaction,
     budget::{MAX_WRITE_BYTES, MemoryLease, WriteCost},
     journal::{
         Record,
@@ -128,6 +129,8 @@ pub(crate) struct ValidatedTableKvBatch {
     op_count: usize,
     max_pages: usize,
     transaction_bytes: usize,
+    /// What the batch names, owned by this submission until the journal's border.
+    pub(super) held: CommitGuards,
 }
 
 impl ValidatedTableKvBatch {
@@ -181,6 +184,7 @@ impl ValidatedTableKvBatch {
             op_count,
             max_pages,
             transaction_bytes,
+            held: CommitGuards::new(),
         })
     }
 
@@ -198,10 +202,15 @@ fn tkv1_decoder<'a>(store: &Store, bytes: &'a [u8]) -> Result<Tkv1Decoder<'a>> {
 }
 
 pub(crate) fn apply_tkv1_bytes(store: &Store, bytes: &[u8]) -> Result<bool> {
-    apply_tkv1_with_generation(store, bytes).map(|generation| generation.is_some())
+    apply_tkv1_with_generation(store, bytes, &mut CommitGuards::new())
+        .map(|generation| generation.is_some())
 }
 
-pub(super) fn apply_tkv1_with_generation(store: &Store, bytes: &[u8]) -> Result<Option<u64>> {
+pub(super) fn apply_tkv1_with_generation(
+    store: &Store,
+    bytes: &[u8],
+    held: &mut CommitGuards,
+) -> Result<Option<u64>> {
     let decoder = tkv1_decoder(store, bytes)?;
     if decoder.operation_count() == 0 {
         decoder.visit(is_allowed_tkv1_kv_key, |_| {})?;
@@ -215,6 +224,7 @@ pub(super) fn apply_tkv1_with_generation(store: &Store, bytes: &[u8]) -> Result<
         None,
         ApplyMode::Local,
         ProjectionSlabs::default(),
+        held,
     )
 }
 
@@ -282,6 +292,7 @@ fn project_ops(
         observer,
         ApplyMode::Approved(origin),
         slabs,
+        &mut CommitGuards::new(),
     )
 }
 
@@ -295,6 +306,7 @@ fn apply_ops_to_store(
     observer: Option<&TableKvProjectObserver>,
     mode: ApplyMode,
     slabs: ProjectionSlabs<'_>,
+    held: &mut CommitGuards,
 ) -> Result<Option<u64>> {
     let count = decoder.operation_count();
     if count != reservation.count {
@@ -378,14 +390,19 @@ fn apply_ops_to_store(
                 crate::object_approval::has_pending(&runtime.bound.shared.projection)
             })?;
         }
-        apply_cow_kv_ops_to_store(store, &guards, &kv_ops, mode)?
+        apply_cow_kv_ops_to_store(store, &guards, &kv_ops, mode, held)?
     } else {
+        // A projection replays a journal entry and owns nothing.
+        let write = KvWrite {
+            ops: &kv_ops,
+            held: std::mem::take(held),
+        };
         match mode {
             ApplyMode::Local if guards.is_empty() => store
-                .commit_kv_ops_with_generation(&kv_ops, timeout)
+                .commit_kv_ops_with_generation(write, timeout)
                 .map(Some),
             ApplyMode::Local => {
-                store.commit_kv_ops_checked_with_generation(&guards, &kv_ops, timeout)
+                store.commit_kv_ops_checked_with_generation(&guards, write, timeout)
             }
             ApplyMode::Approved(Some(_)) => {
                 store.commit_approved_projection(&guards, &kv_ops, timeout)
@@ -482,6 +499,7 @@ pub(crate) fn prepare_batch(
         op_count,
         max_pages,
         transaction_bytes,
+        held,
     } = batch;
     // Preparation runs before assigning a journal position to this survivor.
     let mut cost = WriteCost {
@@ -533,6 +551,7 @@ pub(crate) fn prepare_batch(
             payload: encoded_ops,
             applied,
             reservation,
+            held,
             _memory: memory,
         },
     })

@@ -1,7 +1,19 @@
 use crate::support::{create_store, drain_forward, open_store};
-use std::{collections::BTreeMap, path::Path, sync::mpsc, thread, time::Duration};
+use model::{KvCommitDeadline, OperationId};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
 use volume::{
-    DEFAULT_KV_COMMIT_TIMEOUT, Error, KvOp, Limits, PAGE_BYTES, Store,
+    CommitGuard, CommitGuards, DEFAULT_KV_COMMIT_TIMEOUT, Error, KvGuard, KvOp, KvWrite, Limits,
+    PAGE_BYTES, Store,
     device::{FaultAction, FaultInjection, Group},
 };
 
@@ -714,4 +726,115 @@ fn sustained_flush_recovery(total_ops: u32, threshold: usize) {
             val.as_slice()
         );
     }
+}
+
+/// Counts what submissions do with what they own: `[handed over, released]`.
+struct Probe(Arc<[AtomicUsize; 2]>, bool);
+impl CommitGuard for Probe {
+    fn hand_over(&mut self) {
+        self.1 = true;
+        self.0[0].fetch_add(1, Relaxed);
+    }
+}
+impl Drop for Probe {
+    fn drop(&mut self) {
+        self.0[1].fetch_add(usize::from(!self.1), Relaxed);
+    }
+}
+
+/// Reports its hand-over, then holds its writer until it is let go.
+struct Gate(mpsc::Sender<()>, mpsc::Receiver<()>);
+impl CommitGuard for Gate {
+    fn hand_over(&mut self) {
+        let _ = self.0.send(());
+        let _ = self.1.recv_timeout(Duration::from_secs(5));
+    }
+}
+
+#[test]
+fn a_queued_submission_hands_over_before_another_thread_writes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = create(&dir.path().join("image"), Limits::default());
+    let (first, leading) = mpsc::channel();
+    let (second, queued) = mpsc::channel();
+    let (go, held_up) = mpsc::channel();
+    let open = mpsc::channel().1;
+    let write = |gate| {
+        let mut held = CommitGuards::new();
+        held.push(Box::new(gate));
+        let ops = &[KvOp::Put(b"key", b"value")];
+        store
+            .commit_kv_ops(KvWrite { ops, held }, DEFAULT_KV_COMMIT_TIMEOUT)
+            .unwrap();
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| write(Gate(first, held_up)));
+        leading.recv().unwrap();
+        scope.spawn(|| write(Gate(second, open)));
+        let handed = queued.recv_timeout(Duration::from_secs(2));
+        go.send(()).unwrap();
+        assert!(handed.is_ok());
+    });
+}
+
+#[test]
+fn a_submission_releases_before_its_commit_border_and_never_after() {
+    const HANDED: [usize; 2] = [1, 0];
+    const RELEASED: [usize; 2] = [0, 1];
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::<[AtomicUsize; 2]>::default();
+    let taken = || seen.each_ref().map(|count| count.swap(0, Relaxed));
+    let probe = || Box::new(Probe(seen.clone(), false));
+    let wait = DEFAULT_KV_COMMIT_TIMEOUT;
+    let deadline = KvCommitDeadline {
+        operation: OperationId(1),
+        before_ms: u64::MAX,
+    };
+    let long = [0u8; 8193];
+    let (put, refused) = ([KvOp::Put(b"key", b"value")], [KvOp::Put(&long, b"value")]);
+    let present = [KvGuard::Equal(b"key", b"value")];
+    // (writer, predicates, operations, the log write fails after its frame, expected)
+    let rows = [
+        (0, &[][..], &refused, false, RELEASED),
+        (0, &[], &put, false, HANDED),
+        (1, &present, &put, false, RELEASED),
+        (2, &present, &put, false, RELEASED),
+        (0, &[], &put, true, HANDED),
+        (1, &[], &put, true, HANDED),
+    ];
+    for (row, (writer, guards, ops, broken, expected)) in rows.into_iter().enumerate() {
+        let store = create(&dir.path().join(format!("w{row}")), Limits::default());
+        if broken {
+            store.inject_overlay_wal_sync_failure_after_write().unwrap();
+        }
+        let mut held = CommitGuards::new();
+        held.push(probe());
+        let write = KvWrite { ops, held };
+        let done = match writer {
+            0 => store.commit_kv_ops(write, wait).is_ok(),
+            1 => store
+                .commit_kv_ops_checked(guards, write, wait)
+                .is_ok_and(|applied| applied),
+            _ => store
+                .commit_kv_ops_before(1, deadline, guards, write, wait)
+                .is_ok_and(|applied| applied),
+        };
+        assert_eq!((taken(), done), (expected, row == 1), "writer row {row}");
+    }
+    // Each device write of a transaction failed in turn: released up to the border, then kept.
+    let mut kept = Vec::new();
+    for event in 1.. {
+        let store = create(&dir.path().join(format!("d{event}")), Limits::default());
+        let mut tx = store.begin_write().unwrap();
+        tx.put(b"cow", b"value").unwrap();
+        tx.attach_commit_guard(probe());
+        let action = FaultAction::FailBefore;
+        tx.inject_fault(Some(FaultInjection { event, action }))
+            .unwrap();
+        if tx.commit().is_ok() {
+            break;
+        }
+        kept.push(taken() == HANDED);
+    }
+    assert!(kept.is_sorted() && kept.first() == Some(&false) && kept.last() == Some(&true));
 }

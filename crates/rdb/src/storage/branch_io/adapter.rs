@@ -260,7 +260,11 @@ impl<'a> RdbBranchAdapter<'a> {
             KvGuard::Equal(k, v) => KvBatchOp::AssertEq(k, v),
         }));
         toast::push_kv_ops(&mut batch, ops);
-        let applied = match port.commit_conditional_kv_ops(0, &encode_tkv1_ops(batch, 256)?)? {
+        let applied = match port.commit_conditional_kv_ops(
+            0,
+            &encode_tkv1_ops(batch, 256)?,
+            &mut contracts::slab::CommitGuards::new(),
+        )? {
             KvCommitStatus::Committed => true,
             KvCommitStatus::ConditionFailed => false,
             KvCommitStatus::Unbridged => {

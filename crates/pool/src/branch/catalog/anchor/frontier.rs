@@ -157,7 +157,8 @@ impl BranchStore {
                 KvBatchOp::Put(keys::MAIN_LAST_GEN, &generation),
                 KvBatchOp::Put(&key, hash.as_bytes()),
             ];
-            rt.project_guarded_batch(0, encode_tkv1_ops(ops, 256)?.into(), Some(proof))?
+            let encoded = encode_tkv1_ops(ops, 256)?.into();
+            rt.project_guarded_batch(0, encoded, Some(proof), &mut volume::CommitGuards::new())?
                 .ok_or_else(stale)?;
         } else {
             self.bridge().before_write(0)?;

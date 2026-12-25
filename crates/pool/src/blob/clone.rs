@@ -241,6 +241,7 @@ impl NativeBlob {
         let stage = Stage {
             kind: StageKind::Committed,
             merkle_digest: true,
+            held_batches: false,
             epoch: 2,
             logical: total_logical,
             chunks: pinned_out.ptrs().len() as u64,
@@ -387,6 +388,7 @@ fn commit_shared_clone(
     let cloned = Stage {
         kind: StageKind::Committed,
         merkle_digest: stage.merkle_digest,
+        held_batches: false,
         epoch: 1,
         logical: stage.logical,
         chunks: stage.chunks,

@@ -57,6 +57,7 @@ fn approve_batch_bytes(
                     encoded: enc.as_mut_slice(),
                     descriptor: &[],
                     payload: std::slice::from_ref(byte),
+                    held: None,
                 }
             },
             |_, (_, _, byte, _), _, _| project(*byte),
@@ -207,6 +208,7 @@ fn replicated_headers_and_post_durable_failures_fail_closed() -> Result<()> {
                     encoded: e.as_mut_slice(),
                     descriptor: &[],
                     payload: std::slice::from_ref(b),
+                    held: None,
                 },
                 |_, published| {
                     raw_mutation = published[0].mutation().to_vec();
@@ -276,6 +278,7 @@ fn dispatch_failed_item(
                     encoded: enc.as_mut_slice(),
                     descriptor: &[],
                     payload: &[],
+                    held: None,
                 },
                 |_, _, _, _| Ok(()),
             );

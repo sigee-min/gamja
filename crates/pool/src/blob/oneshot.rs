@@ -6,7 +6,7 @@ use super::{
     stage::transaction_stage,
     stream_fastcdc_with_sketch,
 };
-use contracts::{PreparedBlob, slab::ExtentPtr};
+use contracts::{PreparedBlob, slab::StagedExtents};
 use model::{ChunkId, DatasetId, Error, OperationId, Result};
 use std::io::Read;
 use volume::Snapshot;
@@ -46,10 +46,8 @@ impl NativeBlob {
                         state.insert(claimed)
                     }
                 };
-                let guard = batcher.flush_into_scoped(self.inner.slab.as_ref())?;
-                stored_bytes +=
-                    self.flush_batch(dataset, operation, claimed, guard.extents(), None)?;
-                let _ = guard.disarm_after_kv_commit();
+                let held = self.hold(batcher.flush_into_scoped(self.inner.slab.as_ref())?);
+                stored_bytes += self.flush_batch(dataset, operation, claimed, held, None)?;
             }
             batcher.push(raw, sketch);
             position = position
@@ -59,22 +57,21 @@ impl NativeBlob {
                 ))?;
             Ok(())
         })?;
-        let guard = batcher.flush_into_scoped(self.inner.slab.as_ref())?;
+        let held = self.hold(batcher.flush_into_scoped(self.inner.slab.as_ref())?);
         let hash = ChunkId(*hasher.finalize().as_bytes());
         if let Some(mut claimed) = state {
             let mut prepared = self.finalize_pending_stream(
                 dataset,
                 operation,
                 &mut claimed,
-                guard.extents(),
+                held,
                 position,
                 hash,
             )?;
-            let _ = guard.disarm_after_kv_commit();
             prepared.stored_bytes += stored_bytes;
             return Ok(prepared);
         }
-        let tail_bytes = guard
+        let tail_bytes = held
             .extents()
             .iter()
             .map(|ptr| u64::from(ptr.raw_len))
@@ -84,16 +81,14 @@ impl NativeBlob {
                 "native stream progress does not match input",
             ));
         }
-        let receipt = self.oneshot_prepare(dataset, operation, guard.extents(), position, hash)?;
-        let _ = guard.disarm_after_kv_commit();
-        Ok(receipt)
+        self.oneshot_prepare(dataset, operation, held, position, hash)
     }
 
     fn oneshot_prepare(
         &self,
         dataset: DatasetId,
         operation: OperationId,
-        ptrs: &[ExtentPtr],
+        held: StagedExtents,
         logical: u64,
         hash: ChunkId,
     ) -> Result<PreparedBlob> {
@@ -113,9 +108,12 @@ impl NativeBlob {
                 "operation ID owns a shared Manifest body".into(),
             ));
         }
+        let ptrs = held.extents();
         let stage = Stage {
             kind: StageKind::Prepared,
             merkle_digest: false,
+            // This one commit takes every extent over before it can become durable.
+            held_batches: true,
             epoch: 2,
             logical,
             chunks: ptrs.len() as u64,
@@ -127,10 +125,12 @@ impl NativeBlob {
             write_manifest(&mut tx, dataset, operation, 0, ptrs)?;
         }
         tx.put(&keys::stage(dataset, operation), &stage.encode())?;
+        let stored_bytes = super::stored_bytes(ptrs);
+        tx.attach_commit_guard(Box::new(held));
         tx.commit()?;
         Ok(PreparedBlob {
             receipt,
-            stored_bytes: super::stored_bytes(ptrs),
+            stored_bytes,
         })
     }
 }

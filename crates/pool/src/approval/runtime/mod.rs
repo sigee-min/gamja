@@ -288,7 +288,8 @@ impl Runtime {
             mutation: entry.mutation,
             payload: entry.payload,
         };
-        (self as &dyn replication::ApprovalApplyPort).append_routed_batch(&[record])?;
+        (self as &dyn replication::ApprovalApplyPort)
+            .append_routed_batch(&[record], &mut volume::CommitGuards::new())?;
         self.project_through(next_order)?;
         Ok(())
     }
@@ -325,8 +326,12 @@ impl Runtime {
     /// Durably append a pre-ordered Tier 1 replicated batch onto lane 0 as uncommitted log
     /// entries. Nothing becomes visible until [`Self::project_through`] learns the commit.
     pub fn append_replicated_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
-        (self as &dyn replication::ApprovalApplyPort)
-            .with_append_room(|| self.bound.shared.executor.append_replicated(records))
+        (self as &dyn replication::ApprovalApplyPort).with_append_room(|| {
+            self.bound
+                .shared
+                .executor
+                .append_replicated(records, &mut volume::CommitGuards::new())
+        })
     }
 
     /// Durably append an uncommitted leadership barrier created in `term`, returning its order.

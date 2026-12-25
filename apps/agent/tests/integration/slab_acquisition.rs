@@ -430,6 +430,7 @@ mod row_retirement;
 
 mod vector_takeover {
     use super::*;
+    use contracts::slab::CommitGuards;
     use contracts::{
         slab::{
             ExtentPtr,
@@ -473,8 +474,8 @@ mod vector_takeover {
         fn before_write(&self, scope: u64) -> Result<()> {
             self.lane.before_write(scope)
         }
-        fn commit_kv_ops(&self, scope: u64, bytes: &[u8]) -> Result<bool> {
-            self.lane.commit_kv_ops(scope, bytes)
+        fn commit_kv_ops(&self, scope: u64, bytes: &[u8], held: &mut CommitGuards) -> Result<bool> {
+            self.lane.commit_kv_ops(scope, bytes, held)
         }
     }
 

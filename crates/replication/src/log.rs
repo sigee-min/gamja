@@ -27,6 +27,7 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Weak},
 };
+use volume::CommitGuard;
 use volume::journal::approval::{ApprovalJournal, LogEntry, LogRead, ReplicatedRecord};
 
 /// One logical mutation emitted by a secondary `MicroStoreShard` (`shard_id > 0`)
@@ -72,7 +73,12 @@ pub trait ApprovalApplyPort: Send + Sync {
     }
 
     /// Durably append a contiguous batch of replicated records as uncommitted log entries.
-    fn append_replicated_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize>;
+    /// `held` owns what the batch names until the journal hands it over at its border.
+    fn append_replicated_batch(
+        &self,
+        records: &[ReplicatedRecord<'_>],
+        held: &mut dyn CommitGuard,
+    ) -> Result<usize>;
 
     /// Durably append an uncommitted leadership barrier created in `term`; returns its order.
     fn append_barrier(&self, term: u64) -> Result<u64>;
@@ -112,9 +118,13 @@ impl dyn ApprovalApplyPort + '_ {
         self.try_append(attempt, |step| self.wait_for_append(step))
     }
 
-    pub fn append_routed_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
+    pub fn append_routed_batch(
+        &self,
+        records: &[ReplicatedRecord<'_>],
+        held: &mut dyn CommitGuard,
+    ) -> Result<usize> {
         self.try_append(
-            || self.append_replicated_batch(records),
+            || self.append_replicated_batch(records, held),
             |step| self.retry_with_checkpoint(step),
         )
     }
@@ -255,6 +265,7 @@ impl ReplicatedLog {
         shard_id: u32,
         term: AuthorityTerm,
         items: &[RoutedShardItem<'_>],
+        held: &mut dyn CommitGuard,
     ) -> Result<Vec<ReplicatedEntry>> {
         if shard_id == 0 || items.is_empty() {
             return Err(Error::InvalidArgument(
@@ -282,7 +293,7 @@ impl ReplicatedLog {
                 payload: item.payload.as_ref(),
             })
             .collect();
-        journal.append_routed_batch(&records)?;
+        journal.append_routed_batch(&records, held)?;
         let mut entries = Vec::with_capacity(items.len());
         for (idx, item) in items.iter().enumerate() {
             entries.push(ReplicatedEntry {

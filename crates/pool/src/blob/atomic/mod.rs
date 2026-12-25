@@ -1,23 +1,17 @@
 use super::{
     MAX_ATOMIC_BLOBS, MAX_ATOMIC_BYTES, MAX_SMALL_BYTES, NativeBlob,
-    batch::{materialize_and_store_extents, release_extents, write_manifest},
+    batch::{materialize_and_store_extents, write_manifest},
     encoded::{Chunk, Payload, RawInput},
     format::{Stage, StageKind},
     keys,
 };
 use bytes::Bytes;
-use contracts::slab::{ContentId, ExtentPtr, SlabPort, StagedExtents};
+use contracts::slab::{ContentId, ExtentPtr, StagedExtents};
 use model::{
     ChunkId, DatasetId, Error, PreparedReceipt, Result,
     cdc::{FastCdcParams, Sketch, slice_with_super_features},
 };
-use std::{
-    mem::size_of,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{mem::size_of, sync::Arc};
 use volume::{Transaction, budget::MemoryLease};
 
 enum SmallInput<'a> {
@@ -67,48 +61,6 @@ impl EncodedBlob {
             return Some((bytes, self._memory));
         }
         None
-    }
-}
-
-/// Transaction-bound adapter that keeps `StagedExtents` armed until KV commit succeeds.
-struct StagedExtentsCommitGuard(StagedExtents);
-
-impl volume::CommitGuard for StagedExtentsCommitGuard {
-    fn disarm(&mut self) {
-        let _ = self.0.disarm_after_kv_commit();
-    }
-}
-
-/// RAII rollback guard for bulk `SlabFabric` extents staged before acquiring a Store write lock.
-pub(crate) struct MaterializedGuard {
-    slab: Arc<dyn SlabPort>,
-    ptrs: Vec<ExtentPtr>,
-    armed: AtomicBool,
-}
-
-impl MaterializedGuard {
-    pub(crate) fn new(slab: Arc<dyn SlabPort>, ptrs: Vec<ExtentPtr>) -> Self {
-        Self {
-            slab,
-            ptrs,
-            armed: AtomicBool::new(true),
-        }
-    }
-
-    pub(crate) fn ptrs(&self) -> &[ExtentPtr] {
-        &self.ptrs
-    }
-
-    pub(crate) fn disarm(&self) {
-        self.armed.store(false, Ordering::Release);
-    }
-}
-
-impl Drop for MaterializedGuard {
-    fn drop(&mut self) {
-        if self.armed.load(Ordering::Acquire) {
-            release_extents(self.slab.as_ref(), &self.ptrs);
-        }
     }
 }
 
@@ -252,14 +204,9 @@ impl NativeBlob {
     }
 
     /// Materialize and pin all chunks of `encoded` on `SlabFabric` outside `volume::Store` write locks.
-    pub(crate) fn materialize_encoded(
-        &self,
-        encoded: &mut EncodedBlob,
-    ) -> Result<MaterializedGuard> {
-        let mut guard = MaterializedGuard::new(
-            Arc::clone(&self.inner.slab),
-            Vec::with_capacity(encoded.chunks.len()),
-        );
+    pub(crate) fn materialize_encoded(&self, encoded: &mut EncodedBlob) -> Result<StagedExtents> {
+        let mut guard =
+            StagedExtents::with_capacity(Arc::clone(&self.inner.slab), encoded.chunks.len());
         let mut payload_indices = Vec::new();
         let mut verified_indices = Vec::new();
         for (idx, chunk) in encoded.chunks.iter().enumerate() {
@@ -286,7 +233,7 @@ impl NativeBlob {
                     other => other,
                 })?;
             for (idx, ptr) in verified_indices.into_iter().zip(pinned) {
-                guard.ptrs.push(ptr);
+                guard.track(ptr);
                 encoded.chunks[idx].staged = Some(ptr);
             }
         }
@@ -301,7 +248,7 @@ impl NativeBlob {
                 .collect();
             let ptrs = self.inner.slab.put_batch(&batch)?;
             for (idx, ptr) in payload_indices.into_iter().zip(ptrs) {
-                guard.ptrs.push(ptr);
+                guard.track(ptr);
                 let chunk = &mut encoded.chunks[idx];
                 chunk.staged = Some(ptr);
                 chunk.payload = None;
@@ -467,6 +414,7 @@ impl NativeBlob {
             let stage = Stage {
                 kind: StageKind::Committed,
                 merkle_digest: false,
+                held_batches: false,
                 epoch: 1,
                 logical: blob.logical,
                 chunks: blob.chunks.len() as u64,
@@ -480,7 +428,7 @@ impl NativeBlob {
             tx.put(&keys::operation_counter(), &next.to_be_bytes())?;
         }
         if !guard.is_empty() {
-            tx.attach_commit_guard(Box::new(StagedExtentsCommitGuard(guard)));
+            tx.attach_commit_guard(Box::new(guard));
         }
         Ok(receipts)
     }

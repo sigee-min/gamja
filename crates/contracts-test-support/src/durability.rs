@@ -1,4 +1,4 @@
-use contracts::storage::KvDurabilityPort;
+use contracts::{slab::CommitGuards, storage::KvDurabilityPort};
 use model::Result;
 use parking_lot::Mutex;
 use std::sync::{
@@ -99,7 +99,7 @@ impl KvDurabilityPort for LocalDurability {
         self.writes.record();
         self.before.check()
     }
-    fn commit_kv_ops(&self, _: u64, _: &[u8]) -> Result<bool> {
+    fn commit_kv_ops(&self, _: u64, _: &[u8], _: &mut CommitGuards) -> Result<bool> {
         self.commits.record();
         self.commit.check()?;
         Ok(false)

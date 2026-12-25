@@ -116,7 +116,8 @@ fn current_lookup_survives_four_shard_restart_and_promotion() -> model::Result<(
             let key = format!("tbl/registry/{s}");
             let key = [&[0x82], key.as_bytes()].concat();
             let ops = encode_tkv1_ops([KvBatchOp::Put(&key, &bytes)], 4096)?;
-            assert!(shard.owner.runtime().commit_kv_ops(s as u64, &ops)?);
+            let held = &mut contracts::slab::CommitGuards::new();
+            assert!(shard.owner.runtime().commit_kv_ops(s as u64, &ops, held)?);
             shard.owner.runtime().read_fence()?;
             expected.push((key, record));
         }

@@ -1,15 +1,19 @@
 use super::*;
 use crate::{
+    SealWormSnapshotReq, WormObjectInput,
     approval::{Completion, Footprint, Resource, Runtime, runtime::Action},
     test_support::{create_image, grp_id, rep_id},
 };
+use contracts::slab::{ContentId, SlabPort};
 use contracts::{
     controller::{VoteReply, VoteRequest},
     replication::{
         AuthorityTerm, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply,
         ReadFenceRequest, ReplicaId, ReplicateReply, ReplicatedBatch,
     },
+    security_shield::WormLockTarget,
 };
+use model::{DatasetId, ObjectCondition::Any, cdc::chunk_with_super_features};
 use replication::{
     ApprovalApplyPort, CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator,
     QuorumPeer, ReplState, ReplicaApplier, ReplicatedLog,
@@ -74,13 +78,13 @@ fn submit(rt: &Runtime, table: u64, body: Bytes) -> Result<Completion> {
 struct GatedPeer {
     inner: Arc<ReplicaApplier>,
     first_append: AtomicBool,
-    entered: mpsc::Sender<mpsc::Sender<()>>,
+    entered: Option<mpsc::Sender<mpsc::Sender<()>>>,
 }
 
 impl GatedPeer {
-    fn pause(&self, target: u64) {
+    fn pause(&self, entered: &mpsc::Sender<mpsc::Sender<()>>, target: u64) {
         let (release, blocked) = mpsc::channel();
-        self.entered.send(release).unwrap();
+        entered.send(release).unwrap();
         blocked.recv_timeout(PEER_TIMEOUT).unwrap_or_else(|e| {
             panic!(
                 "replica {:?} held {}, waiting for {target}: {e}",
@@ -96,8 +100,12 @@ impl QuorumReplica for GatedPeer {
         self.inner.replica_id()
     }
     fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
+        let Some(entered) = &self.entered else {
+            self.inner.replicate_batch(batch)?;
+            return Err(Error::OutcomeUnknown("lost acknowledgement".into()));
+        };
         if self.first_append.swap(false, Ordering::AcqRel) {
-            self.pause(batch.entries.last().unwrap().order);
+            self.pause(entered, batch.entries.last().unwrap().order);
         }
         self.inner.replicate_batch(batch)
     }
@@ -223,7 +231,7 @@ impl RoutedCluster {
                 limits: limits.clone(),
                 ..crate::MicroStoreConfig::default()
             };
-            crate::microstore::create_missing_images(&config, &disks, 32 << 20)?;
+            crate::microstore::create_missing_images(&config, &disks, 64 << 20)?;
             let router = Arc::new(crate::MicroStoreRouter::open(config, disks)?);
             router.install_shard_replication_router();
             Ok(router)
@@ -305,7 +313,7 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
                 Arc::new(GatedPeer {
                     inner,
                     first_append: AtomicBool::new(true),
-                    entered: entered.clone(),
+                    entered: Some(entered.clone()),
                 })
             } else {
                 inner
@@ -502,6 +510,7 @@ fn routed_tkv1_throughput() -> Result<()> {
 
 mod exclusive_deadline {
     use super::*;
+    use contracts::slab::{CommitGuards, StagedExtents};
     use contracts::storage::{
         KvCommitDeadline, KvCommitStatus, KvDurabilityPort, NoopKvDurabilityPort,
     };
@@ -525,8 +534,9 @@ mod exclusive_deadline {
         times: &[u64],
     ) -> Result<KvCommitStatus> {
         let submitter = rt.clone();
-        let handle =
-            std::thread::spawn(move || submitter.commit_conditional_before(1, &batch, bound(id)));
+        let handle = std::thread::spawn(move || {
+            submitter.commit_conditional_before(1, &batch, bound(id), &mut CommitGuards::new())
+        });
         for &time in times {
             set_time(time);
             assert_eq!(rt.dispatch_batch(Duration::from_secs(3))?, 1);
@@ -542,7 +552,7 @@ mod exclusive_deadline {
         let batch = encode(&[AssertAbsent(LEFT), Put(LEFT, b"first")]);
         assert!(
             Unsupported
-                .commit_conditional_before(1, &batch, bound(1))
+                .commit_conditional_before(1, &batch, bound(1), &mut CommitGuards::new())
                 .is_err()
         );
 
@@ -556,7 +566,7 @@ mod exclusive_deadline {
                 .raw_store()
                 .inject_overlay_wal_sync_failure_after_write()?;
             assert!(matches!(
-                rt.commit_conditional_before(1, &batch, bound(8)),
+                rt.commit_conditional_before(1, &batch, bound(8), &mut CommitGuards::new()),
                 Err(Error::OutcomeUnknown(_))
             ));
         }
@@ -569,7 +579,7 @@ mod exclusive_deadline {
                 Some(b"first".as_slice())
             );
             assert_eq!(
-                rt.commit_conditional_before(1, &batch, bound(8))?,
+                rt.commit_conditional_before(1, &batch, bound(8), &mut CommitGuards::new())?,
                 KvCommitStatus::Committed
             );
         }
@@ -582,7 +592,12 @@ mod exclusive_deadline {
             let store = rt.pool().raw_store();
             let unbridged = |deadline| -> Result<bool> {
                 assert_eq!(
-                    NoopKvDurabilityPort.commit_conditional_before(1, &batch, deadline)?,
+                    NoopKvDurabilityPort.commit_conditional_before(
+                        1,
+                        &batch,
+                        deadline,
+                        &mut CommitGuards::new()
+                    )?,
                     KvCommitStatus::Unbridged
                 );
                 let Edits { guards, ops, .. } =
@@ -595,19 +610,19 @@ mod exclusive_deadline {
             }
             set_time(99);
             assert_eq!(
-                rt.commit_conditional_before(1, &batch, bound(1))?,
+                rt.commit_conditional_before(1, &batch, bound(1), &mut CommitGuards::new())?,
                 KvCommitStatus::ConditionFailed
             );
             assert!(
                 unbridged(bound(4))? && store.get(LEFT)?.as_deref() == Some(b"first".as_slice())
             );
-            rt.commit_kv_ops(1, &encode(&[Put(LEFT, b"later")]))?;
+            rt.commit_kv_ops(1, &encode(&[Put(LEFT, b"later")]), &mut CommitGuards::new())?;
         }
         let cluster = RoutedCluster::open(&local_dir)?;
         let rt = &cluster.writers[0];
         set_time(500);
         assert_eq!(
-            rt.commit_conditional_before(1, &batch, bound(4))?,
+            rt.commit_conditional_before(1, &batch, bound(4), &mut CommitGuards::new())?,
             KvCommitStatus::Committed
         );
         assert!(matches!(
@@ -617,12 +632,18 @@ mod exclusive_deadline {
                 KvCommitDeadline {
                     before_ms: 501,
                     ..bound(4)
-                }
+                },
+                &mut CommitGuards::new()
             ),
             Err(Error::Conflict(_))
         ));
         assert!(matches!(
-            rt.commit_conditional_before(1, &encode(&[Put(LEFT, b"other")]), bound(4)),
+            rt.commit_conditional_before(
+                1,
+                &encode(&[Put(LEFT, b"other")]),
+                bound(4),
+                &mut CommitGuards::new()
+            ),
             Err(Error::Conflict(_))
         ));
         assert_eq!(
@@ -636,6 +657,40 @@ mod exclusive_deadline {
     fn quorum_intent_and_delayed_decision_survive_promotion_and_restart() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let batch = encode(&[AssertAbsent(LEFT), Put(LEFT, b"original")]);
+        // A lost reply to the intent must leave its staged bytes held.
+        {
+            let dir = tempfile::tempdir()?;
+            let cluster = RoutedCluster::open(dir.path())?;
+            let rt = &cluster.roots[0];
+            let _quorum = cluster.attach_with(dir.path(), 0, AuthorityTerm(1), |inner| {
+                Arc::new(GatedPeer {
+                    inner,
+                    first_append: AtomicBool::new(false),
+                    entered: None,
+                })
+            })?;
+            let raw = object(6);
+            let fabric = rt.pool().blob.fabric().unwrap();
+            let ptr = fabric.put(&raw)?;
+            let mut held = CommitGuards::new();
+            let slab = rt.pool().blob.slab().clone();
+            held.push(Box::new(StagedExtents::from_extents(slab, vec![ptr])));
+            let writer = rt.clone();
+            let intent = batch.clone();
+            set_time(99);
+            let answer = std::thread::spawn(move || {
+                writer.commit_conditional_before(1, &intent, bound(1), &mut held)
+            });
+            assert_eq!(rt.dispatch_batch(PEER_TIMEOUT)?, 1);
+            assert!(matches!(
+                answer.join().unwrap(),
+                Err(Error::OutcomeUnknown(_))
+            ));
+            assert_eq!(
+                fabric.cas_index().refcount_of(ContentId::from_bytes(&raw)),
+                Some(1)
+            );
+        }
         // 1. Intent-only commit across restart requires a new decision; fresh deadline commits across promotion & restart.
         {
             let cluster = RoutedCluster::open(dir.path())?;
@@ -690,7 +745,7 @@ mod exclusive_deadline {
         cluster.routers[1].project_secondary_tails()?;
         let rt = &cluster.writers[1];
         assert_eq!(
-            rt.commit_conditional_before(1, &batch, bound(3))?,
+            rt.commit_conditional_before(1, &batch, bound(3), &mut CommitGuards::new())?,
             KvCommitStatus::Committed
         );
         assert_eq!(
@@ -699,4 +754,174 @@ mod exclusive_deadline {
         );
         Ok(())
     }
+}
+
+const A: DatasetId = DatasetId(7);
+const B: DatasetId = DatasetId(8);
+
+fn object(seed: u8) -> Bytes {
+    let mut out = vec![0; 100 << 10];
+    blake3::Hasher::new_keyed(&[seed; 32])
+        .finalize_xof()
+        .fill(&mut out);
+    out.into()
+}
+
+fn put(rt: &Runtime, dataset: DatasetId, key: &str, body: &Bytes) -> Result<Completion> {
+    let pending = rt.admit_put_internal(dataset, key.into(), Any, Vec::new(), None, 0)?;
+    pending.submit(body, || Ok(1))
+}
+
+fn acknowledge(rt: &Runtime, dataset: DatasetId, key: &str, body: &Bytes) -> Result<()> {
+    let job = put(rt, dataset, key, body)?;
+    rt.dispatch_batch(Duration::ZERO)?;
+    job.blocking_wait_object().map(drop)
+}
+
+fn assert_references(rt: &Runtime, body: &Bytes, expected: u64) {
+    let cas = rt.pool().blob.fabric().unwrap().cas_index();
+    chunk_with_super_features(&mut &body[..], Default::default(), |chunk, _| {
+        let count = cas.refcount_of(ContentId::from_bytes(chunk)).unwrap_or(0);
+        assert_eq!(count, expected);
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn assert_whole(rt: &Runtime, body: &Bytes) -> Result<()> {
+    for (dataset, key) in [(B, "before"), (A, "over"), (A, "repeat"), (B, "after")] {
+        let mut served = Vec::new();
+        rt.copy_object(dataset, key, &mut served)?;
+        assert!(served == body[..], "{key} is not whole");
+    }
+    Ok(())
+}
+
+fn collect(rt: &Arc<Runtime>) -> Result<()> {
+    while rt.background_checkpoint(64)? > 0 {}
+    let gc = crate::gc::OnlineGcEngine::for_runtime(rt.clone(), Default::default())?;
+    gc.run_once(Default::default())?;
+    let fabric = rt.pool().blob.fabric().unwrap();
+    fabric.seal_active_slab()?;
+    fabric.compact()?;
+    (10..26).try_for_each(|seed| fabric.put(&object(seed)[..64 << 10]).map(drop))
+}
+
+fn seal_lock(rt: &Arc<Runtime>, body: &Bytes) -> Result<()> {
+    let worm = rt.pool().worm_lock_store().with_durability(rt.clone());
+    let target = WormLockTarget {
+        scope: "bucket:b".into(),
+        snapshot_id: "s".into(),
+        branch_id: None,
+        base_generation: worm.capture_baseline_snapshot()?,
+        principal_id: "p".into(),
+        reason: "r".into(),
+    };
+    let body = WormObjectInput::inline(9, "sealed", 1, body.to_vec(), Vec::new());
+    let request = SealWormSnapshotReq {
+        lock_id: "lock".into(),
+        target,
+        sealed_at_ms: model::time::now_ms(),
+        retain_secs: 3600,
+        sealed_by: "t".into(),
+        objects: vec![body],
+        pinned_receipts: Vec::new(),
+    };
+    worm.seal_worm_snapshot(&request).map(drop)
+}
+
+/// Shard 0 hands over at its lane publication, shard 3 at the append to shard 0's journal.
+#[test]
+fn uncertain_puts_keep_their_references_and_rejected_ones_release() -> Result<()> {
+    for (routed, uncertain) in [(0, false), (0, true), (1, false), (1, true)] {
+        let (dir, old, new) = (tempfile::tempdir()?, object(1), object(2));
+        let open = || -> Result<(RoutedCluster, Arc<Runtime>)> {
+            let cluster = RoutedCluster::open(dir.path())?;
+            let rt = [&cluster.roots, &cluster.writers][routed][0].clone();
+            Ok((cluster, rt))
+        };
+        let (cluster, rt) = open()?;
+        let quorum = cluster.attach(dir.path(), 0, AuthorityTerm(1))?;
+        acknowledge(&rt, B, "before", &new)?;
+        acknowledge(&rt, A, "over", &old)?;
+        acknowledge(&rt, A, "repeat", &old)?;
+        while rt.background_checkpoint(64)? > 0 {}
+        for follower in quorum.1.iter().filter(|_| uncertain) {
+            follower.promote_to_term(AuthorityTerm(2), 0)?;
+        }
+        let jobs = [put(&rt, A, "over", &new)?, put(&rt, A, "repeat", &new)?];
+        rt.dispatch_batch(Duration::ZERO)?;
+        for answer in jobs.map(Completion::blocking_wait_object) {
+            assert!(matches!(
+                (uncertain, answer),
+                (true, Err(Error::OutcomeUnknown(_))) | (false, Ok(_))
+            ));
+        }
+        drop((quorum, cluster, rt));
+        drop(open()?); // The journal is replayed twice.
+        let (cluster, rt) = open()?;
+        assert_references(&rt, &new, 3);
+        assert_references(&rt, &old, 2);
+        let quorum = cluster.attach(dir.path(), 0, AuthorityTerm(3))?;
+        acknowledge(&rt, B, "after", &new)?; // Commits what the journal still holds.
+        acknowledge(&rt, A, "repeat", &new)?;
+        assert_whole(&rt, &new)?;
+        collect(&rt)?;
+        if !uncertain {
+            let job = put(&rt, A, "pressure", &object(5))?;
+            let mut rest = rt.pool().raw_store().reserve_pages(0)?;
+            while rest.grow(1).is_ok() {}
+            let order = cluster.roots[0].last_order();
+            rt.dispatch_batch(Duration::ZERO)?;
+            assert!(matches!(
+                job.blocking_wait_object(),
+                Err(Error::ResourceExhausted(_))
+            ));
+            assert_eq!(cluster.roots[0].last_order(), order);
+            assert_references(&rt, &object(5), 0);
+        }
+        cluster.roots[0].append_leadership_barrier(4)?; // The next append is rejected.
+        let answer = acknowledge(&rt, A, "rejected", &object(3));
+        assert!(matches!(answer, Err(Error::Conflict(_))));
+        drop((quorum, cluster, rt));
+        let (cluster, rt) = open()?;
+        assert_whole(&rt, &new)?;
+        assert_references(&rt, &new, 4);
+        assert_references(&rt, &old, 0);
+        assert_references(&rt, &object(3), 0);
+        // A lock seal goes through the bridge, and an uncertain one keeps its extents.
+        let term = AuthorityTerm(5);
+        let quorum = cluster.attach_with(dir.path(), 0, term, move |peer| match uncertain {
+            true => Arc::new(GatedPeer {
+                inner: peer,
+                first_append: AtomicBool::new(false),
+                entered: None,
+            }),
+            false => peer,
+        })?;
+        let writer = rt.clone();
+        let seal = std::thread::spawn(move || seal_lock(&writer, &object(4)));
+        assert_eq!(rt.dispatch_batch(Duration::from_secs(3))?, 1);
+        let sealed = seal.join().unwrap();
+        assert!(matches!(
+            (uncertain, sealed),
+            (true, Err(Error::OutcomeUnknown(_))) | (false, Ok(()))
+        ));
+        drop((quorum, cluster, rt));
+        let (_cluster, rt) = open()?;
+        collect(&rt)?;
+        assert_references(&rt, &object(4), 1);
+    }
+    let dir = tempfile::tempdir()?;
+    let cluster = RoutedCluster::open(dir.path())?;
+    let (coord, _peers) = cluster.attach(dir.path(), 0, AuthorityTerm(1))?;
+    let rt = &cluster.writers[0];
+    rt.append_leadership_barrier(2)?;
+    let answer = acknowledge(rt, A, "local-proof", &object(1));
+    assert_eq!(coord.committed_order(), 1);
+    assert!(
+        matches!(answer, Err(Error::OutcomeUnknown(_))),
+        "{answer:?}"
+    );
+    Ok(())
 }

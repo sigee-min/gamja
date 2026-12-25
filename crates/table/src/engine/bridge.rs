@@ -1,4 +1,4 @@
-use contracts::{storage::KvDurabilityPort, table::TableId};
+use contracts::{slab::CommitGuards, storage::KvDurabilityPort, table::TableId};
 use model::Result;
 use std::sync::Arc;
 
@@ -108,9 +108,14 @@ impl BridgeSlot {
     }
 
     #[inline]
-    pub(crate) fn commit_kv_ops(&self, table_id: TableId, encoded_ops: &[u8]) -> Result<bool> {
+    pub(crate) fn commit_kv_ops(
+        &self,
+        table_id: TableId,
+        encoded_ops: &[u8],
+        held: &mut CommitGuards,
+    ) -> Result<bool> {
         self.port.as_ref().map_or(Ok(false), |port| {
-            port.commit_kv_ops(table_id.0, encoded_ops)
+            port.commit_kv_ops(table_id.0, encoded_ops, held)
         })
     }
 
@@ -119,16 +124,17 @@ impl BridgeSlot {
         table_id: TableId,
         encoded: &[u8],
         deadline: Option<model::KvCommitDeadline>,
+        held: &mut CommitGuards,
     ) -> Result<contracts::storage::KvCommitStatus> {
         use contracts::storage::KvCommitStatus;
         let Some(port) = &self.port else {
             return Ok(KvCommitStatus::Unbridged);
         };
         if let Some(bound) = deadline {
-            return port.commit_conditional_before(table_id.0, encoded, bound);
+            return port.commit_conditional_before(table_id.0, encoded, bound, held);
         }
         // Local-only intents would disappear on follower promotion.
-        match port.commit_conditional_kv_ops(table_id.0, encoded)? {
+        match port.commit_conditional_kv_ops(table_id.0, encoded, held)? {
             KvCommitStatus::Unbridged => Err(model::Error::FeatureNotActive),
             status => Ok(status),
         }

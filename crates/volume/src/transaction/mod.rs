@@ -25,8 +25,8 @@ pub use admission::NodeJournalAdmission;
 pub use cache::CacheTelemetry;
 pub use delta_overlay::PageReserve;
 pub use delta_overlay::{
-    DEFAULT_KV_COMMIT_TIMEOUT, DeadlineReceipt, KvCommitFailure, KvGuard, KvOp, OverlayFlushStats,
-    staging_entry_bytes,
+    DEFAULT_KV_COMMIT_TIMEOUT, DeadlineReceipt, KvCommitFailure, KvGuard, KvOp, KvWrite,
+    OverlayFlushStats, staging_entry_bytes,
 };
 pub use export::{Export, Row};
 pub use inner::OverlayWriteGuard;

@@ -18,7 +18,7 @@ pub mod publication;
 pub mod release_intent;
 pub mod roots;
 
-pub use guard::{ScopedSlabWrite, StagedExtents};
+pub use guard::{CommitGuard, CommitGuards, ScopedSlabWrite, StagedExtents};
 pub use port::*;
 pub use roots::{
     ExtentRootDomain, ExtentRootRegistry, ExtentRootSink, ExtentRootVisitor, TracedExtentRoot,

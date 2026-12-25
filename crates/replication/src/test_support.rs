@@ -105,8 +105,12 @@ impl ApprovalApplyPort for RealJournalPort {
         self.exec.projected_order()
     }
 
-    fn append_replicated_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
-        self.exec.append_replicated(records)
+    fn append_replicated_batch(
+        &self,
+        records: &[ReplicatedRecord<'_>],
+        held: &mut dyn volume::CommitGuard,
+    ) -> Result<usize> {
+        self.exec.append_replicated(records, held)
     }
 
     fn append_barrier(&self, term: u64) -> Result<u64> {

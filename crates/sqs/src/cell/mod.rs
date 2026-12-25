@@ -438,7 +438,7 @@ impl QueueRuntime {
                 group_id.as_deref(),
                 &md5_body,
             );
-            let (payload, slab_guard) = self.durable.store_payload_staged(req.message_body)?;
+            let (payload, held) = self.durable.store_payload_staged(req.message_body)?;
             let visible_at_ms = now.saturating_add(u64::from(delay_secs) * 1000);
 
             let stored = StoredMessageRecordRef {
@@ -483,14 +483,13 @@ impl QueueRuntime {
                 });
                 let committed = self.durable.put_message_with_dedup_ref(
                     &self.live,
-                    &stored,
+                    (&stored, held),
                     dkey,
                     &dedup_rec,
                     expected_dedup_raw.as_deref(),
                     head_cas.as_ref(),
                 )?;
                 if !committed {
-                    drop(slab_guard);
                     let recheck_now = self.clock.now_ms();
                     if let Some(winner) = self.durable.get_dedup(dkey)?
                         && winner.expires_at_ms > recheck_now
@@ -502,10 +501,8 @@ impl QueueRuntime {
                     continue;
                 }
             } else {
-                self.durable.put_message_ref(&self.live, &stored)?;
+                self.durable.put_message_ref(&self.live, &stored, held)?;
             }
-
-            let _ = slab_guard.disarm_after_kv_commit();
 
             let mut wake_wheel = false;
             {

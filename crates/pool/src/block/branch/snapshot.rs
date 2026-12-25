@@ -228,7 +228,7 @@ pub fn restore_volume_cow_branch(
             batch_ops,
             chunk.len().saturating_mul(SECTOR_BYTES + 64) + 256,
         )?;
-        if !durability.commit_kv_ops(0, &encoded)? {
+        if !durability.commit_kv_ops(0, &encoded, &mut contracts::slab::CommitGuards::new())? {
             crate::approval::table_kv::apply_tkv1_bytes(store, &encoded)?;
         }
         let gen_after = store.generation()?;

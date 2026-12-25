@@ -86,12 +86,14 @@ impl RdbStoreRouter for SingleStoreRouter {
 
 /// Commit a pure-KV batch through shard-scoped [`KvDurabilityPort`] (`TKV1`), falling back to
 /// local `Store::commit_kv_ops` when `durability` returns `Ok(false)` (standalone no-op).
-pub(crate) fn commit_rdb_kv_ops_durable(
+pub(crate) fn commit_rdb_kv_ops_durable<'a>(
     store: &Store,
     durability: &dyn KvDurabilityPort,
     scope_id: u64,
-    ops: &[KvOp<'_>],
+    write: impl Into<volume::KvWrite<'a>>,
 ) -> Result<()> {
+    let mut write = write.into();
+    let ops = write.ops;
     if ops.is_empty() {
         return Ok(());
     }
@@ -103,8 +105,8 @@ pub(crate) fn commit_rdb_kv_ops_durable(
         }),
         ops.len() * 64,
     )?;
-    if !durability.commit_kv_ops(scope_id, &encoded)? {
-        store.commit_kv_ops(ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
+    if !durability.commit_kv_ops(scope_id, &encoded, &mut write.held)? {
+        store.commit_kv_ops(write, DEFAULT_KV_COMMIT_TIMEOUT)?;
     }
     durability.after_commit(scope_id, store.generation()?)
 }

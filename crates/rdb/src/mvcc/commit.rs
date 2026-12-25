@@ -10,10 +10,7 @@ use super::{
     },
     tx_not_active,
 };
-use crate::{
-    storage::branch_io::{store_commit_lock, superseded_intra_tx_toast},
-    vector_idx::VectorIndexRegistry,
-};
+use crate::{storage::branch_io::store_commit_lock, vector_idx::VectorIndexRegistry};
 use contracts::{
     rdb::{RdbError, RdbIsolationLevel, RdbResult, RdbTxId},
     slab::SlabPort,
@@ -85,7 +82,7 @@ impl TxManager {
             let store_guard = store_lock.lock();
 
             let floor = Self::history_floor(&store)?;
-            let (tx, new_seq, reservation_guard) = {
+            let (mut tx, new_seq, reservation_guard) = {
                 let mut guard = self.inner.lock();
                 let tx = guard
                     .active
@@ -151,7 +148,8 @@ impl TxManager {
                 (tx, new_seq, reservation_guard)
             };
 
-            let publish_res = publish_tx_locked(&store_guard, &tx, new_seq, self.clock.now_ms());
+            let publish_res =
+                publish_tx_locked(&store_guard, &mut tx, new_seq, self.clock.now_ms());
             drop(store_guard);
             // Durable KV commit completed (or failed): release unique-key reservations now.
             drop(reservation_guard);
@@ -159,20 +157,11 @@ impl TxManager {
             (tx, new_seq, outbox_kv, outcome)
         };
 
-        // KV commit succeeded: disarm the RAII guard and compute exact unreferenced TOAST
-        // pointers (intra-tx superseded allocations + unpinned pre-image pointers).
         for pending in &mut tx.pending {
             pending.published(&outcome.published);
         }
         tx.pending.clear();
-        let committed_allocs = tx.allocated_toast.disarm_after_kv_commit();
-        let mut to_release = outcome.retired_toast_to_release;
-        if !committed_allocs.is_empty() {
-            to_release.extend(
-                superseded_intra_tx_toast(&tx.writes, &committed_allocs)
-                    .map_err(RdbError::from_model_error)?,
-            );
-        }
+        let to_release = outcome.retired_toast_to_release;
         if !to_release.is_empty() {
             let _ = slab.release_batch(&to_release);
         }

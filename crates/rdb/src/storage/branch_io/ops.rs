@@ -280,7 +280,7 @@ pub fn commit_branch_mutations_locked(
 }
 
 pub(crate) enum CommitMode<'a> {
-    Transaction,
+    Transaction(volume::CommitGuards),
     Ddl,
     Reclaim(&'a mut super::ReclaimPage),
 }
@@ -442,16 +442,7 @@ pub(crate) fn commit_at(
             None => KvOp::Delete(k.as_slice()),
         })
         .collect();
-    toast.commit(
-        &req,
-        &pre_snap,
-        &kv_ops,
-        !matches!(mode, CommitMode::Transaction),
-        match mode {
-            CommitMode::Reclaim(page) => page.checkpoint.as_ref().map(|x| x.1),
-            _ => None,
-        },
-    )
+    toast.commit(&req, &pre_snap, &kv_ops, mode)
 }
 
 /// Multiset difference `committed_allocs \ live_in_writes`: releases any TOAST extent allocated

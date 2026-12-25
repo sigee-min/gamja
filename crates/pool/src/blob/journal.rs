@@ -157,6 +157,7 @@ impl NativeBlob {
         let stage = Stage {
             kind: StageKind::Committed,
             merkle_digest: false,
+            held_batches: false,
             epoch: 1,
             logical: receipt.logical_bytes,
             chunks: ptrs.len() as u64,

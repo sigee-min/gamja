@@ -6,7 +6,7 @@ use crate::{
     keys::ColdManifestKind,
 };
 use contracts::{
-    slab::{ExtentPtr, SlabPort},
+    slab::{CommitGuard, CommitGuards, ExtentPtr, SlabPort, StagedExtents},
     table::TableId,
 };
 use model::{Error, Result};
@@ -182,6 +182,13 @@ impl TableEngine {
         self.stage_main_preimages_if_branched(&mut wtx)?;
         wtx.drop_snapshot();
         let encoded = wtx.encode_tkv1()?;
+        // Spilled items belong to this submission until a commit border takes them.
+        let mut held = CommitGuards::new();
+        if !wtx.staged_extents.local.is_empty() {
+            let empty = StagedExtents::new(Arc::clone(wtx.slab_port_arc()));
+            let local = std::mem::replace(&mut wtx.staged_extents.local, empty);
+            held.push(Box::new(local));
+        }
         (|| {
             if let Some(write) = &wtx.manifest {
                 if wtx.guarded.is_some() {
@@ -190,6 +197,8 @@ impl TableEngine {
                     ));
                 }
                 if write.has_references() {
+                    // This publication takes no owner: nothing is released from here.
+                    held.hand_over();
                     return write
                         .publish(
                             &encoded,
@@ -227,23 +236,28 @@ impl TableEngine {
                     storage::KvCommitStatus,
                     table::{ConditionCheck, TableConflict},
                 };
-                let applied =
-                    match self
-                        .bridge
-                        .commit_conditional(table_id, &encoded, guard.deadline)?
-                    {
-                        KvCommitStatus::Unbridged => {
-                            wtx.apply_before(&self.store, table_id.0, self.write_timeout, guard)?
-                        }
-                        KvCommitStatus::Committed => true,
-                        KvCommitStatus::ConditionFailed => false,
-                    };
+                let applied = match self.bridge.commit_conditional(
+                    table_id,
+                    &encoded,
+                    guard.deadline,
+                    &mut held,
+                )? {
+                    KvCommitStatus::Unbridged => wtx.apply_before(
+                        &self.store,
+                        table_id.0,
+                        self.write_timeout,
+                        guard,
+                        &mut held,
+                    )?,
+                    KvCommitStatus::Committed => true,
+                    KvCommitStatus::ConditionFailed => false,
+                };
                 if !applied {
                     return Err(TableConflict::Condition(ConditionCheck::TxConditionCheck).into());
                 }
                 return Ok(());
             }
-            if self.bridge.commit_kv_ops(table_id, &encoded)? {
+            if self.bridge.commit_kv_ops(table_id, &encoded, &mut held)? {
                 return Ok(());
             }
             if matches!(
@@ -253,9 +267,9 @@ impl TableEngine {
                     | WriteOpKind::DeleteTable
                     | WriteOpKind::UpdateTableBinding
             ) {
-                wtx.apply_to_store_cow(&self.store, self.write_timeout)
+                wtx.apply_to_store_cow(&self.store, self.write_timeout, &mut held)
             } else {
-                wtx.apply_to_store(&self.store, self.write_timeout)
+                wtx.apply_to_store(&self.store, self.write_timeout, &mut held)
                     .inspect(|&generation| {
                         // WAL publication can observe a peer's new tree generation.
                         // Only an explicit CoW transaction owns the increment.
@@ -278,14 +292,9 @@ impl TableEngine {
                         }
                     })
             }
-        })()
-        .inspect_err(|err| {
-            // Local adapters lack a replay ledger. An ambiguous write
-            // never authorizes a destructive rollback of a possible owner.
-            if matches!(err, Error::OutcomeUnknown(_)) {
-                let _ = wtx.staged_extents.local.disarm_after_kv_commit();
-            }
-        })?;
+        })()?;
+        // A committed write names them, whoever applied it.
+        held.hand_over();
         drop((history, frontier, writer, reader));
         // Write shards keep commits and accounting updates ordered for each manifest.
         self.cold_runtime

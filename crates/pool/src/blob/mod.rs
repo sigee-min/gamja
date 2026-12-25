@@ -16,7 +16,6 @@ mod stage;
 mod stats;
 
 pub use atomic::EncodedBlob;
-pub(crate) use atomic::MaterializedGuard;
 pub use clone::ComposedPins;
 use contracts::slab::{ExtentPtr, ScopedSlabWrite, SlabPort};
 pub use format::{ManifestId, SCHEMA, SharedManifest, StageKind};

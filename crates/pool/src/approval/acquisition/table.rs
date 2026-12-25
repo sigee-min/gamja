@@ -195,8 +195,15 @@ impl Group {
         }
         let payload = encode_tkv1_ops(ops, encoded.len())?.into();
         let result = if let Some(deadline) = deadline {
-            let applied =
-                table_kv::commit_before(runtime, scope, payload, deadline, false, Some(self.term))?;
+            let applied = table_kv::commit_before(
+                runtime,
+                scope,
+                payload,
+                deadline,
+                false,
+                Some(self.term),
+                &mut volume::CommitGuards::new(),
+            )?;
             if applied {
                 store.generation().map(Some)
             } else {

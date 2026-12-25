@@ -1,9 +1,10 @@
 use super::{FRAME_FLAG, corrupt, heat::Heat, is_reference, supported_size};
 use crate::block::{NativeBlockShard, SCOPE_BYTES, SECTOR_BYTES, SECTOR_KEY_BYTES, Scope, Status};
-use contracts::slab::{ExtentPtr, ScopedSlabWrite};
+use contracts::slab::{ExtentPtr, ScopedSlabWrite, StagedExtents};
 use model::{ChunkId, Error, Result};
 use std::{
     collections::VecDeque,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use volume::{Snapshot, Transaction, budget::MemoryLease};
@@ -261,7 +262,7 @@ impl Sweep {
             return Ok(false);
         }
         drop(view);
-        // Every staged frame is released on drop unless the publishing KV commit succeeds.
+        // The staged frame is released on drop unless the publishing commit takes it over.
         let mut guard = ScopedSlabWrite::with_capacity(owner.slab.as_ref(), 1);
         let ptr = match guard.put_aligned(&raw, frame_bytes)?.as_slice() {
             [ptr] => *ptr,
@@ -273,6 +274,11 @@ impl Sweep {
         };
         let encoded = ptr.encode()?;
         drop(raw);
+        let mut held = volume::CommitGuards::new();
+        held.push(Box::new(StagedExtents::from_extents(
+            Arc::clone(&owner.slab),
+            guard.disarm_after_kv_commit(),
+        )));
         let published = owner.store.transaction(|tx| {
             let state = owner.load_state(tx.get(scope.key())?)?;
             if !eligible()
@@ -291,11 +297,9 @@ impl Sweep {
                     tx.put(&scope.sector(start + i as u64), &start.to_be_bytes())?;
                 }
             }
+            tx.attach_commit_guards(&mut held);
             Ok(true)
         })?;
-        if published {
-            let _ = guard.disarm_after_kv_commit();
-        }
         Ok(published)
     }
 }

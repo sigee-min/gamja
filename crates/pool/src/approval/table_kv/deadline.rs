@@ -5,7 +5,7 @@
 //! projection can promote an intent into a decision.
 use super::*;
 use model::{KvCommitDeadline, OperationId, binary::BinaryReader};
-use volume::journal::approval::BatchItems;
+use volume::{CommitGuards, KvWrite, journal::approval::BatchItems};
 
 const STAMP: usize = TABLE_KV_MUTATION_BYTES + 16 + 8;
 pub(super) const GUARDED_BYTES: usize = STAMP + 9;
@@ -173,6 +173,7 @@ pub(in crate::approval) fn commit_before(
     deadline: KvCommitDeadline,
     standalone: bool,
     term: Option<contracts::replication::AuthorityTerm>,
+    held: &mut CommitGuards,
 ) -> Result<bool> {
     let store = &runtime.bound.pool.store;
     let decoder = tkv1_decoder(store, &payload)?;
@@ -197,7 +198,12 @@ pub(in crate::approval) fn commit_before(
         ));
     }
     if standalone {
-        return store.commit_kv_ops_before(scope, deadline, &guards, &ops, Duration::from_secs(10));
+        let write = KvWrite {
+            ops: &ops,
+            held: std::mem::take(held),
+        };
+        let timeout = Duration::from_secs(10);
+        return store.commit_kv_ops_before(scope, deadline, &guards, write, timeout);
     }
     let receipt = owner_receipt(scope, deadline, &guards, &ops);
     drop((guards, ops, reservation));
@@ -223,6 +229,8 @@ pub(in crate::approval) fn commit_before(
             None => ValidatedTableKvBatch::new(store, payload.clone())?,
         };
         batch.deadline = Some(phase);
+        // The intent entry already names them, so the first round takes them over.
+        batch.held = std::mem::take(held);
         runtime.submit_kv_batch(scope, batch)?;
         if let Some(applied) = read()? {
             return Ok(applied);

@@ -13,9 +13,10 @@ pub use release::{LanePayload, ReuseHold};
 
 pub use log::{LogEntry, LogRead, LogReadCursor, LogReadLimit};
 
+use crate::journal::approval::MAX_BATCH;
 use crate::journal::format::Identity;
 use crate::journal::{Extent, Record, Shard};
-use crate::{Error, Result};
+use crate::{CommitGuard, Error, Result};
 use merge::derive_operation_id;
 #[allow(clippy::disallowed_types)]
 // Deliberate fail-closed panic fences for checkpoint & replication gates.
@@ -58,6 +59,20 @@ pub struct BatchRecord<'a> {
     pub descriptor: &'a [u8],
     /// Borrowed payload slice written contiguously after `descriptor` (empty if unused).
     pub payload: &'a [u8],
+    /// Staged resources that this entry names. The record's owner keeps them until the
+    /// journal hands them over at its border (`None`: the entry names none).
+    pub held: Option<&'a mut dyn CommitGuard>,
+}
+
+/// The guards of one publication, taken out of its records so that the border can consume
+/// them while the records are borrowed.
+pub(in crate::journal) type Held<'a> = [Option<&'a mut dyn CommitGuard>; MAX_BATCH];
+
+impl<'a> BatchRecord<'a> {
+    pub(in crate::journal) fn take_held(records: &mut [Self]) -> Held<'a> {
+        let mut records = records.iter_mut();
+        std::array::from_fn(|_| records.next().and_then(|record| record.held.take()))
+    }
 }
 
 /// Reuses the Store's two existing append slots. Lane numbers here describe

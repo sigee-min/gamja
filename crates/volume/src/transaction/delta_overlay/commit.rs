@@ -1,11 +1,11 @@
 //! Store KV batch admission, guard evaluation and commit receipts.
 use super::{
-    KvCommitFailure, KvGuard, KvOp,
+    KvCommitFailure, KvGuard, KvOp, KvWrite,
     guard::{apply_kv_ops_to_transaction, validate_and_measure_ops},
     writer::{EpochBatch, deadline_after, evaluate_guards_snapshot, evaluate_guards_tx},
 };
 use crate::{
-    Error, Result,
+    CommitGuards, Error, Result,
     transaction::{Store, fenced, write::KvPageBudget},
 };
 use std::time::Duration;
@@ -27,22 +27,28 @@ impl Store {
     /// commit via the RPO=0 delta overlay WAL
     /// and coalesced `GroupCommitter` (one `sync_data` per epoch). Larger batches transparently
     /// fall back to [`Store::transaction_wait`] so callers never have to split frames manually.
-    pub fn commit_kv_ops(&self, ops: &[KvOp<'_>], timeout: Duration) -> Result<()> {
-        self.commit_kv_ops_with_generation(ops, timeout).map(drop)
+    pub fn commit_kv_ops<'a>(
+        &self,
+        write: impl Into<KvWrite<'a>>,
+        timeout: Duration,
+    ) -> Result<()> {
+        self.commit_kv_ops_with_generation(write, timeout).map(drop)
     }
 
     /// The WAL epoch's published base generation, or the oversized CoW commit generation.
-    pub fn commit_kv_ops_with_generation(
+    pub fn commit_kv_ops_with_generation<'a>(
         &self,
-        ops: &[KvOp<'_>],
+        write: impl Into<KvWrite<'a>>,
         timeout: Duration,
     ) -> Result<u64> {
-        self.commit_kv_ops_with_page_budget(ops, timeout, KvPageBudget::Local)
+        let KvWrite { ops, mut held } = write.into();
+        self.commit_kv_ops_with_page_budget(ops, &mut held, timeout, KvPageBudget::Local)
     }
 
     fn commit_kv_ops_with_page_budget(
         &self,
         ops: &[KvOp<'_>],
+        held: &mut CommitGuards,
         timeout: Duration,
         page_budget: KvPageBudget,
     ) -> Result<u64> {
@@ -54,7 +60,10 @@ impl Store {
             validate_and_measure_ops(ops, self.overlay_wal_body_limit())?;
         let Some(wal_bytes) = wal_bytes else {
             return page_budget
-                .transaction(self, timeout, |tx| apply_kv_ops_to_transaction(tx, ops))
+                .transaction(self, timeout, |tx| {
+                    tx.attach_commit_guards(held);
+                    apply_kv_ops_to_transaction(tx, ops)
+                })
                 .map(|(_, generation)| generation);
         };
         let deadline = deadline_after(timeout)?;
@@ -62,7 +71,7 @@ impl Store {
         self.inner
             .delta_overlay
             .group_committer
-            .submit(self, ops, added_bytes, wal_bytes, deadline)
+            .submit(self, ops, held, added_bytes, wal_bytes, deadline)
             .map_err(KvCommitFailure::into_error)
     }
 
@@ -72,24 +81,26 @@ impl Store {
     ///
     /// Returns `Ok(true)` when all guards held and `ops` were durably committed, or `Ok(false)`
     /// when any guard failed (leaving the store unmodified).
-    pub fn commit_kv_ops_checked(
+    pub fn commit_kv_ops_checked<'a>(
         &self,
         guards: &[KvGuard<'_>],
-        ops: &[KvOp<'_>],
+        write: impl Into<KvWrite<'a>>,
         timeout: Duration,
     ) -> Result<bool> {
-        self.commit_kv_ops_checked_with_generation(guards, ops, timeout)
+        self.commit_kv_ops_checked_with_generation(guards, write, timeout)
             .map(|generation| generation.is_some())
     }
 
     /// Return the committed generation when the preconditions hold.
-    pub fn commit_kv_ops_checked_with_generation(
+    pub fn commit_kv_ops_checked_with_generation<'a>(
         &self,
         guards: &[KvGuard<'_>],
-        ops: &[KvOp<'_>],
+        write: impl Into<KvWrite<'a>>,
         timeout: Duration,
     ) -> Result<Option<u64>> {
-        self.commit_kv_ops_checked_with_page_budget(guards, ops, timeout, KvPageBudget::Local, &[])
+        let KvWrite { ops, mut held } = write.into();
+        let budget = KvPageBudget::Local;
+        self.commit_kv_ops_checked_with_page_budget(guards, ops, &mut held, timeout, budget, &[])
     }
 
     /// Apply already approved replicated KV mutations with optional guards. The caller
@@ -115,6 +126,7 @@ impl Store {
         self.commit_kv_ops_checked_with_page_budget(
             guards,
             ops,
+            &mut CommitGuards::new(),
             timeout,
             KvPageBudget::Approved,
             &[],
@@ -136,6 +148,7 @@ impl Store {
         self.commit_kv_ops_checked_with_page_budget(
             guards,
             ops,
+            &mut CommitGuards::new(),
             timeout,
             KvPageBudget::Approved,
             std::slice::from_ref(cursor),
@@ -146,6 +159,7 @@ impl Store {
         &self,
         guards: &[KvGuard<'_>],
         ops: &[KvOp<'_>],
+        held: &mut CommitGuards,
         timeout: Duration,
         page_budget: KvPageBudget,
         on_mismatch: &[KvOp<'_>],
@@ -154,7 +168,7 @@ impl Store {
         // Group commit mixes writers: an approved batch commits alone.
         if guards.is_empty() && matches!(page_budget, KvPageBudget::Local) {
             return self
-                .commit_kv_ops_with_page_budget(ops, timeout, page_budget)
+                .commit_kv_ops_with_page_budget(ops, held, timeout, page_budget)
                 .map(Some);
         }
         if ops.is_empty() {
@@ -174,6 +188,7 @@ impl Store {
                         apply_kv_ops_to_transaction(tx, on_mismatch)?;
                         return Ok(false);
                     }
+                    tx.attach_commit_guards(held);
                     apply_kv_ops_to_transaction(tx, ops)?;
                     Ok(true)
                 })
@@ -191,13 +206,18 @@ impl Store {
         match allowed {
             Ok(true) => {
                 let generation = self
-                    .commit_locked_overlay_epoch(state, batch, room)
+                    .commit_locked_overlay_epoch(state, batch, held, room)
                     .map_err(KvCommitFailure::into_error)?;
                 Ok(Some(generation))
             }
             Ok(false) if !on_mismatch.is_empty() => {
-                self.commit_locked_overlay_epoch(state, epoch(on_mismatch), room)
-                    .map_err(KvCommitFailure::into_error)?;
+                self.commit_locked_overlay_epoch(
+                    state,
+                    epoch(on_mismatch),
+                    &mut CommitGuards::new(),
+                    room,
+                )
+                .map_err(KvCommitFailure::into_error)?;
                 Ok(None)
             }
             Ok(false) => {

@@ -103,6 +103,7 @@ impl CellDurableStore {
     pub(super) fn commit_send(
         &self,
         live: &LiveGeneration,
+        held: volume::CommitGuards,
         guards: &[(&[u8], Option<&[u8]>)],
         ops: &[KvOp<'_>],
     ) -> SqsResult<bool> {
@@ -111,7 +112,7 @@ impl CellDurableStore {
             u64::from_be_bytes(live.qhash),
             (&key, Some(&live.token)),
             guards,
-            ops,
+            volume::KvWrite { ops, held },
         )?;
         if !committed && (guards.is_empty() || self.read_token(&key)? != Some(live.token)) {
             return Err(SqsError::non_existent_queue());

@@ -4,7 +4,7 @@ use super::table_kv::ApplyMode;
 use contracts::table::TABLE_KEY_PREFIX;
 use model::Result;
 use std::time::Duration;
-use volume::{KvGuard, KvOp, Store, Transaction};
+use volume::{CommitGuards, KvGuard, KvOp, Store, Transaction};
 
 const GLOBAL_SCHEMA_TABLES_PREFIX: &[u8] = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x00/meta/tables/";
 const LOCAL_SCHEMA_KEY_LEN: usize = TABLE_KEY_PREFIX.len() + 8 + b"/meta/schema".len();
@@ -29,6 +29,7 @@ pub(super) fn apply_cow_kv_ops_to_store(
     guards: &[KvGuard<'_>],
     ops: &[KvOp<'_>],
     mode: ApplyMode,
+    held: &mut CommitGuards,
 ) -> Result<Option<u64>> {
     let puts_pin = ops.iter().any(
         |op| matches!(op, KvOp::Put(k, _) if k.starts_with(contracts::branch_cow::pins::PREFIX)),
@@ -52,6 +53,7 @@ pub(super) fn apply_cow_kv_ops_to_store(
                 return Ok(false);
             }
         }
+        tx.attach_commit_guards(held);
         for op in ops {
             match op {
                 // An already projected local history entry can be ahead of a

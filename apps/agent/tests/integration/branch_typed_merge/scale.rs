@@ -4,6 +4,7 @@ use super::fixtures::{
 };
 use contracts::{
     branch::{BranchId, MergePass},
+    slab::CommitGuards,
     table::{AttributeValue, KeyScalar, TableId, TableKey},
 };
 use gamja_agent::table_runtime::TableRuntime;
@@ -71,7 +72,7 @@ fn measure_for_table_size(total_rows: i64, changed_rows: i64) -> Result<(u64, u6
             let raw = table::engine::codec::encode_row_for_write_tx(&mut tx, &item, None)?;
             tx.put(&key, &raw)?;
         }
-        tx.apply_to_store(&store, Duration::from_secs(5))?;
+        tx.apply_to_store(&store, Duration::from_secs(5), &mut CommitGuards::new())?;
     }
     store.flush_delta_overlay()?;
 
