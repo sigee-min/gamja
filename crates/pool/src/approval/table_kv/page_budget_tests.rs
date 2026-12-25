@@ -644,7 +644,7 @@ mod exclusive_deadline {
             let mut b = ValidatedTableKvBatch::new(&primary.pool().raw_store(), batch.clone())?;
             b.deadline = Some(Intent(bound(12)));
             let rt = primary.clone();
-            let handle = std::thread::spawn(move || rt.submit_table_batch(1, b));
+            let handle = std::thread::spawn(move || rt.submit_kv_batch(1, b));
             set_time(99);
             assert_eq!(primary.dispatch_batch(PEER_TIMEOUT)?, 1);
             assert_eq!(handle.join().unwrap()?, None);

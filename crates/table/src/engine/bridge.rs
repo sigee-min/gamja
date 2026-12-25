@@ -35,62 +35,83 @@ pub struct WriteContext {
     pub kind: WriteOpKind,
 }
 
+/// Per-view read authority and successful write observations for a hosted table.
+pub trait TableHost: Send + Sync {
+    fn durability(&self) -> Arc<dyn KvDurabilityPort>;
+    fn read_fence(&self) -> Result<()>;
+    fn write_admitted(&self);
+    fn write_committed(&self, generation: u64);
+}
+
+impl super::TableEngine {
+    /// Bind the read authority and write port of the same shard view.
+    pub fn with_host(
+        store: Arc<volume::Store>,
+        host: Arc<dyn TableHost>,
+        slab_port: Arc<dyn contracts::slab::SlabPort>,
+    ) -> Self {
+        let slot = BridgeSlot {
+            port: Some(host.durability()),
+            host: Some(host),
+        };
+        Self::with_bridge_slot(store, slot, slab_port)
+    }
+}
+
 /// Optional [`KvDurabilityPort`] wrapper defaulting to standalone local execution (`None`).
-#[derive(Clone)]
-pub(crate) struct BridgeSlot(Option<Arc<dyn KvDurabilityPort>>);
+#[derive(Clone, Default)]
+pub(crate) struct BridgeSlot {
+    pub(super) port: Option<Arc<dyn KvDurabilityPort>>,
+    pub(super) host: Option<Arc<dyn TableHost>>,
+}
 
 impl BridgeSlot {
     pub(crate) fn configured(&self) -> bool {
-        self.0.is_some()
+        self.port.is_some()
     }
     pub(crate) fn table_acquisitions(
         &self,
     ) -> Result<Option<Box<dyn contracts::slab::acquisition::TableAcquisitions>>> {
-        match &self.0 {
-            Some(port) => Arc::clone(port).table_acquisitions(),
-            None => Ok(None),
-        }
+        self.port
+            .clone()
+            .map_or(Ok(None), KvDurabilityPort::table_acquisitions)
     }
 
     pub(super) fn durability(&self) -> Arc<dyn KvDurabilityPort> {
-        self.0
+        self.port
             .clone()
             .unwrap_or_else(|| Arc::new(contracts::storage::NoopKvDurabilityPort))
     }
-    pub(crate) const fn none() -> Self {
-        Self(None)
-    }
-
-    pub(crate) fn some(bridge: Arc<dyn KvDurabilityPort>) -> Self {
-        Self(Some(bridge))
-    }
-
     pub(super) fn is_standalone(&self) -> bool {
-        self.0.is_none()
+        self.port.is_none()
     }
 
     #[inline]
     pub(crate) fn read_fence(&self, table_id: TableId, pk_bytes: Option<&[u8]>) -> Result<()> {
-        match &self.0 {
-            Some(bridge) => bridge.read_fence(table_id.0, pk_bytes),
-            None => Ok(()),
+        if let Some(host) = &self.host {
+            return host.read_fence();
         }
+        self.port
+            .as_ref()
+            .map_or(Ok(()), |port| port.read_fence(table_id.0, pk_bytes))
     }
 
     #[inline]
     pub(crate) fn before_write(&self, ctx: &WriteContext) -> Result<()> {
-        match &self.0 {
-            Some(bridge) => bridge.before_write(ctx.table_id.0),
-            None => Ok(()),
+        if let Some(bridge) = &self.port {
+            bridge.before_write(ctx.table_id.0)?;
+            if let Some(host) = &self.host {
+                host.write_admitted();
+            }
         }
+        Ok(())
     }
 
     #[inline]
     pub(crate) fn commit_kv_ops(&self, table_id: TableId, encoded_ops: &[u8]) -> Result<bool> {
-        match &self.0 {
-            Some(bridge) => bridge.commit_kv_ops(table_id.0, encoded_ops),
-            None => Ok(false),
-        }
+        self.port.as_ref().map_or(Ok(false), |port| {
+            port.commit_kv_ops(table_id.0, encoded_ops)
+        })
     }
 
     pub(crate) fn commit_conditional(
@@ -99,39 +120,28 @@ impl BridgeSlot {
         encoded: &[u8],
         deadline: Option<model::KvCommitDeadline>,
     ) -> Result<contracts::storage::KvCommitStatus> {
+        use contracts::storage::KvCommitStatus;
+        let Some(port) = &self.port else {
+            return Ok(KvCommitStatus::Unbridged);
+        };
         if let Some(bound) = deadline {
-            return self.commit_conditional_before(table_id, encoded, bound);
+            return port.commit_conditional_before(table_id.0, encoded, bound);
         }
-        match &self.0 {
-            // A configured table bridge must project conditional writes too.
-            // Local-only intents would disappear on follower promotion.
-            Some(port) => match port.commit_conditional_kv_ops(table_id.0, encoded)? {
-                contracts::storage::KvCommitStatus::Unbridged => {
-                    Err(model::Error::FeatureNotActive)
-                }
-                status => Ok(status),
-            },
-            None => Ok(contracts::storage::KvCommitStatus::Unbridged),
-        }
-    }
-
-    fn commit_conditional_before(
-        &self,
-        table_id: TableId,
-        encoded: &[u8],
-        deadline: model::KvCommitDeadline,
-    ) -> Result<contracts::storage::KvCommitStatus> {
-        match &self.0 {
-            Some(port) => port.commit_conditional_before(table_id.0, encoded, deadline),
-            None => Ok(contracts::storage::KvCommitStatus::Unbridged),
+        // Local-only intents would disappear on follower promotion.
+        match port.commit_conditional_kv_ops(table_id.0, encoded)? {
+            KvCommitStatus::Unbridged => Err(model::Error::FeatureNotActive),
+            status => Ok(status),
         }
     }
 
     #[inline]
     pub(crate) fn after_commit(&self, ctx: &WriteContext, generation: u64) -> Result<()> {
-        match &self.0 {
-            Some(bridge) => bridge.after_commit(ctx.table_id.0, generation),
-            None => Ok(()),
+        if let Some(bridge) = &self.port {
+            bridge.after_commit(ctx.table_id.0, generation)?;
+            if let Some(host) = &self.host {
+                host.write_committed(generation);
+            }
         }
+        Ok(())
     }
 }

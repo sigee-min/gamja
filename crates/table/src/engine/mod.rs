@@ -110,7 +110,7 @@ impl TableEngine {
 
     /// Opens a standalone local `TableEngine` atop `store` without a [`KvDurabilityPort`].
     pub fn new(store: Arc<Store>, slab_port: Arc<dyn SlabPort>) -> Self {
-        Self::with_bridge_slot(store, BridgeSlot::none(), slab_port)
+        Self::with_bridge_slot(store, BridgeSlot::default(), slab_port)
     }
 
     /// Opens a `TableEngine` atop `store` with a custom [`KvDurabilityPort`].
@@ -119,7 +119,14 @@ impl TableEngine {
         bridge: Arc<dyn KvDurabilityPort>,
         slab_port: Arc<dyn SlabPort>,
     ) -> Self {
-        Self::with_bridge_slot(store, BridgeSlot::some(bridge), slab_port)
+        Self::with_bridge_slot(
+            store,
+            BridgeSlot {
+                port: Some(bridge),
+                host: None,
+            },
+            slab_port,
+        )
     }
 
     fn with_bridge_slot(
