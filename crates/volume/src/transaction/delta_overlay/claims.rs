@@ -13,7 +13,6 @@ use crate::{
     Error, Result, Store,
     device::{Group, PageFloors},
     transaction::{Transaction, fenced},
-    tree::Tree,
 };
 
 /// The claim of one frozen epoch while its rows reach the tree.
@@ -30,6 +29,8 @@ pub(crate) struct PageClaims {
     claimed: AtomicU64,
     /// Writable pages beyond the fixed floors: what claims may add up to.
     limit: AtomicU64,
+    /// Physical page window for the tree split bound.
+    capacity: AtomicU64,
     /// The floor kept for removals.
     removal: AtomicU64,
     /// Claims, floors and a margin of the same size were not covered.
@@ -42,6 +43,8 @@ impl PageClaims {
     pub(crate) fn publish(&self, group: &Group) -> Result<()> {
         let writable = group.writable_pages()?;
         let floors = group.page_floors();
+        self.capacity
+            .store(group.page_capacity(), Ordering::Release);
         let floor = floors.total();
         self.removal.store(floors.removal, Ordering::SeqCst);
         self.limit
@@ -105,20 +108,52 @@ impl PageClaims {
             .map_err(|_| Error::segment_reserve_exhausted())
     }
 
-    /// The approved WAL epoch now owns its tree count. Transfer the matching
-    /// record's pages first, accounting only for growth beyond its estimate.
-    pub(super) fn claim_projected(&self, pages: u64) {
+    /// A frozen epoch uses a deliberately loose plan. If it exceeds the
+    /// prepaid claim, finish that flush and plan on the resulting root.
+    pub(super) fn projection_fits(&self, pages: u64) -> bool {
+        let reserve = PROJECTION.take();
+        let fits = reserve.as_ref().is_none_or(|held| {
+            !std::ptr::eq(self, &*held.claims) || held.recovered || pages <= held.pages
+        });
+        PROJECTION.set(reserve);
+        fits
+    }
+
+    /// Cover any extra demand before WAL durability. An old proof may already
+    /// exceed the limit. New proofs can only transfer or grow within the limit.
+    pub(super) fn prepare_projection(&self, pages: u64) -> Result<()> {
         let mut reserve = PROJECTION.take();
-        let mut needed = pages;
+        let result = if let Some(held) = &mut reserve
+            && std::ptr::eq(self, &*held.claims)
+        {
+            let extra = pages.saturating_sub(held.pages);
+            if held.recovered {
+                held.set_accepted(held.pages + extra);
+                Ok(())
+            } else {
+                held.grow(extra)
+            }
+        } else {
+            // Replay before the journal ledger is installed.
+            self.claim_recovered(pages);
+            Ok(())
+        };
+        PROJECTION.set(reserve);
+        result
+    }
+
+    pub(super) fn finish_projection(&self, pages: u64, success: bool) {
+        let mut reserve = PROJECTION.take();
         if let Some(held) = &mut reserve
             && std::ptr::eq(self, &*held.claims)
         {
-            let shared = pages.min(held.pages);
-            held.pages -= shared;
-            needed -= shared;
+            if success {
+                held.pages -= pages;
+            }
+        } else if !success {
+            self.abandon(pages);
         }
         PROJECTION.set(reserve);
-        self.claim_recovered(needed);
     }
 
     /// Account for data already accepted, whatever the limit is.
@@ -167,18 +202,19 @@ impl PageClaims {
         } else {
             floors.total() - floors.removal
         };
-        if writable < self.claimed().saturating_add(floor) {
+        // A projected command may commit a bounded purge cut through the
+        // ordinary CoW writer. Its own journal credit already covers that cut.
+        let projection = PROJECTION.take();
+        let credit = projection
+            .as_ref()
+            .filter(|held| std::ptr::eq(self, &*held.claims))
+            .map_or(0, |held| held.pages);
+        PROJECTION.set(projection);
+        if writable < self.claimed().saturating_sub(credit).saturating_add(floor) {
             return Err(Error::segment_reserve_exhausted());
         }
         Ok(())
     }
-}
-
-/// Pages to claim for `rows` rows with adjacent keys, one for a single row: their
-/// values, long keys and new leaves. Copies of the branch pages above them are not
-/// included; every commit's scratch floor holds those.
-pub fn row_pages(key_len: usize, value_len: usize, rows: usize) -> u64 {
-    Tree::pages_for(Tree::row_cost(key_len, value_len, rows)).saturating_add(1)
 }
 
 /// Pages held for accepted data until a reserved commit writes it. Dropping it
@@ -186,6 +222,7 @@ pub fn row_pages(key_len: usize, value_len: usize, rows: usize) -> u64 {
 pub struct PageReserve {
     claims: Arc<PageClaims>,
     pages: u64,
+    recovered: bool,
 }
 
 // Approval callbacks are synchronous. Only an approved commit on this thread
@@ -199,6 +236,7 @@ impl PageReserve {
         self.pages -= pages;
         Self {
             claims: self.claims.clone(),
+            recovered: self.recovered,
             pages,
         }
     }
@@ -209,7 +247,8 @@ impl PageReserve {
     }
 
     pub(crate) fn project(
-        self,
+        mut self,
+        recovered: bool,
         apply: impl FnOnce() -> Result<()>,
         restore: impl FnMut(Self),
     ) -> Result<()> {
@@ -224,6 +263,7 @@ impl PageReserve {
                 }
             }
         }
+        self.recovered = recovered;
         let _scope = Scope {
             previous: PROJECTION.replace(Some(self)),
             restore,
@@ -261,6 +301,10 @@ impl PageReserve {
         self.pages = pages;
     }
 
+    pub(crate) fn overcommitted(&self) -> bool {
+        self.claims.claimed() > self.claims.limit(false)
+    }
+
     pub(crate) fn fits(&self, pages: u64) -> bool {
         self.claims.fits(pages, false)
     }
@@ -277,6 +321,18 @@ impl Drop for PageReserve {
 }
 
 impl Store {
+    /// Price journal edits on the owning tree before appending a proof.
+    pub fn growth_pages(&self, growth: &crate::tree::Growth) -> Result<u64> {
+        let view = self.tree_view()?;
+        let capacity = self
+            .inner
+            .delta_overlay
+            .claims
+            .capacity
+            .load(Ordering::Acquire);
+        growth.pages(&view, view.root(), capacity)
+    }
+
     /// Claim tree pages for data about to be accepted outside the tree.
     pub fn reserve_pages(&self, pages: u64) -> Result<PageReserve> {
         if self.is_fenced() {
@@ -284,6 +340,7 @@ impl Store {
         }
         let mut reserve = PageReserve {
             claims: Arc::clone(&self.inner.delta_overlay.claims),
+            recovered: false,
             pages: 0,
         };
         reserve.grow(pages)?;

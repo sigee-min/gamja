@@ -22,13 +22,13 @@ use crate::{Files, Pool, block, files_approval, object_approval};
 use model::{DatasetId, Error, Result};
 use std::{cmp::Ordering, sync::Arc};
 use volume::{
-    PAGE_BYTES, Store,
+    Store,
     budget::MemoryLease,
     journal::{
         Record, Shard,
         approval::{Access, ApprovalJournal, Checkpoint, Decision, Executor, Payload, RecordPages},
     },
-    row_pages,
+    tree::Growth,
 };
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -157,36 +157,30 @@ fn recover_reuse(store: &Store, journal: &ApprovalJournal) {
     }
 }
 
-/// Tree pages each kind of decision adds. Block and metadata rows are written by the
-/// checkpoint, table KV rows by the projection; a routed entry belongs to its shard's Store.
-fn record_pages(decision: &Decision<'_>, payload_bytes: u64, pinned: bool) -> RecordPages {
-    let pages = if block::approval::matches(decision) {
-        block::approval::checkpoint_pages(decision, payload_bytes != 0, pinned)
-    } else if table_kv::matches(decision) {
-        return RecordPages {
-            pages: table_kv::projection_pages(decision),
-            at_projection: true,
-        };
+fn record_pages(store: &Store, decision: &Decision<'_>, payload: &[u8]) -> Result<RecordPages> {
+    let mut growth = Growth::default();
+    let eager = table_kv::matches(decision);
+    if eager {
+        table_kv::projection_growth(store, decision, payload, &mut growth)?;
+    } else if block::approval::matches(decision) {
+        block::approval::checkpoint_growth(decision, !payload.is_empty(), &mut growth)?;
     } else if files_approval::matches(decision) {
-        // Inode, extent and blob identity rows of each 4 KiB fragment; its data is not a row.
-        let fragments = payload_bytes.div_ceil(PAGE_BYTES as u64);
-        row_pages(64, 128, 16 + 8 * fragments as usize)
-    } else if object_approval::matches(decision) || object_merge::matches(decision) {
-        // At most one row for every pointer of the descriptor.
-        row_pages(64, 128, 16 + payload_bytes as usize / 32)
+        files_approval::checkpoint_growth(decision, payload.len(), &mut growth)?;
+    } else if object_approval::matches(decision) {
+        object_approval::checkpoint_growth(store, payload, &mut growth)?;
+    } else if object_merge::matches(decision) {
+        object_merge::checkpoint_growth(decision, payload, &mut growth)?;
     } else {
-        0
-    };
-    RecordPages {
-        pages,
-        at_projection: false,
+        return Ok(RecordPages::default());
     }
+    RecordPages::local(store, growth, eager)
 }
 
 /// One projection and checkpoint owner for the protocols sharing this Store.
 pub struct Shared<D, const SLOTS: usize> {
     pub(crate) projection: slot_window::ProjectionWindow,
     _pin_cache: Arc<crate::branch::BranchPinPresenceCache>,
+    shard_router: Arc<parking_lot::RwLock<Option<ShardProjectHook>>>,
     pub executor: Executor<Footprint, D, SLOTS>,
     table_kv_observer: table_kv::ProjectObserverSlot,
 }
@@ -195,7 +189,6 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
     pub(crate) fn recover(pool: &Pool, lanes: [Shard; 2]) -> Result<Self> {
         let projection =
             slot_window::ProjectionWindow::new(pool.store.clone(), "Pool approval projection")?;
-        let pin_cache = crate::branch::pin_cache_for_store(pool.store.id());
         let journal = ApprovalJournal::recover(lanes, |payload, record, decision| {
             project_decision(
                 &projection,
@@ -214,14 +207,47 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 "approval lanes belong to another Pool".into(),
             ));
         }
-        let (store, pins) = (pool.store.clone(), pin_cache.clone());
-        journal.claim_pages_with(Box::new(move |decision, payload_bytes| {
-            // A branch pinned between this and the checkpoint draws on the floors.
-            let pinned = block::approval::matches(decision)
-                && pins
-                    .has_any_pins_with(|| branch::has_any_branch_pins_snap(&store.snapshot()?))
-                    .unwrap_or(true);
-            record_pages(decision, payload_bytes, pinned)
+        let store = pool.store.clone();
+        let shard_router: Arc<parking_lot::RwLock<Option<ShardProjectHook>>> = Arc::default();
+        let router = shard_router.clone();
+        journal.claim_pages_with(Box::new(move |decision, payload, recovered| {
+            if let Some((shard, mutation)) =
+                contracts::replication::decode_shard_route(decision.mutation)
+            {
+                let inner = Decision {
+                    mutation,
+                    ..*decision
+                };
+                // A leadership barrier has no destination rows.
+                if inner.is_barrier() {
+                    return Ok(RecordPages::default());
+                }
+                let Some(route) = router.read().clone() else {
+                    if recovered {
+                        return Ok(RecordPages::awaiting_router());
+                    }
+                    return Err(Error::Conflict("missing approval shard router".into()));
+                };
+                if contracts::replication::is_shard_route(mutation) {
+                    return Err(Error::corruption("nested shard route"));
+                }
+                return route(shard)?
+                    .bound
+                    .shared
+                    .executor
+                    .routed_pages(&inner, payload, recovered);
+            }
+            // A crash can leave an eager cursor in the tree or recovered overlay
+            // before its journal proof becomes visible. Replay skips these edits.
+            if recovered
+                && table_kv::matches(decision)
+                && let Some(origin) =
+                    volume::journal::approval::ProjectionOrigin::from_decision(decision)?
+                && origin.persisted(&store)?
+            {
+                return Ok(RecordPages::default());
+            }
+            record_pages(&store, decision, payload)
         }))?;
         if !journal.reference_free() {
             recover_reuse(&pool.store, &journal);
@@ -230,7 +256,8 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         let _ = journal.release_payload();
         Ok(Self {
             projection,
-            _pin_cache: pin_cache,
+            _pin_cache: crate::branch::pin_cache_for_store(pool.store.id()),
+            shard_router,
             executor: Executor::new(journal)?,
             table_kv_observer: parking_lot::RwLock::new(None),
         })

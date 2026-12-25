@@ -9,7 +9,7 @@ use super::approval::{ApprovedSector, ROOT_PREFIX, checkpointed_reference};
 use branch::keys::{self, OverlayHistoryEntry};
 use model::{Error, Result};
 use std::time::Duration;
-use volume::{Snapshot, Store, row_pages};
+use volume::{Snapshot, Store, tree::Growth};
 
 /// Rows examined per page, which bounds both one transaction and the memory it holds.
 const PAGE: usize = 64;
@@ -86,17 +86,17 @@ fn corrupt() -> Error {
 /// Read and check every referring row, changing nothing. Returns the tree pages that
 /// rewriting them takes.
 pub(crate) fn prove_journal_references(store: &Store) -> Result<u64> {
-    let mut pages = 0;
+    let mut pages = Growth::default();
+    volume::journal::approval::RecordPages::add_cursors(&mut pages);
     visit_pages(store, |view, keyspace, found| {
-        let longest = found.iter().map(|(key, _)| key.len()).max().unwrap_or(0);
         let value = stored_value(keyspace, &[0; SECTOR_BYTES])?.len();
-        pages += row_pages(longest, value, found.len());
-        for (_, reference) in found {
+        for (key, reference) in found {
+            pages.add(key.len(), Some(value), 1);
             reference.read(view, &mut [0; SECTOR_BYTES])?;
         }
         Ok(())
     })?;
-    Ok(pages)
+    store.growth_pages(&pages)
 }
 
 /// Rewrite every referring row and prove that none is left. Returns how many were rewritten.

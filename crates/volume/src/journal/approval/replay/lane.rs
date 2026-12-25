@@ -45,6 +45,7 @@ impl ApprovalJournal {
 
     /// Durably append a leadership barrier in `term` onto lane 0 and return its order.
     pub fn append_barrier(&self, term: u64) -> Result<u64> {
+        self.require_leadable()?;
         if term == 0 {
             return Err(Error::InvalidArgument(
                 "leadership barrier term must be nonzero".into(),
@@ -182,12 +183,14 @@ impl ApprovalJournal {
 }
 
 impl Lane<'_> {
-    /// Ring bytes and tree pages for records given as their mutation and payload length.
+    /// Ring bytes and tree pages for records given as their mutation, descriptor and body.
     pub(in crate::journal::approval) fn has_room<'r>(
         &self,
-        records: impl Iterator<Item = (&'r [u8], u64)> + Clone,
+        records: impl Iterator<Item = (&'r [u8], &'r [u8], &'r [u8])> + Clone,
     ) -> Result<bool> {
-        let sizes = records.clone().map(|(_, bytes)| bytes as usize);
+        let sizes = records
+            .clone()
+            .map(|(_, descriptor, body)| descriptor.len() + body.len());
         Ok(self.journal.lanes[self.index].has_payload_room(sizes)?
             && self.journal.has_page_room(records)?)
     }
@@ -245,10 +248,11 @@ impl Lane<'_> {
                 payload: r.payload,
             };
         }
-        let claim = self.journal.claim_pages(staged[..count].iter().map(|r| {
-            let bytes = (r.descriptor.len() + r.payload.len()) as u64;
-            (&r.encoded[REPLICATED_HEADER..], bytes)
-        }))?;
+        let claim = self.journal.claim_pages(
+            staged[..count]
+                .iter()
+                .map(|r| Ok((Decision::decode_bytes(r.encoded)?, r.descriptor, r.payload))),
+        )?;
         let published =
             self.publish_and_fence(&mut staged[..count], phase, |_| self.journal.healthy())?;
         claim.keep(self.index, &published);
@@ -270,8 +274,11 @@ impl Lane<'_> {
             }
         }
         let claim = self.journal.claim_pages(records.iter().map(|r| {
-            let bytes = (r.descriptor.len() + r.payload.len()) as u64;
-            (&r.encoded[HEADER..], bytes)
+            Ok((
+                super::pages::decision(&r.encoded[HEADER..]),
+                r.descriptor,
+                r.payload,
+            ))
         }))?;
         let published = self.publish_and_fence(records, "publish", |staged| {
             let count_u64 = staged.len() as u64;
@@ -322,9 +329,8 @@ impl Lane<'_> {
     ) -> Result<()> {
         let shard = &self.journal.lanes[self.index];
         for (idx, record) in published.iter().enumerate() {
-            let mutation = Decision::decode(record)?.mutation;
             self.journal
-                .project_with_pages(self.index, record, mutation, || {
+                .project_with_pages(self.index, record, || {
                     project(
                         idx,
                         Payload {

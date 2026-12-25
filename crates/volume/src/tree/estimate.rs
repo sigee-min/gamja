@@ -31,21 +31,11 @@ pub fn max_appended_pages(edits: impl IntoIterator<Item = (usize, Option<usize>)
     );
     const _: () = assert!(3 + INLINE + Address::ENCODED_BYTES <= QUARTER_BODY);
 
-    let overflow_pages = |len: usize| {
-        if len <= INLINE {
-            0
-        } else {
-            len.div_ceil(overflow::DATA).min(overflow::MAX_PAGES)
-        }
-    };
     edits.into_iter().fold(0usize, |pages, (key, value)| {
         let overflow = value.map_or(0, |value| {
-            overflow_pages(key)
-                + if value == PAGE_BYTES {
-                    1
-                } else {
-                    overflow_pages(value)
-                }
+            let cap = overflow::MAX_PAGES as u64;
+            (super::demand::overflow_pages(key).min(cap)
+                + super::demand::value_pages(value).min(cap)) as usize
         });
         pages.saturating_add(2 * MAX_DEPTH + overflow)
     })
@@ -97,7 +87,7 @@ impl BulkEstimate {
     fn add_overflow(&mut self, len: usize) -> Result<()> {
         self.overflow_pages = self
             .overflow_pages
-            .checked_add(len.div_ceil(overflow::DATA) as u64)
+            .checked_add(super::demand::overflow_pages(len))
             .ok_or_else(exhausted)?;
         Ok(())
     }

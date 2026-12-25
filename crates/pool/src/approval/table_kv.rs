@@ -29,7 +29,6 @@ use volume::{
         Record,
         approval::{Decision, Payload, ProjectionOrigin},
     },
-    row_pages,
     tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES, max_appended_pages},
 };
 
@@ -82,13 +81,30 @@ pub(crate) fn matches(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(TKV1_MAGIC)
 }
 
-/// Pages to claim for this batch, from its header: its entries and its whole payload pages,
-/// no more than the commit counts. That commit is not refused for claims, so asking for more
-/// here would only refuse a batch sooner.
-pub(super) fn projection_pages(decision: &Decision<'_>) -> u64 {
-    decode_mutation_header(decision.mutation).map_or(0, |(_, bytes, ops)| {
-        row_pages(0, 0, ops) - 1 + (bytes / PAGE_BYTES) as u64
-    })
+pub(super) fn projection_growth(
+    store: &Store,
+    decision: &Decision<'_>,
+    payload: &[u8],
+    growth: &mut volume::tree::Growth,
+) -> Result<()> {
+    let (_, bytes, ops) = decode_mutation_header(decision.mutation)?;
+    if bytes != payload.len() {
+        return Err(Error::corruption("invalid TKV1 payload length"));
+    }
+    project_tkv1_decoder(store, payload, ops)?.visit(edits::approved_key, |op| match op {
+        TableKvOp::Put(k, v) => {
+            growth.add(k.len(), Some(v.len()), 1);
+            if dataset::is_command(k) {
+                dataset::command_growth(growth);
+            }
+        }
+        TableKvOp::Delete(k) => growth.add(k.len(), None, 1),
+        TableKvOp::AssertAbsent(_) | TableKvOp::AssertEq(_, _) => {}
+    })?;
+    if decision.mutation.len() == deadline::GUARDED_BYTES {
+        DeadlineReceipt::add_growth(growth);
+    }
+    Ok(())
 }
 
 pub(super) fn tkv1_limits_for_store(store: &Store) -> Tkv1Limits {

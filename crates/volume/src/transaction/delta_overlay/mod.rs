@@ -4,7 +4,7 @@
 mod bg_flush;
 mod claims;
 pub(crate) use claims::{EpochClaim, PageClaims};
-pub use claims::{PageReserve, row_pages};
+pub use claims::PageReserve;
 mod commit;
 mod deadline;
 pub use deadline::DeadlineReceipt;

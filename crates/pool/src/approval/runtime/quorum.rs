@@ -54,6 +54,7 @@ impl Runtime {
         allow_replace: bool,
     ) -> Result<Option<Arc<replication::QuorumCoordinator>>> {
         self.require_healthy()?;
+        self.bound.shared.executor.require_leadable()?;
         let _retention = retention_change();
         // A writer admitted before demotion must finish or fail as a
         // follower before it could submit under a new primary term.
@@ -361,7 +362,8 @@ fn kv_commit_status(applied: bool) -> Result<contracts::storage::KvCommitStatus>
 
 impl replication::ApprovalApplyPort for Runtime {
     fn require_leadable(&self) -> Result<()> {
-        self.bound.shared.executor.require_writable()
+        self.require_healthy()?;
+        self.bound.shared.executor.require_leadable()
     }
 
     fn last_order(&self) -> u64 {

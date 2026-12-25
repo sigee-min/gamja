@@ -396,6 +396,42 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
 fn forced_budget_trip_after_append_is_outcome_unknown_and_counted() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let limits = Limits::default();
+    let img = create_image(dir.path(), "ordered.img", 64 << 20, limits.clone())?;
+    let rt = Runtime::open(&[img], limits.clone())?;
+    let store = rt.pool().raw_store();
+    let key = |n: u64, i: u32| [LEFT, &[3; 240], &n.to_be_bytes(), &i.to_be_bytes()].concat();
+    for order in 1..=40 {
+        let keys: Vec<_> = (0..120).map(|i| key(order, i)).collect();
+        let ops: Vec<_> = keys.iter().map(|k| Put(k, &[7; 257])).collect();
+        let batch = ValidatedTableKvBatch::new(&store, encode(&ops))?;
+        let write = prepare_batch(&store, 1, batch, Arc::default())?;
+        let record = volume::journal::approval::ReplicatedRecord {
+            order,
+            epoch: 1,
+            term: 1,
+            origin_incarnation: [7; 16],
+            origin_sequence: order,
+            mutation: &write.encoded.as_slice()[Decision::HEADER_BYTES..],
+            payload: write.payload.record_parts().1,
+        };
+        match rt.append_replicated_batch(&[record]) {
+            Ok(1) => (),
+            Err(Error::ResourceExhausted(_)) => {
+                assert_eq!(rt.last_order(), order - 1);
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    for n in 1..=rt.last_order() {
+        assert_eq!(rt.project_through(n)?, n);
+        store.flush_delta_overlay()?;
+        assert!(ProjectionOrigin::new([7; 16], n, 1)?.persisted(&store)?);
+        for i in 0..120 {
+            assert_eq!(store.get(&key(n, i))?.unwrap().as_slice(), &[7; 257]);
+        }
+    }
+    assert!((1..40).contains(&rt.last_order()));
     let replicas = ["a", "b", "c"].map(|t| {
         let img = create_image(dir.path(), &format!("{t}.img"), 384 << 20, limits.clone()).unwrap();
         Runtime::open(&[img], limits.clone()).unwrap()
@@ -609,6 +645,20 @@ mod exclusive_deadline {
             set_time(999);
             let order = coord.committed_order();
             cluster.finish_primary(&followers, order)?;
+            let receipt = DeadlineReceipt::new(
+                1,
+                bound(3),
+                &[KvGuard::Absent(LEFT)],
+                &[KvOp::Put(LEFT, b"original")],
+            );
+            for replica in &cluster.writers {
+                let store = replica.pool().raw_store();
+                store.flush_delta_overlay()?;
+                assert_eq!(
+                    receipt.retained(&store.get(receipt.key())?.unwrap())?,
+                    Some(true)
+                );
+            }
             followers[0].promote_to_term(AuthorityTerm(3), order)?;
             drop((coord, followers));
             let (_coord, _followers) = cluster.attach(dir.path(), 1, AuthorityTerm(3))?;

@@ -438,7 +438,8 @@ impl Runtime {
                 let (descriptor, body) = write.payload.record_parts();
                 (
                     &write.encoded.as_slice()[Decision::HEADER_BYTES..],
-                    (descriptor.len() + body.len()) as u64,
+                    descriptor,
+                    body,
                 )
             }))
         });

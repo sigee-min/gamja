@@ -13,6 +13,17 @@ use volume::{Transaction, budget::WriteCost};
 
 pub(crate) const MAX_FRAMES: usize = super::MAX_SMALL_BYTES.div_ceil(cdc::MIN_BYTES);
 
+/// Named approvals publish one stage and one manifest row per group of pointers.
+pub(crate) fn checkpoint_growth(growth: &mut volume::tree::Growth, pointers: usize, count: usize) {
+    let stage = keys::stage(DatasetId(1), model::OperationId(1));
+    growth.add(stage.len(), Some(Stage::ENCODED_BYTES), count);
+    growth.bounded(
+        keys::MANIFEST_KEY_BYTES,
+        10 + pointers.min(MAX_BLOCK_CHUNKS) * (2 + PTR_DELTA_BYTES),
+        pointers.div_ceil(MAX_BLOCK_CHUNKS) * count,
+    );
+}
+
 /// Charge for checking the name of an approval with no surviving Blob receipt.
 pub(crate) fn checkpoint_operation_identity_cost(receipt: &PreparedReceipt) -> WriteCost {
     use super::{gc::retired_key, keys};

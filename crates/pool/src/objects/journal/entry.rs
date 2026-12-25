@@ -169,7 +169,7 @@ impl Entry {
     }
 }
 
-fn parse_descriptor(
+pub(super) fn parse_descriptor(
     bytes: &[u8],
 ) -> Result<(ObjectInfo, Option<S3EventPublicationSource>, Vec<ExtentPtr>)> {
     let (size, contents) = bytes

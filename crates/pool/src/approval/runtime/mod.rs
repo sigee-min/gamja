@@ -176,7 +176,6 @@ pub struct Runtime {
     shard_id: AtomicU32,
     pub(crate) branch_writer: crate::microstore::BranchWriter,
     pub(in crate::approval) recovered_acquisitions: parking_lot::Mutex<Option<u64>>,
-    shard_router: parking_lot::RwLock<Option<ShardProjectHook>>,
     routed_apply_lock: parking_lot::Mutex<()>,
     checkpoint_signal: OrderedMutex<CHECKPOINT_SIGNAL_LOCK_LEVEL, bool>,
     #[cfg(feature = "test-raw-store")]
@@ -214,7 +213,6 @@ impl Runtime {
             shard_id: AtomicU32::new(0),
             branch_writer: Arc::default(),
             recovered_acquisitions: parking_lot::Mutex::new(None),
-            shard_router: parking_lot::RwLock::new(None),
             routed_apply_lock: parking_lot::Mutex::new(()),
             checkpoint_signal: OrderedMutex::new(has_recovered_pending),
             #[cfg(feature = "test-raw-store")]
@@ -248,11 +246,15 @@ impl Runtime {
     }
 
     pub fn set_shard_project_hook(&self, hook: ShardProjectHook) {
-        *self.shard_router.write() = Some(hook);
+        *self.bound.shared.shard_router.write() = Some(hook);
+        if self.bound.shared.executor.rebuild_routed_pages().is_err() {
+            self.fenced.store(true, Ordering::Release);
+            model::log::error("gamja-pool", "could not recover routed page claims", &[]);
+        }
     }
 
     pub(super) fn shard_project_hook(&self) -> Option<ShardProjectHook> {
-        self.shard_router.read().clone()
+        self.bound.shared.shard_router.read().clone()
     }
 
     /// Durably append and project one committed `GJS1` decision routed from Shard 0 onto this

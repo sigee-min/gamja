@@ -246,7 +246,10 @@ impl<'a> Decision<'a> {
     }
 
     pub fn decode(record: &'a Record) -> Result<Self> {
-        let bytes = record.mutation();
+        Self::decode_bytes(record.mutation())
+    }
+
+    fn decode_bytes(bytes: &'a [u8]) -> Result<Self> {
         if bytes.len() > HEADER && &bytes[..4] == MAGIC {
             let mut cursor = model::binary::ByteCursor::new(&bytes[4..]);
             let order = cursor.read_u64_be()?;

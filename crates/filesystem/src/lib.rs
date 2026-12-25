@@ -4,6 +4,7 @@ mod approval;
 mod data;
 mod directory;
 mod format;
+pub use format::MAX_NODE_BYTES;
 mod lifecycle;
 pub mod metadata;
 pub mod model;

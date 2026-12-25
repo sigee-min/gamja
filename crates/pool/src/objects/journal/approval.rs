@@ -243,6 +243,51 @@ pub fn matches(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(super::OBJ2_MAGIC)
 }
 
+pub(crate) fn checkpoint_growth(
+    store: &Store,
+    payload: &[u8],
+    growth: &mut volume::tree::Growth,
+) -> Result<()> {
+    let _memory = store.reserve_memory(DESCRIPTOR_MEMORY)?;
+    let (object, source, ptrs) = entry::parse_descriptor(payload)?;
+    namespace_growth(
+        growth,
+        object.key.len(),
+        Some(object.application_metadata.len()),
+        source.is_some(),
+    );
+    journal::checkpoint_growth(growth, ptrs.len(), 1);
+    Ok(())
+}
+
+/// Namespace and operation records, possible prior receipt, both history indexes,
+/// registry, quota, watermark, timestamp and optional event with its sequence.
+pub(crate) fn namespace_growth(
+    growth: &mut volume::tree::Growth,
+    key: usize,
+    metadata: Option<usize>,
+    event: bool,
+) {
+    let namespace = 128 + key;
+    if let Some(meta) = metadata {
+        growth.bounded(namespace, 256 + key + meta, 2);
+    } else {
+        growth.add(namespace, None, 1);
+    }
+    growth.bounded(2 * namespace, 256 + MAX_META_BYTES, 1);
+    growth.bounded(2 * namespace, 1, 1);
+    growth.bounded(128, 128, 6);
+    if event {
+        growth.bounded(
+            256,
+            512 + key
+                + contracts::s3_events::codec::MAX_SOURCE_BYTES
+                + contracts::s3_events::codec::MAX_CONTENT_TYPE_BYTES,
+            1,
+        );
+    }
+}
+
 fn checkpoint_cost(
     pool: &Pool,
     object: &ObjectInfo,

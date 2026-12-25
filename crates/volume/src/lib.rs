@@ -47,7 +47,7 @@ pub use transaction::{
     DeviceQueueLimits, Export, HIGH_PRESSURE_DISK_USAGE_PCT, KvCommitFailure, KvGuard, KvOp,
     MAX_RECLAIM_BATCH_SEGMENTS, Maintenance, MemoryTelemetry, NodeJournalAdmission,
     OverlayFlushStats, PageReserve, PhysicalRangeBatch, PrefixPageCursor, Row, Scan, Snapshot,
-    SnapshotPinPolicy, Store, StoreRuntimeProfile, Transaction, Value, row_pages,
+    SnapshotPinPolicy, Store, StoreRuntimeProfile, Transaction, Value,
 };
 pub const PAGE_BYTES: usize = 4096;
 pub const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;

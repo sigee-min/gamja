@@ -469,7 +469,11 @@ impl Store {
                 continue;
             }
             let fits = pages.is_some_and(|pages| {
-                matches!(batch, EpochBatch::Accepted(_)) || overlay.claims.fits(pages, removal)
+                if matches!(batch, EpochBatch::Accepted(_)) {
+                    overlay.claims.projection_fits(pages)
+                } else {
+                    overlay.claims.fits(pages, removal)
+                }
             });
             // Flushing writes shared leaves once, so it returns most of what is claimed.
             let full = !state.is_empty() && (state.wal.needs_ring_flush(wal_bytes) || !fits);
@@ -649,7 +653,12 @@ impl Store {
         let Room { pages, removal } = room;
         let claims = &self.inner.delta_overlay.claims;
         let accepted = matches!(batch, EpochBatch::Accepted(_));
-        if !accepted && let Err(error) = claims.claim(pages, removal) {
+        let claim = if accepted {
+            claims.prepare_projection(pages)
+        } else {
+            claims.claim(pages, removal)
+        };
+        if let Err(error) = claim {
             let _ = state.resize_staging_lease(0);
             return Err(KvCommitFailure::RejectedBeforeDurability(error));
         }
@@ -664,7 +673,9 @@ impl Store {
         if let Err(failure) = wal_res {
             let _ = state.resize_staging_lease(0);
             // A definite rejection holds no pages; any other failure fences below.
-            if !accepted {
+            if accepted {
+                claims.finish_projection(pages, false);
+            } else {
                 claims.abandon(pages);
             }
             // Definite rejections precede the first WAL byte; any other failure may
@@ -675,7 +686,7 @@ impl Store {
             return Err(failure);
         }
         if accepted {
-            claims.claim_projected(pages);
+            claims.finish_projection(pages, true);
         }
         state.claimed_pages.fetch_add(pages, Ordering::SeqCst);
         if let Some(counted) = &mut state.demand {

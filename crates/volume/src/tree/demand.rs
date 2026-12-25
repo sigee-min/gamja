@@ -51,7 +51,7 @@ fn value_size(len: usize) -> usize {
     }
 }
 
-fn overflow_pages(len: usize) -> u64 {
+pub(super) fn overflow_pages(len: usize) -> u64 {
     if len <= INLINE {
         0
     } else {
@@ -59,11 +59,74 @@ fn overflow_pages(len: usize) -> u64 {
     }
 }
 
-fn value_pages(len: usize) -> u64 {
+pub(super) fn value_pages(len: usize) -> u64 {
     if len == PAGE_BYTES {
         1
     } else {
         overflow_pages(len)
+    }
+}
+
+/// Live pages of edits whose final leaf is not yet known. External parts
+/// are independent chains. Keep the split margin on leaves and separators;
+/// copies of existing nodes use the shared commit scratch floor.
+#[derive(Default)]
+pub struct Growth {
+    overflow: u64,
+    leaf: usize,
+    edits: usize,
+}
+
+impl Growth {
+    pub fn add(&mut self, key: usize, value: Option<usize>, count: usize) {
+        if let Some(value) = value {
+            self.overflow += (overflow_pages(key) + value_pages(value)) * count as u64;
+            self.leaf += count * (key_size(key) + value_size(value) + 3);
+        }
+        // A split or a removal can expose an existing, wider separator.
+        self.edits += count;
+    }
+
+    /// Unknown prior rows may be inline even when their maximum is external.
+    /// A packed page is special only when its length is known exactly.
+    pub fn bounded(&mut self, key: usize, value: usize, count: usize) {
+        self.add(key.min(INLINE), Some(value.min(INLINE)), count);
+        self.overflow += (overflow_pages(key) + overflow_pages(value)) * count as u64;
+    }
+
+    pub(crate) fn pages(
+        &self,
+        reader: &impl PageRead,
+        root: Option<Address>,
+        capacity: u64,
+    ) -> Result<u64> {
+        if self.edits == 0 {
+            return Ok(0);
+        }
+        // A newly packed branch holds at least seven descriptors except at
+        // the root. Deletions can leave taller sparse paths, so cover those
+        // too, including a root split while the decision is pending.
+        let mut levels = 2 + u64::from(capacity.max(1).ilog(7));
+        if let Some(root) = root {
+            let header = codec::decode(&reader.read_page(root)?)?;
+            levels = levels.max(u64::from(header.level) + 2);
+        }
+        let leaves = split_pages(0, self.leaf, self.leaf == 0, LARGEST_ENTRY);
+        let branches = split_pages(
+            0,
+            self.edits * LARGEST_DESCRIPTOR,
+            false,
+            LARGEST_DESCRIPTOR,
+        );
+        // The byte count alone misses disjoint edits on full nodes. At each
+        // occupied level n edits can introduce n extra nodes (see estimate).
+        // This counts only live splits. The old nodes need no second claim.
+        let splits = self.edits as u64 * levels;
+        Ok(self.overflow
+            + leaves
+            + branches
+            + splits
+            + levels_above(self.edits as u64, LARGEST_DESCRIPTOR))
     }
 }
 

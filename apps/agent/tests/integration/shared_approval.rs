@@ -3,12 +3,12 @@
 
 use super::{
     ProcessGuard,
-    asymmetric_replication::{QuorumTcpCluster, open_shared_rt},
+    asymmetric_replication::{QuorumTcpCluster, VOL_ID, acc, open_shared_rt},
     base_cfg, gid, test_pki,
 };
 use contracts::{
     ObjectService,
-    block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
+    block::{BlockAdmin, BlockOwner, SECTOR_BYTES},
     containers::{Create, Directory, Kind as ContainerKind},
     files::{
         FileKind, FileSetAttributes, FilesNamespaceReadPort, FilesNamespaceWritePort,
@@ -32,8 +32,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
-const VOL_ID: VolumeId = VolumeId([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 
 /// Wait until the kernel finishes releasing the killed process's exclusive
 /// `flock` on the backing image (e.g. Linux `io_uring` `delayed_fput` work).
@@ -67,16 +65,13 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("shared.img");
     let pki = test_pki();
-    let att = Attachment {
-        generation: 1,
-        writer: pki.csi_writer_id(),
-    };
+    let acc = acc(pki.csi_writer_id());
     {
         let p = pool::Pool::create_image(&img, 64 << 20, volume::Limits::default()).unwrap();
         let blk = p.offline_block_owner(ShardId(1));
         blk.create(VOL_ID, OwnerEpoch(1), ((1 << 16) * SECTOR_BYTES) as u64)
             .unwrap();
-        blk.grant(VOL_ID, OwnerEpoch(1), att).unwrap();
+        blk.grant(VOL_ID, OwnerEpoch(1), acc.attachment).unwrap();
     }
     let mut cfg = base_cfg(&img, false);
     cfg.identity.node_id = "sigkill-agent-1".into();
@@ -102,12 +97,6 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     let cfg_p = dir.path().join("agent.toml");
     fs::write(&cfg_p, toml::to_string_pretty(&cfg).unwrap()).unwrap();
 
-    let acc = Access {
-        volume: VOL_ID,
-        shard: ShardId(1),
-        owner_epoch: OwnerEpoch(1),
-        attachment: att,
-    };
     let blk_d: Vec<u8> = (0..(8 * SECTOR_BYTES))
         .map(|i| ((i * 29 + 7) % 251) as u8)
         .collect();
@@ -263,15 +252,7 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
     let dir = tempfile::tempdir().unwrap();
     let (term, token) = (AuthorityTerm(1), "gamja-journal-reuse-test-token-32");
     let c = QuorumTcpCluster::start(dir.path(), gid(9), term, token, 64 << 20, true).unwrap();
-    let acc = Access {
-        volume: VOL_ID,
-        shard: ShardId(1),
-        owner_epoch: OwnerEpoch(1),
-        attachment: Attachment {
-            generation: 1,
-            writer: [7; 16],
-        },
-    };
+    let acc = acc([7; 16]);
     let (marker, epoch) = (4 * 32, acc.owner_epoch);
     let mut expected = vec![0u8; (marker + 1) * SECTOR_BYTES];
     for rt in [&c.rt_p, &c.rt_f1, &c.rt_f2] {
@@ -294,9 +275,12 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
     for (round, piece) in (1..=70).zip((0..4).cycle()) {
         let value = vec![round; 32 * SECTOR_BYTES];
         let offset = piece * value.len();
+        let before = c.rt_p.last_order();
         match blk.write(acc, offset as u64, &value) {
             Ok(()) => expected[offset..][..value.len()].copy_from_slice(&value),
             Err(Error::ResourceExhausted(_)) if held.take().is_some() => {
+                assert_eq!(c.rt_p.last_order(), before);
+                assert!(round > 1);
                 let mut got = vec![0u8; expected.len()];
                 blk.read(acc, 0, &mut got).unwrap();
                 assert_eq!(got, expected);

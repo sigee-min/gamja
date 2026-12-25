@@ -25,6 +25,8 @@ pub enum ReuseHold {
     Reader,
     /// The old rows could not be proven; the journal takes no new records.
     Unproven,
+    /// Already accepted records exceed the available metadata pages.
+    Overcommitted,
 }
 
 /// Protected payload bytes and ring size of one lane.
@@ -99,6 +101,9 @@ impl ApprovalJournal {
     pub(super) fn reuse_hold(&self) -> ReuseHold {
         if !self.writable() {
             return ReuseHold::Unproven;
+        }
+        if self.overcommitted() {
+            return ReuseHold::Overcommitted;
         }
         if !self.reference_free() {
             return ReuseHold::References;

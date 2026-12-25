@@ -15,7 +15,7 @@ const PREFIX: &[u8] = b"\x80volume/approval-origin/";
 const KEY_LEN: usize = PREFIX.len() + 16;
 const POSITION_BYTES: usize = 2 * size_of::<u64>();
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub struct ProjectionOrigin {
     pub(super) lane: [u8; 16],
     position: [u8; POSITION_BYTES],
@@ -41,6 +41,10 @@ impl ProjectionOrigin {
 
     pub(crate) fn is_cursor(op: &crate::KvOp<'_>) -> bool {
         matches!(op, crate::KvOp::Put(key, value) if key.starts_with(PREFIX) && key.len() == KEY_LEN && value.len() == POSITION_BYTES)
+    }
+
+    pub fn add_growth(growth: &mut crate::tree::Growth) {
+        growth.add(KEY_LEN, Some(POSITION_BYTES), 1);
     }
 
     pub fn max_pages() -> usize {

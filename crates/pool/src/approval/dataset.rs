@@ -114,7 +114,7 @@ fn prepare_stage(pool: &Pool, ds: DatasetId, previous: Option<Cursor>, next: Sta
                 {}
             }
             (Stage::Filesystem, Stage::Blobs) if prev.deleted != 0 => {
-                while pool.apply_filesystem_purge(ds, LIMIT, |_| Vec::new())? != 0 {}
+                while pool.apply_filesystem_purge(ds, LIMIT, false, |_| Vec::new())? != 0 {}
             }
             _ => {}
         }
@@ -130,6 +130,24 @@ fn prepare_stage(pool: &Pool, ds: DatasetId, previous: Option<Cursor>, next: Sta
         return Err(Error::Conflict("dataset metadata purge incomplete".into()));
     }
     Ok(())
+}
+
+pub(super) fn command_growth(growth: &mut volume::tree::Growth) {
+    // One purge cut and its acknowledgement. Deleted rows can widen separators.
+    growth.add(0, None, LIMIT + 3);
+    // Metadata can register five tables. A blob cut keeps one pending
+    // pointer and one release intent until the next cut consumes them.
+    growth.bounded(128, 128, 6);
+    growth.bounded(
+        contracts::slab::release_intent::RELEASE_INTENT_KEY_LEN,
+        volume::tree::MAX_VALUE_BYTES,
+        1,
+    );
+    growth.add(
+        MetadataStore::retired_key(DatasetId(1)).len(),
+        Some(volume::tree::WISK_KEY_INLINE_MAX_BYTES),
+        1,
+    );
 }
 
 pub(super) fn project(
@@ -201,7 +219,7 @@ pub(super) fn project(
     match cmd.stage {
         Stage::Outbox => pool.metadata.purge_dataset_outbox_batch(ds, LIMIT, stage)?,
         Stage::Metadata => pool.metadata.purge_dataset_batch(ds, LIMIT, stage)?,
-        Stage::Filesystem => pool.apply_filesystem_purge(ds, LIMIT, ack)?,
+        Stage::Filesystem => pool.apply_filesystem_purge(ds, LIMIT, origin.is_some(), ack)?,
         Stage::Blobs | Stage::Finish => {
             if pool.contains_filesystem(ds)? || pool.dataset_payload_hold(ds)?.is_some() {
                 return Err(Error::Conflict(
