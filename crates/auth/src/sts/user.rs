@@ -179,7 +179,13 @@ impl Authority {
         if !matches!(scope, UserStsScope::FunctionConsole | UserStsScope::S3) {
             return Err(Error::InvalidArgument("invalid Function STS scope".into()));
         }
-        self.lease_console_sts(cookie, csrf, scope).await
+        self.lease_console_sts(
+            cookie,
+            csrf,
+            scope.policy_json().into(),
+            USER_STS_MIN_DURATION_SECS,
+        )
+        .await
     }
 
     pub async fn lease_kv_sts(
@@ -187,15 +193,62 @@ impl Authority {
         cookie: &str,
         csrf: &str,
     ) -> Result<FunctionStsLease> {
-        self.lease_console_sts(cookie, csrf, UserStsScope::KvConsole)
-            .await
+        self.lease_console_sts(
+            cookie,
+            csrf,
+            UserStsScope::KvConsole.policy_json().into(),
+            USER_STS_MIN_DURATION_SECS,
+        )
+        .await
+    }
+
+    /// A private search lease has no public STS scope. Its session policy
+    /// intersects the caller's role with the selected schema resources.
+    pub async fn lease_hybrid_search(
+        self: &Arc<Self>,
+        cookie: &str,
+        csrf: &str,
+        region: &str,
+        schema: &contracts::table::TableSchema,
+        embed_index: Option<&str>,
+    ) -> Result<FunctionStsLease> {
+        let ns = schema.user_namespace().ok_or(Error::Unauthorized)?;
+        contracts::authz::validate_namespace(ns)?;
+        contracts::table::TableName::parse(&schema.name)?;
+        if region.is_empty()
+            || !region
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(Error::Unauthorized);
+        }
+        let mut statements = vec![
+            serde_json::json!({"Effect":"Allow","Action":vec_actions::HYBRID_SEARCH,
+            "Resource":Arn::table(region,ns,&schema.name).to_gamja_arn()}),
+        ];
+        if let Some(index) = embed_index {
+            let binding = schema
+                .vector_indexes
+                .iter()
+                .find(|v| v.name == index)
+                .and_then(|v| v.embedding.as_ref())
+                .ok_or(Error::Unauthorized)?;
+            binding.validate()?;
+            statements.push(
+                serde_json::json!({"Effect":"Allow","Action":contracts::iam_actions::rag::INVOKE,
+                "Resource":Arn::rag_provider(region,ns,&binding.provider_id).to_gamja_arn()}),
+            );
+        }
+        let policy = serde_json::json!({"Version":"2012-10-17","Statement":statements}).to_string();
+        self.lease_console_sts(cookie, csrf, policy, 30).await
     }
 
     async fn lease_console_sts(
         self: &Arc<Self>,
         cookie: &str,
         csrf: &str,
-        scope: UserStsScope,
+        policy: String,
+        duration: u64,
     ) -> Result<FunctionStsLease> {
         let permit = self.enter()?;
         let authority = self.clone();
@@ -204,19 +257,10 @@ impl Authority {
         let (release, released) = oneshot::channel();
         let cleanup = tokio::spawn(async move {
             let _permit = permit;
-            let issued = authority
-                .issue_user_sts_inner(
-                    IssueUserStsRequest {
-                        cookie: &cookie,
-                        csrf: &csrf,
-                        duration_seconds: USER_STS_MIN_DURATION_SECS,
-                        scope,
-                        role_session_name: None,
-                    },
-                    true,
-                )
+            let (issued, _) = authority
+                .issue_user_sts_inner(&cookie, &csrf, duration, None, &policy, None)
                 .await?;
-            let credential = Arc::new(issued.credentials);
+            let credential = Arc::new(issued);
             if ready.send(credential.clone()).is_ok() {
                 let _ = released.await;
             }
@@ -224,7 +268,7 @@ impl Authority {
                 .revoke_owned_sts_credential(&credential.access_key_id, |row| {
                     row.principal_id == credential.principal
                         && row.expires == credential.expiration
-                        && row.session_policy_json.as_deref() == Some(scope.policy_json())
+                        && row.session_policy_json.as_deref() == Some(policy.as_str())
                         && row.inline_policy_json.is_none()
                 })
                 .await
@@ -250,21 +294,6 @@ impl Authority {
     /// respect `revoke()` and live `QuarantineSet`, and enforce RBAC/mapping intersection.
     pub async fn issue_user_sts(&self, req: IssueUserStsRequest<'_>) -> Result<UserStsCredentials> {
         let _permit = self.enter()?;
-        self.issue_user_sts_inner(
-            req,
-            matches!(
-                req.scope,
-                UserStsScope::RdsData | UserStsScope::FunctionConsole | UserStsScope::KvConsole
-            ),
-        )
-        .await
-    }
-
-    async fn issue_user_sts_inner(
-        &self,
-        req: IssueUserStsRequest<'_>,
-        require_role: bool,
-    ) -> Result<UserStsCredentials> {
         let max_ttl = self
             .config
             .limits
@@ -282,8 +311,41 @@ impl Authority {
             ));
         }
 
+        let public_scope = match req.scope {
+            UserStsScope::RdsData | UserStsScope::FunctionConsole | UserStsScope::KvConsole => None,
+            scope => Some(scope),
+        };
+        let (credentials, arn) = self
+            .issue_user_sts_inner(
+                req.cookie,
+                req.csrf,
+                req.duration_seconds,
+                req.role_session_name,
+                req.scope.policy_json(),
+                public_scope,
+            )
+            .await?;
+        Ok(UserStsCredentials {
+            credentials,
+            scope: req.scope.as_str().to_owned(),
+            arn,
+        })
+    }
+
+    async fn issue_user_sts_inner(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        duration: u64,
+        role_session_name: Option<&str>,
+        scope_policy_json: &str,
+        public_scope: Option<UserStsScope>,
+    ) -> Result<(TemporaryCredentials, String)> {
+        if duration > self.config.limits.credential_max_ttl.as_secs() {
+            return Err(Error::Unauthorized);
+        }
         let ctx = self
-            .resolve_checked_session_context(req.cookie, Some(req.csrf))
+            .resolve_checked_session_context(cookie, Some(csrf))
             .await?;
         let principal = ctx.session.principal;
         let session_expires = ctx.session.expires;
@@ -294,8 +356,7 @@ impl Authority {
             identity_opt.as_ref().map(|id| id.subject.as_str()),
         )?;
 
-        let session_name = resolve_user_session_name(req.role_session_name, &access.principal)?;
-        let scope_policy_json = req.scope.policy_json();
+        let session_name = resolve_user_session_name(role_session_name, &access.principal)?;
         compile_policy(scope_policy_json, PolicyKind::Session)?;
 
         let identity = identity_opt.unwrap_or_else(|| Identity {
@@ -314,14 +375,13 @@ impl Authority {
                 (canonical_role_arn, None, Some(scope_policy_json.to_owned()))
             }
             // Internal Console scopes can only narrow an existing role. Never mint an inline grant.
-            _ if require_role => return Err(Error::Unauthorized),
             Principal::External { role_arn, .. } if role_arn == "oidc:registry" => (
-                req.scope.role_arn(),
+                public_scope.ok_or(Error::Unauthorized)?.role_arn(),
                 Some(POLICY_DENY_ALL_JSON.to_owned()),
                 Some(scope_policy_json.to_owned()),
             ),
             _ => (
-                req.scope.role_arn(),
+                public_scope.ok_or(Error::Unauthorized)?.role_arn(),
                 Some(scope_policy_json.to_owned()),
                 None,
             ),
@@ -329,7 +389,7 @@ impl Authority {
 
         let now = crate::now()?;
         let expires = now
-            .checked_add(req.duration_seconds)
+            .checked_add(duration)
             .ok_or(Error::InvalidArgument("STS expiration overflow".into()))?
             .min(session_expires);
         if expires <= now {
@@ -345,11 +405,7 @@ impl Authority {
             .await?;
 
         let arn = build_assumed_role_arn(&role_arn, &session_name)?;
-        Ok(UserStsCredentials {
-            credentials,
-            scope: req.scope.as_str().to_owned(),
-            arn,
-        })
+        Ok((credentials, arn))
     }
 }
 

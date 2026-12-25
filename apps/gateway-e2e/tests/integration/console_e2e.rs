@@ -229,7 +229,7 @@ fn tenant_template_policy(volume_actions: Value) -> String {
                 "Effect": "Allow",
                 "Action": [
                     "branch:*", "storage:ProjectionList", "storage:ProjectionManage",
-                    "storage:AutoRagList", "storage:AutoRagManage", "rag:GetEmbeddingProvider"
+                    "storage:AutoRagList", "storage:AutoRagManage", "rag:GetEmbeddingProvider", "rag:CreateEmbeddingProvider", "rag:InvokeEmbeddingProvider"
                 ],
                 "Resource": [
                     "arn:gamja:branch:*:*:stack/*", "arn:gamja:storage:::projection/*",
@@ -1244,12 +1244,23 @@ async fn console_tenant_isolation_branches_as_of_and_route_iam() -> Result<()> {
     });
     (sc.auth.public_origin, sc.auth.allow_insecure_loopback) = (origin.clone(), true);
     let s3_gw = S3GatewayNode::start(sc).await?;
+    use gamja_gateway::table::{TableGatewayConfig, TableGatewayNode};
+    let mut tc = TableGatewayConfig::default();
+    (tc.base.bind, tc.base.metrics_bind) = (SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), None);
+    tc.base.bootstrap = Some(BootstrapSettings {
+        controller_seeds: vec![cluster.ctrl_seed.clone()],
+        pki_dir: Some(cluster.issue_pki_dir(PeerRole::GatewayTable, "gw-table")?),
+        ..Default::default()
+    });
+    (tc.auth.public_origin, tc.auth.allow_insecure_loopback) = (origin.clone(), true);
+    let tg = TableGatewayNode::start(tc).await?;
     let (ec, ek) =
         ConsoleCluster::sign_leaf_bytes(&cluster.ca, cluster.next_serial(), PeerRole::Edge, "e")?;
     let ca = cluster.ca.cert_pem().as_bytes();
     let etls = gateway_kit::http::ClusterTlsReloader::new().install_material(&ec, &ek, ca)?;
     let gw = s3_gw.s3_addr().to_string();
     let e = EdgeUnderTest::start(EdgeRole::Data, etls, |u| {
+        u.gw_table = UpstreamTarget::new(tg.http_addr().to_string(), "localhost");
         u.gw_s3 = UpstreamTarget::new(gw, "localhost");
     })
     .await;
@@ -1258,6 +1269,7 @@ async fn console_tenant_isolation_branches_as_of_and_route_iam() -> Result<()> {
         .start_user("console-user-e2e", &origin, pw, |cfg| {
             set_endpoints(cfg);
             cfg.s3_endpoint = Some(s3_url.clone());
+            cfg.table_endpoint = Some(s3_url.clone());
         })
         .await?;
     let authority = admin.authority().unwrap();
@@ -1321,7 +1333,7 @@ PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":0,
     let b = login_role("tenant-ro-vol", "tenant-b", "tenant-b", "b").await?;
 
     // Seed real buckets, shares, objects, files, quota, block volumes, and owners table.
-    let bucket_a = cluster.create_owned_bucket(authority, "bucket-a", "tenant-a")?;
+    let bucket_a = cluster.create_owned_bucket(authority, "bucket-a", "root")?;
     let bucket_b = cluster.create_owned_bucket(authority, "bucket-b", "tenant-b")?;
     let (seed_c, seed_k) = ConsoleCluster::sign_leaf_bytes(
         &cluster.ca,
@@ -2066,21 +2078,19 @@ POST /console/api/user/tables/team_a_wp3b/delete | 200 | {{}}
     let (ds, rb) = (DatasetId(bucket_a.dataset), json!({"bucket":"bucket-a"}));
     let rec = "/console/api/user/autorag/bucket/reconcile";
     let hs = "/console/api/user/tables/rag.bucket-a/hybrid-search";
+    run_cases(&a, r#"POST /console/api/user/autorag/provider/create | 200 | {"CreateEmbeddingProvider":{"provider_id":"offline","kind":{"Deterministic":{"version":"V1","seed":17}},"dims":64,"max_input_tokens":8192}}"#).await;
     let raft = "raft consensus leader election quorum log replication";
-    run_cases(&a, r#"POST /console/api/user/autorag/bucket/put | 200 | {"bucket":"bucket-a","enabled":true,"include_suffixes":[".md"]} | {"target_table":"rag.bucket-a"}"#).await;
+    run_cases(&a, r#"POST /console/api/user/autorag/bucket/put | 200 | {"bucket":"bucket-a","enabled":true,"provider_id":"offline","sparse_bm25":true,"include_suffixes":[".md"]} | {"target_table":"rag.bucket-a"}"#).await;
     let put =
         |k: &str, v: &[u8]| obj_cli.put_object_bytes(ds, k, v, model::ObjectCondition::Any, &[]);
     put("docs/raft.md", raft.as_bytes())?;
     put("docs/b.md", b"nvme")?;
     put("docs/c.md", b"oidc")?;
     let e1 = a.post_ok(rec, &rb).await?;
-    let g1 = a
-        .post_ok("/console/api/user/autorag/bucket/get", &rb)
-        .await?;
-    assert!(
-        e1["enqueued_missing_or_stale"].as_u64().unwrap() <= 3
-            && g1["indexed"].as_u64().unwrap() >= 3
-    );
+    let status = "/console/api/user/autorag/bucket/get";
+    let g1 = a.post_ok(status, &rb).await?;
+    assert!(e1["enqueued_missing_or_stale"].as_u64().unwrap() <= 3);
+    assert_eq!(g1["indexed"], 3);
     let ms = cluster.agent.microstore_router();
     let st = || {
         ms.shards()
@@ -2096,18 +2106,28 @@ POST /console/api/user/tables/team_a_wp3b/delete | 200 | {{}}
     run_cases(&a, r#"POST /console/api/user/autorag/bucket/reconcile | 200 | {"bucket":"bucket-a"} | {"enqueued_missing_or_stale":0}"#).await;
     put("p/overflow.md", b"overflowsentinel")?;
     tokio::task::block_in_place(st)?;
-    assert!(
-        a.post_ok(rec, &rb).await?["enqueued_missing_or_stale"]
-            .as_u64()
-            .unwrap()
-            <= 1
-    );
+    let overflow = a.post_ok(rec, &rb).await?;
+    assert!(overflow["enqueued_missing_or_stale"].as_u64().unwrap() <= 1);
     run_cases(&a, r#"POST /console/api/user/autorag/bucket/reconcile | 200 | {"bucket":"bucket-a"} | {"enqueued_missing_or_stale":0}"#).await;
     let ts = a.get_ok("/console/api/user/tables").await?;
     let tb = ts["tables"].as_array().unwrap();
-    let si = &tb.iter().find(|t| t["name"] == "rag.bucket-a").unwrap()["sparse_indexes"][0]["name"];
+    let serving = tb.iter().find(|t| t["name"] == "rag.bucket-a").unwrap();
+    let si = &serving["sparse_indexes"][0]["name"];
     let q = json!({"sparse_index":si,"text_query":"raft consensus quorum","top_k":3,"include_item":true,"explain":true});
     let (r1, r2) = (a.post_ok(hs, &q).await?, a.post_ok(hs, &q).await?);
+    let dense = &serving["vector_indexes"][0]["name"];
+    let mut query = json!({"dense_index":dense,"text_query":raft,"top_k":3});
+    let explicit = json!({"dense_index":dense,"dense_vector":vec![0.1;64],"top_k":3});
+    assert!(a.post_ok(hs, &explicit).await?.get("embedding").is_none());
+    let first = a.post_ok(hs, &query).await?;
+    assert_eq!(first["embedding"]["provider_id"], "offline");
+    query["sparse_index"] = si.clone();
+    let hit = a.post_ok(hs, &query).await?;
+    assert_eq!(hit["embedding"]["cached"], true);
+    assert_eq!(hit["embedding"]["generation"], g1["generation"]);
+    let top = &hit["items"][0];
+    assert_eq!(top["item"]["object_key"]["S"], "docs/raft.md");
+    assert!(top["score"].is_number() && top["dense_rank"] == 1 && top["sparse_rank"] == 1);
     let ov = a.post_ok(hs, &json!({"sparse_index":si,"text_query":"overflowsentinel","top_k":3,"include_item":true})).await?;
     let (i1, i2) = (&r1["items"][0], &r2["items"][0]);
     assert_eq!(i1["item"]["object_key"]["S"], "docs/raft.md");
@@ -2190,7 +2210,55 @@ POST /console/api/user/tables/team_a_wp3b/delete | 200 | {{}}
             Ok(())
         })?;
     }
+    let role =
+        |policy: &str| upsert_role(authority, "root", "a-playground", TRUST_OIDC_TAGS, policy);
+    let invoke = "rag:InvokeEmbeddingProvider";
+    let search = "gamjavector:HybridSearch";
+    let actions = ["tables-console:Query", search, invoke, "sts:AssumeRole"];
+    let allow = |n: usize| json!({"Effect":"Allow","Action":&actions[..n],"Resource":"*"});
+    let grants = allow(actions.len());
+    role(&json!({"Version":"2012-10-17","Statement":[grants]}).to_string())?;
+    let login = idp.login(authority).await?;
+    let cookie = ConsoleSession {
+        cookie: Some(format!("gamja_session={}", login.cookie)),
+        csrf: Some(login.csrf_token.clone()),
+        ..adm
+    };
+    let output = cookie.post_ok(hs, &query).await?;
+    assert_eq!(output["items"], hit["items"]);
+    assert!(!output.to_string().contains("ASIA"));
+    run_cases(&cookie,r#"POST /console/api/user/sts/credentials | 400 | {"duration_secs":900,"scope":"hybrid-search"}"#).await;
+    let target = transport::DescribeTableRequest::by_name("rag.bucket-a");
+    let schema = ctrl_cli.describe_table(&target)?.schema;
+    let (c, t, region) = (&login.cookie, &login.csrf_token, "us-east-1");
+    let lease = user_auth
+        .lease_hybrid_search(c, t, region, &schema, dense.as_str())
+        .await?;
+    let key = lease.credentials().access_key_id.clone();
+    let signing = user_auth.signing_session(&key).await?.unwrap();
+    use contracts::authz::Arn;
+    assert!(!signing.allows(search, &Arn::table(region, "root", "other").to_gamja_arn())?);
+    let other = Arn::rag_provider(region, "root", "other").to_gamja_arn();
+    assert!(!signing.allows(invoke, &other)?);
+    drop(lease);
+    let deny = json!({"Effect":"Deny","Action":invoke,"Resource":"*"});
+    for (statements, missing) in [
+        (json!([grants, deny]), invoke),
+        (json!([allow(1)]), search),
+        (json!([allow(2)]), invoke),
+    ] {
+        role(&json!({"Version":"2012-10-17","Statement":statements}).to_string())?;
+        user_auth.sync_authz_epoch()?;
+        let denied = cookie.post(hs, &query).await?;
+        assert_eq!(denied.status, 403);
+        assert!(denied.text().unwrap().contains(missing));
+    }
+    assert!(user_auth.signing_session(&key).await?.is_none());
     e.stop().await;
+    assert_eq!(cookie.post(hs, &q).await?.status, 502);
+    authority.logout(&login.cookie, &login.csrf_token).await?;
+    assert_eq!(cookie.post(hs, &query).await?.status, 401);
+    tg.shutdown().await?;
     let _ = s3_gw.shutdown().await;
 
     idp.shutdown().await;

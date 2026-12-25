@@ -4,6 +4,7 @@
 pub(super) mod catalogs;
 mod events_stream;
 pub(super) mod functions;
+mod hybrid;
 mod rdb;
 pub(super) mod tables;
 pub(super) mod volumes_webhooks;
@@ -107,8 +108,31 @@ impl UserRouterState {
         if matches!(route.action, Delegated) {
             return Err(Error::NotFound.into());
         }
+        let hybrid = matches!(route.action, Table(tables::TableAction::HybridSearch));
+        if hybrid
+            && auth.signing_access_key.is_some()
+            && req.headers().get_all("cookie").iter().any(|h| {
+                h.to_str().map_or(true, |v| {
+                    v.split(';').any(|pair| {
+                        pair.trim()
+                            .split_once('=')
+                            .is_some_and(|(k, _)| k == contracts::headers::CONSOLE_SESSION_COOKIE)
+                    })
+                })
+            })
+        {
+            return Err(Error::Unauthorized.into());
+        }
         let resolved = resolve_policy(route.policy, route.path, &path, &query);
-        enforce_resolved_requirement(&self.authority, &auth, resolved).await?;
+        enforce_resolved_requirement(&self.authority, &auth, resolved)
+            .await
+            .map_err(|err| {
+                if hybrid {
+                    hybrid::denial(err, contracts::iam_actions::gamjavector::HYBRID_SEARCH)
+                } else {
+                    err
+                }
+            })?;
         if method == Method::HEAD {
             return Err(Error::NotFound.into());
         }

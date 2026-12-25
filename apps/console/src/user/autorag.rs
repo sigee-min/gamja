@@ -278,6 +278,31 @@ impl UserOpsService {
         Ok(report)
     }
 
+    pub(crate) fn gateway_client(
+        &self,
+        endpoint: &str,
+        failure: fn() -> UserApiError,
+    ) -> ApiResult<(transport::http_client::ParsedUrl, HttpClient)> {
+        let parsed = parse_http_url(endpoint).map_err(|_| failure())?;
+        if parsed.path_and_query != "/" {
+            return Err(failure());
+        }
+        let client = if parsed.is_https {
+            self.function_http.clone()
+        } else if self.rdb_allow_insecure_http && is_loopback_host(&parsed.host) {
+            HttpClient::new(HttpClientConfig {
+                tls: TlsMode::PlaintextOnly,
+                https_only: false,
+                max_response_bytes: 8 * 1024 * 1024,
+                ..Default::default()
+            })?
+        } else {
+            return Err(failure());
+        };
+
+        Ok((parsed, client))
+    }
+
     async fn send_bucket_auto_index(
         &self,
         auth: &UserHttpAuth,
@@ -314,23 +339,7 @@ impl UserOpsService {
                 body: json!({"code":"NotImplemented","error":"S3 gateway is not configured"}),
                 request_id: None,
             })?;
-        let parsed = parse_http_url(endpoint).map_err(|_| auto_index_gateway_failure())?;
-        if parsed.path_and_query != "/" {
-            return Err(auto_index_gateway_failure());
-        }
-        let client = if parsed.is_https {
-            self.function_http.clone()
-        } else if self.rdb_allow_insecure_http && is_loopback_host(&parsed.host) {
-            HttpClient::new(HttpClientConfig {
-                tls: TlsMode::PlaintextOnly,
-                https_only: false,
-                max_response_bytes: 8 * 1024 * 1024,
-                ..Default::default()
-            })?
-        } else {
-            return Err(auto_index_gateway_failure());
-        };
-
+        let (parsed, client) = self.gateway_client(endpoint, auto_index_gateway_failure)?;
         let (creds, now) = self
             .resolve_s3_signing_creds(auth, 900, Some("console-auto-index"), true)
             .await?;

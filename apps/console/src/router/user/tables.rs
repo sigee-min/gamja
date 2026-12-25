@@ -1,18 +1,16 @@
 #![forbid(unsafe_code)]
 //! User Space Table CRUD, item mutation, and hybrid/multi-vector search route handlers.
 
-use super::{UserHttpAuth, UserRouteCtx};
+use super::UserRouteCtx;
 use crate::{
     router::{
         UserRouterState,
         codec::{parse_json, run_blocking, to_val, validate_segment_id},
     },
-    table_view::{
-        HybridSearchReq, MultiVecSearchReq, execute_hybrid_search, execute_multivec_search,
-    },
+    table_view::{MultiVecSearchReq, execute_multivec_search},
     user_ops::ApiResult,
 };
-use model::{Error, Result};
+use model::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::router) enum TableAction {
@@ -117,54 +115,21 @@ impl UserRouterState {
                     .await
             }
             Delete => self.user_ops.delete_table(auth, name).await,
-            HybridSearch => {
-                self.run_authorized_table_search::<HybridSearchReq, _, _>(
-                    auth,
-                    name,
-                    body_bytes,
-                    execute_hybrid_search,
-                )
-                .await
-            }
-            MultiVecSearch => {
-                self.run_authorized_table_search::<MultiVecSearchReq, _, _>(
-                    auth,
-                    name,
-                    body_bytes,
-                    execute_multivec_search,
-                )
-                .await
+            HybridSearch | MultiVecSearch => {
+                self.user_ops.authorize_table(auth, name, "query").await?;
+                if action == HybridSearch {
+                    return self.hybrid_search(auth, name, body_bytes).await;
+                }
+                let pool = self.user_ops.pool.clone();
+                let controller = self.user_ops.controller.clone();
+                let table = name.to_owned();
+                let req: MultiVecSearchReq = parse_json(body_bytes)?;
+                let resp = run_blocking(move || {
+                    execute_multivec_search(&pool, controller.as_ref(), &table, req)
+                })
+                .await?;
+                Ok(to_val(resp)?)
             }
         }
-    }
-
-    async fn run_authorized_table_search<Req, Resp, F>(
-        &self,
-        auth: &UserHttpAuth,
-        table_name: &str,
-        body_bytes: &[u8],
-        execute: F,
-    ) -> ApiResult<serde_json::Value>
-    where
-        Req: serde::de::DeserializeOwned + Send + 'static,
-        Resp: serde::Serialize + Send + 'static,
-        F: FnOnce(
-                &transport::AgentPool,
-                Option<&transport::ControllerClient>,
-                &str,
-                Req,
-            ) -> Result<Resp>
-            + Send
-            + 'static,
-    {
-        self.user_ops
-            .authorize_table(auth, table_name, "query")
-            .await?;
-        let pool = self.user_ops.pool.clone();
-        let controller = self.user_ops.controller.clone();
-        let table = table_name.to_owned();
-        let req: Req = parse_json(body_bytes)?;
-        let resp = run_blocking(move || execute(&pool, controller.as_ref(), &table, req)).await?;
-        Ok(to_val(resp)?)
     }
 }
