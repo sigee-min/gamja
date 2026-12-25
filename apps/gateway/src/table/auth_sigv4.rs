@@ -8,6 +8,7 @@ use crate::table::{
     error::{DynamoError, DynamoErrorCode},
     leading_keys::LeadingKeysError,
     mapper::{TableOpSpec, TargetOp},
+    vector::embedding::{self, Embedded, EmbeddingCache, Job},
 };
 use auth::{
     authz::LazyResourceContext,
@@ -95,7 +96,7 @@ pub struct SigV4Verifier {
 }
 
 impl SigV4Verifier {
-    pub fn from_authorizer(inner: GatewaySigV4Authorizer) -> Self {
+    pub(crate) fn from_authorizer(inner: GatewaySigV4Authorizer) -> Self {
         Self { inner }
     }
 
@@ -280,30 +281,22 @@ impl SigV4Verifier {
 
     /// Private search capability. The caller supplies the signed search context,
     /// never a provider, account, region, or endpoint.
-    #[cfg_attr(
-        not(feature = "test-support"),
-        expect(dead_code, reason = "public search integration follows in #1478")
-    )]
-    pub async fn embed_query(
+    pub(crate) async fn embed_query(
         &self,
         request: SigV4Request<'_>,
         ctx: &TableAuthContext<'_>,
         pool: &transport::AgentPool,
-        index: &str,
-        input: contracts::auto_rag::rpc::QueryInput,
-        caller_deadline_ms: u64,
-    ) -> Result<
-        (
-            contracts::auto_rag::rpc::IndexVersion,
-            contracts::auto_rag::rpc::QueryEmbedding,
-        ),
-        DynamoError,
-    > {
-        use contracts::auto_rag::rpc::{EMBED_QUERY_MS, EmbedError, EmbedQuery, IndexVersion};
+        cache: &EmbeddingCache,
+        job: &Job,
+    ) -> Result<Embedded, DynamoError> {
+        use contracts::auto_rag::rpc::{
+            EMBED_QUERY_MS, EmbedError, EmbedQuery, IndexVersion, QueryEmbedding, QueryInput,
+        };
+        let index = &job.index;
         let denied = || DynamoError::access_denied("query embedding denied");
         let timeout = || DynamoError::new(DynamoErrorCode::InternalServerError, "ProviderTimeout");
         let start = model::time::now_ms();
-        let deadline_ms = caller_deadline_ms.min(start.saturating_add(EMBED_QUERY_MS));
+        let deadline_ms = job.deadline_ms.min(start.saturating_add(EMBED_QUERY_MS));
         if deadline_ms <= start {
             return Err(timeout());
         }
@@ -366,6 +359,16 @@ impl SigV4Verifier {
             if schema.name != table || schema.user_namespace() != Some(&caller.namespace) {
                 return Err(denied());
             }
+            let valid = if spec.op == TargetOp::MultiVectorSearch {
+                schema.multi_vector_indexes.iter().any(|v| v.name == *index)
+            } else {
+                schema.vector_indexes.iter().any(|v| v.name == *index)
+            };
+            if !valid {
+                return Err(DynamoError::validation(
+                    "missing or incompatible embedding index",
+                ));
+            }
             let expected = IndexVersion::resolve(&schema, index)
                 .map_err(|_| DynamoError::validation("index requires an explicit vector"))?;
             let region = self.inner.region();
@@ -383,19 +386,18 @@ impl SigV4Verifier {
             if invoke != caller {
                 return Err(denied());
             }
-            let q = EmbedQuery {
+            let mut q = EmbedQuery {
                 account: caller.namespace,
                 region: region.into(),
                 branch,
                 expected,
-                input,
+                input: QueryInput::Revalidate,
                 deadline_ms,
             };
-            pool.autorag_client()
-                .map_err(|_| denied())?
-                .embed_query(q)
-                .await
-                .map_err(|e| match e {
+            let scope = embedding::scope(&q)?;
+            let client = pool.autorag_client().map_err(|_| denied())?;
+            let send = async |q| {
+                client.embed_query(q).await.map_err(|e| match e {
                     EmbedError::Denied => denied(),
                     EmbedError::InvalidInput => DynamoError::validation("invalid embedding input"),
                     EmbedError::ProviderTimeout => timeout(),
@@ -405,6 +407,35 @@ impl SigV4Verifier {
                     ),
                     EmbedError::StaleBinding => DynamoError::validation("stale embedding binding"),
                 })
+            };
+            // The Agent checks serving source, generation and branch ownership even
+            // for a warm request. Only a miss may send text to the provider.
+            let (version, _) = send(q.clone()).await?;
+            let (vector, cached) = match &job.input {
+                QueryInput::Revalidate => (Vec::new(), false),
+                QueryInput::Text(text) => {
+                    if let Some(vector) =
+                        cache.get(&embedding::key(scope, version.schema_version, text))
+                    {
+                        (vector, true)
+                    } else {
+                        q.input = job.input.clone();
+                        let (_, QueryEmbedding::Vector(vector)) = send(q).await? else {
+                            return Err(DynamoError::new(
+                                DynamoErrorCode::InternalServerError,
+                                "invalid embedding result",
+                            ));
+                        };
+                        (vector, false)
+                    }
+                }
+            };
+            Ok(Embedded {
+                version,
+                scope,
+                vector,
+                cached,
+            })
         };
         tokio::time::timeout(std::time::Duration::from_millis(deadline_ms - start), run)
             .await

@@ -20,6 +20,7 @@ const MISSING: &str = "missing flag argument value";
 
 #[derive(Clone, Copy)]
 pub(super) enum CmdKind {
+    Search,
     Create,
     Hybrid,
     Multivec,
@@ -27,12 +28,15 @@ pub(super) enum CmdKind {
 
 pub(super) enum VectorCmd {
     Create(CreateTableRequest, bool),
+    Public(String, &'static str, serde_json::Value),
     Hybrid(HybridQueryReq),
     Multivec(MultiVectorQueryReq),
 }
 
 #[derive(Default)]
 struct Parsed {
+    addr: Option<String>,
+    filter: Option<String>,
     namespace: Option<String>,
     pk: Option<KeyAttribute>,
     sk: Option<KeyAttribute>,
@@ -68,12 +72,13 @@ pub(super) fn parse_vector_cmd(
     table_id: TableId,
     args: &[OsString],
 ) -> Result<VectorCmd> {
-    use CmdKind::{Create as C, Hybrid as H, Multivec as M};
+    use CmdKind::{Create as C, Hybrid as H, Multivec as M, Search as S};
     if matches!(kind, C) {
         TableName::validate_str(table)?;
     }
     let unknown = || {
         invalid(match kind {
+            S => "unknown search flag (expected --addr, --index, --text or --vector)",
             C => "unknown vector create flag (see `gamja table vector --help`)",
             H => {
                 "unknown hybrid query flag (expected --dense-index, --sparse-index, --text, --filter, --top-k, --explain)"
@@ -130,7 +135,10 @@ pub(super) fn parse_vector_cmd(
             (H, "--sparse-vector") => {
                 p.sparse_vector = Some(c.next_parsed(MISSING, parse_sparse_vec)?)
             }
-            (H, "--text" | "--text-query") => p.text_query = Some(c.next_string(MISSING)?),
+            (S | M | H, "--addr") => p.addr = Some(c.next_string(MISSING)?),
+            (S, "--vector") => p.dense_vector = Some(c.next_parsed(MISSING, parse_f32_vec)?),
+            (S, "--filter") => p.filter = Some(c.next_string(MISSING)?),
+            (S | M | H, "--text" | "--text-query") => p.text_query = Some(c.next_string(MISSING)?),
             (H, "--fusion") => {
                 let raw = c.next_str(MISSING)?;
                 p.fusion_is_rrf = Some(if raw.eq_ignore_ascii_case("rrf") {
@@ -146,25 +154,56 @@ pub(super) fn parse_vector_cmd(
             (H, "--rrf-k") => p.rrf_k = Some(c.next_num(MISSING)?),
             (H, "--dense-weight") => p.dense_weight = Some(c.next_num(MISSING)?),
             (H, "--sparse-weight") => p.sparse_weight = Some(c.next_num(MISSING)?),
-            (H, "--nprobe") => p.nprobe = Some(c.next_num(MISSING)?),
+            (H | S, "--nprobe") => p.nprobe = Some(c.next_num(MISSING)?),
             (H, "--ef-search") => p.ef_search = Some(c.next_num(MISSING)?),
-            (M, "--index") => p.index_name = Some(c.next_string(MISSING)?),
+            (M | S, "--index") => p.index_name = Some(c.next_string(MISSING)?),
             (M, "--vectors") => {
                 p.query_vectors = Some(c.next_parsed(MISSING, parse_multivec_matrix)?)
             }
             (H | M, "--filter") => {
                 p.payload_filter = Some(c.next_parsed(MISSING, parse_filter_json)?)
             }
-            (H | M, "--top-k") => p.top_k = Some(c.next_num(MISSING)?),
-            (H | M, "--consistent-read") => p.consistent_read = true,
-            (H | M, "--no-item") => p.no_item = true,
+            (H | M | S, "--top-k") => p.top_k = Some(c.next_num(MISSING)?),
+            (H | M | S, "--consistent-read") => p.consistent_read = true,
+            (H | M | S, "--no-item") => p.no_item = true,
             (H | M, "--explain") => p.explain = true,
             _ => return Err(unknown()),
         }
     }
 
     let (top_k, include_item) = (p.top_k.unwrap_or(10), !p.no_item);
+    let via_edge = p.addr.is_some();
+    let public = |op, mut body: serde_json::Value| {
+        let addr = p
+            .addr
+            .or_else(|| std::env::var("GAMJA_ENDPOINT").ok())
+            .ok_or_else(|| invalid("public vector search requires --addr <url>"))?;
+        TableName::validate_str(table)?;
+        let fields = body
+            .as_object_mut()
+            .ok_or_else(|| invalid("invalid search request"))?;
+        fields.remove("table_id");
+        fields.retain(|_, value| !value.is_null());
+        body["TableName"] = table.into();
+        Ok(VectorCmd::Public(addr, op, body))
+    };
+    if let Some(text) = &p.text_query {
+        validate_query_text(text)?;
+    }
     match kind {
+        S => {
+            let index = p
+                .index_name
+                .ok_or_else(|| invalid("search requires --index"))?;
+            if p.dense_vector.is_some() == p.text_query.is_some() {
+                return Err(invalid("search requires exactly one of --vector or --text"));
+            }
+            public(
+                "QueryVectors",
+                serde_json::json!({"IndexName":index,"TextQuery":p.text_query,"Vector":p.dense_vector,
+                "TopK":top_k,"ConsistentRead":p.consistent_read,"IncludeItem":include_item,"Nprobe":p.nprobe,"FilterExpression":p.filter}),
+            )
+        }
         C => {
             let ns = p
                 .namespace
@@ -240,10 +279,33 @@ pub(super) fn parse_vector_cmd(
                 include_item,
                 explain: p.explain,
             };
+            if via_edge
+                || (req.text_query.is_some()
+                    && req.dense_index.is_some()
+                    && req.dense_vector.is_none())
+            {
+                return public(
+                    "HybridSearch",
+                    serde_json::to_value(req).map_err(Error::backend)?,
+                );
+            }
             req.validate()?;
             Ok(VectorCmd::Hybrid(req))
         }
         M => {
+            if via_edge || p.text_query.is_some() {
+                if p.query_vectors.is_some() == p.text_query.is_some() {
+                    return Err(invalid("choose --vectors or --text"));
+                }
+                let index = p
+                    .index_name
+                    .ok_or_else(|| invalid("multivec query requires --index"))?;
+                return public(
+                    "MultiVectorSearch",
+                    serde_json::json!({"IndexName":index,"TextQuery":p.text_query,"QueryVectors":p.query_vectors,
+                    "PayloadFilter":p.payload_filter,"TopK":top_k,"ConsistentRead":p.consistent_read,"IncludeItem":include_item,"Explain":p.explain}),
+                );
+            }
             let req = MultiVectorQueryReq {
                 table_id,
                 index_name: p

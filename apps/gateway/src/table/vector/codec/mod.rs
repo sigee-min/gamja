@@ -4,7 +4,7 @@ mod request;
 mod response;
 
 pub(super) use request::{
-    decode_hybrid_query_req, decode_multivec_query_req, decode_vector_query_req,
+    decode_hybrid_query_req, decode_multivec_query_req, decode_vector_query_req, embedding_input,
 };
 pub(super) use response::{encode_hybrid_resp, encode_multivec_resp, encode_vector_query_resp};
 

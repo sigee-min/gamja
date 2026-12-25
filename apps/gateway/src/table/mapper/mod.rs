@@ -83,6 +83,8 @@ impl AccessMode {
 
 /// Shared execution dependencies bundled for [`TableOpSpec::dispatch`].
 pub struct DispatchContext<'a> {
+    pub(crate) embedding: Option<&'a crate::table::vector::embedding::Sender>,
+    pub(crate) cache: &'a crate::table::vector::embedding::EmbeddingCache,
     pub control: &'a dyn TableControlPlane,
     pub executor: &'a dyn PartitionExecutor,
     pub vector_backend: &'a dyn VectorGatewayBackend,

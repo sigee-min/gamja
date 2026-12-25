@@ -305,6 +305,13 @@ pub struct HybridQueryReq {
     pub explain: bool,
 }
 
+pub fn validate_query_text(text: &str) -> Result<()> {
+    ensure(
+        !text.trim().is_empty() && text.len() <= MAX_TEXT_QUERY_BYTES,
+        "text_query must be nonblank and at most 16384 UTF-8 bytes",
+    )
+}
+
 impl HybridQueryReq {
     pub fn validate(&self) -> Result<()> {
         self.table_id.validate()?;
@@ -343,10 +350,7 @@ impl HybridQueryReq {
                 self.sparse_index.is_some(),
                 "sparse_index is required when text_query is provided",
             )?;
-            ensure(
-                (1..=MAX_TEXT_QUERY_BYTES).contains(&tq.len()),
-                "text_query must be 1..=16384 UTF-8 bytes",
-            )?;
+            validate_query_text(tq)?;
         }
         ensure(
             self.dense_vector.is_some()

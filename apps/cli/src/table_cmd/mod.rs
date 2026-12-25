@@ -22,12 +22,13 @@ const TABLE_USAGE: &str = "usage:
   gamja table describe <table>
   gamja table split-partition <table> <partition-id> [--split-key <value> | --split-key-hex <hex>] [--expected-epoch <n>]
   gamja table compact-vectors <table> <index> [--partition-id <id>]
-  gamja table vector <create|describe|hybrid|multivec> ...";
+  gamja table vector <create|describe|search|hybrid|multivec> ...";
 
 pub fn run_with_format(
     conn: &ConnectionFlags,
     args: &[OsString],
     format: OutputFormat,
+    global: &crate::output::GlobalFlags,
 ) -> Result<()> {
     match args {
         [sub, rest @ ..] if sub == "list" => cmd_list(conn, rest, format),
@@ -38,7 +39,7 @@ pub fn run_with_format(
         [sub, table_os, index_os, rest @ ..] if sub == "compact-vectors" => {
             cmd_compact_vectors(conn, text(table_os)?, text(index_os)?, rest, format)
         }
-        [sub, rest @ ..] if sub == "vector" => vector::run(conn, rest, format),
+        [sub, rest @ ..] if sub == "vector" => vector::run(conn, rest, format, global),
         _ => Err(Error::InvalidArgument(TABLE_USAGE.into())),
     }
 }

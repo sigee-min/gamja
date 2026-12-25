@@ -55,6 +55,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+lru = "0.18.5"
 allocation-counter = "0.8.1"
 arc-swap = "1.9.5"
 argon2 = "0.6"

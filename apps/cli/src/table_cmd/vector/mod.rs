@@ -1,5 +1,4 @@
-//! `gamja table vector` subcommands (`create`, `describe`, `hybrid`, `multivec`)
-//! over `ControllerClient` (`:7443` mTLS) and `PooledTableClient` (`:7000` mTLS).
+//! Vector operator commands over mTLS and signed queries through the public edge.
 
 mod parse;
 mod specs;
@@ -19,8 +18,9 @@ use transport::PooledTableClient;
 const VECTOR_USAGE: &str = "usage:
   gamja table vector create <table> --namespace <ns> [--pk <attr[:string|number|binary]>] [--sk <attr[:string|number|binary]>] [--partitions <n>] [--dense <name:attr:dim[:cosine|dot|l2][:float32|float16|int8|rabitq4][:nlist]>] [--sparse <name:attr[:bm25[:unicode|pretokenized][:k1_millis:b_millis]|:dot[:unicode|pretokenized]]>] [--payload <name:attr:keyword|numeric|bool|tagset>] [--multivec <name:attr:dim[:cosine|dot|l2][:float32|float16|int8|rabitq4]>] [--dry-run]
   gamja table vector describe <table>
-  gamja table vector hybrid <table> [--dense-index <idx>] [--dense-vector <csv|json>] [--sparse-index <idx>] [--sparse-vector <id:w,...|json>] [--text <query>] [--fusion <rrf|linear|weighted_linear>] [--rrf-k <k> (rrf only)] [--dense-weight <w> (linear only)] [--sparse-weight <w> (linear only)] [--filter <json>] [--top-k <n>] [--nprobe <n>] [--ef-search <n>] [--consistent-read] [--no-item] [--explain]
-  gamja table vector multivec <table> --index <idx> --vectors <json|v1;v2> [--filter <json>] [--top-k <n>] [--consistent-read] [--no-item] [--explain]";
+  gamja table vector search <table> --addr <url> --index <idx> (--text <query> | --vector <csv|json>) [--top-k <n>] [--filter <expression>] [--nprobe <n>] [--consistent-read] [--no-item]
+  gamja table vector hybrid <table> [--addr <url>] [--dense-index <idx>] [--dense-vector <csv|json>] [--sparse-index <idx>] [--sparse-vector <id:w,...|json>] [--text <query>] [--fusion <rrf|linear|weighted_linear>] [--rrf-k <k> (rrf only)] [--dense-weight <w> (linear only)] [--sparse-weight <w> (linear only)] [--filter <json>] [--top-k <n>] [--nprobe <n>] [--ef-search <n>] [--consistent-read] [--no-item] [--explain]
+  gamja table vector multivec <table> --index <idx> (--vectors <json|v1;v2> | --text <query> --addr <url>) [--filter <json>] [--top-k <n>] [--consistent-read] [--no-item] [--explain]";
 
 #[derive(Debug, Serialize)]
 struct VectorDescribeView {
@@ -36,7 +36,12 @@ pub(super) fn invalid(msg: &'static str) -> Error {
     Error::InvalidArgument(msg.into())
 }
 
-pub(super) fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
+pub(super) fn run(
+    conn: &ConnectionFlags,
+    args: &[OsString],
+    format: OutputFormat,
+    global: &crate::output::GlobalFlags,
+) -> Result<()> {
     let [sub, table_os, rest @ ..] = args else {
         return Err(invalid(VECTOR_USAGE));
     };
@@ -44,11 +49,40 @@ pub(super) fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputForma
     let kind = match sub.to_str() {
         Some("describe") if rest.is_empty() => return cmd_describe(conn, table, format),
         Some("create") => CmdKind::Create,
+        Some("search") => CmdKind::Search,
         Some("hybrid") => CmdKind::Hybrid,
         Some("multivec") => CmdKind::Multivec,
         _ => return Err(invalid(VECTOR_USAGE)),
     };
     match parse_vector_cmd(kind, table, TableId(1), rest)? {
+        VectorCmd::Public(addr, op, body) => {
+            let client = crate::edge_client_for(
+                &addr,
+                global.context.as_deref(),
+                global.ca_file.as_deref(),
+            )?;
+            let service = transport::public_client::ServiceId::GamjaVector;
+            let request = http::Request::post("/")
+                .header(
+                    contracts::headers::amz::TARGET,
+                    service
+                        .amz_target(op)
+                        .ok_or_else(|| invalid("invalid vector operation"))?,
+                )
+                .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
+                .body(serde_json::to_vec(&body).map_err(Error::backend)?.into())
+                .map_err(Error::backend)?;
+            let response = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(client.call(service, request))
+                .map_err(Error::backend)?;
+            format.present(
+                &response
+                    .json::<serde_json::Value>()
+                    .map_err(Error::backend)?,
+            )
+        }
         VectorCmd::Create(req, true) => format.present(&serde_json::json!({
             "dry_run": true,
             "request": req,

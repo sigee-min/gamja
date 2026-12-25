@@ -116,16 +116,16 @@ define_table_ops! {
         dispatch: |c, b| transact::handle_transact_write(b, c.executor, c.coordinator, c.admission);
     QueryVectors = 14, &["GamjaVector_20260101.QueryVectors"], vec_act::QUERY_VECTORS,
         Read, Data, CachedDataPlane, SingleTableName,
-        dispatch: |c, b| dispatch_search(SearchMode::Dense, b, c.branch_ctx, c.executor, c.vector_backend, c.admission);
+        dispatch: |c, b| dispatch_search(SearchMode::Dense, b, c);
     CompactVectors = 15, &["GamjaVector_20260101.CompactVectors"], vec_act::COMPACT_VECTORS,
         Write, Control, LiveControlPlane, SingleTableName,
         dispatch: |c, b| handle_target_compact_vectors(b, c.executor, c.vector_backend);
     HybridSearch = 16, &["GamjaVector_20260101.HybridSearch", "GamjaVector_20250101.HybridSearch"], vec_act::HYBRID_SEARCH,
         Read, Data, CachedDataPlane, SingleTableName,
-        dispatch: |c, b| dispatch_search(SearchMode::Hybrid, b, c.branch_ctx, c.executor, c.vector_backend, c.admission);
+        dispatch: |c, b| dispatch_search(SearchMode::Hybrid, b, c);
     MultiVectorSearch = 17, &["GamjaVector_20260101.MultiVectorSearch", "GamjaVector_20250101.MultiVectorSearch"], vec_act::MULTI_VECTOR_SEARCH,
         Read, Data, CachedDataPlane, SingleTableName,
-        dispatch: |c, b| dispatch_search(SearchMode::MultiVec, b, c.branch_ctx, c.executor, c.vector_backend, c.admission);
+        dispatch: |c, b| dispatch_search(SearchMode::MultiVec, b, c);
     UpdateTable = 18, &["DynamoDB_20120810.UpdateTable"], ddb_act::UPDATE_TABLE,
         Write, Control, LiveControlPlane, SingleTableName,
         dispatch: |c, b| handle_update_table(b, c.control, c.executor);

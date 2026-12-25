@@ -272,7 +272,7 @@ cli_commands! {
         summary: "Manage tables and partitions",
         usage: &["table <list|describe|split-partition|compact-vectors|vector> ..."],
         subcommands: ["list", "describe", "split-partition", "compact-vectors", "vector"],
-        run: remote(crate::table_cmd::run_with_format),
+        run: direct(|call| connected(call, |conn, args, format| crate::table_cmd::run_with_format(conn, args, format, call.global))),
     },
     "probe" (ClusterAdmin, Table) {
         summary: "Run HTTP /livez or /readyz loopback probe",

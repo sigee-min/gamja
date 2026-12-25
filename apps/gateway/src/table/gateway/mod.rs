@@ -80,6 +80,7 @@ impl TableGatewayNode {
             Arc::clone(&plane),
             verifier,
             GatewayRuntimeConfig {
+                pool: boot.pool.clone(),
                 limits: GatewayLimits {
                     max_body_bytes: config.max_body_bytes,
                     body_read_timeout,
