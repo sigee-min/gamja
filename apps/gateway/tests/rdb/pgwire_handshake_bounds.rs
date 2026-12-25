@@ -4,30 +4,22 @@
 use super::common::*;
 use contracts::{
     branch::AsOfPoint,
-    rdb::{RdbErrorCode, RdbPort, RdbSessionContext},
+    rdb::{RdbErrorCode, RdbSessionContext},
 };
-use gamja_gateway::rdb::{
-    PgTlsMode,
-    auth::RdsIamVerifier,
-    pgwire::{
-        MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES, PgWireLimits, PgWireServer,
-        PreAuthMemoryBudget, STARTUP_PARAM_ENTRY_OVERHEAD_BYTES,
-        STARTUP_PARAM_MAP_BASE_OVERHEAD_BYTES,
-        codec::{
-            PG_CANCEL_REQUEST, PG_PROTOCOL_V3, PG_SSL_REQUEST, StartupPacket,
-            read_auth_password_message, read_startup_packet,
-        },
-        serve_pgwire,
-        session::{PgConnContext, run_session},
-        sql_util::apply_startup_params,
-        startup_param_entry_bytes, startup_param_map_bytes,
+use gamja_gateway::rdb::pgwire::{
+    MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES, PgWireLimits, PreAuthMemoryBudget,
+    STARTUP_PARAM_ENTRY_OVERHEAD_BYTES, STARTUP_PARAM_MAP_BASE_OVERHEAD_BYTES,
+    codec::{
+        DEFAULT_PG_FRAME_READ_TIMEOUT, PG_CANCEL_REQUEST, PG_PROTOCOL_V3, PG_SSL_REQUEST,
+        StartupPacket, read_auth_password_message, read_startup_packet,
     },
+    session::run_session,
+    sql_util::apply_startup_params,
+    startup_param_entry_bytes, startup_param_map_bytes,
 };
-use gateway_kit::http::ClusterTlsSlot;
 use rustls::pki_types::ServerName;
 use std::{
     collections::BTreeMap,
-    net::SocketAddr,
     pin::Pin,
     sync::{Arc, atomic::Ordering},
     task::{Context, Poll},
@@ -35,46 +27,9 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, duplex},
-    net::{TcpListener, TcpStream},
-    sync::watch,
+    net::TcpStream,
     time::{Instant, Sleep, sleep_until, timeout},
 };
-
-async fn start_test_server(
-    max_connections: usize,
-    handshake_timeout: Duration,
-    tls_slot: Option<ClusterTlsSlot>,
-    budget: Arc<PreAuthMemoryBudget>,
-) -> (
-    SocketAddr,
-    watch::Sender<bool>,
-    tokio::task::JoinHandle<model::Result<()>>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let backend: Arc<dyn RdbPort> = Arc::new(StubRdbPort::new("test-secret"));
-    let iam_verifier = Arc::new(RdsIamVerifier::new("us-east-1", "default", 300, true, None));
-    let limits = PgWireLimits::new(handshake_timeout).with_preauth_memory_budget(budget);
-    let tls_mode = if tls_slot.is_some() {
-        PgTlsMode::EdgeMtls
-    } else {
-        PgTlsMode::Direct
-    };
-    let server =
-        PgWireServer::new(backend, iam_verifier, "default", tls_mode, tls_slot, limits).unwrap();
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let handle = tokio::spawn(async move {
-        serve_pgwire(
-            listener,
-            server,
-            max_connections,
-            Duration::from_secs(1),
-            stop_rx,
-        )
-        .await
-    });
-    (addr, stop_tx, handle)
-}
 
 #[tokio::test]
 async fn rejects_invalid_ssl_cancel_unknown_and_oversized_startup_before_allocating() {
@@ -228,11 +183,11 @@ async fn aggregate_preauth_budget_and_stalled_handshake_timeouts_release_resourc
 
     // 2. Stalled partial startup and stalled auth exchange time out and release max_connections.
     let srv_budget = Arc::new(PreAuthMemoryBudget::new(64 * 1024));
-    let (addr, stop_tx, handle) =
-        start_test_server(2, Duration::from_millis(150), None, Arc::clone(&srv_budget)).await;
-    let mut slow_hdr = TcpStream::connect(addr).await.unwrap();
+    let server =
+        PgListener::start(2, Duration::from_millis(150), None, Arc::clone(&srv_budget)).await;
+    let mut slow_hdr = TcpStream::connect(server.addr).await.unwrap();
     slow_hdr.write_all(&[0, 0, 0, 32]).await.unwrap();
-    let mut slow_auth = TcpStream::connect(addr).await.unwrap();
+    let mut slow_auth = TcpStream::connect(server.addr).await.unwrap();
     slow_auth
         .write_all(&encode_startup_packet(&[("user", "scram_user")]))
         .await
@@ -244,7 +199,7 @@ async fn aggregate_preauth_budget_and_stalled_handshake_timeouts_release_resourc
     assert_peer_closed(&mut slow_auth, Duration::from_secs(2)).await;
     assert_eq!(srv_budget.used(), 0);
 
-    let mut valid = TcpStream::connect(addr).await.unwrap();
+    let mut valid = TcpStream::connect(server.addr).await.unwrap();
     timeout(
         Duration::from_secs(2),
         complete_scram_handshake(&mut valid, "scram_user", "test-secret"),
@@ -252,26 +207,25 @@ async fn aggregate_preauth_budget_and_stalled_handshake_timeouts_release_resourc
     .await
     .expect("valid connection must succeed after stalled peers time out");
     drop(valid);
-    let _ = stop_tx.send(true);
-    handle.await.unwrap().unwrap();
+    server.shutdown().await;
 
     // 3. Stalled TLS handshake times out and releases max_connections permits.
     let tls = build_tls_fixture();
-    let (tls_addr, tls_stop, tls_handle) = start_test_server(
+    let server = PgListener::start(
         1,
         Duration::from_millis(150),
         Some(tls.tls_slot),
-        Arc::clone(&srv_budget),
+        srv_budget,
     )
     .await;
-    let mut stalled_tls = TcpStream::connect(tls_addr).await.unwrap();
+    let mut stalled_tls = TcpStream::connect(server.addr).await.unwrap();
     stalled_tls.write_all(&encode_ssl_request()).await.unwrap();
     let mut reply = [0u8; 1];
     stalled_tls.read_exact(&mut reply).await.unwrap();
     assert_eq!(reply[0], b'S');
     assert_peer_closed(&mut stalled_tls, Duration::from_secs(2)).await;
 
-    let mut good_tls = TcpStream::connect(tls_addr).await.unwrap();
+    let mut good_tls = TcpStream::connect(server.addr).await.unwrap();
     good_tls.write_all(&encode_ssl_request()).await.unwrap();
     good_tls.read_exact(&mut reply).await.unwrap();
     assert_eq!(reply[0], b'S');
@@ -287,24 +241,22 @@ async fn aggregate_preauth_budget_and_stalled_handshake_timeouts_release_resourc
     .await
     .unwrap();
     drop(tls_stream);
-    let _ = tls_stop.send(true);
-    tls_handle.await.unwrap().unwrap();
+    server.shutdown().await;
 }
 
 #[tokio::test]
 async fn valid_cancel_request_and_plaintext_ssl_refusal_work_cleanly() {
     let budget = Arc::new(PreAuthMemoryBudget::new(64 * 1024));
-    let (addr, stop_tx, handle) =
-        start_test_server(2, Duration::from_secs(1), None, Arc::clone(&budget)).await;
+    let server = PgListener::start(2, Duration::from_secs(1), None, budget).await;
 
-    let mut cancel = TcpStream::connect(addr).await.unwrap();
+    let mut cancel = TcpStream::connect(server.addr).await.unwrap();
     cancel.write_i32(16).await.unwrap();
     cancel.write_i32(PG_CANCEL_REQUEST).await.unwrap();
     cancel.write_i32(1001).await.unwrap();
     cancel.write_i32(2002).await.unwrap();
     assert_peer_closed(&mut cancel, Duration::from_secs(2)).await;
 
-    let mut s = TcpStream::connect(addr).await.unwrap();
+    let mut s = TcpStream::connect(server.addr).await.unwrap();
     s.write_all(&encode_ssl_request()).await.unwrap();
     let mut reply = [0u8; 1];
     s.read_exact(&mut reply).await.unwrap();
@@ -315,9 +267,8 @@ async fn valid_cancel_request_and_plaintext_ssl_refusal_work_cleanly() {
     )
     .await
     .unwrap();
-    assert_eq!(budget.used(), 0);
-    let _ = stop_tx.send(true);
-    handle.await.unwrap().unwrap();
+    assert_eq!(server.budget.used(), 0);
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -372,44 +323,43 @@ async fn preauth_leases_account_coexisting_copies_and_persist_while_auth_is_paus
     let shared_budget = Arc::new(PreAuthMemoryBudget::new(
         conn_param_bytes * 2 + conn_body_len,
     ));
-    let (addr, stop_tx, handle) =
-        start_test_server(4, Duration::from_secs(5), None, Arc::clone(&shared_budget)).await;
+    let server = PgListener::start(4, Duration::from_secs(5), None, shared_budget).await;
 
-    let mut c1 = TcpStream::connect(addr).await.unwrap();
+    let mut c1 = TcpStream::connect(server.addr).await.unwrap();
     c1.write_all(&conn_startup).await.unwrap();
     let (tag1, body1) = read_backend_frame(&mut c1).await;
     assert_eq!(tag1, b'R');
     assert_eq!(i32::from_be_bytes(body1[0..4].try_into().unwrap()), 10);
-    assert_eq!(shared_budget.used(), conn_param_bytes);
+    assert_eq!(server.budget.used(), conn_param_bytes);
 
-    let mut c2 = TcpStream::connect(addr).await.unwrap();
+    let mut c2 = TcpStream::connect(server.addr).await.unwrap();
     c2.write_all(&conn_startup).await.unwrap();
     let (tag2, body2) = read_backend_frame(&mut c2).await;
     assert_eq!(tag2, b'R');
     assert_eq!(i32::from_be_bytes(body2[0..4].try_into().unwrap()), 10);
-    assert_eq!(shared_budget.used(), conn_param_bytes * 2);
+    assert_eq!(server.budget.used(), conn_param_bytes * 2);
 
     // A 3rd concurrent connection exceeds the shared budget while c1 and c2 are paused in auth.
-    let mut c3 = TcpStream::connect(addr).await.unwrap();
+    let mut c3 = TcpStream::connect(server.addr).await.unwrap();
     c3.write_all(&conn_startup).await.unwrap();
     assert_peer_closed(&mut c3, Duration::from_secs(2)).await;
-    assert_eq!(shared_budget.used(), conn_param_bytes * 2);
+    assert_eq!(server.budget.used(), conn_param_bytes * 2);
 
     // Completing authentication on c1 transitions it to the authenticated session and releases its lease.
     finish_scram_after_auth_sasl(&mut c1, "scram_user", "test-secret").await;
     timeout(Duration::from_secs(1), async {
-        while shared_budget.used() != conn_param_bytes {
+        while server.budget.used() != conn_param_bytes {
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("completing auth on c1 must release only c1's startup lease");
-    assert_eq!(shared_budget.used(), conn_param_bytes);
+    assert_eq!(server.budget.used(), conn_param_bytes);
 
     // Closing c2 while paused in auth releases the remaining lease.
     drop(c2);
     timeout(Duration::from_secs(1), async {
-        while shared_budget.used() != 0 {
+        while server.budget.used() != 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -417,9 +367,7 @@ async fn preauth_leases_account_coexisting_copies_and_persist_while_auth_is_paus
     .expect("closing paused c2 must return shared budget to 0");
     drop(c1);
 
-    let _ = stop_tx.send(true);
-    handle.await.unwrap().unwrap();
-    assert_eq!(shared_budget.used(), 0);
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -724,21 +672,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FlushAtDeadlineStream<S> {
 async fn handshake_deadline_rejects_ready_at_expiry_before_auth_after_auth_and_at_session_transition()
  {
     let budget = Arc::new(PreAuthMemoryBudget::new(64 * 1024));
-    let mk_ctx = |backend: Arc<dyn RdbPort>| PgConnContext {
-        backend,
-        iam_verifier: Arc::new(RdsIamVerifier::new("us-east-1", "default", 300, true, None)),
-        preauth_memory_budget: Arc::clone(&budget),
-        max_frame_bytes: gamja_gateway::rdb::pgwire::codec::DEFAULT_MAX_PG_FRAME_BYTES,
-        frame_read_timeout: gamja_gateway::rdb::pgwire::codec::DEFAULT_PG_FRAME_READ_TIMEOUT,
-        frame_memory_budget: Arc::new(gateway_kit::http::BodyByteBudget::new(
-            gamja_gateway::rdb::pgwire::codec::DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES,
-        )),
-        cluster: "default".into(),
-        peer_ip: None,
-        is_tls: true,
-        pid: 1001,
-        secret: 7,
-    };
     let pipeline = async |c: &mut tokio::io::DuplexStream| {
         write_frontend_frame(c, b'p', b"test-secret\0").await;
         write_frontend_frame(c, b'Q', b"SELECT 1\0").await;
@@ -748,7 +681,6 @@ async fn handshake_deadline_rejects_ready_at_expiry_before_auth_after_auth_and_a
     let run_case =
         |delay_lookup: bool, expire_before: bool, flush_at_dl: bool, extra: &[(&str, &str)]| {
             let budget = Arc::clone(&budget);
-            let mk_ctx = &mk_ctx;
             let mut params = BTreeMap::from([("user".into(), "iam_user".into())]);
             for &(k, v) in extra {
                 params.insert(k.into(), v.into());
@@ -767,17 +699,13 @@ async fn handshake_deadline_rejects_ready_at_expiry_before_auth_after_auth_and_a
                 }
                 let mut lease = budget.lease();
                 assert!(lease.try_reserve(16));
+                let limits = PgWireLimits::new(DEFAULT_PG_FRAME_READ_TIMEOUT)
+                    .with_preauth_memory_budget(budget);
+                let ctx = pg_context(b.clone(), &limits, true);
                 if flush_at_dl {
-                    run_session(
-                        FlushAtDeadlineStream::new(s, 2, dl),
-                        mk_ctx(b.clone()),
-                        params,
-                        lease,
-                        dl,
-                    )
-                    .await;
+                    run_session(FlushAtDeadlineStream::new(s, 2, dl), ctx, params, lease, dl).await;
                 } else {
-                    run_session(s, mk_ctx(b.clone()), params, lease, dl).await;
+                    run_session(s, ctx, params, lease, dl).await;
                 }
                 let mut out = Vec::new();
                 c.read_to_end(&mut out).await.unwrap();
