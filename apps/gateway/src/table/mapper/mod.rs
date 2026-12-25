@@ -527,20 +527,32 @@ fn read_filter_expression(
     obj: &Map<String, Value>,
     legacy_filter: &str,
 ) -> Result<Option<String>, DynamoError> {
-    for field in [legacy_filter, "ConditionalOperator"] {
+    predicate_expression(obj, legacy_filter, "FilterExpression")
+}
+
+fn write_condition_expression(obj: &Map<String, Value>) -> Result<Option<String>, DynamoError> {
+    predicate_expression(obj, "Expected", "ConditionExpression")
+}
+
+fn predicate_expression(
+    obj: &Map<String, Value>,
+    legacy: &str,
+    expression: &str,
+) -> Result<Option<String>, DynamoError> {
+    for field in [legacy, "ConditionalOperator"] {
         if obj.contains_key(field) {
             return Err(DynamoError::validation(format!(
-                "{field} is unsupported, use FilterExpression"
+                "{field} is unsupported, use {expression}"
             )));
         }
     }
-    opt_str(obj, &["FilterExpression"])
+    opt_str(obj, &[expression])
 }
 
 pub(super) fn parse_opt_condition(
     obj: &Map<String, Value>,
 ) -> Result<Option<ConditionExpr>, DynamoError> {
-    let Some(expression) = opt_str(obj, &["ConditionExpression"])? else {
+    let Some(expression) = write_condition_expression(obj)? else {
         return Ok(None);
     };
     Ok(Some(ConditionExpr {
