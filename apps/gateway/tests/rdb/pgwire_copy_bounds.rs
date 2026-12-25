@@ -7,16 +7,10 @@ use contracts::rdb::{
     RdbIsolationLevel as Il, RdbQueryResult as Qr, RdbResultCap as Rc, RdbRoleAuthInfo as Ra,
     RdbSessionContext as Rs, RdbValue as Rv, *,
 };
-use gamja_gateway::rdb::{
-    auth::RdsIamVerifier,
-    pgwire::{
-        PreAuthMemoryBudget,
-        codec::{
-            DEFAULT_MAX_PG_FRAME_BYTES, DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES,
-            DEFAULT_PG_FRAME_READ_TIMEOUT, MIN_PG_FRAME_BYTES,
-        },
-        session::{PgConnContext, run_session},
-    },
+use gamja_gateway::rdb::pgwire::{
+    PgWireLimits, PreAuthMemoryBudget,
+    codec::{DEFAULT_PG_FRAME_READ_TIMEOUT, MIN_PG_FRAME_BYTES},
+    session::run_session,
 };
 use gateway_kit::http::BodyByteBudget;
 use std::{
@@ -29,29 +23,9 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-fn make_ctx(
-    backend: Arc<dyn RdbPort>,
-    max_frame_bytes: usize,
-    frame_read_timeout: Duration,
-    frame_memory_budget: Arc<BodyByteBudget>,
-) -> PgConnContext {
-    PgConnContext {
-        backend,
-        iam_verifier: Arc::new(RdsIamVerifier::new("us-east-1", "default", 300, true, None)),
-        preauth_memory_budget: Arc::new(PreAuthMemoryBudget::new(4 * 1024 * 1024)),
-        max_frame_bytes,
-        frame_read_timeout,
-        frame_memory_budget,
-        cluster: "default".into(),
-        peer_ip: None,
-        is_tls: false,
-        pid: 1001,
-        secret: 7,
-    }
-}
-
 async fn start_authenticated_session(
-    ctx: PgConnContext,
+    backend: Arc<dyn RdbPort>,
+    limits: &PgWireLimits,
 ) -> (DuplexStream, tokio::task::JoinHandle<()>) {
     let (mut client, server) = duplex(256 * 1024);
     let lease = Arc::new(PreAuthMemoryBudget::new(64 * 1024)).lease();
@@ -61,7 +35,7 @@ async fn start_authenticated_session(
     ]);
     let handle = tokio::spawn(run_session(
         server,
-        ctx,
+        pg_context(backend, limits, false),
         params,
         lease,
         Instant::now() + Duration::from_secs(5),
@@ -88,14 +62,9 @@ async fn drain_until(c: &mut DuplexStream, target: u8) -> bool {
 #[tokio::test]
 async fn simple_query_copy_in_oversized_frame_is_fatal_flushes_53200_and_rolls_back_tx() {
     let backend = Arc::new(StubRdbPort::new("pw"));
-    let budget = Arc::new(BodyByteBudget::new(DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES));
-    let (mut client, handle) = start_authenticated_session(make_ctx(
-        backend.clone(),
-        MIN_PG_FRAME_BYTES,
-        DEFAULT_PG_FRAME_READ_TIMEOUT,
-        budget.clone(),
-    ))
-    .await;
+    let mut limits = PgWireLimits::new(DEFAULT_PG_FRAME_READ_TIMEOUT);
+    limits.max_frame_bytes = MIN_PG_FRAME_BYTES;
+    let (mut client, handle) = start_authenticated_session(backend.clone(), &limits).await;
 
     write_frontend_frame(&mut client, b'Q', b"BEGIN\0").await;
     drain_until(&mut client, b'Z').await;
@@ -134,29 +103,22 @@ async fn simple_query_copy_in_oversized_frame_is_fatal_flushes_53200_and_rolls_b
         ),
         (1, 10)
     );
-    assert_eq!(budget.in_use(), 0);
+    assert_eq!(limits.frame_memory_budget.in_use(), 0);
 }
 
 #[tokio::test]
 async fn extended_query_copy_in_budget_rejection_is_fatal_flushes_53200_and_rolls_back_tx() {
     let backend = Arc::new(StubRdbPort::new("pw"));
-    let budget = Arc::new(BodyByteBudget::new(160 * 1024));
-    let mk = || {
-        make_ctx(
-            backend.clone(),
-            DEFAULT_MAX_PG_FRAME_BYTES,
-            DEFAULT_PG_FRAME_READ_TIMEOUT,
-            budget.clone(),
-        )
-    };
-    let (mut ca, ha) = start_authenticated_session(mk()).await;
-    let (mut cb, hb) = start_authenticated_session(mk()).await;
+    let mut limits = PgWireLimits::new(DEFAULT_PG_FRAME_READ_TIMEOUT);
+    limits.frame_memory_budget = Arc::new(BodyByteBudget::new(160 * 1024));
+    let (mut ca, ha) = start_authenticated_session(backend.clone(), &limits).await;
+    let (mut cb, hb) = start_authenticated_session(backend.clone(), &limits).await;
 
     ca.write_u8(b'Q').await.unwrap();
     ca.write_i32(4 + 128 * 1024).await.unwrap();
     ca.flush().await.unwrap();
     timeout(Duration::from_secs(1), async {
-        while budget.in_use() < 128 * 1024 {
+        while limits.frame_memory_budget.in_use() < 128 * 1024 {
             tokio::task::yield_now().await;
         }
     })
@@ -199,30 +161,22 @@ async fn extended_query_copy_in_budget_rejection_is_fatal_flushes_53200_and_roll
     );
     drop(ca);
     let _ = timeout(Duration::from_secs(2), ha).await;
-    assert_eq!(budget.in_use(), 0);
+    assert_eq!(limits.frame_memory_budget.in_use(), 0);
 }
 
 #[tokio::test]
 async fn stalled_post_auth_upload_times_out_releases_budget_while_idle_session_stays_usable() {
     let backend = Arc::new(StubRdbPort::new("pw"));
-    let budget = Arc::new(BodyByteBudget::new(160 * 1024));
-    let ft = Duration::from_millis(80);
-    let mk = || {
-        make_ctx(
-            backend.clone(),
-            DEFAULT_MAX_PG_FRAME_BYTES,
-            ft,
-            budget.clone(),
-        )
-    };
-    let (mut stalled, stalled_h) = start_authenticated_session(mk()).await;
-    let (mut idle, idle_h) = start_authenticated_session(mk()).await;
+    let mut limits = PgWireLimits::new(Duration::from_millis(80));
+    limits.frame_memory_budget = Arc::new(BodyByteBudget::new(160 * 1024));
+    let (mut stalled, stalled_h) = start_authenticated_session(backend.clone(), &limits).await;
+    let (mut idle, idle_h) = start_authenticated_session(backend.clone(), &limits).await;
 
     stalled.write_u8(b'Q').await.unwrap();
     stalled.write_i32(4 + 128 * 1024).await.unwrap();
     stalled.flush().await.unwrap();
     timeout(Duration::from_secs(1), async {
-        while budget.in_use() < 128 * 1024 {
+        while limits.frame_memory_budget.in_use() < 128 * 1024 {
             tokio::task::yield_now().await;
         }
     })
@@ -232,9 +186,9 @@ async fn stalled_post_auth_upload_times_out_releases_budget_while_idle_session_s
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(budget.in_use(), 0);
+    assert_eq!(limits.frame_memory_budget.in_use(), 0);
 
-    let (mut rec, rec_h) = start_authenticated_session(mk()).await;
+    let (mut rec, rec_h) = start_authenticated_session(backend.clone(), &limits).await;
     write_frontend_frame(
         &mut rec,
         b'Q',
@@ -249,7 +203,7 @@ async fn stalled_post_auth_upload_times_out_releases_budget_while_idle_session_s
     assert!(drain_until(&mut idle, b'Z').await);
     write_frontend_frame(&mut idle, b'X', &[]).await;
     idle_h.await.unwrap();
-    assert_eq!(budget.in_use(), 0);
+    assert_eq!(limits.frame_memory_budget.in_use(), 0);
 }
 
 const COPY_CASES: &[(&str, &str, bool)] = &[
@@ -346,13 +300,8 @@ impl RdbPort for CopySyntaxStub {
 #[tokio::test]
 async fn empty_copy_column_list_rejects_42601_and_valid_lists_proceed() {
     let backend = Arc::new(CopySyntaxStub(StubRdbPort::new("pw"), Default::default()));
-    let ctx = make_ctx(
-        backend.clone(),
-        DEFAULT_MAX_PG_FRAME_BYTES,
-        DEFAULT_PG_FRAME_READ_TIMEOUT,
-        Arc::new(BodyByteBudget::new(DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES)),
-    );
-    let (mut c, h) = start_authenticated_session(ctx).await;
+    let limits = PgWireLimits::new(DEFAULT_PG_FRAME_READ_TIMEOUT);
+    let (mut c, h) = start_authenticated_session(backend.clone(), &limits).await;
     for ext in [false, true] {
         for &(cols, tail, ok) in COPY_CASES {
             for (dir, tag) in [("FROM STDIN", b'G'), ("TO STDOUT", b'H')] {
@@ -449,9 +398,9 @@ async fn tx_step(c: &mut DuplexStream, sql: &str, m: u8) -> (Option<String>, u8,
 #[tokio::test]
 async fn failed_tx_gate_uses_first_sql_token() {
     let b = Arc::new(CopySyntaxStub(StubRdbPort::new("pw"), Default::default()));
-    let m = Arc::new(BodyByteBudget::new(DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES));
-    let ctx = make_ctx(b.clone(), MIN_PG_FRAME_BYTES, Duration::from_secs(5), m);
-    let (mut c, h) = start_authenticated_session(ctx).await;
+    let mut limits = PgWireLimits::new(Duration::from_secs(5));
+    limits.max_frame_bytes = MIN_PG_FRAME_BYTES;
+    let (mut c, h) = start_authenticated_session(b.clone(), &limits).await;
     for mode in [0u8, 1, 2, 3] {
         for &(sql, exp) in FAILED_TX_CASES {
             if mode == 3 && exp.is_some() {
@@ -492,9 +441,9 @@ async fn failed_tx_gate_uses_first_sql_token() {
 #[tokio::test]
 async fn refused_binary_bind_neither_installs_nor_replaces_a_portal() {
     let b = Arc::new(CopySyntaxStub(StubRdbPort::new("pw"), Default::default()));
-    let m = Arc::new(BodyByteBudget::new(DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES));
-    let ctx = make_ctx(b, MIN_PG_FRAME_BYTES, Duration::from_secs(5), m);
-    let (mut c, h) = start_authenticated_session(ctx).await;
+    let mut limits = PgWireLimits::new(Duration::from_secs(5));
+    limits.max_frame_bytes = MIN_PG_FRAME_BYTES;
+    let (mut c, h) = start_authenticated_session(b, &limits).await;
     // The unnamed portal holds `f`, so its Execute fails 42601 unless a Bind replaced it.
     write_frontend_frame(&mut c, b'P', b"f\0FAIL\0\0\0").await;
     let held = &b"\0f\0\0\0\0\0\0\0"[..];

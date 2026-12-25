@@ -10,7 +10,16 @@ use contracts::{
         RdbRoleAuthInfo, RdbSessionContext, RdbTxId, RdbValue, ScramVerifier,
     },
 };
-use gamja_gateway::rdb::pgwire::codec::{PG_PROTOCOL_V3, PG_SSL_REQUEST};
+use gamja_gateway::rdb::{
+    PgTlsMode,
+    auth::RdsIamVerifier,
+    pgwire::{
+        PgWireLimits, PgWireServer, PreAuthMemoryBudget,
+        codec::{PG_PROTOCOL_V3, PG_SSL_REQUEST},
+        serve_pgwire,
+        session::PgConnContext,
+    },
+};
 use gateway_kit::http::{ClusterTlsReloader, ClusterTlsSlot};
 use model::crypto::{hmac_sha256, pbkdf2_hmac_sha256, sha256};
 use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, now_secs};
@@ -19,6 +28,7 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use std::{
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -27,10 +37,82 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    task::JoinHandle,
     time::timeout,
 };
 use tokio_rustls::TlsConnector;
+
+pub fn pg_iam() -> Arc<RdsIamVerifier> {
+    Arc::new(RdsIamVerifier::new("us-east-1", "default", 300, true, None))
+}
+
+pub fn pg_context(backend: Arc<dyn RdbPort>, limits: &PgWireLimits, is_tls: bool) -> PgConnContext {
+    PgConnContext {
+        backend,
+        iam_verifier: pg_iam(),
+        preauth_memory_budget: limits.preauth_memory_budget.clone(),
+        max_frame_bytes: limits.max_frame_bytes,
+        frame_read_timeout: limits.frame_read_timeout,
+        frame_memory_budget: limits.frame_memory_budget.clone(),
+        cluster: "default".into(),
+        peer_ip: None,
+        is_tls,
+        pid: 1001,
+        secret: 7,
+    }
+}
+
+pub struct PgListener {
+    pub addr: SocketAddr,
+    pub backend: Arc<StubRdbPort>,
+    pub budget: Arc<PreAuthMemoryBudget>,
+    stop: watch::Sender<bool>,
+    handle: JoinHandle<model::Result<()>>,
+}
+
+impl PgListener {
+    pub async fn start(
+        max_connections: usize,
+        timeout: Duration,
+        slot: Option<ClusterTlsSlot>,
+        budget: Arc<PreAuthMemoryBudget>,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let backend = Arc::new(StubRdbPort::new("test-secret"));
+        let limits = PgWireLimits::new(timeout).with_preauth_memory_budget(budget.clone());
+        let mode = if slot.is_some() {
+            PgTlsMode::EdgeMtls
+        } else {
+            PgTlsMode::Direct
+        };
+        let server =
+            PgWireServer::new(backend.clone(), pg_iam(), "default", mode, slot, limits).unwrap();
+        let (stop, rx) = watch::channel(false);
+        let handle = tokio::spawn(serve_pgwire(
+            listener,
+            server,
+            max_connections,
+            Duration::from_secs(1),
+            rx,
+        ));
+        Self {
+            addr,
+            backend,
+            budget,
+            stop,
+            handle,
+        }
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.stop.send(true);
+        self.handle.await.unwrap().unwrap();
+        assert_eq!(self.budget.used(), 0);
+    }
+}
 
 enum RoleMode {
     Default,
