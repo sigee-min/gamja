@@ -97,20 +97,6 @@ pub fn parse_table_branch_context(
     }))
 }
 
-macro_rules! branch_table_port {
-    (trait; $(($var:ident, $method:ident, $req_ty:ty, $resp_ty:ty, $mode:ident),)+) => {
-        $(fn $method(&self, req: &$req_ty, ctx: &TableBranchContext) -> Result<$resp_ty, DynamoError>;)+
-    };
-    (impl; $(($var:ident, $method:ident, $req_ty:ty, $resp_ty:ty, $mode:ident),)+) => {
-        $(fn $method(&self, req: &$req_ty, ctx: &TableBranchContext) -> Result<$resp_ty, DynamoError> {
-            match self.call_branch_rpc(BranchTableRpcReqRef::$var { req, ctx }, ctx)? {
-                BranchTableRpcResp::$var(r) => Ok(r),
-                _ => Err(internal_err(concat!("unexpected branch ", stringify!($var), " response"))),
-            }
-        })+
-    };
-}
-
 /// Extension port for executing branch-qualified table & vector operations.
 pub trait TableBranchPort: Send + Sync {
     /// Look up live branch catalog metadata (`GetBranch`) for exact resource-scope binding.
@@ -124,7 +110,23 @@ pub trait TableBranchPort: Send + Sync {
         ctx: &TableBranchContext,
     ) -> Result<Arc<TableSchema>, DynamoError>;
 
-    contracts::for_each_branch_table_op!(branch_table_port, trait);
+    fn call_branch_rpc(
+        &self,
+        req: BranchTableRpcReqRef<'_>,
+        ctx: &TableBranchContext,
+    ) -> Result<BranchTableRpcResp, DynamoError>;
+}
+
+impl dyn TableBranchPort + '_ {
+    pub(crate) fn execute<R: contracts::table::branch_rpc::BranchTableOp>(
+        &self,
+        req: &R,
+        ctx: &TableBranchContext,
+    ) -> Result<R::Response, DynamoError> {
+        self.call_branch_rpc(req.as_branch_rpc(ctx), ctx)?
+            .try_into()
+            .map_err(DynamoErrorMapper::from_model_error)
+    }
 }
 
 fn internal_err(msg: &'static str) -> DynamoError {
@@ -228,24 +230,6 @@ impl LiveTableBackend {
             _ => Err(internal_err("unexpected branch DescribeTable response")),
         }
     }
-
-    fn call_branch_rpc(
-        &self,
-        req: BranchTableRpcReqRef<'_>,
-        ctx: &TableBranchContext,
-    ) -> Result<BranchTableRpcResp, DynamoError> {
-        let reply = self
-            .pooled
-            .call_branch_table(req)
-            .map_err(DynamoErrorMapper::from_model_error);
-        if matches!(&reply, Err(err) if err.code == DynamoErrorCode::ResourceNotFoundException)
-            && let Some(name) = &ctx.branch_name
-            && let Ok(branch_id) = BranchId::parse(name)
-        {
-            self.branch_schemas.invalidate_branch(&branch_id);
-        }
-        reply
-    }
 }
 
 impl TableBranchPort for LiveTableBackend {
@@ -296,5 +280,21 @@ impl TableBranchPort for LiveTableBackend {
         Ok(schema)
     }
 
-    contracts::for_each_branch_table_op!(branch_table_port, impl);
+    fn call_branch_rpc(
+        &self,
+        req: BranchTableRpcReqRef<'_>,
+        ctx: &TableBranchContext,
+    ) -> Result<BranchTableRpcResp, DynamoError> {
+        let reply = self
+            .pooled
+            .call_branch_table(req)
+            .map_err(DynamoErrorMapper::from_model_error);
+        if matches!(&reply, Err(err) if err.code == DynamoErrorCode::ResourceNotFoundException)
+            && let Some(name) = &ctx.branch_name
+            && let Ok(branch_id) = BranchId::parse(name)
+        {
+            self.branch_schemas.invalidate_branch(&branch_id);
+        }
+        reply
+    }
 }

@@ -71,7 +71,7 @@ pub(super) fn handle_scan(
     )?;
 
     let resp = if let Some(ctx) = branch_ctx {
-        crate::table::branch::ensure_branch_port(executor.branch_port())?.scan_branch(&req, ctx)?
+        crate::table::branch::ensure_branch_port(executor.branch_port())?.execute(&req, ctx)?
     } else {
         let dir = executor.directory(schema.id)?;
         if dir.partitions.len() <= 1 {

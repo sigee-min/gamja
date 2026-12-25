@@ -8,19 +8,20 @@ use super::{
     },
     embedding,
     http::VectorGatewayBackend,
-    pushdown::{PushdownStats, hydrate_hits, scatter_gather_partitions, single_partition_stats},
+    pushdown::{
+        HitSlot, PushdownStats, hydrate_hits, scatter_gather_partitions, single_partition_stats,
+    },
 };
 use crate::table::{
     admission::read_cost_rcu,
-    branch::{TableBranchPort, ensure_branch_port},
-    coordinator_2pc::PartitionExecutor,
+    branch::ensure_branch_port,
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
-    mapper::{DispatchContext, require_table_name, resolve_schema_and_extract},
+    mapper::{DispatchContext, TableScope, require_table_name, resolve_schema_and_extract},
 };
 use contracts::table::{
-    AttributeValue, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp,
-    PartitionId, PartitionRange, TableBranchContext, TableId, TableSchema, VectorQueryReq,
-    VectorQueryResp, VectorSearchPort, is_partition_moved_error,
+    AttributeValue, HybridQueryReq, HybridQueryResp, PartitionRange, TableSchema, VectorSearchPort,
+    branch_rpc::BranchTableOp,
+    is_partition_moved_error,
     merge::{
         fuse_global_hybrid_legs, merge_hybrid_responses, merge_multivec_responses,
         merge_vector_responses, needs_global_leg_normalization, split_hybrid_legs,
@@ -28,248 +29,160 @@ use contracts::table::{
 };
 use serde_json::Value;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SearchMode {
     Dense,
     Hybrid,
     MultiVec,
 }
 
-#[derive(Clone)]
-enum SearchReq {
-    Dense(VectorQueryReq),
-    Hybrid(HybridQueryReq),
-    MultiVec(MultiVectorQueryReq),
+type Page<T> = Result<(T, PushdownStats), DynamoError>;
+
+pub(crate) fn dense(ctx: &DispatchContext<'_>, body: &Value) -> Result<Value, DynamoError> {
+    dispatch_search(
+        ctx,
+        body,
+        decode_vector_query_req,
+        |r| (r.consistent_read, r.top_k),
+        |req, schema| {
+            let hint = req.partition_key.as_ref();
+            route(
+                ctx,
+                schema,
+                &req,
+                hint,
+                |p, r| p.vector_query(r),
+                |r| &mut r.hits,
+                |parts| {
+                    let strip = schema
+                        .vector_indexes
+                        .iter()
+                        .find(|v| !req.include_vector && v.name == req.index_name)
+                        .map(|v| v.vector_attr.as_str());
+                    let mut local = req.clone();
+                    local.include_item = false;
+                    let replies = scatter_gather_partitions(
+                        parts,
+                        schema.id,
+                        ctx.vector_backend,
+                        move |p| p.vector_query(&local),
+                    )?;
+                    let (merged, count) = merge_vector_responses(replies, req.top_k, true, false);
+                    Ok((merged, count, req.include_item, req.consistent_read, strip))
+                },
+            )
+        },
+        |r, s, _| encode_vector_query_resp(r, s),
+    )
 }
 
-enum SearchResp {
-    Dense(VectorQueryResp),
-    Hybrid(HybridQueryResp),
-    MultiVec(MultiVectorQueryResp),
+pub(crate) fn hybrid(ctx: &DispatchContext<'_>, body: &Value) -> Result<Value, DynamoError> {
+    dispatch_search(
+        ctx,
+        body,
+        decode_hybrid_query_req,
+        |(r, _)| (r.consistent_read, r.top_k),
+        |(req, hint), schema| {
+            route(
+                ctx,
+                schema,
+                &req,
+                hint.as_ref(),
+                |p, r| p.hybrid_query(r),
+                |r| &mut r.items,
+                |parts| {
+                    let (merged, count) = scatter_hybrid(&req, parts, ctx.vector_backend)?;
+                    Ok((merged, count, req.include_item, req.consistent_read, None))
+                },
+            )
+        },
+        encode_hybrid_resp,
+    )
 }
 
-impl SearchReq {
-    fn decode(
-        mode: SearchMode,
-        body: &Value,
-        schema: &TableSchema,
-        generated: Option<&[f32]>,
-    ) -> Result<(Self, Option<AttributeValue>), DynamoError> {
-        match mode {
-            SearchMode::Dense => Ok((
-                Self::Dense(decode_vector_query_req(body, schema, generated)?),
-                None,
-            )),
-            SearchMode::Hybrid => {
-                decode_hybrid_query_req(body, schema, generated).map(|(r, h)| (Self::Hybrid(r), h))
-            }
-            SearchMode::MultiVec => decode_multivec_query_req(body, schema, generated)
-                .map(|(r, h)| (Self::MultiVec(r), h)),
-        }
+fn scatter_hybrid(
+    req: &HybridQueryReq,
+    parts: &[PartitionRange],
+    backend: &dyn VectorGatewayBackend,
+) -> Result<(HybridQueryResp, usize), DynamoError> {
+    if needs_global_leg_normalization(req) {
+        let (mut dense, mut sparse) = split_hybrid_legs(req);
+        dense.include_item = false;
+        sparse.include_item = false;
+        let pairs = scatter_gather_partitions(parts, req.table_id, backend, move |p| {
+            Ok((p.hybrid_query(&dense)?, p.hybrid_query(&sparse)?))
+        })?;
+        let count = pairs
+            .iter()
+            .map(|(d, s)| d.items.len() + s.items.len())
+            .sum();
+        let (dense, sparse) = pairs.into_iter().unzip();
+        return Ok((
+            fuse_global_hybrid_legs(dense, sparse, req.fusion, req.top_k),
+            count,
+        ));
     }
+    let mut local = req.clone();
+    local.include_item = false;
+    let replies = scatter_gather_partitions(parts, req.table_id, backend, move |p| {
+        p.hybrid_query(&local)
+    })?;
+    let count = replies.iter().map(|r| r.items.len()).sum();
+    Ok((merge_hybrid_responses(replies, req), count))
+}
 
-    fn pk_hint<'a>(
-        &'a self,
-        decoded_hint: Option<&'a AttributeValue>,
-    ) -> Option<&'a AttributeValue> {
-        match self {
-            Self::Dense(r) => r.partition_key.as_ref(),
-            Self::Hybrid(_) | Self::MultiVec(_) => decoded_hint,
-        }
-    }
-
-    fn top_k(&self) -> usize {
-        match self {
-            Self::Dense(r) => r.top_k,
-            Self::Hybrid(r) => r.top_k,
-            Self::MultiVec(r) => r.top_k,
-        }
-    }
-
-    fn consistent_read(&self) -> bool {
-        match self {
-            Self::Dense(r) => r.consistent_read,
-            Self::Hybrid(r) => r.consistent_read,
-            Self::MultiVec(r) => r.consistent_read,
-        }
-    }
-
-    fn include_item(&self) -> bool {
-        match self {
-            Self::Dense(r) => r.include_item,
-            Self::Hybrid(r) => r.include_item,
-            Self::MultiVec(r) => r.include_item,
-        }
-    }
-
-    fn set_include_item(&mut self, include_item: bool) {
-        match self {
-            Self::Dense(r) => r.include_item = include_item,
-            Self::Hybrid(r) => r.include_item = include_item,
-            Self::MultiVec(r) => r.include_item = include_item,
-        }
-    }
-
-    fn strip_attr<'a>(&self, schema: &'a TableSchema) -> Option<&'a str> {
-        match self {
-            Self::Dense(r) if !r.include_vector => schema
-                .vector_indexes
-                .iter()
-                .find(|v| v.name == r.index_name)
-                .map(|v| v.vector_attr.as_str()),
-            _ => None,
-        }
-    }
-
-    fn execute_branch(
-        &self,
-        port: &dyn TableBranchPort,
-        ctx: &TableBranchContext,
-    ) -> Result<SearchResp, DynamoError> {
-        match self {
-            Self::Dense(r) => port.vector_query_branch(r, ctx).map(SearchResp::Dense),
-            Self::Hybrid(r) => port.hybrid_query_branch(r, ctx).map(SearchResp::Hybrid),
-            Self::MultiVec(r) => port
-                .multi_vector_query_branch(r, ctx)
-                .map(SearchResp::MultiVec),
-        }
-    }
-
-    fn execute_partition(&self, port: &dyn VectorSearchPort) -> model::Result<SearchResp> {
-        match self {
-            Self::Dense(r) => port.vector_query(r).map(SearchResp::Dense),
-            Self::Hybrid(r) => port.hybrid_query(r).map(SearchResp::Hybrid),
-            Self::MultiVec(r) => port.multi_vector_query(r).map(SearchResp::MultiVec),
-        }
-    }
-
-    fn scatter_and_merge(
-        &self,
-        partitions: &[PartitionRange],
-        table_id: TableId,
-        vector_backend: &dyn VectorGatewayBackend,
-    ) -> Result<(SearchResp, usize), DynamoError> {
-        if let Self::Hybrid(req) = self
-            && needs_global_leg_normalization(req)
-        {
-            let (mut dense_req, mut sparse_req) = split_hybrid_legs(req);
-            dense_req.include_item = false;
-            sparse_req.include_item = false;
-            let pairs =
-                scatter_gather_partitions(partitions, table_id, vector_backend, move |port| {
+pub(crate) fn multivec(ctx: &DispatchContext<'_>, body: &Value) -> Result<Value, DynamoError> {
+    dispatch_search(
+        ctx,
+        body,
+        decode_multivec_query_req,
+        |(r, _)| (r.consistent_read, r.top_k),
+        |(req, hint), schema| {
+            route(
+                ctx,
+                schema,
+                &req,
+                hint.as_ref(),
+                |p, r| p.multi_vector_query(r),
+                |r| &mut r.items,
+                |parts| {
+                    let mut local = req.clone();
+                    local.include_item = false;
+                    let replies = scatter_gather_partitions(
+                        parts,
+                        schema.id,
+                        ctx.vector_backend,
+                        move |p| p.multi_vector_query(&local),
+                    )?;
+                    let count = replies.iter().map(|r| r.items.len()).sum();
                     Ok((
-                        port.hybrid_query(&dense_req)?,
-                        port.hybrid_query(&sparse_req)?,
+                        merge_multivec_responses(replies, req.top_k),
+                        count,
+                        req.include_item,
+                        req.consistent_read,
+                        None,
                     ))
-                })?;
-            let (dense_resps, sparse_resps): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
-            let local_topk_merged = dense_resps.iter().map(|r| r.items.len()).sum::<usize>()
-                + sparse_resps.iter().map(|r| r.items.len()).sum::<usize>();
-            let merged = fuse_global_hybrid_legs(dense_resps, sparse_resps, req.fusion, req.top_k);
-            return Ok((SearchResp::Hybrid(merged), local_topk_merged));
-        }
-
-        let mut effective = self.clone();
-        effective.set_include_item(false);
-        let per_partition =
-            scatter_gather_partitions(partitions, table_id, vector_backend, move |port| {
-                effective.execute_partition(port)
-            })?;
-        Ok(match self {
-            Self::Dense(req) => {
-                let resps = per_partition
-                    .into_iter()
-                    .filter_map(|r| match r {
-                        SearchResp::Dense(d) => Some(d),
-                        _ => None,
-                    })
-                    .collect();
-                let (merged, merged_count) = merge_vector_responses(resps, req.top_k, true, false);
-                (SearchResp::Dense(merged), merged_count)
-            }
-            Self::Hybrid(req) => {
-                let resps: Vec<_> = per_partition
-                    .into_iter()
-                    .filter_map(|r| match r {
-                        SearchResp::Hybrid(h) => Some(h),
-                        _ => None,
-                    })
-                    .collect();
-                let merged_count = resps.iter().map(|r| r.items.len()).sum();
-                (
-                    SearchResp::Hybrid(merge_hybrid_responses(resps, req)),
-                    merged_count,
-                )
-            }
-            Self::MultiVec(req) => {
-                let resps: Vec<_> = per_partition
-                    .into_iter()
-                    .filter_map(|r| match r {
-                        SearchResp::MultiVec(m) => Some(m),
-                        _ => None,
-                    })
-                    .collect();
-                let merged_count = resps.iter().map(|r| r.items.len()).sum();
-                (
-                    SearchResp::MultiVec(merge_multivec_responses(resps, req.top_k)),
-                    merged_count,
-                )
-            }
-        })
-    }
+                },
+            )
+        },
+        encode_multivec_resp,
+    )
 }
 
-impl SearchResp {
-    fn single_partition_stats(&self) -> PushdownStats {
-        match self {
-            Self::Dense(r) => single_partition_stats(&r.hits),
-            Self::Hybrid(r) => single_partition_stats(&r.items),
-            Self::MultiVec(r) => single_partition_stats(&r.items),
-        }
-    }
-
-    fn hydrate(
-        &mut self,
-        schema: &TableSchema,
-        consistent_read: bool,
-        strip_attr: Option<&str>,
-        executor: &dyn PartitionExecutor,
-    ) -> Result<usize, DynamoError> {
-        match self {
-            Self::Dense(r) => {
-                hydrate_hits(&mut r.hits, schema, consistent_read, strip_attr, executor)
-            }
-            Self::Hybrid(r) => {
-                hydrate_hits(&mut r.items, schema, consistent_read, strip_attr, executor)
-            }
-            Self::MultiVec(r) => {
-                hydrate_hits(&mut r.items, schema, consistent_read, strip_attr, executor)
-            }
-        }
-    }
-
-    fn encode(&self, schema: &TableSchema, pushdown: &PushdownStats) -> Result<Value, DynamoError> {
-        match self {
-            Self::Dense(r) => encode_vector_query_resp(r, schema),
-            Self::Hybrid(r) => encode_hybrid_resp(r, schema, pushdown),
-            Self::MultiVec(r) => encode_multivec_resp(r, schema, pushdown),
-        }
-    }
-}
-
-pub(crate) fn dispatch_search(
-    mode: SearchMode,
-    body: &Value,
+fn dispatch_search<R, T>(
     ctx: &DispatchContext<'_>,
+    body: &Value,
+    decode_req: impl Fn(&Value, &TableSchema, Option<&[f32]>) -> Result<R, DynamoError>,
+    read: impl Fn(&R) -> (bool, usize),
+    execute: impl Fn(R, &TableSchema) -> Page<T>,
+    encode: impl Fn(&T, &TableSchema, &PushdownStats) -> Result<Value, DynamoError>,
 ) -> Result<Value, DynamoError> {
     use contracts::auto_rag::rpc::{EMBED_QUERY_MS, IndexVersion, QueryInput};
-    let (branch_ctx, executor, vector_backend, admission) = (
-        ctx.branch_ctx,
-        ctx.executor,
-        ctx.vector_backend,
-        ctx.admission,
-    );
+    let (branch_ctx, executor) = (ctx.branch_ctx, ctx.executor);
     let table_name = require_table_name(body)?;
+    let TableScope::Search(mode) = ctx.spec.table_scope else {
+        return Err(DynamoError::access_denied("query embedding denied"));
+    };
     let input = super::codec::embedding_input(mode, body)?;
     let deadline = model::time::now_ms().saturating_add(EMBED_QUERY_MS);
     let call = |index: &str, input| {
@@ -286,12 +199,7 @@ pub(crate) fn dispatch_search(
         .map(|(idx, text)| call(idx, QueryInput::Text(text.clone())))
         .transpose()?;
     let decode = |schema: &TableSchema| {
-        SearchReq::decode(
-            mode,
-            body,
-            schema,
-            prepared.as_ref().map(|e| e.vector.as_slice()),
-        )
+        decode_req(body, schema, prepared.as_ref().map(|e| e.vector.as_slice()))
     };
     let revalidate = |schema: &TableSchema| {
         if let Some(e) = &prepared {
@@ -307,58 +215,44 @@ pub(crate) fn dispatch_search(
         }
         Ok(())
     };
-    let (schema, (req, decoded_hint)) =
-        resolve_schema_and_extract(executor, table_name, branch_ctx, decode)?;
+    let (mut schema, req) = resolve_schema_and_extract(executor, table_name, branch_ctx, decode)?;
     if let Some(e) = &prepared
         && schema.schema_version != e.version.schema_version
     {
         revalidate(&schema)?;
     }
-    let admit = |req: &SearchReq, s: &TableSchema| {
-        let rcu = read_cost_rcu(req.consistent_read(), 4096 * req.top_k().max(1));
-        admission.admit_read(s.id, s.throughput, rcu)
+    let admit = |req: &R, s: &TableSchema| {
+        let (consistent, top_k) = read(req);
+        ctx.admission.admit_read(
+            s.id,
+            s.throughput,
+            read_cost_rcu(consistent, 4096 * top_k.max(1)),
+        )
     };
     admit(&req, &schema)?;
-
-    let (resp, pushdown, active_schema) = match branch_ctx {
-        Some(ctx) => {
-            let r = req.execute_branch(
-                ensure_branch_port(vector_backend.branch_vector_port())?,
-                ctx,
-            )?;
-            let stats = r.single_partition_stats();
-            (r, stats, schema)
+    let (resp, pushdown) = match execute(req, &schema) {
+        Err(err) if branch_ctx.is_none() && is_stale_schema_dynamo_err(&err) => {
+            let Some(fresh) = executor
+                .try_refresh_schema_on_mismatch(table_name)?
+                .filter(|s| **s != *schema)
+            else {
+                return Err(err);
+            };
+            schema = fresh;
+            revalidate(&schema)?;
+            let req = decode(&schema)?;
+            admit(&req, &schema)?;
+            execute(req, &schema)?
         }
-        None => {
-            let hint = req.pk_hint(decoded_hint.as_ref());
-            match execute_once(&req, hint, &schema, executor, vector_backend) {
-                Ok((resp, stats)) => (resp, stats, schema),
-                Err(err) if is_stale_schema_dynamo_err(&err) => {
-                    if let Some(fresh) = executor.try_refresh_schema_on_mismatch(table_name)?
-                        && fresh.as_ref() != schema.as_ref()
-                    {
-                        revalidate(&fresh)?;
-                        let (retry_req, retry_decoded_hint) = decode(&fresh)?;
-                        admit(&retry_req, &fresh)?;
-                        let retry_hint = retry_req.pk_hint(retry_decoded_hint.as_ref());
-                        let (resp, stats) =
-                            execute_once(&retry_req, retry_hint, &fresh, executor, vector_backend)?;
-                        (resp, stats, fresh)
-                    } else {
-                        return Err(err);
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        result => result?,
     };
-    let mut response = resp.encode(&active_schema, &pushdown)?;
-    revalidate(&active_schema)?;
+    let mut response = encode(&resp, &schema, &pushdown)?;
+    revalidate(&schema)?;
     if let (Some(e), Some((_, text))) = (prepared, input) {
         response["Embedding"] = serde_json::json!({"ProviderId":e.version.binding.provider_id,"Generation":e.version.binding.generation,"Cached":e.cached});
         if !e.cached {
             ctx.cache.insert(
-                embedding::key(e.scope, active_schema.schema_version, &text),
+                embedding::key(e.scope, schema.schema_version, &text),
                 e.vector,
             );
         }
@@ -366,44 +260,64 @@ pub(crate) fn dispatch_search(
     Ok(response)
 }
 
-fn execute_once(
-    req: &SearchReq,
-    pk_hint: Option<&AttributeValue>,
-    schema: &TableSchema,
-    executor: &dyn PartitionExecutor,
-    vector_backend: &dyn VectorGatewayBackend,
-) -> Result<(SearchResp, PushdownStats), DynamoError> {
-    if let Some(pk_attr) = pk_hint {
-        let resp = exec_partition_routed(pk_attr, req, schema, executor, vector_backend)?;
-        let stats = resp.single_partition_stats();
-        return Ok((resp, stats));
+fn route<'a, R: BranchTableOp, H: HitSlot>(
+    ctx: &DispatchContext<'_>,
+    schema: &'a TableSchema,
+    req: &R,
+    hint: Option<&AttributeValue>,
+    live: impl Fn(&dyn VectorSearchPort, &R) -> model::Result<R::Response>,
+    hits: impl Fn(&mut R::Response) -> &mut [H],
+    scatter: impl FnOnce(
+        &[PartitionRange],
+    ) -> Result<(R::Response, usize, bool, bool, Option<&'a str>), DynamoError>,
+) -> Page<R::Response> {
+    let backend = ctx.vector_backend;
+    let executor = ctx.executor;
+    let single = |mut r| {
+        let stats = single_partition_stats(hits(&mut r));
+        Ok((r, stats))
+    };
+    if let Some(branch) = ctx.branch_ctx {
+        return single(ensure_branch_port(executor.branch_port())?.execute(req, branch)?);
     }
-
+    if let Some(pk) = hint {
+        let bytes = pk
+            .as_key_scalar(schema.key_schema.partition_key.kind)
+            .and_then(|scalar| scalar.encode_order_key())
+            .map_err(|e| DynamoError::validation(e.to_string()))?;
+        let send = || {
+            let range = executor.route_key(schema.id, &bytes)?;
+            let port = backend.vector_port_for_partition(schema.id, range.id)?;
+            Ok::<_, DynamoError>(live(port.as_ref(), req))
+        };
+        let response = match send()? {
+            Err(err) if is_partition_moved_error(&err) => {
+                executor.refresh_directory(schema.id)?;
+                send()?
+            }
+            other => other,
+        };
+        return single(response.map_err(DynamoErrorMapper::from_model_error)?);
+    }
     let dir = executor.directory(schema.id)?;
-    if dir.partitions.len() <= 1 {
-        let first_id = dir.partitions.first().map(|p| p.id);
-        let resp = exec_first_partition(req, schema, first_id, vector_backend)?;
-        let stats = resp.single_partition_stats();
-        return Ok((resp, stats));
+    let parts = &dir.partitions;
+    if parts.len() <= 1 {
+        let port = match parts.first() {
+            Some(p) => backend.vector_port_for_partition(schema.id, p.id)?,
+            None => backend.primary_vector_port()?,
+        };
+        return single(live(port.as_ref(), req).map_err(DynamoErrorMapper::from_model_error)?);
     }
-
-    let (mut merged, local_topk_merged) =
-        req.scatter_and_merge(&dir.partitions, schema.id, vector_backend)?;
-    let hydrated_items = if req.include_item() {
-        merged.hydrate(
-            schema,
-            req.consistent_read(),
-            req.strip_attr(schema),
-            executor,
-        )?
+    let (mut merged, local_topk_merged, include_item, consistent_read, strip) = scatter(parts)?;
+    let hydrated_items = if include_item {
+        hydrate_hits(hits(&mut merged), schema, consistent_read, strip, executor)?
     } else {
         0
     };
-
     Ok((
         merged,
         PushdownStats {
-            pushdown_partitions: dir.partitions.len(),
+            pushdown_partitions: parts.len(),
             local_topk_merged,
             hydrated_items,
         },
@@ -418,47 +332,5 @@ fn is_stale_schema_dynamo_err(err: &DynamoError) -> bool {
             m.contains("schema") || m.contains("mismatch") || m.contains("index")
         }
         _ => false,
-    }
-}
-
-fn exec_first_partition(
-    req: &SearchReq,
-    schema: &TableSchema,
-    first_id: Option<PartitionId>,
-    vector_backend: &dyn VectorGatewayBackend,
-) -> Result<SearchResp, DynamoError> {
-    let port = match first_id {
-        Some(id) => vector_backend.vector_port_for_partition(schema.id, id)?,
-        None => vector_backend.primary_vector_port()?,
-    };
-    req.execute_partition(port.as_ref())
-        .map_err(DynamoErrorMapper::from_model_error)
-}
-
-fn exec_partition_routed(
-    pk_attr: &AttributeValue,
-    req: &SearchReq,
-    schema: &TableSchema,
-    executor: &dyn PartitionExecutor,
-    vector_backend: &dyn VectorGatewayBackend,
-) -> Result<SearchResp, DynamoError> {
-    let scalar = pk_attr
-        .as_key_scalar(schema.key_schema.partition_key.kind)
-        .map_err(|e| DynamoError::validation(e.to_string()))?;
-    let pk_bytes = scalar
-        .encode_order_key()
-        .map_err(|e| DynamoError::validation(e.to_string()))?;
-    let range = executor.route_key(schema.id, &pk_bytes)?;
-    let port = vector_backend.vector_port_for_partition(schema.id, range.id)?;
-    match req.execute_partition(port.as_ref()) {
-        Ok(resp) => Ok(resp),
-        Err(err) if is_partition_moved_error(&err) => {
-            let _ = executor.refresh_directory(schema.id)?;
-            let fresh = executor.route_key(schema.id, &pk_bytes)?;
-            let fresh_port = vector_backend.vector_port_for_partition(schema.id, fresh.id)?;
-            req.execute_partition(fresh_port.as_ref())
-                .map_err(DynamoErrorMapper::from_model_error)
-        }
-        Err(err) => Err(DynamoErrorMapper::from_model_error(err)),
     }
 }
