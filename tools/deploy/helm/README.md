@@ -221,6 +221,10 @@ spec:
 
 ### 2.4 CR Consumption, Re-apply Semantics, and Offline Rendering
 
+#### Before upgrading existing storage
+
+**Back up every member before the first open with this version.** Stop writes, take a consistent backup of the complete member set including the control member, and verify each copy against its source. Keep the verified set separately. The first open can rewrite journal references and commit the conversion marker before client traffic starts. Lane cursors grow from 32 to 40 bytes. Older agents reject the new cursors. Do not downgrade after the first open.
+
 - **Live cluster install/upgrade** (fails closed if the CR is absent, in another namespace, or has a different revision):
   ```sh
   kubectl -n storage apply -f topology-cr.yaml
@@ -242,9 +246,11 @@ spec:
 1. **Pre-flight**: Confirm all existing PVCs have `ReclaimPolicy: Retain` (or `helm.sh/resource-policy: keep`), record each node's `expectedPoolId`, and back up the current Helm release values (`helm get values -n storage gamja -o yaml`).
 2. **Adopt explicitly**: Map each existing PVC into `source.existingClaim` on its owning node without renaming claims or changing `volumeMode`/`devicePath`. Keep `expectedPoolId` pinned so an accidental swap fails closed at startup.
 3. **Never force destructive actions**: Do not auto-format, rebind, shrink/resize PVCs, or remove a node before draining it with `gamja node drain`.
-4. **Rollback**: Because PVCs carry `helm.sh/resource-policy: keep`, rolling back with `helm rollback gamja <rev> -n storage` restores previous StatefulSets/ConfigMaps without deleting retained PVCs. Verify `expectedPoolId` and delete/recreate Pods one at a time after draining.
+4. **Rollback** is safe only if the target revision supports the current storage format. Never roll back to an older agent after the [first open with the new cursors](#before-upgrading-existing-storage). Because PVCs carry `helm.sh/resource-policy: keep`, rolling back with `helm rollback gamja <rev> -n storage` restores previous StatefulSets/ConfigMaps without deleting retained PVCs. Verify `expectedPoolId` and delete/recreate Pods one at a time after draining.
 
 #### Recover an approval journal on capacity hold
+
+The [pre-upgrade backup](#before-upgrading-existing-storage) must precede the first open. A recovery copy taken now preserves the current state and cannot make a downgrade safe.
 
 On the affected agent's `/metrics` endpoint, `gamja_approval_journal_reuse_hold{shard="<id>"} 5` means the shard cannot take leadership while journal reservations remain unresolved. The store opens with its durable records intact. Keep growth paused. Check each shard separately. A missing sample does not establish recovery.
 
@@ -322,6 +328,8 @@ kubectl -n storage wait --for=condition=complete --timeout=10m -f init.yaml
 **Adding shards** to a disk that already has a shard directory per shard: stop the node's agent (`kubectl -n storage scale statefulset <fullname>-agent-<nodeId> --replicas=0`), initialize only the new shard numbers, then run `helm upgrade` with the higher `shardsOverride`. Do not raise it on a disk whose image is the single file at `devicePath`: the shards would be new, empty stores and that file would no longer be read.
 
 ## 3. Install from GHCR OCI Registry
+
+For an upgrade, [back up and verify every member before the first open](#before-upgrading-existing-storage). Skip the initialization job on existing storage. Do not downgrade after opening the store.
 
 Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images and Helm charts are published to GHCR (`ghcr.io/gldscc/gamja-*` and `oci://ghcr.io/gldscc/charts/gamja`).
 

@@ -54,6 +54,8 @@ Issue one-time join tokens for `agent`, `console`, and `gateway-s3` (`gamja-cont
 
 ### Kubernetes (OCI Helm Charts)
 
+Before upgrading existing storage, [take and verify a consistent backup of every member](tools/deploy/helm/README.md#before-upgrading-existing-storage). The first open can convert journal rows and commit longer lane cursors. Do not downgrade afterwards.
+
 Deploy the Raft control plane (`gamja-controller`) and the 2-Zone data-plane MSA stack (`gamja`) from GHCR OCI charts:
 
 ```sh
