@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { PropsWithChildren } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
@@ -96,13 +96,14 @@ describe('Browser load, error, stale, and empty states (#1351)', () => {
         { wrapper: Providers },
       );
 
-      const failure = await screen.findByRole('group', { name: 'Could not load Files' });
+      const failure = { name: 'Could not load Files' };
+      expect(await screen.findByRole('group', failure)).toBeVisible();
       expect(screen.queryByText('This directory is empty.')).not.toBeInTheDocument();
 
       // Retry returns a successful zero-row directory.
       fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
       expect(await screen.findByText('This directory is empty.')).toBeInTheDocument();
-      expect(within(failure).getByText('Could not load Files')).toBe(screen.getByText('Could not load Files', { selector: 'span' }));
+      await waitFor(() => expect(screen.queryByText(failure.name)).not.toBeInTheDocument());
 
       // Refresh loads a file entry, then next refresh fails -> stale entry + StaleNotice.
       fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
@@ -111,7 +112,7 @@ describe('Browser load, error, stale, and empty states (#1351)', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
       expect(await screen.findByText(/Files could not be refreshed\./)).toBeInTheDocument();
       expect(screen.getByText('notes.txt')).toBeInTheDocument();
-      await waitFor(() => expect(screen.getAllByRole('group')).toEqual([failure, expect.anything()]));
+      expect(await screen.findByRole('group')).toHaveAccessibleName(failure.name);
     });
 
     it('drops stale directory failure responses after navigating to another path', async () => {

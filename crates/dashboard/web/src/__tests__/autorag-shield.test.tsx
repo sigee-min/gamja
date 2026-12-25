@@ -361,10 +361,10 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
 
       await user.click(screen.getByRole('button', { name: 'Try again' }));
       expect(screen.getByRole('button', { name: 'Try again' })).toBeDisabled();
+      expect(failure).toBeVisible();
       await act(async () => resolveRetry([item]));
       expect(screen.getByRole('row', { name: /policy-stale/ })).toBeInTheDocument();
-      expect(screen.queryByText(/^Could not load/, { selector: 'div' })).not.toBeInTheDocument();
-      expect(failure).toBeVisible();
+      await waitFor(() => expect(screen.queryByText(/^Could not load/)).not.toBeInTheDocument());
 
       await user.click(screen.getByRole('button', { name: 'Delete policy-stale' }));
       await user.click(screen.getByRole('button', { name: 'Delete policy' }));
