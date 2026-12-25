@@ -340,14 +340,14 @@ fn unmark(image: &Path, damage: Option<u64>) {
     let mut tx = store.begin_write().unwrap();
     for lane in [0u16, 1] {
         let key = [b"\x80volume/shard-cut/".as_slice(), &lane.to_be_bytes()].concat();
-        let cursor = tx.get(&key).unwrap().unwrap();
+        let cursor = store.get(&key).unwrap().unwrap();
         assert_eq!(&cursor[32..], &1u64.to_be_bytes());
         tx.put(&key, &cursor[..32]).unwrap();
     }
     if let Some(index) = damage {
         let prefix = contracts::storage::BLOCK_KEY_PREFIX;
         let key = [prefix, &1u32.to_be_bytes(), &VOL_ID.0, &index.to_be_bytes()].concat();
-        assert_eq!(&*tx.get(&key).unwrap().unwrap(), &[255; SECTOR_BYTES]);
+        assert_eq!(&*store.get(&key).unwrap().unwrap(), &[255; SECTOR_BYTES]);
         tx.put(&key, &Magic::PoolBlockApprovalRef.as_4()).unwrap();
     }
     assert_eq!(tx.operations(), 2 + usize::from(damage.is_some()));
