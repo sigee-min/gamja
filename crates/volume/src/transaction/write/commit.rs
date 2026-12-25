@@ -278,7 +278,9 @@ impl<'a> Transaction<'a> {
     pub(in crate::transaction) fn commit_overlay_batch(
         mut self,
         mutations: &[Mutation<'_>],
+        epoch: Option<&'a super::super::delta_overlay::EpochClaim>,
     ) -> Result<u64> {
+        self.epoch = epoch;
         // The overlay claimed these pages when it accepted the writes.
         self.mandatory();
         let bytes = mutations
@@ -357,8 +359,18 @@ impl<'a> Transaction<'a> {
             return Ok(self.group.generation());
         }
         self.closed = true;
+        let added = (self.appended_bytes / PAGE_BYTES) as u64;
+        let retired = self.retired.len() as u64;
         let result = self.group.commit_app_data(self.tree.root());
         if let Ok(generation) = result {
+            if let Some(epoch) = self.epoch
+                && retired > added
+            {
+                self.inner
+                    .delta_overlay
+                    .claims
+                    .retain_shrinkage(epoch, retired - added);
+            }
             self.group
                 .pages
                 .retire(generation, std::mem::take(&mut self.retired));
@@ -377,6 +389,15 @@ impl<'a> Transaction<'a> {
         let committed =
             self.inner
                 .finish_online_commit(&self.group, result, Some((self.tree, mutations)));
+        if committed.is_ok()
+            && let Some(epoch) = self.epoch
+            && added > retired
+        {
+            self.inner
+                .delta_overlay
+                .claims
+                .release_flushed(epoch, added - retired);
+        }
         if committed.is_ok() || matches!(committed, Err(Error::OutcomeUnknown(_))) {
             self.commit_guards.disarm_all();
         }

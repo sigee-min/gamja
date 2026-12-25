@@ -76,10 +76,23 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
+        self.view(self.limits().max_read_views, false, Class::General)
+    }
+
+    /// A pinned view for a writer's own lookups, which neither the limit on readers'
+    /// views nor a drain that waits for the writer refuses.
+    pub(in crate::transaction) fn tree_view(&self) -> Result<Snapshot> {
+        self.view(usize::MAX, true, crate::budget::io_budget_class())
+    }
+
+    fn view(&self, max_read_views: usize, draining: bool, class: Class) -> Result<Snapshot> {
+        if self.is_fenced() {
+            return Err(fenced());
+        }
         let (reader, filter, overlay, permit, pin) = self
-            .admit_published_view(None)?
+            .admit_published_view(None, max_read_views, draining)?
             .ok_or_else(|| Error::Corruption("missing unconditional snapshot view".into()))?;
-        let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
+        let memory = self.inner.reserve(VIEW_BYTES, class)?;
         Ok(self.snapshot_from_reader(permit, memory, reader, filter, overlay, pin))
     }
 
@@ -94,7 +107,7 @@ impl Store {
             return Err(fenced());
         }
         let Some((reader, filter, overlay, permit, pin)) =
-            self.admit_published_view(Some(generation))?
+            self.admit_published_view(Some(generation), self.limits().max_read_views, false)?
         else {
             return Ok(None);
         };
@@ -113,6 +126,8 @@ impl Store {
     fn admit_published_view(
         &self,
         skip_if_generation: Option<u64>,
+        max_read_views: usize,
+        allow_closed: bool,
     ) -> Result<Option<AdmittedView>> {
         if self.is_fenced() {
             return Err(fenced());
@@ -121,11 +136,11 @@ impl Store {
             self.inner.fenced.store(true, Ordering::Release);
             return Err(lock_error());
         }
-        let mut guard = self.inner.reads.views.acquire_view_guard(
-            &self.inner,
-            self.limits().max_read_views,
-            false,
-        )?;
+        let mut guard =
+            self.inner
+                .reads
+                .views
+                .acquire_view_guard(&self.inner, max_read_views, allow_closed)?;
         if guard.has_epoch_slot() {
             match self.admit_via_epoch_slot(&mut guard, skip_if_generation)? {
                 EpochAdmitOutcome::Admitted(reader, filter, overlay, pin_handle) => {

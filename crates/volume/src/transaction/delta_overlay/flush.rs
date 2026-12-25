@@ -1,8 +1,8 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use super::{
-    DEFAULT_FLUSH_WAIT, DeltaOverlayState, OverlayFlushStats, OverlayMap, snapshot::OverlayRawIter,
-    state::FlushingEpoch,
+    DEFAULT_FLUSH_WAIT, DeltaOverlayState, OverlayFlushStats, OverlayMap, claims::EpochClaim,
+    snapshot::OverlayRawIter, state::FlushingEpoch,
 };
 use crate::{
     Error, Result,
@@ -338,7 +338,7 @@ impl Store {
         epoch: &FlushingEpoch,
     ) -> std::result::Result<u64, OverlayCommitError> {
         let rows = OverlayRawIter::from_runs(&epoch.runs);
-        self.commit_overlay_iter(rows, epoch.unique_entries, true, Some(&epoch.claimed))
+        self.commit_overlay_iter(rows, epoch.unique_entries, true, Some(&epoch.claim))
     }
 
     /// Settle the in-memory overlay and its WAL once flushed entries reached the
@@ -364,7 +364,7 @@ impl Store {
         entries: impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)>,
         unique_entries: usize,
         acquire_flush_permit: bool,
-        held: Option<&AtomicU64>,
+        held: Option<&EpochClaim>,
     ) -> std::result::Result<u64, OverlayCommitError> {
         let limits = self.limits();
         let max_chunk_bytes =
@@ -403,7 +403,7 @@ impl Store {
         &self,
         chunk: &[Mutation<'_>],
         acquire_flush_permit: bool,
-        held: Option<&AtomicU64>,
+        held: Option<&EpochClaim>,
         committed_any: &mut bool,
     ) -> Result<u64> {
         let tx = if acquire_flush_permit {
@@ -411,12 +411,9 @@ impl Store {
         } else {
             self.open_transaction_under_writer()?
         };
-        match tx.commit_overlay_batch(chunk) {
+        match tx.commit_overlay_batch(chunk, held) {
             Ok(gen_num) => {
                 *committed_any = true;
-                if let Some(held) = held {
-                    self.inner.delta_overlay.claims.release_flushed(held, chunk);
-                }
                 Ok(gen_num)
             }
             Err(crate::Error::ResourceExhausted(_)) if chunk.len() > 1 => {

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     KvCommitFailure, KvGuard, KvOp, entry_charge,
-    writer::{EpochBatch, evaluate_guards_snapshot, evaluate_guards_tx},
+    writer::{EpochBatch, deadline_after, evaluate_guards_snapshot, evaluate_guards_tx},
 };
 use crate::{
     Error, Result,
@@ -116,13 +116,15 @@ impl<'a> OverlayWriteGuard<'a> {
         let Some(wal_bytes) = wal_bytes else {
             return self.upgrade_and_commit_oversized(guards, ops, timeout);
         };
+        let deadline =
+            deadline_after(timeout).map_err(KvCommitFailure::RejectedBeforeDurability)?;
         if guards.is_empty() {
             return self
                 .store
                 .inner
                 .delta_overlay
                 .group_committer
-                .submit(self.store, ops, added_bytes, wal_bytes)
+                .submit(self.store, ops, added_bytes, wal_bytes, deadline)
                 .map(Some);
         }
         let state = self
@@ -131,9 +133,10 @@ impl<'a> OverlayWriteGuard<'a> {
             .delta_overlay
             .lock_state(&self.store.inner)
             .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-        let mut state = self
+        let batch = EpochBatch::Borrowed(ops);
+        let (mut state, room) = self
             .store
-            .ensure_epoch_lease(state, &EpochBatch::Borrowed(ops), added_bytes)
+            .ensure_epoch_lease(state, &batch, added_bytes, deadline)
             .map_err(KvCommitFailure::RejectedBeforeDurability)?;
         let allowed = match self.store.snapshot() {
             Ok(snap) => evaluate_guards_snapshot(&snap, guards),
@@ -142,7 +145,7 @@ impl<'a> OverlayWriteGuard<'a> {
         match allowed {
             Ok(true) => self
                 .store
-                .commit_locked_overlay_epoch(state, EpochBatch::Borrowed(ops))
+                .commit_locked_overlay_epoch(state, EpochBatch::Borrowed(ops), room)
                 .map(Some),
             Ok(false) => {
                 let _ = state.resize_staging_lease(0);

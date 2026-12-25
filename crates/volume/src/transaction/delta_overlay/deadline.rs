@@ -3,7 +3,7 @@
 use super::{
     KvCommitFailure, KvGuard, KvOp,
     guard::{apply_kv_ops_to_transaction, validate_and_measure_ops},
-    writer::{EpochBatch, evaluate_guards_snapshot, evaluate_guards_tx},
+    writer::{EpochBatch, deadline_after, evaluate_guards_snapshot, evaluate_guards_tx},
 };
 use crate::{Error, Result, Store, budget::WriteCost};
 use model::KvCommitDeadline;
@@ -185,9 +185,11 @@ impl Store {
                 Ok(applied)
             });
         };
+        let until = deadline_after(timeout)?;
         let _writer = self.begin_overlay_write_wait(timeout)?;
         let state = self.inner.delta_overlay.lock_state(&self.inner)?;
-        let mut state = self.ensure_epoch_lease(state, &EpochBatch::Borrowed(&edits), bytes)?;
+        let batch = EpochBatch::Borrowed(&edits);
+        let (mut state, room) = self.ensure_epoch_lease(state, &batch, bytes, until)?;
         enum Checked {
             Retained(bool),
             Fresh(bool),
@@ -219,7 +221,7 @@ impl Store {
             edits.clear();
         }
         edits.push(KvOp::Put(&receipt.key, &receipt.value));
-        self.commit_locked_overlay_epoch(state, EpochBatch::Borrowed(&edits))
+        self.commit_locked_overlay_epoch(state, EpochBatch::Borrowed(&edits), room)
             .map_err(|failure| match failure {
                 KvCommitFailure::MayBeDurable(err) => {
                     Error::outcome_unknown(format!("deadline commit: {err}"))

@@ -73,6 +73,7 @@ pub struct Transaction<'a> {
     /// Writes data accepted before this transaction, so every floor is usable.
     mandatory: bool,
     reserve: Option<&'a mut PageReserve>,
+    epoch: Option<&'a super::delta_overlay::EpochClaim>,
     dirty: bool,
     failed: bool,
     closed: bool,

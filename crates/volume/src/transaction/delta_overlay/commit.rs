@@ -2,7 +2,7 @@
 use super::{
     KvCommitFailure, KvGuard, KvOp,
     guard::{apply_kv_ops_to_transaction, validate_and_measure_ops},
-    writer::{EpochBatch, evaluate_guards_snapshot, evaluate_guards_tx},
+    writer::{EpochBatch, deadline_after, evaluate_guards_snapshot, evaluate_guards_tx},
 };
 use crate::{
     Error, Result,
@@ -57,11 +57,12 @@ impl Store {
                 .transaction(self, timeout, |tx| apply_kv_ops_to_transaction(tx, ops))
                 .map(|(_, generation)| generation);
         };
+        let deadline = deadline_after(timeout)?;
         let _guard = self.begin_overlay_write_wait(timeout)?;
         self.inner
             .delta_overlay
             .group_committer
-            .submit(self, ops, added_bytes, wal_bytes)
+            .submit(self, ops, added_bytes, wal_bytes, deadline)
             .map_err(KvCommitFailure::into_error)
     }
 
@@ -172,9 +173,11 @@ impl Store {
                 })
                 .map(|(applied, generation)| applied.then_some(generation));
         };
+        let deadline = deadline_after(timeout)?;
         let _guard = self.begin_overlay_write_wait(timeout)?;
         let state = self.inner.delta_overlay.lock_state(&self.inner)?;
-        let mut state = self.ensure_epoch_lease(state, &EpochBatch::Borrowed(ops), added_bytes)?;
+        let batch = EpochBatch::Borrowed(ops);
+        let (mut state, room) = self.ensure_epoch_lease(state, &batch, added_bytes, deadline)?;
         let allowed = match self.snapshot() {
             Ok(snap) => evaluate_guards_snapshot(&snap, guards),
             Err(err) => Err(err),
@@ -182,12 +185,12 @@ impl Store {
         match allowed {
             Ok(true) => {
                 let generation = self
-                    .commit_locked_overlay_epoch(state, EpochBatch::Borrowed(ops))
+                    .commit_locked_overlay_epoch(state, EpochBatch::Borrowed(ops), room)
                     .map_err(KvCommitFailure::into_error)?;
                 Ok(Some(generation))
             }
             Ok(false) if !on_mismatch.is_empty() => {
-                self.commit_locked_overlay_epoch(state, EpochBatch::Borrowed(on_mismatch))
+                self.commit_locked_overlay_epoch(state, EpochBatch::Borrowed(on_mismatch), room)
                     .map_err(KvCommitFailure::into_error)?;
                 Ok(None)
             }

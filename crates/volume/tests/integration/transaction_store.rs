@@ -557,10 +557,8 @@ fn delta_overlay_soft_watermark_distributed_flush_and_crash_recovery() {
     model.remove(b"swr/0001".as_slice());
     model.insert(b"swr/0099".to_vec(), b"tail-new".to_vec());
     let mid = store.budget_stats();
-    assert_eq!(
-        mid.used_bytes - mid.cache_bytes - baseline_general,
-        store.overlay_pending_bytes()
-    );
+    // Beside the pending entries, the count of what they can add to the tree is held.
+    assert!(mid.used_bytes - mid.cache_bytes - baseline_general > store.overlay_pending_bytes());
     drop(store);
 
     let reopened = open_store(&path, limits.clone());
@@ -603,6 +601,58 @@ mod scale {
     fn delta_overlay_sustained_20k_ops_bg_flush_drop_join_and_rpo0_recovery() {
         sustained_flush_recovery(20_000, 256 * 1024);
     }
+}
+
+#[test]
+fn a_filling_store_flushes_every_accepted_write_and_empties() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("filling.img");
+    let store = create(&path, Limits::default());
+    store.set_overlay_flush_threshold_bytes(64 << 20).unwrap();
+    let key = |n: u32| format!("{n:08}/").into_bytes();
+    let write = |store: &Store, keys: &[Vec<u8>], value: Option<&[u8]>| {
+        let op = |k| value.map_or(KvOp::Delete(k), |v| KvOp::Put(k, v));
+        let ops: Vec<_> = keys.iter().map(|k| op(k)).collect();
+        store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)
+    };
+    let mut accepted: Vec<_> = (0..36_000).map(|row| key(row * 1000)).collect();
+    for keys in accepted.chunks(1_000) {
+        write(&store, keys, Some(&[7; 200])).unwrap();
+    }
+    store.flush_delta_overlay().unwrap();
+    let between = |writer: u32| {
+        let mut taken = Vec::new();
+        let scatter = |row: u32| key(row * 7919 % 36_000 * 1000 + 1 + writer);
+        for first in (0..36_000).step_by(500) {
+            let keys: Vec<_> = (first..first + 500).map(scatter).collect();
+            match write(&store, &keys, Some(b"7")) {
+                Ok(()) => taken.extend(keys),
+                Err(Error::ResourceExhausted(_)) => break,
+                Err(error) => panic!("unexpected: {error}"),
+            }
+        }
+        taken
+    };
+    thread::scope(|scope| {
+        let writers: Vec<_> = (0..4).map(|w| scope.spawn(move || between(w))).collect();
+        accepted.extend(writers.into_iter().flat_map(|w| w.join().unwrap()));
+    });
+    accepted.sort_unstable();
+    store.flush_delta_overlay().unwrap();
+    drop(store);
+    // A batch that cannot be counted leaf by leaf in the memory there is still goes in.
+    let store = open_store(&path, Limits::for_memory_budget(8 * 1024 * 1024).unwrap());
+    let absent: Vec<_> = (0..40_000).map(|row| key(row * 1000 + 500)).collect();
+    write(&store, &absent, None).unwrap();
+    drop(store);
+    let store = open_store(&path, Limits::default());
+    let held = drain_forward(&store.snapshot().unwrap());
+    assert!(held.iter().map(|(key, _)| key).eq(&accepted));
+    for keys in accepted.chunks(2_000) {
+        write(&store, keys, None).unwrap();
+    }
+    store.flush_delta_overlay().unwrap();
+    assert!(drain_forward(&store.snapshot().unwrap()).is_empty());
 }
 
 fn sustained_flush_recovery(total_ops: u32, threshold: usize) {

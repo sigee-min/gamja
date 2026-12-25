@@ -3,7 +3,7 @@
 
 mod bg_flush;
 mod claims;
-pub(crate) use claims::PageClaims;
+pub(crate) use claims::{EpochClaim, PageClaims};
 pub use claims::{PageReserve, row_pages};
 mod commit;
 mod deadline;
@@ -32,7 +32,10 @@ use crate::{
     Error, Limits, Result,
     budget::{Budget, Class},
     device::Group,
-    tree::{self, Tree},
+    tree::{
+        self, Tree,
+        demand::{Demand, Plan},
+    },
 };
 
 pub(crate) use bg_flush::BgFlushOwner;
@@ -190,6 +193,36 @@ pub(super) fn entry_charge(key_len: usize, value: Option<&[u8]>) -> usize {
 pub(super) type OverlayMap = BTreeMap<Arc<[u8]>, Option<Arc<[u8]>>>;
 pub(super) type OverlayEntry<'a> = (&'a Arc<[u8]>, &'a Option<Arc<[u8]>>);
 
+/// The recovered set counted against the tree, or None if memory does not allow it.
+fn count_recovered(
+    group: &Group,
+    budget: &Budget,
+    recovered: &OverlayMap,
+) -> Result<Option<Demand>> {
+    let (Ok(plan_memory), Ok(memory)) = (
+        budget.reserve(Plan::memory(recovered.len()), Class::General),
+        budget.reserve(0, Class::General),
+    ) else {
+        return Ok(None);
+    };
+    let edits = recovered
+        .iter()
+        .map(|(key, value)| (key.as_ref(), value.as_ref().map(|value| value.len())));
+    let tree = Tree::new(group.root());
+    let walked = Default::default();
+    let mut plan = match Plan::read(group, tree, group.generation(), walked, edits, plan_memory) {
+        Ok(plan) => plan,
+        Err(Error::ResourceExhausted(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut counted = Demand::new(plan.root(), false, memory);
+    if counted.apply(&mut plan).is_err() {
+        return Ok(None);
+    }
+    counted.keep();
+    Ok(Some(counted))
+}
+
 pub(crate) struct DeltaOverlayManager {
     pub(crate) claims: Arc<PageClaims>,
     state: OrderedMutex<LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
@@ -256,6 +289,12 @@ impl DeltaOverlayManager {
             Ok(())
         })?;
 
+        let mut counted = None;
+        if !flushed_any && !recovered.is_empty() {
+            counted = count_recovered(group, budget, &recovered)?;
+            // With no memory to count the set, the tree takes it now.
+            flushed_any = counted.is_none();
+        }
         if flushed_any {
             if !recovered.is_empty() {
                 flush::flush_recovered_into_group(group, budget, &recovered)?;
@@ -270,19 +309,13 @@ impl DeltaOverlayManager {
                     format!("recovered overlay WAL checkpoint failed: {err}").into(),
                 ));
             }
-        } else if !recovered.is_empty() {
+        } else if let Some(counted) = counted {
             let control_lease = budget.reserve(0, Class::Control)?;
             let pending_count = recovered.len();
             let run_lease = state::OverlayLease::from_leases(general_lease, control_lease);
             // Accepted before this open, so claimed whatever the limit is.
             let claims = Arc::new(PageClaims::default());
-            let recovered_pages = Tree::pages_for(
-                recovered
-                    .iter()
-                    .filter_map(|(key, value)| Some((key, value.as_deref()?)))
-                    .map(|(key, value)| Tree::row_cost(key.len(), value.len(), 1))
-                    .sum(),
-            );
+            let recovered_pages = counted.pages();
             claims.claim_recovered(recovered_pages);
             let runs = vec![Arc::new(state::OverlayRun::new(
                 recovered, charged, run_lease,
@@ -300,6 +333,7 @@ impl DeltaOverlayManager {
                         active_unique_entries: pending_count,
                         flushing: None,
                         claimed_pages: AtomicU64::new(recovered_pages),
+                        demand: Some(counted),
                         staging_lease,
                         wal,
                     },
@@ -327,6 +361,7 @@ impl DeltaOverlayManager {
                     active_unique_entries: 0,
                     flushing: None,
                     claimed_pages: AtomicU64::new(0),
+                    demand: None,
                     staging_lease,
                     wal,
                 },
