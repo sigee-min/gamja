@@ -800,14 +800,39 @@ async fn ask_operator_fallback_llm_redaction_and_step_cap() {
         ("b", r#"{"status":"noop"}"#),
     ];
     let text = || ok_content("needs escalate_deep_rca");
-    for (max_steps, replies, models, audit, expected) in [
-        (1, vec![calls(&[esc("a")])], "F", "cap:F", &[][..]),
+    let compact = r#"{"needs_deep_rca":true}"#;
+    let messages = [
+        (2, compact, true),
+        (2, r#"{"needs_deep_rca" : true}"#, true),
+        (2, "{\"needs_deep_rca\"\t:\ttrue}", true),
+        (2, "{\"needs_deep_rca\"\n:\ntrue}", true),
+        (2, " ```json\n{\"needs_deep_rca\": true}\n``` ", true),
+        (2, "```\n{\"needs_deep_rca\" : true}\n```", true),
+        (2, r#"Example: {"needs_deep_rca":true}."#, false),
+        (2, r#"{"needs_deep_rca":false}"#, false),
+        (2, r#"{"needs_deep_rca":null}"#, false),
+        (2, r#"{"needs_deep_rca":"true"}"#, false),
+        (2, r#"{"outer":{"needs_deep_rca":true}}"#, false),
+        (1, compact, false),
+    ]
+    .map(|(steps, body, deep)| {
+        let (models, audit, answer) = if deep {
+            ("FD", "esc:F", "done")
+        } else {
+            ("F", "", body)
+        };
+        let replies = vec![ok_content(body), ok_content("done")];
+        (steps, replies, models, audit, &[][..], Some(answer))
+    });
+    for (max_steps, replies, models, audit, expected, answer) in [
+        (1, vec![calls(&[esc("a")])], "F", "cap:F", &[][..], None),
         (
             3,
             vec![calls(&[esc("a")]), calls(&[esc("b")]), ok_content("done")],
             "FDD",
             "esc:F",
             results,
+            None,
         ),
         (
             2,
@@ -815,10 +840,14 @@ async fn ask_operator_fallback_llm_redaction_and_step_cap() {
             "FD",
             "esc:F get:D cap:D",
             results,
+            None,
         ),
-        (2, vec![text(), text()], "FD", "esc:F", &[]),
-        (1, vec![text()], "F", "", &[]),
-    ] {
+        (2, vec![text(), text()], "FD", "esc:F", &[], None),
+        (1, vec![text()], "F", "", &[], None),
+    ]
+    .into_iter()
+    .chain(messages)
+    {
         let mock = MockLlm::start(replies).await;
         let mut cfg = or_cfg(mock.base_url.clone());
         cfg.max_steps = max_steps;
@@ -843,6 +872,9 @@ async fn ask_operator_fallback_llm_redaction_and_step_cap() {
             })
             .collect();
         assert_eq!((wire.as_str(), log.join(" ").as_str()), (models, audit));
+        if let Some(answer) = answer {
+            assert_eq!(ans.answer, answer);
+        }
         let tools: Vec<_> = requests.last().unwrap().json_body["messages"]
             .as_array()
             .unwrap()

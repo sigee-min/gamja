@@ -234,8 +234,19 @@ async fn dispatch_tool_call_on(
 }
 
 fn requests_deep_escalation(content: &str) -> bool {
-    let lower = content.to_ascii_lowercase();
-    lower.contains("escalate_deep_rca")
-        || lower.contains("\"needs_deep_rca\":true")
-        || lower.contains("\"needs_deep_rca\": true")
+    if content.to_ascii_lowercase().contains("escalate_deep_rca") {
+        return true;
+    }
+    let content = content.trim();
+    let object = match content.split_once('\n') {
+        Some((opening, body)) if matches!(opening.trim_end(), "```" | "```json") => {
+            let Some(body) = body.strip_suffix("\n```") else {
+                return false;
+            };
+            body
+        }
+        _ => content,
+    };
+    serde_json::from_str::<serde_json::Value>(object)
+        .is_ok_and(|value| value["needs_deep_rca"] == true)
 }
