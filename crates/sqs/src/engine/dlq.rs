@@ -23,6 +23,7 @@ use std::{
 use tokio::sync::Notify;
 
 const DEFAULT_MOVE_CLAIM_TIMEOUT_SECS: u32 = 30;
+const MAX_MOVE_MESSAGES_PER_SECOND: u32 = 500;
 
 pub(super) struct MoveOwner {
     engine: Arc<SqsEngine>,
@@ -187,11 +188,11 @@ impl SqsEngine {
         }
 
         if let Some(rate) = req.max_number_of_messages_per_second
-            && rate == 0
+            && !(1..=MAX_MOVE_MESSAGES_PER_SECOND).contains(&rate)
         {
-            return Err(SqsError::invalid_param(
-                "MaxNumberOfMessagesPerSecond must be >= 1",
-            ));
+            return Err(SqsError::invalid_param(format!(
+                "MaxNumberOfMessagesPerSecond must be between 1 and {MAX_MOVE_MESSAGES_PER_SECOND}"
+            )));
         }
 
         let (owner, reserved) = MoveOwner::reserve(self, &source_arn);
