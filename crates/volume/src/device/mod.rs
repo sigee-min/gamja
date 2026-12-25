@@ -168,8 +168,8 @@ struct GroupMode {
     maintenance: bool,
     writer_revocation: bool,
     metadata_headroom: Option<bool>,
-    /// Payload pages of the openable empty extents, as of a committed generation.
-    empty_pages: std::cell::Cell<Option<(u64, u64)>>,
+    /// Openable empty extent pages for the committed geometry and current exclusion.
+    empty_pages: std::cell::Cell<Option<(allocation::EmptyPageKey, u64)>>,
     excluded: Option<u32>,
 }
 

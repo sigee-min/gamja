@@ -29,6 +29,12 @@ impl PageFloors {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct EmptyPageKey {
+    generation: u64,
+    excluded: Option<u32>,
+}
+
 pub(crate) use pages::PageMap;
 
 use super::*;
@@ -138,15 +144,24 @@ impl Group {
                 pages += end.saturating_sub(align(base + u64::from(c.used))?) / PAGE_BYTES as u64;
             }
         }
-        let generation = self.generation();
-        let empty = match self.mode.empty_pages.get() {
-            Some((at, empty)) if at == generation => empty,
-            _ => {
-                let empty = self.empty_extent_pages(if separate { 2 } else { 0 })?;
-                self.mode.empty_pages.set(Some((generation, empty)));
-                empty
-            }
-        };
+        // Membership and growth stage geometry before committing it. Only the
+        // committed geometry lets generation and exclusion determine the reserve.
+        let key = self
+            .devices
+            .iter()
+            .map(|d| (d.header.id, d.capacity))
+            .eq(self.committed.members.iter().map(|m| (m.id, m.capacity)))
+            .then_some(EmptyPageKey {
+                generation: self.generation(),
+                excluded,
+            });
+        if let Some((at, empty)) = self.mode.empty_pages.get()
+            && Some(at) == key
+        {
+            return Ok(pages + empty);
+        }
+        let empty = self.empty_extent_pages(if separate { 2 } else { 0 })?;
+        self.mode.empty_pages.set(key.map(|key| (key, empty)));
         Ok(pages + empty)
     }
 
