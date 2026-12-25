@@ -485,9 +485,16 @@ impl ScanReq {
                 && self.segment < self.total_segments,
             "scan segment must satisfy 0 <= segment < total_segments <= 1024",
         )?;
-        self.exclusive_start_key
-            .as_ref()
-            .map_or(Ok(()), TableKey::validate)
+        if let Some(key) = &self.exclusive_start_key {
+            let (pk, _) = key.validated_parts()?;
+            if self.total_segments > 1 {
+                ensure(
+                    scan_segment(&pk.encode_order_key(), self.total_segments) == self.segment,
+                    "scan exclusive start key must belong to the requested segment",
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 

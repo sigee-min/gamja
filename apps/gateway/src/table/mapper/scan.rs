@@ -38,6 +38,18 @@ pub(super) fn handle_scan(
     let index_name = opt_str(obj, &["IndexName"])?;
     let (selection, projection_expr) =
         Selection::decode(obj, &schema, index_name.as_deref(), &mut names)?;
+    let (segment, total_segments) = match (
+        opt_uint(obj, &["Segment"])?,
+        opt_uint(obj, &["TotalSegments"])?,
+    ) {
+        (None, None) => (0, 1),
+        (Some(segment), Some(total)) => (segment, total),
+        _ => {
+            return Err(DynamoError::validation(
+                "Segment and TotalSegments must be supplied together",
+            ));
+        }
+    };
     let mut req = ScanReq {
         table_id: schema.id,
         index_name,
@@ -45,8 +57,8 @@ pub(super) fn handle_scan(
         projection_expr,
         expr_attr_names: names,
         consistent_read,
-        segment: opt_uint(obj, &["Segment"])?.unwrap_or(0),
-        total_segments: opt_uint(obj, &["TotalSegments"])?.unwrap_or(1),
+        segment,
+        total_segments,
         limit,
         exclusive_start_key,
     };
