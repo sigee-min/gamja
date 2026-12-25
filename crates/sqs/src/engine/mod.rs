@@ -82,7 +82,7 @@ pub struct SqsEngine {
     pub(crate) clock: Arc<dyn Clock>,
     queue_locks: Mutex<HashMap<String, Arc<QueueLifecycleGate>>>,
     pub(crate) runtimes: Mutex<HashMap<String, Arc<QueueRuntime>>>,
-    pub(crate) active_move_cancels: Mutex<HashMap<String, Arc<dlq::MoveCancel>>>,
+    active_move_cancels: Mutex<HashMap<String, std::sync::Weak<dlq::MoveOwner>>>,
     pub(crate) self_weak: std::sync::Weak<Self>,
     pub(crate) stop_tx: watch::Sender<bool>,
     timer_task: Mutex<Option<JoinHandle<()>>>,

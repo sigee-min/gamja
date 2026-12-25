@@ -10,11 +10,12 @@ use contracts::sqs::{
     SqsMessage, SqsResult, StartMessageMoveTaskReq, StartMessageMoveTaskResp, canonical_queue_arn,
     is_system_queue, queue_aws_arn, wire_queue_arn,
 };
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -23,17 +24,42 @@ use tokio::sync::Notify;
 
 const DEFAULT_MOVE_CLAIM_TIMEOUT_SECS: u32 = 30;
 
-pub(crate) struct MoveCancel {
+pub(super) struct MoveOwner {
+    engine: Arc<SqsEngine>,
+    source: String,
+    // Serialize admission, cancellation and progress on the storage workers.
+    handle: Mutex<Option<String>>,
     cancelled: AtomicBool,
-    pub(crate) wake: Notify,
+    wake: Notify,
 }
 
-impl MoveCancel {
-    fn new() -> Self {
-        Self {
+impl Drop for MoveOwner {
+    fn drop(&mut self) {
+        let mut active = self.engine.active_move_cancels.lock();
+        if active
+            .get(&self.source)
+            .is_some_and(|owner| std::ptr::eq(owner.as_ptr(), self))
+        {
+            active.remove(&self.source);
+        }
+    }
+}
+
+impl MoveOwner {
+    fn reserve(engine: &Arc<SqsEngine>, source: &str) -> (Arc<Self>, bool) {
+        let mut active = engine.active_move_cancels.lock();
+        if let Some(owner) = active.get(source).and_then(Weak::upgrade) {
+            return (owner, false);
+        }
+        let owner = Arc::new(Self {
+            engine: engine.clone(),
+            source: source.to_owned(),
+            handle: Mutex::default(),
             cancelled: AtomicBool::new(false),
             wake: Notify::new(),
-        }
+        });
+        active.insert(source.to_owned(), Arc::downgrade(&owner));
+        (owner, true)
     }
 
     fn cancel(&self) {
@@ -168,24 +194,28 @@ impl SqsEngine {
             ));
         }
 
-        {
-            let cancels = self.active_move_cancels.lock();
-            if cancels.contains_key(&source_arn) {
-                return Err(SqsError::invalid_param(
-                    "A message move task is already running for this SourceArn.",
-                ));
-            }
+        let (owner, reserved) = MoveOwner::reserve(self, &source_arn);
+        if !reserved {
+            return Err(move_in_progress());
         }
-        for existing in self.catalog.list_move_tasks(&source_arn, Some(10))? {
-            if existing.status == "RUNNING" {
-                return Err(SqsError::invalid_param(
-                    "A message move task is already running for this SourceArn.",
-                ));
-            }
+        let mut active_handle = owner.handle.lock();
+        let history = self.catalog.list_move_tasks(&source_arn, Some(10))?;
+        if history.iter().any(|task| task.status == "RUNNING") {
+            return Err(move_in_progress());
         }
-
+        // Handles sort newest first. Advance the key even on a stalled or rewound clock.
         let started_ts = self.clock.now_ms();
-        let task_id = format!("{started_ts:016x}");
+        let mut sequence = started_ts;
+        if let Some(handle) = history.first().and_then(|t| t.task_handle.as_deref()) {
+            let next = handle
+                .strip_prefix("gmj-move-")
+                .and_then(|s| s.split_once('-'))
+                .and_then(|(id, _)| u64::from_str_radix(id, 16).ok())
+                .and_then(|id| id.checked_add(1))
+                .ok_or_else(|| SqsError::internal("Invalid or exhausted move task sequence"))?;
+            sequence = sequence.max(next);
+        }
+        let task_id = format!("{sequence:016x}");
         let mut h = Sha256::new();
         h.update(source_arn.as_bytes());
         h.update(task_id.as_bytes());
@@ -198,7 +228,7 @@ impl SqsEngine {
         let info = MessageMoveTaskInfo {
             task_handle: Some(handle.clone()),
             status: "RUNNING".to_owned(),
-            source_arn: source_arn.clone(),
+            source_arn,
             destination_arn,
             max_number_of_messages_per_second: req.max_number_of_messages_per_second,
             approximate_number_of_messages_moved: 0,
@@ -207,40 +237,41 @@ impl SqsEngine {
             started_timestamp: started_ts,
         };
         self.catalog.put_move_task(&task_id, &info)?;
-
-        let cancel_flag = Arc::new(MoveCancel::new());
-        self.active_move_cancels
-            .lock()
-            .insert(source_arn.clone(), Arc::clone(&cancel_flag));
-
-        tokio::spawn(run_move_task(
-            Arc::clone(self),
-            task_id,
-            info,
-            source_queue,
-            source_rt,
-            cancel_flag,
-        ));
-
+        *active_handle = Some(handle.clone());
+        drop(active_handle);
+        tokio::spawn(run_move_task(owner, task_id, info, source_queue, source_rt));
         Ok(StartMessageMoveTaskResp {
             task_handle: handle,
         })
     }
 
     pub(crate) fn cancel_move_task_impl(
-        &self,
+        self: &Arc<Self>,
         req: &CancelMessageMoveTaskReq,
     ) -> SqsResult<CancelMessageMoveTaskResp> {
-        let Some((task_id, mut info)) = self.catalog.get_move_task_by_handle(&req.task_handle)?
-        else {
-            return Err(SqsError::invalid_param("Invalid TaskHandle"));
+        let lookup = || {
+            self.catalog
+                .get_move_task_by_handle(&req.task_handle)?
+                .ok_or_else(|| SqsError::invalid_param("Invalid TaskHandle"))
         };
-        if let Some(cancel) = self.active_move_cancels.lock().get(&info.source_arn) {
-            cancel.cancel();
-        }
+        let (_, mut info) = lookup()?;
         if info.status == "RUNNING" {
-            info.status = "CANCELLING".to_owned();
-            self.catalog.put_move_task(&task_id, &info)?;
+            // A restart can leave a RUNNING row with no worker. Keep its source
+            // reserved across the recheck and write, even in that case.
+            let (owner, _) = MoveOwner::reserve(self, &info.source_arn);
+            let active_handle = owner.handle.lock();
+            let (id, current) = lookup()?;
+            info = current;
+            if info.status == "RUNNING"
+                && info.source_arn == owner.source
+                && info.task_handle.as_deref() == Some(&req.task_handle)
+            {
+                info.status = "CANCELLING".to_owned();
+                self.catalog.put_move_task(&id, &info)?;
+                if *active_handle == info.task_handle {
+                    owner.cancel();
+                }
+            }
         }
         Ok(CancelMessageMoveTaskResp {
             approximate_number_of_messages_moved: info.approximate_number_of_messages_moved,
@@ -265,41 +296,55 @@ impl SqsEngine {
     }
 }
 
+fn move_in_progress() -> SqsError {
+    SqsError::invalid_param("A message move task is already running for this SourceArn.")
+}
+
 async fn run_move_task(
-    engine: Arc<SqsEngine>,
+    owner: Arc<MoveOwner>,
     task_id: String,
     mut info: MessageMoveTaskInfo,
     source_queue: QueueRecord,
     source_rt: Arc<QueueRuntime>,
-    cancel: Arc<MoveCancel>,
 ) {
-    let source_arn = info.source_arn.clone();
-    if let Err(err) = execute_move_loop(
-        &engine,
-        &task_id,
-        &mut info,
-        source_queue,
-        source_rt,
-        &cancel,
-    )
-    .await
+    if let Err(err) = execute_move_loop(&owner, &task_id, &mut info, source_queue, source_rt).await
     {
         info.status = "FAILED".to_owned();
         info.failure_reason = Some(err.message);
-        let _ = persist_move_task(&engine, &task_id, &info).await;
+        let _ = persist_move_task(&owner, &task_id, &info).await;
     }
-    engine.active_move_cancels.lock().remove(&source_arn);
 }
 
 async fn persist_move_task(
-    engine: &SqsEngine,
+    owner: &Arc<MoveOwner>,
     task_id: &str,
     info: &MessageMoveTaskInfo,
 ) -> SqsResult<()> {
-    engine
-        .storage_operation((task_id.to_owned(), info.clone()), |engine, (id, info)| {
-            engine.catalog.put_move_task(&id, &info)
-        })
+    let writer = owner.clone();
+    owner
+        .engine
+        .storage_operation(
+            (task_id.to_owned(), info.clone()),
+            move |engine, (id, mut info)| {
+                let handle = writer.handle.lock();
+                // A terminal put may have committed before its reply was lost.
+                if info.status == "FAILED" {
+                    let Some(handle) = handle.as_deref() else {
+                        return Err(SqsError::internal("Missing move task handle"));
+                    };
+                    let current = engine.catalog.get_move_task_by_handle(handle)?;
+                    if !current.is_some_and(|(_, row)| {
+                        matches!(row.status.as_str(), "RUNNING" | "CANCELLING")
+                    }) {
+                        return Ok(());
+                    }
+                }
+                if info.status == "RUNNING" && writer.is_cancelled() {
+                    info.status = "CANCELLING".into();
+                }
+                engine.catalog.put_move_task(&id, &info)
+            },
+        )
         .await
 }
 
@@ -311,13 +356,13 @@ struct MoveSource {
 }
 
 async fn execute_move_loop(
-    engine: &SqsEngine,
+    owner: &Arc<MoveOwner>,
     task_id: &str,
     info: &mut MessageMoveTaskInfo,
     source_queue: QueueRecord,
     source_rt: Arc<QueueRuntime>,
-    cancel: &MoveCancel,
 ) -> SqsResult<()> {
+    let engine = &owner.engine;
     let fallback_sources = if info.destination_arn.is_none() {
         engine
             .storage_operation(source_queue.queue_arn.clone(), |engine, arn| {
@@ -340,12 +385,12 @@ async fn execute_move_loop(
     let per_sec = info.max_number_of_messages_per_second;
 
     loop {
-        let cancel_notified = cancel.wake.notified();
+        let cancel_notified = owner.wake.notified();
         tokio::pin!(cancel_notified);
         cancel_notified.as_mut().enable();
-        if cancel.is_cancelled() || *stop_rx.borrow() {
+        if owner.is_cancelled() || *stop_rx.borrow() {
             info.status = "CANCELLED".to_owned();
-            return persist_move_task(engine, task_id, info).await;
+            return persist_move_task(owner, task_id, info).await;
         }
 
         let waiter_notified = source_rt.waiters.notified();
@@ -380,10 +425,10 @@ async fn execute_move_loop(
                 continue;
             }
             info.status = "COMPLETED".to_owned();
-            return persist_move_task(engine, task_id, info).await;
+            return persist_move_task(owner, task_id, info).await;
         }
 
-        persist_move_task(engine, task_id, info).await?;
+        persist_move_task(owner, task_id, info).await?;
 
         if let Some(rate) = per_sec {
             let delay_ms = ((moved_in_batch.saturating_mul(1000)) / u64::from(rate)).max(10);
