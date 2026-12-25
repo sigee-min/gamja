@@ -3,7 +3,7 @@
 
 mod bg_flush;
 mod claims;
-pub(crate) use claims::PageClaims;
+pub(crate) use claims::{EpochClaim, PageClaims};
 pub use claims::{PageReserve, row_pages};
 mod commit;
 mod deadline;
@@ -333,7 +333,6 @@ impl DeltaOverlayManager {
                         active_unique_entries: pending_count,
                         flushing: None,
                         claimed_pages: AtomicU64::new(recovered_pages),
-                        given_back: AtomicU64::new(0),
                         demand: Some(counted),
                         staging_lease,
                         wal,
@@ -362,7 +361,6 @@ impl DeltaOverlayManager {
                     active_unique_entries: 0,
                     flushing: None,
                     claimed_pages: AtomicU64::new(0),
-                    given_back: AtomicU64::new(0),
                     demand: None,
                     staging_lease,
                     wal,

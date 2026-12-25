@@ -19,10 +19,8 @@ use crate::{
 pub(crate) struct EpochClaim {
     /// Pages held when the epoch was frozen.
     pub(super) total: u64,
-    /// Pages still held for rows that are not in the tree.
+    /// Remaining growth, including pages returned by earlier chunks.
     pub(super) held: AtomicU64,
-    /// Pages chunks gave back; later growth uses these up before it releases.
-    pub(super) given_back: AtomicU64,
 }
 
 /// Claimed pages against the limit the writer last published. Claiming takes no lock.
@@ -126,20 +124,15 @@ impl PageClaims {
         self.claimed.fetch_sub(pages, Ordering::SeqCst);
     }
 
-    /// Release what a committed chunk added to the tree, after its limit is published.
-    /// The claim bounds the growth of the whole epoch over any number of commits, so
-    /// what stays held covers every row not yet in the tree.
-    pub(super) fn release_flushed(&self, claim: &EpochClaim, (added, retired): (u64, u64)) {
-        if retired > added {
-            claim
-                .given_back
-                .fetch_add(retired - added, Ordering::SeqCst);
-            return;
-        }
-        let grown = added - retired;
-        let used_up = grown.min(claim.given_back.load(Ordering::SeqCst));
-        claim.given_back.fetch_sub(used_up, Ordering::SeqCst);
-        let pages = (grown - used_up).min(claim.held.load(Ordering::SeqCst));
+    /// Reserve net shrinkage before any retired page can become writable.
+    pub(crate) fn retain_shrinkage(&self, claim: &EpochClaim, pages: u64) {
+        self.claimed.fetch_add(pages, Ordering::SeqCst);
+        claim.held.fetch_add(pages, Ordering::SeqCst);
+    }
+
+    /// After publishing the lower limit, spend growth from this epoch alone.
+    pub(crate) fn release_flushed(&self, claim: &EpochClaim, grown: u64) {
+        let pages = grown.min(claim.held.load(Ordering::SeqCst));
         claim.held.fetch_sub(pages, Ordering::SeqCst);
         self.release(pages);
     }

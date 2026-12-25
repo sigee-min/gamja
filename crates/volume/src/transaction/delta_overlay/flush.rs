@@ -406,21 +406,14 @@ impl Store {
         held: Option<&EpochClaim>,
         committed_any: &mut bool,
     ) -> Result<u64> {
-        let mut growth = (0, 0);
         let tx = if acquire_flush_permit {
             self.begin_write_for_overlay_flush(DEFAULT_FLUSH_WAIT)?
         } else {
             self.open_transaction_under_writer()?
         };
-        match tx.commit_overlay_batch(chunk, &mut growth) {
+        match tx.commit_overlay_batch(chunk, held) {
             Ok(gen_num) => {
                 *committed_any = true;
-                if let Some(claim) = held {
-                    self.inner
-                        .delta_overlay
-                        .claims
-                        .release_flushed(claim, growth);
-                }
                 Ok(gen_num)
             }
             Err(crate::Error::ResourceExhausted(_)) if chunk.len() > 1 => {

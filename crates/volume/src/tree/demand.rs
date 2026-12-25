@@ -115,13 +115,11 @@ enum Step {
         descriptor: usize,
         /// At or before the last key of the leaf.
         within: bool,
-        /// Bytes by which this key widens the first separator of the tree.
-        widens: usize,
+        first: Option<usize>,
     },
     Remove {
         leaf: usize,
-        /// Size of the key, if it is the first of its leaf.
-        first: Option<usize>,
+        first: usize,
     },
     Empty {
         key: usize,
@@ -242,13 +240,14 @@ impl Plan {
                 }
             }
         }
+        let first = entries
+            .first()
+            .filter(|_| low == 0)
+            .map(|e| Key::size(&e.key) + Address::ENCODED_BYTES);
         let Some(value_len) = value else {
-            if old.is_some() {
+            if let (Some(_), Some(first)) = (old, first) {
                 let leaf = self.seed(index, path);
-                self.steps.push(Step::Remove {
-                    leaf,
-                    first: (low == 0).then(|| key_size(key.len())),
-                });
+                self.steps.push(Step::Remove { leaf, first });
             }
             return Ok(());
         };
@@ -264,13 +263,6 @@ impl Plan {
         if added == 0 {
             return Ok(());
         }
-        // Only the first leaf of the tree takes keys before its own first one.
-        let widens = match entries.first() {
-            Some(first) if low == 0 && old.is_none() => {
-                key_size(key.len()).saturating_sub(Key::size(&first.key))
-            }
-            _ => 0,
-        };
         let leaf = self.seed(index, path);
         self.steps.push(Step::Put {
             leaf,
@@ -279,7 +271,7 @@ impl Plan {
             entry: key_size(key.len()) + value + 3,
             descriptor: key_size(key.len()) + Address::ENCODED_BYTES,
             within: low < entries.len(),
-            widens,
+            first: first.filter(|_| old.is_none()),
         });
         Ok(())
     }
@@ -426,10 +418,8 @@ struct Pending {
     pages: u64,
     /// A leaf whose pending keys all follow the last one it holds.
     appends: bool,
-    /// Size of the first key if it is removed, and the bytes already counted above for a
-    /// wider separator.
-    first: usize,
-    widened: usize,
+    /// Width already covered if the leaf can change its minimum.
+    separator: Option<usize>,
     /// The undo log holds it already.
     saved: bool,
 }
@@ -587,8 +577,11 @@ impl Demand {
         }
         self.total += plan.pages;
         for step in &plan.steps {
-            match *step {
-                Step::Empty { key, value } => self.add_to_empty(key, value),
+            let (address, first) = match *step {
+                Step::Empty { key, value } => {
+                    self.add_to_empty(key, value);
+                    continue;
+                }
                 Step::Put {
                     leaf,
                     added,
@@ -596,34 +589,18 @@ impl Demand {
                     entry,
                     descriptor,
                     within,
-                    widens,
+                    first,
                 } => {
                     let address = self.enter(plan, leaf);
                     if within {
                         self.change(address, |node| node.appends = false);
                     }
                     self.grow(address, added, count, entry, descriptor);
-                    self.widen(address, widens, descriptor - Address::ENCODED_BYTES);
+                    (address, first)
                 }
-                Step::Remove { leaf, first } => {
-                    let address = self.enter(plan, leaf);
-                    let seed = plan.seeds[leaf];
-                    if let Some(first) = first {
-                        self.change(address, |node| node.first = first);
-                    }
-                    // The key that takes over is a later one of the leaf or, once the
-                    // leaf is empty, one its parent separates by.
-                    let above = seed.parent.map_or(0, |parent| plan.seeds[parent].longest);
-                    let next = seed.longest.max(above);
-                    let node = self.nodes.get(&address);
-                    if let Some(node) = node
-                        && node.first != 0
-                    {
-                        let widens = next.saturating_sub(node.first);
-                        self.widen(address, widens, next);
-                    }
-                }
-            }
+                Step::Remove { leaf, first } => (self.enter(plan, leaf), Some(first)),
+            };
+            self.widen(address, first);
         }
         Ok(())
     }
@@ -654,28 +631,35 @@ impl Demand {
                 descriptor: seed.longest + Address::ENCODED_BYTES,
                 pages: 0,
                 appends: seed.leaf && !self.mixed,
-                first: 0,
-                widened: 0,
+                separator: None,
                 saved: true,
             },
         );
         seed.address
     }
 
-    /// A separator of the subtree at `address` widens by `bytes` to a key of `key` bytes.
-    fn widen(&mut self, address: Address, bytes: usize, key: usize) {
+    /// A pending key can become the minimum in either edit order. If a subtree
+    /// empties, a sibling minimum already known to its parent can take over.
+    fn widen(&mut self, address: Address, first: Option<usize>) {
         let Some(node) = self.nodes.get(&address).copied() else {
             return;
         };
-        let more = bytes.saturating_sub(node.widened);
-        if more == 0 {
+        let Some(covered) = node.separator.or(first) else {
+            return;
+        };
+        let mut descriptor = node.descriptor;
+        let mut parent = node.parent;
+        while let Some(above) = parent.and_then(|p| self.nodes.get(&p)) {
+            descriptor = descriptor.max(above.descriptor);
+            parent = above.parent;
+        }
+        self.change(address, |node| node.separator = Some(descriptor));
+        if descriptor <= covered {
             return;
         }
-        self.change(address, |node| node.widened = bytes);
-        let descriptor = key + Address::ENCODED_BYTES;
         let mut parent = node.parent;
         while let Some(address) = parent {
-            self.grow(address, more, 0, descriptor, descriptor);
+            self.grow(address, descriptor - covered, 0, descriptor, descriptor);
             parent = self.nodes.get(&address).and_then(|node| node.parent);
         }
     }

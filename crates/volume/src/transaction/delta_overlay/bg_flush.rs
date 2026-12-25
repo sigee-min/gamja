@@ -364,11 +364,9 @@ pub(super) fn run_one_bg_flush_cycle(store: &Store) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{Instant, thread};
     use crate::{KvOp, Limits, Store, device::Group};
-    use std::{
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::time::Duration;
 
     #[test]
     // The waiter has to be asleep before the pause or the shutdown arrives.
@@ -378,7 +376,6 @@ mod tests {
         let group = Group::create_image(dir.path().join("walk.img"), 32 << 20).unwrap();
         let store = Store::new(group, Limits::default()).unwrap();
         let flusher = &store.inner.delta_overlay.bg_flush;
-        // A walk that never ends.
         flusher.state.lock().walks_started += 1;
         let after = |wait| Instant::now() + Duration::from_millis(wait);
         assert!(flusher.yield_to_walk(after(20)));
@@ -399,17 +396,32 @@ mod tests {
     #[test]
     fn a_frozen_epoch_keeps_its_claims_until_it_is_in_the_tree() {
         let dir = tempfile::tempdir().unwrap();
+        let wait = Duration::from_secs(30);
+        // Sixteen separators fit until the last leaf changes its minimum.
+        let keys: Vec<_> = (0..122).map(|i| [i; 224]).collect();
+        let del = KvOp::Delete(&keys[120]);
+        let add = KvOp::Put(&[120; 256], b"x");
+        for (batch, edits) in [(2, [del, add]), (1, [del, add]), (1, [add, del])] {
+            let case = tempfile::tempdir().unwrap();
+            let group = Group::create_image(case.path().join("tree"), 32 << 20).unwrap();
+            let store = Store::new(group, Limits::default()).unwrap();
+            let rows: Vec<_> = keys.iter().map(|k| KvOp::Put(k, &[0; 256])).collect();
+            let write = |ops: &[KvOp<'_>]| store.commit_kv_ops(ops, wait).unwrap();
+            write(&rows);
+            store.flush_delta_overlay().unwrap();
+            edits.chunks(batch).for_each(write);
+            assert!(store.inner.delta_overlay.claims.claimed() >= 2);
+        }
         let group = Group::create_image(dir.path().join("claims.img"), 32 << 20).unwrap();
         let store = Store::new(group, Limits::default()).unwrap();
         store.set_overlay_flush_threshold_bytes(64 << 10).unwrap();
-        let overlay = &store.inner.delta_overlay;
-        let state = || overlay.lock_state(&store.inner).unwrap();
-        let wait = Duration::from_secs(30);
+        let inner = &store.inner;
+        let overlay = &inner.delta_overlay;
+        let state = || overlay.lock_state(inner).unwrap();
         let put = |key: &[u8], value: &[u8]| {
             store.commit_kv_ops(&[KvOp::Put(key, value)], wait).unwrap();
             overlay.claims.claimed()
         };
-        // The flush takes its epoch and then waits for the writer's turn.
         let writer = store.wait_flush_writer_permit(wait).unwrap();
         let first = put(b"a", &[1; 52 << 10]);
         while state().flushing.is_none() {
@@ -418,21 +430,28 @@ mod tests {
         let second = put(b"b", &[2; 200]) - first;
         assert!(first > 0 && second > 0);
         drop(writer);
-        drop(overlay.bg_flush.pause_and_wait(&store.inner).unwrap());
+        let _pause = overlay.bg_flush.pause_and_wait(inner).unwrap();
         assert_eq!(overlay.claims.claimed(), second);
-        // An epoch given back keeps them.
-        let mut state = state();
-        let epoch = state.begin_bg_flush().unwrap();
-        state.restore_aborted_bg_flush(&epoch).unwrap();
-        assert_eq!(*state.claimed_pages.get_mut(), second);
-        drop(state);
-        // Rows the tree holds stop counting before their epoch ends.
-        let _pause = overlay.bg_flush.pause_and_wait(&store.inner).unwrap();
-        put(b"c", &[3; 52 << 10]);
-        let epoch = overlay.lock_state(&store.inner).unwrap().begin_bg_flush();
-        let epoch = epoch.unwrap();
-        assert!(store.commit_frozen_epoch(&epoch).is_ok());
-        assert!(overlay.claims.claimed() <= second + 1);
+        let epoch = state().begin_bg_flush().unwrap();
+        state().restore_aborted_bg_flush(&epoch).unwrap();
+        assert_eq!(*state().claimed_pages.get_mut(), second);
+        // Retired overflow pages still belong to the frozen epoch until settlement.
+        put(b"a", b"small");
+        let before = put(b"b", &[3; 52 << 10]);
+        let epoch = state().begin_bg_flush().unwrap();
+        let free = overlay.claims.claim_free();
+        for (key, value) in super::super::snapshot::OverlayRawIter::from_runs(&epoch.runs) {
+            let tx = store.begin_write_for_overlay_flush(wait).unwrap();
+            let row = crate::tree::Mutation { key, value };
+            tx.commit_overlay_batch(&[row], Some(&epoch.claim)).unwrap();
+            if key == b"a" {
+                let mut group = inner.lock_group().unwrap();
+                inner.reclaim_pages(&mut group).unwrap();
+                assert!(store.reserve_pages(1).is_err());
+            }
+        }
+        overlay.claims.release(free);
+        assert_eq!(overlay.claims.claimed(), before);
     }
 
     #[test]

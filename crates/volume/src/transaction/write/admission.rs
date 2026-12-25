@@ -388,7 +388,7 @@ impl Store {
             reserved: crate::budget::WriteCost::default(),
             appended_bytes: 0,
             retired: Vec::new(),
-            growth: None,
+            epoch: None,
             mandatory: false,
             reserve: None,
             dirty: false,

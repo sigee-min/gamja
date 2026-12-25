@@ -170,8 +170,6 @@ pub(super) struct DeltaOverlayState {
     pub(super) flushing: Option<Arc<FlushingEpoch>>,
     /// Tree pages claimed by accepted writes that are in no frozen epoch.
     pub(super) claimed_pages: AtomicU64,
-    /// What an epoch given back still owes of its claim.
-    pub(super) given_back: AtomicU64,
     /// The active set counted against one tree. None once the set changes other than by
     /// a new batch.
     pub(super) demand: Option<Demand>,
@@ -435,7 +433,6 @@ impl DeltaOverlayState {
             claim: EpochClaim {
                 total: held.load(Ordering::SeqCst),
                 held,
-                given_back: std::mem::take(&mut self.given_back),
             },
         });
         self.flushing = Some(Arc::clone(&epoch));
@@ -469,7 +466,6 @@ impl DeltaOverlayState {
         self.flushing = None;
         self.demand = None;
         *self.claimed_pages.get_mut() += epoch.claim.held.load(Ordering::SeqCst);
-        *self.given_back.get_mut() += epoch.claim.given_back.load(Ordering::SeqCst);
         if self.active_is_empty() {
             self.runs = epoch.runs.clone();
             self.active_unique_entries = epoch.unique_entries;
@@ -500,7 +496,6 @@ impl DeltaOverlayState {
     pub(super) fn clear_entries_after_flush(&mut self) -> Result<()> {
         self.flushing = None;
         self.demand = None;
-        *self.given_back.get_mut() = 0;
         self.runs.clear();
         self.hot = None;
         self.active_charged = 0;
