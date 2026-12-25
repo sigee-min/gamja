@@ -3,8 +3,8 @@
 
 mod bg_flush;
 mod claims;
-pub(crate) use claims::{EpochClaim, PageClaims};
 pub use claims::PageReserve;
+pub(crate) use claims::{EpochClaim, PageClaims};
 mod commit;
 mod deadline;
 pub use deadline::DeadlineReceipt;

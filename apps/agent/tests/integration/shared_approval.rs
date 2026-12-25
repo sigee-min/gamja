@@ -260,7 +260,6 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
         admin.create(VOL_ID, epoch, expected.len() as u64).unwrap();
         admin.grant(VOL_ID, epoch, acc.attachment).unwrap();
     }
-    // Each follower's Store writer is mostly taken: its checkpoint has to wait, not refuse.
     for rt in [&c.rt_f1, &c.rt_f2].map(Arc::downgrade) {
         thread::spawn(move || {
             while let Some(store) = rt.upgrade().map(|rt| rt.pool().raw_store()) {
@@ -270,6 +269,7 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
             }
         });
     }
+    let mut got = expected.clone();
     let blk = c.rt_p.block_owner(ShardId(1));
     let mut held = Some(c.rt_p.pool().raw_store().snapshot().unwrap());
     for (round, piece) in (1..=70).zip((0..4).cycle()) {
@@ -281,7 +281,6 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
             Err(Error::ResourceExhausted(_)) if held.take().is_some() => {
                 assert_eq!(c.rt_p.last_order(), before);
                 assert!(round > 1);
-                let mut got = vec![0u8; expected.len()];
                 blk.read(acc, 0, &mut got).unwrap();
                 assert_eq!(got, expected);
             }
@@ -304,7 +303,7 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
     c.shutdown().unwrap();
     for node in ["p.img", "f1.img", "f2.img"] {
         let rt = open_shared_rt(&dir.path().join(node)).unwrap();
-        let mut got = vec![0u8; expected.len()];
+        got.fill(0);
         rt.block_owner(ShardId(1)).read(acc, 0, &mut got).unwrap();
         assert_eq!(got, expected, "{node}");
     }

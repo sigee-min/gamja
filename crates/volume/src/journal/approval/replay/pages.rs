@@ -7,18 +7,30 @@ use crate::journal::{
     approval::MAX_BATCH,
     format::{CHECKPOINT_KEY_BYTES, CURSOR_VALUE_BYTES},
 };
-use crate::{Error, PageReserve, Result, tree::Growth};
+use crate::{
+    Error, PageReserve, Result,
+    tree::{
+        Growth,
+        demand::{Demand, Plan},
+    },
+};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     sync::{Arc, OnceLock, Weak, atomic::Ordering},
 };
 
-type Credit = Arc<Mutex<PageReserve>>;
+struct Routed {
+    reserve: Mutex<PageReserve>,
+    at_projection: bool,
+}
+type Credit = Arc<Routed>;
 
 #[derive(Default)]
 pub struct RecordPages {
     pages: u64,
+    plan: Option<Box<(u64, Plan)>>,
+    origin: Option<ProjectionOrigin>,
     at_projection: bool,
     routed: Option<Credit>,
     recovered: bool,
@@ -26,10 +38,20 @@ pub struct RecordPages {
 }
 
 impl RecordPages {
-    pub fn local(store: &crate::Store, mut growth: Growth, at_projection: bool) -> Result<Self> {
+    pub fn local(
+        store: &crate::Store,
+        mut growth: Growth,
+        at_projection: bool,
+        mut edits: Vec<(&[u8], Option<usize>)>,
+    ) -> Result<Self> {
         ProjectionOrigin::add_growth(&mut growth);
         Ok(Self {
             pages: store.growth_pages(&growth)?,
+            plan: if edits.is_empty() {
+                None
+            } else {
+                Some(Box::new(store.approval_plan(&mut edits)?))
+            },
             at_projection,
             ..Self::default()
         })
@@ -52,15 +74,66 @@ impl RecordPages {
 
 pub type PageCost = Box<dyn Fn(&Decision<'_>, &[u8], bool) -> Result<RecordPages> + Send + Sync>;
 
-type Slots = [[RecordPages; SLOTS as usize]; 2];
+// Recount builds a replacement before retiring the current lanes. Keep
+// both off the caller's stack and charge each until it is dropped.
+type Slots = [Box<[RecordPages]>; 2];
 struct Held {
     reserve: PageReserve,
+    // A plan only names nodes of the generation it read. Previous generations
+    // retain their own credit, as do pending rows in the overlay.
+    demand: Option<(u64, Demand)>,
     records: Slots,
-    incoming: HashMap<ProjectionOrigin, Weak<Mutex<PageReserve>>>,
+    slot_memory: crate::budget::MemoryLease,
+    incoming: HashMap<ProjectionOrigin, Weak<Routed>>,
     recovered_through: u64,
 }
 
 impl Held {
+    fn price(&mut self, store: &crate::Store, slot: &mut RecordPages) -> Result<()> {
+        let Some(plan) = slot.plan.take() else {
+            return Ok(());
+        };
+        let (generation, mut plan) = *plan;
+        let (_, demand) = match &mut self.demand {
+            Some(pair) if pair.0 == generation && pair.1.root() == plan.root() => pair,
+            _ => self.demand.insert((
+                generation,
+                Demand::new(plan.root(), true, store.reserve_memory(0)?),
+            )),
+        };
+        let before = demand.pages();
+        demand.apply(&mut plan)?;
+        slot.pages += demand.pages() - before;
+        Ok(())
+    }
+
+    fn prune(&mut self) {
+        // A global batch may have failed before publication or been
+        // truncated. Its abandoned splits cannot cover another admission.
+        let prior = self.incoming.len();
+        self.incoming.retain(|_, credit| credit.strong_count() != 0);
+        if self.incoming.len() != prior {
+            self.demand = None;
+        }
+    }
+
+    fn undo(&mut self) {
+        if let Some((_, demand)) = &mut self.demand {
+            demand.undo();
+        }
+    }
+
+    fn price_batch(&mut self, store: &crate::Store, records: &mut [RecordPages]) -> Result<u64> {
+        self.prune();
+        self.undo();
+        let mut pages = 0;
+        for slot in records.iter_mut().filter(|slot| slot.routed.is_none()) {
+            self.price(store, slot)?;
+            pages += slot.pages;
+        }
+        Ok(pages)
+    }
+
     fn record(&mut self, lane: usize, sequence: u64) -> &mut RecordPages {
         &mut self.records[lane][(sequence % SLOTS) as usize]
     }
@@ -84,7 +157,10 @@ impl Claim<'_> {
                 if slot.pages != 0
                     && let Some(credit) = slot.routed.take()
                 {
-                    held.reserve.merge(credit.lock().split(slot.pages));
+                    if let Some(origin) = slot.origin {
+                        held.incoming.remove(&origin);
+                    }
+                    held.reserve.merge(credit.reserve.lock().split(slot.pages));
                 }
                 *held.record(lane, record.sequence()) = std::mem::take(slot);
             }
@@ -98,7 +174,9 @@ impl Drop for Claim<'_> {
         if self.fresh != 0
             && let Some((_, held)) = self.journal.pages.0.get()
         {
-            held.lock().reserve.release(self.fresh);
+            let mut held = held.lock();
+            held.demand = None;
+            held.reserve.release(self.fresh);
         }
     }
 }
@@ -134,7 +212,7 @@ impl ApprovalJournal {
                         || slot
                             .routed
                             .as_ref()
-                            .is_some_and(|credit| credit.lock().overcommitted())
+                            .is_some_and(|credit| credit.reserve.lock().overcommitted())
                 })
         })
     }
@@ -150,7 +228,9 @@ impl ApprovalJournal {
     pub fn claim_pages_with(&self, cost: PageCost) -> Result<()> {
         let held = Held {
             reserve: self.store().reserve_pages(0)?,
-            records: std::array::from_fn(|_| std::array::from_fn(|_| Default::default())),
+            demand: None,
+            records: Default::default(),
+            slot_memory: self.store().reserve_memory(0)?,
             incoming: HashMap::new(),
             recovered_through: self.order.load(Ordering::Acquire),
         };
@@ -174,18 +254,28 @@ impl ApprovalJournal {
             .0
             .get()
             .ok_or_else(|| Error::corruption("missing destination ledger"))?;
-        if recovered && self.has_origin(origin)? {
+        // Durable but invisible local proofs own their credit on reopen.
+        // They cannot enter has_origin: that would skip their projection.
+        if recovered
+            && (self.has_origin(origin)?
+                || held
+                    .lock()
+                    .records
+                    .iter()
+                    .flatten()
+                    .any(|r| r.origin == Some(origin)))
+        {
             return Ok(RecordPages::default());
         }
         if !recovered {
             self.require_writable()?;
         }
-        let pages = cost(decision, payload, recovered)?.pages;
+        let mut slot = cost(decision, payload, recovered)?;
         if !recovered {
             self.store().reclaim_pages_if_short()?;
         }
         let mut held = held.lock();
-        held.incoming.retain(|_, credit| credit.strong_count() != 0);
+        held.prune();
         let credit = if let Some(credit) = held.incoming.get(&origin).and_then(Weak::upgrade) {
             if !recovered {
                 return Err(Error::Conflict(
@@ -195,12 +285,24 @@ impl ApprovalJournal {
             credit
         } else {
             let mut reserve = self.store().reserve_pages(0)?;
+            held.undo();
+            held.price(self.store(), &mut slot)?;
+            let pages = slot.pages;
             if recovered {
                 reserve.set_accepted(pages);
-            } else {
-                reserve.grow(pages)?;
+            } else if reserve.grow(pages).is_err() {
+                held.undo();
+                return Err(Self::checkpoint_space_exhausted(
+                    Self::PAGES_NEED_CHECKPOINT_SPACE,
+                ));
             }
-            let credit = Arc::new(Mutex::new(reserve));
+            if let Some((_, demand)) = &mut held.demand {
+                demand.keep();
+            }
+            let credit = Arc::new(Routed {
+                reserve: Mutex::new(reserve),
+                at_projection: slot.at_projection,
+            });
             held.incoming.insert(origin, Arc::downgrade(&credit));
             credit
         };
@@ -222,9 +324,16 @@ impl ApprovalJournal {
             return Ok(());
         };
         let projected = self.projected.load(Ordering::Acquire);
-        let recovered_through = held.lock().recovered_through;
+        let recovered_through = {
+            let mut held = held.lock();
+            held.demand = None;
+            held.recovered_through
+        };
+        let memory = self
+            .store()
+            .reserve_memory(2 * SLOTS as usize * size_of::<RecordPages>())?;
         let mut records: Slots =
-            std::array::from_fn(|_| std::array::from_fn(|_| Default::default()));
+            std::array::from_fn(|_| (0..SLOTS).map(|_| RecordPages::default()).collect());
         let mut total = 0u64;
         merge(
             &mut durable_streams(&self.lanes)?,
@@ -238,6 +347,12 @@ impl ApprovalJournal {
                 }
                 let mut slot = cost(&decision, &raw, true)?;
                 if !slot.at_projection || decision.order > projected {
+                    slot.origin = ProjectionOrigin::from_decision(&decision)?;
+                    let mut held = held.lock();
+                    held.price(self.store(), &mut slot)?;
+                    if let Some((_, demand)) = &mut held.demand {
+                        demand.keep();
+                    }
                     slot.recovered = decision.order <= recovered_through;
                     total += slot.pages;
                     records[payload.lane()][(record.sequence() % SLOTS) as usize] = slot;
@@ -247,6 +362,7 @@ impl ApprovalJournal {
         )?;
         let mut held = held.lock();
         held.records = records;
+        held.slot_memory = memory;
         held.recovered_through = held
             .recovered_through
             .min(self.order.load(Ordering::Acquire));
@@ -267,16 +383,14 @@ impl ApprovalJournal {
         let Some((cost, held)) = self.pages.0.get() else {
             return Ok(claim);
         };
-        let mut total = 0;
         for (index, record) in records.enumerate() {
             let (previous, rest) = claim.records.split_at_mut(index);
             let slot = &mut rest[0];
             let (decision, descriptor, payload) = record?;
-            *slot = cost(&decision, body(descriptor, payload)?, false)?;
-            if slot.pages != 0
-                && let Some(origin) = ProjectionOrigin::from_decision(&decision)?
+            let origin = ProjectionOrigin::from_decision(&decision)?;
+            if let Some(origin) = origin
                 && let Some(credit) = held.lock().incoming.get(&origin).and_then(Weak::upgrade)
-                && credit.lock().pages() == slot.pages
+                && credit.reserve.lock().pages() != 0
             {
                 if previous.iter().any(|prior| {
                     prior
@@ -286,19 +400,29 @@ impl ApprovalJournal {
                 }) {
                     return Err(Error::Conflict("duplicate routed approval origin".into()));
                 }
+                // The owning shard already admitted the identical routed
+                // decision before global append. Never walk or price it again.
+                slot.at_projection = credit.at_projection;
+                slot.pages = credit.reserve.lock().pages();
                 slot.routed = Some(credit);
             } else {
-                total += slot.pages;
+                *slot = cost(&decision, body(descriptor, payload)?, false)?;
             }
+            slot.origin = origin;
         }
-        if total != 0 {
-            self.store().reclaim_pages_if_short()?;
-            held.lock()
-                .reserve
-                .grow(total)
-                .map_err(|_| Self::checkpoint_space_exhausted(Self::PAGES_NEED_CHECKPOINT_SPACE))?;
-            claim.fresh = total;
+        self.store().reclaim_pages_if_short()?;
+        let mut held = held.lock();
+        let total = held.price_batch(self.store(), &mut claim.records)?;
+        if held.reserve.grow(total).is_err() {
+            held.undo();
+            return Err(Self::checkpoint_space_exhausted(
+                Self::PAGES_NEED_CHECKPOINT_SPACE,
+            ));
         }
+        if let Some((_, demand)) = &mut held.demand {
+            demand.keep();
+        }
+        claim.fresh = total;
         Ok(claim)
     }
 
@@ -309,20 +433,16 @@ impl ApprovalJournal {
         let Some((cost, held)) = self.pages.0.get() else {
             return Ok(true);
         };
-        let mut pages = 0;
-        for (mutation, descriptor, payload) in records {
-            pages += cost(&decision(mutation), body(descriptor, payload)?, false)?.pages;
-        }
+        let mut batch = records
+            .map(|(mutation, descriptor, payload)| {
+                cost(&decision(mutation), body(descriptor, payload)?, false)
+            })
+            .collect::<Result<Vec<_>>>()?;
         self.store().reclaim_pages_if_short()?;
-        if held.lock().reserve.fits(pages) {
-            return Ok(true);
-        }
-        for (lane, visible) in self.lanes.iter().zip(&self.visible) {
-            if visible.load(Ordering::Acquire) > lane.state()?.checkpointed.sequence {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        let mut held = held.lock();
+        let pages = held.price_batch(self.store(), &mut batch)?;
+        held.undo();
+        Ok(held.reserve.fits(pages))
     }
 
     pub(super) fn project_with_pages(
@@ -341,6 +461,8 @@ impl ApprovalJournal {
                 drop(held);
                 return apply();
             }
+            // Projected rows are still pending in the active overlay. The
+            // count stays valid until a different generation is read.
             std::mem::take(slot)
         };
         let reserve = held.lock().reserve.split(slot.pages);

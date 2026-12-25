@@ -321,6 +321,41 @@ impl Drop for PageReserve {
 }
 
 impl Store {
+    /// Admission holds no Store lock while an active reclaim walk finishes.
+    pub fn wait_approval_walk(&self, deadline: std::time::Instant) -> Result<()> {
+        let bg = &self.inner.delta_overlay.bg_flush;
+        if let Some(walk) = bg.running_walk() {
+            bg.wait_walk(walk, deadline);
+            self.reclaim_pages_if_short()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn approval_plan(
+        &self,
+        edits: &mut Vec<(&[u8], Option<usize>)>,
+    ) -> Result<(u64, crate::tree::demand::Plan)> {
+        use crate::tree::demand::{Plan, coalesce};
+        let memory = self.reserve_memory(Plan::memory(edits.len()))?;
+        coalesce(edits);
+        let view = self.tree_view()?;
+        let generation = view.generation();
+        let plan = Plan::read(
+            &view,
+            view.tree,
+            generation,
+            Default::default(),
+            edits.iter().copied(),
+            memory,
+        )?;
+        if view.is_pin_revoked() {
+            return Err(Error::ResourceExhausted(
+                "approval tree view changed".into(),
+            ));
+        }
+        Ok((generation, plan))
+    }
+
     /// Price journal edits on the owning tree before appending a proof.
     pub fn growth_pages(&self, growth: &crate::tree::Growth) -> Result<u64> {
         let view = self.tree_view()?;

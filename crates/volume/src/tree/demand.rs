@@ -39,15 +39,15 @@ const LARGEST_DESCRIPTOR: usize = 3 + INLINE + Address::ENCODED_BYTES;
 /// Covers the rounding of a leaf's tag table on both sides of a split.
 const MARGIN: usize = 160;
 
-fn key_size(len: usize) -> usize {
+pub(super) fn key_size(len: usize) -> usize {
     if len <= INLINE { 3 + len } else { OUT_OF_LINE }
 }
 
-fn value_size(len: usize) -> usize {
-    if len <= INLINE {
-        5 + len
-    } else {
-        5 + OUT_OF_LINE
+pub(super) fn value_size(len: usize) -> usize {
+    5 + match len {
+        0..=INLINE => len,
+        PAGE_BYTES => Address::ENCODED_BYTES + 32,
+        _ => Address::ENCODED_BYTES,
     }
 }
 
@@ -118,10 +118,16 @@ impl Growth {
             false,
             LARGEST_DESCRIPTOR,
         );
-        // The byte count alone misses disjoint edits on full nodes. At each
-        // occupied level n edits can introduce n extra nodes (see estimate).
-        // This counts only live splits. The old nodes need no second claim.
-        let splits = self.edits as u64 * levels;
+        // Only state-dependent edits lack a key to walk. Their destinations
+        // can be disjoint, but at a given level there are at most as many
+        // distinct nodes as the fanout above it permits. Repeated splits
+        // of a single destination are covered by the encoded bytes above.
+        let mut width = 1u64;
+        let mut splits = 0;
+        for _ in 0..levels {
+            splits += width.min(self.edits as u64);
+            width = width.saturating_mul((BODY_BYTES / (3 + Address::ENCODED_BYTES)) as u64);
+        }
         Ok(self.overflow
             + leaves
             + branches
@@ -197,6 +203,18 @@ type Loaded = (Address, Bounds, Node);
 pub(crate) struct Walked {
     generation: u64,
     path: Vec<Loaded>,
+}
+
+pub(crate) fn coalesce(edits: &mut Vec<(&[u8], Option<usize>)>) {
+    // Stable, so the later of two edits of one key follows the earlier.
+    edits.sort_by(|a, b| a.0.cmp(b.0));
+    edits.dedup_by(|later, kept| {
+        let same = later.0 == kept.0;
+        if same {
+            *kept = *later;
+        }
+        same
+    });
 }
 
 /// What the tree says about one batch of edits.

@@ -159,9 +159,10 @@ fn recover_reuse(store: &Store, journal: &ApprovalJournal) {
 
 fn record_pages(store: &Store, decision: &Decision<'_>, payload: &[u8]) -> Result<RecordPages> {
     let mut growth = Growth::default();
+    let mut edits = Vec::new();
     let eager = table_kv::matches(decision);
     if eager {
-        table_kv::projection_growth(store, decision, payload, &mut growth)?;
+        table_kv::projection_growth(store, decision, payload, &mut growth, &mut edits)?;
     } else if block::approval::matches(decision) {
         block::approval::checkpoint_growth(decision, !payload.is_empty(), &mut growth)?;
     } else if files_approval::matches(decision) {
@@ -173,7 +174,7 @@ fn record_pages(store: &Store, decision: &Decision<'_>, payload: &[u8]) -> Resul
     } else {
         return Ok(RecordPages::default());
     }
-    RecordPages::local(store, growth, eager)
+    RecordPages::local(store, growth, eager, edits)
 }
 
 /// One projection and checkpoint owner for the protocols sharing this Store.

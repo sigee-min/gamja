@@ -374,9 +374,6 @@ impl<'a> Transaction<'a> {
             self.group
                 .pages
                 .retire(generation, std::mem::take(&mut self.retired));
-            if let Some(reserve) = self.reserve.take() {
-                reserve.spend();
-            }
         }
         let own_mutations;
         let mutations = match borrowed {
@@ -389,6 +386,13 @@ impl<'a> Transaction<'a> {
         let committed =
             self.inner
                 .finish_online_commit(&self.group, result, Some((self.tree, mutations)));
+        // A concurrent reservation must see the new writable limit before
+        // it can reuse the credit spent by this commit.
+        if committed.is_ok()
+            && let Some(reserve) = self.reserve.take()
+        {
+            reserve.spend();
+        }
         if committed.is_ok()
             && let Some(epoch) = self.epoch
             && added > retired

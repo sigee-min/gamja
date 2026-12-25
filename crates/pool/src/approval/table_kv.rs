@@ -81,11 +81,12 @@ pub(crate) fn matches(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(TKV1_MAGIC)
 }
 
-pub(super) fn projection_growth(
+pub(super) fn projection_growth<'a>(
     store: &Store,
     decision: &Decision<'_>,
-    payload: &[u8],
+    payload: &'a [u8],
     growth: &mut volume::tree::Growth,
+    edits: &mut Vec<(&'a [u8], Option<usize>)>,
 ) -> Result<()> {
     let (_, bytes, ops) = decode_mutation_header(decision.mutation)?;
     if bytes != payload.len() {
@@ -93,12 +94,12 @@ pub(super) fn projection_growth(
     }
     project_tkv1_decoder(store, payload, ops)?.visit(edits::approved_key, |op| match op {
         TableKvOp::Put(k, v) => {
-            growth.add(k.len(), Some(v.len()), 1);
+            edits.push((k, Some(v.len())));
             if dataset::is_command(k) {
                 dataset::command_growth(growth);
             }
         }
-        TableKvOp::Delete(k) => growth.add(k.len(), None, 1),
+        TableKvOp::Delete(k) => edits.push((k, None)),
         TableKvOp::AssertAbsent(_) | TableKvOp::AssertEq(_, _) => {}
     })?;
     if decision.mutation.len() == deadline::GUARDED_BYTES {

@@ -95,15 +95,7 @@ impl EpochBatch<'_> {
             Self::Borrowed(ops) | Self::Accepted(ops) => ops.iter().map(|&op| edit(op)).collect(),
             Self::Arena { batch, .. } => batch.iter_ops().map(edit).collect(),
         };
-        // Stable, so the later of two edits of one key follows the earlier.
-        edits.sort_by(|a, b| a.0.cmp(b.0));
-        edits.dedup_by(|later, kept| {
-            let same = later.0 == kept.0;
-            if same {
-                *kept = *later;
-            }
-            same
-        });
+        demand::coalesce(&mut edits);
         edits
     }
 }

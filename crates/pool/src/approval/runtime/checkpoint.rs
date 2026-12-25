@@ -233,10 +233,16 @@ impl Runtime {
         const LIMIT: Duration = Duration::from_secs(30);
         let started = Instant::now();
         let mut progressed = started;
+        let mut projected = self.projected_order();
         let mut backoff =
             ExponentialBackoff::new(Duration::from_micros(100), Duration::from_millis(5));
         while !has_room()? && progressed.elapsed() < STALL && started.elapsed() < LIMIT {
-            let epoch = self.checkpoint_epoch()?;
+            let deadline = (started + LIMIT).min(progressed + STALL);
+            let step = backoff.next_delay();
+            self.bound
+                .pool
+                .store
+                .wait_approval_walk(deadline.min(Instant::now() + step))?;
             // Contention means another caller is working; waiting on it may outlast a stall.
             let advancing = match self.checkpoint(self.checkpoint_batch_limit()) {
                 Ok(count) => count > 0,
@@ -245,11 +251,14 @@ impl Runtime {
             };
             // A checkpoint stands even when its payload cannot be released; report why.
             self.bound.shared.executor.release_payload()?;
-            let step = backoff.next_delay();
-            self.wait_checkpoint_progress(epoch, step, Instant::now() + STALL)?;
-            if advancing {
+            // Our own checkpoint also signals its epoch. Wait for the next
+            // notification (including projection) within the same stall budget.
+            let now = self.projected_order();
+            if advancing || now != projected {
+                projected = now;
                 progressed = Instant::now();
             }
+            self.wait_checkpoint_progress(self.checkpoint_epoch()?, step, deadline)?;
         }
         Ok(())
     }
