@@ -278,7 +278,9 @@ impl<'a> Transaction<'a> {
     pub(in crate::transaction) fn commit_overlay_batch(
         mut self,
         mutations: &[Mutation<'_>],
+        growth: &'a mut (u64, u64),
     ) -> Result<u64> {
+        self.growth = Some(growth);
         // The overlay claimed these pages when it accepted the writes.
         self.mandatory();
         let bytes = mutations
@@ -359,6 +361,12 @@ impl<'a> Transaction<'a> {
         self.closed = true;
         let result = self.group.commit_app_data(self.tree.root());
         if let Ok(generation) = result {
+            if let Some(growth) = self.growth.take() {
+                *growth = (
+                    (self.appended_bytes / PAGE_BYTES) as u64,
+                    self.retired.len() as u64,
+                );
+            }
             self.group
                 .pages
                 .retire(generation, std::mem::take(&mut self.retired));

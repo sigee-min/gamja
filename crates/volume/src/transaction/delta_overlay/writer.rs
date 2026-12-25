@@ -2,7 +2,7 @@
 
 use std::{
     path::PathBuf,
-    sync::atomic::Ordering,
+    sync::{Arc, Weak, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -10,7 +10,7 @@ use model::OrderedMutexGuard;
 
 use super::{
     DEFAULT_KV_COMMIT_TIMEOUT, DeltaOverlayState, KvCommitFailure, KvGuard, KvOp, group_commit,
-    guard::validate_and_measure_ops, soft_flush_watermark_bytes,
+    guard::validate_and_measure_ops, soft_flush_watermark_bytes, state::FlushingEpoch,
 };
 use crate::{
     Error, Limits, Result,
@@ -18,9 +18,9 @@ use crate::{
     fault::{WritePhase, must_fence},
     transaction::{
         LOCK_LEVEL_DELTA_OVERLAY, OverlayWriteGuard, Snapshot, Store, Transaction, fenced,
-        lock_error, overlay_wal,
+        lock_error, overlay_wal, read::CommittedPageReader,
     },
-    tree::Tree,
+    tree::demand::{self, Demand, Plan, Walked},
 };
 
 impl Snapshot {
@@ -84,16 +84,68 @@ impl EpochBatch<'_> {
         }
     }
 
-    /// Tree pages the puts can need; removals write only copies.
-    fn claimed_pages(&self) -> u64 {
-        fn cost(op: KvOp<'_>) -> u64 {
-            op.value()
-                .map_or(0, |value| Tree::row_cost(op.key().len(), value.len(), 1))
+    /// The edits as `(key, value length)` in key order, the last one of each key.
+    fn edits(&self) -> Vec<(&[u8], Option<usize>)> {
+        fn edit(op: KvOp<'_>) -> (&[u8], Option<usize>) {
+            (op.key(), op.value().map(<[u8]>::len))
         }
-        Tree::pages_for(match self {
-            Self::Borrowed(ops) => ops.iter().map(|&op| cost(op)).sum(),
-            Self::Arena { batch, .. } => batch.iter_ops().map(cost).sum(),
-        })
+        let mut edits: Vec<_> = match self {
+            Self::Borrowed(ops) => ops.iter().map(|&op| edit(op)).collect(),
+            Self::Arena { batch, .. } => batch.iter_ops().map(edit).collect(),
+        };
+        // Stable, so the later of two edits of one key follows the earlier.
+        edits.sort_by(|a, b| a.0.cmp(b.0));
+        edits.dedup_by(|later, kept| {
+            let same = later.0 == kept.0;
+            if same {
+                *kept = *later;
+            }
+            same
+        });
+        edits
+    }
+}
+
+/// When a writer that may wait `timeout` stops waiting.
+pub(super) fn deadline_after(timeout: Duration) -> Result<Instant> {
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or(Error::InvalidArgument(
+            "overlay writer timeout overflow".into(),
+        ))
+}
+
+/// What making room found the batch to cost. The count in the state keeps the batch only
+/// once it is appended.
+pub(super) struct Room {
+    pages: u64,
+    /// Removals alone, with nothing pending before them.
+    removal: bool,
+}
+
+/// The tree's side of a batch.
+enum Counted {
+    /// What it meets, to be added to what is pending.
+    Plan(Plan),
+    /// Its pages with nothing else pending, where memory does not allow the former.
+    Alone(u64),
+}
+
+/// What a batch looked up in the tree, holding no overlay lock.
+struct Looked {
+    count: Counted,
+    generation: u64,
+    /// The epoch that was frozen when the lookup began.
+    epoch: Option<Weak<FlushingEpoch>>,
+}
+
+impl Looked {
+    /// Whether it still describes what `state` writes into. While one epoch is frozen
+    /// only the height counts, which that epoch raises by a bounded number of levels.
+    fn current(&self, state: &DeltaOverlayState, generation: Option<u64>) -> bool {
+        generation == Some(self.generation)
+            || matches!((&self.epoch, &state.flushing), (Some(seen), Some(now))
+                if std::ptr::eq(seen.as_ptr(), Arc::as_ptr(now)))
     }
 }
 
@@ -177,11 +229,7 @@ impl Store {
         }
         // Every overlay writer passes here, holding nothing yet.
         self.reclaim_pages_if_short()?;
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or(Error::InvalidArgument(
-                "overlay writer timeout overflow".into(),
-            ))?;
+        let deadline = deadline_after(timeout)?;
         let mut admission = self.inner.lock_admission()?;
         if self.is_fenced() {
             return Err(fenced());
@@ -244,7 +292,7 @@ impl Store {
         &self,
         guard: &OverlayWriteGuard<'_>,
         ops: &[KvOp<'_>],
-        _timeout: Duration,
+        timeout: Duration,
     ) -> Result<()> {
         if !guard.active || !std::ptr::eq(guard.store.inner.as_ref(), self.inner.as_ref()) {
             return Err(Error::InvalidArgument(
@@ -267,7 +315,7 @@ impl Store {
         self.inner
             .delta_overlay
             .group_committer
-            .submit(self, ops, added_bytes, wal_bytes)
+            .submit(self, ops, added_bytes, wal_bytes, deadline_after(timeout)?)
             .map(drop)
             .map_err(KvCommitFailure::into_error)
     }
@@ -331,8 +379,9 @@ impl Store {
         &self,
         ops: &[KvOp<'_>],
         added_bytes: usize,
+        deadline: Instant,
     ) -> std::result::Result<u64, KvCommitFailure> {
-        self.commit_overlay_epoch_inner(EpochBatch::Borrowed(ops), added_bytes)
+        self.commit_overlay_epoch_inner(EpochBatch::Borrowed(ops), added_bytes, deadline)
     }
 
     pub(super) fn commit_arena_overlay_epoch(
@@ -340,65 +389,238 @@ impl Store {
         batch: group_commit::ArenaBatch,
         added_bytes: usize,
         wal_bytes: usize,
+        deadline: Instant,
     ) -> std::result::Result<u64, KvCommitFailure> {
-        self.commit_overlay_epoch_inner(EpochBatch::Arena { batch, wal_bytes }, added_bytes)
+        let batch = EpochBatch::Arena { batch, wal_bytes };
+        self.commit_overlay_epoch_inner(batch, added_bytes, deadline)
     }
 
     /// Make room for `batch`, or for any part of it appended instead: staging, ring
-    /// space and page claims. The lock can be dropped to wait for the background flush,
-    /// so callers decide their guards after this returns and keep the lock until the
+    /// space and page claims. The lock is dropped to read the tree and to wait, so
+    /// callers decide their guards after this returns and keep the lock until the
     /// append.
     pub(super) fn ensure_epoch_lease<'a>(
         &'a self,
         mut state: OrderedMutexGuard<'a, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
         batch: &EpochBatch<'_>,
         added_bytes: usize,
-    ) -> Result<OrderedMutexGuard<'a, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>> {
-        let (op_count, wal_bytes, pages) =
-            (batch.op_count(), batch.wal_bytes(), batch.claimed_pages());
-        let ready = |state: &mut DeltaOverlayState| -> Result<bool> {
-            let needed = state.staging_bytes_for_batch(op_count, added_bytes)?;
-            // Flushing writes shared leaves once, so it returns most of what is claimed.
-            let full = !state.is_empty()
-                && (state.wal.needs_ring_flush(wal_bytes)
-                    || !self.inner.delta_overlay.claims.fits(pages));
-            Ok(!full && state.resize_staging_lease(needed).is_ok())
-        };
-        if ready(&mut state)? {
-            return Ok(state);
-        }
-        // Release incoming staging so it neither competes with the flush's workspace
-        // nor leaks if the flush fails.
-        state.resize_staging_lease(0)?;
-        let _pause;
-        if state.flushing.is_some() {
-            drop(state);
-            _pause = self
-                .inner
-                .delta_overlay
-                .bg_flush
-                .pause_and_wait(&self.inner)?;
-            state = self.inner.delta_overlay.lock_state(&self.inner)?;
+        deadline: Instant,
+    ) -> Result<(
+        OrderedMutexGuard<'a, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
+        Room,
+    )> {
+        let (op_count, wal_bytes, edits) = (batch.op_count(), batch.wal_bytes(), batch.edits());
+        let removals = edits.iter().all(|(_, value)| value.is_none());
+        let overlay = &self.inner.delta_overlay;
+        let timed_out = || Self::raw_writer_contention(Self::RAW_WRITER_WAIT_TIMED_OUT);
+        let mut looked: Option<Looked> = None;
+        let mut pause = None;
+        let (mut read, mut flushed, mut retried, mut alone) = (false, false, false, false);
+        loop {
             if self.is_fenced() {
                 return Err(fenced());
             }
-            if ready(&mut state)? {
-                return Ok(state);
+            let generation = self.published_generation();
+            let Some(tree) = looked
+                .as_mut()
+                .filter(|looked| looked.current(&state, generation))
+            else {
+                // What was read is out of date; only the first retry is free of the deadline.
+                if read && Instant::now() >= deadline {
+                    return Err(timed_out());
+                }
+                let epoch = state.flushing.as_ref().map(Arc::downgrade);
+                let pending = !state.active_is_empty();
+                let walked = state
+                    .demand
+                    .as_mut()
+                    .filter(|_| pending)
+                    .map(Demand::take_walked)
+                    .unwrap_or_default();
+                drop(state);
+                let found = self.look_up(&edits, walked, epoch, alone);
+                read = true;
+                state = overlay.lock_state(&self.inner)?;
+                match found {
+                    Ok(found) => looked = found,
+                    // What is pending may hold the memory the lookup lacks.
+                    Err(Error::ResourceExhausted(_)) if !flushed && !state.is_empty() => {
+                        if state.flushing.is_some() && pause.is_none() {
+                            drop(state);
+                            pause = Some(overlay.bg_flush.pause_and_wait(&self.inner)?);
+                            state = overlay.lock_state(&self.inner)?;
+                        }
+                        self.flush_overlay_state(&mut state)?;
+                        (flushed, read) = (true, false);
+                    }
+                    Err(Error::ResourceExhausted(_)) if !alone && state.is_empty() => {
+                        (alone, read) = (true, false);
+                    }
+                    Err(error) => return Err(error),
+                }
+                continue;
+            };
+            let removal = removals && state.is_empty();
+            let pages = self.room_for(&mut state, &mut tree.count, &edits)?;
+            if pages.is_none() && !alone && state.is_empty() {
+                (alone, looked, read) = (true, None, false);
+                continue;
             }
+            let fits = pages.is_some_and(|pages| overlay.claims.fits(pages, removal));
+            // Flushing writes shared leaves once, so it returns most of what is claimed.
+            let full = !state.is_empty() && (state.wal.needs_ring_flush(wal_bytes) || !fits);
+            let needed = state.staging_bytes_for_batch(op_count, added_bytes)?;
+            if let Some(pages) = pages
+                && fits
+                && !full
+                && state.resize_staging_lease(needed).is_ok()
+            {
+                return Ok((state, Room { pages, removal }));
+            }
+            // Release incoming staging so it neither competes with the flush's workspace
+            // nor leaks if the flush fails.
             state.resize_staging_lease(0)?;
+            if state.flushing.is_some() && pause.is_none() {
+                drop(state);
+                pause = Some(overlay.bg_flush.pause_and_wait(&self.inner)?);
+                state = overlay.lock_state(&self.inner)?;
+                continue;
+            }
+            // A walk for dead pages pins what was replaced since it began, so the first
+            // refusal, of the flush or of the batch, waits for the walk that runs now. It
+            // also takes the reclaim step, which releases pages and starts a due walk.
+            let walk = overlay.bg_flush.running_walk();
+            let mut refused = pages.is_some() && !fits;
+            if !state.is_empty() && (!flushed || Instant::now() < deadline) {
+                // The flush needs memory too, and the tree it leaves is read again.
+                looked = None;
+                match self.flush_overlay_state(&mut state) {
+                    Ok(_) => {
+                        (flushed, read) = (true, false);
+                        continue;
+                    }
+                    Err(Error::ResourceExhausted(_)) if !retried => refused = true,
+                    Err(error) => return Err(error),
+                }
+            }
+            if refused && !retried {
+                retried = true;
+                pause = None;
+                drop(state);
+                if let Some(walk) = walk {
+                    overlay.bg_flush.wait_walk(walk, deadline);
+                }
+                self.reclaim_pages_if_short()?;
+                if Instant::now() >= deadline {
+                    return Err(timed_out());
+                }
+                state = overlay.lock_state(&self.inner)?;
+                continue;
+            }
+            let pages = pages.ok_or_else(crate::budget::exhausted)?;
+            state.resize_staging_lease(needed)?;
+            return Ok((state, Room { pages, removal }));
         }
-        if !state.is_empty() {
-            self.flush_overlay_state(&mut state)?;
+    }
+
+    fn published_generation(&self) -> Option<u64> {
+        let published = self.inner.reads.published.load();
+        published.as_ref().map(|view| view.reader.generation())
+    }
+
+    /// Read what `edits` meet in the committed tree. None if the pin was lost meanwhile.
+    fn look_up(
+        &self,
+        edits: &[(&[u8], Option<usize>)],
+        walked: Walked,
+        epoch: Option<Weak<FlushingEpoch>>,
+        alone: bool,
+    ) -> Result<Option<Looked>> {
+        let lease = |bytes| self.inner.reserve(bytes, crate::budget::io_budget_class());
+        let view = self.tree_view()?;
+        let reader = CommittedPageReader {
+            reader: view.reader.clone(),
+            inner: &self.inner,
+        };
+        let (tree, generation) = (view.tree, view.generation());
+        let count = if alone {
+            demand::count_alone(&reader, tree, edits, lease).map(Counted::Alone)
+        } else {
+            let edits_read = edits.iter().copied();
+            lease(Plan::memory(edits.len())).and_then(|memory| {
+                Plan::read(&reader, tree, generation, walked, edits_read, memory).map(Counted::Plan)
+            })
+        };
+        if view.is_pin_revoked() {
+            return Ok(None);
         }
-        let needed = state.staging_bytes_for_batch(op_count, added_bytes)?;
-        state.resize_staging_lease(needed)?;
-        Ok(state)
+        Ok(Some(Looked {
+            count: count?,
+            generation,
+            epoch,
+        }))
+    }
+
+    /// The claim `edits` add to the active set, or None if it has to be flushed first: its
+    /// count may not take more memory, or there is nothing to add them to. Beside a frozen
+    /// epoch they are claimed for any tree.
+    fn room_for(
+        &self,
+        state: &mut DeltaOverlayState,
+        count: &mut Counted,
+        edits: &[(&[u8], Option<usize>)],
+    ) -> Result<Option<u64>> {
+        let pending = !state.active_is_empty();
+        let sealed = state.demand.as_ref().is_some_and(|counted| counted.sealed);
+        let plan = match count {
+            Counted::Plan(plan) if !(pending && sealed) => plan,
+            Counted::Alone(pages) if state.is_empty() => {
+                let memory = self.inner.reserve(0, crate::budget::io_budget_class())?;
+                let mut counted = Demand::new(None, false, memory);
+                counted.sealed = true;
+                state.demand = Some(counted);
+                return Ok(Some(*pages));
+            }
+            _ => return Ok(None),
+        };
+        if let Some(epoch) = &state.flushing {
+            // A branch page holds at least seven separators, so the epoch adds few levels.
+            let mut levels = 1;
+            let mut reach = 7u64;
+            while reach <= epoch.claim.total {
+                levels += 1;
+                reach = reach.saturating_mul(7);
+            }
+            return Ok(Some(demand::any_tree(plan.height() + levels, edits)));
+        }
+        let mut counted = match state
+            .demand
+            .take()
+            .filter(|counted| pending && counted.root() == plan.root())
+        {
+            Some(mut counted) => {
+                counted.undo();
+                counted
+            }
+            // Pending writes counted against another tree keep the pages they claimed;
+            // what is added to them is claimed on its own.
+            None => {
+                let memory = self.inner.reserve(0, crate::budget::io_budget_class())?;
+                Demand::new(plan.root(), pending, memory)
+            }
+        };
+        let before = counted.pages();
+        let applied = counted.apply(plan);
+        let pages = applied.ok().map(|()| counted.pages() - before);
+        state.demand = Some(counted);
+        Ok(pages)
     }
 
     fn commit_overlay_epoch_inner(
         &self,
         batch: EpochBatch<'_>,
         added_bytes: usize,
+        deadline: Instant,
     ) -> std::result::Result<u64, KvCommitFailure> {
         if self.is_fenced() {
             return Err(KvCommitFailure::RejectedBeforeDurability(fenced()));
@@ -408,23 +630,23 @@ impl Store {
             .delta_overlay
             .lock_state(&self.inner)
             .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-        let state = self
-            .ensure_epoch_lease(state, &batch, added_bytes)
+        let (state, room) = self
+            .ensure_epoch_lease(state, &batch, added_bytes, deadline)
             .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-        self.commit_locked_overlay_epoch(state, batch)
+        self.commit_locked_overlay_epoch(state, batch, room)
     }
 
     pub(super) fn commit_locked_overlay_epoch(
         &self,
         mut state: OrderedMutexGuard<'_, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
         batch: EpochBatch<'_>,
+        room: Room,
     ) -> std::result::Result<u64, KvCommitFailure> {
-        let pages = batch.claimed_pages();
-        self.inner
-            .delta_overlay
-            .claims
-            .claim(pages)
-            .map_err(KvCommitFailure::RejectedBeforeDurability)?;
+        let Room { pages, removal } = room;
+        if let Err(error) = self.inner.delta_overlay.claims.claim(pages, removal) {
+            let _ = state.resize_staging_lease(0);
+            return Err(KvCommitFailure::RejectedBeforeDurability(error));
+        }
         state.claimed_pages.fetch_add(pages, Ordering::SeqCst);
         let wal_res = match &batch {
             EpochBatch::Borrowed(ops) => state.wal.append_batch(ops),
@@ -445,6 +667,9 @@ impl Store {
                 self.inner.fenced.store(true, Ordering::Release);
             }
             return Err(failure);
+        }
+        if let Some(counted) = &mut state.demand {
+            counted.keep();
         }
 
         // Durability point passed: `OverlayWal::append_batch` synced this batch.

@@ -7,6 +7,7 @@ mod batch;
 mod bulk;
 #[forbid(unsafe_code)]
 mod delta;
+pub(crate) mod demand;
 pub use bulk::BulkBuilder;
 #[forbid(unsafe_code)]
 mod estimate;

@@ -9,6 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
+    time::Instant,
 };
 
 use parking_lot::{Condvar, Mutex};
@@ -23,6 +24,8 @@ struct BgFlushState {
     worker: Option<JoinHandle<()>>,
     /// The page walk, apart from `worker` so that neither waits for the other.
     walker: Option<JoinHandle<()>>,
+    walks_started: u64,
+    walks_ended: u64,
     pending_work: bool,
     flushing_active: bool,
     pause_count: usize,
@@ -33,6 +36,7 @@ pub(crate) struct BgFlusher {
     state: Mutex<BgFlushState>,
     work_cv: Condvar,
     done_cv: Condvar,
+    walk_cv: Condvar,
     /// Set for good at shutdown, so that a long walk ends early.
     closing: AtomicBool,
 }
@@ -67,6 +71,15 @@ impl Drop for BgFlushPauseGuard<'_> {
     }
 }
 
+struct WalkEnded<'a>(&'a BgFlusher);
+
+impl Drop for WalkEnded<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().walks_ended += 1;
+        self.0.walk_cv.notify_all();
+    }
+}
+
 struct ActiveFlushGuard<'a> {
     flusher: &'a BgFlusher,
     more_work: bool,
@@ -89,6 +102,8 @@ impl BgFlusher {
             state: Mutex::new(BgFlushState {
                 worker: None,
                 walker: None,
+                walks_started: 0,
+                walks_ended: 0,
                 pending_work: false,
                 flushing_active: false,
                 pause_count: 0,
@@ -96,6 +111,7 @@ impl BgFlusher {
             }),
             work_cv: Condvar::new(),
             done_cv: Condvar::new(),
+            walk_cv: Condvar::new(),
             closing: AtomicBool::new(false),
         }
     }
@@ -133,6 +149,7 @@ impl BgFlusher {
         guard.walker = thread::Builder::new()
             .name("gamja-vol-walk".into())
             .spawn(move || {
+                let _ended = WalkEnded(&flusher);
                 let Some(inner) = weak_inner.upgrade() else {
                     return;
                 };
@@ -149,6 +166,27 @@ impl BgFlusher {
                 }
             })
             .ok();
+        // The walk cannot end before this: it needs the lock held here.
+        if guard.walker.is_some() {
+            guard.walks_started += 1;
+        }
+    }
+
+    /// The walk that runs now.
+    pub(super) fn running_walk(&self) -> Option<u64> {
+        let guard = self.state.lock();
+        (guard.walks_ended < guard.walks_started).then_some(guard.walks_started)
+    }
+
+    /// Wait for the end of walk `walk`, for shutdown or for `deadline`. Call it holding
+    /// no Store lock.
+    pub(super) fn wait_walk(&self, walk: u64, deadline: Instant) {
+        let mut guard = self.state.lock();
+        while guard.walks_ended < walk && !guard.shutdown {
+            if self.walk_cv.wait_until(&mut guard, deadline).timed_out() {
+                return;
+            }
+        }
     }
 
     #[cfg(test)]
@@ -181,6 +219,7 @@ impl BgFlusher {
             guard.shutdown = true;
             self.work_cv.notify_all();
             self.done_cv.notify_all();
+            self.walk_cv.notify_all();
             [guard.worker.take(), guard.walker.take()]
         };
         for handle in handles.into_iter().flatten() {
@@ -254,7 +293,13 @@ pub(super) fn run_one_bg_flush_cycle(store: &Store) -> bool {
             store.inner.fenced.store(true, Ordering::Release);
         }
         if let Ok(mut state) = store.inner.delta_overlay.lock_state(&store.inner) {
+            let merged = !state.active_is_empty();
             let restore_res = state.restore_aborted_bg_flush(&epoch);
+            // The two sets were counted apart, so nothing more is promised until the
+            // merged one is in the tree.
+            if merged {
+                *state.claimed_pages.get_mut() += store.inner.delta_overlay.claims.claim_free();
+            }
             store.publish_overlay_state(&state);
             if let Err(restore_err) = restore_res
                 && must_fence(&restore_err, WritePhase::Published)
@@ -269,7 +314,7 @@ pub(super) fn run_one_bg_flush_cycle(store: &Store) -> bool {
         return false;
     };
     // The epoch is durable in the tree; the claims of the active part stay.
-    let held = epoch.claimed.swap(0, Ordering::SeqCst);
+    let held = epoch.claim.held.swap(0, Ordering::SeqCst);
     store.inner.delta_overlay.claims.release(held);
     let lease_res = state.finish_bg_flush_state();
     store.publish_overlay_state(&state);

@@ -7,6 +7,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+use std::time::Instant;
+
 use super::{KvCommitFailure, KvOp, state::OverlayLease};
 use crate::{
     Error, Limits, Result,
@@ -176,6 +178,8 @@ struct GroupQueue {
     pending_added_bytes: usize,
     pending_wal_bytes: usize,
     pending_signal: Arc<EpochSignal>,
+    /// The earliest deadline among the pending writers.
+    pending_deadline: Option<Instant>,
 }
 
 /// Group commit queue that coalesces concurrent `KvOp` writers into
@@ -202,6 +206,7 @@ impl GroupCommitter {
                 pending_added_bytes: 0,
                 pending_wal_bytes: 0,
                 pending_signal: Arc::new(EpochSignal::new()),
+                pending_deadline: None,
             }),
             leader_cv: Condvar::new(),
             space_cv: Condvar::new(),
@@ -231,6 +236,7 @@ impl GroupCommitter {
         ops: &[KvOp<'_>],
         added_bytes: usize,
         wal_bytes: usize,
+        deadline: Instant,
     ) -> std::result::Result<u64, KvCommitFailure> {
         // Coalesced epochs stay within the formatted lane so each fits an empty ring.
         let wal_body_limit = store.overlay_wal_body_limit();
@@ -252,7 +258,7 @@ impl GroupCommitter {
                 inner: &store.inner,
                 signal: None,
             };
-            let res = store.commit_overlay_epoch(ops, added_bytes);
+            let res = store.commit_overlay_epoch(ops, added_bytes, deadline);
             guard.finish(&res);
             return res;
         }
@@ -284,6 +290,10 @@ impl GroupCommitter {
         queue.pending.has_control |= model::io::current() == model::io::Class::Control;
         queue.pending_added_bytes = queue.pending_added_bytes.saturating_add(added_bytes);
         queue.pending_wal_bytes = queue.pending_wal_bytes.saturating_add(wal_bytes);
+        let earliest = queue
+            .pending_deadline
+            .map_or(deadline, |at| at.min(deadline));
+        queue.pending_deadline = Some(earliest);
 
         loop {
             if let Some(done) = signal.try_get() {
@@ -294,6 +304,8 @@ impl GroupCommitter {
                 let batch = std::mem::take(&mut queue.pending);
                 let total_added_bytes = std::mem::take(&mut queue.pending_added_bytes);
                 let total_wal_bytes = std::mem::take(&mut queue.pending_wal_bytes);
+                // This writer's batch is among the pending ones.
+                let earliest = queue.pending_deadline.take().unwrap_or(deadline);
                 let epoch_signal =
                     std::mem::replace(&mut queue.pending_signal, Arc::new(EpochSignal::new()));
                 self.space_cv.notify_all();
@@ -305,12 +317,18 @@ impl GroupCommitter {
                     signal: Some(epoch_signal),
                 };
                 let is_control = batch.has_control;
+                let commit = || {
+                    store.commit_arena_overlay_epoch(
+                        batch,
+                        total_added_bytes,
+                        total_wal_bytes,
+                        earliest,
+                    )
+                };
                 let res = if is_control {
-                    model::io::with_class(model::io::Class::Control, || {
-                        store.commit_arena_overlay_epoch(batch, total_added_bytes, total_wal_bytes)
-                    })
+                    model::io::with_class(model::io::Class::Control, commit)
                 } else {
-                    store.commit_arena_overlay_epoch(batch, total_added_bytes, total_wal_bytes)
+                    commit()
                 };
                 guard.finish(&res);
                 return res;

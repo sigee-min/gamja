@@ -5,12 +5,14 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use super::claims::EpochClaim;
 use super::snapshot::{OverlayRawIter, OverlaySnapshot};
 use super::{HOT_CLONE_CAP, KvOp, MAX_RUNS, OverlayMap, RUN_FANOUT, entry_charge};
 use crate::{
     Result,
     budget::{Budget, Class, Lease, ReplacementLease, io_budget_class},
     transaction::overlay_wal::OverlayWal,
+    tree::demand::Demand,
 };
 
 /// Composite overlay budget lease supporting `Class::General` with `Class::Control` spillover.
@@ -154,8 +156,7 @@ pub(super) struct FlushingEpoch {
     pub(super) runs: Vec<Arc<OverlayRun>>,
     pub(super) unique_entries: usize,
     pub(super) charged: usize,
-    /// Tree pages still claimed for this epoch's rows that are not in the tree.
-    pub(super) claimed: AtomicU64,
+    pub(super) claim: EpochClaim,
 }
 
 pub(super) struct DeltaOverlayState {
@@ -169,6 +170,11 @@ pub(super) struct DeltaOverlayState {
     pub(super) flushing: Option<Arc<FlushingEpoch>>,
     /// Tree pages claimed by accepted writes that are in no frozen epoch.
     pub(super) claimed_pages: AtomicU64,
+    /// What an epoch given back still owes of its claim.
+    pub(super) given_back: AtomicU64,
+    /// The active set counted against one tree. None once the set changes other than by
+    /// a new batch.
+    pub(super) demand: Option<Demand>,
     /// Pre-WAL staging headroom split into newly created `OverlayRun`s on publish, then shrunk to 0.
     pub(super) staging_lease: OverlayLease,
     pub(super) wal: OverlayWal,
@@ -420,11 +426,17 @@ impl DeltaOverlayState {
         {
             self.runs.push(hot);
         }
+        self.demand = None;
+        let held = std::mem::take(&mut self.claimed_pages);
         let epoch = Arc::new(FlushingEpoch {
             runs: std::mem::take(&mut self.runs),
             unique_entries: std::mem::take(&mut self.active_unique_entries),
             charged: std::mem::take(&mut self.active_charged),
-            claimed: std::mem::take(&mut self.claimed_pages),
+            claim: EpochClaim {
+                total: held.load(Ordering::SeqCst),
+                held,
+                given_back: std::mem::take(&mut self.given_back),
+            },
         });
         self.flushing = Some(Arc::clone(&epoch));
         Some(epoch)
@@ -455,7 +467,9 @@ impl DeltaOverlayState {
     /// before the B+Tree commit started) so `state.flushing` never remains orphaned.
     pub(super) fn restore_aborted_bg_flush(&mut self, epoch: &FlushingEpoch) -> Result<()> {
         self.flushing = None;
-        *self.claimed_pages.get_mut() += epoch.claimed.load(Ordering::SeqCst);
+        self.demand = None;
+        *self.claimed_pages.get_mut() += epoch.claim.held.load(Ordering::SeqCst);
+        *self.given_back.get_mut() += epoch.claim.given_back.load(Ordering::SeqCst);
         if self.active_is_empty() {
             self.runs = epoch.runs.clone();
             self.active_unique_entries = epoch.unique_entries;
@@ -485,6 +499,8 @@ impl DeltaOverlayState {
     /// returning any error, and fence the `Store` on any failure.
     pub(super) fn clear_entries_after_flush(&mut self) -> Result<()> {
         self.flushing = None;
+        self.demand = None;
+        *self.given_back.get_mut() = 0;
         self.runs.clear();
         self.hot = None;
         self.active_charged = 0;

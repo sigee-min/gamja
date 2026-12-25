@@ -73,6 +73,8 @@ pub struct Transaction<'a> {
     /// Writes data accepted before this transaction, so every floor is usable.
     mandatory: bool,
     reserve: Option<&'a mut PageReserve>,
+    /// Where an overlay flush learns the pages its commit added and retired.
+    growth: Option<&'a mut (u64, u64)>,
     dirty: bool,
     failed: bool,
     closed: bool,

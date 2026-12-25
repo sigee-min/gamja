@@ -12,8 +12,18 @@ use crate::{
     Error, Result, Store,
     device::{Group, PageFloors},
     transaction::{Transaction, fenced},
-    tree::{Mutation, Tree},
+    tree::Tree,
 };
+
+/// The claim of one frozen epoch while its rows reach the tree.
+pub(crate) struct EpochClaim {
+    /// Pages held when the epoch was frozen.
+    pub(super) total: u64,
+    /// Pages still held for rows that are not in the tree.
+    pub(super) held: AtomicU64,
+    /// Pages chunks gave back; later growth uses these up before it releases.
+    pub(super) given_back: AtomicU64,
+}
 
 /// Claimed pages against the limit the writer last published. Claiming takes no lock.
 #[derive(Default)]
@@ -21,6 +31,8 @@ pub(crate) struct PageClaims {
     claimed: AtomicU64,
     /// Writable pages beyond the fixed floors: what claims may add up to.
     limit: AtomicU64,
+    /// The floor kept for removals.
+    removal: AtomicU64,
     /// Claims, floors and a margin of the same size were not covered.
     short: AtomicBool,
     /// Claims ended with no commit, which no commit count announces.
@@ -30,7 +42,9 @@ pub(crate) struct PageClaims {
 impl PageClaims {
     pub(crate) fn publish(&self, group: &Group) -> Result<()> {
         let writable = group.writable_pages()?;
-        let floor = group.page_floors().total();
+        let floors = group.page_floors();
+        let floor = floors.total();
+        self.removal.store(floors.removal, Ordering::SeqCst);
         self.limit
             .store(writable.saturating_sub(floor), Ordering::SeqCst);
         self.short
@@ -63,12 +77,22 @@ impl PageClaims {
         self.claimed.load(Ordering::SeqCst)
     }
 
-    pub(super) fn fits(&self, pages: u64) -> bool {
-        pages == 0 || self.claimed().saturating_add(pages) <= self.limit.load(Ordering::SeqCst)
+    /// Removals may use the floor kept for them, so that a full store can be emptied.
+    fn limit(&self, removal: bool) -> u64 {
+        let kept = if removal {
+            self.removal.load(Ordering::SeqCst)
+        } else {
+            0
+        };
+        self.limit.load(Ordering::SeqCst).saturating_add(kept)
+    }
+
+    pub(super) fn fits(&self, pages: u64, removal: bool) -> bool {
+        pages == 0 || self.claimed().saturating_add(pages) <= self.limit(removal)
     }
 
     /// Refuse before anything is written.
-    pub(super) fn claim(&self, pages: u64) -> Result<()> {
+    pub(super) fn claim(&self, pages: u64, removal: bool) -> Result<()> {
         if pages == 0 {
             return Ok(());
         }
@@ -76,7 +100,7 @@ impl PageClaims {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |claimed| {
                 claimed
                     .checked_add(pages)
-                    .filter(|next| *next <= self.limit.load(Ordering::SeqCst))
+                    .filter(|next| *next <= self.limit(removal))
             })
             .map(drop)
             .map_err(|_| Error::segment_reserve_exhausted())
@@ -87,21 +111,36 @@ impl PageClaims {
         self.claimed.fetch_add(pages, Ordering::SeqCst);
     }
 
+    /// Claim every page that is free; how many those were.
+    pub(super) fn claim_free(&self) -> u64 {
+        let limit = self.limit(false);
+        let held = self
+            .claimed
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |claimed| {
+                (claimed < limit).then_some(limit)
+            });
+        held.map_or(0, |claimed| limit - claimed)
+    }
+
     pub(super) fn release(&self, pages: u64) {
         self.claimed.fetch_sub(pages, Ordering::SeqCst);
     }
 
-    /// Release what a flushed chunk's rows claimed, out of the `held` claim of its
-    /// epoch: the commit already published a limit without their pages. Rounded down
-    /// per chunk, so what stays claimed covers every row not yet in the tree.
-    pub(super) fn release_flushed(&self, held: &AtomicU64, chunk: &[Mutation<'_>]) {
-        let cost = chunk
-            .iter()
-            .filter_map(|m| Some(Tree::row_cost(m.key.len(), m.value?.len(), 1)))
-            .sum();
-        let rows = Tree::pages_for(cost).saturating_sub(1);
-        let pages = rows.min(held.load(Ordering::SeqCst));
-        held.fetch_sub(pages, Ordering::SeqCst);
+    /// Release what a committed chunk added to the tree, after its limit is published.
+    /// The claim bounds the growth of the whole epoch over any number of commits, so
+    /// what stays held covers every row not yet in the tree.
+    pub(super) fn release_flushed(&self, claim: &EpochClaim, (added, retired): (u64, u64)) {
+        if retired > added {
+            claim
+                .given_back
+                .fetch_add(retired - added, Ordering::SeqCst);
+            return;
+        }
+        let grown = added - retired;
+        let used_up = grown.min(claim.given_back.load(Ordering::SeqCst));
+        claim.given_back.fetch_sub(used_up, Ordering::SeqCst);
+        let pages = (grown - used_up).min(claim.held.load(Ordering::SeqCst));
+        claim.held.fetch_sub(pages, Ordering::SeqCst);
         self.release(pages);
     }
 
@@ -146,7 +185,7 @@ impl PageReserve {
 
     /// One atomic step; refused without writing anything.
     pub fn grow(&mut self, pages: u64) -> Result<()> {
-        self.claims.claim(pages)?;
+        self.claims.claim(pages, false)?;
         self.pages += pages;
         Ok(())
     }
