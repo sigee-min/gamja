@@ -102,7 +102,6 @@ fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<
                 primary_disk_id: "disk-0".into(),
                 primary_media_class: MediaClass::Nvme,
                 extra_disks: Vec::new(),
-                image_capacity: 64 << 20,
                 fabric: Some(Arc::clone(&fabric)),
             },
         )?);

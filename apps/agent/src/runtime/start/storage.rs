@@ -74,6 +74,17 @@ pub(super) fn open_storage_plane(
         ],
     );
 
+    let probe_config = config.storage.build_microstore_config(
+        limits.clone(),
+        volume::StoreRuntimeProfile::from_limits(&limits),
+    );
+    let disks = resolve_storage_disks(config)?;
+    let mut claimed =
+        pool::microstore::claim_disks(&probe_config, &disks, config.expected_group()?)?.into_iter();
+    let mut primary_disk = claimed
+        .next()
+        .ok_or_else(|| Error::InvalidArgument("agent requires at least one storage disk".into()))?;
+
     let server_slot: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));
     let repl_slot: Arc<Mutex<Option<Arc<ReplicationCluster>>>> = Arc::new(Mutex::new(None));
     let peer_pool_slot: Arc<Mutex<Option<Arc<DirectPeerPool>>>> = Arc::new(Mutex::new(None));
@@ -104,9 +115,7 @@ pub(super) fn open_storage_plane(
     let pki_material = bootstrap_handle.as_ref().and_then(BootstrapHandle::pki);
     let static_tls = config.read_static_tls()?;
 
-    let has_explicit_microstore = !config.storage.microstore_disks.is_empty();
     let disk_metadata = config.storage.disk_metadata_by_id();
-    let disks = resolve_storage_disks(config)?;
     for (disk_id, meta) in &disk_metadata {
         model::log::info(
             "gamja-agent",
@@ -125,10 +134,6 @@ pub(super) fn open_storage_plane(
             ],
         );
     }
-    let probe_config = config.storage.build_microstore_config(
-        limits.clone(),
-        volume::StoreRuntimeProfile::from_limits(&limits),
-    );
     let mut planned_shards = 0usize;
     for disk in &disks {
         planned_shards = planned_shards.saturating_add(probe_config.shard_count_for(disk)?);
@@ -153,23 +158,10 @@ pub(super) fn open_storage_plane(
         .storage
         .build_microstore_config(limits.clone(), runtime_profile.clone());
 
-    let cap = pool::microstore::DEFAULT_SHARD_IMAGE_CAPACITY;
-    let primary_disk = disks
-        .first()
-        .cloned()
-        .ok_or_else(|| Error::InvalidArgument("agent requires at least one storage disk".into()))?;
-    let primary_is_raw_block = fs::symlink_metadata(&primary_disk.control_path)
-        .ok()
-        .is_some_and(|m| !m.is_file() && !m.is_dir());
-    let auto_create_single = has_explicit_microstore
-        && config.identity.expected_pool_id.is_none()
-        && !primary_is_raw_block;
     let primary_store = pool::microstore::open_primary_shard_store(
         &microstore_config,
-        &primary_disk,
-        cap,
+        &mut primary_disk,
         &node_memory_budget,
-        auto_create_single,
     )?;
     let node_journal_admission = primary_store.create_node_journal_admission(
         limits.max_write_waiters,
@@ -180,13 +172,6 @@ pub(super) fn open_storage_plane(
     microstore_config.runtime_profile = runtime_profile;
 
     let pool_id = primary_store.id();
-    if let Some(expected) = config.expected_group()?
-        && pool_id != expected
-    {
-        return Err(Error::Conflict(
-            "opened Pool identity does not match expected_pool_id".into(),
-        ));
-    }
 
     let tls_pem = if let Some(ref pki) = pki_material {
         Some((
@@ -243,8 +228,7 @@ pub(super) fn open_storage_plane(
             primary_owner,
             primary_disk,
             primary_replica_id: Some(slab_plane.local_replica()),
-            extra_disks: disks[1..].to_vec(),
-            image_capacity: cap,
+            extra_disks: claimed.collect(),
             fabric: Some(Arc::clone(&slab_plane.fabric)),
             memory_budget: node_memory_budget,
         },
@@ -308,7 +292,7 @@ fn resolve_storage_disks(config: &AgentConfig) -> Result<Vec<pool::DiskSpec>> {
             .resolve_microstore_disks(&config.datasets.devices));
     }
     let all_members_of_one_pool = config.datasets.devices[1..].iter().all(|path| {
-        fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_dir())
+        !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
             && !has_block_superblock_magic(path)
     });
     if all_members_of_one_pool {

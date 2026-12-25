@@ -510,23 +510,17 @@ fn burst_200_puts_delivers_all_events_zero_dropped_and_zero_residual() -> Result
 fn assert_outbox_burst<const TOTAL_PUTS: usize>() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let data_dir = dir.path().join("data");
-    let cfg = k4_agent_cfg(
+    let cfg = super::replicated_pair::k4_storage::agent_config(
         "s3evt-50k",
         "rack-a",
         &data_dir,
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         false,
         32,
+        test_pki().tls_dir_str(),
     );
     // Pre-provision sparse images large enough to hold 50,000 objects + outbox burst.
-    let limits = volume::Limits::default();
-    let profile = volume::StoreRuntimeProfile::from_limits(&limits);
-    let disks = cfg.storage.resolve_microstore_disks(&cfg.datasets.devices);
-    drop(pool::MicroStoreRouter::open_with_image_capacity(
-        cfg.storage.build_microstore_config(limits, profile),
-        disks,
-        1 << 30,
-    )?);
+    gamja_agent::test_support::create_storage_images(&cfg, 1 << 30)?;
     let node = AgentNode::start(cfg)?;
     let dispatcher = node.s3_event_dispatcher().unwrap();
     let counter = Arc::new(BurstInvoker::default());

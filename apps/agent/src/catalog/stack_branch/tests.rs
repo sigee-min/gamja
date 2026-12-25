@@ -88,14 +88,10 @@ impl K4Fixture {
                 shards_override: Some(1),
             })
             .collect();
+        pool::microstore::create_missing_images(&Default::default(), &disks, 16 << 20).unwrap();
         let router = Arc::new(
-            MicroStoreRouter::open_with_fabric(
-                MicroStoreConfig::default(),
-                disks,
-                16 << 20,
-                Some(fabric),
-            )
-            .unwrap(),
+            MicroStoreRouter::open_with_fabric(MicroStoreConfig::default(), disks, Some(fabric))
+                .unwrap(),
         );
         let workers = {
             let shards_guard = router.shards();

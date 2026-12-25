@@ -217,7 +217,7 @@ pub fn k4_agent_cfg(
     metrics: bool,
     memory_mib: usize,
 ) -> AgentConfig {
-    k4_storage::agent_config(
+    let cfg = k4_storage::agent_config(
         node_id,
         rack,
         data_dir,
@@ -225,7 +225,9 @@ pub fn k4_agent_cfg(
         metrics,
         memory_mib,
         test_pki().tls_dir_str(),
-    )
+    );
+    super::create_storage_images(&cfg, 64 << 20).unwrap();
+    cfg
 }
 
 pub struct ReplSpec<'a> {
@@ -391,6 +393,7 @@ impl K4ReplicatedAgentPair {
     /// Boot an empty replacement and let normal startup catch-up hydrate its lanes.
     pub fn replace_follower(&mut self, id: u8, root: &Path) -> Result<()> {
         self.follower_cfg.datasets.devices = vec![root.join("data")];
+        super::create_storage_images(&self.follower_cfg, 64 << 20)?;
         self.follower_cfg.identity.replica_id = Some(rid(id));
         let follower = self.follower_cfg.replication.as_mut().unwrap();
         follower.replica_id = rid(id);

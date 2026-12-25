@@ -29,7 +29,6 @@ use tokio_rustls::TlsConnector;
 use transport::{
     AgentEndpoint, AgentPool, AgentPoolConfig, BootstrapSettings, bootstrap::write_pki_files_atomic,
 };
-use volume::Limits;
 
 pub struct LiveRdbStack {
     pub _dir: TempDir,
@@ -192,13 +191,7 @@ impl LiveRdbStack {
         clock: Arc<dyn model::time::Clock>,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let img = if shard_count == 1 {
-            let img = dir.path().join("agent-rdb-e2e.img");
-            drop(pool::Pool::create_image(&img, 64 << 20, Limits::default()).unwrap());
-            img
-        } else {
-            dir.path().join("agent-rdb-shards")
-        };
+        let img = dir.path().join("agent-rdb-shards");
 
         let ca = ClusterTestPki::new();
         let ca_pem = ca.ca_pem().as_bytes().to_vec();
@@ -222,6 +215,7 @@ impl LiveRdbStack {
             _ => None,
         })
         .unwrap();
+        gamja_agent::test_support::create_storage_images(&agent_cfg, 64 << 20).unwrap();
         let agent = AgentNode::start_with_clock(agent_cfg, clock).unwrap();
         assert_eq!(agent.microstore_router().shards().len(), shard_count);
         let rpc_addr = agent.rpc_addr();

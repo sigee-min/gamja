@@ -40,6 +40,7 @@ mod state;
 mod transition;
 pub(crate) use direct_io::{AlignedBuf, AlignedPage, AlignedPair, AlignedPool, DirectOp};
 pub use gc::{CollectionStats, OnlineReclaimStats};
+pub use lifecycle::LockedMember;
 pub use probe::{DeviceProbe, inspect_device};
 pub use queue::{DeviceIoCounters, DeviceIoStats, DeviceQueueRegistry, IoDomain, IoOp};
 pub(crate) use queue::{IoFile, JournalPhase, journal_phase_probe_enabled};

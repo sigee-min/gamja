@@ -92,10 +92,10 @@ fn open_k4_router(
             shards_override: Some(1),
         })
         .collect();
+    pool::microstore::create_missing_images(&Default::default(), &disks, 16 << 20)?;
     let router = Arc::new(MicroStoreRouter::open_with_fabric(
         MicroStoreConfig::default(),
         disks,
-        16 << 20,
         Some(fabric),
     )?);
     assert_eq!(router.shards().len(), 4);

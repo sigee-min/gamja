@@ -20,6 +20,11 @@ fn open(dir: &Path) -> Result<E> {
         media_class: placement::MediaClass::Nvme,
         shards_override: Some(1),
     };
+    pool::microstore::create_missing_images(
+        &Default::default(),
+        std::slice::from_ref(&d),
+        64 << 20,
+    )?;
     let r = Arc::new(R::open(Default::default(), vec![d])?);
     let o = r.primary_owner();
     let w = Aw::start(&[(&o, 1)])?;

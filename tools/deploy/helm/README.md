@@ -74,7 +74,7 @@ Chunked Function create and code update requests reserve their configured `max_b
 
 - **Raw Block default**: When `storage.volumeMode: Block`, the chart provisions a single self-contained raw-block PVC (`ReadWriteOncePod`, `helm.sh/resource-policy: keep`) with embedded approval journal, overlay WAL, and slab shard regions. For regular filesystem PVCs, use [`profiles/filesystem.yaml`](profiles/filesystem.yaml).
 - **Cgroup elastic memory sizing**: `agent.limits` defaults to `{}`, omitting `[limits]` from the rendered `agent.toml`. `gamja-agent` reads the Pod's cgroup `memory.max` and automatically sizes the Store budget (65% of effective limit, 20 MiB floor) and ~60% elastic S3-FIFO page cache.
-- **Explicit one-off initialization and inspection Jobs**: There are no auto-format hooks or initContainers. Set `daemon.enabled=false` and run `formatJob` (`gamja storage format-device` or `create-image`) or `inspectionJob` (`gamja storage inspect-devices /etc/gamja/agent.toml`) explicitly in homogeneous mode.
+- **Explicit one-off initialization and inspection Jobs**: There are no auto-format hooks or initContainers. Set `daemon.enabled=false` and run `formatJob` (`gamja storage format-device` or `create-image`) or `inspectionJob` (`gamja storage inspect-devices /etc/gamja/agent.toml`) explicitly in homogeneous mode. For an explicit topology, see [2.7](#27-initializing-storage-for-an-explicit-topology).
 
 ### 2.1 StorageTopology Contract (`storage.gamja.io/v1alpha1`)
 
@@ -272,6 +272,41 @@ Run this procedure only on an isolated, disposable multi-node cluster (`>= 4` sc
    Apply a topology revision pinning a node to a nonexistent hostname or incompatible PV affinity, run `helm upgrade` with the bumped revision, and confirm the new Pod remains `Pending` with `FailedScheduling` events and never attaches another node's PVC or substitutes another disk.
 6. **Redact evidence before attaching**:
    Replace cluster API endpoints, IP addresses, DNS domains, node names/UIDs (use `worker-a..d`), account/tenant IDs, tokens, certificates, and secret names with placeholders. Confirm zero credentials or keys appear (`grep -iE 'token|secret|key|cert|bearer|password'`).
+
+### 2.7 Initializing Storage for an Explicit Topology
+
+`gamja-agent` opens existing storage only: it creates no file or directory and formats nothing. Initialize every disk before the agent that owns it starts. If an agent refuses to start and names storage that held data, check that the claim is bound, mounted and is the original volume, and do not initialize it.
+
+One run of the chart's format Job initializes one claim. `$SITE` is your values file without `storageTopology` and `storageTopologyRef`. `<claim>` is the disk's `source.existingClaim`, or `<fullname>-<nodeId>-<diskId>` for a provisioned one. `<hostname>` is the node's `scheduling.hostname`.
+
+```sh
+helm template gamja ./tools/deploy/helm -n storage -f "$SITE" \
+  --show-only templates/format-job.yaml \
+  --set daemon.enabled=false --set formatJob.enabled=true \
+  --set formatJob.acknowledgeDataDestruction=true \
+  --set formatJob.operationId=init-<nodeId>-<diskId> \
+  --set storage.existingClaim=<claim> \
+  --set 'agent.nodeSelector.kubernetes\.io/hostname=<hostname>' > init.yaml
+kubectl -n storage apply -f init.yaml
+kubectl -n storage wait --for=condition=complete --timeout=10m -f init.yaml
+```
+
+- `Block` disk: as rendered. The device must be blank.
+- `Filesystem` disk: add `--set storage.volumeMode=Filesystem --set storage.imageCapacityBytes=<bytes>`. This creates `pool.img` at the root of the claim, which serves a `devicePath` ending in `/pool.img`, and refuses an existing file. For another file name, change the path in `args`.
+- `Filesystem` disk with `shardsOverride` above 1 (`nvme`, `ssd`): `devicePath` is a directory with one image per shard. In `init.yaml`, replace `command` and `args` (here two shards of a disk whose `devicePath` ends in `/pool.img`):
+  ```yaml
+  command: [/bin/sh, -ec]
+  args:
+    - for i in 000 001; do d=/var/lib/gamja/data/pool.img/shard-$i; mkdir -p $d; /usr/local/bin/gamja storage create-image $d/pool.img <bytes>; done
+  ```
+- A disk configured as one image file (`devicePath` or `GAMJA_DEVICES` names a file) that is to have several shards, at its first set-up only: that file is not read. Where the file exists, each shard is its own image at `<path>.shards/shard-000/pool.img`, `shard-001` and so on; where it does not, at `<path>/shard-000/pool.img`. Create those directories and images with `gamja storage create-image` before the first start. Never do this for a disk that already holds data, and never put new images in front of a `<path>.shards` whose file has gone: bring the file back first.
+- `poolMember` and `candidate` disks are not initialized this way.
+
+**First installation:** run `helm upgrade --install` with your topology and `--set daemon.enabled=false`, which creates the provisioned claims and starts no agent; initialize every disk; then run it again with `daemon.enabled=true`.
+
+**Adding a disk:** run `helm upgrade` with the new disk (running Pods stay as they are, `OnDelete`), initialize its claim, then delete the node's agent Pod.
+
+**Adding shards** to a disk that already has a shard directory per shard: stop the node's agent (`kubectl -n storage scale statefulset <fullname>-agent-<nodeId> --replicas=0`), initialize only the new shard numbers, then run `helm upgrade` with the higher `shardsOverride`. Do not raise it on a disk whose image is the single file at `devicePath`: the shards would be new, empty stores and that file would no longer be read.
 
 ## 3. Install from GHCR OCI Registry
 

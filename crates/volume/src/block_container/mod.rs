@@ -147,12 +147,7 @@ impl BlockContainer {
 
     /// Open an existing [`BlockContainer`] on an already-locked [`IoFile`] handle.
     pub(crate) fn open_with_file(file: Arc<IoFile>, observed_capacity: u64) -> Result<Self> {
-        let superblock = read_best_superblock(&file)?;
-        if observed_capacity < superblock.capacity {
-            return Err(Error::Corruption(
-                "block container device shrank below formatted capacity".into(),
-            ));
-        }
+        let superblock = read_superblock_for(&file, observed_capacity)?;
         let layout = superblock.layout()?;
         let lane0 = Arc::new(RingWal::open_lane(
             Arc::clone(&file),
@@ -257,6 +252,21 @@ impl BlockContainer {
     pub(crate) fn file(&self) -> &Arc<IoFile> {
         &self.file
     }
+}
+
+/// The superblock of a container that still has its formatted capacity. Only reads.
+pub(crate) fn read_superblock_for(
+    file: &IoFile,
+    observed_capacity: u64,
+) -> Result<BlockSuperblock> {
+    let superblock = read_best_superblock(file)?;
+    if observed_capacity < superblock.capacity {
+        return Err(Error::Corruption(
+            "block container device shrank below formatted capacity".into(),
+        ));
+    }
+    superblock.layout()?;
+    Ok(superblock)
 }
 
 fn read_best_superblock(file: &IoFile) -> Result<BlockSuperblock> {

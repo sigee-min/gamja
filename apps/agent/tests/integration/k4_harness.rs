@@ -86,23 +86,17 @@ impl K4AgentNode {
 #[test]
 fn analyze_capacity_rpc_reports_exact_totals_with_multiple_manifest_runs() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let cfg = k4_agent_cfg(
+    let cfg = super::replicated_pair::k4_storage::agent_config(
         "capacity-manifest-runs",
         "rack-a",
         dir.path(),
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         false,
         32,
+        test_pki().tls_dir_str(),
     );
     // Provision sparse images with room for the fixture's CoW metadata.
-    let limits = volume::Limits::default();
-    let profile = volume::StoreRuntimeProfile::from_limits(&limits);
-    let disks = cfg.storage.resolve_microstore_disks(&cfg.datasets.devices);
-    drop(pool::MicroStoreRouter::open_with_image_capacity(
-        cfg.storage.build_microstore_config(limits, profile),
-        disks,
-        512 << 20,
-    )?);
+    gamja_agent::test_support::create_storage_images(&cfg, 512 << 20)?;
     let node = AgentNode::start(cfg)?;
     assert_eq!(
         node.microstore_router().shards().len(),

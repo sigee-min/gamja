@@ -590,17 +590,15 @@ mod tests {
 
     fn open_router(dir: &tempfile::TempDir) -> Result<pool::MicroStoreRouter> {
         use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter};
-        MicroStoreRouter::open_with_image_capacity(
-            MicroStoreConfig::default(),
-            vec![DiskSpec {
-                disk_id: "approval".into(),
-                control_path: dir.path().join("disk"),
-                devices: vec![],
-                media_class: placement::MediaClass::Nvme,
-                shards_override: Some(4),
-            }],
-            16 << 20,
-        )
+        let disks = vec![DiskSpec {
+            disk_id: "approval".into(),
+            control_path: dir.path().join("disk"),
+            devices: vec![],
+            media_class: placement::MediaClass::Nvme,
+            shards_override: Some(4),
+        }];
+        pool::microstore::create_missing_images(&Default::default(), &disks, 16 << 20)?;
+        MicroStoreRouter::open(MicroStoreConfig::default(), disks)
     }
 
     fn fence_projection(runtime: &Runtime, term: u64) -> Result<()> {

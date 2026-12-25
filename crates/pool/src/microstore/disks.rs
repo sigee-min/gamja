@@ -1,6 +1,8 @@
 //! Disk validation and live micro-store topology expansion.
 
-use super::{DiskSpec, MicroStoreRouter, MicroStoreShard, provision::open_disk_shards, routing};
+use super::{
+    DiskSpec, MicroStoreRouter, MicroStoreShard, claim_disks, provision::open_disk_shards, routing,
+};
 use model::{Error, Result};
 use std::{
     collections::BTreeSet,
@@ -8,6 +10,7 @@ use std::{
 };
 
 const MAX_DISK_ID_BYTES: usize = 128;
+pub(super) const DUPLICATE_DISK_ID: &str = "duplicate disk_id in storage configuration";
 
 impl MicroStoreRouter {
     fn lock_disks(&self) -> Result<MutexGuard<'_, BTreeSet<String>>> {
@@ -27,7 +30,7 @@ impl MicroStoreRouter {
         disk: DiskSpec,
         prepare: impl FnOnce(std::ops::Range<usize>) -> Result<()>,
     ) -> Result<Vec<u32>> {
-        validate_disk_spec(&disk)?;
+        validate_disks(std::slice::from_ref(&disk))?;
         let _add_guard = self
             .add_lock
             .lock()
@@ -45,18 +48,17 @@ impl MicroStoreRouter {
 
         let mut candidate_next_id = self.next_shard_id.load(Ordering::Acquire);
         let disk_id = disk.disk_id.clone();
-        let new_shards: Vec<Arc<MicroStoreShard>> = open_disk_shards(
-            &self.config,
-            disk,
-            self.image_capacity,
-            self.shared_fabric.as_ref(),
-            &self.memory_budget,
-            &mut candidate_next_id,
-            false,
-        )?
-        .into_iter()
-        .map(Arc::new)
-        .collect();
+        let mut new_shards = Vec::new();
+        for claimed in claim_disks(&self.config, std::slice::from_ref(&disk), None)? {
+            new_shards.extend(open_disk_shards(
+                &self.config,
+                claimed,
+                self.shared_fabric.as_ref(),
+                &self.memory_budget,
+                &mut candidate_next_id,
+            )?);
+        }
+        let new_shards: Vec<Arc<MicroStoreShard>> = new_shards.into_iter().map(Arc::new).collect();
         if let Some(writer) = self.primary_shard().runtime().branch_writer.get() {
             for shard in &new_shards {
                 shard
@@ -136,12 +138,19 @@ fn validate_disk_id(disk_id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_disk_spec(disk: &DiskSpec) -> Result<()> {
-    validate_disk_id(&disk.disk_id)?;
-    if disk.control_path.as_os_str().is_empty() {
-        return Err(Error::InvalidArgument(
-            "MicroStore DiskSpec control_path must not be empty".into(),
-        ));
+/// Every spec is well formed and no disk ID is configured twice.
+pub(super) fn validate_disks(disks: &[DiskSpec]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for disk in disks {
+        validate_disk_id(&disk.disk_id)?;
+        if disk.control_path.as_os_str().is_empty() {
+            return Err(Error::InvalidArgument(
+                "MicroStore DiskSpec control_path must not be empty".into(),
+            ));
+        }
+        if !seen.insert(disk.disk_id.as_str()) {
+            return Err(Error::InvalidArgument(DUPLICATE_DISK_ID.into()));
+        }
     }
     Ok(())
 }
