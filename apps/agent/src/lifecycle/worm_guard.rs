@@ -30,9 +30,9 @@ pub(super) fn resolve_object_created_at_ms(
 
 /// Active WORM locks of every mounted shard, bound to the retention epoch they were read in.
 ///
-/// A view read in one epoch never approves a delete in another: a seal, a write-authority change,
-/// or a live shard attachment advances the epoch. [`Self::protects`] requires write authority on
-/// every mounted shard under the caller's fence before reusing or re-reading the view.
+/// A view read in one epoch never approves a delete in another: a seal or a write-authority change
+/// advances the epoch. [`Self::protects`] requires write authority on every mounted shard under
+/// the caller's fence before reusing or re-reading the view.
 pub(crate) struct RetentionView {
     epoch: u64,
     now_ms: u64,

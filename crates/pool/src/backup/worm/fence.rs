@@ -2,16 +2,14 @@
 //! Process-wide retention fence and epoch ordering retention changes against gated deletions.
 //!
 //! A retention decision ("this key is unprotected") is derived from the WORM locks durably held
-//! by the mounted shards *while this node holds write authority*. Three events can invalidate such
-//! a decision, and every one of them runs under the exclusive side of this fence and advances the
+//! by the mounted shards *while this node holds write authority*. Two events can invalidate such
+//! a decision, and each of them runs under the exclusive side of this fence and advances the
 //! retention epoch:
 //!
 //! - a local WORM seal commit ([`super::WormLockStore::seal_worm_snapshot`]),
 //! - a write-authority (role) change of any approval runtime (`approval::Runtime` attach, replace,
 //!   demote, follower mode). A Follower can project retention records without advancing the
-//!   epoch, including while sibling runtimes are already writable;
-//! - publication of a live-attached shard whose existing store may already hold durable locks
-//!   (`MicroStoreRouter::add_disk`).
+//!   epoch, including while sibling runtimes are already writable.
 //!
 //! A retention-gated deleter (background ILM expiration) approves each delete under the shared
 //! side: it requires write authority across every mounted shard (not just the delete's
@@ -23,9 +21,8 @@
 //!
 //! Lock ordering: the fence is the outermost retention lock. Seals acquire it BEFORE
 //! [`super::commit::lock_worm_id`] and the branch catalog/overlay guards; role changes acquire it
-//! BEFORE the runtime quorum lock; shard publication acquires it after `add_lock` and BEFORE the
-//! route lock; deleters acquire it before any object approval barrier. No holder of either side
-//! re-enters the fence or performs a role change, seal, or shard publication while holding it.
+//! BEFORE the runtime quorum lock; deleters acquire it before any object approval barrier. No
+//! holder of either side re-enters the fence or performs a role change or seal while holding it.
 
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,7 +34,7 @@ static RETENTION_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Shared side of the WORM retention fence held across one retention-gated delete approval.
 ///
-/// While alive, no seal, role change or shard publication can run. A lock view in the current
+/// While alive, no seal or role change can run. A lock view in the current
 /// [`Self::epoch`] is reusable for approval only when all mounted shards are writable: follower
 /// projection is not serialized by this fence.
 #[must_use = "the retention decision is only current while the fence is held"]
@@ -49,8 +46,7 @@ impl WormRetentionFence {
     /// Block until no retention change is running, then hold them off until the guard drops.
     ///
     /// The caller must not already hold a `WormRetentionFence` on this thread and must not seal a
-    /// WORM lock, change a runtime's role, or attach a disk while holding one (each would wait on
-    /// its own guard).
+    /// WORM lock or change a runtime's role while holding one (each would wait on its own guard).
     pub fn enter() -> Self {
         Self {
             _shared: RETENTION_FENCE.read(),

@@ -143,19 +143,11 @@ impl S3EventDispatcherRuntime {
             Ok(())
         })?;
 
-        self.spawn_shard_workers(workers, 0..self.router.shards().len())
-    }
-
-    pub(crate) fn spawn_shard_workers(
-        self: &Arc<Self>,
-        supervisor: &TaskSupervisor,
-        indices: std::ops::Range<usize>,
-    ) -> Result<()> {
-        let workers = indices
+        let shard_workers = (0..self.router.shards().len())
             .map(|index| self.shard_worker(index))
             .collect::<Result<Vec<_>>>()?;
-        for worker in workers {
-            supervisor.register(worker);
+        for worker in shard_workers {
+            workers.register(worker);
         }
         Ok(())
     }

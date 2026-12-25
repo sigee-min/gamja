@@ -229,10 +229,6 @@ impl ApprovalWorkers {
         }
     }
 
-    pub fn attach_owner(&self, owner: &Owner, requested_dispatch: usize) -> Result<()> {
-        self.attach_owner_inner(owner, requested_dispatch, true)
-    }
-
     fn attach_owner_inner(
         &self,
         owner: &Owner,

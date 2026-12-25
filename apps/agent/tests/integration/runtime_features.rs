@@ -18,7 +18,7 @@ use gamja_agent::{
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
 use placement::MediaClass;
-use pool::{DiskSpec, Pool, TELEMETRY_RING_CAPACITY_BYTES};
+use pool::{Pool, TELEMETRY_RING_CAPACITY_BYTES};
 use std::{
     fs,
     net::SocketAddr,
@@ -155,21 +155,6 @@ fn agent_zero_knob_telemetry_ring_microstore_and_scrubber() -> Result<()> {
         node.microstore_shard_for_key(b"k").shard_id,
         router.shard_for_key(b"k").shard_id
     );
-    let disk = DiskSpec {
-        disk_id: "nvme-1".into(),
-        control_path: dir.path().join("nvme1"),
-        devices: vec![],
-        media_class: MediaClass::Nvme,
-        shards_override: None,
-    };
-    pool::microstore::create_missing_images(
-        router.config(),
-        std::slice::from_ref(&disk),
-        64 << 20,
-    )?;
-    let added = node.add_microstore_disk(disk)?;
-    assert_eq!((added.len(), router.shards().len()), (3, 7));
-
     assert!(
         node.telemetry_ring().unwrap().capacity_bytes() == TELEMETRY_RING_CAPACITY_BYTES
             && node.sample_telemetry_once()?.flushed_1m > 0
@@ -342,35 +327,24 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
     let img = dir.path().join("primary.img");
     let mut cfg = base_cfg(&img, false);
     cfg.datasets.buckets_enabled = true;
-    cfg.storage.microstore_disks = vec![
-        MicroStoreDiskSettings {
-            disk_id: "disk-0".into(),
-            control_path: dir.path().join("disk-0.img"),
+    cfg.storage.microstore_disks = (0..3)
+        .map(|i| MicroStoreDiskSettings {
+            disk_id: format!("disk-{i}"),
+            control_path: dir.path().join(format!("disk-{i}.img")),
             devices: vec![],
             media_class: MediaClass::Nvme,
             disk_class: None,
             tier_role: None,
             labels: Default::default(),
             shards_override: Some(1),
-            backing_devices: vec!["phys-0".into()],
-        },
-        MicroStoreDiskSettings {
-            disk_id: "disk-1".into(),
-            control_path: dir.path().join("disk-1.img"),
-            devices: vec![],
-            media_class: MediaClass::Nvme,
-            disk_class: None,
-            tier_role: None,
-            labels: Default::default(),
-            shards_override: Some(1),
-            backing_devices: vec!["phys-1".into()],
-        },
-    ];
+            backing_devices: vec![format!("phys-{i}")],
+        })
+        .collect();
 
     gamja_agent::test_support::create_storage_images(&cfg, 64 << 20)?;
     let node = AgentNode::start(cfg)?;
     let router = node.microstore_router();
-    assert_eq!(router.shards().len(), 2);
+    assert_eq!(router.shards().len(), 3);
 
     // Zero sidecars (.slab / .overlay.wal / .store-approval) anywhere in dir.
     for entry in fs::read_dir(dir.path())? {
@@ -383,7 +357,7 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
         );
     }
 
-    // Both MicroStoreShards share the node-wide SlabFabric and have mandatory BlockContainers.
+    // All three MicroStoreShards share the node-wide SlabFabric and have mandatory BlockContainers.
     for shard in router.shards().iter() {
         assert!(shard.block_container().superblock().capacity > 0);
         assert!(node.local_backend().owns_replica(shard.replica_id));
@@ -417,27 +391,10 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
         assert_eq!(out, payload.as_bytes());
     }
 
-    // Live add_microstore_disk registers disk-2 into both MicroStoreRouter & BlockTransport.
-    let disk = DiskSpec {
-        disk_id: "disk-2".into(),
-        control_path: dir.path().join("disk-2.img"),
-        devices: vec![],
-        media_class: MediaClass::Nvme,
-        shards_override: Some(1),
-    };
-    pool::microstore::create_missing_images(
-        router.config(),
-        std::slice::from_ref(&disk),
-        64 << 20,
-    )?;
-    let added = node.add_microstore_disk(disk)?;
-    assert_eq!(added.len(), 1);
-    let r2 = router.shards()[2].replica_id;
-    assert!(node.local_backend().owns_replica(r2));
-
     // Per-disk fencing isolates disk-0 while disk-1/disk-2 stay healthy and serve :7000.
     let r0 = router.shards()[0].replica_id;
     let r1 = router.shards()[1].replica_id;
+    let r2 = router.shards()[2].replica_id;
     let fenced = node.fence_microstore_disk("disk-0", "simulated EIO")?;
     assert_eq!(fenced, vec![r0]);
     assert!(node.local_backend().is_disk_fenced(r0));

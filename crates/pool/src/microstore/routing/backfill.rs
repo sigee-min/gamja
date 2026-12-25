@@ -20,9 +20,9 @@ const RDB_PREFIXES: [&[u8]; 3] = [b"\x83rdb/r", b"\x83rdb/i", b"\x83rdb/q"];
 const SQS_PREFIXES: [&[u8]; 2] = [b"SQS1\0m\0", b"SQS1\0d\0"];
 
 #[derive(Default)]
-pub(crate) struct DiscoveredRoutes {
-    pub(crate) datasets: BTreeMap<DatasetId, u32>,
-    pub(crate) keys: BTreeMap<Vec<u8>, u32>,
+struct DiscoveredRoutes {
+    datasets: BTreeMap<DatasetId, u32>,
+    keys: BTreeMap<Vec<u8>, u32>,
 }
 
 /// Resolve persisted shard identities across `shards`, assign stable IDs to any new shards,
@@ -30,7 +30,7 @@ pub(crate) struct DiscoveredRoutes {
 pub(crate) fn bootstrap_topology_and_routes(
     mut shards: Vec<MicroStoreShard>,
     primary_locked_zero: bool,
-) -> Result<(RouterTopology, u32)> {
+) -> Result<RouterTopology> {
     let mut persisted_ids: Vec<Option<u32>> = Vec::with_capacity(shards.len());
     let mut used_ids = BTreeSet::new();
     if primary_locked_zero {
@@ -90,7 +90,7 @@ pub(crate) fn bootstrap_topology_and_routes(
     }
 
     let arc_shards: Vec<Arc<MicroStoreShard>> = shards.into_iter().map(Arc::new).collect();
-    Ok((rebuild_routes(arc_shards)?, next_id))
+    rebuild_routes(arc_shards)
 }
 
 /// Load persisted pins, persist missing shard identities and backfill unpinned data
@@ -104,7 +104,7 @@ pub(crate) fn rebuild_routes(shards: Vec<Arc<MicroStoreShard>>) -> Result<Router
 
     // Recover any unpinned legacy data across all mounted shards BEFORE serving traffic.
     let discovered = discover_unpinned_routes(&topology)?;
-    persist_discovered_routes_startup(&topology, &discovered)?;
+    persist_discovered_routes(&topology, &discovered)?;
 
     topology.dataset_routes.extend(discovered.datasets);
     topology.key_routes.extend(discovered.keys);
@@ -112,7 +112,7 @@ pub(crate) fn rebuild_routes(shards: Vec<Arc<MicroStoreShard>>) -> Result<Router
 }
 
 /// Persist each shard's stable `shard_id` identity inside its own `Store` if not yet written.
-pub(crate) fn persist_shard_identities(shards: &[Arc<MicroStoreShard>]) -> Result<()> {
+fn persist_shard_identities(shards: &[Arc<MicroStoreShard>]) -> Result<()> {
     for shard in shards {
         if shard.is_fenced() || shard.owner.runtime().is_follower() {
             continue;
@@ -135,7 +135,7 @@ pub(crate) fn persist_shard_identities(shards: &[Arc<MicroStoreShard>]) -> Resul
 /// Discover all pre-existing datasets and keyed entities persisted on `current.shards` that are
 /// not yet pinned in `current`. Enumerates all distinct candidates without truncation and counts
 /// only newly discovered assignments against the remaining route capacity.
-pub(crate) fn discover_unpinned_routes(current: &RouterTopology) -> Result<DiscoveredRoutes> {
+fn discover_unpinned_routes(current: &RouterTopology) -> Result<DiscoveredRoutes> {
     let mut discovered = DiscoveredRoutes::default();
     let budget = MAX_PINNED_ROUTES.saturating_sub(current.total_pins());
     for shard in &current.shards {
@@ -382,25 +382,11 @@ fn seek_distinct_u32_prefixes(
     seek_distinct_be_prefixes::<4>(snap, prefix, |raw| visit(u32::from_be_bytes(raw)))
 }
 
-/// Persist all newly discovered pins into each owning shard's `Store` (fail-closed on write error).
-pub(crate) fn persist_discovered_routes(
+/// Persist all newly discovered pins into each writable owning shard's `Store` (fail-closed on
+/// write error). Followers are skipped.
+fn persist_discovered_routes(
     current: &RouterTopology,
     discovered: &DiscoveredRoutes,
-) -> Result<()> {
-    persist_discovered_routes_inner(current, discovered, false)
-}
-
-fn persist_discovered_routes_startup(
-    current: &RouterTopology,
-    discovered: &DiscoveredRoutes,
-) -> Result<()> {
-    persist_discovered_routes_inner(current, discovered, true)
-}
-
-fn persist_discovered_routes_inner(
-    current: &RouterTopology,
-    discovered: &DiscoveredRoutes,
-    skip_follower: bool,
 ) -> Result<()> {
     if discovered.datasets.is_empty() && discovered.keys.is_empty() {
         return Ok(());
@@ -423,7 +409,7 @@ fn persist_discovered_routes_inner(
         let shard = current.shard_by_id(shard_id).ok_or_else(|| {
             Error::Conflict(format!("micro-store shard {shard_id} is not mounted").into())
         })?;
-        if skip_follower && shard.owner.runtime().is_follower() {
+        if shard.owner.runtime().is_follower() {
             continue;
         }
         ensure_route_store_writable(&shard)?;
