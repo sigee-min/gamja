@@ -98,13 +98,13 @@ pub struct TableEngine {
     /// `engine/` (`workers::spfresh_maintainer` and crate-level tests).
     pub(crate) vector_maint_lock: Arc<Mutex<()>>,
     pub(crate) vector_perf: Arc<AtomicVectorPerfMetrics>,
-    gsi_resolver: Arc<dyn projection::GsiResolver>,
+    gsi_resolver: Option<Arc<dyn projection::GsiResolver>>,
     pub(crate) schema_fences: Arc<[(TableId, u64)]>,
 }
 
 impl TableEngine {
     pub fn with_gsi_resolver(mut self, resolver: Arc<dyn projection::GsiResolver>) -> Self {
-        self.gsi_resolver = resolver;
+        self.gsi_resolver = Some(resolver);
         self
     }
 
@@ -153,7 +153,7 @@ impl TableEngine {
             cold_runtime,
             vector_maint_lock,
             vector_perf,
-            gsi_resolver: Arc::new(projection::LocalGsiResolver),
+            gsi_resolver: None,
             schema_fences: Arc::from([]),
         }
     }

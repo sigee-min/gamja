@@ -1,10 +1,11 @@
 //! GSI ownership, query routing, and atomic secondary entry transitions.
 
 use contracts::table::{
-    BranchGsiReply, BranchGsiRequest, Item, KeyScalar, PartitionDirectorySnapshot, ReplicaGroupId,
-    TableId, TableKey, TableSchema,
+    BranchGsiReply, BranchGsiRequest, Item, KeyScalar, PartitionDirectorySnapshot, PartitionRange,
+    ReplicaGroupId, TableId, TableKey, TablePort, TableSchema,
 };
 use model::Result;
+use std::sync::Arc;
 
 /// The first key selects the local owner. Branch deltas follow base ownership.
 #[derive(Clone, Copy)]
@@ -15,10 +16,7 @@ pub enum GsiOwner<'a> {
 }
 
 impl GsiOwner<'_> {
-    pub fn locate(
-        self,
-        directory: &contracts::table::PartitionDirectorySnapshot,
-    ) -> Result<&contracts::table::PartitionRange> {
+    pub fn locate(self, directory: &PartitionDirectorySnapshot) -> Result<&PartitionRange> {
         match self {
             Self::Group(group) => directory
                 .partitions
@@ -31,95 +29,50 @@ impl GsiOwner<'_> {
     }
 }
 
-/// A page pins one routing view across all batches, including empty results.
 pub trait GsiResolver: Send + Sync {
-    fn begin(&self, table: TableId, owner: GsiOwner<'_>) -> Result<Box<dyn GsiPage + '_>>;
-}
-
-pub struct GsiCandidate {
-    pub index: TableKey,
-    pub base: TableKey,
-}
-
-pub trait GsiPage {
-    fn epoch(&self) -> u64;
-    fn branch_directory(
+    fn begin(
         &self,
-        engine: &crate::engine::TableEngine,
         table: TableId,
+        owner: GsiOwner<'_>,
+        branch_query: bool,
     ) -> Result<PartitionDirectorySnapshot>;
+    fn remote(&self, range: &PartitionRange) -> Result<Option<Arc<dyn TablePort>>>;
     fn branch_call(
         &self,
+        owner: &PartitionRange,
         request: &BranchGsiRequest,
         local: &dyn Fn() -> Result<BranchGsiReply>,
     ) -> Result<BranchGsiReply>;
-    /// Results are aligned to the original scanner ordinals. Only confirmed misses are None.
-    fn resolve(
-        &self,
-        schema: &TableSchema,
-        candidates: &[GsiCandidate],
-        local: &dyn Fn(&TableKey) -> Result<Option<Item>>,
-    ) -> Result<Vec<Option<Item>>>;
-    fn revalidate(&self) -> Result<()>;
+    fn revalidate(&self, dir: &PartitionDirectorySnapshot) -> Result<()>;
 }
 
-pub struct LocalGsiResolver;
-
-impl GsiResolver for LocalGsiResolver {
-    fn begin(&self, _: TableId, _: GsiOwner<'_>) -> Result<Box<dyn GsiPage + '_>> {
-        Ok(Box::new(Self))
+/// One placement snapshot across all batches, including empty pages.
+pub(in crate::engine) struct GsiPage<'a> {
+    pub dir: PartitionDirectorySnapshot,
+    pub router: Option<&'a dyn GsiResolver>,
+}
+impl GsiPage<'_> {
+    pub fn revalidate(&self) -> Result<()> {
+        self.router.map_or(Ok(()), |r| r.revalidate(&self.dir))
     }
 }
-
-impl GsiPage for LocalGsiResolver {
-    fn epoch(&self) -> u64 {
-        1
-    }
-    fn branch_directory(
-        &self,
-        engine: &crate::engine::TableEngine,
-        table: TableId,
-    ) -> Result<PartitionDirectorySnapshot> {
-        contracts::table::PartitionDirectoryPort::get_directory(engine, table)
-    }
-    fn branch_call(
-        &self,
-        _: &BranchGsiRequest,
-        local: &dyn Fn() -> Result<BranchGsiReply>,
-    ) -> Result<BranchGsiReply> {
-        local()
-    }
-
-    fn resolve(
-        &self,
-        _: &TableSchema,
-        candidates: &[GsiCandidate],
-        local: &dyn Fn(&TableKey) -> Result<Option<Item>>,
-    ) -> Result<Vec<Option<Item>>> {
-        candidates
-            .iter()
-            .map(|candidate| local(&candidate.base))
-            .collect()
-    }
-
-    fn revalidate(&self) -> Result<()> {
-        Ok(())
-    }
-}
-
 impl crate::engine::TableEngine {
     pub(in crate::engine) fn gsi_route(
         &self,
         schema: &TableSchema,
         owner: GsiOwner<'_>,
-    ) -> Result<Box<dyn GsiPage + '_>> {
+        branch_query: bool,
+    ) -> Result<GsiPage<'_>> {
         // Platform indexes share the base row's transaction and placement.
-        let resolver = if crate::engine::cdc_gate::has_async_gsi(schema) {
-            self.gsi_resolver.as_ref()
-        } else {
-            &LocalGsiResolver
+        let router = self
+            .gsi_resolver
+            .as_deref()
+            .filter(|_| schema.has_async_gsi());
+        let dir = match router {
+            Some(r) => r.begin(schema.id, owner, branch_query)?,
+            None => self.single_partition_directory(schema.id),
         };
-        resolver.begin(schema.id, owner)
+        Ok(GsiPage { dir, router })
     }
 }
 
