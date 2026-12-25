@@ -68,14 +68,6 @@ pub struct MultiVecSearchResp {
     pub result: MultiVectorQueryResp,
 }
 
-pub(super) fn build_hybrid_query_req(
-    table_id: TableId,
-    mut input: HybridSearchReq,
-) -> Result<HybridQueryReq> {
-    input.0.table_id = table_id;
-    Ok(input.0)
-}
-
 pub(super) fn build_multivec_query_req(
     table_id: TableId,
     mut input: MultiVecSearchReq,

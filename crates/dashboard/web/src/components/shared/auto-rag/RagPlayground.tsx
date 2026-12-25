@@ -53,8 +53,6 @@ import type {
   TableOverviewView,
 } from '@/lib/types';
 
-type RetrievalMode = 'lexical' | 'explicit_vector' | 'hybrid';
-
 type InputPart = 'text' | 'vector' | 'options';
 
 interface CompletedRun {
@@ -62,7 +60,6 @@ interface CompletedRun {
   tableId: number;
   generation: number;
   providerFingerprint: string;
-  mode: RetrievalMode;
   textAttr: string;
   payload: HybridSearchRequest;
   response: HybridSearchResponse;
@@ -90,8 +87,6 @@ const isBranchRejection = (err: unknown) =>
   err.status === 400 &&
   err.message.toLowerCase().includes('branch');
 
-const modeKey = (mode: RetrievalMode) => `rag_playground.mode_${mode}` as const;
-
 export function RagPlayground({
   bucket,
   csrfToken,
@@ -108,6 +103,7 @@ export function RagPlayground({
   const [sparseIndex, setSparseIndex] = React.useState('');
   const [denseIndex, setDenseIndex] = React.useState('');
   const [textQuery, setTextQuery] = React.useState('');
+  const [lexicalOnly, setLexicalOnly] = React.useState(false);
   const [denseVecRaw, setDenseVecRaw] = React.useState('');
   const [topK, setTopK] = React.useState('10');
   const [fusionKind, setFusionKind] = React.useState<FusionKind>('rrf');
@@ -135,13 +131,17 @@ export function RagPlayground({
   const branchBlocked = isUnsupportedBranch(branchName);
   const targetTable = status?.target_table?.trim() || '';
 
-  /** What helps after a failure, beside the words of the server. */
-  const adviceFor = (err: unknown) =>
-    isRetiredGenerationError(err)
-      ? t('rag_playground.generation_retired', undefined, locale)
-      : isBranchRejection(err)
-        ? t('rag_playground.unsupported_branch', { branch: branchName?.trim() || 'branch' }, locale)
-        : undefined;
+  function adviceFor(err: unknown) {
+    if (isRetiredGenerationError(err)) return t('rag_playground.generation_retired', undefined, locale);
+    if (isBranchRejection(err)) {
+      return t('rag_playground.unsupported_branch', { branch: branchName?.trim() || 'branch' }, locale);
+    }
+    if (!(err instanceof Error)) return;
+    if (err.message.includes('ProviderTimeout')) return t('rag_playground.timeout', undefined, locale);
+    if (err.message.includes('index requires an explicit vector')) {
+      return t('rag_playground.vector_required', undefined, locale);
+    }
+  }
 
   const loadTableMetadata = React.useCallback(async () => {
     metaAbortRef.current?.abort();
@@ -183,7 +183,7 @@ export function RagPlayground({
       setDenseIndex((prev) =>
         match.vector_indexes.some((idx) => idx.name === prev)
           ? prev
-          : match.vector_indexes[0]?.name ?? '',
+          : (match.vector_indexes.find((idx) => idx.embedding) ?? match.vector_indexes[0])?.name ?? '',
       );
       setPayloadAttr((prev) =>
         match.payload_indexes.some((idx) => idx.attribute === prev)
@@ -210,6 +210,7 @@ export function RagPlayground({
     setLastRun(null);
     setTextQuery('');
     setDenseVecRaw('');
+    setLexicalOnly(false);
     setSparseIndex('');
     setDenseIndex('');
     setPayloadAttr('');
@@ -220,7 +221,7 @@ export function RagPlayground({
       metaAbortRef.current?.abort();
       searchAbortRef.current?.abort();
     };
-  }, [bucket]);
+  }, [bucket, targetTable]);
 
   React.useEffect(() => {
     void loadTableMetadata();
@@ -233,12 +234,10 @@ export function RagPlayground({
   const hasAnyIndex = hasSparse || hasDense;
   const noIndexedData = Boolean(status && !status.enabled && status.indexed === 0);
 
-  const previewMode: RetrievalMode =
-    textQuery.trim() && denseVecRaw.trim()
-      ? 'hybrid'
-      : denseVecRaw.trim()
-        ? 'explicit_vector'
-        : 'lexical';
+  const automatic = Boolean(activeDense?.embedding && !(hasSparse && lexicalOnly) && !denseVecRaw.trim());
+  const canQueryText = hasSparse || automatic;
+  const queryLabel = t(automatic ? 'rag_playground.query' : 'rag_playground.lexical_query', undefined, locale);
+  const embedding = lastRun?.response.embedding;
 
   const executeSearch = React.useCallback(
     async (explicitPayload?: HybridSearchRequest) => {
@@ -247,32 +246,22 @@ export function RagPlayground({
 
       let at: InputPart = 'vector';
       let payload: HybridSearchRequest;
-      let mode: RetrievalMode;
       const textAttr = activeSparse?.attribute || 'body';
 
       try {
         if (explicitPayload) {
           payload = explicitPayload;
-          mode =
-            payload.text_query && payload.dense_vector
-              ? 'hybrid'
-              : payload.dense_vector
-                ? 'explicit_vector'
-                : 'lexical';
         } else {
-          const trimmedText = hasSparse ? textQuery.trim() : '';
+          const trimmedText = canQueryText ? textQuery.trim() : '';
           const denseVector = hasDense
             ? parseVectorInput(denseVecRaw, activeDense?.dimension, true)
             : null;
-          if (!hasDense && denseVecRaw.trim()) {
-            throw new Error(t('rag_playground.no_vector_index', undefined, locale));
+          if (!canQueryText && !denseVector && activeDense) {
+            throw new Error(t('rag_playground.vector_required', undefined, locale));
           }
           at = 'text';
           if (!trimmedText && denseVector === null) {
             throw new Error(t('rag_playground.query_required', undefined, locale));
-          }
-          if (trimmedText && !activeSparse) {
-            throw new Error(t('rag_playground.no_sparse_index', undefined, locale));
           }
           at = 'options';
           const fusion = parseFusionStrategy(fusionKind, rrfK, denseWeight, sparseWeight);
@@ -283,16 +272,10 @@ export function RagPlayground({
             payloadMax,
             tableMeta.payload_indexes,
           );
-          mode =
-            trimmedText && denseVector !== null
-              ? 'hybrid'
-              : denseVector !== null
-                ? 'explicit_vector'
-                : 'lexical';
           payload = {
-            dense_index: denseVector !== null ? activeDense!.name : null,
+            dense_index: automatic || denseVector ? activeDense!.name : null,
             dense_vector: denseVector,
-            sparse_index: trimmedText ? activeSparse!.name : null,
+            sparse_index: trimmedText && activeSparse ? activeSparse.name : null,
             text_query: trimmedText || null,
             fusion,
             payload_filter: payloadFilter,
@@ -335,7 +318,6 @@ export function RagPlayground({
           tableId: response.table_id,
           generation: runGeneration,
           providerFingerprint: runFingerprint,
-          mode,
           textAttr,
           payload,
           response,
@@ -363,7 +345,8 @@ export function RagPlayground({
       failed,
       fusionKind,
       hasDense,
-      hasSparse,
+      automatic,
+      canQueryText,
       locale,
       onRefreshStatus,
       payloadAttr,
@@ -458,13 +441,6 @@ export function RagPlayground({
       </CardHeader>
 
       <CardContent className="space-y-4">
-        <div
-          role="note"
-          className="rounded-md border border-line bg-sunk/50 px-3 py-2 text-sm text-ink3"
-        >
-          {t(modeKey(previewMode), undefined, locale)}
-        </div>
-
         {loadingTable && (
           <div role="status" className="text-sm text-ink3">
             {t('rag_playground.loading_table', undefined, locale)}
@@ -532,19 +508,19 @@ export function RagPlayground({
           >
             <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
               <div className="space-y-1 md:col-span-2">
-                <FormField label={t('rag_playground.lexical_query', undefined, locale)} error={errorAt('text')}>
+                <FormField label={queryLabel} error={errorAt('text')}>
                   {(control) => (
                     <Input
                       {...control}
-                      aria-label={t('rag_playground.lexical_query', undefined, locale)}
+                      aria-label={queryLabel}
                       placeholder={t('rag_playground.lexical_placeholder', undefined, locale)}
                       value={textQuery}
-                      disabled={!hasSparse || branchBlocked}
+                      disabled={!canQueryText || branchBlocked}
                       onChange={(e) => setTextQuery(e.target.value)}
                     />
                   )}
                 </FormField>
-                {!hasSparse && (
+                {!canQueryText && (
                   <p className="text-xs text-bad">
                     {t('rag_playground.no_sparse_index', undefined, locale)}
                   </p>
@@ -578,32 +554,53 @@ export function RagPlayground({
             </div>
 
             <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-              <div className="space-y-1 md:col-span-2">
-                <FormField label={t('vector.dense_vector', undefined, locale)} error={errorAt('vector')}>
-                  {(control) => (
-                    <Input
-                      {...control}
-                      aria-label={t('vector.dense_vector', undefined, locale)}
-                      placeholder="0.1, 0.2, 0.3, 0.4"
-                      value={denseVecRaw}
-                      disabled={!hasDense || branchBlocked}
-                      className="font-code"
-                      onChange={(e) => setDenseVecRaw(e.target.value)}
-                    />
-                  )}
-                </FormField>
-                <p className="text-xs text-ink3">
-                  {activeDense
-                    ? t('rag_playground.explicit_vector_hint', { dims: activeDense.dimension }, locale)
-                    : t('rag_playground.no_vector_index', undefined, locale)}
-                </p>
+              <div className="space-y-2 md:col-span-2">
+                {activeDense?.embedding && hasSparse && !denseVecRaw.trim() && (
+                  <label className="flex items-center gap-2 text-sm">
+                    <Switch checked={lexicalOnly} onCheckedChange={setLexicalOnly} disabled={branchBlocked} />
+                    {t('rag_playground.sparse_only', undefined, locale)}
+                  </label>
+                )}
+                {activeDense && (
+                  <details
+                    key={activeDense.name}
+                    open={!activeDense.embedding}
+                    onToggle={(event) => {
+                      if (!event.currentTarget.open) setDenseVecRaw('');
+                    }}
+                  >
+                    <summary className="cursor-pointer py-1 text-sm font-medium phone:py-3">
+                      {t('rag_playground.advanced', undefined, locale)}
+                    </summary>
+                    <FormField label={t('vector.dense_vector', undefined, locale)} error={errorAt('vector')}>
+                      {(control) => (
+                        <Input
+                          {...control}
+                          aria-label={t('vector.dense_vector', undefined, locale)}
+                          placeholder="0.1, 0.2, 0.3, 0.4"
+                          value={denseVecRaw}
+                          disabled={branchBlocked}
+                          className="font-code"
+                          onChange={(e) => setDenseVecRaw(e.target.value)}
+                        />
+                      )}
+                    </FormField>
+                    <p className="mt-1 text-xs text-ink3">
+                      {t('rag_playground.explicit_vector_hint', { dims: activeDense.dimension }, locale)}
+                    </p>
+                  </details>
+                )}
               </div>
 
               <FormField label={t('vector.dense_index', undefined, locale)}>
                 {(control) => (
                   <Select
                     value={denseIndex}
-                    onValueChange={setDenseIndex}
+                    onValueChange={(name) => {
+                      setDenseIndex(name);
+                      setDenseVecRaw('');
+                      setLexicalOnly(false);
+                    }}
                     disabled={!hasDense || branchBlocked}
                   >
                     <SelectTrigger
@@ -762,7 +759,7 @@ export function RagPlayground({
         {lastRun && (
           <div className="space-y-2 rounded-md border border-line bg-sunk/50 p-3 text-sm">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="font-code text-ink">
+              <div className="break-all font-code text-ink">
                 {t(
                   'rag_playground.provenance',
                   {
@@ -774,7 +771,12 @@ export function RagPlayground({
                   locale,
                 )}
               </div>
-              <span className="text-ink3">{t(modeKey(lastRun.mode), undefined, locale)}</span>
+              <span role="status" className="break-all text-ink2">
+                {embedding
+                  ? t(embedding.cached ? 'rag_playground.cached' : 'rag_playground.generated',
+                      { provider: embedding.provider_id, generation: embedding.generation }, locale)
+                  : t(lastRun.payload.dense_vector ? 'rag_playground.mode_explicit_vector' : 'rag_playground.mode_lexical', undefined, locale)}
+              </span>
             </div>
             <div className="flex flex-wrap gap-2">
               <Button
@@ -794,19 +796,19 @@ export function RagPlayground({
                 </summary>
                 <div className="mt-1 space-y-2">
                   <p className="text-ink2">
-                    {t('userView.command_key', { scope: t('userView.scope_dynamodb', undefined, locale) }, locale)}
+                    {embedding ? t('rag_playground.credentials', undefined, locale) : t('userView.command_key', { scope: t('userView.scope_dynamodb', undefined, locale) }, locale)}
                   </p>
                   <a className="inline-flex min-h-6 items-center text-accent underline phone:min-h-11" href="#/credentials">
                     {t('userView.open_credentials', undefined, locale)}
                   </a>
                   <CommandBlock
                     label={t('rag_playground.command', undefined, locale)}
-                    copyLabel={t('userView.copy_command', undefined, locale)}
+                    copyLabel={t('rag_playground.copy_cli', undefined, locale)}
                     text={tableCommand('HybridSearch', requestBody)}
                   />
                   <CommandBlock
                     label={t('rag_playground.request_body', undefined, locale)}
-                    copyLabel={t('userView.copy_json', undefined, locale)}
+                    copyLabel={t('rag_playground.copy_sdk', undefined, locale)}
                     text={JSON.stringify(requestBody, null, 2)}
                   />
                 </div>

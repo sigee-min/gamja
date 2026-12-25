@@ -12,9 +12,9 @@ pub mod query;
 pub use models::{TableClusterTelemetry, TableOverviewView};
 #[cfg(feature = "admin")]
 pub(crate) use platform::{collect_platform_tables, inspect_platform_table};
-pub use query::{
-    HybridSearchReq, MultiVecSearchReq, execute_hybrid_search, execute_multivec_search,
-};
+#[cfg(feature = "admin")]
+pub use query::execute_hybrid_search;
+pub use query::{HybridSearchReq, MultiVecSearchReq, execute_multivec_search};
 
 use contracts::{
     agent::AgentTelemetry,

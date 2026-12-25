@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { RagPlayground } from '@/components/shared/auto-rag/RagPlayground';
 import { VectorWorkbench } from '@/components/admin/VectorWorkbench';
 import { tableCommand } from '@/components/shared/dataCommands';
 import { NotificationProvider } from '@/components/shared/notifications';
@@ -20,6 +21,8 @@ vi.mock('@/lib/api', async (importOriginal) => {
   return {
     ...actual,
     hybridSearchTable: vi.fn(),
+    hybridSearchUserTable: vi.fn(),
+    getUserTables: vi.fn(),
     multiVecSearchTable: vi.fn(),
   };
 });
@@ -31,6 +34,35 @@ function wrap(ui: React.ReactNode) {
     </TooltipProvider>,
   );
 }
+
+it.each(['bound', 'dense only', 'explicit', 'sparse'])('tenant retrieval with %s input', async (mode) => {
+  const bound = mode === 'bound' || mode === 'dense only';
+  const dense = SAMPLE_TABLE.vector_indexes[0];
+  const embedding = bound ? { provider_id: 'offline', generation: 2 } : undefined;
+  const sparse_indexes = mode === 'dense only' ? [] : SAMPLE_TABLE.sparse_indexes;
+  const table = { ...SAMPLE_TABLE, sparse_indexes, vector_indexes: [{ ...dense, embedding }] };
+  vi.mocked(api.getUserTables).mockResolvedValue({ tables: [table] });
+  const search = vi.mocked(api.hybridSearchUserTable).mockResolvedValue({
+    table: table.name, table_id: 1, plan: null, items: [],
+    embedding: embedding && { ...embedding, cached: true },
+  });
+  wrap(<RagPlayground bucket="docs" csrfToken="csrf" status={{
+    bucket: 'docs', target_table: table.name, enabled: true, indexed: 3, state: 'ready',
+    policy_id: 'docs', generation: 1, provider_fingerprint: 'fp', pending: 0, failed: 0,
+    revision: 1, max_object_bytes: 100,
+  }} />);
+  const user = userEvent.setup();
+  if (mode === 'explicit') await user.type(await screen.findByLabelText('Dense Vector'), '1,2,3,4');
+  else await user.type(await screen.findByRole('textbox', { name: /query/i }), 'raft');
+  await user.click(screen.getByRole('button', { name: 'Run Search' }));
+  expect(search.mock.lastCall?.[1]).toMatchObject({
+    dense_index: mode === 'sparse' ? null : dense.name,
+    dense_vector: mode === 'explicit' ? [1, 2, 3, 4] : null,
+    sparse_index: mode === 'explicit' ? null : sparse_indexes[0]?.name ?? null,
+    text_query: mode === 'explicit' ? null : 'raft',
+  });
+  if (bound) expect(await screen.findByText(/offline.*2.*cache hit/i)).toBeVisible();
+});
 
 function makeHits(count: number): HybridScoredItem[] {
   return Array.from({ length: count }, (_, i) => ({

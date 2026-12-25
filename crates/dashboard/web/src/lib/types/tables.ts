@@ -13,6 +13,7 @@ export interface TableSecondaryIndexView {
 
 export interface TableVectorIndexView {
   name: string;
+  embedding?: { provider_id: string; generation: number };
   vector_attr: string;
   dimension: number;
   metric: string;
@@ -165,6 +166,7 @@ export interface HybridScoredItem extends ScoredTableItem {
 }
 
 export interface HybridSearchResponse {
+  embedding?: { provider_id: string; generation: number; cached: boolean };
   table: string;
   table_id: number;
   items: HybridScoredItem[];

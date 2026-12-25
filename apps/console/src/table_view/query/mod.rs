@@ -4,11 +4,12 @@ mod builder;
 
 pub use builder::{HybridSearchReq, HybridSearchResp, MultiVecSearchReq, MultiVecSearchResp};
 
-use builder::{build_hybrid_query_req, build_multivec_query_req};
+use builder::build_multivec_query_req;
 use contracts::table::{TableSchema, VectorSearchPort};
 use model::Result;
 use transport::{AgentPool, ControllerClient, PooledTableClient};
 
+#[cfg(feature = "admin")]
 pub fn execute_hybrid_search(
     pool: &AgentPool,
     controller: Option<&ControllerClient>,
@@ -16,7 +17,8 @@ pub fn execute_hybrid_search(
     input: HybridSearchReq,
 ) -> Result<HybridSearchResp> {
     let (schema, pooled) = prepare_table_search(pool, controller, table_name)?;
-    let req = build_hybrid_query_req(schema.id, input)?;
+    let mut req = input.0;
+    req.table_id = schema.id;
     req.validate()?;
     let result = pooled.hybrid_query(&req)?;
     Ok(HybridSearchResp {
