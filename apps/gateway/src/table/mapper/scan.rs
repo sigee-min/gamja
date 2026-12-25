@@ -26,7 +26,7 @@ pub(super) fn handle_scan(
     let limit = opt_uint(obj, &["Limit"])?.unwrap_or(100);
     let mut names = decode_attr_names(obj.get("ExpressionAttributeNames"))?;
     let values = decode_attr_values(obj.get("ExpressionAttributeValues"))?;
-    let filter = opt_str(obj, &["FilterExpression"])?.map(|expression| FilterExpr {
+    let filter = super::read_filter_expression(obj, "ScanFilter")?.map(|expression| FilterExpr {
         expression,
         expr_attr_names: names.clone(),
         expr_attr_values: values,

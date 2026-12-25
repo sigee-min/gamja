@@ -428,7 +428,7 @@ pub(super) fn handle_query(
         .get("KeyConditionExpression")
         .and_then(Value::as_str)
         .ok_or_else(|| DynamoError::validation("Query requires KeyConditionExpression"))?;
-    let filter = opt_str(obj, &["FilterExpression"])?.map(|expression| FilterExpr {
+    let filter = super::read_filter_expression(obj, "QueryFilter")?.map(|expression| FilterExpr {
         expression,
         expr_attr_names: names.clone(),
         expr_attr_values: values.clone(),
