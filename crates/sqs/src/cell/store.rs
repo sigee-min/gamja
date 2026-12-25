@@ -124,6 +124,29 @@ pub struct CellDurableStore {
     durability: Arc<dyn KvDurabilityPort>,
 }
 
+pub(super) struct MessageDelete {
+    pub cell_idx: usize,
+    pub seq: u64,
+    key: Vec<u8>,
+    slab: Option<PayloadStorage>,
+    pub delayed: bool,
+}
+
+impl MessageDelete {
+    pub fn new(qhash: &[u8; 8], msg: StoredMessageRecord, recovered_at_ms: u64) -> Self {
+        Self {
+            cell_idx: usize::from(msg.cell) % super::NUM_CELLS,
+            seq: msg.seq,
+            key: msg_key(qhash, msg.cell, msg.seq),
+            delayed: super::refill::spill_is_delayed(&(&msg).into(), recovered_at_ms),
+            slab: match msg.payload {
+                PayloadStorage::Inline(_) => None,
+                payload => Some(payload),
+            },
+        }
+    }
+}
+
 impl CellDurableStore {
     pub fn new(store: Arc<Store>, slab: Arc<dyn SlabPort>) -> Self {
         Self::with_durability(store, slab, Arc::new(NoopKvDurabilityPort))
@@ -148,23 +171,27 @@ impl CellDurableStore {
         self.durability
             .before_write(scope_id)
             .map_err(SqsError::from_model_error)?;
+        self.apply_ops(scope_id, ops)
+            .map_err(SqsError::from_model_error)?;
+        self.finish_commit(scope_id)
+    }
+
+    fn apply_ops(&self, scope_id: u64, ops: &[KvOp<'_>]) -> model::Result<()> {
         let encoded = encode_tkv1_ops(
             ops.iter().map(|op| match *op {
                 KvOp::Put(k, v) => KvBatchOp::Put(k, v),
                 KvOp::Delete(k) => KvBatchOp::Delete(k),
             }),
             ops.len() * 64,
-        )
-        .map_err(SqsError::from_model_error)?;
-        let replicated = self
-            .durability
-            .commit_kv_ops(scope_id, &encoded)
-            .map_err(SqsError::from_model_error)?;
+        )?;
+        let replicated = self.durability.commit_kv_ops(scope_id, &encoded)?;
         if !replicated {
-            self.store
-                .commit_kv_ops(ops, KV_COMMIT_TIMEOUT)
-                .map_err(SqsError::from_model_error)?;
+            self.store.commit_kv_ops(ops, KV_COMMIT_TIMEOUT)?;
         }
+        Ok(())
+    }
+
+    fn finish_commit(&self, scope_id: u64) -> SqsResult<()> {
         let gen_num = self
             .store
             .generation()
@@ -280,6 +307,20 @@ impl CellDurableStore {
         rest: &[(&[u8], Option<&[u8]>)],
         ops: &[KvOp<'_>],
     ) -> SqsResult<bool> {
+        let committed = self.apply_guarded(scope_id, first, rest, ops)?;
+        if committed {
+            self.finish_commit(scope_id)?;
+        }
+        Ok(committed)
+    }
+
+    fn apply_guarded(
+        &self,
+        scope_id: u64,
+        first: (&[u8], Option<&[u8]>),
+        rest: &[(&[u8], Option<&[u8]>)],
+        ops: &[KvOp<'_>],
+    ) -> SqsResult<bool> {
         let guards = std::iter::once(first).chain(rest.iter().copied());
         let mut batch = Vec::with_capacity(1 + rest.len() + ops.len());
         let mut size_hint = 32 * (1 + rest.len() + ops.len());
@@ -326,17 +367,7 @@ impl CellDurableStore {
                     .map_err(SqsError::from_model_error)?
             }
         };
-        if !committed {
-            return Ok(false);
-        }
-        let gen_num = self
-            .store
-            .generation()
-            .map_err(SqsError::from_model_error)?;
-        self.durability
-            .after_commit(scope_id, gen_num)
-            .map_err(SqsError::from_model_error)?;
-        Ok(true)
+        Ok(committed)
     }
 
     /// Replace a message record only if it still equals `expected_raw` (from
@@ -445,14 +476,114 @@ impl CellDurableStore {
     }
 
     pub fn delete_keys_batch(&self, keys: &[Vec<u8>]) -> SqsResult<()> {
-        if keys.is_empty() {
-            return Ok(());
-        }
-        for chunk in keys.chunks(256) {
-            let ops: Vec<KvOp<'_>> = chunk.iter().map(|k| KvOp::Delete(k.as_slice())).collect();
-            self.commit_durable_kv_ops(0, &ops)?;
+        self.delete_keys(keys, Vec::as_slice, |_| {})
+    }
+
+    // The scan window bounds memory only. Reserve the replicated projection cursor
+    // and charge the encoded delete keys before admitting a transaction.
+    pub(super) fn delete_keys<T>(
+        &self,
+        mut rows: &[T],
+        key: impl Fn(&T) -> &[u8],
+        mut confirmed: impl FnMut(&T),
+    ) -> SqsResult<()> {
+        use volume::{
+            AppendedPageBudgetExceeded, PAGE_BYTES,
+            budget::{MAX_WRITE_BYTES, WriteCost},
+            journal::approval::ProjectionOrigin,
+            tree::max_appended_pages,
+        };
+        let limits = self.store.limits();
+        let transfer = self
+            .durability
+            .tkv1_transfer_limit()
+            .unwrap_or(limits.max_transfer_bytes)
+            .min(limits.max_transfer_bytes);
+        let mut ops = Vec::new();
+        while !rows.is_empty() {
+            let mut cost = ProjectionOrigin::WRITE_COST;
+            let mut pages = ProjectionOrigin::max_pages();
+            let mut frame = contracts::storage::TKV1_MAGIC.len() + size_of::<u32>();
+            for k in rows.iter().map(&key) {
+                cost = cost
+                    + WriteCost {
+                        operations: 1,
+                        bytes: k.len(),
+                    };
+                pages += max_appended_pages([(k.len(), None)]);
+                frame += size_of::<u8>() + size_of::<u32>() + k.len();
+                if !ops.is_empty()
+                    && (!cost.fits(limits.write_limit())
+                        || pages > MAX_WRITE_BYTES / PAGE_BYTES
+                        || frame > transfer)
+                {
+                    break;
+                }
+                ops.push(KvOp::Delete(k));
+            }
+            loop {
+                self.durability
+                    .before_write(0)
+                    .map_err(SqsError::from_model_error)?;
+                match self.apply_ops(0, &ops) {
+                    Ok(()) => break,
+                    Err(e)
+                        if ops.len() > 1
+                            && AppendedPageBudgetExceeded::from_error(&e).is_some() =>
+                    {
+                        ops.truncate(ops.len() / 2)
+                    }
+                    Err(e) => return Err(SqsError::from_model_error(e)),
+                }
+            }
+            let (done, rest) = rows.split_at(ops.len());
+            done.iter().for_each(&mut confirmed);
+            self.finish_commit(0)?;
+            rows = rest;
+            ops.clear();
         }
         Ok(())
+    }
+
+    pub(super) fn delete_messages(
+        &self,
+        qhash: &[u8; 8],
+        pending: &mut Vec<MessageDelete>,
+        mut confirmed: impl FnMut(&MessageDelete),
+    ) -> SqsResult<()> {
+        // A slab key is its own conditional transaction. Drain only the
+        // confirmed prefix, even when the post-commit notification fails.
+        let mut done = 0;
+        let mut publish = |row: &MessageDelete| {
+            confirmed(row);
+            done += 1;
+        };
+        let result = pending
+            .chunk_by(|a, b| a.slab.is_none() && b.slab.is_none())
+            .try_for_each(|run| {
+                let first = &run[0];
+                let Some(payload) = &first.slab else {
+                    return self.delete_keys(run, |r| &r.key, &mut publish);
+                };
+                let scope = u64::from_be_bytes(*qhash);
+                let Some((current, raw)) =
+                    self.get_message_raw(qhash, first.cell_idx as u16, first.seq)?
+                else {
+                    publish(first);
+                    return Ok(());
+                };
+                let key = first.key.as_slice();
+                if current.payload != *payload
+                    || !self.apply_guarded(scope, (key, Some(&raw)), &[], &[KvOp::Delete(key)])?
+                {
+                    return Err(SqsError::internal("message changed during cleanup"));
+                }
+                self.release_payload(payload);
+                publish(first);
+                self.finish_commit(scope)
+            });
+        pending.drain(..done);
+        result
     }
 }
 

@@ -939,6 +939,102 @@ fn capped(h: &CellHarness, cap: usize) -> Capped {
 }
 
 #[test]
+fn purge_publishes_only_committed_deletes() {
+    use model::Error;
+    // Inline keys followed by one slab, failing commit call, remaining messages.
+    for (n, fail, left) in [(1, 1, 2), (4, 3, 3), (4, 0, 0)] {
+        let h = CellHarness::new("partial.fifo", true, 32, None);
+        let (rt, _) = h.open();
+        for i in 0..n {
+            h.send(&rt, &format!("item-{i:03}"), Some("g"));
+        }
+        h.send(&rt, &crate::support::body('x'), Some("g"));
+        h.durability.commit.arm_at(move |call| {
+            if call == 1 {
+                Err(Error::backend(volume::AppendedPageBudgetExceeded {
+                    pages_needed: n,
+                    limit: n / 2,
+                }))
+            } else if call == fail {
+                Err(Error::outcome_unknown("lost response"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(rt.purge().is_err(), left > 0);
+        if left > 0 {
+            assert_eq!(h.durability.commit.calls.count(), fail);
+        }
+        h.durability.commit.clear();
+        assert_eq!(h.slab.releases(), usize::from(left == 0));
+        assert_eq!(rt.approximate_counts(), (left, 0, 0));
+        assert_eq!(h.receive(&rt, 10).unwrap().len(), left);
+        let (rt, _) = h.open();
+        assert_eq!(rt.approximate_counts(), (0, left, 0));
+        rt.purge().unwrap();
+        assert_eq!(h.slab.releases(), 1);
+        assert_eq!(h.open().0.approximate_counts(), (0, 0, 0));
+    }
+}
+
+#[test]
+fn cleanup_survives_reopen_and_preserves_live_fifo_records() {
+    use sqs::cell::{
+        fifo_order::group_head_prefix,
+        store::{dedup_prefix, msg_prefix},
+    };
+    for heads_only in [true, false] {
+        let mut h = CellHarness::new("cleanup.fifo", true, 32, None);
+        h.queue.message_retention_period = 60;
+        let (rt, _) = h.open();
+        let keys = || {
+            let (store, q) = (&h.store, &rt.qhash);
+            [msg_prefix(q), dedup_prefix(q), group_head_prefix(q)].map(|p| {
+                let page = store.scan_prefix(&p, None, volume::tree::MAX_SCAN).unwrap();
+                page.entries.len()
+            })
+        };
+        for i in 0..128 {
+            let id = format!("item-{i:03}");
+            h.send(&rt, &id, Some(if heads_only { &id } else { "g" }));
+            if heads_only {
+                let m = h.receive(&rt, 1).unwrap().pop().unwrap();
+                rt.delete_message(&h.queue, &m.receipt_handle).unwrap();
+            }
+        }
+        if !heads_only {
+            for i in 0..128 {
+                let body = format!("slab-{i:03}{}", crate::support::body('s'));
+                h.send(&rt, &body, Some("g"));
+            }
+        }
+        h.advance_secs(301);
+        if !heads_only {
+            h.send(&rt, "survivor", Some("g"));
+        }
+        h.durability.reset();
+        let (reopened, _) = h.open();
+        assert!(h.durability.commits.count() > 1);
+        if heads_only {
+            assert_eq!(keys(), [0, 0, 128]);
+        } else {
+            assert_eq!(keys(), [1, 1, 1]);
+            assert_eq!(h.slab.releases(), 128);
+            assert_eq!(h.receive(&reopened, 1).unwrap()[0].body, "survivor");
+        }
+        h.durability.reset();
+        reopened.purge().unwrap();
+        assert!(h.durability.commits.count() > 1);
+        assert_eq!(keys(), [0; 3]);
+        let (rt, _) = h.open();
+        for msg in ["first-01", "second02"] {
+            h.send(&rt, msg, Some("item-000"));
+        }
+        assert_eq!(h.receive(&rt, 1).unwrap()[0].body, "first-01");
+    }
+}
+
+#[test]
 #[allow(clippy::disallowed_methods)] // The commit hook blocks a plain OS thread.
 fn spilled_records_keep_one_charge_through_expiry_refill_and_reopen() {
     // Resident cap (all filled), resident delay, spill delay, retention, first drain at,
@@ -1353,6 +1449,9 @@ async fn purge_admission_is_durable_and_scoped_to_one_generation() {
         });
         let engine = open(store.clone(), table.clone(), Arc::new(hook), 7);
         send_msg(&engine, &url, crate::support::body('a')).await;
+        for _ in 0..if pause == "before admission" { 256 } else { 0 } {
+            send_msg(&engine, &url, "old").await;
+        }
         *armed.lock() = true;
         let got = edit(&engine, &url, "purge").await.err().map(|e| e.code);
         q_attrs(&engine, &url).await;

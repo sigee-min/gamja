@@ -86,31 +86,13 @@ impl CellDurableStore {
         )
     }
 
-    /// Delete every FIFO group head of `qhash` in bounded 256-key batches.
+    /// Delete every FIFO group head of `qhash` in bounded scan windows.
     pub(crate) fn purge_group_heads(&self, qhash: &[u8; 8]) -> SqsResult<()> {
         let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
-        let mut keys: Vec<Vec<u8>> = Vec::with_capacity(256);
-        let mut callback_err: Option<SqsError> = None;
-        snap.scan_prefix_iter(&group_head_prefix(qhash), 128)
-            .visit(|key, _| {
-                if callback_err.is_some() {
-                    return Ok(());
-                }
-                keys.push(key.to_vec());
-                if keys.len() >= 256 {
-                    if let Err(e) = self.delete_keys_batch(&keys) {
-                        callback_err = Some(e);
-                    }
-                    keys.clear();
-                }
-                Ok(())
-            })
-            .map_err(SqsError::from_model_error)?;
-        if let Some(err) = callback_err {
-            return Err(err);
-        }
-        if !keys.is_empty() {
-            self.delete_keys_batch(&keys)?;
+        let prefix = group_head_prefix(qhash);
+        let mut scan = snap.scan_prefix_iter(&prefix, volume::tree::MAX_SCAN);
+        while let Some(page) = scan.next_page().map_err(SqsError::from_model_error)? {
+            self.delete_keys(&page.entries, |(key, _)| key, |_| {})?;
         }
         Ok(())
     }

@@ -1,10 +1,10 @@
 //! Demand-paged bounded refill of SQS cell working sets from durable KV storage.
 
 use super::{
-    CellShard, EXPIRED_DELETE_BATCH_SIZE, MsgIndex, MsgState, NUM_CELLS, QueueRuntime,
-    codec::{MoveClaim, PayloadStorage, StoredMessageRecordRef, initial_receipt_gen},
+    CellShard, DELETE_SCAN_WINDOW, MsgIndex, MsgState, NUM_CELLS, QueueRuntime,
+    codec::{MoveClaim, StoredMessageRecordRef, initial_receipt_gen},
     enqueue_delayed_in_shard, enqueue_ready_in_shard,
-    store::{CellDurableStore, msg_key, queue_hash},
+    store::{CellDurableStore, MessageDelete, queue_hash},
     wheel::{TimerKind, TimerSpec, TimingWheel},
 };
 use crate::catalog::QueueRecord;
@@ -25,14 +25,6 @@ const MAX_REFILL_SCAN_PAGES: usize = 16;
 pub(super) enum RefillTimerResult {
     Applied(usize),
     Obsolete,
-}
-
-struct ExpiredRecord {
-    cell_idx: usize,
-    seq: u64,
-    key: Vec<u8>,
-    payload: PayloadStorage,
-    delayed: bool,
 }
 
 /// Which count holds a record outside the resident set: delayed only while it was never delivered
@@ -62,34 +54,6 @@ pub(super) fn recharge(from: &AtomicUsize, to: &AtomicUsize) -> SqsResult<()> {
     let taken = uncharge(from);
     to.fetch_add(1, Ordering::Relaxed);
     taken
-}
-
-fn flush_cold_open_expired(
-    durable: &CellDurableStore,
-    cells: &[Mutex<CellShard>],
-    expired: &mut Vec<ExpiredRecord>,
-    ready_cnt: &mut usize,
-    delayed_cnt: &mut usize,
-) {
-    if expired.is_empty() {
-        return;
-    }
-    let keys: Vec<Vec<u8>> = expired.iter().map(|e| e.key.clone()).collect();
-    if durable.delete_keys_batch(&keys).is_ok() {
-        for rec in expired.drain(..) {
-            durable.release_payload(&rec.payload);
-        }
-    } else {
-        // Durable delete failed: never release slab extents; preserve spill retry state.
-        for rec in expired.drain(..) {
-            cells[rec.cell_idx].lock().record_spill(rec.seq);
-            if rec.delayed {
-                *delayed_cnt += 1;
-            } else {
-                *ready_cnt += 1;
-            }
-        }
-    }
 }
 
 pub(crate) struct RuntimeDeps {
@@ -142,7 +106,23 @@ impl QueueRuntime {
             .collect();
         let mut max_seq = 0u64;
         let mut max_fifo_seq = 0u64;
-        let mut expired: Vec<ExpiredRecord> = Vec::with_capacity(EXPIRED_DELETE_BATCH_SIZE);
+        let mut expired: Vec<MessageDelete> = Vec::with_capacity(DELETE_SCAN_WINDOW);
+        let mut cleanup_failed = false;
+        let mut flush =
+            |pending: &mut Vec<MessageDelete>, ready: &mut usize, delayed: &mut usize| {
+                if !cleanup_failed {
+                    cleanup_failed = durable.delete_messages(&qhash, pending, |_| {}).is_err();
+                }
+                // Keep the first unconfirmed record and all later windows for refill.
+                for rec in pending.drain(..) {
+                    cells[rec.cell_idx].lock().record_spill(rec.seq);
+                    if rec.delayed {
+                        *delayed += 1;
+                    } else {
+                        *ready += 1;
+                    }
+                }
+            };
         let mut ready_cnt = 0usize;
         let mut inflight_cnt = 0usize;
         let mut delayed_cnt = 0usize;
@@ -164,23 +144,10 @@ impl QueueRuntime {
                 max_fifo_seq = max_fifo_seq.max(n);
             }
             let cell_idx = (msg.cell as usize) % NUM_CELLS;
-            let delayed = spill_is_delayed(&(&msg).into(), now);
             if msg.sent_ts_ms.saturating_add(retention_ms) <= now {
-                expired.push(ExpiredRecord {
-                    cell_idx,
-                    seq: msg.seq,
-                    key: msg_key(&qhash, msg.cell, msg.seq),
-                    payload: msg.payload,
-                    delayed,
-                });
-                if expired.len() >= EXPIRED_DELETE_BATCH_SIZE {
-                    flush_cold_open_expired(
-                        &durable,
-                        &cells,
-                        &mut expired,
-                        &mut ready_cnt,
-                        &mut delayed_cnt,
-                    );
+                expired.push(MessageDelete::new(&qhash, msg, now));
+                if expired.len() >= DELETE_SCAN_WINDOW {
+                    flush(&mut expired, &mut ready_cnt, &mut delayed_cnt);
                 }
                 return Ok(());
             }
@@ -268,7 +235,7 @@ impl QueueRuntime {
                         .spill_cursor_seq
                         .map_or(msg.seq, |cur| cur.min(msg.seq)),
                 );
-                if delayed {
+                if spill_is_delayed(&(&msg).into(), now) {
                     delayed_cnt += 1;
                 } else {
                     ready_cnt += 1;
@@ -284,13 +251,8 @@ impl QueueRuntime {
             Ok(())
         })?;
 
-        flush_cold_open_expired(
-            &durable,
-            &cells,
-            &mut expired,
-            &mut ready_cnt,
-            &mut delayed_cnt,
-        );
+        flush(&mut expired, &mut ready_cnt, &mut delayed_cnt);
+        // Expired dedup entries are ignored on send and retried on the next open.
         let _ = durable.sweep_expired_dedups(&qhash, now);
 
         for (cell_idx, cell_lock) in cells.iter().enumerate() {
@@ -513,14 +475,7 @@ impl QueueRuntime {
                 if shard.msgs.contains_key(&msg.seq) {
                     continue;
                 }
-                let delayed = spill_is_delayed(&(&msg).into(), self.recovered_at_ms);
-                expired_to_delete.push(ExpiredRecord {
-                    cell_idx,
-                    seq: msg.seq,
-                    key: msg_key(&self.qhash, msg.cell, msg.seq),
-                    payload: msg.payload,
-                    delayed,
-                });
+                expired_to_delete.push(MessageDelete::new(&self.qhash, msg, self.recovered_at_ms));
             }
 
             // Prioritize immediately visible records first, evicting resident delayed entries
@@ -680,42 +635,31 @@ impl QueueRuntime {
             self.waiters.notify_waiters();
         }
 
-        if !expired_to_delete.is_empty() {
-            let mut rest = expired_to_delete.into_iter();
-            while rest.len() > 0 {
-                let chunk: Vec<ExpiredRecord> =
-                    rest.by_ref().take(EXPIRED_DELETE_BATCH_SIZE).collect();
-                let keys: Vec<Vec<u8>> = chunk.iter().map(|e| e.key.clone()).collect();
-                match self.durable.delete_keys_batch(&keys) {
-                    Ok(()) => {
-                        for rec in chunk {
-                            self.durable.release_payload(&rec.payload);
-                            accounting = accounting.and(uncharge(if rec.delayed {
-                                &self.delayed_count
-                            } else {
-                                &self.ready_count
-                            }));
-                        }
-                    }
-                    Err(err) => {
-                        // Durable delete failed for this chunk: never release slab extents for
-                        // uncommitted chunks; preserve spill retry state and refill timer ownership.
-                        let mut shard = self.cells[cell_idx].lock();
-                        for rec in chunk.into_iter().chain(rest) {
-                            shard.record_spill(rec.seq);
-                        }
-                        if let Some(tid) = firing_refill_timer
-                            && shard.refill_timer_id == new_refill_tid
-                        {
-                            if let Some(new_tid) = new_refill_tid {
-                                self.wheel.lock().cancel(new_tid);
-                            }
-                            shard.refill_timer_id = Some(tid);
-                        }
-                        return Err(err);
-                    }
+        if let Err(err) = self
+            .durable
+            .delete_messages(&self.qhash, &mut expired_to_delete, |rec| {
+                if let Err(e) = uncharge(if rec.delayed {
+                    &self.delayed_count
+                } else {
+                    &self.ready_count
+                }) {
+                    accounting = Err(e);
                 }
+            })
+        {
+            let mut shard = self.cells[cell_idx].lock();
+            for rec in expired_to_delete {
+                shard.record_spill(rec.seq);
             }
+            if let Some(tid) = firing_refill_timer
+                && shard.refill_timer_id == new_refill_tid
+            {
+                if let Some(new_tid) = new_refill_tid {
+                    self.wheel.lock().cancel(new_tid);
+                }
+                shard.refill_timer_id = Some(tid);
+            }
+            return Err(err);
         }
 
         accounting.map(|()| RefillTimerResult::Applied(loaded_ready))

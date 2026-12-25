@@ -49,7 +49,7 @@ pub const DEFAULT_MAX_RESIDENT_PER_CELL: usize = 256;
 const FIFO_DEDUP_WINDOW_MS: u64 = 300_000;
 /// Conditional send commit attempts for transfer dedup and FIFO group head contention.
 const MAX_CONDITIONAL_SEND_ATTEMPTS: usize = 64;
-pub(crate) const EXPIRED_DELETE_BATCH_SIZE: usize = 256;
+pub(crate) const DELETE_SCAN_WINDOW: usize = 256;
 
 #[derive(Clone, Debug)]
 pub(crate) struct MsgIndex {
@@ -603,8 +603,19 @@ impl QueueRuntime {
         if *fenced {
             return Err(SqsError::non_existent_queue());
         }
+        self.durable
+            .purge_records(&self.qhash, self.recovered_at_ms, |row| {
+                if !self.forget_index(row.cell_idx, row.seq, None, true) {
+                    let count = if row.delayed {
+                        &self.delayed_count
+                    } else {
+                        &self.ready_count
+                    };
+                    let _ = refill::uncharge(count);
+                }
+            })?;
         self.clear_resident();
-        self.durable.purge_queue_records(&self.qhash)
+        Ok(())
     }
 
     pub(super) fn clear_resident(&self) {
