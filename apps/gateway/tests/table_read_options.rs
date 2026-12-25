@@ -614,11 +614,18 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
     };
 
     // 1. Scan (main + branch)
+    let hit_seg = scan_segment(
+        &backend.hit_key().unwrap().encode_partition_key().unwrap(),
+        2,
+    );
     let scan_bad = [
+        json!({"Segment": 0}),
+        json!({"TotalSegments": 2}),
+        json!({"Segment": 1 - hit_seg, "TotalSegments": 2, "ExclusiveStartKey": key_json("p1")}),
         json!({"Segment": 4294967296_u64, "TotalSegments": 2}),
         json!({"TotalSegments": 4294967297_u64}),
         json!({"Segment": 2, "TotalSegments": 2}),
-        json!({"TotalSegments": 0}),
+        json!({"Segment": 0, "TotalSegments": 0}),
         json!({"Segment": -1, "TotalSegments": 2}),
         json!({"Segment": "0", "TotalSegments": 2}),
         json!({"Limit": "10"}),
@@ -632,10 +639,6 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
         json!({"Select": "COUNT", "ProjectionExpression": "pk"}),
         json!({"Select": "COUNT", "AttributesToGet": ["pk"]}),
     ];
-    let hit_seg = scan_segment(
-        &backend.hit_key().unwrap().encode_partition_key().unwrap(),
-        2,
-    );
     for branch in [None, Some(BRANCH)] {
         let base = match branch {
             Some(b) => json!({"TableName": TABLE, "BranchName": b}),
@@ -656,6 +659,11 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
             ("count", json!({"Select":"COUNT"}), (0, 1, 100)),
             ("specific", specific, (0, 1, 100)),
             ("legacy", legacy, (0, 1, 100)),
+            (
+                "single",
+                json!({"Segment": 0, "TotalSegments": 1}),
+                (0, 1, 100),
+            ),
             ("defaults", json!({}), (0, 1, 100)),
             (
                 "segmented",

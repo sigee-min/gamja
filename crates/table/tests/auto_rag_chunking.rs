@@ -925,6 +925,55 @@ fn deterministic_index_and_retrieval() {
     let got = serde_json::to_value(&nr.items[0]).unwrap();
     let exp = serde_json::json!({"m":{"M":{"a":{"S":"v"}}},"l":{"L":[{"M":{"x":{"N":"3"}}}]}});
     assert_eq!(got, exp);
+    // Parallel Scan resumes after the last evaluated row, even on an empty filtered page.
+    {
+        use serde_json::json;
+        let mut scan_policy = pol.clone();
+        scan_policy.target_table = "rag.scan".into();
+        ensure_rag_table(&eng, TableId(16), &scan_policy, "root").unwrap();
+        let segments = [(0, "p1"), (1, "p0")];
+        let row = |pk: &str, sk: &str| json!({"pk":{"S":pk},"sk":{"S":sk}});
+        for (_, pk) in segments {
+            for sk in ["a", "b"] {
+                put(16, row(pk, sk));
+            }
+        }
+        for (segment, pk) in segments {
+            let mut req = ScanReq {
+                table_id: TableId(16),
+                index_name: None,
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: Default::default(),
+                consistent_read: true,
+                segment,
+                total_segments: 2,
+                limit: 1,
+                exclusive_start_key: None,
+            };
+            let first = eng.scan(&req).unwrap();
+            assert_eq!(json!(first.items), json!([row(pk, "a")]));
+            req.filter = Some(FilterExpr {
+                expression: "sk = :b".into(),
+                expr_attr_names: Default::default(),
+                expr_attr_values: [(":b".into(), S("b".into()))].into(),
+            });
+            let empty = eng.scan(&req).unwrap();
+            assert!(empty.items.is_empty() && empty.scanned_count == 1);
+            assert_eq!(empty.last_evaluated_key, first.last_evaluated_key);
+            req.exclusive_start_key = Some(empty.last_evaluated_key.unwrap());
+            req.segment = 1 - segment;
+            assert!(matches!(
+                eng.scan(&req),
+                Err(model::Error::InvalidArgument(_))
+            ));
+            req.segment = segment;
+            let second = eng.scan(&req).unwrap();
+            assert_eq!(json!(second.items), json!([row(pk, "b")]));
+            req.exclusive_start_key = second.last_evaluated_key;
+            assert_eq!(eng.scan(&req).unwrap().scanned_count, 0);
+        }
+    }
     let mut hp = pol.clone();
     (hp.policy_id, hp.target_table) = ("d1536".into(), "rag.d1536".into());
     hp.provider_dims = Some(1536);
