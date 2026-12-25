@@ -190,27 +190,47 @@ describe('loads', () => {
     ]);
     expect(cards()).toEqual(['Cannot reach the server', expect.stringMatching(/shares/)]);
     expect(within(screen.getByRole('main')).queryByText('Catalog busy')).not.toBeInTheDocument();
+    update([<Failed key="c" subject="shares" error={new ApiError(500, 'Catalog busy', undefined, 'r-2')} />]);
+    expect(cards()).toEqual([expect.stringMatching(/shares/)]);
     update(null);
-    expect(cards()).toHaveLength(2);
-  });
-
-  it('counts the same failure while polling, and does not bring back a dismissed one', () => {
-    const poll = () => <StaleNotice error={new ApiError(503, 'busy')} subject="hooks" updatedAt={1} />;
-    const { update } = mount(poll());
-    update(poll());
-    expect(screen.getByText('×2')).toBeInTheDocument();
-    press('Dismiss notification');
-    update(poll());
     expect(cards()).toEqual([]);
   });
 
-  it('tells a lost connection and its return, and the return removes nothing', () => {
+  it('counts the same failure while polling, and does not bring back a dismissed one', () => {
+    const poll = () => <StaleNotice onRetry={vi.fn()} error={new ApiError(503, 'busy')} subject="hooks" updatedAt={1} />;
+    const { update } = mount(poll());
+    update(poll());
+    expect(screen.getByText('×2')).toBeInTheDocument();
+    press('Try again');
+    expect(cards()).toHaveLength(1);
+    update(poll());
+    press('Dismiss notification');
+    update(poll());
+    expect(cards()).toEqual([]);
+    press('Try again');
+    expect(cards()).toEqual([]);
+    update(poll());
+    expect(cards()).toHaveLength(1);
+  });
+
+  it('keeps a shared failure through partial recovery until its last observer leaves', () => {
     const Sync = ({ sync }: { sync: SyncState }) => (useSyncNotifications(sync), null);
     const live = { status: 'live', updatedAt: 1, error: null } as const;
+    const lost = { ...live, status: 'error', error: new TypeError('Failed to fetch') } as const;
+    const other = <Failed key="other" subject="tables" error={lost.error} />;
     const { update } = mount(<Sync sync={live} />);
-    update(<Sync sync={{ status: 'error', updatedAt: 1, error: new TypeError('Failed to fetch') }} />);
+    update(<Sync sync={lost} />);
+    update(<Sync sync={{ ...live, status: 'loading' }} />);
+    expect(cards()).toEqual(['Cannot reach the server']);
+    update(<><Sync sync={lost} />{other}</>);
+    expect(screen.queryByText('×2')).not.toBeInTheDocument();
+    tell('warning', 'Still active');
+    update(<><Sync sync={live} />{other}</>);
+    expect(cards()).toEqual(['Cannot reach the server', 'Still active', 'Connection to the cluster restored']);
     update(<Sync sync={live} />);
-    expect(cards()).toEqual(['Cannot reach the server', 'Connection to the cluster restored']);
+    expect(cards()).toEqual(['Still active', 'Connection to the cluster restored']);
+    update(<Sync sync={{ ...lost, error: new TypeError('Failed to fetch') }} />);
+    expect(cards().at(-1)).toBe('Cannot reach the server');
   });
 });
 

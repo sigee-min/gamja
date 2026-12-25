@@ -2,7 +2,7 @@ import * as React from 'react';
 import { NotificationContext } from './context';
 
 /**
- * Tells once that something could not be loaded; the page itself says only that it is missing.
+ * Null resolves the failure. Undefined leaves it in place while a request is pending.
  * The same failure again and again, as polling brings it, counts on its card while that is there.
  * A retry by hand, returned here, is a new event.
  */
@@ -12,17 +12,18 @@ export function useLoadFailure(
   onRetry?: () => void,
 ): (() => void) | undefined {
   const loadFailed = React.useContext(NotificationContext)?.loadFailed;
-  const lastRef = React.useRef<Error | null>(null);
+  const [source] = React.useState(() => Symbol());
+  const manual = React.useRef(false);
+  React.useEffect(() => () => loadFailed?.(source, null), [source, loadFailed]);
   React.useEffect(() => {
-    const last = lastRef.current;
-    if (error === last) return;
-    lastRef.current = error ?? null;
-    if (error) loadFailed?.(error, subject, last?.message === error.message);
-  }, [error, subject, loadFailed]);
+    if (error === undefined) return;
+    loadFailed?.(source, error, subject, manual.current);
+    manual.current = false;
+  }, [source, error, subject, loadFailed]);
   return (
     onRetry &&
     (() => {
-      lastRef.current = null;
+      manual.current = true;
       onRetry();
     })
   );

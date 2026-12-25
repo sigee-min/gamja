@@ -6,7 +6,7 @@ import type { SyncState } from './useConsolePolling';
 /** Tells that the cluster cannot be read, and when it can be read again. */
 export function useSyncNotifications({ status, error }: SyncState): void {
   const { notify } = useNotifications();
-  useLoadFailure(status === 'error' ? error : null, t('state.subject.cluster_snapshot'));
+  useLoadFailure(status === 'loading' ? undefined : error, t('state.subject.cluster_snapshot'));
   const lost = React.useRef(false);
   React.useEffect(() => {
     if (status === 'error') lost.current = true;

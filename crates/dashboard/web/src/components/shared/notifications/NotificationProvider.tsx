@@ -23,6 +23,9 @@ const ANNOUNCE_MS = 100;
 const BUTTON_SPACE = 40;
 const CARD_GAP = 8;
 
+// A dismissed failure keeps its observers but has no visible card.
+type Failure = { key: string; id: number | null };
+
 let lastId = 0;
 
 function useAway() {
@@ -155,25 +158,6 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   const newestLasting = items.filter(stays).at(-1);
   const listSize = { maxHeight: height - (items.length > 1 ? BUTTON_SPACE : 0) - (copy ? BUTTON_SPACE : 0) };
 
-  const api = React.useMemo<Notifications>(() => {
-    const told = new WeakSet<Error>();
-    const push = (notice: Notice | null, repeat?: boolean) => {
-      if (notice) setItems((prev) => pushNotification(prev, notice, ++lastId, repeat));
-    };
-    return {
-      notify: push,
-      done: (operation, outcome) => push(doneNotice(operation, outcome)),
-      failed: (operation, error, outcome) => push(failedNotice(operation, error, outcome)),
-      loadFailed: (error, subject, repeat) => {
-        // Two places can show the same failed request; it has failed once.
-        if (told.has(error)) return;
-        told.add(error);
-        push(loadFailedNotice(error, subject), repeat);
-      },
-      copied: () => setCopy(newItem({ tone: 'info', title: t('notify.copied') }, ++lastId)),
-    };
-  }, []);
-
   const leave = React.useCallback(() => {
     originRef.current?.focus({ preventScroll: true });
     if (!document.activeElement || document.activeElement === document.body || stackRef.current?.contains(document.activeElement)) {
@@ -190,13 +174,50 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     target.focus({ preventScroll: true });
   }, []);
 
+  const loads = React.useRef(new Map<symbol, { error: Error; failure: Failure }>());
   const dismiss = React.useCallback((id: number) => {
+    for (const { failure } of loads.current.values()) {
+      if (failure.id === id) failure.id = null;
+    }
     const card = listRef.current?.querySelector(`[data-notify-id="${id}"]`);
     const next = card?.contains(document.activeElement) && (card.nextElementSibling ?? card.previousElementSibling);
     setItems((prev) => prev.filter((item) => item.id !== id));
     if (next instanceof HTMLElement) next.focus({ preventScroll: true });
     else if (next === null) leave();
   }, [leave]);
+
+  const api = React.useMemo<Notifications>(() => {
+    const push = (notice: Notice | null, id = ++lastId) => {
+      if (notice) setItems((prev) => pushNotification(prev, notice, id));
+    };
+    return {
+      notify: push,
+      done: (operation, outcome) => push(doneNotice(operation, outcome)),
+      failed: (operation, error, outcome) => push(failedNotice(operation, error, outcome)),
+      loadFailed: (source, error, subject, manual) => {
+        const previous = loads.current.get(source)?.failure;
+        const active = [...loads.current.values()];
+        const notice = error && loadFailedNotice(error, subject);
+        // Count a request once, but attach every observer, including those with a different label.
+        const shared = active.find((load) => load.error === error);
+        const same = shared?.failure ?? active.find((load) => load.failure.key === notice?.key)?.failure;
+        if (previous && previous !== same) {
+          loads.current.delete(source);
+          if (previous.id !== null && ![...loads.current.values()].some((load) => load.failure === previous)) {
+            dismiss(previous.id);
+          }
+        }
+        if (!error || !notice) return;
+        const failure = same ?? { key: notice.key, id: ++lastId };
+        loads.current.set(source, { error, failure });
+        if (manual && failure.id === null) failure.id = ++lastId;
+        else if (shared || failure.id === null) return;
+        push(notice, failure.id);
+      },
+      copied: () => setCopy(newItem({ tone: 'info', title: t('notify.copied') }, ++lastId)),
+    };
+  }, [dismiss]);
+
   const over = React.useCallback((id: number) => !itemsRef.current.some((item) => item.id === id), []);
   const endCopy = React.useCallback(() => setCopy(null), []);
   useExpiry(copy, away, endCopy);
