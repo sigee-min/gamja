@@ -548,7 +548,8 @@ impl Store {
         } else {
             let edits_read = edits.iter().copied();
             lease(Plan::memory(edits.len())).and_then(|memory| {
-                Plan::read(&reader, tree, generation, walked, edits_read, memory).map(Counted::Plan)
+                Plan::read::<false>(&reader, tree, generation, walked, edits_read, memory)
+                    .map(Counted::Plan)
             })
         };
         if view.is_pin_revoked() {

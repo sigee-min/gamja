@@ -15,9 +15,7 @@ use contracts::replication::{
 use model::{Error, Result};
 use parking_lot::Mutex;
 use std::sync::{Arc, Weak};
-use volume::journal::approval::{ApprovalJournal, ReplicatedRecord};
-
-const MAX_CHECKPOINT_RETRIES: usize = 8;
+use volume::journal::approval::ReplicatedRecord;
 
 /// Summary returned by [`ReplicaApplier::catch_up_from`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -351,30 +349,20 @@ impl ReplicaApplier {
         }
     }
 
-    fn append_with_checkpoint_retry(&self, records: &[ReplicatedRecord<'_>]) -> Result<()> {
-        let mut attempts = 0usize;
-        loop {
-            match self.runtime.append_replicated_batch(records) {
-                Ok(_) => return Ok(()),
-                Err(error)
-                    if ApprovalJournal::needs_checkpoint(&error)
-                        && attempts < MAX_CHECKPOINT_RETRIES =>
-                {
-                    attempts += 1;
-                    let batch_limit = self.runtime.checkpoint_batch_limit();
-                    let checkpointed = self.runtime.checkpoint(batch_limit)?;
-                    if checkpointed == 0 {
-                        return Err(error);
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
     /// Raft `AppendEntries`: accept `batch` only where this log matches the leader at
     /// `(prev_order, prev_term)`, replacing a conflicting uncommitted suffix.
     fn apply_batch(
+        &self,
+        batch: &ReplicatedBatch,
+        authority_term: Option<AuthorityTerm>,
+    ) -> Result<ReplicateReply> {
+        // Each retry reacquires apply_lock and checks the term, predecessor and
+        // overlap again. Fences and elections can proceed during the wait.
+        self.runtime
+            .with_append_room(|| self.try_apply_batch(batch, authority_term))
+    }
+
+    fn try_apply_batch(
         &self,
         batch: &ReplicatedBatch,
         authority_term: Option<AuthorityTerm>,
@@ -494,7 +482,7 @@ impl ReplicaApplier {
             })
             .collect();
         if !records.is_empty() {
-            self.append_with_checkpoint_retry(&records)?;
+            self.runtime.append_replicated_batch(&records)?;
         }
 
         let matched_through = batch.last_order();

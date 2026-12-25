@@ -210,11 +210,12 @@ fn count_recovered(
         .map(|(key, value)| (key.as_ref(), value.as_ref().map(|value| value.len())));
     let tree = Tree::new(group.root());
     let walked = Default::default();
-    let mut plan = match Plan::read(group, tree, group.generation(), walked, edits, plan_memory) {
-        Ok(plan) => plan,
-        Err(Error::ResourceExhausted(_)) => return Ok(None),
-        Err(error) => return Err(error),
-    };
+    let mut plan =
+        match Plan::read::<false>(group, tree, group.generation(), walked, edits, plan_memory) {
+            Ok(plan) => plan,
+            Err(Error::ResourceExhausted(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
     let mut counted = Demand::new(plan.root(), false, memory);
     if counted.apply(&mut plan).is_err() {
         return Ok(None);

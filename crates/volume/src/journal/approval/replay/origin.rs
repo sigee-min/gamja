@@ -43,7 +43,7 @@ impl ProjectionOrigin {
         matches!(op, crate::KvOp::Put(key, value) if key.starts_with(PREFIX) && key.len() == KEY_LEN && value.len() == POSITION_BYTES)
     }
 
-    pub fn add_growth(growth: &mut crate::tree::Growth) {
+    pub(super) fn add_growth(growth: &mut crate::tree::Growth) {
         growth.add(KEY_LEN, Some(POSITION_BYTES), 1);
     }
 

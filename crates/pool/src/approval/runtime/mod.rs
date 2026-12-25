@@ -45,8 +45,8 @@ use volume::{
     Limits,
     budget::MemoryLease,
     journal::approval::{
-        ApprovalJournal, BarrierGuard, LogRead, LogReadCursor, LogReadLimit, PendingStatus,
-        ProjectionOrigin, ReplicatedRecord,
+        BarrierGuard, LogRead, LogReadCursor, LogReadLimit, PendingStatus, ProjectionOrigin,
+        ReplicatedRecord,
     },
 };
 
@@ -325,16 +325,8 @@ impl Runtime {
     /// Durably append a pre-ordered Tier 1 replicated batch onto lane 0 as uncommitted log
     /// entries. Nothing becomes visible until [`Self::project_through`] learns the commit.
     pub fn append_replicated_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
-        let mut appended = Ok(0);
-        // Room returns only through this node's checkpoint, which may already be running: an
-        // answer of "busy" from two followers would cost the leader its quorum.
-        self.wait_payload_room(|| {
-            appended = self.bound.shared.executor.append_replicated(records);
-            Ok(!appended
-                .as_ref()
-                .is_err_and(ApprovalJournal::needs_checkpoint))
-        })?;
-        appended
+        (self as &dyn replication::ApprovalApplyPort)
+            .with_append_room(|| self.bound.shared.executor.append_replicated(records))
     }
 
     /// Durably append an uncommitted leadership barrier created in `term`, returning its order.

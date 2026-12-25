@@ -56,6 +56,16 @@ pub trait ApprovalApplyPort: Send + Sync {
     /// Highest order projected into read views: the locally applied committed prefix.
     fn projected_order(&self) -> u64;
 
+    /// Run each attempt outside the capacity wait so it can acquire its own log lock.
+    fn wait_for_append(&self, attempt: &mut dyn FnMut() -> Result<bool>) -> Result<()> {
+        for _ in 0..8 {
+            if attempt()? || self.checkpoint(self.checkpoint_batch_limit())? == 0 {
+                return Ok(());
+            }
+        }
+        attempt().map(drop)
+    }
+
     /// Durably append a contiguous batch of replicated records as uncommitted log entries.
     fn append_replicated_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize>;
 
@@ -90,6 +100,19 @@ pub trait ApprovalApplyPort: Send + Sync {
 
     /// Wake the background checkpoint worker if checkpointable records crossed the threshold.
     fn notify_checkpoint_if_needed(&self);
+}
+
+impl dyn ApprovalApplyPort + '_ {
+    pub fn with_append_room<T>(&self, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut result = Err(Error::Conflict("append was never attempted".into()));
+        self.wait_for_append(&mut || {
+            result = attempt();
+            Ok(!result
+                .as_ref()
+                .is_err_and(ApprovalJournal::needs_checkpoint))
+        })?;
+        result
+    }
 }
 
 /// The replicated log of one replica: the journal authority plus its committed archive.
@@ -239,20 +262,7 @@ impl ReplicatedLog {
                 payload: item.payload.as_ref(),
             })
             .collect();
-        let mut attempts = 0usize;
-        loop {
-            match journal.append_replicated_batch(&records) {
-                Ok(_) => break,
-                Err(error) if ApprovalJournal::needs_checkpoint(&error) && attempts < 8 => {
-                    attempts += 1;
-                    let limit = journal.checkpoint_batch_limit();
-                    if journal.checkpoint(limit)? == 0 {
-                        return Err(error);
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        journal.with_append_room(|| journal.append_replicated_batch(&records))?;
         let mut entries = Vec::with_capacity(items.len());
         for (idx, item) in items.iter().enumerate() {
             entries.push(ReplicatedEntry {

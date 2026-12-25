@@ -1,8 +1,4 @@
 //! One-time recovery of rows that refer into the approval journal.
-//!
-//! Checkpoints used to store a reference to the sector bytes in the journal, which the journal
-//! may only reuse once no row does. Every row is rewritten with the bytes themselves, in
-//! bounded transactions that an interrupted run resumes by simply running again.
 
 use super::SECTOR_BYTES;
 use super::approval::{ApprovedSector, ROOT_PREFIX, checkpointed_reference};

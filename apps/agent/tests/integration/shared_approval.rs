@@ -38,25 +38,13 @@ use std::{
 fn wait_for_device_lock_release(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let probe = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .unwrap();
+        let probe = fs::File::options().write(true).open(path).unwrap();
         match probe.try_lock() {
-            Ok(()) => {
-                drop(probe);
-                return;
-            }
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                drop(probe);
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) => panic!(
-                "device image lock on {} did not release after SIGKILL: {err}",
-                path.display()
-            ),
+            Ok(()) => return,
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => drop(probe),
+            Err(err) => panic!("image {} still locked after SIGKILL: {err}", path.display()),
         }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 

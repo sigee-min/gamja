@@ -246,7 +246,9 @@ spec:
 
 #### Recover an approval journal on capacity hold
 
-On the affected agent's `/metrics` endpoint, `gamja_approval_journal_reuse_hold{shard="<id>"} 5` means the shard needs more metadata space to project its durable records. The store opens with those records intact. Leadership is blocked and growth must wait. Check each shard separately. A missing sample does not establish recovery.
+On the affected agent's `/metrics` endpoint, `gamja_approval_journal_reuse_hold{shard="<id>"} 5` means the shard cannot take leadership while journal reservations remain unresolved. The store opens with its durable records intact. Keep growth paused. Check each shard separately. A missing sample does not establish recovery.
+
+Before adding capacity, confirm that the shard router is attached and that all expected destination shards are available. Restore missing routing first and recheck the hold. A routed record can reflect pressure on its destination even when the primary has room. Check metadata space on the owning shard and proceed only for a confirmed local shortage on that pool. If the owner or cause is unclear, stop and escalate.
 
 1. Keep client writes paused and leave the store's protections in force. Record the affected agent, shard, pool ID and `gamja_approval_journal_used_bytes` for each lane. Before changing membership, take a consistent copy of **every** member, including the control member. Verify each copy against its source by checksum and preserve the complete set separately.
 2. Arrange enough eligible data-member capacity for the affected pool. Confirm the agent's primary shard owns that pool before any join. For a file-backed store, use `gamja storage join-image <candidate-index> <capacity-bytes>` with a new path in `join_candidates`. Verify the joined member with `gamja storage status` and include it in `devices` instead of `join_candidates` before reopening. The Helm chart's Block candidates require a raw device. If you lack a validated Block join procedure, stop with the preserved copies and escalate.

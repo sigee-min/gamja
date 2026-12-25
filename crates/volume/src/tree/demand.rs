@@ -30,7 +30,7 @@ use crate::{Address, Error, PAGE_BYTES, Result, budget::Lease, page::PageRead};
 use std::{cmp::Ordering, collections::HashMap};
 
 const INLINE: usize = super::node::INLINE;
-/// Encoded size of an out-of-line key or value in its node.
+/// Encoded size of an out-of-line key in its node.
 const OUT_OF_LINE: usize = 3 + 32 + Address::ENCODED_BYTES;
 /// The largest leaf entry, with its tag and offset.
 const LARGEST_ENTRY: usize = (3 + INLINE) + (5 + INLINE) + 3;
@@ -240,8 +240,8 @@ impl Plan {
 
     /// Look up edits given in ascending key order as `(key, value length)`, `None` for a
     /// removal.
-    pub(crate) fn read<'a, R: PageRead + ?Sized>(
-        reader: &R,
+    pub(crate) fn read<'a, const OUTSTANDING: bool>(
+        reader: &(impl PageRead + ?Sized),
         tree: Tree,
         generation: u64,
         walked: Walked,
@@ -284,7 +284,7 @@ impl Plan {
                 charged = path.len();
                 plan.memory.resize(base + charged * PAGE_BYTES)?;
             }
-            plan.step(reader, &mut index, &path, key, value)?;
+            plan.step(reader, &mut index, &path, key, value, OUTSTANDING)?;
         }
         if path.is_empty() {
             descend(reader, root, &mut path, &[])?;
@@ -303,6 +303,7 @@ impl Plan {
         path: &[Loaded],
         key: &[u8],
         value: Option<usize>,
+        outstanding: bool,
     ) -> Result<()> {
         let Some((_, _, Node::Leaf(entries))) = path.last() else {
             return Err(Error::corruption("demand walk ended above a leaf"));
@@ -332,6 +333,9 @@ impl Plan {
             }
             return Ok(());
         };
+        // Outstanding records can run on any tree their predecessors leave, so
+        // even an overwrite must cover both chains and insertion into a new leaf.
+        let old = old.filter(|_| !outstanding);
         self.pages += value_pages(value_len);
         let value = value_size(value_len);
         let (added, count) = match old {
@@ -555,7 +559,7 @@ pub(crate) fn count_alone<R: PageRead + ?Sized>(
         let memory = lease(Plan::memory(part.len()))?;
         let walked = counted.take_walked();
         let part = part.iter().copied();
-        let mut plan = Plan::read(reader, tree, 0, walked, part, memory)?;
+        let mut plan = Plan::read::<false>(reader, tree, 0, walked, part, memory)?;
         counted.apply(&mut plan)?;
         counted.keep();
         let path = &counted.walked.path;

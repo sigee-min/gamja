@@ -382,7 +382,11 @@ impl replication::ApprovalApplyPort for Runtime {
         &self,
         records: &[volume::journal::approval::ReplicatedRecord<'_>],
     ) -> Result<usize> {
-        Runtime::append_replicated_batch(self, records)
+        self.bound.shared.executor.append_replicated(records)
+    }
+
+    fn wait_for_append(&self, attempt: &mut dyn FnMut() -> Result<bool>) -> Result<()> {
+        self.wait_payload_room(attempt)
     }
 
     fn append_barrier(&self, term: u64) -> Result<u64> {

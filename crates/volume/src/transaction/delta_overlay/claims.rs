@@ -340,7 +340,7 @@ impl Store {
         coalesce(edits);
         let view = self.tree_view()?;
         let generation = view.generation();
-        let plan = Plan::read(
+        let plan = Plan::read::<true>(
             &view,
             view.tree,
             generation,
