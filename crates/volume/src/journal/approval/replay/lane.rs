@@ -322,28 +322,26 @@ impl Lane<'_> {
     ) -> Result<()> {
         let shard = &self.journal.lanes[self.index];
         for (idx, record) in published.iter().enumerate() {
-            project(
-                idx,
-                Payload {
-                    lane: self.index,
-                    shard,
-                    extent: record.extent(),
-                    sequence: record.sequence(),
-                },
-                record,
-            )
-            .map_err(|error| {
-                self.journal.fence_with(phase, &error);
-                Error::OutcomeUnknown(
-                    format!("approval is durable but needs projection replay: {error}").into(),
-                )
-            })?;
-            self.journal.release_projected(
-                self.index,
-                record.sequence(),
-                Decision::decode(record)?.mutation,
-                record.payload_bytes(),
-            );
+            let mutation = Decision::decode(record)?.mutation;
+            self.journal
+                .project_with_pages(self.index, record, mutation, || {
+                    project(
+                        idx,
+                        Payload {
+                            lane: self.index,
+                            shard,
+                            extent: record.extent(),
+                            sequence: record.sequence(),
+                        },
+                        record,
+                    )
+                })
+                .map_err(|error| {
+                    self.journal.fence_with(phase, &error);
+                    Error::OutcomeUnknown(
+                        format!("approval is durable but needs projection replay: {error}").into(),
+                    )
+                })?;
         }
         if index_origins {
             for record in published {

@@ -186,10 +186,9 @@ impl ApprovalJournal {
                 let order = decision.order;
                 if !decision.is_barrier() {
                     let origin = super::ProjectionOrigin::from_decision(&decision)?;
-                    let bytes = record.payload_bytes();
-                    let (sequence, mutation) = (record.sequence(), decision.mutation);
-                    project(payload, record, decision)?;
-                    self.release_projected(lane, sequence, mutation, bytes);
+                    self.project_with_pages(lane, record, decision.mutation, || {
+                        project(payload, record, decision)
+                    })?;
                     self.index_origin(lane, record.sequence(), origin);
                 }
                 // A later decision in this committed batch may depend on the

@@ -163,19 +163,31 @@ impl ApprovalJournal {
         Ok(true)
     }
 
-    /// Called after a projection: until then the record's claim covers what it writes.
-    pub(super) fn release_projected(
+    /// Keep the record covered until its write succeeds. A WAL append takes
+    /// its own share at durability. On failure the record keeps the rest.
+    pub(super) fn project_with_pages(
         &self,
         lane: usize,
-        sequence: u64,
+        record: &crate::journal::Record,
         mutation: &[u8],
-        bytes: u64,
-    ) {
-        if let Some((cost, _)) = self.pages.0.get()
-            && cost(&decision(mutation), bytes).at_projection
-        {
-            self.release_pages(lane, sequence, sequence);
+        apply: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let Some((cost, held)) = self.pages.0.get() else {
+            return apply();
+        };
+        if !cost(&decision(mutation), record.payload_bytes()).at_projection {
+            return apply();
         }
+        let reserve = {
+            let mut held = held.lock();
+            let pages = std::mem::take(held.record(lane, record.sequence()));
+            held.reserve.split(pages)
+        };
+        reserve.project(apply, |rest| {
+            let mut held = held.lock();
+            *held.record(lane, record.sequence()) = rest.pages();
+            held.reserve.merge(rest);
+        })
     }
 
     /// The tree holds the rows of `first..=last` of `lane`, or nothing will write them.

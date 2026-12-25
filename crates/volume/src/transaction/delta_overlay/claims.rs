@@ -1,6 +1,7 @@
 //! Tree pages promised to accepted data that the tree does not hold yet.
 
 use std::{
+    cell::Cell,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -104,6 +105,22 @@ impl PageClaims {
             .map_err(|_| Error::segment_reserve_exhausted())
     }
 
+    /// The approved WAL epoch now owns its tree count. Transfer the matching
+    /// record's pages first, accounting only for growth beyond its estimate.
+    pub(super) fn claim_projected(&self, pages: u64) {
+        let mut reserve = PROJECTION.take();
+        let mut needed = pages;
+        if let Some(held) = &mut reserve
+            && std::ptr::eq(self, &*held.claims)
+        {
+            let shared = pages.min(held.pages);
+            held.pages -= shared;
+            needed -= shared;
+        }
+        PROJECTION.set(reserve);
+        self.claim_recovered(needed);
+    }
+
     /// Account for data already accepted, whatever the limit is.
     pub(super) fn claim_recovered(&self, pages: u64) {
         self.claimed.fetch_add(pages, Ordering::SeqCst);
@@ -171,7 +188,53 @@ pub struct PageReserve {
     pages: u64,
 }
 
+// Approval callbacks are synchronous. Only an approved commit on this thread
+// and in this Store can take from the record currently being projected.
+thread_local! {
+    static PROJECTION: Cell<Option<PageReserve>> = const { Cell::new(None) };
+}
+
 impl PageReserve {
+    pub(crate) fn split(&mut self, pages: u64) -> Self {
+        self.pages -= pages;
+        Self {
+            claims: self.claims.clone(),
+            pages,
+        }
+    }
+
+    pub(crate) fn merge(&mut self, mut other: Self) {
+        debug_assert!(Arc::ptr_eq(&self.claims, &other.claims));
+        self.pages += std::mem::take(&mut other.pages);
+    }
+
+    pub(crate) fn project(
+        self,
+        apply: impl FnOnce() -> Result<()>,
+        restore: impl FnMut(Self),
+    ) -> Result<()> {
+        struct Scope<F: FnMut(PageReserve)> {
+            previous: Option<PageReserve>,
+            restore: F,
+        }
+        impl<F: FnMut(PageReserve)> Drop for Scope<F> {
+            fn drop(&mut self) {
+                if let Some(rest) = PROJECTION.replace(self.previous.take()) {
+                    (self.restore)(rest);
+                }
+            }
+        }
+        let _scope = Scope {
+            previous: PROJECTION.replace(Some(self)),
+            restore,
+        };
+        apply()?;
+        if let Some(mut rest) = PROJECTION.take() {
+            rest.spend();
+        }
+        Ok(())
+    }
+
     pub fn pages(&self) -> u64 {
         self.pages
     }

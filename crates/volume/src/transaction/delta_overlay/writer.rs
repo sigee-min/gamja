@@ -648,13 +648,11 @@ impl Store {
     ) -> std::result::Result<u64, KvCommitFailure> {
         let Room { pages, removal } = room;
         let claims = &self.inner.delta_overlay.claims;
-        if matches!(batch, EpochBatch::Accepted(_)) {
-            claims.claim_recovered(pages);
-        } else if let Err(error) = claims.claim(pages, removal) {
+        let accepted = matches!(batch, EpochBatch::Accepted(_));
+        if !accepted && let Err(error) = claims.claim(pages, removal) {
             let _ = state.resize_staging_lease(0);
             return Err(KvCommitFailure::RejectedBeforeDurability(error));
         }
-        state.claimed_pages.fetch_add(pages, Ordering::SeqCst);
         let wal_res = match &batch {
             EpochBatch::Borrowed(ops) | EpochBatch::Accepted(ops) => state.wal.append_batch(ops),
             EpochBatch::Arena { batch, wal_bytes } => {
@@ -666,8 +664,9 @@ impl Store {
         if let Err(failure) = wal_res {
             let _ = state.resize_staging_lease(0);
             // A definite rejection holds no pages; any other failure fences below.
-            self.inner.delta_overlay.claims.abandon(pages);
-            state.claimed_pages.fetch_sub(pages, Ordering::SeqCst);
+            if !accepted {
+                claims.abandon(pages);
+            }
             // Definite rejections precede the first WAL byte; any other failure may
             // have left a frame that recovery would replay.
             if must_fence(failure.error(), WritePhase::Staged) {
@@ -675,6 +674,10 @@ impl Store {
             }
             return Err(failure);
         }
+        if accepted {
+            claims.claim_projected(pages);
+        }
+        state.claimed_pages.fetch_add(pages, Ordering::SeqCst);
         if let Some(counted) = &mut state.demand {
             counted.keep();
         }
