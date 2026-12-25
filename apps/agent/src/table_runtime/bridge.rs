@@ -1,14 +1,14 @@
 //! Tier 1 `pool::approval::Runtime` durability bridge for `table::TableEngine`.
 
-use contracts::{storage::KvDurabilityPort, table::TableConflict};
+use contracts::table::TableConflict;
 use model::Result;
-use pool::approval::{Bytes, Runtime};
+use pool::approval::Runtime;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
 
-/// Bridges `TableEngine` read-fences and durable mutations onto its shard's Tier 1 `Runtime`.
+/// Tracks successful table fences and writes for one shard view.
 pub struct PoolDurabilityBridge {
     runtime: Arc<Runtime>,
     read_fences_total: AtomicU64,
@@ -50,28 +50,12 @@ impl PoolDurabilityBridge {
     }
 }
 
-impl KvDurabilityPort for PoolDurabilityBridge {
-    fn acquisitions(&self) -> Option<&dyn contracts::slab::acquisition::AcquisitionPort> {
-        self.runtime.acquisitions()
+impl table::engine::bridge::TableHost for PoolDurabilityBridge {
+    fn durability(&self) -> Arc<dyn contracts::storage::KvDurabilityPort> {
+        self.runtime.clone()
     }
 
-    fn table_acquisitions(
-        self: Arc<Self>,
-    ) -> Result<Option<Box<dyn contracts::slab::acquisition::TableAcquisitions>>> {
-        Arc::clone(&self.runtime).table_acquisitions()
-    }
-
-    fn acquisition_epoch(&self) -> Result<contracts::slab::publication::Epoch> {
-        self.runtime.acquisition_epoch()
-    }
-    fn approve_acquisition(
-        &self,
-        decision: &contracts::slab::publication::Decision<'_>,
-    ) -> Result<u64> {
-        self.runtime.approve_acquisition(decision)
-    }
-
-    fn read_fence(&self, _scope_id: u64, _key_hint: Option<&[u8]>) -> Result<()> {
+    fn read_fence(&self) -> Result<()> {
         if self.runtime.is_follower() {
             return Err(TableConflict::ReplicaIsFollower.into());
         }
@@ -80,50 +64,13 @@ impl KvDurabilityPort for PoolDurabilityBridge {
         Ok(())
     }
 
-    fn before_write(&self, _scope_id: u64) -> Result<()> {
-        self.runtime.before_write(_scope_id)?;
+    fn write_admitted(&self) {
         self.writes_admitted_total.fetch_add(1, Ordering::Relaxed);
-        Ok(())
     }
 
-    fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
-        self.runtime
-            .commit_table_kv_batch(scope_id, Bytes::copy_from_slice(encoded_ops))?;
-        Ok(true)
-    }
-
-    fn commit_kv_ops_with_generation(
-        &self,
-        scope_id: u64,
-        encoded_ops: &[u8],
-    ) -> Result<Option<u64>> {
-        self.runtime
-            .commit_kv_ops_with_generation(scope_id, encoded_ops)
-    }
-
-    fn commit_conditional_kv_ops(
-        &self,
-        scope_id: u64,
-        encoded_ops: &[u8],
-    ) -> Result<contracts::storage::KvCommitStatus> {
-        self.runtime
-            .commit_conditional_kv_ops(scope_id, encoded_ops)
-    }
-
-    fn commit_conditional_before(
-        &self,
-        scope_id: u64,
-        encoded_ops: &[u8],
-        deadline: contracts::storage::KvCommitDeadline,
-    ) -> Result<contracts::storage::KvCommitStatus> {
-        self.runtime
-            .commit_conditional_before(scope_id, encoded_ops, deadline)
-    }
-
-    fn after_commit(&self, _scope_id: u64, generation: u64) -> Result<()> {
+    fn write_committed(&self, generation: u64) {
         self.writes_committed_total.fetch_add(1, Ordering::Relaxed);
         self.last_commit_generation
             .fetch_max(generation, Ordering::AcqRel);
-        Ok(())
     }
 }

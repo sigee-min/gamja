@@ -175,7 +175,7 @@ impl TableWriteTx {
             multivec_deltas: Vec::new(),
             staged_extents: Staging {
                 local: staged_extents,
-                bridge: super::BridgeSlot::none(),
+                bridge: super::BridgeSlot::default(),
                 groups: Vec::new(),
             },
             pending_slab_releases: Vec::new(),

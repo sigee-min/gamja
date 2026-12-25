@@ -113,12 +113,12 @@ pub(crate) enum PreparedPayload {
 }
 
 impl PreparedWrite {
-    fn as_record(&mut self, batch_index: usize) -> BatchRecord<'_> {
-        let (descriptor, payload) = self.payload.record_parts();
+    fn as_record((index, write): &mut (usize, Self)) -> BatchRecord<'_> {
+        let (descriptor, payload) = write.payload.record_parts();
         BatchRecord {
-            batch_index,
-            epoch: self.epoch,
-            encoded: self.encoded.as_mut_slice(),
+            batch_index: *index,
+            epoch: write.epoch,
+            encoded: write.encoded.as_mut_slice(),
             descriptor,
             payload,
         }
@@ -127,20 +127,21 @@ impl PreparedWrite {
 
 impl PreparedPayload {
     pub(crate) fn record_parts(&self) -> (&[u8], &[u8]) {
-        match self {
-            Self::Block { body, .. } => (&[], body.as_deref().unwrap_or_default()),
-            Self::Files { body, .. } => (&[], body),
-            Self::Put { descriptor, .. } => (descriptor, &[]),
-            Self::Merge { payload, .. } | Self::TableKv { payload, .. } => (&[], payload),
+        let bytes = self.wire_payload();
+        if matches!(self, Self::Put { .. }) {
+            (bytes, &[])
+        } else {
+            (&[], bytes)
         }
     }
 
-    fn wire_payload(&self) -> Bytes {
+    fn wire_payload(&self) -> &Bytes {
+        static EMPTY: Bytes = Bytes::new();
         match self {
-            Self::Block { body, .. } => body.clone().unwrap_or_default(),
-            Self::Files { body, .. } => body.clone(),
-            Self::Put { descriptor, .. } => descriptor.clone(),
-            Self::Merge { payload, .. } | Self::TableKv { payload, .. } => payload.clone(),
+            Self::Block { body, .. } => body.as_ref().unwrap_or(&EMPTY),
+            Self::Files { body, .. } => body,
+            Self::Put { descriptor, .. } => descriptor,
+            Self::Merge { payload, .. } | Self::TableKv { payload, .. } => payload,
         }
     }
 }
@@ -465,7 +466,7 @@ impl Runtime {
                 }
                 publication.commit_batch(
                     survivors,
-                    |(i, w)| w.as_record(*i),
+                    PreparedWrite::as_record,
                     |_, (_, w), payload, record| self.project_survivor(w, payload, record),
                 )
             }
@@ -551,14 +552,12 @@ impl Runtime {
         cut_guard: Option<StackCutProof>,
     ) -> Result<(usize, Vec<PublishedRecord>)> {
         let payload_bytes = survivors.iter().fold(0usize, |acc, (_, write)| {
-            let (descriptor, body) = write.payload.record_parts();
-            acc.saturating_add(descriptor.len())
-                .saturating_add(body.len())
+            acc.saturating_add(write.payload.wire_payload().len())
         });
         let _repl_mem = self.bound.pool.store.reserve_memory(payload_bytes)?;
         let mut wire_payloads = [const { Bytes::new() }; MAX_BATCH];
         for (dst, (_, write)) in wire_payloads.iter_mut().zip(survivors.iter()) {
-            *dst = write.payload.wire_payload();
+            *dst = write.payload.wire_payload().clone();
         }
         let shard_id = self.shard_id();
         let dedicated_shard_quorum = coord.repl_state().store().id() == self.bound.pool.store.id();
@@ -610,7 +609,7 @@ impl Runtime {
                 let committed = publication.commit_batch_replicated(
                     term.get(),
                     survivors,
-                    |(i, w)| w.as_record(*i),
+                    PreparedWrite::as_record,
                     |_, _| Ok(()),
                     replay,
                     project_fn,
@@ -623,7 +622,7 @@ impl Runtime {
         publication.commit_batch_replicated(
             term.get(),
             survivors,
-            |(i, w)| w.as_record(*i),
+            PreparedWrite::as_record,
             |_lane, published| {
                 let mut entries = Vec::with_capacity(published.len());
                 for (record, payload) in published.iter().zip(wire_payloads.iter_mut()) {

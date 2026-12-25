@@ -163,12 +163,8 @@ impl Runtime {
         table_id: u64,
         encoded_ops: Bytes,
     ) -> Result<bool> {
-        self.project_table_kv_batch(table_id, encoded_ops)
-            .map(|generation| generation.is_some())
-    }
-
-    fn project_table_kv_batch(&self, table_id: u64, encoded_ops: Bytes) -> Result<Option<u64>> {
         self.project_guarded_batch(table_id, encoded_ops, None)
+            .map(|generation| generation.is_some())
     }
 
     pub(crate) fn project_guarded_batch(
@@ -198,14 +194,6 @@ impl Runtime {
         if batch.is_empty() {
             return self.bound.pool.store.generation().map(Some);
         }
-        self.submit_table_batch(table_id, batch)
-    }
-
-    pub(in crate::approval) fn submit_table_batch(
-        &self,
-        table_id: u64,
-        batch: table_kv::ValidatedTableKvBatch,
-    ) -> Result<Option<u64>> {
         let applied = Arc::new(std::sync::OnceLock::new());
         let footprint = Footprint::Single([volume::journal::approval::Access {
             resource: Resource::TableKv(table_id),
@@ -318,7 +306,7 @@ impl contracts::storage::KvDurabilityPort for Runtime {
         encoded_ops: &[u8],
     ) -> Result<Option<u64>> {
         let generation = self
-            .project_table_kv_batch(scope_id, Bytes::copy_from_slice(encoded_ops))?
+            .project_guarded_batch(scope_id, Bytes::copy_from_slice(encoded_ops), None)?
             .ok_or_else(|| Error::Conflict("KV projection precondition failed".into()))?;
         Ok(Some(generation))
     }

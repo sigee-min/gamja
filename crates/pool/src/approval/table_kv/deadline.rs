@@ -223,7 +223,7 @@ pub(in crate::approval) fn commit_before(
             None => ValidatedTableKvBatch::new(store, payload.clone())?,
         };
         batch.deadline = Some(phase);
-        runtime.submit_table_batch(scope, batch)?;
+        runtime.submit_kv_batch(scope, batch)?;
         if let Some(applied) = read()? {
             return Ok(applied);
         }
