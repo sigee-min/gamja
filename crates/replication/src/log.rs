@@ -41,8 +41,8 @@ pub struct RoutedShardItem<'a> {
 
 /// Narrow hexagonal port onto the local approval journal (`pool::approval::Runtime`).
 pub trait ApprovalApplyPort: Send + Sync {
-    /// Refused while this replica's journal may not take records; it must not lead then.
-    /// A journal that cannot hold unproven older data never refuses.
+    /// Leadership requires proven journal references and enough metadata space
+    /// for outstanding reservations.
     fn require_leadable(&self) -> Result<()> {
         Ok(())
     }
@@ -58,6 +58,11 @@ pub trait ApprovalApplyPort: Send + Sync {
 
     /// Run each attempt outside the capacity wait so it can acquire its own log lock.
     fn wait_for_append(&self, attempt: &mut dyn FnMut() -> Result<bool>) -> Result<()> {
+        self.retry_with_checkpoint(attempt)
+    }
+
+    /// Under log ordering locks, retry immediately only while checkpoints advance.
+    fn retry_with_checkpoint(&self, attempt: &mut dyn FnMut() -> Result<bool>) -> Result<()> {
         for _ in 0..8 {
             if attempt()? || self.checkpoint(self.checkpoint_batch_limit())? == 0 {
                 return Ok(());
@@ -103,9 +108,24 @@ pub trait ApprovalApplyPort: Send + Sync {
 }
 
 impl dyn ApprovalApplyPort + '_ {
-    pub fn with_append_room<T>(&self, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    pub fn with_append_room<T>(&self, attempt: impl FnMut() -> Result<T>) -> Result<T> {
+        self.try_append(attempt, |step| self.wait_for_append(step))
+    }
+
+    pub fn append_routed_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
+        self.try_append(
+            || self.append_replicated_batch(records),
+            |step| self.retry_with_checkpoint(step),
+        )
+    }
+
+    fn try_append<T>(
+        &self,
+        mut attempt: impl FnMut() -> Result<T>,
+        retry: impl FnOnce(&mut dyn FnMut() -> Result<bool>) -> Result<()>,
+    ) -> Result<T> {
         let mut result = Err(Error::Conflict("append was never attempted".into()));
-        self.wait_for_append(&mut || {
+        retry(&mut || {
             result = attempt();
             Ok(!result
                 .as_ref()
@@ -262,7 +282,7 @@ impl ReplicatedLog {
                 payload: item.payload.as_ref(),
             })
             .collect();
-        journal.with_append_room(|| journal.append_replicated_batch(&records))?;
+        journal.append_routed_batch(&records)?;
         let mut entries = Vec::with_capacity(items.len());
         for (idx, item) in items.iter().enumerate() {
             entries.push(ReplicatedEntry {

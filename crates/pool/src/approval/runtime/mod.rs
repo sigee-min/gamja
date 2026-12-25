@@ -288,7 +288,7 @@ impl Runtime {
             mutation: entry.mutation,
             payload: entry.payload,
         };
-        self.append_replicated_batch(std::slice::from_ref(&record))?;
+        (self as &dyn replication::ApprovalApplyPort).append_routed_batch(&[record])?;
         self.project_through(next_order)?;
         Ok(())
     }

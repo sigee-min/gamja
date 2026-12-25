@@ -252,9 +252,18 @@ spec:
 
 The [pre-upgrade backup](#before-upgrading-existing-storage) must precede the first open. A recovery copy taken now preserves the current state and cannot make a downgrade safe.
 
-On the affected agent's `/metrics` endpoint, `gamja_approval_journal_reuse_hold{shard="<id>"} 5` means the shard cannot take leadership while journal reservations remain unresolved. The store opens with its durable records intact. Keep growth paused. Check each shard separately. A missing sample does not establish recovery.
+Check `gamja_approval_journal_reuse_hold{shard="<id>"}` on the agent's `/metrics` endpoint for each shard. A missing sample does not establish recovery.
 
-Before adding capacity, confirm that the shard router is attached and that all expected destination shards are available. Restore missing routing first and recheck the hold. A routed record can reflect pressure on its destination even when the primary has room. Check metadata space on the owning shard and proceed only for a confirmed local shortage on that pool. If the owner or cause is unclear, stop and escalate.
+| Value | Meaning | Effect on writes |
+| --- | --- | --- |
+| 0 | Nothing holds up reuse | Writes can proceed within normal limits. |
+| 1 | Old rows await metadata space for conversion | Writes can proceed while the journal has room. |
+| 2 | A later durable commit is pending | Writes can proceed within available space. |
+| 3 | An older reader is still open | Writes can proceed within available space. |
+| 4 | Old journal references could not be verified | The journal is read-only. Keep the store protected and escalate. |
+| 5 | Outstanding records require more metadata pages than this shard has available | Leadership is blocked. Keep growth paused. |
+
+For value `5`, the store opens with its durable records intact. Confirm the metadata shortage on the affected shard before adding capacity. If the affected pool is unclear, stop and escalate.
 
 1. Keep client writes paused and leave the store's protections in force. Record the affected agent, shard, pool ID and `gamja_approval_journal_used_bytes` for each lane. Before changing membership, take a consistent copy of **every** member, including the control member. Verify each copy against its source by checksum and preserve the complete set separately.
 2. Arrange enough eligible data-member capacity for the affected pool. Confirm the agent's primary shard owns that pool before any join. For a file-backed store, use `gamja storage join-image <candidate-index> <capacity-bytes>` with a new path in `join_candidates`. Verify the joined member with `gamja storage status` and include it in `devices` instead of `join_candidates` before reopening. The Helm chart's Block candidates require a raw device. If you lack a validated Block join procedure, stop with the preserved copies and escalate.
