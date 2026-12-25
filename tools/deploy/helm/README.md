@@ -244,6 +244,17 @@ spec:
 3. **Never force destructive actions**: Do not auto-format, rebind, shrink/resize PVCs, or remove a node before draining it with `gamja node drain`.
 4. **Rollback**: Because PVCs carry `helm.sh/resource-policy: keep`, rolling back with `helm rollback gamja <rev> -n storage` restores previous StatefulSets/ConfigMaps without deleting retained PVCs. Verify `expectedPoolId` and delete/recreate Pods one at a time after draining.
 
+#### Recover an approval journal on capacity hold
+
+On the affected agent's `/metrics` endpoint, `gamja_approval_journal_reuse_hold{shard="<id>"} 5` means the shard needs more metadata space to project its durable records. The store opens with those records intact. Leadership is blocked and growth must wait. Check each shard separately. A missing sample does not establish recovery.
+
+1. Keep client writes paused and leave the store's protections in force. Record the affected agent, shard, pool ID and `gamja_approval_journal_used_bytes` for each lane. Before changing membership, take a consistent copy of **every** member, including the control member. Verify each copy against its source by checksum and preserve the complete set separately.
+2. Arrange enough eligible data-member capacity for the affected pool. Confirm the agent's primary shard owns that pool before any join. For a file-backed store, use `gamja storage join-image <candidate-index> <capacity-bytes>` with a new path in `join_candidates`. Verify the joined member with `gamja storage status` and include it in `devices` instead of `join_candidates` before reopening. The Helm chart's Block candidates require a raw device. If you lack a validated Block join procedure, stop with the preserved copies and escalate.
+3. Leave protection in force until the normal capacity and leadership checks clear it. Never clear a hold by hand or force leadership. A cleared capacity hold alone does not establish that the records were committed or projected. Verify that replication has established the committed order, projection has caught up and a checkpoint has completed. Once a later root is durable and older readers close, confirm the hold returns to `0` and the affected lanes' used bytes fall as journal space is reclaimed.
+4. Reopen with the complete member set. Compare recovered reads byte for byte with expected data, then confirm a controlled write succeeds and reads back exactly before resuming traffic.
+
+If any prerequisite or check fails, stop, keep the store protected and retain the verified images and shard metrics for investigation.
+
 ### 2.6 Live Multi-Node Cluster Demonstration Procedure (Owner-Approved Isolated Environment)
 
 Run this procedure only on an isolated, disposable multi-node cluster (`>= 4` schedulable worker nodes) with pre-approved tools (`kubectl`, `helm`, container runtime). Never run against user data or production clusters.
