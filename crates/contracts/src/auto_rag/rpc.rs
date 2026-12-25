@@ -1,4 +1,4 @@
-//! Typed Auto-RAG RPCs for `/v1/autorag/read`, `/v1/autorag/event` and `/v1/autorag/admin`.
+//! Typed Auto-RAG RPCs for the private `/v1/autorag/*` routes.
 
 use super::{
     AutoRagDlqPage, AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStatusReply, BucketAutoIndexStatus,
@@ -12,6 +12,132 @@ use serde::{Deserialize, Serialize};
 pub const PATH_AUTORAG_READ: &str = "/v1/autorag/read";
 pub const PATH_AUTORAG_EVENT: &str = "/v1/autorag/event";
 pub const PATH_AUTORAG_ADMIN: &str = "/v1/autorag/admin";
+
+pub const PATH_AUTORAG_EMBED_QUERY: &str = "/v1/autorag/embed-query";
+pub const EMBED_QUERY_MS: u64 = 2000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexVersion {
+    pub table: String,
+    pub table_id: TableId,
+    pub incarnation: u64,
+    pub schema_version: u64,
+    pub index: String,
+    pub dimension: u16,
+    pub binding: crate::table::EmbeddingBinding,
+}
+
+impl IndexVersion {
+    pub fn resolve(schema: &crate::table::TableSchema, index: &str) -> model::Result<Self> {
+        let (dimension, binding) = schema
+            .vector_indexes
+            .iter()
+            .find(|v| v.name == index)
+            .map(|v| (v.dimension, &v.embedding))
+            .or_else(|| {
+                schema
+                    .multi_vector_indexes
+                    .iter()
+                    .find(|v| v.name == index)
+                    .map(|v| (v.dimensions, &v.embedding))
+            })
+            .ok_or(model::Error::NotFound)?;
+        let binding = binding.clone().ok_or(model::Error::InvalidArgument(
+            "unbound index requires a vector".into(),
+        ))?;
+        binding.validate()?;
+        if schema.incarnation == 0 {
+            return Err(model::Error::conflict("missing index incarnation"));
+        }
+        Ok(Self {
+            table: schema.name.clone(),
+            table_id: schema.id,
+            incarnation: schema.incarnation,
+            schema_version: schema.schema_version,
+            index: index.into(),
+            dimension,
+            binding,
+        })
+    }
+
+    pub fn check_vector(&self, vector: &[f32]) -> Result<(), EmbedError> {
+        if vector.len() != usize::from(self.dimension) || vector.iter().any(|x| !x.is_finite()) {
+            return Err(EmbedError::InvalidResult);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EmbedError {
+    Denied,
+    StaleBinding,
+    InvalidInput,
+    InvalidResult,
+    ProviderTimeout,
+}
+
+/// A warm lookup must prove that the version is still serving. Revalidation
+/// takes no text and cannot invoke an embedder.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub enum QueryInput {
+    Text(String),
+    Revalidate,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbedQuery {
+    pub account: String,
+    pub region: String,
+    pub branch: Option<(crate::branch::BranchId, u64, u64)>,
+    pub expected: IndexVersion,
+    pub input: QueryInput,
+    pub deadline_ms: u64,
+}
+
+impl std::fmt::Debug for EmbedQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbedQuery").finish_non_exhaustive()
+    }
+}
+
+impl EmbedQuery {
+    pub fn remaining(&self) -> Result<std::time::Duration, EmbedError> {
+        let ms = self.deadline_ms.saturating_sub(model::time::now_ms());
+        if !(1..=EMBED_QUERY_MS).contains(&ms) {
+            return Err(EmbedError::ProviderTimeout);
+        }
+        Ok(std::time::Duration::from_millis(ms))
+    }
+    pub fn validate(&self) -> Result<(), EmbedError> {
+        self.remaining()?;
+        if let QueryInput::Text(text) = &self.input
+            && (text.len() > crate::table::MAX_TEXT_QUERY_BYTES || text.trim().is_empty())
+        {
+            return Err(EmbedError::InvalidInput);
+        }
+        if crate::authz::validate_namespace(&self.account).is_err()
+            || self.region.is_empty()
+            || self.region.len() > 64
+            || !self
+                .region
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        {
+            return Err(EmbedError::Denied);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum QueryEmbedding {
+    Vector(Vec<f32>),
+    Current,
+}
+pub type EmbedReply = Result<(IndexVersion, QueryEmbedding), EmbedError>;
 
 /// Maximum number of policy IDs in one status batch on the wire.
 pub const MAX_AUTORAG_STATUS_BATCH: usize = 32;
@@ -58,6 +184,7 @@ pub enum PolicyMutation {
 /// Typed binary-framed Auto-RAG request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AutoRagRpcReq {
+    EmbedQuery(Box<EmbedQuery>),
     Provider {
         account: String,
         request: crate::embedding::ProviderRequest,
@@ -128,6 +255,7 @@ impl AutoRagRpcReq {
     /// Canonical `:7000` RPC route path for this operation.
     pub const fn rpc_path(&self) -> &'static str {
         match self {
+            Self::EmbedQuery(_) => PATH_AUTORAG_EMBED_QUERY,
             Self::ListPolicies
             | Self::GetStatus { .. }
             | Self::GetStatuses { .. }
@@ -153,6 +281,7 @@ impl AutoRagRpcReq {
 /// Typed binary-framed Auto-RAG reply.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AutoRagRpcResp {
+    Embedded(Box<EmbedReply>),
     Providers(Vec<crate::embedding::EmbeddingProviderSpec>),
     Replayed(AutoRagDlqReplayReport, Box<AutoRagStatusReply>),
     Policies(Vec<AutoRagPolicy>),

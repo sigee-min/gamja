@@ -299,7 +299,7 @@ impl AutoRagRuntime {
             {
                 return Err(Error::Unauthorized);
             }
-            self.bind_provider(&mut next_policy, retaining)?;
+            let etag = self.bind_provider(&mut next_policy, retaining)?;
             let new_fp = next_policy.provider_fingerprint();
             if let Some(job) = &existing_job
                 && !job.owned
@@ -366,6 +366,8 @@ impl AutoRagRuntime {
                                     TableId(1),
                                     &next_policy,
                                     owner_ns,
+                                    etag,
+                                    0,
                                 )?);
                                 spec.incarnation = intent.incarnation;
                                 catalog.create_bound_table(&spec, &gen0, &|| {
@@ -433,6 +435,8 @@ impl AutoRagRuntime {
                                     TableId(1),
                                     &next_policy,
                                     owner_ns,
+                                    etag,
+                                    next_gen,
                                 )?);
                                 let hidden =
                                     catalog.create_hidden_generation_table(&spec, &next_meta)?;

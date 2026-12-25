@@ -42,6 +42,8 @@ pub fn default_rag_table_schema(
     table_id: TableId,
     policy: &AutoRagPolicy,
     owner_namespace: &str,
+    provider_etag: Option<String>,
+    generation: u64,
 ) -> Result<TableSchema> {
     policy.validate()?;
     contracts::authz::validate_namespace(owner_namespace)?;
@@ -50,16 +52,21 @@ pub fn default_rag_table_schema(
     {
         return Err(Error::Unauthorized);
     }
-    if policy.provider_id.is_some() && policy.provider_dims.is_none() {
-        return Err(Error::InvalidArgument(
-            "unresolved embedding provider".into(),
-        ));
-    }
     table_id.validate()?;
 
     let mut vector_indexes = Vec::new();
-    if let Some(dims) = policy.provider_dims {
+    if let (Some(provider_id), Some(dims), Some(provider_etag)) = (
+        &policy.provider_id,
+        policy.provider_dims,
+        provider_etag.as_ref(),
+    ) {
         vector_indexes.push(VectorIndexSpec {
+            embedding: Some(contracts::table::EmbeddingBinding {
+                provider_id: provider_id.clone(),
+                provider_etag: provider_etag.clone(),
+                generation,
+                source: Some(contracts::table::EmbeddingSource::from_policy(policy)?),
+            }),
             name: policy.effective_vector_index_name().to_owned(),
             vector_attr: "emb".to_owned(),
             dimension: u16::try_from(dims)
@@ -68,6 +75,13 @@ pub fn default_rag_table_schema(
             quantization: QuantizationKind::RaBitQ4,
             nlist: 8,
         });
+    } else if policy.provider_id.is_some()
+        || policy.provider_dims.is_some()
+        || provider_etag.is_some()
+    {
+        return Err(Error::InvalidArgument(
+            "unresolved embedding provider".into(),
+        ));
     }
 
     let mut sparse_indexes = Vec::new();
@@ -138,12 +152,14 @@ pub fn ensure_rag_table(
     table_id: TableId,
     policy: &AutoRagPolicy,
     owner_namespace: &str,
+    provider_etag: Option<String>,
 ) -> Result<Arc<TableSchema>> {
     let table_name = TableName::parse(&policy.target_table)?;
     let schema = match engine.get_table_schema_by_name(&table_name) {
         Ok(schema) => schema,
         Err(Error::NotFound) => {
-            let schema = default_rag_table_schema(table_id, policy, owner_namespace)?;
+            let schema =
+                default_rag_table_schema(table_id, policy, owner_namespace, provider_etag, 0)?;
             engine.create_table(&schema)?;
             engine.get_table_schema_by_name(&table_name)?
         }

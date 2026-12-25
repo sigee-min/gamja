@@ -14,21 +14,18 @@ use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc};
 use table::auto_rag::{DeterministicV1, Embedder};
 
-pub(super) struct EmbedderRegistry<'a> {
-    pub runtime: &'a AutoRagRuntime,
-    pub policy: &'a AutoRagPolicy,
-}
-impl EmbedderRegistry<'_> {
-    pub fn resolve(&self, account: &str, id: &str) -> Result<Arc<dyn Embedder>> {
-        let rt = self.runtime;
-        let spec = rt.provider(account, id)?;
-        if self.policy.provider_dims != Some(spec.dims) {
-            return Err(Error::conflict("provider dimensions changed"));
-        }
+impl AutoRagRuntime {
+    pub(super) fn resolve_embedder(
+        &self,
+        spec: Spec,
+        policy: Option<&AutoRagPolicy>,
+        deadline: Option<u64>,
+    ) -> Result<Arc<dyn Embedder>> {
         match &spec.kind {
             Kind::Deterministic { .. } => Ok(Arc::new(DeterministicV1::from_spec(spec)?)),
             Kind::OpenAiCompatible { .. } => {
-                let handle = rt
+                let policy = policy.ok_or(Error::Unauthorized)?;
+                let handle = self
                     .tokio_handle
                     .load_full()
                     .map(|h| (*h).clone())
@@ -36,16 +33,16 @@ impl EmbedderRegistry<'_> {
                     .ok_or_else(|| {
                         Error::backend_message("auto-rag Tokio runtime handle not attached")
                     })?;
-                Ok(Arc::new(OpenAiCompatible::from_spec(
-                    spec,
-                    handle,
-                    rt.secrets.load_full().ok_or(Error::Unauthorized)?,
-                    &self.policy.source_bucket,
-                    self.policy
-                        .source_owner
-                        .clone()
-                        .ok_or(Error::Unauthorized)?,
-                )?))
+                Ok(Arc::new(
+                    OpenAiCompatible::from_spec(
+                        spec,
+                        handle,
+                        self.secrets.load_full().ok_or(Error::Unauthorized)?,
+                        &policy.source_bucket,
+                        policy.source_owner.clone().ok_or(Error::Unauthorized)?,
+                    )?
+                    .with_deadline(deadline),
+                ))
             }
         }
     }
@@ -175,6 +172,54 @@ impl AutoRagRuntime {
         Ok(spec)
     }
 
+    pub(super) fn bound_provider(
+        &self,
+        account: &str,
+        b: &EmbeddingBinding,
+        dimension: u16,
+    ) -> Result<Spec> {
+        let spec = self.provider(account, &b.provider_id)?;
+        if spec.row_etag != b.provider_etag || spec.dims != usize::from(dimension) {
+            return Err(Error::conflict("stale embedding binding"));
+        }
+        Ok(spec)
+    }
+
+    /// Keep provider deletion fenced until the validated schema is durable.
+    pub(crate) fn with_user_indexes<T>(
+        &self,
+        spec: &TableSpec,
+        create: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _gate = self.policy_gate.read();
+        let account = spec.user_namespace().ok_or(Error::Unauthorized)?;
+        for (b, dimension) in spec.embeddings() {
+            if b.source.is_some()
+                || self
+                    .bound_provider(account, b, dimension)?
+                    .credentials()
+                    .is_some()
+            {
+                return Err(Error::Unauthorized);
+            }
+        }
+        create()
+    }
+
+    pub(crate) fn provider_version(&self, policy: &AutoRagPolicy) -> Result<Option<String>> {
+        policy
+            .provider_id
+            .as_ref()
+            .map(|id| {
+                let provider = self.provider(self.provider_account(policy)?, id)?;
+                if Some(provider.dims) != policy.provider_dims {
+                    return Err(Error::conflict("provider dimensions changed"));
+                }
+                Ok(provider.row_etag)
+            })
+            .transpose()
+    }
+
     pub(super) fn bind_provider(
         &self,
         policy: &mut AutoRagPolicy,
@@ -216,7 +261,7 @@ impl AutoRagRuntime {
             ListEmbeddingProviders => self.providers_for(account),
             DeleteEmbeddingProvider { provider_id } => {
                 let _gate = self.policy_gate.write();
-                let spec = self.provider(account, &provider_id)?;
+                self.provider(account, &provider_id)?;
                 let worker = self.zero_egress_worker();
                 if worker.staged_provider_in_use(account, &provider_id)? {
                     return Err(Error::conflict("embedding provider in use"));
@@ -229,18 +274,15 @@ impl AutoRagRuntime {
                     {
                         continue;
                     }
-                    if policy.provider_id.as_ref() == Some(&provider_id)
-                        || self.bucket_job_for_policy(&policy)?.is_some_and(|job| {
-                            let mut serving = policy.clone();
-                            serving.provider_id = Some(provider_id.clone());
-                            serving.provider_dims = Some(spec.dims);
-                            [true, false].into_iter().any(|sparse| {
-                                serving.sparse_bm25 = sparse;
-                                serving.provider_fingerprint() == job.active_provider_fingerprint
-                            })
-                        })
-                    {
+                    if policy.provider_id.as_ref() == Some(&provider_id) {
                         return Err(Error::conflict("embedding provider in use"));
+                    }
+                    if let Some(job) = self.bucket_job_for_policy(&policy)? {
+                        let schema = self.catalog_port().get_table_by_id(job.active_table_id)?;
+                        let active = Self::serving_policy(&policy, &job, &schema)?;
+                        if active.provider_id.as_ref() == Some(&provider_id) {
+                            return Err(Error::conflict("embedding provider in use"));
+                        }
                     }
                 }
                 self.remove_provider(account, &provider_id)?;

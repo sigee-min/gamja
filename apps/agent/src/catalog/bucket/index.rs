@@ -124,6 +124,8 @@ impl BucketServices {
                     self.tables.next_index_table_id()?,
                     policy,
                     owner_namespace,
+                    self.runtime()?.provider_version(policy)?,
+                    0,
                 )?;
                 schema.incarnation = allocate_table_incarnation();
                 image.job = Some(AutoRagRuntime::fresh_job(policy, schema.id, now, now));

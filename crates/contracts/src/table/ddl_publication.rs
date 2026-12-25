@@ -43,6 +43,12 @@ impl Plan {
             change if change.creates() && (s.schema_version != 0 || s.incarnation == 0) => {
                 return Err(Error::conflict("invalid initial table revision"));
             }
+            Change::Create
+                if s.vector_indexes.iter().any(|v| v.embedding.is_some())
+                    || s.multi_vector_indexes.iter().any(|v| v.embedding.is_some()) =>
+            {
+                return Err(Error::FeatureNotActive);
+            }
             Change::Create | Change::RetainIndex => {}
             Change::CreateIndex(generation) => generation.validate()?,
             Change::Stream(update) => {

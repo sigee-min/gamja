@@ -489,7 +489,13 @@ impl AutoRagRuntime {
                     kind == AutoRagEventKind::Put
                         && policy.provider_fingerprint() != job.active_provider_fingerprint
                 })
-                .map(|job| self.serving_policy(&policy, job))
+                .map(|job| {
+                    Self::serving_policy(
+                        &policy,
+                        job,
+                        &self.catalog_port().get_table_by_id(job.active_table_id)?,
+                    )
+                })
                 .transpose();
             let (policy, worker) = match serving.and_then(|serving| {
                 let selected = serving.as_ref().unwrap_or(&policy);
@@ -552,12 +558,17 @@ impl AutoRagRuntime {
 
     /// The stored policy describes the requested reindex. Until binding commits,
     /// use only a trusted provider matching the serving generation's fingerprint.
-    fn serving_policy(
-        &self,
+    pub(super) fn serving_policy(
         policy: &AutoRagPolicy,
         job: &BucketAutoIndexJobRecord,
+        schema: &contracts::table::TableSchema,
     ) -> Result<AutoRagPolicy> {
-        let schema = self.catalog_port().get_table_by_id(job.active_table_id)?;
+        if job.policy_id != policy.policy_id
+            || job.target_table != schema.name
+            || job.active_table_id != schema.id
+        {
+            return Err(Error::conflict("stale generation"));
+        }
         let mut serving = policy.clone();
         serving.sparse_bm25 = !schema.sparse_indexes.is_empty();
         serving.sparse_index_name = schema
@@ -568,17 +579,18 @@ impl AutoRagRuntime {
             .vector_indexes
             .first()
             .map(|index| index.name.clone());
-        serving.provider_id = None;
-        serving.provider_dims = None;
+        let dense = schema.vector_indexes.first();
+        let binding = dense.and_then(|v| v.embedding.as_ref());
+        if binding.is_some_and(|b| {
+            b.source.as_ref().map(|s| &s.policy_id) != Some(&policy.policy_id)
+                || b.generation != job.active_generation
+        }) {
+            return Err(Error::conflict("stale index binding"));
+        }
+        serving.provider_id = binding.map(|b| b.provider_id.clone());
+        serving.provider_dims = dense.map(|v| usize::from(v.dimension));
         if serving.provider_fingerprint() == job.active_provider_fingerprint {
             return Ok(serving);
-        }
-        for spec in self.providers_for(self.provider_account(policy)?)? {
-            serving.provider_id = Some(spec.provider_id);
-            serving.provider_dims = Some(spec.dims);
-            if serving.provider_fingerprint() == job.active_provider_fingerprint {
-                return Ok(serving);
-            }
         }
         Err(Error::conflict("serving generation provider unavailable"))
     }

@@ -72,7 +72,7 @@ pub struct OpenAiCompatible {
     reference: contracts::auto_rag::SecretRef,
     dimensions: usize,
     allow_local_loopback: bool,
-    timeout: Duration,
+    deadline_ms: Option<u64>,
     runtime: tokio::runtime::Handle,
     client: HttpClient,
 }
@@ -107,23 +107,36 @@ impl OpenAiCompatible {
             dimensions: spec.dims,
             allow_local_loopback,
             spec,
-            timeout: DEFAULT_EMBED_TIMEOUT,
+            deadline_ms: None,
             runtime,
             client,
         })
+    }
+
+    pub(super) fn with_deadline(mut self, deadline_ms: Option<u64>) -> Self {
+        self.deadline_ms = deadline_ms;
+        self
     }
 
     fn post_json(&self, body: Vec<u8>) -> Result<Bytes> {
         let token = self
             .secrets
             .token(&self.bucket, &self.source, &self.reference)?;
+        let timeout = match self.deadline_ms {
+            Some(end) => Duration::from_millis(
+                end.checked_sub(model::time::now_ms())
+                    .filter(|ms| *ms > 0)
+                    .ok_or_else(|| Error::backend_message("ProviderTimeout"))?,
+            ),
+            None => DEFAULT_EMBED_TIMEOUT,
+        };
         let req = HttpRequest::post(&self.endpoint_url)
             .header("Content-Type", "application/json")
             .map_err(|e| Error::Backend(e.to_string().into()))?
             .header("Accept", "application/json")
             .map_err(|e| Error::Backend(e.to_string().into()))?
             .body(Bytes::from(body))
-            .timeout(self.timeout)
+            .timeout(timeout)
             .max_response_bytes(MAX_EMBED_RESPONSE_BYTES)
             .bearer_auth(token.as_str())
             .map_err(|_| Error::backend_message("CredentialError"))?;
@@ -158,7 +171,7 @@ impl fmt::Debug for OpenAiCompatible {
             .field("credential", &"[REDACTED]")
             .field("dimensions", &self.dimensions)
             .field("allow_local_loopback", &self.allow_local_loopback)
-            .field("timeout", &self.timeout)
+            .field("deadline_ms", &self.deadline_ms)
             .finish()
     }
 }

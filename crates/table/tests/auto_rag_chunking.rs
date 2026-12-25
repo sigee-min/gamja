@@ -71,7 +71,8 @@ fn deterministic_index_and_retrieval() {
     let eng = open(Group::create_image(dir.path().join("t.img"), 96 << 20).unwrap());
     let mut pol: AutoRagPolicy = serde_json::from_str(r#"{"policy_id":"p1","source_bucket":"docs","target_table":"rag.docs","vector_index_name":"vec","chunk_tokens":16,"chunk_overlap":4,"sparse_bm25":false,"provider_dims":8,"provider_id":"det","max_object_bytes":1048576,"enabled":true,"created_at_ms":0,"updated_at_ms":0}"#).unwrap();
     pol.binding = Some(PolicyBinding::new(PolicyOwner::Operator).unwrap());
-    ensure_rag_table(&eng, TableId(7), &pol, "root").unwrap();
+    let version = Some(contracts::Ulid::try_new().unwrap().to_string());
+    ensure_rag_table(&eng, TableId(7), &pol, "root", version.clone()).unwrap();
     let emb =
         DeterministicV1::from_spec(EmbeddingProviderSpec::deterministic("det", 8, 42)).unwrap();
     let body = "# Guide\n\n- alpha\n  - nested beta\n    ```rs\n    # lit\n    let v=1;\n    ```\n\n# Next\n\nEnd.\n";
@@ -338,7 +339,7 @@ fn deterministic_index_and_retrieval() {
     ce.5.store(0, Ordering::SeqCst);
     let mut sp: AutoRagPolicy = serde_json::from_str(r#"{"policy_id":"sp","source_bucket":"docs","target_table":"rag.sp","vector_index_name":"vec","chunk_tokens":32,"chunk_overlap":0,"sparse_bm25":true,"provider_dims":null,"provider_id":null,"max_object_bytes":1048576,"enabled":true,"created_at_ms":0,"updated_at_ms":0}"#).unwrap();
     sp.binding = pol.binding.clone();
-    ensure_rag_table(&eng, TableId(8), &sp, "root").unwrap();
+    ensure_rag_table(&eng, TableId(8), &sp, "root", None).unwrap();
     let spk = object_partition_key("docs", "s");
     let mv = vc(&[1, 0, 0]);
     let s1 = run(&no_e, &sp, "s", true, &dup, None).unwrap();
@@ -365,7 +366,7 @@ fn deterministic_index_and_retrieval() {
     assert_eq!((m65.indexed_chunks, m65.skipped_unchanged_chunks), (1, 64));
     let mut ap = sp.clone();
     (ap.policy_id, ap.target_table) = ("ap".into(), "rag.ap".into());
-    let mut aschema = default_rag_table_schema(TableId(9), &ap, "root").unwrap();
+    let mut aschema = default_rag_table_schema(TableId(9), &ap, "root", None, 0).unwrap();
     aschema.sparse_indexes[0].attribute = "chunk_hash".into();
     eng.create_table(&aschema).unwrap();
     let a1 = run(&no_e, &ap, "a", true, &mv, None).unwrap();
@@ -390,7 +391,8 @@ fn deterministic_index_and_retrieval() {
     );
     let mut dp = pol.clone();
     (dp.policy_id, dp.target_table, dp.sparse_bm25) = ("dp".into(), "rag.dp".into(), false);
-    let mut dschema = default_rag_table_schema(TableId(10), &dp, "root").unwrap();
+    let mut dschema =
+        default_rag_table_schema(TableId(10), &dp, "root", version.clone(), 0).unwrap();
     dschema.vector_indexes[0].vector_attr = "body".into();
     eng.create_table(&dschema).unwrap();
     let d1 = run(&ix, &dp, "d", true, &mv, None).unwrap();
@@ -894,7 +896,8 @@ fn deterministic_index_and_retrieval() {
         (13, "rag.nosk", "pk", None, None),
     ] {
         (cp.policy_id, cp.target_table) = (tn.into(), tn.into());
-        let mut sc = default_rag_table_schema(TableId(tid), &cp, "root").unwrap();
+        let mut sc =
+            default_rag_table_schema(TableId(tid), &cp, "root", version.clone(), 0).unwrap();
         sc.key_schema.partition_key.name = pkn.into();
         let j = serde_json::json!({"name":skn,"kind":"String"});
         sc.key_schema.sort_key = skn.map(|_| serde_json::from_value(j).unwrap());
@@ -930,7 +933,7 @@ fn deterministic_index_and_retrieval() {
         use serde_json::json;
         let mut scan_policy = pol.clone();
         scan_policy.target_table = "rag.scan".into();
-        ensure_rag_table(&eng, TableId(16), &scan_policy, "root").unwrap();
+        ensure_rag_table(&eng, TableId(16), &scan_policy, "root", version.clone()).unwrap();
         let segments = [(0, "p1"), (1, "p0")];
         let row = |pk: &str, sk: &str| json!({"pk":{"S":pk},"sk":{"S":sk}});
         for (_, pk) in segments {
@@ -977,7 +980,7 @@ fn deterministic_index_and_retrieval() {
     let mut hp = pol.clone();
     (hp.policy_id, hp.target_table) = ("d1536".into(), "rag.d1536".into());
     hp.provider_dims = Some(1536);
-    ensure_rag_table(&eng, TableId(14), &hp, "root").unwrap();
+    ensure_rag_table(&eng, TableId(14), &hp, "root", version.clone()).unwrap();
     let e15 = DeterministicV1::from_spec(EmbeddingProviderSpec::deterministic("det", 1536, 42));
     let (e15, mut hd) = (e15.unwrap(), vc(&[0, 1, 0]));
     hd[2].push(b'\n');
@@ -1052,7 +1055,7 @@ fn deterministic_index_and_retrieval() {
     let mut hy = sp.clone();
     (hy.policy_id, hy.target_table, hy.provider_dims) = ("hy".into(), "rag.hy".into(), Some(8));
     hy.provider_id = pol.provider_id.clone();
-    ensure_rag_table(&eng, TableId(15), &hy, "root").unwrap();
+    ensure_rag_table(&eng, TableId(15), &hy, "root", version.clone()).unwrap();
     let vector = |t: String| V(emb.embed(&[&t]).unwrap().remove(0));
     // A repeated body on every layout: stored rows, then repair of both of its rows.
     let _ = take_q();

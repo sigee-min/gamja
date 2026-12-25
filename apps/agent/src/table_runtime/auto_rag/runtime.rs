@@ -300,11 +300,11 @@ impl AutoRagRuntime {
         let Some(id) = &policy.provider_id else {
             return self.zero_egress_worker().bind_bucket(&policy.source_bucket);
         };
-        let registry = super::registry::EmbedderRegistry {
-            runtime: self,
-            policy,
-        };
-        let inner = registry.resolve(self.provider_account(policy)?, id)?;
+        let spec = self.provider(self.provider_account(policy)?, id)?;
+        if policy.provider_dims != Some(spec.dims) {
+            return Err(Error::conflict("provider dimensions changed"));
+        }
+        let inner = self.resolve_embedder(spec, Some(policy), None)?;
         let embedder = Arc::new(PolicyFencedEmbedder {
             inner,
             policy_gate: Arc::clone(&self.policy_gate),
@@ -407,7 +407,13 @@ impl AutoRagRuntime {
         policy: &AutoRagPolicy,
         owner_namespace: &str,
     ) -> Result<TableSchema> {
-        let schema = ensure_rag_table(&self.engine, table_id, policy, owner_namespace)?;
+        let schema = ensure_rag_table(
+            &self.engine,
+            table_id,
+            policy,
+            owner_namespace,
+            self.provider_version(policy)?,
+        )?;
         Ok((*schema).clone())
     }
 

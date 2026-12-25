@@ -390,9 +390,18 @@ fn req_u16_any(obj: &Map<String, Value>, keys: &[&str], ctx: &str, field: &str) 
         .ok_or_else(|| Error::InvalidArgument(format!("{ctx} requires {}", keys[0]).into()))
 }
 
+fn decode_embedding(obj: &Map<String, Value>) -> Result<Option<crate::table::EmbeddingBinding>> {
+    obj.get("Embedding")
+        .map(|value| {
+            serde_json::from_value(value.clone())
+                .map_err(|_| Error::InvalidArgument("invalid index embedding binding".into()))
+        })
+        .transpose()
+}
+
 fn decode_vector_index(val: &Value) -> Result<VectorIndexSpec> {
     let obj = req_obj(val, "VectorIndex")?;
-    VectorIndexSpec::build(
+    let mut index = VectorIndexSpec::build(
         req_str(obj, &["IndexName"], "VectorIndex")?,
         req_str(obj, &["VectorAttribute"], "VectorIndex")?,
         req_u16_any(obj, &["Dimension"], "VectorIndex", "Dimension")?,
@@ -400,7 +409,9 @@ fn decode_vector_index(val: &Value) -> Result<VectorIndexSpec> {
         first_str(obj, &["Quantization"]),
         QuantizationKind::Float32,
         opt_u16_any(obj, &["Nlist"], "VectorIndex", "Nlist")?,
-    )
+    )?;
+    index.embedding = decode_embedding(obj)?;
+    Ok(index)
 }
 
 fn decode_sparse_index(val: &Value) -> Result<SparseIndexSpec> {
@@ -467,7 +478,7 @@ fn decode_payload_index(val: &Value) -> Result<PayloadIndexSpec> {
 
 fn decode_multi_vector_index(val: &Value) -> Result<MultiVectorIndexSpec> {
     let obj = req_obj(val, "MultiVectorIndex")?;
-    MultiVectorIndexSpec::build(
+    let mut index = MultiVectorIndexSpec::build(
         req_str(obj, &["IndexName", "index_name"], "MultiVectorIndex")?,
         req_str(
             obj,
@@ -490,7 +501,9 @@ fn decode_multi_vector_index(val: &Value) -> Result<MultiVectorIndexSpec> {
         DistanceMetric::Cosine,
         first_str(obj, &["Compression", "Quantization", "compression"]),
         QuantizationKind::Float32,
-    )
+    )?;
+    index.embedding = decode_embedding(obj)?;
+    Ok(index)
 }
 
 // -- Encoders (`TableDescription` & `CreateTable`) ---------------------------
@@ -631,14 +644,18 @@ fn encode_definition(schema: &TableSpec) -> Value {
         })
     });
     set_if_nonempty(&mut desc, "VectorIndexes", &schema.vector_indexes, |v| {
-        json!({
+        let mut item = json!({
             "IndexName": v.name,
             "VectorAttribute": v.vector_attr,
             "Dimension": v.dimension,
             "DistanceMetric": format!("{:?}", v.metric).to_ascii_uppercase(),
             "Quantization": format!("{:?}", v.quantization),
             "Nlist": v.nlist,
-        })
+        });
+        if let Some(b) = &v.embedding {
+            item["Embedding"] = json!(b);
+        }
+        item
     });
     set_if_nonempty(&mut desc, "SparseIndexes", &schema.sparse_indexes, |s| {
         let mut item = json!({
@@ -679,13 +696,17 @@ fn encode_definition(schema: &TableSpec) -> Value {
         "MultiVectorIndexes",
         &schema.multi_vector_indexes,
         |m| {
-            json!({
+            let mut item = json!({
                 "IndexName": m.name,
                 "Attribute": m.attribute,
                 "Dimensions": m.dimensions,
                 "DistanceMetric": format!("{:?}", m.metric).to_ascii_uppercase(),
                 "Compression": format!("{:?}", m.compression),
-            })
+            });
+            if let Some(b) = &m.embedding {
+                item["Embedding"] = json!(b);
+            }
+            item
         },
     );
     desc

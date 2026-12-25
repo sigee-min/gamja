@@ -258,6 +258,7 @@ fn sample_table_overview(with_metrics: bool) -> Result<TableOverviewView> {
             },
         ],
         vector_indexes: vec![VectorIndexSpec {
+            embedding: None,
             name: "rag_dense_idx".to_owned(),
             vector_attr: "embedding".to_owned(),
             dimension: 1536,
@@ -279,6 +280,7 @@ fn sample_table_overview(with_metrics: bool) -> Result<TableOverviewView> {
             field_type: PayloadFieldType::TagSet,
         }],
         multi_vector_indexes: vec![MultiVectorIndexSpec {
+            embedding: None,
             name: "colbert_idx".to_owned(),
             attribute: "token_vecs".to_owned(),
             dimensions: 128,

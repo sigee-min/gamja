@@ -279,6 +279,12 @@ impl AutoRagRuntime {
             if self.enrolled && self.controller_binding(&job)?.retiring.is_some() {
                 return Ok(work);
             }
+            // Readers hold this gate through embedding. Publish the name and
+            // job transition together with respect to those readers.
+            let epoch = self.policy_gate.write();
+            if *epoch != expected_epoch {
+                return Err(Error::conflict("policy changed during backfill"));
+            }
             self.catalog_port().swap_table_generation(
                 &table_name,
                 job.active_table_id,

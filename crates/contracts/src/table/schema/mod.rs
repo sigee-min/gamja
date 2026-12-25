@@ -18,8 +18,9 @@ pub use identifiers::{
 };
 pub(crate) use identifiers::{validate_dynamo_identifier, validate_schema_attr_name};
 pub use indexes::{
-    DistanceMetric, MultiVectorIndexSpec, PayloadFieldType, PayloadIndexSpec, QuantizationKind,
-    SparseIndexSpec, SparseMetric, SparseTokenizerMode, VectorCompression, VectorIndexSpec,
+    DistanceMetric, EmbeddingBinding, EmbeddingSource, MultiVectorIndexSpec, PayloadFieldType,
+    PayloadIndexSpec, QuantizationKind, SparseIndexSpec, SparseMetric, SparseTokenizerMode,
+    VectorCompression, VectorIndexSpec,
 };
 pub use keys::{
     AttributeType, GlobalSecondaryIndex, KeyAttribute, KeySchema, LocalSecondaryIndex, Projection,

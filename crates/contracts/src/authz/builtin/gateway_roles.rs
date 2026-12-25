@@ -107,6 +107,7 @@ pub(super) const GATEWAY_TABLE_POLICY_JSON: &str = r#"{
       "Effect": "Allow",
       "Action": "peer:RpcInvoke",
       "Resource": [
+        "arn:gamja:rpc:::/v1/autorag/embed-query",
         "arn:gamja:rpc:::/v1/table/op",
         "arn:gamja:rpc:::/v1/platform-table/rpc",
         "arn:gamja:rpc:::/v1/platform-table/ensure",

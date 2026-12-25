@@ -57,6 +57,7 @@ const VEC: &str = "gamjavector";
 
 #[derive(Default)]
 struct RecordedReads {
+    embeds: usize,
     scans: Vec<ScanReq>,
     branch_scans: Vec<ScanReq>,
     get_items: Vec<GetItemReq>,
@@ -99,6 +100,24 @@ struct RecordingBackend {
     branch_state: Mutex<(bool, u64, u32)>,
 }
 
+use contracts::auto_rag::rpc::{AutoRagRpcReq, AutoRagRpcResp, QueryEmbedding, QueryInput};
+impl transport::AutoRagRpcHandler for RecordingBackend {
+    fn handle(&self, req: AutoRagRpcReq) -> model::Result<AutoRagRpcResp> {
+        let AutoRagRpcReq::EmbedQuery(q) = req else {
+            return Err(model::Error::Unauthorized);
+        };
+        let mut calls = self.recorded.lock();
+        calls.embeds += 1;
+        let vector = match calls.embeds {
+            1 => vec![1.; 4],
+            2 => vec![1.; 3],
+            3 => vec![f32::NAN; 4],
+            _ => return Ok(AutoRagRpcResp::Unit),
+        };
+        let reply = (q.expected, QueryEmbedding::Vector(vector));
+        Ok(AutoRagRpcResp::Embedded(Box::new(Ok(reply))))
+    }
+}
 impl RecordingBackend {
     fn total_dispatches(&self) -> usize {
         self.recorded.lock().total()
@@ -367,6 +386,7 @@ fn user_table_spec() -> TableSpec {
         lsis: vec![],
         gsis: vec![],
         vector_indexes: vec![VectorIndexSpec {
+            embedding: None,
             name: "emb_idx".into(),
             vector_attr: "emb".into(),
             dimension: 4,
@@ -385,6 +405,7 @@ fn user_table_spec() -> TableSpec {
         }],
         payload_indexes: vec![],
         multi_vector_indexes: vec![MultiVectorIndexSpec {
+            embedding: None,
             name: "mv_idx".into(),
             attribute: "toks".into(),
             dimensions: 4,
@@ -516,22 +537,41 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
     let mut auth_cfg = Config::new("http://127.0.0.1:44444").unwrap();
     auth_cfg.network.allow_insecure_loopback = true;
     let authority = Authority::new(platform, auth_cfg).await.unwrap();
-    let root_key = authority
-        .create_static_key_as_root(CreateStaticKeyRequest {
-            name: "read-options-root".into(),
-            description: "table read options test key".into(),
-            namespace: None,
-            role_arn: None,
-            policy_json: Some(
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*"],"Resource":"*"}]}"#.into(),
-            ),
+    let issue = async |name: String, statements: Vec<Value>| {
+        let key = authority
+            .create_static_key_as_root(CreateStaticKeyRequest {
+                name,
+                description: "table read options test key".into(),
+                namespace: None,
+                role_arn: None,
+                policy_json: Some(
+                    json!({"Version":"2012-10-17","Statement":statements}).to_string(),
+                ),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        Credentials {
+            access_key_id: key.access_key,
+            secret_access_key: key.secret_access_key,
+            session_token: None,
             expires_at: None,
-        })
-        .await
-        .unwrap();
-    authority.quiesce(Duration::from_secs(2)).await.unwrap();
-
-    let schema = user_table_spec().into_schema(TableId(1001));
+        }
+    };
+    let allow = |actions: Vec<&str>| json!({"Effect":"Allow","Action":actions,"Resource":"*"});
+    let creds = issue(
+        "read-options-root".into(),
+        vec![allow(vec!["dynamodb:*", "gamjavector:*"])],
+    )
+    .await;
+    let mut schema = user_table_spec().into_schema(TableId(1001));
+    schema.incarnation = 1;
+    schema.vector_indexes[0].embedding = Some(contracts::table::EmbeddingBinding {
+        provider_id: "embed".into(),
+        provider_etag: contracts::Ulid::try_new().unwrap().to_string(),
+        generation: 0,
+        source: None,
+    });
     mem.create_table(&schema).unwrap();
     let seeded_item = Item::from([
         ("pk".into(), AttributeValue::S("p1".into())),
@@ -576,6 +616,8 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
                     .with_vector(backend.clone())
                     .with_directory(backend.clone()),
             )
+            .with_extension(&transport::AutoRagRpcExtension::new(backend.clone()))
+            .unwrap()
             .with_extension(&BranchRpcExtension::new(backend.clone()))
             .unwrap(),
         &agent_cert,
@@ -583,6 +625,84 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
         pki.ca_pem().as_bytes(),
     )
     .unwrap();
+
+    {
+        use gamja_gateway::table::{
+            LiveTableBackend, PartitionExecutor, SigV4Verifier, TableAuthContext, TableOpSpec,
+        };
+        use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(server.address()),
+            AgentPoolConfig::mtls(pki.ca_pem().as_bytes(), &gw_cert, &gw_key).unwrap(),
+        )
+        .unwrap();
+        let exec: Arc<dyn PartitionExecutor> = Arc::new(LiveTableBackend::with_cache_capacity(
+            pool.clone(),
+            None,
+            1,
+            REGION.into(),
+        ));
+        let target = "GamjaVector_20260101.QueryVectors";
+        let body = Arc::new(json!({"TableName":TABLE,"IndexName":"emb_idx","TextQuery":"sample"}));
+        let ctx = TableAuthContext {
+            spec: Some(TableOpSpec::parse(target).unwrap()),
+            body: Some(&body),
+            executor: Some(&exec),
+            ..Default::default()
+        };
+        let verifier =
+            SigV4Verifier::from_authorizer(gateway_kit::sigv4::GatewaySigV4Authorizer::new(
+                REGION,
+                &[VEC],
+                300,
+                Some(authority.clone()),
+            ));
+        for (i, actions) in [
+            vec!["gamjavector:*"],
+            vec!["rag:InvokeEmbeddingProvider"],
+            vec!["*"],
+            vec!["gamjavector:*", "rag:InvokeEmbeddingProvider"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut statements = vec![allow(actions)];
+            if i == 2 {
+                statements.push(
+                    json!({"Effect":"Deny","Action":"rag:InvokeEmbeddingProvider","Resource":"*"}),
+                );
+            }
+            let creds = issue(format!("embed-{i}"), statements).await;
+            let mut req = http::Request::post("/")
+                .header("host", "localhost")
+                .header("x-amz-target", target)
+                .body(Bytes::from(body.to_string()))
+                .unwrap();
+            sign_request(&mut req, &creds, REGION, VEC, now_secs()).unwrap();
+            let signed = auth::sigv4::SigV4Request {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: req.headers(),
+                body: req.body(),
+            };
+            let end = model::time::now_ms() + 2000;
+            let text = QueryInput::Text("sample".into());
+            let call = || verifier.embed_query(signed, &ctx, &pool, "emb_idx", text.clone(), end);
+            let result = call().await;
+            assert_eq!(result.is_ok(), i == 3, "case {i}: {result:?}");
+            assert_eq!(backend.recorded.lock().embeds, usize::from(i == 3));
+            if i == 3 {
+                for _ in 0..3 {
+                    assert_eq!(
+                        call().await.unwrap_err().message,
+                        "invalid embedding result"
+                    );
+                }
+            }
+        }
+        authority.quiesce(Duration::from_secs(2)).await.unwrap();
+    }
 
     let mut gw_cfg = TableGatewayConfig::default();
     gw_cfg.base.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -604,12 +724,7 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
     .await;
     let client = SignedTableClient {
         addr: edge.addr,
-        creds: Credentials {
-            access_key_id: root_key.access_key,
-            secret_access_key: root_key.secret_access_key,
-            session_token: None,
-            expires_at: None,
-        },
+        creds,
         http: HttpClient::new(HttpClientConfig::default()).unwrap(),
     };
 

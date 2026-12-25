@@ -47,6 +47,17 @@ pub struct TableSpec {
 }
 
 impl TableSpec {
+    pub fn embeddings(&self) -> impl Iterator<Item = (&super::EmbeddingBinding, u16)> {
+        self.vector_indexes
+            .iter()
+            .filter_map(|v| Some((v.embedding.as_ref()?, v.dimension)))
+            .chain(
+                self.multi_vector_indexes
+                    .iter()
+                    .filter_map(|v| Some((v.embedding.as_ref()?, v.dimensions))),
+            )
+    }
+
     /// Binds this spec to the catalog-assigned `id`; the result still needs [`TableSchema::validate`].
     pub fn into_schema(self, id: TableId) -> TableSchema {
         TableSchema {
