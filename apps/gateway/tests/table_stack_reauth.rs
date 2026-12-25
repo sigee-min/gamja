@@ -255,7 +255,8 @@ async fn signed_stack_create_table_reauthorizes_once_and_rejects_ineligible_case
                 namespace: "acme".into(),
                 name: "PreviewDeployerPolicy".into(),
                 description: Some("table and queue policy".into()),
-                policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:CreateTable","dynamodb:DeleteTable","sqs:CreateQueue"],"Resource":"*"}]}"#.into(),
+                // Always true; the time condition keeps the whole-second rule under test.
+                policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:CreateTable","dynamodb:DeleteTable","sqs:CreateQueue"],"Resource":"*","Condition":{"DateGreaterThan":{"aws:CurrentTime":"1970-01-01T00:00:00Z"}}}]}"#.into(),
             },
         )
         .unwrap();

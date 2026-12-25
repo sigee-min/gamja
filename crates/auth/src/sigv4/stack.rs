@@ -70,6 +70,23 @@ fn signed_header<'a>(request: SigV4Request<'a>) -> Result<&'a str> {
     Ok(raw)
 }
 
+/// The one deadline of a stack decision: the ceiling counted from the original
+/// `start` sample, cut by every `competing` limit. Only evidence proven not to read
+/// the clock lasts a full second. Any other ends with the sampled second, because
+/// IAM time conditions are evaluated in whole seconds. Only that whole-second
+/// ceiling is renewable: the second value is the limit it must stay strictly below.
+fn evidence_deadline(start: u64, time_independent: bool, competing: u64) -> (u64, Option<u64>) {
+    let ceiling = if time_independent {
+        start.saturating_add(1000)
+    } else {
+        (start / 1000 + 1).saturating_mul(1000)
+    };
+    (
+        ceiling.min(competing),
+        (!time_independent).then_some(competing),
+    )
+}
+
 fn iam_collection(kind: Kind) -> Result<&'static str> {
     match kind {
         Kind::IamRole => Ok("/auth/v1/authz/roles"),
@@ -425,7 +442,7 @@ impl Authority {
         check.inline_policy_json = session.inline_policy_json();
         check.session_policy_json = session.session_policy_json();
         check.email_verified = session.email_verified();
-        let (second_boundary, mut competing) = self
+        let (mut time_independent, mut competing) = self
             .authorizer
             .authorize_stack_at(caller, &check, policy, resource, start)?;
         if matches!(kind, Kind::IamRole | Kind::IamPolicy)
@@ -434,10 +451,10 @@ impl Authority {
             // Collection POST requires both the ordinary wildcard route permission
             // and the exact signed entity, using the same session and preimages.
             check.resource = "*";
-            let (wild_second, wild_competing) = self
+            let (wild_time_independent, wild_competing) = self
                 .authorizer
                 .authorize_stack_at(caller, &check, policy, resource, start)?;
-            debug_assert_eq!(second_boundary, wild_second);
+            time_independent &= wild_time_independent;
             competing = competing.min(wild_competing);
         }
         competing = competing.min(verifier.sync_deadline_ms);
@@ -452,23 +469,30 @@ impl Authority {
         } else if let Some(expires_at) = session.credential.expires_at {
             competing = competing.min(expires_at.saturating_mul(1000));
         }
-        let guards = EpochGuards::new(
-            policy,
-            resource,
-            credentials,
-            quarantine,
-            second_boundary.min(competing),
-        )?;
+        // Zero disables the skew window, as in the signature check itself. The age
+        // ceiling can cross its end, which the whole-second ceiling never did.
+        if verifier.max_clock_skew_secs > 0 {
+            let signed = single_header_str(request.headers, amz::DATE)?
+                .and_then(|raw| model::time::parse_amz_date_utc(raw).ok())
+                .ok_or(Error::Unauthorized)?;
+            competing = competing.min(
+                signed
+                    .saturating_add(verifier.max_clock_skew_secs)
+                    .saturating_add(1)
+                    .saturating_mul(1000),
+            );
+        }
+        let (deadline, renewable_before) = evidence_deadline(start, time_independent, competing);
+        let guards = EpochGuards::new(policy, resource, credentials, quarantine, deadline)?;
         let allow_second_boundary_reauth = publication.is_some_and(|c| {
             (matches!(kind, Kind::IamRole | Kind::IamPolicy) && c.action != Action::Recover)
                 || (kind == Kind::Table
                     && c.action == Action::Create
                     && !contracts::table::is_platform_table_name(name))
         });
-        let guards = if allow_second_boundary_reauth {
-            guards.with_competing_deadline(competing)
-        } else {
-            guards
+        let guards = match renewable_before.filter(|_| allow_second_boundary_reauth) {
+            Some(limit) => guards.with_competing_deadline(limit),
+            None => guards,
         };
         let guards = match operator {
             None => guards,

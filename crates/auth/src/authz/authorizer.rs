@@ -55,6 +55,8 @@ enum PreparedEval {
         u64,
         S3EventOwner,
         Option<Arc<super::store::publication::Grant>>,
+        // No statement in scope reads the clock.
+        bool,
     ),
 }
 
@@ -209,7 +211,8 @@ impl Authorizer {
         freshness: VerificationFreshness,
     ) -> Result<(Decision, S3EventOwner)> {
         let snapshot = self.eval_snapshot(freshness)?;
-        self.authorize_at(principal, req, freshness, &snapshot)
+        let (decision, owner, _) = self.authorize_at(principal, req, freshness, &snapshot)?;
+        Ok((decision, owner))
     }
 
     fn authorize_at(
@@ -218,7 +221,7 @@ impl Authorizer {
         req: &AuthzRequest<'_>,
         freshness: VerificationFreshness,
         snapshot: &EvalSnapshot,
-    ) -> Result<(Decision, S3EventOwner)> {
+    ) -> Result<(Decision, S3EventOwner, bool)> {
         match self.prepare_stage4(principal, req, freshness, snapshot)? {
             PreparedEval::PrePolicyDeny(stage, detail, reason) => {
                 let kind = reason.kind;
@@ -230,12 +233,13 @@ impl Authorizer {
                 Ok((
                     self.finalize_deny(principal, req, reason, snapshot.now_ms, build_trace),
                     S3EventOwner::Unverified,
+                    false,
                 ))
             }
-            PreparedEval::Policy(effective, lazy, now_secs, owner, _grant) => {
+            PreparedEval::Policy(effective, lazy, now_secs, owner, _grant, time_independent) => {
                 let ctx = build_request_context(principal, req, now_secs, lazy.as_ref());
                 match evaluate(&effective, &ctx, &mut NoTrace) {
-                    Decision::Allow => Ok((Decision::Allow, owner)),
+                    Decision::Allow => Ok((Decision::Allow, owner, time_independent)),
                     Decision::Deny(reason) => {
                         let build_trace = || {
                             let mut tracer = Recorder::new();
@@ -251,6 +255,7 @@ impl Authorizer {
                                 build_trace,
                             ),
                             S3EventOwner::Unverified,
+                            false,
                         ))
                     }
                 }
@@ -439,8 +444,14 @@ impl Authorizer {
         } else {
             None
         };
+        let time_independent = !ctx_needs.needs_current_time;
         Ok(PreparedEval::Policy(
-            effective, lazy, now_secs, owner, grant,
+            effective,
+            lazy,
+            now_secs,
+            owner,
+            grant,
+            time_independent,
         ))
     }
 
@@ -457,7 +468,7 @@ impl Authorizer {
                 tracer.record_stage(stage, StageOutcome::Denied, detail);
                 Ok(Decision::Deny(reason))
             }
-            PreparedEval::Policy(effective, lazy, now_secs, _, _grant) => {
+            PreparedEval::Policy(effective, lazy, now_secs, _, _grant, _) => {
                 let ctx = build_request_context(principal, req, now_secs, lazy.as_ref());
                 Ok(evaluate(&effective, &ctx, tracer))
             }
