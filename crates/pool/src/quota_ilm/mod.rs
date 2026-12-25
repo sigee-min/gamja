@@ -4,6 +4,7 @@
 
 mod ilm;
 mod quota;
+pub mod transition;
 
 pub use ilm::{
     IlmAction, IlmEvaluator, IlmObject, IlmPlan, IlmPlannedAction, IlmRule, IlmStorageClass,
