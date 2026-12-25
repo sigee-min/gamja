@@ -155,6 +155,9 @@ pub(super) fn classify<'a>(
     for (addr, item) in record.inventory() {
         if !graph.nodes().contains_key(addr) {
             let (action, reason) = match item.deletion {
+                _ if addr.kind == crate::engine::ResourceKind::AutoIndex => {
+                    (ChangeAction::DisableRetain, ChangeReason::Retained)
+                }
                 // A confirmed absence needs only an inventory removal. There
                 // is no live revision against which to issue a delete.
                 DeletionPolicy::Delete if matches!(observations.get(addr), Some(Live::Absent)) => {

@@ -18,6 +18,7 @@ pub(crate) struct Cleanup {
     pub(crate) item: InventoryItem,
     /// None denotes an old physical identity, not the current logical inventory item.
     pub(crate) prune: Option<ChangeAction>,
+    pub(crate) pending: Option<crate::engine::Pending>,
 }
 
 #[derive(Clone, Copy)]
@@ -33,6 +34,7 @@ impl TaskRef<'_> {
             addr: self.addr.clone(),
             item: self.item.clone(),
             prune: self.prune,
+            pending: None,
         }
     }
 }
@@ -136,11 +138,12 @@ pub(super) fn validate_detach(
             continue;
         };
         let data = task.addr.kind.is_data_kind();
-        let retained = task.prune.is_some()
-            && (task.item.deletion == DeletionPolicy::Retain
-                || graph
-                    .node(task.addr)
-                    .is_some_and(|node| node.deletion == DeletionPolicy::Retain));
+        let retained = task.addr.kind == crate::engine::ResourceKind::AutoIndex
+            || task.prune.is_some()
+                && (task.item.deletion == DeletionPolicy::Retain
+                    || graph
+                        .node(task.addr)
+                        .is_some_and(|node| node.deletion == DeletionPolicy::Retain));
         if !data && !retained {
             to_detach.insert(*key);
             continue;
@@ -239,7 +242,9 @@ pub(super) fn cleanup_waves(
     }
     for change in changes.values() {
         let prune = match change.action {
-            ChangeAction::Delete | ChangeAction::Orphan => Some(change.action),
+            ChangeAction::Delete | ChangeAction::DisableRetain | ChangeAction::Orphan => {
+                Some(change.action)
+            }
             ChangeAction::Replace
                 if drivers.get(change.addr.kind)?.replace_strategy()
                     == ReplaceStrategy::CreateBeforeDelete =>

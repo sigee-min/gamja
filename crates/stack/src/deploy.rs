@@ -759,6 +759,7 @@ pub async fn plan_branch(
                 errors,
                 detach: Vec::new(),
                 retire: Vec::new(),
+                retained_indexes: Vec::new(),
                 recovery_entries: 0,
             })
         }

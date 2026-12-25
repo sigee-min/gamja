@@ -2,6 +2,7 @@ use super::*;
 pub(super) fn request(node: &ResourceNode, action: &Action) -> Result<Wire> {
     let path = format!("/{}?policy", node.physical.as_str());
     let (method, body) = match action {
+        Action::DisableRetain(_) => return Err(invalid()),
         Action::Recover => (Method::GET, Bytes::new()),
         Action::Delete(_) => (Method::DELETE, Bytes::new()),
         Action::Create | Action::Update(_) => (

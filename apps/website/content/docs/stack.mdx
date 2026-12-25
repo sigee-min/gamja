@@ -68,6 +68,8 @@ exit "$rc"
 
 Run `gamja stack destroy` to preview cleanup and confirm it, or use `--yes` after approval. The engine deletes resources recorded with `delete`, releases those recorded with `retain`, then removes the deployment record. Apply policy changes before destruction. A nonempty bucket can prevent cleanup.
 
+For example, adding `autoIndex = { enabled = true }` under `[buckets.assets]` manages indexing for `checkout-assets` on a standalone deployment. Destroy disables indexing and retains the bucket, `bucket.checkout-assets` and `rag.checkout-assets`, including existing indexed data. Removing `autoIndex` and applying has the same effect. Both operations require `s3:GetBucketAutoIndex` and `s3:PutBucketAutoIndex`. A conflicting bucket or table deletion blocks cleanup. Apply a retained deletion policy first. If a reply is lost, retry the original operation against the same target. If the bucket or index identity changed, check the inventory and live status before proceeding.
+
 ## Package and export
 
 `gamja deploy --yes` packages local function code into the existing `codeBucket` before applying on main. Paths resolve relative to the TOML file. Use an isolated function directory containing only files intended for publication. ZIP keys include the SHA-256 digest. An existing object skips the upload.

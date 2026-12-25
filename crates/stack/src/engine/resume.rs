@@ -23,6 +23,10 @@ pub(crate) async fn project_pending<'a>(
     let mut entries = Vec::new();
     let names = std::cell::LazyCell::new(|| super::state::binding_names(record.inventory()));
     for pending in record.pending().values() {
+        // Keep the signed disable in the cleanup wave, after validation, including on reviewed retries.
+        if matches!(pending.op, PendingOp::DisableRetain { .. }) {
+            continue;
+        }
         let entry = resolve_one(pending, record, drivers, fence, &names).await?;
         projected.to_mut().apply_journal(entry.clone())?;
         entries.push(entry);
@@ -32,18 +36,27 @@ pub(crate) async fn project_pending<'a>(
     let mut rebound = Vec::new();
     for (key, row) in projected.retiring() {
         let probe = row.old.probe(row.addr.clone());
-        match describe(&probe, &row.old.id, drivers, record, &names, fence).await? {
+        let (live, prepared) =
+            describe(&probe, &row.old.id, drivers, record, &names, fence).await?;
+        match live {
             Live::Absent => entries.push(JournalEntry::Retired {
                 addr: probe.addr,
                 id: row.old.id.clone(),
             }),
             Live::Present { bindings, .. } => {
-                rebound.extend((bindings != row.old.bindings).then(|| (key.clone(), bindings)));
+                let context = prepared
+                    .filter(|_| row.addr.kind == super::ResourceKind::AutoIndex)
+                    .map(|n| n.desired["publication"].clone());
+                if context.is_some() || bindings != row.old.bindings {
+                    rebound.push((key.clone(), bindings, context));
+                }
             }
         }
     }
-    for (key, bindings) in rebound {
-        projected.to_mut().rebind_retirement(&key, bindings);
+    for (key, bindings, context) in rebound {
+        projected
+            .to_mut()
+            .rebind_retirement(&key, bindings, context);
     }
     for entry in &entries[start..] {
         projected.to_mut().apply_journal(entry.clone())?;
@@ -61,18 +74,15 @@ async fn describe(
     record: &DeploymentRecord,
     names: &super::state::BindingNames<'_>,
     fence: Option<&dyn super::MutationFence>,
-) -> Result<Live, EngineError> {
+) -> Result<(Live, Option<ResourceNode>), EngineError> {
+    let mut review = super::Review {
+        fence,
+        record: Some(record),
+        prepared: None,
+    };
     let mut live = drivers
         .get(node.addr.kind)?
-        .describe(
-            node,
-            Some(id),
-            &mut super::Review {
-                fence,
-                record: Some(record),
-                prepared: None,
-            },
-        )
+        .describe(node, Some(id), &mut review)
         .await
         .map_err(|source| EngineError::Driver {
             addr: node.addr.clone(),
@@ -89,7 +99,7 @@ async fn describe(
         });
     }
     live.normalize_bindings(names);
-    Ok(live)
+    Ok((live, review.prepared))
 }
 
 pub(super) async fn resolve_one(
@@ -102,6 +112,17 @@ pub(super) async fn resolve_one(
     let removed = || JournalEntry::Removed {
         addr: pending.addr.clone(),
     };
+    if pending.addr.kind == super::ResourceKind::AutoIndex
+        && !matches!(&pending.op, PendingOp::Create | PendingOp::Replace { .. })
+        && !matches!(&pending.op, PendingOp::Update { id }
+            if record.inventory().get(&pending.addr).is_some_and(|i|
+                i.id == *id && i.physical == pending.physical && i.bindings == pending.bindings))
+    {
+        return Err(EngineError::Driver {
+            addr: pending.addr.clone(),
+            source: super::DriverError::Conflict,
+        });
+    }
     // Orphan is solely a state transition; it requires no service driver.
     if pending.op == PendingOp::Orphan {
         return Ok(removed());
@@ -132,7 +153,7 @@ pub(super) async fn resolve_one(
             Live::Absent => Ok(removed()),
         },
         PendingOp::Update { id } | PendingOp::Adopt { id } => {
-            match describe(&probe, id, drivers, record, names, fence).await? {
+            match describe(&probe, id, drivers, record, names, fence).await?.0 {
                 Live::Present {
                     id,
                     observed,
@@ -162,7 +183,7 @@ pub(super) async fn resolve_one(
             Err(EngineError::ApplyRequired(pending.addr.clone()))
         }
         PendingOp::Delete { id } => {
-            match describe(&probe, id, drivers, record, names, fence).await? {
+            match describe(&probe, id, drivers, record, names, fence).await?.0 {
                 Live::Absent => Ok(removed()),
                 Live::Present { .. } => Ok(record
                     .inventory()
@@ -203,11 +224,13 @@ pub(super) async fn resolve_one(
                 fence,
             )
             .await?
+            .0
             {
                 Live::Present { .. } => Ok(old.clone().committed(pending.addr.clone())),
                 Live::Absent => Ok(removed()),
             }
         }
+        PendingOp::DisableRetain { .. } => Err(EngineError::ApplyRequired(pending.addr.clone())),
         PendingOp::Orphan => Ok(removed()),
     }
 }

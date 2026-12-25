@@ -191,6 +191,10 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
             .boxed()
             .await
             .map_err(|e| engine_error_reason(&e, APPLY))?;
+        for retained in report.retained_indexes {
+            cr.emit_event("IndexRetained", &retained.to_string(), false)
+                .await;
+        }
         for change in report.applied {
             if let Some((_, reason)) = change_action_labels(change.action) {
                 cr.emit_event(reason, reason, false).await;

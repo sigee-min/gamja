@@ -29,6 +29,9 @@ pub enum PendingOp {
     Delete {
         id: PhysicalId,
     },
+    DisableRetain {
+        id: PhysicalId,
+    },
     Orphan,
     Adopt {
         id: PhysicalId,
@@ -447,8 +450,12 @@ impl DeploymentRecord {
         &mut self,
         key: &(ResourceAddr, PhysicalId),
         bindings: Vec<DependencyBinding>,
+        context: Option<Value>,
     ) {
         if let Some(row) = self.retiring.get_mut(key) {
+            if let Some(context) = context {
+                row.old.context = context;
+            }
             row.old.bindings = bindings;
         }
     }
@@ -534,6 +541,16 @@ impl DeploymentRecord {
                 self.insert_retirement(Retirement { addr, old });
             }
             JournalEntry::Retired { addr, id } => {
+                if addr.kind == super::ResourceKind::AutoIndex {
+                    if let Some(p) = self.pending.get(&addr)
+                        && !matches!(&p.op, PendingOp::DisableRetain{id: old} if old == &id)
+                    {
+                        return Err(StateError::Storage(
+                            "Conflicting Auto-Index retirement".into(),
+                        ));
+                    }
+                    self.pending.remove(&addr);
+                }
                 if self.retiring.remove(&(addr.clone(), id.clone())).is_some() {
                     self.owners.remove(&(addr.kind, id));
                 }
@@ -752,6 +769,9 @@ mod inventory_serde {
 /// Implemented over `/stack/v1` in Phase S5 and in-memory in tests.
 #[async_trait]
 pub trait StackStatePort: Send + Sync {
+    fn destroying(&self) -> bool {
+        false
+    }
     /// Registries whose service publications rotate the journal header share
     /// their writer lock with the driver for the duration of that RPC.
     fn publication_lock(&self) -> Option<&tokio::sync::Mutex<()>> {

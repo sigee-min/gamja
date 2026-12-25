@@ -111,6 +111,7 @@ fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
                 format!("{collection}/{uuid}")
             }
             Action::Create => collection.to_owned(),
+            Action::DisableRetain(_) => return Err(Error::Unauthorized),
         },
         _ => format!("{collection}/{name}"),
     };
@@ -120,6 +121,7 @@ fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
         Action::Update(_) if context.kind == Kind::KvCluster => ("PATCH", item),
         Action::Create if matches!(context.kind, Kind::Trigger | Kind::AutoIndex) => ("PUT", item),
         Action::Create => ("POST", collection.to_owned()),
+        Action::DisableRetain(_) => ("PUT", item),
         Action::Update(_) => (
             "PUT",
             match context.kind {
@@ -372,6 +374,7 @@ impl Authority {
             }
             Kind::EventSourceMapping => match &publication.ok_or(Error::Unauthorized)?.action {
                 Action::Create => Arn::function(region, caller.namespace(), name, None),
+                Action::DisableRetain(_) => return Err(Error::Unauthorized),
                 Action::Update(uuid) | Action::Delete(uuid) => {
                     Arn::function_event_source_mapping(region, caller.namespace(), uuid)
                 }

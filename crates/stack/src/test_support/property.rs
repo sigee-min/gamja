@@ -33,7 +33,11 @@ pub async fn run_range<A: TestAuthority>(
     factory: impl Fn() -> A,
     cases: std::ops::Range<usize>,
 ) -> Result<(), EngineError> {
-    let cluster_template_kinds = ResourceKind::ALL;
+    // Auto-Index needs a real parent identity and publication evidence.
+    let cluster_template_kinds = ResourceKind::ALL
+        .into_iter()
+        .filter(|k| *k != ResourceKind::AutoIndex)
+        .collect::<Vec<_>>();
 
     for iter in cases {
         let mut seed = 0x57AC_1501_2026_0001_u64.wrapping_add(iter as u64);
@@ -42,10 +46,9 @@ pub async fn run_range<A: TestAuthority>(
             seed
         };
         let cluster = Arc::new(FakeCluster::new());
-        // Register all 12 kinds with varied replace strategies (default mix of CreateBeforeDelete & DeleteBeforeCreate).
         let state = factory();
         let mut drivers = DriverRegistry::new();
-        for kind in cluster_template_kinds {
+        for &kind in &cluster_template_kinds {
             let strat = if kind == ResourceKind::Function || kind == ResourceKind::Trigger {
                 ReplaceStrategy::CreateBeforeDelete
             } else {

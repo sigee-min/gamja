@@ -91,6 +91,11 @@ impl s3::bucket::StackPort for StackS3 {
                     })?;
                 input.validate()?;
                 if input.bucket != context.name
+                    || (context.retains_index()
+                        && input
+                            != contracts::stack_rpc::mutation::MutationContext::disable_index(
+                                &context.name,
+                            ))
                     || serde_json::to_vec(&input).map_err(Error::backend)? != request.body
                 {
                     return Err(Error::Unauthorized);

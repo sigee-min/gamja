@@ -279,6 +279,7 @@ pub(crate) async fn plan_with_record<'a>(
     fence: Option<&dyn super::MutationFence>,
     branch: Option<&BranchPlanContext>,
 ) -> Result<EvaluatedPlan<'a>, EngineError> {
+    check_preservation(graph, original)?;
     let recovery = project_pending(original, drivers, fence).await?;
     let record = recovery.record;
     let mut errors = Vec::new();
@@ -313,7 +314,7 @@ pub(crate) async fn plan_with_record<'a>(
         drivers,
         &mut errors,
     )?;
-    let cleanup = cleanup_waves(
+    let mut cleanup = cleanup_waves(
         &record,
         &observed.existing,
         &changes,
@@ -322,6 +323,58 @@ pub(crate) async fn plan_with_record<'a>(
         &mut errors,
     )?;
 
+    let mut retained_indexes = Vec::new();
+    let mut retries = 0;
+    for task in cleanup
+        .iter_mut()
+        .flatten()
+        .filter(|t| t.addr.kind == super::ResourceKind::AutoIndex)
+    {
+        let invalid = || EngineError::Driver {
+            addr: task.addr.clone(),
+            source: super::DriverError::Conflict,
+        };
+        let evidence = &task.item.context;
+        let bucket = &task.item.physical;
+        let table = evidence["targetTable"].as_str().ok_or_else(invalid)?;
+        if !matches!(task.item.bindings.as_slice(), [b] if b.addr == ResourceAddr::new(super::ResourceKind::Bucket, &task.addr.logical) && b.id == task.item.id)
+        {
+            return Err(invalid());
+        }
+        if let Some(p) = record.pending().get(&task.addr)
+            && matches!(&p.op, super::PendingOp::DisableRetain{id} if id == &task.item.id)
+        {
+            let prior = &p.desired["publication"];
+            if p.physical != *bucket
+                || p.bindings != task.item.bindings
+                || [
+                    "bucket",
+                    "bucketGeneration",
+                    "incarnation",
+                    "targetTable",
+                    "generation",
+                ]
+                .iter()
+                .any(|key| prior[*key] != evidence[*key])
+            {
+                return Err(invalid());
+            }
+            task.pending = Some(p.clone());
+            retries += 1;
+        }
+        retained_indexes.push(super::RetainedIndex {
+            bucket: bucket.clone(),
+            index: contracts::auto_rag::bucket_auto_index_policy_id(bucket.as_str())
+                .map_err(|_| invalid())?,
+            table: table.into(),
+        });
+    }
+    if retries != record.pending().len() {
+        return Err(super::StateError::Storage(
+            "Unresolved Auto-Index retirement. Retry the original plan.".into(),
+        )
+        .into());
+    }
     let detach: Vec<Vec<ResourceAddr>> = detach_waves
         .iter()
         .map(|wave| {
@@ -348,6 +401,7 @@ pub(crate) async fn plan_with_record<'a>(
         errors,
         detach,
         retire: record.retiring().values().cloned().collect(),
+        retained_indexes,
         recovery_entries: recovery.entries.len(),
     };
     let mut evaluated = EvaluatedPlan {
@@ -362,6 +416,74 @@ pub(crate) async fn plan_with_record<'a>(
     };
     evaluated.plan.plan_digest = evaluated.digest_for(original, branch, graph.nodes(), None)?;
     Ok(evaluated)
+}
+
+// Check conflicts even before replaying an unrelated, irrevocable pending delete.
+pub(super) fn check_preservation(
+    graph: &ResourceGraph,
+    record: &DeploymentRecord,
+) -> Result<(), EngineError> {
+    use super::{DeletionPolicy, PendingOp, ResourceKind as K};
+    let indices = record
+        .inventory()
+        .iter()
+        .filter(|(a, _)| a.kind == K::AutoIndex && !graph.nodes().contains_key(*a))
+        .map(|(a, i)| (a, &i.physical, &i.context))
+        .chain(
+            record
+                .retiring()
+                .values()
+                .map(|r| (&r.addr, &r.old.physical, &r.old.context)),
+        )
+        .chain(
+            record
+                .pending()
+                .values()
+                .filter(|p| !graph.nodes().contains_key(&p.addr))
+                .map(|p| (&p.addr, &p.physical, &p.desired["publication"])),
+        );
+    let mut protected = std::collections::BTreeSet::new();
+    for (_, name, context) in indices.filter(|(a, _, _)| a.kind == K::AutoIndex) {
+        protected.insert((K::Bucket, name.0.clone()));
+        let table = match context["targetTable"].as_str() {
+            Some(table) => table.to_owned(),
+            None => contracts::auto_rag::default_bucket_auto_index_table(name.as_str()).map_err(
+                |_| super::StateError::Storage("Cannot establish retained Auto-Index table".into()),
+            )?,
+        };
+        protected.insert((K::Table, table));
+    }
+    if protected.is_empty() {
+        return Ok(());
+    }
+    let deletes = record
+        .inventory()
+        .iter()
+        .filter(|(a, i)| i.deletion == DeletionPolicy::Delete && !graph.nodes().contains_key(*a))
+        .map(|(a, i)| (a, &i.physical))
+        .chain(
+            record
+                .retiring()
+                .values()
+                .map(|r| (&r.addr, &r.old.physical)),
+        )
+        .chain(
+            record
+                .pending()
+                .values()
+                .filter(|p| {
+                    matches!(p.op, PendingOp::Delete { .. })
+                        || (p.deletion == DeletionPolicy::Delete
+                            && !graph.nodes().contains_key(&p.addr))
+                })
+                .map(|p| (&p.addr, &p.physical)),
+        );
+    for (addr, name) in deletes {
+        if protected.contains(&(addr.kind, name.0.clone())) {
+            return Err(super::StateError::Storage(format!("Cannot delete {addr} ({name}). Preserve the Auto-Index bucket and backing table with deletionPolicy = retain.")).into());
+        }
+    }
+    Ok(())
 }
 
 // Own acquisition and release in the same task. Dropping the caller closes

@@ -11,7 +11,6 @@ mod rdb;
 mod table;
 mod trigger;
 use async_trait::async_trait;
-pub(crate) use auto_index::check_destroy;
 use contracts::{
     authz::Arn,
     headers, iam_actions,
@@ -31,6 +30,7 @@ use transport::{
     http_client::{Bytes, HttpResponse},
     public_client::{AwsErrorCode, PublicApiError, PublicClient, ServiceId},
 };
+pub(crate) use trigger::check_destroy;
 
 type Result<T> = std::result::Result<T, DriverError>;
 type Wire = Request<Bytes>;
@@ -46,7 +46,7 @@ macro_rules! drivers {
 }
 
 drivers! {
-    AutoIndex    => "",              REPLAY,         |d| d.3 = auto_index::diff(d.1, d.2);
+    AutoIndex    => "",              LEASE | REPLAY,         |d| d.3 = auto_index::diff(d.1, d.2);
     IamRole      => "/iam/roles",    LEASE,          iam::diff_role;
     IamPolicy    => "/iam/policies", LEASE,          |d| d.cmp("", d.2, &d.1.desired, false);
     Function     => "/functions",    LEASE,          function::diff;
@@ -465,22 +465,27 @@ impl Data {
                 update.unwrap_or(&live.bindings),
             )
         };
-        let removal;
         let parent;
-        let (node, bindings) = if self.kind == Kind::AutoIndex && update.is_none() {
-            removal = auto_index::disable(node)?;
+        let (action, bindings) = if update.is_some() {
+            (Action::Update(id.0.clone()), bindings)
+        } else if self.kind == Kind::AutoIndex {
+            let destroy = node.desired["publication"]["destroy"]
+                .as_bool()
+                .ok_or_else(invalid)?;
             parent = [DependencyBinding {
                 addr: auto_index::parent(node),
                 id: id.clone(),
             }];
-            (&removal, parent.as_slice())
+            (
+                if destroy {
+                    Action::DisableRetain(id.0.clone())
+                } else {
+                    Action::Update(id.0.clone())
+                },
+                parent.as_slice(),
+            )
         } else {
-            (node, bindings)
-        };
-        let action = if update.is_some() || self.kind == Kind::AutoIndex {
-            Action::Update(id.0.clone())
-        } else {
-            Action::Delete(id.0.clone())
+            (Action::Delete(id.0.clone()), bindings)
         };
         let op = canonical_json_digest(&(
             fence.target(),

@@ -2,46 +2,24 @@ use super::*;
 use contracts::auto_rag::{BucketAutoIndexStatus, bucket_auto_index_policy_id};
 use stack::spec::AutoIndexSpec;
 
-pub(crate) fn check_destroy(record: &DeploymentRecord) -> std::result::Result<(), StateError> {
-    if record
-        .inventory()
-        .keys()
-        .chain(record.pending().keys())
-        .chain(record.retiring().keys().map(|(addr, _)| addr))
-        .any(|a| a.kind == ResourceKind::AutoIndex)
-    {
-        return Err(StateError::Storage("Remove autoIndex from the spec and apply before destroying this stack. Destroy cannot disable indexing safely.".into()));
-    }
-    let has_s3_trigger = record
-        .inventory()
-        .iter()
-        .any(|(a, item)| a.kind == ResourceKind::Trigger && item.context["kind"] == "s3")
-        || record.pending().iter().any(|(a, p)| {
-            a.kind == ResourceKind::Trigger && p.desired["source"].get("s3").is_some()
-        })
-        || record
-            .retiring()
-            .iter()
-            .any(|((a, _), r)| a.kind == ResourceKind::Trigger && r.old.context["kind"] == "s3");
-    if has_s3_trigger {
-        return Err(StateError::Storage("Remove S3 triggers from the spec and apply before destroying this stack. Notification updates are rejected under destroy.".into()));
-    }
-    Ok(())
-}
 fn path(node: &ResourceNode) -> String {
     format!("/{}?gamja-auto-index", node.physical.as_str())
 }
 pub(super) fn request(node: &ResourceNode, action: &Action) -> Result<Wire> {
     match action {
         Action::Recover => Request::get(path(node)).body(Bytes::new()).map_err(failed),
-        Action::Create | Action::Update(_) => {
-            let mut fields = node.desired.clone();
-            fields
-                .as_object_mut()
-                .ok_or_else(invalid)?
-                .remove("publication");
-            let spec: AutoIndexSpec = serde_json::from_value(fields).map_err(failed)?;
-            let body = spec.request(node.physical.as_str());
+        Action::Create | Action::Update(_) | Action::DisableRetain(_) => {
+            let body = if node.desired["publication"]["destroy"].is_boolean() {
+                MutationContext::disable_index(node.physical.as_str())
+            } else {
+                let mut fields = node.desired.clone();
+                fields
+                    .as_object_mut()
+                    .ok_or_else(invalid)?
+                    .remove("publication");
+                let spec: AutoIndexSpec = serde_json::from_value(fields).map_err(failed)?;
+                spec.request(node.physical.as_str())
+            };
             body.validate().map_err(failed)?;
             Request::put(path(node))
                 .header(http::header::CONTENT_TYPE, "application/json")
@@ -50,13 +28,6 @@ pub(super) fn request(node: &ResourceNode, action: &Action) -> Result<Wire> {
         }
         Action::Delete(_) => Err(invalid()),
     }
-}
-pub(super) fn disable(node: &ResourceNode) -> Result<ResourceNode> {
-    let mut removal = node.clone();
-    let evidence = &node.desired["publication"];
-    text(&evidence["bucket"])?;
-    removal.desired = json!({"enabled":false,"publication":evidence});
-    Ok(removal)
 }
 pub(super) fn parent(node: &ResourceNode) -> ResourceAddr {
     ResourceAddr::new(ResourceKind::Bucket, &node.addr.logical)
@@ -92,7 +63,17 @@ fn bind(
         ("bucket".into(), head.id.0.clone()),
         ("bucketGeneration".into(), generation.to_string()),
     ]);
-    if let Action::Update(id) = action {
+    if let Action::Update(id) | Action::DisableRetain(id) = action {
+        if evidence.get("destroy").is_some() {
+            deps.insert("targetTable".into(), text(&evidence["targetTable"])?.into());
+            deps.insert(
+                "generation".into(),
+                evidence["generation"]
+                    .as_u64()
+                    .ok_or_else(invalid)?
+                    .to_string(),
+            );
+        }
         if id != head.id.as_str() {
             return Err(DriverError::Conflict);
         }
@@ -163,15 +144,34 @@ pub(super) async fn review(
         (revision, Some(incarnation)) if revision > 0 => {
             evidence["revision"] = json!(revision);
             evidence["incarnation"] = json!(incarnation.to_string());
-            // Newly created configurations receive an incarnation on their first status GET.
-            let old = review
-                .record
-                .and_then(|r| r.inventory().get(&node.addr))
-                .map_or(&node.desired["publication"], |item| &item.context);
+            evidence["targetTable"] = json!(status.target_table);
+            evidence["generation"] = json!(status.generation);
+            let owned = review.record.and_then(|r| {
+                id.and_then(|id| {
+                    r.retiring()
+                        .get(&(node.addr.clone(), id.clone()))
+                        .map(|r| &r.old)
+                        .or_else(|| r.inventory().get(&node.addr).filter(|i| &i.id == id))
+                })
+            });
+            if owned.is_some_and(|i| !matches!(i.bindings.as_slice(), [b] if b.addr == parent(node) && b.id == head.id)) {
+                return Err(DriverError::Conflict);
+            }
+            let old = node
+                .desired
+                .get("publication")
+                .or_else(|| owned.map(|i| &i.context))
+                .unwrap_or(&Value::Null);
             if !old.is_null()
-                && ["bucket", "bucketGeneration", "incarnation"]
-                    .iter()
-                    .any(|k| old.get(*k).is_some_and(|v| v != &evidence[k]))
+                && [
+                    "bucket",
+                    "bucketGeneration",
+                    "incarnation",
+                    "targetTable",
+                    "generation",
+                ]
+                .iter()
+                .any(|k| old.get(*k).is_some_and(|v| v != &evidence[k]))
             {
                 return Err(DriverError::Conflict);
             }

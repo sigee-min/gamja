@@ -28,6 +28,7 @@ struct Traffic {
     branches: Mutex<BTreeMap<String, Value>>,
     writes: AtomicUsize,
     puts: AtomicUsize,
+    indexed: AtomicBool,
     interrupt: AtomicBool,
     released: tokio::sync::Notify,
     killed: tokio::sync::Notify,
@@ -71,11 +72,25 @@ impl Traffic {
             }
             return reply.body(Full::default()).unwrap();
         }
+        let index = parts.uri.query() == Some("gamja-auto-index");
+        if index && parts.method == Method::GET {
+            let enabled = self.indexed.load(SeqCst);
+            let value = json!({"bucket":name,"policy_id":format!("bucket.{name}"),"target_table":format!("rag.{name}"),
+                "enabled":enabled,"revision":u64::from(enabled),"incarnation":enabled.then_some("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+                "state":"ready","indexed":1,"pending":0,"failed":0,"generation":0,"provider_fingerprint":"","max_object_bytes":1});
+            return Response::new(Full::new(value.to_string().into()));
+        }
         let context =
             MutationContext::decode(parts.headers[STACK_MUTATION].to_str().unwrap(), &body)
                 .unwrap();
         assert_eq!(context.name, name);
         let reply = match context.action {
+            Action::Create | Action::DisableRetain(_) if index => {
+                assert_eq!(parts.method, Method::PUT);
+                let enabled = context.action == Action::Create;
+                assert_ne!(self.indexed.swap(enabled, SeqCst), enabled);
+                ServiceReply::Published(buckets[name].0.clone())
+            }
             Action::Create => {
                 assert_eq!(parts.method, Method::PUT);
                 let id = format!("{}:1", self.puts.fetch_add(1, SeqCst) + 1);
@@ -102,7 +117,7 @@ impl Traffic {
                 assert_eq!(buckets.remove(name).unwrap().0, id);
                 ServiceReply::Published(id)
             }
-            Action::Update(_) => panic!("unexpected bucket update"),
+            Action::Update(_) | Action::DisableRetain(_) => panic!("unexpected bucket update"),
         };
         Response::new(Full::new(stack_rpc::encode(&reply).unwrap().into()))
     }
@@ -454,9 +469,18 @@ pub(super) async fn lifecycle(
         fs::write(&t, serde_json::to_vec(&base).unwrap()).unwrap();
         run(a_cmd, 0).await;
     }
+    fs::write(
+        &file,
+        format!("{SPEC}[buckets.stack-keep.autoIndex]\nenabled=true\n"),
+    )
+    .unwrap();
+    run("stack apply --yes", 0).await;
+    assert!(traffic.indexed.load(SeqCst));
     // Local edits must not change committed deletion policy.
     fs::write(&file, SPEC.replace("retain", "delete")).unwrap();
-    run("stack destroy --yes", 0).await;
+    let output = run("stack destroy --yes", 0).await;
+    assert!(output.contains("rag.stack-keep"));
+    assert!(!traffic.indexed.load(SeqCst));
     assert!(!traffic.buckets.lock().contains_key("stack-temp"));
     assert!(traffic.buckets.lock().contains_key("stack-keep"));
     let status: Value = serde_json::from_str(&run("stack status", 0).await).unwrap();

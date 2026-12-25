@@ -471,7 +471,7 @@ impl ClusterPublication<'_> {
                 item.insert(ATTR_VERSION.into(), S(new_version()));
                 (id.clone(), item, condition, revision)
             }
-            Action::Recover => return Err(Error::Unauthorized),
+            Action::Recover | Action::DisableRetain(_) => return Err(Error::Unauthorized),
         };
         bind(&mut item, &id, self.scope, revision)?;
         Ok((

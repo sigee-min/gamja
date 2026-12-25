@@ -111,6 +111,7 @@ pub(super) async fn exercise(
     let fault = create_fault.clone();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = calls.clone();
+    let indexed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let vault = svc.clone();
     let (stop, rx) = watch::channel(false);
     let server = tokio::spawn(serve_api_http(
@@ -124,8 +125,48 @@ pub(super) async fn exercise(
             let lost = lost.clone();
             let drop_reply = drop_reply.clone();
             let fault = fault.clone();
+            let indexed = indexed.clone();
             let gateway = slot.lock().clone().expect("running");
             async move {
+                if req.uri().path() == "/operator-docs" {
+                    use contracts::stack_rpc::{
+                        self,
+                        mutation::{Action, MutationContext, ServiceReply},
+                    };
+                    use std::sync::atomic::Ordering::SeqCst;
+                    let (parts, body) = req.into_parts();
+                    let mut reply = Response::builder();
+                    let bytes = match parts.method {
+                        http::Method::HEAD => {
+                            reply = reply
+                                .header(headers::RESOURCE_INCARNATION, "91:1")
+                                .header(headers::RESOURCE_REVISION, "1")
+                                .header(headers::BUCKET_OWNER_GENERATION, "1");
+                            vec![]
+                        }
+                        http::Method::GET => {
+                            let on = indexed.load(SeqCst);
+                            json!({"bucket":"operator-docs","policy_id":"bucket.operator-docs","target_table":"rag.operator-docs","enabled":on,
+                                "revision":u64::from(on),"incarnation":on.then_some("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+                                "state":"ready","indexed":1,"pending":0,"failed":0,"generation":0,"provider_fingerprint":"","max_object_bytes":1}).to_string().into_bytes()
+                        }
+                        http::Method::PUT => {
+                            let body = body.collect().await.expect("body").to_bytes();
+                            let header = &parts.headers[headers::STACK_MUTATION];
+                            let c =
+                                MutationContext::decode(header.to_str().expect("context"), &body)
+                                    .expect("signed PUT");
+                            assert_eq!(parts.uri.query(), Some("gamja-auto-index"));
+                            let on = c.action == Action::Create;
+                            assert!(on || matches!(c.action, Action::DisableRetain(_)));
+                            assert_ne!(indexed.swap(on, SeqCst), on);
+                            stack_rpc::encode(&ServiceReply::Published("91:1".into()))
+                                .expect("reply")
+                        }
+                        _ => panic!("unexpected bucket mutation"),
+                    };
+                    return reply.body(Full::new(bytes.into())).expect("response");
+                }
                 if !req
                     .headers()
                     .get(headers::amz::TARGET)

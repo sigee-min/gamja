@@ -92,6 +92,7 @@ impl AutoRagRuntime {
         c: &contracts::stack_rpc::mutation::MutationContext,
         request: Option<&PutBucketAutoIndexReq>,
         owner: &[u8; 32],
+        replay: bool,
     ) -> Result<(
         Option<contracts::auto_rag::AutoRagPolicy>,
         Option<contracts::auto_rag::AutoRagPolicy>,
@@ -104,10 +105,13 @@ impl AutoRagRuntime {
         }
         match (&c.action, &observed) {
             (Action::Create, None) => {}
-            (Action::Update(_) | Action::Delete(_), Some(old)) => {
+            (Action::Update(_) | Action::DisableRetain(_) | Action::Delete(_), Some(old)) => {
                 let binding = old.binding.as_ref().ok_or(Error::Unauthorized)?;
                 if old.source_bucket != c.name
-                    || c.expected_revision != Some(binding.revision)
+                    || (replay && old.enabled)
+                    || c.expected_revision
+                        .and_then(|rev| rev.checked_add(u64::from(replay)))
+                        != Some(binding.revision)
                     || c.dependencies.get("incarnation") != Some(&binding.incarnation.to_string())
                 {
                     return Err(Error::conflict("Auto-Index configuration changed"));
@@ -124,6 +128,22 @@ impl AutoRagRuntime {
             .or_else(|| request.and_then(|r| r.target_table.clone()))
             .unwrap_or(default_bucket_auto_index_table(&c.name)?);
         self.check_unshared_bucket_table(&id, &target)?;
+        if replay {
+            return Ok((observed.clone(), observed));
+        }
+        if c.retains_index() {
+            let mut disabled = observed.clone().ok_or(Error::Unauthorized)?;
+            disabled.enabled = false;
+            disabled.updated_at_ms = now_ms();
+            disabled.binding = Some(
+                disabled
+                    .binding
+                    .as_ref()
+                    .ok_or(Error::Unauthorized)?
+                    .next_revision()?,
+            );
+            return Ok((observed, Some(disabled)));
+        }
         let mut next = request
             .map(|req| {
                 if req.target_table.as_ref().is_some_and(|n| n != &target) {

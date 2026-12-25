@@ -57,10 +57,17 @@ impl Publications {
         // Apply can prune. Destroy can recover and retire but cannot create or update.
         if (c.action != Action::Recover && header.require_apply().is_err())
             || (header.destroy && matches!(c.action, Action::Create | Action::Update(_)))
+            || (matches!(c.action, Action::DisableRetain(_)) && !header.destroy)
+            || (header.destroy
+                && c.kind == Kind::AutoIndex
+                && matches!(c.action, Action::Delete(_)))
         {
             return Err(Error::Unauthorized);
         }
         let lease = self.verify_lease(scope, session, &intent.target, &c.lease, &header)?;
+        if c.retains_index() {
+            bucket::verify_retirement(&db, c, intent, header.destroy)?;
+        }
         let prior = self
             .replay_at(scope, &lease, intent, &db, &header)
             .map_err(unknown)?;
@@ -327,7 +334,9 @@ impl ServiceOwner for Owners {
             name: PhysicalName(c.name.clone()),
             mutation: match &c.action {
                 Action::Create | Action::Recover => Mutation::Create,
-                Action::Update(id) => Mutation::Update(PhysicalId(id.clone())),
+                Action::Update(id) | Action::DisableRetain(id) => {
+                    Mutation::Update(PhysicalId(id.clone()))
+                }
                 Action::Delete(id) => Mutation::Delete(PhysicalId(id.clone())),
             },
             operation_id: Digest(c.operation_id.clone()),

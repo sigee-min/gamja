@@ -20,6 +20,7 @@ pub(super) fn request(kind: Kind, node: &ResourceNode, action: &Action) -> Resul
     let item = format!("{PATH}/{}", node.physical.as_str());
     let d = &node.desired;
     let (builder, body) = match action {
+        Action::DisableRetain(_) => return Err(invalid()),
         Action::Recover => return Request::get(item).body(Bytes::new()).map_err(failed),
         Action::Delete(_) => return Request::delete(item).body(Bytes::new()).map_err(failed),
         Action::Create => {
