@@ -1265,20 +1265,10 @@ async fn console_tenant_isolation_branches_as_of_and_route_iam() -> Result<()> {
     })
     .await;
     let s3_url = format!("http://{}", e.addr);
-    let user = cluster
-        .start_user("console-user-e2e", &origin, pw, |cfg| {
-            set_endpoints(cfg);
-            cfg.s3_endpoint = Some(s3_url.clone());
-            cfg.table_endpoint = Some(s3_url.clone());
-        })
-        .await?;
     let authority = admin.authority().unwrap();
-    let user_auth = user.authority().unwrap();
     let adm =
         ConsoleSession::login_local(cluster.edge_client.clone(), admin.http_addr(), &origin, pw)
-            .await?
-            .with_user_addr(user.http_addr());
-
+            .await?;
     let idp = MockOidcIdp::builder()
         .rs256("rsa-test-1")
         .subject("tenant-a")
@@ -1314,6 +1304,16 @@ PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":0,
         TRUST_OIDC_TAGS,
         &tenant_template_policy(json!("volumes:Get")),
     )?;
+    // Load the interactive issuer at startup, before the first cookie request.
+    let user = cluster
+        .start_user("console-user-e2e", &origin, pw, |cfg| {
+            set_endpoints(cfg);
+            cfg.s3_endpoint = Some(s3_url.clone());
+            cfg.table_endpoint = Some(s3_url.clone());
+        })
+        .await?;
+    let user_auth = user.authority().unwrap();
+    let adm = adm.with_user_addr(user.http_addr());
     let login_role =
         async |role_name: &str, sub: &str, tid: &str, suffix: &str| -> Result<ConsoleSession> {
             let jwt = sign_tenant_jwt(&idp, sub, tid, suffix, true);
