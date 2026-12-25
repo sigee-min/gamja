@@ -4,7 +4,7 @@
 use super::{
     Footprint, Resource, Runtime,
     runtime::Action,
-    slot_window::{ProjectedEntry, ProjectedKind, ProjectionWindow},
+    slot_window::{ProjectedKind, ProjectionWindow},
 };
 use crate::{
     Pool,
@@ -24,7 +24,6 @@ use contracts::{
 };
 use filesystem::objects::{BranchObjectEntry, decode_branch_entry, parse_dataset_obj_key};
 use model::{CommittedObject, Error, ObjectInfo, OperationId, Result, binary};
-use std::sync::Arc;
 use volume::{
     Transaction,
     budget::MemoryLease,
@@ -79,7 +78,7 @@ impl Runtime {
             self.bound
                 .shared
                 .projection
-                .any(|row| row.as_merge().is_some())
+                .any(|row| matches!(row.kind, ProjectedKind::Merge(_)))
         })
         .map_err(|e| {
             self.fence_poisoned(&format!(
@@ -152,10 +151,8 @@ impl Runtime {
         let _barrier = self.enter_barrier(self.object_footprint(dataset, key)?)?;
         if read_only {
             if self.bound.shared.projection.any(|row| {
-                row.as_merge().is_some()
-                    || row
-                        .as_object()
-                        .is_some_and(|o| o.object.dataset_id == dataset && o.object.key == key)
+                matches!(row.kind, ProjectedKind::Merge(_))
+                    || crate::object_approval::object_at(&row.kind, dataset, key).is_some()
             })? {
                 return Err(Error::conflict("object approval pending"));
             }
@@ -326,14 +323,12 @@ pub(crate) fn entry_dataset(installed: &Installed) -> Result<model::DatasetId> {
     installed.change.target().map(|(dataset, _)| dataset)
 }
 
-pub(super) fn project(
-    projection: &ProjectionWindow,
+pub(super) fn decode(
     pool: &Pool,
-    payload: Payload<'_>,
+    payload: &Payload<'_>,
     record: &Record,
-    decision: Decision<'_>,
-) -> Result<()> {
-    projection.check_payload(&payload)?;
+    decision: &Decision<'_>,
+) -> Result<Installed> {
     let store = pool.blob.store();
     if record.payload_bytes() > store.limits().max_transfer_bytes as u64 {
         return Err(Error::corruption("oversized object merge"));
@@ -363,20 +358,11 @@ pub(super) fn project(
         if branch_obj_key(dataset, key)? != cursor {
             return Err(Error::corruption("invalid approved delete cursor"));
         }
-        return projection.insert(
-            &payload,
-            record,
-            Arc::new(ProjectedEntry::new(
-                payload.incarnation(),
-                record.sequence(),
-                payload.checkpoint_reader(),
-                ProjectedKind::Merge(Box::new(Installed {
-                    change: Change::Delete(dataset, key.to_owned(), source),
-                    put: None,
-                    _memory: memory,
-                })),
-            )),
-        );
+        return Ok(Installed {
+            change: Change::Delete(dataset, key.to_owned(), source),
+            put: None,
+            _memory: memory,
+        });
     }
     let header = decision
         .mutation
@@ -420,7 +406,7 @@ pub(super) fn project(
                 {
                     return Err(Error::corruption("approved merge receipt mismatch"));
                 }
-                let operation = OperationId(payload.operation_id_for(&decision, 0));
+                let operation = OperationId(payload.operation_id_for(decision, 0));
                 receipt.operation_id = operation;
                 let object = ObjectInfo::from_blob(
                     CommittedObject {
@@ -436,20 +422,11 @@ pub(super) fn project(
             _ => return Err(Error::corruption("merge delete carried data")),
         }
     };
-    projection.insert(
-        &payload,
-        record,
-        Arc::new(ProjectedEntry::new(
-            payload.incarnation(),
-            record.sequence(),
-            payload.checkpoint_reader(),
-            ProjectedKind::Merge(Box::new(Installed {
-                change: Change::Merge(progress),
-                put,
-                _memory: installed,
-            })),
-        )),
-    )
+    Ok(Installed {
+        change: Change::Merge(progress),
+        put,
+        _memory: installed,
+    })
 }
 
 pub(super) fn checkpoint_growth(
@@ -503,17 +480,10 @@ pub(super) fn checkpoint<'a>(
     decision: Decision<'_>,
     event_guards: &mut Vec<contracts::s3_events::S3EventSeqGuard>,
 ) -> Result<(Transaction<'a>, bool)> {
-    projection.check_payload(&payload)?;
-    let entry = projection
-        .find_slot(|row| {
-            row.as_merge().is_some()
-                && row.incarnation == payload.incarnation()
-                && row.sequence == record.sequence()
-        })?
-        .ok_or_else(|| Error::corruption("merge approval missing from projection"))?;
-    let row = entry
-        .as_merge()
-        .ok_or_else(|| Error::corruption("merge approval missing from projection"))?;
+    let entry = projection.proof(&payload, record)?;
+    let Some(ProjectedKind::Merge(row)) = entry.as_ref().map(|e| &e.kind) else {
+        return Err(Error::corruption("merge approval missing from projection"));
+    };
     let (dataset, key) = row.change.target()?;
     if super::dataset::drop_retired(&mut tx, dataset)? {
         return Ok((tx, true));

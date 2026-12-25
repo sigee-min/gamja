@@ -7,7 +7,7 @@ use super::{
 use crate::approval::{
     Footprint, Resource,
     runtime::{EncodedDecision, PreparedPayload, PreparedWrite},
-    slot_window::{ProjectedEntry, ProjectedKind, ProjectionWindow},
+    slot_window::{ProjectedKind, ProjectionWindow},
 };
 use bytes::Bytes;
 use contracts::routing::ShardId;
@@ -256,14 +256,17 @@ pub(crate) fn prepare_write(
 }
 
 pub(crate) struct Entry {
-    order: u64,
     span: Range,
     address: Option<Address>,
     digests: [[u8; DIGEST_BYTES]; MAX_SECTORS],
 }
 
 impl Entry {
-    fn decode(payload: &Payload<'_>, record: &Record, decision: Decision<'_>) -> Result<Self> {
+    pub(crate) fn decode(
+        payload: &Payload<'_>,
+        record: &Record,
+        decision: &Decision<'_>,
+    ) -> Result<Self> {
         let mutation = decision.mutation;
         if mutation.len() < RANGE_BYTES || !mutation.starts_with(KIND) {
             return Err(corrupt());
@@ -298,7 +301,6 @@ impl Entry {
             digest.copy_from_slice(stored);
         }
         Ok(Self {
-            order: decision.order,
             span,
             address,
             digests,
@@ -408,31 +410,7 @@ pub(crate) fn has_pending_volume(
     shard: ShardId,
     volume: VolumeId,
 ) -> Result<bool> {
-    projection.any(|published| {
-        published
-            .as_block()
-            .is_some_and(|entry| entry.span.shard == shard && entry.span.volume == volume)
-    })
-}
-
-pub(crate) fn project(
-    projection: &ProjectionWindow,
-    payload: Payload<'_>,
-    record: &Record,
-    decision: Decision<'_>,
-) -> Result<()> {
-    projection.check_payload(&payload)?;
-    let entry = Entry::decode(&payload, record, decision)?;
-    projection.insert(
-        &payload,
-        record,
-        Arc::new(ProjectedEntry::new(
-            payload.incarnation(),
-            record.sequence(),
-            payload.checkpoint_reader(),
-            ProjectedKind::Block(Box::new(entry)),
-        )),
-    )
+    projection.any(|row| matches!(&row.kind, ProjectedKind::Block(entry) if entry.span.shard == shard && entry.span.volume == volume))
 }
 
 pub(crate) fn read(
@@ -450,23 +428,19 @@ pub(crate) fn read(
     let mut plan = [None::<Projected>; MAX_SECTORS];
     let (snapshot, _) = projection.snapshot_and_read(
         || (),
-        |entries| {
-            for entry in entries
-                .iter()
-                .flatten()
-                .filter_map(|published| published.as_block())
-                .filter(|entry| {
-                    entry.span.shard == access.shard
-                        && entry.span.volume == access.volume
-                        && entry.span.first < end
-                        && entry.span.end() > first
-                })
-            {
+        |_, entries| {
+            for row in entries.iter().flatten() {
+                let ProjectedKind::Block(entry) = &row.kind else {
+                    continue;
+                };
+                if entry.span.shard != access.shard || entry.span.volume != access.volume {
+                    continue;
+                }
                 for index in first.max(entry.span.first)..end.min(entry.span.end()) {
                     let selected = &mut plan[(index - first) as usize];
-                    if selected.is_none_or(|previous| previous.order < entry.order) {
+                    if selected.is_none_or(|previous| previous.order < row.order) {
                         *selected = Some(Projected {
-                            order: entry.order,
+                            order: row.order,
                             sector: entry.sector(index),
                         });
                     }
@@ -536,7 +510,7 @@ pub fn checkpoint<'store>(
     record: &Record,
     decision: Decision<'_>,
 ) -> Result<(Transaction<'store>, bool)> {
-    let entry = Entry::decode(&payload, record, decision)?;
+    let entry = Entry::decode(&payload, record, &decision)?;
     let pinned = crate::branch::has_any_branch_pins_cached_tx(&mut tx)?;
     let cost = range_checkpoint_cost(entry.span.count, pinned);
     // The commit bounds appended pages by the same byte budget: a sector value is one page,

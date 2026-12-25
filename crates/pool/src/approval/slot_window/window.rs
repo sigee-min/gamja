@@ -1,10 +1,11 @@
 //! Fixed-table allocation-free bounded approval projection window with
 //! upfront `MemoryLease` accounting, 128-bit occupancy bitmap, and seqlock readers.
 
+use super::ProjectedEntry;
 use model::{Error, Result};
 use parking_lot::RwLock;
 #[allow(clippy::disallowed_types)]
-// Deliberate fail-closed panic fence for SlotWindow write serialization.
+// Deliberate fail-closed panic fence for ProjectionWindow write serialization.
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering, fence},
@@ -24,12 +25,6 @@ const BACKOFF_SPIN_LIMIT: u32 = 32;
 
 const _: () = assert!(SLOTS as usize <= u64::BITS as usize);
 
-/// Entry stored inside a [`SlotWindow`], keyed by journal incarnation and sequence.
-pub(crate) trait SlotEntry {
-    fn incarnation(&self) -> [u8; 16];
-    fn sequence(&self) -> u64;
-}
-
 /// Bounded spin followed by OS thread yield for seqlock and slot contention backoff.
 #[inline]
 fn backoff_step(spins: &mut u32) {
@@ -46,22 +41,22 @@ fn backoff_step(spins: &mut u32) {
 /// Accessed strictly via non-blocking `try_read` / `try_write` so neither readers
 /// nor writers ever enter `parking_lot_core::park` or allocate process-heap state
 /// (unlike `arc_swap`'s per-thread debt nodes on fresh threads).
-pub(super) struct SlotCell<T>(RwLock<Option<Arc<T>>>);
+struct SlotCell(RwLock<Option<Arc<ProjectedEntry>>>);
 
-impl<T> SlotCell<T> {
+impl SlotCell {
     fn empty() -> Self {
         Self(RwLock::new(None))
     }
 
     /// Non-blocking snapshot clone of the slot entry; returns `None` if a writer
     /// currently holds this slot (which implies the seqlock generation changed).
-    fn try_load_full(&self) -> Option<Option<Arc<T>>> {
+    fn try_load_full(&self) -> Option<Option<Arc<ProjectedEntry>>> {
         self.0.try_read().map(|guard| guard.clone())
     }
 
     /// Inspect the slot under a non-blocking read lock (used by `retire` while
     /// holding `write_lock`, where no other writer can contend on the slot).
-    fn inspect<R>(&self, f: impl FnOnce(Option<&T>) -> R) -> R {
+    fn inspect<R>(&self, f: impl FnOnce(Option<&ProjectedEntry>) -> R) -> R {
         let mut spins = 0u32;
         loop {
             if let Some(guard) = self.0.try_read() {
@@ -72,8 +67,8 @@ impl<T> SlotCell<T> {
     }
 
     /// Replace the slot entry under a non-blocking write lock, returning the
-    /// displaced `Option<Arc<T>>` so the caller drops it outside all locks.
-    fn swap(&self, next: Option<Arc<T>>) -> Option<Arc<T>> {
+    /// displaced `Option<Arc<ProjectedEntry>>` so the caller drops it outside all locks.
+    fn swap(&self, next: Option<Arc<ProjectedEntry>>) -> Option<Arc<ProjectedEntry>> {
         let mut spins = 0u32;
         loop {
             if let Some(mut guard) = self.0.try_write() {
@@ -91,18 +86,18 @@ impl<T> SlotCell<T> {
 /// the odd generation. On normal drop, publishes the next even generation with
 /// `Release` ordering. If unwinding from a panic, leaves `generation` odd so no
 /// reader can observe a torn state before `write_lock` transitions to poisoned.
-pub(super) struct WriteSeqGuard<'a> {
+struct WriteSeqGuard<'a> {
     generation: &'a AtomicU64,
     next_even: u64,
 }
 
 impl<'a> WriteSeqGuard<'a> {
-    pub(super) fn enter(generation: &'a AtomicU64) -> Self {
+    fn enter(generation: &'a AtomicU64) -> Self {
         let prev = generation.fetch_add(1, Ordering::AcqRel);
         debug_assert_eq!(
             prev & 1,
             0,
-            "SlotWindow generation must be even on write entry"
+            "ProjectionWindow generation must be even on write entry"
         );
         Self {
             generation,
@@ -121,35 +116,34 @@ impl Drop for WriteSeqGuard<'_> {
 
 /// Bounded read projection window indexed by `(lane, sequence)` physical proof slot.
 ///
-/// Allocates a single fixed `Box<[SlotCell<T>]>` of length [`WINDOW`] once in
-/// [`SlotWindow::new`] backed by a single [`MemoryLease`]. Mutations (`insert`, `retire`)
+/// Allocates a single fixed `Box<[SlotCell]>` of length [`WINDOW`] once in
+/// [`ProjectionWindow::new`] backed by a single [`MemoryLease`]. Mutations (`insert`, `retire`)
 /// perform zero heap allocations (even on fresh writer threads) and zero
 /// `store.reserve_memory` calls, updating slots in place under `write_lock` + odd/even
-/// `generation` seqlock and dropping replaced or retired `Arc<T>` entries strictly
+/// `generation` seqlock and dropping replaced or retired `Arc<ProjectedEntry>` entries strictly
 /// outside both the seqlock window and `write_lock`.
-pub(crate) struct SlotWindow<T> {
+pub(crate) struct ProjectionWindow {
     store: Arc<Store>,
-    slots: Box<[SlotCell<T>]>,
+    slots: Box<[SlotCell]>,
     _memory: MemoryLease,
     lane_mask: [AtomicU64; LANES],
-    pub(super) generation: AtomicU64,
+    generation: AtomicU64,
     #[allow(clippy::disallowed_types)]
-    // Deliberate fail-closed panic fence for SlotWindow write serialization.
-    pub(super) write_lock: Mutex<()>,
-    label: &'static str,
+    // Deliberate fail-closed panic fence for ProjectionWindow write serialization.
+    write_lock: Mutex<()>,
 }
 
-impl<T> SlotWindow<T> {
+impl ProjectionWindow {
     /// Eagerly reserve and initialize the fixed projection slot window.
-    pub(crate) fn new(store: Arc<Store>, label: &'static str) -> Result<Self> {
-        let memory = store.reserve_memory(WINDOW * size_of::<SlotCell<T>>())?;
+    pub(crate) fn new(store: Arc<Store>) -> Result<Self> {
+        let memory = store.reserve_memory(WINDOW * size_of::<SlotCell>())?;
         let mut slots = Vec::new();
-        slots
-            .try_reserve_exact(WINDOW)
-            .map_err(|_| Error::ResourceExhausted(format!("{label} allocation failed").into()))?;
+        slots.try_reserve_exact(WINDOW).map_err(|_| {
+            Error::ResourceExhausted("Pool approval projection allocation failed".into())
+        })?;
         slots.resize_with(WINDOW, SlotCell::empty);
         #[allow(clippy::disallowed_types)]
-        // Deliberate fail-closed panic fence for SlotWindow write serialization.
+        // Deliberate fail-closed panic fence for ProjectionWindow write serialization.
         let write_lock = Mutex::new(());
         // Eagerly initialize platform-lazy Mutex internals (e.g. macOS os_unfair_lock
         // box) before returning so post-commit insert/retire perform zero allocations.
@@ -161,18 +155,26 @@ impl<T> SlotWindow<T> {
             lane_mask: std::array::from_fn(|_| AtomicU64::new(0)),
             generation: AtomicU64::new(0),
             write_lock,
-            label,
         })
     }
 
     /// Validate that an incoming proof payload belongs to this window's `Store`.
-    pub(crate) fn check_payload(&self, payload: &Payload<'_>) -> Result<()> {
+    pub(super) fn proof_slot(&self, payload: &Payload<'_>, record: &Record) -> Result<usize> {
         if !payload.belongs_to(&self.store) {
             return Err(Error::Corruption(
-                format!("{} received proof from another Store", self.label).into(),
+                "Pool approval projection received proof from another Store".into(),
             ));
         }
-        Ok(())
+        let lane = payload.lane();
+        let offset = record
+            .sequence()
+            .checked_sub(1)
+            .filter(|_| lane < LANES)
+            .ok_or_else(|| {
+                Error::corruption("Pool approval projection lane is outside projection window")
+            })?
+            % SLOTS;
+        Ok(lane * SLOTS as usize + offset as usize)
     }
 
     pub(crate) fn store(&self) -> &Arc<Store> {
@@ -183,20 +185,9 @@ impl<T> SlotWindow<T> {
         Arc::ptr_eq(&self.store, store)
     }
 
-    /// Install or replace the entry at the physical slot for `(payload.lane(), record.sequence())`.
-    pub(crate) fn insert(
-        &self,
-        payload: &Payload<'_>,
-        record: &Record,
-        value: Arc<T>,
-    ) -> Result<()> {
-        self.check_payload(payload)?;
-        let slot = slot_index(payload.lane(), record.sequence()).ok_or_else(|| {
-            Error::Corruption(format!("{} lane is outside projection window", self.label).into())
-        })?;
-        let target = self.slots.get(slot).ok_or_else(|| {
-            Error::Corruption(format!("{} lane is outside projection window", self.label).into())
-        })?;
+    /// Install or replace a decoded entry at its validated physical proof slot.
+    pub(super) fn insert(&self, slot: usize, value: Arc<ProjectedEntry>) -> Result<()> {
+        let target = &self.slots[slot];
         let lane = lane_of(slot);
         let bit = 1u64 << (slot % SLOTS as usize);
         let replaced = {
@@ -211,13 +202,10 @@ impl<T> SlotWindow<T> {
     }
 
     /// Retire all slots whose `(lane, incarnation, sequence)` are covered by `checkpoint`.
-    pub(crate) fn retire(&self, checkpoint: &Checkpoint) -> Result<()>
-    where
-        T: SlotEntry,
-    {
+    pub(crate) fn retire(&self, checkpoint: &Checkpoint) -> Result<()> {
         if !checkpoint.belongs_to(&self.store) {
             return Err(Error::Conflict(
-                format!("{} checkpoint belongs to another Store", self.label).into(),
+                "Pool approval projection checkpoint belongs to another Store".into(),
             ));
         }
         if self.write_lock.is_poisoned() {
@@ -226,7 +214,7 @@ impl<T> SlotWindow<T> {
         if self.is_empty_acquire() {
             return Ok(());
         }
-        let mut retired: [Option<Arc<T>>; WINDOW] = [const { None }; WINDOW];
+        let mut retired: [Option<Arc<ProjectedEntry>>; WINDOW] = [const { None }; WINDOW];
         let mut retired_len = 0usize;
         {
             let _write = self.write_lock.lock().map_err(|_| self.poisoned())?;
@@ -239,7 +227,7 @@ impl<T> SlotWindow<T> {
                     let slot = lane * SLOTS as usize + bit_idx;
                     if self.slots[slot].inspect(|item| {
                         item.is_some_and(|item| {
-                            checkpoint.includes(lane, item.incarnation(), item.sequence())
+                            checkpoint.includes(lane, item.incarnation, item.sequence)
                         })
                     }) {
                         *clear_mask |= 1u64 << bit_idx;
@@ -271,22 +259,20 @@ impl<T> SlotWindow<T> {
     }
 
     /// Return `true` if any occupied slot satisfies `predicate`, skipping slot loads when idle.
-    pub(crate) fn any(&self, mut predicate: impl FnMut(&T) -> bool) -> Result<bool> {
-        let ((), found) = self.capture_and_apply(
-            || Ok(()),
+    pub(crate) fn any(&self, mut predicate: impl FnMut(&ProjectedEntry) -> bool) -> Result<bool> {
+        self.read_slots(
             || false,
             |slots| Ok(slots.iter().flatten().any(|item| predicate(item))),
-        )?;
-        Ok(found)
+        )
     }
 
     /// Capture a consistent view of occupied slots via seqlock, returning `empty()` when idle.
     pub(crate) fn read_slots<R>(
         &self,
         empty: impl FnOnce() -> R,
-        read: impl FnOnce(&[Option<Arc<T>>]) -> Result<R>,
+        read: impl FnOnce(&[Option<Arc<ProjectedEntry>>]) -> Result<R>,
     ) -> Result<R> {
-        let ((), result) = self.capture_and_apply(|| Ok(()), empty, read)?;
+        let ((), result) = self.capture_and_apply(|| Ok(()), empty, |_, slots| read(slots))?;
         Ok(result)
     }
 
@@ -296,16 +282,16 @@ impl<T> SlotWindow<T> {
     pub(crate) fn snapshot_and_read<R>(
         &self,
         empty: impl FnOnce() -> R,
-        read: impl FnOnce(&[Option<Arc<T>>]) -> Result<R>,
+        read: impl FnOnce(&Snapshot, &[Option<Arc<ProjectedEntry>>]) -> Result<R>,
     ) -> Result<(Snapshot, R)> {
         self.capture_and_apply(|| self.store.snapshot(), empty, read)
     }
 
-    pub(super) fn capture_and_apply<S, R>(
+    fn capture_and_apply<S, R>(
         &self,
         mut take_state: impl FnMut() -> Result<S>,
         empty: impl FnOnce() -> R,
-        read: impl FnOnce(&[Option<Arc<T>>]) -> Result<R>,
+        read: impl FnOnce(&S, &[Option<Arc<ProjectedEntry>>]) -> Result<R>,
     ) -> Result<(S, R)> {
         let mut spins = 0u32;
         loop {
@@ -332,7 +318,7 @@ impl<T> SlotWindow<T> {
                 backoff_step(&mut spins);
                 continue;
             }
-            let mut buf: [Option<Arc<T>>; WINDOW] = [const { None }; WINDOW];
+            let mut buf: [Option<Arc<ProjectedEntry>>; WINDOW] = [const { None }; WINDOW];
             let mut contended = false;
             'scan: for (lane, mut mask) in masks.into_iter().enumerate() {
                 while mask != 0 {
@@ -352,7 +338,8 @@ impl<T> SlotWindow<T> {
                     if self.write_lock.is_poisoned() {
                         return Err(self.poisoned());
                     }
-                    return Ok((state, read(&buf)?));
+                    let result = read(&state, &buf)?;
+                    return Ok((state, result));
                 }
             }
             drop(buf);
@@ -368,18 +355,10 @@ impl<T> SlotWindow<T> {
     }
 
     fn poisoned(&self) -> Error {
-        Error::OutcomeUnknown(format!("{} is fenced", self.label).into())
+        Error::OutcomeUnknown("Pool approval projection is fenced".into())
     }
 }
 
 pub(crate) const fn lane_of(slot: usize) -> usize {
     slot / SLOTS as usize
-}
-
-fn slot_index(lane: usize, sequence: u64) -> Option<usize> {
-    if lane >= LANES {
-        return None;
-    }
-    let seq_offset = sequence.checked_sub(1)? % SLOTS;
-    Some(lane * SLOTS as usize + seq_offset as usize)
 }

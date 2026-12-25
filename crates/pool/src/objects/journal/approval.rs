@@ -374,7 +374,6 @@ fn describe(
 }
 
 pub(crate) struct Installed {
-    order: u64,
     pub(crate) object: ObjectInfo,
     ptrs: Vec<ExtentPtr>,
     _memory: MemoryLease,
@@ -387,39 +386,30 @@ fn check_pool(projection: &ProjectionWindow, pool: &Pool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn project(
-    projection: &ProjectionWindow,
-    payload: Payload<'_>,
+pub(crate) fn decode(
+    store: &Store,
+    payload: &Payload<'_>,
     record: &Record,
-    decision: Decision<'_>,
-) -> Result<()> {
-    projection.check_payload(&payload)?;
-    let store = projection.store();
-    let (_, description) = describe(store, &payload, record, &decision)?;
+    decision: &Decision<'_>,
+) -> Result<Option<Installed>> {
+    let (_, description) = describe(store, payload, record, decision)?;
     if store
         .get(&filesystem::metadata::MetadataStore::retired_key(
             description.object.dataset_id,
         ))?
         .is_some()
     {
-        return Ok(());
+        return Ok(None);
     }
-    let row = Arc::new(ProjectedEntry::new(
-        payload.incarnation(),
-        record.sequence(),
-        payload.checkpoint_reader(),
-        ProjectedKind::Object(Box::new(Installed {
-            order: decision.order,
-            object: description.object,
-            ptrs: description.ptrs,
-            _memory: description.memory,
-        })),
-    ));
-    projection.insert(&payload, record, row)
+    Ok(Some(Installed {
+        object: description.object,
+        ptrs: description.ptrs,
+        _memory: description.memory,
+    }))
 }
 
 pub(crate) fn has_pending(projection: &ProjectionWindow) -> Result<bool> {
-    projection.any(|row| row.as_object().is_some())
+    projection.any(|row| matches!(row.kind, ProjectedKind::Object(_)))
 }
 
 pub(crate) fn has_pending_key(
@@ -427,10 +417,39 @@ pub(crate) fn has_pending_key(
     dataset: DatasetId,
     key: &str,
 ) -> Result<bool> {
-    projection.any(|row| {
-        row.as_object()
-            .is_some_and(|o| o.object.dataset_id == dataset && o.object.key == key)
-    })
+    projection.any(|row| object_at(&row.kind, dataset, key).is_some())
+}
+
+pub(crate) fn object_at<'a>(
+    kind: &'a ProjectedKind,
+    dataset: DatasetId,
+    key: &str,
+) -> Option<&'a Arc<Installed>> {
+    match kind {
+        ProjectedKind::Object(row) if row.object.dataset_id == dataset && row.object.key == key => {
+            Some(row)
+        }
+        _ => None,
+    }
+}
+
+fn latest_objects(rows: &[Arc<ProjectedEntry>]) -> impl Iterator<Item = &Installed> {
+    let mut objects: Vec<_> = rows
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ProjectedKind::Object(row) => Some((e.order, row.as_ref())),
+            _ => None,
+        })
+        .collect();
+    objects.sort_by(|(a_order, a), (b_order, b)| {
+        (a.object.dataset_id, &a.object.key)
+            .cmp(&(b.object.dataset_id, &b.object.key))
+            .then_with(|| b_order.cmp(a_order))
+    });
+    objects.dedup_by(|(_, a), (_, b)| {
+        a.object.dataset_id == b.object.dataset_id && a.object.key == b.object.key
+    });
+    objects.into_iter().map(|(_, row)| row)
 }
 
 /// Accumulate pending logical byte deltas per dataset from an already-captured snapshot.
@@ -441,22 +460,7 @@ pub(crate) fn accumulate_pending_dataset_deltas(
     deltas: &mut BTreeMap<DatasetId, i64>,
     seen: &mut BTreeSet<DatasetId>,
 ) -> Result<()> {
-    let mut candidates: Vec<&Installed> = rows.iter().filter_map(|e| e.as_object()).collect();
-    if candidates.is_empty() {
-        return Ok(());
-    }
-    candidates.sort_by(|a, b| {
-        a.object
-            .dataset_id
-            .cmp(&b.object.dataset_id)
-            .then_with(|| a.object.key.cmp(&b.object.key))
-            .then_with(|| b.order.cmp(&a.order))
-    });
-    candidates.dedup_by(|later, earlier| {
-        earlier.object.dataset_id == later.object.dataset_id
-            && earlier.object.key == later.object.key
-    });
-    for row in candidates {
+    for row in latest_objects(rows) {
         let dataset = row.object.dataset_id;
         if is_dataset_retired(snapshot, dataset)? {
             continue;
@@ -490,42 +494,23 @@ fn describe_committed(
     Ok((ObjectInfo::from_blob(object, metadata)?, receipt, snapshot))
 }
 
-fn find_pending_reference(
-    slots: &[Option<Arc<ProjectedEntry>>],
-    object: &ObjectInfo,
-) -> Option<Arc<ProjectedEntry>> {
-    slots
-        .iter()
-        .flatten()
-        .find(|entry| {
-            entry.as_object().is_some_and(|row| {
-                row.object.dataset_id == object.dataset_id
-                    && row.object.reference == object.reference
-            })
-        })
-        .cloned()
+fn reference<'a>(kind: &'a ProjectedKind, object: &ObjectInfo) -> Option<&'a Arc<Installed>> {
+    match kind {
+        ProjectedKind::Object(row)
+            if row.object.dataset_id == object.dataset_id
+                && row.object.reference == object.reference =>
+        {
+            Some(row)
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn is_pending_reference(
     projection: &ProjectionWindow,
     object: &ObjectInfo,
 ) -> Result<bool> {
-    let store = projection.store();
-    let (snapshot, row) = projection.read_slots(
-        || (None, None),
-        |slots| {
-            let row = find_pending_reference(slots, object);
-            let snapshot = row.as_ref().map(|_| store.snapshot()).transpose()?;
-            Ok((snapshot, row))
-        },
-    )?;
-    match (row, snapshot) {
-        (None, _) => Ok(false),
-        (Some(entry), Some(snapshot)) => entry.is_pending_at(store, &snapshot),
-        (Some(_), None) => Err(Error::Corruption(
-            "snapshot missing for pending reference".into(),
-        )),
-    }
+    projection.pending_reference(|kind| reference(kind, object).is_some())
 }
 
 fn capture(
@@ -533,20 +518,9 @@ fn capture(
     pool: &Pool,
     dataset: DatasetId,
     key: &str,
-) -> Result<(Snapshot, Option<Arc<ProjectedEntry>>)> {
+) -> Result<(Snapshot, Option<Arc<Installed>>)> {
     check_pool(projection, pool)?;
-    projection.snapshot_pending_one(dataset, |slots| {
-        slots
-            .iter()
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .as_object()
-                    .is_some_and(|row| row.object.dataset_id == dataset && row.object.key == key)
-            })
-            .max_by_key(|entry| entry.as_object().map_or(0, |row| row.order))
-            .cloned()
-    })
+    projection.snapshot_pending_one(dataset, |kind| object_at(kind, dataset, key))
 }
 
 pub(crate) fn head(
@@ -556,7 +530,7 @@ pub(crate) fn head(
     key: &str,
 ) -> Result<ObjectInfo> {
     let (snapshot, selected) = capture(projection, pool, dataset, key)?;
-    if let Some(row) = selected.as_deref().and_then(ProjectedEntry::as_object) {
+    if let Some(row) = selected.as_deref() {
         return Ok(row.object.clone());
     }
     describe_committed(pool, snapshot, dataset, key).map(|(object, _, _)| object)
@@ -569,10 +543,7 @@ pub(crate) fn open_read(
     key: &str,
 ) -> Result<ReadReply> {
     let (snapshot, selected) = capture(projection, pool, dataset, key)?;
-    if let Some(entry) = selected {
-        let row = entry
-            .as_object()
-            .ok_or_else(|| Error::corruption("S3 projection entry kind mismatch"))?;
+    if let Some(row) = selected {
         if !matches!(row.object.reference, ObjectReference::Blob(_)) {
             return Err(Error::corruption("S3 projection has no Blob identity"));
         }
@@ -585,7 +556,7 @@ pub(crate) fn open_read(
         let object = row.object.clone();
         let body: Box<dyn ReadBody> = Box::new(ApprovedReadBody {
             blob: pool.blob.clone(),
-            entry,
+            entry: row,
             _head_memory: memory,
         });
         return Ok(ReadReply { object, body });
@@ -628,10 +599,9 @@ pub(crate) fn get_range(
         .checked_add(length)
         .filter(|&end| end <= object.size)
         .ok_or(Error::InvalidArgument("read range exceeds object".into()))?;
-    let (snapshot, selected) = projection.snapshot_pending_one(object.dataset_id, |slots| {
-        find_pending_reference(slots, object)
-    })?;
-    if let Some(row) = selected.as_deref().and_then(ProjectedEntry::as_object) {
+    let (snapshot, selected) =
+        projection.snapshot_pending_one(object.dataset_id, |kind| reference(kind, object))?;
+    if let Some(row) = selected.as_deref() {
         return read_installed(&pool.blob, row, offset..end, output);
     }
     pool.blob
@@ -647,24 +617,20 @@ pub(crate) fn list_objects(
     limit: usize,
 ) -> Result<ObjectPage> {
     check_pool(projection, pool)?;
-    let pending = projection.snapshot_dataset_entries(
-        dataset,
+    let (snapshot, candidates, _memory) = projection.snapshot_pending_entries(
         |entry| {
-            entry.as_object().is_some_and(|row| {
-                row.object.dataset_id == dataset
-                    && row.object.key.starts_with(prefix)
-                    && after.is_none_or(|cursor| row.object.key.as_str() > cursor)
-            })
+            matches!(&entry.kind, ProjectedKind::Object(row)
+                if row.object.dataset_id == dataset && row.object.key.starts_with(prefix)
+                    && after.is_none_or(|cursor| row.object.key.as_str() > cursor))
         },
         "S3 list",
     )?;
-    if pending.retired {
+    if is_dataset_retired(&snapshot, dataset)? {
         return Ok(ObjectPage {
             objects: Vec::new(),
             next_cursor: None,
         });
     }
-    let (snapshot, candidates) = (pending.snapshot, pending.rows);
     let cow_page = pool
         .object_storage(dataset)
         .metadata
@@ -672,16 +638,9 @@ pub(crate) fn list_objects(
     if candidates.is_empty() {
         return Ok(cow_page);
     }
-    let mut rows: Vec<&Installed> = candidates.iter().filter_map(|e| e.as_object()).collect();
-    rows.sort_by(|a, b| {
-        a.object
-            .key
-            .cmp(&b.object.key)
-            .then_with(|| b.order.cmp(&a.order))
-    });
-    rows.dedup_by(|later, earlier| earlier.object.key == later.object.key);
+    let rows = latest_objects(&candidates);
     let mut cow_iter = cow_page.objects.into_iter().peekable();
-    let mut pending_iter = rows.into_iter().map(|row| row.object.clone()).peekable();
+    let mut pending_iter = rows.map(|row| row.object.clone()).peekable();
     let mut objects = Vec::with_capacity(limit);
     while objects.len() < limit {
         let next = match (cow_iter.peek(), pending_iter.peek()) {
@@ -723,7 +682,7 @@ pub(crate) fn copy(
     output: &mut dyn Write,
 ) -> Result<ObjectInfo> {
     let (snapshot, selected) = capture(projection, pool, dataset, key)?;
-    if let Some(row) = selected.as_deref().and_then(ProjectedEntry::as_object) {
+    if let Some(row) = selected.as_deref() {
         read_installed(&pool.blob, row, 0..row.object.size, output)?;
         return Ok(row.object.clone());
     }
@@ -735,16 +694,13 @@ pub(crate) fn copy(
 
 struct ApprovedReadBody {
     blob: Arc<NativeBlob>,
-    entry: Arc<ProjectedEntry>,
+    entry: Arc<Installed>,
     _head_memory: MemoryLease,
 }
 
 impl ReadBody for ApprovedReadBody {
     fn copy(self: Box<Self>, offset: u64, length: u64, output: &mut dyn Write) -> Result<()> {
-        let row = self
-            .entry
-            .as_object()
-            .ok_or_else(|| Error::corruption("S3 projection entry kind mismatch"))?;
+        let row = &self.entry;
         let end = offset
             .checked_add(length)
             .filter(|&end| end <= row.object.size)

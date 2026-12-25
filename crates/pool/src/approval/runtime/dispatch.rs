@@ -502,51 +502,14 @@ impl Runtime {
         payload: Payload<'_>,
         record: &Record,
     ) -> Result<()> {
-        let shared = &self.bound.shared;
-        match &write.payload {
-            PreparedPayload::Block { .. } => block::approval::project(
-                &shared.projection,
-                payload,
-                record,
-                Decision::decode(record)?,
-            ),
-            PreparedPayload::Files {
-                projection_memory, ..
-            } => {
-                let memory = projection_memory
-                    .take()
-                    .ok_or_else(|| Error::Conflict("Files projection already consumed".into()))?;
-                files::install(
-                    &shared.projection,
-                    payload,
-                    record,
-                    Decision::decode(record)?,
-                    Some(memory),
-                )
-            }
-            PreparedPayload::Put { staging, .. } => {
-                s3::project(
-                    &shared.projection,
-                    payload,
-                    record,
-                    Decision::decode(record)?,
-                )?;
-                staging.disarm();
-                Ok(())
-            }
-            PreparedPayload::Merge { .. } => crate::approval::object_merge::project(
-                &shared.projection,
-                &self.bound.pool,
-                payload,
-                record,
-                Decision::decode(record)?,
-            ),
-            PreparedPayload::TableKv {
-                payload: kv_payload,
-                applied,
-                reservation,
-                ..
-            } => table_kv::project_prepared(
+        if let PreparedPayload::TableKv {
+            payload: kv_payload,
+            applied,
+            reservation,
+            ..
+        } = &write.payload
+        {
+            return table_kv::project_prepared(
                 &self.bound.pool.store,
                 kv_payload,
                 applied,
@@ -554,8 +517,29 @@ impl Runtime {
                 payload,
                 record,
                 Some(&self.bound.pool),
-            ),
+            );
         }
+        let memory = match &write.payload {
+            PreparedPayload::Files {
+                projection_memory, ..
+            } => Some(
+                projection_memory
+                    .take()
+                    .ok_or_else(|| Error::Conflict("Files projection already consumed".into()))?,
+            ),
+            _ => None,
+        };
+        self.bound.shared.projection.project(
+            &self.bound.pool,
+            payload,
+            record,
+            Decision::decode(record)?,
+            memory,
+        )?;
+        if let PreparedPayload::Put { staging, .. } = &write.payload {
+            staging.disarm();
+        }
+        Ok(())
     }
 
     fn commit_replicated_batch(
