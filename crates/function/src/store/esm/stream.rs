@@ -186,7 +186,7 @@ impl PlatformFunctionMetadataStore {
             },
             index_name: None,
             filter: None,
-            projection_expr: None,
+            selection: Default::default(),
             expr_attr_names: Default::default(),
             consistent_read: true,
             scan_index_forward: true,

@@ -396,7 +396,7 @@ impl StackRegistry {
                 expr_attr_values: values,
             },
             filter: None,
-            projection_expr: None,
+            selection: Default::default(),
             expr_attr_names: BTreeMap::new(),
             consistent_read: false,
             scan_index_forward: true,

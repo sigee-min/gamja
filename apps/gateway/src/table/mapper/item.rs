@@ -16,8 +16,8 @@ use crate::table::{
 };
 use contracts::table::{
     ConditionExpr, DeleteItemReq, FilterExpr, GetItemReq, Item, KeyCondition, PutItemReq, QueryReq,
-    TableBranchContext, TableId, TableKey, TablePort, TableSchema, UpdateExpr, UpdateItemReq,
-    json_codec::QueryCursor,
+    QuerySelection, TableBranchContext, TableId, TableKey, TablePort, TableSchema, UpdateExpr,
+    UpdateItemReq, json_codec::QueryCursor,
 };
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, sync::Arc};
@@ -138,6 +138,7 @@ fn exec_keyed_op<R: KeyedReq, T>(
 
 pub(super) enum Selection {
     Items,
+    ExpandLocal,
     Count,
 }
 
@@ -161,6 +162,12 @@ impl Selection {
                     return Err(DynamoError::validation(
                         "ALL_ATTRIBUTES requires a global index that projects all attributes",
                     ));
+                }
+                if schema.lsis.iter().any(|lsi| {
+                    Some(lsi.name.as_str()) == index
+                        && lsi.projection != contracts::table::Projection::All
+                }) {
+                    return Ok((Self::ExpandLocal, None));
                 }
             }
             Some("ALL_PROJECTED_ATTRIBUTES") if !projected && index.is_some() => {}
@@ -216,7 +223,7 @@ impl Selection {
             "Count": items.len(),
             "ScannedCount": scanned_count,
         });
-        if let Self::Items = self {
+        if !matches!(self, Self::Count) {
             out["Items"] = Value::Array(
                 items
                     .iter()
@@ -440,7 +447,12 @@ pub(super) fn handle_query(
         index_name,
         key_condition,
         filter,
-        projection_expr,
+        selection: match selection {
+            Selection::ExpandLocal => QuerySelection::All,
+            Selection::Items | Selection::Count => projection_expr
+                .map(QuerySelection::Specific)
+                .unwrap_or_default(),
+        },
         expr_attr_names: names,
         consistent_read,
         scan_index_forward,

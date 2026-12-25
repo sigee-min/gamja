@@ -27,6 +27,10 @@ impl CompiledProjection {
         Ok(Self { paths })
     }
 
+    pub(crate) fn roots(&self) -> impl Iterator<Item = &str> {
+        self.paths.iter().filter_map(AttrPath::top_attr)
+    }
+
     /// Applies the projection to `item`, returning a sparse `Item`.
     pub fn apply(&self, item: &Item) -> Result<Item> {
         Ok(project_map(Cow::Borrowed(item), &self.paths, 0))

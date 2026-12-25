@@ -548,21 +548,23 @@ async fn signed_branch_preview_rechecks_concurrent_write_and_image_access() {
         }
         serde_json::from_slice::<Value>(&bytes).unwrap()
     };
-    dyn_ok(&edge,a[6],&full.0,&full.1,"DynamoDB_20120810.CreateTable",&json!({"TableName":"orders","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"BillingMode":"PAY_PER_REQUEST"})).await;
+    let ddb = async |op: &str, body: &Value| dyn_ok(&edge, a[6], &full.0, &full.1, op, body).await;
+    let hash = json!({"AttributeName":"pk","KeyType":"HASH"});
+    let by_score = json!([hash,{"AttributeName":"score","KeyType":"RANGE"}]);
+    let schema = json!({
+        "TableName":"orders","BillingMode":"PAY_PER_REQUEST",
+        "AttributeDefinitions":(["pk","sk","score"].map(|name| json!({"AttributeName":name,"AttributeType":"S"}))),
+        "KeySchema":[hash,{"AttributeName":"sk","KeyType":"RANGE"}],
+        "LocalSecondaryIndexes":[
+            {"IndexName":"keys","KeySchema":by_score,"Projection":{"ProjectionType":"KEYS_ONLY"}},
+            {"IndexName":"docs","KeySchema":by_score,"Projection":{"ProjectionType":"INCLUDE","NonKeyAttributes":["doc"]}}
+        ]
+    });
+    ddb("DynamoDB_20120810.CreateTable", &schema).await;
     let stack: StackRef = serde_json::from_value(call(&full,json!({"CreateBranch":{"name":"draft","members":[{"service":"table","resource":"orders"}],"as_of":{"kind":"latest"}}}),200).await).unwrap();
     let scope = StackScope::from_stack(&stack);
-    let put = async |item: Value| {
-        dyn_ok(
-            &edge,
-            a[6],
-            &full.0,
-            &full.1,
-            "DynamoDB_20120810.PutItem",
-            &item,
-        )
-        .await;
-    };
-    put(json!({"TableName":"orders","BranchName":stack.members[0].branch_id,"Item":{"pk":{"S":"one"},"val":{"S":"private-image"}}})).await;
+    let put = async |item: Value| ddb("DynamoDB_20120810.PutItem", &item).await;
+    put(json!({"TableName":"orders","BranchName":stack.members[0].branch_id,"Item":{"pk":{"S":"one"},"sk":{"S":"x"},"val":{"S":"private-image"}}})).await;
     let preview = json!({"PreviewBranch":[scope,"Promote"]});
     let detail = json!({"DiffBranch":[scope,{"member":0,"detail":true}]});
     call(&limited, preview.clone(), 401).await;
@@ -580,7 +582,7 @@ async fn signed_branch_preview_rechecks_concurrent_write_and_image_access() {
     )
     .unwrap();
     let private_scope = StackScope::from_stack(&private);
-    put(json!({"TableName":"orders","BranchName":private.members[0].branch_id,"Item":{"pk":{"S":"one"},"val":{"S":"private-image"}}})).await;
+    put(json!({"TableName":"orders","BranchName":private.members[0].branch_id,"Item":{"pk":{"S":"one"},"sk":{"S":"x"},"val":{"S":"private-image"}}})).await;
     call(
         &restricted,
         json!({"DiffBranch":[private_scope,{"member":0,"detail":true}]}),
@@ -602,12 +604,58 @@ async fn signed_branch_preview_rechecks_concurrent_write_and_image_access() {
     let clean = call(&full, preview.clone(), 200).await;
     assert_eq!(clean["eligible"], true);
     assert_eq!(clean, call(&full, preview.clone(), 200).await);
-    put(json!({"TableName":"orders","Item":{"pk":{"S":"one"},"val":{"S":"concurrent"}}})).await;
+    put(json!({"TableName":"orders","Item":{"pk":{"S":"one"},"sk":{"S":"x"},"val":{"S":"concurrent"}}})).await;
     call(&full, json!({"PromoteBranch":scope}), 409).await;
     assert_eq!(call(&full, preview, 200).await["conflict_count"], 1);
     let merge =
         json!({"PreviewBranch":[scope,{"Merge":{"merge_id":"try","strategy":"prefer_main"}}]});
     assert_eq!(call(&full, merge, 200).await["eligible"], true);
+
+    let branch = &stack.members[0].branch_id;
+    // The larger document makes the INCLUDE entry a base pointer.
+    let rows = [("b", "1", "brief"), ("a", "2", include_str!("../../../../README.md"))]
+        .map(|(sk, score, doc)| json!({"pk":{"S":"p"},"sk":{"S":sk},"score":{"S":score},"doc":{"S":doc},"note":{"S":sk}}));
+    for row in &rows {
+        put(json!({"TableName":"orders","BranchName":branch,"Item":row})).await;
+    }
+    for index in ["keys", "docs"] {
+        let mut query = json!({"TableName":"orders","BranchName":branch,"IndexName":index,
+            "KeyConditionExpression":"pk = :p","ExpressionAttributeValues":{":p":{"S":"p"}},
+            "FilterExpression":"attribute_not_exists(note)","ConsistentRead":true,"Limit":1});
+        for (page, row) in rows.iter().enumerate() {
+            let mut projected = json!({"pk":row["pk"],"sk":row["sk"],"score":row["score"]});
+            if index == "docs" {
+                projected["doc"] = row["doc"].clone();
+            }
+            let mut cursor = Value::Null;
+            let projected = json!([projected]);
+            let named = json!({"Select":"SPECIFIC_ATTRIBUTES","ProjectionExpression":"note"});
+            for (mut request, expected) in [
+                (json!({}), Some(&projected)),
+                (
+                    json!({"Select":"ALL_PROJECTED_ATTRIBUTES"}),
+                    Some(&projected),
+                ),
+                (json!({"Select":"COUNT"}), None),
+                (json!({"Select":"ALL_ATTRIBUTES"}), Some(&json!([row]))),
+                (named, Some(&json!([{"note":row["note"]}]))),
+            ] {
+                for (key, value) in query.as_object().unwrap() {
+                    request[key] = value.clone();
+                }
+                let result = ddb("DynamoDB_20120810.Query", &request).await;
+                assert_eq!(result["Count"], 1);
+                assert_eq!(result["ScannedCount"], 1);
+                assert_eq!(result.get("Items"), expected);
+                if request.get("Select").is_none() {
+                    cursor = result["LastEvaluatedKey"].clone();
+                    assert_eq!(cursor.is_object(), page == 0);
+                }
+                assert_eq!(result["LastEvaluatedKey"], cursor);
+            }
+            query["ExclusiveStartKey"] = cursor;
+        }
+    }
 }
 
 #[test]

@@ -673,7 +673,7 @@ async fn quota_maintenance_resumes_across_calls() -> Result<()> {
     let store = HookedTable::new(mem.clone())
         .on_query(move |port, req| {
             let pk = req.key_condition.expr_attr_values.get(":pk");
-            let listing = req.projection_expr.as_deref() == Some("full_key");
+            let listing = req.selection.expression() == Some("full_key");
             if listing && matches!(pk, Some(AttributeValue::S(pk)) if pk == "session") {
                 let start = req
                     .exclusive_start_key
@@ -811,7 +811,7 @@ async fn maintenance_and_recount_change_only_what_is_proven() -> Result<()> {
     let (store, next, seen) = (side.clone(), Arc::clone(&event), scans.clone());
     let hooked = HookedTable::new(mem.clone())
         .on_query(move |port, req| {
-            let counting = req.projection_expr.as_deref() == Some("sk, rev, ttl_secs");
+            let counting = req.selection.expression() == Some("sk, rev, ttl_secs");
             let pk = req.key_condition.expr_attr_values.get(":pk");
             let session = matches!(pk, Some(AttributeValue::S(pk)) if pk == "session");
             let second = counting && req.exclusive_start_key.is_some();

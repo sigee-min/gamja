@@ -298,13 +298,61 @@ pub struct DeleteItemResp {
     pub attributes: Option<Item>,
 }
 
+/// The first two binary tags match the optional expression on the table wire.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
+pub enum QuerySelection {
+    #[default]
+    Declared,
+    Specific(String),
+    All,
+}
+
+impl QuerySelection {
+    pub fn expression(&self) -> Option<&str> {
+        match self {
+            Self::Specific(expr) => Some(expr),
+            Self::Declared | Self::All => None,
+        }
+    }
+}
+
+// Branch RPC uses JSON. An empty object requests expansion and cannot be
+// mistaken for either a missing projection or a literal attribute name.
+impl Serialize for QuerySelection {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        if !s.is_human_readable() {
+            return Self::serialize(self, s);
+        }
+        match self {
+            Self::All => serde_json::json!({}).serialize(s),
+            _ => self.expression().serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for QuerySelection {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        if !d.is_human_readable() {
+            return Self::deserialize(d);
+        }
+        match serde_json::Value::deserialize(d)? {
+            serde_json::Value::Null => Ok(Self::Declared),
+            serde_json::Value::String(expr) => Ok(Self::Specific(expr)),
+            serde_json::Value::Object(map) if map.is_empty() => Ok(Self::All),
+            _ => Err(serde::de::Error::custom("invalid query selection")),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QueryReq {
     pub table_id: TableId,
     pub index_name: Option<String>,
     pub key_condition: KeyCondition,
     pub filter: Option<FilterExpr>,
-    pub projection_expr: Option<String>,
+    #[serde(rename = "projection_expr")]
+    pub selection: QuerySelection,
     #[serde(default)]
     pub expr_attr_names: BTreeMap<String, String>,
     pub consistent_read: bool,
@@ -323,7 +371,7 @@ impl QueryReq {
             self.table_id,
             self.index_name.as_deref(),
             self.filter.as_ref(),
-            self.projection_expr.as_deref(),
+            self.selection.expression(),
             &self.expr_attr_names,
             self.limit,
             "query limit must be within 1..=1024",

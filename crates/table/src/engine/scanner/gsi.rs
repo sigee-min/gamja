@@ -10,14 +10,16 @@ use crate::{
         pipeline::decode_and_project_row,
         projection::{
             GsiCandidate, GsiPage, check_split_range, current_gsi_projection,
-            load_split_state_snapshot, resolve_lsi_value, validate_key_against_schema,
+            index_projection_names, load_split_state_snapshot, resolve_lsi_value,
+            validate_key_against_schema,
         },
         store_io::scan_snapshot_range,
     },
     keys,
 };
 use contracts::table::{
-    GlobalSecondaryIndex, KeyScalar, LocalSecondaryIndex, QueryReq, QueryResp, TableKey,
+    GlobalSecondaryIndex, KeyScalar, LocalSecondaryIndex, QueryReq, QueryResp, QuerySelection,
+    TableKey,
 };
 use model::{Error, Result};
 use volume::Snapshot;
@@ -85,6 +87,20 @@ pub(super) fn execute_lsi_query(
     let max_item_bytes = prepared.schema.max_item_bytes();
     let mut page = PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
 
+    let expand = match &req.selection {
+        QuerySelection::Declared => false,
+        QuerySelection::All => true,
+        QuerySelection::Specific(_) => {
+            index_projection_names(&prepared.schema, &[&lsi.sort_key.name], &lsi.projection)
+                .is_some_and(|names| {
+                    prepared
+                        .proj
+                        .as_ref()
+                        .is_some_and(|p| p.roots().any(|root| !names.contains(root)))
+                })
+        }
+    };
+
     view.scan_range(
         snap,
         &range_start,
@@ -98,22 +114,24 @@ pub(super) fn execute_lsi_query(
                 sk: Some(base_sk),
             };
             let row_key = keys::row_key(req.table_id, &base_key)?;
-            let Some(item) = view
+            Ok(view
                 .with_live_row(snap, &row_key, |raw| {
-                    resolve_lsi_value(&prepared.schema, lsi, v, || {
-                        decode_row_from_snapshot_with_limit(snap, slab, raw, max_item_bytes)
-                            .map(Some)
-                    })
+                    if !page.has_budget() {
+                        return Ok(false);
+                    }
+                    if let Some(item) = resolve_lsi_value(
+                        &prepared.schema,
+                        lsi,
+                        v,
+                        expand,
+                        || decode_row_from_snapshot_with_limit(snap, slab, raw, max_item_bytes),
+                        |image| page.evaluate_secondary(base_key.pk, image, |_| Ok(k.to_vec())),
+                    )? {
+                        page.push(item);
+                    }
+                    Ok(true)
                 })?
-                .flatten()
-            else {
-                return Ok(true);
-            };
-            if !page.has_budget() {
-                return Ok(false);
-            }
-            page.accept_secondary(base_key.pk, item, |_| Ok(k.to_vec()))?;
-            Ok(true)
+                .unwrap_or(true))
         },
     )?;
 

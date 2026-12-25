@@ -119,7 +119,7 @@ impl TableOwnerStateBackend {
                 )]),
             },
             filter: None,
-            projection_expr: None,
+            selection: Default::default(),
             expr_attr_names: BTreeMap::new(),
             scan_index_forward: true,
             consistent_read: true,

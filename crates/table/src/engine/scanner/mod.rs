@@ -110,7 +110,7 @@ impl TableEngine {
             Some(&req.key_condition.expr_attr_names),
             req.filter.as_ref(),
             &req.expr_attr_names,
-            req.projection_expr.as_deref(),
+            req.selection.expression(),
         )?;
         Ok(PreparedQuery {
             schema,

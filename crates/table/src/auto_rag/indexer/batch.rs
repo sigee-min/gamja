@@ -120,7 +120,9 @@ pub(super) fn fold_owned_items(
             expr_attr_values: BTreeMap::from([(":pk".to_owned(), AttributeValue::S(pk))]),
         },
         filter: None,
-        projection_expr,
+        selection: projection_expr
+            .map(contracts::table::QuerySelection::Specific)
+            .unwrap_or_default(),
         expr_attr_names: expr_attr_names.unwrap_or_default(),
         consistent_read: true,
         scan_index_forward: true,

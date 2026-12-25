@@ -619,7 +619,7 @@ mod row {
                 r.consistent_read,
                 Some(&r.key_condition),
                 r.filter.as_ref(),
-                r.projection_expr.as_deref(),
+                r.selection.expression(),
                 &r.expr_attr_names,
                 r.exclusive_start_key.as_ref(),
                 r.limit.min(MAX_QUERY_LIMIT),

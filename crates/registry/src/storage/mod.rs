@@ -255,7 +255,7 @@ pub(super) fn ordered_query_req(
             expr_attr_values,
         },
         filter: None,
-        projection_expr: None,
+        selection: Default::default(),
         expr_attr_names: BTreeMap::new(),
         consistent_read,
         scan_index_forward: true,

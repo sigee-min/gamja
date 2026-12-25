@@ -445,7 +445,7 @@ fn deterministic_index_and_retrieval() {
             query(r:&QueryReq)->QueryResp{{
                 assert!(r.consistent_read && r.scan_index_forward && r.limit == MAX_QUERY_LIMIT);
                 self.2.lock().push(r.exclusive_start_key.clone());
-                self.6.lock().push((r.projection_expr.clone(), r.expr_attr_names.values().cloned().collect()));
+                self.6.lock().push((r.selection.expression().map(str::to_owned), r.expr_attr_names.values().cloned().collect()));
                 let q = match self.1.lock().pop_front() {
                     Some(pg) => { let (items, last_evaluated_key) = pg?; QueryResp { items, last_evaluated_key, scanned_count: 0 } }
                     None => self.0.query(&QueryReq { limit: 2, ..r.clone() })?,

@@ -60,28 +60,45 @@ impl<'a> PageCollector<'a> {
         item: Item,
         position: impl FnOnce(&KeyScalar) -> Result<Vec<u8>>,
     ) -> Result<()> {
+        if self.evaluate_secondary(pk, &item, position)? {
+            self.push(item);
+        }
+        Ok(())
+    }
+
+    pub(super) fn evaluate_secondary(
+        &mut self,
+        pk: KeyScalar,
+        item: &Item,
+        position: impl FnOnce(&KeyScalar) -> Result<Vec<u8>>,
+    ) -> Result<bool> {
         let sk = if self.scanned_count + 1 == self.limit {
             Some(KeyScalar::Binary(position(&pk)?))
         } else {
             None
         };
-        self.accept(TableKey { pk, sk }, item)
+        self.evaluate(TableKey { pk, sk }, item)
     }
 
     pub(crate) fn accept(&mut self, key: TableKey, item: Item) -> Result<()> {
+        if self.evaluate(key, &item)? {
+            self.push(item);
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self, key: TableKey, item: &Item) -> Result<bool> {
         self.scanned_count += 1;
         self.last_key = Some(key);
-        if let Some(f) = self.filter
-            && !f.eval(&item)?
-        {
-            return Ok(());
-        }
+        self.filter.map_or(Ok(true), |f| f.eval(item))
+    }
+
+    pub(super) fn push(&mut self, item: Item) {
         let projected = match self.proj {
             Some(p) => p.apply_owned(item),
             None => item,
         };
         self.items.push(projected);
-        Ok(())
     }
 
     pub(crate) fn into_query_resp(self) -> QueryResp {

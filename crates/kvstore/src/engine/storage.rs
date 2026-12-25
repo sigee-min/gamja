@@ -111,7 +111,7 @@ impl KvEngine {
     /// A missing watermark permits initialization only on a clean partition.
     pub(super) fn require_empty_partition(&self, pk: &str) -> Result<(), RespValue> {
         let mut req = self.partition_query(pk, QuerySkFilter::All, 1, None, false);
-        req.projection_expr = Some(ATTR_SK.into());
+        req.selection = contracts::table::QuerySelection::Specific(ATTR_SK.into());
         let page = self.table.query(req).map_err(map_table_err)?;
         if !page.items.is_empty() || page.last_evaluated_key.is_some() || page.scanned_count != 0 {
             return Err(RespValue::error("ERR missing generation watermark"));
@@ -326,7 +326,7 @@ impl KvEngine {
                 expr_attr_values,
             },
             filter: None,
-            projection_expr: None,
+            selection: Default::default(),
             expr_attr_names: BTreeMap::new(),
             consistent_read: true,
             scan_index_forward,

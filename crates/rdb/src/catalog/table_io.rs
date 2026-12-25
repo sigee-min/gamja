@@ -91,7 +91,7 @@ impl RdbCatalog {
                 expr_attr_values: [(":pk".into(), AttributeValue::S(pk_val.to_owned()))].into(),
             },
             filter: None,
-            projection_expr: None,
+            selection: Default::default(),
             expr_attr_names: Default::default(),
             consistent_read: true,
             scan_index_forward: true,

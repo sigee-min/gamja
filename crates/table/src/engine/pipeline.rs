@@ -438,7 +438,14 @@ mod w22_table_tests {
                         kind: AttributeType::String,
                     }),
                 },
-                lsis: vec![],
+                lsis: vec![contracts::table::LocalSecondaryIndex {
+                    name: "by_value".into(),
+                    sort_key: KeyAttribute {
+                        name: "v".into(),
+                        kind: AttributeType::String,
+                    },
+                    projection: contracts::table::Projection::KeysOnly,
+                }],
                 gsis: vec![],
                 vector_indexes: vec![],
                 sparse_indexes: vec![],
@@ -468,7 +475,7 @@ mod w22_table_tests {
             pk: KeyScalar::String("p1".into()),
             sk: Some(KeyScalar::String("s1".into())),
         };
-        let put_req = PutItemReq {
+        let mut put_req = PutItemReq {
             table_id: tid,
             item: BTreeMap::from([
                 ("pk".into(), AttributeValue::S("p1".into())),
@@ -581,20 +588,38 @@ mod w22_table_tests {
         use contracts::table::{FilterExpr, KeyCondition, QueryReq};
         let s = |v: &str| AttributeValue::S(v.into());
         for (sk, v) in [("s1", "v1"), ("s2", "v2")] {
-            let item = BTreeMap::from([
+            put_req.item = BTreeMap::from([
                 ("pk".into(), s("p1")),
                 ("sk".into(), s(sk)),
                 ("v".into(), s(v)),
+                ("doc".into(), s(include_str!("../../../../README.md"))),
             ]);
-            engine
-                .put_item(&PutItemReq {
-                    table_id: tid,
-                    item,
-                    condition: None,
-                    return_values: ReturnValues::None,
-                })
-                .unwrap();
+            engine.put_item(&put_req).unwrap();
         }
+        let key = |sk: &str| TableKey {
+            pk: KeyScalar::String("p1".into()),
+            sk: Some(KeyScalar::String(sk.into())),
+        };
+        let query = |limit, after: Option<&str>, excl: Option<&str>| QueryReq {
+            table_id: tid,
+            index_name: None,
+            key_condition: KeyCondition {
+                expression: "pk = :p".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(":p".into(), s("p1"))]),
+            },
+            filter: excl.map(|v| FilterExpr {
+                expression: "v <> :x".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(":x".into(), s(v))]),
+            }),
+            selection: contracts::table::QuerySelection::Specific("sk".into()),
+            expr_attr_names: BTreeMap::new(),
+            scan_index_forward: true,
+            consistent_read: false,
+            limit,
+            exclusive_start_key: after.map(key),
+        };
         for (limit, after, excl, want, cursor) in [
             (2, None, None, &["s1", "s2"][..], None),
             (1, None, None, &["s1"][..], Some("s1")),
@@ -603,47 +628,31 @@ mod w22_table_tests {
             (2, None, Some("v1"), &["s2"][..], None),
             (1, Some("s1"), Some("v2"), &[][..], None),
         ] {
-            let resp = engine
-                .query(&QueryReq {
-                    table_id: tid,
-                    index_name: None,
-                    key_condition: KeyCondition {
-                        expression: "pk = :p".into(),
-                        expr_attr_names: BTreeMap::new(),
-                        expr_attr_values: BTreeMap::from([(":p".into(), s("p1"))]),
-                    },
-                    filter: excl.map(|v| FilterExpr {
-                        expression: "v <> :x".into(),
-                        expr_attr_names: BTreeMap::new(),
-                        expr_attr_values: BTreeMap::from([(":x".into(), s(v))]),
-                    }),
-                    projection_expr: Some("sk".into()),
-                    expr_attr_names: BTreeMap::new(),
-                    scan_index_forward: true,
-                    consistent_read: false,
-                    limit,
-                    exclusive_start_key: after.map(|sk| TableKey {
-                        pk: KeyScalar::String("p1".into()),
-                        sk: Some(KeyScalar::String(sk.into())),
-                    }),
-                })
-                .unwrap();
-            let got: Vec<_> = resp
-                .items
+            let resp = engine.query(&query(limit, after, excl)).unwrap();
+            let items: Vec<_> = want
                 .iter()
-                .filter_map(|i| match i.get("sk") {
-                    Some(AttributeValue::S(x)) => Some(x.as_str()),
-                    _ => None,
-                })
+                .map(|sk| BTreeMap::from([("sk".into(), s(sk))]))
                 .collect();
-            let last = resp.last_evaluated_key.and_then(|k| match k.sk {
-                Some(KeyScalar::String(x)) => Some(x),
-                _ => None,
-            });
-            assert_eq!(
-                (got.as_slice(), last.as_deref(), resp.scanned_count),
-                (want, cursor, limit)
-            );
+            assert_eq!(resp.items, items);
+            assert_eq!(resp.last_evaluated_key, cursor.map(key));
+            assert_eq!(resp.scanned_count, limit);
         }
+        // An empty slab cannot serve the document. Covered reads still succeed.
+        let (_empty_dir, empty, _) = make_engine();
+        let covered = TableEngine::new(engine.store().clone(), empty.slab_port().clone());
+        let mut req = query(1, None, None);
+        req.index_name = Some("by_value".into());
+        assert_eq!(covered.query(&req).unwrap().items[0]["sk"], s("s1"));
+        req.selection = contracts::table::QuerySelection::All;
+        assert!(covered.query(&req).is_err());
+        // Leave the index entry behind to exercise the live-row guard.
+        let mut tx = engine.store().begin_write().unwrap();
+        tx.delete(&crate::keys::row_key(tid, &key("s1")).unwrap())
+            .unwrap();
+        tx.commit().unwrap();
+        let page = engine.query(&req).unwrap();
+        assert_eq!(page.items[0]["sk"], s("s2"));
+        assert_eq!(page.scanned_count, 1);
+        assert!(page.last_evaluated_key.is_none());
     }
 }

@@ -348,7 +348,7 @@ impl RowTable {
             key_condition,
             index_name: index.map(str::to_owned),
             filter: None,
-            projection_expr: None,
+            selection: Default::default(),
             expr_attr_names: Default::default(),
             consistent_read: true,
             scan_index_forward: true,
