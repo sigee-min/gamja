@@ -98,20 +98,33 @@ pub(crate) struct ControlHttpRequest<'a> {
 
 pub(crate) const AUTHZ_BACKEND_ERROR_MSG: &str = "KVStore authorization temporarily unavailable";
 
-/// Typed auth/authz error normalized by both native and ElastiCache adapters.
+/// Failures returned to the protocol encoder.
 #[derive(Debug)]
-pub(crate) enum ControlAuthError {
+pub(crate) enum ControlError {
     Unauthenticated(String),
     AccessDenied(String),
     Unavailable(String),
-    Backend(String),
+    Invalid(String),
+    Internal(&'static str),
+    Store(model::Error),
+}
+
+impl ControlError {
+    fn backend(msg: String) -> Self {
+        model::log::error(
+            "gw-kvstore",
+            "authorization backend failure",
+            &[model::log::Field::str("error", &msg)],
+        );
+        Self::Internal(AUTHZ_BACKEND_ERROR_MSG)
+    }
 }
 
 /// Typed control-plane operation shared by native JSON and ElastiCache wire adapters.
 pub(crate) enum ControlOp {
     Create(CreateClusterPayload, Option<u16>),
-    List(&'static str, Option<usize>, Option<String>),
-    Get(String),
+    List(Option<usize>, Option<String>),
+    Describe(Option<String>, Option<usize>, Option<String>),
     Snapshot(String),
     Modify(String, PatchClusterPayload, Option<u16>),
     Delete(String),
@@ -133,22 +146,55 @@ impl ControlOp {
     pub(crate) const fn is_write(&self) -> bool {
         !matches!(
             self,
-            Self::List(..) | Self::Get(_) | Self::Snapshot(_) | Self::ListTags(_)
+            Self::List(..) | Self::Describe(..) | Self::Snapshot(_) | Self::ListTags(_)
         )
     }
 
-    pub(crate) fn authz_target(&self) -> (&'static str, &str) {
+    // Resolve caller-scoped resources only after authentication and plane handoff.
+    fn validate(
+        mut self,
+        region: &str,
+        ns: &str,
+    ) -> std::result::Result<(Self, &'static str, String), ControlError> {
         use contracts::iam_actions::kvstore as a;
-        match self {
-            Self::Create(p, _) => (a::CREATE_CLUSTER, &p.cluster_id),
-            Self::List(action, ..) => (action, "*"),
-            Self::Get(id) | Self::Snapshot(id) => (a::DESCRIBE_CLUSTERS, id),
-            Self::Modify(id, ..) => (a::MODIFY_CLUSTER, id),
-            Self::Delete(id) => (a::DELETE_CLUSTER, id),
-            Self::AddTags(id, _) => (a::TAG_RESOURCE, id),
-            Self::RemoveTags(id, _) => (a::UNTAG_RESOURCE, id),
-            Self::ListTags(id) => (a::LIST_TAGS, id),
-        }
+        use kvstore::control::MAX_LIST_CLUSTERS_LIMIT;
+        let arn = |id: &str| contracts::authz::Arn::kvstore_cluster(region, ns, id).to_gamja_arn();
+        let cluster = |id: &str| {
+            kvstore::validate_cluster_id(id).map_err(ControlError::Store)?;
+            Ok::<_, ControlError>(arn(id))
+        };
+        let tag = |resource: &mut String| {
+            *resource = elasticache::resolve_caller_cluster_arn(region, ns, resource)?;
+            Ok::<_, ControlError>(arn(resource))
+        };
+        let (action, target) = match &mut self {
+            Self::Create(p, _) => (a::CREATE_CLUSTER, cluster(&p.cluster_id)?),
+            Self::List(..) => (a::LIST_CLUSTERS, arn("*")),
+            Self::Describe(id, limit, marker) => {
+                if limit.is_some_and(|n| !(1..=MAX_LIST_CLUSTERS_LIMIT).contains(&n)) {
+                    return Err(ControlError::Invalid("MaxRecords must be 1..=100".into()));
+                }
+                if id.is_some() && marker.is_some() {
+                    return Err(ControlError::Invalid(
+                        "Marker cannot be used with CacheClusterId".into(),
+                    ));
+                }
+                (
+                    a::DESCRIBE_CLUSTERS,
+                    match id {
+                        Some(id) => cluster(id)?,
+                        None => arn("*"),
+                    },
+                )
+            }
+            Self::Snapshot(id) => (a::DESCRIBE_CLUSTERS, cluster(id)?),
+            Self::Modify(id, ..) => (a::MODIFY_CLUSTER, cluster(id)?),
+            Self::Delete(id) => (a::DELETE_CLUSTER, cluster(id)?),
+            Self::AddTags(id, _) => (a::TAG_RESOURCE, tag(id)?),
+            Self::RemoveTags(id, _) => (a::UNTAG_RESOURCE, tag(id)?),
+            Self::ListTags(id) => (a::LIST_TAGS, tag(id)?),
+        };
+        Ok((self, action, target))
     }
 
     fn run(
@@ -179,10 +225,10 @@ impl ControlOp {
                     })
                     .map(ControlOutput::Cluster)
             }
-            Self::List(_, limit, next_token) => store
+            Self::List(limit, next_token) | Self::Describe(None, limit, next_token) => store
                 .list_clusters(&namespace, limit, next_token.as_deref())
                 .map(ControlOutput::Page),
-            Self::Get(id) => store
+            Self::Describe(Some(id), ..) => store
                 .get_cluster(&namespace, &id)
                 .map(ControlOutput::OptionalCluster),
             Self::Snapshot(id) => store
@@ -209,104 +255,6 @@ impl ControlOp {
                 .remove_tags(&namespace, &id, &keys)
                 .map(ControlOutput::Tags),
             Self::ListTags(id) => store.list_tags(&namespace, &id).map(ControlOutput::Tags),
-        }
-    }
-}
-
-/// Unified control-plane operation error across native JSON and ElastiCache wire adapters.
-pub(crate) enum ControlOpError {
-    Auth(ControlAuthError),
-    Store(model::Error),
-    WorkerFailed,
-}
-
-impl ControlOpError {
-    pub(crate) fn into_parts(self, aws: bool) -> (StatusCode, &'static str, String) {
-        let internal = if aws {
-            "InternalFailure"
-        } else {
-            "InternalError"
-        };
-        match self {
-            Self::WorkerFailed => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                internal,
-                "control store worker failed".into(),
-            ),
-            Self::Auth(ControlAuthError::Unauthenticated(msg)) if !aws => {
-                (StatusCode::UNAUTHORIZED, "Unauthorized", msg)
-            }
-            Self::Auth(
-                ControlAuthError::Unauthenticated(msg) | ControlAuthError::AccessDenied(msg),
-            ) => (
-                StatusCode::FORBIDDEN,
-                if aws {
-                    "AccessDeniedException"
-                } else {
-                    "AccessDenied"
-                },
-                msg,
-            ),
-            Self::Auth(ControlAuthError::Unavailable(msg)) => {
-                (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", msg)
-            }
-            Self::Auth(ControlAuthError::Backend(msg)) => {
-                model::log::error(
-                    "gw-kvstore",
-                    "authorization backend failure",
-                    &[model::log::Field::str("error", &msg)],
-                );
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    internal,
-                    AUTHZ_BACKEND_ERROR_MSG.into(),
-                )
-            }
-            Self::Store(err) => match err.kind() {
-                model::ErrorKind::InvalidArgument => (
-                    StatusCode::BAD_REQUEST,
-                    if aws {
-                        "InvalidParameterValueException"
-                    } else {
-                        "InvalidArgument"
-                    },
-                    err.to_string(),
-                ),
-                model::ErrorKind::Conflict if aws => (
-                    StatusCode::BAD_REQUEST,
-                    "CacheClusterAlreadyExistsFault",
-                    "CacheCluster already exists".into(),
-                ),
-                model::ErrorKind::Conflict => (
-                    StatusCode::CONFLICT,
-                    "AlreadyExists",
-                    "KVStore cluster already exists".into(),
-                ),
-                model::ErrorKind::NotFound => (
-                    StatusCode::NOT_FOUND,
-                    if aws {
-                        "CacheClusterNotFoundFault"
-                    } else {
-                        "NotFound"
-                    },
-                    if aws {
-                        "CacheCluster not found"
-                    } else {
-                        "KVStore cluster not found"
-                    }
-                    .into(),
-                ),
-                model::ErrorKind::ResourceExhausted => (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    if aws {
-                        "ThrottlingException"
-                    } else {
-                        "Throttling"
-                    },
-                    err.to_string(),
-                ),
-                _ => (StatusCode::INTERNAL_SERVER_ERROR, internal, err.to_string()),
-            },
         }
     }
 }
@@ -460,13 +408,13 @@ impl ControlApiApp {
         allow_bearer: bool,
         freshness: VerificationFreshness,
         preauth: PreAuthPermit,
-    ) -> std::result::Result<(ControlCaller, PreAuthPermit), ControlAuthError> {
+    ) -> std::result::Result<(ControlCaller, PreAuthPermit), ControlError> {
         let Some(auth_val) = req
             .headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
         else {
-            return Err(ControlAuthError::Unauthenticated(
+            return Err(ControlError::Unauthenticated(
                 "missing Authorization header".into(),
             ));
         };
@@ -506,36 +454,32 @@ impl ControlApiApp {
         is_write: bool,
         freshness: VerificationFreshness,
         mut preauth: PreAuthPermit,
-    ) -> std::result::Result<(ControlCaller, PreAuthPermit), ControlAuthError> {
+    ) -> std::result::Result<(ControlCaller, PreAuthPermit), ControlError> {
         if self.sync_tracker.is_stale_configured(now_ms()) {
-            return Err(ControlAuthError::Unavailable(
+            return Err(ControlError::Unavailable(
                 "security state synchronization is stale".into(),
             ));
         }
         if jwt.is_empty() {
-            return Err(ControlAuthError::Unauthenticated(
-                "empty bearer token".into(),
-            ));
+            return Err(ControlError::Unauthenticated("empty bearer token".into()));
         }
         let role_arn = self
             .roles
             .resolve_authz_role_arn(None, jwt)
             .await
-            .map_err(|e| ControlAuthError::Unauthenticated(e.to_string()))?
-            .ok_or_else(|| {
-                ControlAuthError::Unauthenticated("unrecognized JWT role binding".into())
-            })?;
+            .map_err(|e| ControlError::Unauthenticated(e.to_string()))?
+            .ok_or_else(|| ControlError::Unauthenticated("unrecognized JWT role binding".into()))?;
         let principal = self
             .authority
             .verify_web_identity_principal(&role_arn, jwt, "gw-kvstore")
             .await
-            .map_err(|_| ControlAuthError::Unauthenticated("invalid OIDC bearer token".into()))?;
+            .map_err(|_| ControlError::Unauthenticated("invalid OIDC bearer token".into()))?;
         if is_write || self.authority.quarantine_blocks_reads() {
             match freshness {
                 VerificationFreshness::CachedDataPlane => {
                     self.authority
                         .check_write_allowed(principal.arn(), principal.sub())
-                        .map_err(|e| ControlAuthError::AccessDenied(e.to_string()))?;
+                        .map_err(|e| ControlError::AccessDenied(e.to_string()))?;
                 }
                 VerificationFreshness::LiveControlPlane => {
                     let authority = Arc::clone(&self.authority);
@@ -553,13 +497,13 @@ impl ControlApiApp {
                         })
                         .await
                         .map_err(|_| {
-                            ControlAuthError::Backend("live quarantine check worker failed".into())
+                            ControlError::backend("live quarantine check worker failed".into())
                         })?;
                     preauth = returned_preauth;
                     let quarantined =
-                        quarantined_res.map_err(|e| ControlAuthError::Backend(e.to_string()))?;
+                        quarantined_res.map_err(|e| ControlError::backend(e.to_string()))?;
                     if quarantined {
-                        return Err(ControlAuthError::AccessDenied(
+                        return Err(ControlError::AccessDenied(
                             contracts::QUARANTINED_MSG.into(),
                         ));
                     }
@@ -579,7 +523,7 @@ impl ControlApiApp {
         transport: FrontDoorTransport,
         freshness: VerificationFreshness,
         permit: PlanePermit,
-    ) -> std::result::Result<PlanePermit, ControlAuthError> {
+    ) -> std::result::Result<PlanePermit, ControlError> {
         let request_id = model::log::current_request_id()
             .and_then(|raw| contracts::RequestId::parse_strict(&raw).ok());
         match caller {
@@ -605,7 +549,7 @@ impl ControlApiApp {
                     (res, permit)
                 })
                 .await
-                .map_err(|_| ControlAuthError::Backend("authorization worker failed".into()))?;
+                .map_err(|_| ControlError::backend("authorization worker failed".into()))?;
                 res.map_err(map_sigv4_err)?;
                 Ok(permit)
             }
@@ -626,13 +570,12 @@ impl ControlApiApp {
                         gateway_kit::with_blocking_request_id(request_id, eval)
                     })
                     .await
-                    .map_err(|_| ControlAuthError::Backend("authorization worker failed".into()))?;
-                let decision =
-                    decision_res.map_err(|e| ControlAuthError::Backend(e.to_string()))?;
+                    .map_err(|_| ControlError::backend("authorization worker failed".into()))?;
+                let decision = decision_res.map_err(|e| ControlError::backend(e.to_string()))?;
                 if decision.is_allow() {
                     Ok(permit)
                 } else {
-                    Err(ControlAuthError::AccessDenied(
+                    Err(ControlError::AccessDenied(
                         "IAM policy denies requested KVStore operation".into(),
                     ))
                 }
@@ -648,23 +591,20 @@ impl ControlApiApp {
         op: ControlOp,
         transport: FrontDoorTransport,
         cp_permit: PlanePermit,
-    ) -> std::result::Result<ControlOutput, ControlOpError> {
+    ) -> std::result::Result<ControlOutput, ControlError> {
         let ns = caller.namespace().to_owned();
-        let (action, resource) = op.authz_target();
-        let arn =
-            contracts::authz::Arn::kvstore_cluster(&self.region, &ns, resource).to_gamja_arn();
+        let (op, action, arn) = op.validate(&self.region, &ns)?;
         let freshness = freshness_for_mutation(op.is_write());
         let cp_permit = self
             .authorize(caller, action, arn, transport, freshness, cp_permit)
-            .await
-            .map_err(ControlOpError::Auth)?;
+            .await?;
         let store = Arc::clone(&self.store);
         let default_tls = self.default_tls_enabled;
         let (res, _cp_permit) = self
             .run_control_store(cp_permit, move || op.run(&store, ns, default_tls))
             .await
-            .map_err(|_| ControlOpError::WorkerFailed)?;
-        res.map_err(ControlOpError::Store)
+            .map_err(|_| ControlError::Internal("control store worker failed"))?;
+        res.map_err(ControlError::Store)
     }
 }
 
@@ -692,30 +632,30 @@ pub async fn serve_control_api(
     .await
 }
 
-fn map_sigv4_err(err: GatewaySigV4Error) -> ControlAuthError {
+fn map_sigv4_err(err: GatewaySigV4Error) -> ControlError {
     match err {
         GatewaySigV4Error::StaleSecuritySync => {
-            ControlAuthError::Unavailable("security state synchronization is stale".into())
+            ControlError::Unavailable("security state synchronization is stale".into())
         }
         GatewaySigV4Error::NoAuthority => {
-            ControlAuthError::Unavailable("authentication authority unavailable".into())
+            ControlError::Unavailable("authentication authority unavailable".into())
         }
-        GatewaySigV4Error::SigV4(e) => ControlAuthError::Unauthenticated(e.to_string()),
-        GatewaySigV4Error::InvalidHeader(msg) => ControlAuthError::Unauthenticated(msg.into()),
+        GatewaySigV4Error::SigV4(e) => ControlError::Unauthenticated(e.to_string()),
+        GatewaySigV4Error::InvalidHeader(msg) => ControlError::Unauthenticated(msg.into()),
         GatewaySigV4Error::UnknownAccessKey => {
-            ControlAuthError::Unauthenticated("unknown access key".into())
+            ControlError::Unauthenticated("unknown access key".into())
         }
         GatewaySigV4Error::TokenExpired => {
-            ControlAuthError::Unauthenticated("security token expired".into())
+            ControlError::Unauthenticated("security token expired".into())
         }
         GatewaySigV4Error::InvalidSecurityToken => {
-            ControlAuthError::Unauthenticated("invalid security token".into())
+            ControlError::Unauthenticated("invalid security token".into())
         }
         GatewaySigV4Error::Quarantined => {
-            ControlAuthError::AccessDenied(contracts::QUARANTINED_MSG.into())
+            ControlError::AccessDenied(contracts::QUARANTINED_MSG.into())
         }
-        GatewaySigV4Error::AccessDenied(msg) => ControlAuthError::AccessDenied(msg),
-        GatewaySigV4Error::Backend(msg) => ControlAuthError::Backend(msg),
+        GatewaySigV4Error::AccessDenied(msg) => ControlError::AccessDenied(msg),
+        GatewaySigV4Error::Backend(msg) => ControlError::backend(msg),
     }
 }
 

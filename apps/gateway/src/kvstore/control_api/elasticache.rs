@@ -4,22 +4,19 @@
 //! authorizing canonical `kvstore:*` IAM actions and formatting wire ARNs via `Arn::to_aws_arn()`.
 
 use super::{
-    ControlApiApp, ControlAuthError, ControlHttpRequest, ControlOp, ControlOpError, ControlOutput,
+    ControlApiApp, ControlError, ControlHttpRequest, ControlOutput,
     elasticache_wire::{
-        ElastiCacheErr, ElastiCacheOp, TagOp, error_response, negotiate_wire_format, ok_response,
-        parse_request,
+        ElastiCacheErr, error_response, negotiate_wire_format, ok_response, parse_request,
     },
     freshness_for_mutation,
 };
 use bytes::Bytes;
-use contracts::{
-    authz::{Arn, parse_arn},
-    iam_actions::kvstore as kvstore_actions,
-};
+use contracts::authz::{Arn, parse_arn};
 use gateway_kit::plane::{PlaneClass, PreAuthPermit};
-use http::Response;
+use http::{Response, StatusCode};
 use http_body_util::Full;
-use kvstore::{control::MAX_LIST_CLUSTERS_LIMIT, validate_cluster_id};
+use kvstore::validate_cluster_id;
+use model::ErrorKind;
 use std::sync::Arc;
 
 pub(crate) async fn handle_elasticache(
@@ -28,32 +25,24 @@ pub(crate) async fn handle_elasticache(
     preauth: PreAuthPermit,
 ) -> Response<Full<Bytes>> {
     let fmt = negotiate_wire_format(req.headers);
-    let (action, raw_op) = match parse_request(fmt, req.headers, req.query, req.body) {
+    let (action, op) = match parse_request(fmt, req.headers, req.query, req.body) {
         Ok(op) => op,
         Err(err) => return error_response(fmt, &err, req.req_id),
     };
-    let is_write = match &raw_op {
-        ElastiCacheOp::Ready(op) => op.is_write(),
-        ElastiCacheOp::Describe { .. } => false,
-        ElastiCacheOp::Tag { kind, .. } => !matches!(kind, TagOp::List),
-    };
+    let is_write = op.is_write();
     let freshness = freshness_for_mutation(is_write);
     let (caller, preauth) = match app
         .authenticate(req, is_write, false, freshness, preauth)
         .await
     {
         Ok(c) => c,
-        Err(e) => return error_response(fmt, &map_auth_err(e), req.req_id),
+        Err(e) => return error_response(fmt, &e.into(), req.req_id),
     };
     let cp_permit = match preauth.handoff(PlaneClass::Control) {
         Ok(permit) => permit,
         Err(rej) => {
             return crate::kvstore::plane::elasticache_rejection_response(fmt, rej, req.req_id);
         }
-    };
-    let op = match lower_op(raw_op, &app.region, caller.namespace()) {
-        Ok(op) => op,
-        Err(err) => return error_response(fmt, &err, req.req_id),
     };
     match app
         .authorize_and_run(caller, op, req.transport, cp_permit)
@@ -64,103 +53,74 @@ pub(crate) async fn handle_elasticache(
             &ElastiCacheErr::not_found("CacheCluster not found"),
             req.req_id,
         ),
-        Ok(output) => ok_response(fmt, action, &output, &app.region, req.req_id),
-        Err(err) => error_response(fmt, &map_op_err(err), req.req_id),
+        Ok(output) => ok_response(fmt, &action, &output, &app.region, req.req_id),
+        Err(err) => error_response(fmt, &err.into(), req.req_id),
     }
 }
 
-fn lower_op(
-    op: ElastiCacheOp,
-    region: &str,
-    ns: &str,
-) -> std::result::Result<ControlOp, ElastiCacheErr> {
-    match op {
-        ElastiCacheOp::Ready(op) => {
-            validate_cluster_id(op.authz_target().1).map_err(map_store_err)?;
-            Ok(op)
-        }
-        ElastiCacheOp::Describe {
-            cluster_id,
-            max_records,
-            marker,
-        } => {
-            if max_records.is_some_and(|n| !(1..=MAX_LIST_CLUSTERS_LIMIT).contains(&n)) {
-                return Err(ElastiCacheErr::invalid_param("MaxRecords must be 1..=100"));
+impl From<ControlError> for ElastiCacheErr {
+    fn from(err: ControlError) -> Self {
+        use ControlError::*;
+        match err {
+            Unauthenticated(msg) | AccessDenied(msg) => Self::access_denied(msg),
+            Unavailable(msg) => {
+                Self::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", msg)
             }
-            if let Some(id) = cluster_id {
-                if marker.is_some() {
-                    return Err(ElastiCacheErr::invalid_param(
-                        "Marker cannot be used with CacheClusterId",
-                    ));
-                }
-                validate_cluster_id(&id).map_err(map_store_err)?;
-                Ok(ControlOp::Get(id))
-            } else {
-                Ok(ControlOp::List(
-                    kvstore_actions::DESCRIBE_CLUSTERS,
-                    max_records,
-                    marker,
-                ))
-            }
-        }
-        ElastiCacheOp::Tag { resource, kind } => {
-            let id = resolve_caller_cluster_arn(region, ns, &resource)?;
-            Ok(match kind {
-                TagOp::Add(tags) => ControlOp::AddTags(id, tags),
-                TagOp::Remove(keys) => ControlOp::RemoveTags(id, keys),
-                TagOp::List => ControlOp::ListTags(id),
-            })
+            Invalid(msg) => Self::invalid_param(msg),
+            Internal(msg) => Self::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalFailure", msg),
+            Store(e) => match e.kind() {
+                ErrorKind::InvalidArgument => Self::invalid_param(e.to_string()),
+                ErrorKind::Conflict => Self::new(
+                    StatusCode::BAD_REQUEST,
+                    "CacheClusterAlreadyExistsFault",
+                    "CacheCluster already exists",
+                ),
+                ErrorKind::NotFound => Self::not_found("CacheCluster not found"),
+                ErrorKind::ResourceExhausted => Self::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "ThrottlingException",
+                    e.to_string(),
+                ),
+                _ => Self::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InternalFailure",
+                    e.to_string(),
+                ),
+            },
         }
     }
-}
-
-fn map_op_err(err: ControlOpError) -> ElastiCacheErr {
-    let (status, code, message) = err.into_parts(true);
-    ElastiCacheErr {
-        status,
-        code,
-        message,
-    }
-}
-
-fn map_auth_err(err: ControlAuthError) -> ElastiCacheErr {
-    map_op_err(ControlOpError::Auth(err))
-}
-
-fn map_store_err(err: model::Error) -> ElastiCacheErr {
-    map_op_err(ControlOpError::Store(err))
 }
 
 /// Validate a `ResourceName` ARN (`arn:aws:elasticache:...` or `arn:gamja:kvstore:...`) and
 /// verify fail-closed that it belongs to `caller_ns` in `region`.
-fn resolve_caller_cluster_arn(
+pub(super) fn resolve_caller_cluster_arn(
     region: &str,
     caller_ns: &str,
     raw_arn: &str,
-) -> std::result::Result<String, ElastiCacheErr> {
+) -> Result<String, ControlError> {
     let parsed = parse_arn(raw_arn.trim())
-        .map_err(|_| ElastiCacheErr::invalid_param("invalid ResourceName ARN"))?;
+        .map_err(|_| ControlError::Invalid("invalid ResourceName ARN".into()))?;
     if parsed.canonical_service() != "kvstore" {
-        return Err(ElastiCacheErr::invalid_param(
-            "ResourceName must be a kvstore/elasticache ARN",
+        return Err(ControlError::Invalid(
+            "ResourceName must be a kvstore/elasticache ARN".into(),
         ));
     }
     let Some(cluster_id) = parsed.resource.strip_prefix("cluster:") else {
-        return Err(ElastiCacheErr::invalid_param(
-            "ResourceName must reference a cluster ARN",
+        return Err(ControlError::Invalid(
+            "ResourceName must reference a cluster ARN".into(),
         ));
     };
-    validate_cluster_id(cluster_id).map_err(map_store_err)?;
+    validate_cluster_id(cluster_id).map_err(ControlError::Store)?;
     if !parsed.region.is_empty() && parsed.region != region {
-        return Err(ElastiCacheErr::access_denied(
-            "ResourceName region does not match gateway region",
+        return Err(ControlError::AccessDenied(
+            "ResourceName region does not match gateway region".into(),
         ));
     }
     let expected = Arn::kvstore_cluster(region, caller_ns, cluster_id);
     let same_tenant = parsed.account == caller_ns || parsed.to_aws_arn() == expected.to_aws_arn();
     if !same_tenant {
-        return Err(ElastiCacheErr::access_denied(
-            "ResourceName belongs to a different tenant namespace",
+        return Err(ControlError::AccessDenied(
+            "ResourceName belongs to a different tenant namespace".into(),
         ));
     }
     Ok(cluster_id.to_owned())
