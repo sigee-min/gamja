@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdminApp } from '@/apps/AdminApp';
 import { useConsolePolling } from '@/hooks/useConsolePolling';
@@ -322,6 +322,38 @@ describe('App polling & preload AbortController integration', () => {
   // The first opening of a page also loads its chunk.
   const LOADED = { timeout: 20_000 };
   const tick = (ms = 5_000) => act(async () => vi.advanceTimersByTimeAsync(ms));
+
+  it('shows a dismissed snapshot failure again only when the shell retry fails', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const snapshot = vi.mocked(api.getClusterSnapshot)
+      .mockResolvedValueOnce(FULL_CLUSTER_SNAPSHOT)
+      .mockImplementation(() => Promise.reject(new api.ApiError(503)));
+    render(React.createElement(AdminApp));
+    await screen.findByText('Devices shown: 64', {}, LOADED);
+    await tick();
+    const card = () => screen.queryByRole('group', { name: 'Could not load the cluster snapshot' });
+    fireEvent.click(within(card()!).getByRole('button', { name: 'Dismiss notification' }));
+    await tick();
+    expect(card()).toBeNull();
+    expect(screen.getByText('Devices shown: 64')).toBeInTheDocument();
+
+    const retry = within(screen.getByRole('banner')).getByRole('button', { name: 'Try again' });
+    const pending = deferred<typeof FULL_CLUSTER_SNAPSHOT>();
+    snapshot.mockReturnValueOnce(pending.promise);
+    await act(async () => retry.click());
+    expect(snapshot).toHaveBeenCalledTimes(4);
+    expect(retry).toBeDisabled();
+    expect(card()).toBeNull();
+    await act(async () => pending.reject(new api.ApiError(503)));
+    expect(card()).toBeInTheDocument();
+    expect(retry).toBeEnabled();
+
+    snapshot.mockResolvedValueOnce(FULL_CLUSTER_SNAPSHOT);
+    await act(async () => retry.click());
+    expect(snapshot).toHaveBeenCalledTimes(5);
+    expect(card()).toBeNull();
+    expect(screen.getByRole('group', { name: 'Connection to the cluster restored' })).toBeInTheDocument();
+  });
 
   it('takes the mode only from a report that has just come, and keeps telemetry with its controller', async () => {
     vi.useFakeTimers();
