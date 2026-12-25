@@ -274,19 +274,42 @@ impl QueueRuntime {
         seq: u64,
         receipt_gen: u64,
     ) {
+        self.forget_index(cell_idx, seq, Some(receipt_gen), queue.fifo);
+    }
+
+    pub(in crate::cell) fn forget_index(
+        &self,
+        cell_idx: usize,
+        seq: u64,
+        receipt: Option<u64>,
+        fifo: bool,
+    ) -> bool {
         let mut notify_waiters = false;
         let was_claim = {
             let mut shard = self.cells[cell_idx].lock();
-            if shard
-                .msgs
-                .get(&seq)
-                .is_none_or(|idx| idx.receipt_gen != receipt_gen)
+            if let Some(generation) = receipt
+                && shard
+                    .msgs
+                    .get(&seq)
+                    .is_none_or(|idx| idx.receipt_gen != generation)
             {
-                return;
+                return false;
             }
             let Some(idx) = shard.msgs.remove(&seq) else {
-                return;
+                return false;
             };
+            if receipt.is_none() {
+                if let Some(lane) = idx
+                    .group_id
+                    .as_ref()
+                    .and_then(|g| shard.fifo_groups.get_mut(g))
+                {
+                    lane.delayed.remove(&seq);
+                    lane.ready.retain(|s| *s != seq);
+                } else {
+                    shard.standard_ready.retain(|s| *s != seq);
+                }
+            }
             let was_claim = idx.move_claim != MoveClaim::None;
             match idx.state {
                 MsgState::Ready => {
@@ -294,8 +317,7 @@ impl QueueRuntime {
                 }
                 MsgState::Inflight => {
                     self.inflight_count.fetch_sub(1, Ordering::Relaxed);
-                    notify_waiters |=
-                        shard.release_fifo_inflight(queue.fifo, idx.group_id.as_deref());
+                    notify_waiters |= shard.release_fifo_inflight(fifo, idx.group_id.as_deref());
                 }
                 MsgState::Delayed => {
                     self.delayed_count.fetch_sub(1, Ordering::Relaxed);
@@ -315,6 +337,7 @@ impl QueueRuntime {
         if notify_waiters {
             self.waiters.notify_waiters();
         }
+        true
     }
 
     /// Publish a committed visibility change under the cell lock (canonical cell -> wheel order):

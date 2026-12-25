@@ -1,10 +1,8 @@
 //! Streaming & demand-paged KV scan and purge operations for [`CellDurableStore`].
 
 use super::{
-    codec::{
-        CellKvRecord, PayloadStorage, StoredDedupRecord, StoredMessageRecord, decode_cell_record,
-    },
-    store::{CellDurableStore, cell_prefix, dedup_prefix, msg_key, msg_prefix},
+    codec::{CellKvRecord, StoredDedupRecord, StoredMessageRecord, decode_cell_record},
+    store::{CellDurableStore, MessageDelete, cell_prefix, dedup_prefix, msg_key, msg_prefix},
 };
 use contracts::sqs::{SqsError, SqsResult};
 
@@ -12,68 +10,55 @@ use contracts::sqs::{SqsError, SqsResult};
 pub type MessageScanPage = (Vec<((u16, u64), StoredMessageRecord)>, bool);
 
 impl CellDurableStore {
-    /// Stream all durable messages for `qhash` without materializing the full queue in RAM.
+    fn visit_records(
+        &self,
+        prefix: &[u8],
+        mut visit: impl FnMut(&[u8], CellKvRecord) -> SqsResult<()>,
+    ) -> SqsResult<()> {
+        use std::ops::ControlFlow;
+        let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
+        let error = snap
+            .scan_prefix_iter(prefix, volume::tree::MAX_SCAN)
+            .visit_until(|key, value| {
+                Ok(match visit(key, decode_cell_record(value)?) {
+                    Ok(()) => ControlFlow::Continue(()),
+                    Err(e) => ControlFlow::Break(e),
+                })
+            })
+            .map_err(SqsError::from_model_error)?;
+        error.map_or(Ok(()), Err)
+    }
+
+    /// Stream durable messages without materializing the queue.
     pub fn visit_queue_messages<F>(&self, qhash: &[u8; 8], mut f: F) -> SqsResult<()>
     where
         F: FnMut(StoredMessageRecord) -> SqsResult<()>,
     {
-        let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
-        let mpref = msg_prefix(qhash);
-        let mut callback_err: Option<SqsError> = None;
-        snap.scan_prefix_iter(&mpref, 128)
-            .visit(|_, value| {
-                if callback_err.is_some() {
-                    return Ok(());
-                }
-                if let CellKvRecord::Message(m) = decode_cell_record(value)?
-                    && let Err(e) = f(*m)
-                {
-                    callback_err = Some(e);
-                }
-                Ok(())
-            })
-            .map_err(SqsError::from_model_error)?;
-        if let Some(err) = callback_err {
-            return Err(err);
-        }
-        Ok(())
+        self.visit_records(&msg_prefix(qhash), |_, record| match record {
+            CellKvRecord::Message(m) => f(*m),
+            _ => Ok(()),
+        })
     }
 
-    /// Stream all durable dedup records for `qhash` without materializing them in RAM.
+    /// Stream durable dedup records without materializing the queue.
     pub fn visit_queue_dedups<F>(&self, qhash: &[u8; 8], mut f: F) -> SqsResult<()>
     where
         F: FnMut(&[u8], StoredDedupRecord) -> SqsResult<()>,
     {
-        let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
-        let dpref = dedup_prefix(qhash);
-        let mut callback_err: Option<SqsError> = None;
-        snap.scan_prefix_iter(&dpref, 128)
-            .visit(|key, value| {
-                if callback_err.is_some() {
-                    return Ok(());
-                }
-                if let CellKvRecord::Dedup(d) = decode_cell_record(value)?
-                    && let Err(e) = f(key, d)
-                {
-                    callback_err = Some(e);
-                }
-                Ok(())
-            })
-            .map_err(SqsError::from_model_error)?;
-        if let Some(err) = callback_err {
-            return Err(err);
-        }
-        Ok(())
+        self.visit_records(&dedup_prefix(qhash), |key, record| match record {
+            CellKvRecord::Dedup(d) => f(key, d),
+            _ => Ok(()),
+        })
     }
 
-    /// Sweep expired dedup records for `qhash` in bounded 256-key batches.
+    /// Sweep expired dedup records for `qhash` in bounded scan windows.
     pub fn sweep_expired_dedups(&self, qhash: &[u8; 8], now_ms: u64) -> SqsResult<usize> {
-        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(256);
+        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(super::DELETE_SCAN_WINDOW);
         let mut deleted = 0usize;
         self.visit_queue_dedups(qhash, |key, d| {
             if d.expires_at_ms <= now_ms {
                 batch.push(key.to_vec());
-                if batch.len() >= 256 {
+                if batch.len() >= super::DELETE_SCAN_WINDOW {
                     self.delete_keys_batch(&batch)?;
                     deleted += batch.len();
                     batch.clear();
@@ -81,11 +66,8 @@ impl CellDurableStore {
             }
             Ok(())
         })?;
-        if !batch.is_empty() {
-            self.delete_keys_batch(&batch)?;
-            deleted += batch.len();
-        }
-        Ok(deleted)
+        self.delete_keys_batch(&batch)?;
+        Ok(deleted + batch.len())
     }
 
     /// Demand-paged bounded scan of messages in a single `cell` starting at `start_seq`.
@@ -144,45 +126,26 @@ impl CellDurableStore {
         Ok((out, page.next_cursor.is_some()))
     }
 
-    /// Purge all durable messages, dedup records, and FIFO group heads for `qhash` in bounded 256-key batches.
     pub fn purge_queue_records(&self, qhash: &[u8; 8]) -> SqsResult<()> {
-        let mut keys: Vec<Vec<u8>> = Vec::with_capacity(256);
+        self.purge_records(qhash, 0, |_| {})
+    }
 
+    pub(super) fn purge_records(
+        &self,
+        qhash: &[u8; 8],
+        recovered_at_ms: u64,
+        mut confirmed: impl FnMut(&MessageDelete),
+    ) -> SqsResult<()> {
+        let mut pending = Vec::with_capacity(super::DELETE_SCAN_WINDOW);
         self.visit_queue_messages(qhash, |m| {
-            // Only the winner of the durable delete owns the slab release.
-            // Concurrent cleanup can observe the same tombstone and snapshot.
-            if matches!(m.payload, PayloadStorage::Slab(_)) {
-                if let Some((current, raw)) = self.get_message_raw(qhash, m.cell, m.seq)? {
-                    if !self.delete_message_if_eq(qhash, m.cell, m.seq, &raw)? {
-                        return Err(SqsError::internal("message changed during purge"));
-                    }
-                    self.release_payload(&current.payload);
-                }
-            } else {
-                keys.push(msg_key(qhash, m.cell, m.seq));
-                if keys.len() >= 256 {
-                    self.delete_keys_batch(&keys)?;
-                    keys.clear();
-                }
+            pending.push(MessageDelete::new(qhash, m, recovered_at_ms));
+            if pending.len() == super::DELETE_SCAN_WINDOW {
+                self.delete_messages(qhash, &mut pending, &mut confirmed)?;
             }
             Ok(())
         })?;
-        if !keys.is_empty() {
-            self.delete_keys_batch(&keys)?;
-            keys.clear();
-        }
-
-        self.visit_queue_dedups(qhash, |key, _| {
-            keys.push(key.to_vec());
-            if keys.len() >= 256 {
-                self.delete_keys_batch(&keys)?;
-                keys.clear();
-            }
-            Ok(())
-        })?;
-        if !keys.is_empty() {
-            self.delete_keys_batch(&keys)?;
-        }
+        self.delete_messages(qhash, &mut pending, confirmed)?;
+        self.sweep_expired_dedups(qhash, u64::MAX)?;
         self.purge_group_heads(qhash)
     }
 }
