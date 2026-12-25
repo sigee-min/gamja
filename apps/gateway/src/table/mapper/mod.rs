@@ -523,6 +523,20 @@ pub(crate) fn exec_for_key<T>(
     }
 }
 
+fn read_filter_expression(
+    obj: &Map<String, Value>,
+    legacy_filter: &str,
+) -> Result<Option<String>, DynamoError> {
+    for field in [legacy_filter, "ConditionalOperator"] {
+        if obj.contains_key(field) {
+            return Err(DynamoError::validation(format!(
+                "{field} is unsupported, use FilterExpression"
+            )));
+        }
+    }
+    opt_str(obj, &["FilterExpression"])
+}
+
 pub(super) fn parse_opt_condition(
     obj: &Map<String, Value>,
 ) -> Result<Option<ConditionExpr>, DynamoError> {

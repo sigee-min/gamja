@@ -618,6 +618,8 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
         &backend.hit_key().unwrap().encode_partition_key().unwrap(),
         2,
     );
+    let legacy_filter =
+        json!({"body":{"ComparisonOperator":"EQ","AttributeValueList":[{"S":"keep"}]}});
     let scan_bad = [
         json!({"Segment": 0}),
         json!({"TotalSegments": 2}),
@@ -633,6 +635,11 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
         json!({"ConsistentRead": "true"}),
         json!({"ConsistentRead": null}),
         json!({"FilterExpression": 123}),
+        json!({"ScanFilter": legacy_filter}),
+        json!({"ScanFilter": legacy_filter, "Select": "COUNT"}),
+        json!({"ScanFilter": legacy_filter, "FilterExpression": "attribute_exists(body)"}),
+        json!({"ConditionalOperator": "OR"}),
+        json!({"ConditionalOperator": "AND", "FilterExpression": "attribute_exists(body)"}),
         json!({"Select": null}),
         json!({"Select": "SPECIFIC_ATTRIBUTES"}),
         json!({"Select": "ALL_PROJECTED_ATTRIBUTES"}),
@@ -748,6 +755,11 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
                 json!({"Select": "COUNT", "ProjectionExpression": "pk"}),
                 json!({"Select": "ALL_ATTRIBUTES", "ProjectionExpression": "pk"}),
                 json!({"FilterExpression": true}),
+                json!({"QueryFilter": legacy_filter}),
+                json!({"QueryFilter": legacy_filter, "Select": "COUNT"}),
+                json!({"QueryFilter": legacy_filter, "FilterExpression": "attribute_exists(body)"}),
+                json!({"ConditionalOperator": "OR"}),
+                json!({"ConditionalOperator": "AND", "FilterExpression": "attribute_exists(body)"}),
             ],
         ),
         (
