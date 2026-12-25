@@ -4,8 +4,9 @@ mod gsi;
 mod preimage;
 mod split_fence;
 
+pub(super) use gsi::GsiPage;
 pub(super) use gsi::project_gsi_entries;
-pub use gsi::{GsiCandidate, GsiOwner, GsiPage, GsiResolver, LocalGsiResolver};
+pub use gsi::{GsiOwner, GsiResolver};
 pub(crate) use preimage::{RowPreimage, load_row_preimage_tx};
 pub use preimage::{load_row_tx, load_row_tx_with_limit};
 pub use split_fence::{
@@ -577,7 +578,7 @@ pub(super) fn resolve_lsi_value(
 pub(super) fn current_gsi_projection(
     schema: &TableSchema,
     gsi: &GlobalSecondaryIndex,
-    candidate: &GsiCandidate,
+    index: &TableKey,
     item: Item,
     now_secs: u64,
 ) -> Result<Option<Item>> {
@@ -590,7 +591,7 @@ pub(super) fn current_gsi_projection(
         return Ok(None);
     };
     let current = TableKey { pk, sk };
-    if current.encode_composite_key()? != candidate.index.encode_composite_key()? {
+    if current.encode_composite_key()? != index.encode_composite_key()? {
         return Ok(None);
     }
     Ok(Some(match project_gsi_item(&item, schema, gsi) {

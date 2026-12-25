@@ -24,6 +24,17 @@ pub(crate) fn project_gsis_sync(
 }
 
 impl TableEngine {
+    pub(super) fn single_partition_directory(
+        &self,
+        table_id: TableId,
+    ) -> PartitionDirectorySnapshot {
+        PartitionDirectorySnapshot {
+            table_id,
+            epoch: 1,
+            partitions: vec![self.single_partition_range(table_id)],
+        }
+    }
+
     fn single_partition_range(&self, table_id: TableId) -> PartitionRange {
         PartitionRange {
             id: self.default_partition_id,
@@ -49,11 +60,7 @@ impl PartitionDirectoryPort for TableEngine {
 
     fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
         let schema = TableEngine::get_table_schema(self, table_id)?;
-        Ok(PartitionDirectorySnapshot {
-            table_id: schema.id,
-            epoch: 1,
-            partitions: vec![self.single_partition_range(schema.id)],
-        })
+        Ok(self.single_partition_directory(schema.id))
     }
 
     fn route_key(&self, table_id: TableId, _pk_bytes: &[u8]) -> Result<PartitionRange> {

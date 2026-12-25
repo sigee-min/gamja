@@ -9,19 +9,20 @@ use crate::{
         codec::decode_row_from_snapshot_with_limit,
         pipeline::decode_and_project_row,
         projection::{
-            GsiCandidate, GsiPage, check_split_range, current_gsi_projection,
-            index_projection_names, load_split_state_snapshot, resolve_lsi_value,
-            validate_key_against_schema,
+            GsiOwner, GsiPage, check_split_range, current_gsi_projection, index_projection_names,
+            load_split_state_snapshot, resolve_lsi_value, validate_key_against_schema,
         },
         store_io::scan_snapshot_range,
     },
     keys,
 };
 use contracts::table::{
-    GlobalSecondaryIndex, KeyScalar, LocalSecondaryIndex, QueryReq, QueryResp, QuerySelection,
-    TableKey,
+    BatchGetReq, BatchGetTableKeys, GlobalSecondaryIndex, Item, KeyScalar, LocalSecondaryIndex,
+    MAX_BATCH_GET_ITEMS, MAX_WIRE_FRAME_BYTES, PartitionRange, QueryReq, QueryResp, QuerySelection,
+    TableId, TableKey, TablePort, TableSchema,
 };
 use model::{Error, Result};
+use std::collections::BTreeMap;
 use volume::Snapshot;
 
 // Both snapshot and overlay scans exclude the exact physical entry in either direction.
@@ -144,18 +145,17 @@ pub(super) fn execute_gsi_query(
     req: &QueryReq,
     prepared: &PreparedQuery<'_>,
     gsi: &GlobalSecondaryIndex,
-    route: &dyn GsiPage,
-) -> Result<QueryResp> {
+    route: &GsiPage<'_>,
+    page: &mut PageCollector<'_>,
+) -> Result<()> {
     let gsi_id = keys::deterministic_index_id(&gsi.name);
     let prefix = keys::gsi_pk_prefix(req.table_id, gsi_id, &prepared.parsed.pk)?;
     let (range_start, range_end) = gsi_sk_bounds(&prefix, prepared.parsed.sk.as_ref())?;
     let start_after = secondary_start_after(req, prepared, gsi_id)?;
-    let mut page = PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
-
     let schema = &prepared.schema;
     let now_secs = (engine.now_ms)() / 1000;
     if schema.has_async_gsi() {
-        crate::engine::split::gsi::check_epoch(snap, schema.id, route.epoch())?;
+        crate::engine::split::gsi::check_epoch(snap, schema.id, route.dir.epoch)?;
     }
     let split = load_split_state_snapshot(snap, schema.id)?;
     let local = |key: &TableKey| {
@@ -171,32 +171,22 @@ pub(super) fn execute_gsi_query(
         })
         .map(Option::flatten)
     };
-    // Reserve room for framing even when every owner row is at the schema limit.
-    let batch_size = (contracts::table::MAX_WIRE_FRAME_BYTES / 2 / schema.max_item_bytes())
-        .clamp(1, contracts::table::MAX_BATCH_GET_ITEMS)
-        .min(req.limit.max(1));
+
+    let batch_size = gsi_batch_size(schema).min(req.limit.max(1));
     let mut candidates = Vec::with_capacity(batch_size);
-    let consume = |page: &mut PageCollector<'_>, batch: &mut Vec<GsiCandidate>| -> Result<bool> {
-        let rows = route.resolve(schema, batch, &local)?;
-        if rows.len() != batch.len() {
-            return Err(Error::corruption(
-                "GSI resolver returned wrong batch length",
-            ));
-        }
-        for (candidate, row) in batch.drain(..).zip(rows) {
-            if let Some(row) = row
-                && let Some(item) = current_gsi_projection(schema, gsi, &candidate, row, now_secs)?
+    let mut consume = |batch: &mut Vec<GsiCandidate>| {
+        route.hydrate(batch, |range, group| {
+            if let Some(router) = route.router
+                && let Some(peer) = router.remote(range)?
             {
-                if !page.has_budget() {
-                    return Ok(false);
-                }
-                let TableKey { pk, sk } = candidate.index;
-                page.accept_secondary(pk, item, |pk| {
-                    keys::gsi_key(req.table_id, gsi_id, pk, sk.as_ref(), &candidate.base)
-                })?;
+                return fetch_owner(peer.as_ref(), schema, group);
             }
-        }
-        Ok(true)
+            for c in group {
+                c.row = local(&c.base)?;
+            }
+            Ok(())
+        })?;
+        page.accept_gsi(schema, gsi, batch, now_secs, None)
     };
     scan_snapshot_range(
         snap,
@@ -205,17 +195,146 @@ pub(super) fn execute_gsi_query(
         start_after,
         req.scan_index_forward,
         |k, _| {
-            let (pk, sk, base) = keys::decode_gsi_key(req.table_id, gsi_id, k)?;
-            candidates.push(GsiCandidate {
-                index: TableKey { pk, sk },
-                base,
-            });
-            Ok(candidates.len() < batch_size || consume(&mut page, &mut candidates)?)
+            candidates.push(GsiCandidate::decode(req.table_id, gsi_id, k)?);
+            Ok(candidates.len() < batch_size || consume(&mut candidates)?)
         },
     )?;
     if !candidates.is_empty() {
-        consume(&mut page, &mut candidates)?;
+        consume(&mut candidates)?;
     }
-    route.revalidate()?;
-    Ok(page.into_query_resp())
+    route.revalidate()
+}
+
+// Reserve room for framing even when every owner row is at the schema limit.
+pub(crate) fn gsi_batch_size(schema: &TableSchema) -> usize {
+    (MAX_WIRE_FRAME_BYTES / 2 / schema.max_item_bytes()).clamp(1, MAX_BATCH_GET_ITEMS)
+}
+
+pub(crate) struct GsiCandidate {
+    index: TableKey,
+    pub base: TableKey,
+    pub row: Option<Item>,
+}
+impl GsiCandidate {
+    pub fn decode(table: TableId, id: u32, key: &[u8]) -> Result<Self> {
+        let (pk, sk, base) = keys::decode_gsi_key(table, id, key)?;
+        Ok(Self {
+            index: TableKey { pk, sk },
+            base,
+            row: None,
+        })
+    }
+}
+impl GsiPage<'_> {
+    // Owners fill slots in place. The scanner's order never changes.
+    pub(in crate::engine) fn hydrate(
+        &self,
+        batch: &mut [GsiCandidate],
+        mut read: impl FnMut(&PartitionRange, Vec<&mut GsiCandidate>) -> Result<()>,
+    ) -> Result<()> {
+        let mut groups = BTreeMap::new();
+        for c in batch {
+            let range = GsiOwner::Base(&c.base).locate(&self.dir)?;
+            groups
+                .entry(range.group_id)
+                .or_insert_with(|| (range, Vec::new()))
+                .1
+                .push(c);
+        }
+        for (range, group) in groups.into_values() {
+            read(range, group)?;
+        }
+        Ok(())
+    }
+}
+
+impl PageCollector<'_> {
+    pub(in crate::engine) fn accept_gsi(
+        &mut self,
+        schema: &TableSchema,
+        gsi: &GlobalSecondaryIndex,
+        batch: &mut Vec<GsiCandidate>,
+        now: u64,
+        revision: Option<blake3::Hash>,
+    ) -> Result<bool> {
+        for c in batch.drain(..) {
+            if let Some(row) = c.row
+                && let Some(item) = current_gsi_projection(schema, gsi, &c.index, row, now)?
+            {
+                if !self.has_budget() {
+                    return Ok(false);
+                }
+                self.accept_secondary(c.index.pk, item, |pk| {
+                    let key = keys::gsi_key(
+                        schema.id,
+                        keys::deterministic_index_id(&gsi.name),
+                        pk,
+                        c.index.sk.as_ref(),
+                        &c.base,
+                    )?;
+                    Ok(match revision {
+                        Some(hash) => [hash.as_bytes().as_slice(), &key].concat(),
+                        None => key,
+                    })
+                })?;
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn fetch_owner(
+    peer: &dyn TablePort,
+    schema: &TableSchema,
+    group: Vec<&mut GsiCandidate>,
+) -> Result<()> {
+    // Stale entries can share a base key. Request it once and fill every slot.
+    let mut positions = BTreeMap::<_, Vec<_>>::new();
+    let mut keys = Vec::new();
+    for c in group {
+        let slots = positions.entry(c.base.encode_composite_key()?).or_default();
+        if slots.is_empty() {
+            keys.push(c.base.clone());
+        }
+        slots.push(&mut c.row);
+    }
+    let request = BatchGetReq {
+        page_bytes: None,
+        tables: vec![BatchGetTableKeys {
+            table_id: schema.id,
+            keys,
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        }],
+    };
+    let mut reply = peer
+        .with_schema_fences(&[(schema.id, schema.incarnation_fingerprint())])
+        .ok_or_else(|| Error::conflict("GSI owner cannot enforce schema fence"))?
+        .batch_get(&request)?;
+    let Some(table) = reply
+        .tables
+        .pop()
+        .filter(|t| t.table_id == schema.id && reply.tables.is_empty())
+    else {
+        return Err(Error::corruption("unexpected GSI BatchGet response table"));
+    };
+    if !table.unprocessed_keys.is_empty() {
+        return Err(Error::resource_exhausted(
+            "GSI owner deferred keys, retry the page",
+        ));
+    }
+    for item in table.items {
+        let key = TableKey::from_item(&item, &schema.key_schema)?.encode_composite_key()?;
+        let mut slots = positions
+            .remove(&key)
+            .ok_or_else(|| Error::corruption("unexpected GSI BatchGet response key"))?;
+        if let Some((last, others)) = slots.split_last_mut() {
+            for slot in others {
+                **slot = Some(item.clone());
+            }
+            **last = Some(item);
+        }
+    }
+    Ok(())
 }

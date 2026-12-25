@@ -8,7 +8,7 @@ mod primary;
 pub(crate) use filter::{
     PageCollector, gsi_sk_bounds, lsi_sk_bounds, pk_segment, primary_sk_bounds,
 };
-pub(crate) use gsi::secondary_start_after;
+pub(crate) use gsi::{GsiCandidate, gsi_batch_size, secondary_start_after};
 
 use crate::{
     engine::{
@@ -188,6 +188,7 @@ impl TableEngine {
             ResolvedIndex::Gsi(index) if selector.is_none() => Some(self.gsi_route(
                 &prepared.schema,
                 super::projection::GsiOwner::Index(&index.name, &prepared.parsed.pk),
+                false,
             )?),
             _ => None,
         };
@@ -216,27 +217,30 @@ impl TableEngine {
                     enforce_split_range_snapshot(&snap, req.table_id, &prepared.parsed.pk)?;
                     execute_lsi_query(&snap, &view, slab, req, &prepared, lsi)?
                 }
-                ResolvedIndex::Gsi(gsi) => match selector {
-                    Some(sel) => {
-                        let mut page = PageCollector::new(
-                            req.limit,
-                            prepared.filter.as_ref(),
-                            prepared.proj.as_ref(),
-                        );
-                        super::branch::gsi::scan(self, sel, req, &prepared, gsi, &mut page)?;
-                        page.into_query_resp()
+                ResolvedIndex::Gsi(gsi) => {
+                    let mut page = PageCollector::new(
+                        req.limit,
+                        prepared.filter.as_ref(),
+                        prepared.proj.as_ref(),
+                    );
+                    match selector {
+                        Some(sel) => {
+                            super::branch::gsi::scan(self, sel, req, &prepared, gsi, &mut page)?
+                        }
+                        None => execute_gsi_query(
+                            &snap,
+                            self,
+                            req,
+                            &prepared,
+                            gsi,
+                            route
+                                .as_ref()
+                                .ok_or_else(|| Error::corruption("missing GSI route"))?,
+                            &mut page,
+                        )?,
                     }
-                    None => execute_gsi_query(
-                        &snap,
-                        self,
-                        req,
-                        &prepared,
-                        gsi,
-                        route
-                            .as_deref()
-                            .ok_or_else(|| Error::corruption("missing GSI route"))?,
-                    )?,
-                },
+                    page.into_query_resp()
+                }
             };
             self.record_read(req.table_id);
             Ok(resp)

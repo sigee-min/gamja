@@ -403,7 +403,7 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        let route = self.gsi_route(write.schema, GsiOwner::Base(write.key))?;
+        let route = self.gsi_route(write.schema, GsiOwner::Base(write.key), false)?;
         let (returned, pending) = {
             let _branch_guard = lock_overlay(write.branch_id);
             let _write_guard = self.lock_write_shard(write.schema.id);

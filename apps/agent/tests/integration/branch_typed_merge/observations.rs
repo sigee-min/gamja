@@ -6,7 +6,7 @@ use contracts::{
         AttributeValue, BranchGsiData, BranchGsiOp, BranchGsiPin, BranchGsiReply, BranchGsiRequest,
         GetItemReq, Item, KeyCondition, KeyScalar, PartitionDirectorySnapshot, PartitionId,
         PartitionRange, PollCdcReq, QueryReq, StreamConsumerPort, TableBranchContext, TableId,
-        TableKey, TablePort, TableSchema, TableStreamRecord, VectorQueryReq, VectorSearchPort,
+        TableKey, TablePort, TableStreamRecord, VectorQueryReq, VectorSearchPort,
     },
 };
 use gamja_agent::table_runtime::TableRuntime;
@@ -14,7 +14,7 @@ use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc};
 use table::engine::{
     TableEngine,
-    projection::{GsiCandidate, GsiOwner, GsiPage, GsiResolver},
+    projection::{GsiOwner, GsiResolver},
 };
 
 pub(super) fn cdc_records(
@@ -181,20 +181,15 @@ impl MultiOwner {
 }
 
 impl GsiResolver for MultiOwner {
-    fn begin(&self, _: TableId, _: GsiOwner<'_>) -> Result<Box<dyn GsiPage + '_>> {
-        Ok(Box::new(self))
-    }
-}
-
-impl GsiPage for &MultiOwner {
-    fn epoch(&self) -> u64 {
-        self.dir.epoch
-    }
-    fn branch_directory(&self, _: &TableEngine, _: TableId) -> Result<PartitionDirectorySnapshot> {
+    fn begin(&self, _: TableId, _: GsiOwner<'_>, _: bool) -> Result<PartitionDirectorySnapshot> {
         Ok(self.dir.clone())
+    }
+    fn remote(&self, _: &PartitionRange) -> Result<Option<Arc<dyn TablePort>>> {
+        unreachable!()
     }
     fn branch_call(
         &self,
+        _: &PartitionRange,
         req: &BranchGsiRequest,
         _: &dyn Fn() -> Result<BranchGsiReply>,
     ) -> Result<BranchGsiReply> {
@@ -213,15 +208,7 @@ impl GsiPage for &MultiOwner {
             data,
         })
     }
-    fn resolve(
-        &self,
-        _: &TableSchema,
-        _: &[GsiCandidate],
-        _: &dyn Fn(&TableKey) -> Result<Option<Item>>,
-    ) -> Result<Vec<Option<Item>>> {
-        unreachable!()
-    }
-    fn revalidate(&self) -> Result<()> {
+    fn revalidate(&self, _: &PartitionDirectorySnapshot) -> Result<()> {
         Ok(())
     }
 }
