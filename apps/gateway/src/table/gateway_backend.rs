@@ -473,8 +473,4 @@ impl VectorGatewayBackend for LiveTableBackend {
             .compact_vectors(req)
             .map_err(DynamoErrorMapper::from_model_error)
     }
-
-    fn branch_vector_port(&self) -> Option<&dyn crate::table::branch::TableBranchPort> {
-        Some(self)
-    }
 }

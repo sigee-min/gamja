@@ -7,15 +7,18 @@ use crate::table::{
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorCode},
     leading_keys::LeadingKeysError,
-    mapper::{TableOpSpec, TargetOp},
-    vector::embedding::{self, Embedded, EmbeddingCache, Job},
+    mapper::{TableOpSpec, TableScope, TargetOp},
+    vector::{
+        SearchMode,
+        embedding::{self, Embedded, EmbeddingCache, Job},
+    },
 };
 use auth::{
     authz::LazyResourceContext,
     sigv4::{SigV4Error, SigV4ErrorKind},
 };
 use contracts::{
-    authz::{Arn, ContextNeeds, TableBranchOp},
+    authz::{Arn, ContextNeeds, TABLE_BRANCH_SUPPORTED_ACTIONS, VECTOR_BRANCH_SUPPORTED_ACTIONS},
     branch::{BranchId, BranchScope, BranchStatus},
     table::TableBranchContext,
 };
@@ -301,17 +304,10 @@ impl SigV4Verifier {
             return Err(timeout());
         }
         let run = async {
-            let spec = ctx
-                .spec
-                .filter(|s| {
-                    matches!(
-                        s.op,
-                        TargetOp::QueryVectors
-                            | TargetOp::HybridSearch
-                            | TargetOp::MultiVectorSearch
-                    )
-                })
-                .ok_or_else(denied)?;
+            let spec = ctx.spec.ok_or_else(denied)?;
+            let TableScope::Search(mode) = spec.table_scope else {
+                return Err(denied());
+            };
             let tables = spec.tables(ctx.body.ok_or_else(denied)?)?;
             let [table] = tables.as_slice() else {
                 return Err(denied());
@@ -359,7 +355,7 @@ impl SigV4Verifier {
             if schema.name != table || schema.user_namespace() != Some(&caller.namespace) {
                 return Err(denied());
             }
-            let valid = if spec.op == TargetOp::MultiVectorSearch {
+            let valid = if mode == SearchMode::MultiVec {
                 schema.multi_vector_indexes.iter().any(|v| v.name == *index)
             } else {
                 schema.vector_indexes.iter().any(|v| v.name == *index)
@@ -519,7 +515,9 @@ async fn resolve_table_authz_branch_id(
     if !payload_signed {
         return Ok(None);
     }
-    if TableBranchOp::from_iam_action(action).is_none() {
+    if !TABLE_BRANCH_SUPPORTED_ACTIONS.contains(&action)
+        && !VECTOR_BRANCH_SUPPORTED_ACTIONS.contains(&action)
+    {
         return Ok(None);
     }
     let Some(table_name) = table_name else {

@@ -31,7 +31,7 @@ pub use arn::{
 pub use arn_validate::validate_sts_session_name;
 pub use branch::{
     CONDITION_KEY_BRANCH_ID, S3_BRANCH_SUPPORTED_ACTIONS, S3BranchOp,
-    TABLE_BRANCH_SUPPORTED_ACTIONS, TableBranchOp, VECTOR_BRANCH_SUPPORTED_ACTIONS,
+    TABLE_BRANCH_SUPPORTED_ACTIONS, VECTOR_BRANCH_SUPPORTED_ACTIONS,
 };
 #[cfg(feature = "object")]
 pub use branch::{is_supported_branch_member_action, supported_branch_member_actions};

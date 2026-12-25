@@ -19,7 +19,7 @@ use crate::table::{
     },
     error::{DynamoError, DynamoErrorMapper},
     streams::{StreamDispatchContext, authz::StreamAuthzMode},
-    vector::VectorGatewayBackend,
+    vector::{SearchMode, VectorGatewayBackend},
 };
 use contracts::table::{
     ConditionExpr, TableBranchContext, TableId, TablePort, TableSchema, is_partition_moved_error,
@@ -51,7 +51,7 @@ pub trait TableControlPlane: Send + Sync {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableScope {
     /// Account-wide / non-table-scoped operation (`ListTables`).
-    None,
+    Account,
     /// Single table via canonical PascalCase `"TableName"`.
     SingleTableName,
     /// Multi-table batch via `"RequestItems"` object keys.
@@ -60,12 +60,8 @@ pub enum TableScope {
     TransactGetItems,
     /// Write transaction via `"TransactItems[].<Op>.TableName"`.
     TransactWriteItems,
-    /// Stream listing (`ListStreams`), authorized against `"*"`.
-    StreamList,
-    /// Stream-ARN-scoped read (`DescribeStream`, `GetShardIterator`).
-    StreamArn,
-    /// Shard-iterator-scoped read (`GetRecords`).
-    StreamIterator,
+    Stream(StreamAuthzMode),
+    Search(SearchMode),
 }
 
 /// Read vs write access classification for a DynamoDB / Vector operation.
@@ -83,6 +79,7 @@ impl AccessMode {
 
 /// Shared execution dependencies bundled for [`TableOpSpec::dispatch`].
 pub struct DispatchContext<'a> {
+    pub spec: &'static TableOpSpec,
     pub(crate) embedding: Option<&'a crate::table::vector::embedding::Sender>,
     pub(crate) cache: &'a crate::table::vector::embedding::EmbeddingCache,
     pub control: &'a dyn TableControlPlane,
@@ -116,7 +113,7 @@ pub type LeadingKeysExtractor =
 
 /// Canonical operation metadata, validation, key extraction, and dispatch descriptor (`TableOpSpec`).
 #[derive(Clone, Copy)]
-pub struct TargetSpec {
+pub struct TableOpSpec {
     pub op: TargetOp,
     pub targets: &'static [&'static str],
     pub iam_action: &'static str,
@@ -126,44 +123,17 @@ pub struct TargetSpec {
     pub table_scope: TableScope,
     pub item_size: Option<(usize, ItemSizeValidator)>,
     pub key_policy: KeyPolicy,
+    pub stack_effect: Option<specs::StackEffect>,
     pub dispatch: fn(&DispatchContext<'_>, &Value) -> Result<Value, DynamoError>,
 }
 
-/// Canonical alias for the unified `TableOpSpec` descriptor registry entry.
-pub type TableOpSpec = TargetSpec;
-
-impl TargetSpec {
+impl TableOpSpec {
     /// Parse a strict PascalCase `X-Amz-Target` header against [`TABLE_OP_SPECS`].
     pub fn parse(target: &str) -> Result<&'static Self, DynamoError> {
         TABLE_OP_SPECS
             .iter()
             .find(|spec| spec.targets.contains(&target))
             .ok_or_else(|| DynamoError::validation(format!("unsupported X-Amz-Target '{target}'")))
-    }
-
-    /// Whether authorization requires at least one concrete target table name.
-    pub const fn is_table_scoped(&self) -> bool {
-        matches!(
-            self.table_scope,
-            TableScope::SingleTableName
-                | TableScope::RequestItems
-                | TableScope::TransactGetItems
-                | TableScope::TransactWriteItems
-        )
-    }
-
-    /// Stream authorization mode if this descriptor represents a Streams read operation.
-    pub(crate) const fn stream_authz(&self) -> Option<StreamAuthzMode> {
-        match self.table_scope {
-            TableScope::StreamList => Some(StreamAuthzMode::List),
-            TableScope::StreamArn => Some(StreamAuthzMode::StreamArn),
-            TableScope::StreamIterator => Some(StreamAuthzMode::ShardIterator),
-            TableScope::None
-            | TableScope::SingleTableName
-            | TableScope::RequestItems
-            | TableScope::TransactGetItems
-            | TableScope::TransactWriteItems => None,
-        }
     }
 
     /// Whether this operation requires `dynamodb:LeadingKeys` extraction when referenced by policy.
@@ -174,11 +144,10 @@ impl TargetSpec {
     /// Single canonical authority for extracting target table names across DynamoDB and Vector ops.
     pub fn tables<'a>(&self, body: &'a Value) -> Result<Vec<&'a str>, DynamoError> {
         match self.table_scope {
-            TableScope::None
-            | TableScope::StreamList
-            | TableScope::StreamArn
-            | TableScope::StreamIterator => Ok(Vec::new()),
-            TableScope::SingleTableName => Ok(vec![require_table_name(body)?]),
+            TableScope::Account | TableScope::Stream(_) => Ok(Vec::new()),
+            TableScope::SingleTableName | TableScope::Search(_) => {
+                Ok(vec![require_table_name(body)?])
+            }
             TableScope::RequestItems => {
                 let req_items = as_obj(body, "Batch")?
                     .get("RequestItems")
@@ -260,19 +229,14 @@ impl TargetSpec {
             }
         }
     }
+}
 
-    /// Enforce operation-level item-size bounds declared in [`TABLE_OP_SPECS`].
-    pub fn validate_item_sizes(&self, body: &Value) -> Result<(), DynamoError> {
-        if let Some((limit, validate)) = self.item_size {
+impl DispatchContext<'_> {
+    pub fn execute(&self, body: &Value) -> Result<Value, DynamoError> {
+        if let Some((limit, validate)) = self.spec.item_size {
             validate(body, limit)?;
         }
-        Ok(())
-    }
-
-    /// Validate item sizes and dispatch the operation through its descriptor handler.
-    pub fn execute(&self, ctx: &DispatchContext<'_>, body: &Value) -> Result<Value, DynamoError> {
-        self.validate_item_sizes(body)?;
-        (self.dispatch)(ctx, body)
+        (self.spec.dispatch)(self, body)
     }
 }
 
@@ -290,9 +254,14 @@ pub fn inspect_target_auth<'a>(
     target: &str,
     body: &'a Value,
 ) -> Result<TargetAuthMeta<'a>, DynamoError> {
-    let spec = TargetSpec::parse(target)?;
+    let spec = TableOpSpec::parse(target)?;
     let table_names = spec.tables(body)?;
-    if spec.is_table_scoped() && table_names.is_empty() {
+    if table_names.is_empty()
+        && !matches!(
+            spec.table_scope,
+            TableScope::Account | TableScope::Stream(_)
+        )
+    {
         return Err(DynamoError::validation(
             "table-scoped request requires at least one TableName",
         ));

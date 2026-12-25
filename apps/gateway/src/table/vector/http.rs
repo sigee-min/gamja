@@ -23,9 +23,6 @@ pub trait VectorGatewayBackend: Send + Sync {
         &self,
         req: &CompactVectorsReq,
     ) -> Result<CompactVectorsResp, DynamoError>;
-    fn branch_vector_port(&self) -> Option<&dyn crate::table::branch::TableBranchPort> {
-        None
-    }
 }
 
 /// Handle `X-Amz-Target: GamjaVector_20260101.CompactVectors`.
