@@ -22,25 +22,6 @@ pub(crate) enum WireFormat {
     AwsJson,
 }
 
-pub(crate) enum TagOp {
-    Add(BTreeMap<String, String>),
-    Remove(Vec<String>),
-    List,
-}
-
-pub(crate) enum ElastiCacheOp {
-    Ready(ControlOp),
-    Describe {
-        cluster_id: Option<String>,
-        max_records: Option<usize>,
-        marker: Option<String>,
-    },
-    Tag {
-        resource: String,
-        kind: TagOp,
-    },
-}
-
 #[derive(Debug)]
 pub(crate) struct ElastiCacheErr {
     pub status: StatusCode,
@@ -49,7 +30,7 @@ pub(crate) struct ElastiCacheErr {
 }
 
 impl ElastiCacheErr {
-    fn new(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Self {
+    pub(super) fn new(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Self {
         Self {
             status,
             code,
@@ -216,7 +197,7 @@ pub(crate) fn parse_request(
     headers: &HeaderMap,
     query: &str,
     body: &[u8],
-) -> std::result::Result<(&'static str, ElastiCacheOp), ElastiCacheErr> {
+) -> std::result::Result<(String, ControlOp), ElastiCacheErr> {
     let (action, input) = match fmt {
         WireFormat::AwsJson => {
             let target = headers
@@ -249,65 +230,41 @@ pub(crate) fn parse_request(
             (action, WireInput::Query(params))
         }
     };
-    match action.as_str() {
-        "CreateCacheCluster" => Ok((
-            "CreateCacheCluster",
-            ElastiCacheOp::Ready(ControlOp::Create(
-                CreateClusterPayload {
-                    cluster_id: input.req_str("CacheClusterId")?,
-                    engine: input.opt_str("Engine")?,
-                    tls_enabled: input.opt_bool("TransitEncryptionEnabled")?,
-                    tags: input.tags(false)?,
-                },
-                input.opt_port("Port")?,
-            )),
-        )),
-        "DescribeCacheClusters" => Ok((
-            "DescribeCacheClusters",
-            ElastiCacheOp::Describe {
-                cluster_id: input.opt_str("CacheClusterId")?,
-                max_records: input.opt_limit("MaxRecords")?,
-                marker: input.opt_str("Marker")?,
+    let op = match action.as_str() {
+        "CreateCacheCluster" => ControlOp::Create(
+            CreateClusterPayload {
+                cluster_id: input.req_str("CacheClusterId")?,
+                engine: input.opt_str("Engine")?,
+                tls_enabled: input.opt_bool("TransitEncryptionEnabled")?,
+                tags: input.tags(false)?,
             },
-        )),
-        "DeleteCacheCluster" => Ok((
-            "DeleteCacheCluster",
-            ElastiCacheOp::Ready(ControlOp::Delete(input.req_str("CacheClusterId")?)),
-        )),
-        "ModifyCacheCluster" => Ok((
-            "ModifyCacheCluster",
-            ElastiCacheOp::Ready(ControlOp::Modify(
-                input.req_str("CacheClusterId")?,
-                PatchClusterPayload {
-                    tls_enabled: input.opt_bool("TransitEncryptionEnabled")?,
-                    tags: None,
-                },
-                input.opt_port("Port")?,
-            )),
-        )),
-        "AddTagsToResource" => Ok((
-            "AddTagsToResource",
-            ElastiCacheOp::Tag {
-                resource: input.req_str("ResourceName")?,
-                kind: TagOp::Add(input.tags(true)?),
+            input.opt_port("Port")?,
+        ),
+        "DescribeCacheClusters" => ControlOp::Describe(
+            input.opt_str("CacheClusterId")?,
+            input.opt_limit("MaxRecords")?,
+            input.opt_str("Marker")?,
+        ),
+        "DeleteCacheCluster" => ControlOp::Delete(input.req_str("CacheClusterId")?),
+        "ModifyCacheCluster" => ControlOp::Modify(
+            input.req_str("CacheClusterId")?,
+            PatchClusterPayload {
+                tls_enabled: input.opt_bool("TransitEncryptionEnabled")?,
+                tags: None,
             },
-        )),
-        "RemoveTagsFromResource" => Ok((
-            "RemoveTagsFromResource",
-            ElastiCacheOp::Tag {
-                kind: TagOp::Remove(input.tag_keys()?),
-                resource: input.req_str("ResourceName")?,
-            },
-        )),
-        "ListTagsForResource" => Ok((
-            "ListTagsForResource",
-            ElastiCacheOp::Tag {
-                resource: input.req_str("ResourceName")?,
-                kind: TagOp::List,
-            },
-        )),
-        other => Err(unsupported_or_invalid_action(other)),
-    }
+            input.opt_port("Port")?,
+        ),
+        "AddTagsToResource" => {
+            ControlOp::AddTags(input.req_str("ResourceName")?, input.tags(true)?)
+        }
+        "RemoveTagsFromResource" => {
+            let keys = input.tag_keys()?;
+            ControlOp::RemoveTags(input.req_str("ResourceName")?, keys)
+        }
+        "ListTagsForResource" => ControlOp::ListTags(input.req_str("ResourceName")?),
+        other => return Err(unsupported_or_invalid_action(other)),
+    };
+    Ok((action, op))
 }
 
 fn json_optional<T>(

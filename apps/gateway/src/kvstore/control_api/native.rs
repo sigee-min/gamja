@@ -4,17 +4,15 @@
 //! until per-cluster binding lands (https://github.com/sigee-hub/gamja/issues/1452).
 
 use super::{
-    ControlApiApp, ControlAuthError, ControlCaller, ControlHttpRequest, ControlOp, ControlOpError,
-    ControlOutput, build_response, freshness_for_mutation,
+    ControlApiApp, ControlError, ControlHttpRequest, ControlOp, ControlOutput, build_response,
+    freshness_for_mutation,
 };
 use bytes::Bytes;
-use contracts::{authz::Arn, iam_actions::kvstore as kvstore_actions};
-use gateway_kit::plane::{PlaneClass, PlanePermit, PreAuthPermit};
+use contracts::authz::Arn;
+use gateway_kit::plane::{PlaneClass, PreAuthPermit};
 use http::{Method, Response, StatusCode};
 use http_body_util::Full;
-use kvstore::{
-    ClusterPage, KvstoreClusterRecord, control::CreateClusterPayload, validate_cluster_id,
-};
+use kvstore::{ClusterPage, KvstoreClusterRecord, validate_cluster_id};
 use model::ErrorKind;
 use serde::Serialize;
 use serde_json::json;
@@ -142,7 +140,7 @@ pub(super) async fn signed_cluster(
             req.req_id,
         ),
         Err(err) if err.kind() == ErrorKind::InvalidArgument => {
-            store_error_response(err, req.req_id)
+            op_error_response(ControlError::Store(err), req.req_id)
         }
         Err(_) => json_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -201,13 +199,21 @@ pub(crate) async fn handle_native(
         );
     };
 
-    let (caller, cp_permit) = match auth_and_handoff(&app, req, route.0, preauth).await {
-        Ok(ok) => ok,
-        Err(resp) => return *resp,
+    let freshness = freshness_for_mutation(route.0);
+    let (caller, preauth) = match app
+        .authenticate(req, route.0, true, freshness, preauth)
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => return op_error_response(e, req.req_id),
     };
-    let op = match decode_native(req, route.1) {
+    let cp_permit = match preauth.handoff(PlaneClass::Control) {
+        Ok(permit) => permit,
+        Err(rej) => return crate::kvstore::plane::native_rejection_response(rej, req.req_id),
+    };
+    let op = match parse_request(req, route.1) {
         Ok(op) => op,
-        Err(resp) => return *resp,
+        Err(e) => return op_error_response(e, req.req_id),
     };
     match app
         .authorize_and_run(caller, op, req.transport, cp_permit)
@@ -250,67 +256,31 @@ pub(crate) async fn handle_native(
     }
 }
 
-async fn auth_and_handoff(
-    app: &ControlApiApp,
+fn parse_request(
     req: &ControlHttpRequest<'_>,
-    is_write: bool,
-    preauth: PreAuthPermit,
-) -> std::result::Result<(ControlCaller, PlanePermit), Box<Response<Full<Bytes>>>> {
-    let freshness = freshness_for_mutation(is_write);
-    let (caller, preauth) = app
-        .authenticate(req, is_write, true, freshness, preauth)
-        .await
-        .map_err(|e| Box::new(auth_error_response(e, req.req_id)))?;
-    let cp_permit = preauth.handoff(PlaneClass::Control).map_err(|rej| {
-        Box::new(crate::kvstore::plane::native_rejection_response(
-            rej, req.req_id,
-        ))
-    })?;
-    Ok((caller, cp_permit))
-}
-
-fn decode_native(
-    req: &ControlHttpRequest<'_>,
-    cluster_id: Option<&str>,
-) -> std::result::Result<ControlOp, Box<Response<Full<Bytes>>>> {
-    let store_err = |e| Box::new(store_error_response(e, req.req_id));
-    match (req.method, cluster_id) {
+    id: Option<&str>,
+) -> Result<ControlOp, ControlError> {
+    let invalid = |e: serde_json::Error| ControlError::Invalid(format!("invalid JSON body: {e}"));
+    Ok(match (req.method, id) {
         (&Method::POST, None) => {
-            let payload: CreateClusterPayload = parse_json_body(req)?;
-            validate_cluster_id(&payload.cluster_id).map_err(store_err)?;
-            Ok(ControlOp::Create(payload, None))
+            ControlOp::Create(serde_json::from_slice(req.body).map_err(invalid)?, None)
         }
-        (&Method::GET, None) => {
-            let (limit, next_token) = list_params(req.query).map_err(store_err)?;
-            Ok(ControlOp::List(
-                kvstore_actions::LIST_CLUSTERS,
-                limit,
-                next_token,
-            ))
+        (_, None) => {
+            let (limit, token) = list_params(req.query).map_err(ControlError::Store)?;
+            ControlOp::List(limit, token)
         }
-        (_, Some(id)) => {
-            validate_cluster_id(id).map_err(store_err)?;
-            let cluster_id = id.to_owned();
-            match *req.method {
-                Method::GET => Ok(ControlOp::Snapshot(cluster_id)),
-                Method::PATCH => Ok(ControlOp::Modify(cluster_id, parse_json_body(req)?, None)),
-                _ => Ok(ControlOp::Delete(cluster_id)),
-            }
+        (&Method::GET, Some(id)) => ControlOp::Snapshot(id.to_owned()),
+        (&Method::PATCH, Some(id)) => {
+            let patch = serde_json::from_slice(req.body).map_err(|e| {
+                // Path errors take precedence over malformed patch bodies.
+                validate_cluster_id(id)
+                    .err()
+                    .map(ControlError::Store)
+                    .unwrap_or_else(|| invalid(e))
+            })?;
+            ControlOp::Modify(id.to_owned(), patch, None)
         }
-        _ => unreachable!("method/route validated before decode_native"),
-    }
-}
-
-fn parse_json_body<T: serde::de::DeserializeOwned>(
-    req: &ControlHttpRequest<'_>,
-) -> Result<T, Box<Response<Full<Bytes>>>> {
-    serde_json::from_slice(req.body).map_err(|e| {
-        Box::new(json_error(
-            StatusCode::BAD_REQUEST,
-            "InvalidArgument",
-            &format!("invalid JSON body: {e}"),
-            req.req_id,
-        ))
+        (_, Some(id)) => ControlOp::Delete(id.to_owned()),
     })
 }
 
@@ -355,8 +325,42 @@ fn list_params(query: &str) -> model::Result<(Option<usize>, Option<String>)> {
     Ok((limit, next_token))
 }
 
-fn op_error_response(err: ControlOpError, req_id: &str) -> Response<Full<Bytes>> {
-    let (status, code, msg) = err.into_parts(false);
+fn op_error_response(err: ControlError, req_id: &str) -> Response<Full<Bytes>> {
+    use ControlError::*;
+    let (status, code, msg) = match err {
+        Unauthenticated(msg) => (StatusCode::UNAUTHORIZED, "Unauthorized", msg),
+        AccessDenied(msg) => (StatusCode::FORBIDDEN, "AccessDenied", msg),
+        Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", msg),
+        Internal(msg) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalError",
+            msg.into(),
+        ),
+        Invalid(msg) => (StatusCode::BAD_REQUEST, "InvalidArgument", msg),
+        Store(e) => match e.kind() {
+            ErrorKind::InvalidArgument => {
+                (StatusCode::BAD_REQUEST, "InvalidArgument", e.to_string())
+            }
+            ErrorKind::Conflict => (
+                StatusCode::CONFLICT,
+                "AlreadyExists",
+                "KVStore cluster already exists".into(),
+            ),
+            ErrorKind::NotFound => (
+                StatusCode::NOT_FOUND,
+                "NotFound",
+                "KVStore cluster not found".into(),
+            ),
+            ErrorKind::ResourceExhausted => {
+                (StatusCode::TOO_MANY_REQUESTS, "Throttling", e.to_string())
+            }
+            _ => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalError",
+                e.to_string(),
+            ),
+        },
+    };
     json_error(status, code, &msg, req_id)
 }
 
@@ -377,12 +381,4 @@ pub(crate) fn json_error(
     }))
     .unwrap_or_else(|_| b"{}".to_vec());
     build_response(status, "application/json", body, req_id)
-}
-
-fn auth_error_response(err: ControlAuthError, req_id: &str) -> Response<Full<Bytes>> {
-    op_error_response(ControlOpError::Auth(err), req_id)
-}
-
-fn store_error_response(err: model::Error, req_id: &str) -> Response<Full<Bytes>> {
-    op_error_response(ControlOpError::Store(err), req_id)
 }
