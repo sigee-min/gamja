@@ -324,10 +324,13 @@ impl AutopilotService {
                 .map_err(|_| Error::ResourceExhausted("snapshot worker failed".into()))??;
 
         let ts = req.timestamp_ms.unwrap_or_else(now_ms);
-        let has_custom_signal = req.kind.is_some()
-            || req.event_type.is_some()
-            || req.summary.is_some()
-            || req.details.is_some();
+        let event_type = [req.kind.as_deref(), req.event_type.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|s| !s.is_empty());
+        let has_custom_signal =
+            event_type.is_some() || req.summary.is_some() || req.details.is_some();
         let cluster = req
             .cluster
             .map(|s| s.trim().to_owned())
@@ -343,12 +346,6 @@ impl AutopilotService {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| cluster.clone());
-        let event_type = req
-            .kind
-            .or(req.event_type)
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "io.gamja.cluster.on_demand_check".to_owned());
         let severity = req.severity.unwrap_or(if has_custom_signal {
             EventSeverity::Warning
         } else {
@@ -366,7 +363,9 @@ impl AutopilotService {
             cluster,
             zone,
             subject,
-            event_type,
+            event_type: event_type
+                .unwrap_or("io.gamja.cluster.on_demand_check")
+                .to_owned(),
             severity,
             timestamp_ms: ts,
             summary,

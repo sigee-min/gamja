@@ -1369,10 +1369,15 @@ async fn keyless_two_plane_and_ransomware_shield_e2e() -> Result<()> {
         2
     );
 
-    assert_eq!(
-        api_post(&st.console_http, api, "/v1/autopilot/decide", "{}").await["prescription"]["status"],
-        "advisory"
-    );
+    run_cases(&st.console_http, api, r#"
+POST /v1/autopilot/decide | 200 | {} | {"prescription":{"features":{"kind":"io.gamja.cluster.on_demand_check","severity":"info"},"status":"advisory"}}
+POST /v1/autopilot/decide | 200 | {"kind":" "} | {"prescription":{"features":{"kind":"io.gamja.cluster.on_demand_check","severity":"info"},"status":"advisory"}}
+POST /v1/autopilot/decide | 200 | {"event_type":"io.gamja.node_degraded"} | {"prescription":{"features":{"kind":"io.gamja.node_degraded","severity":"warning"},"rule_id":"builtin-node-degraded-failover"}}
+POST /v1/autopilot/decide | 200 | {"kind":"io.gamja.node_degraded"} | {"prescription":{"features":{"kind":"io.gamja.node_degraded","severity":"warning"},"rule_id":"builtin-node-degraded-failover"}}
+POST /v1/autopilot/decide | 200 | {"kind":" \t","event_type":" io.gamja.node_degraded "} | {"prescription":{"features":{"kind":"io.gamja.node_degraded","severity":"warning"},"rule_id":"builtin-node-degraded-failover"}}
+POST /v1/autopilot/decide | 200 | {"event_type":" "} | {"prescription":{"features":{"kind":"io.gamja.cluster.on_demand_check","severity":"info"},"status":"advisory"}}
+POST /v1/autopilot/decide | 200 | {"kind":"io.gamja.node_degraded","event_type":"other","severity":"critical"} | {"prescription":{"features":{"kind":"io.gamja.node_degraded","severity":"critical"},"rule_id":"builtin-node-degraded-failover"}}
+"#).await;
     let t2 = decide(
         &st.console_http,
         api,
