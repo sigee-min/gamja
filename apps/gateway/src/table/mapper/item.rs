@@ -16,8 +16,8 @@ use crate::table::{
 };
 use contracts::table::{
     ConditionExpr, DeleteItemReq, FilterExpr, GetItemReq, Item, KeyCondition, PutItemReq, QueryReq,
-    QuerySelection, TableBranchContext, TableId, TableKey, TablePort, TableSchema, UpdateExpr,
-    UpdateItemReq, json_codec::QueryCursor,
+    QuerySelection, ReturnValues, TableBranchContext, TableId, TableKey, TablePort, TableSchema,
+    UpdateExpr, UpdateItemReq, json_codec::QueryCursor,
 };
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, sync::Arc};
@@ -238,6 +238,18 @@ impl Selection {
     }
 }
 
+fn put_delete_options(
+    obj: &Map<String, Value>,
+) -> Result<(Option<ConditionExpr>, ReturnValues), DynamoError> {
+    let condition = parse_opt_condition(obj)?;
+    match decode_return_values(obj.get("ReturnValues"))? {
+        mode @ (ReturnValues::None | ReturnValues::AllOld) => Ok((condition, mode)),
+        _ => Err(DynamoError::validation(
+            "PutItem and DeleteItem only support NONE or ALL_OLD for ReturnValues",
+        )),
+    }
+}
+
 pub(super) fn handle_put_item(
     body: &Value,
     branch_ctx: Option<&TableBranchContext>,
@@ -245,6 +257,7 @@ pub(super) fn handle_put_item(
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
     let obj = as_obj(body, "PutItem")?;
+    let (condition, return_values) = put_delete_options(obj)?;
     let item_val = obj
         .get("Item")
         .ok_or_else(|| DynamoError::validation("PutItem requires Item"))?;
@@ -258,8 +271,8 @@ pub(super) fn handle_put_item(
     let req = PutItemReq {
         table_id: schema.id,
         item,
-        condition: parse_opt_condition(obj)?,
-        return_values: decode_return_values(obj.get("ReturnValues"))?,
+        condition,
+        return_values,
     };
     let resp = exec_keyed_op(
         KeyedEnv {
@@ -325,6 +338,7 @@ pub(super) fn handle_update_item(
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
     let obj = as_obj(body, "UpdateItem")?;
+    let condition = super::write_condition_expression(obj)?;
     let key_val = obj
         .get("Key")
         .ok_or_else(|| DynamoError::validation("UpdateItem requires Key"))?;
@@ -338,7 +352,7 @@ pub(super) fn handle_update_item(
         .ok_or_else(|| DynamoError::validation("UpdateItem requires UpdateExpression"))?;
     let names = decode_attr_names(obj.get("ExpressionAttributeNames"))?;
     let values = decode_attr_values(obj.get("ExpressionAttributeValues"))?;
-    let condition = opt_str(obj, &["ConditionExpression"])?.map(|expression| ConditionExpr {
+    let condition = condition.map(|expression| ConditionExpr {
         expression,
         expr_attr_names: names.clone(),
         expr_attr_values: values.clone(),
@@ -376,6 +390,7 @@ pub(super) fn handle_delete_item(
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
     let obj = as_obj(body, "DeleteItem")?;
+    let (condition, return_values) = put_delete_options(obj)?;
     let key_val = obj
         .get("Key")
         .ok_or_else(|| DynamoError::validation("DeleteItem requires Key"))?;
@@ -386,8 +401,8 @@ pub(super) fn handle_delete_item(
     let req = DeleteItemReq {
         table_id: schema.id,
         key,
-        condition: parse_opt_condition(obj)?,
-        return_values: decode_return_values(obj.get("ReturnValues"))?,
+        condition,
+        return_values,
     };
     let resp = exec_keyed_op(
         KeyedEnv {
@@ -646,6 +661,7 @@ mod tests {
         initial: Arc<TableSchema>,
         fresh: Option<Arc<TableSchema>>,
         port: Arc<StubPort>,
+        routes: AtomicUsize,
         invalidations: AtomicUsize,
         refreshes: AtomicUsize,
     }
@@ -700,7 +716,12 @@ mod tests {
             _: TableId,
             _: PartitionId,
         ) -> Result<Arc<dyn TablePort>, DynamoError> {
+            self.routes.fetch_add(1, Ordering::Relaxed);
             Ok(self.port.clone())
+        }
+        fn branch_port(&self) -> Option<&dyn TableBranchPort> {
+            self.routes.fetch_add(1, Ordering::Relaxed);
+            None
         }
         fn primary_port(&self) -> Result<Arc<dyn TablePort>, DynamoError> {
             Ok(self.port.clone())
@@ -727,6 +748,7 @@ mod tests {
             initial: s1.clone(),
             fresh: None,
             port: Arc::new(StubPort(mem)),
+            routes: AtomicUsize::new(0),
             invalidations: AtomicUsize::new(0),
             refreshes: AtomicUsize::new(0),
         };
@@ -760,12 +782,72 @@ mod tests {
             DynamoErrorCode::ConditionalCheckFailedException
         );
 
+        let key = &bad_del["Key"];
+        let mut del = json!({"TableName": "items", "Key": key});
+        let mut put = json!({"TableName": "items", "Item": key});
+        let mut upd = json!({
+            "TableName": "items", "Key": key, "UpdateExpression": "SET v = :v",
+            "ExpressionAttributeValues": {":v": {"S": "changed"}}
+        });
+        let branch = TableBranchContext {
+            branch_name: Some("draft".into()),
+            ..Default::default()
+        };
+        let legacy = [
+            json!({"Expected": {"pk": {"Exists": false}}}),
+            json!({"ConditionalOperator": "OR"}),
+            json!({"Expected": {}, "ConditionExpression": "attribute_exists(pk)"}),
+            json!({"ConditionalOperator": "AND", "ConditionExpression": "attribute_exists(pk)"}),
+        ];
+        let modes = [
+            json!({"ReturnValues": "ALL_NEW"}),
+            json!({"ReturnValues": "UPDATED_OLD"}),
+            json!({"ReturnValues": "UPDATED_NEW"}),
+        ];
+        let put_item: fn(&_, Option<&_>, &dyn PartitionExecutor, &_) -> _ = handle_put_item;
+        for (base, write, extra_modes) in [
+            (&put, put_item, &modes[..]),
+            (&upd, handle_update_item, &[]),
+            (&del, handle_delete_item, &modes[..]),
+        ] {
+            for extra in legacy.iter().chain(extra_modes) {
+                let mut body = base.clone();
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let before = exec.routes.load(Ordering::Relaxed);
+                for ctx in [None, Some(&branch)] {
+                    let err = write(&body, ctx, &exec, &adm).unwrap_err();
+                    assert_eq!(err.code, DynamoErrorCode::ValidationException, "{body}");
+                }
+                assert_eq!(exec.routes.load(Ordering::Relaxed), before);
+                assert_eq!(
+                    handle_get_item(&del, None, &exec, &adm).unwrap()["Item"],
+                    put_body["Item"]
+                );
+            }
+        }
+        put["ReturnValues"] = json!("ALL_OLD");
+        assert_eq!(
+            handle_put_item(&put, None, &exec, &adm).unwrap()["Attributes"],
+            put_body["Item"]
+        );
+        upd["ReturnValues"] = json!("ALL_NEW");
+        let updated = handle_update_item(&upd, None, &exec, &adm).unwrap();
+        assert_eq!(updated["Attributes"]["v"]["S"], "changed");
+        del["ReturnValues"] = json!("ALL_OLD");
+        assert_eq!(
+            handle_delete_item(&del, None, &exec, &adm).unwrap(),
+            updated
+        );
+
         let mem_stale = Arc::new(MemTable::new());
         mem_stale.create_table(&s2).unwrap();
         let exec_stale = StubExec {
             initial: s1.clone(),
             fresh: Some(s2),
             port: Arc::new(StubPort(mem_stale)),
+            routes: AtomicUsize::new(0),
             invalidations: AtomicUsize::new(0),
             refreshes: AtomicUsize::new(0),
         };
@@ -805,6 +887,7 @@ mod tests {
             initial: s1,
             fresh: Some(s3),
             port: Arc::new(StubPort(mem_changed)),
+            routes: AtomicUsize::new(0),
             invalidations: AtomicUsize::new(0),
             refreshes: AtomicUsize::new(0),
         };
