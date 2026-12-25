@@ -285,9 +285,50 @@ async fn fifo_per_group_parallel_ordered_lanes_and_5m_dedup() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dlq_redrive_and_start_message_move_task_roundtrip() {
+    use contracts::table::AttributeValue::S;
+    use tokio::sync::{mpsc, oneshot};
+
     let dir = tempfile::tempdir().unwrap();
-    let (_store, engine) =
-        open_harness(&dir, Arc::new(ContentSlab::default()), SqsConfig::default());
+    let store = create_store(dir.path(), "sqs-test.img", 64);
+    let (slab, clock) = (Arc::<ContentSlab>::default(), ManualClock::arc(1_000_000));
+    let table = Arc::new(TableEngine::new(store.clone(), slab.clone()));
+    let (tx, mut pauses) = mpsc::unbounded_channel();
+    let pause = move || {
+        let (go, resume) = oneshot::channel();
+        tx.send(go).unwrap();
+        resume.blocking_recv().unwrap();
+    };
+    let mut paused = async || {
+        tokio::time::timeout(Duration::from_secs(5), pauses.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let [starts, completions] = std::array::from_fn(|_| contracts_test_support::Spy::default());
+    let stop = pause.clone();
+    let hooked = HookedTable::new(table.clone())
+        .on_put(move |port, req| {
+            if req.item.contains_key("task_handle") && starts.record() == 1 {
+                stop();
+            }
+            let result = port.put_item(req)?;
+            if req.item.get("status") == Some(&S("COMPLETED".into())) && completions.record() == 1 {
+                stop();
+            }
+            Ok(result)
+        })
+        .on_query(move |port, req| {
+            let row = port.query(req)?;
+            if req.index_name.is_some()
+                && row.items.first().and_then(|i| i.get("status")) == Some(&S("RUNNING".into()))
+            {
+                pause();
+            }
+            Ok(row)
+        });
+    let cfg = SqsConfig::default();
+    let engine =
+        SqsEngine::open_with_clock(store, slab, Arc::new(hooked), table, cfg, clock.clone());
 
     let dlq = create_q(&engine, "work-dlq", BTreeMap::new()).await;
     let src = create_q(&engine, "work-src", redrive_attrs(&dlq.queue_arn, 1, false)).await;
@@ -310,6 +351,7 @@ async fn dlq_redrive_and_start_message_move_task_roundtrip() {
             .len(),
         1
     );
+    clock.advance_secs(2);
     let recv_dlq = ReceiveMessageReq {
         queue_url: dlq.queue_url.clone(),
         wait_time_seconds: Some(3),
@@ -328,59 +370,115 @@ async fn dlq_redrive_and_start_message_move_task_roundtrip() {
         .map(String::as_str);
     assert_eq!(src_arn, Some("arn:aws:sqs:us-east-1:000000000000:work-src"));
 
-    let mv = engine
-        .start_message_move_task(&StartMessageMoveTaskReq {
-            source_arn: dlq.queue_arn.clone(),
-            destination_arn: Some(src.queue_arn.clone()),
-            max_number_of_messages_per_second: None,
-        })
-        .await
-        .unwrap();
-    for _ in 0..30 {
-        let tasks = engine
-            .list_message_move_tasks(&ListMessageMoveTasksReq {
-                source_arn: dlq.queue_arn.clone(),
-                max_results: None,
-            })
-            .await
-            .unwrap();
-        if tasks
-            .results
-            .first()
-            .is_some_and(|t| t.status == "COMPLETED")
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-
-    let moved = engine
-        .receive_message(&ReceiveMessageReq {
-            queue_url: src.queue_url.clone(),
-            wait_time_seconds: Some(2),
-            ..Default::default()
+    let start = StartMessageMoveTaskReq {
+        source_arn: dlq.queue_arn.clone(),
+        destination_arn: Some(src.queue_arn.clone()),
+        ..Default::default()
+    };
+    let list = ListMessageMoveTasksReq {
+        source_arn: dlq.queue_arn.clone(),
+        max_results: Some(10),
+    };
+    let wait = async |handle: &str, expected: &str| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let tasks = engine.list_message_move_tasks(&list).await.unwrap().results;
+                let t = tasks
+                    .iter()
+                    .find(|t| t.task_handle.as_deref() == Some(handle))
+                    .unwrap();
+                if !matches!(t.status.as_str(), "RUNNING" | "CANCELLING") {
+                    assert_eq!(t.status, expected);
+                    return t.approximate_number_of_messages_moved;
+                }
+            }
         })
         .await
         .unwrap()
-        .messages;
-    assert_eq!((moved.len(), moved[0].body.as_str()), (1, "poison-payload"));
-    assert_eq!(
+    };
+    let cancel = async |task_handle| {
         engine
-            .cancel_message_move_task(&CancelMessageMoveTaskReq {
-                task_handle: mv.task_handle
-            })
+            .cancel_message_move_task(&CancelMessageMoveTaskReq { task_handle })
             .await
             .unwrap()
-            .approximate_number_of_messages_moved,
-        1
-    );
-    assert_eq!(
-        q_attrs(&engine, &dlq.queue_url)
-            .await
-            .get("ApproximateNumberOfMessages")
-            .map(String::as_str),
-        Some("0")
-    );
+            .approximate_number_of_messages_moved
+    };
+    let begin = async || {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match engine.start_message_move_task(&start).await {
+                    Ok(task) => return task.task_handle,
+                    Err(e) => assert_eq!(e.code, SqsErrorCode::InvalidParameterValue),
+                }
+            }
+        })
+        .await
+        .unwrap()
+    };
+    // Reject a contender both before the first write and after completion but before cleanup.
+    let (a, ()) = tokio::join!(begin(), async {
+        for _ in 0..2 {
+            let resume = paused().await;
+            assert!(engine.start_message_move_task(&start).await.is_err());
+            resume.send(()).unwrap();
+        }
+    });
+    assert_eq!(wait(&a, "COMPLETED").await, 1);
+    let moved = recv_msgs(&engine, &src.queue_url, 10, None, None).await;
+    assert_eq!((moved.len(), moved[0].body.as_str()), (1, "poison-payload"));
+
+    // A cursor claim keeps the move waiting until we release it.
+    clock.advance_secs(1);
+    let queue_url = dlq.queue_url.clone();
+    let message_id = send_msg(&engine, &queue_url, "next").await;
+    let peek = PeekMessagesReq {
+        queue_url: queue_url.clone(),
+        ..Default::default()
+    };
+    let mut page = engine.peek_messages(&peek).await.unwrap();
+    let cursor = page.messages.remove(0).cursor;
+    let claim = ClaimMessageByCursorReq {
+        queue_url: queue_url.clone(),
+        message_id,
+        cursor,
+        visibility_timeout: Some(30),
+    };
+    let held = engine.claim_message_by_cursor(&claim).await.unwrap();
+    let c = begin().await;
+    // Both requests see C running. Delay one until the next owner has the same start time.
+    let (first, second, b) = tokio::join!(cancel(c.clone()), cancel(c.clone()), async {
+        let delayed = paused().await;
+        paused().await.send(()).unwrap();
+        assert_eq!(wait(&c, "CANCELLED").await, 0);
+        let b = begin().await;
+        delayed.send(()).unwrap();
+        b
+    });
+    assert_eq!((first, second), (0, 0));
+    assert!(b > c);
+    let tasks = engine.list_message_move_tasks(&list).await.unwrap().results;
+    assert_eq!(tasks[0].task_handle.as_ref(), Some(&b));
+    assert_eq!(tasks[0].status, "RUNNING");
+    assert_eq!(wait(&c, "CANCELLED").await, 0);
+    assert_eq!(cancel(a.clone()).await, 1);
+    assert_eq!(wait(&a, "COMPLETED").await, 1);
+    // Resume a stale RUNNING lookup only after B finishes.
+    let release = ChangeMessageVisibilityReq {
+        queue_url,
+        receipt_handle: held.message.unwrap().receipt_handle,
+        ..Default::default()
+    };
+    let (count, ()) = tokio::join!(cancel(b.clone()), async {
+        let resume = paused().await;
+        engine.change_message_visibility(&release).await.unwrap();
+        assert_eq!(wait(&b, "COMPLETED").await, 1);
+        resume.send(()).unwrap();
+    });
+    assert_eq!(count, 1);
+    assert_eq!(wait(&b, "COMPLETED").await, 1);
+    let moved = recv_msgs(&engine, &src.queue_url, 10, None, None).await;
+    assert_eq!((moved.len(), moved[0].body.as_str()), (1, "next"));
+    assert_eq!(counts(&engine, &dlq.queue_url).await, ["0", "0", "0"]);
     engine
         .set_queue_attributes(&SetQueueAttributesReq {
             queue_url: src.queue_url.clone(),
