@@ -309,11 +309,11 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
     expected[at..].fill(255);
     blk.write(acc, at as u64, &expected[at..]).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
-    while c.rt_f1.last_order().min(c.rt_f2.last_order()) < c.rt_p.last_order() {
-        assert!(Instant::now() < deadline, "a follower fell behind");
-        thread::sleep(Duration::from_millis(10));
-    }
     for rt in [&c.rt_p, &c.rt_f1, &c.rt_f2] {
+        while rt.projected_order() < c.rt_p.last_order() {
+            assert!(Instant::now() < deadline, "a follower fell behind");
+            c.rt_p.read_fence().unwrap();
+        }
         while !matches!(rt.checkpoint(rt.checkpoint_batch_limit()), Ok(0)) {}
     }
     drop(blk);
