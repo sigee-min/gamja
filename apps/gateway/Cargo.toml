@@ -106,6 +106,7 @@ kvstore = [
     "transport/table",
 ]
 table = [
+    "dep:lru",
     "dep:auth",
     "dep:base64",
     "dep:bytes",
@@ -174,6 +175,7 @@ name = "gamja-gateway"
 path = "src/main.rs"
 
 [dependencies]
+lru = { workspace = true, optional = true }
 contracts = { path = "../../crates/contracts" }
 gateway-kit = { path = "../../crates/gateway-kit" }
 model = { path = "../../crates/model" }

@@ -106,16 +106,20 @@ impl transport::AutoRagRpcHandler for RecordingBackend {
         let AutoRagRpcReq::EmbedQuery(q) = req else {
             return Err(model::Error::Unauthorized);
         };
-        let mut calls = self.recorded.lock();
-        calls.embeds += 1;
-        let vector = match calls.embeds {
-            1 => vec![1.; 4],
-            2 => vec![1.; 3],
-            3 => vec![f32::NAN; 4],
-            _ => return Ok(AutoRagRpcResp::Unit),
+        use contracts::auto_rag::rpc::EmbedError::ProviderTimeout;
+        let reply = |r| Ok(AutoRagRpcResp::Embedded(Box::new(r)));
+        let QueryInput::Text(text) = q.input else {
+            return reply(Ok((q.expected, QueryEmbedding::Current)));
         };
-        let reply = (q.expected, QueryEmbedding::Vector(vector));
-        Ok(AutoRagRpcResp::Embedded(Box::new(Ok(reply))))
+        self.recorded.lock().embeds += 1;
+        let vector = match text.as_str() {
+            "short" => vec![1.; 3],
+            "nan" => vec![f32::NAN; 4],
+            "bad" => return Ok(AutoRagRpcResp::Unit),
+            "timeout" => return reply(Err(ProviderTimeout)),
+            _ => vec![1.; 4],
+        };
+        reply(Ok((q.expected, QueryEmbedding::Vector(vector))))
     }
 }
 impl RecordingBackend {
@@ -386,7 +390,12 @@ fn user_table_spec() -> TableSpec {
         lsis: vec![],
         gsis: vec![],
         vector_indexes: vec![VectorIndexSpec {
-            embedding: None,
+            embedding: Some(contracts::table::EmbeddingBinding {
+                provider_id: "embed".into(),
+                provider_etag: contracts::Ulid::try_new().unwrap().to_string(),
+                generation: 0,
+                source: None,
+            }),
             name: "emb_idx".into(),
             vector_attr: "emb".into(),
             dimension: 4,
@@ -566,12 +575,6 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
     .await;
     let mut schema = user_table_spec().into_schema(TableId(1001));
     schema.incarnation = 1;
-    schema.vector_indexes[0].embedding = Some(contracts::table::EmbeddingBinding {
-        provider_id: "embed".into(),
-        provider_etag: contracts::Ulid::try_new().unwrap().to_string(),
-        generation: 0,
-        source: None,
-    });
     mem.create_table(&schema).unwrap();
     let seeded_item = Item::from([
         ("pk".into(), AttributeValue::S("p1".into())),
@@ -626,83 +629,21 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
     )
     .unwrap();
 
-    {
-        use gamja_gateway::table::{
-            LiveTableBackend, PartitionExecutor, SigV4Verifier, TableAuthContext, TableOpSpec,
-        };
-        use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(server.address()),
-            AgentPoolConfig::mtls(pki.ca_pem().as_bytes(), &gw_cert, &gw_key).unwrap(),
-        )
-        .unwrap();
-        let exec: Arc<dyn PartitionExecutor> = Arc::new(LiveTableBackend::with_cache_capacity(
-            pool.clone(),
-            None,
-            1,
-            REGION.into(),
-        ));
-        let target = "GamjaVector_20260101.QueryVectors";
-        let body = Arc::new(json!({"TableName":TABLE,"IndexName":"emb_idx","TextQuery":"sample"}));
-        let ctx = TableAuthContext {
-            spec: Some(TableOpSpec::parse(target).unwrap()),
-            body: Some(&body),
-            executor: Some(&exec),
-            ..Default::default()
-        };
-        let verifier =
-            SigV4Verifier::from_authorizer(gateway_kit::sigv4::GatewaySigV4Authorizer::new(
-                REGION,
-                &[VEC],
-                300,
-                Some(authority.clone()),
-            ));
-        for (i, actions) in [
-            vec!["gamjavector:*"],
-            vec!["rag:InvokeEmbeddingProvider"],
-            vec!["*"],
-            vec!["gamjavector:*", "rag:InvokeEmbeddingProvider"],
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut statements = vec![allow(actions)];
-            if i == 2 {
-                statements.push(
-                    json!({"Effect":"Deny","Action":"rag:InvokeEmbeddingProvider","Resource":"*"}),
-                );
-            }
-            let creds = issue(format!("embed-{i}"), statements).await;
-            let mut req = http::Request::post("/")
-                .header("host", "localhost")
-                .header("x-amz-target", target)
-                .body(Bytes::from(body.to_string()))
-                .unwrap();
-            sign_request(&mut req, &creds, REGION, VEC, now_secs()).unwrap();
-            let signed = auth::sigv4::SigV4Request {
-                method: "POST",
-                path: "/",
-                query: "",
-                headers: req.headers(),
-                body: req.body(),
-            };
-            let end = model::time::now_ms() + 2000;
-            let text = QueryInput::Text("sample".into());
-            let call = || verifier.embed_query(signed, &ctx, &pool, "emb_idx", text.clone(), end);
-            let result = call().await;
-            assert_eq!(result.is_ok(), i == 3, "case {i}: {result:?}");
-            assert_eq!(backend.recorded.lock().embeds, usize::from(i == 3));
-            if i == 3 {
-                for _ in 0..3 {
-                    assert_eq!(
-                        call().await.unwrap_err().message,
-                        "invalid embedding result"
-                    );
-                }
-            }
-        }
-        authority.quiesce(Duration::from_secs(2)).await.unwrap();
+    let invoke = "rag:InvokeEmbeddingProvider";
+    let read = allow(vec!["gamjavector:*"]);
+    let wrong = contracts::authz::Arn::rag_provider(REGION, "root", "other").to_gamja_arn();
+    let other = json!({"Effect":"Allow","Action":invoke,"Resource":wrong});
+    let deny = json!({"Effect":"Deny","Action":invoke,"Resource":"*"});
+    let mut keys = vec![creds.clone()];
+    for (name, statements) in [
+        ("invoke", vec![allow(vec![invoke])]),
+        ("deny", vec![allow(vec!["*"]), deny]),
+        ("wrong", vec![read.clone(), other]),
+        ("both", vec![read, allow(vec![invoke])]),
+    ] {
+        keys.push(issue(format!("embed-{name}"), statements).await);
     }
+    authority.quiesce(Duration::from_secs(2)).await.unwrap();
 
     let mut gw_cfg = TableGatewayConfig::default();
     gw_cfg.base.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -728,6 +669,47 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
         http: HttpClient::new(HttpClientConfig::default()).unwrap(),
     };
 
+    let target = "GamjaVector_20260101.QueryVectors";
+    let signed = |creds| SignedTableClient {
+        addr: edge.addr,
+        creds,
+        http: client.http.clone(),
+    };
+    let allowed = signed(keys.pop().unwrap());
+    let query = |text: &str| json!({"TableName":TABLE,"IndexName":"emb_idx","TextQuery":text});
+    for cached in [false, true] {
+        for denied in keys.iter().cloned().map(signed) {
+            let (status, resp) = denied.call(VEC, target, query("sample")).await;
+            assert!(
+                !status.is_success() && resp.get("Embedding").is_none(),
+                "{resp}"
+            );
+        }
+        assert_eq!(backend.recorded.lock().embeds, usize::from(cached));
+        let result = allowed
+            .call_ok(VEC, target, query("sample"), "authorized")
+            .await;
+        assert_eq!(
+            result["Embedding"],
+            json!({"ProviderId":"embed","Generation":0,"Cached":cached})
+        );
+    }
+    let hybrid = json!({"TableName":TABLE,"text_query":"sample","DenseIndex":"emb_idx","SparseIndex":"bm25_idx"});
+    let result = allowed
+        .call_ok(VEC, "GamjaVector_20260101.HybridSearch", hybrid, "fusion")
+        .await;
+    assert_eq!(result["Embedding"]["Cached"], true);
+    let lexical = backend.recorded.lock().hybrid_queries[0].text_query.clone();
+    assert_eq!(lexical.as_deref(), Some("sample"));
+    for text in ["short", "nan", "bad", "timeout", "timeout"] {
+        let (status, resp) = allowed.call(VEC, target, query(text)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{resp}");
+        if text == "timeout" {
+            assert_eq!(resp["message"], "ProviderTimeout");
+        }
+    }
+    assert_eq!(backend.recorded.lock().embeds, 6);
+    backend.clear();
     // 1. Scan (main + branch)
     let hit_seg = scan_segment(
         &backend.hit_key().unwrap().encode_partition_key().unwrap(),
@@ -950,6 +932,7 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
             "GamjaVector_20260101.QueryVectors",
             vec_base.clone(),
             vec![
+                json!({"TextQuery":"mixed"}),
                 json!({"TopK": "10"}),
                 json!({"IncludeItem": "false"}),
                 json!({"FilterExpression": 123}),
@@ -962,6 +945,9 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
             "GamjaVector_20260101.HybridSearch",
             hyb_base.clone(),
             vec![
+                json!({"TextQuery":""}),
+                json!({"TextQuery":"   "}),
+                json!({"TextQuery":"x".repeat(contracts::table::MAX_TEXT_QUERY_BYTES+1)}),
                 json!({"TopK": "5"}),
                 json!({"TopK": "bad", "top_k": 5}),
                 json!({"Explain": "true"}),
@@ -972,6 +958,7 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
             "GamjaVector_20260101.MultiVectorSearch",
             mv_base.clone(),
             vec![
+                json!({"text_query":"mixed"}),
                 json!({"TopK": "5"}),
                 json!({"IncludeItem": "bad", "include_item": false}),
                 json!({"Explain": "false"}),
@@ -1377,7 +1364,7 @@ async fn signed_gateway_preserves_read_pages_and_dense_order_across_partitions()
             namespace: None,
             role_arn: None,
             policy_json: Some(
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*"],"Resource":"*"}]}"#.into(),
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*","rag:InvokeEmbeddingProvider"],"Resource":"*"}]}"#.into(),
             ),
             expires_at: None,
         })
@@ -1386,6 +1373,7 @@ async fn signed_gateway_preserves_read_pages_and_dense_order_across_partitions()
     authority.quiesce(Duration::from_secs(2)).await.unwrap();
 
     let mut schema = user_table_spec().into_schema(TableId(2002));
+    schema.incarnation = 1;
     schema.gsis.push(contracts::table::GlobalSecondaryIndex {
         name: "by_sk".into(),
         key_schema: KeySchema {
@@ -1470,6 +1458,8 @@ async fn signed_gateway_preserves_read_pages_and_dense_order_across_partitions()
                     .with_vector(backend.clone())
                     .with_directory(backend.clone()),
             )
+            .with_extension(&transport::AutoRagRpcExtension::new(backend.clone()))
+            .unwrap()
             .with_extension(&BranchRpcExtension::new(backend.clone()))
             .unwrap(),
         &agent_cert,
@@ -1621,6 +1611,7 @@ async fn signed_gateway_preserves_read_pages_and_dense_order_across_partitions()
                     "linear",
                     json!({"Type": "WeightedLinear", "DenseWeight": 1.0, "SparseWeight": 0.0}),
                 ),
+                ("text", json!("RRF")),
                 ("rrf", json!({"Type": "Rrf", "K": 60})),
             ] {
                 *backend.multi_part.lock() = Some(MultiPartStub {
@@ -1631,6 +1622,11 @@ async fn signed_gateway_preserves_read_pages_and_dense_order_across_partitions()
                     ],
                     ..Default::default()
                 });
+                let (key, value) = if fname == "text" {
+                    ("TextQuery", json!("partitioned"))
+                } else {
+                    ("DenseVector", json!([1., 0., 0., 0.]))
+                };
                 let resp = client
                     .call_ok(
                         VEC,
@@ -1638,7 +1634,7 @@ async fn signed_gateway_preserves_read_pages_and_dense_order_across_partitions()
                         json!({
                             "TableName": TABLE,
                             "DenseIndex": "emb_idx",
-                            "DenseVector": [1.0, 0.0, 0.0, 0.0],
+                            (key):value,
                             "Fusion": fusion,
                             "TopK": top_k,
                             "IncludeItem": true,
@@ -1664,6 +1660,7 @@ async fn signed_gateway_preserves_read_pages_and_dense_order_across_partitions()
         }
     }
 
+    assert_eq!(backend.recorded.lock().embeds, 1);
     // Control: QueryVectors stays nearest-first with raw distances across two partitions.
     let vhit = |pk: &str, score: f32| VectorSearchHit {
         key: TableKey {

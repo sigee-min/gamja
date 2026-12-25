@@ -143,7 +143,7 @@ pub use dto_hybrid::{
     ExecutionPath, FusionStrategy, HybridQueryReq, HybridQueryResp, HybridScoredItem,
     MAX_HYBRID_EF_SEARCH, MAX_PAYLOAD_LIST_LEN, MAX_PAYLOAD_PREDICATE_DEPTH, MAX_PAYLOAD_STR_BYTES,
     MAX_RRF_K, MAX_TEXT_QUERY_BYTES, MultiVectorQueryReq, MultiVectorQueryResp, PayloadPredicate,
-    PayloadValue, QueryPlanInfo, ScoredTableItem,
+    PayloadValue, QueryPlanInfo, ScoredTableItem, validate_query_text,
 };
 pub use expr::{
     ConditionExpr, DeleteItemReq, DeleteItemResp, FilterExpr, GetItemReq, GetItemResp,

@@ -16,13 +16,6 @@ mod vector;
 
 pub use config::TableGatewayConfig;
 pub use gateway::TableGatewayNode;
-#[cfg(feature = "test-support")]
-pub use {
-    auth_sigv4::{SigV4Verifier, TableAuthContext},
-    coordinator_2pc::PartitionExecutor,
-    gateway::LiveTableBackend,
-    mapper::TableOpSpec,
-};
 
 use gateway_kit::GatewayRuntime;
 

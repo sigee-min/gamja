@@ -11,7 +11,10 @@ use crate::table::{
         StreamDispatchContext,
         authz::{StreamAuthzParams, authorize_stream_op},
     },
-    vector::VectorGatewayBackend,
+    vector::{
+        VectorGatewayBackend,
+        embedding::{EmbeddingCache, Job},
+    },
 };
 use bytes::{Buf, Bytes};
 use contracts::{RequestId, controller::PeerRole};
@@ -42,6 +45,8 @@ pub struct GatewayLimits {
 
 /// Shared gateway request context used by the HTTP/1.1 listener and tests.
 pub struct GatewayApp {
+    embeddings: EmbeddingCache,
+    pool: transport::AgentPool,
     control: Arc<dyn TableControlPlane>,
     executor: Arc<dyn PartitionExecutor>,
     vector_backend: Arc<dyn VectorGatewayBackend>,
@@ -58,6 +63,7 @@ pub struct GatewayApp {
 
 /// Runtime configuration for [`GatewayApp`], combining HTTP limits and stream runtime state.
 pub struct GatewayRuntimeConfig {
+    pub pool: transport::AgentPool,
     pub limits: GatewayLimits,
     pub stream_token_key: Option<Zeroizing<[u8; 32]>>,
     pub clock: Arc<dyn Clock>,
@@ -75,6 +81,11 @@ impl GatewayApp {
     ) -> Arc<Self> {
         let coordinator = Arc::new(TransactCoordinator::new(Arc::clone(&executor)));
         Arc::new(Self {
+            embeddings: EmbeddingCache::new(
+                admission.body_budget().clone(),
+                runtime.limits.max_body_bytes,
+            ),
+            pool: runtime.pool,
             control,
             executor,
             vector_backend,
@@ -372,9 +383,21 @@ impl GatewayApp {
             Err(rej) => return plane_rejection_response(rej, req_id),
         };
 
-        let dispatch_branch_ctx = auth_meta.branch_ctx;
+        let (embedding, mut jobs) = if json_body
+            .get("TextQuery")
+            .or_else(|| json_body.get("text_query"))
+            .is_some()
+        {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Job>(1);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let dispatch_branch_ctx = auth_meta.branch_ctx.clone();
+        let request_executor = request_executor.clone();
+        let json_body = json_body.clone();
         let app = Arc::clone(self);
-        run_blocking_request(
+        let dispatch = run_blocking_request(
             self.request_timeout,
             is_write,
             DYNAMO_JSON_CONTENT_TYPE,
@@ -398,6 +421,8 @@ impl GatewayApp {
                     None => None,
                 };
                 let dispatch_ctx = DispatchContext {
+                    embedding: embedding.as_ref(),
+                    cache: &app.embeddings,
                     control: app.control.as_ref(),
                     executor: request_executor.as_ref(),
                     vector_backend: app.vector_backend.as_ref(),
@@ -409,8 +434,20 @@ impl GatewayApp {
                 };
                 spec.execute(&dispatch_ctx, json_body.as_ref())
             },
-        )
-        .await
+        );
+        let Some(ref mut jobs) = jobs else {
+            return dispatch.await;
+        };
+        tokio::pin!(dispatch);
+        tokio::select! {
+            response = &mut dispatch => response,
+            _ = async {
+                while let Some(job) = jobs.recv().await {
+                    let result = self.verifier.embed_query(request, &auth_ctx, &self.pool, &self.embeddings, &job).await;
+                    let _ = job.reply.send(result);
+                }
+            } => dispatch.await,
+        }
     }
 
     async fn authorize_tables(

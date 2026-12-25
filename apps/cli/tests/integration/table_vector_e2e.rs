@@ -803,6 +803,10 @@ fn table_vector_cli_direct_directory_fail_closed() {
     }
     m.3.lock().0 = 0;
     for line in [
+        "search --index d_idx --text words --vector 1,0|exactly one",
+        "search --index d_idx --text words|requires --addr",
+        "multivec --index mv_idx --vectors 1,0 --text words|choose --vectors",
+        "hybrid --dense-index d_idx --text words|requires --addr",
         "multivec --vectors 1,0|requires --index",
         "multivec --index mv_idx|requires --vectors",
         "multivec --index mv_idx --vectors [[1,\"x\"]]|must be numbers",

@@ -6,15 +6,16 @@ use super::{
         decode_hybrid_query_req, decode_multivec_query_req, decode_vector_query_req,
         encode_hybrid_resp, encode_multivec_resp, encode_vector_query_resp,
     },
+    embedding,
     http::VectorGatewayBackend,
     pushdown::{PushdownStats, hydrate_hits, scatter_gather_partitions, single_partition_stats},
 };
 use crate::table::{
-    admission::{TableAdmissionController, read_cost_rcu},
+    admission::read_cost_rcu,
     branch::{TableBranchPort, ensure_branch_port},
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
-    mapper::{require_table_name, resolve_schema_and_extract},
+    mapper::{DispatchContext, require_table_name, resolve_schema_and_extract},
 };
 use contracts::table::{
     AttributeValue, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp,
@@ -52,15 +53,18 @@ impl SearchReq {
         mode: SearchMode,
         body: &Value,
         schema: &TableSchema,
+        generated: Option<&[f32]>,
     ) -> Result<(Self, Option<AttributeValue>), DynamoError> {
         match mode {
-            SearchMode::Dense => Ok((Self::Dense(decode_vector_query_req(body, schema)?), None)),
+            SearchMode::Dense => Ok((
+                Self::Dense(decode_vector_query_req(body, schema, generated)?),
+                None,
+            )),
             SearchMode::Hybrid => {
-                decode_hybrid_query_req(body, schema).map(|(r, h)| (Self::Hybrid(r), h))
+                decode_hybrid_query_req(body, schema, generated).map(|(r, h)| (Self::Hybrid(r), h))
             }
-            SearchMode::MultiVec => {
-                decode_multivec_query_req(body, schema).map(|(r, h)| (Self::MultiVec(r), h))
-            }
+            SearchMode::MultiVec => decode_multivec_query_req(body, schema, generated)
+                .map(|(r, h)| (Self::MultiVec(r), h)),
         }
     }
 
@@ -256,16 +260,60 @@ impl SearchResp {
 pub(crate) fn dispatch_search(
     mode: SearchMode,
     body: &Value,
-    branch_ctx: Option<&TableBranchContext>,
-    executor: &dyn PartitionExecutor,
-    vector_backend: &dyn VectorGatewayBackend,
-    admission: &TableAdmissionController,
+    ctx: &DispatchContext<'_>,
 ) -> Result<Value, DynamoError> {
+    use contracts::auto_rag::rpc::{EMBED_QUERY_MS, IndexVersion, QueryInput};
+    let (branch_ctx, executor, vector_backend, admission) = (
+        ctx.branch_ctx,
+        ctx.executor,
+        ctx.vector_backend,
+        ctx.admission,
+    );
     let table_name = require_table_name(body)?;
+    let input = super::codec::embedding_input(mode, body)?;
+    let deadline = model::time::now_ms().saturating_add(EMBED_QUERY_MS);
+    let call = |index: &str, input| {
+        embedding::call(
+            ctx.embedding
+                .ok_or_else(|| DynamoError::access_denied("missing signed request"))?,
+            index,
+            input,
+            deadline,
+        )
+    };
+    let prepared = input
+        .as_ref()
+        .map(|(idx, text)| call(idx, QueryInput::Text(text.clone())))
+        .transpose()?;
+    let decode = |schema: &TableSchema| {
+        SearchReq::decode(
+            mode,
+            body,
+            schema,
+            prepared.as_ref().map(|e| e.vector.as_slice()),
+        )
+    };
+    let revalidate = |schema: &TableSchema| {
+        if let Some(e) = &prepared {
+            let check = call(&e.version.index, QueryInput::Revalidate)?;
+            if check.scope != e.scope
+                || IndexVersion::resolve(schema, &e.version.index)
+                    .ok()
+                    .as_ref()
+                    != Some(&check.version)
+            {
+                return Err(DynamoError::validation("stale embedding binding"));
+            }
+        }
+        Ok(())
+    };
     let (schema, (req, decoded_hint)) =
-        resolve_schema_and_extract(executor, table_name, branch_ctx, |s| {
-            SearchReq::decode(mode, body, s)
-        })?;
+        resolve_schema_and_extract(executor, table_name, branch_ctx, decode)?;
+    if let Some(e) = &prepared
+        && schema.schema_version != e.version.schema_version
+    {
+        revalidate(&schema)?;
+    }
     let admit = |req: &SearchReq, s: &TableSchema| {
         let rcu = read_cost_rcu(req.consistent_read(), 4096 * req.top_k().max(1));
         admission.admit_read(s.id, s.throughput, rcu)
@@ -289,8 +337,8 @@ pub(crate) fn dispatch_search(
                     if let Some(fresh) = executor.try_refresh_schema_on_mismatch(table_name)?
                         && fresh.as_ref() != schema.as_ref()
                     {
-                        let (retry_req, retry_decoded_hint) =
-                            SearchReq::decode(mode, body, &fresh)?;
+                        revalidate(&fresh)?;
+                        let (retry_req, retry_decoded_hint) = decode(&fresh)?;
                         admit(&retry_req, &fresh)?;
                         let retry_hint = retry_req.pk_hint(retry_decoded_hint.as_ref());
                         let (resp, stats) =
@@ -304,7 +352,18 @@ pub(crate) fn dispatch_search(
             }
         }
     };
-    resp.encode(&active_schema, &pushdown)
+    let mut response = resp.encode(&active_schema, &pushdown)?;
+    revalidate(&active_schema)?;
+    if let (Some(e), Some((_, text))) = (prepared, input) {
+        response["Embedding"] = serde_json::json!({"ProviderId":e.version.binding.provider_id,"Generation":e.version.binding.generation,"Cached":e.cached});
+        if !e.cached {
+            ctx.cache.insert(
+                embedding::key(e.scope, active_schema.schema_version, &text),
+                e.vector,
+            );
+        }
+    }
+    Ok(response)
 }
 
 fn execute_once(

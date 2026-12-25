@@ -15,20 +15,94 @@ use contracts::table::{
 };
 use serde_json::{Map, Value};
 
+pub(in crate::table::vector) fn embedding_input(
+    mode: crate::table::vector::SearchMode,
+    body: &Value,
+) -> Result<Option<(String, String)>, DynamoError> {
+    use crate::table::vector::SearchMode::*;
+    let obj = body
+        .as_object()
+        .ok_or_else(|| DynamoError::validation("expected search object"))?;
+    let Some(text) = opt_str(obj, &["TextQuery", "text_query"])? else {
+        return Ok(None);
+    };
+    let present = |a, b| obj.contains_key(a) || obj.contains_key(b);
+    let index = match mode {
+        Hybrid => {
+            let supplied = |a, b| {
+                obj.get(a)
+                    .or_else(|| obj.get(b))
+                    .is_some_and(|v| !v.is_null())
+            };
+            let dense = opt_str(obj, &["DenseIndex", "dense_index"])?;
+            if supplied("DenseVector", "dense_vector") || dense.is_none() {
+                return Ok(None);
+            }
+            if supplied("SparseVector", "sparse_vector") {
+                return Err(DynamoError::validation(
+                    "cannot combine sparse vector and lexical text",
+                ));
+            }
+            dense
+        }
+        Dense | MultiVec => {
+            let vector = if matches!(mode, Dense) {
+                present("Vector", "vector")
+            } else {
+                present("QueryVectors", "query_vectors")
+            };
+            if vector {
+                return Err(DynamoError::validation(
+                    "supply exactly one of numeric input or TextQuery",
+                ));
+            }
+            opt_str(obj, &["IndexName", "index_name"])?
+        }
+    };
+    contracts::table::validate_query_text(&text)
+        .map_err(|e| DynamoError::validation(e.to_string()))?;
+    Ok(Some((
+        index.ok_or_else(|| DynamoError::validation("TextQuery requires an index"))?,
+        text,
+    )))
+}
+
+fn validate_dense_index(
+    schema: &TableSchema,
+    name: &str,
+    vector: &[f32],
+) -> Result<(), DynamoError> {
+    if !schema
+        .vector_indexes
+        .iter()
+        .any(|i| i.name == name && usize::from(i.dimension) == vector.len())
+    {
+        return Err(DynamoError::validation(
+            "missing dense index or dimension mismatch",
+        ));
+    }
+    Ok(())
+}
+
 pub(in crate::table::vector) fn decode_vector_query_req(
     body: &Value,
     schema: &TableSchema,
+    generated: Option<&[f32]>,
 ) -> Result<VectorQueryReq, DynamoError> {
     let obj = body
         .as_object()
         .ok_or_else(|| DynamoError::validation("vector query body must be a JSON object"))?;
     let index_name = opt_str(obj, &["IndexName", "index_name"])?
         .ok_or_else(|| DynamoError::validation("vector query requires IndexName / index_name"))?;
-    let vec_val = obj
-        .get("Vector")
-        .or_else(|| obj.get("vector"))
-        .ok_or_else(|| DynamoError::validation("vector query requires Vector / vector"))?;
-    let vector = decode_f32_vector(vec_val)?;
+    let vector = match generated {
+        Some(v) => v.to_vec(),
+        None => decode_f32_vector(
+            obj.get("Vector")
+                .or_else(|| obj.get("vector"))
+                .ok_or_else(|| DynamoError::validation("missing Vector"))?,
+        )?,
+    };
+    validate_dense_index(schema, &index_name, &vector)?;
     let partition_key = decode_opt_pk_hint(obj, schema)?;
     let names = decode_attr_names(
         obj.get("ExpressionAttributeNames")
@@ -65,13 +139,14 @@ pub(in crate::table::vector) fn decode_vector_query_req(
 pub(in crate::table::vector) fn decode_hybrid_query_req(
     body: &Value,
     schema: &TableSchema,
+    generated: Option<&[f32]>,
 ) -> Result<(HybridQueryReq, Option<AttributeValue>), DynamoError> {
     let obj = body
         .as_object()
         .ok_or_else(|| DynamoError::validation("hybrid query body must be a JSON object"))?;
     let dense_index = opt_str(obj, &["DenseIndex", "dense_index"])?;
     let dense_vector = match obj.get("DenseVector").or_else(|| obj.get("dense_vector")) {
-        Some(Value::Null) | None => None,
+        Some(Value::Null) | None => generated.map(<[f32]>::to_vec),
         Some(v) => Some(decode_f32_vector(v)?),
     };
     let sparse_index = opt_str(obj, &["SparseIndex", "sparse_index"])?;
@@ -79,7 +154,21 @@ pub(in crate::table::vector) fn decode_hybrid_query_req(
         Some(Value::Null) | None => None,
         Some(v) => Some(decode_sparse_vector(v)?),
     };
-    let text_query = opt_str(obj, &["TextQuery", "text_query"])?;
+    let text_query = if generated.is_some() && sparse_index.is_none() {
+        None
+    } else {
+        opt_str(obj, &["TextQuery", "text_query"])?
+    };
+    if let (Some(index), Some(vector)) = (&dense_index, &dense_vector) {
+        validate_dense_index(schema, index, vector)?;
+    }
+    if generated.is_some()
+        && sparse_index
+            .as_ref()
+            .is_some_and(|name| !schema.sparse_indexes.iter().any(|i| i.name == *name))
+    {
+        return Err(DynamoError::validation("missing sparse index"));
+    }
     let fusion = match obj.get("Fusion").or_else(|| obj.get("fusion")) {
         Some(Value::Null) | None => FusionStrategy::Rrf { k: 60 },
         Some(v) => decode_fusion_strategy(v)?,
@@ -111,17 +200,31 @@ pub(in crate::table::vector) fn decode_hybrid_query_req(
 pub(in crate::table::vector) fn decode_multivec_query_req(
     body: &Value,
     schema: &TableSchema,
+    generated: Option<&[f32]>,
 ) -> Result<(MultiVectorQueryReq, Option<AttributeValue>), DynamoError> {
     let obj = body
         .as_object()
         .ok_or_else(|| DynamoError::validation("multi-vector query body must be a JSON object"))?;
     let index_name = opt_str(obj, &["IndexName", "index_name"])?
         .ok_or_else(|| DynamoError::validation("multi-vector query requires IndexName"))?;
-    let vec_val = obj
-        .get("QueryVectors")
-        .or_else(|| obj.get("query_vectors"))
-        .ok_or_else(|| DynamoError::validation("multi-vector query requires QueryVectors"))?;
-    let query_vectors = decode_multi_vector(vec_val)?;
+    let query_vectors = match generated {
+        Some(v) => vec![v.to_vec()],
+        None => decode_multi_vector(
+            obj.get("QueryVectors")
+                .or_else(|| obj.get("query_vectors"))
+                .ok_or_else(|| DynamoError::validation("missing QueryVectors"))?,
+        )?,
+    };
+    if !schema.multi_vector_indexes.iter().any(|i| {
+        i.name == index_name
+            && query_vectors
+                .iter()
+                .all(|v| v.len() == usize::from(i.dimensions))
+    }) {
+        return Err(DynamoError::validation(
+            "missing multi-vector index or dimension mismatch",
+        ));
+    }
     let payload_filter = decode_opt_payload_filter(obj)?;
     let pk_hint = decode_opt_pk_hint(obj, schema)?;
 
@@ -279,7 +382,7 @@ fn website_rag_query_requests() {
     let mut body = bodies.next().unwrap();
     assert_eq!(body["TableName"], schema.name);
     assert_eq!(
-        decode_hybrid_query_req(&body, &schema).unwrap(),
+        decode_hybrid_query_req(&body, &schema, None).unwrap(),
         (expected.clone(), None)
     );
 
@@ -289,7 +392,7 @@ fn website_rag_query_requests() {
     expected.dense_index = None;
     expected.dense_vector = None;
     assert_eq!(
-        decode_hybrid_query_req(&body, &schema).unwrap(),
+        decode_hybrid_query_req(&body, &schema, None).unwrap(),
         (expected, None)
     );
 }

@@ -20,6 +20,7 @@ use gamja_gateway::table::{TableGatewayConfig, TableGatewayNode};
 use gateway_kit::http::PeerRole;
 use model::time::{Clock, now_ms};
 use parking_lot::Mutex;
+use serde_json::{Value, json};
 use stack::engine::*;
 use stack_client::{DriverSet, StackRegistryClient};
 use std::{
@@ -106,9 +107,25 @@ pub(crate) fn graph(text: &str) -> ResourceGraph {
     lower_root_graph(text, REGION)
 }
 
+async fn make_ns_caller(
+    authority: &auth::Authority,
+    ns: &str,
+    role: &str,
+    policy: Value,
+) -> Arc<Caller> {
+    use crate::common::auth_helpers::mint_asia_sts_creds_in_ns;
+    let (ak, sk, tok) =
+        mint_asia_sts_creds_in_ns(authority, ns, role, &policy.to_string(), role).await;
+    Arc::new(Caller(Credentials {
+        access_key_id: ak,
+        secret_access_key: sk.into(),
+        session_token: Some(tok.into()),
+        expires_at: None,
+    }))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn non_root_table_sigv4_namespace_binding() -> TestResult {
-    use serde_json::{Value, json};
     use stack::{
         lower::{MainTarget, lower},
         spec::{parse_toml, validate},
@@ -168,29 +185,10 @@ stream = "newAndOldImages"
     auth_cfg.network.allow_insecure_loopback = true;
     auth_cfg.providers.bootstrap_admin_password = Some(password.to_owned().into());
     let authority = auth::Authority::new(platform, auth_cfg).await?;
-    let make_ns_caller = |ns: &'static str, role_name: &'static str, policy: Value| {
-        let authority = authority.clone();
-        async move {
-            let (ak, sk, tok) = crate::common::auth_helpers::mint_asia_sts_creds_in_ns(
-                &authority,
-                ns,
-                role_name,
-                &policy.to_string(),
-                role_name,
-            )
-            .await;
-            Ok::<_, Box<dyn std::error::Error>>(Arc::new(Caller(Credentials {
-                access_key_id: ak,
-                secret_access_key: sk.into(),
-                session_token: Some(tok.into()),
-                expires_at: None,
-            })))
-        }
-    };
-
     let acme_table_arn = contracts::authz::Arn::table(REGION, "acme", ACME_TABLE).to_gamja_arn();
     let acme_stream_arn_pat = format!("{acme_table_arn}/stream/*");
     let acme_caller = make_ns_caller(
+        &authority,
         "acme",
         "acme-table-role",
         json!({
@@ -221,10 +219,11 @@ stream = "newAndOldImages"
             ]
         }),
     )
-    .await?;
+    .await;
 
     let beta_table_arn_pat = contracts::authz::Arn::table(REGION, "beta", "*").to_gamja_arn();
     let beta_caller = make_ns_caller(
+        &authority,
         "beta",
         "beta-table-role",
         json!({
@@ -255,7 +254,7 @@ stream = "newAndOldImages"
             ]
         }),
     )
-    .await?;
+    .await;
 
     let start_table_gw = |clock: Arc<FixtureTime>| {
         let pki_gw = pki_gw.clone();
@@ -847,8 +846,18 @@ pki_dir={pki_agent:?}"
     );
     assert_eq!(store.get_namespace("root")?, Some(namespace));
     let edge_addr = edge.addr;
+    let public = |caller: Arc<Caller>| -> TestResult<Arc<PublicClient>> {
+        Ok(Arc::new(PublicClient::new(
+            &format!("http://{edge_addr}"),
+            REGION,
+            caller,
+            log.clone(),
+            HttpClient::new(HttpClientConfig::default())?,
+        )?))
+    };
     let client = async |name: &str,
-                        actions: &str|
+                        actions: &str,
+                        policy_json: Option<&str>|
            -> TestResult<(Arc<PublicClient>, Arc<Caller>)> {
         let key=authority.create_static_key(&admin.cookie,&admin.csrf_token,auth::static_key::CreateStaticKeyRequest{
             name:name.into(),description:"driver tests".into(),namespace:None,role_arn:None,
@@ -875,6 +884,7 @@ pki_dir={pki_agent:?}"
                 auth::sts::assume::AssumeRoleRequest {
                     role_arn: &role,
                     role_session_name: name,
+                    policy_json,
                     duration_seconds: Some(900),
                     ..Default::default()
                 },
@@ -888,18 +898,102 @@ pki_dir={pki_agent:?}"
             expires_at: Some(sts.expiration),
         };
         let caller = Arc::new(Caller(creds));
-        Ok((
-            Arc::new(PublicClient::new(
-                &format!("http://{edge_addr}"),
-                REGION,
-                caller.clone(),
-                log.clone(),
-                HttpClient::new(HttpClientConfig::default())?,
-            )?),
-            caller,
-        ))
+        Ok((public(caller.clone())?, caller))
     };
-    let (api, caller) = client(if promoted { "successor" } else { "driver" }, "*").await?;
+    let (api, caller) = client(if promoted { "successor" } else { "driver" }, "*", None).await?;
+    if standalone {
+        use contracts::{
+            auto_rag::rpc::{AutoRagRpcReq, AutoRagRpcResp},
+            embedding::{EmbeddingProviderSpec, ProviderRequest},
+        };
+        use table::auto_rag::{DeterministicV1, Embedder};
+        use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
+        let (cert, key) = pki.material(PeerRole::Console, "console-search")?;
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(addr),
+            AgentPoolConfig::mtls(pki.ca_bytes(), &cert, &key)?,
+        )?;
+        let registry = pool.autorag_client()?;
+        let spec = EmbeddingProviderSpec::deterministic("embed", 4, 17);
+        let create = AutoRagRpcReq::Provider {
+            account: "root".into(),
+            request: ProviderRequest::CreateEmbeddingProvider(spec.clone()),
+        };
+        let AutoRagRpcResp::Providers(rows) = registry.call(&create)? else {
+            unreachable!()
+        };
+        let binding =
+            json!({"provider_id":"embed","provider_etag":rows[0].row_etag,"generation":0});
+        let vectors = DeterministicV1::from_spec(spec)?.embed(&["sample", "other"])?;
+        let create_table = json!({
+            "TableName":"vectors",
+            "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],
+            "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],
+            "VectorIndexes":[{"IndexName":"dense","VectorAttribute":"emb","Dimension":4,"Embedding":binding}],
+            "MultiVectorIndexes":[{"IndexName":"multi","Attribute":"toks","Dimensions":4,"Embedding":binding}]
+        });
+        dynamo_call(&api, "CreateTable", create_table.clone()).await?;
+        for (id, v) in vectors.iter().enumerate() {
+            let item = json!({"pk":{"S":id.to_string()},"emb":{"V":v},"toks":{"MV":[v]}});
+            dynamo_call(&api, "PutItem", json!({"TableName":"vectors","Item":item})).await?;
+        }
+        use contracts::{branch::*, branch_rpc::BranchRpcReq};
+        let branch_id = BranchId::parse("preview")?;
+        let branches = pool.branch_client()?;
+        branches.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
+            branch_id: branch_id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Table("vectors".into()),
+            as_of: None,
+            owner: Some(BranchOwner::local_admin()),
+        }))?;
+        let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"gamjavector:*","Resource":"*"}]}"#;
+        let (limited, _) = client("limited", "*", Some(policy)).await?;
+        let all = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]});
+        let foreign = public(make_ns_caller(&authority, "foreign", "external", all).await)?;
+        for branch in [false, true] {
+            let v = &vectors[0];
+            let dense = json!({"IndexName":"dense","FilterExpression":"attribute_exists(pk)"});
+            let hybrid = json!({"DenseIndex":"dense"});
+            let multi = json!({"IndexName":"multi"});
+            for (op, field, vector, mut base) in [
+                ("QueryVectors", "Vector", json!(v), dense),
+                ("HybridSearch", "DenseVector", json!(v), hybrid),
+                ("MultiVectorSearch", "QueryVectors", json!([v]), multi),
+            ] {
+                base["TableName"] = "vectors".into();
+                if branch {
+                    base["BranchName"] = "preview".into();
+                }
+                let search =
+                    async |api: &PublicClient, key: &str, value: Value| -> TestResult<Value> {
+                        let mut body = base.clone();
+                        body[key] = value;
+                        Ok(dynamo_call(api, op, body).await?.json()?)
+                    };
+                let explicit = search(&api, field, vector).await?;
+                let hits = explicit.get("Hits").unwrap_or(&explicit["Items"]);
+                assert_eq!(hits.as_array().unwrap().len(), 2);
+                for hit in [op == "HybridSearch", true] {
+                    for denied in [&limited, &foreign] {
+                        let result = search(denied, "TextQuery", json!("sample")).await;
+                        assert!(result.is_err());
+                    }
+                    let mut result = search(&api, "TextQuery", json!("sample")).await?;
+                    let meta = result.as_object_mut().unwrap().remove("Embedding").unwrap();
+                    assert_eq!(meta["Cached"], hit);
+                    assert_eq!(result, explicit);
+                }
+            }
+        }
+        branches.call(&BranchRpcReq::DeleteBranch(DeleteBranchReq { branch_id }))?;
+        dynamo_call(&api, "DeleteTable", json!({"TableName":"vectors"})).await?;
+        dynamo_call(&api, "CreateTable", create_table).await?;
+        let body = json!({"TableName":"vectors","IndexName":"dense","TextQuery":"sample"});
+        let again: Value = dynamo_call(&api, "QueryVectors", body).await?.json()?;
+        assert_eq!(again["Embedding"]["Cached"], false);
+        dynamo_call(&api, "DeleteTable", json!({"TableName":"vectors"})).await?;
+    }
     let drivers = DriverSet::standard(api.clone());
     let spec = SHOP
         .replace("$READ", contracts::iam_actions::s3::GET_OBJECT)
@@ -1366,7 +1460,7 @@ name="shop-race"
     }
 
     let reader = DriverSet::standard(
-        client("reader", contracts::iam_actions::s3::LIST_BUCKET)
+        client("reader", contracts::iam_actions::s3::LIST_BUCKET, None)
             .await?
             .0,
     );
@@ -1566,14 +1660,18 @@ async fn lost_reply(
 async fn dynamo_call(
     api: &PublicClient,
     op: &str,
-    body: serde_json::Value,
+    body: Value,
 ) -> Result<transport::http_client::HttpResponse, PublicApiError> {
+    let service = match op {
+        "HybridSearch" | "QueryVectors" | "MultiVectorSearch" => ServiceId::GamjaVector,
+        _ => ServiceId::DynamoDb,
+    };
     let req = http::Request::post("/")
-        .header(headers::amz::TARGET, format!("DynamoDB_20120810.{op}"))
+        .header(headers::amz::TARGET, service.amz_target(op).unwrap())
         .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
         .body(Bytes::from(serde_json::to_vec(&body).unwrap()))
         .unwrap();
-    api.call(ServiceId::DynamoDb, req).await
+    api.call(service, req).await
 }
 
 async fn adopted_lifecycle(
