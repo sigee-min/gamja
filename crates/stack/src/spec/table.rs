@@ -28,14 +28,14 @@ macro_rules! wire_enum {
 
 // Every field converts through From, using the identical type for primitives.
 macro_rules! wire_struct {
-    ($name:ident { $($(#[$attr:meta])* $field:ident : $ty:ty),+ $(,)? }) => {
+    ($name:ident { $($(#[$attr:meta])* $field:ident : $ty:ty),+ $(,)? } $(, $unbound:ident)?) => {
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         pub struct $name { $($(#[$attr])* pub $field: $ty),+ }
 
         impl From<$name> for contract::$name {
             fn from(value: $name) -> Self {
-                Self { $($field: value.$field.into()),+ }
+                Self { $($field: value.$field.into()),+ $(, $unbound: None)? }
             }
         }
         impl From<contract::$name> for $name {
@@ -165,21 +165,27 @@ wire_struct!(GlobalSecondaryIndex {
     key_schema: KeySchema,
     projection: Projection
 });
-wire_struct!(VectorIndexSpec {
-    name: String,
-    vector_attr: String,
-    dimension: u16,
-    metric: DistanceMetric,
-    quantization: QuantizationKind,
-    nlist: u16,
-});
-wire_struct!(MultiVectorIndexSpec {
-    name: String,
-    attribute: String,
-    dimensions: u16,
-    metric: DistanceMetric,
-    compression: QuantizationKind,
-});
+wire_struct!(
+    VectorIndexSpec {
+        name: String,
+        vector_attr: String,
+        dimension: u16,
+        metric: DistanceMetric,
+        quantization: QuantizationKind,
+        nlist: u16,
+    },
+    embedding
+);
+wire_struct!(
+    MultiVectorIndexSpec {
+        name: String,
+        attribute: String,
+        dimensions: u16,
+        metric: DistanceMetric,
+        compression: QuantizationKind,
+    },
+    embedding
+);
 wire_struct!(PayloadIndexSpec {
     name: String,
     attribute: String,

@@ -143,6 +143,107 @@ fn direct_agent_ensure_idempotency_three_layer_isolation_and_16mib_slab_spill() 
     let gwt_user = gw_table_pool.pooled_table();
     let s3_plat = gw_s3_pool.pooled_platform_table();
 
+    {
+        use contracts::{
+            auto_rag::rpc::*,
+            embedding::{EmbeddingProviderSpec, ProviderRequest},
+            table::{EmbeddingBinding, QuantizationKind, TableDdlPort, TableSpec, VectorIndexSpec},
+        };
+        use table::auto_rag::{DeterministicV1, Embedder};
+        let console = mtls_pool(addr, &ca, &ca_pem, 13, PeerRole::Console, "console-rag")?
+            .autorag_client()?;
+        let client = gw_table_pool.autorag_client()?;
+        let provider = |request| AutoRagRpcReq::Provider {
+            account: "root".into(),
+            request,
+        };
+        let spec = EmbeddingProviderSpec::deterministic("test-embed", 4, 17);
+        let create = provider(ProviderRequest::CreateEmbeddingProvider(spec.clone()));
+        let AutoRagRpcResp::Providers(rows) = console.call(&create)? else {
+            unreachable!()
+        };
+        assert!(client.call(&create).is_err());
+        let provider_id = spec.provider_id.clone();
+        let get = provider(ProviderRequest::GetEmbeddingProvider {
+            provider_id: provider_id.clone(),
+        });
+        assert!(client.call(&get).is_err());
+        let owner = TableOwnership::user("root");
+        let mut table = TableSpec::from(user_table_schema(1, "vectors", owner));
+        let quant = QuantizationKind::Float32;
+        let mut index = VectorIndexSpec::build("dense", "emb", 3, None, None, quant, None)?;
+        index.embedding = Some(EmbeddingBinding {
+            provider_id: spec.provider_id.clone(),
+            provider_etag: rows[0].row_etag.clone(),
+            generation: 0,
+            source: None,
+        });
+        use contracts::table::MultiVectorIndexSpec;
+        let mut mv =
+            MultiVectorIndexSpec::build("multi", "tokens", 4, None, index.metric, None, quant)?;
+        mv.embedding = index.embedding.clone();
+        table.multi_vector_indexes.push(mv);
+        table.vector_indexes.push(index);
+        let ddl = gw_table_pool.table_client()?;
+        assert!(ddl.create_table(&table).is_err());
+        table.vector_indexes[0].dimension = 4;
+        let schema = ddl.create_table(&table)?;
+        let expected = IndexVersion::resolve(&gwt_user.get_table_schema(schema.id)?, "dense")?;
+        let q = EmbedQuery {
+            expected,
+            account: "root".into(),
+            region: "us-east-1".into(),
+            branch: None,
+            input: QueryInput::Text("sample query".into()),
+            deadline_ms: model::time::now_ms() + EMBED_QUERY_MS,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let call = |q| rt.block_on(client.embed_query(q));
+        let start = std::time::Instant::now();
+        let baseline = DeterministicV1::from_spec(spec)?.embed(&["sample query"])?;
+        let local = start.elapsed();
+        let start = std::time::Instant::now();
+        let vector = QueryEmbedding::Vector(baseline[0].clone());
+        assert_eq!(call(q.clone()), Ok((q.expected.clone(), vector)));
+        eprintln!(
+            "registry={local:?} rpc={:?} bytes={}",
+            start.elapsed(),
+            encode_autorag_rpc_req(&AutoRagRpcReq::EmbedQuery(Box::new(q.clone())))?.len()
+        );
+        let mut multi = q.clone();
+        multi.expected = IndexVersion::resolve(&schema, "multi")?;
+        assert!(call(multi).is_ok());
+        assert!(rt.block_on(console.embed_query(q.clone())).is_err());
+        use EmbedError::*;
+        let mut check = q.clone();
+        check.input = QueryInput::Revalidate;
+        let current = (q.expected.clone(), QueryEmbedding::Current);
+        assert_eq!(call(check.clone()), Ok(current));
+        let mut bad = q.clone();
+        bad.account = "foreign".into();
+        assert_eq!(call(bad), Err(Denied));
+        let mut bad = q.clone();
+        bad.expected.incarnation += 1;
+        assert_eq!(call(bad), Err(StaleBinding));
+        let mut bad = q.clone();
+        bad.branch = Some((contracts::branch::BranchId::parse("missing")?, 1, 1));
+        assert_eq!(call(bad), Err(StaleBinding));
+        let mut bad = q.clone();
+        bad.input = QueryInput::Text("x".repeat(contracts::table::MAX_TEXT_QUERY_BYTES + 1));
+        assert_eq!(call(bad), Err(InvalidInput));
+        let mut bad = q.clone();
+        bad.deadline_ms = 0;
+        assert_eq!(call(bad), Err(ProviderTimeout));
+        console.call(&provider(ProviderRequest::DeleteEmbeddingProvider {
+            provider_id,
+        }))?;
+        console.call(&create)?;
+        assert_eq!(call(q), Err(StaleBinding));
+        assert_eq!(call(check), Err(StaleBinding));
+    }
+
     // Direct EnsurePlatformTables: IdVault creates _gamja.{idp,vault,auth}.* idempotently.
     let idv_req = EnsurePlatformTablesRequest {
         tables: vec![

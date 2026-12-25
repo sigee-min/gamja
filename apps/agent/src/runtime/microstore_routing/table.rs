@@ -300,10 +300,18 @@ impl MicroStoreTableRouter {
     /// Creates a user table from an id-less `spec`; the id comes from the router's
     /// [`TableIdAuthorityPort`] (#889). Enrolled agents fail closed: user DDL goes to the controller.
     pub fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
-        let _ddl = self.ddl_lock.lock();
-        let schema = self.allocate_user_schema(spec)?;
-        self.install_table_with_generation(&schema, None)?;
-        Ok(schema)
+        let create = || {
+            let _ddl = self.ddl_lock.lock();
+            let schema = self.allocate_user_schema(spec)?;
+            self.install_table_with_generation(&schema, None)?;
+            Ok(schema)
+        };
+        if spec.embeddings().next().is_none() {
+            return create();
+        }
+        self.metadata_authority_engine()?
+            .auto_rag()
+            .with_user_indexes(spec, create)
     }
 
     pub(super) fn install_table_with_generation(

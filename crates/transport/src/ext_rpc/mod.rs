@@ -456,7 +456,7 @@ crate::cfg_items! {
         mod autorag;
         pub mod stack;
         pub use autorag::{AutoRagClient, AutoRagService};
-        pub use contracts::auto_rag::rpc::{PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ};
+        pub use contracts::auto_rag::rpc::{PATH_AUTORAG_EMBED_QUERY, PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ};
     }
 }
 

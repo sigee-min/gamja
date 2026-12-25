@@ -71,6 +71,7 @@ const fn spec(
 /// Complete typed catalog of every non-wildcard action recognized by Gamja Authz.
 pub const ACTION_CATALOG: &[ActionSpec] = &[
     // rag
+    spec(rag::INVOKE, "provider", false, &[]),
     spec(rag::CREATE, "provider", false, &[]),
     spec(rag::GET, "provider", true, &[]),
     spec(rag::LIST, "provider", true, &[]),

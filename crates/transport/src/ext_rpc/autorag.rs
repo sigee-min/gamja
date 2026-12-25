@@ -5,9 +5,9 @@ use crate::client::{Connection, shard_key};
 use contracts::auto_rag::{
     AutoRagDlqPage, AutoRagStatusReply, BUCKET_AUTO_INDEX_POLICY_PREFIX, DLQ_PAGE_SIZE,
     rpc::{
-        AutoRagDlqReplayReport, AutoRagQueueStats, AutoRagRpcReq, AutoRagRpcResp,
-        MAX_AUTORAG_STATUS_BATCH, PolicyMutation, decode_autorag_rpc_req, decode_autorag_rpc_resp,
-        encode_autorag_rpc_req, encode_autorag_rpc_resp,
+        AutoRagDlqReplayReport, AutoRagQueueStats, AutoRagRpcReq, AutoRagRpcResp, EmbedError,
+        EmbedQuery, EmbedReply, MAX_AUTORAG_STATUS_BATCH, PolicyMutation, decode_autorag_rpc_req,
+        decode_autorag_rpc_resp, encode_autorag_rpc_req, encode_autorag_rpc_resp,
     },
     validate_policy_id,
 };
@@ -26,8 +26,54 @@ ext_rpc_service!(
 );
 
 impl AutoRagClient {
+    /// Single cancellable call. The absolute deadline includes time in both queues.
+    pub async fn embed_query(&self, query: EmbedQuery) -> EmbedReply {
+        query.validate()?;
+        let remaining = query.remaining()?;
+        use contracts::auto_rag::rpc::{QueryEmbedding, QueryInput};
+        let revalidate = matches!(query.input, QueryInput::Revalidate);
+        let expected = query.expected.clone();
+        let limit =
+            crate::ext_rpc::MAX_EXT_RPC_WIRE_BYTES.min(4096 + usize::from(expected.dimension) * 24);
+        let request = AutoRagRpcReq::EmbedQuery(Box::new(query));
+        let call = async {
+            let conn = self.target.for_key(&autorag_shard_key(&request))?;
+            conn.call_raw_binary_async(
+                request.rpc_path(),
+                encode_autorag_rpc_req(&request)?,
+                limit,
+                decode_autorag_rpc_resp,
+            )
+            .await
+        };
+        let response = tokio::time::timeout(remaining, call)
+            .await
+            .map_err(|_| EmbedError::ProviderTimeout)?
+            .map_err(|e| {
+                if matches!(e, Error::Unauthorized) {
+                    EmbedError::Denied
+                } else {
+                    EmbedError::InvalidResult
+                }
+            })?;
+        let AutoRagRpcResp::Embedded(reply) = response else {
+            return Err(EmbedError::InvalidResult);
+        };
+        let (version, vector) = (*reply)?;
+        if version != expected {
+            return Err(EmbedError::StaleBinding);
+        }
+        match &vector {
+            QueryEmbedding::Current if revalidate => {}
+            QueryEmbedding::Vector(values) if !revalidate => version.check_vector(values)?,
+            _ => return Err(EmbedError::InvalidResult),
+        }
+        Ok((version, vector))
+    }
+
     pub fn call(&self, req: &AutoRagRpcReq) -> Result<AutoRagRpcResp> {
         match req {
+            AutoRagRpcReq::EmbedQuery(_) => Err(Error::Unauthorized),
             AutoRagRpcReq::ListPolicies => {
                 let mut by_id = BTreeMap::new();
                 for items in fanout_pages!(covered self, req, AutoRagRpcResp::Policies, "Policies")
@@ -277,6 +323,14 @@ fn autorag_shard_key(req: &AutoRagRpcReq) -> Vec<u8> {
             policy_id: Some(policy_id),
             ..
         } => autorag_policy_key(policy_id),
+        AutoRagRpcReq::EmbedQuery(q) => autorag_policy_key(
+            q.expected
+                .binding
+                .source
+                .as_ref()
+                .map(|s| s.policy_id.as_str())
+                .unwrap_or(&q.account),
+        ),
         AutoRagRpcReq::Provider { account, .. } => autorag_policy_key(account),
         AutoRagRpcReq::UpsertPolicy(p) => autorag_policy_key(&p.policy_id),
         AutoRagRpcReq::EnsureTableAndUpsertPolicy { policy, .. } => {

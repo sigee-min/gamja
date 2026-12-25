@@ -860,7 +860,15 @@ mod scale {
         let w = rt.zero_egress_worker();
         rt.set_reconcile_interval_ms(1_000);
         assert_eq!(job(&w, al)?.last_reconciled_ms, Some(0));
-        rt.put_bucket_auto_index(&req(bt, Some("local-4d")))?; // oversized docs/big.txt stays
+        let serving = || {
+            rt.catalog_port()
+                .get_table_by_name(&contracts::table::TableName::parse(
+                    &job(&w, bt)?.target_table,
+                )?)
+        };
+        let before = serving()?;
+        rt.put_bucket_auto_index(&req(bt, Some("local-4d")))?;
+        assert_eq!(serving()?, before); // oversized docs/big.txt stays
         let done = || -> Result<bool> {
             let jb = job(&w, bt)?;
             Ok(job(&w, al)?.last_reconciled_ms > Some(0)
@@ -874,6 +882,10 @@ mod scale {
             rt.step_once(4)?;
         }
         assert!(done()?);
+        let current = serving()?;
+        assert_ne!(current.id, before.id);
+        let b = current.vector_indexes[0].embedding.as_ref().unwrap();
+        assert_eq!((b.provider_id.as_str(), b.generation), ("local-4d", 1));
         let mut exp: Vec<_> = ["d0", "d1", "d2", "d3", "extra", "stale"]
             .map(|k| (format!("docs/{k}.txt"), Some(format!("e-{k}"))))
             .into();
@@ -1655,13 +1667,8 @@ mod scale {
         rt.ensure_table(TableId(909), &p3, "local")?;
         w.upsert_policy(&p3)?;
         {
-            use super::super::registry::EmbedderRegistry as Reg;
             use table::auto_rag::{AutoRagIndexer as Ix, IndexObjectRequest as Rq};
-            let emb3 = Reg {
-                runtime: &rt,
-                policy: &p3,
-            }
-            .resolve("local", "local-4d")?;
+            let emb3 = rt.resolve_embedder(rt.provider("local", "local-4d")?, Some(&p3), None)?;
             let ix = Ix::new(fx.tr.engine(), Some(emb3.as_ref()), cdc);
             let put = |k: &str, et: &str, b: &[u8]| {
                 ix.index_object(Rq {
@@ -1732,10 +1739,6 @@ mod scale {
     }
 }
 
-fn check_embeddings(objects: usize, calls: usize) -> std::result::Result<(), usize> {
-    if objects == calls { Ok(()) } else { Err(calls) }
-}
-
 fn backfill_restart(page: usize, steps: usize, total: usize) -> Result<()> {
     let interrupted = page * steps;
     let dir = tempfile::tempdir()?;
@@ -1802,22 +1805,18 @@ fn backfill_restart(page: usize, steps: usize, total: usize) -> Result<()> {
     assert_eq!(done.failed, 0);
     assert_eq!(done.pending, 0);
 
-    let check = || check_embeddings(total, embed_calls.load(Ordering::Relaxed));
-    assert_eq!(check(), Ok(()), "unexpected backfill embedding count");
+    assert_eq!(embed_calls.load(Ordering::Relaxed), total);
 
     let tid = fx.table_id(&target_table_name)?;
     for index in [0, interrupted - 1, interrupted, total - 1] {
         let key = format!("doc-{index:05}.txt");
         assert_eq!(query_doc_chunks(&engine, tid, "docs", &key)?, 1);
     }
-    let policy = rt.get_policy("bucket.docs")?.unwrap();
-    let registry = super::registry::EmbedderRegistry {
-        runtime: &rt,
-        policy: &policy,
-    };
-    let embedder = registry.resolve("local", "local-4d")?;
-    let vectors = embedder.embed(&["gamja document number 0 content alpha beta"])?;
-    embed_calls.fetch_add(vectors.len(), Ordering::Relaxed);
-    assert_eq!(check(), Err(total + 1));
+    let schema = engine.get_table_schema(tid)?;
+    let binding = schema.vector_indexes[0].embedding.as_ref().unwrap();
+    assert_eq!(
+        binding.provider_etag,
+        rt.provider("local", "local-4d")?.row_etag
+    );
     Ok(())
 }

@@ -40,6 +40,7 @@ fn schema(id: TableId, name: &str) -> TableSchema {
         lsis: vec![],
         gsis: vec![],
         vector_indexes: vec![VectorIndexSpec {
+            embedding: None,
             name: "emb_idx".into(),
             vector_attr: "emb".into(),
             dimension: 4,
@@ -62,6 +63,7 @@ fn schema(id: TableId, name: &str) -> TableSchema {
             field_type: PayloadFieldType::TagSet,
         }],
         multi_vector_indexes: vec![MultiVectorIndexSpec {
+            embedding: None,
             name: "mv_idx".into(),
             attribute: "tokens".into(),
             dimensions: 4,

@@ -193,7 +193,8 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         rag_rpc.handle(AutoRagRpcReq::UpsertPolicy(policy_v1.clone()))?;
 
         // 2. Now create `kb_chunks` with a TableId hashed onto a NON-authority shard (shard != 0)!
-        let target_spec = default_rag_table_schema(TableId(2000), &policy_v1, "root")?.into();
+        let target_spec =
+            default_rag_table_schema(TableId(2000), &policy_v1, "root", None, 0)?.into();
         target_tid = create_on_non_primary_shard(&router, &table_router, &target_spec)?;
         assert_eq!(
             table_router
@@ -392,7 +393,13 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         let (vid, mut vp, eng, met) = (TableId(9000), policy_v1.clone(), rt.engine(), rt.metrics());
         vp.target_table = "kb_vec_inv".into();
         (vp.provider_id, vp.provider_dims) = (Some("p".into()), Some(4));
-        eng.create_table(&default_rag_table_schema(vid, &vp, "root")?)?;
+        eng.create_table(&default_rag_table_schema(
+            vid,
+            &vp,
+            "root",
+            Some(contracts::Ulid::try_new().unwrap().to_string()),
+            0,
+        )?)?;
         let st = eng.store();
         let raw = |k: &[u8], v: Option<&[u8]>| -> Result<()> {
             let mut tx = st.begin_write()?;
@@ -509,7 +516,7 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         assert_eq!(put("b-own", "own_tbl")?.other_policies, ["a-sib", "z-sib"]);
         let mut op = policy_v1.clone();
         op.target_table = "own_tbl".into();
-        let sc = default_rag_table_schema(TableId(3000), &op, "root")?.into();
+        let sc = default_rag_table_schema(TableId(3000), &op, "root", None, 0)?.into();
         let oid = table_router.create_table(&sc)?.id.get();
         let oj = mj("b-own", "bucket.b-own", "own_tbl", oid);
         wr(&pr(ij, "b-own"), Some(&oj))?;
@@ -949,7 +956,7 @@ mod durability {
         if let Some(root) = std::env::var_os(CHILD) {
             let pair = K4ReplicatedAgentPair::start_in(root.as_ref(), "rag-source", 87, 1, false)?;
             let router = pair.primary().table_router().unwrap();
-            let spec = default_rag_table_schema(TableId(2000), &policy, "root")?.into();
+            let spec = default_rag_table_schema(TableId(2000), &policy, "root", None, 0)?.into();
             let id =
                 create_on_non_primary_shard(&pair.primary().microstore_router(), &router, &spec)?;
             let rt = router.metadata_authority_engine()?;

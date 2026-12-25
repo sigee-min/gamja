@@ -14,7 +14,13 @@ use table::auto_rag::default_rag_table_schema;
 impl AutoRagRuntime {
     fn provision(&self, policy: &AutoRagPolicy, n: u64, incarnation: u64) -> Result<RagBinding> {
         let owner_ns = self.provider_account(policy)?;
-        let mut schema = TableSpec::from(default_rag_table_schema(TableId(1), policy, owner_ns)?);
+        let mut schema = TableSpec::from(default_rag_table_schema(
+            TableId(1),
+            policy,
+            owner_ns,
+            self.provider_version(policy)?,
+            n,
+        )?);
         schema.incarnation = incarnation;
         let reply =
             self.catalog_port()

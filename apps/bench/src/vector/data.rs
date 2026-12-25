@@ -159,6 +159,7 @@ pub fn build_hybrid_schema(id: TableId) -> TableSchema {
         lsis: Vec::new(),
         gsis: Vec::new(),
         vector_indexes: vec![VectorIndexSpec {
+            embedding: None,
             name: "dense_idx".into(),
             vector_attr: "emb".into(),
             dimension: DIM_DENSE as u16,
@@ -219,6 +220,7 @@ pub fn build_multivec_schema(id: TableId) -> TableSchema {
         payload_indexes: Vec::new(),
         multi_vector_indexes: vec![
             MultiVectorIndexSpec {
+                embedding: None,
                 name: "mv_f32".into(),
                 attribute: "mv_exact".into(),
                 dimensions: DIM_MV as u16,
@@ -226,6 +228,7 @@ pub fn build_multivec_schema(id: TableId) -> TableSchema {
                 compression: QuantizationKind::Float32,
             },
             MultiVectorIndexSpec {
+                embedding: None,
                 name: "mv_rq4".into(),
                 attribute: "mv_quant".into(),
                 dimensions: DIM_MV as u16,

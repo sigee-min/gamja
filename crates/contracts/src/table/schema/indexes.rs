@@ -284,14 +284,116 @@ impl PayloadIndexSpec {
     }
 }
 
+/// Pins the source without copying the bucket record into an index description.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct MultiVectorIndexSpec {
-    pub name: String,
-    pub attribute: String,
-    pub dimensions: u16,
-    pub metric: DistanceMetric,
-    pub compression: VectorCompression,
+#[serde(deny_unknown_fields)]
+pub struct EmbeddingSource {
+    pub policy_id: String,
+    version: [u8; 32],
 }
+
+impl EmbeddingSource {
+    pub fn from_policy(p: &crate::auto_rag::AutoRagPolicy) -> Result<Self> {
+        let bytes =
+            serde_json::to_vec(&(&p.source_bucket, &p.source_owner)).map_err(Error::backend)?;
+        Ok(Self {
+            policy_id: p.policy_id.clone(),
+            version: model::crypto::sha256(&bytes),
+        })
+    }
+}
+
+/// The provider row is immutable. Its etag fences deletion and reuse of the same ID.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddingBinding {
+    pub provider_id: String,
+    pub provider_etag: String,
+    pub generation: u64,
+    pub source: Option<EmbeddingSource>,
+}
+
+impl EmbeddingBinding {
+    pub fn validate(&self) -> Result<()> {
+        crate::embedding::validate_provider_id(&self.provider_id)?;
+        ensure(
+            self.provider_etag
+                .parse::<crate::Ulid>()
+                .is_ok_and(|tag| tag.to_u128() != 0),
+            "invalid provider version",
+        )?;
+        if let Some(source) = &self.source {
+            crate::auto_rag::validate_policy_id(&source.policy_id)?;
+            ensure(source.version != [0; 32], "invalid source version")?;
+        } else {
+            ensure(
+                self.generation == 0,
+                "user index generation must start at zero",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+// GJTB01 is positional, including inside catalog records. Tags 0..=2 are the
+// original DistanceMetric bytes. Tag 3 introduces a complete bound index.
+#[derive(Serialize, Deserialize)]
+enum IndexMetric<B> {
+    Cosine,
+    Dot,
+    L2,
+    Bound(DistanceMetric, B),
+}
+
+macro_rules! vector_index {
+    ($name:ident, $attr:ident, $dim:ident, $($field:ident : $ty:ty),+) => {
+        #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(remote = "Self")]
+        pub struct $name {
+            pub name: String,
+            pub $attr: String,
+            pub $dim: u16,
+            pub metric: DistanceMetric,
+            $(pub $field: $ty,)+
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub embedding: Option<EmbeddingBinding>,
+        }
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+                if s.is_human_readable() {
+                    return Self::serialize(self, s);
+                }
+                let tag = match &self.embedding {
+                    Some(b) => IndexMetric::Bound(self.metric, b),
+                    None => match self.metric {
+                        DistanceMetric::Cosine => IndexMetric::Cosine,
+                        DistanceMetric::Dot => IndexMetric::Dot,
+                        DistanceMetric::L2 => IndexMetric::L2,
+                    }
+                };
+                (&self.name, &self.$attr, self.$dim, tag, $(self.$field),+).serialize(s)
+            }
+        }
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                if d.is_human_readable() {
+                    return Self::deserialize(d);
+                }
+                let (name, $attr, $dim, tag, $($field),+) =
+                    <(String, String, u16, IndexMetric<EmbeddingBinding>, $($ty),+)>::deserialize(d)?;
+                let (metric, embedding) = match tag {
+                    IndexMetric::Cosine => (DistanceMetric::Cosine, None),
+                    IndexMetric::Dot => (DistanceMetric::Dot, None),
+                    IndexMetric::L2 => (DistanceMetric::L2, None),
+                    IndexMetric::Bound(m, b) => (m, Some(b)),
+                };
+                Ok(Self { name, $attr, $dim, metric, $($field,)+ embedding })
+            }
+        }
+    }
+}
+vector_index!(MultiVectorIndexSpec, attribute, dimensions, compression: VectorCompression);
+vector_index!(VectorIndexSpec, vector_attr, dimension, quantization: QuantizationKind, nlist: u16);
 
 impl MultiVectorIndexSpec {
     pub fn build(
@@ -304,6 +406,7 @@ impl MultiVectorIndexSpec {
         default_compression: QuantizationKind,
     ) -> Result<Self> {
         Ok(Self {
+            embedding: None,
             metric: metric.map_or(Ok(default_metric), str::parse)?,
             compression: compression.map_or(Ok(default_compression), str::parse)?,
             name: name.into(),
@@ -313,6 +416,9 @@ impl MultiVectorIndexSpec {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(binding) = &self.embedding {
+            binding.validate()?;
+        }
         validate_index_name_and_attr(
             &self.name,
             "multi-vector index name must be 3..=255 ASCII [a-zA-Z0-9_.-]",
@@ -326,16 +432,6 @@ impl MultiVectorIndexSpec {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct VectorIndexSpec {
-    pub name: String,
-    pub vector_attr: String,
-    pub dimension: u16,
-    pub metric: DistanceMetric,
-    pub quantization: QuantizationKind,
-    pub nlist: u16,
-}
-
 impl VectorIndexSpec {
     pub fn build(
         name: impl Into<String>,
@@ -347,6 +443,7 @@ impl VectorIndexSpec {
         nlist: Option<u16>,
     ) -> Result<Self> {
         Ok(Self {
+            embedding: None,
             metric: metric.map_or(Ok(DistanceMetric::Cosine), str::parse)?,
             quantization: quantization.map_or(Ok(default_quantization), str::parse)?,
             name: name.into(),
@@ -357,6 +454,9 @@ impl VectorIndexSpec {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(binding) = &self.embedding {
+            binding.validate()?;
+        }
         validate_index_name_and_attr(
             &self.name,
             "vector index name must be 3..=255 ASCII [a-zA-Z0-9_.-]",

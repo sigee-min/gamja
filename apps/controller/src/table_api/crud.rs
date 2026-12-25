@@ -44,6 +44,10 @@ pub(crate) fn handle_create_table(
         if req.spec.is_platform_managed() || is_platform_table_name(&req.spec.name) {
             return Err(error_response(Error::Unauthorized));
         }
+        // Only the Agent registry can attest a user-supplied provider row.
+        if req.spec.embeddings().next().is_some() {
+            return Err(error_response(Error::FeatureNotActive));
+        }
         req.validate().map_err(error_response)?;
         let (schema, directory) = allocate_and_propose_table(
             consensus,

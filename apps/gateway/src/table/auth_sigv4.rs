@@ -95,7 +95,7 @@ pub struct SigV4Verifier {
 }
 
 impl SigV4Verifier {
-    pub(crate) fn from_authorizer(inner: GatewaySigV4Authorizer) -> Self {
+    pub fn from_authorizer(inner: GatewaySigV4Authorizer) -> Self {
         Self { inner }
     }
 
@@ -276,6 +276,139 @@ impl SigV4Verifier {
             .verify_ctx(request, is_write, ctx, model::time::now_secs())
             .await?;
         Ok(into_auth_identity(verified))
+    }
+
+    /// Private search capability. The caller supplies the signed search context,
+    /// never a provider, account, region, or endpoint.
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(dead_code, reason = "public search integration follows in #1478")
+    )]
+    pub async fn embed_query(
+        &self,
+        request: SigV4Request<'_>,
+        ctx: &TableAuthContext<'_>,
+        pool: &transport::AgentPool,
+        index: &str,
+        input: contracts::auto_rag::rpc::QueryInput,
+        caller_deadline_ms: u64,
+    ) -> Result<
+        (
+            contracts::auto_rag::rpc::IndexVersion,
+            contracts::auto_rag::rpc::QueryEmbedding,
+        ),
+        DynamoError,
+    > {
+        use contracts::auto_rag::rpc::{EMBED_QUERY_MS, EmbedError, EmbedQuery, IndexVersion};
+        let denied = || DynamoError::access_denied("query embedding denied");
+        let timeout = || DynamoError::new(DynamoErrorCode::InternalServerError, "ProviderTimeout");
+        let start = model::time::now_ms();
+        let deadline_ms = caller_deadline_ms.min(start.saturating_add(EMBED_QUERY_MS));
+        if deadline_ms <= start {
+            return Err(timeout());
+        }
+        let run = async {
+            let spec = ctx
+                .spec
+                .filter(|s| {
+                    matches!(
+                        s.op,
+                        TargetOp::QueryVectors
+                            | TargetOp::HybridSearch
+                            | TargetOp::MultiVectorSearch
+                    )
+                })
+                .ok_or_else(denied)?;
+            let tables = spec.tables(ctx.body.ok_or_else(denied)?)?;
+            let [table] = tables.as_slice() else {
+                return Err(denied());
+            };
+            let table = *table;
+            let ctx = TableAuthContext {
+                freshness: VerificationFreshness::LiveControlPlane,
+                ..*ctx
+            };
+            let caller = self
+                .verify_and_authorize_ctx(request, spec.iam_action, Some(table), false, &ctx)
+                .await?;
+            let executor = Arc::clone(ctx.executor.ok_or_else(denied)?);
+            let selector = ctx.branch_ctx.cloned();
+            let name = table.to_owned();
+            let (schema, branch) = tokio::task::spawn_blocking(move || {
+                if let Some(selector) = selector {
+                    if selector.as_of_ms.is_some() {
+                        return Err(DynamoError::validation("snapshot embedding unavailable"));
+                    }
+                    let id = BranchId::parse(selector.branch_name.as_deref().unwrap_or_default())
+                        .map_err(|_| denied())?;
+                    if !id.is_main() {
+                        let branch = executor
+                            .branch_port()
+                            .ok_or_else(denied)?
+                            .get_branch(&id)?
+                            .ok_or_else(denied)?;
+                        if branch.branch_id != id
+                            || branch.status != BranchStatus::Active
+                            || !matches!(branch.scope, BranchScope::Table(t) if t == name)
+                        {
+                            return Err(denied());
+                        }
+                        return Ok((
+                            executor.resolve_branch_schema(&name, &selector)?,
+                            Some((id, branch.base_generation, branch.base_timestamp_ms)),
+                        ));
+                    }
+                }
+                Ok((executor.resolve_schema(&name)?, None))
+            })
+            .await
+            .map_err(|_| denied())??;
+            if schema.name != table || schema.user_namespace() != Some(&caller.namespace) {
+                return Err(denied());
+            }
+            let expected = IndexVersion::resolve(&schema, index)
+                .map_err(|_| DynamoError::validation("index requires an explicit vector"))?;
+            let region = self.inner.region();
+            let arn = Arn::rag_provider(region, &caller.namespace, &expected.binding.provider_id)
+                .to_gamja_arn();
+            let invoke = self
+                .verify_and_authorize_resource_arn_ctx(
+                    request,
+                    contracts::iam_actions::rag::INVOKE,
+                    arn,
+                    false,
+                    &ctx,
+                )
+                .await?;
+            if invoke != caller {
+                return Err(denied());
+            }
+            let q = EmbedQuery {
+                account: caller.namespace,
+                region: region.into(),
+                branch,
+                expected,
+                input,
+                deadline_ms,
+            };
+            pool.autorag_client()
+                .map_err(|_| denied())?
+                .embed_query(q)
+                .await
+                .map_err(|e| match e {
+                    EmbedError::Denied => denied(),
+                    EmbedError::InvalidInput => DynamoError::validation("invalid embedding input"),
+                    EmbedError::ProviderTimeout => timeout(),
+                    EmbedError::InvalidResult => DynamoError::new(
+                        DynamoErrorCode::InternalServerError,
+                        "invalid embedding result",
+                    ),
+                    EmbedError::StaleBinding => DynamoError::validation("stale embedding binding"),
+                })
+        };
+        tokio::time::timeout(std::time::Duration::from_millis(deadline_ms - start), run)
+            .await
+            .map_err(|_| timeout())?
     }
 
     pub fn table_arn(&self, namespace: &str, table_name: &str) -> String {

@@ -897,6 +897,7 @@ mod dense_partition_order {
             lsis: vec![],
             gsis: vec![],
             vector_indexes: vec![VectorIndexSpec {
+                embedding: None,
                 name: "emb_idx".into(),
                 vector_attr: "emb".into(),
                 dimension: 2,

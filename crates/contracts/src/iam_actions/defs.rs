@@ -338,6 +338,7 @@ pub mod stack {
 }
 
 pub mod rag {
+    pub const INVOKE: &str = "rag:InvokeEmbeddingProvider";
     pub const CREATE: &str = "rag:CreateEmbeddingProvider";
     pub const GET: &str = "rag:GetEmbeddingProvider";
     pub const LIST: &str = "rag:ListEmbeddingProviders";

@@ -338,7 +338,7 @@ crate::cfg_items! {
         }
     }
     feature = "table" => {
-        use super::{AutoRagService, PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ};
+        use super::{AutoRagService, PATH_AUTORAG_EMBED_QUERY, PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ};
         use contracts::auto_rag::rpc::{AutoRagRpcReq, AutoRagRpcResp};
 
         const AUTORAG_ROLES: [PeerRole; 5] = [
@@ -354,7 +354,7 @@ crate::cfg_items! {
             fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp>;
         }
 
-        /// `:7000` extension mounting `/v1/autorag/{read,event,admin}`.
+        /// `:7000` extension mounting `/v1/autorag/*`.
         pub type AutoRagRpcExtension = ServiceExtension<dyn AutoRagRpcHandler>;
 
         impl ExtService for dyn AutoRagRpcHandler {
@@ -366,6 +366,13 @@ crate::cfg_items! {
                     handler,
                     AutoRagRpcHandler::handle,
                     &[
+                        (
+                            PATH_AUTORAG_EMBED_QUERY,
+                            QosTier::P0,
+                            Class::Control,
+                            &[PeerRole::GatewayTable],
+                            |role, _| role == Some(PeerRole::GatewayTable),
+                        ),
                         (
                             PATH_AUTORAG_READ,
                             QosTier::P0,

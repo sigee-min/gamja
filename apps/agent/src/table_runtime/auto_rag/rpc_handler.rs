@@ -1,3 +1,4 @@
+mod embed_query;
 mod ownership;
 use super::{PolicyKeyFilter, UpsertPrecondition};
 use crate::{runtime::microstore_routing::MicroStoreTableRouter, table_runtime::TableRuntime};
@@ -363,6 +364,9 @@ fn read_status_batch(
 impl AutoRagRpcHandler for AgentAutoRagRpc {
     fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
         match req {
+            AutoRagRpcReq::EmbedQuery(q) => {
+                Ok(AutoRagRpcResp::Embedded(Box::new(self.embed_query(*q))))
+            }
             AutoRagRpcReq::Provider { account, request } => {
                 let authority = self.authority_engine()?;
                 Ok(AutoRagRpcResp::Providers(
@@ -452,11 +456,15 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 if let Some(old) = authority.auto_rag().get_policy(&policy.policy_id)? {
                     authority.auto_rag().check_binding(&old)?;
                 }
-                authority.auto_rag().bind_provider(&mut policy, false)?;
+                let etag = authority.auto_rag().bind_provider(&mut policy, false)?;
                 let target_rt = self.table_router.engine_for_table(table_id)?;
-                target_rt
-                    .auto_rag()
-                    .ensure_table(table_id, &policy, &owner_ns)?;
+                table::auto_rag::ensure_rag_table(
+                    target_rt.engine(),
+                    table_id,
+                    &policy,
+                    &owner_ns,
+                    etag,
+                )?;
                 target_rt.metrics.refresh_inventory(target_rt.engine());
                 self.validate_policy_target(&policy)?;
                 authority
