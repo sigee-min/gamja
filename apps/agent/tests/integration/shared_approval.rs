@@ -272,12 +272,12 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
             writer: [7; 16],
         },
     };
-    let mut expected = vec![0u8; 4 * 32 * SECTOR_BYTES];
-    let size = (expected.len() + SECTOR_BYTES) as u64;
+    let (marker, epoch) = (4 * 32, acc.owner_epoch);
+    let mut expected = vec![0u8; (marker + 1) * SECTOR_BYTES];
     for rt in [&c.rt_p, &c.rt_f1, &c.rt_f2] {
         let admin = rt.pool().offline_block_owner(ShardId(1));
-        admin.create(VOL_ID, OwnerEpoch(1), size).unwrap();
-        admin.grant(VOL_ID, OwnerEpoch(1), acc.attachment).unwrap();
+        admin.create(VOL_ID, epoch, expected.len() as u64).unwrap();
+        admin.grant(VOL_ID, epoch, acc.attachment).unwrap();
     }
     // Each follower's Store writer is mostly taken: its checkpoint has to wait, not refuse.
     for rt in [&c.rt_f1, &c.rt_f2].map(Arc::downgrade) {
@@ -305,8 +305,9 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
         }
     }
     assert!(held.is_none(), "payload was reused under an open reader");
-    blk.write(acc, expected.len() as u64, &[255; SECTOR_BYTES])
-        .unwrap();
+    let at = marker * SECTOR_BYTES;
+    expected[at..].fill(255);
+    blk.write(acc, at as u64, &expected[at..]).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     while c.rt_f1.last_order().min(c.rt_f2.last_order()) < c.rt_p.last_order() {
         assert!(Instant::now() < deadline, "a follower fell behind");
@@ -324,7 +325,7 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
         assert_eq!(got, expected, "{node}");
     }
     for (node, hold) in [("p.img", 4), ("f2.img", 0)] {
-        unmark(&dir.path().join(node), hold != 0);
+        unmark(&dir.path().join(node), (hold != 0).then_some(marker as u64));
         let rt = open_shared_rt(&dir.path().join(node)).unwrap();
         assert_eq!(rt.pending_status().unwrap().hold as u8, hold, "{node}");
         assert_eq!(rt.require_leadable().is_ok(), hold == 0, "{node}");
@@ -332,24 +333,23 @@ fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
     }
 }
 
-fn unmark(image: &Path, damage: bool) {
+fn unmark(image: &Path, damage: Option<u64>) {
     wait_for_device_lock_release(image);
     let group = volume::device::Group::open(&[image.to_path_buf()]).unwrap();
     let store = pool::Pool::open_store(group, volume::Limits::default()).unwrap();
-    let snap = store.snapshot().unwrap();
-    let mut touched = [0, 0];
-    let cut = |tx: &mut volume::Transaction<'_>| {
-        for (key, value) in snap.scan_prefix_iter(b"", 128).map(Result::unwrap) {
-            if value.len() == 40 && value[32..] == 1u64.to_be_bytes() {
-                tx.put(&key, &value[..32])?;
-                touched[0] += 1;
-            } else if damage && value == [255; SECTOR_BYTES] {
-                tx.put(&key, &Magic::PoolBlockApprovalRef.as_4())?;
-                touched[1] += 1;
-            }
-        }
-        Ok(())
-    };
-    store.transaction(cut).unwrap();
-    assert_eq!(touched, [2, usize::from(damage)], "cursors, sectors");
+    let mut tx = store.begin_write().unwrap();
+    for lane in [0u16, 1] {
+        let key = [b"\x80volume/shard-cut/".as_slice(), &lane.to_be_bytes()].concat();
+        let cursor = tx.get(&key).unwrap().unwrap();
+        assert_eq!(&cursor[32..], &1u64.to_be_bytes());
+        tx.put(&key, &cursor[..32]).unwrap();
+    }
+    if let Some(index) = damage {
+        let prefix = contracts::storage::BLOCK_KEY_PREFIX;
+        let key = [prefix, &1u32.to_be_bytes(), &VOL_ID.0, &index.to_be_bytes()].concat();
+        assert_eq!(&*tx.get(&key).unwrap().unwrap(), &[255; SECTOR_BYTES]);
+        tx.put(&key, &Magic::PoolBlockApprovalRef.as_4()).unwrap();
+    }
+    assert_eq!(tx.operations(), 2 + usize::from(damage.is_some()));
+    tx.commit().unwrap();
 }
