@@ -5,8 +5,8 @@ mod projection;
 
 pub use checkpoint::checkpoint;
 pub(crate) use projection::{
-    Installed, accumulate_pending_dataset_deltas, capture, checkpoint_datasets, has_pending,
-    install, pending_dataset_count, read,
+    Installed, accumulate_pending_dataset_deltas, capture, checkpoint_datasets, decode,
+    has_pending, pending_dataset_count, read,
 };
 
 use super::{Files, Pool};

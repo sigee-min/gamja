@@ -147,19 +147,7 @@ impl Runtime {
                 || false,
                 |slots| {
                     for row in slots.iter().flatten() {
-                        let matched = match &row.kind {
-                            crate::approval::slot_window::ProjectedKind::Object(o) => {
-                                o.object.dataset_id == dataset
-                            }
-                            crate::approval::slot_window::ProjectedKind::Files(f) => {
-                                f.dataset == dataset
-                            }
-                            crate::approval::slot_window::ProjectedKind::Merge(m) => {
-                                crate::approval::object_merge::entry_dataset(m)? == dataset
-                            }
-                            crate::approval::slot_window::ProjectedKind::Block(_) => false,
-                        };
-                        if matched {
+                        if row.dataset()? == Some(dataset) {
                             return Ok(true);
                         }
                     }

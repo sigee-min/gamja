@@ -1,6 +1,6 @@
 //! Files approval projection installation, bounded reads, and pending usage deltas.
 
-use super::{FRAGMENTS, corrupt, dataset, decode_descriptor};
+use super::{FRAGMENTS, corrupt, decode_descriptor};
 use crate::approval::slot_window::{
     LANES, ProjectedEntry, ProjectedKind, ProjectionWindow, WINDOW, is_dataset_retired,
     record_pending_usage_delta,
@@ -71,29 +71,24 @@ pub(crate) struct Installed {
     pub(crate) dataset: DatasetId,
     pub(crate) inode: u64,
     pub(crate) end: u64,
-    order: u64,
     batch: ApprovedBatch,
 }
 
 fn matches_target(row: &ProjectedEntry, dataset: DatasetId, inode: Option<u64>) -> bool {
-    row.as_files()
-        .is_some_and(|f| f.dataset == dataset && inode.is_none_or(|id| f.inode == id))
+    matches!(&row.kind, ProjectedKind::Files(f) if f.dataset == dataset && inode.is_none_or(|id| f.inode == id))
 }
 
-pub(crate) fn install(
-    projection: &ProjectionWindow,
-    payload: Payload<'_>,
+pub(crate) fn decode(
+    store: &Store,
+    payload: &Payload<'_>,
     record: &Record,
-    decision: Decision<'_>,
+    decision: &Decision<'_>,
+    dataset: DatasetId,
     memory: Option<MemoryLease>,
-) -> Result<()> {
-    if !payload.belongs_to(projection.store()) {
-        return Err(corrupt());
-    }
-    let dataset = dataset(&decision)?;
-    let (edit, parsed_hashes) = decode_descriptor(record, &decision)?;
+) -> Result<Installed> {
+    let (edit, parsed_hashes) = decode_descriptor(record, decision)?;
     let address = payload.segment_address(0, edit.bytes as usize)?;
-    let memory = memory.map_or_else(|| reserve_range(projection.store()), Ok)?;
+    let memory = memory.map_or_else(|| reserve_range(store), Ok)?;
     let mut hashes = [ChunkId([0; 32]); FRAGMENTS];
     for (target, hash) in hashes.iter_mut().zip(parsed_hashes) {
         *target = hash;
@@ -108,22 +103,12 @@ pub(crate) fn install(
             _memory: memory,
         }),
     )?;
-    projection.insert(
-        &payload,
-        record,
-        Arc::new(ProjectedEntry::new(
-            payload.incarnation(),
-            record.sequence(),
-            payload.checkpoint_reader(),
-            ProjectedKind::Files(Installed {
-                dataset,
-                inode,
-                end,
-                order: decision.order,
-                batch: Arc::new([edit]),
-            }),
-        )),
-    )
+    Ok(Installed {
+        dataset,
+        inode,
+        end,
+        batch: Arc::new([edit]),
+    })
 }
 
 /// Enumerate the Files namespaces in the captured visible prefixes.
@@ -131,8 +116,10 @@ pub(crate) fn checkpoint_datasets(
     projection: &ProjectionWindow,
     through: [u64; LANES],
 ) -> Result<[Option<DatasetId>; WINDOW]> {
-    let mut datasets =
-        projection.pending_through(through, |record| record.as_files().map(|f| f.dataset))?;
+    let mut datasets = projection.pending_through(through, |record| match &record.kind {
+        ProjectedKind::Files(f) => Some(f.dataset),
+        _ => None,
+    })?;
     datasets.sort_unstable_by_key(|dataset| dataset.map(|dataset| dataset.0));
     Ok(datasets)
 }
@@ -150,29 +137,25 @@ pub(crate) fn capture(
     dataset: DatasetId,
     inode: Option<u64>,
 ) -> Result<(Snapshot, Option<ApprovedView>)> {
-    let pending = projection.snapshot_dataset_entries(
-        dataset,
-        |row| matches_target(row, dataset, inode),
-        "Files approval",
-    )?;
-    if pending.retired {
+    let (snapshot, mut rows, memory) = projection
+        .snapshot_pending_entries(|row| matches_target(row, dataset, inode), "Files approval")?;
+    if is_dataset_retired(&snapshot, dataset)? {
         return Err(Error::NotFound);
     }
-    let mut rows = pending.rows;
-    let Some(mut memory) = pending.memory.filter(|_| !rows.is_empty()) else {
-        return Ok((pending.snapshot, None));
+    let Some(mut memory) = memory.filter(|_| !rows.is_empty()) else {
+        return Ok((snapshot, None));
     };
-    rows.sort_unstable_by_key(|row| row.as_files().map_or(0, |f| f.order));
+    rows.sort_unstable_by_key(|row| row.order);
     let mut batches = Vec::new();
     batches.try_reserve_exact(rows.len()).map_err(|_| {
         Error::ResourceExhausted("Files approval projection allocation failed".into())
     })?;
-    batches.extend(
-        rows.into_iter()
-            .filter_map(|row| row.as_files().map(|f| f.batch.clone())),
-    );
+    batches.extend(rows.into_iter().filter_map(|row| match &row.kind {
+        ProjectedKind::Files(f) => Some(f.batch.clone()),
+        _ => None,
+    }));
     memory.resize(batches.capacity() * size_of::<ApprovedBatch>() + 128)?;
-    Ok((pending.snapshot, ApprovedView::budgeted(batches, memory)))
+    Ok((snapshot, ApprovedView::budgeted(batches, memory)))
 }
 
 /// Snapshot-atomic `(snapshot, pending_edit_count)` for `FileSystem::live_epoch`.
@@ -180,17 +163,14 @@ pub(crate) fn pending_dataset_count(
     projection: &ProjectionWindow,
     dataset: DatasetId,
 ) -> Result<(Snapshot, u64)> {
-    let pending = projection.snapshot_dataset_entries(
-        dataset,
-        |row| matches_target(row, dataset, None),
-        "Files",
-    )?;
-    let count = if pending.retired {
+    let (snapshot, rows, _memory) =
+        projection.snapshot_pending_entries(|row| matches_target(row, dataset, None), "Files")?;
+    let count = if is_dataset_retired(&snapshot, dataset)? {
         0
     } else {
-        pending.rows.len() as u64
+        rows.len() as u64
     };
-    Ok((pending.snapshot, count))
+    Ok((snapshot, count))
 }
 
 /// Accumulate pending file-size growth deltas per dataset from an already-captured snapshot.
@@ -202,7 +182,10 @@ pub(crate) fn accumulate_pending_dataset_deltas(
     seen: &mut BTreeSet<DatasetId>,
 ) -> Result<()> {
     let mut max_end = BTreeMap::<(DatasetId, u64), u64>::new();
-    for row in rows.iter().filter_map(|entry| entry.as_files()) {
+    for entry in rows {
+        let ProjectedKind::Files(row) = &entry.kind else {
+            continue;
+        };
         if !is_dataset_retired(snapshot, row.dataset)? {
             seen.insert(row.dataset);
             let entry = max_end.entry((row.dataset, row.inode)).or_insert(row.end);

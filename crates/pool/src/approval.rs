@@ -188,8 +188,7 @@ pub struct Shared<D, const SLOTS: usize> {
 
 impl<D, const SLOTS: usize> Shared<D, SLOTS> {
     pub(crate) fn recover(pool: &Pool, lanes: [Shard; 2]) -> Result<Self> {
-        let projection =
-            slot_window::ProjectionWindow::new(pool.store.clone(), "Pool approval projection")?;
+        let projection = slot_window::ProjectionWindow::new(pool.store.clone())?;
         let journal = ApprovalJournal::recover(lanes, |payload, record, decision| {
             project_decision(
                 &projection,
@@ -445,21 +444,7 @@ fn project_decision(
             payload: &raw,
         });
     }
-    if block::approval::matches(&decision) {
-        block::approval::project(projection, payload, record, decision)
-    } else if files_approval::matches(&decision) {
-        if pool
-            .metadata
-            .is_retired(files_approval::dataset(&decision)?)?
-        {
-            return Ok(());
-        }
-        files_approval::install(projection, payload, record, decision, None)
-    } else if object_approval::matches(&decision) {
-        object_approval::project(projection, payload, record, decision)
-    } else if object_merge::matches(&decision) {
-        object_merge::project(projection, pool, payload, record, decision)
-    } else if table_kv::matches(&decision) {
+    if table_kv::matches(&decision) {
         table_kv::project(
             store,
             payload,
@@ -469,7 +454,7 @@ fn project_decision(
             Some(pool),
         )
     } else {
-        Err(unknown_decision())
+        projection.project(pool, payload, record, decision, None)
     }
 }
 
