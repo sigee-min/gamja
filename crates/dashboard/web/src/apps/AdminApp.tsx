@@ -85,7 +85,7 @@ function AdminConsoleApp({
     workspace: 'admin',
     onSessionExpired: sessionState.handleSessionExpired,
   });
-  useSyncNotifications(polling.adminSync);
+  const retrySync = useSyncNotifications(polling.adminSync, polling.refreshAdminState);
   const overlays = useAdminOverlays({
     session,
     clusterId: polling.clusterSnapshot?.cluster_id,
@@ -141,7 +141,7 @@ function AdminConsoleApp({
         onOpenQuickOpen={() => overlays.setQuickOpen(true)}
         onOpenDoctor={() => overlays.setDoctorOpen(true)}
         adminSync={polling.adminSync}
-        onRetrySync={polling.refreshAdminState}
+        onRetrySync={retrySync}
         pilot={
           <PilotWidget
             workspace="admin"

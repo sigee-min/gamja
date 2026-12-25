@@ -9,8 +9,8 @@ import { NotificationContext } from './context';
 export function useLoadFailure(
   error: Error | null | undefined,
   subject?: string,
-  onRetry?: () => void,
-): (() => void) | undefined {
+  onRetry?: () => void | Promise<void>,
+) {
   const loadFailed = React.useContext(NotificationContext)?.loadFailed;
   const [source] = React.useState(() => Symbol());
   const manual = React.useRef(false);
@@ -24,7 +24,7 @@ export function useLoadFailure(
     onRetry &&
     (() => {
       manual.current = true;
-      onRetry();
+      return onRetry();
     })
   );
 }
