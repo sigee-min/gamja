@@ -436,11 +436,6 @@ impl Snapshot {
         )
     }
 
-    pub fn journal_segment_bytes(&self, address: Address) -> Result<u64> {
-        self.check_pin()?;
-        self.inner.journal_segment_bytes(address)
-    }
-
     pub fn read_bytes(&self, address: Address, output: &mut [u8]) -> Result<()> {
         let _epoch = self.enter_read_epoch()?;
         read_payload(&self.inner, &self.reader, address, output)

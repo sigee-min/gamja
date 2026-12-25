@@ -30,31 +30,6 @@ impl Tree {
             .and_then(|bytes| bytes.checked_add(WORKING_BYTES))
             .ok_or_else(|| Error::ResourceExhausted("tree batch scratch bound overflow".into()))
     }
-    /// Page-body bytes that hold `rows` rows of adjacent keys, their out-of-line
-    /// pages and the leaves that carry them after a split.
-    pub(crate) fn row_cost(key_len: usize, value_len: usize, rows: usize) -> u64 {
-        let out_of_line = |len: usize| {
-            if len <= crate::tree::WISK_KEY_INLINE_MAX_BYTES {
-                0
-            } else if len == crate::PAGE_BYTES {
-                1
-            } else {
-                len.div_ceil(super::overflow::DATA)
-            }
-        };
-        // Entry tags, lengths and an address for each out-of-line part.
-        let entry = 72
-            + key_len.min(crate::tree::WISK_KEY_INLINE_MAX_BYTES)
-            + value_len.min(crate::tree::WISK_KEY_INLINE_MAX_BYTES);
-        let own = (out_of_line(key_len) + out_of_line(value_len)) * super::codec::BODY_BYTES;
-        (rows as u64).saturating_mul((own + 2 * entry) as u64)
-    }
-
-    /// Pages that a [`Self::row_cost`] total occupies.
-    pub(crate) fn pages_for(cost: u64) -> u64 {
-        cost.div_ceil(super::codec::BODY_BYTES as u64)
-    }
-
     /// Apply a sorted unique bounded batch; each touched leaf/ancestor is reconstructed once.
     /// Callers must bound/lease the input and reserve batch_working_bytes before invoking this method.
     pub fn apply_batch<W: PageWrite + ?Sized>(

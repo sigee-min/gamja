@@ -28,8 +28,7 @@ pub(crate) use commit::{OwnedKvOp, lock_catalog, lock_overlay};
 pub use diff_merge::DiffReadStats;
 pub(crate) use gc_roots::visit_branch_owned_receipts;
 pub use gc_roots::{
-    active_pin_count, max_active_pin_generation, overlay_entry_count,
-    visit_branch_block_references, visit_branch_live_receipts,
+    active_pin_count, max_active_pin_generation, overlay_entry_count, visit_branch_live_receipts,
 };
 pub use overlay::BranchOverlayView;
 pub(crate) use overlay::OverlayMutation;

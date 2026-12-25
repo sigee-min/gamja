@@ -452,6 +452,48 @@ pub(super) fn project(
     )
 }
 
+pub(super) fn checkpoint_growth(
+    decision: &Decision<'_>,
+    payload: &[u8],
+    growth: &mut volume::tree::Growth,
+) -> Result<()> {
+    if decision.mutation.starts_with(DELETE) {
+        crate::object_approval::namespace_growth(
+            growth,
+            payload.len().min(model::MAX_OBJECT_KEY_BYTES),
+            None,
+            true,
+        );
+        return Ok(());
+    }
+    let header = decision
+        .mutation
+        .get(PREFIX..PREFIX + 8)
+        .ok_or_else(|| Error::corruption("short merge header"))?;
+    let cursor = binary::read_u32_be(&header[..4])? as usize;
+    let entry = binary::read_u32_be(&header[4..])? as usize;
+    let progress = decode_merge_progress(
+        payload
+            .get(..cursor)
+            .ok_or_else(|| Error::corruption("short merge cursor"))?,
+    )?;
+    let (_, key) = target(&progress)?;
+    growth.add(
+        keys::branch_merge_key(&progress.merge_id)?.len(),
+        Some(cursor),
+        1,
+    );
+    crate::object_approval::namespace_growth(
+        growth,
+        key.len(),
+        Some(entry.min(model::MAX_META_BYTES)),
+        false,
+    );
+    let body = payload.len().saturating_sub(cursor + entry);
+    crate::blob::journal::checkpoint_growth(growth, body.div_ceil(model::cdc::MIN_BYTES), 1);
+    Ok(())
+}
+
 pub(super) fn checkpoint<'a>(
     projection: &ProjectionWindow,
     mut tx: Transaction<'a>,

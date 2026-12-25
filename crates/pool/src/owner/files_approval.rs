@@ -301,6 +301,25 @@ fn decode_descriptor<'a>(
     ))
 }
 
+pub(crate) fn checkpoint_growth(
+    decision: &Decision<'_>,
+    bytes: usize,
+    growth: &mut volume::tree::Growth,
+) -> Result<()> {
+    let offset = model::binary::read_u64_be(decision.mutation.get(36..44).ok_or_else(corrupt)?)?;
+    let fragments = fragment_count(offset, bytes);
+    // Seven table registrations, live epoch, quota and a block receipt per fragment.
+    // Both partial edges materialize a full block. The old block is read only.
+    growth.bounded(128, 128, 9 + fragments);
+    growth.bounded(128, filesystem::MAX_NODE_BYTES, 1);
+    crate::blob::journal::checkpoint_growth(
+        growth,
+        BLOCK_BYTES.div_ceil(model::cdc::MIN_BYTES),
+        fragments,
+    );
+    Ok(())
+}
+
 fn checkpoint_cost(files: &Files, edit: ApprovedWrite) -> Result<WriteCost> {
     let receipt = PreparedReceipt {
         dataset_id: files.dataset_id(),

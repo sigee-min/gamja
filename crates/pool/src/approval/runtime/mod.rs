@@ -45,8 +45,8 @@ use volume::{
     Limits,
     budget::MemoryLease,
     journal::approval::{
-        ApprovalJournal, BarrierGuard, LogRead, LogReadCursor, LogReadLimit, PendingStatus,
-        ProjectionOrigin, ReplicatedRecord,
+        BarrierGuard, LogRead, LogReadCursor, LogReadLimit, PendingStatus, ProjectionOrigin,
+        ReplicatedRecord,
     },
 };
 
@@ -176,7 +176,6 @@ pub struct Runtime {
     shard_id: AtomicU32,
     pub(crate) branch_writer: crate::microstore::BranchWriter,
     pub(in crate::approval) recovered_acquisitions: parking_lot::Mutex<Option<u64>>,
-    shard_router: parking_lot::RwLock<Option<ShardProjectHook>>,
     routed_apply_lock: parking_lot::Mutex<()>,
     checkpoint_signal: OrderedMutex<CHECKPOINT_SIGNAL_LOCK_LEVEL, bool>,
     #[cfg(feature = "test-raw-store")]
@@ -214,7 +213,6 @@ impl Runtime {
             shard_id: AtomicU32::new(0),
             branch_writer: Arc::default(),
             recovered_acquisitions: parking_lot::Mutex::new(None),
-            shard_router: parking_lot::RwLock::new(None),
             routed_apply_lock: parking_lot::Mutex::new(()),
             checkpoint_signal: OrderedMutex::new(has_recovered_pending),
             #[cfg(feature = "test-raw-store")]
@@ -227,8 +225,16 @@ impl Runtime {
             fenced: AtomicBool::new(false),
         });
         super::files::install_files_approval(&runtime)?;
-        runtime.settle_merges()?;
+        // A read-only journal cannot checkpoint; its pending merges wait for recovery.
+        if runtime.journal_writable() {
+            runtime.settle_merges()?;
+        }
         Ok(runtime)
+    }
+
+    /// False while the rows that refer into the journal are unproven.
+    pub(crate) fn journal_writable(&self) -> bool {
+        self.bound.shared.executor.writable()
     }
 
     pub fn set_shard_id(&self, shard_id: u32) {
@@ -240,11 +246,15 @@ impl Runtime {
     }
 
     pub fn set_shard_project_hook(&self, hook: ShardProjectHook) {
-        *self.shard_router.write() = Some(hook);
+        *self.bound.shared.shard_router.write() = Some(hook);
+        if self.bound.shared.executor.rebuild_routed_pages().is_err() {
+            self.fenced.store(true, Ordering::Release);
+            model::log::error("gamja-pool", "could not recover routed page claims", &[]);
+        }
     }
 
     pub(super) fn shard_project_hook(&self) -> Option<ShardProjectHook> {
-        self.shard_router.read().clone()
+        self.bound.shared.shard_router.read().clone()
     }
 
     /// Durably append and project one committed `GJS1` decision routed from Shard 0 onto this
@@ -278,20 +288,7 @@ impl Runtime {
             mutation: entry.mutation,
             payload: entry.payload,
         };
-        let mut attempts = 0usize;
-        loop {
-            match self.append_replicated_batch(std::slice::from_ref(&record)) {
-                Ok(_) => break,
-                Err(error) if ApprovalJournal::needs_checkpoint(&error) && attempts < 8 => {
-                    attempts += 1;
-                    let limit = self.checkpoint_batch_limit();
-                    if self.checkpoint(limit)? == 0 {
-                        return Err(error);
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        (self as &dyn replication::ApprovalApplyPort).append_routed_batch(&[record])?;
         self.project_through(next_order)?;
         Ok(())
     }
@@ -328,7 +325,8 @@ impl Runtime {
     /// Durably append a pre-ordered Tier 1 replicated batch onto lane 0 as uncommitted log
     /// entries. Nothing becomes visible until [`Self::project_through`] learns the commit.
     pub fn append_replicated_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
-        self.bound.shared.executor.append_replicated(records)
+        (self as &dyn replication::ApprovalApplyPort)
+            .with_append_room(|| self.bound.shared.executor.append_replicated(records))
     }
 
     /// Durably append an uncommitted leadership barrier created in `term`, returning its order.

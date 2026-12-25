@@ -9,6 +9,7 @@ mod bulk;
 mod delta;
 pub(crate) mod demand;
 pub use bulk::BulkBuilder;
+pub use demand::Growth;
 #[forbid(unsafe_code)]
 mod estimate;
 pub use estimate::{BulkEstimate, max_appended_pages};

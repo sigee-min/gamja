@@ -191,7 +191,7 @@ impl Group {
         }
     }
 
-    fn page_capacity(&self) -> u64 {
+    pub(crate) fn page_capacity(&self) -> u64 {
         self.devices
             .iter()
             .map(|d| d.capacity.saturating_sub(format::DATA_START) / PAGE_BYTES as u64)

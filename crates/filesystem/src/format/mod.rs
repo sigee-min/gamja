@@ -19,7 +19,7 @@ pub(crate) const TRUNCATES: TableDefinition<u64, u64> = TableDefinition::new("tr
 pub(crate) const DECISIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("decisions");
 pub const BLOCK_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_IO: usize = 1024 * 1024;
-pub(crate) const MAX_NODE_BYTES: usize = 4300;
+pub const MAX_NODE_BYTES: usize = 4300;
 pub(crate) const RECEIPT_BYTES: usize = 64;
 
 pub(crate) fn backend(e: impl std::error::Error + Send + Sync + 'static) -> Error {

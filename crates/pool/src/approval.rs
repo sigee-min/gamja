@@ -26,8 +26,9 @@ use volume::{
     budget::MemoryLease,
     journal::{
         Record, Shard,
-        approval::{Access, ApprovalJournal, Checkpoint, Decision, Executor, Payload},
+        approval::{Access, ApprovalJournal, Checkpoint, Decision, Executor, Payload, RecordPages},
     },
+    tree::Growth,
 };
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -120,10 +121,67 @@ impl AsRef<[Access<Resource>]> for Footprint {
     }
 }
 
+/// Bring a Store written before the reference-free marker up to it. This is the only place
+/// that decides what its journal may do until then. Every referring row is checked first; a
+/// Store that is only short of metadata space then takes records without reusing its lanes,
+/// and any other failure keeps them read-only. Each open decides again from the start.
+fn recover_reuse(store: &Store, journal: &ApprovalJournal) {
+    use crate::block::recovery;
+    let recovered = recovery::prove_journal_references(store).and_then(|pages| {
+        let converted = store
+            .reserve_pages(pages)
+            .map(drop)
+            .and_then(|()| recovery::materialize_journal_references(store))
+            .and_then(|rows| journal.publish_reference_free().map(|()| rows));
+        if matches!(&converted, Err(error) if error.is_reserve_exhausted()) {
+            journal.serve_unconverted();
+        }
+        converted
+    });
+    match recovered {
+        Ok(rows) => model::log::info(
+            "gamja-pool",
+            "approval journal recovery finished",
+            &[model::log::Field::u64("rows", rows)],
+        ),
+        Err(error) if journal.writable() => model::log::warn(
+            "gamja-pool",
+            "approval journal is not reused: conversion waits for metadata space",
+            &[model::log::Field::display("error", &error)],
+        ),
+        Err(error) => model::log::error(
+            "gamja-pool",
+            "approval journal is read-only: recovery did not finish",
+            &[model::log::Field::display("error", &error)],
+        ),
+    }
+}
+
+fn record_pages(store: &Store, decision: &Decision<'_>, payload: &[u8]) -> Result<RecordPages> {
+    let mut growth = Growth::default();
+    let mut edits = Vec::new();
+    let eager = table_kv::matches(decision);
+    if eager {
+        table_kv::projection_growth(store, decision, payload, &mut growth, &mut edits)?;
+    } else if block::approval::matches(decision) {
+        block::approval::checkpoint_growth(decision, !payload.is_empty(), &mut growth)?;
+    } else if files_approval::matches(decision) {
+        files_approval::checkpoint_growth(decision, payload.len(), &mut growth)?;
+    } else if object_approval::matches(decision) {
+        object_approval::checkpoint_growth(store, payload, &mut growth)?;
+    } else if object_merge::matches(decision) {
+        object_merge::checkpoint_growth(decision, payload, &mut growth)?;
+    } else {
+        return Ok(RecordPages::default());
+    }
+    RecordPages::local(store, growth, eager, edits)
+}
+
 /// One projection and checkpoint owner for the protocols sharing this Store.
 pub struct Shared<D, const SLOTS: usize> {
     pub(crate) projection: slot_window::ProjectionWindow,
     _pin_cache: Arc<crate::branch::BranchPinPresenceCache>,
+    shard_router: Arc<parking_lot::RwLock<Option<ShardProjectHook>>>,
     pub executor: Executor<Footprint, D, SLOTS>,
     table_kv_observer: table_kv::ProjectObserverSlot,
 }
@@ -132,7 +190,6 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
     pub(crate) fn recover(pool: &Pool, lanes: [Shard; 2]) -> Result<Self> {
         let projection =
             slot_window::ProjectionWindow::new(pool.store.clone(), "Pool approval projection")?;
-        let pin_cache = crate::branch::pin_cache_for_store(pool.store.id());
         let journal = ApprovalJournal::recover(lanes, |payload, record, decision| {
             project_decision(
                 &projection,
@@ -151,9 +208,57 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 "approval lanes belong to another Pool".into(),
             ));
         }
+        let store = pool.store.clone();
+        let shard_router: Arc<parking_lot::RwLock<Option<ShardProjectHook>>> = Arc::default();
+        let router = shard_router.clone();
+        journal.claim_pages_with(Box::new(move |decision, payload, recovered| {
+            if let Some((shard, mutation)) =
+                contracts::replication::decode_shard_route(decision.mutation)
+            {
+                let inner = Decision {
+                    mutation,
+                    ..*decision
+                };
+                // A leadership barrier has no destination rows.
+                if inner.is_barrier() {
+                    return Ok(RecordPages::default());
+                }
+                let Some(route) = router.read().clone() else {
+                    if recovered {
+                        return Ok(RecordPages::awaiting_router());
+                    }
+                    return Err(Error::Conflict("missing approval shard router".into()));
+                };
+                if contracts::replication::is_shard_route(mutation) {
+                    return Err(Error::corruption("nested shard route"));
+                }
+                return route(shard)?
+                    .bound
+                    .shared
+                    .executor
+                    .routed_pages(&inner, payload, recovered);
+            }
+            // A crash can leave an eager cursor in the tree or recovered overlay
+            // before its journal proof becomes visible. Replay skips these edits.
+            if recovered
+                && table_kv::matches(decision)
+                && let Some(origin) =
+                    volume::journal::approval::ProjectionOrigin::from_decision(decision)?
+                && origin.persisted(&store)?
+            {
+                return Ok(RecordPages::default());
+            }
+            record_pages(&store, decision, payload)
+        }))?;
+        if !journal.reference_free() {
+            recover_reuse(&pool.store, &journal);
+        }
+        // A failed later commit only delays reuse; `hold` reports it.
+        let _ = journal.release_payload();
         Ok(Self {
             projection,
-            _pin_cache: pin_cache,
+            _pin_cache: crate::branch::pin_cache_for_store(pool.store.id()),
+            shard_router,
             executor: Executor::new(journal)?,
             table_kv_observer: parking_lot::RwLock::new(None),
         })
@@ -181,9 +286,26 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         )
     }
 
+    pub fn checkpoint(&self, pool: &Pool, mut maximum: usize) -> Result<Checkpoint> {
+        loop {
+            match self.checkpoint_batch(pool, maximum) {
+                // Appended pages are bounded at commit, so a mixed batch can only be split
+                // after the fact. One record always fits.
+                Err(error @ Error::ResourceExhausted(_))
+                    if maximum > 1
+                        && self.executor.writable()
+                        && !ApprovalJournal::is_checkpoint_contention(&error) =>
+                {
+                    maximum /= 2;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Resolve Files namespaces before COW. A blocked registry lookup must
     /// never hold the Store writer while a namespace creator waits for it.
-    pub fn checkpoint(&self, pool: &Pool, maximum: usize) -> Result<Checkpoint> {
+    fn checkpoint_batch(&self, pool: &Pool, maximum: usize) -> Result<Checkpoint> {
         self.executor.checkpoint_prepared(
             maximum,
             |through| {

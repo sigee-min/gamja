@@ -45,6 +45,7 @@ impl ApprovalJournal {
 
     /// Durably append a leadership barrier in `term` onto lane 0 and return its order.
     pub fn append_barrier(&self, term: u64) -> Result<u64> {
+        self.require_leadable()?;
         if term == 0 {
             return Err(Error::InvalidArgument(
                 "leadership barrier term must be nonzero".into(),
@@ -182,6 +183,18 @@ impl ApprovalJournal {
 }
 
 impl Lane<'_> {
+    /// Ring bytes and tree pages for records given as their mutation, descriptor and body.
+    pub(in crate::journal::approval) fn has_room<'r>(
+        &self,
+        records: impl Iterator<Item = (&'r [u8], &'r [u8], &'r [u8])> + Clone,
+    ) -> Result<bool> {
+        let sizes = records
+            .clone()
+            .map(|(_, descriptor, body)| descriptor.len() + body.len());
+        Ok(self.journal.lanes[self.index].has_payload_room(sizes)?
+            && self.journal.has_page_room(records)?)
+    }
+
     pub(in crate::journal::approval) fn operation_id_at(
         &self,
         offset: usize,
@@ -235,8 +248,14 @@ impl Lane<'_> {
                 payload: r.payload,
             };
         }
+        let claim = self.journal.claim_pages(
+            staged[..count]
+                .iter()
+                .map(|r| Ok((Decision::decode_bytes(r.encoded)?, r.descriptor, r.payload))),
+        )?;
         let published =
             self.publish_and_fence(&mut staged[..count], phase, |_| self.journal.healthy())?;
+        claim.keep(self.index, &published);
         self.journal.term.store(final_term, Ordering::Release);
         self.journal.order.store(final_order, Ordering::Release);
         Ok(published)
@@ -254,6 +273,13 @@ impl Lane<'_> {
                 ));
             }
         }
+        let claim = self.journal.claim_pages(records.iter().map(|r| {
+            Ok((
+                super::pages::decision(&r.encoded[HEADER..]),
+                r.descriptor,
+                r.payload,
+            ))
+        }))?;
         let published = self.publish_and_fence(records, "publish", |staged| {
             let count_u64 = staged.len() as u64;
             let base_order = self
@@ -270,6 +296,7 @@ impl Lane<'_> {
             }
             self.journal.healthy()
         })?;
+        claim.keep(self.index, &published);
         let last_order = published
             .last()
             .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))
@@ -302,22 +329,25 @@ impl Lane<'_> {
     ) -> Result<()> {
         let shard = &self.journal.lanes[self.index];
         for (idx, record) in published.iter().enumerate() {
-            project(
-                idx,
-                Payload {
-                    lane: self.index,
-                    shard,
-                    extent: record.extent(),
-                    sequence: record.sequence(),
-                },
-                record,
-            )
-            .map_err(|error| {
-                self.journal.fence_with(phase, &error);
-                Error::OutcomeUnknown(
-                    format!("approval is durable but needs projection replay: {error}").into(),
-                )
-            })?;
+            self.journal
+                .project_with_pages(self.index, record, || {
+                    project(
+                        idx,
+                        Payload {
+                            lane: self.index,
+                            shard,
+                            extent: record.extent(),
+                            sequence: record.sequence(),
+                        },
+                        record,
+                    )
+                })
+                .map_err(|error| {
+                    self.journal.fence_with(phase, &error);
+                    Error::OutcomeUnknown(
+                        format!("approval is durable but needs projection replay: {error}").into(),
+                    )
+                })?;
         }
         if index_origins {
             for record in published {

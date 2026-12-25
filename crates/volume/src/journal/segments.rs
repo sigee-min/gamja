@@ -1,6 +1,6 @@
 //! Canonical shard payload embedded inside a [`crate::block_container::BlockContainer`] Region-2 lane.
-//! Segment ordinals and offsets are never recycled, except the never-projected tail released by
-//! [`Segments::rewind_tail`].
+//! Offsets only grow and the lane is a ring over them. Bytes below the reuse floor may be
+//! overwritten; the approval journal raises the floor once nothing can still need them.
 use super::{Identity, LOG_LENGTH, format::HEADER};
 use crate::block_container::RegionBounds;
 use crate::device::{DeviceIoStats, IoFile};
@@ -9,7 +9,7 @@ pub(crate) use crate::format::JOURNAL_DEVICE_SLOTS as DEVICES;
 use crate::{Address, Error, PAGE_BYTES, Result, Store};
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering, fence},
 };
 
 fn index(device: u32) -> usize {
@@ -25,7 +25,7 @@ pub(crate) struct Segments {
     window: Arc<IoFile>,
     capacity: u64,
     tail: AtomicU64,
-    reclaimed_tail: AtomicU64,
+    floor: AtomicU64,
 }
 
 impl Segments {
@@ -60,7 +60,7 @@ impl Segments {
             window,
             capacity,
             tail: AtomicU64::new(HEADER),
-            reclaimed_tail: AtomicU64::new(HEADER),
+            floor: AtomicU64::new(HEADER),
         })
     }
 
@@ -78,7 +78,32 @@ impl Segments {
         }
     }
 
+    /// Where an append after `tail` goes, refused while it would overwrite a protected byte.
     pub(super) fn next_position(&self, tail: u64, bytes: u64) -> Result<u64> {
+        let pos = self.position(tail, bytes)?;
+        let end = pos.saturating_add(bytes.next_multiple_of(HEADER));
+        if end.saturating_sub(self.floor()) > self.capacity {
+            return Err(Error::ResourceExhausted(
+                super::Shard::NEEDS_CHECKPOINT.into(),
+            ));
+        }
+        Ok(pos)
+    }
+
+    /// Whether records of these sizes can follow `tail` without reusing protected bytes.
+    pub(super) fn has_room(&self, mut tail: u64, sizes: impl Iterator<Item = usize>) -> bool {
+        for bytes in sizes {
+            match self.next_position(tail, bytes as u64) {
+                Ok(pos) => tail = pos + (bytes as u64).next_multiple_of(HEADER),
+                // Only a full ring passes with time; publication reports every other refusal.
+                Err(error) => return !matches!(error, Error::ResourceExhausted(_)),
+            }
+        }
+        true
+    }
+
+    /// Where the record after `tail` lies, for appends and for replaying written records.
+    pub(super) fn position(&self, tail: u64, bytes: u64) -> Result<u64> {
         let padded = bytes
             .checked_next_multiple_of(HEADER)
             .ok_or(Error::InvalidArgument(
@@ -106,16 +131,25 @@ impl Segments {
         } else {
             aligned
         };
-        let end = pos.checked_add(padded).ok_or(Error::InvalidArgument(
+        pos.checked_add(padded).ok_or(Error::InvalidArgument(
             "journal segment address exhausted".into(),
         ))?;
-        let reclaimed = self.reclaimed_tail.load(Ordering::Acquire);
-        if end.saturating_sub(reclaimed) > self.capacity {
-            return Err(Error::ResourceExhausted(
-                super::Shard::NEEDS_CHECKPOINT.into(),
-            ));
-        }
         Ok(pos)
+    }
+
+    pub(super) fn floor(&self) -> u64 {
+        self.floor.load(Ordering::SeqCst)
+    }
+
+    /// Published before any append may overwrite the bytes it releases.
+    pub(super) fn raise_floor(&self, floor: u64) {
+        self.floor.fetch_max(floor, Ordering::SeqCst);
+    }
+
+    /// Payload bytes still protected, and the ring size.
+    pub(super) fn usage(&self) -> (u64, u64) {
+        let tail = self.tail.load(Ordering::Acquire);
+        (tail.saturating_sub(self.floor()), self.capacity)
     }
 
     pub(super) fn file_offset(&self, offset: u64) -> u64 {
@@ -133,6 +167,14 @@ impl Segments {
     pub(super) fn read(&self, offset: u64, output: &mut [u8]) -> Result<()> {
         self.window
             .read_exact_at(output, (offset - HEADER) % self.capacity)?;
+        // Checked after the read: a floor raised meanwhile may have let these bytes be
+        // overwritten, so they are never returned as the record's.
+        fence(Ordering::SeqCst);
+        if offset < self.floor() {
+            return Err(Error::Conflict(
+                "journal payload was released by a checkpoint".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -203,58 +245,6 @@ impl Segments {
         }
         self.read(absolute, output)
     }
-
-    fn segment_bytes(&self, address: Address) -> Result<u64> {
-        if self.address(address.segment, address.offset) != address {
-            return Err(Error::corruption(
-                "journal locator belongs to another segment",
-            ));
-        }
-        if u64::from(address.offset) < HEADER || u64::from(address.offset) >= HEADER + self.capacity
-        {
-            return Err(Error::corruption("journal segment bounds differ"));
-        }
-        let ring_off = u64::from(address.offset) - HEADER;
-        let abs = address
-            .segment
-            .checked_mul(self.capacity)
-            .and_then(|start| start.checked_add(u64::from(address.offset)))
-            .ok_or_else(|| Error::corruption("journal locator address overflow"))?;
-        let tail = self.tail.load(Ordering::Acquire);
-        if abs >= tail {
-            return Err(Error::corruption("journal segment bounds differ"));
-        }
-        Ok((tail - abs).min(self.capacity - ring_off))
-    }
-
-    pub(super) fn reclaim(&self, keep: &mut dyn FnMut(Address) -> Result<bool>) -> Result<u64> {
-        let tail = self.tail.load(Ordering::Acquire);
-        let reclaimed = self.reclaimed_tail.load(Ordering::Acquire);
-        if tail <= reclaimed {
-            return Ok(0);
-        }
-        let start_lap = (reclaimed - HEADER) / self.capacity;
-        let end_lap = (tail - HEADER) / self.capacity;
-        let mut next_reclaimed = reclaimed;
-        let mut count = 0u64;
-        let mut stopped = false;
-        for lap in start_lap..end_lap {
-            if keep(self.address(lap, HEADER as u32))? {
-                stopped = true;
-                break;
-            }
-            next_reclaimed = HEADER + (lap + 1) * self.capacity;
-            count += 1;
-        }
-        if !stopped && tail > next_reclaimed && !keep(self.address(end_lap, HEADER as u32))? {
-            next_reclaimed = tail;
-            count += 1;
-        }
-        if next_reclaimed > reclaimed {
-            self.reclaimed_tail.store(next_reclaimed, Ordering::Release);
-        }
-        Ok(count)
-    }
 }
 
 impl Store {
@@ -266,42 +256,7 @@ impl Store {
     }
 }
 
-impl crate::Maintenance<'_> {
-    /// The drained approval owner has checked that every registered payload space is settled.
-    pub(in crate::journal) fn reclaim_journal_payloads(
-        &self,
-        store: &Store,
-        keep: &mut dyn FnMut(Address) -> Result<bool>,
-    ) -> Result<u64> {
-        if !self.belongs_to(store) {
-            return Err(Error::Conflict(
-                "journal reclamation belongs to another Store".into(),
-            ));
-        }
-        let mut removed = 0;
-        for segments in store
-            .inner
-            .journal
-            .segments
-            .iter()
-            .filter_map(|slot| slot.get())
-        {
-            removed += segments.reclaim(keep)?;
-        }
-        Ok(removed)
-    }
-}
-
 impl crate::transaction::Inner {
-    pub(crate) fn journal_segment_bytes(&self, address: Address) -> Result<u64> {
-        self.journal
-            .segments
-            .get(index(address.device))
-            .and_then(|slot| slot.get())
-            .ok_or_else(|| Error::corruption("journal segment address space is unbound"))?
-            .segment_bytes(address)
-    }
-
     pub(crate) fn read_journal_segment(&self, address: Address, output: &mut [u8]) -> Result<()> {
         self.journal.segments[index(address.device)]
             .get()

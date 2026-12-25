@@ -11,10 +11,6 @@ pub struct Maintenance<'a> {
     inner: Arc<Inner>,
 }
 impl Maintenance<'_> {
-    pub(crate) fn belongs_to(&self, store: &Store) -> bool {
-        Arc::ptr_eq(&self.inner, &store.inner)
-    }
-
     pub fn snapshot(&self) -> Result<super::Snapshot> {
         super::Snapshot::from_reader(self.inner.clone(), self.group.snapshot_reader()?)
     }

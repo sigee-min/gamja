@@ -54,6 +54,7 @@ impl Runtime {
         allow_replace: bool,
     ) -> Result<Option<Arc<replication::QuorumCoordinator>>> {
         self.require_healthy()?;
+        self.bound.shared.executor.require_leadable()?;
         let _retention = retention_change();
         // A writer admitted before demotion must finish or fail as a
         // follower before it could submit under a new primary term.
@@ -360,6 +361,11 @@ fn kv_commit_status(applied: bool) -> Result<contracts::storage::KvCommitStatus>
 }
 
 impl replication::ApprovalApplyPort for Runtime {
+    fn require_leadable(&self) -> Result<()> {
+        self.require_healthy()?;
+        self.bound.shared.executor.require_leadable()
+    }
+
     fn last_order(&self) -> u64 {
         Runtime::last_order(self)
     }
@@ -376,7 +382,11 @@ impl replication::ApprovalApplyPort for Runtime {
         &self,
         records: &[volume::journal::approval::ReplicatedRecord<'_>],
     ) -> Result<usize> {
-        Runtime::append_replicated_batch(self, records)
+        self.bound.shared.executor.append_replicated(records)
+    }
+
+    fn wait_for_append(&self, attempt: &mut dyn FnMut() -> Result<bool>) -> Result<()> {
+        self.wait_payload_room(attempt)
     }
 
     fn append_barrier(&self, term: u64) -> Result<u64> {

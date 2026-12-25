@@ -76,7 +76,45 @@ impl MetricsSource for AgentMetricsSource {
         metrics.push_str(&pool::approval::Runtime::table_kv_projection_openmetrics());
         metrics.push_str(&self.s3_events.render_openmetrics());
         metrics.push_str(&self.sqs.render_timer_openmetrics());
+        render_journal_usage(&self.router, &mut metrics);
         Some(metrics)
+    }
+}
+
+/// Protected and total payload bytes of each approval lane, and what holds reuse back:
+/// 0 nothing, 1 old rows waiting for metadata space (writes go on), 2 no later commit
+/// (metadata space), 3 an open reader, 4 old rows not proven (the journal is read-only),
+/// 5 outstanding claims exceed metadata space (leadership is blocked).
+fn render_journal_usage(router: &pool::MicroStoreRouter, out: &mut String) {
+    use std::fmt::Write as _;
+    out.push_str(
+        "# TYPE gamja_approval_journal_used_bytes gauge\n\
+         # TYPE gamja_approval_journal_capacity_bytes gauge\n\
+         # TYPE gamja_approval_journal_reuse_hold gauge\n",
+    );
+    for shard in router.shards().iter() {
+        let Ok(status) = shard.runtime().pending_status() else {
+            continue;
+        };
+        let id = shard.shard_id;
+        for (lane, payload) in status.payload.iter().enumerate() {
+            let labels = format!("{{shard=\"{id}\",lane=\"{lane}\"}}");
+            let _ = writeln!(
+                out,
+                "gamja_approval_journal_used_bytes{labels} {}",
+                payload.used
+            );
+            let _ = writeln!(
+                out,
+                "gamja_approval_journal_capacity_bytes{labels} {}",
+                payload.capacity
+            );
+        }
+        let _ = writeln!(
+            out,
+            "gamja_approval_journal_reuse_hold{{shard=\"{id}\"}} {}",
+            status.hold as u8
+        );
     }
 }
 

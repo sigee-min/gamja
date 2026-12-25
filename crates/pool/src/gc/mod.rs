@@ -11,7 +11,7 @@ mod trace;
 
 use crate::blob::gc as native;
 use model::{Error, Result};
-use volume::{PAGE_BYTES, Snapshot};
+use volume::Snapshot;
 
 /// Checked online GC mark/prune counters.
 #[derive(Debug, Default, Clone, Copy)]

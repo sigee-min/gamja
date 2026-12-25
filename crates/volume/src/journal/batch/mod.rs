@@ -34,6 +34,14 @@ impl Shard {
         Ok(SLOTS.saturating_sub(occupied) as usize)
     }
 
+    pub(in crate::journal) fn has_payload_room(
+        &self,
+        sizes: impl Iterator<Item = usize>,
+    ) -> Result<bool> {
+        let tail = self.state()?.committed.tail;
+        Ok(self.io.segments.has_room(tail, sizes))
+    }
+
     /// Stage a leased payload. Dropping the handle before publish leaves no visible decision.
     pub fn append(&self, payload: &[u8]) -> Result<Append<'_>> {
         self.append_parts(&[], payload)

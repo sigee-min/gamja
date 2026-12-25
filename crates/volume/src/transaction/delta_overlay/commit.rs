@@ -92,7 +92,8 @@ impl Store {
         self.commit_kv_ops_checked_with_page_budget(guards, ops, timeout, KvPageBudget::Local, &[])
     }
 
-    /// Apply already approved replicated KV mutations with optional guards.
+    /// Apply already approved replicated KV mutations with optional guards. The caller
+    /// claimed their pages when it accepted them, so a shortage does not refuse here.
     /// Both oversized WAL paths use the replica-agreed CoW page ceiling.
     pub fn commit_approved_kv_ops(
         &self,
@@ -150,7 +151,8 @@ impl Store {
         on_mismatch: &[KvOp<'_>],
     ) -> Result<Option<u64>> {
         self.check_kv_write_preflight(guards)?;
-        if guards.is_empty() {
+        // Group commit mixes writers: an approved batch commits alone.
+        if guards.is_empty() && matches!(page_budget, KvPageBudget::Local) {
             return self
                 .commit_kv_ops_with_page_budget(ops, timeout, page_budget)
                 .map(Some);
@@ -161,6 +163,10 @@ impl Store {
         }
         let (added_bytes, wal_bytes) =
             validate_and_measure_ops(ops, self.overlay_wal_body_limit())?;
+        let epoch = match page_budget {
+            KvPageBudget::Local => EpochBatch::Borrowed,
+            KvPageBudget::Approved => EpochBatch::Accepted,
+        };
         let Some(_wal_bytes) = wal_bytes else {
             return page_budget
                 .transaction(self, timeout, |tx| {
@@ -176,7 +182,7 @@ impl Store {
         let deadline = deadline_after(timeout)?;
         let _guard = self.begin_overlay_write_wait(timeout)?;
         let state = self.inner.delta_overlay.lock_state(&self.inner)?;
-        let batch = EpochBatch::Borrowed(ops);
+        let batch = epoch(ops);
         let (mut state, room) = self.ensure_epoch_lease(state, &batch, added_bytes, deadline)?;
         let allowed = match self.snapshot() {
             Ok(snap) => evaluate_guards_snapshot(&snap, guards),
@@ -185,12 +191,12 @@ impl Store {
         match allowed {
             Ok(true) => {
                 let generation = self
-                    .commit_locked_overlay_epoch(state, EpochBatch::Borrowed(ops), room)
+                    .commit_locked_overlay_epoch(state, batch, room)
                     .map_err(KvCommitFailure::into_error)?;
                 Ok(Some(generation))
             }
             Ok(false) if !on_mismatch.is_empty() => {
-                self.commit_locked_overlay_epoch(state, EpochBatch::Borrowed(on_mismatch), room)
+                self.commit_locked_overlay_epoch(state, epoch(on_mismatch), room)
                     .map_err(KvCommitFailure::into_error)?;
                 Ok(None)
             }

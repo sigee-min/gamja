@@ -211,6 +211,7 @@ impl Shard {
         let segments = Arc::new(Segments::open_embedded(container.file(), bounds, identity)?);
         Ok(Self {
             identity,
+            unmarked: AtomicBool::new(false),
             io: ShardIo {
                 segments,
                 log,
@@ -260,6 +261,7 @@ impl Shard {
         let segments = Arc::new(Segments::open_embedded(container.file(), bounds, identity)?);
         let mut this = Self {
             identity,
+            unmarked: AtomicBool::new(Identity::unmarked(&marker)),
             io: ShardIo {
                 segments,
                 log,

@@ -46,7 +46,7 @@ pub use transaction::{
     DEFAULT_HIGH_PRESSURE_PIN_TTL, DEFAULT_KV_COMMIT_TIMEOUT, DEFAULT_SNAPSHOT_PIN_TTL,
     DeviceQueueLimits, Export, HIGH_PRESSURE_DISK_USAGE_PCT, KvCommitFailure, KvGuard, KvOp,
     MAX_RECLAIM_BATCH_SEGMENTS, Maintenance, MemoryTelemetry, NodeJournalAdmission,
-    OverlayFlushStats, PhysicalRangeBatch, PrefixPageCursor, Row, Scan, Snapshot,
+    OverlayFlushStats, PageReserve, PhysicalRangeBatch, PrefixPageCursor, Row, Scan, Snapshot,
     SnapshotPinPolicy, Store, StoreRuntimeProfile, Transaction, Value,
 };
 pub const PAGE_BYTES: usize = 4096;

@@ -282,6 +282,10 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         let result = self
             .journal
             .checkpoint_prepared(maximum, prepare, apply, retire);
+        if result.is_ok() {
+            // The checkpoint stands whether or not reuse can follow; `hold` reports why not.
+            let _ = self.journal.release_payload();
+        }
         let _schedule = self.lock()?;
         self.notify_all();
         result
@@ -292,16 +296,6 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
     pub fn drain(&mut self, timeout: Duration) -> Result<u64> {
         self.require_checkpointed_idle()?;
         self.journal.store().drain(timeout)
-    }
-
-    /// Reclaim registered shared and historical payload spaces after the GC root commits.
-    pub fn reclaim_segments(
-        &self,
-        maintenance: &crate::Maintenance<'_>,
-        keep: &mut dyn FnMut(crate::Address) -> Result<bool>,
-    ) -> Result<u64> {
-        self.require_checkpointed_idle()?;
-        maintenance.reclaim_journal_payloads(self.journal.store(), keep)
     }
 
     fn require_checkpointed_idle(&self) -> Result<()> {

@@ -60,6 +60,8 @@ pub(super) fn evaluate_guards_tx(tx: &mut Transaction<'_>, guards: &[KvGuard<'_>
 
 pub(super) enum EpochBatch<'a> {
     Borrowed(&'a [KvOp<'a>]),
+    /// Accepted earlier with its pages claimed: what is free now cannot refuse it.
+    Accepted(&'a [KvOp<'a>]),
     Arena {
         batch: group_commit::ArenaBatch,
         wal_bytes: usize,
@@ -69,14 +71,14 @@ pub(super) enum EpochBatch<'a> {
 impl EpochBatch<'_> {
     fn op_count(&self) -> usize {
         match self {
-            Self::Borrowed(ops) => ops.len(),
+            Self::Borrowed(ops) | Self::Accepted(ops) => ops.len(),
             Self::Arena { batch, .. } => batch.op_count(),
         }
     }
 
     fn wal_bytes(&self) -> usize {
         match self {
-            Self::Borrowed(ops) => ops
+            Self::Borrowed(ops) | Self::Accepted(ops) => ops
                 .iter()
                 .filter_map(|&op| overlay_wal::wal_op_bytes(op))
                 .sum(),
@@ -90,18 +92,10 @@ impl EpochBatch<'_> {
             (op.key(), op.value().map(<[u8]>::len))
         }
         let mut edits: Vec<_> = match self {
-            Self::Borrowed(ops) => ops.iter().map(|&op| edit(op)).collect(),
+            Self::Borrowed(ops) | Self::Accepted(ops) => ops.iter().map(|&op| edit(op)).collect(),
             Self::Arena { batch, .. } => batch.iter_ops().map(edit).collect(),
         };
-        // Stable, so the later of two edits of one key follows the earlier.
-        edits.sort_by(|a, b| a.0.cmp(b.0));
-        edits.dedup_by(|later, kept| {
-            let same = later.0 == kept.0;
-            if same {
-                *kept = *later;
-            }
-            same
-        });
+        demand::coalesce(&mut edits);
         edits
     }
 }
@@ -466,7 +460,13 @@ impl Store {
                 (alone, looked, read) = (true, None, false);
                 continue;
             }
-            let fits = pages.is_some_and(|pages| overlay.claims.fits(pages, removal));
+            let fits = pages.is_some_and(|pages| {
+                if matches!(batch, EpochBatch::Accepted(_)) {
+                    overlay.claims.projection_fits(pages)
+                } else {
+                    overlay.claims.fits(pages, removal)
+                }
+            });
             // Flushing writes shared leaves once, so it returns most of what is claimed.
             let full = !state.is_empty() && (state.wal.needs_ring_flush(wal_bytes) || !fits);
             let needed = state.staging_bytes_for_batch(op_count, added_bytes)?;
@@ -548,7 +548,8 @@ impl Store {
         } else {
             let edits_read = edits.iter().copied();
             lease(Plan::memory(edits.len())).and_then(|memory| {
-                Plan::read(&reader, tree, generation, walked, edits_read, memory).map(Counted::Plan)
+                Plan::read::<false>(&reader, tree, generation, walked, edits_read, memory)
+                    .map(Counted::Plan)
             })
         };
         if view.is_pin_revoked() {
@@ -643,13 +644,19 @@ impl Store {
         room: Room,
     ) -> std::result::Result<u64, KvCommitFailure> {
         let Room { pages, removal } = room;
-        if let Err(error) = self.inner.delta_overlay.claims.claim(pages, removal) {
+        let claims = &self.inner.delta_overlay.claims;
+        let accepted = matches!(batch, EpochBatch::Accepted(_));
+        let claim = if accepted {
+            claims.prepare_projection(pages)
+        } else {
+            claims.claim(pages, removal)
+        };
+        if let Err(error) = claim {
             let _ = state.resize_staging_lease(0);
             return Err(KvCommitFailure::RejectedBeforeDurability(error));
         }
-        state.claimed_pages.fetch_add(pages, Ordering::SeqCst);
         let wal_res = match &batch {
-            EpochBatch::Borrowed(ops) => state.wal.append_batch(ops),
+            EpochBatch::Borrowed(ops) | EpochBatch::Accepted(ops) => state.wal.append_batch(ops),
             EpochBatch::Arena { batch, wal_bytes } => {
                 state
                     .wal
@@ -659,8 +666,11 @@ impl Store {
         if let Err(failure) = wal_res {
             let _ = state.resize_staging_lease(0);
             // A definite rejection holds no pages; any other failure fences below.
-            self.inner.delta_overlay.claims.abandon(pages);
-            state.claimed_pages.fetch_sub(pages, Ordering::SeqCst);
+            if accepted {
+                claims.finish_projection(pages, false);
+            } else {
+                claims.abandon(pages);
+            }
             // Definite rejections precede the first WAL byte; any other failure may
             // have left a frame that recovery would replay.
             if must_fence(failure.error(), WritePhase::Staged) {
@@ -668,6 +678,10 @@ impl Store {
             }
             return Err(failure);
         }
+        if accepted {
+            claims.finish_projection(pages, true);
+        }
+        state.claimed_pages.fetch_add(pages, Ordering::SeqCst);
         if let Some(counted) = &mut state.demand {
             counted.keep();
         }
@@ -697,7 +711,7 @@ impl Store {
         batch: EpochBatch<'_>,
     ) -> Result<u64> {
         match batch {
-            EpochBatch::Borrowed(ops) => state.apply_in_memory(ops),
+            EpochBatch::Borrowed(ops) | EpochBatch::Accepted(ops) => state.apply_in_memory(ops),
             EpochBatch::Arena { batch, .. } => state.apply_in_memory_iter(batch.iter_ops()),
         }
         let lease_res = state.resize_post_mutation_lease(0);

@@ -1,15 +1,20 @@
 //! Real-process `SIGKILL` crash recovery and shared-approval linearizability tests.
 #![allow(clippy::disallowed_methods)]
 
-use super::{ProcessGuard, base_cfg, test_pki};
+use super::{
+    ProcessGuard,
+    asymmetric_replication::{QuorumTcpCluster, VOL_ID, acc, open_shared_rt},
+    base_cfg, gid, test_pki,
+};
 use contracts::{
     ObjectService,
-    block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
+    block::{BlockAdmin, BlockOwner, SECTOR_BYTES},
     containers::{Create, Directory, Kind as ContainerKind},
     files::{
         FileKind, FileSetAttributes, FilesNamespaceReadPort, FilesNamespaceWritePort,
         FilesReadIoPort, FilesWriteIoPort,
     },
+    replication::AuthorityTerm,
     routing::{OwnerEpoch, ShardId},
     table::{
         AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
@@ -17,7 +22,8 @@ use contracts::{
     },
 };
 use gamja_agent::config::{BlockConfig, NfsRootConfig};
-use model::{DatasetId, ObjectCondition};
+use model::{DatasetId, Error, ObjectCondition, binary::Magic};
+use replication::ApprovalApplyPort;
 use std::{
     collections::BTreeMap,
     fs::{self, TryLockError},
@@ -27,32 +33,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-const VOL_ID: VolumeId = VolumeId([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
-
 /// Wait until the kernel finishes releasing the killed process's exclusive
 /// `flock` on the backing image (e.g. Linux `io_uring` `delayed_fput` work).
 fn wait_for_device_lock_release(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let probe = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .unwrap();
+        let probe = fs::File::options().write(true).open(path).unwrap();
         match probe.try_lock() {
-            Ok(()) => {
-                drop(probe);
-                return;
-            }
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                drop(probe);
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) => panic!(
-                "device image lock on {} did not release after SIGKILL: {err}",
-                path.display()
-            ),
+            Ok(()) => return,
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => drop(probe),
+            Err(err) => panic!("image {} still locked after SIGKILL: {err}", path.display()),
         }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -61,16 +53,13 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("shared.img");
     let pki = test_pki();
-    let att = Attachment {
-        generation: 1,
-        writer: pki.csi_writer_id(),
-    };
+    let acc = acc(pki.csi_writer_id());
     {
         let p = pool::Pool::create_image(&img, 64 << 20, volume::Limits::default()).unwrap();
         let blk = p.offline_block_owner(ShardId(1));
-        blk.create(VOL_ID, OwnerEpoch(1), (32 * SECTOR_BYTES) as u64)
+        blk.create(VOL_ID, OwnerEpoch(1), ((1 << 16) * SECTOR_BYTES) as u64)
             .unwrap();
-        blk.grant(VOL_ID, OwnerEpoch(1), att).unwrap();
+        blk.grant(VOL_ID, OwnerEpoch(1), acc.attachment).unwrap();
     }
     let mut cfg = base_cfg(&img, false);
     cfg.identity.node_id = "sigkill-agent-1".into();
@@ -96,12 +85,6 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     let cfg_p = dir.path().join("agent.toml");
     fs::write(&cfg_p, toml::to_string_pretty(&cfg).unwrap()).unwrap();
 
-    let acc = Access {
-        volume: VOL_ID,
-        shard: ShardId(1),
-        owner_epoch: OwnerEpoch(1),
-        attachment: att,
-    };
     let blk_d: Vec<u8> = (0..(8 * SECTOR_BYTES))
         .map(|i| ((i * 29 + 7) % 251) as u8)
         .collect();
@@ -113,6 +96,9 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     let mut p1 = ProcessGuard::spawn(&cfg_p);
     let addr = p1.wait_ready_ephemeral(pki.ctrl_tls());
     let blk = pki.block(addr).unwrap();
+    for round in 0..300 {
+        blk.write(acc, 0, &[round as u8; 8 * SECTOR_BYTES]).unwrap();
+    }
     blk.write(acc, 0, &blk_d).unwrap();
     blk.flush(acc).unwrap();
     let dyn_b = pki
@@ -232,5 +218,109 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     assert_eq!(&tr[..n], &file_d[..12]);
     fs2.remove(r2, "report.dat").unwrap();
     assert!(fs2.lookup(r2, "report.dat").is_err());
-    p2.terminate_and_wait();
+    let blk = pki.block(addr).unwrap();
+    let full = vec![3; 128 * SECTOR_BYTES];
+    let (end, error) = (1..)
+        .map(|n| n * full.len() as u64)
+        .find_map(|at| blk.write(acc, at, &full).err().map(|e| (at, e)))
+        .unwrap();
+    assert!(matches!(error, Error::ResourceExhausted(_)));
+    p2.kill_and_wait();
+    wait_for_device_lock_release(&img);
+    let mut p3 = ProcessGuard::spawn(&cfg_p);
+    let addr = p3.wait_ready_ephemeral(pki.ctrl_tls());
+    let (blk, mut got) = (pki.block(addr).unwrap(), full.clone());
+    blk.read(acc, end - got.len() as u64, &mut got).unwrap();
+    assert_eq!(got, full);
+    p3.terminate_and_wait();
+}
+
+#[test]
+fn replicas_reuse_their_journals_and_an_open_reader_holds_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (term, token) = (AuthorityTerm(1), "gamja-journal-reuse-test-token-32");
+    let c = QuorumTcpCluster::start(dir.path(), gid(9), term, token, 64 << 20, true).unwrap();
+    let acc = acc([7; 16]);
+    let (marker, epoch) = (4 * 32, acc.owner_epoch);
+    let mut expected = vec![0u8; (marker + 1) * SECTOR_BYTES];
+    for rt in [&c.rt_p, &c.rt_f1, &c.rt_f2] {
+        let admin = rt.pool().offline_block_owner(ShardId(1));
+        admin.create(VOL_ID, epoch, expected.len() as u64).unwrap();
+        admin.grant(VOL_ID, epoch, acc.attachment).unwrap();
+    }
+    for rt in [&c.rt_f1, &c.rt_f2].map(Arc::downgrade) {
+        thread::spawn(move || {
+            while let Some(store) = rt.upgrade().map(|rt| rt.pool().raw_store()) {
+                thread::sleep(Duration::from_millis(1));
+                let _writer = store.begin_write();
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+    }
+    let mut got = expected.clone();
+    let blk = c.rt_p.block_owner(ShardId(1));
+    let mut held = Some(c.rt_p.pool().raw_store().snapshot().unwrap());
+    for (round, piece) in (1..=70).zip((0..4).cycle()) {
+        let value = vec![round; 32 * SECTOR_BYTES];
+        let offset = piece * value.len();
+        let before = c.rt_p.last_order();
+        match blk.write(acc, offset as u64, &value) {
+            Ok(()) => expected[offset..][..value.len()].copy_from_slice(&value),
+            Err(Error::ResourceExhausted(_)) if held.take().is_some() => {
+                assert_eq!(c.rt_p.last_order(), before);
+                assert!(round > 1);
+                blk.read(acc, 0, &mut got).unwrap();
+                assert_eq!(got, expected);
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert!(held.is_none(), "payload was reused under an open reader");
+    let at = marker * SECTOR_BYTES;
+    expected[at..].fill(255);
+    blk.write(acc, at as u64, &expected[at..]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for rt in [&c.rt_p, &c.rt_f1, &c.rt_f2] {
+        while rt.projected_order() < c.rt_p.last_order() {
+            assert!(Instant::now() < deadline, "a follower fell behind");
+            c.rt_p.read_fence().unwrap();
+        }
+        while !matches!(rt.checkpoint(rt.checkpoint_batch_limit()), Ok(0)) {}
+    }
+    drop(blk);
+    c.shutdown().unwrap();
+    for node in ["p.img", "f1.img", "f2.img"] {
+        let rt = open_shared_rt(&dir.path().join(node)).unwrap();
+        got.fill(0);
+        rt.block_owner(ShardId(1)).read(acc, 0, &mut got).unwrap();
+        assert_eq!(got, expected, "{node}");
+    }
+    for (node, hold) in [("p.img", 4), ("f2.img", 0)] {
+        unmark(&dir.path().join(node), (hold != 0).then_some(marker as u64));
+        let rt = open_shared_rt(&dir.path().join(node)).unwrap();
+        assert_eq!(rt.pending_status().unwrap().hold as u8, hold, "{node}");
+        assert_eq!(rt.require_leadable().is_ok(), hold == 0, "{node}");
+        assert_eq!(rt.append_leadership_barrier(2).is_err(), hold != 0);
+    }
+}
+
+fn unmark(image: &Path, damage: Option<u64>) {
+    wait_for_device_lock_release(image);
+    let group = volume::device::Group::open(&[image.to_path_buf()]).unwrap();
+    let store = pool::Pool::open_store(group, volume::Limits::default()).unwrap();
+    let mut tx = store.begin_write().unwrap();
+    for lane in [0u16, 1] {
+        let key = [b"\x80volume/shard-cut/".as_slice(), &lane.to_be_bytes()].concat();
+        let cursor = store.get(&key).unwrap().unwrap();
+        assert_eq!(&cursor[32..], &1u64.to_be_bytes());
+        tx.put(&key, &cursor[..32]).unwrap();
+    }
+    if let Some(index) = damage {
+        let prefix = contracts::storage::BLOCK_KEY_PREFIX;
+        let key = [prefix, &1u32.to_be_bytes(), &VOL_ID.0, &index.to_be_bytes()].concat();
+        assert_eq!(&*store.get(&key).unwrap().unwrap(), &[255; SECTOR_BYTES]);
+        tx.put(&key, &Magic::PoolBlockApprovalRef.as_4()).unwrap();
+    }
+    assert_eq!(tx.operations(), 2 + usize::from(damage.is_some()));
+    tx.commit().unwrap();
 }

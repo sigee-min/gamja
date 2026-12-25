@@ -256,7 +256,8 @@ pub fn run_election(
         ));
     }
 
-    let local_candidate = (!ineligible.contains(&config.replica)).then_some((local, None));
+    let leadable = !ineligible.contains(&config.replica) && applier.require_leadable().is_ok();
+    let local_candidate = leadable.then_some((local, None));
     let winner = local_candidate
         .into_iter()
         .chain(

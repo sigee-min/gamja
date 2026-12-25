@@ -237,6 +237,15 @@ fn commits_isolation_aborts_payload_scans_and_prefix_delta() {
     }
     assert_eq!(count, 150);
     assert!(scan_store.scan(None, 0).is_err() && scan_store.scan(None, 129).is_err());
+    // An approved write is not refused for claimed pages. Relies on this put claiming one.
+    let full = create(&dir.path().join("claims"), Limits::default());
+    let mut rest = full.reserve_pages(0).unwrap();
+    while rest.grow(1).is_ok() {}
+    let (put, wait) = ([KvOp::Put(b"late", b"row")], DEFAULT_KV_COMMIT_TIMEOUT);
+    assert!(full.commit_kv_ops(&put, wait).is_err());
+    assert!(full.commit_approved_kv_ops(&[], &put, wait).unwrap());
+    let cow = full.approved_cow_transaction_wait(wait, |tx| tx.put(b"big", &[1; 1 << 16]));
+    cow.unwrap();
 }
 
 #[test]

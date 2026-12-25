@@ -186,7 +186,7 @@ impl ApprovalJournal {
                 let order = decision.order;
                 if !decision.is_barrier() {
                     let origin = super::ProjectionOrigin::from_decision(&decision)?;
-                    project(payload, record, decision)?;
+                    self.project_with_pages(lane, record, || project(payload, record, decision))?;
                     self.index_origin(lane, record.sequence(), origin);
                 }
                 // A later decision in this committed batch may depend on the
@@ -399,7 +399,7 @@ impl ApprovalJournal {
         let (last_order, last_term) = log_end(&self.lanes, self.checkpoint_cursor()?)?;
         self.term.store(last_term, Ordering::Release);
         self.order.store(last_order, Ordering::Release);
-        Ok(())
+        self.recount_pages()
     }
 
     /// Hold the scan lock so no proof slot of the scanned window is reused mid-read.

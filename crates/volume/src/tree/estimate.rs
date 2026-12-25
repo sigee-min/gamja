@@ -1,6 +1,7 @@
 //! Constant-memory upper bound for a sorted bulk rewrite, including checked overflow pages.
+use super::demand::{key_size, overflow_pages, value_pages, value_size};
 use super::{MAX_DEPTH, MAX_KEY_BYTES, MAX_VALUE_BYTES, codec, node::INLINE, overflow};
-use crate::{Address, Error, PAGE_BYTES, Result};
+use crate::{Address, Error, Result};
 /// Upper bound on the CoW pages appended by a batch, independent of the root,
 /// physical layout, and overlay flush state. Keys and values must satisfy tree
 /// limits. Pass `None` for a delete and omit read-only conditions.
@@ -31,21 +32,10 @@ pub fn max_appended_pages(edits: impl IntoIterator<Item = (usize, Option<usize>)
     );
     const _: () = assert!(3 + INLINE + Address::ENCODED_BYTES <= QUARTER_BODY);
 
-    let overflow_pages = |len: usize| {
-        if len <= INLINE {
-            0
-        } else {
-            len.div_ceil(overflow::DATA).min(overflow::MAX_PAGES)
-        }
-    };
     edits.into_iter().fold(0usize, |pages, (key, value)| {
         let overflow = value.map_or(0, |value| {
-            overflow_pages(key)
-                + if value == PAGE_BYTES {
-                    1
-                } else {
-                    overflow_pages(value)
-                }
+            let cap = overflow::MAX_PAGES as u64;
+            (overflow_pages(key).min(cap) + value_pages(value).min(cap)) as usize
         });
         pages.saturating_add(2 * MAX_DEPTH + overflow)
     })
@@ -64,22 +54,8 @@ impl BulkEstimate {
                 "bulk estimate input exceeds tree limits".into(),
             ));
         }
-        let key = if key_len <= INLINE {
-            key_len
-        } else {
-            self.add_overflow(key_len)?;
-            32 + Address::ENCODED_BYTES
-        };
-        let value = if value_len <= INLINE {
-            value_len
-        } else if value_len == PAGE_BYTES {
-            self.overflow_pages = self.overflow_pages.checked_add(1).ok_or_else(exhausted)?;
-            Address::ENCODED_BYTES + 32
-        } else {
-            self.add_overflow(value_len)?;
-            Address::ENCODED_BYTES
-        };
-        self.add_encoded(3 + key + 5 + value, 0)
+        let pages = overflow_pages(key_len) + value_pages(value_len);
+        self.add_encoded(key_size(key_len) + value_size(value_len), pages as usize)
     }
     pub(super) fn add_encoded(&mut self, length: usize, copied_pages: usize) -> Result<()> {
         self.entries = self.entries.checked_add(1).ok_or_else(exhausted)?;
@@ -91,13 +67,6 @@ impl BulkEstimate {
         self.overflow_pages = self
             .overflow_pages
             .checked_add(copied_pages as u64)
-            .ok_or_else(exhausted)?;
-        Ok(())
-    }
-    fn add_overflow(&mut self, len: usize) -> Result<()> {
-        self.overflow_pages = self
-            .overflow_pages
-            .checked_add(len.div_ceil(overflow::DATA) as u64)
             .ok_or_else(exhausted)?;
         Ok(())
     }

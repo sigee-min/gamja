@@ -81,6 +81,33 @@ pub(crate) fn matches(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(TKV1_MAGIC)
 }
 
+pub(super) fn projection_growth<'a>(
+    store: &Store,
+    decision: &Decision<'_>,
+    payload: &'a [u8],
+    growth: &mut volume::tree::Growth,
+    edits: &mut Vec<(&'a [u8], Option<usize>)>,
+) -> Result<()> {
+    let (_, bytes, ops) = decode_mutation_header(decision.mutation)?;
+    if bytes != payload.len() {
+        return Err(Error::corruption("invalid TKV1 payload length"));
+    }
+    project_tkv1_decoder(store, payload, ops)?.visit(edits::approved_key, |op| match op {
+        TableKvOp::Put(k, v) => {
+            edits.push((k, Some(v.len())));
+            if dataset::is_command(k) {
+                dataset::command_growth(growth);
+            }
+        }
+        TableKvOp::Delete(k) => edits.push((k, None)),
+        TableKvOp::AssertAbsent(_) | TableKvOp::AssertEq(_, _) => {}
+    })?;
+    if decision.mutation.len() == deadline::GUARDED_BYTES {
+        DeadlineReceipt::add_growth(growth);
+    }
+    Ok(())
+}
+
 pub(super) fn tkv1_limits_for_store(store: &Store) -> Tkv1Limits {
     let store_limits = store.limits();
     let write_limit = store_limits.write_limit();

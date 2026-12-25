@@ -34,6 +34,14 @@ impl<'a> BatchPublication<'a> {
         std::ptr::eq(self.journal.store(), store)
     }
 
+    /// Whether records, given as mutation, descriptor and body, fit now; a checkpoint makes room.
+    pub fn has_room<'r>(
+        &self,
+        records: impl Iterator<Item = (&'r [u8], &'r [u8], &'r [u8])> + Clone,
+    ) -> Result<bool> {
+        self.lane.has_room(records)
+    }
+
     pub fn healthy(&self) -> Result<()> {
         self.journal.healthy()
     }

@@ -34,6 +34,10 @@ impl DeadlineReceipt {
         bytes: 2 * KEY + VALUE,
     };
 
+    pub fn add_growth(growth: &mut crate::tree::Growth) {
+        growth.add(KEY, Some(VALUE), 1);
+    }
+
     pub fn max_pages() -> usize {
         crate::tree::max_appended_pages([(KEY, Some(VALUE))])
     }

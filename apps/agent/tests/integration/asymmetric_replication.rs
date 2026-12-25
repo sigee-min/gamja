@@ -47,14 +47,15 @@ use transport::{
 use volume::Limits;
 
 const TOK: &str = "gamja-asymmetric-replication-test-token-32b";
-const VOL_ID: VolumeId = VolumeId([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+pub(super) const VOL_ID: VolumeId =
+    VolumeId([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 
 fn pat(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| seed.wrapping_add((i as u8).wrapping_mul(31)) ^ ((i >> 8) as u8))
         .collect()
 }
-fn acc(writer: [u8; 16]) -> Access {
+pub(super) fn acc(writer: [u8; 16]) -> Access {
     let attachment = Attachment {
         generation: 1,
         writer,

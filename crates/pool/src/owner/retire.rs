@@ -97,13 +97,14 @@ impl Pool {
         dataset: DatasetId,
         limit: usize,
     ) -> Result<usize> {
-        self.apply_filesystem_purge(dataset, limit, |_| Vec::new())
+        self.apply_filesystem_purge(dataset, limit, false, |_| Vec::new())
     }
 
     pub(crate) fn apply_filesystem_purge(
         &self,
         dataset: DatasetId,
         limit: usize,
+        approved: bool,
         acknowledgement: impl FnOnce(usize) -> Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<usize> {
         self.files.remove(dataset_shard(dataset), &dataset);
@@ -123,7 +124,10 @@ impl Pool {
         let deleted = ops.len();
         let ack = acknowledgement(deleted);
         ops.extend(ack.iter().map(|(k, v)| volume::KvOp::Put(k, v)));
-        if !ops.is_empty() {
+        if approved {
+            self.store
+                .commit_approved_projection(&[], &ops, RETIRE_COMMIT_WAIT)?;
+        } else if !ops.is_empty() {
             self.store.commit_kv_ops(&ops, RETIRE_COMMIT_WAIT)?;
         }
         Ok(deleted)

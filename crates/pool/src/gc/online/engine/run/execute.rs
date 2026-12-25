@@ -75,7 +75,6 @@ impl OnlineGcEngine {
             snap_mark,
             &mut marks,
             TracePolicy {
-                has_block_references: survey.block_references != 0,
                 extent_visitors: &extra_visitors,
                 check,
             },

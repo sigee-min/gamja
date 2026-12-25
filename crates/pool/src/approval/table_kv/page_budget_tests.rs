@@ -29,7 +29,7 @@ const PEER_TIMEOUT: Duration = Duration::from_secs(3);
 const LEFT: &[u8] = b"\x82tbl/budget-left";
 const RIGHT: &[u8] = b"\x82tbl/budget-right";
 
-use TableKvOp::{AssertAbsent, Put};
+use TableKvOp::{AssertAbsent, Delete, Put};
 
 fn encode(ops: &[TableKvOp<'_>]) -> Bytes {
     Bytes::from(contracts::table::encode_tkv1_ops(ops.iter().copied(), 64).unwrap())
@@ -395,6 +395,61 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
 #[test]
 fn forced_budget_trip_after_append_is_outcome_unknown_and_counted() -> Result<()> {
     let dir = tempfile::tempdir()?;
+    let c = RoutedCluster::open(dir.path())?;
+    let (root, rt) = (&c.roots[0], &c.writers[0]);
+    let store = rt.pool().raw_store();
+    let value = |n| &[7; 257][..if (4..12).contains(&n) { 32 } else { 257 }];
+    // Seed, delete and reinsert the same keys. Flush the delete only after both records stand.
+    let key = |n: u64, i: u8| [LEFT, value(n), &[n.max(3) as u8, i]].concat();
+    for order in 1..=48 {
+        let keys: Vec<_> = (0..120).map(|i| key(order, i)).collect();
+        let v = value(order);
+        let op = |k| if order == 2 { Delete(k) } else { Put(k, v) };
+        let ops: Vec<_> = keys.iter().map(|k| op(k)).collect();
+        let batch = ValidatedTableKvBatch::new(&store, encode(&ops))?;
+        let write = prepare_batch(&store, 1, batch, Arc::default())?;
+        let mutation = &write.encoded.as_slice()[Decision::HEADER_BYTES..];
+        let record = |mutation| volume::journal::approval::ReplicatedRecord {
+            order,
+            epoch: 1,
+            term: 1,
+            origin_incarnation: [7; 16],
+            origin_sequence: order,
+            mutation,
+            payload: write.payload.record_parts().1,
+        };
+        let route = contracts::replication::encode_shard_route(3, mutation);
+        let appended = root.append_replicated_batch(&[record(&route)]);
+        if matches!(appended, Err(Error::ResourceExhausted(_))) {
+            assert_eq!(root.last_order(), order - 1);
+            break;
+        }
+        assert_eq!(appended?, rt.append_replicated_batch(&[record(mutation)])?);
+        if order == 1 || order == 3 {
+            assert_eq!(rt.project_through(order.min(2))?, order.min(2));
+            store.flush_delta_overlay()?;
+        }
+        if order == 3 {
+            let mut rest = store.reserve_pages(0)?;
+            while rest.grow(1).is_ok() {}
+            assert_eq!(rt.project_through(3)?, 3);
+        }
+    }
+    assert!((12..48).contains(&rt.last_order()));
+    drop((store, c));
+    let c = RoutedCluster::open(dir.path())?;
+    let (root, rt) = (&c.roots[0], &c.writers[0]);
+    root.require_leadable().and(rt.require_leadable())?;
+    let store = rt.pool().raw_store();
+    for n in 3..=rt.last_order() {
+        assert_eq!(rt.project_through(n)?, n);
+        store.flush_delta_overlay()?;
+        assert!(ProjectionOrigin::new([7; 16], n, 1)?.persisted(&store)?);
+        for i in 0..120 {
+            assert_eq!(store.get(&key(n, i))?.unwrap().as_slice(), value(n));
+        }
+    }
+    assert_eq!(root.project_through(rt.last_order())?, rt.last_order());
     let limits = Limits::default();
     let replicas = ["a", "b", "c"].map(|t| {
         let img = create_image(dir.path(), &format!("{t}.img"), 384 << 20, limits.clone()).unwrap();
@@ -609,6 +664,14 @@ mod exclusive_deadline {
             set_time(999);
             let order = coord.committed_order();
             cluster.finish_primary(&followers, order)?;
+            let ops = [KvOp::Put(LEFT, b"original")];
+            let receipt = DeadlineReceipt::new(1, bound(3), &[KvGuard::Absent(LEFT)], &ops);
+            for replica in &cluster.writers {
+                let store = replica.pool().raw_store();
+                store.flush_delta_overlay()?;
+                let bytes = store.get(receipt.key())?.unwrap();
+                assert_eq!(receipt.retained(&bytes)?, Some(true));
+            }
             followers[0].promote_to_term(AuthorityTerm(3), order)?;
             drop((coord, followers));
             let (_coord, _followers) = cluster.attach(dir.path(), 1, AuthorityTerm(3))?;
