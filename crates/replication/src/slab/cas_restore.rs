@@ -1,13 +1,10 @@
-//! Two-phase deterministic CAS checkpoint snapshot and restore with base-edge validation.
+//! Deterministic CAS checkpoint snapshot and restore with base-edge validation.
 #![forbid(unsafe_code)]
 
 use super::cas::{CasEntry, CasIndex, CasState, entry_shard, slab_shard};
 use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId};
 use model::{Error, Result};
-use std::{
-    collections::{HashMap, HashSet},
-    sync::atomic::Ordering,
-};
+use std::{collections::HashMap, sync::atomic::Ordering};
 
 pub(super) type CasCheckpointSnapshot = (Vec<(SlabId, u64)>, Vec<(ExtentPtr, u64)>);
 
@@ -23,7 +20,8 @@ impl CasIndex {
         for shard in &self.entries {
             let guard = shard.read();
             for entry in guard.values() {
-                if entry.state == CasState::Live && entry.refcount > 0 {
+                // A draining entry is still referenced until its relocation commits.
+                if entry.refcount > 0 {
                     if entry.ptr.delta_base.is_none() {
                         base_entries.push((entry.ptr, entry.refcount));
                     } else {
@@ -54,96 +52,54 @@ impl CasIndex {
         (slab_totals, base_entries)
     }
 
-    /// Restore checkpoint `RestoreLive` extents in 2 deterministic phases:
+    /// Restore one checkpoint `RestoreLive` extent with its exact absolute refcount.
     ///
-    /// - **Phase 1**: Restore every base extent (`delta_base.is_none()`) with its exact absolute
-    ///   refcount (no synthetic increments).
-    /// - **Phase 2**: Restore every delta extent (`delta_base.is_some()`) with explicit base-edge
-    ///   validation (verifying base existence, `Live` state, `raw_len`, open slab, and sufficient
-    ///   base refcount for all referencing deltas) without double-counting the base refcount.
-    ///
-    /// Fails closed with [`Error::Corruption`] on any malformed, duplicate, zero-refcount,
-    /// or orphan-delta checkpoint entry.
-    pub(super) fn restore_checkpoint_entries(
+    /// Checkpoints list every base before the deltas that use it, so a delta validates its
+    /// base edge on arrival without re-incrementing the base count. `delta_refs` accumulates
+    /// the edges seen per base. Fails closed with [`Error::Corruption`] on any malformed,
+    /// duplicate, zero-refcount, or orphan-delta entry.
+    pub(super) fn restore_checkpoint_entry(
         &self,
-        entries: &[(ExtentPtr, u64)],
-        profile_slabs: &HashSet<SlabId>,
+        ptr: ExtentPtr,
+        rc: u64,
+        profile: bool,
+        delta_refs: &mut HashMap<ContentId, u64>,
     ) -> Result<()> {
-        let epoch = self.epoch.load(Ordering::Acquire);
-        let mut bases: Vec<(ExtentPtr, u64)> = Vec::with_capacity(entries.len());
-        let mut deltas: Vec<(ExtentPtr, u64)> = Vec::new();
-        let mut seen_cids: HashSet<ContentId> = HashSet::with_capacity(entries.len());
-        let mut seen_profile: HashSet<(SlabId, u32, ContentId)> = HashSet::new();
-
-        for &(ptr, rc) in entries {
-            ptr.validate()?;
-            if ptr.codec == Codec::Zero {
+        ptr.validate()?;
+        if ptr.codec == Codec::Zero {
+            return Err(Error::Corruption(
+                "checkpoint RestoreLive cannot contain Codec::Zero extent".into(),
+            ));
+        }
+        if rc == 0 {
+            return Err(Error::Corruption(
+                "checkpoint RestoreLive entry has zero refcount".into(),
+            ));
+        }
+        if profile {
+            if self.lookup_profile_live_ptr(&ptr).is_some() {
                 return Err(Error::Corruption(
-                    "checkpoint RestoreLive cannot contain Codec::Zero extent".into(),
+                    "duplicate profile extent in MetaWal checkpoint RestoreLive entries".into(),
                 ));
             }
-            if rc == 0 {
+            self.insert_profile_live(ptr, rc)?;
+            return Ok(());
+        }
+        // The base is identified by content: relocation moves it without rewriting its deltas.
+        if let Some(base) = ptr.delta_base {
+            let required = delta_refs.entry(base.content_id).or_insert(0);
+            *required = required.saturating_add(1);
+            if !self.entries[entry_shard(base.content_id)]
+                .read()
+                .get(&base.content_id)
+                .is_some_and(|e| e.ptr.raw_len == base.raw_len && e.refcount >= *required)
+            {
                 return Err(Error::Corruption(
-                    "checkpoint RestoreLive entry has zero refcount".into(),
+                    "checkpoint delta extent references missing or under-referenced base".into(),
                 ));
-            }
-            if profile_slabs.contains(&ptr.slab_id) {
-                if !seen_profile.insert((ptr.slab_id, ptr.byte_offset, ptr.content_id)) {
-                    return Err(Error::Corruption(
-                        "duplicate profile extent in MetaWal checkpoint RestoreLive entries".into(),
-                    ));
-                }
-                self.insert_profile_live(ptr, rc)?;
-                continue;
-            }
-            if !seen_cids.insert(ptr.content_id) {
-                return Err(Error::Corruption(
-                    "duplicate ContentId in MetaWal checkpoint RestoreLive entries".into(),
-                ));
-            }
-            if ptr.delta_base.is_none() {
-                bases.push((ptr, rc));
-            } else {
-                deltas.push((ptr, rc));
             }
         }
-
-        // Phase 1: restore all base extents with exact absolute refcounts.
-        for (ptr, rc) in bases {
-            self.insert_restored_entry(ptr, rc, epoch)?;
-        }
-
-        // Phase 2: validate base edges and restore delta extents without re-incrementing base rc.
-        let mut delta_refs_by_base: HashMap<ContentId, u64> = HashMap::with_capacity(deltas.len());
-        for (ptr, rc) in deltas {
-            let base = ptr.delta_base.ok_or_else(|| {
-                Error::Corruption("delta checkpoint entry missing delta_base".into())
-            })?;
-            let required_base_refs = {
-                let count = delta_refs_by_base.entry(base.content_id).or_insert(0);
-                *count = count.saturating_add(1);
-                *count
-            };
-            let base_valid = {
-                let base_shard = self.entries[entry_shard(base.content_id)].read();
-                let slabs = self.slabs[slab_shard(base.slab_id)].read();
-                base_shard.get(&base.content_id).is_some_and(|e| {
-                    e.state == CasState::Live
-                        && e.ptr.raw_len == base.raw_len
-                        && e.ptr.slab_id == base.slab_id
-                        && e.refcount >= required_base_refs
-                        && !slabs.get(&e.ptr.slab_id).is_some_and(|s| s.is_closed())
-                })
-            };
-            if !base_valid {
-                return Err(Error::Corruption(
-                    "checkpoint delta extent references missing, closed, or under-referenced base"
-                        .into(),
-                ));
-            }
-            self.insert_restored_entry(ptr, rc, epoch)?;
-        }
-        Ok(())
+        self.insert_restored_entry(ptr, rc, self.epoch.load(Ordering::Acquire))
     }
 
     fn insert_restored_entry(&self, ptr: ExtentPtr, rc: u64, epoch: u64) -> Result<()> {

@@ -1,4 +1,4 @@
-//! Two-phase MetaWal checkpoint serialization, replay, and ring-fallback isolation.
+//! MetaWal checkpoint serialization, streaming replay, and ring-fallback isolation.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -13,7 +13,7 @@ use super::{
 };
 use contracts::{
     ops::StorageProfile,
-    slab::{SlabId, SlabLoc},
+    slab::{ContentId, SlabId, SlabLoc},
 };
 use model::{
     ChunkId, Error, Result,
@@ -30,7 +30,7 @@ use volume::{KvOp, Store, block_container::RingWal};
 
 const CKPT_HEAD_KEY: &[u8] = b"\x80slab/meta-ckpt/v1/head";
 const CKPT_CHUNK_PREFIX: &[u8] = b"\x80slab/meta-ckpt/v1/chunk/";
-const CKPT_CHUNK_MAX_BYTES: usize = 48 * 1024;
+const CKPT_CHUNK_BYTES: usize = 48 * 1024;
 const CKPT_HEAD_VERSION: u16 = 1;
 const CKPT_HEAD_BODY_BYTES: usize = 8 + 4 + 8 + 32;
 const CKPT_STORE_WAIT: Duration = Duration::ZERO;
@@ -73,7 +73,7 @@ impl MetaCheckpointHead {
         let total_bytes = r.read_u64_be()?;
         let payload_digest = r.read_bytes::<32>()?;
         r.finish()?;
-        if (chunk_count == 0) != (total_bytes == 0) {
+        if u64::from(chunk_count) != total_bytes.div_ceil(CKPT_CHUNK_BYTES as u64) {
             return Err(Error::Corruption(
                 "inconsistent MetaCheckpointHead chunk_count and total_bytes".into(),
             ));
@@ -127,6 +127,8 @@ impl AllocationFence {
 #[derive(Default)]
 struct ReplayAcc {
     logged_slabs: HashSet<SlabId>,
+    /// Restored delta edges per base, checked against the base's absolute count.
+    delta_refs: HashMap<ContentId, u64>,
     allocation_fence: AllocationFence,
     reserved_slabs: HashMap<SlabId, Arc<SlabLoc>>,
     slab_profiles: HashMap<SlabId, StorageProfile>,
@@ -174,7 +176,12 @@ pub(super) fn replay_ring_and_checkpoint(
         if head.checkpoint_seq >= ring_ckpt_seq {
             ckpt_seq = head.checkpoint_seq;
             if let Some(bytes) = payload {
-                let ops = decode_wal_ops(&bytes, &mut replayed_locations)?;
+                let mut ops = decode_wal_ops(&bytes, &mut replayed_locations)?.peekable();
+                if ops.next_if(is_checkpoint_begin).is_none() {
+                    return Err(Error::corruption(
+                        "store MetaWal checkpoint lacks its start",
+                    ));
+                }
                 apply_wal_batch(ops, true, directory, cas, pending_deletes, &mut acc)?;
             }
             checkpoint_loaded = true;
@@ -182,32 +189,25 @@ pub(super) fn replay_ring_and_checkpoint(
     }
 
     let mut applied_incremental = false;
-    for (seq, payload) in ring.replay()? {
+    ring.replay_each(|seq, payload| {
         if seq <= ckpt_seq {
-            continue;
+            return Ok(());
         }
-        let ops = decode_wal_ops(&payload, &mut replayed_locations)?;
-        let is_ckpt = matches!(ops.first(), Some(WalOp::CheckpointBegin))
-            || ops.iter().any(|op| {
-                matches!(
-                    op,
-                    WalOp::RestoreLive(_, _) | WalOp::RegisterSlabTotal(_, _)
-                )
-            });
-        if is_ckpt {
+        let mut ops = decode_wal_ops(payload, &mut replayed_locations)?.peekable();
+        let checkpoint = ops.next_if(is_checkpoint_begin).is_some();
+        if checkpoint {
             if checkpoint_loaded || applied_incremental {
                 return Err(Error::Corruption(
                     "ring-fallback MetaWal checkpoint cannot merge onto an active checkpoint or tail"
                         .into(),
                 ));
             }
-            apply_wal_batch(ops, true, directory, cas, pending_deletes, &mut acc)?;
             checkpoint_loaded = true;
-            continue;
+        } else {
+            applied_incremental = true;
         }
-        applied_incremental = true;
-        apply_wal_batch(ops, false, directory, cas, pending_deletes, &mut acc)?;
-    }
+        apply_wal_batch(ops, checkpoint, directory, cas, pending_deletes, &mut acc)
+    })?;
 
     // Complete any tail advance interrupted after persisting a volume_store checkpoint.
     if ckpt_seq > ring.checkpoint_seq() && ckpt_seq <= ring.last_seq() {
@@ -224,17 +224,21 @@ pub(super) fn replay_ring_and_checkpoint(
     })
 }
 
+fn is_checkpoint_begin(op: &Result<WalOp>) -> bool {
+    matches!(op, Ok(WalOp::CheckpointBegin))
+}
+
+/// Apply the records following the classification record, stopping at the first invalid one.
 fn apply_wal_batch(
-    ops: Vec<WalOp>,
+    ops: impl Iterator<Item = Result<WalOp>>,
     checkpoint: bool,
     directory: &StripeDir,
     cas: &CasIndex,
     pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
     acc: &mut ReplayAcc,
 ) -> Result<()> {
-    let mut restore_entries = Vec::new();
     for op in ops {
-        match op {
+        match op? {
             WalOp::Settlement(token, item) => {
                 if token == item
                     || !cas.acquisitions.lock().contains_key(&token)
@@ -267,17 +271,15 @@ fn apply_wal_batch(
                 pending_deletes.lock().insert(loc.slab_id, Arc::new(loc));
             }
             WalOp::ReserveSlab(loc) => acc.reserve(loc),
-            WalOp::CheckpointBegin if checkpoint => {}
             WalOp::AllocationFence(id) if checkpoint => acc.observe(id),
             WalOp::RegisterSlabTotal(slab_id, total_bytes) if checkpoint => {
                 acc.observe(slab_id);
-                if cas.slab_usage(slab_id).is_none() {
-                    cas.register_slab_bytes(slab_id, total_bytes);
-                }
+                cas.register_slab_bytes(slab_id, total_bytes);
             }
             WalOp::RestoreLive(ptr, rc) if checkpoint => {
                 acc.observe(ptr.slab_id);
-                restore_entries.push((ptr, rc));
+                let profile = acc.slab_profiles.contains_key(&ptr.slab_id);
+                cas.restore_checkpoint_entry(ptr, rc, profile, &mut acc.delta_refs)?;
             }
             WalOp::Stripe(record) if !checkpoint => {
                 let slab_id = record.header.slab_id;
@@ -350,10 +352,6 @@ fn apply_wal_batch(
             }
         }
     }
-    if checkpoint {
-        let profile_slabs: HashSet<SlabId> = acc.slab_profiles.keys().copied().collect();
-        cas.restore_checkpoint_entries(&restore_entries, &profile_slabs)?;
-    }
     Ok(())
 }
 
@@ -364,12 +362,7 @@ pub(super) fn persist_store_checkpoint(
     prev_chunks: u32,
 ) -> Result<u32> {
     let bytes = snapshot.unwrap_or(&[]);
-    let chunks: Vec<&[u8]> = if bytes.is_empty() {
-        Vec::new()
-    } else {
-        bytes.chunks(CKPT_CHUNK_MAX_BYTES).collect()
-    };
-    let chunk_count = u32::try_from(chunks.len())
+    let chunk_count = u32::try_from(bytes.len().div_ceil(CKPT_CHUNK_BYTES))
         .map_err(|_| Error::InvalidArgument("MetaWal checkpoint chunk count exceeds u32".into()))?;
     let payload_digest = if bytes.is_empty() {
         [0u8; 32]
@@ -390,7 +383,7 @@ pub(super) fn persist_store_checkpoint(
 
     let mut ops: Vec<KvOp<'_>> = Vec::with_capacity(1 + chunk_keys.len() + delete_keys.len());
     ops.push(KvOp::Put(CKPT_HEAD_KEY, &head_bytes));
-    for (key, chunk) in chunk_keys.iter().zip(chunks.iter()) {
+    for (key, chunk) in chunk_keys.iter().zip(bytes.chunks(CKPT_CHUNK_BYTES)) {
         ops.push(KvOp::Put(key, chunk));
     }
     for key in &delete_keys {
@@ -411,20 +404,20 @@ pub(super) fn load_store_checkpoint(
     if head.chunk_count == 0 {
         return Ok(Some((head, None)));
     }
-    let total = usize::try_from(head.total_bytes)
-        .map_err(|_| Error::Corruption("MetaWal checkpoint total_bytes exceeds usize".into()))?;
-    let mut payload = Vec::with_capacity(total);
+    // Grow with the chunks actually read; the header's total is only a bound.
+    let mut payload = Vec::new();
     for idx in 0..head.chunk_count {
         let key = ckpt_chunk_key(idx);
         let chunk = snap.get(&key)?.ok_or_else(|| {
             Error::Corruption("missing MetaWal checkpoint chunk in volume_store".into())
         })?;
+        let remaining = head.total_bytes - payload.len() as u64;
+        if chunk.as_ref().len() as u64 != remaining.min(CKPT_CHUNK_BYTES as u64) {
+            return Err(Error::Corruption(
+                "MetaWal checkpoint payload length disagrees with header".into(),
+            ));
+        }
         payload.extend_from_slice(chunk.as_ref());
-    }
-    if payload.len() as u64 != head.total_bytes {
-        return Err(Error::Corruption(
-            "MetaWal checkpoint payload length disagrees with header".into(),
-        ));
     }
     let actual = ChunkId::from_bytes(&payload).0;
     if !ct_eq_32(&actual, &head.payload_digest) {

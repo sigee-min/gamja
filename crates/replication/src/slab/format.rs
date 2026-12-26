@@ -527,7 +527,7 @@ impl SlabDescribePayload {
         let mut r = BinaryReader::new(body, "SlabDescribePayload");
         let location = decode_slab_loc(&mut r, "describe_primary_node")?;
         let count = r.read_u32_be()? as usize;
-        if count > 65_536 {
+        if count > r.len() {
             return Err(Error::Corruption(
                 "SlabDescribePayload stripe count exceeds limit".into(),
             ));

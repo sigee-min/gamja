@@ -1,11 +1,14 @@
 use crate::native_blob_support::*;
 use contracts::BlobPort;
-use model::{DatasetId, Error, OperationId, Result};
+use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId, SlabPort};
+use model::binary::{Endian, Magic, seal_versioned_frame};
+use model::{ChunkId, DatasetId, Error, OperationId, Result};
 use pool::blob::NativeBlob;
 use std::{
     io::{self, Read},
     sync::Arc,
 };
+use volume::block_container::RingLane;
 use volume::{
     Limits, Store,
     device::{FaultAction, FaultInjection, Group},
@@ -181,5 +184,101 @@ fn atomic_data_and_metadata_flush_failure_reopens_only_the_old_root() -> Result<
             && matches!(read(&blob, &attempted), Err(Error::NotFound))
     );
     drop(_directory);
+    Ok(())
+}
+
+#[test]
+fn checkpoint_reopen_restores_complete_state_or_nothing() -> Result<()> {
+    let f = Fixture::new()?;
+    let ring = f.store.block_container().ring_wal(RingLane::MetaWal);
+    let open = || open_test_slab_fabric(&f.store, &f.path);
+    let (id, total) = (1u64.to_be_bytes(), 7u64.to_be_bytes());
+    // Checkpoint start, allocation fence, profile binding and total 7, all of slab 1.
+    let bind = [&[21][..], &id, b"\0\x01p", &id, b"\0\x01c", &[0; 7], &id].concat();
+    let good = [&[0, 0, 0, 4, 16, 18][..], &id, &bind, &[11], &id, &total].concat();
+    let unknown = [&good[..good.len() - 17], &[255], &good[good.len() - 16..]].concat();
+    let plain = [&[0, 0, 0, 3][..], &good[5..]].concat();
+    let repeated = [&[0, 0, 0, 5, 16][..], &good[4..]].concat();
+    // Zero chunks stands for a ring snapshot; otherwise a store checkpoint of that shape.
+    let install = |bytes: &[u8], chunks: u32, length: usize| {
+        if chunks == 0 {
+            return ring.checkpoint(ring.last_seq(), Some(bytes));
+        }
+        let head = seal_versioned_frame(Magic::SlabMetaWal.as_bytes(), 1, Endian::Big, 0, |w| {
+            w.write_u64_be(ring.last_seq());
+            w.write_u32_be(chunks);
+            w.write_u64_be(length as u64);
+            w.write_bytes(&ChunkId::from_bytes(bytes).0);
+            Ok(())
+        })?;
+        f.store.transaction(|tx| {
+            tx.put(b"\x80slab/meta-ckpt/v1/head", &head)?;
+            tx.put(b"\x80slab/meta-ckpt/v1/chunk/\0\0\0\0", bytes)
+        })
+    };
+    for (bytes, chunks, length) in [
+        (&unknown, 0, 0),
+        (&[&good[..], &[0]].concat(), 0, 0),
+        (&plain, 0, 0),
+        (&vec![0; 4], 1, 4),
+        (&vec![0, 0, 0, 2, 16], 1, 5),
+        (&plain, 1, plain.len()),
+        (&repeated, 1, repeated.len()),
+        (&good, 2, good.len()),
+        (&good, u32::MAX, u32::MAX as usize * 49_152),
+        (&good[..good.len() - 1].to_vec(), 1, good.len() - 1),
+    ] {
+        install(bytes, chunks, length)?;
+        let before = ring.replay()?;
+        assert!(matches!(open(), Err(Error::Corruption(_))));
+        assert_eq!(ring.replay()?, before);
+    }
+    install(&good, 1, good.len())?; // A store checkpoint the ring tail has not advanced past.
+    let fabric = open()?;
+    assert_eq!(ring.checkpoint_seq(), ring.last_seq());
+    assert_eq!(fabric.cas_index().slab_usage(SlabId(1)), Some((7, 0)));
+
+    let cas = fabric.cas_index();
+    let claimed = fabric.put(b"claimed")?;
+    let pointer = |n: u8, slab: u64, base: Option<ExtentPtr>| ExtentPtr {
+        content_id: ContentId([n; 32]),
+        slab_id: SlabId(slab),
+        codec: base.map_or(Codec::Raw, |_| Codec::Delta),
+        delta_base: base.and_then(|base| base.as_base()),
+        ..claimed
+    };
+    (2..=65_537).for_each(|slab| cas.register_slab_bytes(SlabId(slab), 1));
+    let drained = cas.insert_live(pointer(1, 2, None), None, 3)?;
+    let base = cas.insert_live(pointer(2, 3, None), None, 1)?;
+    let delta = cas.insert_live(pointer(3, 4, Some(base)), None, 1)?;
+    cas.begin_drain_slab(drained.slab_id);
+    cas.commit_relocated(&base, pointer(2, 5, None))?;
+    let sequence = ring.checkpoint_seq();
+    while ring.checkpoint_seq() == sequence {
+        fabric.fence_unacquired(ChunkId::from_bytes(&ring.last_seq().to_be_bytes()).0)?;
+    }
+    let tail = fabric.put(b"tail")?;
+    fabric.apply_acquisition([7; 32], claimed)?;
+    let sizes = (cas.total_bytes(), cas.live_bytes());
+    // A snapshot that fits the lane cannot overwrite the uncheckpointed tail.
+    let before = ring.replay()?;
+    assert!(matches!(
+        ring.checkpoint(ring.last_seq(), Some(&vec![0; ring.max_payload_len()])),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert_eq!(ring.replay()?, before);
+    drop((fabric, f.blob, f.store));
+    for _ in 0..2 {
+        let group = Group::open(std::slice::from_ref(&f.path))?;
+        let store = Arc::new(Store::new(group, Limits::default())?);
+        let fabric = open_test_slab_fabric(&store, &f.path)?;
+        assert_eq!(fabric.get(&claimed)?.as_ref(), b"claimed");
+        assert_eq!(fabric.get(&tail)?.as_ref(), b"tail");
+        let cas = fabric.cas_index();
+        let counts = [drained, base, delta, tail, claimed].map(|p| cas.refcount_of(p.content_id));
+        assert_eq!(counts, [Some(3), Some(2), Some(1), Some(1), Some(2)]);
+        assert_eq!((cas.total_bytes(), cas.live_bytes()), sizes);
+        assert_eq!(fabric.acquisition_marker(&[7; 32]), Some(claimed));
+    }
     Ok(())
 }
