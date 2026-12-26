@@ -1,7 +1,7 @@
 //! Stack operations always use the public signed data surface.
 use crate::{output::OutputFormat, text};
 use contracts::{
-    branch::{AsOfPoint, MergeStrategy},
+    branch::{AsOfPoint, BranchId, MAX_BRANCH_DIFF_LIMIT, MAX_DIFF_CURSOR_BYTES, MergeStrategy},
     branch_stack::*,
 };
 use model::{Error, Result};
@@ -13,6 +13,7 @@ pub(crate) const USAGE: &[&str] = &[
     "branch list [--prefix <prefix>] --addr <url>",
     "branch get <name> --addr <url>",
     "branch diff <name> [--member <svc:resource>] [--format table|json] --addr <url>",
+    "branch diff <name> --page-size <N> [--cursor <token>] [--member <svc:resource>] [--format json] --addr <url>",
     "branch merge <name> [--strategy fail|prefer-branch|prefer-main] --addr <url>",
     "branch promote <name> --addr <url>",
     "branch rollback <svc:resource>... --to <point|rfc3339> --addr <url>",
@@ -72,12 +73,26 @@ pub(crate) fn run(
     args.remove(addr);
     let endpoint = *args.get(addr).ok_or_else(usage)?;
     args.remove(addr);
-    if let ["diff", _, ..] = args.as_slice()
-        && let Some(pos) = args.iter().position(|a| *a == "--format")
-    {
-        args.remove(pos);
-        format = OutputFormat::parse(args.get(pos).ok_or_else(usage)?)?;
-        args.remove(pos);
+    if let ["diff", _, ..] = args.as_slice() {
+        let paged = args.contains(&"--page-size");
+        if paged && format != OutputFormat::Json {
+            // Dispatch folds the default and explicit --output table together.
+            // Use the global parser to distinguish them for this JSON-only mode.
+            let argv = std::env::args_os().skip(1).collect::<Vec<_>>();
+            let (global, _) = crate::output::extract_global_flags(&argv)?;
+            if global.output.is_some() || format == OutputFormat::Yaml {
+                return Err(usage());
+            }
+            format = OutputFormat::Json;
+        }
+        if let Some(pos) = args.iter().position(|a| *a == "--format") {
+            args.remove(pos);
+            format = OutputFormat::parse(args.get(pos).ok_or_else(usage)?)?;
+            args.remove(pos);
+            if paged && format != OutputFormat::Json {
+                return Err(usage());
+            }
+        }
     }
     let client = crate::edge_client(endpoint, ca_file)?;
     tokio::runtime::Builder::new_current_thread()
@@ -305,39 +320,149 @@ async fn execute(client: &PublicClient, args: &[&str], format: OutputFormat) -> 
                     progress(&merged);
                     format.present(&merged)
                 }
-                ("diff", [] | ["--member", _]) => {
-                    let selected = opts.get(1).map(|s| member(s)).transpose()?;
-                    let index = match &selected {
-                        Some(m) => scope
-                            .members
-                            .iter()
-                            .position(|v| v == m)
-                            .ok_or(Error::NotFound)?,
-                        None => 0,
-                    };
-                    let first = StackDiffReq {
-                        detail: false,
-                        member: index as u32,
-                        cursor: None,
-                        limit: None,
-                    };
-                    let mut req = B::DiffBranch(scope, first);
-                    let mut entries = Vec::new();
-                    loop {
-                        let page: StackDiffPage = call(client, &req).await?;
-                        entries.extend(page.page.entries);
-                        if let (B::DiffBranch(_, cur), Some(next)) = (&mut req, page.next)
-                            && (selected.is_none() || next.member as usize == index)
-                        {
-                            *cur = next;
-                        } else {
-                            return format.present(&entries);
-                        }
-                    }
-                }
+                ("diff", opts) => diff(client, &stack, scope, opts, format).await,
                 _ => Err(usage()),
             }
         }
         _ => Err(usage()),
+    }
+}
+
+// Leave room for the agent's binding and JSON escaping before hex encoding.
+const MAX_TOKEN_BYTES: usize = 8 * MAX_DIFF_CURSOR_BYTES;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiffCursor {
+    stack_id: String,
+    member: u32,
+    branch_id: BranchId,
+    selected: bool,
+    cursor: String,
+}
+
+impl DiffCursor {
+    fn encode(self) -> Result<String> {
+        let bytes = serde_json::to_vec(&self).map_err(Error::backend)?;
+        if bytes.len() > MAX_TOKEN_BYTES / 2 {
+            return Err(Error::backend_message("branch diff cursor too large"));
+        }
+        Ok(model::hex::encode(&bytes))
+    }
+
+    fn decode(token: &str) -> Result<Self> {
+        if token.len() > MAX_TOKEN_BYTES {
+            return Err(usage());
+        }
+        serde_json::from_slice(&model::hex::decode_vec(token)?).map_err(|_| usage())
+    }
+}
+
+async fn diff(
+    client: &PublicClient,
+    stack: &StackRef,
+    scope: StackScope,
+    opts: &[&str],
+    format: OutputFormat,
+) -> Result<()> {
+    let (mut selected, mut limit, mut token) = (None, None, None);
+    for pair in opts.chunks(2) {
+        match pair {
+            ["--member", value] if selected.is_none() => {
+                let spec = member(value)?;
+                selected = Some(
+                    scope
+                        .members
+                        .iter()
+                        .position(|m| m == &spec)
+                        .ok_or(Error::NotFound)? as u32,
+                );
+            }
+            ["--page-size", value] if limit.is_none() => {
+                let size = value.parse().map_err(|_| usage())?;
+                if !(1..=MAX_BRANCH_DIFF_LIMIT).contains(&size) {
+                    return Err(usage());
+                }
+                limit = Some(size);
+            }
+            ["--cursor", value] if token.is_none() => token = Some(*value),
+            _ => return Err(usage()),
+        }
+    }
+    let mut request = StackDiffReq {
+        detail: false,
+        member: selected.unwrap_or(0),
+        cursor: None,
+        limit,
+    };
+    if let Some(token) = token {
+        let resume = DiffCursor::decode(token)?;
+        if limit.is_none()
+            || resume.stack_id != stack.stack_id
+            || resume.selected != selected.is_some()
+            || selected.is_some_and(|index| index != resume.member)
+            || stack
+                .members
+                .get(resume.member as usize)
+                .map(|m| &m.branch_id)
+                != Some(&resume.branch_id)
+            || resume.cursor.is_empty()
+        {
+            return Err(usage());
+        }
+        request.member = resume.member;
+        request.cursor = Some(resume.cursor);
+    }
+    let mut entries = Vec::new();
+    let mut req = BranchRequest::DiffBranch(scope, request);
+    loop {
+        let page: StackDiffPage = call(client, &req).await?;
+        let BranchRequest::DiffBranch(_, current) = &mut req else {
+            unreachable!()
+        };
+        let index = current.member;
+        if stack.members.get(index as usize) != Some(&page.member)
+            || page.page.entries.len() > limit.unwrap_or(MAX_BRANCH_DIFF_LIMIT)
+        {
+            return Err(Error::backend_message("invalid branch diff page"));
+        }
+        if let Some(next) = &page.next
+            && (next.detail
+                || next.limit != limit
+                || !(index..=index + 1).contains(&next.member)
+                || next.member as usize >= stack.members.len()
+                || next.cursor.as_deref().is_none_or(str::is_empty)
+                || next.cursor == current.cursor)
+        {
+            return Err(Error::backend_message("invalid branch diff continuation"));
+        }
+        let next = page
+            .next
+            .filter(|next| selected.is_none() || next.member == index);
+        if limit.is_some() {
+            let cursor = next
+                .map(|next| {
+                    DiffCursor {
+                        stack_id: stack.stack_id.clone(),
+                        member: next.member,
+                        branch_id: stack.members[next.member as usize].branch_id.clone(),
+                        selected: selected.is_some(),
+                        cursor: next.cursor.unwrap_or_default(),
+                    }
+                    .encode()
+                })
+                .transpose()?;
+            return crate::output::print_value(
+                format,
+                &serde_json::json!({
+                    "member":page.member,"entries":page.page.entries,"nextCursor":cursor
+                }),
+            );
+        }
+        entries.extend(page.page.entries);
+        let Some(next) = next else {
+            return format.present(&entries);
+        };
+        *current = next;
     }
 }

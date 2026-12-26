@@ -560,8 +560,19 @@ async fn signed_branch_preview_rechecks_concurrent_write_and_image_access() {
             {"IndexName":"docs","KeySchema":by_score,"Projection":{"ProjectionType":"INCLUDE","NonKeyAttributes":["doc"]}}
         ]
     });
-    ddb("DynamoDB_20120810.CreateTable", &schema).await;
-    let stack: StackRef = serde_json::from_value(call(&full,json!({"CreateBranch":{"name":"draft","members":[{"service":"table","resource":"orders"}],"as_of":{"kind":"latest"}}}),200).await).unwrap();
+    let tables = ["orders", "parcels", "returns"];
+    for name in tables {
+        let mut table = schema.clone();
+        table["TableName"] = json!(name);
+        ddb("DynamoDB_20120810.CreateTable", &table).await;
+    }
+    let members = tables.map(|resource| json!({"service":"table","resource":resource}));
+    let create = async |creds: &(String, String), name: &str| {
+        let request =
+            json!({"CreateBranch":{"name":name,"members":members,"as_of":{"kind":"latest"}}});
+        serde_json::from_value::<StackRef>(call(creds, request, 200).await).unwrap()
+    };
+    let stack = create(&full, "draft").await;
     let scope = StackScope::from_stack(&stack);
     let put = async |item: Value| ddb("DynamoDB_20120810.PutItem", &item).await;
     put(json!({"TableName":"orders","BranchName":stack.members[0].branch_id,"Item":{"pk":{"S":"one"},"sk":{"S":"x"},"val":{"S":"private-image"}}})).await;
@@ -570,17 +581,7 @@ async fn signed_branch_preview_rechecks_concurrent_write_and_image_access() {
     call(&limited, preview.clone(), 401).await;
     call(&limited, detail.clone(), 401).await;
     // The member-wide allow alone must not bypass the denial on row "one".
-    let private: StackRef = serde_json::from_value(
-        call(
-            &restricted,
-            json!({"CreateBranch":{
-                "name":"restricted","members":scope.members,"as_of":{"kind":"latest"}
-            }}),
-            200,
-        )
-        .await,
-    )
-    .unwrap();
+    let private = create(&restricted, "restricted").await;
     let private_scope = StackScope::from_stack(&private);
     put(json!({"TableName":"orders","BranchName":private.members[0].branch_id,"Item":{"pk":{"S":"one"},"sk":{"S":"x"},"val":{"S":"private-image"}}})).await;
     call(
@@ -618,6 +619,105 @@ async fn signed_branch_preview_rechecks_concurrent_write_and_image_access() {
     for row in &rows {
         put(json!({"TableName":"orders","BranchName":branch,"Item":row})).await;
     }
+    let returns = &stack.members[2].branch_id;
+    put(json!({"TableName":"returns","BranchName":returns,"Item":rows[0]})).await;
+    // Forward the CLI signature over the fixture edge and count actual diff requests.
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Request, Response, body::Incoming, service::service_fn};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let calls = AtomicUsize::new(0);
+    let forward = |req: Request<Incoming>| async {
+        let (parts, body) = req.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        if let Some(diff) = body.get("DiffBranch") {
+            calls.fetch_add(1, Ordering::Relaxed);
+            assert_ne!(diff[1]["detail"], true);
+        }
+        let url = format!("https://{}{}", a[4], parts.uri);
+        let mut req = transport::http_client::HttpRequest::new(parts.method, url).body(bytes);
+        req.headers = parts.headers;
+        let reply = edge.send(req).await.unwrap();
+        let mut response = Response::new(Full::new(reply.body));
+        *response.status_mut() = reply.status;
+        Ok::<_, std::convert::Infallible>(response)
+    };
+    let cli = async |creds: &(String, String), opts: &str, ok: bool| {
+        calls.store(0, Ordering::Relaxed);
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_gamja"));
+        cmd.args(["branch", "diff", "draft", "--addr", &addr])
+            .args(opts.split_whitespace())
+            .env("AWS_ACCESS_KEY_ID", &creds.0)
+            .env("AWS_SECRET_ACCESS_KEY", &creds.1)
+            .env("AWS_REGION", "us-east-1");
+        let out = tokio::select! {
+            result = cmd.output() => result.unwrap(),
+            () = async {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, service_fn(forward)).await.unwrap();
+                }
+            } => unreachable!(),
+        };
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), ok, "{opts} {error}");
+        if !ok {
+            assert!(out.stdout.is_empty());
+            return Value::Null;
+        }
+        if opts.contains("--page-size") {
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let mut resume = String::new();
+    for (selection, sizes) in [
+        ("", &[2, 1, 0, 1][..]),
+        ("--member table:orders", &[2, 1][..]),
+    ] {
+        let mut entries = Vec::new();
+        let mut cursor = String::new();
+        for (index, size) in sizes.iter().enumerate() {
+            let page = cli(&full, &format!("{selection} --page-size 2 {cursor}"), true).await;
+            assert_eq!(page["member"]["resource"], tables[index.saturating_sub(1)]);
+            assert_eq!(
+                page.get("nextCursor") == Some(&Value::Null),
+                index + 1 == sizes.len()
+            );
+            let batch = page["entries"].as_array().unwrap();
+            assert_eq!(batch.len(), *size);
+            entries.extend_from_slice(batch);
+            cursor = page["nextCursor"]
+                .as_str()
+                .map_or_else(String::new, |s| format!("--cursor {s}"));
+            if resume.is_empty() {
+                resume.clone_from(&cursor);
+            }
+        }
+        assert!(cursor.is_empty());
+        let all = cli(&full, &format!("{selection} --format json"), true).await;
+        assert_eq!(json!(entries), all);
+    }
+    let over = contracts::branch::MAX_BRANCH_DIFF_LIMIT + 1;
+    for bad in [
+        "--page-size 0",
+        &format!("--page-size {over}"),
+        "--page-size 2 --format table",
+        "--page-size 2 --output table",
+        "--page-size 2 --page-size 2",
+        "--page-size 2 --cursor bad",
+        &resume,
+        &format!("--page-size 2 --member table:orders {resume}"),
+    ] {
+        cli(&full, bad, false).await;
+    }
+    let stale = format!("--page-size 2 {resume}");
+    cli(&limited, &stale, false).await;
+    put(json!({"TableName":"returns","BranchName":returns,"Item":rows[1]})).await;
+    cli(&full, &stale, false).await;
     for index in ["keys", "docs"] {
         let mut query = json!({"TableName":"orders","BranchName":branch,"IndexName":index,
             "KeyConditionExpression":"pk = :p","ExpressionAttributeValues":{":p":{"S":"p"}},
