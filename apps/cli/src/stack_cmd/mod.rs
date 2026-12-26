@@ -6,12 +6,10 @@ use flate2::{Compression, write::GzEncoder};
 use model::{Error, Result, fs};
 use serde_json::json;
 use stack::{
-    deploy::{
-        BranchDeployReport, DeployError, deploy_branch, destroy_branch, drift_branch, plan_branch,
-    },
+    deploy::{BranchDeployReport, DeployError, deploy_branch, destroy_branch, plan_branch},
     engine::{
-        self, ApplyOptions, DriverError, EngineError, PLAN_FORMAT_V1, Plan, ResourceGraph,
-        StackTarget, StateError,
+        self, ApplyOptions, DriftReport, DriverError, EngineError, PLAN_FORMAT_V1, Plan,
+        ResourceGraph, StackTarget, StateError,
     },
     lower::{MainTarget, lower},
     spec::{self, StackSpec},
@@ -45,6 +43,7 @@ struct Args {
     target: Target,
     destroy_branch: bool,
     json: bool,
+    report: bool,
     out: Option<PathBuf>,
     reviewed: Option<PathBuf>,
     yes: bool,
@@ -83,12 +82,14 @@ impl Args {
             target: Target::Main,
             destroy_branch: false,
             json: format == OutputFormat::Json,
+            report: false,
             out: None,
             reviewed: None,
             yes: false,
             takeover: false,
             export: Default::default(),
         };
+        let mut explicit_text = false;
         let mut k8s = false;
         let mut from_set = false;
         const VALUE: &str = "stack option requires a value";
@@ -111,9 +112,13 @@ impl Args {
                     from_set = true;
                 }
                 (Deploy, "--destroy") => opts.destroy_branch = true,
+                (Drift, "--report") => opts.report = true,
                 (Plan | Drift, "--format") => {
                     opts.json = match cursor.next_str(VALUE)? {
-                        "text" => false,
+                        "text" => {
+                            explicit_text = true;
+                            false
+                        }
                         "json" => true,
                         _ => return Err(invalid("expected text or json")),
                     }
@@ -156,6 +161,10 @@ impl Args {
                 _ => return Err(invalid("unsupported stack option or target")),
             }
         }
+        if opts.report && explicit_text {
+            return Err(invalid("--report requires JSON output"));
+        }
+        opts.json |= opts.report;
         if opts.destroy_branch && opts.target == Target::Main {
             return Err(invalid("deploy --destroy requires --branch <name>"));
         }
@@ -465,16 +474,9 @@ async fn execute_branch(
 
     if matches!(args.action, Plan | Drift) {
         let deploy_client = StackDeployClient::public(api);
-        let plan = if args.action == Drift {
-            drift_branch(&deploy_client, &validated, &branch, "cli", &resolver_opts)
-                .await
-                .map_err(deploy_error)?
-                .plan
-        } else {
-            plan_branch(&deploy_client, &validated, &branch, "cli", &resolver_opts)
-                .await
-                .map_err(deploy_error)?
-        };
+        let plan = plan_branch(&deploy_client, &validated, &branch, "cli", &resolver_opts)
+            .await
+            .map_err(deploy_error)?;
         return present(plan, &args);
     }
 
@@ -639,7 +641,13 @@ fn present(plan: Plan, args: &Args) -> Result<ExitCode> {
         show(&plan);
     }
     if args.json || args.out.is_some() {
-        let bytes = serde_json::to_vec_pretty(&plan.redacted_review()).map_err(Error::backend)?;
+        let review = plan.redacted_review();
+        let bytes = if args.report {
+            serde_json::to_vec_pretty(&DriftReport::from_plan(review))
+        } else {
+            serde_json::to_vec_pretty(&review)
+        }
+        .map_err(Error::backend)?;
         if let Some(path) = &args.out {
             fs::atomic_write(path, &bytes, Some(0o600))?;
         }

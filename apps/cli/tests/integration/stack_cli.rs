@@ -7,7 +7,10 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use stack::{engine::JournalEntry, registry::Registry};
+use stack::{
+    engine::{DriftReport, JournalEntry, Plan},
+    registry::{Registry, Row},
+};
 use std::sync::atomic::Ordering::SeqCst;
 
 use contracts::{
@@ -27,6 +30,8 @@ struct Traffic {
     buckets: Mutex<BTreeMap<String, (String, String)>>,
     branches: Mutex<BTreeMap<String, Value>>,
     writes: AtomicUsize,
+    observations: AtomicUsize,
+    retiring: AtomicBool,
     puts: AtomicUsize,
     indexed: AtomicBool,
     interrupt: AtomicBool,
@@ -60,6 +65,15 @@ impl Traffic {
     fn bucket(&self, parts: http::request::Parts, body: Bytes) -> Response<Full<Bytes>> {
         let name = parts.uri.path().trim_start_matches('/');
         let mut buckets = self.buckets.lock();
+        if parts.uri.query() == Some("policy") {
+            assert_eq!(parts.method, Method::GET);
+            let policy = json!({"Statement":[{"Sid":"private-before","Resource":"*","Effect":"Allow","Action":"s3:*"}]});
+            return Response::builder()
+                .header(RESOURCE_INCARNATION, &buckets[name].0)
+                .header(RESOURCE_REVISION, "1")
+                .body(Full::new(policy.to_string().into()))
+                .unwrap();
+        }
         if parts.method == Method::HEAD {
             let mut reply = Response::builder();
             if let Some((id, _)) = buckets.get(name) {
@@ -150,8 +164,18 @@ async fn forward(
     }
 
     let call: stack_rpc::Call<Registry> = stack_rpc::decode(&body).unwrap();
-    if !matches!(call.op, Operation::GetDeployment { .. }) {
-        traffic.writes.fetch_add(1, SeqCst);
+    // Count the first page of each engine read, excluding branch resolution.
+    let observing = match &call.op {
+        Operation::GetDeployment {
+            state_only, cursor, ..
+        } => *state_only && cursor.is_none(),
+        _ => {
+            traffic.writes.fetch_add(1, SeqCst);
+            false
+        }
+    };
+    if observing {
+        traffic.observations.fetch_add(1, SeqCst);
     }
     let releasing = matches!(call.op, Operation::ReleaseLease { .. });
     // Cut the journal between a durable resource mutation and its acknowledgement.
@@ -166,7 +190,19 @@ async fn forward(
     }
     let mut req = HttpRequest::new(parts.method, format!("https://{id}{}", parts.uri)).body(body);
     req.headers = parts.headers;
-    let reply = edge.send(req).await.unwrap();
+    let mut reply = edge.send(req).await.unwrap();
+    if observing && traffic.retiring.load(SeqCst) {
+        let mut data: stack_rpc::Reply<Registry> = stack_rpc::decode(&reply.body).unwrap();
+        let Ok(stack_rpc::Response::Deployment { rows, .. }) = &mut data else {
+            panic!("expected deployment read");
+        };
+        rows.push(Row::Retirement(serde_json::from_value(json!({
+            "addr":{"kind":"bucket","logical":"stack-temp"},
+            "old":{"id":"99:1","digest":"0".repeat(64),"physical":"stack-old","deletion":"delete","deps":[],"bindings":[]}
+        })).unwrap()));
+        reply.body = stack_rpc::encode(&data).unwrap().into();
+        reply.headers.remove("content-length");
+    }
     if releasing && traffic.interrupt.swap(false, SeqCst) {
         assert_eq!(reply.status, 200);
         traffic.released.notify_one();
@@ -258,25 +294,39 @@ pub(super) async fn lifecycle(
             .stderr(Stdio::piped());
         cmd
     };
-    let run = |args: &'static str, expected| {
-        let cmd = command(args);
-        let secret = sk.clone();
-        let session = token.clone();
-        async move {
-            let out = tokio::process::Command::from(cmd).output().await.unwrap();
-            let logs = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert!(!logs.contains(&secret) && !logs.contains(&session));
-            assert_eq!(out.status.code(), Some(expected), "{args} {logs}");
-            if expected == 1 {
-                logs
-            } else {
-                String::from_utf8(out.stdout).unwrap()
-            }
+    let run = async |args: &str, expected| {
+        let out = tokio::process::Command::from(command(args))
+            .output()
+            .await
+            .unwrap();
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!logs.contains(&sk) && !logs.contains(&token));
+        assert_eq!(out.status.code(), Some(expected), "{args} {logs}");
+        if expected == 1 {
+            logs
+        } else {
+            String::from_utf8(out.stdout).unwrap()
         }
+    };
+    let wp = || (traffic.writes.load(SeqCst), traffic.puts.load(SeqCst));
+    let report = async |target: &str, code| {
+        let before = wp();
+        let plain = run(&format!("stack drift {target} --format json"), code).await;
+        let plan: Plan = serde_json::from_str(&plain).unwrap();
+        assert_eq!(plain, serde_json::to_string_pretty(&plan).unwrap());
+        let reads = traffic.observations.load(SeqCst);
+        let raw = run(&format!("stack drift {target} --report"), code).await;
+        assert_eq!(traffic.observations.load(SeqCst), reads + 1);
+        assert_eq!(wp(), before);
+        assert!(!raw.contains("private-before") && !raw.contains("private-after"));
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value, json!(DriftReport::from_plan(plan)));
+        assert_eq!(value["hasDrift"], code != 0);
+        value
     };
     let mut denied = command("stack apply --yes");
     denied
@@ -302,6 +352,19 @@ pub(super) async fn lifecycle(
     let schema: Value = serde_json::from_str(include_str!("stack-plan.schema.json")).unwrap();
     let plan: Value = serde_json::from_str(&initial).unwrap();
     jsonschema::validate(&schema, &plan).unwrap();
+    let changed = report("", 2).await;
+    let explicit = run("stack drift --report --format json", 2).await;
+    assert_eq!(changed, serde_json::from_str::<Value>(&explicit).unwrap());
+    assert_eq!(changed["plan"], plan);
+    assert_eq!(changed["drifted"], plan["changes"]);
+    for args in [
+        "stack plan --report",
+        "stack drift --report --format text",
+        "stack drift --format text --report",
+    ] {
+        run(args, 1).await;
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -407,21 +470,43 @@ pub(super) async fn lifecycle(
     traffic.killed.notify_one();
     let interrupted: Value = serde_json::from_str(&run("stack status", 0).await).unwrap();
     assert_eq!(interrupted["pending"], 1);
+    let failure = run("stack drift --report", 1).await;
+    assert!(failure.contains("apply required") && !failure.contains("hasDrift"));
     assert_eq!(traffic.puts.load(SeqCst), 3);
     run("stack apply --yes", 0).await;
     run("stack drift", 0).await;
+    report("", 0).await;
+    traffic.retiring.store(true, SeqCst);
+    let recovery = report("", 2).await;
+    assert_eq!(recovery["drifted"], json!([]));
+    assert_eq!(recovery["plan"]["recoveryEntries"], 1);
+    assert_eq!(recovery["plan"]["retire"], json!([]));
+    let old = ("99:1".into(), String::new());
+    traffic.buckets.lock().insert("stack-old".into(), old);
+    let retirement = report("", 2).await;
+    assert_eq!(retirement["drifted"], json!([]));
+    assert_eq!(retirement["plan"]["recoveryEntries"], 0);
+    assert_eq!(retirement["plan"]["retire"].as_array().unwrap().len(), 1);
+    traffic.buckets.lock().remove("stack-old");
+    traffic.retiring.store(false, SeqCst);
+    fs::write(&file, format!("{SPEC}[[buckets.stack-keep.policy.Statement]]\nSid='private-after'\nEffect='Allow'\nAction='s3:*'\nResource='*'\n")).unwrap();
+    let sensitive = report("", 1).await;
+    assert_ne!(sensitive["plan"]["errors"], json!([]));
+    let field = &sensitive["drifted"][0]["fields"][0];
+    assert_eq!(field["path"], "/buckets/stack-keep/policy");
+    assert_eq!(field["before"], "[redacted]");
+    assert_eq!(field["after"], "[redacted]");
+    fs::write(&file, SPEC).unwrap();
     run("deploy --yes", 0).await;
     assert_eq!(traffic.puts.load(SeqCst), 3);
     // Brand-new CoW branch: read-only plan (0 writes), reviewed first apply, interactive confirm.
-    let (wp, py) = (
-        || (traffic.writes.load(SeqCst), traffic.puts.load(SeqCst)),
-        "import pty,os,sys\np,f=pty.fork()\nif p==0:os.execvpe(sys.argv[1],sys.argv[1:],os.environ)\nos.write(f,b'yes\\n')\nwhile True:\n try:\n  if not os.read(f,4096):break\n except OSError:break\nsys.exit(os.waitstatus_to_exitcode(os.waitpid(p,0)[1]))",
-    );
+    let py = "import pty,os,sys\np,f=pty.fork()\nif p==0:os.execvpe(sys.argv[1],sys.argv[1:],os.environ)\nos.write(f,b'yes\\n')\nwhile True:\n try:\n  if not os.read(f,4096):break\n except OSError:break\nsys.exit(os.waitstatus_to_exitcode(os.waitpid(p,0)[1]))";
     let w0 = wp();
     run("stack plan --target branch/pr-1 --format json --out p", 0).await;
     assert_eq!(wp(), w0);
     run("stack apply --target branch/pr-1 --yes --plan p", 0).await;
     run("stack plan --target branch/pr-1 --format json", 0).await;
+    report("--target branch/pr-1", 0).await;
     let mut p = tokio::process::Command::new("python3");
     p.args(["-c", py, env!("CARGO_BIN_EXE_gamja")])
         .args(command("stack apply --target branch/pr-2").get_args())
@@ -433,6 +518,15 @@ pub(super) async fn lifecycle(
     // Main and existing CoW branch: reject tampered plans (zero writes), accept reformatted replay.
     let extra = format!("{SPEC}[buckets.stack-extra]\ndeletionPolicy = \"delete\"\n");
     fs::write(&file, extra).unwrap();
+    let branch = report("--target branch/pr-1", 2).await;
+    let name = branch["drifted"][0]["physical"].as_str().unwrap();
+    let foreign = ("98:1".into(), String::new());
+    traffic.buckets.lock().insert(name.into(), foreign);
+    assert_ne!(
+        report("--target branch/pr-1", 1).await["plan"]["errors"],
+        json!([])
+    );
+    traffic.buckets.lock().remove(name);
     let t = dir.path().join("t.json");
     for (p_cmd, a_cmd) in [
         (
