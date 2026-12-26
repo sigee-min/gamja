@@ -183,7 +183,7 @@ pub fn body(tag: char) -> String {
 }
 
 pub struct CellHarness {
-    _dir: tempfile::TempDir,
+    pub _dir: tempfile::TempDir,
     pub store: Arc<Store>,
     pub slab: Arc<ContentSlab>,
     pub durability: Arc<LocalDurability>,

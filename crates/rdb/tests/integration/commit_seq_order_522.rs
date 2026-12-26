@@ -131,6 +131,7 @@ impl CompetingCommitHandshake {
 /// Configurable `KvDurabilityPort` used to inject deterministic handshakes into `before_write`
 /// and assert mutual exclusion + publication order per shard store.
 struct BarrierDurabilityPort {
+    after: contracts_test_support::Fault,
     reject_after: AtomicUsize,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
@@ -141,6 +142,7 @@ struct BarrierDurabilityPort {
 impl BarrierDurabilityPort {
     fn new() -> Self {
         Self {
+            after: Default::default(),
             reject_after: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
@@ -204,7 +206,7 @@ impl KvDurabilityPort for BarrierDurabilityPort {
         if let Some(hs) = maybe_hs {
             hs.note_second_published();
         }
-        Ok(())
+        self.after.check()
     }
 }
 
@@ -642,8 +644,25 @@ async fn concurrent_commits_preserve_monotonic_seq_history_and_as_of_after_reope
             .await
             .unwrap();
     }
+    let body = RdbValue::Text("x".repeat(12000));
+    let port = cluster.router.durability_for(&reopened_store);
+    port.after.fail_io_after(0, "lost insert reply");
+    let insert = "INSERT INTO items VALUES (2, $1)";
+    assert!(
+        cluster
+            .engine
+            .execute_statement(&s, insert, std::slice::from_ref(&body))
+            .await
+            .is_err()
+    );
     drop(reopened_store);
     let cluster = cluster.restart();
+    let row = cluster
+        .engine
+        .execute_statement(&s, "SELECT val FROM items WHERE id=2", &[])
+        .await;
+    assert_eq!(cluster.slab.live_refcounts(), 1);
+    assert_eq!(row.unwrap().rows[0].values[0], body);
     let eng = &cluster.engine;
     let t = (base_ms * 1_000) as i64;
     for (text, us, expected) in [

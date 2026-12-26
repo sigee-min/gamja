@@ -302,6 +302,7 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
 
 #[test]
 fn worm_shared_commit_preserves_guard_order_and_error_classification() {
+    use contracts::slab::CommitGuards;
     use contracts::storage::{
         KvBatchOp, KvCommitStatus as S, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops,
     };
@@ -317,11 +318,16 @@ fn worm_shared_commit_preserves_guard_order_and_error_classification() {
                 Ok(())
             }
         }
-        fn commit_kv_ops(&self, _: u64, _: &[u8]) -> model::Result<bool> {
+        fn commit_kv_ops(&self, _: u64, _: &[u8], _: &mut CommitGuards) -> model::Result<bool> {
             self.3.lock().unwrap().0[1] += 1;
             Ok(false)
         }
-        fn commit_conditional_kv_ops(&self, _: u64, frame: &[u8]) -> model::Result<S> {
+        fn commit_conditional_kv_ops(
+            &self,
+            _: u64,
+            frame: &[u8],
+            _: &mut CommitGuards,
+        ) -> model::Result<S> {
             let mut c = self.3.lock().unwrap();
             c.0[2] += 1;
             c.1 = frame.to_vec();

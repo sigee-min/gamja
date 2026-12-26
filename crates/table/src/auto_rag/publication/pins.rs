@@ -5,7 +5,7 @@ use super::*;
 use contracts::{
     auto_rag::{publication_pin_prefix, publication_release_suffix},
     slab::{
-        ContentId, ExtentPtr,
+        CommitGuards, ContentId, ExtentPtr,
         release_intent::{build_release_intent_entry, decode_release_intent_items},
     },
     storage::{KvBatchOp, KvCommitStatus, encode_tkv1_ops},
@@ -69,11 +69,12 @@ impl Journal {
             ],
             256,
         )?;
-        let applied = match self
-            .engine
-            .bridge
-            .commit_conditional(self.table, &encoded, None)?
-        {
+        let applied = match self.engine.bridge.commit_conditional(
+            self.table,
+            &encoded,
+            None,
+            &mut CommitGuards::new(),
+        )? {
             KvCommitStatus::Committed => true,
             KvCommitStatus::ConditionFailed => false,
             KvCommitStatus::Unbridged => {

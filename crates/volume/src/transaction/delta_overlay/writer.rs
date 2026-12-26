@@ -13,7 +13,7 @@ use super::{
     guard::validate_and_measure_ops, soft_flush_watermark_bytes, state::FlushingEpoch,
 };
 use crate::{
-    Error, Limits, Result,
+    CommitGuard, CommitGuards, Error, Limits, Result,
     device::Group,
     fault::{WritePhase, must_fence},
     transaction::{
@@ -309,7 +309,14 @@ impl Store {
         self.inner
             .delta_overlay
             .group_committer
-            .submit(self, ops, added_bytes, wal_bytes, deadline_after(timeout)?)
+            .submit(
+                self,
+                ops,
+                &mut CommitGuards::new(),
+                added_bytes,
+                wal_bytes,
+                deadline_after(timeout)?,
+            )
             .map(drop)
             .map_err(KvCommitFailure::into_error)
     }
@@ -372,10 +379,11 @@ impl Store {
     pub(super) fn commit_overlay_epoch(
         &self,
         ops: &[KvOp<'_>],
+        held: &mut CommitGuards,
         added_bytes: usize,
         deadline: Instant,
     ) -> std::result::Result<u64, KvCommitFailure> {
-        self.commit_overlay_epoch_inner(EpochBatch::Borrowed(ops), added_bytes, deadline)
+        self.commit_overlay_epoch_inner(EpochBatch::Borrowed(ops), held, added_bytes, deadline)
     }
 
     pub(super) fn commit_arena_overlay_epoch(
@@ -386,7 +394,7 @@ impl Store {
         deadline: Instant,
     ) -> std::result::Result<u64, KvCommitFailure> {
         let batch = EpochBatch::Arena { batch, wal_bytes };
-        self.commit_overlay_epoch_inner(batch, added_bytes, deadline)
+        self.commit_overlay_epoch_inner(batch, &mut CommitGuards::new(), added_bytes, deadline)
     }
 
     /// Make room for `batch`, or for any part of it appended instead: staging, ring
@@ -620,6 +628,7 @@ impl Store {
     fn commit_overlay_epoch_inner(
         &self,
         batch: EpochBatch<'_>,
+        held: &mut CommitGuards,
         added_bytes: usize,
         deadline: Instant,
     ) -> std::result::Result<u64, KvCommitFailure> {
@@ -634,13 +643,14 @@ impl Store {
         let (state, room) = self
             .ensure_epoch_lease(state, &batch, added_bytes, deadline)
             .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-        self.commit_locked_overlay_epoch(state, batch, room)
+        self.commit_locked_overlay_epoch(state, batch, held, room)
     }
 
     pub(super) fn commit_locked_overlay_epoch(
         &self,
         mut state: OrderedMutexGuard<'_, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
         batch: EpochBatch<'_>,
+        held: &mut CommitGuards,
         room: Room,
     ) -> std::result::Result<u64, KvCommitFailure> {
         let Room { pages, removal } = room;
@@ -655,6 +665,8 @@ impl Store {
             let _ = state.resize_staging_lease(0);
             return Err(KvCommitFailure::RejectedBeforeDurability(error));
         }
+        // Commit border: the append below can leave a frame that recovery replays.
+        held.hand_over();
         let wal_res = match &batch {
             EpochBatch::Borrowed(ops) | EpochBatch::Accepted(ops) => state.wal.append_batch(ops),
             EpochBatch::Arena { batch, wal_bytes } => {

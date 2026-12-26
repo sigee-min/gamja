@@ -696,9 +696,11 @@ mod tests {
                 )],
                 128,
             )?;
-            let write = shard
-                .kv_durability()
-                .commit_kv_ops(u64::from(shard.shard_id) + 1, &encoded);
+            let write = shard.kv_durability().commit_kv_ops(
+                u64::from(shard.shard_id) + 1,
+                &encoded,
+                &mut contracts::slab::CommitGuards::new(),
+            );
             if primary {
                 assert!(write?);
                 shard.runtime().read_fence()?;

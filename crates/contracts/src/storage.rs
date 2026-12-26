@@ -2,6 +2,7 @@
 //! shared across all 7 pure-KV engines (`Table`, `Branch`, `Auto-RAG`, `RDB`, `SQS`, `Projection`, `Catalog`).
 #![forbid(unsafe_code)]
 
+use crate::slab::CommitGuards;
 pub use model::KvCommitDeadline;
 use model::{
     Error, Result,
@@ -161,10 +162,19 @@ pub trait KvDurabilityPort: Send + Sync {
 
     /// Commit a `TKV1` binary KV batch through writer fencing and Tier-1 quorum replication.
     ///
+    /// Here and in the other commit methods `held` owns what the batch names. An
+    /// implementation that can make the batch durable takes it over; what it leaves
+    /// there stays with the caller.
+    ///
     /// Returns `Ok(true)` when the port replicated and projected the batch onto the shard `Store`,
     /// or `Ok(false)` when running unbridged/standalone so the caller commits directly to `Store`.
-    fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
-        let _ = (scope_id, encoded_ops);
+    fn commit_kv_ops(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+        held: &mut CommitGuards,
+    ) -> Result<bool> {
+        let _ = (scope_id, encoded_ops, held);
         Ok(false)
     }
 
@@ -188,8 +198,9 @@ pub trait KvDurabilityPort: Send + Sync {
         &self,
         scope_id: u64,
         encoded_ops: &[u8],
+        held: &mut CommitGuards,
     ) -> Result<KvCommitStatus> {
-        let _ = (scope_id, encoded_ops);
+        let _ = (scope_id, encoded_ops, held);
         Ok(KvCommitStatus::Unbridged)
     }
 
@@ -200,6 +211,7 @@ pub trait KvDurabilityPort: Send + Sync {
         _scope_id: u64,
         _encoded_ops: &[u8],
         _deadline: KvCommitDeadline,
+        _held: &mut CommitGuards,
     ) -> Result<KvCommitStatus> {
         Err(Error::Conflict(
             "KV bridge cannot enforce commit deadlines".into(),
@@ -222,7 +234,7 @@ pub trait KvDurabilityPort: Send + Sync {
     ) -> Result<()> {
         self.before_write(scope_id)?;
         let encoded = encode_tkv1_ops(ops.iter().copied(), capacity_hint)?;
-        if !self.commit_kv_ops(scope_id, &encoded)? {
+        if !self.commit_kv_ops(scope_id, &encoded, &mut CommitGuards::new())? {
             return Err(Error::Conflict(
                 "replicated KV durability port declined batch commit".into(),
             ));
@@ -251,6 +263,7 @@ impl KvDurabilityPort for NoopKvDurabilityPort {
         _scope_id: u64,
         _encoded_ops: &[u8],
         _deadline: KvCommitDeadline,
+        _held: &mut CommitGuards,
     ) -> Result<KvCommitStatus> {
         Ok(KvCommitStatus::Unbridged)
     }

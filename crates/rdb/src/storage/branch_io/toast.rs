@@ -1,5 +1,5 @@
 //! TOAST ownership decisions for a single serialized row commit.
-use super::{BranchCommitRequest, LogicalMutation, RDB_COMMIT_SEQ_KEY};
+use super::{BranchCommitRequest, CommitMode, LogicalMutation, RDB_COMMIT_SEQ_KEY};
 use crate::storage::{
     keys::is_rdb_row_key,
     tuple::toast::{References, references},
@@ -66,10 +66,15 @@ impl ToastBatch {
         req: &BranchCommitRequest<'_>,
         snap: &Snapshot,
         ops: &[KvOp<'_>],
-        ddl: bool,
-        deadline: Option<model::KvCommitDeadline>,
+        mode: CommitMode<'_>,
     ) -> Result<super::CommitOutcome> {
-        if ddl && self.publish.is_empty() {
+        // Only a transaction brings local allocations, and never with an acquisition ledger.
+        let (held, deadline) = match mode {
+            CommitMode::Transaction(held) => (Some(held), None),
+            CommitMode::Ddl => (None, None),
+            CommitMode::Reclaim(page) => (None, page.checkpoint.as_ref().map(|x| x.1)),
+        };
+        if held.is_none() && self.publish.is_empty() {
             self.retire
                 .commit(req.store, req.durability, req.scope_id, snap, ops, deadline)?;
             return Ok(super::CommitOutcome::default());
@@ -79,7 +84,10 @@ impl ToastBatch {
                 req.store,
                 req.durability,
                 req.scope_id,
-                ops,
+                volume::KvWrite {
+                    ops,
+                    held: held.unwrap_or_default(),
+                },
             )?;
         } else {
             let port = req
@@ -255,7 +263,12 @@ impl Retirement {
             let encoded = encode_tkv1_ops(guarded_ops(&previous, ops), 512)?;
             durability.before_write(scope)?;
             if !matches!(
-                durability.commit_conditional_before(scope, &encoded, deadline)?,
+                durability.commit_conditional_before(
+                    scope,
+                    &encoded,
+                    deadline,
+                    &mut contracts::slab::CommitGuards::new()
+                )?,
                 KvCommitStatus::Committed
             ) {
                 return Err(Error::conflict("reclaim page expired or changed"));

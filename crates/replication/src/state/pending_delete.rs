@@ -156,9 +156,11 @@ impl ReplState {
                 ));
             }
             let encoded = encode_tkv1_ops(tkv1_ops, capacity_hint)?;
-            let committed = match durability
-                .commit_conditional_kv_ops(DatasetId::SYSTEM.0, &encoded)?
-            {
+            let committed = match durability.commit_conditional_kv_ops(
+                DatasetId::SYSTEM.0,
+                &encoded,
+                &mut contracts::slab::CommitGuards::new(),
+            )? {
                 KvCommitStatus::Committed => true,
                 KvCommitStatus::ConditionFailed => false,
                 KvCommitStatus::Unbridged => {
@@ -425,26 +427,29 @@ impl ReplState {
                 + PENDING_SHARD_DELETE_COUNT_KEY.len() * 2
                 + 64;
             let encoded = encode_tkv1_ops(tkv1_ops, capacity_hint)?;
-            let committed =
-                match durability.commit_conditional_kv_ops(DatasetId::SYSTEM.0, &encoded)? {
-                    KvCommitStatus::Committed => true,
-                    KvCommitStatus::ConditionFailed => false,
-                    KvCommitStatus::Unbridged => {
-                        let count_guard = match count_raw.as_deref() {
-                            Some(prev_count) => {
-                                KvGuard::Equal(PENDING_SHARD_DELETE_COUNT_KEY, prev_count)
-                            }
-                            None => KvGuard::Absent(PENDING_SHARD_DELETE_COUNT_KEY),
-                        };
-                        let guards = [KvGuard::Equal(&db_key, prev_raw.as_slice()), count_guard];
-                        let kv_ops = [
-                            KvOp::Delete(&db_key),
-                            KvOp::Put(PENDING_SHARD_DELETE_COUNT_KEY, new_count_bytes.as_slice()),
-                        ];
-                        self.store
-                            .commit_kv_ops_checked(&guards, &kv_ops, WRITE_WAIT)?
-                    }
-                };
+            let committed = match durability.commit_conditional_kv_ops(
+                DatasetId::SYSTEM.0,
+                &encoded,
+                &mut contracts::slab::CommitGuards::new(),
+            )? {
+                KvCommitStatus::Committed => true,
+                KvCommitStatus::ConditionFailed => false,
+                KvCommitStatus::Unbridged => {
+                    let count_guard = match count_raw.as_deref() {
+                        Some(prev_count) => {
+                            KvGuard::Equal(PENDING_SHARD_DELETE_COUNT_KEY, prev_count)
+                        }
+                        None => KvGuard::Absent(PENDING_SHARD_DELETE_COUNT_KEY),
+                    };
+                    let guards = [KvGuard::Equal(&db_key, prev_raw.as_slice()), count_guard];
+                    let kv_ops = [
+                        KvOp::Delete(&db_key),
+                        KvOp::Put(PENDING_SHARD_DELETE_COUNT_KEY, new_count_bytes.as_slice()),
+                    ];
+                    self.store
+                        .commit_kv_ops_checked(&guards, &kv_ops, WRITE_WAIT)?
+                }
+            };
             if committed {
                 return Ok(true);
             }
@@ -503,19 +508,22 @@ impl ReplState {
                 ],
                 PENDING_SHARD_DELETE_COUNT_KEY.len() * 2 + 32,
             )?;
-            let committed =
-                match durability.commit_conditional_kv_ops(DatasetId::SYSTEM.0, &encoded)? {
-                    KvCommitStatus::Committed => true,
-                    KvCommitStatus::ConditionFailed => false,
-                    KvCommitStatus::Unbridged => self.store.commit_kv_ops_checked(
-                        &[KvGuard::Absent(PENDING_SHARD_DELETE_COUNT_KEY)],
-                        &[KvOp::Put(
-                            PENDING_SHARD_DELETE_COUNT_KEY,
-                            count_bytes.as_slice(),
-                        )],
-                        WRITE_WAIT,
-                    )?,
-                };
+            let committed = match durability.commit_conditional_kv_ops(
+                DatasetId::SYSTEM.0,
+                &encoded,
+                &mut contracts::slab::CommitGuards::new(),
+            )? {
+                KvCommitStatus::Committed => true,
+                KvCommitStatus::ConditionFailed => false,
+                KvCommitStatus::Unbridged => self.store.commit_kv_ops_checked(
+                    &[KvGuard::Absent(PENDING_SHARD_DELETE_COUNT_KEY)],
+                    &[KvOp::Put(
+                        PENDING_SHARD_DELETE_COUNT_KEY,
+                        count_bytes.as_slice(),
+                    )],
+                    WRITE_WAIT,
+                )?,
+            };
             if committed {
                 return Ok(count);
             }

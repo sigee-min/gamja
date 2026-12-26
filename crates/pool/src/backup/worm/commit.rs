@@ -5,7 +5,7 @@ use crate::{Pool, SCAN_PAGE};
 use contracts::storage::KvDurabilityPort;
 use model::{CachePadded, Result};
 use parking_lot::{Mutex, MutexGuard};
-use volume::{KvCommitFailure, KvGuard, KvOp, Store};
+use volume::{CommitGuards, KvCommitFailure, KvGuard, KvOp, KvWrite, Store};
 
 const WORM_LOCK_SHARDS: usize = 64;
 static WORM_MUTATION_LOCKS: [CachePadded<Mutex<()>>; WORM_LOCK_SHARDS] =
@@ -29,24 +29,24 @@ pub(super) fn lock_worm_id(lock_id: &str) -> MutexGuard<'static, ()> {
     WORM_MUTATION_LOCKS[(hash as usize) & (WORM_LOCK_SHARDS - 1)].lock()
 }
 
-pub(super) fn commit_kv_ops_replicated(
+pub(super) fn commit_kv_ops_replicated<'a>(
     store: &Store,
     durability: &dyn KvDurabilityPort,
-    ops: &[KvOp<'_>],
+    write: impl Into<KvWrite<'a>>,
 ) -> Result<()> {
-    Pool::commit_pure_kv_ops(store, durability, ops).map_err(KvCommitFailure::into_error)
+    Pool::commit_pure_kv_ops(store, durability, write).map_err(KvCommitFailure::into_error)
 }
 
 /// Atomically evaluate `guards` and apply `ops` through the shared conditional KV commit path.
 ///
 /// Returns `Ok(true)` when committed, `Ok(false)` when a guard precondition failed.
-pub(super) fn commit_conditional_kv_ops_replicated(
+pub(super) fn commit_conditional_kv_ops_replicated<'a>(
     store: &Store,
     durability: &dyn KvDurabilityPort,
     guards: &[KvGuard<'_>],
-    ops: &[KvOp<'_>],
+    write: impl Into<KvWrite<'a>>,
 ) -> Result<bool> {
-    Pool::commit_conditional_kv_ops(store, durability, guards, ops, false)
+    Pool::commit_conditional_kv_ops(store, durability, guards, write, false)
         .map_err(KvCommitFailure::into_error)
 }
 
@@ -74,6 +74,7 @@ pub(super) fn write_kv_batches(
     store: &Store,
     durability: &dyn KvDurabilityPort,
     entries: &[(Vec<u8>, Vec<u8>)],
+    held: &mut CommitGuards,
 ) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
@@ -98,7 +99,10 @@ pub(super) fn write_kv_batches(
             .iter()
             .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))
             .collect();
-        commit_kv_ops_replicated(store, durability, &ops)?;
+        // The first batch can already leave rows that name the staged extents.
+        let held = std::mem::take(held);
+        let write = KvWrite { ops: &ops, held };
+        commit_kv_ops_replicated(store, durability, write)?;
         start = end;
     }
     Ok(())

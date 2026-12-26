@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    Store,
+    CommitGuards, Store,
     device::{FaultAction, FaultInjection},
     journal::{
         SLOTS, Shard,
@@ -72,11 +72,12 @@ fn replicated_log_divergent_suffix_truncates_mid_batch_and_survives_reopen() -> 
     let store = create_pool(dir.path());
     let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
     // One publication batch holding orders 1..=3, all written in deposed term 1.
-    journal.append_replicated(&[
+    let entries = [
         replicated(1, 1, b"a"),
         replicated(2, 1, b"stale-b"),
         replicated(3, 1, b"stale-c"),
-    ])?;
+    ];
+    journal.append_replicated(&entries, &mut CommitGuards::new())?;
     assert_eq!((journal.last_order(), journal.projected_order()), (3, 0));
     assert_eq!(journal.visible_sequences(), [0, 0]);
 
@@ -90,7 +91,8 @@ fn replicated_log_divergent_suffix_truncates_mid_batch_and_survives_reopen() -> 
 
     journal.truncate_after(1)?;
     assert_eq!((journal.last_order(), journal.last_term()), (1, 1));
-    journal.append_replicated(&[replicated(2, 2, b"b"), replicated(3, 2, b"c")])?;
+    let entries = [replicated(2, 2, b"b"), replicated(3, 2, b"c")];
+    journal.append_replicated(&entries, &mut CommitGuards::new())?;
     let expected = vec![
         (1, 1, b"a".to_vec()),
         (2, 2, b"b".to_vec()),
@@ -144,7 +146,7 @@ mod partial_checkpoint {
         let batch: Vec<_> = (1..=len)
             .map(|order| replicated(order, 1, PAYLOADS[order as usize - 1]))
             .collect();
-        journal.append_replicated(&batch)?;
+        journal.append_replicated(&batch, &mut CommitGuards::new())?;
         if kept < len {
             journal.truncate_after(kept)?;
         }
@@ -176,7 +178,8 @@ mod partial_checkpoint {
             assert_eq!(checkpoint_committed(&journal)?, rest);
         }
         assert_eq!(batch_head_keys(&store)?, 0);
-        journal.append_replicated(&[replicated(kept + 1, 2, b"next")])?;
+        let entries = [replicated(kept + 1, 2, b"next")];
+        journal.append_replicated(&entries, &mut CommitGuards::new())?;
         drop((journal, store));
         let (store, journal) = reopen(dir)?;
         assert_eq!(
@@ -191,12 +194,13 @@ mod partial_checkpoint {
         let checkpoint = |dir: &std::path::Path, fault: Option<FaultInjection>| -> Result<usize> {
             let store = create_pool(dir);
             let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
-            journal.append_replicated(&[
+            let entries = [
                 replicated(1, 1, b"a"),
                 replicated(2, 1, b"b"),
                 replicated(3, 1, b"c"),
                 replicated(4, 1, b"stale-d"),
-            ])?;
+            ];
+            journal.append_replicated(&entries, &mut CommitGuards::new())?;
             journal.truncate_after(3)?;
             journal.project_through(3, |_, _, _| Ok(()))?;
             inject_store_fault(&store, fault)?;
@@ -241,4 +245,31 @@ mod partial_checkpoint {
         }
         Ok(())
     }
+}
+
+struct Handed(bool);
+impl crate::CommitGuard for Handed {
+    fn hand_over(&mut self) {
+        self.0 = true;
+    }
+}
+
+#[test]
+fn replicated_append_takes_its_owner_only_when_it_writes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = create_pool(dir.path());
+    let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
+    // A batch without payload bytes takes another write path.
+    for (order, empty) in [(1, false), (2, true)] {
+        let mut held = Handed(false);
+        let gap = journal.append_replicated(&[replicated(9, 1, b"gap")], &mut held);
+        assert!(gap.is_err() && !held.0);
+        let mut record = replicated(order, 1, b"a");
+        if empty {
+            record.payload = &[];
+        }
+        journal.append_replicated(&[record], &mut held)?;
+        assert!(held.0);
+    }
+    Ok(())
 }

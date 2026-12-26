@@ -1,11 +1,11 @@
 //! A guarded batch, including one with no key predicates, uses the checked
 //! writer. It serializes with ordinary group epochs at the same overlay lock.
 use super::{
-    KvCommitFailure, KvGuard, KvOp,
+    KvCommitFailure, KvGuard, KvOp, KvWrite,
     guard::{apply_kv_ops_to_transaction, validate_and_measure_ops},
     writer::{EpochBatch, deadline_after, evaluate_guards_snapshot, evaluate_guards_tx},
 };
-use crate::{Error, Result, Store, budget::WriteCost};
+use crate::{CommitGuards, Error, Result, Store, budget::WriteCost};
 use model::KvCommitDeadline;
 #[cfg(feature = "test-fast-sync")]
 use model::time::Clock;
@@ -156,14 +156,15 @@ impl Store {
 
     /// Unbridged conditional commit. Retain both success and failure atomically
     /// with the edits, even when only the receipt fits the rejection path.
-    pub fn commit_kv_ops_before(
+    pub fn commit_kv_ops_before<'a>(
         &self,
         scope: u64,
         deadline: KvCommitDeadline,
         guards: &[KvGuard<'_>],
-        ops: &[KvOp<'_>],
+        write: impl Into<KvWrite<'a>>,
         timeout: Duration,
     ) -> Result<bool> {
+        let KvWrite { ops, mut held } = write.into();
         self.check_kv_write_preflight(guards)?;
         let mut receipt = DeadlineReceipt::new(scope, deadline, guards, ops);
         let _memory = self.reserve_memory((ops.len() + 1) * size_of::<KvOp<'_>>())?;
@@ -183,6 +184,7 @@ impl Store {
                 }
                 let applied = receipt.decide(self, evaluate_guards_tx(tx, guards)?);
                 if applied {
+                    tx.attach_commit_guards(&mut held);
                     apply_kv_ops_to_transaction(tx, ops)?;
                 }
                 tx.put(&receipt.key, &receipt.value)?;
@@ -209,7 +211,7 @@ impl Store {
             evaluate_guards_snapshot(&snap, guards).map(Checked::Fresh)
         })();
         let predicates = match check {
-            Ok(Checked::Fresh(held)) => held,
+            Ok(Checked::Fresh(matched)) => matched,
             Ok(Checked::Retained(result)) => {
                 state.resize_staging_lease(0)?;
                 return Ok(result);
@@ -225,7 +227,11 @@ impl Store {
             edits.clear();
         }
         edits.push(KvOp::Put(&receipt.key, &receipt.value));
-        self.commit_locked_overlay_epoch(state, EpochBatch::Borrowed(&edits), room)
+        let batch = EpochBatch::Borrowed(&edits);
+        // A rejection names nothing: only its receipt is written.
+        let mut none = CommitGuards::new();
+        let owner = if applied { &mut held } else { &mut none };
+        self.commit_locked_overlay_epoch(state, batch, owner, room)
             .map_err(|failure| match failure {
                 KvCommitFailure::MayBeDurable(err) => {
                     Error::outcome_unknown(format!("deadline commit: {err}"))

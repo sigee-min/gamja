@@ -3,11 +3,11 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    KvCommitFailure, KvGuard, KvOp, entry_charge,
+    KvCommitFailure, KvGuard, KvOp, KvWrite, entry_charge,
     writer::{EpochBatch, deadline_after, evaluate_guards_snapshot, evaluate_guards_tx},
 };
 use crate::{
-    Error, Result,
+    CommitGuards, Error, Result,
     transaction::{OverlayWriteGuard, Transaction, fenced, overlay_wal},
 };
 
@@ -54,12 +54,12 @@ impl<'a> OverlayWriteGuard<'a> {
     /// Preserves the exact durability boundary classification on failure via [`KvCommitFailure`]
     /// so callers with external resource rollback guards can roll back on pre-append rejection
     /// and retain resources when recovery may replay this batch.
-    pub fn commit_kv_ops(
+    pub fn commit_kv_ops<'w>(
         self,
-        ops: &[KvOp<'_>],
+        write: impl Into<KvWrite<'w>>,
         timeout: Duration,
     ) -> std::result::Result<(), KvCommitFailure> {
-        self.commit_kv_ops_with_generation(&[], ops, timeout)
+        self.commit_kv_ops_with_generation(&[], write, timeout)
             .map(drop)
     }
 
@@ -68,22 +68,34 @@ impl<'a> OverlayWriteGuard<'a> {
     ///
     /// Returns `Ok(true)` when all guards held and `ops` committed, or `Ok(false)` when any
     /// guard failed (leaving the store unmodified).
-    pub fn commit_kv_ops_checked(
+    pub fn commit_kv_ops_checked<'w>(
         self,
         guards: &[KvGuard<'_>],
-        ops: &[KvOp<'_>],
+        write: impl Into<KvWrite<'w>>,
         timeout: Duration,
     ) -> std::result::Result<bool, KvCommitFailure> {
-        self.commit_kv_ops_with_generation(guards, ops, timeout)
+        self.commit_kv_ops_with_generation(guards, write, timeout)
             .map(|generation| generation.is_some())
     }
 
     /// Commit under the existing writer admission. Return the published WAL base or CoW
     /// generation, the snapshot generation for a read-only check, or None on guard mismatch.
-    pub fn commit_kv_ops_with_generation(
+    pub fn commit_kv_ops_with_generation<'w>(
+        self,
+        guards: &[KvGuard<'_>],
+        write: impl Into<KvWrite<'w>>,
+        timeout: Duration,
+    ) -> std::result::Result<Option<u64>, KvCommitFailure> {
+        // What a refusal leaves here is released after the writer admission is given back.
+        let KvWrite { ops, mut held } = write.into();
+        self.commit_held(guards, ops, &mut held, timeout)
+    }
+
+    fn commit_held(
         mut self,
         guards: &[KvGuard<'_>],
         ops: &[KvOp<'_>],
+        held: &mut CommitGuards,
         timeout: Duration,
     ) -> std::result::Result<Option<u64>, KvCommitFailure> {
         if self.store.is_fenced() {
@@ -114,7 +126,7 @@ impl<'a> OverlayWriteGuard<'a> {
             validate_and_measure_ops(ops, self.store.overlay_wal_body_limit())
                 .map_err(KvCommitFailure::RejectedBeforeDurability)?;
         let Some(wal_bytes) = wal_bytes else {
-            return self.upgrade_and_commit_oversized(guards, ops, timeout);
+            return self.upgrade_and_commit_oversized(guards, ops, held, timeout);
         };
         let deadline =
             deadline_after(timeout).map_err(KvCommitFailure::RejectedBeforeDurability)?;
@@ -124,7 +136,7 @@ impl<'a> OverlayWriteGuard<'a> {
                 .inner
                 .delta_overlay
                 .group_committer
-                .submit(self.store, ops, added_bytes, wal_bytes, deadline)
+                .submit(self.store, ops, held, added_bytes, wal_bytes, deadline)
                 .map(Some);
         }
         let state = self
@@ -145,7 +157,7 @@ impl<'a> OverlayWriteGuard<'a> {
         match allowed {
             Ok(true) => self
                 .store
-                .commit_locked_overlay_epoch(state, EpochBatch::Borrowed(ops), room)
+                .commit_locked_overlay_epoch(state, EpochBatch::Borrowed(ops), held, room)
                 .map(Some),
             Ok(false) => {
                 let _ = state.resize_staging_lease(0);
@@ -162,6 +174,7 @@ impl<'a> OverlayWriteGuard<'a> {
         &mut self,
         guards: &[KvGuard<'_>],
         ops: &[KvOp<'_>],
+        held: &mut CommitGuards,
         timeout: Duration,
     ) -> std::result::Result<Option<u64>, KvCommitFailure> {
         let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
@@ -212,6 +225,7 @@ impl<'a> OverlayWriteGuard<'a> {
                 }
             }
         }
+        tx.attach_commit_guards(held);
         if let Err(error) = apply_kv_ops_to_transaction(&mut tx, ops) {
             let _ = tx.abort();
             return Err(KvCommitFailure::RejectedBeforeDurability(error));

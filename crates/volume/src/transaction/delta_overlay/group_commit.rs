@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use super::{KvCommitFailure, KvOp, state::OverlayLease};
 use crate::{
-    Error, Limits, Result,
+    CommitGuard, CommitGuards, Error, Limits, Result,
     budget::{Budget, ReplacementLease, exhausted},
     transaction::{Inner, Store, fenced, lock_error},
 };
@@ -234,6 +234,7 @@ impl GroupCommitter {
         &self,
         store: &Store,
         ops: &[KvOp<'_>],
+        held: &mut CommitGuards,
         added_bytes: usize,
         wal_bytes: usize,
         deadline: Instant,
@@ -258,7 +259,7 @@ impl GroupCommitter {
                 inner: &store.inner,
                 signal: None,
             };
-            let res = store.commit_overlay_epoch(ops, added_bytes, deadline);
+            let res = store.commit_overlay_epoch(ops, held, added_bytes, deadline);
             guard.finish(&res);
             return res;
         }
@@ -287,6 +288,8 @@ impl GroupCommitter {
             .pending
             .push_ops(&store.inner.budget, ops)
             .map_err(KvCommitFailure::RejectedBeforeDurability)?;
+        // Commit border: another caller's thread may write these operations from here.
+        held.hand_over();
         queue.pending.has_control |= model::io::current() == model::io::Class::Control;
         queue.pending_added_bytes = queue.pending_added_bytes.saturating_add(added_bytes);
         queue.pending_wal_bytes = queue.pending_wal_bytes.saturating_add(wal_bytes);

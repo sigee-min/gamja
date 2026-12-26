@@ -12,7 +12,7 @@ use super::fifo_order::GroupHeadCas;
 use crate::extended::SLAB_SPILL_THRESHOLD_BYTES;
 use contracts::{
     slab::{
-        ExtentRootDomain, ExtentRootSink, ExtentRootVisitor, ScopedSlabWrite, SlabPort,
+        CommitGuards, ExtentRootDomain, ExtentRootSink, ExtentRootVisitor, SlabPort, StagedExtents,
         TracedExtentRoot,
     },
     sqs::{SqsError, SqsResult},
@@ -22,7 +22,7 @@ use contracts::{
     },
 };
 use std::{sync::Arc, time::Duration};
-use volume::{KvGuard, KvOp, Snapshot, Store, tree::MAX_SCAN};
+use volume::{KvGuard, KvOp, KvWrite, Snapshot, Store, tree::MAX_SCAN};
 
 const SQS_MSG_GLOBAL_PREFIX: &[u8] = b"SQS1\0m\0";
 const KV_COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -184,7 +184,11 @@ impl CellDurableStore {
             }),
             ops.len() * 64,
         )?;
-        let replicated = self.durability.commit_kv_ops(scope_id, &encoded)?;
+        let replicated = self.durability.commit_kv_ops(
+            scope_id,
+            &encoded,
+            &mut contracts::slab::CommitGuards::new(),
+        )?;
         if !replicated {
             self.store.commit_kv_ops(ops, KV_COMMIT_TIMEOUT)?;
         }
@@ -201,23 +205,20 @@ impl CellDurableStore {
             .map_err(SqsError::from_model_error)
     }
 
-    /// Store `body` inline or spilled to `SlabPort` wrapped in a [`ScopedSlabWrite`] RAII
-    /// rollback guard so any subsequent `commit_kv_ops` failure releases the extent automatically.
-    pub fn store_payload_staged(
-        &self,
-        body: &str,
-    ) -> SqsResult<(PayloadStorage, ScopedSlabWrite<'_>)> {
+    /// Store `body` inline or spilled to `SlabPort`. The returned guards release the extent
+    /// unless the send that names it takes them over at its durable border.
+    pub fn store_payload_staged(&self, body: &str) -> SqsResult<(PayloadStorage, CommitGuards)> {
         let bytes = body.as_bytes();
-        if bytes.len() < SLAB_SPILL_THRESHOLD_BYTES {
-            Ok((
-                PayloadStorage::Inline(bytes.to_vec()),
-                ScopedSlabWrite::new(self.slab.as_ref()),
-            ))
+        let mut held = CommitGuards::new();
+        let payload = if bytes.len() < SLAB_SPILL_THRESHOLD_BYTES {
+            PayloadStorage::Inline(bytes.to_vec())
         } else {
-            let (ptr, guard) = ScopedSlabWrite::put_staged(self.slab.as_ref(), bytes)
-                .map_err(SqsError::from_model_error)?;
-            Ok((PayloadStorage::Slab(ptr), guard))
-        }
+            let mut guard = StagedExtents::new(self.slab.clone());
+            let ptr = guard.put(bytes).map_err(SqsError::from_model_error)?;
+            held.push(Box::new(guard));
+            PayloadStorage::Slab(ptr)
+        };
+        Ok((payload, held))
     }
 
     pub fn load_payload(&self, storage: &PayloadStorage) -> SqsResult<String> {
@@ -243,12 +244,13 @@ impl CellDurableStore {
         &self,
         live: &LiveGeneration,
         msg: &StoredMessageRecordRef<'_>,
+        held: CommitGuards,
     ) -> SqsResult<()> {
         let qhash = &live.qhash;
         let mkey = msg_key(qhash, msg.cell, msg.seq);
         let mval = encode_cell_record_ref(&CellKvRecordRef::Message(msg))
             .map_err(SqsError::from_model_error)?;
-        self.commit_send(live, &[], &[KvOp::Put(&mkey, &mval)])?;
+        self.commit_send(live, held, &[], &[KvOp::Put(&mkey, &mval)])?;
         Ok(())
     }
 
@@ -261,7 +263,7 @@ impl CellDurableStore {
     pub fn put_message_with_dedup_ref(
         &self,
         live: &LiveGeneration,
-        msg: &StoredMessageRecordRef<'_>,
+        (msg, held): (&StoredMessageRecordRef<'_>, CommitGuards),
         dkey: &[u8],
         drec: &StoredDedupRecordRef<'_>,
         expected_dedup_raw: Option<&[u8]>,
@@ -278,6 +280,7 @@ impl CellDurableStore {
                 .map_err(SqsError::from_model_error)?;
             self.commit_send(
                 live,
+                held,
                 &[
                     (&mkey, None),
                     (dkey, expected_dedup_raw),
@@ -292,6 +295,7 @@ impl CellDurableStore {
         } else {
             self.commit_send(
                 live,
+                held,
                 &[(&mkey, None), (dkey, expected_dedup_raw)],
                 &[KvOp::Put(&mkey, &mval), KvOp::Put(dkey, &dval)],
             )
@@ -300,14 +304,14 @@ impl CellDurableStore {
 
     /// Every conditional batch has at least one guard. Iterate the leading
     /// predicate and any additional checks identically for both writers.
-    fn commit_guarded_kv_ops(
+    fn commit_guarded_kv_ops<'a>(
         &self,
         scope_id: u64,
         first: (&[u8], Option<&[u8]>),
         rest: &[(&[u8], Option<&[u8]>)],
-        ops: &[KvOp<'_>],
+        write: impl Into<KvWrite<'a>>,
     ) -> SqsResult<bool> {
-        let committed = self.apply_guarded(scope_id, first, rest, ops)?;
+        let committed = self.apply_guarded(scope_id, first, rest, write.into())?;
         if committed {
             self.finish_commit(scope_id)?;
         }
@@ -319,8 +323,9 @@ impl CellDurableStore {
         scope_id: u64,
         first: (&[u8], Option<&[u8]>),
         rest: &[(&[u8], Option<&[u8]>)],
-        ops: &[KvOp<'_>],
+        mut write: KvWrite<'_>,
     ) -> SqsResult<bool> {
+        let ops = write.ops;
         let guards = std::iter::once(first).chain(rest.iter().copied());
         let mut batch = Vec::with_capacity(1 + rest.len() + ops.len());
         let mut size_hint = 32 * (1 + rest.len() + ops.len());
@@ -350,7 +355,7 @@ impl CellDurableStore {
             .map_err(SqsError::from_model_error)?;
         let committed = match self
             .durability
-            .commit_conditional_kv_ops(scope_id, &encoded)
+            .commit_conditional_kv_ops(scope_id, &encoded, &mut write.held)
             .map_err(SqsError::from_model_error)?
         {
             KvCommitStatus::Committed => true,
@@ -363,7 +368,7 @@ impl CellDurableStore {
                     })
                     .collect();
                 self.store
-                    .commit_kv_ops_checked(&kv_guards, ops, KV_COMMIT_TIMEOUT)
+                    .commit_kv_ops_checked(&kv_guards, write, KV_COMMIT_TIMEOUT)
                     .map_err(SqsError::from_model_error)?
             }
         };
@@ -574,7 +579,12 @@ impl CellDurableStore {
                 };
                 let key = first.key.as_slice();
                 if current.payload != *payload
-                    || !self.apply_guarded(scope, (key, Some(&raw)), &[], &[KvOp::Delete(key)])?
+                    || !self.apply_guarded(
+                        scope,
+                        (key, Some(&raw)),
+                        &[],
+                        (&[KvOp::Delete(key)]).into(),
+                    )?
                 {
                     return Err(SqsError::internal("message changed during cleanup"));
                 }

@@ -2,10 +2,13 @@
 
 use super::{StagedValue, TableWriteTx};
 use branch::keys as br_keys;
-use contracts::table::{TABLE_KEY_PREFIX, TableKvOp, encode_tkv1_ops, is_auto_rag_kv_key};
+use contracts::{
+    slab::CommitGuards,
+    table::{TABLE_KEY_PREFIX, TableKvOp, encode_tkv1_ops, is_auto_rag_kv_key},
+};
 use model::{Error, Result};
 use std::time::Duration;
-use volume::{KvOp, Store, tree::MAX_KEY_BYTES};
+use volume::{KvOp, KvWrite, Store, tree::MAX_KEY_BYTES};
 
 pub(super) struct GuardedCommit {
     pub(super) deadline: Option<model::KvCommitDeadline>,
@@ -49,6 +52,7 @@ impl TableWriteTx {
         scope: u64,
         timeout: Duration,
         guard: &GuardedCommit,
+        held: &mut CommitGuards,
     ) -> Result<bool> {
         let guards: Vec<_> = guard
             .predicates
@@ -60,7 +64,12 @@ impl TableWriteTx {
             .collect();
         match guard.deadline {
             Some(deadline) => {
-                store.commit_kv_ops_before(scope, deadline, &guards, &self.kv_ops(), timeout)
+                let ops = self.kv_ops();
+                let write = KvWrite {
+                    ops: &ops,
+                    held: std::mem::take(held),
+                };
+                store.commit_kv_ops_before(scope, deadline, &guards, write, timeout)
             }
             None if self.requires_cow_generation() => store.transaction_wait(timeout, |tx| {
                 for (key, expected) in &guard.predicates {
@@ -68,12 +77,20 @@ impl TableWriteTx {
                         return Ok(false);
                     }
                 }
+                tx.attach_commit_guards(held);
                 self.stage_cow(tx)?;
                 Ok(true)
             }),
-            None => store
-                .commit_kv_ops_checked_with_generation(&guards, &self.kv_ops(), timeout)
-                .map(|generation| generation.is_some()),
+            None => {
+                let ops = self.kv_ops();
+                let write = KvWrite {
+                    ops: &ops,
+                    held: std::mem::take(held),
+                };
+                store
+                    .commit_kv_ops_checked_with_generation(&guards, write, timeout)
+                    .map(|generation| generation.is_some())
+            }
         }
     }
 
@@ -121,15 +138,29 @@ impl TableWriteTx {
     ///
     /// Pure KV batches commit via [`Store::commit_kv_ops`] (RPO=0 delta overlay WAL);
     /// batches containing CoW generation branch keys delegate to [`Self::apply_to_store_cow`].
-    pub fn apply_to_store(&self, store: &Store, timeout: Duration) -> Result<u64> {
+    /// `held` owns what the staged rows name; the commit takes it over.
+    pub fn apply_to_store(
+        &self,
+        store: &Store,
+        timeout: Duration,
+        held: &mut CommitGuards,
+    ) -> Result<u64> {
         if self.staged.is_empty() {
             return store.generation();
         }
         if !self.requires_cow_generation() {
-            return store.commit_kv_ops_with_generation(&self.kv_ops(), timeout);
+            let ops = self.kv_ops();
+            let write = KvWrite {
+                ops: &ops,
+                held: std::mem::take(held),
+            };
+            return store.commit_kv_ops_with_generation(write, timeout);
         }
         store
-            .local_cow_transaction_wait_with_generation(timeout, |tx| self.stage_cow(tx))
+            .local_cow_transaction_wait_with_generation(timeout, |tx| {
+                tx.attach_commit_guards(held);
+                self.stage_cow(tx)
+            })
             .map(|(_, generation)| generation)
     }
 
@@ -137,11 +168,19 @@ impl TableWriteTx {
     ///
     /// Reserved for DDL mutations (`CreateTable`, `DeleteTable`) and branch CoW gen keys
     /// that must advance `store.generation()`.
-    pub fn apply_to_store_cow(&self, store: &Store, timeout: Duration) -> Result<()> {
+    pub fn apply_to_store_cow(
+        &self,
+        store: &Store,
+        timeout: Duration,
+        held: &mut CommitGuards,
+    ) -> Result<()> {
         if self.staged.is_empty() {
             return Ok(());
         }
-        store.transaction_wait(timeout, |tx| self.stage_cow(tx))
+        store.transaction_wait(timeout, |tx| {
+            tx.attach_commit_guards(held);
+            self.stage_cow(tx)
+        })
     }
 
     fn stage_cow(&self, tx: &mut volume::Transaction<'_>) -> Result<()> {

@@ -1163,6 +1163,27 @@ fn cleanup_survives_reopen_and_preserves_live_fifo_records() {
 #[test]
 #[allow(clippy::disallowed_methods)] // The commit hook blocks a plain OS thread.
 fn spilled_records_keep_one_charge_through_expiry_refill_and_reopen() {
+    let mut h = CellHarness::new("lost", false, 32, None);
+    let (rt, _) = h.open();
+    let body = "x".repeat(crate::support::BODY_BYTES);
+    h.durability.after.fail_io_after(0, "lost send reply");
+    let request = SendMessageReq {
+        message_body: body.clone(),
+        ..Default::default()
+    };
+    assert!(rt.send_message(&h.queue, &request).is_err());
+    h.durability.after.clear();
+    let prefix = sqs::cell::store::msg_prefix(&rt.qhash);
+    drop((rt, h.store));
+    h.store = create_store(h._dir.path(), "sqs.img", 32);
+    assert_eq!(
+        h.store.scan_prefix(&prefix, None, 2).unwrap().entries.len(),
+        1
+    );
+    let recovered = h.receive(&h.open().0, 1);
+    assert_eq!(h.slab.live(), 1);
+    assert_eq!(recovered.unwrap()[0].body, body);
+
     // Resident cap (all filled), resident delay, spill delay, retention, first drain at,
     // reopened at, delayed left. A first drain at 10 means both were sent after a clock rollback.
     for row in [

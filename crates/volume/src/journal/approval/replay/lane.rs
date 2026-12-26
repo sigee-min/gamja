@@ -6,7 +6,7 @@ use super::{
 };
 use crate::journal::{MAX_MUTATION_BYTES, PublishedRecord, Record, approval::MAX_BATCH};
 use crate::{
-    Error, Result,
+    CommitGuard, CommitGuards, Error, Result,
     fault::{WritePhase, must_fence},
 };
 use std::sync::atomic::Ordering;
@@ -35,12 +35,17 @@ impl ApprovalJournal {
     }
 
     /// Durably append a pre-ordered replicated batch onto lane 0 for a Tier 1 follower.
-    pub fn append_replicated(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
+    /// `held` owns what the batch names until the append reaches its border.
+    pub fn append_replicated(
+        &self,
+        records: &[ReplicatedRecord<'_>],
+        held: &mut dyn CommitGuard,
+    ) -> Result<usize> {
         self.healthy()?;
         let _gate = self.lock_replication_gate()?;
         self.healthy()?;
         let (lane, free) = self.claim_lane_zero()?;
-        self.append_on_lane_zero(&lane, records, free)
+        self.append_on_lane_zero(&lane, records, free, held)
     }
 
     /// Durably append a leadership barrier in `term` onto lane 0 and return its order.
@@ -80,7 +85,7 @@ impl ApprovalJournal {
             mutation: BARRIER,
             payload: &[],
         };
-        self.append_on_lane_zero(&lane, &[barrier], free)?;
+        self.append_on_lane_zero(&lane, &[barrier], free, &mut CommitGuards::new())?;
         Ok(order)
     }
 
@@ -89,6 +94,7 @@ impl ApprovalJournal {
         lane: &Lane<'_>,
         records: &[ReplicatedRecord<'_>],
         free: usize,
+        held: &mut dyn CommitGuard,
     ) -> Result<usize> {
         let count = records.len();
         checked_batch_len(count, "replicated approval batch size outside lane bound")?;
@@ -131,9 +137,11 @@ impl ApprovalJournal {
                 .ok_or_else(|| Error::InvalidArgument("replicated batch size overflow".into()))?;
         }
         let last = records[count - 1];
+        // The batch is appended whole, so its one owner travels with the first entry.
+        let mut owner = Some(held);
         Ok(lane
             .publish_gja2(count, total, "replica_append", last.order, last.term, |i| {
-                (records[i], 0, &[])
+                (records[i], 0, &[], owner.take())
             })?
             .len())
     }
@@ -214,21 +222,28 @@ impl Lane<'_> {
         Ok((shard.identity.incarnation, next_seq))
     }
 
-    fn publish_gja2<'a>(
+    fn publish_gja2<'a, 'h>(
         &self,
         count: usize,
         total_encoded: usize,
         phase: &'static str,
         final_order: u64,
         final_term: u64,
-        mut entry: impl FnMut(usize) -> (ReplicatedRecord<'a>, usize, &'a [u8]),
+        mut entry: impl FnMut(
+            usize,
+        ) -> (
+            ReplicatedRecord<'a>,
+            usize,
+            &'a [u8],
+            Option<&'h mut dyn CommitGuard>,
+        ),
     ) -> Result<Vec<PublishedRecord>> {
         let _scratch = self.journal.store().reserve_memory(total_encoded)?;
         let mut buf = vec![0u8; total_encoded];
         let mut staged: [BatchRecord<'_>; MAX_BATCH] = std::array::from_fn(|_| Default::default());
         let mut rest = buf.as_mut_slice();
         for (idx, dst) in staged[..count].iter_mut().enumerate() {
-            let (r, batch_index, descriptor) = entry(idx);
+            let (r, batch_index, descriptor, held) = entry(idx);
             let (slot, tail) = rest.split_at_mut(REPLICATED_HEADER + r.mutation.len());
             rest = tail;
             stamp_gja2(
@@ -246,6 +261,7 @@ impl Lane<'_> {
                 encoded: slot,
                 descriptor,
                 payload: r.payload,
+                held: held.map(|owner| owner as _),
             };
         }
         let claim = self.journal.claim_pages(
@@ -417,6 +433,7 @@ impl Lane<'_> {
         let final_order = base_order
             .checked_add(count as u64)
             .ok_or_else(|| Error::ResourceExhausted("Store approval order exhausted".into()))?;
+        let mut held = BatchRecord::take_held(records);
         let published =
             self.publish_gja2(count, total, "replica_publish", final_order, term, |i| {
                 let r = &records[i];
@@ -432,6 +449,7 @@ impl Lane<'_> {
                     },
                     r.batch_index,
                     r.descriptor,
+                    held[i].take(),
                 )
             })?;
         if let Err(error) = after_local_durable(self.index, &published) {

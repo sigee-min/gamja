@@ -2,7 +2,8 @@
 
 use super::{Error, Result, database::WRITE_SHARDS, encoding};
 use crate::{
-    CommitGuard, CommitGuards, KvCommitFailure, KvGuard, KvOp, Scan, Snapshot, Store, Value,
+    CommitGuard, CommitGuards, KvCommitFailure, KvGuard, KvOp, KvWrite, Scan, Snapshot, Store,
+    Value,
     budget::{MemoryLease, WriteCost},
     transaction::{OverlayWriteGuard, staging_entry_bytes},
     tree,
@@ -226,26 +227,21 @@ impl<'db> OverlayWriter<'db> {
         if staged.entries.is_empty() && staged.guards.is_empty() {
             drop(staged);
             drop(overlay_guard);
-            commit_guards.disarm_all();
+            commit_guards.hand_over();
             return Ok(true);
         }
         let result = {
             let (guards, ops) = staged.borrowed_batch();
-            overlay_guard.commit_kv_ops_with_generation(&guards, &ops, COMMIT_TIMEOUT)
+            let write = KvWrite {
+                ops: &ops,
+                held: commit_guards,
+            };
+            overlay_guard.commit_kv_ops_with_generation(&guards, write, COMMIT_TIMEOUT)
         };
         drop(staged);
-        match result {
-            Ok(Some(_)) => {
-                commit_guards.disarm_all();
-                Ok(true)
-            }
-            Ok(None) => Ok(false),
-            Err(KvCommitFailure::MayBeDurable(error)) => {
-                commit_guards.disarm_all();
-                Err(error)
-            }
-            Err(KvCommitFailure::RejectedBeforeDurability(error)) => Err(error),
-        }
+        result
+            .map(|generation| generation.is_some())
+            .map_err(KvCommitFailure::into_error)
     }
 
     fn run<T>(

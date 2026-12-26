@@ -68,7 +68,9 @@ impl NativeBlob {
                     break;
                 }
                 let block = Block::decode(value)?;
-                released_ptrs.extend(block.ptrs);
+                if stage.releases_extents() {
+                    released_ptrs.extend(block.ptrs);
+                }
                 block_keys.push(key.clone());
             }
             drop(page);
@@ -138,6 +140,13 @@ impl NativeBlob {
         for (k, v) in &manifest_page.entries {
             if !k.starts_with(&manifest_pfx) {
                 break;
+            }
+            let (_, operation, _) = super::gc::decode_manifest_key(k)?;
+            if transaction_stage(&mut tx, dataset, operation)?
+                .is_some_and(|s| !s.releases_extents())
+            {
+                del_keys.push(k.clone());
+                continue;
             }
             let block = Block::decode(v)?;
             // A full page of delta manifests can exceed a single KV value.

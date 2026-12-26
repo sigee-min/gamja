@@ -2,7 +2,7 @@ use super::super::read::CommittedPageReader;
 use super::Transaction;
 use crate::transaction::PageReserve;
 use crate::{
-    Address, Error, PAGE_BYTES, Result, Store,
+    Address, CommitGuard, Error, PAGE_BYTES, Result, Store,
     device::Group,
     fault::{WritePhase, must_fence},
     page::{PageRead, PageWrite},
@@ -355,12 +355,15 @@ impl<'a> Transaction<'a> {
         }
         if !self.dirty {
             self.closed = true;
-            self.commit_guards.disarm_all();
+            self.commit_guards.hand_over();
             return Ok(self.group.generation());
         }
         self.closed = true;
         let added = (self.appended_bytes / PAGE_BYTES) as u64;
         let retired = self.retired.len() as u64;
+        // Commit border. Nothing written before it is reachable from a root that a reader
+        // or a replay can select.
+        self.commit_guards.hand_over();
         let result = self.group.commit_app_data(self.tree.root());
         if let Ok(generation) = result {
             if let Some(epoch) = self.epoch
@@ -401,9 +404,6 @@ impl<'a> Transaction<'a> {
                 .delta_overlay
                 .claims
                 .release_flushed(epoch, added - retired);
-        }
-        if committed.is_ok() || matches!(committed, Err(Error::OutcomeUnknown(_))) {
-            self.commit_guards.disarm_all();
         }
         committed
     }

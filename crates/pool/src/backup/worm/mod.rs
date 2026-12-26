@@ -31,7 +31,7 @@ use crate::roots::RootReason;
 use contracts::{
     ObjectService,
     security_shield::{WormLockRecord, WormLockTarget},
-    slab::{CompactReport, ExtentPtr, SlabPort},
+    slab::{CommitGuards, CompactReport, ExtentPtr, SlabPort, StagedExtents},
     storage::{KvDurabilityPort, NoopKvDurabilityPort},
 };
 use model::{ChunkId, Error, ObjectInfo, ObjectReference, PreparedReceipt, Result, cdc::Sketch};
@@ -41,7 +41,7 @@ use std::{
     io::Read,
     sync::Arc,
 };
-use volume::{KvGuard, KvOp, Snapshot, Store};
+use volume::{KvGuard, KvOp, KvWrite, Snapshot, Store};
 
 /// Zero-copy object reference and metadata entry passed to [`SealWormSnapshotReq`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,7 +297,7 @@ impl WormLockStore {
             }
         }
         let mut staged_extents: Vec<ExtentPtr> = Vec::new();
-        let (object_count, total_bytes, manifest_blake3) = match encode_worm_objects(
+        let encoded = encode_worm_objects(
             &snap,
             &record.lock_id,
             &*self.slab,
@@ -305,13 +305,13 @@ impl WormLockStore {
             &mut staging_writes,
             &mut pinned_receipts,
             &mut staged_extents,
-        ) {
-            Ok(result) => result,
-            Err(err) => {
-                self.release_staged_extents(&staged_extents);
-                return Err(err);
-            }
-        };
+        );
+        // Owned by the submission from here: released by drop only if it never gets
+        // past a commit border.
+        let mut held = CommitGuards::new();
+        let staged = StagedExtents::from_extents(Arc::clone(&self.slab), staged_extents);
+        held.push(Box::new(staged));
+        let (object_count, total_bytes, manifest_blake3) = encoded?;
         drop(snap);
 
         let mut seen_receipts = BTreeSet::new();
@@ -325,24 +325,14 @@ impl WormLockStore {
         }
 
         let mut seal_writes: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(3);
-        if let Err(err) = append_manifest_and_pin_writes(
+        append_manifest_and_pin_writes(
             &record,
             object_count,
             total_bytes,
             manifest_blake3,
             &mut seal_writes,
-        ) {
-            self.release_staged_extents(&staged_extents);
-            return Err(err);
-        }
-        let encoded_lock = match encode_worm_lock(&record) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                self.release_staged_extents(&staged_extents);
-                return Err(err);
-            }
-        };
-        seal_writes.push((lock_key.clone(), encoded_lock));
+        )?;
+        seal_writes.push((lock_key.clone(), encode_worm_lock(&record)?));
         if let Some(edge) = roots::branch_edge(&record) {
             seal_writes.push((edge, Vec::new()));
         }
@@ -353,55 +343,41 @@ impl WormLockStore {
 
         // Purge any unsealed staging leftovers for `lock_id` from an interrupted earlier attempt
         // before either fast-path single-batch commit or multi-batch staging.
-        if let Err(err) = self.cleanup_unsealed_staging(&record.lock_id) {
-            self.release_staged_extents(&staged_extents);
-            return Err(err);
-        }
+        self.cleanup_unsealed_staging(&record.lock_id)?;
 
         // Fast-path: when all staging + retention metadata fit one store transaction, commit
         // the entire WORM snapshot and lock atomically with an `Absent(lock_key)` CAS guard.
         if commit::fits_single_batch(&self.store, &staging_writes, &seal_writes) {
             staging_writes.extend(seal_writes);
-            return match self.commit_worm_seal_atomically(&lock_key, &staging_writes) {
-                Ok(true) => Ok(record),
-                Ok(false) => {
-                    self.release_staged_extents(&staged_extents);
-                    self.resolve_existing_worm_lock_cas(&lock_key, &record)
-                }
-                Err(err) => {
-                    if matches!(self.store.get(&lock_key), Ok(None)) {
-                        self.release_staged_extents(&staged_extents);
-                    }
-                    Err(err)
-                }
+            return match self.commit_worm_seal_atomically(&lock_key, &staging_writes, held)? {
+                true => Ok(record),
+                false => self.resolve_existing_worm_lock_cas(&lock_key, &record),
             };
         }
 
-        if let Err(err) = commit::write_kv_batches(&self.store, &*self.durability, &staging_writes)
+        let store = &self.store;
+        if let Err(err) =
+            commit::write_kv_batches(store, &*self.durability, &staging_writes, &mut held)
         {
-            self.cleanup_failed_seal(&lock_key, &record.lock_id, &staged_extents);
+            self.cleanup_failed_seal(&lock_key, &record.lock_id);
             return Err(err);
         }
-        match self.commit_worm_seal_atomically(&lock_key, &seal_writes) {
+        match self.commit_worm_seal_atomically(&lock_key, &seal_writes, held) {
             Ok(true) => Ok(record),
-            Ok(false) => {
-                // Another writer sealed `lock_id` first; never delete the winner's staged
-                // `worm_obj/` / `worm_rcpt/` keys, only release our own unreferenced extents.
-                self.release_staged_extents(&staged_extents);
-                self.resolve_existing_worm_lock_cas(&lock_key, &record)
-            }
+            // Another writer sealed `lock_id` first; never delete the winner's staged
+            // `worm_obj/` / `worm_rcpt/` keys.
+            Ok(false) => self.resolve_existing_worm_lock_cas(&lock_key, &record),
             Err(err) => {
-                self.cleanup_failed_seal(&lock_key, &record.lock_id, &staged_extents);
+                self.cleanup_failed_seal(&lock_key, &record.lock_id);
                 Err(err)
             }
         }
     }
 
-    fn cleanup_failed_seal(&self, lock_key: &[u8], lock_id: &str, staged_extents: &[ExtentPtr]) {
-        if matches!(self.store.get(lock_key), Ok(None))
-            && self.cleanup_unsealed_staging(lock_id).is_ok()
-        {
-            self.release_staged_extents(staged_extents);
+    /// Removes staged rows only; their extents stay, since a row may still be replayed.
+    fn cleanup_failed_seal(&self, lock_key: &[u8], lock_id: &str) {
+        if matches!(self.store.get(lock_key), Ok(None)) {
+            let _ = self.cleanup_unsealed_staging(lock_id);
         }
     }
 
@@ -442,6 +418,7 @@ impl WormLockStore {
         &self,
         lock_key: &[u8],
         seal_entries: &[(Vec<u8>, Vec<u8>)],
+        held: CommitGuards,
     ) -> Result<bool> {
         let ops: Vec<KvOp<'_>> = seal_entries
             .iter()
@@ -451,7 +428,7 @@ impl WormLockStore {
             &self.store,
             &*self.durability,
             &[KvGuard::Absent(lock_key)],
-            &ops,
+            KvWrite { ops: &ops, held },
         )
     }
 

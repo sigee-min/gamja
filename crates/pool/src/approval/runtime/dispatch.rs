@@ -7,6 +7,7 @@ use contracts::{
     block::{Access, BlockAdmin},
     branch_stack::StackCutProof,
     replication::{AuthorityTerm, ReplicatedEntry},
+    slab::StagedExtents,
 };
 use model::{
     ChunkId, Error, Result,
@@ -20,6 +21,7 @@ use std::{
     time::Duration,
 };
 use volume::{
+    CommitGuard, CommitGuards,
     budget::MemoryLease,
     fault::{WritePhase, must_fence},
     journal::{
@@ -95,7 +97,8 @@ pub(crate) enum PreparedPayload {
     Put {
         descriptor: Bytes,
         object: model::PutOutcome,
-        staging: crate::blob::MaterializedGuard,
+        /// Owned until the journal takes them over at its border.
+        staging: StagedExtents,
         _memory: MemoryLease,
     },
     Merge {
@@ -108,19 +111,33 @@ pub(crate) enum PreparedPayload {
         payload: Bytes,
         applied: Arc<OnceLock<Option<u64>>>,
         reservation: table_kv::ApplyReservation,
+        held: CommitGuards,
         _memory: MemoryLease,
     },
 }
 
 impl PreparedWrite {
     fn as_record((index, write): &mut (usize, Self)) -> BatchRecord<'_> {
-        let (descriptor, payload) = write.payload.record_parts();
+        let (descriptor, payload, held): (&[u8], &[u8], Option<&mut dyn CommitGuard>) =
+            match &mut write.payload {
+                PreparedPayload::Put {
+                    descriptor,
+                    staging,
+                    ..
+                } => (descriptor, &[], Some(staging)),
+                PreparedPayload::TableKv { payload, held, .. } => (&[], payload, Some(held)),
+                other => {
+                    let (descriptor, body) = other.record_parts();
+                    (descriptor, body, None)
+                }
+            };
         BatchRecord {
             batch_index: *index,
             epoch: write.epoch,
             encoded: write.encoded.as_mut_slice(),
             descriptor,
             payload,
+            held,
         }
     }
 }
@@ -146,6 +163,16 @@ impl PreparedPayload {
     }
 }
 
+/// The one owner of a batch that is appended whole: everything its entries stage.
+#[derive(Default)]
+struct BatchStaging<'a>(BatchItems<&'a mut dyn CommitGuard>);
+
+impl CommitGuard for BatchStaging<'_> {
+    fn hand_over(&mut self) {
+        self.0.iter_mut().for_each(|held| held.hand_over());
+    }
+}
+
 enum BatchQuorum<G> {
     Standalone,
     Primary {
@@ -162,15 +189,6 @@ fn fail_survivors(
 ) {
     for (batch_index, _) in survivors.iter() {
         outcomes[*batch_index].1 = Err(error.duplicate());
-    }
-}
-
-fn map_routed_error(error: Error) -> Error {
-    match error {
-        Error::ResourceExhausted(_) | Error::InvalidArgument(_) => {
-            Error::outcome_unknown(format!("routed approval failed after append: {error}"))
-        }
-        error => error,
     }
 }
 
@@ -536,11 +554,7 @@ impl Runtime {
             record,
             Decision::decode(record)?,
             memory,
-        )?;
-        if let PreparedPayload::Put { staging, .. } = &write.payload {
-            staging.disarm();
-        }
-        Ok(())
+        )
     }
 
     fn commit_replicated_batch(
@@ -587,23 +601,34 @@ impl Runtime {
             };
         if shard_id > 0 && !dedicated_shard_quorum {
             let (origin_incarnation, first_origin_seq) = publication.origin_identity()?;
+            let mut staging = BatchStaging::default();
             let routed_items: Vec<replication::RoutedShardItem<'_>> = survivors
-                .iter()
+                .iter_mut()
                 .zip(wire_payloads.iter_mut())
                 .enumerate()
-                .map(|(idx, ((_, w), payload))| replication::RoutedShardItem {
-                    epoch: w.epoch,
-                    origin_incarnation,
-                    origin_sequence: first_origin_seq + idx as u64,
-                    mutation: &w.encoded.as_slice()[Decision::HEADER_BYTES..],
-                    payload: std::mem::take(payload),
+                .map(|(idx, (item, payload))| {
+                    let record = PreparedWrite::as_record(item);
+                    if let Some(held) = record.held {
+                        staging.0.push(held);
+                    }
+                    replication::RoutedShardItem {
+                        epoch: record.epoch,
+                        origin_incarnation,
+                        origin_sequence: first_origin_seq + idx as u64,
+                        mutation: &record.encoded[Decision::HEADER_BYTES..],
+                        payload: std::mem::take(payload),
+                    }
                 })
                 .collect();
-            let global_entries =
-                coord
-                    .replicated_log()
-                    .append_routed_entries(shard_id, term, &routed_items)?;
+            let global_entries = coord.replicated_log().append_routed_entries(
+                shard_id,
+                term,
+                &routed_items,
+                &mut staging,
+            )?;
+            drop((routed_items, staging));
             let last_global_order = global_entries.last().map_or(0, |entry| entry.order);
+            // The entries are in the global log: no later failure is a definite answer.
             return (|| {
                 coord.replicate_entries(global_entries)?;
                 let committed = publication.commit_batch_replicated(
@@ -617,7 +642,12 @@ impl Runtime {
                 coord.replicated_log().commit_through(last_global_order)?;
                 Ok(committed)
             })()
-            .map_err(map_routed_error);
+            .map_err(|error: Error| match error {
+                Error::OutcomeUnknown(_) => error,
+                _ => {
+                    Error::outcome_unknown(format!("routed approval failed after append: {error}"))
+                }
+            });
         }
         publication.commit_batch_replicated(
             term.get(),

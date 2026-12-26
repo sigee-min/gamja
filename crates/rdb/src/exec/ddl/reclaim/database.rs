@@ -139,7 +139,12 @@ impl RdbEngine {
                     )?;
                     durability.before_write(0)?;
                     if !matches!(
-                        durability.commit_conditional_before(0, &batch, deadline)?,
+                        durability.commit_conditional_before(
+                            0,
+                            &batch,
+                            deadline,
+                            &mut contracts::slab::CommitGuards::new()
+                        )?,
                         KvCommitStatus::Committed
                     ) {
                         return Err(model::Error::conflict(

@@ -11,14 +11,14 @@ use crate::{
             record_pending_usage_delta,
         },
     },
-    blob::{MAX_SMALL_BYTES, MaterializedGuard, NativeBlob, journal},
+    blob::{MAX_SMALL_BYTES, NativeBlob, journal},
     storage::check_condition,
 };
 use bytes::Bytes;
 use contracts::{
     s3_events::{S3EventPublicationSource, S3EventSeqGuard},
     shard::{ReadBody, ReadReply},
-    slab::ExtentPtr,
+    slab::{ExtentPtr, StagedExtents},
 };
 use model::{
     ChunkId, CommittedObject, DatasetId, Error, MAX_META_BYTES, MAX_OBJECT_KEY_BYTES, ObjectCommit,
@@ -130,7 +130,7 @@ impl PutTarget {
         } else {
             pool.blob.slab().put_batch(&slices)?
         };
-        let staging = MaterializedGuard::new(Arc::clone(pool.blob.slab()), ptrs);
+        let staging = StagedExtents::from_extents(Arc::clone(pool.blob.slab()), ptrs);
         Ok(StagedPut {
             target: self,
             content_hash,
@@ -144,7 +144,7 @@ pub(crate) struct StagedPut {
     target: PutTarget,
     content_hash: ChunkId,
     logical_bytes: u64,
-    staging: MaterializedGuard,
+    staging: StagedExtents,
 }
 
 /// Phase 1: check object condition and `validate_epoch` BEFORE deriving `operation_id`
@@ -205,12 +205,12 @@ pub(crate) fn prepare_write(
         }),
         target.metadata.clone(),
     )?;
-    let descriptor = encode_descriptor(&object, staged.staging.ptrs(), target.source.as_ref())?;
+    let descriptor = encode_descriptor(&object, staged.staging.extents(), target.source.as_ref())?;
     let cost = checkpoint_cost(
         pool,
         &object,
         &receipt,
-        staged.staging.ptrs().len(),
+        staged.staging.extents().len(),
         target.source.as_ref(),
     )?;
     if !cost.fits(pool.store.limits().write_limit()) {
@@ -223,7 +223,7 @@ pub(crate) fn prepare_write(
         key_hash(target.dataset, key),
         &descriptor,
     )?);
-    let stored_bytes = crate::blob::stored_bytes(staged.staging.ptrs());
+    let stored_bytes = crate::blob::stored_bytes(staged.staging.extents());
     Ok(PreparedWrite {
         epoch,
         encoded: EncodedDecision::from_slice(&encoded),

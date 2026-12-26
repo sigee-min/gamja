@@ -66,6 +66,22 @@ pub struct OverlayFlushStats {
     pub generation: u64,
 }
 
+/// One KV write submission: its operations and the staged resources that it owns until the
+/// commit border.
+pub struct KvWrite<'a> {
+    pub ops: &'a [KvOp<'a>],
+    pub held: crate::CommitGuards,
+}
+
+impl<'a, T: AsRef<[KvOp<'a>]> + ?Sized> From<&'a T> for KvWrite<'a> {
+    fn from(ops: &'a T) -> Self {
+        Self {
+            ops: ops.as_ref(),
+            held: crate::CommitGuards::new(),
+        }
+    }
+}
+
 /// Durability classification of a failed overlay KV commit for external resource guards.
 #[derive(Debug)]
 pub enum KvCommitFailure {

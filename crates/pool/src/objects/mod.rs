@@ -71,6 +71,7 @@ impl SmallObjects {
                 Err(Error::Conflict(_)) if attempt + 1 < RETRIES => continue,
                 Err(error) => return Err(error),
             };
+            let stored_bytes = crate::blob::stored_bytes(guard.extents());
             let mut prepared = false;
             let result = self.metadata.commit_native_object(
                 self.blob.store().id(),
@@ -80,31 +81,29 @@ impl SmallObjects {
                 metadata,
                 |tx| {
                     prepared = true;
-                    let receipt =
-                        tx.with_raw_kv(|raw| self.blob.prepare_encoded_kv(raw, &encoded))?;
+                    let receipt = tx.with_raw_kv(|raw| {
+                        let receipt = self.blob.prepare_encoded_kv(raw, &encoded)?;
+                        // The commit owns the extents from here and hands them over itself.
+                        raw.attach_commit_guard(Box::new(guard));
+                        Ok(receipt)
+                    })?;
                     verify_receipt(&encoded, &receipt)?;
                     Ok(receipt)
                 },
             );
             match result {
                 Ok(NativeCommit::Published(object)) => {
-                    guard.disarm();
                     return Ok(PutOutcome::Committed {
                         info: ObjectInfo::committed(
                             ObjectCommit::applied(object),
                             metadata.to_vec(),
                         )?,
-                        stored_bytes: crate::blob::stored_bytes(guard.ptrs()),
+                        stored_bytes,
                     });
                 }
                 Ok(NativeCommit::OperationCollision(_)) => {
-                    drop(guard);
                     drop(encoded);
                     self.blob.allocate_operation(dataset)?;
-                }
-                Err(error @ Error::OutcomeUnknown(_)) => {
-                    guard.disarm();
-                    return Err(error);
                 }
                 Err(Error::Conflict(_)) if prepared => continue,
                 Err(error) => return Err(error),

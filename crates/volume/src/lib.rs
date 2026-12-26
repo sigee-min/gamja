@@ -45,7 +45,7 @@ pub use transaction::{
     AppendedPageBudgetExceeded, CacheTelemetry, CommitGuard, CommitGuards,
     DEFAULT_HIGH_PRESSURE_PIN_TTL, DEFAULT_KV_COMMIT_TIMEOUT, DEFAULT_SNAPSHOT_PIN_TTL,
     DeviceQueueLimits, Export, HIGH_PRESSURE_DISK_USAGE_PCT, KvCommitFailure, KvGuard, KvOp,
-    MAX_RECLAIM_BATCH_SEGMENTS, Maintenance, MemoryTelemetry, NodeJournalAdmission,
+    KvWrite, MAX_RECLAIM_BATCH_SEGMENTS, Maintenance, MemoryTelemetry, NodeJournalAdmission,
     OverlayFlushStats, PageReserve, PhysicalRangeBatch, PrefixPageCursor, Row, Scan, Snapshot,
     SnapshotPinPolicy, Store, StoreRuntimeProfile, Transaction, Value,
 };

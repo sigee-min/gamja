@@ -196,8 +196,15 @@ impl AcquisitionPort for Runtime {
             batch.extend_from_slice(ops);
             batch.rotate_right(ops.len());
             let payload = encode_tkv1_ops(batch, 512)?;
-            if !table_kv::commit_before(self, 0, payload.into(), deadline, epoch == 0, Some(term))?
-            {
+            if !table_kv::commit_before(
+                self,
+                0,
+                payload.into(),
+                deadline,
+                epoch == 0,
+                Some(term),
+                &mut volume::CommitGuards::new(),
+            )? {
                 return Err(conflict());
             }
             return Ok(());

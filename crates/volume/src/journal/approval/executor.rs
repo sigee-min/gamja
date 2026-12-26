@@ -179,8 +179,12 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
 
     /// Durably append a pre-ordered Tier 1 replicated batch onto lane 0 without projecting it
     /// (see [`ApprovalJournal::append_replicated`]).
-    pub fn append_replicated(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
-        let result = self.journal.append_replicated(records);
+    pub fn append_replicated(
+        &self,
+        records: &[ReplicatedRecord<'_>],
+        held: &mut dyn crate::CommitGuard,
+    ) -> Result<usize> {
+        let result = self.journal.append_replicated(records, held);
         if result.is_ok()
             && let Ok(_schedule) = self.schedule.lock()
         {

@@ -54,7 +54,7 @@ pub(crate) fn materialize_and_store_extents(
     for chunks in sources {
         for chunk in *chunks {
             if let Some(staged_ptr) = chunk.staged {
-                // Ownership stays with caller's MaterializedGuard until transaction commit.
+                // Ownership stays with the caller's guard until the commit border.
                 slots[flat_idx] = Some(staged_ptr);
             } else if let Some(verified_ptr) = chunk.verified {
                 let pinned = guard.pin(&verified_ptr).map_err(|err| match err {

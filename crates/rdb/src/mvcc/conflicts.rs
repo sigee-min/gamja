@@ -6,6 +6,7 @@ use super::{
 };
 use crate::storage::branch_io::{
     BranchCommitRequest, CommitMode, CommitOutcome, LogicalMutation, StoreCommitGuard, commit_at,
+    superseded_intra_tx_toast,
 };
 use contracts::rdb::{RdbError, RdbIsolationLevel, RdbResult, RdbTxId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -14,7 +15,7 @@ pub(super) type OutboxKvRecords = Vec<(Vec<u8>, Vec<u8>)>;
 
 pub(super) fn publish_tx_locked(
     store_guard: &StoreCommitGuard<'_>,
-    tx: &TxState,
+    tx: &mut TxState,
     new_seq: u64,
     now_ms: u64,
 ) -> RdbResult<(OutboxKvRecords, CommitOutcome)> {
@@ -54,7 +55,16 @@ pub(super) fn publish_tx_locked(
             branch::codec::encode_merge_progress(&progress)?,
         ));
     }
-    let outcome = commit_at(
+    // The commit takes over every allocation; superseded ones are released after it succeeds.
+    let mut held = volume::CommitGuards::new();
+    let mut superseded = Vec::new();
+    if !tx.allocated_toast.is_empty() {
+        superseded = superseded_intra_tx_toast(&tx.writes, tx.allocated_toast.extents())
+            .map_err(RdbError::from_model_error)?;
+        let empty = contracts::slab::StagedExtents::new(tx.allocated_toast.slab().clone());
+        held.push(Box::new(std::mem::replace(&mut tx.allocated_toast, empty)));
+    }
+    let mut outcome = commit_at(
         store_guard,
         BranchCommitRequest {
             store: &tx.store,
@@ -70,9 +80,10 @@ pub(super) fn publish_tx_locked(
             },
         },
         now_ms,
-        CommitMode::Transaction,
+        CommitMode::Transaction(held),
     )
     .map_err(RdbError::from_model_error)?;
+    outcome.retired_toast_to_release.extend(superseded);
     Ok((outbox_kv, outcome))
 }
 

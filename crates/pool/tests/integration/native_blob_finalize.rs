@@ -24,24 +24,6 @@ impl Read for ErrorAtEof<'_> {
     }
 }
 
-struct ArmAtEof<'a> {
-    input: &'a [u8],
-    store: Arc<Store>,
-    fault: Option<FaultInjection>,
-}
-impl Read for ArmAtEof<'_> {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if self.input.is_empty() {
-            let mut tx = self.store.begin_write().map_err(io::Error::other)?;
-            tx.inject_fault(self.fault.take())
-                .map_err(io::Error::other)?;
-            tx.abort().map_err(io::Error::other)?;
-            return Ok(0);
-        }
-        self.input.read(output)
-    }
-}
-
 #[test]
 fn every_combined_final_batch_write_flush_and_torn_publication_recovers_intact_content()
 -> Result<()> {
@@ -112,14 +94,15 @@ fn every_combined_final_batch_write_flush_and_torn_publication_recovers_intact_c
         let mut uncertain = 0;
         for (failures, event) in (1..=32).enumerate() {
             let f = Fixture::new()?;
-            let mut input = ArmAtEof {
-                input: &bytes,
-                store: f.store.clone(),
-                fault: Some(FaultInjection { event, action }),
+            let arm = || {
+                let mut tx = f.store.begin_write().unwrap();
+                let fault = Some(FaultInjection { event, action });
+                tx.inject_fault(fault).unwrap();
+                tx.abort().unwrap();
             };
+            let mut input = AtEof(&bytes, Some(arm));
             let result = f.blob.prepare(DatasetId(7), OperationId(1), &mut input);
             uncertain += usize::from(matches!(&result, Err(Error::OutcomeUnknown(_))));
-            drop(input);
             if let Ok(prepared) = result {
                 assert_eq!(read(&f.blob, &prepared)?, bytes);
                 assert!(failures >= 1 && uncertain > 0);
@@ -152,6 +135,94 @@ fn every_combined_final_batch_write_flush_and_torn_publication_recovers_intact_c
                 "combined finalization never reached an uninjected boundary"
             );
         }
+    }
+    Ok(())
+}
+
+/// Reads or rewrites the stored stage of an operation, as a writer without the held mark would.
+fn record(store: &Store, operation: u128, keep: u8, add: u8) -> Result<(u8, Vec<u8>)> {
+    let key = key(b's', DatasetId(7), &operation.to_be_bytes());
+    let mut tx = store.begin_write()?;
+    let mut value = tx.get(&key)?.ok_or(Error::NotFound)?.to_vec();
+    value[4] = value[4] & keep | add;
+    tx.put(&key, &value)?;
+    tx.commit()?;
+    Ok((value[4], value))
+}
+
+struct AtEof<'a, F: FnMut()>(&'a [u8], Option<F>);
+impl<F: FnMut()> Read for AtEof<'_, F> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if self.0.is_empty()
+            && let Some(mut at_eof) = self.1.take()
+        {
+            at_eof();
+        }
+        self.0.read(output)
+    }
+}
+
+#[test]
+fn a_retry_uses_stored_batches_only_from_a_stage_marked_as_held() -> Result<()> {
+    const HELD: u8 = 0x40;
+    let f = Fixture::new()?;
+    let big = vec![7; 2 * 1048576];
+    let small = vec![9; 65536];
+    let interrupted = |operation| {
+        f.blob
+            .prepare(DatasetId(7), OperationId(operation), &mut ErrorAtEof(&big))
+    };
+    assert!(interrupted(1).is_err());
+    let streamed = receipt(&f.blob, 2, &big)?;
+    receipt(&f.blob, 3, &small)?;
+    let applied = receipt(&f.blob, 4, &small)?;
+    f.blob.apply_decision(&commit(&applied))?;
+    // Pending, prepared by a stream, prepared by one commit.
+    for (operation, kind, body) in [(1, 0, &big), (2, 1, &big), (3, 1, &small)] {
+        assert_eq!(record(&f.store, operation, 0xff, 0)?.0, HELD | kind);
+        let unmarked = record(&f.store, operation, !HELD, 0)?.1;
+        assert!(matches!(
+            receipt(&f.blob, operation, body),
+            Err(Error::Corruption(_))
+        ));
+        assert_eq!(record(&f.store, operation, 0xff, 0)?.1, unmarked);
+        record(&f.store, operation, 0xff, HELD)?;
+    }
+    // A committed stage answers a retry without the mark, as before the mark existed.
+    record(&f.store, 4, !HELD, 0)?;
+    assert_eq!(receipt(&f.blob, 4, &small)?, applied);
+    // A lost publication already dropped the unmarked stage's share.
+    record(&f.store, 3, !HELD, 0)?;
+    let slab = f.blob.slab();
+    let shared = slab.put(&small)?;
+    slab.release(&shared)?;
+    slab.release(&shared)?;
+    f.blob.apply_decision(&abort(3))?;
+    slab.pin(&shared)?;
+    slab.release(&shared)?;
+    // The mark alone cannot prove that a prepared body is still held.
+    let body = vec![8; small.len()];
+    receipt(&f.blob, 6, &body)?;
+    receipt(&f.blob, 6, &body)?;
+    let ptr = slab.put(&body)?;
+    slab.release(&ptr)?;
+    slab.release(&ptr)?;
+    assert!(matches!(
+        receipt(&f.blob, 6, &body),
+        Err(Error::Corruption(_))
+    ));
+    // Ordinary reads do not depend on the mark.
+    record(&f.store, 2, !HELD, 0)?;
+    assert_eq!(read(&f.blob, &streamed)?, big);
+    // A batch or the finish of a claim refuses a stored stage that lost the mark.
+    let prefix = f.blob.scan_stages(None, 1)?.stages[0].logical_bytes as usize;
+    for (id, input) in [(5, &big[..]), (1, &big[..prefix])] {
+        let unmark = || drop(record(&f.store, id, !HELD, 0).unwrap());
+        let mut reader = AtEof(input, Some(unmark));
+        assert!(matches!(
+            f.blob.prepare(DatasetId(7), OperationId(id), &mut reader),
+            Err(Error::Conflict(_))
+        ));
     }
     Ok(())
 }

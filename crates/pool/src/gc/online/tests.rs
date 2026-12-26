@@ -32,6 +32,7 @@ fn online_gc_prunes_multi_batch_partial_manifests_without_leaking_blocks_or_exte
     let stage = crate::blob::format::Stage {
         kind: crate::blob::format::StageKind::Committed,
         merkle_digest: false,
+        held_batches: false,
         epoch: 1,
         logical: (synthetic_ptrs.len() * 512) as u64,
         chunks: synthetic_ptrs.len() as u64,

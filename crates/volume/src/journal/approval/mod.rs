@@ -2,6 +2,7 @@
 mod executor;
 mod replay;
 pub use executor::{BarrierGuard, BatchOutcomes, BatchPublication, Executor, Work};
+pub(in crate::journal) use replay::Held;
 pub use replay::{
     ApprovalJournal, BatchRecord, Checkpoint, Decision, LaneCheckpoint, LanePayload, LogEntry,
     LogRead, LogReadCursor, LogReadLimit, PageCost, Payload, PendingStatus, ProjectionOrigin,

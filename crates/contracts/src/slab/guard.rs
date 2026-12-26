@@ -2,19 +2,62 @@
 //!
 //! Any [`ExtentPtr`] allocated or pinned through [`ScopedSlabWrite`] (borrowed `&dyn SlabPort`)
 //! or [`StagedExtents`] (owned `Arc<dyn SlabPort>`) is automatically released via
-//! [`SlabPort::release_batch`] on [`Drop`] unless `disarm_after_kv_commit()` is called after
-//! the durable KV commit succeeds.
+//! [`SlabPort::release_batch`] on [`Drop`] until ownership transfers to another guard or the
+//! durable submission.
 
 use super::{ExtentPtr, SlabPort};
 use model::{Result, cdc::Sketch};
 use std::{io::Read, sync::Arc};
 
+/// Staged external resources that travel with the submission which will name them.
+///
+/// Until the commit border the guard owns them and a drop releases them. The border calls
+/// [`CommitGuard::hand_over`] before the first operation that can make any part durable, or
+/// that passes it to an executor which outlives the caller. The guard is empty from then on,
+/// so nothing can release: not an error, a cancellation, an unwind or a drop.
+pub trait CommitGuard: Send {
+    fn hand_over(&mut self);
+}
+
+/// The guards one submission owns.
+#[derive(Default)]
+pub struct CommitGuards(Vec<Box<dyn CommitGuard>>);
+
+impl CommitGuards {
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn push(&mut self, guard: Box<dyn CommitGuard>) {
+        self.0.push(guard);
+    }
+
+    /// Takes over everything that `other` owns.
+    pub fn append(&mut self, other: &mut Self) {
+        self.0.append(&mut other.0);
+    }
+}
+
+impl CommitGuard for CommitGuards {
+    fn hand_over(&mut self) {
+        for guard in &mut self.0 {
+            guard.hand_over();
+        }
+        self.0.clear();
+    }
+}
+
+impl CommitGuard for StagedExtents {
+    fn hand_over(&mut self) {
+        let _ = self.disarm_after_kv_commit();
+    }
+}
+
 /// Borrowed RAII rollback guard for 2-phase `SlabPort` -> `Store::commit_kv_ops` writes.
 ///
 /// Eliminates error-path extent leaks by construction: dropping an armed guard automatically
-/// calls `slab.release_batch(&extents)`. Call [`ScopedSlabWrite::disarm_after_kv_commit`]
-/// only after the referencing KV metadata commit succeeds.
-#[must_use = "call disarm_after_kv_commit() after KV commit succeeds or staged extents will be released on drop"]
+/// calls `slab.release_batch(&extents)`. Transfer ownership to the submission before publication.
+#[must_use = "transfer ownership or staged extents will be released on drop"]
 pub struct ScopedSlabWrite<'a> {
     slab: &'a dyn SlabPort,
     extents: Vec<ExtentPtr>,
@@ -114,8 +157,7 @@ impl<'a> ScopedSlabWrite<'a> {
         self.extents.is_empty()
     }
 
-    /// Disarm the guard after the referencing KV commit succeeds, returning ownership of the
-    /// committed [`ExtentPtr`]s without releasing them.
+    /// Transfer the references to the next owner without releasing them.
     pub fn disarm_after_kv_commit(mut self) -> Vec<ExtentPtr> {
         self.disarmed = true;
         std::mem::take(&mut self.extents)
@@ -253,7 +295,7 @@ impl StagedExtents {
         }
     }
 
-    /// Disarm after durable KV commit succeeds, returning all committed [`ExtentPtr`]s.
+    /// Transfer the references to the submission at handover or to the next owner.
     pub fn disarm_after_kv_commit(&mut self) -> Vec<ExtentPtr> {
         self.disarmed = true;
         std::mem::take(&mut self.extents)
