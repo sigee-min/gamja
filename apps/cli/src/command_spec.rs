@@ -337,7 +337,7 @@ cli_commands! {
             "create", "list", "get", "diff", "merge",
             "promote", "rollback", "restore-point", "delete",
         ],
-        run: local(|c| crate::branch::run(c.args, c.global.ca_file.as_deref(), c.format)),
+        run: local(|c| crate::branch::run(c.args, c.global.ca_file.as_deref(), c.format, c.global.output)),
     },
     "mount" (OperabilityLifecycle, Table) {
         summary: "Manage S3 and OCI zero-copy filesystem mounts",
