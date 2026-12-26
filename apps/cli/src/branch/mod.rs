@@ -61,6 +61,7 @@ pub(crate) fn run(
     args: &[OsString],
     ca_file: Option<&std::path::Path>,
     mut format: OutputFormat,
+    output: Option<OutputFormat>,
 ) -> Result<()> {
     let mut args = args.iter().map(text).collect::<Result<Vec<_>>>()?;
     if matches!(args.as_slice(), ["help" | "--help" | "-h"]) {
@@ -75,12 +76,8 @@ pub(crate) fn run(
     args.remove(addr);
     if let ["diff", _, ..] = args.as_slice() {
         let paged = args.contains(&"--page-size");
-        if paged && format != OutputFormat::Json {
-            // Dispatch folds the default and explicit --output table together.
-            // Use the global parser to distinguish them for this JSON-only mode.
-            let argv = std::env::args_os().skip(1).collect::<Vec<_>>();
-            let (global, _) = crate::output::extract_global_flags(&argv)?;
-            if global.output.is_some() || format == OutputFormat::Yaml {
+        if paged {
+            if output.is_some_and(|value| value != OutputFormat::Json) {
                 return Err(usage());
             }
             format = OutputFormat::Json;

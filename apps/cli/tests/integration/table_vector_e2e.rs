@@ -656,6 +656,7 @@ async fn signed_branch_preview_rechecks_concurrent_write_and_image_access() {
             () = async {
                 loop {
                     let (stream, _) = listener.accept().await.unwrap();
+                    assert!(ok || !opts.contains("--output"), "unexpected request for {opts}");
                     let io = hyper_util::rt::TokioIo::new(stream);
                     hyper::server::conn::http1::Builder::new()
                         .serve_connection(io, service_fn(forward)).await.unwrap();
@@ -676,17 +677,15 @@ async fn signed_branch_preview_rechecks_concurrent_write_and_image_access() {
     let mut resume = String::new();
     for (selection, sizes) in [
         ("", &[2, 1, 0, 1][..]),
-        ("--member table:orders", &[2, 1][..]),
+        ("--output json --member table:orders", &[2, 1][..]),
     ] {
         let mut entries = Vec::new();
         let mut cursor = String::new();
         for (index, size) in sizes.iter().enumerate() {
             let page = cli(&full, &format!("{selection} --page-size 2 {cursor}"), true).await;
             assert_eq!(page["member"]["resource"], tables[index.saturating_sub(1)]);
-            assert_eq!(
-                page.get("nextCursor") == Some(&Value::Null),
-                index + 1 == sizes.len()
-            );
+            let done = page.get("nextCursor") == Some(&Value::Null);
+            assert_eq!(done, index + 1 == sizes.len());
             let batch = page["entries"].as_array().unwrap();
             assert_eq!(batch.len(), *size);
             entries.extend_from_slice(batch);
@@ -707,6 +706,7 @@ async fn signed_branch_preview_rechecks_concurrent_write_and_image_access() {
         &format!("--page-size {over}"),
         "--page-size 2 --format table",
         "--page-size 2 --output table",
+        "--page-size 2 --output yaml",
         "--page-size 2 --page-size 2",
         "--page-size 2 --cursor bad",
         &resume,
