@@ -924,17 +924,24 @@ pki_dir={pki_agent:?}"
         };
         let binding =
             json!({"provider_id":"embed","provider_etag":rows[0].row_etag,"generation":0});
-        let vectors = DeterministicV1::from_spec(spec)?.embed(&["sample", "other"])?;
+        let vectors =
+            DeterministicV1::from_spec(spec)?.embed(&["sample", "other", "third", "outside"])?;
         let create_table = json!({
             "TableName":"vectors",
             "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],
             "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],
             "VectorIndexes":[{"IndexName":"dense","VectorAttribute":"emb","Dimension":4,"Embedding":binding}],
+            "PayloadIndexes":[
+                {"IndexName":"prices","Attribute":"price","FieldType":"NUMERIC"},
+                {"IndexName":"colors","Attribute":"tags","FieldType":"TAG_SET"}
+            ],
             "MultiVectorIndexes":[{"IndexName":"multi","Attribute":"toks","Dimensions":4,"Embedding":binding}]
         });
         dynamo_call(&api, "CreateTable", create_table.clone()).await?;
         for (id, v) in vectors.iter().enumerate() {
-            let item = json!({"pk":{"S":id.to_string()},"emb":{"V":v},"toks":{"MV":[v]}});
+            let tags: &[&str] = if id == 1 { &["red"] } else { &["red", "blue"] };
+            let item = json!({"pk":{"S":id.to_string()},"emb":{"V":v},"toks":{"MV":[v]},
+                "price":{"N":(10 + 5 * id).to_string()},"tags":{"SS":tags}});
             dynamo_call(&api, "PutItem", json!({"TableName":"vectors","Item":item})).await?;
         }
         use contracts::{branch::*, branch_rpc::BranchRpcReq};
@@ -971,9 +978,9 @@ pki_dir={pki_agent:?}"
                         body[key] = value;
                         Ok(dynamo_call(api, op, body).await?.json()?)
                     };
-                let explicit = search(&api, field, vector).await?;
+                let explicit = search(&api, field, vector.clone()).await?;
                 let hits = explicit.get("Hits").unwrap_or(&explicit["Items"]);
-                assert_eq!(hits.as_array().unwrap().len(), 2);
+                assert_eq!(hits.as_array().unwrap().len(), vectors.len());
                 for hit in [op == "HybridSearch", true] {
                     for denied in [&limited, &foreign] {
                         let result = search(denied, "TextQuery", json!("sample")).await;
@@ -984,6 +991,57 @@ pki_dir={pki_agent:?}"
                     assert_eq!(meta["Cached"], hit);
                     assert_eq!(result, explicit);
                 }
+                let key = match op {
+                    "HybridSearch" => "payload_filter",
+                    "MultiVectorSearch" => "PayloadFilter",
+                    _ => continue,
+                };
+                let filter: contracts::table::PayloadPredicate = serde_json::from_value(
+                    json!({"And":[
+                        {"RangeBounds":{"attribute":"price","min":10,"min_inclusive":false,"max":20,"max_inclusive":true}},
+                        {"TagContainsAll":{"attribute":"tags","tags":["red","blue"]}}
+                    ]}),
+                )?;
+                base[key] = serde_json::to_value(filter)?;
+                base[field] = vector;
+                let numeric: Value = dynamo_call(&api, op, base.clone()).await?.json()?;
+                assert_eq!(numeric["Items"].as_array().unwrap().len(), 1);
+                assert_eq!(numeric["Items"][0]["Key"]["pk"]["S"], "2");
+                if !branch {
+                    let mut inclusive = base.clone();
+                    inclusive[key] = json!({"And":[
+                        {"Range":{"attribute":"price","min":10,"max":25}},
+                        {"TagContainsAny":{"attribute":"tags","tags":["red","blue"]}}
+                    ]});
+                    let all: Value = dynamo_call(&api, op, inclusive).await?.json()?;
+                    assert_eq!(all, explicit);
+                    let mut deep = base[key].clone();
+                    for _ in 0..contracts::table::MAX_PAYLOAD_PREDICATE_DEPTH {
+                        deep = json!({"Or":[deep]});
+                    }
+                    for bad in [
+                        json!({"RangeBounds":{"attribute":"price","min":"10","min_inclusive":false,"max_inclusive":true}}),
+                        json!({"RangeBounds":{"attribute":"price","min":10,"max_inclusive":true}}),
+                        json!({"TagContainsAll":{"attribute":"tags","tags":[]}}),
+                        json!({"TagContainsAll":{"attribute":"price","tags":["red"]}}),
+                        deep,
+                    ] {
+                        let mut body = base.clone();
+                        body[key] = bad;
+                        assert!(matches!(
+                            dynamo_call(&api, op, body).await,
+                            Err(PublicApiError::Response {
+                                status: http::StatusCode::BAD_REQUEST,
+                                code: transport::public_client::AwsErrorCode::ValidationException,
+                            })
+                        ));
+                    }
+                }
+                base.as_object_mut().unwrap().remove(field);
+                base["TextQuery"] = "sample".into();
+                let mut text: Value = dynamo_call(&api, op, base).await?.json()?;
+                text.as_object_mut().unwrap().remove("Embedding").unwrap();
+                assert_eq!(text, numeric);
             }
         }
         branches.call(&BranchRpcReq::DeleteBranch(DeleteBranchReq { branch_id }))?;

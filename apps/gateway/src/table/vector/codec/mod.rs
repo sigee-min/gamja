@@ -8,7 +8,10 @@ pub(super) use request::{
 };
 pub(super) use response::{encode_hybrid_resp, encode_multivec_resp, encode_vector_query_resp};
 
-use crate::table::{error::DynamoError, mapper::opt_str};
+use crate::table::{
+    error::DynamoError,
+    mapper::{opt_bool, opt_str},
+};
 use contracts::table::{PayloadPredicate, PayloadValue};
 use serde_json::{Map, Value};
 
@@ -32,10 +35,34 @@ pub(super) fn decode_payload_predicate(
     let Some((tag, inner)) = obj.iter().next() else {
         return Err(DynamoError::validation("PayloadFilter must not be empty"));
     };
+    let filter = |op: &str| -> Result<_, DynamoError> {
+        let m = inner.as_object().ok_or_else(|| {
+            DynamoError::validation(format!("Payload {op} body must be an object"))
+        })?;
+        let attribute = opt_str(m, &["attribute", "Attribute"])?
+            .ok_or_else(|| DynamoError::validation(format!("Payload {op} requires attribute")))?;
+        Ok((m, attribute))
+    };
+    let tag_filter = |op: &str| -> Result<_, DynamoError> {
+        let (m, attribute) = filter(op)?;
+        let arr = m
+            .get("tags")
+            .or_else(|| m.get("Tags"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| DynamoError::validation(format!("Payload {op} requires tags array")))?;
+        let tags = arr
+            .iter()
+            .map(|t| {
+                t.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| DynamoError::validation("payload tags must be strings"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((attribute, tags))
+    };
     match tag.to_ascii_lowercase().as_str() {
         "eq" => {
-            let m = as_filter_obj(inner, "Eq")?;
-            let attribute = req_filter_str(m, &["attribute", "Attribute"], "Eq")?;
+            let (m, attribute) = filter("Eq")?;
             let v = m
                 .get("value")
                 .or_else(|| m.get("Value"))
@@ -46,8 +73,7 @@ pub(super) fn decode_payload_predicate(
             })
         }
         "in" => {
-            let m = as_filter_obj(inner, "In")?;
-            let attribute = req_filter_str(m, &["attribute", "Attribute"], "In")?;
+            let (m, attribute) = filter("In")?;
             let arr = m
                 .get("values")
                 .or_else(|| m.get("Values"))
@@ -59,20 +85,37 @@ pub(super) fn decode_payload_predicate(
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(PayloadPredicate::In { attribute, values })
         }
-        "range" => {
-            let m = as_filter_obj(inner, "Range")?;
-            let attribute = req_filter_str(m, &["attribute", "Attribute"], "Range")?;
+        tag @ ("range" | "rangebounds" | "range_bounds") => {
+            let op = if tag == "range" {
+                "Range"
+            } else {
+                "RangeBounds"
+            };
+            let (m, attribute) = filter(op)?;
             let min = opt_f64(m, &["min", "Min"])?;
             let max = opt_f64(m, &["max", "Max"])?;
-            Ok(PayloadPredicate::Range {
+            if tag == "range" {
+                return Ok(PayloadPredicate::Range {
+                    attribute,
+                    min,
+                    max,
+                });
+            }
+            let required = |key, alias| {
+                opt_bool(m, &[key, alias])?.ok_or_else(|| {
+                    DynamoError::validation(format!("Payload RangeBounds requires {key}"))
+                })
+            };
+            Ok(PayloadPredicate::RangeBounds {
                 attribute,
                 min,
+                min_inclusive: required("min_inclusive", "MinInclusive")?,
                 max,
+                max_inclusive: required("max_inclusive", "MaxInclusive")?,
             })
         }
         "booleq" | "bool_eq" => {
-            let m = as_filter_obj(inner, "BoolEq")?;
-            let attribute = req_filter_str(m, &["attribute", "Attribute"], "BoolEq")?;
+            let (m, attribute) = filter("BoolEq")?;
             let value = m
                 .get("value")
                 .or_else(|| m.get("Value"))
@@ -81,24 +124,12 @@ pub(super) fn decode_payload_predicate(
             Ok(PayloadPredicate::BoolEq { attribute, value })
         }
         "tagcontainsany" | "tag_contains_any" => {
-            let m = as_filter_obj(inner, "TagContainsAny")?;
-            let attribute = req_filter_str(m, &["attribute", "Attribute"], "TagContainsAny")?;
-            let arr = m
-                .get("tags")
-                .or_else(|| m.get("Tags"))
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    DynamoError::validation("Payload TagContainsAny requires tags array")
-                })?;
-            let tags = arr
-                .iter()
-                .map(|t| {
-                    t.as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| DynamoError::validation("payload tags must be strings"))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let (attribute, tags) = tag_filter("TagContainsAny")?;
             Ok(PayloadPredicate::TagContainsAny { attribute, tags })
+        }
+        "tagcontainsall" | "tag_contains_all" => {
+            let (attribute, tags) = tag_filter("TagContainsAll")?;
+            Ok(PayloadPredicate::TagContainsAll { attribute, tags })
         }
         "and" => Ok(PayloadPredicate::And(decode_predicate_list(
             inner, "And", depth,
@@ -123,20 +154,6 @@ fn decode_predicate_list(
     arr.iter()
         .map(|p| decode_payload_predicate(p, depth + 1))
         .collect()
-}
-
-fn as_filter_obj<'a>(val: &'a Value, op: &str) -> Result<&'a Map<String, Value>, DynamoError> {
-    val.as_object()
-        .ok_or_else(|| DynamoError::validation(format!("Payload {op} body must be an object")))
-}
-
-fn req_filter_str(
-    obj: &Map<String, Value>,
-    keys: &[&str],
-    op: &str,
-) -> Result<String, DynamoError> {
-    opt_str(obj, keys)?
-        .ok_or_else(|| DynamoError::validation(format!("Payload {op} requires attribute")))
 }
 
 fn opt_f64(obj: &Map<String, Value>, keys: &[&str]) -> Result<Option<f64>, DynamoError> {
