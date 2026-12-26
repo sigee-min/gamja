@@ -77,11 +77,14 @@ pub fn claim_disks(
     let mut primary_pool = None;
     for (index, spec) in disks.iter().enumerate() {
         let count = config.shard_count_for(spec)?;
-        let targets = shard_targets(spec, count).unwrap_or_else(|err| {
-            let path = spec.control_path.display();
-            refused.push(format!("disk `{}` at {path}: {err}", spec.disk_id));
-            Vec::new()
-        });
+        let Layout { source, targets } = match shard_targets(spec, count) {
+            Ok(layout) => layout,
+            Err(err) => {
+                let path = spec.control_path.display();
+                refused.push(format!("disk `{}` at {path}: {err}", spec.disk_id));
+                continue;
+            }
+        };
         // Where an image and shard stores share a name, a new store can end in front
         // of data, so a missing one is named without advice to initialize it.
         let beside = shards_beside(&spec.control_path);
@@ -90,10 +93,14 @@ pub fn claim_disks(
             .flatten()
             .filter(|path| !path.exists())
             .collect();
-        let image = targets
-            .iter()
-            .flatten()
-            .any(|path| path.starts_with(&beside));
+        let image = match source {
+            Source::BesideImage => true,
+            Source::Explicit => targets
+                .iter()
+                .flatten()
+                .any(|path| path.starts_with(&beside)),
+            Source::Control | Source::Directory => false,
+        };
         let lost = !spec.control_path.exists() && beside.exists();
         let held_back = (image || lost) && !missing.is_empty();
         if held_back {
@@ -273,45 +280,80 @@ fn shards_beside(control: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// The paths each shard of `disk` is opened from.
-fn shard_targets(disk: &DiskSpec, count: usize) -> Result<Vec<Vec<PathBuf>>> {
+// All members of a resolved disk have the same source.
+enum Source {
+    Explicit,
+    Control,
+    Directory,
+    BesideImage,
+}
+
+struct Layout {
+    source: Source,
+    targets: Vec<Vec<PathBuf>>,
+}
+
+fn shard_targets(disk: &DiskSpec, count: usize) -> Result<Layout> {
     let control = &disk.control_path;
-    if count == 1 {
-        return Ok(match fs::symlink_metadata(control) {
-            Ok(m) if m.is_dir() => vec![vec![control.join("shard-000").join("pool.img")]],
-            _ if disk.devices.is_empty() => vec![vec![control.clone()]],
-            _ => vec![disk.devices.clone()],
+    let devices = &disk.devices;
+    // A sole repetition of the control path declares no separate members.
+    if !devices.is_empty() && devices != std::slice::from_ref(control) {
+        let mut seen = BTreeSet::new();
+        if let Some(path) = devices.iter().find(|path| !seen.insert(*path)) {
+            return Err(Error::InvalidArgument(
+                format!("duplicate device {}", path.display()).into(),
+            ));
+        }
+        if count > 1 && devices.len() != count {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "expected one device per shard for {count} shards, got {}",
+                    list(devices)
+                )
+                .into(),
+            ));
+        }
+        let targets = if count == 1 {
+            vec![devices.clone()]
+        } else {
+            devices.iter().map(|p| vec![p.clone()]).collect()
+        };
+        return Ok(Layout {
+            source: Source::Explicit,
+            targets,
         });
     }
 
-    if disk.devices.len() == count {
-        let unique: BTreeSet<&PathBuf> = disk.devices.iter().collect();
-        if unique.len() == count {
-            return Ok(disk.devices.iter().map(|p| vec![p.clone()]).collect());
+    let (source, base_dir) = match fs::symlink_metadata(control) {
+        Ok(m) if m.is_dir() => (Source::Directory, control.clone()),
+        _ if count == 1 => {
+            return Ok(Layout {
+                source: Source::Control,
+                targets: vec![vec![control.clone()]],
+            });
         }
-    }
-
-    let base_dir = match fs::symlink_metadata(control) {
-        Ok(m) if m.is_dir() => control.clone(),
-        Ok(m) if m.is_file() => shards_beside(control),
+        Ok(m) if m.is_file() => (Source::BesideImage, shards_beside(control)),
         Ok(_) => {
             return Err(Error::InvalidArgument(
                 "multi-shard raw block disk requires K distinct device paths or a mounted directory".into(),
             ));
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => control.clone(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            (Source::Directory, control.clone())
+        }
         Err(err) => return Err(err.into()),
     };
-    Ok((0..count)
+    let targets = (0..count)
         .map(|idx| vec![base_dir.join(format!("shard-{idx:03}")).join("pool.img")])
-        .collect())
+        .collect();
+    Ok(Layout { source, targets })
 }
 
 /// Create each missing image of `disks` where a start looks for it. For fixtures.
 #[cfg(any(test, feature = "test-raw-store"))]
 pub fn create_missing_images(cfg: &MicroStoreConfig, disks: &[DiskSpec], size: u64) -> Result<()> {
     for disk in disks {
-        let targets = shard_targets(disk, cfg.shard_count_for(disk)?)?;
+        let targets = shard_targets(disk, cfg.shard_count_for(disk)?)?.targets;
         for paths in targets.iter().filter(|p| p.len() == 1 && !p[0].exists()) {
             fs::create_dir_all(paths[0].parent().unwrap_or(&disk.control_path))?;
             drop(Pool::create_image(&paths[0], size, Default::default())?);
