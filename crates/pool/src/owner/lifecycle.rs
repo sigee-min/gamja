@@ -65,7 +65,9 @@ impl PoolMetadataStores {
 
 impl Pool {
     pub fn create_image(path: impl AsRef<Path>, capacity: u64, limits: Limits) -> Result<Self> {
-        Self::initialize_with_fabric(Group::create_image(path, capacity)?, limits, None)
+        Group::create_image_with(path.as_ref(), capacity, |group| {
+            Self::initialize_with_fabric(group, limits, None)
+        })
     }
 
     pub fn create_self_contained_image(
@@ -73,11 +75,7 @@ impl Pool {
         capacity: u64,
         limits: Limits,
     ) -> Result<Self> {
-        Self::initialize_with_fabric(
-            Group::create_self_contained_image(path, capacity)?,
-            limits,
-            None,
-        )
+        Self::create_image(path, capacity, limits)
     }
 
     /// Destructive self-contained raw-device formatting is explicit; callers must obtain operator authorization.

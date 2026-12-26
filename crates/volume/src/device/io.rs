@@ -81,16 +81,24 @@ impl Physical {
         Ok(raw)
     }
     pub fn create_image(path: &Path, capacity: u64) -> Result<Self> {
+        let file = Self::new_image_file(path, capacity)?;
+        Self::size_image(file, path, capacity)
+    }
+
+    fn new_image_file(path: &Path, capacity: u64) -> Result<IoFile> {
         direct_io::verify_io_backend()?;
         if !format::capacity_valid(capacity) {
             return Err(Error::InvalidArgument(
                 "image capacity must be page-aligned and contain header plus payload".into(),
             ));
         }
-        let mut file = IoFile::new(direct_io::open_device_file(
+        Ok(IoFile::new(direct_io::open_device_file(
             path,
             direct_io::DirectOpenFlags::create_new(),
-        )?);
+        )?))
+    }
+
+    fn size_image(mut file: IoFile, path: &Path, capacity: u64) -> Result<Self> {
         lock(&mut file)?;
         File::set_len(&file, capacity)?;
         Ok(Self {
@@ -101,6 +109,68 @@ impl Physical {
             physical_sector: PAGE_BYTES as u32,
             image: true,
         })
+    }
+    /// Keep the locked file description across initialization and exclusive rename.
+    /// Only the staging directory entry uses the temporary name.
+    pub(super) fn publish_image<T>(
+        path: &Path,
+        capacity: u64,
+        initialize: impl FnOnce(Self) -> Result<T>,
+    ) -> Result<T> {
+        use rustix::fs::{AtFlags, RenameFlags, fstat, renameat_with, statat, unlinkat};
+
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        let parent = image_parent(path);
+        let dir = File::open(parent)?;
+        let name = path
+            .file_name()
+            .filter(|name| {
+                path.as_os_str()
+                    .as_encoded_bytes()
+                    .rsplit(|&b| b == b'/')
+                    .next()
+                    == Some(name.as_encoded_bytes())
+            })
+            .ok_or_else(|| Error::InvalidArgument("expected a new image filename".into()))?;
+        let stage = format!(".gamja-{:032x}.tmp", u128::from_le_bytes(super::uuid()?));
+        let file = Self::new_image_file(&parent.join(&stage), capacity)?;
+        let handle = file.try_clone()?;
+        let owned = || -> io::Result<bool> {
+            let opened = fstat(&handle)?;
+            let entry = statat(&dir, &stage, AtFlags::SYMLINK_NOFOLLOW)?;
+            Ok(opened.st_dev == entry.st_dev
+                && opened.st_ino == entry.st_ino
+                && entry.st_nlink == 1)
+        };
+        let prepare = || -> Result<T> {
+            let image =
+                initialize(Self::size_image(file, path, capacity)?).map_err(|err| match err {
+                    Error::OutcomeUnknown(_) => Error::backend(err),
+                    _ => err,
+                })?;
+            handle.sync_all()?;
+            if !owned()? {
+                return Err(Error::conflict("staged image identity changed"));
+            }
+            renameat_with(&dir, &stage, &dir, name, RenameFlags::NOREPLACE)
+                .map_err(io::Error::from)?;
+            Ok(image)
+        };
+        let image = prepare().inspect_err(|_| {
+            if matches!(owned(), Ok(true)) {
+                let _ = unlinkat(&dir, &stage, AtFlags::empty());
+            }
+        })?;
+        dir.sync_all().map_err(|err| {
+            Error::outcome_unknown(format!(
+                "image published but directory sync failed, inspect before retrying: {err}"
+            ))
+        })?;
+        Ok(image)
     }
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with_access(path, true)
@@ -315,12 +385,13 @@ pub(super) fn tear_write(file: &IoFile, offset: u64, partial: &[u8]) -> Result<(
     })?;
     Ok(())
 }
+fn image_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 pub(crate) fn parent_sync(path: &Path) -> Result<()> {
-    IoFile::new(File::open(
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?)
-    .sync_all()?;
+    IoFile::new(File::open(image_parent(path))?).sync_all()?;
     Ok(())
 }

@@ -336,6 +336,16 @@ kubectl -n storage wait --for=condition=complete --timeout=10m -f init.yaml
 
 **Adding shards** to a disk that already has a shard directory per shard: stop the node's agent (`kubectl -n storage scale statefulset <fullname>-agent-<nodeId> --replicas=0`), initialize only the new shard numbers, then run `helm upgrade` with the higher `shardsOverride`. Do not raise it on a disk whose image is the single file at `devicePath`: the shards would be new, empty stores and that file would no longer be read.
 
+#### Interrupted regular-file creation
+
+Run `gamja storage create-image <new-path> <capacity-bytes>` in a directory controlled by the operator. Each creator needs space for one sparse image. It initializes and syncs a locked `.gamja-<random>.tmp` file in that directory, renames it without replacing any entry, then syncs the directory. Agent startup only opens provisioned images.
+
+After a failure or lost reply, stop competing jobs and keep the agent offline. Check the mount and the exact directory entry, including dangling symlinks.
+
+- If the target is absent and this is a confirmed first installation, explicitly retry the same command. A process kill can leave a staging file. Gamja never scavenges these files. Leave them alone until ownership and inactivity are independently established. Never promote one by hand.
+- If the target exists, preserve it. A directory sync failure leaves publication durability uncertain. Check the regular file's size and run `gamja storage inspect-devices probe.toml` with `devices = ["/absolute/path/to/pool.img"]` and the recorded `expected_pool_id` if known. A matching header alone cannot establish provenance or completeness. Verify the identity against inventory and confirm a normal agent reopen before using the pool.
+- If a symlink, an old interrupted image, an unexpected identity or a refused open leaves ownership or completeness in doubt, keep the original untouched for investigation. Recover known data from verified backups or provision a separate, confirmed new target. Never delete, reformat or adopt an ambiguous image to make a retry succeed.
+
 ## 3. Install from GHCR OCI Registry
 
 For an upgrade, [back up and verify every member before the first open](#before-upgrading-existing-storage). Skip the initialization job on existing storage. Do not downgrade after opening the store.

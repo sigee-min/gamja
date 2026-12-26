@@ -118,8 +118,15 @@ pub fn run(args: &[OsString]) -> Result<()> {
 }
 
 fn run_create_image(path: &OsString, capacity: &OsString) -> Result<()> {
-    let pool = pool::Pool::create_image(Path::new(path), number(capacity)?, Limits::default())?;
-    println!("{:?}", pool.stats()?);
+    let pool = pool::Pool::create_image(Path::new(path), number(capacity)?, Limits::default())
+        .map_err(|err| match err {
+            Error::OutcomeUnknown(_) => err,
+            _ => Error::backend_message(format!("image creation failed before publication: {err}")),
+        })?;
+    let stats = pool.stats().map_err(|err| {
+        Error::backend_message(format!("image published but statistics unavailable: {err}"))
+    })?;
+    println!("{stats:?}");
     Ok(())
 }
 
