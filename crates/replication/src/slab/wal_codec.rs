@@ -577,73 +577,72 @@ fn read_ptr(r: &mut BinaryReader<'_>, label: &'static str) -> Result<ExtentPtr> 
     ExtentPtr::decode(r.read_bytes_u16(MAX_PTR_BYTES, label, Endian::Big)?)
 }
 
-pub(super) fn decode_wal_ops(
-    payload: &[u8],
-    locations: &mut HashMap<SlabId, Arc<SlabLoc>>,
-) -> Result<Vec<WalOp>> {
+/// Decode one frame or checkpoint payload record by record. The declared count is checked
+/// against the bytes present, and the last record fails unless it ends the payload.
+pub(super) fn decode_wal_ops<'a>(
+    payload: &'a [u8],
+    locations: &'a mut HashMap<SlabId, Arc<SlabLoc>>,
+) -> Result<impl Iterator<Item = Result<WalOp>> + 'a> {
     let mut r = BinaryReader::new(payload, "MetaWalFrame");
     let count = r.read_u32_be()? as usize;
-    if count == 0 || count > 65_536 {
+    if count == 0 || count > r.len() {
         return Err(Error::Corruption("invalid MetaWal op count".into()));
     }
-    let mut ops = Vec::with_capacity(count.min(256));
-    for _ in 0..count {
-        let op = match r.read_u8()? {
-            OP_STRIPE => WalOp::Stripe(decode_stripe_record(&mut r, locations)?),
-            OP_CHECKPOINT_STRIPE => {
-                WalOp::CheckpointStripe(decode_stripe_record(&mut r, locations)?)
+    Ok((1..=count).map(move |index| {
+        let op = decode_wal_op(&mut r, locations)?;
+        if index == count && !r.is_empty() {
+            return Err(Error::Corruption("trailing MetaWal bytes".into()));
+        }
+        Ok(op)
+    }))
+}
+
+fn decode_wal_op(
+    r: &mut BinaryReader<'_>,
+    locations: &mut HashMap<SlabId, Arc<SlabLoc>>,
+) -> Result<WalOp> {
+    Ok(match r.read_u8()? {
+        OP_STRIPE => WalOp::Stripe(decode_stripe_record(r, locations)?),
+        OP_CHECKPOINT_STRIPE => WalOp::CheckpointStripe(decode_stripe_record(r, locations)?),
+        OP_COMMIT_LIVE => WalOp::CommitLive(read_ptr(r, "wal_ptr")?, 1),
+        OP_COMMIT_LIVE_REFS => WalOp::CommitLive(read_ptr(r, "wal_ptr")?, r.read_u64_be()?),
+        OP_PIN => WalOp::Pin(ContentId(r.read_bytes::<32>()?), 1),
+        OP_PIN_N => WalOp::Pin(ContentId(r.read_bytes::<32>()?), r.read_u64_be()?),
+        OP_RELEASE => WalOp::Release(read_ptr(r, "wal_ptr")?),
+        OP_RETIRE_SLAB => WalOp::RetireSlab(SlabId(r.read_u64_be()?)),
+        OP_RELOCATED => WalOp::Relocated(read_ptr(r, "old_ptr")?, read_ptr(r, "new_ptr")?),
+        OP_RESTORE_LIVE => WalOp::RestoreLive(read_ptr(r, "wal_ptr")?, r.read_u64_be()?),
+        OP_REGISTER_SLAB_TOTAL => {
+            WalOp::RegisterSlabTotal(SlabId(r.read_u64_be()?), r.read_u64_be()?)
+        }
+        OP_RELEASE_IDEMPOTENT => {
+            let token = r.read_bytes::<32>()?;
+            let ptr = read_ptr(r, "wal_ptr")?;
+            WalOp::ReleaseIdempotent(token, ptr)
+        }
+        OP_ACQUISITION => WalOp::Acquisition(r.read_bytes::<32>()?, read_ptr(r, "acquisition")?),
+        OP_SETTLEMENT => WalOp::Settlement(r.read_bytes()?, r.read_bytes()?),
+        OP_RELEASE_TOKEN => WalOp::ReleaseToken(r.read_bytes::<32>()?),
+        OP_PENDING_DELETE_SLAB => WalOp::PendingDeleteSlab(decode_slab_loc(r, "primary_node")?),
+        OP_COMPLETE_DELETE_SLAB => WalOp::CompleteDeleteSlab(SlabId(r.read_u64_be()?)),
+        OP_CHECKPOINT_BEGIN => WalOp::CheckpointBegin,
+        OP_RESERVE_SLAB => WalOp::ReserveSlab(decode_slab_loc(r, "primary_node")?),
+        OP_ALLOCATION_FENCE => WalOp::AllocationFence(SlabId(r.read_u64_be()?)),
+        OP_BIND_SLAB_PROFILE => {
+            let slab_id = SlabId(r.read_u64_be()?);
+            let profile = decode_storage_profile(r)?;
+            WalOp::BindSlabProfile(slab_id, Box::new(profile))
+        }
+        OP_PIN_PROFILE_EXTENT => {
+            let ptr = read_ptr(r, "wal_profile_ptr")?;
+            let count = r.read_u64_be()?;
+            if count == 0 {
+                return Err(Error::Corruption(
+                    "MetaWal profile pin count must be >= 1".into(),
+                ));
             }
-            OP_COMMIT_LIVE => WalOp::CommitLive(read_ptr(&mut r, "wal_ptr")?, 1),
-            OP_COMMIT_LIVE_REFS => {
-                WalOp::CommitLive(read_ptr(&mut r, "wal_ptr")?, r.read_u64_be()?)
-            }
-            OP_PIN => WalOp::Pin(ContentId(r.read_bytes::<32>()?), 1),
-            OP_PIN_N => WalOp::Pin(ContentId(r.read_bytes::<32>()?), r.read_u64_be()?),
-            OP_RELEASE => WalOp::Release(read_ptr(&mut r, "wal_ptr")?),
-            OP_RETIRE_SLAB => WalOp::RetireSlab(SlabId(r.read_u64_be()?)),
-            OP_RELOCATED => {
-                WalOp::Relocated(read_ptr(&mut r, "old_ptr")?, read_ptr(&mut r, "new_ptr")?)
-            }
-            OP_RESTORE_LIVE => WalOp::RestoreLive(read_ptr(&mut r, "wal_ptr")?, r.read_u64_be()?),
-            OP_REGISTER_SLAB_TOTAL => {
-                WalOp::RegisterSlabTotal(SlabId(r.read_u64_be()?), r.read_u64_be()?)
-            }
-            OP_RELEASE_IDEMPOTENT => {
-                let token = r.read_bytes::<32>()?;
-                let ptr = read_ptr(&mut r, "wal_ptr")?;
-                WalOp::ReleaseIdempotent(token, ptr)
-            }
-            OP_ACQUISITION => {
-                WalOp::Acquisition(r.read_bytes::<32>()?, read_ptr(&mut r, "acquisition")?)
-            }
-            OP_SETTLEMENT => WalOp::Settlement(r.read_bytes()?, r.read_bytes()?),
-            OP_RELEASE_TOKEN => WalOp::ReleaseToken(r.read_bytes::<32>()?),
-            OP_PENDING_DELETE_SLAB => {
-                WalOp::PendingDeleteSlab(decode_slab_loc(&mut r, "primary_node")?)
-            }
-            OP_COMPLETE_DELETE_SLAB => WalOp::CompleteDeleteSlab(SlabId(r.read_u64_be()?)),
-            OP_CHECKPOINT_BEGIN => WalOp::CheckpointBegin,
-            OP_RESERVE_SLAB => WalOp::ReserveSlab(decode_slab_loc(&mut r, "primary_node")?),
-            OP_ALLOCATION_FENCE => WalOp::AllocationFence(SlabId(r.read_u64_be()?)),
-            OP_BIND_SLAB_PROFILE => {
-                let slab_id = SlabId(r.read_u64_be()?);
-                let profile = decode_storage_profile(&mut r)?;
-                WalOp::BindSlabProfile(slab_id, Box::new(profile))
-            }
-            OP_PIN_PROFILE_EXTENT => {
-                let ptr = read_ptr(&mut r, "wal_profile_ptr")?;
-                let count = r.read_u64_be()?;
-                if count == 0 {
-                    return Err(Error::Corruption(
-                        "MetaWal profile pin count must be >= 1".into(),
-                    ));
-                }
-                WalOp::PinProfileExtent(ptr, count)
-            }
-            _ => return Err(Error::Corruption("unknown MetaWal op tag".into())),
-        };
-        ops.push(op);
-    }
-    r.finish()?;
-    Ok(ops)
+            WalOp::PinProfileExtent(ptr, count)
+        }
+        _ => return Err(Error::Corruption("unknown MetaWal op tag".into())),
+    })
 }
