@@ -31,7 +31,6 @@ use arc_swap::ArcSwap;
 use contracts::{
     replication::ReplicaId, s3_events::S3EventSubscriberLookup, storage::KvDurabilityPort,
 };
-use disks::DUPLICATE_DISK_ID;
 use model::{CachePadded, DatasetId, Error, Result};
 use placement::MediaClass;
 use provision::open_disk_shards;
@@ -272,13 +271,6 @@ impl MicroStoreRouter {
     /// additional independent physical `extra_disks` sharing `fabric` and one node-wide [`MemoryBudget`].
     pub fn open_with_primary_and_fabric(spec: PrimaryMicroStoreSpec) -> Result<Self> {
         let memory_budget = Arc::new(MemoryBudget::new(spec.config.limits.clone())?);
-        if spec
-            .extra_disks
-            .iter()
-            .any(|disk| disk.disk_id == spec.primary_disk_id)
-        {
-            return Err(Error::InvalidArgument(DUPLICATE_DISK_ID.into()));
-        }
         let extra_disks = claim_disks(&spec.config, &spec.extra_disks, None)?;
         let primary_disk = ClaimedDisk {
             spec: DiskSpec {
@@ -306,6 +298,10 @@ impl MicroStoreRouter {
     /// node-wide `memory_budget` (1.0x `limits.memory_bytes` across all `K` shards).
     pub fn open_with_primary_disk(spec: PrimaryDiskMicroStoreSpec) -> Result<Self> {
         spec.config.validate()?;
+        disks::validate_disks(
+            std::iter::once(&spec.primary_disk.spec)
+                .chain(spec.extra_disks.iter().map(|d| &d.spec)),
+        )?;
         Self::open_router(
             spec.config,
             spec.memory_budget,
@@ -565,9 +561,11 @@ mod tests {
             let s = r.shards();
             let ids: Vec<_> = s.iter().map(|x| (x.shard_id, x.disk_id.as_str())).collect();
             assert_eq!(ids, [(0, p), (1, p), (2, e)]);
+            assert_eq!(r.fence_disk(p, "test").len(), 2);
+            assert!(s[0].is_fenced() && s[1].is_fenced() && !s[2].is_fenced());
         };
         let dup = |r: Result<MicroStoreRouter>| {
-            let want = format!("invalid argument: {DUPLICATE_DISK_ID}");
+            let want = format!("invalid argument: {}", disks::DUPLICATE_DISK_ID);
             assert_eq!(r.err().unwrap().to_string(), want);
         };
         let open_f = |ds: Vec<DiskSpec>| {
@@ -578,25 +576,54 @@ mod tests {
         drop(open_f(vec![d("f0", 2), d("f1", 1)])?);
         check(&open_f(vec![d("f1", 1), d("f0", 2)])?, "f0", "f1");
         let (budget, p0) = (Arc::new(MemoryBudget::new(cfg.limits.clone())?), d("p0", 2));
-        let open_p = |extra_disks: Vec<DiskSpec>| -> Result<_> {
-            let disks = [vec![p0.clone()], extra_disks].concat();
-            create_missing_images(&cfg, &disks, CAP)?;
-            let mut extra_disks = claim_disks(&cfg, &disks, None)?;
-            let mut primary = extra_disks.remove(0);
-            let store = open_primary_shard_store(&cfg, &mut primary, &budget)?;
-            let primary_owner = Arc::new(Owner::open_bound_store_with_fabric(store, None)?);
-            MicroStoreRouter::open_with_primary_disk(PrimaryDiskMicroStoreSpec {
-                config: cfg.clone(),
-                primary_owner,
-                primary_disk: primary,
-                primary_replica_id: None,
-                extra_disks,
-                fabric: None,
-                memory_budget: Arc::clone(&budget),
-            })
+        let claim = |disk: &DiskSpec| -> Result<_> {
+            Ok(claim_disks(&cfg, std::slice::from_ref(disk), None)?.remove(0))
         };
-        dup(open_p(vec![d("p0", 1)]));
-        check(&open_p(vec![d("p1", 1)])?, "p0", "p1");
+        let disks = [p0, d("p1", 1), d("p2", 1)];
+        create_missing_images(&cfg, &disks, CAP)?;
+        for duplicate in [Some("p1"), Some("p0"), None] {
+            let mut primary = claim(&disks[0])?;
+            let store = open_primary_shard_store(&cfg, &mut primary, &budget)?;
+            let owner = Arc::new(Owner::open_bound_store_with_fabric(store, None)?);
+            owner.runtime().set_shard_id(7);
+            let open = |extra_disks| {
+                MicroStoreRouter::open_with_primary_disk(PrimaryDiskMicroStoreSpec {
+                    config: cfg.clone(),
+                    primary_owner: Arc::clone(&owner),
+                    primary_disk: primary,
+                    primary_replica_id: None,
+                    extra_disks,
+                    fabric: None,
+                    memory_budget: Arc::clone(&budget),
+                })
+            };
+            if let Some(id) = duplicate {
+                let other = DiskSpec {
+                    disk_id: id.into(),
+                    ..disks[2].clone()
+                };
+                dup(open(vec![claim(&disks[1])?, claim(&other)?]));
+                assert_eq!(owner.runtime().shard_id(), 7);
+                drop(MicroStoreRouter::for_primary_owner(owner)?);
+            } else {
+                let result =
+                    MicroStoreRouter::open_with_primary_and_fabric(PrimaryMicroStoreSpec {
+                        config: cfg.clone(),
+                        primary_owner: Arc::clone(&owner),
+                        primary_disk_id: String::new(),
+                        primary_media_class: disks[0].media_class,
+                        extra_disks: vec![],
+                        fabric: None,
+                    });
+                assert!(
+                    matches!(result, Err(Error::InvalidArgument(msg)) if msg == "invalid MicroStore DiskSpec disk_id")
+                );
+                assert_eq!(owner.runtime().shard_id(), 7);
+                check(&open(vec![claim(&disks[1])?])?, "p0", "p1");
+                drop(owner);
+            }
+            claim_disks(&cfg, &disks, None)?;
+        }
         Ok(())
     }
 }
