@@ -1,6 +1,7 @@
 //! Compact contract tests for explicit StorageTopology agent config parsing and runtime guards.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
+use contracts::files::FileKind;
 use gamja_agent::{AgentConfig, AgentNode};
 use placement::{MediaClass, TierRole};
 use std::{fs, path::Path, process::Command};
@@ -12,7 +13,7 @@ fn write_and_read(dir: &Path, name: &str, toml_text: &str) -> model::Result<Agen
 }
 
 #[test]
-fn storage_topology_config_round_trip_and_rejection_table() {
+fn storage_topology_config_round_trip_and_rejection_table() -> model::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let base = |storage_extra: &str| {
         format!(
@@ -86,22 +87,99 @@ fn storage_topology_config_round_trip_and_rejection_table() {
     }
 
     // Two independent formatted pools without explicit microstore_disks must fail closed.
-    let (p1, p2) = (dir.path().join("p1.img"), dir.path().join("p2.img"));
-    drop(
-        pool::Pool::create_self_contained_image(&p1, 32 << 20, volume::Limits::default()).unwrap(),
-    );
-    drop(
-        pool::Pool::create_self_contained_image(&p2, 32 << 20, volume::Limits::default()).unwrap(),
-    );
-    let mut implicit_cfg = super::base_cfg(&p1, false);
-    implicit_cfg.datasets.devices = vec![p1, p2];
-    let err = AgentNode::start(implicit_cfg)
-        .err()
-        .expect("implicit independent devices must fail closed");
+    let root = dir.path().join("stores");
+    let images = (0..4)
+        .map(|i| root.join(format!("shard-{i:03}/pool.img")))
+        .collect::<Vec<_>>();
+    let first = &images[0];
+    let mut start = super::base_cfg(first, false);
+    let mut implicit_cfg = start.clone();
+    let mut disk = cfg.storage.microstore_disks[0].clone();
+    disk.control_path = root.clone();
+    disk.shards_override = Some(images.len());
+    start.storage.microstore_disks = vec![disk];
+    let cap = volume::block_container::MIN_CONTAINER_CAPACITY;
+    gamja_agent::test_support::create_storage_images(&start, cap)?;
+    implicit_cfg.datasets.devices = images[..2].to_vec();
+    let err = AgentNode::start(implicit_cfg).err().unwrap();
     assert!(
         err.to_string().contains("microstore_disks"),
         "unexpected error: {err}"
     );
+    fn tree(dir: &Path) -> model::Result<Vec<(std::path::PathBuf, Vec<u8>)>> {
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            let bytes = if path.is_dir() {
+                entries.extend(tree(&path)?);
+                Vec::new()
+            } else {
+                fs::File::open(&path)?.try_lock().unwrap();
+                fs::read(&path)?
+            };
+            entries.push((path, bytes));
+        }
+        entries.sort();
+        Ok(entries)
+    }
+    let missing = root.join("missing");
+    let before = tree(dir.path())?;
+    for (count, devices, name) in [
+        (1, vec![missing.clone()], "missing"),
+        (4, images[..2].to_vec(), "shard-001"),
+        (2, vec![root.clone(), root.clone()], "duplicate"),
+        (2, vec![first.clone(), missing], "missing"),
+        (4, images.clone(), "expected_pool_id"),
+    ] {
+        let mut bad = start.clone();
+        let disk = &mut bad.storage.microstore_disks[0];
+        disk.shards_override = Some(count);
+        disk.devices = devices;
+        if name == "expected_pool_id" {
+            bad.identity.expected_pool_id = Some("ab".repeat(16));
+        }
+        let err = AgentNode::start(bad).err().expect(name).to_string();
+        assert!(
+            err.contains("primary") && err.contains(name) && err.contains(root.to_str().unwrap()),
+            "{err}"
+        );
+        assert!(tree(dir.path())? == before);
+    }
+    let mapped = root.join("mapped");
+    for (control, count, devices) in [
+        (&root, 4, vec![]),
+        (&root, 4, vec![]),
+        (&root, 4, vec![root.clone()]),
+        (&mapped, 4, images.clone()),
+        (&root, 1, vec![]),
+        (first, 1, vec![first.clone()]),
+    ] {
+        let disk = &mut start.storage.microstore_disks[0];
+        disk.control_path = control.clone();
+        disk.shards_override = Some(count);
+        disk.devices = devices;
+        let create = start.identity.expected_pool_id.is_none();
+        let node = AgentNode::start(start.clone())?;
+        start.identity.expected_pool_id = Some(node.pool_id_hex());
+        assert_eq!(node.microstore_router().shards().len(), count);
+        for shard in node.microstore_router().shards().iter() {
+            let fs = shard.filesystem(model::DatasetId(42), create)?;
+            let name = format!("marker-{}", shard.shard_id);
+            if create {
+                fs.create_node(fs.root(), &name, FileKind::File, &Default::default(), None)?;
+            }
+            fs.lookup(fs.root(), &name)?;
+        }
+        node.shutdown()?;
+    }
+    let data = root.join("data");
+    volume::device::Group::open(std::slice::from_ref(first))?.join_image(&data, cap)?;
+    start.storage.microstore_disks[0].devices = vec![data, first.clone()];
+    let node = AgentNode::start(start)?;
+    let fs = node.microstore_router().shards()[0].filesystem(model::DatasetId(42), false)?;
+    fs.lookup(fs.root(), "marker-0")?;
+    drop(fs);
+    node.shutdown()
 }
 
 #[test]
