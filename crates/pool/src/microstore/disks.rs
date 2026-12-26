@@ -24,7 +24,7 @@ fn validate_disk_id(disk_id: &str) -> Result<()> {
 }
 
 /// Every spec is well formed and no disk ID is configured twice.
-pub(super) fn validate_disks(disks: &[DiskSpec]) -> Result<()> {
+pub(super) fn validate_disks<'a>(disks: impl IntoIterator<Item = &'a DiskSpec>) -> Result<()> {
     let mut seen = BTreeSet::new();
     for disk in disks {
         validate_disk_id(&disk.disk_id)?;
