@@ -186,7 +186,7 @@ cli_commands! {
         usage: &[
             "stack plan [-f gamja.toml] [--target main|branch/<name>] [--format text|json] [--out plan.json]",
             "stack apply [-f gamja.toml] [--target main|branch/<name>] [--plan plan.json] [--yes] [--take-over]",
-            "stack drift [-f gamja.toml] [--target main|branch/<name>] [--format text|json]",
+            "stack drift [-f gamja.toml] [--target main|branch/<name>] [--format text|json] [--report]",
             "stack destroy [-f gamja.toml] [--target main|branch/<name>] [--yes]",
             "stack status [-f gamja.toml] [--target main|branch/<name>]",
             "stack export [-f gamja.toml] --format k8s [--kind stack|preview] [--name NAME] [--k8s-namespace NS] [--role-arn ARN] [--package-bucket BUCKET] [--base STACK] [--branch BRANCH] [--app-service-account SA] [--ttl DURATION] [--check FILE]",
