@@ -954,6 +954,8 @@ def check_pgwire_route(docs, *, port, tls_secret, client_cidrs, http_ingress, kv
         }
     assert edge_cfg["tcp"] == expected_tcp, edge_cfg["tcp"]
     assert rdb_cfg["pg_tls"] == {"mode": "edge_mtls"} and rdb_cfg["bind"] == f"0.0.0.0:{port}"
+    agent_env = one(docs, "StatefulSet", suffix="-agent")["spec"]["template"]["spec"]["containers"][0]["env"]
+    assert rdb_cfg["cluster"] == "default" and "GAMJA_RDB_CLUSTER" not in {e["name"] for e in agent_env}
     assert [v for v in edge_pod["volumes"] if "secret" in v] == [{
         "name": "pgwire-tls", "secret": {"secretName": tls_secret, "defaultMode": 0o440, "items": [
             {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},
@@ -1356,7 +1358,7 @@ def check_observability_assets(chart: Path = HELM_CHART, *, seccomp_chart: Path 
 
 
 def check_agent_gateway_sqs_rdb_parity():
-    """#607: Helm injects identical SQS/RDB region, endpointBase, and cluster into agent and gateways."""
+    """#607: Helm injects identical SQS/RDB region and endpointBase into agent and gateways; only the gateway gets rdb.cluster."""
     docs = render({
         "sqs": {"enabled": True, "region": "ap-northeast-2", "endpointBase": "https://sqs.custom.invalid"},
         "rdb": {"enabled": True, "region": "eu-west-1", "cluster": "analytics", "pgwireTlsSecretName": "gamja-pgwire-tls"},
@@ -1369,7 +1371,7 @@ def check_agent_gateway_sqs_rdb_parity():
     assert agent_env["GAMJA_SQS_REGION"] == "ap-northeast-2", agent_env
     assert agent_env["GAMJA_SQS_ENDPOINT_BASE"] == "https://sqs.custom.invalid", agent_env
     assert agent_env["GAMJA_RDB_REGION"] == "eu-west-1", agent_env
-    assert agent_env["GAMJA_RDB_CLUSTER"] == "analytics", agent_env
+    assert "GAMJA_RDB_CLUSTER" not in agent_env, agent_env
 
     cm = by_id[("ConfigMap", "test-gamja-config")]["data"]
     assert 'region = "ap-northeast-2"' in cm["gw-sqs.toml"], cm["gw-sqs.toml"]

@@ -112,7 +112,6 @@ services:
       GAMJA_SQS_REGION: ${GAMJA_SQS_REGION:-us-east-1}
       GAMJA_SQS_ENDPOINT_BASE: ${GAMJA_SQS_ENDPOINT_BASE:-}
       GAMJA_RDB_REGION: ${GAMJA_RDB_REGION:-us-east-1}
-      GAMJA_RDB_CLUSTER: ${GAMJA_RDB_CLUSTER:-default}
       GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
     volumes:
       - agent-data:/var/lib/gamja/data

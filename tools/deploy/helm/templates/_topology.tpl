@@ -752,8 +752,6 @@ spec:
         {{- end }}
         - name: GAMJA_RDB_REGION
           value: {{ $root.Values.rdb.region | quote }}
-        - name: GAMJA_RDB_CLUSTER
-          value: {{ $root.Values.rdb.cluster | quote }}
         {{- include "gamja.k8sEnrollEnv" $root | nindent 8 }}
         {{- range $root.Values.agent.extraEnv }}
         - name: {{ .name }}
