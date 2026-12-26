@@ -4,6 +4,35 @@ use model::*;
 use pool::Pool;
 
 const BLOCK: usize = 65536;
+const IMAGE_BYTES: u64 = 32 << 20;
+
+#[test]
+fn pool_image_appears_only_after_initialization_and_stays_locked() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("primary.img");
+    let create = |limits| Pool::create_image(&path, IMAGE_BYTES, limits);
+    let invalid = volume::Limits {
+        max_read_views: 0,
+        ..Default::default()
+    };
+    assert!(matches!(create(invalid), Err(Error::InvalidArgument(_))));
+    assert!(dir.path().read_dir()?.next().is_none());
+
+    let pool = create(Default::default())?;
+    let id = pool.id();
+    let backing = crate::support::raw_store(&pool).stable_backing_ids()?;
+    assert_eq!(path.metadata()?.len(), IMAGE_BYTES);
+    let open = || Pool::open(std::slice::from_ref(&path), Default::default());
+    assert!(matches!(open(), Err(Error::Conflict(_))));
+    assert!(create(Default::default()).is_err());
+    drop(pool);
+    let reopened = open()?;
+    assert_eq!(reopened.id(), id);
+    let store = crate::support::raw_store(&reopened);
+    assert_eq!(store.stable_backing_ids()?, backing);
+    assert_eq!(store.block_container().disk_id(), "primary");
+    Ok(())
+}
 
 fn read(fs: &pool::Files, inode: u64) -> Vec<u8> {
     let mut bytes = vec![0; fs.getattr(inode).unwrap().size as usize];
@@ -15,7 +44,7 @@ fn read(fs: &pool::Files, inode: u64) -> Vec<u8> {
 fn four_block_root_failures_fence_and_reopen_all_blocks_together() {
     use volume::device::{FaultAction, FaultInjection};
     fn fixture(path: &std::path::Path) -> (Pool, std::sync::Arc<pool::Files>, [u64; 2]) {
-        let pool = Pool::create_image(path, 32 << 20, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(path, IMAGE_BYTES, volume::Limits::default()).unwrap();
         let fs = pool.filesystem(DatasetId(7), true).unwrap();
         let inodes = ["first", "second"].map(|n| {
             let i = fs

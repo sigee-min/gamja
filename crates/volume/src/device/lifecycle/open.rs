@@ -24,36 +24,60 @@ impl Group {
         Self::create_self_contained_image(path, capacity)
     }
     pub fn create_self_contained_image(path: impl AsRef<Path>, capacity: u64) -> Result<Self> {
-        let replica_id = uuid()?;
-        let disk_id = default_disk_id(path.as_ref());
-        Self::create_self_contained_image_with(path, capacity, replica_id, disk_id)
+        Self::create_image_with(path.as_ref(), capacity, Ok)
     }
+
+    /// Finish the caller's initialization under the image lock before publishing the name.
+    pub fn create_image_with<T>(
+        path: &Path,
+        capacity: u64,
+        initialize: impl FnOnce(Self) -> Result<T>,
+    ) -> Result<T> {
+        Self::create_image_with_ids(
+            path,
+            capacity,
+            uuid()?,
+            default_disk_id(path),
+            uuid()?,
+            initialize,
+        )
+    }
+
     pub fn create_self_contained_image_with(
         path: impl AsRef<Path>,
         capacity: u64,
         replica_id: [u8; 16],
         disk_id: impl Into<String>,
     ) -> Result<Self> {
-        Self::create_image_with_ids(path.as_ref(), capacity, replica_id, disk_id.into(), uuid()?)
+        Self::create_image_with_ids(
+            path.as_ref(),
+            capacity,
+            replica_id,
+            disk_id.into(),
+            uuid()?,
+            Ok,
+        )
     }
 
     /// Format an isolated benchmark image. Never reuse a pool ID for live stores.
     #[cfg(feature = "bench-fixtures")]
     pub fn create_bench_image(path: &Path, capacity: u64, pool_id: [u8; 16]) -> Result<Self> {
-        Self::create_image_with_ids(path, capacity, uuid()?, default_disk_id(path), pool_id)
+        Self::create_image_with_ids(path, capacity, uuid()?, default_disk_id(path), pool_id, Ok)
     }
 
-    fn create_image_with_ids(
+    fn create_image_with_ids<T>(
         path: &Path,
         capacity: u64,
         replica_id: [u8; 16],
         disk_id: String,
         pool_id: [u8; 16],
-    ) -> Result<Self> {
-        let physical = Physical::create_image(path, capacity)?;
-        let group = Self::initialize_self_contained(physical, replica_id, disk_id, pool_id)?;
-        io::parent_sync(path)?;
-        Ok(group)
+        initialize: impl FnOnce(Self) -> Result<T>,
+    ) -> Result<T> {
+        Physical::publish_image(path, capacity, |physical| {
+            initialize(Self::initialize_self_contained(
+                physical, replica_id, disk_id, pool_id,
+            )?)
+        })
     }
     /// Destructive, explicit formatting of an existing Linux block device, never called by open.
     pub fn format_raw(path: impl AsRef<Path>) -> Result<Self> {
@@ -220,9 +244,6 @@ impl Group {
         result.write_witness_pair(&Witness::for_root(&result.committed, &root), 0, false)?;
         result.write_page(0, format::ACTIVATION_OFFSET, &format::activation(&header))?;
         result.flush(0)?;
-        if result.devices[0].physical.image {
-            io::parent_sync(&result.devices[0].physical.path)?;
-        }
         Ok(result)
     }
 
