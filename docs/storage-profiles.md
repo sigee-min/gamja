@@ -88,9 +88,19 @@ gamja ilm set logs-to-cold \
 ## Verification Scope
 
 - In-process and multi-agent integration harnesses verify mixed 4-node inventories (including an unlike extra disk), distinct hosts, per-disk byte deltas, checksum reads after reopen (RF3, EC 2+1, acknowledged Cold RF1), marker-only false-success rejection, interruption/recovery at all three fault points (`DuringCopy`, `AfterVerification`, `AfterPublicationBeforeCleanup`), validation rejections, and node removal behavior.
-- Real Kubernetes StatefulSet/PVC scheduling and live multi-pod drain verification will be executed during the owner's first pilot install using:
-  ```sh
-  helm upgrade --install gamja tools/deploy/helm -n gamja --create-namespace
-  kubectl -n gamja get gamjastoragetopologies,pvc,pods -o wide
-  gamja storage-profile list
-  ```
+
+### Kubernetes pilot
+
+For a new three-node cluster, [provision the ensemble PKI before starting the controllers](../tools/deploy/controller/README.md#install-from-ghcr-oci-registry-3-node-quorum-ha). The chart enables the daemon by default. Verify claim bindings, mounts and disk identities before starting the data plane.
+
+- **Existing installation** — Verify the original volumes and expected pool IDs, including after a startup refusal. Never initialize a target that held data. Before upgrading, [back up and verify every member](../tools/deploy/helm/README.md#before-upgrading-existing-storage).
+- **New installation** — Initialize only deliberately selected blank storage after the operator explicitly acknowledges data destruction. Keep the daemon disabled until preparation succeeds.
+  - For a [homogeneous installation](../tools/deploy/helm/README.md#3-install-from-ghcr-oci-registry), wait for the one-off Job to succeed, then disable `formatJob` before starting workloads.
+  - For an [explicit topology](../tools/deploy/helm/README.md#27-initializing-storage-for-an-explicit-topology), follow the manual per-claim procedure.
+
+After startup, check StatefulSet and PVC scheduling in the release namespace before testing multi-pod drains (shown for `storage`).
+
+```sh
+kubectl -n storage get gamjastoragetopologies,statefulsets,pvc,pods -o wide
+gamja storage-profile list
+```

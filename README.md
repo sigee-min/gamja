@@ -56,17 +56,12 @@ Issue one-time join tokens for `agent`, `console`, and `gateway-s3` (`gamja-cont
 
 Before upgrading existing storage, [take and verify a consistent backup of every member](tools/deploy/helm/README.md#before-upgrading-existing-storage). The first open can convert journal rows and commit longer lane cursors. Do not downgrade afterwards.
 
-Deploy the Raft control plane (`gamja-controller`) and the 2-Zone data-plane MSA stack (`gamja`) from GHCR OCI charts:
+For a new three-node cluster, [bootstrap the ensemble PKI and deploy the Raft control plane](tools/deploy/controller/README.md#install-from-ghcr-oci-registry-3-node-quorum-ha). Place the PKI files on each replica's PVC before starting the controllers.
 
-```sh
-helm upgrade --install gamja-controller oci://ghcr.io/gldscc/charts/gamja-controller \
-  --namespace gamja-control --create-namespace --set replicas=3
+**Before starting the data plane**, verify claim bindings, mounts and disk identities. The chart enables the daemon by default, and agents only open prepared storage.
 
-helm upgrade --install gamja oci://ghcr.io/gldscc/charts/gamja \
-  --namespace storage --create-namespace
-```
-
-See [tools/deploy/controller/README.md](tools/deploy/controller/README.md) and [tools/deploy/helm/README.md](tools/deploy/helm/README.md) for PKI bootstrap, `formatJob` storage initialization, `gamja-csi`, and IRSA workload OIDC configuration.
+- **Existing installation** — Confirm each mount points to the original volume and matches the expected pool ID. If startup fails, recheck those bindings and identities. Never initialize storage that held data.
+- **New storage** — Initialize only deliberately selected blank targets after the operator explicitly acknowledges data destruction. For a [homogeneous installation](tools/deploy/helm/README.md#3-install-from-ghcr-oci-registry), keep the daemon disabled until the one-off Job succeeds, then disable `formatJob` before starting workloads. For an [explicit topology](tools/deploy/helm/README.md#27-initializing-storage-for-an-explicit-topology), follow the manual per-claim procedure with the daemon disabled.
 
 ## Architecture & Components
 
