@@ -285,14 +285,26 @@ fn spawn_peer_workers(
 ) -> Result<Vec<JoinHandle<()>>> {
     let mut handles = Vec::with_capacity(peers.len());
     for (idx, peer) in peers.into_iter().enumerate() {
-        let shared_ref = shared.clone();
-        let track = shared.peers[idx].clone();
-        let client = peer.client;
-        let handle = thread::Builder::new()
-            .name(format!("pool-repl-peer-{idx}"))
-            .spawn(move || peer_worker_loop(shared_ref, track, client))
-            .map_err(Error::Io)?;
-        handles.push(handle);
+        for (kind, fence) in [("append", false), ("fence", true)] {
+            let shared_ref = shared.clone();
+            let track = shared.peers[idx].clone();
+            let client = peer.client.clone();
+            match thread::Builder::new()
+                .name(format!("pool-repl-{kind}-{idx}"))
+                .spawn(move || peer_worker_loop(shared_ref, track, client, fence))
+            {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    for track in &shared.peers {
+                        track.queue.close();
+                    }
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                    return Err(Error::Io(error));
+                }
+            }
+        }
     }
     Ok(handles)
 }

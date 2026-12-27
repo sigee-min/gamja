@@ -74,6 +74,7 @@ fn submit(rt: &Runtime, table: u64, body: Bytes) -> Result<Completion> {
 struct GatedPeer {
     inner: Arc<ReplicaApplier>,
     first_append: AtomicBool,
+    first_fence: AtomicBool,
     entered: mpsc::Sender<mpsc::Sender<()>>,
 }
 
@@ -102,6 +103,9 @@ impl QuorumReplica for GatedPeer {
         self.inner.replicate_batch(batch)
     }
     fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
+        if self.first_fence.swap(false, Ordering::AcqRel) {
+            self.pause(request.read_order);
+        }
         self.inner.read_fence(request)
     }
     fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
@@ -305,12 +309,15 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
                 Arc::new(GatedPeer {
                     inner,
                     first_append: AtomicBool::new(true),
+                    first_fence: AtomicBool::new(true),
                     entered: entered.clone(),
                 })
             } else {
                 inner
             }
         })?;
+    coord.read_fence(coord.committed_order())?;
+    let fence = blocked.recv_timeout(PEER_TIMEOUT).unwrap();
     let start_order = cluster.roots[0].last_order();
     let primary = &cluster.writers[0];
     let left = submit(primary, 1, encode(&[TableKvOp::Put(LEFT, b"ok")]))?;
@@ -329,6 +336,7 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
 
     // Held-log guard rejects premature commit while the stalled follower lags, then drains on release.
     let release = blocked.recv_timeout(PEER_TIMEOUT).unwrap();
+    fence.send(()).unwrap();
     let held = followers[0].last_log().order;
     assert!(held < committed_order);
     assert!(matches!(
@@ -407,7 +415,8 @@ fn forced_budget_trip_after_append_is_outcome_unknown_and_counted() -> Result<()
         let op = |k| if order == 2 { Delete(k) } else { Put(k, v) };
         let ops: Vec<_> = keys.iter().map(|k| op(k)).collect();
         let batch = ValidatedTableKvBatch::new(&store, encode(&ops))?;
-        let write = prepare_batch(&store, 1, batch, Arc::default())?;
+        let mut write = prepare_batch(&store, 1, batch, Arc::default())?;
+        write.bind([7; 16], order, 1, 3)?;
         let mutation = &write.encoded.as_slice()[Decision::HEADER_BYTES..];
         let record = |mutation| volume::journal::approval::ReplicatedRecord {
             order,
@@ -444,7 +453,11 @@ fn forced_budget_trip_after_append_is_outcome_unknown_and_counted() -> Result<()
     for n in 3..=rt.last_order() {
         assert_eq!(rt.project_through(n)?, n);
         store.flush_delta_overlay()?;
-        assert!(ProjectionOrigin::new([7; 16], n, 1)?.persisted(&store)?);
+        let log = rt.read_replicated_log(n - 1, None, 1, usize::MAX, true)?;
+        let entry = &log.entries[0];
+        let body = entry.payload.as_deref().unwrap();
+        let origin = ProjectionOrigin::for_mutation([7; 16], n, 1, 1, &entry.mutation, body)?;
+        assert!(origin.persisted(&store)?);
         for i in 0..120 {
             assert_eq!(store.get(&key(n, i))?.unwrap().as_slice(), value(n));
         }

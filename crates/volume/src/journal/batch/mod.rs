@@ -154,12 +154,13 @@ impl Shard {
     }
 
     /// Stage 1..=MAX_BATCH payloads contiguously (4 KiB-aligned), execute one payload barrier
-    /// per touched segment (zero if all payloads are empty), stamp decisions, then write all
+    /// per touched segment (zero if all payloads are empty), check the journal, then write all
     /// proofs contiguously with exactly ONE proof durability barrier.
     pub(in crate::journal) fn publish_batch(
         &self,
+        _permit: crate::transaction::Permit,
         items: &mut [approval::BatchRecord<'_>],
-        stamp: impl FnOnce(&mut [approval::BatchRecord<'_>]) -> Result<()>,
+        check: impl FnOnce() -> Result<()>,
     ) -> Result<Vec<PublishedRecord>> {
         let count = items.len();
         if count == 0 || count > approval::MAX_BATCH {
@@ -168,7 +169,7 @@ impl Shard {
             ));
         }
 
-        // Validate bounds and hash payloads BEFORE acquiring the node journal permit.
+        // Validate bounds and hash payloads before staging.
         let mut sizes = [0u64; approval::MAX_BATCH];
         let mut hashes = [[0u8; 32]; approval::MAX_BATCH];
         for (idx, item) in items.iter().enumerate() {
@@ -201,7 +202,6 @@ impl Shard {
             );
         }
 
-        let _permit = self.store.admit(Kind::Journal)?;
         let _writer = self.lock_writer()?;
         let cursor = {
             let state = self.state()?;
@@ -263,14 +263,14 @@ impl Shard {
             })
         };
         let (published, running_cut) = if single_segment {
-            match self.try_publish_fused(items, &plan, stamp, &mut reply_memories)? {
+            match self.try_publish_fused(items, &plan, check, &mut reply_memories)? {
                 FusedPublish::Applied(result) => result,
-                FusedPublish::Fallback(stamp) => {
-                    self.publish_unfused(items, &plan, stamp, &mut reply_memories)?
+                FusedPublish::Fallback(check) => {
+                    self.publish_unfused(items, &plan, check, &mut reply_memories)?
                 }
             }
         } else {
-            self.publish_unfused(items, &plan, stamp, &mut reply_memories)?
+            self.publish_unfused(items, &plan, check, &mut reply_memories)?
         };
 
         let mut state = self.state().map_err(|error| {

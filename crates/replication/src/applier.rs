@@ -87,6 +87,13 @@ impl ReplicaApplier {
         *self.on_step_down.lock() = Some(hook);
     }
 
+    fn require_projected(&self) -> Result<()> {
+        if self.applied_order() < self.log.committed_floor()? {
+            return Err(Error::conflict("certified prefix awaits projection"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn require_leadable(&self) -> Result<()> {
         self.runtime.require_leadable()
     }
@@ -102,8 +109,9 @@ impl ReplicaApplier {
             .map_or(AuthorityTerm::ZERO, |m| m.current_term))
     }
 
+    /// The visible record prefix. A durable tail remains invisible until certification.
     pub fn applied_order(&self) -> u64 {
-        self.runtime.last_order()
+        self.runtime.projected_order()
     }
 
     pub fn replica_id(&self) -> ReplicaId {
@@ -168,6 +176,7 @@ impl ReplicaApplier {
         let _guard = self.log.apply_lock.lock();
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _hold = probe.acquired();
+        self.require_projected()?;
         self.runtime.require_leadable()?;
 
         let meta = self
@@ -278,20 +287,16 @@ impl ReplicaApplier {
                 break;
             }
 
-            for mut batch in reply.batches {
+            for batch in reply.batches {
                 if cursor >= reply.leader_commit {
                     break;
                 }
                 if batch.prev_order != cursor {
                     return Err(Error::Conflict("noncontiguous peer catch-up".into()));
                 }
-                // Older peers can include a speculative tail in their final page.
-                let committed = reply.leader_commit.min(batch.leader_commit);
-                if committed <= cursor {
+                if batch.last_order() > reply.leader_commit.min(batch.leader_commit) {
                     return Err(Error::Conflict("peer supplied uncommitted suffix".into()));
                 }
-                batch.entries.retain(|entry| entry.order <= committed);
-                batch.leader_commit = batch.last_order();
                 let entry_count = batch.entries.len() as u64;
                 let before = self.log.committed_floor()?;
                 match self.apply_batch(&batch, Some(reply.term))? {
@@ -324,6 +329,8 @@ impl ReplicaApplier {
             }
         }
 
+        self.log.commit_through(cursor)?;
+        self.require_projected()?;
         Ok(CatchupReport {
             applied_batches,
             applied_entries,
@@ -356,6 +363,7 @@ impl ReplicaApplier {
         batch: &ReplicatedBatch,
         authority_term: Option<AuthorityTerm>,
     ) -> Result<ReplicateReply> {
+        batch.validate()?;
         // Each retry reacquires apply_lock and checks the term, predecessor and
         // overlap again. Fences and elections can proceed during the wait.
         self.runtime
@@ -367,7 +375,6 @@ impl ReplicaApplier {
         batch: &ReplicatedBatch,
         authority_term: Option<AuthorityTerm>,
     ) -> Result<ReplicateReply> {
-        batch.validate()?;
         if batch.group != self.group {
             return Err(Error::InvalidArgument(
                 "replicated batch group mismatch".into(),
@@ -481,8 +488,10 @@ impl ReplicaApplier {
                 payload: entry.payload.as_ref(),
             })
             .collect();
-        if !records.is_empty() {
-            self.runtime.append_replicated_batch(&records)?;
+        if !records.is_empty() && self.runtime.append_replicated_batch(&records)? != records.len() {
+            return Err(Error::OutcomeUnknown(
+                "incomplete follower record append".into(),
+            ));
         }
 
         let matched_through = batch.last_order();
@@ -540,6 +549,7 @@ impl QuorumReplica for ReplicaApplier {
         {
             self.log.commit_through(through)?;
         }
+        self.require_projected()?;
         let last = self.last_log();
         Ok(ReadFenceReply::Confirmed {
             term: meta.current_term,
@@ -558,6 +568,7 @@ impl QuorumReplica for ReplicaApplier {
         let _guard = self.log.apply_lock.lock();
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _hold = probe.acquired();
+        self.require_projected()?;
         let candidate_log = LogCursor::new(request.last_term, request.last_order);
         let up_to_date = crate::election::is_log_up_to_date(candidate_log, self.last_log());
         let (meta, granted) = self

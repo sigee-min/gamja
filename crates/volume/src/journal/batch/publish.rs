@@ -31,11 +31,11 @@ impl Shard {
         &self,
         items: &mut [approval::BatchRecord<'_>],
         plan: &BatchPlan,
-        stamp: S,
+        check: S,
         reply_memories: &mut [Option<MemoryLease>; approval::MAX_BATCH],
     ) -> Result<FusedPublish<S>>
     where
-        S: FnOnce(&mut [approval::BatchRecord<'_>]) -> Result<()>,
+        S: FnOnce() -> Result<()>,
     {
         let count = items.len();
         let first_idx = plan.non_empty[0];
@@ -53,25 +53,25 @@ impl Shard {
         };
         let max_transfer = segment.max_transfer().min(self.io.log.max_transfer());
         let Some(total_bytes) = group_padded.checked_add(proof_bytes) else {
-            return Ok(FusedPublish::Fallback(stamp));
+            return Ok(FusedPublish::Fallback(check));
         };
         if total_bytes > max_transfer {
-            return Ok(FusedPublish::Fallback(stamp));
+            return Ok(FusedPublish::Fallback(check));
         }
         let Ok(mut payload_buf) = self.io.aligned_pool.checkout(&self.store, group_padded) else {
-            return Ok(FusedPublish::Fallback(stamp));
+            return Ok(FusedPublish::Fallback(check));
         };
         let mut proof_buf = match self.io.aligned_pool.checkout(&self.store, proof_bytes) {
             Ok(buf) => buf,
             Err(_) => {
                 self.io.aligned_pool.checkin(payload_buf);
-                return Ok(FusedPublish::Fallback(stamp));
+                return Ok(FusedPublish::Fallback(check));
             }
         };
 
         fill_fused_payload_buf(items, plan, payload_buf.as_mut_slice(), group_padded);
 
-        let prepared = stamp(items)
+        let prepared = check()
             .and_then(|()| self.healthy())
             .and_then(|()| self.build_batch_records(items, plan))
             .and_then(|(records, running_cut)| {
@@ -186,7 +186,7 @@ impl Shard {
         &self,
         items: &mut [approval::BatchRecord<'_>],
         plan: &BatchPlan,
-        stamp: impl FnOnce(&mut [approval::BatchRecord<'_>]) -> Result<()>,
+        check: impl FnOnce() -> Result<()>,
         reply_memories: &mut [Option<MemoryLease>; approval::MAX_BATCH],
     ) -> Result<(Vec<PublishedRecord>, Cursor)> {
         let mut pos = 0usize;
@@ -236,8 +236,8 @@ impl Shard {
             pos = end_pos;
         }
 
-        // Stamp global decision orders and epochs before signing proofs.
-        stamp(items)?;
+        // Check both lanes before signing proofs.
+        check()?;
         self.healthy()?;
 
         let (records, running_cut) = self.build_batch_records(items, plan)?;

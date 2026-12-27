@@ -9,7 +9,7 @@ where
     F: FnMut(&[u8], Option<&[u8]>) -> Result<()>,
 {
     let mut last_seq = ring.checkpoint_seq();
-    ring.replay_each(|seq, payload| {
+    ring.recover_overlay(|seq, payload| {
         if payload.len() < 4 {
             return Err(Error::Corruption(
                 "truncated embedded overlay WAL frame".into(),

@@ -3,9 +3,7 @@
 use super::{
     ApprovalJournal, Checkpoint, Decision, Payload, PendingStatus, ProjectionOrigin,
     log::{durable_streams, log_end},
-    merge::{
-        APPROVAL_CHECKPOINT_KEY_BYTES, Replay, checkpoint_key, decode_checkpoint_cursor, merge,
-    },
+    merge::{APPROVAL_CHECKPOINT_KEY_BYTES, Frontier, Replay, checkpoint_key, merge},
 };
 use crate::journal::{
     BUFFER_CHARGE, BarrierCounts, Record, SLOTS, Shard,
@@ -29,7 +27,7 @@ static NEXT_JOURNAL_INSTANCE: AtomicU64 = AtomicU64::new(1);
 // Callers leave three puts and 256 bytes. A single advancing lane can use
 // the idle lane's slot for an origin. Reserve any further puts during apply.
 const LANE_BYTES: usize = CHECKPOINT_KEY_BYTES + CURSOR_VALUE_BYTES;
-const ORDER_BYTES: usize = APPROVAL_CHECKPOINT_KEY_BYTES + 2 * size_of::<u64>();
+const ORDER_BYTES: usize = APPROVAL_CHECKPOINT_KEY_BYTES + super::merge::FRONTIER_HEADER;
 const fn checkpoint_tail(lanes: usize, origins: usize) -> WriteCost {
     WriteCost {
         operations: 1 + lanes + origins * ProjectionOrigin::WRITE_COST.operations,
@@ -42,7 +40,6 @@ const HEADROOM: WriteCost = WriteCost {
     bytes: 256,
 };
 const _: () = assert!(checkpoint_tail(2, 0).bytes <= HEADROOM.bytes);
-const _: () = assert!(checkpoint_tail(1, 1).bytes <= HEADROOM.bytes);
 
 impl ApprovalJournal {
     /// Another checkpoint already holds the checkpoint lock (transient contention).
@@ -61,7 +58,11 @@ impl ApprovalJournal {
     /// Not even the oldest pending approval fits one checkpoint transaction (permanent:
     /// retrying the same checkpoint cannot make progress).
     pub const CHECKPOINT_UNFIT: &'static str = "first approval does not fit a checkpoint";
-    const NEEDS_CHECKPOINT: [&'static str; 4] = [
+    // A follower can reach the settlement window before a physical lane fills.
+    // Its next checkpoint folds the leader's already-projected release prefix.
+    pub(super) const SETTLEMENT_WINDOW: &'static str = "approval settlement window";
+    const NEEDS_CHECKPOINT: [&'static str; 5] = [
+        Self::SETTLEMENT_WINDOW,
         Self::PAGES_NEED_CHECKPOINT_SPACE,
         Self::LANE_NEEDS_CHECKPOINT_SPACE,
         Self::LANES_NEED_CHECKPOINT_SPACE,
@@ -112,6 +113,7 @@ impl ApprovalJournal {
     /// The caller publishes the replayed view only after recovery succeeds.
     pub fn recover(
         mut lanes: [Shard; 2],
+        cost: super::PageCost,
         mut apply: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
     ) -> Result<Self> {
         if !Arc::ptr_eq(&lanes[0].store, &lanes[1].store)
@@ -127,8 +129,9 @@ impl ApprovalJournal {
         let snapshot = lanes[0].store.snapshot()?;
         let mut streams = durable_streams(&lanes)?;
         let key = checkpoint_key(&lanes);
-        let (checkpoint_order, checkpoint_term) =
-            decode_checkpoint_cursor(snapshot.get(&key)?.as_deref())?;
+        let frontier = Frontier::read(snapshot.get(&key)?.as_deref())?;
+        let (checkpoint_order, checkpoint_term) = (frontier.order, frontier.term);
+        frontier.validate(&snapshot)?;
         if checkpoint_order == 0 && streams.iter().any(|stream| stream.cursor.sequence != 0) {
             return Err(Error::Corruption(
                 "approval checkpoint is missing its order".into(),
@@ -136,31 +139,35 @@ impl ApprovalJournal {
         }
         drop(snapshot);
         let _memory = lanes[0].store.reserve_memory(lanes.len() * BUFFER_CHARGE)?;
-        // Replicated records above the checkpoint are not known to be committed after a
-        // restart: they stay durable but unprojected until commit is learned again.
-        let (_, last_replayed, _, ends) =
-            merge(&mut streams, usize::MAX, |payload, record, decision| {
-                if decision.term != 0 && decision.order > checkpoint_order {
-                    return Ok(false);
+        let ends = streams.each_ref().map(|s| s.cursor);
+        let mut next = checkpoint_order;
+        let (_, local, _, _) = merge(&mut streams, usize::MAX, |_, record, d| {
+            if d.order > checkpoint_order {
+                if next.checked_add(1) != Some(d.order) {
+                    return Err(Error::corruption("approval checkpoint boundary"));
                 }
-                if decision.is_barrier() {
-                    return Ok(true);
-                }
-                apply(payload, record, decision).map(|()| true)
-            })?;
+                next = d.order;
+            }
+            Ok(record.mutation()[super::HEADER - 1] == 0)
+        })?;
         let (last_order, last_term) = log_end(&lanes, (checkpoint_order, checkpoint_term))?;
-        let projected = checkpoint_order.max(last_replayed);
-        Ok(Self {
+        if last_order.saturating_sub(frontier.retired) > super::merge::WINDOW {
+            return Err(Error::corruption("approval retention window"));
+        }
+        let journal = Self {
             proven: Default::default(),
             release: Default::default(),
             hold: Default::default(),
-            pages: Default::default(),
+            pages: super::pages::Ledger::new(&lanes[0].store, cost)?,
             lanes,
-            origins: parking_lot::Mutex::new([[None; SLOTS as usize]; 2]),
+            origins: parking_lot::Mutex::new(std::array::from_fn(|_| {
+                vec![None; SLOTS as usize].into_boxed_slice()
+            })),
             active: AtomicU8::new(0),
             order: AtomicU64::new(last_order),
+            retired: AtomicU64::new(frontier.retired),
             term: AtomicU64::new(last_term),
-            projected: AtomicU64::new(projected),
+            projected: AtomicU64::new(checkpoint_order),
             visible: ends.map(|cut| AtomicU64::new(cut.sequence)),
             instance: NEXT_JOURNAL_INSTANCE.fetch_add(1, Ordering::Relaxed),
             truncation_generation: AtomicU64::new(0),
@@ -169,8 +176,11 @@ impl ApprovalJournal {
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for proof-slot scans and cursor advancement.
             scan: Mutex::default(),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for replication ordering.
-            replication_gate: Mutex::new(()),
-        })
+            replication_gate: Default::default(),
+        };
+        journal.recount_pages()?;
+        journal.project_through(local, &mut apply)?;
+        Ok(journal)
     }
 
     #[cfg(test)]
@@ -241,24 +251,42 @@ impl ApprovalJournal {
             Replay::new(&self.lanes[1], visible[1])?,
         ];
         let starts = streams.each_ref().map(|stream| stream.cursor);
-        if starts.each_ref().map(|cursor| cursor.sequence) == visible {
+        let idle = starts.each_ref().map(|cursor| cursor.sequence) == visible;
+        // Settlement can retire a retained receipt without a new record.
+        if idle && self.retired.load(Ordering::Acquire) == self.projected.load(Ordering::Acquire) {
             return Ok(self.checkpoint_result(starts, 0));
         }
         let _memory = store.reserve_memory(self.lanes.len() * BUFFER_CHARGE)?;
+        store.sync_projection()?;
         let context = prepare(visible)?;
+        // The checkpoint lock pins the visible proofs until the new cut is installed.
+        let _proofs = [streams[0].pin(maximum)?, streams[1].pin(maximum)?];
         let mut tx = store.begin_write()?;
         tx.mandatory();
         let limit = store.limits().write_limit();
+        let key = checkpoint_key(&self.lanes);
+        let mut frontier = Frontier::read(tx.get_committed(&key)?.as_deref())?;
+        if idle {
+            frontier.write(&mut tx, &key, limit)?;
+            if tx.has_pending_prefix(&[]) {
+                tx.commit()?;
+                self.retired.store(frontier.retired, Ordering::Release);
+            }
+            return Ok(self.checkpoint_result(starts, 0));
+        }
         let mut pending_heads = [
             self.lanes[0].pending_heads_through(&tx, visible[0])?,
             self.lanes[1].pending_heads_through(&tx, visible[1])?,
         ];
-        // At most one cursor per incarnation in the two bounded proof rings.
+        // Only the exact participant receipt covers an edit.
         let mut origins = std::collections::BTreeMap::new();
         let mut advanced = [false; 2];
         let mut writer = Some(tx);
         let (count, last_order, last_term, ends) =
             merge(&mut streams, maximum, |payload, record, decision| {
+                let route = (record.mutation()[super::HEADER - 1] == super::DESTINATION)
+                    .then(|| decision.route_binding())
+                    .transpose()?;
                 let lane = payload.lane();
                 let seq = record.sequence();
                 let retire_count = pending_heads[lane]
@@ -269,18 +297,25 @@ impl ApprovalJournal {
                 let mut tx = writer
                     .take()
                     .ok_or_else(|| Error::Corruption("missing checkpoint writer".into()))?;
-                let mut origin = None;
-                let mut origin_count = origins.len();
-                if !decision.is_barrier()
-                    && let Some(mark) = ProjectionOrigin::from_decision(&decision)?
+                let mut id = [0; 32];
+                let mut pending = None;
+                if !decision.is_barrier() && !contracts::storage::is_shard_route(decision.mutation)
                 {
-                    let previous = origins.get(&mark.lane);
-                    if mark.needs_checkpoint(&tx, previous)? {
-                        origin_count += usize::from(previous.is_none());
-                        origin = Some(mark);
+                    let mark = ProjectionOrigin::from_decision(&decision)?
+                        .ok_or_else(|| Error::corruption("checkpoint origin"))?;
+                    id = mark.identity;
+                    if mark.needs_checkpoint(&tx, origins.get(&id))? {
+                        pending = Some(mark);
                     }
                 }
-                let tail = checkpoint_tail(1 + usize::from(advanced[1 - lane]), origin_count);
+                let mut tail = checkpoint_tail(
+                    1 + usize::from(advanced[1 - lane]),
+                    origins.len() + usize::from(pending.is_some()),
+                );
+                tail.bytes += super::merge::FRAME_BYTES * (frontier.pending.len() + 1);
+                tail.bytes += 32
+                    * (frontier.routes.len() + usize::from(route.is_some()))
+                        .min(super::merge::WINDOW as usize);
                 if !(tx.write_cost() + retire_cost + tail).fits(limit) {
                     writer = Some(tx);
                     return Ok(false);
@@ -300,9 +335,16 @@ impl ApprovalJournal {
                     (tx, applied)
                 };
                 if applied {
+                    if let Some(digest) = route {
+                        if frontier.routes.len() == super::merge::WINDOW as usize {
+                            frontier.routes.pop_front();
+                        }
+                        frontier.routes.push_back(digest);
+                    }
+                    frontier.pending.push(id);
                     advanced[lane] = true;
-                    if let Some(mark) = origin {
-                        origins.insert(mark.lane, mark);
+                    if let Some(mark) = pending {
+                        origins.insert(mark.identity, mark);
                     }
                     for _ in 0..retire_count {
                         let head = pending_heads[lane].pop_front().ok_or_else(|| {
@@ -330,30 +372,21 @@ impl ApprovalJournal {
                         .is_empty()
             );
         }
-        let key = checkpoint_key(&self.lanes);
         if tx.has_pending_prefix(&key) {
             return Err(Error::corruption(
                 "approval checkpoint cursor modified during apply",
             ));
         }
-        let (previous_order, previous_term) =
-            decode_checkpoint_cursor(tx.get_committed(&key)?.as_deref())?;
-        let new_order = previous_order.max(last_order);
-        let new_term = previous_term.max(last_term);
-        if new_term == 0 {
-            tx.put(&key, &new_order.to_be_bytes())?;
-        } else {
-            let mut value = [0u8; 16];
-            value[..8].copy_from_slice(&new_order.to_be_bytes());
-            value[8..].copy_from_slice(&new_term.to_be_bytes());
-            tx.put(&key, &value)?;
-        }
+        frontier.order = last_order;
+        frontier.term = last_term;
+        frontier.write(&mut tx, &key, limit)?;
         if let Err(error) = tx.commit() {
             if store.is_fenced() || must_fence(&error, WritePhase::Staged) {
                 self.fence_with("checkpoint_commit", &error);
             }
             return Err(error);
         }
+        self.retired.store(frontier.retired, Ordering::Release);
         for (lane, (start, end)) in starts.iter().zip(ends).enumerate() {
             self.release_pages(lane, start.sequence + 1, end.sequence);
         }
@@ -495,7 +528,7 @@ impl ApprovalJournal {
         self.order.load(Ordering::Acquire)
     }
 
-    /// Highest durable replicated authority term assigned or applied in this journal (`0` for `GJA1`).
+    /// Highest durable replicated authority term assigned or applied in this journal.
     pub fn last_term(&self) -> u64 {
         self.term.load(Ordering::Acquire)
     }

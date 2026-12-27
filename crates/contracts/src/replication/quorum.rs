@@ -6,34 +6,12 @@ use super::{
 };
 use crate::controller::{VoteReply, VoteRequest};
 use bytes::Bytes;
-use model::{ChunkId, Error, Result, binary::Magic};
+use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize};
 
-/// Byte length of the `GJS1` multi-shard routing header (`magic(4) || shard_id_be(4)`).
-pub const SHARD_ROUTE_HEADER_BYTES: usize = 8;
-
-/// Wrap a raw approval mutation in a `GJS1` shard-routing envelope for `shard_id > 0`.
-pub fn encode_shard_route(shard_id: u32, mutation: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(SHARD_ROUTE_HEADER_BYTES + mutation.len());
-    out.extend_from_slice(&Magic::PoolShardRoute.as_4());
-    out.extend_from_slice(&shard_id.to_be_bytes());
-    out.extend_from_slice(mutation);
-    out
-}
-
-/// Returns `true` when `mutation` carries a `GJS1` multi-shard routing envelope.
-pub fn is_shard_route(mutation: &[u8]) -> bool {
-    mutation.len() >= SHARD_ROUTE_HEADER_BYTES && &mutation[..4] == Magic::PoolShardRoute.as_bytes()
-}
-
-/// Decode a `GJS1` multi-shard routing envelope into `(shard_id, inner_mutation)`.
-pub fn decode_shard_route(mutation: &[u8]) -> Option<(u32, &[u8])> {
-    if !is_shard_route(mutation) {
-        return None;
-    }
-    let shard_id = u32::from_be_bytes([mutation[4], mutation[5], mutation[6], mutation[7]]);
-    Some((shard_id, &mutation[SHARD_ROUTE_HEADER_BYTES..]))
-}
+pub use crate::storage::{
+    SHARD_ROUTE_HEADER_BYTES, decode_shard_route, encode_shard_route, is_shard_route,
+};
 
 /// One logical approval entry inside a [`ReplicatedBatch`].
 ///
@@ -54,7 +32,7 @@ pub struct ReplicatedEntry {
     pub origin_incarnation: [u8; 16],
     /// Primary lane sequence used to derive deterministic `OperationId`s.
     pub origin_sequence: u64,
-    /// Raw logical mutation descriptor without the `GJA1`/`GJA2` envelope header.
+    /// Bound mutation without the approval journal header.
     pub mutation: Vec<u8>,
     /// Contiguous payload bytes (S3 descriptor+frames, Block sectors, or Files data).
     #[serde(with = "super::bytes_serde")]

@@ -321,6 +321,7 @@ impl Shard {
             .payload_address(extent.offset + offset, bytes)
     }
 
+    #[cfg(test)]
     fn operation_id_at(&self, offset: usize, part: u8) -> Result<u128> {
         let delta = (offset as u64)
             .checked_add(1)

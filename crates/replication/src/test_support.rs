@@ -8,7 +8,7 @@ use volume::{
     device::Group,
     journal::{
         Shard,
-        approval::{ApprovalJournal, Executor, LogRead, ReplicatedRecord},
+        approval::{ApprovalJournal, Executor, LogRead, RecordPages, ReplicatedRecord},
     },
 };
 
@@ -63,7 +63,15 @@ pub(crate) fn dummy_batch(
             epoch: 1,
             origin_incarnation: [1; 16],
             origin_sequence: order,
-            mutation: b"BLK1dummy".to_vec(),
+            mutation: volume::journal::approval::Decision::bind(
+                b"BLK1dummy",
+                &payload,
+                [1; 16],
+                order,
+                term,
+                0,
+            )
+            .unwrap(),
             payload_hash: model::ChunkId::from_bytes(&payload),
             payload,
         }],
@@ -83,7 +91,14 @@ impl RealJournalPort {
             Shard::create_embedded(container, store.clone(), 0)?,
             Shard::create_embedded(container, store.clone(), 1)?,
         ];
-        let journal = ApprovalJournal::recover(shards, |_, _, _| Ok(()))?;
+
+        let journal = ApprovalJournal::recover(
+            shards,
+            Box::new(|store, d, _, _| {
+                RecordPages::local(store, d, Default::default(), true, vec![])
+            }),
+            |_, _, _| Ok(()),
+        )?;
         let exec = Executor::new(journal)?;
         Ok(Arc::new(Self {
             exec,

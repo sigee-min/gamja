@@ -41,9 +41,66 @@ pub(super) fn wal_op_bytes(op: KvOp<'_>) -> Option<usize> {
     }
 }
 
+/// Reserve a full copy of every live run and all pending additions per
+/// projection. Snapshots may retain every preceding generation.
+pub(super) struct Pending {
+    bytes: u64,
+    edits: usize,
+    count: usize,
+    lease: crate::budget::MemoryLease,
+}
+
+impl Pending {
+    fn resize(&mut self, live: usize, edits: usize, count: usize) -> Result<()> {
+        let bytes = live
+            .checked_add(edits)
+            .and_then(|n| n.checked_mul(count))
+            .ok_or_else(crate::budget::exhausted)?;
+        self.lease.resize(bytes)
+    }
+
+    pub(super) fn preserve(&mut self, live: usize) -> Result<()> {
+        self.resize(live, self.edits, self.count)
+    }
+}
+
+pub(super) struct Projection {
+    pending: Arc<parking_lot::Mutex<Pending>>,
+    pub(super) bytes: u64,
+    pub(super) journal_backed: bool,
+    edits: usize,
+}
+
+impl Projection {
+    pub(super) fn transfer(&mut self, needed: usize) -> Result<crate::budget::MemoryLease> {
+        let mut pending = self.pending.lock();
+        if pending.lease.bytes() < needed {
+            return Err(crate::budget::exhausted());
+        }
+        Ok(pending.lease.split(needed))
+    }
+    pub(super) fn restore(&self, lease: crate::budget::MemoryLease) {
+        self.pending.lock().lease.merge(lease);
+    }
+}
+
+impl Drop for Projection {
+    fn drop(&mut self) {
+        let mut pending = self.pending.lock();
+        pending.count -= 1;
+        pending.edits -= self.edits;
+        pending.bytes -= self.bytes;
+        if pending.count == 0 {
+            let _ = pending.lease.resize(0);
+        }
+    }
+}
+
 pub(super) struct OverlayWal {
     ring: Arc<RingWal>,
+    pub(super) pending: Arc<parking_lot::Mutex<Pending>>,
     ring_last_seq: u64,
+    pending_sync: bool,
     frame: RingFrameBuf,
     #[cfg(any(test, feature = "test-fast-sync"))]
     fail_next_checkpoint: bool,
@@ -60,28 +117,69 @@ impl OverlayWal {
         self.ring.used_bytes()
     }
 
-    pub(super) fn needs_ring_flush(&self, body_len: usize) -> bool {
-        let Some(padded) = OP_COUNT_BYTES
-            .checked_add(body_len)
-            .and_then(|payload| RingWal::padded_frame_len(payload).ok())
-        else {
+    pub(super) fn needs_ring_flush(&self, body_len: usize, credit: u64) -> bool {
+        let Ok(padded) = RingWal::padded_frame_len(OP_COUNT_BYTES.saturating_add(body_len)) else {
             return true;
         };
-        self.ring
-            .used_bytes()
-            .saturating_add(padded)
-            .saturating_add(PAGE_BYTES as u64)
-            >= self.ring.data_capacity()
+        let pending = self.pending.lock();
+        !self
+            .ring
+            .accommodates(padded, pending.bytes.saturating_sub(credit))
     }
 
-    pub(super) fn open_and_replay_each<F>(container: &Arc<BlockContainer>, on_op: F) -> Result<Self>
+    pub(super) fn try_reserve(
+        &self,
+        body_len: usize,
+        edits: usize,
+        live: usize,
+    ) -> Result<Option<Projection>> {
+        let frame = RingWal::padded_frame_len(
+            OP_COUNT_BYTES
+                .checked_add(body_len)
+                .ok_or_else(crate::budget::exhausted)?,
+        )?;
+        let bytes = frame.saturating_mul(2) - PAGE_BYTES as u64;
+        let mut pending = self.pending.lock();
+        let next = pending.bytes.saturating_add(bytes);
+        if !self.ring.accommodates(0, next) {
+            return Ok(None);
+        }
+        let total = pending
+            .edits
+            .checked_add(edits)
+            .ok_or_else(crate::budget::exhausted)?;
+        let count = pending.count + 1;
+        pending.resize(live, total, count)?;
+        pending.count = count;
+        pending.bytes = next;
+        pending.edits = total;
+        Ok(Some(Projection {
+            journal_backed: false,
+            pending: self.pending.clone(),
+            bytes,
+            edits,
+        }))
+    }
+
+    pub(super) fn open_and_replay_each<F>(
+        container: &Arc<BlockContainer>,
+        budget: &crate::budget::Budget,
+        on_op: F,
+    ) -> Result<Self>
     where
         F: FnMut(&[u8], Option<&[u8]>) -> Result<()>,
     {
         let ring = Arc::clone(container.ring_wal(RingLane::OverlayWal));
         let ring_last_seq = overlay_wal_ring::replay_ring_each(&ring, on_op)?;
         Ok(Self {
+            pending_sync: ring_last_seq > ring.checkpoint_seq(),
             ring,
+            pending: Arc::new(parking_lot::Mutex::new(Pending {
+                bytes: 0,
+                edits: 0,
+                count: 0,
+                lease: budget.reserve(0, crate::budget::Class::General)?,
+            })),
             ring_last_seq,
             frame: RingFrameBuf::default(),
             #[cfg(any(test, feature = "test-fast-sync"))]
@@ -92,6 +190,7 @@ impl OverlayWal {
     pub(super) fn append_batch(
         &mut self,
         ops: &[KvOp<'_>],
+        deferred: bool,
     ) -> std::result::Result<(), KvCommitFailure> {
         let mut body_len = 0usize;
         for &op in ops {
@@ -106,7 +205,7 @@ impl OverlayWal {
                 ))
             })?;
         }
-        self.append_batch_iter(ops.iter().copied(), ops.len(), body_len)
+        self.append_batch_iter(ops.iter().copied(), ops.len(), body_len, deferred)
     }
 
     pub(super) fn append_batch_iter<'a, I>(
@@ -114,6 +213,7 @@ impl OverlayWal {
         ops: I,
         op_len: usize,
         body_len: usize,
+        deferred: bool,
     ) -> std::result::Result<(), KvCommitFailure>
     where
         I: IntoIterator<Item = KvOp<'a>>,
@@ -135,7 +235,7 @@ impl OverlayWal {
             .map_err(KvCommitFailure::RejectedBeforeDurability)?;
         let seq = self
             .ring
-            .append_prepared(&mut self.frame)
+            .append(&mut self.frame, deferred)
             .map_err(|error| {
                 if matches!(error, Error::OutcomeUnknown(_)) {
                     KvCommitFailure::MayBeDurable(error)
@@ -143,6 +243,7 @@ impl OverlayWal {
                     KvCommitFailure::RejectedBeforeDurability(error)
                 }
             })?;
+        self.pending_sync = deferred;
         self.ring_last_seq = seq;
         Ok(())
     }
@@ -157,7 +258,26 @@ impl OverlayWal {
         self.ring.inject_next_sync_failure_after_write();
     }
 
+    pub(super) fn pending_target(&self) -> Option<(Arc<RingWal>, u64)> {
+        self.pending_sync
+            .then(|| (self.ring.clone(), self.ring_last_seq))
+    }
+    pub(super) fn synced_through(&mut self, seq: u64) {
+        if self.ring_last_seq == seq {
+            self.pending_sync = false;
+        }
+    }
+    pub(super) fn sync_pending(&mut self) -> Result<()> {
+        if self.pending_sync {
+            self.ring.sync_frames()?;
+            self.pending_sync = false;
+        }
+        Ok(())
+    }
+
     pub(super) fn checkpoint(&mut self) -> Result<()> {
+        self.sync_pending()?;
+        let through = self.ring_last_seq;
         #[cfg(any(test, feature = "test-fast-sync"))]
         if std::mem::take(&mut self.fail_next_checkpoint) {
             return Err(Error::Io(std::io::Error::other(
@@ -165,8 +285,8 @@ impl OverlayWal {
             )));
         }
         self.frame.release_above(RETAINED_FRAME_BYTES);
-        if self.ring_last_seq > self.ring.checkpoint_seq() {
-            self.ring.checkpoint(self.ring_last_seq, None)?;
+        if through > self.ring.checkpoint_seq() {
+            self.ring.checkpoint(through, None)?;
         }
         Ok(())
     }

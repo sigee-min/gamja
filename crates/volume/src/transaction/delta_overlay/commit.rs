@@ -6,9 +6,13 @@ use super::{
 };
 use crate::{
     Error, Result,
-    transaction::{Store, fenced, write::KvPageBudget},
+    journal::approval::ProjectionOrigin,
+    transaction::{Store, Transaction, fenced, write::KvPageBudget},
 };
 use std::time::Duration;
+
+/// Installs one edit of a copy-on-write projection.
+pub type CowEdit<'a> = &'a dyn Fn(&mut Transaction<'_>, KvOp<'_>) -> Result<()>;
 
 impl Store {
     pub(super) fn check_kv_write_preflight(&self, guards: &[KvGuard<'_>]) -> Result<()> {
@@ -47,6 +51,7 @@ impl Store {
         page_budget: KvPageBudget,
     ) -> Result<u64> {
         self.check_kv_write_preflight(&[])?;
+        check_ordinary_keys(ops)?;
         if ops.is_empty() {
             return self.generation();
         }
@@ -112,6 +117,7 @@ impl Store {
         ops: &[KvOp<'_>],
         timeout: Duration,
     ) -> Result<Option<u64>> {
+        check_ordinary_keys(ops)?;
         self.commit_kv_ops_checked_with_page_budget(
             guards,
             ops,
@@ -129,19 +135,65 @@ impl Store {
         ops: &[KvOp<'_>],
         timeout: Duration,
     ) -> Result<Option<u64>> {
-        let cursor = ops
-            .last()
-            .filter(|op| crate::journal::approval::ProjectionOrigin::is_cursor(op))
-            .ok_or_else(|| Error::corruption("missing projection cursor"))?;
-        self.commit_kv_ops_checked_with_page_budget(
-            guards,
-            ops,
-            timeout,
-            KvPageBudget::Approved,
-            std::slice::from_ref(cursor),
-        )
+        self.approved_projection(guards, ops, timeout, None)
     }
 
+    /// The same projection inside a copy-on-write generation; `apply` installs one edit.
+    pub fn commit_approved_cow_projection(
+        &self,
+        guards: &[KvGuard<'_>],
+        ops: &[KvOp<'_>],
+        timeout: Duration,
+        apply: CowEdit<'_>,
+    ) -> Result<Option<u64>> {
+        self.approved_projection(guards, ops, timeout, Some(apply))
+    }
+
+    fn approved_projection(
+        &self,
+        guards: &[KvGuard<'_>],
+        ops: &[KvOp<'_>],
+        timeout: Duration,
+        cow: Option<CowEdit<'_>>,
+    ) -> Result<Option<u64>> {
+        let KvOp::Put(key, value) = ops
+            .last()
+            .ok_or_else(|| Error::corruption("missing projection cursor"))?
+        else {
+            return Err(Error::corruption("projection receipt"));
+        };
+        super::PageReserve::check_projection(
+            &self.inner.delta_overlay.claims,
+            key,
+            value,
+            &ops[..ops.len() - 1],
+        )?;
+        check_ordinary_keys(&ops[..ops.len() - 1])?;
+        let commit = |ops: &[KvOp<'_>], fallback: &[KvOp<'_>]| match cow {
+            None => self.commit_kv_ops_checked_with_page_budget(
+                guards,
+                ops,
+                timeout,
+                KvPageBudget::Approved,
+                fallback,
+            ),
+            Some(apply) => self
+                .approved_cow_transaction_wait_with_generation(timeout, |tx| {
+                    if !evaluate_guards_tx(tx, guards)? {
+                        apply_kv_ops_to_transaction(tx, fallback)?;
+                        return Ok(false);
+                    }
+                    ops.iter().try_for_each(|&op| apply(tx, op))?;
+                    Ok(true)
+                })
+                .map(|(applied, generation)| applied.then_some(generation)),
+        };
+        if guards.is_empty() {
+            return commit(ops, &[]);
+        }
+        let declined = crate::journal::approval::ProjectionOrigin::declined_value(value)?;
+        commit(ops, &[KvOp::Put(key, &declined)])
+    }
     fn commit_kv_ops_checked_with_page_budget(
         &self,
         guards: &[KvGuard<'_>],
@@ -156,6 +208,9 @@ impl Store {
             return self
                 .commit_kv_ops_with_page_budget(ops, timeout, page_budget)
                 .map(Some);
+        }
+        if matches!(page_budget, KvPageBudget::Local) {
+            check_ordinary_keys(ops)?;
         }
         if ops.is_empty() {
             let snap = self.snapshot()?;
@@ -201,13 +256,29 @@ impl Store {
                 Ok(None)
             }
             Ok(false) => {
-                let _ = state.resize_staging_lease(0);
+                state.restore_staging(
+                    &self.inner.delta_overlay.claims,
+                    matches!(page_budget, KvPageBudget::Approved),
+                );
                 Ok(None)
             }
             Err(err) => {
-                let _ = state.resize_staging_lease(0);
+                state.restore_staging(
+                    &self.inner.delta_overlay.claims,
+                    matches!(page_budget, KvPageBudget::Approved),
+                );
                 Err(err)
             }
         }
     }
+}
+
+fn check_ordinary_keys(ops: &[KvOp<'_>]) -> Result<()> {
+    if ops
+        .iter()
+        .any(|op| op.key().starts_with(ProjectionOrigin::PREFIX))
+    {
+        return Err(Error::conflict("reserved approval key"));
+    }
+    Ok(())
 }

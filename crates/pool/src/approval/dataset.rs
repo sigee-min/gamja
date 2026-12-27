@@ -190,7 +190,7 @@ pub(super) fn project(
             }
             .encode(key),
         )];
-        if let Some(mark) = origin {
+        if let Some(mark) = &origin {
             writes.push((mark.key().to_vec(), mark.value().to_vec()));
         }
         writes

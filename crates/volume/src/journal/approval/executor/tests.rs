@@ -1,8 +1,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
-use super::super::BatchItems;
+use super::super::{BatchItems, tests::open_pair};
 use super::*;
 use crate::journal::{
-    Shard,
     approval::Decision,
     tests::{create_pool, reopen_pool},
 };
@@ -21,10 +20,14 @@ fn range(resource: Resource, start: u64, end: u64) -> [Access<Resource>; 1] {
     }]
 }
 
+fn bound(body: &[u8], term: u64) -> Vec<u8> {
+    Decision::bind(body, body, [1; 16], u64::from(body[0]), term, 1).unwrap()
+}
+
 fn approve_batch_bytes(
     work: Work<'_, u8>,
     mut validate: impl FnMut(u8) -> Result<u64>,
-    mut project: impl FnMut(u8) -> Result<()>,
+    mut project: impl FnMut(Decision<'_>) -> Result<()>,
 ) -> BatchOutcomes<u64> {
     let Work::Mutations(items, publication) = work else {
         panic!("expected mutations")
@@ -34,8 +37,7 @@ fn approve_batch_bytes(
     for (idx, (receipt, byte)) in items.into_iter().enumerate() {
         match validate(byte) {
             Ok(epoch) => {
-                let mut enc = [0u8; Decision::HEADER_BYTES + 1];
-                enc[Decision::HEADER_BYTES] = byte;
+                let enc = [vec![0; Decision::HEADER_BYTES], bound(&[byte], 1)].concat();
                 survivors.push((idx, epoch, byte, enc));
                 outcomes.push((receipt, Err(Error::OutcomeUnknown("pending".into()))));
             }
@@ -50,16 +52,14 @@ fn approve_batch_bytes(
     if !survivors.is_empty() && publication.healthy().is_ok() {
         let commit = publication.commit_batch(
             &mut survivors,
-            |(idx, epoch, byte, enc): &mut (usize, u64, u8, [u8; Decision::HEADER_BYTES + 1])| {
-                BatchRecord {
-                    batch_index: *idx,
-                    epoch: *epoch,
-                    encoded: enc.as_mut_slice(),
-                    descriptor: &[],
-                    payload: std::slice::from_ref(byte),
-                }
+            |(idx, epoch, byte, enc): &mut (usize, u64, u8, Vec<u8>)| BatchRecord {
+                batch_index: *idx,
+                epoch: *epoch,
+                encoded: enc.as_mut_slice(),
+                descriptor: &[],
+                payload: std::slice::from_ref(byte),
             },
-            |_, (_, _, byte, _), _, _| project(*byte),
+            |_, _, _, record| project(Decision::decode(record)?),
         );
         match commit {
             Ok((_, published)) => {
@@ -87,14 +87,7 @@ type TestExecutor = Executor<[Access<Resource>; 1], u8, 8>;
 
 fn open_executor(dir: &std::path::Path) -> Result<(std::sync::Arc<crate::Store>, TestExecutor)> {
     let store = create_pool(dir);
-    let container = store.block_container();
-    let journal = ApprovalJournal::recover(
-        [
-            Shard::create_embedded(container, store.clone(), 0)?,
-            Shard::create_embedded(container, store.clone(), 1)?,
-        ],
-        |_, _, _| unreachable!(),
-    )?;
+    let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
     Ok((store, Executor::new(journal)?))
 }
 
@@ -141,36 +134,28 @@ fn batch_dispatch_rejects_stale_item_without_failing_survivors() -> Result<()> {
     drop((executor, store));
 
     let store = reopen_pool(dir.path());
-    let container = store.block_container();
     let mut recovered = Vec::new();
-    ApprovalJournal::recover(
-        [
-            Shard::open_embedded(container, store.clone(), 0, true)?,
-            Shard::open_embedded(container, store.clone(), 1, true)?,
-        ],
-        |payload, record, decision| {
-            if record.sequence() == 2 {
-                let mut gja1 = [0u8; Decision::HEADER_BYTES + 1];
-                gja1[..4].copy_from_slice(b"GJA1");
-                gja1[4..12].copy_from_slice(&2u64.to_be_bytes());
-                gja1[12..20].copy_from_slice(&42u64.to_be_bytes());
-                gja1[20] = b'3';
-                assert_eq!(record.mutation(), &gja1);
-            }
-            let mut body = [0; 1];
-            payload.read(&mut body)?;
-            assert_eq!(&body, decision.mutation);
-            recovered.push((
-                record.sequence(),
-                record.batch_start(),
-                record.batch_len(),
-                decision.order,
-                decision.epoch,
-                decision.mutation[0],
-            ));
-            Ok(())
-        },
-    )?;
+    open_pair(&store, false, |payload, record, decision| {
+        if record.sequence() == 2 {
+            let raw = record.mutation();
+            assert_eq!(&raw[..4], b"GJA1");
+            assert_eq!(&raw[4..12], &2u64.to_be_bytes());
+            assert_eq!(&raw[12..20], &42u64.to_be_bytes());
+            assert_eq!(&raw[Decision::HEADER_BYTES..], bound(b"3", 1));
+        }
+        let mut body = [0; 1];
+        payload.read(&mut body)?;
+        assert_eq!(&body, decision.descriptor()?);
+        recovered.push((
+            record.sequence(),
+            record.batch_start(),
+            record.batch_len(),
+            decision.order,
+            decision.epoch,
+            decision.mutation[0],
+        ));
+        Ok(())
+    })?;
     assert_eq!(
         recovered,
         [
@@ -189,19 +174,18 @@ fn replicated_headers_and_post_durable_failures_fail_closed() -> Result<()> {
         let (_store, executor) = open_executor(dir.path())?;
         let r = executor.register(range(Resource::Volume(1), 0, 1))?;
         executor.prepared(r, b'r')?;
-        let mut raw_mutation = Vec::new();
+
         let outcome = single_outcome(executor.dispatch_batch(Duration::ZERO, |work| {
             let Work::Mutations(items, publication) = work else {
                 panic!("expected mutations")
             };
             let (receipt, byte) = items.into_iter().next().unwrap();
-            let mut enc = [0u8; Decision::HEADER_BYTES + 1];
-            enc[Decision::HEADER_BYTES] = byte;
+            let enc = [vec![0; Decision::HEADER_BYTES], bound(&[byte], 3)].concat();
             let mut batch = BatchItems::single((byte, enc));
             let res = publication.commit_batch_replicated(
                 3,
                 &mut batch,
-                |(b, e): &mut (u8, [u8; Decision::HEADER_BYTES + 1])| BatchRecord {
+                |(b, e): &mut (u8, Vec<u8>)| BatchRecord {
                     batch_index: 0,
                     epoch: 7,
                     encoded: e.as_mut_slice(),
@@ -209,7 +193,14 @@ fn replicated_headers_and_post_durable_failures_fail_closed() -> Result<()> {
                     payload: std::slice::from_ref(b),
                 },
                 |_, published| {
-                    raw_mutation = published[0].mutation().to_vec();
+                    let raw = published[0].mutation();
+                    assert_eq!(&raw[..4], b"GJA1");
+                    assert_eq!(&raw[4..12], &1u64.to_be_bytes());
+                    assert_eq!(&raw[12..20], &7u64.to_be_bytes());
+                    assert_eq!(&raw[20..28], &3u64.to_be_bytes());
+                    assert_eq!(&raw[44..52], &1u64.to_be_bytes());
+                    assert_eq!(&raw[Decision::HEADER_BYTES..], bound(b"r", 3));
+                    assert_eq!(Decision::decode(&published[0])?.descriptor()?, b"r");
                     if fail_projection {
                         Ok(())
                     } else {
@@ -228,25 +219,6 @@ fn replicated_headers_and_post_durable_failures_fail_closed() -> Result<()> {
             Err(Error::OutcomeUnknown(_))
         ));
         assert_eq!(executor.visible_sequences(), [0, 0]);
-        assert_eq!(raw_mutation.len(), Decision::REPLICATED_HEADER_BYTES + 1);
-        assert_eq!(
-            (
-                &raw_mutation[..4],
-                &raw_mutation[4..12],
-                &raw_mutation[12..20],
-                &raw_mutation[20..28],
-                &raw_mutation[44..52],
-                raw_mutation[52]
-            ),
-            (
-                b"GJA2".as_slice(),
-                1u64.to_be_bytes().as_slice(),
-                7u64.to_be_bytes().as_slice(),
-                3u64.to_be_bytes().as_slice(),
-                1u64.to_be_bytes().as_slice(),
-                b'r'
-            )
-        );
     }
     Ok(())
 }

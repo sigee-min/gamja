@@ -169,7 +169,7 @@ impl RingWal {
     pub fn last_seq(&self) -> u64 {
         let mut st = self.state.lock();
         if !st.recovered && !st.delegated {
-            let _ = self.scan_frames_locked(&mut st, |_, _| Ok(()));
+            let _ = self.scan_frames_locked(&mut st, false, |_, _| Ok(()));
         }
         st.last_seq
     }
@@ -177,7 +177,7 @@ impl RingWal {
     pub fn used_bytes(&self) -> u64 {
         let mut st = self.state.lock();
         if !st.recovered && !st.delegated {
-            let _ = self.scan_frames_locked(&mut st, |_, _| Ok(()));
+            let _ = self.scan_frames_locked(&mut st, false, |_, _| Ok(()));
         }
         st.used_bytes
     }
@@ -195,27 +195,7 @@ impl RingWal {
         self.append_prepared(&mut frame)
     }
 
-    /// Append a frame whose payload was encoded in place via [`RingFrameBuf::prepare`],
-    /// stamping its header and trailer under the append lock and returning its sequence.
-    pub fn append_prepared(&self, frame: &mut RingFrameBuf) -> Result<u64> {
-        let mut st = self.state.lock();
-        if st.delegated {
-            return Err(Error::Conflict(
-                "ring lane is delegated to journal::Shard".into(),
-            ));
-        }
-        self.ensure_recovered_locked(&mut st)?;
-        let padded = frame.padded_len() as u64;
-        if padded == 0 || padded > Self::padded_frame_len(self.max_payload_len())? {
-            return Err(Error::InvalidArgument(
-                "ring WAL frame exceeds lane data capacity".into(),
-            ));
-        }
-        let seq = st
-            .last_seq
-            .checked_add(1)
-            .ok_or_else(|| Error::ResourceExhausted("ring WAL sequence overflow".into()))?;
-        let epoch = st.header.epoch;
+    fn placement(&self, st: &RingState, padded: u64) -> Result<(u64, bool)> {
         let head = st.header.head_offset;
         let write_pos = st.write_pos;
         let has_live = !st.frames.is_empty();
@@ -238,6 +218,80 @@ impl RingWal {
             ));
         };
 
+        Ok((target_rel, wrapped))
+    }
+
+    pub(crate) fn accommodates(&self, padded: u64, reserved: u64) -> bool {
+        let st = self.state.lock();
+        let Ok((_, wrap)) = self.placement(&st, padded) else {
+            return false;
+        };
+        let gap = if wrap {
+            self.data_len - st.write_pos
+        } else {
+            0
+        };
+        st.used_bytes
+            .saturating_add(gap)
+            .saturating_add(padded)
+            .saturating_add(reserved)
+            .saturating_add(PAGE_BYTES as u64)
+            < self.data_len
+    }
+
+    /// Append a frame whose payload was encoded in place via [`RingFrameBuf::prepare`],
+    /// stamping its header and trailer under the append lock and returning its sequence.
+    pub fn append_prepared(&self, frame: &mut RingFrameBuf) -> Result<u64> {
+        self.append(frame, false)
+    }
+
+    pub(crate) fn sync_frames(&self) -> Result<()> {
+        #[cfg(any(test, feature = "test-fast-sync"))]
+        let sync_res = if self
+            .fail_next_sync_after_write
+            .swap(false, Ordering::AcqRel)
+        {
+            Err(std::io::Error::other(
+                "injected ring WAL sync_data failure after frame write",
+            ))
+        } else {
+            self.file.sync_data()
+        };
+        #[cfg(not(any(test, feature = "test-fast-sync")))]
+        let sync_res = self.file.sync_data();
+        sync_res.map_err(|error| {
+            Error::OutcomeUnknown(
+                format!(
+                    "ring WAL sync_data failed after frame write; frame may be replayable: {error}"
+                )
+                .into(),
+            )
+        })?;
+
+        Ok(())
+    }
+
+    pub(crate) fn append(&self, frame: &mut RingFrameBuf, deferred: bool) -> Result<u64> {
+        let mut st = self.state.lock();
+        if st.delegated {
+            return Err(Error::Conflict(
+                "ring lane is delegated to journal::Shard".into(),
+            ));
+        }
+        self.ensure_recovered_locked(&mut st)?;
+        let padded = frame.padded_len() as u64;
+        if padded == 0 || padded > Self::padded_frame_len(self.max_payload_len())? {
+            return Err(Error::InvalidArgument(
+                "ring WAL frame exceeds lane data capacity".into(),
+            ));
+        }
+        let seq = st
+            .last_seq
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceExhausted("ring WAL sequence overflow".into()))?;
+        let epoch = st.header.epoch;
+        let write_pos = st.write_pos;
+        let (target_rel, wrapped) = self.placement(&st, padded)?;
         let frame_bytes = frame.seal(epoch, seq)?;
         if wrapped && write_pos < self.data_len {
             let sentinel = encode_wrap_sentinel(epoch)?;
@@ -267,27 +321,9 @@ impl RingWal {
         })?;
         #[cfg(any(test, feature = "test-fast-sync"))]
         wal_write_enospc_note_ok();
-        #[cfg(any(test, feature = "test-fast-sync"))]
-        let sync_res = if self
-            .fail_next_sync_after_write
-            .swap(false, Ordering::AcqRel)
-        {
-            Err(std::io::Error::other(
-                "injected ring WAL sync_data failure after frame write",
-            ))
-        } else {
-            self.file.sync_data()
-        };
-        #[cfg(not(any(test, feature = "test-fast-sync")))]
-        let sync_res = self.file.sync_data();
-        sync_res.map_err(|error| {
-            Error::OutcomeUnknown(
-                format!(
-                    "ring WAL sync_data failed after frame write; frame may be replayable: {error}"
-                )
-                .into(),
-            )
-        })?;
+        if !deferred {
+            self.sync_frames()?;
+        }
 
         let end = target_rel + padded;
         let wrap_overhead = if wrapped {
@@ -307,6 +343,55 @@ impl RingWal {
         Ok(seq)
     }
 
+    // An interrupted group can leave a valid suffix beyond the contiguous prefix.
+    // Before reusing its sequence numbers, invalidate those free-space headers.
+    pub(crate) fn recover_overlay(
+        &self,
+        on_frame: impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut st = self.state.lock();
+        self.scan_frames_locked(&mut st, true, on_frame)?;
+        // A wrap belongs to its following frame. Keep its cost in the
+        // outstanding claim until both pieces form one contiguous span.
+        let end = st
+            .frames
+            .back()
+            .map_or(st.header.head_offset, |span| span.end);
+        if st.write_pos == 0 && end != 0 {
+            st.used_bytes -= self.data_len - end;
+            st.write_pos = end;
+        }
+        let mut remaining = self.data_len - st.used_bytes;
+        let mut at = st.write_pos;
+        let mut changed = false;
+        let mut buf = [0u8; 16 * PAGE_BYTES];
+        while remaining > 0 {
+            if at == self.data_len {
+                at = 0;
+            }
+            let n = remaining.min(self.data_len - at).min(buf.len() as u64) as usize;
+            self.file
+                .read_exact_at(&mut buf[..n], self.phys_offset(at))?;
+            for page in buf[..n].as_chunks::<PAGE_BYTES>().0 {
+                if &page[..8] == Magic::VolumeRingWalFrame.as_bytes()
+                    && read_u64_be(&page[8..16])? == st.header.epoch
+                    && (read_u64_be(&page[16..24])? > st.last_seq
+                        || read_u32_be(&page[24..28])? == WRAP_LEN_SENTINEL)
+                {
+                    self.file
+                        .write_all_at(&[0; PAGE_BYTES], self.phys_offset(at))?;
+                    changed = true;
+                }
+                at += PAGE_BYTES as u64;
+            }
+            remaining -= n as u64;
+        }
+        if changed {
+            self.sync_frames()?;
+        }
+        Ok(())
+    }
+
     /// Replay all committed frames after `checkpoint_seq` into an incremental consumer,
     /// retaining at most a single frame buffer at a time and tolerating any torn tail cleanly.
     pub fn replay_each<F>(&self, on_frame: F) -> Result<()>
@@ -314,7 +399,7 @@ impl RingWal {
         F: FnMut(u64, &[u8]) -> Result<()>,
     {
         let mut st = self.state.lock();
-        self.scan_frames_locked(&mut st, on_frame)
+        self.scan_frames_locked(&mut st, false, on_frame)
     }
 
     /// Replay all committed frames after `checkpoint_seq`, tolerating any torn tail cleanly.
@@ -329,12 +414,17 @@ impl RingWal {
 
     fn ensure_recovered_locked(&self, st: &mut RingState) -> Result<()> {
         if !st.recovered {
-            self.scan_frames_locked(st, |_, _| Ok(()))?;
+            self.scan_frames_locked(st, false, |_, _| Ok(()))?;
         }
         Ok(())
     }
 
-    fn scan_frames_locked<F>(&self, st: &mut RingState, mut on_frame: F) -> Result<()>
+    fn scan_frames_locked<F>(
+        &self,
+        st: &mut RingState,
+        overlay: bool,
+        mut on_frame: F,
+    ) -> Result<()>
     where
         F: FnMut(u64, &[u8]) -> Result<()>,
     {
@@ -424,6 +514,11 @@ impl RingWal {
             scanned = scanned.saturating_add(padded as u64);
             expected_seq = expected_seq.saturating_add(1);
             rel = end;
+            if overlay && rel == self.data_len {
+                // A frame ending exactly at the edge leaves no page for a sentinel.
+                rel = 0;
+                wrapped_pending = true;
+            }
         }
 
         st.write_pos = rel;

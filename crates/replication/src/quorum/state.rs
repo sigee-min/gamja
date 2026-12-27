@@ -214,6 +214,12 @@ impl Drop for BatchGuard {
     }
 }
 
+struct PeerCommands {
+    items: VecDeque<PeerCommand>,
+    appending: bool,
+    fencing: bool,
+}
+
 pub(super) struct PeerQueue {
     #[cfg(any(test, feature = "test-diagnostics"))]
     replica: ReplicaId,
@@ -221,7 +227,7 @@ pub(super) struct PeerQueue {
     queued: parking_lot::Mutex<VecDeque<crate::trace::Span>>,
     #[allow(clippy::disallowed_types)]
     // Paired with std::sync::Condvar + fail-closed poison fence.
-    items: Mutex<VecDeque<PeerCommand>>,
+    items: Mutex<PeerCommands>,
     ready: Condvar,
     closed: AtomicBool,
 }
@@ -236,7 +242,11 @@ impl PeerQueue {
             #[cfg(any(test, feature = "test-diagnostics"))]
             queued: parking_lot::Mutex::default(),
             #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar + fail-closed poison fence.
-            items: Mutex::new(VecDeque::with_capacity(MAX_PEER_QUEUE)),
+            items: Mutex::new(PeerCommands {
+                items: VecDeque::with_capacity(MAX_PEER_QUEUE),
+                appending: false,
+                fencing: false,
+            }),
             ready: Condvar::new(),
             closed: AtomicBool::new(false),
         })
@@ -246,11 +256,15 @@ impl PeerQueue {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
-        let Ok(mut queue) = self.items.lock() else {
+        let Ok(mut state) = self.items.lock() else {
             self.closed.store(true, Ordering::Release);
             return false;
         };
-        if self.closed.load(Ordering::Acquire) || queue.len() >= MAX_PEER_QUEUE {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let queue = &mut state.items;
+        if queue.len() >= MAX_PEER_QUEUE {
             return false;
         }
         #[cfg(any(test, feature = "test-diagnostics"))]
@@ -266,53 +280,92 @@ impl PeerQueue {
             ));
         }
         queue.push_back(command);
-        self.ready.notify_one();
+        self.ready.notify_all();
         true
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     pub(super) fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        let Ok(mut queue) = self.items.lock() else {
+        let Ok(mut state) = self.items.lock() else {
             self.ready.notify_all();
             return;
         };
+        let queue = &mut state.items;
         #[cfg(any(test, feature = "test-diagnostics"))]
         self.queued.lock().clear();
-        // Wake any still-queued callers immediately as failed before pushing Shutdown.
+        // Both workers observe closed before taking any more work.
         while let Some(cmd) = queue.pop_front() {
             match cmd {
                 PeerCommand::Replicate { votes, .. } | PeerCommand::ReadFence { votes, .. } => {
-                    votes.record_failure();
+                    votes.record_failure()
                 }
                 PeerCommand::Barrier(barrier) => barrier.arrive(),
                 PeerCommand::Shutdown => {}
             }
         }
-        queue.push_back(PeerCommand::Shutdown);
         self.ready.notify_all();
     }
 
-    pub(super) fn pop_blocking(&self) -> PeerCommand {
-        let Ok(mut queue) = self.items.lock() else {
+    // A fence starts after the preceding appends. Later appends may run during its
+    // RPC, but neither worker can pass the final handoff barrier.
+    pub(super) fn pop_blocking(&self, fence: bool) -> PeerCommand {
+        let Ok(mut state) = self.items.lock() else {
             self.closed.store(true, Ordering::Release);
+            self.ready.notify_all();
             return PeerCommand::Shutdown;
         };
+        if fence {
+            state.fencing = false;
+        } else {
+            state.appending = false;
+        }
+        self.ready.notify_all();
         loop {
-            if let Some(cmd) = queue.pop_front() {
+            if self.is_closed() {
+                return PeerCommand::Shutdown;
+            }
+            let position = if fence {
+                (!state.appending
+                    && matches!(
+                        state.items.front(),
+                        Some(PeerCommand::ReadFence { .. } | PeerCommand::Barrier(_))
+                    ))
+                .then_some(0)
+            } else {
+                state
+                    .items
+                    .iter()
+                    .take_while(|cmd| {
+                        state.fencing && matches!(cmd, PeerCommand::ReadFence { .. })
+                            || matches!(cmd, PeerCommand::Replicate { .. })
+                    })
+                    .position(|cmd| matches!(cmd, PeerCommand::Replicate { .. }))
+            };
+            if let Some(i) = position
+                && let Some(cmd) = state.items.remove(i)
+            {
+                if fence {
+                    state.fencing = true;
+                    self.ready.notify_all();
+                } else {
+                    state.appending = true;
+                }
                 #[cfg(any(test, feature = "test-diagnostics"))]
-                if matches!(
-                    cmd,
-                    PeerCommand::Replicate { .. } | PeerCommand::ReadFence { .. }
-                ) {
-                    self.queued.lock().pop_front();
+                if !matches!(cmd, PeerCommand::Barrier(_)) {
+                    self.queued.lock().remove(i);
                 }
                 return cmd;
             }
-            let Ok(next) = self.ready.wait(queue) else {
+            let Ok(next) = self.ready.wait(state) else {
                 self.closed.store(true, Ordering::Release);
+                self.ready.notify_all();
                 return PeerCommand::Shutdown;
             };
-            queue = next;
+            state = next;
         }
     }
 
@@ -321,15 +374,16 @@ impl PeerQueue {
         first: &ReplicatedBatch,
     ) -> Vec<(Arc<ReplicatedBatch>, Arc<VoteState>)> {
         let mut drained = Vec::new();
-        let Ok(mut queue) = self.items.lock() else {
+        let Ok(mut state) = self.items.lock() else {
             return drained;
         };
+        let queue = &mut state.items;
         let mut cur_tail = first.last_order();
         let mut cur_entries = first.entries.len();
-        let mut cur_bytes: usize = first.entries.iter().map(|e| e.payload.len()).sum();
+        let mut cur_bytes: usize = first.total_payload_bytes();
 
         while let Some(PeerCommand::Replicate { batch, .. }) = queue.front() {
-            let next_bytes: usize = batch.entries.iter().map(|e| e.payload.len()).sum();
+            let next_bytes: usize = batch.total_payload_bytes();
             let can_merge = batch.group == first.group
                 && batch.term == first.term
                 && batch.leader == first.leader

@@ -70,17 +70,18 @@ impl<'a> BatchPublication<'a> {
         view: impl FnMut(&mut T) -> BatchRecord<'_>,
         mut project: impl FnMut(usize, &T, Payload<'_>, &Record) -> Result<()>,
     ) -> Result<(usize, Vec<PublishedRecord>)> {
+        let _gate = self.journal.lock_replication_gate()?;
         let (mask, (published, order)) =
             self.publish_items(items, view, |lane, recs| lane.publish_local(recs))?;
         self.lane
-            .project_and_advance(&published, "project", false, order, |i, p, r| {
+            .project_and_advance(&published, "project", order, |i, p, r| {
                 project(i, &items[i], p, r)
             })?;
         self.published_mask.set(mask);
         Ok((self.lane.index, published))
     }
 
-    /// Borrow records from `items` for `GJA2` publication and quorum replication, end all mutable
+    /// Borrow records from `items` for publication and quorum replication, end all mutable
     /// borrows before tail replay and projection run, then advance visibility.
     pub fn commit_batch_replicated<T>(
         self,
@@ -98,7 +99,6 @@ impl<'a> BatchPublication<'a> {
         self.lane.project_and_advance(
             &published,
             "replica_project",
-            true,
             tail.final_order,
             |i, p, r| project(i, &items[i], p, r),
         )?;

@@ -112,11 +112,8 @@ impl dyn ApprovalApplyPort + '_ {
         self.try_append(attempt, |step| self.wait_for_append(step))
     }
 
-    pub fn append_routed_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
-        self.try_append(
-            || self.append_replicated_batch(records),
-            |step| self.retry_with_checkpoint(step),
-        )
+    pub fn with_routed_room<T>(&self, attempt: impl FnMut() -> Result<T>) -> Result<T> {
+        self.try_append(attempt, |step| self.retry_with_checkpoint(step))
     }
 
     fn try_append<T>(
@@ -282,7 +279,12 @@ impl ReplicatedLog {
                 payload: item.payload.as_ref(),
             })
             .collect();
-        journal.append_routed_batch(&records)?;
+        if journal.with_routed_room(|| journal.append_replicated_batch(&records))? != records.len()
+        {
+            return Err(Error::OutcomeUnknown(
+                "incomplete routed record append".into(),
+            ));
+        }
         let mut entries = Vec::with_capacity(items.len());
         for (idx, item) in items.iter().enumerate() {
             entries.push(ReplicatedEntry {
@@ -430,7 +432,7 @@ impl ReplicatedLog {
         self.read_through(after_order, u64::MAX, max_batches, max_bytes)
     }
 
-    fn read_through(
+    pub(super) fn read_through(
         &self,
         after_order: u64,
         through: u64,

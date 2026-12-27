@@ -17,10 +17,15 @@ use crate::{
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
-    sync::{Arc, OnceLock, Weak, atomic::Ordering},
+    sync::{Arc, Weak, atomic::Ordering},
 };
 
+// Ordinary work leaves one maximum batch for settlement. Only barriers can use the rest.
+const APPEND_STOP: u64 = super::merge::WINDOW - MAX_BATCH as u64;
+const _: () = assert!(APPEND_STOP < super::merge::WINDOW);
+
 struct Routed {
+    origin: ProjectionOrigin,
     reserve: Mutex<PageReserve>,
     at_projection: bool,
 }
@@ -28,31 +33,73 @@ type Credit = Arc<Routed>;
 
 #[derive(Default)]
 pub struct RecordPages {
+    proof_memory: Option<crate::budget::MemoryLease>,
     pages: u64,
+    overlay: Option<Box<PageReserve>>,
+    estimate: Option<(usize, usize)>,
     plan: Option<Box<(u64, Plan)>>,
     origin: Option<ProjectionOrigin>,
     at_projection: bool,
     routed: Option<Credit>,
-    recovered: bool,
     awaiting_router: bool,
 }
 
 impl RecordPages {
+    // Both copies of the mutation can remain indexed after projection.
+    // Keep the lease through release_pages, without charging unused slots.
+    fn reserve_proof(&mut self, store: &crate::Store) -> Result<()> {
+        self.proof_memory = Some(store.reserve_memory(
+            size_of::<Option<ProjectionOrigin>>() + 2 * crate::journal::MAX_MUTATION_BYTES,
+        )?);
+        Ok(())
+    }
+
     pub fn local(
         store: &crate::Store,
+        decision: &Decision<'_>,
         mut growth: Growth,
         at_projection: bool,
         mut edits: Vec<(&[u8], Option<usize>)>,
     ) -> Result<Self> {
-        ProjectionOrigin::add_growth(&mut growth);
-        Ok(Self {
-            pages: store.growth_pages(&growth)?,
-            plan: if edits.is_empty() {
+        let len = decision.mutation.len();
+        ProjectionOrigin::add_growth(&mut growth, len);
+        let estimate = if at_projection {
+            let mut body = ProjectionOrigin::write_bytes(len) + 9;
+            let mut staging = ProjectionOrigin::staging(len)?;
+            for (len, value) in edits.iter().map(|(k, v)| (k.len(), *v)) {
+                body = body
+                    .checked_add(5 + len + value.map_or(0, |v| 4 + v))
+                    .ok_or_else(crate::budget::exhausted)?;
+                staging = staging
+                    .checked_add(crate::transaction::staging_entry_bytes(len, value)?)
+                    .ok_or_else(crate::budget::exhausted)?;
+            }
+            Some((body, staging))
+        } else {
+            None
+        };
+        // Price each alternative on a repeated key before coalescing distinct keys.
+        edits.sort_unstable_by_key(|e| e.0);
+        edits.dedup_by(|later, earlier| {
+            if later.0 != earlier.0 {
+                return false;
+            }
+            growth.add(later.0.len(), later.1, 1);
+            true
+        });
+        let plan = match edits.as_slice() {
+            [] => None,
+            [(key, value)] => {
+                growth.add(key.len(), *value, 1);
                 None
-            } else {
-                Some(Box::new(store.approval_plan(&mut edits)?))
-            },
+            }
+            _ => Some(Box::new(store.approval_plan(&mut edits)?)),
+        };
+        Ok(Self {
+            estimate,
             at_projection,
+            pages: store.growth_pages(&growth)?,
+            plan,
             ..Self::default()
         })
     }
@@ -66,13 +113,14 @@ impl RecordPages {
         }
     }
 
-    /// The two lane cursors published after conversion.
+    /// The lane positions included in a checkpoint.
     pub fn add_cursors(growth: &mut Growth) {
         growth.add(CHECKPOINT_KEY_BYTES, Some(CURSOR_VALUE_BYTES), 2);
     }
 }
 
-pub type PageCost = Box<dyn Fn(&Decision<'_>, &[u8], bool) -> Result<RecordPages> + Send + Sync>;
+pub type PageCost =
+    Box<dyn Fn(&crate::Store, &Decision<'_>, &[u8], bool) -> Result<RecordPages> + Send + Sync>;
 
 // Recount builds a replacement before retiring the current lanes. Keep
 // both off the caller's stack and charge each until it is dropped.
@@ -84,12 +132,17 @@ struct Held {
     demand: Option<(u64, Demand)>,
     records: Slots,
     slot_memory: crate::budget::MemoryLease,
-    incoming: HashMap<ProjectionOrigin, Weak<Routed>>,
-    recovered_through: u64,
+    uncertain: Vec<RecordPages>,
+    incoming: HashMap<[u8; 32], Weak<Routed>>,
 }
 
 impl Held {
     fn price(&mut self, store: &crate::Store, slot: &mut RecordPages) -> Result<()> {
+        if let Some((body, added)) = slot.estimate.take()
+            && slot.overlay.is_none()
+        {
+            slot.overlay = Some(Box::new(store.reserve_projection(body, added)?));
+        }
         let Some(plan) = slot.plan.take() else {
             return Ok(());
         };
@@ -139,8 +192,22 @@ impl Held {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Ledger(OnceLock<(PageCost, Mutex<Held>)>);
+pub(super) struct Ledger(PageCost, Mutex<Held>);
+impl Ledger {
+    pub(super) fn new(store: &crate::Store, cost: PageCost) -> Result<Self> {
+        Ok(Self(
+            cost,
+            Mutex::new(Held {
+                reserve: store.reserve_pages(0)?,
+                demand: None,
+                records: Default::default(),
+                slot_memory: store.reserve_memory(0)?,
+                uncertain: Vec::new(),
+                incoming: HashMap::new(),
+            }),
+        ))
+    }
+}
 
 pub(super) struct Claim<'a> {
     journal: &'a ApprovalJournal,
@@ -149,18 +216,27 @@ pub(super) struct Claim<'a> {
 }
 
 impl Claim<'_> {
+    // A leader projects its own destination before the global callback.
+    // Its transferred credit binds the decision to the certified route.
+    pub(super) fn destination(&self, index: usize) -> bool {
+        self.records[index].pages != 0 && self.records[index].routed.is_some()
+    }
+
     pub(super) fn keep(mut self, lane: usize, published: &[PublishedRecord]) {
-        if let Some((_, held)) = self.journal.pages.0.get() {
-            let mut held = held.lock();
+        {
+            let mut held = self.journal.pages.1.lock();
             for (record, slot) in published.iter().zip(&mut self.records) {
                 // The global proof holds the credit until this local append succeeds.
                 if slot.pages != 0
                     && let Some(credit) = slot.routed.take()
                 {
-                    if let Some(origin) = slot.origin {
-                        held.incoming.remove(&origin);
-                    }
-                    held.reserve.merge(credit.reserve.lock().split(slot.pages));
+                    held.incoming.remove(&credit.origin.identity);
+                    let mut reserve = credit.reserve.lock();
+                    let mut pages = reserve.split(slot.pages);
+                    let mut overlay = pages.split(0);
+                    overlay.take_projection(&mut reserve);
+                    slot.overlay = Some(Box::new(overlay));
+                    held.reserve.merge(pages);
                 }
                 *held.record(lane, record.sequence()) = std::mem::take(slot);
             }
@@ -171,12 +247,14 @@ impl Claim<'_> {
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        if self.fresh != 0
-            && let Some((_, held)) = self.journal.pages.0.get()
-        {
-            let mut held = held.lock();
+        if self.fresh != 0 {
+            let mut held = self.journal.pages.1.lock();
             held.demand = None;
-            held.reserve.release(self.fresh);
+            if self.journal.healthy().is_err() {
+                held.uncertain.extend(std::mem::take(&mut self.records));
+            } else {
+                held.reserve.release(self.fresh);
+            }
         }
     }
 }
@@ -200,12 +278,20 @@ fn body<'a>(descriptor: &'a [u8], payload: &'a [u8]) -> Result<&'a [u8]> {
     }
 }
 
+impl Routed {
+    fn matches(&self, next: &ProjectionOrigin) -> Result<()> {
+        if self.origin.identity != next.identity || self.origin.value()[32] != next.value()[32] {
+            return Err(Error::conflict("routed decision"));
+        }
+        self.origin.covered(next.value())?;
+        Ok(())
+    }
+}
 impl ApprovalJournal {
-    /// A historical prefix may exceed the current window. Preserve projection,
-    /// checkpoint and truncation, but do not take leadership on that prefix.
+    /// Leadership requires the complete routed ledger.
     pub(super) fn overcommitted(&self) -> bool {
-        self.pages.0.get().is_some_and(|(_, held)| {
-            let held = held.lock();
+        {
+            let held = self.pages.1.lock();
             held.reserve.overcommitted()
                 || held.records.iter().flatten().any(|slot| {
                     slot.awaiting_router
@@ -214,10 +300,11 @@ impl ApprovalJournal {
                             .as_ref()
                             .is_some_and(|credit| credit.reserve.lock().overcommitted())
                 })
-        })
+        }
     }
 
     pub fn require_leadable(&self) -> Result<()> {
+        self.healthy()?;
         self.require_writable()?;
         if self.overcommitted() {
             return Err(Error::segment_reserve_exhausted());
@@ -225,19 +312,17 @@ impl ApprovalJournal {
         Ok(())
     }
 
-    pub fn claim_pages_with(&self, cost: PageCost) -> Result<()> {
-        let held = Held {
-            reserve: self.store().reserve_pages(0)?,
-            demand: None,
-            records: Default::default(),
-            slot_memory: self.store().reserve_memory(0)?,
-            incoming: HashMap::new(),
-            recovered_through: self.order.load(Ordering::Acquire),
-        };
-        if self.pages.0.set((cost, held.into())).is_err() {
-            return Err(Error::Conflict("journal page cost is already set".into()));
-        }
-        self.recount_pages()
+    /// Match a source frame after this destination has checkpointed its effects.
+    pub fn routed_through(&self, decision: &Decision<'_>, payload: &[u8]) -> Result<bool> {
+        self.healthy()?;
+        decision.verify_record(*blake3::hash(payload).as_bytes())?;
+        let binding = decision.route_binding()?;
+        let raw = self
+            .store()
+            .get(&super::merge::checkpoint_key(&self.lanes))?;
+        Ok(super::merge::Frontier::read(raw.as_deref())?
+            .routes
+            .contains(&binding))
     }
 
     /// Called on the destination before publishing the wrapped record on shard zero.
@@ -247,65 +332,75 @@ impl ApprovalJournal {
         payload: &[u8],
         recovered: bool,
     ) -> Result<RecordPages> {
-        let origin = ProjectionOrigin::from_decision(decision)?
-            .ok_or_else(|| Error::corruption("missing routed origin"))?;
-        let (cost, held) = self
-            .pages
-            .0
-            .get()
-            .ok_or_else(|| Error::corruption("missing destination ledger"))?;
-        // Durable but invisible local proofs own their credit on reopen.
-        // They cannot enter has_origin: that would skip their projection.
-        if recovered
-            && (self.has_origin(origin)?
-                || held
-                    .lock()
-                    .records
-                    .iter()
-                    .flatten()
-                    .any(|r| r.origin == Some(origin)))
-        {
+        if recovered && self.routed_through(decision, payload)? {
             return Ok(RecordPages::default());
         }
-        if !recovered {
-            self.require_writable()?;
+        // The global order locates the route. The destination assigns its own order.
+        let origin = ProjectionOrigin::from_decision(&Decision {
+            order: 0,
+            ..*decision
+        })?
+        .ok_or_else(|| Error::corruption("missing routed origin"))?;
+        let Ledger(cost, held) = &self.pages;
+        if recovered {
+            if self.has_origin(origin.clone())? {
+                return Ok(RecordPages::default());
+            }
+            if let Some(mark) = held
+                .lock()
+                .records
+                .iter()
+                .flatten()
+                .filter_map(|r| r.origin.as_ref())
+                .find(|m| m.identity == origin.identity)
+            {
+                origin.covered(mark.value())?;
+                return Ok(RecordPages::default());
+            }
         }
-        let mut slot = cost(decision, payload, recovered)?;
+        let mut slot = cost(self.store(), decision, payload, recovered)?;
         if !recovered {
+            self.healthy()?;
+            self.require_writable()?;
             self.store().reclaim_pages_if_short()?;
         }
         let mut held = held.lock();
         held.prune();
-        let credit = if let Some(credit) = held.incoming.get(&origin).and_then(Weak::upgrade) {
-            if !recovered {
-                return Err(Error::Conflict(
-                    "routed approval origin already held".into(),
-                ));
-            }
-            credit
-        } else {
-            let mut reserve = self.store().reserve_pages(0)?;
-            held.undo();
-            held.price(self.store(), &mut slot)?;
-            let pages = slot.pages;
-            if recovered {
-                reserve.set_accepted(pages);
-            } else if reserve.grow(pages).is_err() {
+        let credit =
+            if let Some(credit) = held.incoming.get(&origin.identity).and_then(Weak::upgrade) {
+                credit.matches(&origin)?;
+                if !recovered {
+                    return Err(Error::Conflict(
+                        "routed approval origin already held".into(),
+                    ));
+                }
+                credit
+            } else {
+                let mut reserve = self.store().reserve_pages(0)?;
                 held.undo();
-                return Err(Self::checkpoint_space_exhausted(
-                    Self::PAGES_NEED_CHECKPOINT_SPACE,
-                ));
-            }
-            if let Some((_, demand)) = &mut held.demand {
-                demand.keep();
-            }
-            let credit = Arc::new(Routed {
-                reserve: Mutex::new(reserve),
-                at_projection: slot.at_projection,
-            });
-            held.incoming.insert(origin, Arc::downgrade(&credit));
-            credit
-        };
+                held.price(self.store(), &mut slot)?;
+                let pages = slot.pages;
+                if let Some(mut overlay) = slot.overlay.take() {
+                    reserve.take_projection(&mut overlay);
+                }
+                if reserve.grow(pages).is_err() {
+                    held.undo();
+                    return Err(Self::checkpoint_space_exhausted(
+                        Self::PAGES_NEED_CHECKPOINT_SPACE,
+                    ));
+                }
+                if let Some((_, demand)) = &mut held.demand {
+                    demand.keep();
+                }
+                let credit = Arc::new(Routed {
+                    origin,
+                    reserve: Mutex::new(reserve),
+                    at_projection: slot.at_projection,
+                });
+                held.incoming
+                    .insert(credit.origin.identity, Arc::downgrade(&credit));
+                credit
+            };
         Ok(RecordPages {
             at_projection: true,
             routed: Some(credit),
@@ -320,18 +415,13 @@ impl ApprovalJournal {
     }
 
     pub(super) fn recount_pages(&self) -> Result<()> {
-        let Some((cost, held)) = self.pages.0.get() else {
-            return Ok(());
-        };
+        let Ledger(cost, held) = &self.pages;
         let projected = self.projected.load(Ordering::Acquire);
-        let recovered_through = {
-            let mut held = held.lock();
-            held.demand = None;
-            held.recovered_through
-        };
-        let memory = self
-            .store()
-            .reserve_memory(2 * SLOTS as usize * size_of::<RecordPages>())?;
+        held.lock().demand = None;
+        let memory = self.store().reserve_memory(
+            crate::journal::approval::WINDOW
+                * (size_of::<RecordPages>() + size_of::<Option<ProjectionOrigin>>()),
+        )?;
         let mut records: Slots =
             std::array::from_fn(|_| (0..SLOTS).map(|_| RecordPages::default()).collect());
         let mut total = 0u64;
@@ -345,28 +435,52 @@ impl ApprovalJournal {
                 if len != 0 {
                     payload.read(&mut raw)?;
                 }
-                let mut slot = cost(&decision, &raw, true)?;
+                let mut slot = cost(self.store(), &decision, &raw, true)?;
+                slot.reserve_proof(self.store())?;
                 if !slot.at_projection || decision.order > projected {
                     slot.origin = ProjectionOrigin::from_decision(&decision)?;
+                    if slot.at_projection
+                        && let Some(mark) = &slot.origin
+                        && mark.persisted(self.store())?
+                    {
+                        records[payload.lane()][(record.sequence() % SLOTS) as usize] =
+                            RecordPages {
+                                origin: slot.origin,
+                                proof_memory: slot.proof_memory,
+                                ..Default::default()
+                            };
+                        return Ok(true);
+                    }
                     let mut held = held.lock();
+                    if !held.records[payload.lane()].is_empty() {
+                        let old = held.record(payload.lane(), record.sequence());
+                        if old.origin == slot.origin && slot.estimate.is_some() {
+                            slot.overlay = old.overlay.take();
+                        }
+                    }
                     held.price(self.store(), &mut slot)?;
                     if let Some((_, demand)) = &mut held.demand {
                         demand.keep();
                     }
-                    slot.recovered = decision.order <= recovered_through;
                     total += slot.pages;
-                    records[payload.lane()][(record.sequence() % SLOTS) as usize] = slot;
+                } else {
+                    // Projection already consumed this reservation. Keep only
+                    // the proof lease until its checkpoint.
+                    slot = RecordPages {
+                        proof_memory: slot.proof_memory,
+                        ..Default::default()
+                    };
                 }
+                records[payload.lane()][(record.sequence() % SLOTS) as usize] = slot;
                 Ok(true)
             },
         )?;
         let mut held = held.lock();
         held.records = records;
         held.slot_memory = memory;
-        held.recovered_through = held
-            .recovered_through
-            .min(self.order.load(Ordering::Acquire));
-        held.reserve.set_accepted(total);
+        let previous = held.reserve.pages();
+        held.reserve.grow(total.saturating_sub(previous))?;
+        held.reserve.release(previous.saturating_sub(total));
         Ok(())
     }
 
@@ -374,24 +488,62 @@ impl ApprovalJournal {
         &self,
         records: impl Iterator<Item = Result<(Decision<'r>, &'r [u8], &'r [u8])>>,
     ) -> Result<Claim<'_>> {
+        self.healthy()?;
         self.require_writable()?;
         let mut claim = Claim {
             journal: self,
             records: std::array::from_fn(|_| Default::default()),
             fresh: 0,
         };
-        let Some((cost, held)) = self.pages.0.get() else {
-            return Ok(claim);
-        };
+
         for (index, record) in records.enumerate() {
             let (previous, rest) = claim.records.split_at_mut(index);
             let slot = &mut rest[0];
             let (decision, descriptor, payload) = record?;
-            let origin = ProjectionOrigin::from_decision(&decision)?;
-            if let Some(origin) = origin
-                && let Some(credit) = held.lock().incoming.get(&origin).and_then(Weak::upgrade)
+            let raw = body(descriptor, payload)?;
+            let origin = ProjectionOrigin::from_decision(&decision)?
+                .ok_or_else(|| Error::corruption("missing approval origin"))?;
+            let stop = if decision.is_barrier() {
+                super::merge::WINDOW
+            } else {
+                APPEND_STOP
+            };
+            if decision
+                .order
+                .saturating_sub(self.retired.load(Ordering::Acquire))
+                > stop
+            {
+                return Err(Self::checkpoint_space_exhausted(Self::SETTLEMENT_WINDOW));
+            }
+            decision.verify_record(*blake3::hash(raw).as_bytes())?;
+            let Ledger(cost, held) = &self.pages;
+            let overlaps = |mark: &ProjectionOrigin| mark.identity == origin.identity;
+            if previous
+                .iter()
+                .filter_map(|slot| slot.origin.as_ref())
+                .any(overlaps)
+                || self.origins.lock().iter().flatten().flatten().any(overlaps)
+                || origin.persisted(self.store())?
+            {
+                return Err(Error::conflict("decision already published"));
+            }
+            let incoming = {
+                let held = held.lock();
+                if held
+                    .records
+                    .iter()
+                    .flatten()
+                    .filter_map(|r| r.origin.as_ref())
+                    .any(overlaps)
+                {
+                    return Err(Error::conflict("decision already published"));
+                }
+                held.incoming.get(&origin.identity).and_then(Weak::upgrade)
+            };
+            if let Some(credit) = incoming
                 && credit.reserve.lock().pages() != 0
             {
+                credit.matches(&origin)?;
                 if previous.iter().any(|prior| {
                     prior
                         .routed
@@ -406,10 +558,12 @@ impl ApprovalJournal {
                 slot.pages = credit.reserve.lock().pages();
                 slot.routed = Some(credit);
             } else {
-                *slot = cost(&decision, body(descriptor, payload)?, false)?;
+                *slot = cost(self.store(), &decision, raw, false)?;
             }
-            slot.origin = origin;
+            slot.reserve_proof(self.store())?;
+            slot.origin = Some(origin);
         }
+        let Ledger(_, held) = &self.pages;
         self.store().reclaim_pages_if_short()?;
         let mut held = held.lock();
         let total = held.price_batch(self.store(), &mut claim.records)?;
@@ -428,14 +582,17 @@ impl ApprovalJournal {
 
     pub(super) fn has_page_room<'r>(
         &self,
-        records: impl Iterator<Item = (&'r [u8], &'r [u8], &'r [u8])>,
+        records: impl Iterator<Item = (&'r [u8], &'r [u8], &'r [u8])> + Clone,
     ) -> Result<bool> {
-        let Some((cost, held)) = self.pages.0.get() else {
-            return Ok(true);
-        };
+        let Ledger(cost, held) = &self.pages;
         let mut batch = records
             .map(|(mutation, descriptor, payload)| {
-                cost(&decision(mutation), body(descriptor, payload)?, false)
+                cost(
+                    self.store(),
+                    &decision(mutation),
+                    body(descriptor, payload)?,
+                    false,
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         self.store().reclaim_pages_if_short()?;
@@ -451,32 +608,45 @@ impl ApprovalJournal {
         record: &crate::journal::Record,
         apply: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let Some((_, held)) = self.pages.0.get() else {
-            return apply();
-        };
+        let Ledger(_, held) = &self.pages;
         let mut slot = {
             let mut held = held.lock();
             let slot = held.record(lane, record.sequence());
             if !slot.at_projection {
+                let origin = slot.origin.clone();
                 drop(held);
-                return apply();
+                // A durable receipt may still need its local pin replayed.
+                apply()?;
+                self.index_origin(lane, record.sequence(), origin);
+                return Ok(());
             }
-            // Projected rows are still pending in the active overlay. The
-            // count stays valid until a different generation is read.
             std::mem::take(slot)
         };
-        let reserve = held.lock().reserve.split(slot.pages);
-        reserve.project(slot.recovered, apply, |rest| {
+        let mut reserve = held.lock().reserve.split(slot.pages);
+        if let Some(overlay) = &mut slot.overlay {
+            reserve.take_projection(overlay);
+        }
+        reserve.project(slot.origin.clone(), apply, |mut rest| {
+            if let Some(overlay) = &mut slot.overlay {
+                overlay.take_projection(&mut rest);
+            }
             let mut held = held.lock();
             slot.pages = rest.pages();
             *held.record(lane, record.sequence()) = std::mem::take(&mut slot);
             held.reserve.merge(rest);
-        })
+        })?;
+        {
+            let mut held = held.lock();
+            let record = held.record(lane, record.sequence());
+            record.proof_memory = slot.proof_memory;
+        }
+        self.index_origin(lane, record.sequence(), slot.origin);
+        Ok(())
     }
 
     pub(super) fn release_pages(&self, lane: usize, first: u64, last: u64) {
-        if let Some((_, held)) = self.pages.0.get() {
-            let mut held = held.lock();
+        {
+            let mut held = self.pages.1.lock();
             let pages = (first..=last)
                 .map(|sequence| std::mem::take(held.record(lane, sequence)).pages)
                 .sum();

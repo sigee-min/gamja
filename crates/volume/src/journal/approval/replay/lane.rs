@@ -1,8 +1,7 @@
 //! Physical lane claiming and single/replicated group-commit approval execution.
 
 use super::{
-    ApprovalJournal, BARRIER, BatchRecord, Decision, HEADER, Lane, MAGIC, Payload,
-    REPLICATED_HEADER, ReplicatedRecord, merge::stamp_gja2,
+    ApprovalJournal, BatchRecord, Decision, HEADER, Lane, Payload, ReplicatedRecord, merge::stamp,
 };
 use crate::journal::{MAX_MUTATION_BYTES, PublishedRecord, Record, approval::MAX_BATCH};
 use crate::{
@@ -10,6 +9,12 @@ use crate::{
     fault::{WritePhase, must_fence},
 };
 use std::sync::atomic::Ordering;
+
+fn issue_epoch() -> Result<[u8; 16]> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(Error::backend)?;
+    Ok(id)
+}
 
 fn checked_batch_len(count: usize, msg: &'static str) -> Result<()> {
     if count == 0 || count > MAX_BATCH {
@@ -19,19 +24,30 @@ fn checked_batch_len(count: usize, msg: &'static str) -> Result<()> {
 }
 
 fn checked_replicated_len(mutation_len: usize, msg: &'static str) -> Result<usize> {
-    REPLICATED_HEADER
+    HEADER
         .checked_add(mutation_len)
-        .filter(|&len| len > REPLICATED_HEADER && len <= MAX_MUTATION_BYTES)
+        .filter(|&len| len > HEADER && len <= MAX_MUTATION_BYTES)
         .ok_or_else(|| Error::InvalidArgument(msg.into()))
 }
 
 impl ApprovalJournal {
     #[allow(clippy::disallowed_types)]
-    pub(super) fn lock_replication_gate(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+    pub(in crate::journal::approval) fn lock_replication_gate(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, ()>> {
         self.replication_gate.lock().map_err(|_| {
             self.fence();
             Error::OutcomeUnknown("approval replication gate poisoned".into())
         })
+    }
+
+    /// Apply a certified source frame to this destination only.
+    pub fn append_destination(&self, record: &ReplicatedRecord<'_>) -> Result<usize> {
+        let _gate = self.lock_replication_gate()?;
+        self.healthy()?;
+        let (mut lane, free) = self.claim_lane_zero()?;
+        lane.destination = true;
+        self.append_on_lane_zero(&lane, std::slice::from_ref(record), free)
     }
 
     /// Durably append a pre-ordered replicated batch onto lane 0 for a Tier 1 follower.
@@ -39,8 +55,58 @@ impl ApprovalJournal {
         self.healthy()?;
         let _gate = self.lock_replication_gate()?;
         self.healthy()?;
+        checked_batch_len(
+            records.len(),
+            "replicated approval batch size outside lane bound",
+        )?;
+        let last = self.last_order();
+        if records[0].order <= self.retired.load(Ordering::Acquire) {
+            return Err(Error::conflict("retired approval position"));
+        }
+        let repeated = records.iter().take_while(|r| r.order <= last).count();
+        if repeated != 0 {
+            let start = records[0]
+                .order
+                .checked_sub(1)
+                .ok_or_else(|| Error::conflict("approval order"))?;
+            let log = self.read_log(start, None, repeated, 0, false)?;
+            for (index, r) in records[..repeated].iter().enumerate() {
+                let decision = Decision {
+                    order: r.order,
+                    epoch: r.epoch,
+                    term: r.term,
+                    origin: Some((r.origin_incarnation, r.origin_sequence)),
+                    mutation: r.mutation,
+                };
+                decision.verify_record(*blake3::hash(r.payload).as_bytes())?;
+                if start.checked_add(index as u64 + 1) != Some(r.order) {
+                    return Err(Error::conflict("approval range"));
+                }
+                if let Some(entry) = log.entries.iter().find(|e| e.order == r.order) {
+                    if entry.epoch != r.epoch
+                        || entry.term != r.term
+                        || entry.origin_incarnation != r.origin_incarnation
+                        || entry.origin_sequence != r.origin_sequence
+                        || entry.mutation != r.mutation
+                    {
+                        return Err(Error::conflict("replicated approval binding"));
+                    }
+                } else {
+                    let snapshot = self.store().tree_view()?;
+                    if let Some(mark) = super::ProjectionOrigin::from_decision(&decision)?
+                        && !mark.in_view(&snapshot)?
+                    {
+                        return Err(Error::conflict("replicated approval unavailable"));
+                    }
+                }
+            }
+            if repeated == records.len() {
+                return Ok(repeated);
+            }
+        }
         let (lane, free) = self.claim_lane_zero()?;
-        self.append_on_lane_zero(&lane, records, free)
+        self.append_on_lane_zero(&lane, &records[repeated..], free)
+            .map(|n| n + repeated)
     }
 
     /// Durably append a leadership barrier in `term` onto lane 0 and return its order.
@@ -71,13 +137,14 @@ impl ApprovalJournal {
             .sequence
             .checked_add(1)
             .ok_or_else(|| Error::ResourceExhausted("shard sequence exhausted".into()))?;
+        let bound = Decision::barrier(lane.issuance, origin_sequence, term)?;
         let barrier = ReplicatedRecord {
             order,
             epoch: 0,
             term,
-            origin_incarnation: self.lanes[0].identity.incarnation,
+            origin_incarnation: lane.issuance,
             origin_sequence,
-            mutation: BARRIER,
+            mutation: &bound,
             payload: &[],
         };
         self.append_on_lane_zero(&lane, &[barrier], free)?;
@@ -132,13 +199,14 @@ impl ApprovalJournal {
         }
         let last = records[count - 1];
         Ok(lane
-            .publish_gja2(count, total, "replica_append", last.order, last.term, |i| {
+            .publish_quorum(count, total, "replica_append", last.order, last.term, |i| {
                 (records[i], 0, &[])
             })?
             .len())
     }
 
     fn claim_lane_zero(&self) -> Result<(Lane<'_>, usize)> {
+        let issuance = issue_epoch()?;
         self.healthy()?;
         self.active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -149,25 +217,43 @@ impl ApprovalJournal {
             Lane {
                 journal: self,
                 index: 0,
+                issuance,
+                destination: false,
             },
             self.lanes[0].free_slots()?,
         ))
     }
 
+    pub(super) fn preferred_lane(&self) -> usize {
+        // Prefer the less occupied ring when neither lane is busy. Taking
+        // the first free lane every time strands half the proof slots for
+        // serial traffic. The hint never substitutes for the claim below.
+        let [left, right] = self.lane_payload();
+        usize::from(left.used > right.used)
+    }
+
     pub(in crate::journal::approval) fn claim_lane(&self) -> Result<(Lane<'_>, usize)> {
         self.healthy()?;
-        let mut candidates = (1 << self.lanes.len()) - 1;
+        let issuance = issue_epoch()?;
+        let preferred = self.preferred_lane();
+        let mut candidates = (1u8 << self.lanes.len()) - 1;
         while candidates != 0 {
-            let previous = self
-                .active
+            let mut index = preferred;
+            self.active
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                     let available = !current & candidates;
-                    (available != 0).then(|| current | (1 << available.trailing_zeros()))
+                    index = if available & (1 << preferred) != 0 {
+                        preferred
+                    } else {
+                        1 - preferred
+                    };
+                    (available != 0).then_some(current | (1 << index))
                 })
                 .map_err(|_| Error::ResourceExhausted("Store approval lanes are busy".into()))?;
-            let index = (!previous & candidates).trailing_zeros() as usize;
             let lane = Lane {
                 journal: self,
+                issuance,
+                destination: false,
                 index,
             };
             let free = self.lanes[index].free_slots()?;
@@ -200,7 +286,13 @@ impl Lane<'_> {
         offset: usize,
         part: u8,
     ) -> Result<u128> {
-        self.journal.lanes[self.index].operation_id_at(offset, part)
+        let (issue, seq) = self.origin_identity()?;
+        Ok(super::derive_operation_id(
+            issue,
+            seq.checked_add(offset as u64)
+                .ok_or_else(|| Error::ResourceExhausted("shard sequence exhausted".into()))?,
+            part,
+        ))
     }
 
     pub(in crate::journal::approval) fn origin_identity(&self) -> Result<([u8; 16], u64)> {
@@ -211,10 +303,10 @@ impl Lane<'_> {
             .sequence
             .checked_add(1)
             .ok_or_else(|| Error::ResourceExhausted("shard sequence exhausted".into()))?;
-        Ok((shard.identity.incarnation, next_seq))
+        Ok((self.issuance, next_seq))
     }
 
-    fn publish_gja2<'a>(
+    fn publish_quorum<'a>(
         &self,
         count: usize,
         total_encoded: usize,
@@ -229,17 +321,18 @@ impl Lane<'_> {
         let mut rest = buf.as_mut_slice();
         for (idx, dst) in staged[..count].iter_mut().enumerate() {
             let (r, batch_index, descriptor) = entry(idx);
-            let (slot, tail) = rest.split_at_mut(REPLICATED_HEADER + r.mutation.len());
+            let (slot, tail) = rest.split_at_mut(HEADER + r.mutation.len());
             rest = tail;
-            stamp_gja2(
+            stamp(
                 slot,
                 r.order,
                 r.epoch,
                 r.term,
                 r.origin_incarnation,
                 r.origin_sequence,
+                true,
             );
-            slot[REPLICATED_HEADER..].copy_from_slice(r.mutation);
+            slot[HEADER..].copy_from_slice(r.mutation);
             *dst = BatchRecord {
                 batch_index,
                 epoch: r.epoch,
@@ -248,13 +341,18 @@ impl Lane<'_> {
                 payload: r.payload,
             };
         }
+        let permit = self.journal.store().admit_certified_journal()?;
         let claim = self.journal.claim_pages(
             staged[..count]
                 .iter()
                 .map(|r| Ok((Decision::decode_bytes(r.encoded)?, r.descriptor, r.payload))),
         )?;
-        let published =
-            self.publish_and_fence(&mut staged[..count], phase, |_| self.journal.healthy())?;
+        for (index, record) in staged[..count].iter_mut().enumerate() {
+            if self.destination || claim.destination(index) {
+                record.encoded[HEADER - 1] = super::DESTINATION;
+            }
+        }
+        let published = self.publish_and_fence(permit, &mut staged[..count], phase)?;
         claim.keep(self.index, &published);
         self.journal.term.store(final_term, Ordering::Release);
         self.journal.order.store(final_order, Ordering::Release);
@@ -273,45 +371,47 @@ impl Lane<'_> {
                 ));
             }
         }
-        let claim = self.journal.claim_pages(records.iter().map(|r| {
-            Ok((
-                super::pages::decision(&r.encoded[HEADER..]),
-                r.descriptor,
-                r.payload,
-            ))
-        }))?;
-        let published = self.publish_and_fence(records, "publish", |staged| {
-            let count_u64 = staged.len() as u64;
-            let base_order = self
-                .journal
-                .order
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |order| {
-                    order.checked_add(count_u64)
-                })
-                .map_err(|_| Error::ResourceExhausted("Store approval order exhausted".into()))?;
-            for (idx, item) in staged.iter_mut().enumerate() {
-                item.encoded[..4].copy_from_slice(MAGIC);
-                item.encoded[4..12].copy_from_slice(&(base_order + 1 + idx as u64).to_be_bytes());
-                item.encoded[12..HEADER].copy_from_slice(&item.epoch.to_be_bytes());
-            }
-            self.journal.healthy()
-        })?;
+        let (lane, first) = self.origin_identity()?;
+        let term = self.journal.term.load(Ordering::Acquire).max(1);
+        let base = self.journal.last_order();
+        let end = base
+            .checked_add(records.len() as u64)
+            .ok_or_else(|| Error::ResourceExhausted("approval order".into()))?;
+        first
+            .checked_add(records.len() as u64 - 1)
+            .ok_or_else(|| Error::ResourceExhausted("approval sequence".into()))?;
+        for (i, item) in records.iter_mut().enumerate() {
+            stamp(
+                item.encoded,
+                base + 1 + i as u64,
+                item.epoch,
+                term,
+                lane,
+                first + i as u64,
+                false,
+            );
+        }
+        let permit = self.journal.store().admit_certified_journal()?;
+        let claim = self.journal.claim_pages(
+            records
+                .iter()
+                .map(|r| Ok((Decision::decode_bytes(r.encoded)?, r.descriptor, r.payload))),
+        )?;
+        let published = self.publish_and_fence(permit, records, "publish")?;
+        self.journal.order.store(end, Ordering::Release);
+        self.journal.term.store(term, Ordering::Release);
         claim.keep(self.index, &published);
-        let last_order = published
-            .last()
-            .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))
-            .and_then(|last| Ok(Decision::decode(last)?.order))?;
-        Ok((published, last_order))
+        Ok((published, end))
     }
 
     fn publish_and_fence(
         &self,
+        permit: crate::transaction::Permit,
         payloads: &mut [BatchRecord<'_>],
         phase: &'static str,
-        stamp: impl FnOnce(&mut [BatchRecord<'_>]) -> Result<()>,
     ) -> Result<Vec<PublishedRecord>> {
         self.journal.lanes[self.index]
-            .publish_batch(payloads, stamp)
+            .publish_batch(permit, payloads, || self.journal.healthy())
             .inspect_err(|error| {
                 if must_fence(error, WritePhase::Staged) {
                     self.journal.fence_with(phase, error);
@@ -323,7 +423,6 @@ impl Lane<'_> {
         &self,
         published: &[PublishedRecord],
         phase: &'static str,
-        index_origins: bool,
         last_order: u64,
         mut project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
     ) -> Result<()> {
@@ -348,13 +447,6 @@ impl Lane<'_> {
                         format!("approval is durable but needs projection replay: {error}").into(),
                     )
                 })?;
-        }
-        if index_origins {
-            for record in published {
-                let origin = super::ProjectionOrigin::from_decision(&Decision::decode(record)?)?;
-                self.journal
-                    .index_origin(self.index, record.sequence(), origin);
-            }
         }
         let last_seq = published
             .last()
@@ -409,7 +501,7 @@ impl Lane<'_> {
         }
         let shard = &self.journal.lanes[self.index];
         let base_sequence = shard.state()?.committed.sequence;
-        let incarnation = shard.identity.incarnation;
+        let incarnation = self.issuance;
         base_sequence
             .checked_add(count as u64)
             .ok_or_else(|| Error::ResourceExhausted("shard sequence exhausted".into()))?;
@@ -418,7 +510,7 @@ impl Lane<'_> {
             .checked_add(count as u64)
             .ok_or_else(|| Error::ResourceExhausted("Store approval order exhausted".into()))?;
         let published =
-            self.publish_gja2(count, total, "replica_publish", final_order, term, |i| {
+            self.publish_quorum(count, total, "replica_publish", final_order, term, |i| {
                 let r = &records[i];
                 (
                     ReplicatedRecord {

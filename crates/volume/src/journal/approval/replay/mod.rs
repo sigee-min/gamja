@@ -1,5 +1,6 @@
 //! One durable decision order across the Store's independent physical append lanes.
 
+mod binding;
 mod journal;
 mod lane;
 mod log;
@@ -24,11 +25,9 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
-pub(super) const HEADER: usize = 20;
-pub(super) const REPLICATED_HEADER: usize = 52;
+pub(super) const HEADER: usize = 53;
+const DESTINATION: u8 = 2;
 pub(super) const MAGIC: &[u8; 4] = &model::binary::Magic::VolumeApprovalDecision.as_4();
-pub(super) const REPLICATED_MAGIC: &[u8; 4] =
-    &model::binary::Magic::VolumeApprovalReplicated.as_4();
 /// The whole mutation of a leadership barrier entry (see [`Decision::is_barrier`]).
 pub(super) const BARRIER: &[u8; 4] = &model::binary::Magic::VolumeApprovalBarrier.as_4();
 
@@ -67,6 +66,7 @@ pub struct ApprovalJournal {
     origins: parking_lot::Mutex<origin::ProofIndex>,
     active: AtomicU8,
     order: AtomicU64,
+    retired: AtomicU64,
     term: AtomicU64,
     /// Highest order projected into read views. Replicated records above it are durable log
     /// entries awaiting commit: never visible, never checkpointed, and still removable.
@@ -98,6 +98,8 @@ pub struct ApprovalJournal {
 pub(in crate::journal::approval) struct Lane<'a> {
     journal: &'a ApprovalJournal,
     pub(in crate::journal::approval) index: usize,
+    issuance: [u8; 16],
+    destination: bool,
 }
 
 impl Drop for Lane<'_> {
@@ -137,8 +139,7 @@ impl Payload<'_> {
         self.shard.operation_id(self.sequence, part)
     }
 
-    /// Derive the logical `OperationId` using the decision's primary origin identity
-    /// when present (`GJA2`), or the local shard identity for single-node (`GJA1`) records.
+    /// Derive the operation ID from the issuing home position.
     pub fn operation_id_for(&self, decision: &Decision<'_>, part: u8) -> u128 {
         match decision.origin {
             Some((incarnation, sequence)) => derive_operation_id(incarnation, sequence, part),
@@ -234,7 +235,6 @@ pub struct Decision<'a> {
 
 impl<'a> Decision<'a> {
     pub const HEADER_BYTES: usize = HEADER;
-    pub const REPLICATED_HEADER_BYTES: usize = REPLICATED_HEADER;
 
     /// Whether this is a leadership barrier: a replicated entry a new leader appends in its own
     /// term so that quorum on it commits the earlier-term tail before it (Raft section 5.4.2).
@@ -242,49 +242,37 @@ impl<'a> Decision<'a> {
     /// A barrier carries no mutation. The journal commits, ships, and checkpoints it like any
     /// replicated entry but never hands it to a projection, recovery, or checkpoint callback.
     pub fn is_barrier(&self) -> bool {
-        self.term != 0 && self.mutation == BARRIER
+        self.descriptor().is_ok_and(|d| d == BARRIER)
     }
 
     pub fn decode(record: &'a Record) -> Result<Self> {
-        Self::decode_bytes(record.mutation())
+        let decision = Self::decode_bytes(record.mutation())?;
+        decision.verify_record(record.extent().hash())?;
+        Ok(decision)
     }
 
     fn decode_bytes(bytes: &'a [u8]) -> Result<Self> {
-        if bytes.len() > HEADER && &bytes[..4] == MAGIC {
-            let mut cursor = model::binary::ByteCursor::new(&bytes[4..]);
-            let order = cursor.read_u64_be()?;
-            let epoch = cursor.read_u64_be()?;
-            if order == 0 {
-                return Err(Error::Corruption("invalid Store approval order".into()));
-            }
-            return Ok(Self {
-                order,
-                epoch,
-                term: 0,
-                origin: None,
-                mutation: cursor.remaining(),
-            });
+        let mut cursor = model::binary::BinaryReader::new(bytes, "approval");
+        cursor.expect_magic(MAGIC)?;
+        let order = cursor.read_u64_be()?;
+        let epoch = cursor.read_u64_be()?;
+        let term = cursor.read_u64_be()?;
+        let lane = cursor.read_bytes()?;
+        let sequence = cursor.read_u64_be()?;
+        if cursor.read_u8()? > DESTINATION {
+            return Err(Error::corruption("approval stamp"));
         }
-        if bytes.len() > REPLICATED_HEADER && &bytes[..4] == REPLICATED_MAGIC {
-            let mut cursor = model::binary::ByteCursor::new(&bytes[4..]);
-            let order = cursor.read_u64_be()?;
-            let epoch = cursor.read_u64_be()?;
-            let term = cursor.read_u64_be()?;
-            let origin_incarnation: [u8; 16] = cursor.read_bytes()?;
-            let origin_sequence = cursor.read_u64_be()?;
-            if order == 0 || term == 0 || origin_incarnation == [0; 16] || origin_sequence == 0 {
-                return Err(Error::Corruption(
-                    "invalid replicated Store approval header".into(),
-                ));
-            }
-            return Ok(Self {
-                order,
-                epoch,
-                term,
-                origin: Some((origin_incarnation, origin_sequence)),
-                mutation: cursor.remaining(),
-            });
+        if order == 0 || term == 0 || lane == [0; 16] || sequence == 0 {
+            return Err(Error::corruption("invalid approval position"));
         }
-        Err(Error::Corruption("invalid Store approval decision".into()))
+        let decision = Self {
+            order,
+            epoch,
+            term,
+            origin: Some((lane, sequence)),
+            mutation: cursor.remaining(),
+        };
+        decision.identity()?;
+        Ok(decision)
     }
 }

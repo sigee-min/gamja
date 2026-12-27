@@ -25,11 +25,6 @@ pub struct NodeJournalAdmission {
     timeout: Duration,
 }
 
-enum Fairness {
-    Immediate { _memory: MemoryLease },
-    Queued(Box<CommitQueue<Arc<JournalWaiter>>>),
-}
-
 struct JournalWaiter {
     // Identify the owner without retaining the Store that holds the coordinator.
     owner: Weak<Inner>,
@@ -39,22 +34,15 @@ struct JournalWaiter {
 struct State {
     appends: usize,
     waiters: usize,
-    fairness: Fairness,
+    queue: CommitQueue<Arc<JournalWaiter>>,
     history: Option<Box<trace::History>>,
 }
 
 impl State {
-    fn queue(&mut self) -> Option<&mut CommitQueue<Arc<JournalWaiter>>> {
-        match &mut self.fairness {
-            Fairness::Immediate { .. } => None,
-            Fairness::Queued(queue) => Some(queue),
-        }
-    }
-
     fn notify_next(&mut self) {
         if self.waiters != 0
             && self.appends < SLOTS
-            && let Some((_, waiter)) = self.queue().and_then(|queue| queue.next())
+            && let Some((_, waiter)) = self.queue.next()
         {
             // Each grant selects the next class. Leave any second slot for that handoff.
             waiter.ready.notify_one();
@@ -63,26 +51,26 @@ impl State {
 }
 
 impl NodeJournalAdmission {
-    fn admit(self: &Arc<Self>, store: &Store) -> Result<NodeJournalPermit> {
+    fn admit(self: &Arc<Self>, store: &Store, timeout: Duration) -> Result<NodeJournalPermit> {
         let class = model::io::current();
         let mut state = self.state.lock();
         let mut capture = None;
         if state.appends < SLOTS && state.waiters == 0 {
-            if let Some(queue) = state.queue() {
-                queue.start(class);
-            }
+            state.queue.start(class);
             state.appends += 1;
         } else {
             let waiting = state.waiters;
-            let queue = state
-                .queue()
-                .ok_or_else(|| Error::ResourceExhausted("shard append limit reached".into()))?;
+            if timeout.is_zero() {
+                return Err(Error::ResourceExhausted(
+                    "shard append limit reached".into(),
+                ));
+            }
             let waiter = store.register_journal_waiter()?;
             let signal = Arc::new(JournalWaiter {
                 owner: Arc::downgrade(&store.inner),
                 ready: Condvar::new(),
             });
-            let ticket = queue.push_waiter(
+            let ticket = state.queue.push_waiter(
                 class,
                 waiting,
                 self.max_waiters,
@@ -92,7 +80,7 @@ impl NodeJournalAdmission {
             state.waiters += 1;
             let initial = state.history.as_ref().map(|history| history.snapshot());
             let start = Instant::now();
-            let deadline = start + self.timeout;
+            let deadline = start + timeout;
             let mut expired = false;
             let result = loop {
                 // Only the requesting owner can cancel its wait.
@@ -106,8 +94,7 @@ impl NodeJournalAdmission {
                         "journal append wait timed out".into(),
                     ));
                 }
-                if state.appends < SLOTS && state.queue().is_some_and(|queue| queue.is_next(ticket))
-                {
+                if state.appends < SLOTS && state.queue.is_next(ticket) {
                     break Ok(());
                 }
                 // Enqueue, check eligibility, and park under the same lock used for signaling.
@@ -115,9 +102,7 @@ impl NodeJournalAdmission {
             };
             state.waiters -= 1;
             let waited = start.elapsed();
-            let eligible = result.is_ok()
-                || (state.appends < SLOTS
-                    && state.queue().is_some_and(|queue| queue.is_next(ticket)));
+            let eligible = result.is_ok() || (state.appends < SLOTS && state.queue.is_next(ticket));
             if let Some(initial) = initial
                 && (expired || waited >= Duration::from_millis(2))
                 && let Some(history) = state.history.as_mut()
@@ -126,9 +111,7 @@ impl NodeJournalAdmission {
                     .capture(initial, expired)
                     .map(|capture| capture.for_waiter(class, waited, eligible, result.is_ok()));
             }
-            if let Some(queue) = state.queue() {
-                queue.finish(ticket, waited, result.is_ok());
-            }
+            state.queue.finish(ticket, waited, result.is_ok());
             drop(signal);
             drop(waiter);
             if result.is_ok() {
@@ -161,22 +144,20 @@ impl NodeJournalAdmission {
     }
 
     pub(super) fn notify_owner_waiters(&self, owner: &Inner) {
-        let mut state = self.state.lock();
-        if let Some(queue) = state.queue() {
-            for waiter in queue.waiters() {
-                if std::ptr::eq(waiter.owner.as_ptr(), owner) {
-                    waiter.ready.notify_one();
-                }
+        let state = self.state.lock();
+        for waiter in state.queue.waiters() {
+            if std::ptr::eq(waiter.owner.as_ptr(), owner) {
+                waiter.ready.notify_one();
             }
         }
     }
 
     fn stats(&self) -> CommitQueueStats {
-        let mut state = self.state.lock();
-        let waiting = state.waiters;
-        state
-            .queue()
-            .map_or_else(CommitQueueStats::default, |queue| queue.snapshot(waiting))
+        if self.timeout.is_zero() {
+            return CommitQueueStats::default();
+        }
+        let state = self.state.lock();
+        state.queue.snapshot(state.waiters)
     }
 }
 
@@ -219,7 +200,7 @@ impl Drop for LocalWaiter<'_> {
 }
 
 impl Store {
-    /// Reserve the fixed coordinator storage from this owner's budget. Zero timeout disables waits.
+    /// Reserve the fixed coordinator storage from this owner's budget. Zero timeout disables raw append waits.
     pub fn create_node_journal_admission(
         &self,
         max_waiters: usize,
@@ -236,27 +217,14 @@ impl Store {
         } else {
             0
         };
-        let queue_bytes = if timeout.is_zero() {
-            0
-        } else {
-            size_of::<CommitQueue<Arc<JournalWaiter>>>()
-        };
         let memory = self.reserve_memory(
-            size_of::<NodeJournalAdmission>()
-                + queue_bytes
-                + 2 * size_of::<usize>()
-                + history_bytes,
+            size_of::<NodeJournalAdmission>() + 2 * size_of::<usize>() + history_bytes,
         )?;
-        let fairness = if timeout.is_zero() {
-            Fairness::Immediate { _memory: memory }
-        } else {
-            Fairness::Queued(Box::new(CommitQueue::new(memory)))
-        };
         Ok(Arc::new(NodeJournalAdmission {
             state: Mutex::new(State {
                 appends: 0,
                 waiters: 0,
-                fairness,
+                queue: CommitQueue::new(memory),
                 history: tracing.then(|| Box::new(trace::History::default())),
             }),
             max_waiters,
@@ -298,6 +266,11 @@ impl Store {
 
     pub(crate) fn admit_journal(&self) -> Result<Permit> {
         let mut local = self.journal_state()?;
+        if local.journal_queue.is_some() {
+            return Err(Error::ResourceExhausted(
+                "shard append limit reached".into(),
+            ));
+        }
         let Some(node) = self.inner.journal.node_admission.get() else {
             local.reserve_journal()?;
             return Ok(Permit::new(self.inner.clone(), Kind::Journal));
@@ -308,10 +281,89 @@ impl Store {
         }
         drop(local);
 
-        let shared = node.admit(self)?;
+        let shared = node.admit(self, node.timeout)?;
         self.journal_state()?.reserve_journal()?;
         let mut permit = Permit::new(self.inner.clone(), Kind::Journal);
         permit.shared = Some(shared);
+        Ok(permit)
+    }
+
+    pub(crate) fn admit_certified_journal(&self) -> Result<Permit> {
+        let end = Instant::now() + Duration::from_secs(2);
+        let node = self.node_journal_admission();
+        let mut local = self.journal_state()?;
+        if let Some(node) = node
+            && local.journal_slots.unwrap_or(SLOTS) == SLOTS
+        {
+            drop(local);
+            let shared = node.admit(self, end.saturating_duration_since(Instant::now()))?;
+            self.journal_state()?.reserve_journal()?;
+            let mut permit = Permit::new(self.inner.clone(), Kind::Journal);
+            permit.shared = Some(shared);
+            return Ok(permit);
+        }
+        // Standalone stores and stricter partitions need a fair turn at their own cap.
+        let mut waiter = None;
+        if local.journal_queue.is_some() || local.check_journal_capacity().is_err() {
+            let waiting = local.journal_waiters;
+            waiter = Some(self.register_journal_waiter_in(&mut local)?);
+            let mut state = local;
+            if state.journal_queue.is_none() {
+                state.journal_queue = Some(Box::new(CommitQueue::new(
+                    self.inner
+                        .budget
+                        .reserve(size_of::<CommitQueue>(), BudgetClass::General)?,
+                )));
+            }
+            let ticket = state.journal_queue.as_mut().ok_or_else(lock_error)?.push(
+                model::io::current(),
+                waiting,
+                self.limits().max_write_waiters,
+                "journal append waiter limit reached",
+            )?;
+            let start = Instant::now();
+            let result = loop {
+                if let Err(e) = self.check_journal_state(&state) {
+                    break Err(e);
+                }
+                let remaining = end.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break Err(Error::ResourceExhausted(
+                        "certified journal append permit unavailable".into(),
+                    ));
+                }
+                if state.check_journal_capacity().is_ok()
+                    && state
+                        .journal_queue
+                        .as_ref()
+                        .is_some_and(|q| q.is_next(ticket))
+                {
+                    break Ok(());
+                }
+                state = state
+                    .wait_timeout(&self.inner.changed, remaining)
+                    .map_err(|_| {
+                        self.inner.fenced.store(true, Ordering::Release);
+                        lock_error()
+                    })?
+                    .0;
+            };
+            let queue = state.journal_queue.as_mut().ok_or_else(lock_error)?;
+            queue.finish(ticket, start.elapsed(), result.is_ok());
+            if queue.next().is_none() {
+                state.journal_queue = None;
+            }
+            self.inner.changed.notify_all();
+            result?;
+            local = state;
+        }
+        local.reserve_journal()?;
+        drop(local);
+        drop(waiter);
+        let mut permit = Permit::new(self.inner.clone(), Kind::Journal);
+        if let Some(node) = node {
+            permit.shared = Some(node.admit(self, end.saturating_duration_since(Instant::now()))?);
+        }
         Ok(permit)
     }
 

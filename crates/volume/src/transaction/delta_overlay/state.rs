@@ -452,6 +452,40 @@ impl DeltaOverlayState {
         self.wal.checkpoint()
     }
 
+    pub(super) fn prepare_staging(
+        &mut self,
+        claims: &super::PageClaims,
+        accepted: bool,
+        added: usize,
+        needed: usize,
+    ) -> Result<()> {
+        if accepted
+            && let Some(staging) = super::PageReserve::with_projection(claims, |credit| {
+                credit.map(|c| c.transfer(needed))
+            })
+        {
+            self.staging_lease.general.merge(staging?);
+            return Ok(());
+        }
+        self.wal.pending.lock().preserve(
+            self.charged()
+                .checked_add(added)
+                .ok_or_else(crate::budget::exhausted)?,
+        )?;
+        self.resize_staging_lease(needed)
+    }
+
+    pub(super) fn restore_staging(&mut self, claims: &super::PageClaims, accepted: bool) {
+        if accepted {
+            super::PageReserve::with_projection(claims, |credit| {
+                if let Some(c) = credit {
+                    let bytes = self.staging_lease.general.bytes();
+                    c.restore(self.staging_lease.general.split(bytes));
+                }
+            });
+        }
+        let _ = self.resize_staging_lease(0);
+    }
     pub(super) fn resize_staging_lease(&mut self, bytes: usize) -> Result<()> {
         self.staging_lease.resize(bytes)
     }
