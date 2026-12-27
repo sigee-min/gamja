@@ -31,6 +31,7 @@ pub use delta_overlay::{
 pub use export::{Export, Row};
 pub use inner::OverlayWriteGuard;
 pub use maintenance::Maintenance;
+pub(crate) use overlay_wal::wal_entry_bytes;
 pub use pins::{
     DEFAULT_HIGH_PRESSURE_PIN_TTL, DEFAULT_SNAPSHOT_PIN_TTL, HIGH_PRESSURE_DISK_USAGE_PCT,
     SnapshotPinPolicy,

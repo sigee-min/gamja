@@ -31,13 +31,15 @@ pub(super) fn max_batch_body_len(container: &BlockContainer) -> usize {
 }
 
 pub(super) fn wal_op_bytes(op: KvOp<'_>) -> Option<usize> {
-    match op {
-        KvOp::Put(key, value) => 1usize
-            .checked_add(4)?
-            .checked_add(key.len())?
-            .checked_add(4)?
-            .checked_add(value.len()),
-        KvOp::Delete(key) => 1usize.checked_add(4)?.checked_add(key.len()),
+    wal_entry_bytes(op.key().len(), op.value().map(<[u8]>::len))
+}
+
+pub(crate) fn wal_entry_bytes(key: usize, value: Option<usize>) -> Option<usize> {
+    let header = 1 + size_of::<u32>();
+    let bytes = header.checked_add(key)?;
+    match value {
+        Some(len) => bytes.checked_add(size_of::<u32>())?.checked_add(len),
+        None => Some(bytes),
     }
 }
 

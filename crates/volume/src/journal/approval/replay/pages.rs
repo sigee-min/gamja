@@ -61,14 +61,16 @@ impl RecordPages {
         at_projection: bool,
         mut edits: Vec<(&[u8], Option<usize>)>,
     ) -> Result<Self> {
-        let len = decision.mutation.len();
-        ProjectionOrigin::add_growth(&mut growth, len);
+        let origin = ProjectionOrigin::layout(decision.mutation.len());
+        growth.add(origin.0, origin.1, 1);
         let estimate = if at_projection {
-            let mut body = ProjectionOrigin::write_bytes(len) + 9;
-            let mut staging = ProjectionOrigin::staging(len)?;
-            for (len, value) in edits.iter().map(|(k, v)| (k.len(), *v)) {
-                body = body
-                    .checked_add(5 + len + value.map_or(0, |v| 4 + v))
+            let mut body = 0usize;
+            let mut staging = 0usize;
+            for (len, value) in
+                std::iter::once(origin).chain(edits.iter().map(|(k, v)| (k.len(), *v)))
+            {
+                body = crate::transaction::wal_entry_bytes(len, value)
+                    .and_then(|bytes| body.checked_add(bytes))
                     .ok_or_else(crate::budget::exhausted)?;
                 staging = staging
                     .checked_add(crate::transaction::staging_entry_bytes(len, value)?)
