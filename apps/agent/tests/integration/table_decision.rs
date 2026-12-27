@@ -274,6 +274,30 @@ fn verify(node: &AgentNode, table_id: TableId) -> Result<()> {
 #[test]
 fn table_decision_survives_two_group_promotion() -> Result<()> {
     let mut a = K4ReplicatedAgentPair::start("decision-owner", A)?;
+    let key = b"\x82tbl/guarded";
+    let edit = encode_tkv1_ops([TableKvOp::Put(key, b"x")], 0)?;
+    let deadline = model::KvCommitDeadline {
+        operation: model::OperationId(1),
+        before_ms: u64::MAX,
+    };
+    {
+        let shard = a.primary().microstore_router().primary_shard();
+        let (store, port) = shard.engine_composition_store();
+        store.flush_delta_overlay()?;
+        let before = shard.runtime().last_order();
+        let count = store.limits().max_write_operations - 1;
+        let full = encode_tkv1_ops(vec![TableKvOp::Put(key, b"x"); count], 0)?;
+        assert!(matches!(
+            port.commit_conditional_before(1, &full, deadline),
+            Err(model::Error::ResourceExhausted(_))
+        ));
+        assert_eq!(shard.runtime().last_order(), before);
+        assert!(store.get(key)?.is_none());
+        assert_eq!(
+            port.commit_conditional_before(1, &edit, deadline)?,
+            contracts::storage::KvCommitStatus::Committed
+        );
+    }
     let mut b = K4ReplicatedAgentPair::start("decision-peer", B)?;
     let tables = [
         streamed_tables(a.primary())?[0],
@@ -291,6 +315,9 @@ fn table_decision_survives_two_group_promotion() -> Result<()> {
     };
     a.restart(true)?;
     b.restart(true)?;
+    let shard = a.primary().microstore_router().primary_shard();
+    assert_eq!(shard.get(key)?.as_deref(), Some(b"x".as_slice()));
+    drop(shard);
     {
         let ca = connect(a.primary(), b.primary(), B)?;
         let cb = connect(b.primary(), a.primary(), A)?;

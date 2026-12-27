@@ -29,7 +29,7 @@ impl DeadlinePhase {
     }
 }
 
-fn binding(mutation: &[u8]) -> Result<(u64, KvCommitDeadline)> {
+pub(super) fn binding(mutation: &[u8]) -> Result<(u64, KvCommitDeadline)> {
     let (scope, _, _) = decode_mutation_header(mutation)?;
     let mut reader = BinaryReader::new(&mutation[TABLE_KV_MUTATION_BYTES..], "TKV1 deadline");
     Ok((

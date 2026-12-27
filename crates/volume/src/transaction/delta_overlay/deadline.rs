@@ -34,8 +34,12 @@ impl DeadlineReceipt {
         bytes: 2 * KEY + VALUE,
     };
 
-    pub fn add_growth(growth: &mut crate::tree::Growth) {
-        growth.add(KEY, Some(VALUE), 1);
+    /// The intent and either terminal outcome occupy the same entry.
+    pub fn layout(operation: model::OperationId) -> ([u8; KEY], usize) {
+        let mut key = [0; KEY];
+        key[..PREFIX.len()].copy_from_slice(PREFIX);
+        key[PREFIX.len()..].copy_from_slice(&operation.0.to_be_bytes());
+        (key, VALUE)
     }
 
     pub fn max_pages() -> usize {
@@ -48,9 +52,7 @@ impl DeadlineReceipt {
         guards: &[KvGuard<'_>],
         ops: &[KvOp<'_>],
     ) -> Self {
-        let mut key = [0; KEY];
-        key[..PREFIX.len()].copy_from_slice(PREFIX);
-        key[PREFIX.len()..].copy_from_slice(&deadline.operation.0.to_be_bytes());
+        let (key, _) = Self::layout(deadline.operation);
         let mut hash = blake3::Hasher::new();
         hash.update(&scope.to_be_bytes());
         hash.update(&deadline.before_ms.to_be_bytes());

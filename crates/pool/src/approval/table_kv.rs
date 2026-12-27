@@ -81,14 +81,15 @@ pub(crate) fn matches(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(TKV1_MAGIC)
 }
 
-pub(super) fn projection_growth<'a>(
+pub(super) fn projection_pages(
     store: &Store,
     decision: &Decision<'_>,
-    payload: &'a [u8],
-    growth: &mut volume::tree::Growth,
-    edits: &mut Vec<(&'a [u8], Option<usize>)>,
-) -> Result<()> {
-    let (_, bytes, ops) = decode_mutation_header(decision.descriptor()?)?;
+    payload: &[u8],
+) -> Result<volume::journal::approval::RecordPages> {
+    let descriptor = decision.descriptor()?;
+    let (_, bytes, ops) = decode_mutation_header(descriptor)?;
+    let mut growth = volume::tree::Growth::default();
+    let mut edits = Vec::new();
     if bytes != payload.len() {
         return Err(Error::corruption("invalid TKV1 payload length"));
     }
@@ -96,16 +97,19 @@ pub(super) fn projection_growth<'a>(
         TableKvOp::Put(k, v) => {
             edits.push((k, Some(v.len())));
             if dataset::is_command(k) {
-                dataset::command_growth(growth);
+                dataset::command_growth(&mut growth);
             }
         }
         TableKvOp::Delete(k) => edits.push((k, None)),
         TableKvOp::AssertAbsent(_) | TableKvOp::AssertEq(_, _) => {}
     })?;
-    if decision.descriptor()?.len() == deadline::GUARDED_BYTES {
-        DeadlineReceipt::add_growth(growth);
+    let receipt;
+    if descriptor.len() == deadline::GUARDED_BYTES {
+        let (_, deadline) = deadline::binding(descriptor)?;
+        receipt = DeadlineReceipt::layout(deadline.operation);
+        edits.push((&receipt.0, Some(receipt.1)));
     }
-    Ok(())
+    volume::journal::approval::RecordPages::local(store, decision, growth, true, edits)
 }
 
 pub(super) fn tkv1_limits_for_store(store: &Store) -> Tkv1Limits {

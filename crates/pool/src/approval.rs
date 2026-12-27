@@ -162,10 +162,8 @@ fn record_pages(store: &Store, decision: &Decision<'_>, payload: &[u8]) -> Resul
         ..*decision
     };
     let mut growth = volume::tree::Growth::default();
-    let mut edits = Vec::new();
-    let eager = table_kv::matches(decision);
-    if eager {
-        table_kv::projection_growth(store, decision, payload, &mut growth, &mut edits)?;
+    if table_kv::matches(decision) {
+        return table_kv::projection_pages(store, decision, payload);
     } else if block::approval::matches(decision) {
         block::approval::checkpoint_growth(&native, !payload.is_empty(), &mut growth)?;
     } else if files_approval::matches(decision) {
@@ -177,7 +175,7 @@ fn record_pages(store: &Store, decision: &Decision<'_>, payload: &[u8]) -> Resul
     } else {
         return Ok(RecordPages::default());
     }
-    RecordPages::local(store, decision, growth, eager, edits)
+    RecordPages::local(store, decision, growth, false, Vec::new())
 }
 
 /// One projection and checkpoint owner for the protocols sharing this Store.

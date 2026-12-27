@@ -88,16 +88,8 @@ impl ProjectionOrigin {
         Ok(value)
     }
 
-    pub(super) fn staging(len: usize) -> Result<usize> {
-        crate::transaction::staging_entry_bytes(KEY_LEN, Some(POSITION_BYTES + len))
-    }
-
-    pub(super) fn add_growth(growth: &mut crate::tree::Growth, len: usize) {
-        growth.add(KEY_LEN, Some(POSITION_BYTES + len), 1);
-    }
-
-    pub(super) fn write_bytes(len: usize) -> usize {
-        KEY_LEN + POSITION_BYTES + len
+    pub(super) fn layout(len: usize) -> (usize, Option<usize>) {
+        (KEY_LEN, Some(POSITION_BYTES + len))
     }
 
     pub fn max_pages() -> usize {
