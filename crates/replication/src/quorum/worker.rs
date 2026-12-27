@@ -19,9 +19,10 @@ pub(super) fn peer_worker_loop(
     shared: Arc<SharedState>,
     track: Arc<PeerTrack>,
     client: Arc<dyn QuorumReplica>,
+    fence: bool,
 ) {
     loop {
-        match track.queue.pop_blocking() {
+        match track.queue.pop_blocking(fence) {
             PeerCommand::Shutdown => break,
             PeerCommand::Replicate { batch, votes } => {
                 let extra = track.queue.drain_contiguous_replicates(&batch);
@@ -79,50 +80,11 @@ fn handle_peer_replicate(
     #[cfg(any(test, feature = "test-diagnostics"))]
     // The merged request's last order belongs to the last vote round.
     let context = votes_list.last().map(|v| v.context).unwrap_or_default();
-    let reply = {
-        #[cfg(any(test, feature = "test-diagnostics"))]
-        let _rpc = crate::trace::start_for(
-            crate::trace::Stage::ReplicateRpc,
-            crate::trace::Context {
-                peer: track.replica.0,
-                ..context
-            },
-        );
-        client.replicate_batch(batch)
-    };
-    let outcome = match reply {
-        Ok(ReplicateReply::Accepted { durable_order, .. }) => {
-            track.record_durable(durable_order);
-            ShipResult::Shipped
-        }
-        Ok(ReplicateReply::StaleTerm { current_term }) => {
-            track.reachable.store(true, Ordering::Release);
-            ShipResult::StaleTerm(current_term)
-        }
-        Ok(ReplicateReply::LogGap {
-            term,
-            last_durable_order,
-            ..
-        }) => {
-            track.reachable.store(true, Ordering::Release);
-            if term > batch.term {
-                ShipResult::StaleTerm(term)
-            } else {
-                #[cfg(any(test, feature = "test-diagnostics"))]
-                let _round = context.enter();
-                ship_log(
-                    shared,
-                    track,
-                    client,
-                    last_durable_order,
-                    batch.last_order(),
-                )
-            }
-        }
-        Err(error) => {
-            track.record_rpc_failure(&error);
-            ShipResult::Failed
-        }
+    #[cfg(any(test, feature = "test-diagnostics"))]
+    let _round = context.enter();
+    let outcome = match send_records(track, client, batch) {
+        ShipResult::Gap(cursor) => ship_log(shared, track, client, cursor, batch.last_order()),
+        result => result,
     };
     match outcome {
         ShipResult::Shipped => {
@@ -136,7 +98,7 @@ fn handle_peer_replicate(
                 votes.record_stale_term(higher);
             }
         }
-        ShipResult::StaleTerm(_) | ShipResult::Failed => {
+        ShipResult::Gap(_) | ShipResult::StaleTerm(_) | ShipResult::Failed => {
             for votes in votes_list {
                 votes.record_failure();
             }
@@ -146,8 +108,60 @@ fn handle_peer_replicate(
 
 enum ShipResult {
     Shipped,
+    Gap(u64),
     StaleTerm(AuthorityTerm),
     Failed,
+}
+
+/// A gap is a repair cursor, never a vote. Even a merged request needs an
+/// acknowledgement for its exact physical end in the sending authority term.
+fn send_records(
+    track: &PeerTrack,
+    client: &dyn QuorumReplica,
+    batch: &ReplicatedBatch,
+) -> ShipResult {
+    #[cfg(any(test, feature = "test-diagnostics"))]
+    let _rpc = crate::trace::start_for(
+        crate::trace::Stage::ReplicateRpc,
+        crate::trace::Context {
+            peer: track.replica.0,
+            order: batch.last_order(),
+            ..crate::trace::current()
+        },
+    );
+    let reply = match client.replicate_batch(batch) {
+        Ok(reply) => reply,
+        Err(error) => {
+            track.record_rpc_failure(&error);
+            return ShipResult::Failed;
+        }
+    };
+    track.reachable.store(true, Ordering::Release);
+    match reply {
+        ReplicateReply::Accepted {
+            term,
+            durable_order,
+        } if term == batch.term && durable_order == batch.last_order() => {
+            track
+                .durable_order
+                .fetch_max(durable_order, Ordering::AcqRel);
+            ShipResult::Shipped
+        }
+        ReplicateReply::LogGap {
+            term,
+            last_durable_order,
+            ..
+        } if term == batch.term && last_durable_order < batch.prev_order => {
+            ShipResult::Gap(last_durable_order)
+        }
+        ReplicateReply::StaleTerm { current_term }
+        | ReplicateReply::Accepted {
+            term: current_term, ..
+        }
+        | ReplicateReply::LogGap {
+            term: current_term, ..
+        } => ShipResult::StaleTerm(current_term),
+    }
 }
 
 /// Ship this leader's log to a peer from the peer-reported `cursor` until it holds `target`.
@@ -163,71 +177,39 @@ fn ship_log(
     target: u64,
 ) -> ShipResult {
     for _ in 0..MAX_LOG_GAP_BACKFILL_ROUNDS {
-        if cursor >= target {
-            return ShipResult::Shipped;
-        }
-        let Ok(slice) = shared
-            .storage
-            .log
-            .read(cursor, MAX_FETCH_LOG_ENTRIES, MAX_FETCH_LOG_BYTES)
-        else {
+        let Ok(slice) = shared.storage.log.read_through(
+            cursor,
+            target,
+            MAX_FETCH_LOG_ENTRIES,
+            MAX_FETCH_LOG_BYTES,
+        ) else {
             return ShipResult::Failed;
         };
         if slice.batches.is_empty() {
-            return ShipResult::Failed;
+            break;
         }
-        for mut held in slice.batches {
-            held.entries.retain(|entry| entry.order <= target);
-            if held.entries.is_empty() {
-                break;
+        for held in slice.batches {
+            if shared.is_deposed() || held.prev_order != cursor || held.last_order() > target {
+                return ShipResult::Failed;
             }
-            // Re-send under this leader's authority, preserving each entry's creation term and
-            // its predecessor cursor so the peer's log matching stays exact.
             let mut held = held.with_authority(shared.identity.term, shared.identity.replica);
             held.leader_commit = shared.progress.committed_order.load(Ordering::Acquire);
-            let reply = {
-                #[cfg(any(test, feature = "test-diagnostics"))]
-                let _rpc = crate::trace::start_for(
-                    crate::trace::Stage::ReplicateRpc,
-                    crate::trace::Context {
-                        peer: track.replica.0,
-                        order: held.last_order(),
-                        ..crate::trace::current()
-                    },
-                );
-                client.replicate_batch(&held)
-            };
-            match reply {
-                Ok(ReplicateReply::Accepted { durable_order, .. }) => {
-                    track.record_durable(durable_order);
-                    cursor = durable_order;
-                }
-                Ok(ReplicateReply::StaleTerm { current_term }) => {
-                    return ShipResult::StaleTerm(current_term);
-                }
-                Ok(ReplicateReply::LogGap {
-                    term,
-                    last_durable_order,
-                    ..
-                }) => {
-                    if term > shared.identity.term {
-                        return ShipResult::StaleTerm(term);
+            match send_records(track, client, &held) {
+                ShipResult::Shipped => {
+                    cursor = held.last_order();
+                    if cursor == target {
+                        return ShipResult::Shipped;
                     }
-                    cursor = last_durable_order;
+                }
+                ShipResult::Gap(order) => {
+                    cursor = order;
                     break;
                 }
-                Err(error) => {
-                    track.record_rpc_failure(&error);
-                    return ShipResult::Failed;
-                }
+                result => return result,
             }
         }
     }
-    if cursor >= target {
-        ShipResult::Shipped
-    } else {
-        ShipResult::Failed
-    }
+    ShipResult::Failed
 }
 
 fn handle_peer_read_fence(
@@ -254,10 +236,7 @@ fn handle_peer_read_fence(
     };
     match reply {
         Ok(ReadFenceReply::Confirmed { durable_order, .. }) => {
-            track.reachable.store(true, Ordering::Release);
-            track
-                .durable_order
-                .fetch_max(durable_order, Ordering::AcqRel);
+            track.record_durable(durable_order);
             votes.record_success();
         }
         Ok(ReadFenceReply::StaleTerm { current_term }) => {

@@ -49,6 +49,9 @@ pub(crate) struct JournalBackings {
 }
 
 pub(crate) struct ReadState {
+    /// Serialize the root swap with a concurrent overlay publication and
+    /// generation capture. Never hold this across group I/O.
+    pub(super) root_swap: parking_lot::Mutex<()>,
     pub(crate) published: ArcSwapOption<PublishedView>,
     pub(crate) filter_state: parking_lot::Mutex<Arc<crate::tree::filter::PrefixFilter>>,
     pub(crate) views: Arc<ReadViewRegistry>,
@@ -175,6 +178,7 @@ pub(crate) struct Admission {
     pub cow_waiters: usize,
     pub overlay_waiters: usize,
     pub journal_appends: usize,
+    pub(super) journal_queue: Option<Box<queue::CommitQueue>>,
     pub(super) journal_slots: Option<usize>,
     read_views: Arc<ReadViewRegistry>,
     pub waiters: usize,
@@ -196,6 +200,7 @@ impl Admission {
             overlay_waiters: 0,
             journal_appends: 0,
             journal_slots: None,
+            journal_queue: None,
             read_views,
             waiters: 0,
             queue: Box::new(queue::CommitQueue::new_unleased()),
@@ -417,7 +422,8 @@ impl Drop for AdmissionLease {
                     || admission.overlay_waiters != 0))
             || (matches!(self.kind, Kind::Journal)
                 && admission.journal_waiters != 0
-                && self.inner.journal.node_admission.get().is_none())
+                && (admission.journal_queue.is_some()
+                    || self.inner.journal.node_admission.get().is_none()))
         {
             self.inner.changed.notify_all();
         }

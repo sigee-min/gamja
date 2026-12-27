@@ -302,6 +302,9 @@ pub(super) fn run_one_bg_flush_cycle(store: &Store) -> bool {
         if state.charged() < store.overlay_soft_watermark_bytes() {
             return false;
         }
+        if store.drain_projection(&mut state).is_err() {
+            return false;
+        }
         let Some(epoch) = state.begin_bg_flush() else {
             return false;
         };

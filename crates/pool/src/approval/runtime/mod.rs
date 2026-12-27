@@ -261,20 +261,33 @@ impl Runtime {
     /// secondary shard's own embedded `BlockContainer` approval journal and `Store`.
     pub fn apply_routed_entry(&self, entry: RoutedShardEntry<'_>) -> Result<()> {
         let _guard = self.routed_apply_lock.lock();
-        let origin =
-            ProjectionOrigin::new(entry.origin_incarnation, entry.origin_sequence, entry.term)?;
+        let decision = volume::journal::approval::Decision {
+            order: 0,
+            epoch: entry.epoch,
+            term: entry.term,
+            origin: Some((entry.origin_incarnation, entry.origin_sequence)),
+            mutation: entry.mutation,
+        };
         let executor = &self.bound.shared.executor;
-        if executor.has_origin(origin)? {
-            return Ok(());
-        }
+        let known = || {
+            executor.has_origin(ProjectionOrigin::for_mutation(
+                entry.origin_incarnation,
+                entry.origin_sequence,
+                entry.term,
+                entry.epoch,
+                entry.mutation,
+                entry.payload,
+            )?)
+        };
         // A secondary proof is written only after quorum. Finish a crash
         // between append and projection before allocating another order.
         let last = self.last_order();
         if self.projected_order() < last {
             self.project_through(last)?;
-            if executor.has_origin(origin)? {
-                return Ok(());
-            }
+        }
+        let retired = || executor.routed_through(&decision, entry.payload);
+        if retired()? || known()? || retired()? {
+            return Ok(());
         }
         let next_order = last
             .checked_add(1)
@@ -288,7 +301,8 @@ impl Runtime {
             mutation: entry.mutation,
             payload: entry.payload,
         };
-        (self as &dyn replication::ApprovalApplyPort).append_routed_batch(&[record])?;
+        (self as &dyn replication::ApprovalApplyPort)
+            .with_routed_room(|| executor.append_destination(&record))?;
         self.project_through(next_order)?;
         Ok(())
     }

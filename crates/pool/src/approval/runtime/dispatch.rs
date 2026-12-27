@@ -113,6 +113,26 @@ pub(crate) enum PreparedPayload {
 }
 
 impl PreparedWrite {
+    pub(in crate::approval) fn bind(
+        &mut self,
+        lane: [u8; 16],
+        serial: u64,
+        term: u64,
+        participant: u32,
+    ) -> Result<()> {
+        let mut bytes = self.encoded.as_slice().to_vec();
+        Decision::bind_record(
+            &mut bytes,
+            self.payload.wire_payload(),
+            lane,
+            serial,
+            term,
+            participant,
+        )?;
+        self.encoded = EncodedDecision::Heap(bytes);
+        Ok(())
+    }
+
     fn as_record((index, write): &mut (usize, Self)) -> BatchRecord<'_> {
         let (descriptor, payload) = write.payload.record_parts();
         BatchRecord {
@@ -351,6 +371,21 @@ impl Runtime {
                         )),
                     }
                 })
+            });
+            let result = result.and_then(|prepared| {
+                let Some(mut write) = prepared else {
+                    return Ok(None);
+                };
+                let (lane, first) = publication.origin_identity()?;
+                let serial = first
+                    .checked_add(survivor_offset as u64)
+                    .ok_or_else(|| Error::conflict("approval serial"))?;
+                let term = match &active_quorum {
+                    BatchQuorum::Standalone => self.last_term().max(1),
+                    BatchQuorum::Primary { term, .. } => term.get(),
+                };
+                write.bind(lane, serial, term, self.shard_id())?;
+                Ok(Some(write))
             });
             let slot_outcome = match result {
                 Ok(Some(write)) => {

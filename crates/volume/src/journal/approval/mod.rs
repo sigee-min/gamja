@@ -17,6 +17,10 @@ use std::{
 /// Maximum number of mutually non-conflicting mutations grouped into one lane commit batch.
 pub const MAX_BATCH: usize = 8;
 
+/// Physical records across the two lanes.
+pub(super) const WINDOW: usize = 2 * super::SLOTS as usize;
+const _: () = assert!(MAX_BATCH > 0 && MAX_BATCH < super::SLOTS as usize);
+
 /// Stack-allocated bounded batch container (1..=MAX_BATCH items, zero heap allocation).
 #[derive(Debug)]
 pub struct BatchItems<T> {

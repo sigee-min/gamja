@@ -207,6 +207,34 @@ fn flush_overlay_into_group(
 }
 
 impl Store {
+    pub(crate) fn sync_projection(&self) -> Result<()> {
+        // The checkpoint already pinned its visible prefix. Later frames
+        // keep their own barrier even if this flush included them.
+        let target = self
+            .inner
+            .delta_overlay
+            .lock_state(&self.inner)?
+            .wal
+            .pending_target();
+        if let Some((ring, seq)) = target {
+            ring.sync_frames()
+                .inspect_err(|_| self.inner.fenced.store(true, Ordering::Release))?;
+            self.inner
+                .delta_overlay
+                .lock_state(&self.inner)?
+                .wal
+                .synced_through(seq);
+        }
+        Ok(())
+    }
+
+    pub(super) fn drain_projection(&self, state: &mut DeltaOverlayState) -> Result<()> {
+        state
+            .wal
+            .sync_pending()
+            .inspect_err(|_| self.inner.fenced.store(true, Ordering::Release))
+    }
+
     pub fn flush_delta_overlay(&self) -> Result<OverlayFlushStats> {
         if self.is_fenced() {
             return Err(fenced());
@@ -302,6 +330,7 @@ impl Store {
                 generation: self.generation()?,
             });
         }
+        self.drain_projection(state)?;
         let flushed_ops = state.pending_ops();
         let flushed_bytes = state.charged();
         let generation = match self.commit_overlay_iter(

@@ -462,18 +462,28 @@ impl Store {
             }
             let fits = pages.is_some_and(|pages| {
                 if matches!(batch, EpochBatch::Accepted(_)) {
-                    overlay.claims.projection_fits(pages)
+                    overlay
+                        .claims
+                        .reserve_projection_room(pages, state.flushing.is_some())
                 } else {
                     overlay.claims.fits(pages, removal)
                 }
             });
             // Flushing writes shared leaves once, so it returns most of what is claimed.
-            let full = !state.is_empty() && (state.wal.needs_ring_flush(wal_bytes) || !fits);
+            let accepted = matches!(batch, EpochBatch::Accepted(_));
+            let credit = if accepted {
+                super::PageReserve::with_projection(&overlay.claims, |p| p.map_or(0, |p| p.bytes))
+            } else {
+                0
+            };
+            let full = state.wal.needs_ring_flush(wal_bytes, credit) || !fits;
             let needed = state.staging_bytes_for_batch(op_count, added_bytes)?;
             if let Some(pages) = pages
                 && fits
                 && !full
-                && state.resize_staging_lease(needed).is_ok()
+                && state
+                    .prepare_staging(&overlay.claims, accepted, added_bytes, needed)
+                    .is_ok()
             {
                 return Ok((state, Room { pages, removal }));
             }
@@ -517,13 +527,16 @@ impl Store {
                 state = overlay.lock_state(&self.inner)?;
                 continue;
             }
+            if state.wal.needs_ring_flush(wal_bytes, credit) {
+                return Err(Error::ResourceExhausted("overlay reservation".into()));
+            }
             let pages = pages.ok_or_else(crate::budget::exhausted)?;
-            state.resize_staging_lease(needed)?;
+            state.prepare_staging(&overlay.claims, accepted, added_bytes, needed)?;
             return Ok((state, Room { pages, removal }));
         }
     }
 
-    fn published_generation(&self) -> Option<u64> {
+    pub(crate) fn published_generation(&self) -> Option<u64> {
         let published = self.inner.reads.published.load();
         published.as_ref().map(|view| view.reader.generation())
     }
@@ -652,19 +665,29 @@ impl Store {
             claims.claim(pages, removal)
         };
         if let Err(error) = claim {
-            let _ = state.resize_staging_lease(0);
+            state.restore_staging(claims, accepted);
             return Err(KvCommitFailure::RejectedBeforeDurability(error));
         }
+        let deferred = if accepted {
+            super::PageReserve::with_projection(claims, |p| {
+                p.map(|p| std::mem::take(&mut p.journal_backed))
+            })
+            .unwrap_or_default()
+        } else {
+            false
+        };
         let wal_res = match &batch {
-            EpochBatch::Borrowed(ops) | EpochBatch::Accepted(ops) => state.wal.append_batch(ops),
+            EpochBatch::Borrowed(ops) | EpochBatch::Accepted(ops) => {
+                state.wal.append_batch(ops, deferred)
+            }
             EpochBatch::Arena { batch, wal_bytes } => {
                 state
                     .wal
-                    .append_batch_iter(batch.iter_ops(), batch.op_count(), *wal_bytes)
+                    .append_batch_iter(batch.iter_ops(), batch.op_count(), *wal_bytes, false)
             }
         };
         if let Err(failure) = wal_res {
-            let _ = state.resize_staging_lease(0);
+            state.restore_staging(claims, accepted);
             // A definite rejection holds no pages; any other failure fences below.
             if accepted {
                 claims.finish_projection(pages, false);
@@ -686,14 +709,14 @@ impl Store {
             counted.keep();
         }
 
-        // Durability point passed: `OverlayWal::append_batch` synced this batch.
+        // The ordinary WAL or the checked approval journal now covers the edit.
         // Publish the in-memory overlay state cleanly and never surface retryable
         // `ResourceExhausted` to callers or group-commit waiters past this point.
         let generation = self
             .publish_durable_epoch(&mut state, batch)
             .map_err(KvCommitFailure::MayBeDurable)?;
 
-        // Published: the epoch is durable in the WAL and visible to readers, so
+        // The epoch is now visible to readers, so
         // its outcome is settled. Flushing it into the tree is maintenance that
         // recovery or the next epoch repeats; a failure there must not report
         // the durable write as rejected. Any unrecoverable fault fences the Store.
@@ -715,17 +738,13 @@ impl Store {
             EpochBatch::Arena { batch, .. } => state.apply_in_memory_iter(batch.iter_ops()),
         }
         let lease_res = state.resize_post_mutation_lease(0);
-        // Overlay admission excludes CoW writers. An in-flight background flush
-        // alone can publish a new root under us, so hold its group lock across
-        // publication and generation capture only while that flush is active.
-        let _root = state
+        // Overlay admission excludes all root publishers except a frozen
+        // fold. Serialize with its reader swap, leaving the page writes and
+        // durability waits outside the publication critical section.
+        let _swap = state
             .flushing
-            .is_some()
-            .then(|| self.inner.lock_group())
-            .transpose()
-            .map_err(|error| {
-                Error::OutcomeUnknown(format!("post-WAL root lock failed: {error}").into())
-            })?;
+            .as_ref()
+            .map(|_| self.inner.reads.root_swap.lock());
         self.publish_overlay_state(state);
         if let Err(error) = lease_res {
             if must_fence(&error, WritePhase::Published) {

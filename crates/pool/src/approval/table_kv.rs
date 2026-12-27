@@ -52,7 +52,7 @@ impl super::Runtime {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum ApplyMode {
     Local,
     Approved(Option<ProjectionOrigin>),
@@ -88,7 +88,7 @@ pub(super) fn projection_growth<'a>(
     growth: &mut volume::tree::Growth,
     edits: &mut Vec<(&'a [u8], Option<usize>)>,
 ) -> Result<()> {
-    let (_, bytes, ops) = decode_mutation_header(decision.mutation)?;
+    let (_, bytes, ops) = decode_mutation_header(decision.descriptor()?)?;
     if bytes != payload.len() {
         return Err(Error::corruption("invalid TKV1 payload length"));
     }
@@ -102,7 +102,7 @@ pub(super) fn projection_growth<'a>(
         TableKvOp::Delete(k) => edits.push((k, None)),
         TableKvOp::AssertAbsent(_) | TableKvOp::AssertEq(_, _) => {}
     })?;
-    if decision.mutation.len() == deadline::GUARDED_BYTES {
+    if decision.descriptor()?.len() == deadline::GUARDED_BYTES {
         DeadlineReceipt::add_growth(growth);
     }
     Ok(())
@@ -323,7 +323,7 @@ fn apply_ops_to_store(
         let pool = slabs
             .pool
             .ok_or_else(|| Error::corruption("dataset purge lacks pool"))?;
-        dataset::project(pool, k, v, origin.copied())?;
+        dataset::project(pool, k, v, origin.cloned())?;
         return store.generation().map(Some);
     }
     let fabric = slabs.pool.and_then(|p| p.blob.fabric().map(Arc::as_ref));
@@ -378,7 +378,7 @@ fn apply_ops_to_store(
                 crate::object_approval::has_pending(&runtime.bound.shared.projection)
             })?;
         }
-        apply_cow_kv_ops_to_store(store, &guards, &kv_ops, mode)?
+        apply_cow_kv_ops_to_store(store, &guards, &kv_ops, &mode)?
     } else {
         match mode {
             ApplyMode::Local if guards.is_empty() => store
@@ -422,7 +422,7 @@ pub(super) fn project_prepared(
         ));
     }
     let decision = Decision::decode(record)?;
-    let (_table_id, payload_len, op_count) = decode_mutation_header(decision.mutation)?;
+    let (_table_id, payload_len, op_count) = decode_mutation_header(decision.descriptor()?)?;
     if payload_len == 0
         || record.payload_bytes() != payload_len as u64
         || payload_bytes.len() != payload_len
@@ -433,7 +433,7 @@ pub(super) fn project_prepared(
         ));
     }
     let origin = ProjectionOrigin::from_decision(&decision)?;
-    if let Some(mark) = origin
+    if let Some(mark) = &origin
         && mark.persisted(store)?
     {
         edits::replay(
@@ -454,7 +454,7 @@ pub(super) fn project_prepared(
         reservation,
         None,
         origin,
-        decision.mutation,
+        decision.descriptor()?,
         ProjectionSlabs {
             replay: None,
             pool,
@@ -567,7 +567,7 @@ pub(crate) fn project(
             "TKV1 projection received proof from another Store".into(),
         ));
     }
-    let (_table_id, payload_len, op_count) = decode_mutation_header(decision.mutation)?;
+    let (_table_id, payload_len, op_count) = decode_mutation_header(decision.descriptor()?)?;
     if payload_len == 0
         || record.payload_bytes() != payload_len as u64
         || payload_len > store.limits().max_transfer_bytes
@@ -587,7 +587,7 @@ pub(crate) fn project(
     let decoder = project_tkv1_decoder(store, &raw, op_count).map_err(approved_projection_error)?;
     let reservation = ApplyReservation::new(store, decoder.operation_count())
         .map_err(approved_projection_error)?;
-    if let Some(mark) = origin
+    if let Some(mark) = &origin
         && mark.persisted(store)?
     {
         return edits::replay(store, pool, decoder);
@@ -599,7 +599,7 @@ pub(crate) fn project(
         &reservation,
         observer.as_deref().and_then(Option::as_ref),
         origin,
-        decision.mutation,
+        decision.descriptor()?,
         ProjectionSlabs {
             runtime,
             replay: pool.map(|p| p.blob.slab().as_ref()),

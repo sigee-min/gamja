@@ -3,43 +3,48 @@ use crate::{
     Store,
     device::{FaultAction, FaultInjection},
     journal::{
-        SLOTS, Shard,
+        Shard,
         tests::{create_pool, reopen_pool},
     },
     test_support::inject_store_fault,
 };
 use std::sync::Arc;
 
-fn open_pair(
+pub(super) fn open_pair(
     store: &Arc<Store>,
     create: bool,
     f: impl FnMut(Payload<'_>, &crate::journal::Record, Decision<'_>) -> Result<()>,
 ) -> Result<ApprovalJournal> {
     let container = store.block_container();
-    let shards = if create {
-        [
-            Shard::create_embedded(container, store.clone(), 0)?,
-            Shard::create_embedded(container, store.clone(), 1)?,
-        ]
-    } else {
-        [
-            Shard::open_embedded(container, store.clone(), 0, true)?,
-            Shard::open_embedded(container, store.clone(), 1, true)?,
-        ]
-    };
-    ApprovalJournal::recover(shards, f)
+    let [a, b] = [0, 1].map(|i| {
+        if create {
+            Shard::create_embedded(container, store.clone(), i)
+        } else {
+            Shard::open_embedded(container, store.clone(), i, true)
+        }
+    });
+
+    ApprovalJournal::recover(
+        [a?, b?],
+        Box::new(|store, d, _, _| {
+            RecordPages::local(store, d, Default::default(), true, vec![(b"k", Some(1))])
+        }),
+        f,
+    )
 }
 
-fn replicated(order: u64, term: u64, mutation: &'static [u8]) -> ReplicatedRecord<'static> {
-    ReplicatedRecord {
-        order,
-        epoch: 1,
-        term,
-        origin_incarnation: [7; 16],
-        origin_sequence: order,
-        mutation,
-        payload: mutation,
-    }
+macro_rules! replicated {
+    ($order:expr,$term:expr,$body:expr) => {
+        ReplicatedRecord {
+            order: $order,
+            epoch: 1,
+            term: $term,
+            origin_incarnation: [7; 16],
+            origin_sequence: $order,
+            mutation: &Decision::bind($body, $body, [7; 16], $order, $term, 1)?,
+            payload: $body,
+        }
+    };
 }
 
 fn log_terms(journal: &ApprovalJournal) -> Result<Vec<(u64, u64, Vec<u8>)>> {
@@ -52,8 +57,9 @@ fn log_terms(journal: &ApprovalJournal) -> Result<Vec<(u64, u64, Vec<u8>)>> {
 }
 
 fn batch_head_keys(store: &Store) -> Result<usize> {
+    // This fixture permits at most one override. A second row already disproves it.
     Ok(store
-        .scan_prefix(b"\x80volume/shard-hd/", None, 2 * SLOTS as usize)?
+        .scan_prefix(b"\x80volume/shard-hd/", None, 2)?
         .entries
         .len())
 }
@@ -71,14 +77,31 @@ fn replicated_log_divergent_suffix_truncates_mid_batch_and_survives_reopen() -> 
     let dir = tempfile::tempdir()?;
     let store = create_pool(dir.path());
     let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
+    let limit = store.limits().max_write_waiters;
+    let node = store.create_node_journal_admission(limit, std::time::Duration::ZERO)?;
+    store.attach_node_journal_admission(node)?;
+    let busy = |i: usize| journal.lanes[i].append(b"busy");
+    let held = [busy(0)?, busy(1)?];
+    let pending = replicated!(1, 1, b"a");
+    let before_ms = model::time::now_ms() + 50;
+    let refusal = journal.append_replicated(&[pending]).unwrap_err();
+    assert!(matches!(refusal, Error::ResourceExhausted(_)));
+    assert_eq!(journal.last_order(), 0);
+    assert!(model::time::now_ms() >= before_ms);
+    drop(held);
     // One publication batch holding orders 1..=3, all written in deposed term 1.
     journal.append_replicated(&[
-        replicated(1, 1, b"a"),
-        replicated(2, 1, b"stale-b"),
-        replicated(3, 1, b"stale-c"),
+        replicated!(1, 1, b"a"),
+        replicated!(2, 1, b"stale-b"),
+        replicated!(3, 1, b"stale-c"),
     ])?;
     assert_eq!((journal.last_order(), journal.projected_order()), (3, 0));
     assert_eq!(journal.visible_sequences(), [0, 0]);
+    journal.append_replicated(&[replicated!(1, 1, b"a")])?;
+    let changed = Decision::bind(b"a", b"a", [8; 16], 1, 1, 1)?;
+    let mut retry = replicated!(1, 1, b"a");
+    retry.mutation = &changed;
+    assert!(journal.append_replicated(&[retry]).is_err());
 
     let mut projected = Vec::new();
     journal.project_through(1, |_, _, decision| {
@@ -90,7 +113,7 @@ fn replicated_log_divergent_suffix_truncates_mid_batch_and_survives_reopen() -> 
 
     journal.truncate_after(1)?;
     assert_eq!((journal.last_order(), journal.last_term()), (1, 1));
-    journal.append_replicated(&[replicated(2, 2, b"b"), replicated(3, 2, b"c")])?;
+    journal.append_replicated(&[replicated!(2, 2, b"b"), replicated!(3, 2, b"c")])?;
     let expected = vec![
         (1, 1, b"a".to_vec()),
         (2, 2, b"b".to_vec()),
@@ -141,10 +164,14 @@ mod partial_checkpoint {
     fn seed(dir: &std::path::Path, len: u64, kept: u64, bound: usize) -> Result<usize> {
         let store = create_pool(dir);
         let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
-        let batch: Vec<_> = (1..=len)
-            .map(|order| replicated(order, 1, PAYLOADS[order as usize - 1]))
-            .collect();
-        journal.append_replicated(&batch)?;
+        journal.append_replicated(
+            &[
+                replicated!(1, 1, b"a"),
+                replicated!(2, 1, b"b"),
+                replicated!(3, 1, b"c"),
+                replicated!(4, 1, b"d"),
+            ][..len as usize],
+        )?;
         if kept < len {
             journal.truncate_after(kept)?;
         }
@@ -176,7 +203,7 @@ mod partial_checkpoint {
             assert_eq!(checkpoint_committed(&journal)?, rest);
         }
         assert_eq!(batch_head_keys(&store)?, 0);
-        journal.append_replicated(&[replicated(kept + 1, 2, b"next")])?;
+        journal.append_replicated(&[replicated!(kept + 1, 2, b"next")])?;
         drop((journal, store));
         let (store, journal) = reopen(dir)?;
         assert_eq!(
@@ -192,10 +219,10 @@ mod partial_checkpoint {
             let store = create_pool(dir);
             let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
             journal.append_replicated(&[
-                replicated(1, 1, b"a"),
-                replicated(2, 1, b"b"),
-                replicated(3, 1, b"c"),
-                replicated(4, 1, b"stale-d"),
+                replicated!(1, 1, b"a"),
+                replicated!(2, 1, b"b"),
+                replicated!(3, 1, b"c"),
+                replicated!(4, 1, b"stale-d"),
             ])?;
             journal.truncate_after(3)?;
             journal.project_through(3, |_, _, _| Ok(()))?;

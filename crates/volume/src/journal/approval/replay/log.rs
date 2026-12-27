@@ -50,7 +50,7 @@ pub(super) struct Positions(std::collections::BTreeMap<u64, LogReadCursor>);
 impl Positions {
     fn remember(&mut self, cursor: LogReadCursor) {
         self.0.insert(cursor.order, cursor);
-        if self.0.len() > 2 * crate::journal::SLOTS as usize {
+        if self.0.len() > crate::journal::approval::WINDOW {
             self.0.pop_first();
         }
     }
@@ -93,7 +93,12 @@ pub(super) fn durable_streams(lanes: &[Shard; 2]) -> Result<[Replay<'_>; 2]> {
 /// Highest durable `(order, term)` across both lanes, or `base` (the checkpoint) when empty.
 pub(super) fn log_end(lanes: &[Shard; 2], base: (u64, u64)) -> Result<(u64, u64)> {
     let mut streams = durable_streams(lanes)?;
-    let (count, order, term, _) = merge(&mut streams, usize::MAX, |_, _, _| Ok(true))?;
+    let (count, order, term, _) = merge(&mut streams, usize::MAX, |_, _, d| {
+        if d.order > base.0 && d.term < base.1 {
+            return Err(Error::corruption("approval checkpoint term"));
+        }
+        Ok(true)
+    })?;
     Ok(if count == 0 {
         base
     } else {
@@ -185,9 +190,7 @@ impl ApprovalJournal {
                 drop(scan.take());
                 let order = decision.order;
                 if !decision.is_barrier() {
-                    let origin = super::ProjectionOrigin::from_decision(&decision)?;
                     self.project_with_pages(lane, record, || project(payload, record, decision))?;
-                    self.index_origin(lane, record.sequence(), origin);
                 }
                 // A later decision in this committed batch may depend on the
                 // preceding prefix being checkpointable (e.g. a branch cut).

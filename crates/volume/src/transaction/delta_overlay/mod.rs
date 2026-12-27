@@ -251,7 +251,7 @@ impl DeltaOverlayManager {
         let mut general_lease = budget.reserve(0, Class::General)?;
         let mut flushed_any = false;
 
-        let mut wal = OverlayWal::open_and_replay_each(&container, |key, value| {
+        let mut wal = OverlayWal::open_and_replay_each(&container, budget, |key, value| {
             let new_entry_charge = entry_charge(key.len(), value);
             let old_entry_charge = recovered
                 .get(key)

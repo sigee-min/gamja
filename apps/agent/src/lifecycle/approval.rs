@@ -609,8 +609,10 @@ mod tests {
             )))
         }));
         let order = runtime.append_leadership_barrier(term)? + 1;
-        let mutation =
-            encode_shard_route(3, model::binary::Magic::VolumeApprovalBarrier.as_bytes());
+        let mutation = encode_shard_route(
+            3,
+            &volume::journal::approval::Decision::barrier([7; 16], 1, term)?,
+        );
         runtime.append_replicated_batch(&[ReplicatedRecord {
             order,
             epoch: 1,

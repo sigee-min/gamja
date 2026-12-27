@@ -41,8 +41,13 @@ fn binding(mutation: &[u8]) -> Result<(u64, KvCommitDeadline)> {
     ))
 }
 
+fn descriptor(encoded: &[u8]) -> &[u8] {
+    let raw = &encoded[Decision::HEADER_BYTES..];
+    Decision::descriptor_bytes(raw).unwrap_or_default()
+}
+
 pub(in crate::approval) fn has_deadline(encoded: &[u8]) -> bool {
-    let m = &encoded[Decision::HEADER_BYTES..];
+    let m = descriptor(encoded);
     m.len() == GUARDED_BYTES && m.starts_with(TKV1_MAGIC)
 }
 
@@ -69,7 +74,7 @@ pub(in crate::approval) fn decide_batch(
     // TKV1 edits in journal order up to the last decision, borrowing payloads.
     let mut count = 0;
     for (_, w) in survivors.iter().take(last) {
-        let mutation = &w.encoded.as_slice()[Decision::HEADER_BYTES..];
+        let mutation = descriptor(w.encoded.as_slice());
         if mutation.starts_with(TKV1_MAGIC) && !is_intent(mutation) {
             count += decode_mutation_header(mutation)?.2;
         }
@@ -78,7 +83,8 @@ pub(in crate::approval) fn decide_batch(
     let _memory = store.reserve_memory(4 * count * (size_of::<(&[u8], Option<&[u8]>)>() + 1))?;
     let mut prefix = Prefix::with_capacity(count);
     for (index, (_, w)) in survivors.iter_mut().take(last + 1).enumerate() {
-        let mutation = &mut w.encoded.as_mut_slice()[Decision::HEADER_BYTES..];
+        let len = descriptor(w.encoded.as_slice()).len();
+        let mutation = &mut w.encoded.as_mut_slice()[Decision::HEADER_BYTES..][..len];
         if !mutation.starts_with(TKV1_MAGIC) || is_intent(mutation) {
             continue;
         }

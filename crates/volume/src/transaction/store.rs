@@ -188,6 +188,7 @@ impl Store {
                 group: OrderedMutex::new_in(lock_domain, group),
                 cached_stats,
                 reads: ReadState {
+                    root_swap: parking_lot::Mutex::new(()),
                     published: ArcSwapOption::from_pointee(PublishedView {
                         reader: published,
                         filter: initial_filter.clone(),

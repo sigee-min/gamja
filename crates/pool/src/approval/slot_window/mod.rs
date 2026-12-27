@@ -75,6 +75,10 @@ impl ProjectionWindow {
         decision: Decision<'_>,
         files_memory: Option<MemoryLease>,
     ) -> Result<()> {
+        let decision = Decision {
+            mutation: decision.descriptor()?,
+            ..decision
+        };
         let slot = self.proof_slot(&payload, record)?;
         let kind = if block::approval::matches(&decision) {
             ProjectedKind::Block(Box::new(block::approval::Entry::decode(

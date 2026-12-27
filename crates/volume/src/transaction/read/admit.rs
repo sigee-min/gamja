@@ -81,7 +81,7 @@ impl Store {
 
     /// A pinned view for a writer's own lookups, which neither the limit on readers'
     /// views nor a drain that waits for the writer refuses.
-    pub(in crate::transaction) fn tree_view(&self) -> Result<Snapshot> {
+    pub(crate) fn tree_view(&self) -> Result<Snapshot> {
         self.view(usize::MAX, true, crate::budget::io_budget_class())
     }
 
@@ -342,9 +342,11 @@ impl Inner {
                 } else {
                     self.reads.filter_state.lock().clone()
                 };
-                self.reads
-                    .published
-                    .store(Some(Arc::new(PublishedView { reader, filter })));
+                let next = Arc::new(PublishedView { reader, filter });
+                {
+                    let _swap = self.reads.root_swap.lock();
+                    self.reads.published.store(Some(next));
+                }
                 self.refresh_reserve_exhausted(group);
                 Ok::<_, Error>(value)
             };

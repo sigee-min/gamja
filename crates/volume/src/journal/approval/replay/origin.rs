@@ -1,78 +1,170 @@
-//! A lane incarnation names one origin stream. Authority terms order successive
-//! leadership epochs, including a sequence reused after suffix truncation.
-//! A visible proof holds the origin alongside its effects until checkpoint.
-//! The fixed ring below only indexes those proofs. Replaying the committed
-//! secondary tail reconstructs it before GJS1 redelivery. Eager projections
-//! (TKV1) also write the same cursor in their own atomic Store commit, so a
-//! crash before visibility cannot repeat a conditional or unconditional edit.
-//! Checkpoint advances the cursor with deferred effects before retiring proofs.
-//! Neither retirement nor truncation of invisible entries can lower the cursor.
-
+//! A participant receipt accompanies its edits until its storage decision retires.
 use super::{ApprovalJournal, Decision};
 use crate::{Error, Result, Store, Transaction, journal::SLOTS};
+const PREFIX: &[u8] = b"\x80volume/approval-decision/";
+const KEY_LEN: usize = PREFIX.len() + 32;
+const POSITION_BYTES: usize = 49;
+const MAX_VALUE: usize = POSITION_BYTES + crate::journal::MAX_MUTATION_BYTES - super::HEADER;
 
-const PREFIX: &[u8] = b"\x80volume/approval-origin/";
-const KEY_LEN: usize = PREFIX.len() + 16;
-const POSITION_BYTES: usize = 2 * size_of::<u64>();
-
-#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+#[derive(Clone, Eq, PartialEq, Hash)]
 pub struct ProjectionOrigin {
-    pub(super) lane: [u8; 16],
-    position: [u8; POSITION_BYTES],
+    pub(super) identity: [u8; 32],
+    position: std::sync::Arc<[u8]>,
 }
 
 impl ProjectionOrigin {
-    pub fn new(lane: [u8; 16], sequence: u64, term: u64) -> Result<Self> {
-        if lane == [0; 16] || sequence == 0 || term == 0 {
-            return Err(Error::corruption("invalid approval origin"));
-        }
-        let mut position = [0; POSITION_BYTES];
-        position[..8].copy_from_slice(&term.to_be_bytes());
-        position[8..].copy_from_slice(&sequence.to_be_bytes());
-        Ok(Self { lane, position })
+    pub fn for_mutation(
+        lane: [u8; 16],
+        sequence: u64,
+        term: u64,
+        epoch: u64,
+        mutation: &[u8],
+        payload: &[u8],
+    ) -> Result<Self> {
+        let decision = Decision {
+            order: 0,
+            epoch,
+            term,
+            origin: Some((lane, sequence)),
+            mutation,
+        };
+        decision.verify_record(*blake3::hash(payload).as_bytes())?;
+        Self::from_decision(&decision)?.ok_or_else(|| Error::corruption("approval origin"))
     }
 
     pub fn from_decision(decision: &Decision<'_>) -> Result<Option<Self>> {
-        decision
-            .origin
-            .map(|(lane, sequence)| Self::new(lane, sequence, decision.term))
-            .transpose()
+        let Some((lane, sequence)) = decision.origin else {
+            return Ok(None);
+        };
+        if lane == [0; 16] || sequence == 0 || decision.term == 0 {
+            return Err(Error::corruption("approval origin"));
+        }
+        if let Some(mark) = crate::PageReserve::projecting()
+            && mark.position[..16] == lane
+            && mark.position[16..24] == decision.term.to_be_bytes()
+            && mark.position[24..32] == sequence.to_be_bytes()
+            && mark.position[33..41] == decision.order.to_be_bytes()
+            && mark.position[41..49] == decision.epoch.to_be_bytes()
+            && &mark.position[POSITION_BYTES..] == decision.mutation
+        {
+            return Ok(Some(mark));
+        }
+        let mut position = Vec::with_capacity(POSITION_BYTES + decision.mutation.len());
+        position.extend_from_slice(&lane);
+        position.extend_from_slice(&decision.term.to_be_bytes());
+        position.extend_from_slice(&sequence.to_be_bytes());
+        position.push(0);
+        position.extend_from_slice(&decision.order.to_be_bytes());
+        position.extend_from_slice(&decision.epoch.to_be_bytes());
+        position.extend_from_slice(decision.mutation);
+        Ok(Some(Self {
+            identity: decision.identity()?,
+            position: position.into(),
+        }))
+    }
+    pub(crate) fn inline_batch(&self) -> Result<bool> {
+        Ok(
+            Decision::descriptor_bytes(&self.position[POSITION_BYTES..])?
+                .starts_with(model::binary::Magic::TableKvMutation.as_bytes()),
+        )
     }
 
-    pub(crate) fn is_cursor(op: &crate::KvOp<'_>) -> bool {
-        matches!(op, crate::KvOp::Put(key, value) if key.starts_with(PREFIX) && key.len() == KEY_LEN && value.len() == POSITION_BYTES)
+    fn check_stamp(&self, value: &[u8]) -> Result<()> {
+        if self.position[..32] != value[..32]
+            || self.position[41..POSITION_BYTES] != value[41..POSITION_BYTES]
+            || self.position[33..41] != [0; 8] && self.position[33..41] != value[33..41]
+        {
+            return Err(Error::conflict("changed approval position"));
+        }
+        Ok(())
     }
 
-    pub(super) fn add_growth(growth: &mut crate::tree::Growth) {
-        growth.add(KEY_LEN, Some(POSITION_BYTES), 1);
+    pub(crate) fn declined_value(value: &[u8]) -> Result<Vec<u8>> {
+        if value.len() <= POSITION_BYTES {
+            return Err(Error::corruption("projection position"));
+        }
+        let mut value = value.to_vec();
+        value[32] = 1;
+        Ok(value)
+    }
+
+    pub(super) fn staging(len: usize) -> Result<usize> {
+        crate::transaction::staging_entry_bytes(KEY_LEN, Some(POSITION_BYTES + len))
+    }
+
+    pub(super) fn add_growth(growth: &mut crate::tree::Growth, len: usize) {
+        growth.add(KEY_LEN, Some(POSITION_BYTES + len), 1);
+    }
+
+    pub(super) fn write_bytes(len: usize) -> usize {
+        KEY_LEN + POSITION_BYTES + len
     }
 
     pub fn max_pages() -> usize {
-        crate::tree::max_appended_pages([(KEY_LEN, Some(POSITION_BYTES))])
+        crate::tree::max_appended_pages([(KEY_LEN, Some(MAX_VALUE))])
     }
 
     pub fn key(&self) -> [u8; KEY_LEN] {
+        Self::storage_key(&self.identity)
+    }
+    pub(super) fn storage_key(identity: &[u8]) -> [u8; KEY_LEN] {
         let mut key = [0; KEY_LEN];
         key[..PREFIX.len()].copy_from_slice(PREFIX);
-        key[PREFIX.len()..].copy_from_slice(&self.lane);
+        key[PREFIX.len()..].copy_from_slice(identity);
         key
     }
 
-    pub fn value(&self) -> &[u8; POSITION_BYTES] {
+    pub fn value(&self) -> &[u8] {
         &self.position
     }
 
-    fn covered(&self, value: &[u8]) -> Result<bool> {
-        let cursor: [u8; POSITION_BYTES] = model::binary::read_bytes(value)?;
-        if value.len() != POSITION_BYTES || cursor[..8] == [0; 8] || cursor[8..] == [0; 8] {
-            return Err(Error::corruption("invalid approval origin cursor"));
+    pub(super) fn covered(&self, value: &[u8]) -> Result<bool> {
+        if value.len() <= POSITION_BYTES
+            || value[32] > 1
+            || value[..16] == [0; 16]
+            || value[16..24] == [0; 8]
+            || value[24..32] == [0; 8]
+        {
+            return Err(Error::corruption("approval receipt"));
         }
-        Ok(cursor >= self.position)
+        if value[POSITION_BYTES..] != self.position[POSITION_BYTES..] {
+            return Err(Error::conflict("changed decision binding"));
+        }
+        self.check_stamp(value)?;
+        Ok(true)
     }
 
+    /// Decode one retained decision from a Store snapshot, including its immutable intent.
+    pub(super) fn validate_receipt(key: &[u8], value: &[u8], order: u64) -> Result<()> {
+        if value.len() <= POSITION_BYTES || value.len() > MAX_VALUE {
+            return Err(Error::corruption("approval receipt length"));
+        }
+        let d = Decision {
+            order: model::binary::read_u64_be(&value[33..41])?,
+            epoch: model::binary::read_u64_be(&value[41..49])?,
+            term: model::binary::read_u64_be(&value[16..24])?,
+            origin: Some((
+                model::binary::read_bytes(&value[..16])?,
+                model::binary::read_u64_be(&value[24..32])?,
+            )),
+            mutation: &value[POSITION_BYTES..],
+        };
+        let mark =
+            Self::from_decision(&d)?.ok_or_else(|| Error::corruption("approval position"))?;
+        if mark.key() != key || d.order != order || value[32] > 1 {
+            return Err(Error::corruption("approval receipt key"));
+        }
+        Ok(())
+    }
+    pub const PREFIX: &'static [u8] = PREFIX;
+
     pub fn persisted(&self, store: &Store) -> Result<bool> {
-        Ok(store
-            .read_projection_value(&self.key(), |v| self.covered(v))?
+        self.in_view(&store.tree_view()?)
+    }
+
+    pub(super) fn in_view(&self, snapshot: &crate::Snapshot) -> Result<bool> {
+        Ok(snapshot
+            .get_with(&self.key(), |v| self.covered(v))?
             .unwrap_or(false))
     }
 
@@ -82,7 +174,7 @@ impl ProjectionOrigin {
         pending: Option<&Self>,
     ) -> Result<bool> {
         if let Some(previous) = pending {
-            return Ok(previous.position < self.position);
+            return self.covered(previous.value()).map(|v| !v);
         }
         Ok(!tx
             .get_committed(&self.key())?
@@ -95,11 +187,11 @@ impl ProjectionOrigin {
     /// Logical Store cost of persisting this cursor alongside approved edits.
     pub const WRITE_COST: crate::budget::WriteCost = crate::budget::WriteCost {
         operations: 1,
-        bytes: KEY_LEN + POSITION_BYTES,
+        bytes: KEY_LEN + MAX_VALUE,
     };
 }
 
-pub(super) type ProofIndex = [[Option<ProjectionOrigin>; SLOTS as usize]; 2];
+pub(super) type ProofIndex = [Box<[Option<ProjectionOrigin>]>; 2];
 
 impl ApprovalJournal {
     pub(super) fn index_origin(
@@ -114,15 +206,15 @@ impl ApprovalJournal {
     pub fn has_origin(&self, origin: ProjectionOrigin) -> Result<bool> {
         // Check the proof first. Retirement clears it only after publishing
         // the Store cursor, so racing a checkpoint cannot miss both.
-        if self
+        if let Some(held) = self
             .origins
             .lock()
             .iter()
             .flatten()
             .flatten()
-            .any(|held| held.lane == origin.lane && held.position >= origin.position)
+            .find(|held| held.identity == origin.identity)
         {
-            return Ok(true);
+            return origin.covered(held.value());
         }
         origin.persisted(self.store())
     }

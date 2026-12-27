@@ -28,7 +28,7 @@ pub(super) fn apply_cow_kv_ops_to_store(
     store: &Store,
     guards: &[KvGuard<'_>],
     ops: &[KvOp<'_>],
-    mode: ApplyMode,
+    mode: &ApplyMode,
 ) -> Result<Option<u64>> {
     let puts_pin = ops.iter().any(
         |op| matches!(op, KvOp::Put(k, _) if k.starts_with(contracts::branch_cow::pins::PREFIX)),
@@ -39,6 +39,24 @@ pub(super) fn apply_cow_kv_ops_to_store(
     if puts_pin {
         crate::branch::pin_cache_for_store(store.id()).note_pin_created();
     }
+    let install = |tx: &mut Transaction<'_>, op: KvOp<'_>| match op {
+        // An already projected local history entry can be ahead of a
+        // replayed watermark. Never move the shard clock backwards.
+        KvOp::Put(k, v) if k == branch::keys::MAIN_LAST_GEN => {
+            let next = model::binary::read_u64_be(v)?;
+            if tx
+                .get(k)?
+                .map(|raw| model::binary::read_u64_be(&raw))
+                .transpose()?
+                .is_none_or(|current| current < next)
+            {
+                tx.put(k, v)?;
+            }
+            Ok(())
+        }
+        KvOp::Put(k, v) => tx.put(k, v),
+        KvOp::Delete(k) => tx.delete(k),
+    };
     let operation = |tx: &mut Transaction<'_>| {
         for &guard in guards {
             let ok = match guard {
@@ -46,44 +64,30 @@ pub(super) fn apply_cow_kv_ops_to_store(
                 KvGuard::Equal(key, expected) => tx.get(key)?.as_deref() == Some(expected),
             };
             if !ok {
-                if let ApplyMode::Approved(Some(origin)) = mode {
-                    tx.put(&origin.key(), origin.value())?;
-                }
                 return Ok(false);
             }
         }
-        for op in ops {
-            match op {
-                // An already projected local history entry can be ahead of a
-                // replayed watermark. Never move the shard clock backwards.
-                KvOp::Put(k, v) if *k == branch::keys::MAIN_LAST_GEN => {
-                    let next = model::binary::read_u64_be(v)?;
-                    if tx
-                        .get(k)?
-                        .map(|raw| model::binary::read_u64_be(&raw))
-                        .transpose()?
-                        .is_none_or(|current| current < next)
-                    {
-                        tx.put(k, v)?;
-                    }
-                }
-                KvOp::Put(k, v) => tx.put(k, v)?,
-                KvOp::Delete(k) => tx.delete(k)?,
-            }
+        for &op in ops {
+            install(tx, op)?;
         }
         Ok(true)
     };
     let timeout = Duration::from_secs(10);
     let res = match mode {
-        ApplyMode::Local => store.transaction_wait_with_generation(timeout, operation),
-        ApplyMode::Approved(_) => {
-            store.approved_cow_transaction_wait_with_generation(timeout, operation)
+        ApplyMode::Approved(Some(_)) => {
+            store.commit_approved_cow_projection(guards, ops, timeout, &install)
         }
+        ApplyMode::Local => store
+            .transaction_wait_with_generation(timeout, operation)
+            .map(|(ok, generation)| ok.then_some(generation)),
+        ApplyMode::Approved(None) => store
+            .approved_cow_transaction_wait_with_generation(timeout, operation)
+            .map(|(ok, generation)| ok.then_some(generation)),
     };
-    if ((res.is_err() || matches!(res, Ok((false, _)))) && puts_pin)
-        || (matches!(res, Ok((true, _))) && deletes_pin)
+    if ((res.is_err() || matches!(res, Ok(None))) && puts_pin)
+        || (matches!(res, Ok(Some(_))) && deletes_pin)
     {
         crate::branch::pin_cache_for_store(store.id()).note_pin_deleted();
     }
-    res.map(|(applied, generation)| applied.then_some(generation))
+    res
 }

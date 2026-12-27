@@ -28,7 +28,6 @@ use volume::{
         Record, Shard,
         approval::{Access, ApprovalJournal, Checkpoint, Decision, Executor, Payload, RecordPages},
     },
-    tree::Growth,
 };
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -158,23 +157,27 @@ fn recover_reuse(store: &Store, journal: &ApprovalJournal) {
 }
 
 fn record_pages(store: &Store, decision: &Decision<'_>, payload: &[u8]) -> Result<RecordPages> {
-    let mut growth = Growth::default();
+    let native = Decision {
+        mutation: decision.descriptor()?,
+        ..*decision
+    };
+    let mut growth = volume::tree::Growth::default();
     let mut edits = Vec::new();
     let eager = table_kv::matches(decision);
     if eager {
         table_kv::projection_growth(store, decision, payload, &mut growth, &mut edits)?;
     } else if block::approval::matches(decision) {
-        block::approval::checkpoint_growth(decision, !payload.is_empty(), &mut growth)?;
+        block::approval::checkpoint_growth(&native, !payload.is_empty(), &mut growth)?;
     } else if files_approval::matches(decision) {
-        files_approval::checkpoint_growth(decision, payload.len(), &mut growth)?;
+        files_approval::checkpoint_growth(&native, payload.len(), &mut growth)?;
     } else if object_approval::matches(decision) {
         object_approval::checkpoint_growth(store, payload, &mut growth)?;
     } else if object_merge::matches(decision) {
-        object_merge::checkpoint_growth(decision, payload, &mut growth)?;
+        object_merge::checkpoint_growth(&native, payload, &mut growth)?;
     } else {
         return Ok(RecordPages::default());
     }
-    RecordPages::local(store, growth, eager, edits)
+    RecordPages::local(store, decision, growth, eager, edits)
 }
 
 /// One projection and checkpoint owner for the protocols sharing this Store.
@@ -189,66 +192,59 @@ pub struct Shared<D, const SLOTS: usize> {
 impl<D, const SLOTS: usize> Shared<D, SLOTS> {
     pub(crate) fn recover(pool: &Pool, lanes: [Shard; 2]) -> Result<Self> {
         let projection = slot_window::ProjectionWindow::new(pool.store.clone())?;
-        let journal = ApprovalJournal::recover(lanes, |payload, record, decision| {
-            project_decision(
-                &projection,
-                pool,
-                payload,
-                record,
-                decision,
-                ProjectionOptions {
-                    router: None,
-                    runtime: None,
-                },
-            )
-        })?;
+        let shard_router: Arc<parking_lot::RwLock<Option<ShardProjectHook>>> = Arc::default();
+        let router = shard_router.clone();
+
+        let journal = ApprovalJournal::recover(
+            lanes,
+            Box::new(move |store, decision, payload, recovered| {
+                if let Some((shard, mutation)) =
+                    contracts::replication::decode_shard_route(decision.mutation)
+                {
+                    let inner = Decision {
+                        mutation,
+                        ..*decision
+                    };
+                    // A leadership barrier has no destination rows.
+                    if inner.is_barrier() {
+                        return Ok(RecordPages::default());
+                    }
+                    let Some(route) = router.read().clone() else {
+                        if recovered {
+                            return Ok(RecordPages::awaiting_router());
+                        }
+                        return Err(Error::Conflict("missing approval shard router".into()));
+                    };
+                    if contracts::replication::is_shard_route(mutation) {
+                        return Err(Error::corruption("nested shard route"));
+                    }
+                    return route(shard)?
+                        .bound
+                        .shared
+                        .executor
+                        .routed_pages(&inner, payload, recovered);
+                }
+                record_pages(store, decision, payload)
+            }),
+            |payload, record, decision| {
+                project_decision(
+                    &projection,
+                    pool,
+                    payload,
+                    record,
+                    decision,
+                    ProjectionOptions {
+                        router: None,
+                        runtime: None,
+                    },
+                )
+            },
+        )?;
         if !journal.belongs_to(&pool.store) {
             return Err(Error::Conflict(
                 "approval lanes belong to another Pool".into(),
             ));
         }
-        let store = pool.store.clone();
-        let shard_router: Arc<parking_lot::RwLock<Option<ShardProjectHook>>> = Arc::default();
-        let router = shard_router.clone();
-        journal.claim_pages_with(Box::new(move |decision, payload, recovered| {
-            if let Some((shard, mutation)) =
-                contracts::replication::decode_shard_route(decision.mutation)
-            {
-                let inner = Decision {
-                    mutation,
-                    ..*decision
-                };
-                // A leadership barrier has no destination rows.
-                if inner.is_barrier() {
-                    return Ok(RecordPages::default());
-                }
-                let Some(route) = router.read().clone() else {
-                    if recovered {
-                        return Ok(RecordPages::awaiting_router());
-                    }
-                    return Err(Error::Conflict("missing approval shard router".into()));
-                };
-                if contracts::replication::is_shard_route(mutation) {
-                    return Err(Error::corruption("nested shard route"));
-                }
-                return route(shard)?
-                    .bound
-                    .shared
-                    .executor
-                    .routed_pages(&inner, payload, recovered);
-            }
-            // A crash can leave an eager cursor in the tree or recovered overlay
-            // before its journal proof becomes visible. Replay skips these edits.
-            if recovered
-                && table_kv::matches(decision)
-                && let Some(origin) =
-                    volume::journal::approval::ProjectionOrigin::from_decision(decision)?
-                && origin.persisted(&store)?
-            {
-                return Ok(RecordPages::default());
-            }
-            record_pages(&store, decision, payload)
-        }))?;
         if !journal.reference_free() {
             recover_reuse(&pool.store, &journal);
         }
@@ -334,6 +330,10 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                         "approval checkpoint belongs to another Pool".into(),
                     ));
                 }
+                let decision = Decision {
+                    mutation: decision.descriptor()?,
+                    ..decision
+                };
                 if block::approval::matches(&decision) {
                     block::approval::checkpoint(tx, payload, record, decision)
                 } else if files_approval::matches(&decision) {
@@ -413,16 +413,6 @@ fn project_decision(
             .origin
             .ok_or_else(|| Error::Corruption("routed shard decision missing origin".into()))?;
         let target = hook(shard_id)?;
-        let origin = volume::journal::approval::ProjectionOrigin::new(
-            origin_incarnation,
-            origin_sequence,
-            decision.term,
-        )?;
-        // Avoid loading a potentially large payload on the primary echo.
-        // The target rechecks under its lock after any concurrent delivery.
-        if target.bound.shared.executor.has_origin(origin)? {
-            return Ok(());
-        }
         let payload_len = usize::try_from(record.payload_bytes())
             .map_err(|_| Error::Corruption("routed shard payload exceeds usize".into()))?;
         if payload_len > store.limits().max_transfer_bytes {

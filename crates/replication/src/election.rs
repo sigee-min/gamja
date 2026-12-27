@@ -297,7 +297,7 @@ fn follow_winner(
     Ok(ElectionOutcome::Follower {
         winner: winner.replica,
         winner_node: winner.node.clone(),
-        durable_order: applier.applied_order(),
+        durable_order: applier.last_log().order,
         quorum_confirmed,
     })
 }

@@ -56,10 +56,8 @@ define_magics! {
     VolumeJournalLog => b"GJPACK03",
     /// Volume journal record header (`crates/volume/src/journal/format.rs`).
     VolumeJournalRecord => b"GJREC002",
-    /// Volume local approval decision journal record (`crates/volume/src/journal/approval/replay/mod.rs`).
+    /// Volume approval decision journal record (`crates/volume/src/journal/approval/replay/mod.rs`).
     VolumeApprovalDecision => b"GJA1",
-    /// Volume replicated approval decision journal record (`crates/volume/src/journal/approval/replay/mod.rs`).
-    VolumeApprovalReplicated => b"GJA2",
     /// Volume replicated approval leadership barrier mutation (`crates/volume/src/journal/approval/replay/mod.rs`).
     VolumeApprovalBarrier => b"GJB1",
     /// Volume self-contained 4-region block container superblock (`crates/volume/src/block_container/layout.rs`).

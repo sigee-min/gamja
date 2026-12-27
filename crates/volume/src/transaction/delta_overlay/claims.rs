@@ -12,6 +12,7 @@ use std::{
 use crate::{
     Error, Result, Store,
     device::{Group, PageFloors},
+    journal::approval::ProjectionOrigin,
     transaction::{Transaction, fenced},
 };
 
@@ -108,33 +109,32 @@ impl PageClaims {
             .map_err(|_| Error::segment_reserve_exhausted())
     }
 
-    /// A frozen epoch uses a deliberately loose plan. If it exceeds the
-    /// prepaid claim, finish that flush and plan on the resulting root.
-    pub(super) fn projection_fits(&self, pages: u64) -> bool {
-        let reserve = PROJECTION.take();
-        let fits = reserve.as_ref().is_none_or(|held| {
-            !std::ptr::eq(self, &*held.claims) || held.recovered || pages <= held.pages
+    /// While a root is being folded the active epoch is priced for any
+    /// resulting tree. Try to reserve the difference from free pages. If
+    /// space is tight the writer waits and replans on the installed root.
+    pub(super) fn reserve_projection_room(&self, pages: u64, folding: bool) -> bool {
+        let mut reserve = PROJECTION.take();
+        let fits = reserve.as_mut().is_none_or(|held| {
+            !std::ptr::eq(self, &*held.claims)
+                || pages <= held.pages
+                || (folding && held.grow(pages - held.pages).is_ok())
         });
         PROJECTION.set(reserve);
         fits
     }
 
-    /// Cover any extra demand before WAL durability. An old proof may already
-    /// exceed the limit. New proofs can only transfer or grow within the limit.
     pub(super) fn prepare_projection(&self, pages: u64) -> Result<()> {
-        let mut reserve = PROJECTION.take();
-        let result = if let Some(held) = &mut reserve
+        let reserve = PROJECTION.take();
+        let result = if let Some(held) = &reserve
             && std::ptr::eq(self, &*held.claims)
         {
-            let extra = pages.saturating_sub(held.pages);
-            if held.recovered {
-                held.set_accepted(held.pages + extra);
-                Ok(())
+            if pages > held.pages {
+                Err(Error::segment_reserve_exhausted())
             } else {
-                held.grow(extra)
+                Ok(())
             }
         } else {
-            // Replay before the journal ledger is installed.
+            // Accepted data is never refused for claimed pages.
             self.claim_recovered(pages);
             Ok(())
         };
@@ -149,6 +149,7 @@ impl PageClaims {
         {
             if success {
                 held.pages -= pages;
+                held.projection.take();
             }
         } else if !success {
             self.abandon(pages);
@@ -220,9 +221,10 @@ impl PageClaims {
 /// Pages held for accepted data until a reserved commit writes it. Dropping it
 /// releases them. It lives in memory: after a reopen the owner claims again.
 pub struct PageReserve {
+    origin: Option<ProjectionOrigin>,
     claims: Arc<PageClaims>,
+    projection: Option<crate::transaction::overlay_wal::Projection>,
     pages: u64,
-    recovered: bool,
 }
 
 // Approval callbacks are synchronous. Only an approved commit on this thread
@@ -232,11 +234,69 @@ thread_local! {
 }
 
 impl PageReserve {
+    pub(crate) fn take_projection(&mut self, other: &mut Self) {
+        self.projection = other.projection.take();
+    }
+
+    pub(crate) fn projecting() -> Option<ProjectionOrigin> {
+        let held = PROJECTION.take();
+        let origin = held.as_ref().and_then(|r| r.origin.clone());
+        PROJECTION.set(held);
+        origin
+    }
+    pub(super) fn check_projection(
+        claims: &PageClaims,
+        key: &[u8],
+        value: &[u8],
+        edits: &[crate::KvOp<'_>],
+    ) -> Result<()> {
+        let mut held = PROJECTION.take();
+        let valid = (|| {
+            let h = held
+                .as_mut()
+                .filter(|h| std::ptr::eq(claims, &*h.claims))
+                .ok_or_else(|| Error::conflict("projection claim"))?;
+            let Some(mark) = &h.origin else {
+                return Err(Error::conflict("projection origin"));
+            };
+            if mark.key() != key {
+                return Err(Error::conflict("approval projection key"));
+            }
+            if mark.value() != value
+                && (!edits.is_empty() || value != ProjectionOrigin::declined_value(mark.value())?)
+            {
+                return Err(Error::conflict("approval projection binding"));
+            }
+            if let Some(p) = &mut h.projection {
+                p.journal_backed =
+                    mark.inline_batch()? && edits.iter().all(|op| !op.key().starts_with(&[0x80]));
+            }
+            Ok(())
+        })();
+        PROJECTION.set(held);
+        valid
+    }
+
+    pub(super) fn with_projection<T>(
+        claims: &PageClaims,
+        apply: impl FnOnce(Option<&mut crate::transaction::overlay_wal::Projection>) -> T,
+    ) -> T {
+        let mut held = PROJECTION.take();
+        let result = apply(
+            held.as_mut()
+                .filter(|h| std::ptr::eq(claims, &*h.claims))
+                .and_then(|h| h.projection.as_mut()),
+        );
+        PROJECTION.set(held);
+        result
+    }
+
     pub(crate) fn split(&mut self, pages: u64) -> Self {
         self.pages -= pages;
         Self {
             claims: self.claims.clone(),
-            recovered: self.recovered,
+            projection: None,
+            origin: None,
             pages,
         }
     }
@@ -248,7 +308,7 @@ impl PageReserve {
 
     pub(crate) fn project(
         mut self,
-        recovered: bool,
+        origin: Option<ProjectionOrigin>,
         apply: impl FnOnce() -> Result<()>,
         restore: impl FnMut(Self),
     ) -> Result<()> {
@@ -263,7 +323,7 @@ impl PageReserve {
                 }
             }
         }
-        self.recovered = recovered;
+        self.origin = origin;
         let _scope = Scope {
             previous: PROJECTION.replace(Some(self)),
             restore,
@@ -291,14 +351,6 @@ impl PageReserve {
         let pages = pages.min(self.pages);
         self.pages -= pages;
         self.claims.release(pages);
-    }
-
-    /// Hold exactly `pages` for data accepted earlier, whatever the limit is now.
-    pub(crate) fn set_accepted(&mut self, pages: u64) {
-        self.claims
-            .claim_recovered(pages.saturating_sub(self.pages));
-        self.claims.release(self.pages.saturating_sub(pages));
-        self.pages = pages;
     }
 
     pub(crate) fn overcommitted(&self) -> bool {
@@ -369,13 +421,35 @@ impl Store {
     }
 
     /// Claim tree pages for data about to be accepted outside the tree.
+    pub(crate) fn reserve_projection(&self, body: usize, added: usize) -> Result<PageReserve> {
+        let mut reserve = self.reserve_pages(0)?;
+        if body <= self.overlay_wal_body_limit() {
+            let attempt = || {
+                let state = self.inner.delta_overlay.lock_state(&self.inner)?;
+                state.wal.try_reserve(body, added, state.charged())
+            };
+            reserve.projection = attempt()?;
+            if reserve.projection.is_none() {
+                // A full ring blocks admission before the ordinary overlay writer
+                // can checkpoint it. Release the state lock before flushing.
+                self.flush_delta_overlay()?;
+                reserve.projection = Some(
+                    attempt()?
+                        .ok_or_else(|| Error::resource_exhausted("approval overlay capacity"))?,
+                );
+            }
+        }
+        Ok(reserve)
+    }
+
     pub fn reserve_pages(&self, pages: u64) -> Result<PageReserve> {
         if self.is_fenced() {
             return Err(fenced());
         }
         let mut reserve = PageReserve {
             claims: Arc::clone(&self.inner.delta_overlay.claims),
-            recovered: false,
+            projection: None,
+            origin: None,
             pages: 0,
         };
         reserve.grow(pages)?;
