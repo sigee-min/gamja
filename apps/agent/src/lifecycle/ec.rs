@@ -126,11 +126,10 @@ impl ReplicationCluster {
         } else {
             None
         };
-        let reverse_scrub = self.repair.orphan_gc.reverse_scrub_local(
-            &*self.engines.local_shards,
-            &self.engines.slab_fabric,
-            now_ms,
-        )?;
+        let reverse_scrub = self
+            .repair
+            .orphan_gc
+            .reverse_scrub_local(&*self.engines.local_shards, &self.engines.slab_fabric)?;
         Ok(OrphanGcTickReport {
             pending_sweep,
             reverse_scrub,

@@ -40,3 +40,56 @@ fn dropped_weak_durability_port_fails_closed_without_noop_fallback() -> Result<(
     assert_eq!(state.count_pending_shard_deletes()?, 0);
     Ok(())
 }
+
+#[cfg(feature = "tier2-slab")]
+#[test]
+fn reverse_scrub_retains_fragments_when_ownership_is_uncertain() -> Result<()> {
+    use crate::{OrphanShardGc, SlabFabric};
+    use contracts::slab::SlabPort;
+    use volume::block_container::MIN_CONTAINER_CAPACITY;
+
+    let dir = tempfile::tempdir()?;
+    let store = crate::test_support::create_store(
+        dir.path(),
+        "queue.img",
+        MIN_CONTAINER_CAPACITY,
+        volume::Limits::default(),
+    )?;
+    let state = Arc::new(ReplState::new(store));
+    let gc = OrphanShardGc::new(state.clone(), Default::default())?;
+    let owner = SlabFabric::open_embedded_image(
+        dir.path().join("owner.img"),
+        MIN_CONTAINER_CAPACITY,
+        None,
+    )?;
+    let mut cfg = crate::SlabConfig::new(owner.targets_snapshot());
+    cfg.fault_tolerance = 0;
+    let holder = SlabFabric::new(cfg, Arc::clone(owner.transport()))?;
+    holder.seal_active_slab()?;
+    let body = b"stored fragment";
+    let ptr = owner.put(body)?;
+    owner.seal_active_slab()?;
+    let disk = owner.transport();
+    let slots = disk.list_local_shards()?;
+    let shard = &slots[0];
+    for _ in 0..3 {
+        gc.reverse_scrub_local(disk.as_ref(), &holder)?;
+        assert_eq!(state.count_pending_shard_deletes()?, 0);
+        assert_eq!(owner.get_extent_bypass_cache(&ptr)?.as_ref(), body);
+    }
+    state.enqueue_pending_shard_deletes(&[PendingShardDelete {
+        slab_id: ptr.slab_id,
+        shard_index: shard.shard_index,
+        target_replica: shard.replica,
+        enqueued_at_ms: 1,
+        grace_until_ms: 2,
+        reason: OrphanReason::ReverseScrub,
+    }])?;
+    assert_eq!(gc.sweep_pending_deletes(&holder, u64::MAX)?.deleted, 0);
+    assert_eq!(disk.list_local_shards()?, slots);
+    owner.release(&ptr)?;
+    assert!(gc.retire_slab(&owner, ptr.slab_id, 3)?.retired);
+    assert_eq!(gc.sweep_pending_deletes(&owner, u64::MAX)?.deleted, 1);
+    assert!(disk.list_local_shards()?.is_empty());
+    Ok(())
+}

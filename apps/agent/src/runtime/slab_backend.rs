@@ -8,9 +8,7 @@ use contracts::{
     slab::{SlabAppendItem, SlabId, SlabShardIo},
 };
 use model::{Error, ErrorKind, Result, cache::ShardedCache};
-use replication::slab::{
-    BlockTransport, LocalSlabShard, SegmentHeader, ShardTransport, SlabDescribePayload,
-};
+use replication::slab::{BlockTransport, LocalSlabShard, ShardTransport, SlabDescribePayload};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use transport::DirectPeerPool;
 use volume::block_container::BlockSlabRegion;
@@ -117,16 +115,6 @@ impl ShardTransport for LocalSlabBackend {
 
     fn list_local_shards(&self) -> Result<Vec<LocalSlabShard>> {
         self.block.list_local_shards()
-    }
-
-    fn read_local_segment_header(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-    ) -> Result<SegmentHeader> {
-        self.block
-            .read_local_segment_header(replica, slab_id, shard_index)
     }
 }
 
@@ -374,15 +362,5 @@ impl ShardTransport for PeerTransport {
 
     fn list_local_shards(&self) -> Result<Vec<LocalSlabShard>> {
         self.local.list_local_shards()
-    }
-
-    fn read_local_segment_header(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-    ) -> Result<SegmentHeader> {
-        self.local
-            .read_local_segment_header(replica, slab_id, shard_index)
     }
 }
