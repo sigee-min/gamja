@@ -3,9 +3,8 @@
 use super::{DeterministicRng, Result, StoreFixture, build_current_thread_rt};
 use bytes::Bytes;
 use contracts::table::{
-    AttributeType, AttributeValue, GetItemReq, Item, KeyAttribute, KeyCondition, KeyScalar,
-    KeySchema, ProvisionedThroughput, PutItemReq, QueryReq, ReturnValues, TableId, TableKey,
-    TableOwnership, TablePort, TableSchema,
+    AttributeValue, GetItemReq, Item, KeyCondition, KeyScalar, PutItemReq, QueryReq, ReturnValues,
+    TableId, TableKey, TablePort,
 };
 use model::DatasetId;
 use std::{
@@ -29,36 +28,6 @@ const S3_SEED: u64 = 0x5300_0526_0004;
 const S3_ITERS: usize = 24;
 const S3_OBJECT_LEN: usize = 4096;
 
-fn build_table_schema(id: TableId) -> TableSchema {
-    TableSchema {
-        id,
-        name: "ci_metrics_kv".into(),
-        ownership: TableOwnership::user("root"),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: Some(KeyAttribute {
-                name: "sk".into(),
-                kind: AttributeType::Number,
-            }),
-        },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
-        vector_indexes: Vec::new(),
-        sparse_indexes: Vec::new(),
-        payload_indexes: Vec::new(),
-        multi_vector_indexes: Vec::new(),
-        ttl: None,
-        throughput: ProvisionedThroughput::default(),
-        created_at_ms: 1_700_000_000_000,
-        incarnation: 0,
-        stream_specification: None,
-        schema_version: 0,
-    }
-}
-
 pub(super) fn run_table() -> Result<u64> {
     let dir = tempfile::tempdir()?;
     let store = StoreFixture::Table.open(dir.path())?;
@@ -68,7 +37,7 @@ pub(super) fn run_table() -> Result<u64> {
     )?);
     let engine = TableEngine::new(store, slab);
     let table_id = TableId(526);
-    engine.create_table(&build_table_schema(table_id))?;
+    engine.create_table(&crate::build_kv_schema(table_id, "ci_metrics_kv"))?;
 
     let mut ops = 0u64;
     let payload_suffix = "a".repeat(64);

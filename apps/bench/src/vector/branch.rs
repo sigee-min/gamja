@@ -2,7 +2,7 @@ use super::data::{
     DIM_DENSE, DenseCorpus, LatencySummary, NPROBE, NUM_DENSE_DOCS, OVERSAMPLE, Rng, TOP_K, nanos,
     summarize_series,
 };
-use crate::{Result, metrics::Series, suite::build_kv_schema};
+use crate::{Result, metrics::Series};
 use branch::{
     codec::encode_branch_ref,
     keys::{HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, branch_meta_key},
@@ -114,7 +114,7 @@ fn write_main_batches(engine: &TableEngine, tid: TableId, items: &[Item]) -> Res
 }
 
 fn create_tick_table(engine: &TableEngine) -> Result<()> {
-    let schema = build_kv_schema(BENCH_TICK_TABLE_ID, "branch_snapshot_tick");
+    let schema = bench::build_kv_schema(BENCH_TICK_TABLE_ID, "branch_snapshot_tick");
     engine.create_table(&schema)?;
     Ok(())
 }
