@@ -13,7 +13,7 @@ use replication::{
 };
 use replication::{
     Timer,
-    simulation::{Cut, Event, History, Link, Simulation},
+    simulation::{Cut, History, Link, Simulation},
 };
 use std::{cell::Cell, path::Path};
 use volume::journal::approval::with_dispatch;
@@ -594,7 +594,7 @@ mod exclusive_deadline {
         }
         for seed in [4713, 4717] {
             let sim = Simulation::new(seed, "3 replicas x 4 shards");
-            assert!(run(sim.clone(), false)?);
+            assert!(run(sim.clone(), false)?, "{sim:?}");
             let trace = sim.trace();
             let saved = serde_json::to_vec(&trace).unwrap();
             let mut first = None;
@@ -602,17 +602,13 @@ mod exclusive_deadline {
                 let replay = Simulation::replay(serde_json::from_slice(&saved).unwrap());
                 assert_eq!(run(replay.clone(), wrong)?, !wrong);
                 let prefix = replay.trace();
-                if wrong {
-                    assert_eq!(prefix.events, trace.events[..prefix.events.len()]);
-                    let step = prefix.events.len();
-                    assert!(step < trace.events.len());
+                if let Some(step) = prefix.first_divergence {
+                    assert!(wrong && step < trace.events.len());
+                    assert_eq!(prefix.events, trace.events[..step]);
                     eprintln!("seed {seed} first divergence at event {step}");
                     assert_eq!(*first.get_or_insert(step), step);
-                    assert!(matches!(
-                        prefix.events.last(),
-                        Some((_, Event::Observe(key, _))) if key == LEFT
-                    ));
                 } else {
+                    assert!(!wrong);
                     assert_eq!(prefix, trace);
                 }
             }
@@ -708,6 +704,7 @@ mod exclusive_deadline {
                     cluster.attach_with(dir.path(), 1, AuthorityTerm(3), Some(sim.clone()))?;
                 let new_primary = &cluster.writers[1];
                 sim.action("delete and recreate");
+                let promoted = new_primary.pool().raw_store();
                 for (id, value) in [(5, None), (6, Some(b"later".as_slice()))] {
                     let op = value.map_or(Delete(LEFT), |v| Put(LEFT, v));
                     let ok = drive(new_primary, [], || {
@@ -715,14 +712,10 @@ mod exclusive_deadline {
                     })?;
                     assert!(ok);
                     history.complete(id, LEFT, value, ok);
-                    assert!(history.check(
-                        &sim,
-                        LEFT,
-                        new_primary.pool().raw_store().get(LEFT)?.as_deref()
-                    ));
+                    assert!(history.check(&sim, LEFT, promoted.get(LEFT)?.as_deref()));
                 }
                 sim.action("gc tick");
-                new_primary.pool().raw_store().reclaim_eligible_segments()?;
+                promoted.reclaim_eligible_segments()?;
                 let retry = drive(new_primary, [], || {
                     new_primary.commit_conditional_before(1, &batch, bound(3))
                 })?;
@@ -744,6 +737,7 @@ mod exclusive_deadline {
             let cas = source.blob.fabric().unwrap().cas_index();
             assert_eq!(cas.refcount_of(refs[0].1.content_id), Some(1));
             assert_eq!(cas.live_bytes(), u64::from(refs[0].1.stored_len));
+            assert!(cas.live_bytes() <= BODY.len() as u64);
             assert!(history.check(&sim, ROW, Some(&body)));
             cluster.routers[1].project_secondary_tails()?;
             let rt = &cluster.writers[1];

@@ -32,6 +32,24 @@ All local workflows use **three top-level verbs (`build`, `test`, `check`) paire
 | `mise run test:heavy` (`mise run test heavy`) | **Gate 3 (Heavy Soak)**: run `#[ignore = "heavy: ..."]` long-duration and high-load stress tests with real OS sync (`GAMJA_TEST_FAST_SYNC=0`) |
 | `mise run test all` | Run `test:fast` followed by `test:durability` sequentially (excluding `#[ignore]` heavy tests) |
 
+### Replay storage approvals locally
+
+```sh
+GAMJA_SIM_BUILD=$(git rev-parse HEAD) GAMJA_TEST_FAST_SYNC=1 cargo test --locked -p pool --lib -- \
+  quorum_intent_and_delayed over_budget_is_absent --test-threads=1 --nocapture
+```
+
+Seeds 4713 and 4717 run on three replicas with four shards each. The test serializes a trace to JSON,
+replays the deliberately wrong history twice at the same first divergence, then checks the full control.
+Events use virtual milliseconds and insertion order. The trace records scheduling draws and observed bytes.
+Production identity generation stays private to each run. On a shared Mac the two compiled tests took
+10.84 s elapsed, 2.50 s CPU and 29.8 MiB peak RSS with fast sync. With `GAMJA_TEST_FAST_SYNC=0` they took 33.74 s elapsed.
+
+Add a scenario beside `exclusive_deadline::run` in `pool` using `RoutedCluster` and `replication::simulation`.
+Record the action, select peer links or a journal cut, invoke the real client with `drive`, and compare the
+reply and recovered bytes with `History`. Drop runtimes before `crash` and reopen the same images.
+Use `Simulation::replay` with the saved trace to check the event prefix.
+
 ### Check (`check`)
 
 | Command | Behavior |

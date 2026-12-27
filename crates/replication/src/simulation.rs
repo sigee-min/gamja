@@ -13,6 +13,8 @@ pub struct Trace {
     pub build: String,
     pub topology: String,
     pub events: Vec<(u64, Event)>,
+    /// Number of events in the shortest prefix rejected by the client oracle.
+    pub first_divergence: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +114,7 @@ impl Simulation {
                 ),
                 topology: topology.into(),
                 events: Vec::new(),
+                first_divergence: None,
             },
             random: seed,
             replay: None,
@@ -268,9 +271,12 @@ impl History {
     }
 
     pub fn check(&self, sim: &Simulation, key: &[u8], actual: Option<&[u8]>) -> bool {
-        sim.0
-            .lock()
-            .record(Event::Observe(key.to_vec(), actual.map(<[u8]>::to_vec)));
-        self.live.get(key).map(Vec::as_slice) == actual
+        let mut state = sim.0.lock();
+        let index = state.record(Event::Observe(key.to_vec(), actual.map(<[u8]>::to_vec)));
+        let matches = self.live.get(key).map(Vec::as_slice) == actual;
+        if !matches {
+            state.trace.first_divergence.get_or_insert(index + 1);
+        }
+        matches
     }
 }
