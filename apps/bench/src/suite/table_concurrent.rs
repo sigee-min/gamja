@@ -6,8 +6,8 @@
 use super::{BenchMetric, summarize_metric};
 use crate::{Result, metrics::Series, settings::Args, vector::data::nanos};
 use contracts::table::{
-    AttributeType, AttributeValue, GetItemReq, Item, KeyAttribute, KeyScalar, KeySchema,
-    ProvisionedThroughput, PutItemReq, ReturnValues, TableId, TableKey, TablePort, TableSchema,
+    AttributeValue, GetItemReq, Item, KeyScalar, PutItemReq, ReturnValues, TableId, TableKey,
+    TablePort,
 };
 use std::{
     collections::BTreeMap,
@@ -28,36 +28,6 @@ struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-pub(crate) fn build_kv_schema(id: TableId, name: &str) -> TableSchema {
-    TableSchema {
-        id,
-        name: name.into(),
-        ownership: contracts::table::TableOwnership::user("root"),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: Some(KeyAttribute {
-                name: "sk".into(),
-                kind: AttributeType::Number,
-            }),
-        },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
-        vector_indexes: Vec::new(),
-        sparse_indexes: Vec::new(),
-        payload_indexes: Vec::new(),
-        multi_vector_indexes: Vec::new(),
-        ttl: None,
-        throughput: ProvisionedThroughput::default(),
-        created_at_ms: 1_700_000_000_000,
-        incarnation: 0,
-        stream_specification: None,
-        schema_version: 0,
     }
 }
 
@@ -220,8 +190,8 @@ pub(super) fn table_concurrent_put_get(args: &Args, parent_dir: &Path) -> Result
 
     let tid_seq = TableId(401);
     let tid_hot = TableId(402);
-    engine.create_table(&build_kv_schema(tid_seq, "bench_seq_kv"))?;
-    engine.create_table(&build_kv_schema(tid_hot, "bench_hot_kv"))?;
+    engine.create_table(&bench::build_kv_schema(tid_seq, "bench_seq_kv"))?;
+    engine.create_table(&bench::build_kv_schema(tid_hot, "bench_hot_kv"))?;
 
     let seq_ops = args.settings.iterations.clamp(32, 256);
     let put_per_t = (args.settings.iterations / 2).clamp(16, 128);

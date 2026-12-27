@@ -11,43 +11,12 @@ use crate::{
     },
 };
 use contracts::table::{
-    AttributeType, AttributeValue, GetItemReq, Item, KeyAttribute, KeyCondition, KeyScalar,
-    KeySchema, ProvisionedThroughput, PutItemReq, QueryReq, ReturnValues, TableId, TableKey,
-    TablePort, TableSchema, VectorQueryReq, VectorSearchPort,
+    AttributeValue, GetItemReq, Item, KeyCondition, KeyScalar, PutItemReq, QueryReq, ReturnValues,
+    TableId, TableKey, TablePort, VectorQueryReq, VectorSearchPort,
 };
 use std::{collections::BTreeMap, fs, hint::black_box, sync::Arc, time::Instant};
 use table::engine::TableEngine;
 use volume::{Store, device::Group};
-
-fn build_kv_table_schema(id: TableId) -> TableSchema {
-    TableSchema {
-        id,
-        name: "suite_kv".into(),
-        ownership: contracts::table::TableOwnership::user("root"),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: Some(KeyAttribute {
-                name: "sk".into(),
-                kind: AttributeType::Number,
-            }),
-        },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
-        vector_indexes: Vec::new(),
-        sparse_indexes: Vec::new(),
-        payload_indexes: Vec::new(),
-        multi_vector_indexes: Vec::new(),
-        ttl: None,
-        throughput: ProvisionedThroughput::default(),
-        created_at_ms: 1_700_000_000_000,
-        incarnation: 0,
-        stream_specification: None,
-        schema_version: 0,
-    }
-}
 
 pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
     let dir = args.directory.join("table");
@@ -65,7 +34,7 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
 
     let tid_kv = TableId(301);
     let tid_vec = TableId(302);
-    engine.create_table(&build_kv_table_schema(tid_kv))?;
+    engine.create_table(&bench::build_kv_schema(tid_kv, "suite_kv"))?;
     engine.create_table(&build_hybrid_schema(tid_vec))?;
 
     let put_iters = args.settings.iterations.clamp(64, 512);
