@@ -1,24 +1,8 @@
-//! Tier 2 orphan shard auto-scrub and grace-windowed `delete_shard` garbage collector
-//! operating natively on [`SlabFabric`], `StripeDir`, and [`ShardTransport`].
-//!
-//! Protects in-flight readers holding prior `SlabLoc` epochs by deferring remote
-//! `delete_shard` execution and local reverse-scrub deletions past a configurable grace window
-//! (default **5 minutes = `300_000 ms`**):
-//!
-//! 1. **Durable `pending_shard_delete` queue** (`\x80repl/pending-shard-delete/v1/` in [`ReplState`]):
-//!    populated by [`super::SelfHealer`] upon shard relocation and by [`OrphanShardGc::retire_slab`]
-//!    upon Online GC / operator slab retirement.
-//! 2. **Remote `delete_shard` sweep** ([`OrphanShardGc::sweep_pending_deletes`]): executes
-//!    `ShardTransport::delete_shard` only once `now_ms >= grace_until_ms`; removes queue entries on
-//!    `Ok(())` or `Error::NotFound`, and retains entries for retry on transient failures.
-//! 3. **Fail-closed local reverse-scrub** ([`OrphanShardGc::reverse_scrub_local`]): scans
-//!    [`ShardTransport::list_local_shards`] against `SlabFabric::directory()` (and peer
-//!    `describe_slab` for peer-created slabs) and deletes ONLY shards that are BOTH unreferenced
-//!    AND older than `grace_window_ms`. If ANY peer reference check fails, deletes NOTHING.
+//! Grace-windowed deletion of queued shards and local shard inventory.
 
 use super::{
     OrphanReason, PendingShardDelete, ReplState,
-    slab::{LocalSlabShard, ShardTransport, SlabFabric},
+    slab::{ShardTransport, SlabFabric},
     state::{MAX_PENDING_DELETE_SCAN_LIMIT, PendingShardDeleteKey},
 };
 use contracts::{
@@ -28,7 +12,7 @@ use contracts::{
 use model::{Error, Result, io};
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -46,7 +30,7 @@ const MAX_DELETES_PER_SWEEP: usize = 1024;
 /// Configuration for [`OrphanShardGc`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OrphanShardGcConfig {
-    /// Minimum grace window in milliseconds before obsolete remote or aged local orphan shards
+    /// Minimum grace window in milliseconds before queued shards
     /// are deleted (default: `300_000 ms` = 5 minutes).
     pub grace_window_ms: u64,
     /// Maximum `delete_shard` RPCs executed per `sweep_pending_deletes` tick.
@@ -100,9 +84,6 @@ pub struct SweepPendingDeletesReport {
 pub struct ReverseScrubReport {
     pub scanned_shards: u64,
     pub kept_referenced: u64,
-    pub deferred_grace: u64,
-    pub deleted_orphans: u64,
-    pub reclaimed_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -118,7 +99,6 @@ pub struct OrphanShardGc {
     // Serializes pending-delete sweeps and bounds each pass to the tail key captured at pass start.
     pending_delete_pass: Mutex<PendingDeleteSweepPass>,
     deleted_remote_shards_total: AtomicU64,
-    deleted_local_orphans_total: AtomicU64,
     reclaimed_shard_bytes_total: AtomicU64,
     reverse_scrub_runs_total: AtomicU64,
 }
@@ -136,7 +116,6 @@ impl OrphanShardGc {
             config,
             pending_delete_pass: Mutex::new(PendingDeleteSweepPass::default()),
             deleted_remote_shards_total: AtomicU64::new(0),
-            deleted_local_orphans_total: AtomicU64::new(0),
             reclaimed_shard_bytes_total: AtomicU64::new(0),
             reverse_scrub_runs_total: AtomicU64::new(0),
         })
@@ -156,7 +135,7 @@ impl OrphanShardGc {
         Ok(OrphanShardGcStats {
             pending_deletes,
             deleted_remote_shards_total: self.deleted_remote_shards_total.load(Ordering::Relaxed),
-            deleted_local_orphans_total: self.deleted_local_orphans_total.load(Ordering::Relaxed),
+            deleted_local_orphans_total: 0,
             reclaimed_shard_bytes_total: self.reclaimed_shard_bytes_total.load(Ordering::Relaxed),
             reverse_scrub_runs_total: self.reverse_scrub_runs_total.load(Ordering::Relaxed),
         })
@@ -168,7 +147,7 @@ impl OrphanShardGc {
         OrphanShardGcStats {
             pending_deletes,
             deleted_remote_shards_total: self.deleted_remote_shards_total.load(Ordering::Relaxed),
-            deleted_local_orphans_total: self.deleted_local_orphans_total.load(Ordering::Relaxed),
+            deleted_local_orphans_total: 0,
             reclaimed_shard_bytes_total: self.reclaimed_shard_bytes_total.load(Ordering::Relaxed),
             reverse_scrub_runs_total: self.reverse_scrub_runs_total.load(Ordering::Relaxed),
         }
@@ -293,6 +272,9 @@ impl OrphanShardGc {
                 }
                 last_examined = Some(PendingShardDeleteKey::from(entry));
                 report.inspected += 1;
+                if entry.reason == OrphanReason::ReverseScrub {
+                    continue;
+                }
                 if now_ms < entry.grace_until_ms {
                     report.deferred_grace += 1;
                     continue;
@@ -364,110 +346,38 @@ impl OrphanShardGc {
         })
     }
 
-    /// Periodic fail-closed reverse-scrub of local [`ShardTransport`] against `SlabFabric::directory()`.
-    ///
-    /// Executes in two strict phases:
-    /// - **Phase 1 (Read-Only Classification)**: verifies EVERY local shard against local
-    ///   `StripeDir` (or the owner's `describe_slab` for peer-created slabs). An ownership
-    ///   header read or peer lookup failure returns `Err` before any deletion.
-    /// - **Phase 2 (Deletion)**: deletes ONLY shards that are BOTH unreferenced AND older than
-    ///   `config.grace_window_ms` (`now_ms >= modified_ms + grace_window_ms`).
+    /// Count local shards with and without a confirmed local owner; every shard is retained.
     pub fn reverse_scrub_local(
         &self,
         local: &dyn ShardTransport,
         fabric: &SlabFabric,
-        now_ms: u64,
     ) -> Result<ReverseScrubReport> {
         io::with_class(io::Class::Background, || {
             let entries = local.list_local_shards()?;
+            let active = fabric.active_slab_id();
             let mut report = ReverseScrubReport::default();
-            let mut to_delete: Vec<LocalSlabShard> = Vec::new();
-            let mut peer_loc_cache: BTreeMap<(ReplicaId, SlabId), Option<SlabLoc>> =
-                BTreeMap::new();
-            let active_slab = fabric.active_slab_id();
-            let local_prefix = fabric.replica_prefix();
-
-            // Phase 1: fail-closed classification.
             for entry in entries {
                 report.scanned_shards += 1;
-                let mut referenced = false;
-
-                if entry.slab_id == active_slab {
-                    referenced = true;
-                } else if let Some(loc) = fabric.directory().locate_arc(entry.slab_id) {
-                    referenced = loc
-                        .shards
-                        .get(usize::from(entry.shard_index))
-                        .is_some_and(|s| s.replica == entry.replica.0);
-                } else if (entry.slab_id.0 >> 32) as u32 != local_prefix {
-                    // Shard may belong to a peer-owned slab whose `StripeDir` lives on its primary.
-                    let seg_hdr = local.read_local_segment_header(
-                        entry.replica,
-                        entry.slab_id,
-                        entry.shard_index,
-                    )?;
-                    let primary = ReplicaId(seg_hdr.location.primary_replica);
-                    if primary != entry.replica {
-                        let peer_loc = match peer_loc_cache.entry((primary, entry.slab_id)) {
-                            std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-                            std::collections::btree_map::Entry::Vacant(v) => {
-                                let payload =
-                                    fabric.transport().describe_slab(primary, entry.slab_id)?;
-                                v.insert(payload.map(|p| p.location))
-                            }
-                        };
-                        referenced = peer_loc.as_ref().is_some_and(|loc| {
+                if entry.slab_id == active
+                    || fabric
+                        .directory()
+                        .locate_arc(entry.slab_id)
+                        .is_some_and(|loc| {
                             loc.shards
                                 .get(usize::from(entry.shard_index))
                                 .is_some_and(|s| s.replica == entry.replica.0)
-                        });
-                    }
-                }
-
-                if referenced {
+                        })
+                {
                     report.kept_referenced += 1;
-                    continue;
-                }
-
-                let past_grace = now_ms
-                    .checked_sub(entry.modified_ms)
-                    .is_some_and(|age| age >= self.config.grace_window_ms);
-                if !past_grace {
-                    report.deferred_grace += 1;
-                    continue;
-                }
-                to_delete.push(entry);
-            }
-
-            // Phase 2: delete only confirmed aged unreferenced orphan shards.
-            let mut deleted_slabs: HashSet<SlabId> = HashSet::new();
-            for orphan in to_delete {
-                local.delete_shard(orphan.replica, orphan.slab_id, orphan.shard_index)?;
-                deleted_slabs.insert(orphan.slab_id);
-                report.deleted_orphans += 1;
-                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(orphan.size_bytes);
-            }
-            if !deleted_slabs.is_empty() {
-                let remaining_local: HashSet<SlabId> = local
-                    .list_local_shards()?
-                    .into_iter()
-                    .map(|s| s.slab_id)
-                    .collect();
-                for slab_id in deleted_slabs {
-                    if !remaining_local.contains(&slab_id)
-                        && fabric.directory().locate_arc(slab_id).is_none()
-                        && !self.state.has_pending_shard_deletes_for_slab(slab_id)?
-                    {
-                        fabric.prune_retired_slab(slab_id);
-                    }
                 }
             }
-
-            if report.deleted_orphans > 0 {
-                self.deleted_local_orphans_total
-                    .fetch_add(report.deleted_orphans, Ordering::Relaxed);
-                self.reclaimed_shard_bytes_total
-                    .fetch_add(report.reclaimed_bytes, Ordering::Relaxed);
+            let uncertain = report.scanned_shards - report.kept_referenced;
+            if uncertain > 0 {
+                model::log::info(
+                    "replication",
+                    "The reverse scrub retains fragments when ownership is uncertain.",
+                    &[model::log::Field::u64("fragments", uncertain)],
+                );
             }
             self.reverse_scrub_runs_total
                 .fetch_add(1, Ordering::Relaxed);

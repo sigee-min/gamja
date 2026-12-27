@@ -153,7 +153,7 @@ fn render_ec_and_reconcile_metrics(
         .saturating_add(repl.orphan_gc.deleted_local_orphans_total);
     enc.counter(
         "gamja_ec_orphan_deleted_total",
-        "Total obsolete Tier 2 shards deleted via grace-window sweep and local reverse-scrub.",
+        "Total obsolete Tier 2 shards deleted via grace-window sweep.",
     )
     .value(orphan_deleted_total);
 

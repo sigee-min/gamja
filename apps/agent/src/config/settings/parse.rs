@@ -48,7 +48,7 @@ pub struct EcSettings {
     /// Periodic background auto-sealing sweep interval in seconds (`0` disables timer).
     #[serde(default = "default_ec_auto_seal_interval_secs")]
     pub auto_seal_interval_secs: u64,
-    /// Grace window in seconds before deleting obsolete remote or aged local orphan shards.
+    /// Grace window in seconds before deleting queued shards.
     #[serde(default = "default_ec_orphan_grace_secs")]
     pub orphan_grace_secs: u64,
     /// Periodic background orphan shard sweep & local reverse-scrub interval in seconds (`0` disables timer).

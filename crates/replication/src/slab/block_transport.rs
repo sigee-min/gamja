@@ -175,38 +175,11 @@ impl BlockTransport {
                         entry.disk_id
                     )),
                     size_bytes: meta.written_bytes,
-                    modified_ms: meta.modified_ms,
                 });
             }
         }
         out.sort_unstable_by_key(|s| (s.replica, s.slab_id, s.shard_index));
         Ok(out)
-    }
-
-    pub fn read_local_segment_header(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-    ) -> Result<SegmentHeader> {
-        let entry = self.healthy_entry(replica)?;
-        let len_buf = self.run_disk_op(&entry, || {
-            entry
-                .slab_region
-                .read_slot_bytes(slab_id.0, shard_index, 0, 4)
-        })?;
-        let seg_len = u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]) as usize;
-        if seg_len == 0 || seg_len > 4096 {
-            return Err(Error::Corruption(
-                "invalid block slab segment header length".into(),
-            ));
-        }
-        let seg_buf = self.run_disk_op(&entry, || {
-            entry
-                .slab_region
-                .read_slot_bytes(slab_id.0, shard_index, 4, seg_len)
-        })?;
-        SegmentHeader::decode(&seg_buf)
     }
 
     fn healthy_entry(&self, replica: ReplicaId) -> Result<Arc<BlockDiskEntry>> {
@@ -407,15 +380,6 @@ impl ShardTransport for BlockTransport {
 
     fn list_local_shards(&self) -> Result<Vec<LocalSlabShard>> {
         Self::list_local_shards(self)
-    }
-
-    fn read_local_segment_header(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-    ) -> Result<SegmentHeader> {
-        Self::read_local_segment_header(self, replica, slab_id, shard_index)
     }
 }
 

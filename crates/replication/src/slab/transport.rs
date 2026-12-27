@@ -1,12 +1,12 @@
 //! Pluggable shard transport ([`ShardTransport`]) for embedded `BlockContainer` and cluster peers.
 #![forbid(unsafe_code)]
 
-use super::format::{SegmentHeader, SlabDescribePayload};
+use super::format::SlabDescribePayload;
 use contracts::{
     replication::ReplicaId,
     slab::{SlabId, SlabShardIo},
 };
-use model::{Error, Result};
+use model::Result;
 use std::path::PathBuf;
 
 pub use contracts::slab::SlabAppendItem as ShardAppendItem;
@@ -19,7 +19,6 @@ pub struct LocalSlabShard {
     pub shard_index: u8,
     pub path: PathBuf,
     pub size_bytes: u64,
-    pub modified_ms: u64,
 }
 
 /// Transport abstraction for appending and `1-hop` range-reading slab shards.
@@ -47,16 +46,5 @@ pub trait ShardTransport: SlabShardIo {
     /// Enumerate local physical slab shards for scrubbing and status telemetry.
     fn list_local_shards(&self) -> Result<Vec<LocalSlabShard>> {
         Ok(Vec::new())
-    }
-
-    /// Read and decode the leading [`SegmentHeader`] from a local shard.
-    fn read_local_segment_header(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-    ) -> Result<SegmentHeader> {
-        let _ = (replica, slab_id, shard_index);
-        Err(Error::NotFound)
     }
 }
