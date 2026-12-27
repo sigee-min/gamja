@@ -175,11 +175,56 @@ impl QuorumCoordinator {
         })
     }
 
-    fn fan_out_votes(
+    pub(super) fn fan_out_votes(
         &self,
         mut build_cmd: impl FnMut(Arc<VoteState>) -> PeerCommand,
     ) -> Arc<VoteState> {
         let votes = VoteState::new(self.shared.peers.len());
+        #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+        if let Some((network, peers)) = &self.network {
+            let deadline = network.now() + self.shared.identity.rpc_timeout.as_millis() as u64;
+            for (track, peer) in self.shared.peers.iter().zip(peers) {
+                let (shared, track, client) =
+                    (self.shared.clone(), track.clone(), peer.client.clone());
+                let command = build_cmd(votes.clone());
+                network.send(
+                    peer.replica,
+                    Arc::new(move |discard_reply| {
+                        // Lost replies and retransmissions still reach the real follower, but cannot vote.
+                        let vote = |v: &Arc<VoteState>| {
+                            if discard_reply {
+                                VoteState::new(1)
+                            } else {
+                                v.clone()
+                            }
+                        };
+                        match &command {
+                            PeerCommand::Replicate { batch, votes } => {
+                                super::worker::handle_peer_replicate(
+                                    &shared,
+                                    &track,
+                                    client.as_ref(),
+                                    batch,
+                                    &[vote(votes)],
+                                )
+                            }
+                            PeerCommand::ReadFence { request, votes } => {
+                                super::worker::handle_peer_read_fence(
+                                    &shared,
+                                    &track,
+                                    client.as_ref(),
+                                    *request,
+                                    &vote(votes),
+                                )
+                            }
+                            _ => unreachable!(),
+                        }
+                    }),
+                );
+            }
+            network.run_until(deadline);
+            return votes;
+        }
         for peer in &self.shared.peers {
             let queued = peer.queue.try_push(build_cmd(votes.clone()));
             if !queued {
@@ -199,10 +244,14 @@ impl QuorumCoordinator {
     fn settle_votes(&self, votes: &VoteState, round: QuorumRound) -> Result<()> {
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _quorum = crate::trace::start(crate::trace::Stage::Quorum);
-        let outcome = votes.wait(
-            self.shared.identity.quorum,
-            self.shared.identity.rpc_timeout,
-        );
+        let timeout = self.shared.identity.rpc_timeout;
+        #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+        let timeout = if self.network.is_some() {
+            std::time::Duration::ZERO
+        } else {
+            timeout
+        };
+        let outcome = votes.wait(self.shared.identity.quorum, timeout);
         #[cfg(any(test, feature = "test-diagnostics"))]
         match outcome {
             VoteOutcome::TimedOut => crate::trace::report(crate::trace::Failure::Timeout),

@@ -27,6 +27,8 @@ use std::{
 /// Tier 1 Quorum coordinator attached to a Primary approval runtime (`pool::approval::Runtime`).
 pub struct QuorumCoordinator {
     pub(super) shared: Arc<SharedState>,
+    #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+    pub(super) network: Option<(Arc<dyn super::Network>, Vec<QuorumPeer>)>,
     /// Serializes global Raft order assignment + quorum replication across all `MicroStoreShard`s.
     batch_order: parking_lot::Mutex<()>,
     #[allow(clippy::disallowed_types)]
@@ -118,9 +120,16 @@ impl QuorumCoordinator {
             peers: peer_tracks,
         });
 
+        #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+        let (peers, network) = match config.network {
+            Some(net) => (Vec::new(), Some((net, peers))),
+            None => (peers, None),
+        };
         let handles = spawn_peer_workers(&shared, peers)?;
 
         let coordinator = Arc::new(Self {
+            #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+            network,
             shared,
             batch_order: parking_lot::Mutex::new(()),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for quorum worker handles.

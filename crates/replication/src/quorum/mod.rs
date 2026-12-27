@@ -9,6 +9,16 @@ mod dispatch;
 mod state;
 mod step_down;
 mod worker;
+#[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+pub trait Timer {
+    fn now(&self) -> u64;
+    fn run_until(&self, deadline: u64);
+}
+
+#[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+pub trait Network: Timer + std::fmt::Debug + Send + Sync {
+    fn send(&self, peer: ReplicaId, deliver: Arc<dyn Fn(bool) + Send + Sync>);
+}
 
 pub use coordinator::QuorumCoordinator;
 pub use state::BatchGuard;
@@ -30,6 +40,8 @@ pub struct QuorumConfig {
     pub replica: ReplicaId,
     pub term: AuthorityTerm,
     pub rpc_timeout: Duration,
+    #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+    pub network: Option<Arc<dyn Network>>,
 }
 
 impl QuorumConfig {
@@ -39,6 +51,8 @@ impl QuorumConfig {
             replica,
             term,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
+            #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+            network: None,
         }
     }
 

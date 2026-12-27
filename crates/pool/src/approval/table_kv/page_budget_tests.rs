@@ -4,28 +4,25 @@ use crate::{
     test_support::{create_image, grp_id, rep_id},
 };
 use contracts::{
-    controller::{VoteReply, VoteRequest},
-    replication::{
-        AuthorityTerm, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply,
-        ReadFenceRequest, ReplicaId, ReplicateReply, ReplicatedBatch,
-    },
+    replication::AuthorityTerm,
+    slab::acquisition::{TableBatch, row},
 };
 use replication::{
     ApprovalApplyPort, CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator,
     QuorumPeer, ReplState, ReplicaApplier, ReplicatedLog,
 };
-use std::{
-    cell::Cell,
-    path::Path,
-    sync::{atomic::AtomicBool, mpsc},
+use replication::{
+    Timer,
+    simulation::{Cut, History, Link, Simulation},
 };
+use std::{cell::Cell, path::Path};
+use volume::journal::approval::with_dispatch;
 use volume::{Limits, journal::approval::Access};
 
 thread_local! {
     pub(super) static FORCE_PROJECTION_BUDGET_TRIP: Cell<bool> = const { Cell::new(false) };
 }
 
-const PEER_TIMEOUT: Duration = Duration::from_secs(3);
 const LEFT: &[u8] = b"\x82tbl/budget-left";
 const RIGHT: &[u8] = b"\x82tbl/budget-right";
 
@@ -35,22 +32,8 @@ fn encode(ops: &[TableKvOp<'_>]) -> Bytes {
     Bytes::from(contracts::table::encode_tkv1_ops(ops.iter().copied(), 64).unwrap())
 }
 
-fn run_jobs(rt: &Runtime, jobs: Vec<Completion>) -> Result<()> {
-    assert_eq!(rt.dispatch_batch(Duration::ZERO)?, jobs.len());
-    for job in jobs {
-        job.blocking_wait()?;
-    }
-    Ok(())
-}
-
-fn submit_op(
-    rt: &Runtime,
-    table: u64,
-    body: Bytes,
-    deadline: Option<deadline::DeadlinePhase>,
-) -> Result<Completion> {
-    let mut batch = ValidatedTableKvBatch::new(&rt.pool().raw_store(), body)?;
-    batch.deadline = deadline;
+fn submit(rt: &Runtime, table: u64, body: Bytes) -> Result<Completion> {
+    let batch = ValidatedTableKvBatch::new(&rt.pool().raw_store(), body)?;
     let pending = rt.admit(
         Footprint::Single([Access {
             resource: Resource::TableKv(table),
@@ -67,61 +50,12 @@ fn submit_op(
     )
 }
 
-fn submit(rt: &Runtime, table: u64, body: Bytes) -> Result<Completion> {
-    submit_op(rt, table, body, None)
-}
-
-struct GatedPeer {
-    inner: Arc<ReplicaApplier>,
-    first_append: AtomicBool,
-    first_fence: AtomicBool,
-    entered: mpsc::Sender<mpsc::Sender<()>>,
-}
-
-impl GatedPeer {
-    fn pause(&self, target: u64) {
-        let (release, blocked) = mpsc::channel();
-        self.entered.send(release).unwrap();
-        blocked.recv_timeout(PEER_TIMEOUT).unwrap_or_else(|e| {
-            panic!(
-                "replica {:?} held {}, waiting for {target}: {e}",
-                self.inner.replica_id(),
-                self.inner.last_log().order
-            )
-        });
-    }
-}
-
-impl QuorumReplica for GatedPeer {
-    fn replica_id(&self) -> ReplicaId {
-        self.inner.replica_id()
-    }
-    fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
-        if self.first_append.swap(false, Ordering::AcqRel) {
-            self.pause(batch.entries.last().unwrap().order);
-        }
-        self.inner.replicate_batch(batch)
-    }
-    fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
-        if self.first_fence.swap(false, Ordering::AcqRel) {
-            self.pause(request.read_order);
-        }
-        self.inner.read_fence(request)
-    }
-    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
-        self.inner.request_vote(request)
-    }
-    fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
-        self.inner.fetch_log(request)
-    }
-}
-
 fn attach_with(
     dir: &Path,
     replicas: &[Arc<Runtime>],
     primary: usize,
     term: AuthorityTerm,
-    wrap: impl Fn(Arc<ReplicaApplier>) -> Arc<dyn QuorumReplica>,
+    sim: Option<Arc<Simulation>>,
 ) -> Result<(Arc<QuorumCoordinator>, Vec<Arc<ReplicaApplier>>)> {
     let group = grp_id(123);
     let (mut appliers, mut peers) = (Vec::new(), Vec::new());
@@ -146,7 +80,7 @@ fn attach_with(
         peers.push(QuorumPeer {
             replica,
             node: format!("replica-{index}"),
-            client: wrap(applier.clone()),
+            client: applier.clone(),
         });
         appliers.push(applier);
     }
@@ -163,12 +97,9 @@ fn attach_with(
             DEFAULT_MAX_CATCHUP_BYTES,
         )?),
     )?;
-    let coord = QuorumCoordinator::new(
-        QuorumConfig::new(group, replica, term),
-        peers,
-        Arc::new(ReplState::new(store)),
-        log,
-    )?;
+    let mut config = QuorumConfig::new(group, replica, term);
+    config.network = sim.map(|s| s as Arc<dyn replication::Network>);
+    let coord = QuorumCoordinator::new(config, peers, Arc::new(ReplState::new(store)), log)?;
     runtime.attach_quorum(coord.clone())?;
     Ok((coord, appliers))
 }
@@ -209,10 +140,6 @@ struct RoutedCluster {
 
 impl RoutedCluster {
     fn open(dir: &Path) -> Result<Self> {
-        Self::open_with_limits(dir, Limits::default())
-    }
-
-    fn open_with_limits(dir: &Path, limits: Limits) -> Result<Self> {
         let open_replica = |replica| -> Result<_> {
             let path = dir.join(format!("replica-{replica}"));
             std::fs::create_dir_all(&path)?;
@@ -223,10 +150,7 @@ impl RoutedCluster {
                 media_class: placement::MediaClass::Nvme,
                 shards_override: Some(4),
             }];
-            let config = crate::MicroStoreConfig {
-                limits: limits.clone(),
-                ..crate::MicroStoreConfig::default()
-            };
+            let config = crate::MicroStoreConfig::default();
             crate::microstore::create_missing_images(&config, &disks, 32 << 20)?;
             let router = Arc::new(crate::MicroStoreRouter::open(config, disks)?);
             router.install_shard_replication_router();
@@ -242,23 +166,14 @@ impl RoutedCluster {
         })
     }
 
-    fn attach(
-        &self,
-        dir: &Path,
-        primary: usize,
-        term: AuthorityTerm,
-    ) -> Result<(Arc<QuorumCoordinator>, Vec<Arc<ReplicaApplier>>)> {
-        self.attach_with(dir, primary, term, |peer| peer)
-    }
-
     fn attach_with(
         &self,
         dir: &Path,
         primary: usize,
         term: AuthorityTerm,
-        wrap: impl Fn(Arc<ReplicaApplier>) -> Arc<dyn QuorumReplica>,
+        sim: Option<Arc<Simulation>>,
     ) -> Result<(Arc<QuorumCoordinator>, Vec<Arc<ReplicaApplier>>)> {
-        let (coord, peers) = attach_with(dir, &self.roots, primary, term, wrap)?;
+        let (coord, peers) = attach_with(dir, &self.roots, primary, term, sim)?;
         for (idx, router) in self.routers.iter().enumerate() {
             if idx == primary {
                 for shard in router.shards().iter().filter(|s| s.shard_id != 0) {
@@ -302,22 +217,11 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
     let dir = tempfile::tempdir()?;
     let (rejected_frame, rejected_keys) = over_budget_frame();
     let cluster = RoutedCluster::open(dir.path())?;
-    let (entered, blocked) = mpsc::channel();
+    let sim = Simulation::new(4717, "3 replicas x 4 shards");
     let (coord, followers) =
-        cluster.attach_with(dir.path(), 0, AuthorityTerm(1), move |inner| {
-            if inner.replica_id() == rep_id(2) {
-                Arc::new(GatedPeer {
-                    inner,
-                    first_append: AtomicBool::new(true),
-                    first_fence: AtomicBool::new(true),
-                    entered: entered.clone(),
-                })
-            } else {
-                inner
-            }
-        })?;
+        cluster.attach_with(dir.path(), 0, AuthorityTerm(1), Some(sim.clone()))?;
+    sim.link(rep_id(2), Link::Delay(20_000));
     coord.read_fence(coord.committed_order())?;
-    let fence = blocked.recv_timeout(PEER_TIMEOUT).unwrap();
     let start_order = cluster.roots[0].last_order();
     let primary = &cluster.writers[0];
     let left = submit(primary, 1, encode(&[TableKvOp::Put(LEFT, b"ok")]))?;
@@ -335,8 +239,6 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
     );
 
     // Held-log guard rejects premature commit while the stalled follower lags, then drains on release.
-    let release = blocked.recv_timeout(PEER_TIMEOUT).unwrap();
-    fence.send(()).unwrap();
     let held = followers[0].last_log().order;
     assert!(held < committed_order);
     assert!(matches!(
@@ -345,7 +247,8 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
             .commit_through(committed_order),
         Err(Error::Corruption(_))
     ));
-    release.send(()).unwrap();
+    sim.link(rep_id(2), Link::Open);
+    sim.run_until(sim.now() + 20_000);
     cluster.finish_primary(&followers, committed_order)?;
 
     let assert_log = |root: &Runtime| -> Result<()> {
@@ -365,7 +268,7 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
 
     followers[0].promote_to_term(AuthorityTerm(2), committed_order)?;
     drop((coord, followers));
-    let (coord, followers) = cluster.attach(dir.path(), 1, AuthorityTerm(2))?;
+    let (coord, followers) = cluster.attach_with(dir.path(), 1, AuthorityTerm(2), None)?;
     let promoted_order = cluster.roots[1].last_order();
     let job = submit(&cluster.writers[1], 2, rejected_frame)?;
     assert_eq!(cluster.writers[1].dispatch_batch(Duration::ZERO)?, 1);
@@ -468,7 +371,7 @@ fn forced_budget_trip_after_append_is_outcome_unknown_and_counted() -> Result<()
         let img = create_image(dir.path(), &format!("{t}.img"), 384 << 20, limits.clone()).unwrap();
         Runtime::open(&[img], limits.clone()).unwrap()
     });
-    let (coord, followers) = attach_with(dir.path(), &replicas, 0, AuthorityTerm(1), |p| p)?;
+    let (coord, followers) = attach_with(dir.path(), &replicas, 0, AuthorityTerm(1), None)?;
     let order = replicas[0].last_order();
     let trips = || -> u64 {
         Runtime::table_kv_projection_openmetrics()
@@ -497,12 +400,14 @@ fn routed_tkv1_throughput() -> Result<()> {
     for _ in 0..7 {
         let dir = tempfile::tempdir()?;
         let cluster = RoutedCluster::open(dir.path())?;
-        let (coord, followers) = cluster.attach(dir.path(), 0, AuthorityTerm(1))?;
+        let (coord, followers) = cluster.attach_with(dir.path(), 0, AuthorityTerm(1), None)?;
         let primary = &cluster.writers[0];
         let frame = encode(&[Put(LEFT, b"ok")]);
         let start = std::time::Instant::now();
         for _ in 0..48 {
-            run_jobs(primary, vec![submit(primary, 1, frame.clone())?])?;
+            let job = submit(primary, 1, frame.clone())?;
+            assert_eq!(primary.dispatch_batch(Duration::ZERO)?, 1);
+            job.blocking_wait()?;
         }
         // Sample only the 48 approvals; drain followers and verify committed order during shutdown.
         samples.push(start.elapsed().as_micros());
@@ -531,20 +436,22 @@ mod exclusive_deadline {
         }
     }
 
-    fn dispatch(
+    fn drive<T, const N: usize>(
         rt: &Arc<Runtime>,
-        id: u128,
-        batch: Bytes,
-        times: &[u64],
-    ) -> Result<KvCommitStatus> {
-        let submitter = rt.clone();
-        let handle =
-            std::thread::spawn(move || submitter.commit_conditional_before(1, &batch, bound(id)));
-        for &time in times {
-            set_time(time);
-            assert_eq!(rt.dispatch_batch(Duration::from_secs(3))?, 1);
-        }
-        handle.join().unwrap()
+        times: [u64; N],
+        client: impl FnOnce() -> T,
+    ) -> T {
+        let dispatcher = rt.clone();
+        let times = std::cell::RefCell::new(times.into_iter());
+        with_dispatch(
+            move || {
+                if let Some(time) = times.borrow_mut().next() {
+                    set_time(time);
+                }
+                assert_eq!(dispatcher.dispatch_batch(Duration::ZERO).unwrap(), 1);
+            },
+            client,
+        )
     }
 
     #[test]
@@ -647,69 +554,199 @@ mod exclusive_deadline {
 
     #[test]
     fn quorum_intent_and_delayed_decision_survive_promotion_and_restart() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let batch = encode(&[AssertAbsent(LEFT), Put(LEFT, b"original")]);
-        // 1. Intent-only commit across restart requires a new decision; fresh deadline commits across promotion & restart.
-        {
+        for cut in [
+            Cut::BeforeSync,
+            Cut::LostCompletion { after: 1 },
+            Cut::Delay(2),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let sim = Simulation::new(4713, "3 replicas x 4 shards");
             let cluster = RoutedCluster::open(dir.path())?;
-            let (coord, followers) = cluster.attach(dir.path(), 0, AuthorityTerm(1))?;
-            let primary = &cluster.writers[0];
-            let mut b = ValidatedTableKvBatch::new(&primary.pool().raw_store(), batch.clone())?;
-            b.deadline = Some(Intent(bound(12)));
-            let rt = primary.clone();
-            let handle = std::thread::spawn(move || rt.submit_kv_batch(1, b));
-            set_time(99);
-            assert_eq!(primary.dispatch_batch(PEER_TIMEOUT)?, 1);
-            assert_eq!(handle.join().unwrap()?, None);
-            cluster.finish_primary(&followers, coord.committed_order())?;
-        }
-        {
-            let cluster = RoutedCluster::open(dir.path())?;
-            for r in &cluster.routers {
-                r.project_secondary_tails()?;
+            let (coord, followers) =
+                cluster.attach_with(dir.path(), 0, AuthorityTerm(1), Some(sim.clone()))?;
+            let rt = &cluster.roots[0];
+            let floor = coord.committed_order();
+            sim.arm(cut);
+            sim.link(rep_id(2), Link::LoseReply);
+            sim.link(rep_id(3), Link::Partition);
+            let edit = encode(&[AssertAbsent(RIGHT), Put(RIGHT, b"pending")]);
+            let result = volume::device::with_journal_disk(sim.clone(), || {
+                drive(rt, [], || rt.commit_table_kv_batch_conditional(1, edit))
+            });
+            assert!(result.is_err());
+            assert_eq!(coord.committed_order(), floor);
+            assert_eq!(
+                followers[0].last_log().order > floor,
+                matches!(cut, Cut::Delay(_))
+            );
+            coord.step_down(coord.term());
+            drop((coord, followers, cluster));
+            assert_eq!(sim.crash() > 0, cut == Cut::BeforeSync);
+            let reopened = RoutedCluster::open(dir.path())?;
+            assert_eq!(
+                reopened.roots[0].last_order() > floor,
+                cut != Cut::BeforeSync
+            );
+            for root in reopened.roots {
+                assert_eq!(root.projected_order(), floor);
+                assert!(root.pool().raw_store().get(RIGHT)?.is_none());
             }
-            let (coord, followers) = cluster.attach(dir.path(), 0, AuthorityTerm(2))?;
-            let primary = &cluster.writers[0];
-            let (c, f) = (KvCommitStatus::Committed, KvCommitStatus::ConditionFailed);
-            assert_eq!(dispatch(primary, 12, batch.clone(), &[101, 101])?, f);
-            assert_eq!(dispatch(primary, 1, batch.clone(), &[99, 100])?, f);
-            assert_eq!(dispatch(primary, 3, batch.clone(), &[99, 99])?, c);
-            set_time(999);
-            let order = coord.committed_order();
-            cluster.finish_primary(&followers, order)?;
-            let ops = [KvOp::Put(LEFT, b"original")];
-            let receipt = DeadlineReceipt::new(1, bound(3), &[KvGuard::Absent(LEFT)], &ops);
-            for replica in &cluster.writers {
-                let store = replica.pool().raw_store();
-                store.flush_delta_overlay()?;
-                let bytes = store.get(receipt.key())?.unwrap();
-                assert_eq!(receipt.retained(&bytes)?, Some(true));
-            }
-            followers[0].promote_to_term(AuthorityTerm(3), order)?;
-            drop((coord, followers));
-            let (_coord, _followers) = cluster.attach(dir.path(), 1, AuthorityTerm(3))?;
-            let new_primary = &cluster.writers[1];
-            run_jobs(
-                new_primary,
-                vec![submit(new_primary, 1, encode(&[Put(LEFT, b"later")]))?],
-            )?;
-            assert_eq!(dispatch(new_primary, 3, batch.clone(), &[])?, c);
-            cluster.routers[1]
-                .demote_all_to_follower()
-                .unwrap()
-                .shutdown();
         }
-        let cluster = RoutedCluster::open(dir.path())?;
-        cluster.routers[1].project_secondary_tails()?;
-        let rt = &cluster.writers[1];
-        assert_eq!(
-            rt.commit_conditional_before(1, &batch, bound(3))?,
-            KvCommitStatus::Committed
-        );
-        assert_eq!(
-            rt.pool().raw_store().get(LEFT)?.as_deref(),
-            Some(b"later".as_slice())
-        );
+        for seed in [4713, 4717] {
+            let sim = Simulation::new(seed, "3 replicas x 4 shards");
+            assert!(run(sim.clone(), false)?, "{sim:?}");
+            let trace = sim.trace();
+            let saved = serde_json::to_vec(&trace).unwrap();
+            let mut first = None;
+            for wrong in [true, true, false] {
+                let replay = Simulation::replay(serde_json::from_slice(&saved).unwrap());
+                assert_eq!(run(replay.clone(), wrong)?, !wrong);
+                let prefix = replay.trace();
+                if let Some(step) = prefix.first_divergence {
+                    assert!(wrong && step < trace.events.len());
+                    assert_eq!(prefix.events, trace.events[..step]);
+                    eprintln!("seed {seed} first divergence at event {step}");
+                    assert_eq!(*first.get_or_insert(step), step);
+                } else {
+                    assert!(!wrong);
+                    assert_eq!(prefix, trace);
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn run(sim: Arc<Simulation>, wrong: bool) -> Result<bool> {
+        const ROW: &[u8] = b"\x82tbl/\0\0\0\0\0\0\0\x01/row/key";
+        const BODY: &[u8] = b"external body";
+        volume::device::with_journal_disk(sim.clone(), || {
+            let dir = tempfile::tempdir()?;
+            let batch = encode(&[AssertAbsent(LEFT), Put(LEFT, b"original")]);
+            let mut history = History::default();
+            sim.action("intent");
+            {
+                let cluster = RoutedCluster::open(dir.path())?;
+                let (coord, followers) =
+                    cluster.attach_with(dir.path(), 0, AuthorityTerm(1), Some(sim.clone()))?;
+                let primary = &cluster.writers[0];
+                let mut b = ValidatedTableKvBatch::new(&primary.pool().raw_store(), batch.clone())?;
+                b.deadline = Some(Intent(bound(12)));
+                set_time(99);
+                assert_eq!(drive(primary, [], || primary.submit_kv_batch(1, b))?, None);
+                cluster.finish_primary(&followers, coord.committed_order())?;
+            }
+            sim.crash();
+            sim.action("reopen and decide");
+            {
+                let cluster = RoutedCluster::open(dir.path())?;
+                for r in &cluster.routers {
+                    r.project_secondary_tails()?;
+                }
+                let (coord, followers) =
+                    cluster.attach_with(dir.path(), 0, AuthorityTerm(2), Some(sim.clone()))?;
+                let primary = &cluster.writers[0];
+                let (c, f) = (KvCommitStatus::Committed, KvCommitStatus::ConditionFailed);
+                sim.link(rep_id(2), Link::Partition);
+                sim.link(rep_id(3), Link::LoseNext);
+                assert!(primary.read_fence().is_err());
+                sim.link(rep_id(2), Link::Open);
+                primary.read_fence()?;
+                sim.link(rep_id(2), Link::LoseNext);
+                sim.link(rep_id(3), Link::DuplicateNext);
+                for (id, times, expected) in
+                    [(12, [101, 101], f), (1, [99, 100], f), (3, [99, 99], c)]
+                {
+                    sim.action(&format!("conditional {id} {times:?}"));
+                    let status = drive(primary, times, || {
+                        primary.commit_conditional_before(1, &batch, bound(id))
+                    })?;
+                    assert_eq!(status, expected);
+                    history.complete(id as u64, LEFT, Some(b"original"), status == c);
+                }
+                let store = primary.pool().raw_store();
+                assert!(cluster.roots[0].pool().raw_store().get(LEFT)?.is_none());
+                if wrong {
+                    history.complete(7, LEFT, None, true);
+                }
+                if !history.check(&sim, LEFT, store.get(LEFT)?.as_deref()) {
+                    // Stop at the first mismatch, without a graceful handoff RPC.
+                    coord.step_down(coord.term());
+                    return Ok(false);
+                }
+                sim.action("publish external row");
+                drive(primary, [], || -> Result<()> {
+                    let mut group = primary.clone().table_acquisitions()?.unwrap();
+                    group.put(BODY)?;
+                    let value = row::encode(group.references())?;
+                    let edit = encode(&[AssertAbsent(ROW), Put(ROW, &value)]);
+                    let applied = group
+                        .publish(1, TableBatch::Owner(&edit), None, &[], &mut [])?
+                        .is_some();
+                    assert!(applied);
+                    history.complete(4, ROW, Some(BODY), applied);
+                    Ok(())
+                })?;
+                set_time(999);
+                let order = coord.committed_order();
+                cluster.finish_primary(&followers, order)?;
+                let ops = [KvOp::Put(LEFT, b"original")];
+                let receipt = DeadlineReceipt::new(1, bound(3), &[KvGuard::Absent(LEFT)], &ops);
+                for replica in &cluster.writers {
+                    let store = replica.pool().raw_store();
+                    store.flush_delta_overlay()?;
+                    let bytes = store.get(receipt.key())?.unwrap();
+                    assert_eq!(receipt.retained(&bytes)?, Some(true));
+                }
+                sim.action("promote");
+                followers[0].promote_to_term(AuthorityTerm(3), order)?;
+                drop((coord, followers));
+                let (_coord, _followers) =
+                    cluster.attach_with(dir.path(), 1, AuthorityTerm(3), Some(sim.clone()))?;
+                let new_primary = &cluster.writers[1];
+                sim.action("delete and recreate");
+                let promoted = new_primary.pool().raw_store();
+                for (id, value) in [(5, None), (6, Some(b"later".as_slice()))] {
+                    let op = value.map_or(Delete(LEFT), |v| Put(LEFT, v));
+                    let ok = drive(new_primary, [], || {
+                        new_primary.commit_table_kv_batch_conditional(1, encode(&[op]))
+                    })?;
+                    assert!(ok);
+                    history.complete(id, LEFT, value, ok);
+                    assert!(history.check(&sim, LEFT, promoted.get(LEFT)?.as_deref()));
+                }
+                sim.action("gc tick");
+                promoted.reclaim_eligible_segments()?;
+                let retry = drive(new_primary, [], || {
+                    new_primary.commit_conditional_before(1, &batch, bound(3))
+                })?;
+                assert_eq!(retry, c);
+                history.complete(3, LEFT, Some(b"original"), retry == c);
+                cluster.routers[1]
+                    .demote_all_to_follower()
+                    .unwrap()
+                    .shutdown();
+            }
+            sim.crash();
+            sim.action("recover");
+            let cluster = RoutedCluster::open(dir.path())?;
+            cluster.routers[0].project_secondary_tails()?;
+            let source = cluster.writers[0].pool();
+            let bytes = source.raw_store().get(ROW)?.unwrap();
+            let refs = row::decode(&bytes)?;
+            let body = source.blob.slab().get(&refs[0].1)?;
+            let cas = source.blob.fabric().unwrap().cas_index();
+            assert_eq!(cas.refcount_of(refs[0].1.content_id), Some(1));
+            assert_eq!(cas.live_bytes(), u64::from(refs[0].1.stored_len));
+            assert!(cas.live_bytes() <= BODY.len() as u64);
+            assert!(history.check(&sim, ROW, Some(&body)));
+            cluster.routers[1].project_secondary_tails()?;
+            let rt = &cluster.writers[1];
+            assert_eq!(
+                rt.commit_conditional_before(1, &batch, bound(3))?,
+                KvCommitStatus::Committed
+            );
+            let store = rt.pool().raw_store();
+            Ok(history.check(&sim, LEFT, store.get(LEFT)?.as_deref()))
+        })
     }
 }

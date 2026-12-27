@@ -1,5 +1,23 @@
 //! Orders in-flight Store approvals by their complete logical footprints.
 mod executor;
+#[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+thread_local! {
+    static DISPATCH: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run a synchronous client on the executor thread, waking the real dispatcher inline.
+#[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+pub fn with_dispatch<T>(wake: impl Fn() + 'static, run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<std::rc::Rc<dyn Fn()>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DISPATCH.set(self.0.take());
+        }
+    }
+    let _reset = Reset(DISPATCH.replace(Some(std::rc::Rc::new(wake))));
+    run()
+}
+
 mod replay;
 pub use executor::{BarrierGuard, BatchOutcomes, BatchPublication, Executor, Work};
 pub use replay::{

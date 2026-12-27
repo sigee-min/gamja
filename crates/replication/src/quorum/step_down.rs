@@ -130,6 +130,11 @@ impl QuorumCoordinator {
         };
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _round = self.trace_round(committed, true);
+        #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+        if self.network.is_some() {
+            self.fan_out_votes(|votes| PeerCommand::ReadFence { request, votes });
+            return;
+        }
         let votes = VoteState::new(reachable.len());
         let barrier = BarrierState::new(reachable.len());
         for peer in reachable {
