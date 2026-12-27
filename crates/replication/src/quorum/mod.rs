@@ -17,7 +17,7 @@ pub trait Timer {
 
 #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
 pub trait Network: Timer + std::fmt::Debug + Send + Sync {
-    fn send(&self, peer: ReplicaId, deliver: Box<dyn Fn(bool) + Send>);
+    fn send(&self, peer: ReplicaId, deliver: Arc<dyn Fn(bool) + Send + Sync>);
 }
 
 pub use coordinator::QuorumCoordinator;

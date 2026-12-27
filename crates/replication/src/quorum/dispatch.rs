@@ -189,10 +189,10 @@ impl QuorumCoordinator {
                 let command = build_cmd(votes.clone());
                 network.send(
                     peer.replica,
-                    Box::new(move |duplicate| {
-                        // Retransmission reaches the actual follower but cannot cast a second vote.
+                    Arc::new(move |discard_reply| {
+                        // Lost replies and retransmissions still reach the real follower, but cannot vote.
                         let vote = |v: &Arc<VoteState>| {
-                            if duplicate {
+                            if discard_reply {
                                 VoteState::new(1)
                             } else {
                                 v.clone()

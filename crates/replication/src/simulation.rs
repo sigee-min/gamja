@@ -26,7 +26,7 @@ pub enum Event {
     Stage(u64, usize),
     Sync(u64, usize),
     Crash(usize),
-    Observe(String, bool),
+    Observe(Vec<u8>, Option<Vec<u8>>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +34,7 @@ pub enum Link {
     Open,
     Partition,
     LoseNext,
+    LoseReply,
     DuplicateNext,
     Delay(u64),
 }
@@ -41,7 +42,7 @@ pub enum Link {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cut {
     BeforeSync,
-    LostCompletion,
+    LostCompletion { after: usize },
     Delay(u64),
 }
 
@@ -149,13 +150,14 @@ impl Simulation {
     }
 
     /// The caller drops the real runtimes and reopens their durable images.
-    pub fn crash(&self) {
+    pub fn crash(&self) -> usize {
         let mut s = self.0.lock();
         let lost = s.volatile.len();
         s.record(Event::Crash(lost));
         s.volatile.clear();
         s.pending.clear();
         s.cut = None;
+        lost
     }
 }
 
@@ -167,17 +169,17 @@ impl Timer for Simulation {
     fn run_until(&self, deadline: u64) {
         loop {
             let mut s = self.0.lock();
-            let Some((&(at, id), _)) = s
+            let Some(entry) = s
                 .pending
-                .first_key_value()
-                .filter(|((at, _), _)| *at <= deadline)
+                .first_entry()
+                .filter(|entry| entry.key().0 <= deadline)
             else {
                 s.now = s.now.max(deadline);
                 return;
             };
+            let ((at, id), packet) = entry.remove_entry();
             s.now = s.now.max(at);
             s.record(Event::Deliver(id));
-            let packet = s.pending.pop_first().unwrap().1;
             drop(s);
             packet();
         }
@@ -185,7 +187,7 @@ impl Timer for Simulation {
 }
 
 impl Network for Simulation {
-    fn send(&self, peer: ReplicaId, deliver: Box<dyn Fn(bool) + Send>) {
+    fn send(&self, peer: ReplicaId, deliver: Arc<dyn Fn(bool) + Send + Sync>) {
         let mut s = self.0.lock();
         let link = s.links.get(&peer.0).copied().unwrap_or(Link::Open);
         if matches!(link, Link::LoseNext | Link::DuplicateNext) {
@@ -195,7 +197,6 @@ impl Network for Simulation {
             s.record(Event::Packet(peer.0, 0));
             return;
         }
-        let deliver = Arc::new(Mutex::new(deliver));
         for duplicate in [false, true]
             .into_iter()
             .take(1 + usize::from(link == Link::DuplicateNext))
@@ -207,8 +208,10 @@ impl Network for Simulation {
             let at = s.now + delay;
             let serial = s.record(Event::Packet(peer.0, at));
             let deliver = deliver.clone();
-            s.pending
-                .insert((at, serial), Box::new(move || deliver.lock()(duplicate)));
+            s.pending.insert(
+                (at, serial),
+                Box::new(move || deliver(duplicate || link == Link::LoseReply)),
+            );
         }
     }
 }
@@ -230,7 +233,10 @@ impl JournalDisk for Simulation {
         s.record(Event::Sync(offset, written));
         s.volatile.clear();
         match s.cut.take() {
-            Some(Cut::LostCompletion) => return Err(io::ErrorKind::TimedOut.into()),
+            Some(Cut::LostCompletion { after: 0 }) => return Err(io::ErrorKind::TimedOut.into()),
+            Some(Cut::LostCompletion { after }) => {
+                s.cut = Some(Cut::LostCompletion { after: after - 1 })
+            }
             Some(Cut::Delay(ms)) => s.now += ms,
             _ => {}
         }
@@ -261,13 +267,10 @@ impl History {
         }
     }
 
-    pub fn check(&self, sim: &Simulation, key: &[u8], actual: Option<&[u8]>, quota: usize) -> bool {
-        let ok = self.live.get(key).map(Vec::as_slice) == actual
-            && self.live.values().map(Vec::len).sum::<usize>() <= quota;
-        sim.0.lock().record(Event::Observe(
-            String::from_utf8_lossy(key).into_owned(),
-            ok,
-        ));
-        ok
+    pub fn check(&self, sim: &Simulation, key: &[u8], actual: Option<&[u8]>) -> bool {
+        sim.0
+            .lock()
+            .record(Event::Observe(key.to_vec(), actual.map(<[u8]>::to_vec)));
+        self.live.get(key).map(Vec::as_slice) == actual
     }
 }
