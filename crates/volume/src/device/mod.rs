@@ -13,6 +13,8 @@ mod backing;
 #[forbid(unsafe_code)]
 mod commit;
 pub(crate) mod direct_io;
+#[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+pub use direct_io::{JournalDisk, with_journal_disk};
 #[forbid(unsafe_code)]
 pub(crate) mod frame_io;
 #[forbid(unsafe_code)]

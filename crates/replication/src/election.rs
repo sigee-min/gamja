@@ -177,13 +177,19 @@ impl VoteTally {
 
 /// Sample a randomized Raft election timeout in `[min_ms, max_ms)` using OS CSPRNG entropy.
 pub fn random_election_timeout(min_ms: u64, max_ms: u64) -> Duration {
+    election_timeout(min_ms, max_ms, || {
+        let mut bytes = [0u8; 8];
+        let _ = getrandom::fill(&mut bytes);
+        u64::from_le_bytes(bytes)
+    })
+}
+
+pub(crate) fn election_timeout(min_ms: u64, max_ms: u64, draw: impl FnOnce() -> u64) -> Duration {
     if max_ms <= min_ms {
         return Duration::from_millis(min_ms);
     }
-    let mut bytes = [0u8; 8];
-    let _ = getrandom::fill(&mut bytes);
     let span = max_ms - min_ms;
-    let offset = u64::from_le_bytes(bytes) % span;
+    let offset = draw() % span;
     Duration::from_millis(min_ms + offset)
 }
 

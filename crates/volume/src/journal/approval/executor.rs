@@ -117,6 +117,11 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         self.journal.healthy()?;
         schedule.prepare(receipt, decision, barrier)?;
         self.changed.notify_one();
+        #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+        if let Some(wake) = super::DISPATCH.with_borrow(Clone::clone) {
+            drop(schedule);
+            wake();
+        }
         Ok(())
     }
 

@@ -64,7 +64,7 @@ pub(super) fn peer_worker_loop(
     }
 }
 
-fn handle_peer_replicate(
+pub(super) fn handle_peer_replicate(
     shared: &SharedState,
     track: &PeerTrack,
     client: &dyn QuorumReplica,
@@ -212,7 +212,7 @@ fn ship_log(
     ShipResult::Failed
 }
 
-fn handle_peer_read_fence(
+pub(super) fn handle_peer_read_fence(
     shared: &SharedState,
     track: &PeerTrack,
     client: &dyn QuorumReplica,

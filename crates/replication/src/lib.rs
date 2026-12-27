@@ -30,6 +30,8 @@ mod multi_shard;
 mod orphan_gc;
 mod placement_policy;
 mod quorum;
+#[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+pub use quorum::{Network, Timer};
 #[cfg(feature = "tier2-slab")]
 pub mod slab;
 mod state;

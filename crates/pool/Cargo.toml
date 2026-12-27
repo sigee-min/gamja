@@ -31,6 +31,7 @@ tokio = { workspace = true, features = ["sync", "macros"] }
 zstd = { workspace = true, features = ["rust-backend"] }
 
 [dev-dependencies]
+replication = { path = "../replication", features = ["test-diagnostics"] }
 contracts-test-support = { path = "../contracts-test-support" }
 tokio = { workspace = true, features = ["rt"] }
 volume = { path = "../volume", features = ["test-fast-sync"] }

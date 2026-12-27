@@ -88,6 +88,15 @@ pub(crate) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
 pub(crate) fn submit_durable_chain(ops: &[DurableWrite<'_>]) -> io::Result<BatchResults> {
     #[cfg(all(feature = "test-diagnostics", target_os = "linux"))]
     let _sync = crate::durability::start(crate::durability::Stage::SyncBatch);
+    #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+    if let Some(disk) = DISK.with_borrow(Clone::clone) {
+        return ops::submit_durable_chain(ops, |file, at, bytes| {
+            disk.stage(at, bytes)?;
+            let n = platform::write_durable(file, at, bytes)?;
+            disk.complete(at, n)?;
+            Ok(n)
+        });
+    }
     ops::submit_durable_chain(ops, platform::write_durable)
 }
 
@@ -136,4 +145,28 @@ pub(crate) fn sync_raw_file(file: &File) -> io::Result<()> {
         return Ok(());
     }
     file.sync_all()
+}
+
+#[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+pub trait JournalDisk {
+    /// The write is volatile until the real ordered data-sync returns.
+    fn stage(&self, offset: u64, bytes: &[u8]) -> io::Result<()>;
+    fn complete(&self, offset: u64, written: usize) -> io::Result<()>;
+}
+
+#[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+thread_local! {
+    static DISK: std::cell::RefCell<Option<std::sync::Arc<dyn JournalDisk>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+pub fn with_journal_disk<T>(disk: std::sync::Arc<dyn JournalDisk>, run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<std::sync::Arc<dyn JournalDisk>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DISK.set(self.0.take());
+        }
+    }
+    let _reset = Reset(DISK.replace(Some(disk)));
+    run()
 }
