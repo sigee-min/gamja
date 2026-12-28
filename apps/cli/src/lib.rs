@@ -145,6 +145,13 @@ pub(crate) use model::hex::{decode_array as decode_hex, encode as encode_hex};
 
 pub(crate) use model::text::split_csv;
 
+pub(crate) fn block_on<T>(future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(future)
+}
+
 fn edge_client(
     endpoint: &str,
     ca_file: Option<&Path>,

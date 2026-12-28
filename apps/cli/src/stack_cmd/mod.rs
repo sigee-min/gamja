@@ -2,11 +2,13 @@
 mod export;
 
 use crate::{ArgCursor, OutputFormat};
-use flate2::{Compression, write::GzEncoder};
 use model::{Error, Result, fs};
 use serde_json::json;
 use stack::{
-    deploy::{BranchDeployReport, DeployError, deploy_branch, destroy_branch, plan_branch},
+    deploy::{
+        BranchDeployClient, BranchDeployReport, DeployError, deploy_branch, destroy_branch,
+        plan_branch,
+    },
     engine::{
         self, ApplyOptions, DriftReport, DriverError, EngineError, PLAN_FORMAT_V1, Plan,
         ResourceGraph, StackTarget, StateError,
@@ -15,7 +17,7 @@ use stack::{
     spec::{self, StackSpec},
     target::{BranchName, ResolverOptions, Target},
 };
-use stack_client::{DriverSet, StackDeployClient, StackRegistryClient};
+use stack_client::StackDeployClient;
 use std::{
     env,
     ffi::OsString,
@@ -193,10 +195,7 @@ pub(super) fn run(
     let args = Args::parse(is_deploy, args, format)?;
     let input = fs::read_text(&args.file, spec::MAX_SPEC_BYTES)?;
     let spec = spec::parse_toml(&input).map_err(Error::backend)?;
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(execute(args, spec, context, ca_file))
+    crate::block_on(execute(args, spec, context, ca_file))
 }
 
 fn client(context: Option<&str>, ca_file: Option<&Path>) -> Result<Arc<PublicClient>> {
@@ -320,17 +319,17 @@ fn print_branch_report(
     Ok(())
 }
 
-fn validate_branch(spec: &StackSpec, branch: &BranchName) -> Result<spec::ValidatedStack> {
+fn validate_for(spec: &StackSpec, branch: Option<&BranchName>) -> Result<spec::ValidatedStack> {
     let valid = validate(spec)?;
-    spec::validate_for_branch(&valid, branch).map_err(|errors| invalid_branch_stack(&errors))?;
+    if let Some(branch) = branch {
+        spec::validate_for_branch(&valid, branch)
+            .map_err(|errors| invalid_branch_stack(&errors))?;
+    }
     Ok(valid)
 }
 
-async fn print_status(api: Arc<PublicClient>, target: &StackTarget) -> Result<ExitCode> {
-    let (summary, record, _) = StackRegistryClient::public(api, vec![])
-        .get(target)
-        .await
-        .map_err(state_error)?;
+async fn print_status(deploy_client: &StackDeployClient, target: &StackTarget) -> Result<ExitCode> {
+    let (summary, record) = deploy_client.status(target).await.map_err(state_error)?;
     let inventory: Vec<_> = record
         .inventory()
         .iter()
@@ -422,91 +421,9 @@ fn new_apply_opts(reviewed: Option<&Plan>) -> Result<ApplyOptions> {
     })
 }
 
-async fn execute_branch(
-    args: Args,
-    mut input: StackSpec,
-    branch: BranchName,
-    context: Option<&str>,
-    ca_file: Option<&Path>,
-) -> Result<ExitCode> {
-    use Action::*;
-    let account = input.account.as_deref().unwrap_or("root").to_owned();
-    let stack_name = input.name.clone();
-    let destroying = args.action == Destroy || args.destroy_branch;
-    let resolver_opts = ResolverOptions::default();
-
-    // Validate spec + branch name limits/collisions BEFORE any remote call.
-    let mut validated = if args.action == Status || destroying {
-        None
-    } else {
-        Some(validate_branch(&input, &branch)?)
-    };
-
-    let api = client(context, ca_file)?;
-    let target = StackTarget::new(&account, &stack_name, branch.registry_target());
-    if args.action == Status {
-        return print_status(api, &target).await;
-    }
-
-    let mut apply_opts = new_apply_opts(None)?;
-
-    if destroying {
-        if !args.yes {
-            confirm("Destroy", &account, &stack_name, &target.target)?;
-        }
-        let deploy_client = StackDeployClient::public(api).with_apply_options(apply_opts);
-        let report = destroy_branch(&deploy_client, &account, &stack_name, &branch, "cli")
-            .await
-            .map_err(deploy_error)?;
-        let changes = report.apply.as_ref().map_or(0, |a| a.applied.len());
-        let generation = report.apply.as_ref().map_or(0, |a| a.generation);
-        println!(
-            "Destroyed {} generation {} ({} changes)",
-            report.target.target, generation, changes
-        );
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    if maybe_package_code(&args, &mut input, &api).await? {
-        validated = Some(validate_branch(&input, &branch)?);
-    }
-    let validated = validated.ok_or_else(|| invalid("missing validated stack"))?;
-
-    if matches!(args.action, Plan | Drift) {
-        let deploy_client = StackDeployClient::public(api);
-        let plan = plan_branch(&deploy_client, &validated, &branch, "cli", &resolver_opts)
-            .await
-            .map_err(deploy_error)?;
-        return present(plan, &args);
-    }
-
-    let reviewed = load_reviewed_plan(args.reviewed.as_deref())?;
-    apply_opts.expected_plan_digest = reviewed.as_ref().map(|plan| plan.plan_digest.clone());
-    if !args.yes || reviewed.is_some() {
-        let preview_client = StackDeployClient::public(api.clone());
-        let plan = plan_branch(&preview_client, &validated, &branch, "cli", &resolver_opts)
-            .await
-            .map_err(deploy_error)?;
-        check_and_confirm_plan(
-            &args,
-            &mut apply_opts,
-            reviewed.as_ref(),
-            &plan,
-            &account,
-            &stack_name,
-            &target.target,
-        )?;
-    }
-
-    let endpoint = api.origin().to_owned();
-    let deploy_client = StackDeployClient::public(api)
-        .with_takeover(args.takeover)
-        .with_apply_options(apply_opts);
-    let report = deploy_branch(&deploy_client, &validated, &branch, "cli", &resolver_opts)
-        .await
-        .map_err(deploy_error)?;
-    print_branch_report(&report, &endpoint, args.json)?;
-    Ok(ExitCode::SUCCESS)
+enum TargetMode {
+    Main(ResourceGraph),
+    Branch(BranchName),
 }
 
 async fn execute(
@@ -519,62 +436,93 @@ async fn execute(
     if args.action == Export {
         return args.export.emit(input, &args.file, context, ca_file).await;
     }
-    if let Target::Branch(branch) = args.target.clone() {
-        return execute_branch(args, input, branch, context, ca_file).await;
-    }
-    let mut validated = validate(&input)?;
-    let api = client(context, ca_file)?;
-    if maybe_package_code(&args, &mut input, &api).await? {
-        validated = validate(&input)?;
-    }
-    let account = input.account.as_deref().unwrap_or("root");
-    let target = StackTarget::new(account, &input.name, "main");
-    if args.action == Status {
-        return print_status(api, &target).await;
-    }
-    let destroying = args.action == Destroy;
-    let mut compressed = vec![];
-    let graph = if destroying {
-        let (_, _, stored) = StackRegistryClient::public(api.clone(), vec![])
-            .get(&target)
-            .await
-            .map_err(state_error)?;
-        compressed = stored;
-        // Prune strictly from the committed inventory, including its policies.
-        ResourceGraph::new(vec![]).map_err(Error::backend)?
+    let account = input.account.as_deref().unwrap_or("root").to_owned();
+    let stack_name = input.name.clone();
+    let destroying = args.action == Destroy || args.destroy_branch;
+    let branch = match &args.target {
+        Target::Main => None,
+        Target::Branch(branch) => Some(branch.clone()),
+    };
+
+    // Validate spec (and branch limits/collisions) BEFORE any remote call.
+    let mut validated = if branch.is_some() && (args.action == Status || destroying) {
+        None
     } else {
-        spec::ResolvedStackSpec::try_from(validated.clone())
-            .map_err(|_| invalid("Kubernetes secrets require the operator"))?;
-        lower(
-            &validated,
-            &MainTarget {
-                account,
-                region: api.region(),
-            },
-        )
-        .map_err(engine_error)?
+        Some(validate_for(&input, branch.as_ref())?)
     };
-    let observing = matches!(args.action, Plan | Drift);
-    if !observing && compressed.is_empty() {
-        let mut gzip = GzEncoder::new(vec![], Compression::fast());
-        gzip.write_all(spec::to_toml(validated.as_spec()).as_bytes())?;
-        compressed = gzip.finish()?;
+
+    let api = client(context, ca_file)?;
+    let target_name = branch
+        .as_ref()
+        .map_or_else(|| "main".to_owned(), BranchName::registry_target);
+    let target = StackTarget::new(&account, &stack_name, target_name);
+    let deploy_client = StackDeployClient::public(api.clone());
+    if args.action == Status {
+        return print_status(&deploy_client, &target).await;
     }
-    let state = StackRegistryClient::public(api.clone(), compressed).managed(
-        "cli".into(),
-        args.takeover,
-        destroying,
-    );
-    let drivers = DriverSet::standard(api);
-    let observe = async || {
-        engine::plan(&target, &graph, &state, &drivers, &Default::default())
+
+    if let Some(branch) = &branch
+        && destroying
+    {
+        if !args.yes {
+            confirm("Destroy", &account, &stack_name, &target.target)?;
+        }
+        let deploy_client = deploy_client.with_apply_options(new_apply_opts(None)?);
+        let report = destroy_branch(&deploy_client, &account, &stack_name, branch, "cli")
             .await
-            .map_err(engine_error)
-    };
-    if observing {
-        let plan = observe().await?;
-        return present(plan, &args);
+            .map_err(deploy_error)?;
+        let changes = report.apply.as_ref().map_or(0, |a| a.applied.len());
+        let generation = report.apply.as_ref().map_or(0, |a| a.generation);
+        println!(
+            "Destroyed {} generation {} ({} changes)",
+            report.target.target, generation, changes
+        );
+        return Ok(ExitCode::SUCCESS);
     }
+
+    if maybe_package_code(&args, &mut input, &api).await? {
+        validated = Some(validate_for(&input, branch.as_ref())?);
+    }
+    let validated = validated.ok_or_else(|| invalid("missing validated stack"))?;
+
+    let mode = match branch {
+        Some(branch) => TargetMode::Branch(branch),
+        None if destroying => {
+            // Prune strictly from the committed inventory, including its policies.
+            TargetMode::Main(ResourceGraph::new(vec![]).map_err(Error::backend)?)
+        }
+        None => {
+            spec::ResolvedStackSpec::try_from(validated.clone())
+                .map_err(|_| invalid("Kubernetes secrets require the operator"))?;
+            TargetMode::Main(
+                lower(
+                    &validated,
+                    &MainTarget {
+                        account: &account,
+                        region: deploy_client.region(),
+                    },
+                )
+                .map_err(engine_error)?,
+            )
+        }
+    };
+
+    let resolver_opts = ResolverOptions::default();
+    let observe = async || match &mode {
+        TargetMode::Branch(branch) => {
+            plan_branch(&deploy_client, &validated, branch, "cli", &resolver_opts)
+                .await
+                .map_err(deploy_error)
+        }
+        TargetMode::Main(graph) => deploy_client
+            .plan_target(&target, graph, "cli", destroying, None)
+            .await
+            .map_err(engine_error),
+    };
+    if matches!(args.action, Plan | Drift) {
+        return present(observe().await?, &args);
+    }
+
     let reviewed = load_reviewed_plan(args.reviewed.as_deref())?;
     let mut opts = new_apply_opts(reviewed.as_ref())?;
     // A stale review must fail even before acquiring a lease. Apply checks again
@@ -586,29 +534,54 @@ async fn execute(
             &mut opts,
             reviewed.as_ref(),
             &plan,
-            account,
-            &input.name,
-            "main",
+            &account,
+            &stack_name,
+            &target.target,
         )?;
     }
-    let report = Box::pin(engine::apply(&target, &graph, &state, &drivers, &opts))
-        .await
-        .map_err(engine_error)?;
-    if let Some(failure) = report.failed {
-        return Err(apply_failed_error(&failure));
+
+    let deploy_client = deploy_client
+        .with_takeover(args.takeover)
+        .with_apply_options(opts);
+    match &mode {
+        TargetMode::Branch(branch) => {
+            let report = deploy_branch(&deploy_client, &validated, branch, "cli", &resolver_opts)
+                .await
+                .map_err(deploy_error)?;
+            print_branch_report(&report, deploy_client.endpoint(), args.json)?;
+        }
+        TargetMode::Main(graph) => {
+            let report = deploy_client
+                .apply_target(
+                    &target,
+                    graph,
+                    (!destroying).then_some(&validated),
+                    "cli",
+                    destroying,
+                    None,
+                )
+                .await
+                .map_err(engine_error)?;
+            if let Some(failure) = report.failed {
+                return Err(apply_failed_error(&failure));
+            }
+            for retained in &report.retained_indexes {
+                println!("{retained}");
+            }
+            if destroying {
+                deploy_client
+                    .delete_deployment(&target)
+                    .await
+                    .map_err(state_error)?;
+            }
+            println!(
+                "{} generation {} ({} changes)",
+                if destroying { "Destroyed" } else { "Applied" },
+                report.generation,
+                report.applied.len()
+            );
+        }
     }
-    for retained in &report.retained_indexes {
-        println!("{retained}");
-    }
-    if destroying {
-        state.delete(&target).await.map_err(state_error)?;
-    }
-    println!(
-        "{} generation {} ({} changes)",
-        if destroying { "Destroyed" } else { "Applied" },
-        report.generation,
-        report.applied.len()
-    );
     Ok(ExitCode::SUCCESS)
 }
 

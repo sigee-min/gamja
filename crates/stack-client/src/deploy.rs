@@ -2,8 +2,9 @@
 
 use crate::{DriverSet, StackRegistryClient};
 use async_trait::async_trait;
-use contracts::branch_stack::{
-    BranchRequest, CreateStackReq, DeleteStackReq, StackBranchError, StackRef,
+use contracts::{
+    branch_stack::{BranchRequest, CreateStackReq, DeleteStackReq, StackBranchError, StackRef},
+    stack_rpc::Summary,
 };
 use flate2::{Compression, write::GzEncoder};
 use http::StatusCode;
@@ -27,7 +28,6 @@ use transport::{
 pub struct StackDeployClient {
     data: Arc<PublicClient>,
     registry: Arc<PublicClient>,
-    branch: Arc<PublicClient>,
     drivers: DriverRegistry,
     takeover: bool,
     apply_options: ApplyOptions,
@@ -39,7 +39,6 @@ impl StackDeployClient {
         let drivers = DriverSet::standard(client.clone());
         Self {
             registry: client.clone(),
-            branch: client.clone(),
             data: client,
             drivers,
             takeover: false,
@@ -52,16 +51,6 @@ impl StackDeployClient {
         self
     }
 
-    pub fn with_branch(mut self, branch: Arc<PublicClient>) -> Self {
-        self.branch = branch;
-        self
-    }
-
-    pub fn with_drivers(mut self, drivers: DriverRegistry) -> Self {
-        self.drivers = drivers;
-        self
-    }
-
     pub fn with_takeover(mut self, takeover: bool) -> Self {
         self.takeover = takeover;
         self
@@ -70,6 +59,18 @@ impl StackDeployClient {
     pub fn with_apply_options(mut self, opts: ApplyOptions) -> Self {
         self.apply_options = opts;
         self
+    }
+
+    fn registry_reader(&self) -> StackRegistryClient {
+        StackRegistryClient::public(self.registry.clone(), Vec::new())
+    }
+
+    pub async fn status(
+        &self,
+        target: &StackTarget,
+    ) -> Result<(Summary, DeploymentRecord), StateError> {
+        let (summary, record, _) = self.registry_reader().get(target).await?;
+        Ok((summary, record))
     }
 
     fn registry_client(
@@ -85,39 +86,63 @@ impl StackDeployClient {
         )
     }
 
-    async fn branch_rpc(&self, req: BranchRequest, name: &str) -> Result<Bytes, StackBranchError> {
-        let payload = serde_json::to_vec(&req)
-            .map_err(|e| StackBranchError::Internal(format!("encode branch request: {e}")))?;
-        let response = self
-            .branch
-            .branch_call(Bytes::from(payload))
+    async fn branch_rpc(&self, req: &BranchRequest, name: &str) -> Result<Bytes, StackBranchError> {
+        branch_rpc(&self.data, req)
             .await
-            .map_err(|err| map_branch_api_error(err, name))?;
-        if response.status == StatusCode::CONFLICT {
-            if let Ok(typed) = serde_json::from_slice::<StackBranchError>(&response.body) {
-                return Err(typed);
-            }
-            return Err(StackBranchError::StackExists(name.to_owned()));
-        }
-        Ok(response.body)
+            .map_err(|err| map_branch_rpc_error(err, name))
     }
 }
 
-fn map_branch_api_error(err: PublicApiError, name: &str) -> StackBranchError {
+/// Failure from [`branch_rpc`] preserving transport errors and decoded `409 Conflict` payloads.
+#[derive(Debug)]
+pub enum BranchRpcError {
+    Encode(serde_json::Error),
+    Transport(PublicApiError),
+    Conflict(Option<StackBranchError>),
+}
+
+/// Send one signed public-edge stack-branch RPC and decode typed `409 Conflict` errors.
+pub async fn branch_rpc(
+    client: &PublicClient,
+    req: &BranchRequest,
+) -> Result<Bytes, BranchRpcError> {
+    let payload = serde_json::to_vec(req).map_err(BranchRpcError::Encode)?;
+    let response = client
+        .branch_call(Bytes::from(payload))
+        .await
+        .map_err(BranchRpcError::Transport)?;
+    if response.status == StatusCode::CONFLICT {
+        return Err(BranchRpcError::Conflict(
+            serde_json::from_slice(&response.body).ok(),
+        ));
+    }
+    Ok(response.body)
+}
+
+fn decode_branch_err(err: serde_json::Error) -> StackBranchError {
+    StackBranchError::Internal(format!("decode branch response: {err}"))
+}
+
+fn map_branch_rpc_error(err: BranchRpcError, name: &str) -> StackBranchError {
     match err {
-        PublicApiError::Response {
+        BranchRpcError::Encode(e) => {
+            StackBranchError::Internal(format!("encode branch request: {e}"))
+        }
+        BranchRpcError::Conflict(Some(typed)) => typed,
+        BranchRpcError::Conflict(None) => StackBranchError::StackExists(name.to_owned()),
+        BranchRpcError::Transport(PublicApiError::Response {
             status: StatusCode::NOT_FOUND,
             ..
-        } => StackBranchError::StackNotFound(name.to_owned()),
-        PublicApiError::Response {
+        }) => StackBranchError::StackNotFound(name.to_owned()),
+        BranchRpcError::Transport(PublicApiError::Response {
             status: StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED,
             ..
-        } => StackBranchError::Unauthorized("AccessDenied".into()),
-        PublicApiError::Response {
+        }) => StackBranchError::Unauthorized("AccessDenied".into()),
+        BranchRpcError::Transport(PublicApiError::Response {
             status: StatusCode::CONFLICT,
             ..
-        } => StackBranchError::StackExists(name.to_owned()),
-        other => StackBranchError::Internal(other.to_string()),
+        }) => StackBranchError::StackExists(name.to_owned()),
+        BranchRpcError::Transport(other) => StackBranchError::Internal(other.to_string()),
     }
 }
 
@@ -143,10 +168,7 @@ impl BranchDeployClient for StackDeployClient {
     }
 
     async fn load_deployment(&self, target: &StackTarget) -> Result<DeploymentRecord, StateError> {
-        let (_, record, _) = StackRegistryClient::public(self.registry.clone(), Vec::new())
-            .get(target)
-            .await?;
-        Ok(record)
+        Ok(self.status(target).await?.1)
     }
 
     async fn acquire_deployment_lease(
@@ -170,9 +192,7 @@ impl BranchDeployClient for StackDeployClient {
         target: &StackTarget,
         lease: &Lease,
     ) -> Result<(), StateError> {
-        StackRegistryClient::public(self.registry.clone(), Vec::new())
-            .release_lease(target, lease)
-            .await
+        self.registry_reader().release_lease(target, lease).await
     }
 
     async fn journal_deployment(
@@ -181,19 +201,17 @@ impl BranchDeployClient for StackDeployClient {
         lease: &Lease,
         entry: JournalEntry,
     ) -> Result<(), StateError> {
-        StackRegistryClient::public(self.registry.clone(), Vec::new())
-            .journal(target, lease, entry)
-            .await
+        self.registry_reader().journal(target, lease, entry).await
     }
 
     async fn get_stack_branch(&self, name: &str) -> Result<Option<StackRef>, StackBranchError> {
         match self
-            .branch_rpc(BranchRequest::GetBranch(name.to_owned()), name)
+            .branch_rpc(&BranchRequest::GetBranch(name.to_owned()), name)
             .await
         {
             Ok(body) => serde_json::from_slice(&body)
                 .map(Some)
-                .map_err(|e| StackBranchError::Internal(format!("decode branch response: {e}"))),
+                .map_err(decode_branch_err),
             Err(StackBranchError::StackNotFound(_)) => Ok(None),
             Err(err) => Err(err),
         }
@@ -202,10 +220,9 @@ impl BranchDeployClient for StackDeployClient {
     async fn create_stack_branch(&self, req: CreateStackReq) -> Result<StackRef, StackBranchError> {
         let name = req.name.clone();
         let body = self
-            .branch_rpc(BranchRequest::CreateBranch(req), &name)
+            .branch_rpc(&BranchRequest::CreateBranch(req), &name)
             .await?;
-        serde_json::from_slice(&body)
-            .map_err(|e| StackBranchError::Internal(format!("decode branch response: {e}")))
+        serde_json::from_slice(&body).map_err(decode_branch_err)
     }
 
     async fn delete_stack_branch(
@@ -215,12 +232,11 @@ impl BranchDeployClient for StackDeployClient {
     ) -> Result<(), StackBranchError> {
         let body = self
             .branch_rpc(
-                BranchRequest::DeleteBranch(DeleteStackReq::expected(name, expected_stack_id)),
+                &BranchRequest::DeleteBranch(DeleteStackReq::expected(name, expected_stack_id)),
                 name,
             )
             .await?;
-        serde_json::from_slice::<()>(&body)
-            .map_err(|e| StackBranchError::Internal(format!("decode branch response: {e}")))
+        serde_json::from_slice::<()>(&body).map_err(decode_branch_err)
     }
 
     fn expected_plan_digest(&self) -> Option<&Digest> {
@@ -257,9 +273,7 @@ impl BranchDeployClient for StackDeployClient {
         branch: Option<&BranchApplyContext>,
     ) -> Result<ApplyReport, EngineError> {
         let compressed = if destroy {
-            let (_, _, stored) = StackRegistryClient::public(self.registry.clone(), Vec::new())
-                .get(target)
-                .await?;
+            let (_, _, stored) = self.registry_reader().get(target).await?;
             stored
         } else {
             compress_spec(spec)?
@@ -277,8 +291,6 @@ impl BranchDeployClient for StackDeployClient {
     }
 
     async fn delete_deployment(&self, target: &StackTarget) -> Result<(), StateError> {
-        StackRegistryClient::public(self.registry.clone(), Vec::new())
-            .delete(target)
-            .await
+        self.registry_reader().delete(target).await
     }
 }

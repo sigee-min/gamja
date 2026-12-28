@@ -6,7 +6,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::ffi::OsString;
-use transport::{http_client::Bytes, public_client::PublicClient};
+use transport::public_client::PublicClient;
 
 pub(crate) const USAGE: &[&str] = &[
     "branch create <name> [--at now|<rfc3339>|<point>] --include <svc:resource>... --addr <url>",
@@ -92,31 +92,30 @@ pub(crate) fn run(
         }
     }
     let client = crate::edge_client(endpoint, ca_file)?;
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(execute(&client, &args, format))
+    crate::block_on(execute(&client, &args, format))
 }
 
 async fn call<T: serde::de::DeserializeOwned>(
     client: &PublicClient,
     req: &BranchRequest,
 ) -> Result<T> {
-    let response = client
-        .branch_call(Bytes::from(
-            serde_json::to_vec(req).map_err(Error::backend)?,
-        ))
+    use stack_client::deploy::BranchRpcError;
+
+    let body = stack_client::deploy::branch_rpc(client, req)
         .await
-        .map_err(Error::backend)?;
-    if response.status == http::StatusCode::CONFLICT {
-        if let Ok(StackBranchError::MergeConflict { keys, .. }) =
-            serde_json::from_slice(&response.body)
-        {
-            eprintln!("{}", serde_json::to_string(&keys).map_err(Error::backend)?);
-        }
-        return Err(Error::conflict("branch operation conflict"));
-    }
-    serde_json::from_slice(&response.body).map_err(Error::backend)
+        .map_err(|err| match err {
+            BranchRpcError::Conflict(conflict) => {
+                if let Some(StackBranchError::MergeConflict { keys, .. }) = conflict
+                    && let Ok(json) = serde_json::to_string(&keys)
+                {
+                    eprintln!("{json}");
+                }
+                Error::conflict("branch operation conflict")
+            }
+            BranchRpcError::Encode(err) => Error::backend(err),
+            BranchRpcError::Transport(err) => Error::backend(err),
+        })?;
+    serde_json::from_slice(&body).map_err(Error::backend)
 }
 
 async fn pages<T: serde::de::DeserializeOwned>(
