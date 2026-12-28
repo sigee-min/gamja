@@ -3,7 +3,7 @@
 use super::{USAGE, config::DeviceConfig};
 use crate::{
     ArgCursor, HARD_CUT_SERVE_ERROR, encode_hex,
-    output::{OutputFormat, env_non_empty, to_pretty_json},
+    output::{env_non_empty, to_pretty_json},
     remote::connect_direct_agent,
     text,
 };
@@ -45,7 +45,8 @@ fn run_live_op<T: Serialize>(
             )
         })?;
     let client = connect_direct_agent(addr, Path::new(&dir))?;
-    OutputFormat::Json.present(&run(&client)?)
+    println!("{}", to_pretty_json(&run(&client)?)?);
+    Ok(())
 }
 
 pub(super) fn dispatch_live_status() -> Result<()> {
