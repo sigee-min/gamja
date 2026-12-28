@@ -1,4 +1,5 @@
-use super::{client, invalid, validate};
+use super::{client, validate};
+use crate::invalid;
 use contracts::validation::{validate_bucket_label, validate_bucket_name};
 use http::{Request, StatusCode};
 use model::{Error, Result, fs::read_bounded};

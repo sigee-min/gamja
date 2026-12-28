@@ -1,10 +1,6 @@
 //! Multi-context CLI profile management (`~/.config/gamja/contexts.toml`).
 
-use crate::{
-    ArgCursor,
-    output::{OutputFormat, print_output},
-    split_csv, text,
-};
+use crate::{ArgCursor, output::OutputFormat, split_csv, text};
 use contracts::events::mask_secret;
 use model::{Error, Result};
 use std::{ffi::OsString, path::Path};
@@ -56,14 +52,11 @@ fn cmd_list(path: &Path, format: OutputFormat) -> Result<()> {
             context_list_row(name, prof, active)
         })
         .collect();
-    print_output(
-        format,
-        &serde_json::json!({
-            "config_path": path,
-            "current_context": file.current_context,
-            "contexts": rows,
-        }),
-    )
+    format.present(&serde_json::json!({
+        "config_path": path,
+        "current_context": file.current_context,
+        "contexts": rows,
+    }))
 }
 
 fn context_list_row(name: &str, prof: &ContextProfile, active: bool) -> serde_json::Value {
@@ -89,13 +82,10 @@ fn cmd_use(path: &Path, name: &str, format: OutputFormat) -> Result<()> {
     }
     file.current_context = Some(name.to_owned());
     file.save(path)?;
-    print_output(
-        format,
-        &serde_json::json!({
-            "current_context": name,
-            "config_path": path,
-        }),
-    )
+    format.present(&serde_json::json!({
+        "current_context": name,
+        "config_path": path,
+    }))
 }
 
 fn cmd_delete(path: &Path, name: &str, format: OutputFormat) -> Result<()> {
@@ -108,13 +98,10 @@ fn cmd_delete(path: &Path, name: &str, format: OutputFormat) -> Result<()> {
         file.current_context = file.contexts.keys().next().cloned();
     }
     file.save(path)?;
-    print_output(
-        format,
-        &serde_json::json!({
-            "deleted": name,
-            "current_context": file.current_context,
-        }),
-    )
+    format.present(&serde_json::json!({
+        "deleted": name,
+        "current_context": file.current_context,
+    }))
 }
 
 fn cmd_set(path: &Path, name: &str, args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -130,14 +117,11 @@ fn cmd_set(path: &Path, name: &str, args: &[OsString], format: OutputFormat) -> 
         file.current_context = Some(name.to_owned());
     }
     file.save(path)?;
-    print_output(
-        format,
-        &serde_json::json!({
-            "context": name,
-            "current": file.current_context.as_deref() == Some(name),
-            "profile": view,
-        }),
-    )
+    format.present(&serde_json::json!({
+        "context": name,
+        "current": file.current_context.as_deref() == Some(name),
+        "profile": view,
+    }))
 }
 
 fn apply_set_flags(profile: &mut ContextProfile, args: &[OsString]) -> Result<bool> {

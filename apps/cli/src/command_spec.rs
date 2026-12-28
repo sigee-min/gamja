@@ -46,12 +46,6 @@ pub struct CliCommandSpec {
     pub handler: fn(&CliCall<'_>) -> Result<ExitCode>,
 }
 
-impl CliCommandSpec {
-    pub fn invoke(&self, call: &CliCall<'_>) -> Result<ExitCode> {
-        (self.handler)(call)
-    }
-}
-
 /// Parses the connection settings for one remote or lifecycle command, then runs it.
 fn connected(
     call: &CliCall<'_>,
@@ -119,22 +113,9 @@ global_flags! {
     "--help" : "Show CLI usage" => FlagValueKind::None,
 }
 
-fn run_completions(call: &CliCall<'_>) -> Result<ExitCode> {
-    match call.args {
-        [shell] => {
-            crate::completions::run(text(shell)?)?;
-            Ok(ExitCode::SUCCESS)
-        }
-        _ => Err(Error::InvalidArgument(usage_text().into())),
-    }
-}
-
-fn run_probe(call: &CliCall<'_>) -> Result<ExitCode> {
-    match call.args {
-        [url] => {
-            crate::probe::run(text(url)?)?;
-            Ok(ExitCode::SUCCESS)
-        }
+fn one_arg(args: &[OsString], run: fn(&str) -> Result<()>) -> Result<()> {
+    match args {
+        [arg] => run(text(arg)?),
         _ => Err(Error::InvalidArgument(usage_text().into())),
     }
 }
@@ -277,7 +258,7 @@ cli_commands! {
     "probe" (ClusterAdmin, Table) {
         summary: "Run HTTP /livez or /readyz loopback probe",
         usage: &["probe <http://127.0.0.1:9090/readyz|livez>"],
-        run: direct(run_probe),
+        run: local(|c| one_arg(c.args, transport::probe_loopback)),
     },
     // Operability, Observability & Lifecycle
     "context" (OperabilityLifecycle, Table) {
@@ -290,7 +271,7 @@ cli_commands! {
         summary: "Generate shell completion scripts",
         usage: &["completions <bash|zsh|fish>"],
         subcommands: ["bash", "zsh", "fish"],
-        run: direct(run_completions),
+        run: local(|c| one_arg(c.args, crate::completions::run)),
     },
     "preflight" (OperabilityLifecycle, Table) {
         summary: "Run local and cluster preflight checks",

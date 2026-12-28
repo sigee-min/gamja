@@ -2,12 +2,14 @@
 
 use super::{USAGE, config::DeviceConfig};
 use crate::{
-    HARD_CUT_SERVE_ERROR, encode_hex, number,
-    output::{env_non_empty, to_pretty_json},
-    read_tls_dir, text,
+    ArgCursor, HARD_CUT_SERVE_ERROR, encode_hex,
+    output::{OutputFormat, env_non_empty, to_pretty_json},
+    remote::connect_direct_agent,
+    text,
 };
 use contracts::agent::{AgentAdmin, DeviceOpRequest, OnlineGcRequest};
 use model::{Error, Result, env as gamja_env};
+use serde::Serialize;
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -17,7 +19,10 @@ use volume::{
     format::transition::Phase,
 };
 
-fn connect_agent_admin(op_name: &str) -> Result<transport::AgentClient> {
+fn run_live_op<T: Serialize>(
+    op_name: &str,
+    run: impl FnOnce(&transport::AgentClient) -> Result<T>,
+) -> Result<()> {
     let raw_addr = env_non_empty(gamja_env::AGENT).ok_or_else(|| {
         Error::InvalidArgument(
             format!(
@@ -39,56 +44,34 @@ fn connect_agent_admin(op_name: &str) -> Result<transport::AgentClient> {
                 .into(),
             )
         })?;
-    let (ca, cert, key) = read_tls_dir(Path::new(&dir))?;
-    let pool = transport::DirectPeerPool::new_mtls(&ca, &cert, &key)?;
-    pool.agent_client(addr, transport::ClientConfig::mtls(addr).timeout)
+    let client = connect_direct_agent(addr, Path::new(&dir))?;
+    OutputFormat::Json.present(&run(&client)?)
 }
 
 pub(super) fn dispatch_live_status() -> Result<()> {
-    let client = connect_agent_admin("status")?;
-    let status = client.status()?;
-    println!("{}", to_pretty_json(&status)?);
-    Ok(())
+    run_live_op("status", |c| c.status())
 }
 
 pub(super) fn dispatch_live_stripes() -> Result<()> {
-    let client = connect_agent_admin("inspect-stripes")?;
-    let status = client.replication_status()?;
-    println!("{}", to_pretty_json(&status)?);
-    Ok(())
+    run_live_op("inspect-stripes", |c| c.replication_status())
 }
 
 pub(super) fn dispatch_live_gc(rest: &[OsString]) -> Result<()> {
     let mut request = OnlineGcRequest::default();
-    let mut idx = 0usize;
-    while idx < rest.len() {
-        match text(&rest[idx])? {
-            "--dry-run" => {
-                request.dry_run = true;
-                idx += 1;
-            }
-            "--mark-timeout-ms" => {
-                let value = rest
-                    .get(idx + 1)
-                    .ok_or_else(|| Error::InvalidArgument(USAGE.into()))?;
-                request.mark_timeout_ms = number(value)?;
-                idx += 2;
-            }
+    let mut cursor = ArgCursor::new(rest);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
+            "--dry-run" => request.dry_run = true,
+            "--mark-timeout-ms" => request.mark_timeout_ms = cursor.next_num(USAGE)?,
             _ => return Err(Error::InvalidArgument(USAGE.into())),
         }
     }
     request.validate()?;
-    let client = connect_agent_admin("gc")?;
-    let report = client.trigger_online_gc(request)?;
-    println!("{}", to_pretty_json(&report)?);
-    Ok(())
+    run_live_op("gc", |c| c.trigger_online_gc(request))
 }
 
 pub(super) fn dispatch_live_device_op(op_name: &str, request: DeviceOpRequest) -> Result<()> {
-    let client = connect_agent_admin(op_name)?;
-    let outcome = client.device_op(request)?;
-    println!("{}", to_pretty_json(&outcome)?);
-    Ok(())
+    run_live_op(op_name, |c| c.device_op(request))
 }
 
 pub(super) fn parse_format_device(rest: &[OsString]) -> Result<bool> {

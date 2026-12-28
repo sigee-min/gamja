@@ -53,8 +53,7 @@ pub fn run_top(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
     let mut window = RollupWindow::OneMin;
     let mut once = false;
     let mut interval_ms: u64 = 1000;
-    let mut iterations: usize = 1;
-    let mut has_iterations = false;
+    let mut iterations: Option<usize> = None;
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
         match flag {
@@ -63,10 +62,7 @@ pub fn run_top(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
             }
             "--once" => once = true,
             "--interval-ms" => interval_ms = cursor.next_num("--interval-ms requires ms")?,
-            "--iterations" => {
-                iterations = cursor.next_num("--iterations requires a count")?;
-                has_iterations = true;
-            }
+            "--iterations" => iterations = Some(cursor.next_num("--iterations requires a count")?),
             _ => {
                 return Err(Error::InvalidArgument(
                     "usage: gamja top [--window 1m|5m|1h] [--once] [--interval-ms <ms>] [--iterations <n>]".into(),
@@ -77,10 +73,8 @@ pub fn run_top(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
 
     let max_iters = if once {
         1
-    } else if has_iterations {
-        iterations.max(1)
     } else {
-        10
+        iterations.map_or(10, |n| n.max(1))
     };
 
     match conn.connect_target()? {

@@ -28,7 +28,6 @@ mod lifecycle_cmd;
 mod mount_cmd;
 mod ops_cmd;
 mod output;
-mod probe;
 mod rag_cmd;
 mod remote;
 mod shield_cmd;
@@ -59,6 +58,10 @@ pub fn cli_main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+pub(crate) fn invalid(msg: impl Into<std::borrow::Cow<'static, str>>) -> Error {
+    Error::InvalidArgument(msg.into())
 }
 
 pub(crate) fn text(value: &OsString) -> Result<&str> {
@@ -152,14 +155,7 @@ pub(crate) fn block_on<T>(future: impl std::future::Future<Output = Result<T>>) 
         .block_on(future)
 }
 
-fn edge_client(
-    endpoint: &str,
-    ca_file: Option<&Path>,
-) -> Result<transport::public_client::PublicClient> {
-    edge_client_for(endpoint, None, ca_file)
-}
-
-fn edge_client_for(
+pub(crate) fn edge_client(
     endpoint: &str,
     context: Option<&str>,
     ca_file: Option<&Path>,
@@ -248,7 +244,7 @@ pub fn run_args(args: &[OsString]) -> Result<ExitCode> {
         return Err(Error::InvalidArgument(command_spec::usage_text().into()));
     };
     let format = global.output.or(ctx_output).unwrap_or(spec.default_output);
-    spec.invoke(&CliCall {
+    (spec.handler)(&CliCall {
         args: rest,
         global: &global,
         format,

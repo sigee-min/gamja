@@ -3,17 +3,13 @@
 
 mod bundle;
 
-use crate::{
-    ArgCursor,
-    output::{OutputFormat, print_output},
-    remote::ConnectionFlags,
-};
+use crate::{ArgCursor, output::OutputFormat, remote::ConnectionFlags};
 use bundle::build_diag_bundle;
 use contracts::ops::{
     DoctorCheckItem, DoctorCheckStatus, DoctorReport, PreflightReport, ZeroKnobLimits,
     compute_zero_knob_limits,
 };
-use model::{Error, Result};
+use model::{Error, Result, time::now_ms};
 use serde::Serialize;
 use std::{
     env,
@@ -43,13 +39,13 @@ pub fn run_preflight(
 ) -> Result<()> {
     let state_dir = parse_state_dir_flag(args)?;
     let report = build_preflight_report(conn, state_dir.as_deref())?;
-    print_output(format, &report)
+    format.present(&report)
 }
 
 pub fn run_doctor(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let state_dir = parse_state_dir_flag(args)?;
     let report = build_doctor_report(conn, state_dir.as_deref())?;
-    print_output(format, &report)
+    format.present(&report)
 }
 
 pub fn run_diag(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -74,7 +70,7 @@ pub fn run_diag(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat)
     ))?;
 
     let summary = build_diag_bundle(conn, out_path, state_dir, config_path, ring_path)?;
-    print_output(format, &summary)
+    format.present(&summary)
 }
 
 fn parse_state_dir_flag(args: &[OsString]) -> Result<Option<PathBuf>> {
@@ -129,11 +125,7 @@ pub(super) fn build_preflight_report(
 
     if conn.has_controller() {
         match conn.connect_controller().and_then(|c| c.preflight_report()) {
-            Ok(remote) => {
-                for item in remote.checks {
-                    checks.push(item);
-                }
-            }
+            Ok(remote) => checks.extend(remote.checks),
             Err(err) => {
                 checks.push(DoctorCheckItem {
                     id: "controller_preflight".into(),
@@ -366,8 +358,6 @@ fn detect_hostname() -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "localhost".to_owned())
 }
-
-pub(super) use model::time::now_ms;
 
 #[cfg(test)]
 mod tests {

@@ -91,7 +91,7 @@ pub(crate) fn run(
             }
         }
     }
-    let client = crate::edge_client(endpoint, ca_file)?;
+    let client = crate::edge_client(endpoint, None, ca_file)?;
     crate::block_on(execute(&client, &args, format))
 }
 

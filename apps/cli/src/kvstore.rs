@@ -5,6 +5,7 @@ use crate::{
     ArgCursor,
     command_spec::{CliCommandSpec, CommandCategory},
     http_client::{HttpResponse, http_post_json, http_request},
+    invalid,
     output::{OutputFormat, print_value},
     text,
 };
@@ -55,10 +56,6 @@ pub fn run(args: &[OsString], format: OutputFormat) -> Result<()> {
         return Ok(());
     };
     dispatch(cmd, format)
-}
-
-fn invalid(msg: impl Into<String>) -> Error {
-    Error::InvalidArgument(msg.into().into())
 }
 
 fn usage() -> String {

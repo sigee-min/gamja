@@ -1,7 +1,7 @@
 //! Stack commands operate as the caller on the signed public edge.
 mod export;
 
-use crate::{ArgCursor, OutputFormat};
+use crate::{ArgCursor, OutputFormat, invalid};
 use model::{Error, Result, fs};
 use serde_json::json;
 use stack::{
@@ -51,10 +51,6 @@ struct Args {
     yes: bool,
     takeover: bool,
     export: export::Options,
-}
-
-fn invalid(reason: &'static str) -> Error {
-    Error::InvalidArgument(reason.into())
 }
 
 impl Args {
@@ -201,7 +197,7 @@ pub(super) fn run(
 fn client(context: Option<&str>, ca_file: Option<&Path>) -> Result<Arc<PublicClient>> {
     let endpoint = env::var("GAMJA_ENDPOINT")
         .map_err(|_| invalid("set GAMJA_ENDPOINT to the public edge origin"))?;
-    crate::edge_client_for(&endpoint, context, ca_file).map(Arc::new)
+    crate::edge_client(&endpoint, context, ca_file).map(Arc::new)
 }
 
 fn validate(spec: &StackSpec) -> Result<spec::ValidatedStack> {
@@ -283,7 +279,7 @@ fn print_branch_report(
     json_output: bool,
 ) -> Result<()> {
     if json_output {
-        let payload = serde_json::to_vec_pretty(&json!({
+        return OutputFormat::Json.present(&json!({
             "target": report.target.target,
             "branch": report.branch.as_str(),
             "endpoint": endpoint,
@@ -292,11 +288,7 @@ fn print_branch_report(
             "stackBranch": report.stack_branch.as_ref().map(|b| &b.name),
             "members": report.hints,
             "outputs": report.outputs,
-        }))
-        .map_err(Error::backend)?;
-        io::stdout().write_all(&payload)?;
-        println!();
-        return Ok(());
+        }));
     }
     println!(
         "Applied {} generation {} ({} changes)",

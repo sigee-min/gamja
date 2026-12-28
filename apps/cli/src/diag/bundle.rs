@@ -1,7 +1,7 @@
-use super::{build_doctor_report, build_preflight_report, collect_host_info, now_ms};
+use super::{build_doctor_report, build_preflight_report, collect_host_info};
 use crate::{context::ContextsFile, ops_cmd::heartbeat_rate_note, remote::ConnectionFlags};
-use contracts::{ops::RollupWindow, validation::MAX_CONFIG_BYTES};
-use model::{Error, Result};
+use contracts::{ops::RollupWindow, redact::redact_secrets_text, validation::MAX_CONFIG_BYTES};
+use model::{Error, Result, time::now_ms};
 use pool::{TELEMETRY_RING_CAPACITY_BYTES, TelemetryRingBuffer};
 use serde::Serialize;
 use std::{
@@ -248,9 +248,4 @@ fn write_octal_field(dst: &mut [u8], value: u64, digits: usize) {
     if dst.len() > digits {
         dst[digits] = 0;
     }
-}
-
-/// Redact PEM private keys, bearer tokens, JWTs, URL userinfo, and secret KV pairs.
-pub fn redact_secrets_text(input: &str) -> String {
-    contracts::redact::redact_secrets_text(input)
 }

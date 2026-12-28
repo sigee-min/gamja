@@ -1,6 +1,6 @@
 //! Index specification parsers for `gamja table vector create`.
 
-use super::invalid;
+use crate::invalid;
 use contracts::table::{
     DistanceMetric, KeyAttribute, MultiVectorIndexSpec, PayloadIndexSpec, QuantizationKind,
     SparseIndexSpec, SparseMetric, VectorIndexSpec, json_codec::parse_attr_type,

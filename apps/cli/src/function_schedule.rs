@@ -41,7 +41,7 @@ pub(crate) fn run(
     let command = text(command)?;
     let (mut options, positionals) = options(args)?;
     let endpoint = options.remove("--addr").ok_or_else(usage)?;
-    let client = crate::edge_client(endpoint, ca_file)?;
+    let client = crate::edge_client(endpoint, None, ca_file)?;
     let result = crate::block_on(async {
         match (command, positionals.as_slice()) {
             ("create", &[arn, target, expression]) => {
