@@ -40,6 +40,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { ApiError, getCatalog, getUserTables, hybridSearchUserTable } from '@/lib/api';
 import { toError } from '@/lib/api/client';
 import { download } from '@/lib/api/storage/download';
@@ -96,7 +97,6 @@ export function RagPlayground({
   onRefreshStatus,
 }: RagPlaygroundProps) {
   const [tableMeta, setTableMeta] = React.useState<TableOverviewView | null>(null);
-  const [loadingTable, setLoadingTable] = React.useState(false);
   const [tableError, setTableError] = React.useState<Error | null>(null);
   const [tableMissing, setTableMissing] = React.useState(false);
 
@@ -116,17 +116,13 @@ export function RagPlayground({
   const [payloadMax, setPayloadMax] = React.useState('');
   const [explain, setExplain] = React.useState(true);
 
-  const [searching, setSearching] = React.useState(false);
+  const { loading: loadingTable, run: runMeta, reset: resetMeta } = useAsyncAction();
+  const { loading: searching, run: runSearch, reset: resetSearch } = useAsyncAction();
+  const { run: runOpen, reset: resetOpen } = useAsyncAction();
   const [inputError, setInputError] = React.useState<{ at: InputPart; message: string } | null>(null);
   const { failed } = useNotifications();
   const [openingKey, setOpeningKey] = React.useState<string | null>(null);
   const [lastRun, setLastRun] = React.useState<CompletedRun | null>(null);
-
-  const activeBucketRef = React.useRef(bucket);
-  const metaSeqRef = React.useRef(0);
-  const metaAbortRef = React.useRef<AbortController | null>(null);
-  const searchSeqRef = React.useRef(0);
-  const searchAbortRef = React.useRef<AbortController | null>(null);
 
   const branchBlocked = isUnsupportedBranch(branchName);
   const targetTable = status?.target_table?.trim() || '';
@@ -144,67 +140,50 @@ export function RagPlayground({
   }
 
   const loadTableMetadata = React.useCallback(async () => {
-    metaAbortRef.current?.abort();
-    const controller = new AbortController();
-    metaAbortRef.current = controller;
-    const targetBucket = bucket;
-    const seq = ++metaSeqRef.current;
-    const isCurrent = () =>
-      activeBucketRef.current === targetBucket &&
-      metaSeqRef.current === seq &&
-      !controller.signal.aborted;
-
     setTableMeta(null);
     setTableError(null);
     setTableMissing(false);
     if (branchBlocked || !targetTable) {
-      setLoadingTable(false);
+      resetMeta();
       return;
     }
-    setLoadingTable(true);
-    try {
-      const resp = await getUserTables({ signal: controller.signal, branchName });
-      if (!isCurrent()) return;
-      const match = resp.tables.find((tbl) => tbl.name === targetTable) ?? null;
-      if (!match) {
-        setLastRun(null);
-        setTableMissing(true);
-        return;
-      }
-      if (match.sparse_indexes.length === 0 && match.vector_indexes.length === 0) {
-        setLastRun(null);
-      }
-      setTableMeta(match);
-      setSparseIndex((prev) =>
-        match.sparse_indexes.some((idx) => idx.name === prev)
-          ? prev
-          : match.sparse_indexes[0]?.name ?? '',
-      );
-      setDenseIndex((prev) =>
-        match.vector_indexes.some((idx) => idx.name === prev)
-          ? prev
-          : (match.vector_indexes.find((idx) => idx.embedding) ?? match.vector_indexes[0])?.name ?? '',
-      );
-      setPayloadAttr((prev) =>
-        match.payload_indexes.some((idx) => idx.attribute === prev)
-          ? prev
-          : match.payload_indexes[0]?.attribute ?? '',
-      );
-      if (match.payload_indexes.length === 0) setPayloadOp('none');
-    } catch (err) {
-      if (!isCurrent()) return;
-      setTableError(toError(err));
-    } finally {
-      if (activeBucketRef.current === targetBucket && metaSeqRef.current === seq) {
-        setLoadingTable(false);
-      }
-    }
-  }, [branchBlocked, branchName, bucket, targetTable]);
+    await runMeta((signal) => getUserTables({ signal, branchName }), {
+      onSuccess: (resp) => {
+        const match = resp.tables.find((tbl) => tbl.name === targetTable) ?? null;
+        if (!match) {
+          setLastRun(null);
+          setTableMissing(true);
+          return;
+        }
+        if (match.sparse_indexes.length === 0 && match.vector_indexes.length === 0) {
+          setLastRun(null);
+        }
+        setTableMeta(match);
+        setSparseIndex((prev) =>
+          match.sparse_indexes.some((idx) => idx.name === prev)
+            ? prev
+            : match.sparse_indexes[0]?.name ?? '',
+        );
+        setDenseIndex((prev) =>
+          match.vector_indexes.some((idx) => idx.name === prev)
+            ? prev
+            : (match.vector_indexes.find((idx) => idx.embedding) ?? match.vector_indexes[0])?.name ?? '',
+        );
+        setPayloadAttr((prev) =>
+          match.payload_indexes.some((idx) => idx.attribute === prev)
+            ? prev
+            : match.payload_indexes[0]?.attribute ?? '',
+        );
+        if (match.payload_indexes.length === 0) setPayloadOp('none');
+      },
+      onError: (err) => setTableError(toError(err)),
+    });
+  }, [branchBlocked, branchName, resetMeta, runMeta, targetTable]);
 
   React.useEffect(() => {
-    activeBucketRef.current = bucket;
-    searchAbortRef.current?.abort();
-    setSearching(false);
+    resetMeta();
+    resetSearch();
+    resetOpen();
     setInputError(null);
     setOpeningKey(null);
     setLastRun(null);
@@ -217,11 +196,7 @@ export function RagPlayground({
     setPayloadOp('none');
     setPayloadVal('');
     setPayloadMax('');
-    return () => {
-      metaAbortRef.current?.abort();
-      searchAbortRef.current?.abort();
-    };
-  }, [bucket, targetTable]);
+  }, [bucket, targetTable, resetMeta, resetOpen, resetSearch]);
 
   React.useEffect(() => {
     void loadTableMetadata();
@@ -289,55 +264,43 @@ export function RagPlayground({
         return;
       }
 
-      searchAbortRef.current?.abort();
-      const controller = new AbortController();
-      searchAbortRef.current = controller;
-      const targetBucket = bucket;
-      const seq = ++searchSeqRef.current;
       const runGeneration = status.generation;
       const runFingerprint = status.provider_fingerprint;
-      const isCurrent = () =>
-        activeBucketRef.current === targetBucket &&
-        searchSeqRef.current === seq &&
-        !controller.signal.aborted;
-
       const operation = {
         action: t('vector.run_search', undefined, locale),
         target: tableMeta.name,
         reads: true,
       };
-      setSearching(true);
-      try {
-        const response = await hybridSearchUserTable(tableMeta.name, payload, csrfToken, {
-          signal: controller.signal,
-          branchName,
-        });
-        if (!isCurrent()) return;
-        setLastRun({
-          tableName: tableMeta.name,
-          tableId: response.table_id,
-          generation: runGeneration,
-          providerFingerprint: runFingerprint,
-          textAttr,
-          payload,
-          response,
-        });
-      } catch (err) {
-        if (!isCurrent()) return;
-        if (isRetiredGenerationError(err)) onRefreshStatus?.();
-        failed(operation, err, { note: adviceFor(err) });
-      } finally {
-        if (activeBucketRef.current === targetBucket && searchSeqRef.current === seq) {
-          setSearching(false);
-        }
-      }
+      await runSearch(
+        (signal) =>
+          hybridSearchUserTable(tableMeta.name, payload, csrfToken, {
+            signal,
+            branchName,
+          }),
+        {
+          onSuccess: (response) => {
+            setLastRun({
+              tableName: tableMeta.name,
+              tableId: response.table_id,
+              generation: runGeneration,
+              providerFingerprint: runFingerprint,
+              textAttr,
+              payload,
+              response,
+            });
+          },
+          onError: (err) => {
+            if (isRetiredGenerationError(err)) onRefreshStatus?.();
+            failed(operation, err, { note: adviceFor(err) });
+          },
+        },
+      );
     },
     [
       activeDense,
       activeSparse,
       branchBlocked,
       branchName,
-      bucket,
       csrfToken,
       denseVecRaw,
       denseWeight,
@@ -354,6 +317,7 @@ export function RagPlayground({
       payloadOp,
       payloadVal,
       rrfK,
+      runSearch,
       sparseWeight,
       status,
       tableMeta,
@@ -370,32 +334,36 @@ export function RagPlayground({
       reads: true,
     };
     setOpeningKey(objectKey);
-    try {
-      const page = await getCatalog(
-        { bucket: targetBucket, prefix: objectKey, folders: false },
-        { csrf: csrfToken },
-      );
-      if (activeBucketRef.current !== targetBucket) return;
-      const match = (page.objects ?? []).find((entry) => entry.key === objectKey && entry.version);
-      if (!match?.version) {
-        failed(operation, null, {
-          detail: t('rag_playground.source_not_found', { key: objectKey, bucket: targetBucket }, locale),
-        });
-        return;
-      }
-      const query = new URLSearchParams({
-        share: targetBucket,
-        path: objectKey,
-        version: match.version,
-      }).toString();
-      const basename = objectKey.split('/').pop() || objectKey;
-      await download(`/console/api/user/objects/download?${query}`, basename);
-    } catch (err) {
-      if (activeBucketRef.current !== targetBucket) return;
-      failed(operation, err);
-    } finally {
-      if (activeBucketRef.current === targetBucket) setOpeningKey(null);
-    }
+    await runOpen(
+      async (signal) => {
+        const page = await getCatalog(
+          { bucket: targetBucket, prefix: objectKey, folders: false },
+          { csrf: csrfToken, signal },
+        );
+        if (signal.aborted) return;
+        const match = (page.objects ?? []).find((entry) => entry.key === objectKey && entry.version);
+        if (!match?.version) {
+          failed(operation, null, {
+            detail: t('rag_playground.source_not_found', { key: objectKey, bucket: targetBucket }, locale),
+          });
+          return;
+        }
+        const query = new URLSearchParams({
+          share: targetBucket,
+          path: objectKey,
+          version: match.version,
+        }).toString();
+        const basename = objectKey.split('/').pop() || objectKey;
+        await download(`/console/api/user/objects/download?${query}`, basename);
+      },
+      {
+        onSuccess: () => setOpeningKey(null),
+        onError: (err) => {
+          failed(operation, err);
+          setOpeningKey(null);
+        },
+      },
+    );
   };
 
   const errorAt = (part: InputPart) => (inputError?.at === part ? inputError.message : null);

@@ -14,6 +14,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { classifyLoadError } from '@/lib/api';
 import { ApiError, toError } from '@/lib/api/client';
 import {
@@ -94,14 +95,13 @@ export function BucketAutoIndex({
   refreshNonce = 0,
 }: BucketAutoIndexProps) {
   const { done, failed } = useNotifications();
+  const { run: runOpAction, reset: resetOpAction } = useAsyncAction();
+  const { run: runProviderAction, reset: resetProviderAction } = useAsyncAction();
   const [status, setStatus] = React.useState<BucketAutoIndexStatus | null>(null);
   const [providerCatalog, setProviderCatalog] = React.useState<ProviderCatalogState>({
     kind: 'loading',
   });
-  const [pending, setPending] = React.useState<{ op: PendingOp; bucket: string } | null>({
-    op: 'loading',
-    bucket,
-  });
+  const [pendingOp, setPendingOp] = React.useState<PendingOp | null>('loading');
   const [loadError, setLoadError] = React.useState<Error | null>(null);
   const [loadedAt, setLoadedAt] = React.useState<number | null>(null);
   const [unsupported, setUnsupported] = React.useState(false);
@@ -110,12 +110,6 @@ export function BucketAutoIndex({
   });
   const [prefixes, setPrefixes] = React.useState<FilterRule[]>([]);
   const [suffixes, setSuffixes] = React.useState<FilterRule[]>([]);
-
-  const activeBucketRef = React.useRef(bucket);
-  const reqSeqRef = React.useRef(0);
-  const abortRef = React.useRef<AbortController | null>(null);
-  const providerSeqRef = React.useRef(0);
-  const providerAbortRef = React.useRef<AbortController | null>(null);
   const nextRuleIdRef = React.useRef(1);
 
   const toRules = React.useCallback(
@@ -146,80 +140,57 @@ export function BucketAutoIndex({
       op: PendingOp,
       /** Null for a load. */
       operation: Operation | null,
-      task: (signal: AbortSignal, isCurrent: () => boolean) => Promise<void>,
+      task: (signal: AbortSignal) => Promise<void>,
     ) => {
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      const target = bucket;
-      const seq = ++reqSeqRef.current;
-      const isCurrent = () =>
-        activeBucketRef.current === target && reqSeqRef.current === seq && !controller.signal.aborted;
-
-      setPending({ op, bucket: target });
+      setPendingOp(op);
       if (!operation) setLoadError(null);
       if (op !== 'reconciling') setUnsupported(false);
-
-      try {
-        await task(controller.signal, isCurrent);
-      } catch (err) {
-        if (!isCurrent()) return;
-        if (isAutoIndexUnsupportedError(err)) setUnsupported(true);
-        else if (operation) failed(operation, err);
-        else setLoadError(toError(err));
-      } finally {
-        if (activeBucketRef.current === target && reqSeqRef.current === seq) setPending(null);
-      }
+      await runOpAction(task, {
+        onSuccess: () => setPendingOp(null),
+        onError: (err) => {
+          if (isAutoIndexUnsupportedError(err)) setUnsupported(true);
+          else if (operation) failed(operation, err);
+          else setLoadError(toError(err));
+          setPendingOp(null);
+        },
+      });
     },
-    [bucket, failed],
+    [failed, runOpAction],
   );
 
-  const fetchProviders = React.useCallback(
-    async (target: string, parentSignal?: AbortSignal) => {
-      providerAbortRef.current?.abort();
-      const controller = new AbortController();
-      providerAbortRef.current = controller;
-      const onParentAbort = () => controller.abort();
-      parentSignal?.addEventListener('abort', onParentAbort, { once: true });
-      const seq = ++providerSeqRef.current;
-      const isCurrent = () =>
-        activeBucketRef.current === target &&
-        providerSeqRef.current === seq &&
-        !controller.signal.aborted;
-
-      setProviderCatalog({ kind: 'loading' });
-      try {
-        const list = await listSafeEmbeddingProviders(csrfToken, { signal: controller.signal });
-        if (!isCurrent()) return;
-        setProviderCatalog({ kind: 'ready', providers: list });
-      } catch (err) {
-        if (!isCurrent()) return;
-        setProviderCatalog({ kind: 'failed', error: withoutProviderText(toError(err)) });
-      } finally {
-        parentSignal?.removeEventListener('abort', onParentAbort);
-      }
-    },
-    [csrfToken],
-  );
+  const fetchProviders = React.useCallback(async () => {
+    setProviderCatalog({ kind: 'loading' });
+    await runProviderAction((signal) => listSafeEmbeddingProviders(csrfToken, { signal }), {
+      onSuccess: (providers) => setProviderCatalog({ kind: 'ready', providers }),
+      onError: (err) =>
+        setProviderCatalog({ kind: 'failed', error: withoutProviderText(toError(err)) }),
+    });
+  }, [csrfToken, runProviderAction]);
 
   const loadBucket = React.useCallback(
     () =>
-      runOp('loading', null, async (signal, isCurrent) => {
-        const [next] = await Promise.all([
-          getBucketAutoIndex(bucket, csrfToken, { signal }).catch((err) => {
-            providerAbortRef.current?.abort();
-            throw err;
-          }),
-          fetchProviders(bucket, signal),
-        ]);
-        if (!isCurrent()) return;
-        applyStatus(next);
+      runOp('loading', null, async (signal) => {
+        const onAbort = () => resetProviderAction();
+        signal.addEventListener('abort', onAbort, { once: true });
+        try {
+          const [next] = await Promise.all([
+            getBucketAutoIndex(bucket, csrfToken, { signal }).catch((err) => {
+              resetProviderAction();
+              throw err;
+            }),
+            fetchProviders(),
+          ]);
+          if (!signal.aborted) applyStatus(next);
+        } finally {
+          signal.removeEventListener('abort', onAbort);
+        }
       }),
-    [applyStatus, bucket, csrfToken, fetchProviders, runOp],
+    [applyStatus, bucket, csrfToken, fetchProviders, resetProviderAction, runOp],
   );
 
   React.useEffect(() => {
-    activeBucketRef.current = bucket;
+    resetOpAction();
+    resetProviderAction();
     setStatus(null);
     onStatusChange?.(null);
     setProviderCatalog({ kind: 'loading' });
@@ -229,11 +200,7 @@ export function BucketAutoIndex({
     setPrefixes([]);
     setSuffixes([]);
     void loadBucket();
-    return () => {
-      abortRef.current?.abort();
-      providerAbortRef.current?.abort();
-    };
-  }, [bucket, loadBucket, onStatusChange]);
+  }, [bucket, loadBucket, onStatusChange, resetOpAction, resetProviderAction]);
 
   const refreshNonceRef = React.useRef(refreshNonce);
   React.useEffect(() => {
@@ -264,9 +231,9 @@ export function BucketAutoIndex({
     }
     const label = includeEdits ? 'save' : enabled ? 'enable' : 'disable';
     const operation = { action: t(`bucket_auto_index.${label}`, undefined, locale), target: bucket };
-    return runOp('saving', operation, async (signal, isCurrent) => {
+    return runOp('saving', operation, async (signal) => {
       const next = await putBucketAutoIndex(req, csrfToken, { signal });
-      if (!isCurrent()) return;
+      if (signal.aborted) return;
       applyStatus(next);
       done(operation, { rows: [[t('bucket_auto_index.state', undefined, locale), labelPhase(next.state)]] });
     });
@@ -274,9 +241,9 @@ export function BucketAutoIndex({
 
   const handleReconcile = () => {
     const operation = { action: t('bucket_auto_index.reconcile', undefined, locale), target: bucket };
-    return runOp('reconciling', operation, async (signal, isCurrent) => {
+    return runOp('reconciling', operation, async (signal) => {
       const report = await reconcileBucketAutoIndex(bucket, csrfToken, { signal });
-      if (!isCurrent()) return;
+      if (signal.aborted) return;
       done(operation, {
         note: t(
           'bucket_auto_index.reconcile_summary',
@@ -289,11 +256,11 @@ export function BucketAutoIndex({
         ),
       });
       const refreshed = await getBucketAutoIndex(bucket, csrfToken, { signal });
-      if (isCurrent()) applyStatus(refreshed);
+      if (!signal.aborted) applyStatus(refreshed);
     });
   };
 
-  const isBusy = pending !== null && pending.bucket === bucket;
+  const isBusy = pendingOp !== null;
   const formDisabled = isBusy || unsupported || !status;
   const discoveredProviders =
     providerCatalog.kind === 'ready' ? providerCatalog.providers : [];
@@ -346,9 +313,9 @@ export function BucketAutoIndex({
       </CardHeader>
 
       <CardContent className="space-y-4">
-        {isBusy && pending && (
+        {pendingOp && (
           <div role="status" className="text-sm text-ink3">
-            {t(`bucket_auto_index.${pending.op}`, undefined, locale)}
+            {t(`bucket_auto_index.${pendingOp}`, undefined, locale)}
           </div>
         )}
 
@@ -476,7 +443,7 @@ export function BucketAutoIndex({
                 error={providerCatalog.error}
                 subject={t('bucket_auto_index.providers', undefined, locale)}
                 updatedAt={null}
-                onRetry={() => void fetchProviders(bucket)}
+                onRetry={() => void fetchProviders()}
               />
             )}
           </div>
