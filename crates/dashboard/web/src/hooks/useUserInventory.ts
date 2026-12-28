@@ -1,6 +1,6 @@
 import * as React from 'react';
 import type { ConsolePhase } from '@/hooks/useConsoleSession';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import {
   ApiError,
   classifyLoadError,
@@ -108,78 +108,47 @@ const INITIAL_COLLECTION_STATE: InventoryCollectionState<never> = {
 };
 
 function useInventoryCollection<T>(resource: string) {
-  const req = useLatestRequest();
-  const controllerRef = React.useRef<AbortController | null>(null);
-  const [state, setState] = React.useState<InventoryCollectionState<T>>(INITIAL_COLLECTION_STATE);
-
-  const abortInFlight = React.useCallback(() => {
-    controllerRef.current?.abort();
-    controllerRef.current = null;
-  }, []);
+  const { loading, run, reset: cancel } = useAsyncAction();
+  const [settled, setSettled] = React.useState<InventoryCollectionState<T>>(INITIAL_COLLECTION_STATE);
 
   const commit = React.useCallback(
     (items: T[]) => {
-      req.invalidate();
-      abortInFlight();
-      setState({ status: 'ready', items, error: null });
+      cancel();
+      setSettled({ status: 'ready', items, error: null });
     },
-    [abortInFlight, req],
+    [cancel],
   );
 
-  const cancel = React.useCallback(() => {
-    req.invalidate();
-    abortInFlight();
-  }, [abortInFlight, req]);
-
   const reset = React.useCallback(() => {
-    req.invalidate();
-    abortInFlight();
-    setState(INITIAL_COLLECTION_STATE);
-  }, [abortInFlight, req]);
+    cancel();
+    setSettled(INITIAL_COLLECTION_STATE);
+  }, [cancel]);
 
   const preload = React.useCallback(
     (load: (signal: AbortSignal) => Promise<T[]>): Promise<void> => {
-      abortInFlight();
-      const controller = new AbortController();
-      controllerRef.current = controller;
-      const { signal } = controller;
-      const token = req.begin();
-
-      setState((prev) => ({
-        status: 'loading',
-        items: prev.items,
-        error: null,
-      }));
-
-      return load(signal)
-        .then((items) => {
-          if (!req.isCurrent(token) || signal.aborted) return;
-          if (controllerRef.current === controller) {
-            controllerRef.current = null;
-          }
-          setState({ status: 'ready', items, error: null });
-        })
-        .catch((err: unknown) => {
-          if (!req.isCurrent(token)) return;
-          if (controllerRef.current === controller) {
-            controllerRef.current = null;
-          }
-          if (signal.aborted || isAbortError(err)) {
-            setState((prev) => (prev.status === 'loading' ? { ...prev, status: 'idle' } : prev));
-            return;
-          }
-          reportPreloadError(resource, err, signal);
-          setState((prev) => ({
-            status: 'error',
-            items: prev.items,
-            error: toError(err),
-          }));
-        });
+      setSettled((prev) => ({ status: 'idle', items: prev.items, error: null }));
+      let activeSignal!: AbortSignal;
+      return run(
+        (signal) => {
+          activeSignal = signal;
+          return load(signal);
+        },
+        {
+          onSuccess: (items) => setSettled({ status: 'ready', items, error: null }),
+          onError: (err) => {
+            reportPreloadError(resource, err, activeSignal);
+            setSettled((prev) => ({ status: 'error', items: prev.items, error: toError(err) }));
+          },
+        },
+      ).then(() => undefined);
     },
-    [abortInFlight, req, resource],
+    [resource, run],
   );
 
-  React.useEffect(() => abortInFlight, [abortInFlight]);
+  const state = React.useMemo<InventoryCollectionState<T>>(
+    () => (loading ? { status: 'loading', items: settled.items, error: null } : settled),
+    [loading, settled],
+  );
 
   return { state, commit, preload, cancel, reset };
 }
