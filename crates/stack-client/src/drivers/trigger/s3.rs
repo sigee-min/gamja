@@ -1,13 +1,15 @@
 //! S3 bucket notification trigger observation, rule construction, and CAS publication.
 
-use super::super::{Data, Dependencies, Observation, Result, api, bucket, failed, invalid, text};
+use super::super::{
+    Data, Dependencies, Mutation, Result, api, bucket, expect_published, failed, invalid, text,
+};
 use super::{s3_xml, spec};
 use contracts::{
     headers, iam_actions,
     notification::{BucketNotificationConfig, FunctionNotificationRule},
     stack_rpc::{
         self,
-        mutation::{Action, Kind, MutationContext, ServiceReply},
+        mutation::{Action, Kind},
     },
 };
 use http::Request;
@@ -21,17 +23,6 @@ use transport::{
     public_client::{PublicApiError, ServiceId},
 };
 
-async fn describe_bucket(data: &Data, name: &str) -> Result<Option<Observation>> {
-    bucket::describe(data, &spec::probe_node(ResourceKind::Bucket, name)?).await
-}
-
-fn owner_generation(head: &Observation) -> Result<u64> {
-    head.fields["ownerGeneration"]
-        .as_u64()
-        .filter(|v| *v > 0)
-        .ok_or_else(invalid)
-}
-
 async fn read_notifications(data: &Data, bucket: &str) -> Result<(u64, BucketNotificationConfig)> {
     let req = Request::get(format!("/{bucket}?notification"))
         .body(Bytes::new())
@@ -40,10 +31,13 @@ async fn read_notifications(data: &Data, bucket: &str) -> Result<(u64, BucketNot
         .arn("root", ResourceKind::Bucket, bucket)
         .to_gamja_arn();
     let resp = data
-        .client
-        .call(ServiceId::S3, req)
-        .await
-        .map_err(|e| api(e, iam_actions::s3::GET_BUCKET_NOTIFICATION, arn))?;
+        .call(
+            ServiceId::S3,
+            req,
+            iam_actions::s3::GET_BUCKET_NOTIFICATION,
+            arn,
+        )
+        .await?;
     let rev = resp
         .headers
         .get(headers::RESOURCE_REVISION)
@@ -104,10 +98,10 @@ pub(super) async fn write(
         .then(|| desired_rule(node, owned_id.clone()))
         .transpose()?;
     let bucket_name = spec::s3_bucket_name(node, None, false)?;
-    let head = describe_bucket(data, &bucket_name)
+    let head = bucket::describe(data, &bucket_name, false)
         .await?
         .ok_or(DriverError::Conflict)?;
-    let generation = owner_generation(&head)?;
+    let generation = bucket::owner_generation(&head)?;
     let pub_gen = node
         .desired
         .pointer("/publication/bucketGeneration")
@@ -118,52 +112,57 @@ pub(super) async fn write(
     let (revision, mut cfg) = read_notifications(data, &bucket_name).await?;
     let function_arn = rule.as_ref().map(|r| r.function_arn.clone());
     if !s3_xml::merge_owned(&mut cfg, &owned_id, rule)? && function_arn.is_none() {
-        return Ok(format!("{}/{owned_id}", head.id.0).into());
+        return Ok(spec::s3_physical_id(&head.id.0, &owned_id).into());
     }
     let body = serde_json::to_vec(&cfg).map_err(failed)?;
-    let _guard = fence.publication_guard().await;
-    let context = MutationContext {
-        target: fence.target().clone(),
-        lease: fence.lease(),
-        kind: Kind::Trigger,
-        logical: node.addr.logical.clone(),
-        name: bucket_name.clone(),
-        action: if existing_id.is_none() {
-            Action::Create
-        } else {
-            Action::Update(head.id.0.clone())
-        },
-        expected_revision: Some(revision),
-        operation_id: operation.0.clone(),
-        dependencies: Dependencies::from([
-            ("bucket".into(), head.id.0.clone()),
-            ("bucketGeneration".into(), generation.to_string()),
-        ]),
-        payload: model::ChunkId::from_bytes(&body).0,
-    };
-    let req = Request::put(format!("/{bucket_name}?notification"))
+    let payload_digest = model::ChunkId::from_bytes(&body).0;
+    let request = Request::put(format!("/{bucket_name}?notification"))
         .body(Bytes::from(body))
         .map_err(failed)?;
     let bucket_arn = data
         .arn("root", ResourceKind::Bucket, &bucket_name)
         .to_gamja_arn();
-    let permission = context.permission().map_err(failed)?;
-    let response = data.client.stack_resource(&context, req).await.map_err(|e| match &e {
-        PublicApiError::Response { status: http::StatusCode::BAD_REQUEST, .. } => DriverError::failed(format!(
-            "S3 notification destination validation failed for bucket '{bucket_name}' -> '{}'; \
-             ensure the function owner has granted s3.amazonaws.com lambda:InvokeFunction for source bucket ARN \
-             '{bucket_arn}' and source account '{}' via AddPermission, then retry apply",
-            function_arn.as_deref().unwrap_or("<function>"),
-            fence.target().account
-        )),
-        _ => api(e, permission, bucket_arn),
-    })?;
-    match stack_rpc::decode::<ServiceReply>(&response.body).map_err(failed)? {
-        ServiceReply::Published(actual) if actual == head.id.0 => {
-            Ok(format!("{actual}/{owned_id}").into())
-        }
-        _ => Err(invalid()),
-    }
+    let response = data
+        .send_mutation(
+            Mutation {
+                kind: Kind::Trigger,
+                logical: &node.addr.logical,
+                name: bucket_name.clone(),
+                action: if existing_id.is_none() {
+                    Action::Create
+                } else {
+                    Action::Update(head.id.0.clone())
+                },
+                operation,
+                revision: Some(revision),
+                dependencies: Dependencies::from([
+                    ("bucket".into(), head.id.0.clone()),
+                    ("bucketGeneration".into(), generation.to_string()),
+                ]),
+                payload_digest,
+                request,
+            },
+            fence,
+            |e, permission| match &e {
+                PublicApiError::Response {
+                    status: http::StatusCode::BAD_REQUEST,
+                    ..
+                } => DriverError::failed(format!(
+                    "S3 notification destination validation failed for bucket '{bucket_name}' -> '{}'; \
+                     ensure the function owner has granted s3.amazonaws.com lambda:InvokeFunction for source bucket ARN \
+                     '{bucket_arn}' and source account '{}' via AddPermission, then retry apply",
+                    function_arn.as_deref().unwrap_or("<function>"),
+                    fence.target().account
+                )),
+                _ => api(e, permission, bucket_arn),
+            },
+        )
+        .await?;
+    expect_published(
+        stack_rpc::decode(&response.body).map_err(failed)?,
+        &head.id.0,
+    )?;
+    Ok(spec::s3_physical_id(&head.id.0, &owned_id).into())
 }
 
 pub(super) async fn review(
@@ -179,14 +178,14 @@ pub(super) async fn review(
         .and_then(Value::as_str);
     let bucket_name = spec::s3_bucket_name(node, inv, id.is_some())?;
     let mut prepared = node.clone();
-    let Some(head) = describe_bucket(data, &bucket_name).await? else {
+    let Some(head) = bucket::describe(data, &bucket_name, false).await? else {
         prepared.desired["publication"] = json!({"kind": "s3", "bucket": bucket_name});
         review.prepared = Some(prepared);
         return Ok((Live::Absent, None));
     };
-    let generation = owner_generation(&head)?;
+    let generation = bucket::owner_generation(&head)?;
     let owned_id = spec::owned_rule_id(&fence.target().stack, &node.addr.logical);
-    let expected_id = format!("{}/{owned_id}", head.id.0);
+    let expected_id = spec::s3_physical_id(&head.id.0, &owned_id);
     let mut pub_meta = json!({"kind": "s3", "bucket": bucket_name, "bucketId": head.id.0, "bucketGeneration": generation});
     if let Some(existing_id) = id {
         if existing_id.0 != expected_id {
@@ -239,7 +238,7 @@ pub(super) async fn recover_create(
     fence: &dyn MutationFence,
 ) -> Result<Live> {
     let bucket_name = text(&node.desired["source"]["s3"]["bucket"])?;
-    let Some(head) = describe_bucket(data, bucket_name).await? else {
+    let Some(head) = bucket::describe(data, bucket_name, false).await? else {
         return Ok(Live::Absent);
     };
     if head.id != spec::req_binding(bindings, ResourceKind::Bucket)?.id {
@@ -250,7 +249,7 @@ pub(super) async fn recover_create(
     let expected_rule = desired_rule(node, owned_id.clone())?;
     match s3_xml::find_owned(&cfg, &owned_id)? {
         Some(live_rule) if *live_rule == expected_rule => Ok(Live::Present {
-            id: format!("{}/{owned_id}", head.id.0).into(),
+            id: spec::s3_physical_id(&head.id.0, &owned_id).into(),
             observed: Value::Null,
             bindings: bindings.to_vec(),
             owned_marker: Some(owned_id),

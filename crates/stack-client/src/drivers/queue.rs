@@ -25,8 +25,7 @@ pub(super) fn request(node: &ResourceNode, action: &Action, account: &str) -> Re
     };
     json_request(Sqs, op, body)
 }
-pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<Observation>> {
-    let name = &node.physical.0;
+pub(super) async fn describe(data: &Data, name: &str) -> Result<Option<Observation>> {
     let req = json_request(Sqs, "GetQueueUrl", json!({"QueueName":name}))?;
     let arn = |ns: &str| data.arn(ns, ResourceKind::Queue, name).to_gamja_arn();
     let Some(reply) = data
@@ -38,7 +37,7 @@ pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<
     let value: Value = reply.json().map_err(failed)?;
     let url = value["QueueUrl"].as_str().ok_or_else(invalid)?;
     let (ns, actual) = parse_queue_url_parts(url, "root").map_err(|_| invalid())?;
-    if &actual != name {
+    if actual != name {
         return Err(invalid());
     }
     let req = json_request(
@@ -47,9 +46,8 @@ pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<
         json!({"QueueUrl":url,"AttributeNames":["All"]}),
     )?;
     let reply = data
-        .read(Sqs, req, iam_actions::sqs::GET_QUEUE_ATTRIBUTES, arn(&ns))
-        .await?
-        .ok_or(DriverError::Conflict)?;
+        .call(Sqs, req, iam_actions::sqs::GET_QUEUE_ATTRIBUTES, arn(&ns))
+        .await?;
     let value: Value = reply.json().map_err(failed)?;
     let attrs = &value["Attributes"];
     let queue = canonical_queue_arn(attrs["QueueArn"].as_str().ok_or_else(invalid)?)

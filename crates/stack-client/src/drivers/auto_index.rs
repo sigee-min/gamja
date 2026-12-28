@@ -21,10 +21,10 @@ pub(super) fn request(node: &ResourceNode, action: &Action) -> Result<Wire> {
                 spec.request(node.physical.as_str())
             };
             body.validate().map_err(failed)?;
-            Request::put(path(node))
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(serde_json::to_vec(&body).map_err(failed)?.into())
-                .map_err(failed)
+            json_wire(
+                Request::put(path(node)),
+                serde_json::to_vec(&body).map_err(failed)?,
+            )
         }
         Action::Delete(_) => Err(invalid()),
     }
@@ -38,7 +38,7 @@ pub(super) async fn dependencies(
     bindings: &[DependencyBinding],
     action: &Action,
 ) -> Result<Dependencies> {
-    let head = bucket::describe(data, node)
+    let head = bucket::describe(data, node.physical.as_str(), false)
         .await?
         .ok_or(DriverError::Conflict)?;
     bind(node, bindings, action, &head)
@@ -50,10 +50,7 @@ fn bind(
     head: &Observation,
 ) -> Result<Dependencies> {
     let evidence = &node.desired["publication"];
-    let generation = head.fields["ownerGeneration"]
-        .as_u64()
-        .filter(|v| *v > 0)
-        .ok_or_else(invalid)?;
+    let generation = bucket::owner_generation(head)?;
     if !evidence.is_null()
         && (evidence["bucket"] != head.id.0 || evidence["bucketGeneration"] != generation)
     {
@@ -94,7 +91,7 @@ pub(super) async fn recover(
     id: String,
     generation: u64,
 ) -> Result<Live> {
-    let head = bucket::describe(data, node)
+    let head = bucket::describe(data, node.physical.as_str(), false)
         .await?
         .ok_or(DriverError::Conflict)?;
     if head.id.0 != id || head.fields["ownerGeneration"] != generation {
@@ -108,7 +105,7 @@ pub(super) async fn review(
     id: Option<&PhysicalId>,
     review: &mut Review<'_>,
 ) -> Result<Live> {
-    let Some(head) = bucket::describe(data, node).await? else {
+    let Some(head) = bucket::describe(data, node.physical.as_str(), false).await? else {
         return if id.is_some() {
             Err(DriverError::Conflict)
         } else {
@@ -120,7 +117,7 @@ pub(super) async fn review(
     }
     let name = node.physical.as_str();
     let response = data
-        .read(
+        .call(
             ServiceId::S3,
             Request::get(path(node))
                 .body(Bytes::new())
@@ -129,8 +126,7 @@ pub(super) async fn review(
             data.arn("root", ResourceKind::AutoIndex, name)
                 .to_gamja_arn(),
         )
-        .await?
-        .ok_or_else(invalid)?;
+        .await?;
     let status: BucketAutoIndexStatus = response.json().map_err(failed)?;
     if status.bucket != name
         || status.policy_id != bucket_auto_index_policy_id(name).map_err(failed)?

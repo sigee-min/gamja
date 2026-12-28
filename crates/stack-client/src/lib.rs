@@ -3,7 +3,7 @@
 #[cfg(feature = "conformance")]
 pub mod conformance;
 pub mod deploy;
-pub mod drivers;
+mod drivers;
 use async_trait::async_trait;
 use contracts::stack_rpc::{Call, Operation, Request, Response, Summary};
 pub use deploy::StackDeployClient;

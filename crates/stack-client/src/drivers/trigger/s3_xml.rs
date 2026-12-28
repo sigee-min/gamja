@@ -88,9 +88,8 @@ pub(super) fn parse_notification_xml(xml: &[u8]) -> Result<BucketNotificationCon
                 let queue_arn = canonical_queue_arn(&raw)
                     .map_err(|_| invalid("invalid Queue ARN in S3 notification XML"))?;
                 let (events, (prefix, suffix)) = (extract_events(el)?, extract_filter(el)?);
-                let id = child_text(el, "Id");
                 queue_configurations.push(BucketNotificationRule {
-                    id,
+                    id: child_text(el, "Id"),
                     queue_arn,
                     events,
                     prefix,
@@ -103,9 +102,8 @@ pub(super) fn parse_notification_xml(xml: &[u8]) -> Result<BucketNotificationCon
                 let function_arn = canonical_function_target(&raw)
                     .ok_or_else(|| invalid("invalid CloudFunction ARN in S3 notification XML"))?;
                 let (events, (prefix, suffix)) = (extract_events(el)?, extract_filter(el)?);
-                let id = child_text(el, "Id");
                 function_configurations.push(FunctionNotificationRule {
-                    id,
+                    id: child_text(el, "Id"),
                     function_arn,
                     events,
                     prefix,

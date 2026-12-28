@@ -23,15 +23,7 @@ xmltree.workspace = true
 
 [dev-dependencies]
 auth = { path = "../auth" }
-ed25519-dalek = { workspace = true, features = ["pkcs8"] }
-http-body-util.workspace = true
-hyper = { workspace = true, features = ["http1", "server"] }
-hyper-util = { workspace = true, features = ["tokio"] }
-id-vault = { path = "../id-vault" }
-jsonwebtoken.workspace = true
 parking_lot.workspace = true
-stack = { path = "../stack", features = ["test-support"] }
-streaming = { path = "../streaming" }
 
 [lints]
 workspace = true

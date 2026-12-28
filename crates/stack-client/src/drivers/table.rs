@@ -39,15 +39,13 @@ pub(super) fn request(node: &ResourceNode, action: &Action, account: &str) -> Re
 
 pub(super) async fn describe(
     data: &Data,
-    node: &ResourceNode,
+    name: &str,
     account: Option<&str>,
-) -> Result<Option<Observation>> {
-    let name = node.physical.as_str();
+) -> Result<Option<(Observation, Option<String>)>> {
     let req = json_request(DynamoDb, "DescribeTable", json!({"TableName":name}))?;
-    let arn = match account {
-        Some(ns) => data.arn(ns, ResourceKind::Table, name).to_gamja_arn(),
-        None => data.arn("*", ResourceKind::Table, name).to_gamja_arn(),
-    };
+    let arn = data
+        .arn(account.unwrap_or("*"), ResourceKind::Table, name)
+        .to_gamja_arn();
     let Some(reply) = data
         .read(DynamoDb, req, iam_actions::dynamodb::DESCRIBE_TABLE, arn)
         .await?
@@ -55,10 +53,15 @@ pub(super) async fn describe(
         return Ok(None);
     };
     let value: Value = reply.json().map_err(failed)?;
-    observation(data, name, &value, account).map(Some)
+    let obs = observation(data, name, &value, account)?;
+    let stream_arn = value["Table"]["LatestStreamArn"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(Some((obs, stream_arn)))
 }
 
-pub(super) fn observation(
+fn observation(
     data: &Data,
     name: &str,
     value: &Value,

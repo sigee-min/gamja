@@ -1,15 +1,16 @@
 //! Event source mapping (SQS, TableStream, Schedule) observation, inputs, and RPCs.
 
 use super::super::{
-    Data, Dependencies, Result, api, failed, invalid, json_request, queue, recovered, table, text,
+    Data, Dependencies, Mutation, Result, api, expect_published, failed, invalid, json_wire, queue,
+    recovered, table, text,
 };
 use super::spec::{self, DEFAULT_DLQ, SourceKind};
 use contracts::{
-    iam_actions::{dynamodb as ddb_iam, lambda as lam_iam},
+    iam_actions::lambda as lam_iam,
     sqs::canonical_queue_arn,
     stack_rpc::{
         self,
-        mutation::{Action, Kind, LiveBinding, MutationContext, ServiceReply},
+        mutation::{Action, Kind, LiveBinding, ServiceReply},
     },
 };
 use http::Request;
@@ -31,28 +32,12 @@ async fn describe_table_stream(
     table_name: &str,
     account: &str,
 ) -> Result<Option<(PhysicalId, Option<String>)>> {
-    let req = json_request(
-        ServiceId::DynamoDb,
-        "DescribeTable",
-        json!({"TableName": table_name}),
-    )?;
-    let arn = data
-        .arn(account, ResourceKind::Table, table_name)
-        .to_gamja_arn();
-    let Some(reply) = data
-        .read(ServiceId::DynamoDb, req, ddb_iam::DESCRIBE_TABLE, arn)
-        .await?
-    else {
+    let Some((obs, raw)) = table::describe(data, table_name, Some(account)).await? else {
         return Ok(None);
     };
-    let value: Value = reply.json().map_err(failed)?;
-    let obs = table::observation(data, table_name, &value, Some(account))?;
-    let raw = value["Table"]["LatestStreamArn"]
-        .as_str()
-        .filter(|s| !s.is_empty());
     Ok(Some((
         obs.id,
-        raw.map(spec::canonical_stream_arn).transpose()?,
+        raw.as_deref().map(spec::canonical_stream_arn).transpose()?,
     )))
 }
 
@@ -92,10 +77,13 @@ async fn list_by_pair(
         }
         let req = Request::get(path).body(Bytes::new()).map_err(failed)?;
         let resp = data
-            .client
-            .call(ServiceId::Lambda, req)
-            .await
-            .map_err(|e| api(e, lam_iam::LIST_EVENT_SOURCE_MAPPINGS, arn.clone()))?;
+            .call(
+                ServiceId::Lambda,
+                req,
+                lam_iam::LIST_EVENT_SOURCE_MAPPINGS,
+                arn.clone(),
+            )
+            .await?;
         let page: Value = resp.json().map_err(failed)?;
         for item in page["EventSourceMappings"].as_array().ok_or_else(invalid)? {
             if spec::parse_esm_source(text(&item["EventSourceArn"])?)?.1 == source_arn
@@ -225,80 +213,77 @@ fn body(node: &ResourceNode, create: Option<(&str, &str)>) -> Result<Vec<u8>> {
     canonical_json_bytes(&payload).map_err(failed)
 }
 
-struct EsmRpc<'a> {
-    fn_name: String,
-    action: Action,
-    recover_uuid: Option<&'a str>,
-    operation: &'a Digest,
-    dependencies: Dependencies,
-    payload: Vec<u8>,
+enum EsmOp<'a> {
+    Create(Vec<u8>),
+    Update(String, Vec<u8>),
+    Recover(&'a str, Vec<u8>),
+    Delete(String),
 }
 
 async fn rpc(
     data: &Data,
     node: &ResourceNode,
-    call: EsmRpc<'_>,
+    fn_name: String,
+    op: EsmOp<'_>,
+    dependencies: Dependencies,
+    operation: &Digest,
     fence: &dyn MutationFence,
 ) -> Result<ServiceReply> {
-    let payload_digest = model::ChunkId::from_bytes(&call.payload).0;
-    let (req, arn_kind, arn_name) = match &call.action {
-        Action::Create => (
-            Request::post(ESM_PATH),
+    let (action, payload, request, arn_kind, arn_name) = match op {
+        EsmOp::Create(body) => (
+            Action::Create,
+            body.clone(),
+            json_wire(Request::post(ESM_PATH), body)?,
             ResourceKind::Function,
-            call.fn_name.as_str(),
+            fn_name.clone(),
         ),
-        Action::DisableRetain(_) => return Err(invalid()),
-        Action::Recover => {
-            let uuid = call.recover_uuid.ok_or_else(invalid)?;
-            (
-                Request::get(format!("{ESM_PATH}/{uuid}")),
-                ResourceKind::Trigger,
-                uuid,
-            )
-        }
-        Action::Update(id) => (
-            Request::put(format!("{ESM_PATH}/{id}")),
+        EsmOp::Update(id, body) => (
+            Action::Update(id.clone()),
+            body.clone(),
+            json_wire(Request::put(format!("{ESM_PATH}/{id}")), body)?,
             ResourceKind::Trigger,
-            id.as_str(),
+            id,
         ),
-        Action::Delete(id) => (
-            Request::delete(format!("{ESM_PATH}/{id}")),
+        EsmOp::Recover(uuid, create_body) => (
+            Action::Recover,
+            create_body,
+            Request::get(format!("{ESM_PATH}/{uuid}"))
+                .body(Bytes::new())
+                .map_err(failed)?,
             ResourceKind::Trigger,
-            id.as_str(),
+            uuid.to_owned(),
+        ),
+        EsmOp::Delete(id) => (
+            Action::Delete(id.clone()),
+            Vec::new(),
+            Request::delete(format!("{ESM_PATH}/{id}"))
+                .body(Bytes::new())
+                .map_err(failed)?,
+            ResourceKind::Trigger,
+            id,
         ),
     };
-    let (req, body) = if matches!(call.action, Action::Create | Action::Update(_)) {
-        (
-            req.header(http::header::CONTENT_TYPE, "application/json"),
-            Bytes::from(call.payload),
-        )
-    } else {
-        (req, Bytes::new())
-    };
-    let req = req.body(body).map_err(failed)?;
     let arn = data
-        .arn(&fence.target().account, arn_kind, arn_name)
+        .arn(&fence.target().account, arn_kind, &arn_name)
         .to_gamja_arn();
-    let _guard = fence.publication_guard().await;
-    let context = MutationContext {
-        target: fence.target().clone(),
-        lease: fence.lease(),
-        kind: Kind::EventSourceMapping,
-        logical: node.addr.logical.clone(),
-        name: call.fn_name,
-        action: call.action,
-        expected_revision: None,
-        operation_id: call.operation.0.clone(),
-        dependencies: call.dependencies,
-        payload: payload_digest,
-    };
-    let permission = context.permission().map_err(failed)?;
     let resp = data
-        .client
-        .stack_resource(&context, req)
-        .await
-        .map_err(|e| api(e, permission, arn))?;
-    stack_rpc::decode::<ServiceReply>(&resp.body).map_err(failed)
+        .send_mutation(
+            Mutation {
+                kind: Kind::EventSourceMapping,
+                logical: &node.addr.logical,
+                name: fn_name,
+                action,
+                operation,
+                revision: None,
+                dependencies,
+                payload_digest: model::ChunkId::from_bytes(&payload).0,
+                request,
+            },
+            fence,
+            |e, perm| api(e, perm, arn),
+        )
+        .await?;
+    stack_rpc::decode(&resp.body).map_err(failed)
 }
 
 pub(super) async fn review(
@@ -362,15 +347,13 @@ pub(super) async fn review(
     .flatten()
     {
         let qname = spec::queue_name_from_arn(q_arn)?;
-        let probe = spec::probe_node(ResourceKind::Queue, &qname)?;
-        if let Some(q) = queue::describe(data, &probe).await? {
+        if let Some(q) = queue::describe(data, &qname).await? {
             push(ResourceKind::Queue, qname, q.id);
         }
     }
     if live_kind == SourceKind::TableStream {
         let tname = spec::table_name_from_stream_arn(&live_source_arn)?;
-        let probe = spec::probe_node(ResourceKind::Table, &tname)?;
-        if let Some(t) = table::describe(data, &probe, Some(account)).await? {
+        if let Some((t, _)) = table::describe(data, &tname, Some(account)).await? {
             push(ResourceKind::Table, tname, t.id);
         }
     }
@@ -407,26 +390,20 @@ pub(super) async fn mutate(
         .is_none()
         .then_some((fn_name.as_str(), source_arn.as_str()));
     let payload = body(node, create)?;
-    let action = existing_id.map_or(Action::Create, |id| Action::Update(id.0.clone()));
-    match rpc(
-        data,
-        node,
-        EsmRpc {
-            fn_name,
-            action,
-            recover_uuid: None,
-            operation,
-            dependencies: deps,
-            payload,
-        },
-        fence,
-    )
-    .await?
-    {
-        ServiceReply::Published(id) if existing_id.map_or(!id.is_empty(), |e| id == e.0) => {
-            Ok(id.into())
+    let op = match existing_id {
+        Some(id) => EsmOp::Update(id.0.clone(), payload),
+        None => EsmOp::Create(payload),
+    };
+    let reply = rpc(data, node, fn_name, op, deps, operation, fence).await?;
+    match existing_id {
+        Some(e) => {
+            expect_published(reply, &e.0)?;
+            Ok(e.clone())
         }
-        _ => Err(invalid()),
+        None => match reply {
+            ServiceReply::Published(id) if !id.is_empty() => Ok(id.into()),
+            _ => Err(invalid()),
+        },
     }
 }
 
@@ -451,14 +428,10 @@ pub(super) async fn recover_create(
     match rpc(
         data,
         node,
-        EsmRpc {
-            fn_name,
-            action: Action::Recover,
-            recover_uuid: Some(&uuid),
-            operation,
-            dependencies: deps,
-            payload: create_body,
-        },
+        fn_name,
+        EsmOp::Recover(&uuid, create_body),
+        deps,
+        operation,
         fence,
     )
     .await?
@@ -502,22 +475,17 @@ pub(super) async fn delete(
     {
         return Err(DriverError::Conflict);
     }
-    match rpc(
-        data,
-        node,
-        EsmRpc {
-            fn_name: live_fn_name,
-            action: Action::Delete(id.0.clone()),
-            recover_uuid: None,
+    expect_published(
+        rpc(
+            data,
+            node,
+            live_fn_name,
+            EsmOp::Delete(id.0.clone()),
+            Dependencies::from([("sourceArn".into(), live_source_arn)]),
             operation,
-            dependencies: Dependencies::from([("sourceArn".into(), live_source_arn)]),
-            payload: Vec::new(),
-        },
-        fence,
+            fence,
+        )
+        .await?,
+        &id.0,
     )
-    .await?
-    {
-        ServiceReply::Published(actual) if actual == id.0 => Ok(()),
-        _ => Err(invalid()),
-    }
 }
