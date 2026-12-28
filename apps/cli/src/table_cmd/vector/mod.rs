@@ -5,7 +5,7 @@ mod specs;
 
 use self::parse::{CmdKind, VectorCmd, parse_vector_cmd};
 use super::{TableBackend, resolve_table};
-use crate::{output::OutputFormat, remote::ConnectionFlags, text};
+use crate::{invalid, output::OutputFormat, remote::ConnectionFlags, text};
 use contracts::table::{
     MultiVectorIndexSpec, PayloadIndexSpec, SparseIndexSpec, TableId, VectorIndexSpec,
     VectorSearchPort,
@@ -32,10 +32,6 @@ struct VectorDescribeView {
     multi_vector_indexes: Vec<MultiVectorIndexSpec>,
 }
 
-pub(super) fn invalid(msg: &'static str) -> Error {
-    Error::InvalidArgument(msg.into())
-}
-
 pub(super) fn run(
     conn: &ConnectionFlags,
     args: &[OsString],
@@ -54,13 +50,10 @@ pub(super) fn run(
         Some("multivec") => CmdKind::Multivec,
         _ => return Err(invalid(VECTOR_USAGE)),
     };
-    match parse_vector_cmd(kind, table, TableId(1), rest)? {
+    match parse_vector_cmd(kind, table, rest)? {
         VectorCmd::Public(addr, op, body) => {
-            let client = crate::edge_client_for(
-                &addr,
-                global.context.as_deref(),
-                global.ca_file.as_deref(),
-            )?;
+            let client =
+                crate::edge_client(&addr, global.context.as_deref(), global.ca_file.as_deref())?;
             let service = transport::public_client::ServiceId::GamjaVector;
             let request = http::Request::post("/")
                 .header(
@@ -72,11 +65,9 @@ pub(super) fn run(
                 .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
                 .body(serde_json::to_vec(&body).map_err(Error::backend)?.into())
                 .map_err(Error::backend)?;
-            let response = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(client.call(service, request))
-                .map_err(Error::backend)?;
+            let response = crate::block_on(async {
+                client.call(service, request).await.map_err(Error::backend)
+            })?;
             format.present(
                 &response
                     .json::<serde_json::Value>()

@@ -146,7 +146,19 @@ fn cmd_compact_vectors(
     args: &[OsString],
     format: OutputFormat,
 ) -> Result<()> {
-    let partition_id = parse_compact_flags(args)?;
+    let partition_id = match args {
+        [] => None,
+        [flag, pid] if flag == "--partition-id" => {
+            let parsed = PartitionId(number(pid)?);
+            parsed.validate()?;
+            Some(parsed)
+        }
+        _ => {
+            return Err(Error::InvalidArgument(
+                "unknown compact-vectors flag (expected --partition-id <id>)".into(),
+            ));
+        }
+    };
     let (schema, backend) = resolve_table(conn, table)?;
     let req = CompactVectorsReq {
         table_id: schema.id,
@@ -160,9 +172,7 @@ fn cmd_compact_vectors(
     format.present(&resp)
 }
 
-pub(super) fn parse_split_flags(
-    args: &[OsString],
-) -> Result<(Option<String>, Option<String>, Option<u64>)> {
+fn parse_split_flags(args: &[OsString]) -> Result<(Option<String>, Option<String>, Option<u64>)> {
     let mut split_key: Option<String> = None;
     let mut split_key_hex: Option<String> = None;
     let mut expected_epoch: Option<u64> = None;
@@ -184,20 +194,6 @@ pub(super) fn parse_split_flags(
         }
     }
     Ok((split_key, split_key_hex, expected_epoch))
-}
-
-pub(super) fn parse_compact_flags(args: &[OsString]) -> Result<Option<PartitionId>> {
-    match args {
-        [] => Ok(None),
-        [flag, pid] if flag == "--partition-id" => {
-            let parsed = PartitionId(number(pid)?);
-            parsed.validate()?;
-            Ok(Some(parsed))
-        }
-        _ => Err(Error::InvalidArgument(
-            "unknown compact-vectors flag (expected --partition-id <id>)".into(),
-        )),
-    }
 }
 
 fn resolve_by_name_or_id<T>(
@@ -256,7 +252,7 @@ fn resolve_controller_table(ctrl: &ControllerClient, table: &str) -> Result<Desc
     )
 }
 
-pub(super) fn encode_split_key_for_schema(schema: &TableSchema, raw: &str) -> Result<Vec<u8>> {
+fn encode_split_key_for_schema(schema: &TableSchema, raw: &str) -> Result<Vec<u8>> {
     if let Some(hex) = raw.strip_prefix("hex:") {
         return decode_variable_hex(hex);
     }
@@ -268,7 +264,7 @@ pub(super) fn encode_split_key_for_schema(schema: &TableSchema, raw: &str) -> Re
     scalar.encode_order_key()
 }
 
-pub(super) fn decode_variable_hex(input: &str) -> Result<Vec<u8>> {
+fn decode_variable_hex(input: &str) -> Result<Vec<u8>> {
     let trimmed = input.trim();
     let trimmed = trimmed.strip_prefix("0x").unwrap_or(trimmed);
     if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) || !trimmed.is_ascii() {

@@ -12,7 +12,7 @@ use crate::{
     ArgCursor,
     context::ContextsFile,
     decode_hex, encode_hex,
-    output::{OutputFormat, env_non_empty, print_output},
+    output::{OutputFormat, env_non_empty},
     read_tls_dir, split_csv, text,
 };
 pub(crate) use cluster_ops::{cmd_gc, cmd_node, cmd_repl};
@@ -210,14 +210,16 @@ impl ConnectionFlags {
         ControllerClient::connect_mtls_files(self.controller_seeds.clone(), &pki_dir)
     }
 
-    pub fn connect_agent(&self) -> Result<AgentClient> {
+    fn direct_agent_target(&self) -> Result<(SocketAddr, &Path)> {
         let addr = self.agent_addr.ok_or(Error::InvalidArgument(
             "direct agent mode requires GAMJA_AGENT or --agent <host:port>".into(),
         ))?;
-        let dir = self.require_direct_tls_dir()?;
-        let (ca, cert, key) = read_tls_dir(dir)?;
-        let pool = DirectPeerPool::new_mtls(&ca, &cert, &key)?;
-        pool.agent_client(addr, ClientConfig::mtls(addr).timeout)
+        Ok((addr, self.require_direct_tls_dir()?))
+    }
+
+    pub fn connect_agent(&self) -> Result<AgentClient> {
+        let (addr, dir) = self.direct_agent_target()?;
+        connect_direct_agent(addr, dir)
     }
 
     pub fn mtls_dir(&self) -> PathBuf {
@@ -254,10 +256,7 @@ impl ConnectionFlags {
     }
 
     pub fn build_direct_agent_pool(&self) -> Result<AgentPool> {
-        let addr = self.agent_addr.ok_or(Error::InvalidArgument(
-            "direct agent mode requires GAMJA_AGENT or --agent <host:port>".into(),
-        ))?;
-        let dir = self.require_direct_tls_dir()?;
+        let (addr, dir) = self.direct_agent_target()?;
         let (ca, cert, key) = read_tls_dir(dir)?;
         let cfg = AgentPoolConfig::mtls(&ca, &cert, &key)?;
         AgentPool::direct(AgentEndpoint::direct(addr), cfg)
@@ -277,6 +276,12 @@ impl ConnectionFlags {
     }
 }
 
+pub(crate) fn connect_direct_agent(addr: SocketAddr, tls_dir: &Path) -> Result<AgentClient> {
+    let (ca, cert, key) = read_tls_dir(tls_dir)?;
+    let pool = DirectPeerPool::new_mtls(&ca, &cert, &key)?;
+    pool.agent_client(addr, ClientConfig::mtls(addr).timeout)
+}
+
 fn endpoints_from_records(agents: &[AgentRecord]) -> Vec<AgentEndpoint> {
     agents
         .iter()
@@ -293,67 +298,37 @@ fn endpoints_from_records(agents: &[AgentRecord]) -> Vec<AgentEndpoint> {
         .collect()
 }
 
-#[derive(Debug)]
-enum StatusMode {
-    Local(Vec<OsString>),
-    Remote(Box<ConnectionFlags>),
-}
-
-fn resolve_status_mode_with<F, L>(
-    args: &[OsString],
-    context_name: Option<&str>,
-    apply_ambient_defaults: F,
-    has_default_local_state: L,
-) -> Result<StatusMode>
-where
-    F: FnOnce(&mut ConnectionFlags, Option<&str>) -> Result<()>,
-    L: FnOnce() -> bool,
-{
-    let (mut cli_conn, rest) = ConnectionFlags::parse_cli_flags(args)?;
-    if !rest.is_empty() {
-        if cli_conn.has_explicit_remote_flags() || context_name.is_some() {
-            return Err(Error::InvalidArgument(
-                "cannot combine remote --controller/--agent/--context with local status flags"
-                    .into(),
-            ));
-        }
-        return Ok(StatusMode::Local(rest));
-    }
-
-    apply_ambient_defaults(&mut cli_conn, context_name)?;
-    if cli_conn.has_controller() || cli_conn.has_agent() {
-        return Ok(StatusMode::Remote(Box::new(cli_conn)));
-    }
-    if has_default_local_state() {
-        return Ok(StatusMode::Local(Vec::new()));
-    }
-    Err(Error::InvalidArgument(
-        "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent), or run `gamja up` to start a local stack"
-            .into(),
-    ))
-}
-
 pub(crate) fn cmd_status(
     args: &[OsString],
     context_name: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
-    match resolve_status_mode_with(
-        args,
-        context_name,
-        |conn, ctx| {
-            conn.apply_env_defaults()?;
-            conn.apply_context_defaults(ctx)?;
-            Ok(())
-        },
-        crate::up::has_default_local_state,
-    )? {
-        StatusMode::Local(local_args) => crate::up::run_status(&local_args, format),
-        StatusMode::Remote(conn) => match conn.connect_target()? {
+    let (mut conn, rest) = ConnectionFlags::parse_cli_flags(args)?;
+    if !rest.is_empty() {
+        if conn.has_explicit_remote_flags() || context_name.is_some() {
+            return Err(Error::InvalidArgument(
+                "cannot combine remote --controller/--agent/--context with local status flags"
+                    .into(),
+            ));
+        }
+        return crate::up::run_status(&rest, format);
+    }
+
+    conn.apply_env_defaults()?;
+    conn.apply_context_defaults(context_name)?;
+    if conn.has_controller() || conn.has_agent() {
+        return match conn.connect_target()? {
             RemoteTarget::Controller(ctrl) => format.present(&ctrl.cluster_snapshot()?),
             RemoteTarget::Agent(agent) => format.present(&agent.status()?),
-        },
+        };
     }
+    if crate::up::has_default_local_state() {
+        return crate::up::run_status(&[], format);
+    }
+    Err(Error::InvalidArgument(
+        "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent), or run `gamja up` to start a local stack"
+            .into(),
+    ))
 }
 
 pub(crate) fn cmd_nodes(conn: &ConnectionFlags, format: OutputFormat) -> Result<()> {
@@ -437,23 +412,16 @@ pub(crate) fn cmd_join_token(
     match args {
         [sub, role_arg, rest @ ..] if sub == "issue" => {
             let spec = parse_join_token_issue_spec(role_arg, rest)?;
-            let issued = ctrl.issue_join_token(&spec)?;
-            print_output(format, &issued)
+            format.present(&ctrl.issue_join_token(&spec)?)
         }
-        [sub] if sub == "list" => {
-            let tokens = ctrl.list_join_tokens()?;
-            print_output(format, &tokens)
-        }
+        [sub] if sub == "list" => format.present(&ctrl.list_join_tokens()?),
         [sub, token_id_hex] if sub == "revoke" => {
             let token_id = decode_hex::<16>(text(token_id_hex)?, "invalid 32-hex join token ID")?;
             ctrl.revoke_join_token(token_id)?;
-            print_output(
-                format,
-                &serde_json::json!({
-                    "revoked": true,
-                    "token_id": text(token_id_hex)?,
-                }),
-            )
+            format.present(&serde_json::json!({
+                "revoked": true,
+                "token_id": text(token_id_hex)?,
+            }))
         }
         _ => Err(Error::InvalidArgument(
             "usage: gamja join-token <issue <role> [--node-id id] [--ttl s] [--max-uses n] | list | revoke <token-32hex>>".into(),
@@ -575,8 +543,7 @@ pub(crate) fn cmd_cert(
     match args {
         [sub, rest @ ..] if sub == "list" => {
             let req = parse_cert_list_request(rest)?;
-            let reply = ctrl.list_issued_certs(&req)?;
-            print_output(format, &reply)
+            format.present(&ctrl.list_issued_certs(&req)?)
         }
         [sub, rest @ ..] if sub == "revoke" => {
             let (req, request_id) = parse_cert_revoke_args(rest)?;
@@ -584,7 +551,7 @@ pub(crate) fn cmd_cert(
                 Some(rid) => ctrl.revoke_cert_with_request_id(&req, rid)?,
                 None => ctrl.revoke_cert(&req)?,
             };
-            print_output(format, &reply)
+            format.present(&reply)
         }
         _ => Err(Error::InvalidArgument(
             "usage: gamja cert <list [--serial n] [--role role] [--node-id id] [--revoked|--active] [--after-serial n] [--limit n] | revoke --serial n --issuer-pin 64hex --role role --node-id id --fingerprint 32hex [--reason text] [--request-id id]>".into(),

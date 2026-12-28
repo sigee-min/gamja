@@ -36,7 +36,8 @@ impl OutputFormat {
 
     /// Render and print `value` to stdout in this output format.
     pub fn present<T: Serialize>(self, value: &T) -> Result<()> {
-        print_output(self, value)
+        let val = serde_json::to_value(value).map_err(Error::backend)?;
+        print_value(self, &val)
     }
 }
 
@@ -107,11 +108,6 @@ pub fn env_non_empty(key: &str) -> Option<String> {
 /// Serialize `value` as pretty-printed JSON, mapping serialization errors to [`Error::Backend`].
 pub fn to_pretty_json<T: Serialize>(value: &T) -> Result<String> {
     serde_json::to_string_pretty(value).map_err(Error::backend)
-}
-
-pub fn print_output<T: Serialize>(format: OutputFormat, value: &T) -> Result<()> {
-    let val = serde_json::to_value(value).map_err(Error::backend)?;
-    print_value(format, &val)
 }
 
 pub fn print_value(format: OutputFormat, value: &Value) -> Result<()> {

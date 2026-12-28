@@ -2,7 +2,7 @@
 
 use super::{parse_severity, poll_repeat};
 use crate::{ArgCursor, http_client::stream_sse, output::OutputFormat, remote::ConnectionFlags};
-use contracts::events::{CloudEvent, EventSeverity, OutboxEventRecord};
+use contracts::events::{CloudEvent, EventSeverity};
 use model::{Error, Result};
 use serde_json::json;
 use std::{ffi::OsString, time::Duration};
@@ -75,46 +75,18 @@ pub fn run_events(conn: &ConnectionFlags, args: &[OsString], format: OutputForma
 
     let ctrl = conn.connect_controller()?;
     let polls = if once { 1 } else { max_polls.max(1) };
-    let emitted = collect_outbox_events(
-        &OutboxQuery {
-            polls,
-            interval_ms,
-            since_seq,
-            limit,
-            min_severity,
-            type_prefix: type_prefix.as_deref(),
-        },
-        |cursor_seq, batch_limit| ctrl.list_outbox_events(cursor_seq, batch_limit),
-    )?;
-    format.present(&emitted)
-}
-
-struct OutboxQuery<'a> {
-    polls: usize,
-    interval_ms: u64,
-    since_seq: u64,
-    limit: usize,
-    min_severity: Option<EventSeverity>,
-    type_prefix: Option<&'a str>,
-}
-
-fn collect_outbox_events(
-    query: &OutboxQuery<'_>,
-    mut fetch_outbox: impl FnMut(u64, usize) -> Result<Vec<OutboxEventRecord>>,
-) -> Result<Vec<OutboxEventRecord>> {
-    let mut cursor_seq = query.since_seq;
+    let mut cursor_seq = since_seq;
     let mut emitted = Vec::new();
-    poll_repeat(query.polls, query.interval_ms, || {
-        let records = fetch_outbox(cursor_seq, query.limit)?;
-        for rec in records {
+    poll_repeat(polls, interval_ms, || {
+        for rec in ctrl.list_outbox_events(cursor_seq, limit)? {
             cursor_seq = cursor_seq.max(rec.seq);
-            if event_matches(&rec.event, query.min_severity, query.type_prefix) {
+            if event_matches(&rec.event, min_severity, type_prefix.as_deref()) {
                 emitted.push(rec);
             }
         }
         Ok(())
     })?;
-    Ok(emitted)
+    format.present(&emitted)
 }
 
 fn event_matches(

@@ -1,13 +1,9 @@
 //! Typed command grammar for `gamja table vector {create,hybrid,multivec}`.
 
-use super::{
-    invalid,
-    specs::{
-        parse_dense_spec, parse_key_attr, parse_multivec_spec, parse_payload_spec,
-        parse_sparse_spec,
-    },
+use super::specs::{
+    parse_dense_spec, parse_key_attr, parse_multivec_spec, parse_payload_spec, parse_sparse_spec,
 };
-use crate::ArgCursor;
+use crate::{ArgCursor, invalid};
 use contracts::{
     table::*,
     validation::{parse_f32_json_array, parse_f32_vec},
@@ -66,12 +62,7 @@ struct Parsed {
     explain: bool,
 }
 
-pub(super) fn parse_vector_cmd(
-    kind: CmdKind,
-    table: &str,
-    table_id: TableId,
-    args: &[OsString],
-) -> Result<VectorCmd> {
+pub(super) fn parse_vector_cmd(kind: CmdKind, table: &str, args: &[OsString]) -> Result<VectorCmd> {
     use CmdKind::{Create as C, Hybrid as H, Multivec as M, Search as S};
     if matches!(kind, C) {
         TableName::validate_str(table)?;
@@ -264,7 +255,7 @@ pub(super) fn parse_vector_cmd(
                 }
             };
             let req = HybridQueryReq {
-                table_id,
+                table_id: TableId(1),
                 dense_index: p.dense_index,
                 dense_vector: p.dense_vector,
                 sparse_index: p.sparse_index,
@@ -307,7 +298,7 @@ pub(super) fn parse_vector_cmd(
                 );
             }
             let req = MultiVectorQueryReq {
-                table_id,
+                table_id: TableId(1),
                 index_name: p
                     .index_name
                     .ok_or_else(|| invalid("multivec query requires --index <name>"))?,
