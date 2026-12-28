@@ -9,25 +9,33 @@ import {
   fetchJson,
   getAuditLog,
   getCatalog,
+  getHookDlq,
   getOutboxEvents,
   getOpsDoctor,
   getOpsTelemetry,
+  getUserWebhookDlq,
   jsonPost,
   jsonPut,
   listAdminAutoRag,
   listFiles,
   listAdminBranches,
   listAdminProjections,
+  listRdbCollections,
+  listRdbContainers,
   listUserAutoRag,
   listUserProjections,
+  logout,
   putUserTableItem,
   renameUserFile,
   request,
   sendUploadPart,
   subscribeOutboxStream,
+  testHook,
+  testUserWebhook,
   uploadCommand,
   uploadFile,
 } from '@/lib/api';
+import { replayDenial } from '@/lib/api/denials';
 import { storageListWireResponse } from './storageListWireFixture';
 
 function makeJsonResponse(body: unknown, status = 200): Response {
@@ -454,6 +462,8 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
     { label: 'user projections', field: 'projections', list: () => listUserProjections() },
     { label: 'admin Auto-RAG', field: 'policies', list: () => listAdminAutoRag() },
     { label: 'user Auto-RAG', field: 'policies', list: () => listUserAutoRag() },
+    { label: 'RDB containers', field: 'containers', list: () => listRdbContainers({ resource_arn: 'a', secret_arn: 's' }, 'c') },
+    { label: 'RDB collections', field: 'collections', list: () => listRdbCollections({ resource_arn: 'a', secret_arn: 's', database: 'd' }, 'c') },
   ])('rejects malformed $label envelopes without losing valid list shapes', async ({ field, list }) => {
     for (const payload of [null, {}, { [field]: null }, { [field]: {} }, { [field]: 'invalid' }]) {
       fetchMock.mockResolvedValueOnce(makeJsonResponse(payload));
@@ -484,6 +494,23 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
     expect(fetchMock.mock.calls.at(-1)?.[0]).toBe(
       '/console/api/admin/audit?after_seq=5&limit=20',
     );
+  });
+
+  it('sends shared CSRF, webhook, and DLQ query contracts over the unified client', async () => {
+    fetchMock.mockResolvedValueOnce(makeJsonResponse(null, 204));
+    await logout('csrf-l');
+    expect(fetchMock).toHaveBeenLastCalledWith('/auth/logout', expect.objectContaining({ method: 'POST', headers: { 'X-CSRF-Token': 'csrf-l' } }));
+    fetchMock.mockResolvedValue(makeJsonResponse({ ok: true, entries: [] }));
+    await replayDenial('req-1', 'csrf-d');
+    expect(fetchMock).toHaveBeenLastCalledWith('/auth/v1/denials/req-1/replay', expect.objectContaining({ method: 'POST', headers: { 'X-CSRF-Token': 'csrf-d' } }));
+    await testHook('h-1', 'csrf-h');
+    expect(fetchMock).toHaveBeenLastCalledWith('/console/api/hooks/test', expect.objectContaining({ body: '{"hook_id":"h-1"}' }));
+    await testUserWebhook('u-1', 'csrf-u');
+    expect(fetchMock).toHaveBeenLastCalledWith('/console/api/user/webhooks/test', expect.objectContaining({ body: '{"hook_id":"u-1"}' }));
+    await getHookDlq(undefined, 'cur/1');
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/hooks/dlq?cursor=cur%2F1');
+    await getUserWebhookDlq();
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/user/webhooks/dlq');
   });
 
   it('askAutopilot serializes object context, trims string context, and omits blank context', async () => {

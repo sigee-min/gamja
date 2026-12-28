@@ -8,16 +8,20 @@ import type {
   MultiVecSearchResponse,
   UserTablesResponse,
 } from '../types';
-import { fetchJson, fetchRequiredArray, jsonPost, type RequestOptions } from './client';
+import {
+  buildBranchHeaders,
+  fetchJson,
+  fetchRequiredArray,
+  jsonPost,
+  withQuery,
+  type RequestOptions,
+} from './client';
 
 function withTableTimeTravel(options: RequestOptions): Record<string, unknown> {
+  const headers = buildBranchHeaders(options.branchName, options.asOfMs);
   return {
-    ...(options.branchName && options.branchName !== 'main'
-      ? { branch_name: options.branchName }
-      : {}),
-    ...(typeof options.asOfMs === 'number' && options.asOfMs > 0
-      ? { as_of_ms: Math.floor(options.asOfMs) }
-      : {}),
+    ...(headers['x-gamja-branch'] ? { branch_name: headers['x-gamja-branch'] } : {}),
+    ...(headers['x-gamja-as-of'] ? { as_of_ms: Number(headers['x-gamja-as-of']) } : {}),
   };
 }
 
@@ -80,17 +84,12 @@ export const putUserTableItem = (
     options,
   );
 
-function autoRagQueryString(bucket?: string): string {
-  if (!bucket) return '';
-  return `?${new URLSearchParams({ bucket }).toString()}`;
-}
-
 function createAutoRagApi(scopePrefix: 'admin' | 'user') {
   const base = `/console/api/${scopePrefix}/autorag`;
   return {
     list: (bucket?: string, options?: RequestOptions): Promise<AutoRagStatusReply[]> =>
       fetchRequiredArray<AutoRagStatusReply>(
-        `${base}${autoRagQueryString(bucket)}`,
+        withQuery(base, { bucket: bucket || undefined }),
         'policies',
         options,
       ),
@@ -113,8 +112,8 @@ function createAutoRagApi(scopePrefix: 'admin' | 'user') {
   };
 }
 
-const adminAutoRag = createAutoRagApi('admin');
-const userAutoRag = createAutoRagApi('user');
+const adminAutoRag = /*#__PURE__*/ createAutoRagApi('admin');
+const userAutoRag = /*#__PURE__*/ createAutoRagApi('user');
 
 // Storage-Native Auto-RAG Policies & DLQ (Admin + User Space)
 export const listAdminAutoRag = adminAutoRag.list;

@@ -81,8 +81,5 @@ export async function getDenial(id: string, signal: AbortSignal) {
 }
 
 export function replayDenial(id: string, csrf: string) {
-  return fetchJson<Replay>(`${detailPath(id)}/replay`, {
-    method: 'POST',
-    headers: { 'X-CSRF-Token': csrf },
-  });
+  return fetchJson<Replay>(`${detailPath(id)}/replay`, { method: 'POST', csrf });
 }

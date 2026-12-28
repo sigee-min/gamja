@@ -2,9 +2,7 @@ import {
   fetchJson,
   getAdminExternalAuth,
   jsonPost,
-  rotateAdminScimToken,
   saveAdminExternalAuth,
-  testAdminOidcDiscovery,
   type RequestOptions,
 } from '@/lib/api';
 import type {
@@ -14,8 +12,6 @@ import type {
 import type {
   IlmPolicy,
   NormalizedExternalAuthState,
-  OidcDiscoveryTestResp,
-  ScimRotateTokenResp,
   SnapshotSchedule,
   TenantQuota,
 } from './types';
@@ -116,17 +112,6 @@ export async function saveExternalAuthState(
     throw new Error('Stale external authentication revision');
   }
   return snapshot;
-}
-
-export function testOidcDiscovery(
-  issuerUrl: string,
-  csrfToken: string,
-): Promise<OidcDiscoveryTestResp> {
-  return testAdminOidcDiscovery(issuerUrl, csrfToken);
-}
-
-export function rotateScimToken(csrfToken: string): Promise<ScimRotateTokenResp> {
-  return rotateAdminScimToken(csrfToken);
 }
 
 export async function loadQuotas(options?: RequestOptions): Promise<TenantQuota[]> {

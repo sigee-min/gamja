@@ -1,7 +1,14 @@
 import { buildHeatmapSlots } from '@/components/admin/telemetry/MicroStoreHeatmap';
-import type { CapacityWaterfall, ExtendedTelemetrySummary, ReadWriteSeries, WorkloadMix } from '@/components/admin/types';
 import { percent } from '@/lib/format';
-import type { ClusterSnapshot, ClusterTelemetrySummary, Snapshot, TelemetrySample } from '@/lib/types';
+import type {
+  CapacityWaterfall,
+  ClusterSnapshot,
+  ClusterTelemetrySummary,
+  ReadWriteSeries,
+  Snapshot,
+  TelemetrySample,
+  WorkloadMix,
+} from '@/lib/types';
 
 export type TimeRange = '15m' | '1h' | '6h';
 
@@ -107,10 +114,9 @@ function sumOrNull<T>(items: readonly T[] | undefined, pick: (item: T) => number
 
 export function computeOverviewMetrics(
   snapshot: ClusterSnapshot,
-  telemetry: ClusterTelemetrySummary | null,
+  ext: ClusterTelemetrySummary | null,
   nodeSnap: Snapshot | null,
 ): OverviewMetrics {
-  const ext = telemetry as ExtendedTelemetrySummary | null;
   const agents = snapshot.agents;
   const analysis = nodeSnap?.analysis;
   const bandWaterfall = ext?.capacity_waterfall ?? snapshot.capacity_waterfall;

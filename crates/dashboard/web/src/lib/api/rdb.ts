@@ -6,40 +6,34 @@ import type {
   RdbSqlRunnerResult,
   RdbTargetInput,
 } from '../types/rdb';
-import { jsonPost, type RequestOptions } from './client';
+import { jsonPost, postRequiredArray, type RequestOptions } from './client';
 
-export async function listRdbContainers(
+export function listRdbContainers(
   target: RdbTargetInput,
   csrf: string,
   options?: RequestOptions,
 ): Promise<DataSourceContainer[]> {
-  const res = await jsonPost<{ containers?: DataSourceContainer[] }>(
+  return postRequiredArray<DataSourceContainer>(
     '/console/api/user/rdb/containers',
+    'containers',
     target,
     csrf,
     options,
   );
-  if (!Array.isArray(res?.containers)) {
-    throw new Error('Invalid response: expected containers array');
-  }
-  return res.containers;
 }
 
-export async function listRdbCollections(
+export function listRdbCollections(
   target: RdbTargetInput & { database: string },
   csrf: string,
   options?: RequestOptions,
 ): Promise<DataSourceCollection[]> {
-  const res = await jsonPost<{ collections?: DataSourceCollection[] }>(
+  return postRequiredArray<DataSourceCollection>(
     '/console/api/user/rdb/collections',
+    'collections',
     target,
     csrf,
     options,
   );
-  if (!Array.isArray(res?.collections)) {
-    throw new Error('Invalid response: expected collections array');
-  }
-  return res.collections;
 }
 
 export function describeRdbTable(

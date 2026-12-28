@@ -10,9 +10,8 @@ import {
 } from '@/components/ui/table';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { latency, number } from '@/lib/format';
-import type { AgentCardView, DeviceInfo } from '@/lib/types';
+import type { AgentCardView, DeviceInfo, MicroStoreCell } from '@/lib/types';
 import { cn } from '@/lib/utils';
-import type { MicroStoreCell } from '../types';
 
 const HEATMAP_SLOT_COUNT = 64;
 

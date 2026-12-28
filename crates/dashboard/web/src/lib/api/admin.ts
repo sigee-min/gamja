@@ -8,15 +8,12 @@ import type {
   DoctorReport,
   ErasureScheme,
   ErasureStatus,
-  HookConfig,
-  HookDlqEntry,
-  HookUpsertRequest,
   OutboxEventRecord,
   PreflightReport,
   RollupWindow,
   Snapshot,
 } from '../types';
-import { fetchJson, jsonPost, type RequestOptions } from './client';
+import { fetchJson, jsonPost, withQuery, type RequestOptions } from './client';
 
 // Snapshots & 4-Layer Guarded Admin Ops
 export const getSnapshot = (options?: RequestOptions) =>
@@ -83,7 +80,7 @@ export async function getErasureStatus(options?: RequestOptions) {
 
 export async function getOpsTelemetry(window: RollupWindow = '1m', options?: RequestOptions) {
   const report = await fetchJson<ClusterTelemetrySummary>(
-    `/console/api/ops/telemetry?${new URLSearchParams({ window })}`,
+    withQuery('/console/api/ops/telemetry', { window }),
     options,
   );
   if (!Array.isArray(report?.nodes) || !['1m', '5m', '1h'].includes(report.window) || ![
@@ -110,16 +107,13 @@ export async function getOpsPreflight(options?: RequestOptions) {
   return report;
 }
 
-// Outbox Events & Alert Hooks + DLQ
+// Outbox Events
 export const getOutboxEvents = (
   { since_seq = 0, limit = 50 }: { since_seq?: number; limit?: number } = {},
   options: RequestOptions = {},
 ) =>
   fetchJson<{ events: OutboxEventRecord[] }>(
-    `/console/api/events/outbox?${new URLSearchParams({
-      since_seq: String(since_seq),
-      limit: String(limit),
-    })}`,
+    withQuery('/console/api/events/outbox', { since_seq, limit }),
     options,
   );
 
@@ -129,7 +123,7 @@ export function subscribeOutboxStream(
   onError?: () => void,
 ): EventSource | null {
   if (typeof EventSource === 'undefined') return null;
-  const src = new EventSource(`/console/api/events/stream?since_seq=${sinceSeq}`);
+  const src = new EventSource(withQuery('/console/api/events/stream', { since_seq: sinceSeq }));
   src.addEventListener('cloudevent', (ev) => {
     try {
       const rec = JSON.parse((ev as MessageEvent).data) as OutboxEventRecord;
@@ -143,24 +137,3 @@ export function subscribeOutboxStream(
   };
   return src;
 }
-
-export const getHooks = (options?: RequestOptions) =>
-  fetchJson<{ hooks: HookConfig[] }>('/console/api/hooks', options);
-
-export const upsertHook = (hook: HookUpsertRequest, csrf: string, options?: RequestOptions) =>
-  jsonPost<HookConfig>('/console/api/hooks', hook, csrf, options);
-
-export const deleteHook = (id: string, csrf: string, options?: RequestOptions) =>
-  jsonPost<unknown>(`/console/api/hooks/${encodeURIComponent(id)}/delete`, {}, csrf, options);
-
-export const testHook = (payload: { hook_id: string }, csrf: string, options?: RequestOptions) =>
-  jsonPost<{ ok: boolean }>('/console/api/hooks/test', payload, csrf, options);
-
-export const getHookDlq = (options?: RequestOptions, cursor?: string) =>
-  fetchJson<{ entries: HookDlqEntry[]; next_cursor?: string | null }>(
-    '/console/api/hooks/dlq' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''),
-    options,
-  );
-
-export const replayHookDlq = (id: string, csrf: string, options?: RequestOptions) =>
-  jsonPost<unknown>(`/console/api/hooks/dlq/${encodeURIComponent(id)}/replay`, {}, csrf, options);

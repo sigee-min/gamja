@@ -1,4 +1,4 @@
-import { fetchJson, jsonPost } from '@/lib/api/client';
+import { fetchJson, jsonPost, withQuery } from '@/lib/api/client';
 
 export type Member = { service: 's3' | 'rdb' | 'table' | 'vector' | 'kv'; resource: string };
 export type Stack = {
@@ -62,11 +62,9 @@ function scope(stack: Stack) {
 export function stacks(csrf: string) {
   return {
     list: (cursor: string | null, signal: AbortSignal) =>
-      fetchJson<Page<Stack>>(root + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''), {
-        signal,
-      }),
+      fetchJson<Page<Stack>>(withQuery(root, { cursor: cursor || undefined }), { signal }),
     get: (name: string, signal: AbortSignal) =>
-      fetchJson<Stack>(root + '/get?name=' + encodeURIComponent(name), { signal }),
+      fetchJson<Stack>(withQuery(`${root}/get`, { name }), { signal }),
     create: (name: string, members: Member[], time: string, point?: Point) =>
       point
         ? jsonPost<Stack>(

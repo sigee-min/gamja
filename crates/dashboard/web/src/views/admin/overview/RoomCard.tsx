@@ -1,10 +1,9 @@
 import { UsageBar } from '@/components/admin/telemetry/UsageBar';
-import type { WorkloadMix } from '@/components/admin/types';
 import type { DetailTarget } from '@/components/shared/DetailSheet';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { byteText, number, percent } from '@/lib/format';
 import { t } from '@/lib/i18n';
-import type { AgentCardView } from '@/lib/types';
+import type { AgentCardView, WorkloadMix } from '@/lib/types';
 import { NEARLY_FULL_PCT } from './clusterHealth';
 import type { OverviewMetrics } from './overviewMetrics';
 

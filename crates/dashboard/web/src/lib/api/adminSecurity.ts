@@ -11,7 +11,7 @@ import type {
   ShieldStatusReply,
   UnquarantineReply,
 } from '../types';
-import { fetchJson, jsonPost, jsonPut, type RequestOptions } from './client';
+import { fetchJson, jsonPost, jsonPut, withQuery, type RequestOptions } from './client';
 
 // External Auth Admin API
 export const getAdminExternalAuth = (options?: RequestOptions) =>
@@ -44,10 +44,7 @@ export const getAuditLog = (
   options: RequestOptions = {},
 ) =>
   fetchJson<AuditLogReply>(
-    `/console/api/admin/audit?${new URLSearchParams({
-      after_seq: String(after_seq),
-      limit: String(limit),
-    })}`,
+    withQuery('/console/api/admin/audit', { after_seq, limit }),
     options,
   );
 
