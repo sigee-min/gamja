@@ -223,6 +223,55 @@ impl DataSourceError {
         }
     }
 
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::AccessDenied { message, .. }
+            | Self::UnsupportedAuthMethod { message }
+            | Self::ReadOnlyViolation { message, .. }
+            | Self::Timeout { message, .. }
+            | Self::PagingUnavailable { message }
+            | Self::InvalidArgument(message)
+            | Self::NotFound(message)
+            | Self::Backend { message, .. } => message.as_str(),
+        }
+    }
+
+    pub(crate) fn map_message(
+        mut self,
+        f: impl FnOnce(String) -> String,
+        fallback_request_id: Option<String>,
+    ) -> Self {
+        let (msg, req_id) = match &mut self {
+            Self::AccessDenied {
+                message,
+                request_id,
+            }
+            | Self::ReadOnlyViolation {
+                message,
+                request_id,
+            }
+            | Self::Timeout {
+                message,
+                request_id,
+            }
+            | Self::Backend {
+                message,
+                request_id,
+            } => (message, Some(request_id)),
+            Self::UnsupportedAuthMethod { message }
+            | Self::PagingUnavailable { message }
+            | Self::InvalidArgument(message)
+            | Self::NotFound(message) => (message, None),
+        };
+        *msg = f(std::mem::take(msg));
+        if let Some(slot) = req_id
+            && slot.is_none()
+        {
+            *slot = fallback_request_id;
+        }
+        self
+    }
+
     pub fn http_status(&self) -> u16 {
         match self {
             Self::AccessDenied { .. } | Self::UnsupportedAuthMethod { .. } => 403,
@@ -241,18 +290,9 @@ impl fmt::Display for DataSourceError {
         match self {
             Self::AccessDenied {
                 message,
-                request_id,
-            } => match request_id {
-                Some(id) => write!(f, "{message} (Request ID: {id})"),
-                None => write!(f, "{message}"),
-            },
-            Self::UnsupportedAuthMethod { message }
-            | Self::PagingUnavailable { message }
-            | Self::InvalidArgument(message)
-            | Self::NotFound(message) => write!(f, "{message}"),
-            Self::ReadOnlyViolation { message, .. }
-            | Self::Timeout { message, .. }
-            | Self::Backend { message, .. } => write!(f, "{message}"),
+                request_id: Some(id),
+            } => write!(f, "{message} (Request ID: {id})"),
+            _ => f.write_str(self.message()),
         }
     }
 }

@@ -8,17 +8,14 @@ use contracts::headers::{
     AMZN_REQUEST_ID, RDB_RESULT_MAX_BYTES, RDB_RESULT_MAX_ROWS, RDB_RESULT_TRUNCATED, amz,
 };
 use contracts::rdb::{
-    AMZN_ERROR_TYPE, DataApiErrorKind, ExecuteStatementRequest, ExecuteStatementResponse,
-    RdbErrorCode, parse_sqlstate_prefix,
+    AMZN_ERROR_TYPE, AwsArrayValue, AwsField, DataApiErrorKind, ExecuteStatementRequest,
+    ExecuteStatementResponse, RdbErrorCode, parse_sqlstate_prefix,
 };
 pub use contracts::rdb::{
-    AwsArrayValue, AwsField, BatchExecuteStatementRequest as DataApiBatchExecuteRequest,
-    BatchExecuteStatementResponse as DataApiBatchExecuteResponse,
     BeginTransactionRequest as DataApiBeginTxRequest,
-    BeginTransactionResponse as DataApiBeginTxResponse, ColumnMetadata as DataApiColumnMetadata,
-    RdbResultCap as DataApiResultCap, RollbackTransactionRequest as DataApiRollbackTxRequest,
-    RollbackTransactionResponse as DataApiRollbackTxResponse, SqlParameter as DataApiSqlParameter,
-    UpdateResult as DataApiBatchUpdateResult,
+    BeginTransactionResponse as DataApiBeginTxResponse, RdbResultCap as DataApiResultCap,
+    RollbackTransactionRequest as DataApiRollbackTxRequest,
+    RollbackTransactionResponse as DataApiRollbackTxResponse,
 };
 use model::time::{format_amz_date_utc, now_secs};
 use serde::{Deserialize, Serialize};
@@ -32,7 +29,7 @@ const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 35;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Convert a validated [`AwsField`] into a source-neutral [`Value`].
-pub fn field_to_value(field: &AwsField) -> Value {
+pub(crate) fn field_to_value(field: &AwsField) -> Value {
     match field {
         AwsField::Null => Value::Null,
         AwsField::Bool(b) => Value::Bool(*b),
@@ -57,7 +54,7 @@ fn array_to_values(arr: &AwsArrayValue) -> Vec<Value> {
 }
 
 /// Convert a source-neutral [`Value`] into an [`AwsField`] for SQL parameter binding.
-pub fn field_from_value(value: &Value) -> Result<AwsField, DataSourceError> {
+pub(crate) fn field_from_value(value: &Value) -> Result<AwsField, DataSourceError> {
     Ok(match value {
         Value::Null => AwsField::Null,
         Value::Bool(b) => AwsField::Bool(*b),
@@ -89,19 +86,14 @@ pub struct DataApiExecuteResponse {
     pub request_id: Option<String>,
 }
 
-/// Transport port for AWS RDS Data API calls (`gw-rdb` `/Execute`, `/BatchExecute`,
-/// `/BeginTransaction`, `/RollbackTransaction`).
+/// Transport port for AWS RDS Data API calls (`gw-rdb` `/Execute`, `/BeginTransaction`,
+/// `/RollbackTransaction`).
 #[async_trait]
 pub trait RdsDataApiTransport: Send + Sync {
     async fn execute_statement(
         &self,
         req: &DataApiExecuteRequest,
     ) -> Result<DataApiExecuteResponse, DataSourceError>;
-
-    async fn batch_execute_statement(
-        &self,
-        req: &DataApiBatchExecuteRequest,
-    ) -> Result<DataApiBatchExecuteResponse, DataSourceError>;
 
     async fn begin_transaction(
         &self,
@@ -207,58 +199,42 @@ impl HttpRdsDataApiClient {
             &body_hash,
         );
 
-        let url = format!("{}{path}", self.base_url);
         let hdr_err = |e: HttpClientError| {
             DataSourceError::InvalidArgument(format!("invalid Data API request header: {e}"))
         };
-        let mut req = HttpRequest::new(Method::POST, url)
-            .header("content-type", "application/json")
-            .map_err(hdr_err)?
-            .header(amz::DATE, &amz_date)
-            .map_err(hdr_err)?
-            .header(amz::CONTENT_SHA256, &body_hash)
-            .map_err(hdr_err)?
-            .header("authorization", &auth_hdr)
-            .map_err(hdr_err)?
-            .body(body_bytes);
+        let mut req =
+            HttpRequest::new(Method::POST, format!("{}{path}", self.base_url)).body(body_bytes);
+        for (k, v) in [
+            ("content-type", "application/json"),
+            (amz::DATE, amz_date.as_str()),
+            (amz::CONTENT_SHA256, body_hash.as_str()),
+            ("authorization", auth_hdr.as_str()),
+        ] {
+            req = req.header(k, v).map_err(hdr_err)?;
+        }
         if let Some(tok) = &self.credentials.session_token {
             req = req
                 .header(amz::SECURITY_TOKEN, tok.as_str())
                 .map_err(hdr_err)?;
         }
         if let Some(cap) = cap {
-            if let Some(rows) = cap.max_rows {
-                let rows_str = rows.to_string();
-                req = req
-                    .header(RDB_RESULT_MAX_ROWS, &rows_str)
-                    .map_err(hdr_err)?;
-            }
-            if let Some(bytes) = cap.max_bytes {
-                let bytes_str = bytes.to_string();
-                req = req
-                    .header(RDB_RESULT_MAX_BYTES, &bytes_str)
-                    .map_err(hdr_err)?;
+            for (k, opt) in [
+                (RDB_RESULT_MAX_ROWS, cap.max_rows),
+                (RDB_RESULT_MAX_BYTES, cap.max_bytes),
+            ] {
+                if let Some(val) = opt {
+                    req = req.header(k, &val.to_string()).map_err(hdr_err)?;
+                }
             }
         }
 
         let resp = self.client.send(req).await.map_err(map_transport_error)?;
 
         let status = resp.status.as_u16();
-        let req_id = resp
-            .headers
-            .get(AMZN_REQUEST_ID)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let err_type = resp
-            .headers
-            .get(AMZN_ERROR_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let truncated = resp
-            .headers
-            .get(RDB_RESULT_TRUNCATED)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let hdr = |name| resp.headers.get(name).and_then(|v| v.to_str().ok());
+        let req_id = hdr(AMZN_REQUEST_ID).map(str::to_owned);
+        let err_type = hdr(AMZN_ERROR_TYPE).map(str::to_owned);
+        let truncated = hdr(RDB_RESULT_TRUNCATED).is_some_and(|v| v.eq_ignore_ascii_case("true"));
 
         if !(200..300).contains(&status) {
             return Err(map_data_api_error(
@@ -270,6 +246,21 @@ impl HttpRdsDataApiClient {
         }
         Ok((resp.body.to_vec(), req_id, truncated))
     }
+
+    async fn post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        op: &str,
+        payload: &Req,
+        cap: Option<DataApiResultCap>,
+    ) -> Result<(Resp, Option<String>, bool), DataSourceError> {
+        let (body, request_id, truncated) = self.post_signed(path, payload, cap).await?;
+        let parsed = serde_json::from_slice(&body).map_err(|e| DataSourceError::Backend {
+            message: format!("invalid {op} JSON response: {e}"),
+            request_id: request_id.clone(),
+        })?;
+        Ok((parsed, request_id, truncated))
+    }
 }
 
 #[async_trait]
@@ -278,28 +269,12 @@ impl RdsDataApiTransport for HttpRdsDataApiClient {
         &self,
         req: &DataApiExecuteRequest,
     ) -> Result<DataApiExecuteResponse, DataSourceError> {
-        let (body, request_id, truncated) = self
-            .post_signed("/Execute", &req.request, req.result_cap)
+        let (response, request_id, truncated) = self
+            .post_json("/Execute", "ExecuteStatement", &req.request, req.result_cap)
             .await?;
-        let response: ExecuteStatementResponse =
-            serde_json::from_slice(&body).map_err(|e| DataSourceError::Backend {
-                message: format!("invalid ExecuteStatement JSON response: {e}"),
-                request_id: request_id.clone(),
-            })?;
         Ok(DataApiExecuteResponse {
             response,
             truncated,
-            request_id,
-        })
-    }
-
-    async fn batch_execute_statement(
-        &self,
-        req: &DataApiBatchExecuteRequest,
-    ) -> Result<DataApiBatchExecuteResponse, DataSourceError> {
-        let (body, request_id, _) = self.post_signed("/BatchExecute", req, None).await?;
-        serde_json::from_slice(&body).map_err(|e| DataSourceError::Backend {
-            message: format!("invalid BatchExecuteStatement JSON response: {e}"),
             request_id,
         })
     }
@@ -308,22 +283,20 @@ impl RdsDataApiTransport for HttpRdsDataApiClient {
         &self,
         req: &DataApiBeginTxRequest,
     ) -> Result<DataApiBeginTxResponse, DataSourceError> {
-        let (body, request_id, _) = self.post_signed("/BeginTransaction", req, None).await?;
-        serde_json::from_slice(&body).map_err(|e| DataSourceError::Backend {
-            message: format!("invalid BeginTransaction JSON response: {e}"),
-            request_id,
-        })
+        Ok(self
+            .post_json("/BeginTransaction", "BeginTransaction", req, None)
+            .await?
+            .0)
     }
 
     async fn rollback_transaction(
         &self,
         req: &DataApiRollbackTxRequest,
     ) -> Result<DataApiRollbackTxResponse, DataSourceError> {
-        let (body, request_id, _) = self.post_signed("/RollbackTransaction", req, None).await?;
-        serde_json::from_slice(&body).map_err(|e| DataSourceError::Backend {
-            message: format!("invalid RollbackTransaction JSON response: {e}"),
-            request_id,
-        })
+        Ok(self
+            .post_json("/RollbackTransaction", "RollbackTransaction", req, None)
+            .await?
+            .0)
     }
 }
 
@@ -529,84 +502,45 @@ mod tests {
         }
 
         // Transport errors classify strictly by HttpClientError variant (only Timeout maps to Timeout).
-        for (err, want_code, want_status, want_prefix) in [
-            (E::Timeout, to, 408, "Data API request timed out: "),
+        let mapped_timeout = map_transport_error(E::Timeout);
+        assert_eq!(
             (
-                E::InvalidRequest("bad".into()),
-                db,
-                502,
-                "Data API transport error: ",
+                mapped_timeout.code(),
+                mapped_timeout.http_status(),
+                mapped_timeout.request_id(),
             ),
-            (
-                E::InvalidRequest("timeout".into()),
-                db,
-                502,
-                "Data API transport error: ",
-            ),
-            (E::InvalidUrl("bad"), db, 502, "Data API transport error: "),
-            (
-                E::InvalidUrl("timeout"),
-                db,
-                502,
-                "Data API transport error: ",
-            ),
-            (
-                E::Tls("handshake".into()),
-                db,
-                502,
-                "Data API transport error: ",
-            ),
-            (
-                E::Tls("timeout".into()),
-                db,
-                502,
-                "Data API transport error: ",
-            ),
-            (
-                E::Untrusted("cert".into()),
-                db,
-                502,
-                "Data API transport error: ",
-            ),
-            (
-                E::Untrusted("timeout".into()),
-                db,
-                502,
-                "Data API transport error: ",
-            ),
-            (
-                E::Connect("refused".into()),
-                db,
-                502,
-                "Data API transport error: ",
-            ),
-            (
-                E::Connect("timeout".into()),
-                db,
-                502,
-                "Data API transport error: ",
-            ),
-            (E::BodyTooLarge(10), db, 502, "Data API transport error: "),
-            (
-                E::Transport("reset".into()),
-                db,
-                502,
-                "Data API transport error: ",
-            ),
-            (
-                E::Transport("timeout".into()),
-                db,
-                502,
-                "Data API transport error: ",
-            ),
+            (to, 408, None)
+        );
+        assert_eq!(
+            mapped_timeout.to_string(),
+            format!("Data API request timed out: {}", E::Timeout)
+        );
+        for err in [
+            E::InvalidRequest("bad".into()),
+            E::InvalidRequest("timeout".into()),
+            E::InvalidUrl("bad"),
+            E::InvalidUrl("timeout"),
+            E::Tls("handshake".into()),
+            E::Tls("timeout".into()),
+            E::Untrusted("cert".into()),
+            E::Untrusted("timeout".into()),
+            E::Connect("refused".into()),
+            E::Connect("timeout".into()),
+            E::BodyTooLarge(10),
+            E::Transport("reset".into()),
+            E::Transport("timeout".into()),
         ] {
             let mapped = map_transport_error(err.clone());
             assert_eq!(
                 (mapped.code(), mapped.http_status(), mapped.request_id()),
-                (want_code, want_status, None),
+                (db, 502, None),
                 "{err:?}"
             );
-            assert_eq!(mapped.to_string(), format!("{want_prefix}{err}"), "{err:?}");
+            assert_eq!(
+                mapped.to_string(),
+                format!("Data API transport error: {err}"),
+                "{err:?}"
+            );
         }
 
         // Canonical payload shape round trips & omission/default semantics.
@@ -635,15 +569,13 @@ mod tests {
             (400, None, "ERROR: 25006: read only", ro),
             (500, Some("FutureUnknownException"), "mystery", db),
         ];
-        let mut resps = vec![
-            (
-                200,
-                None,
-                r#"{"columnMetadata":[{"name":"id","typeName":"bigint"}],"records":[[{"longValue":7}]]}"#.into(),
-                true,
-            ),
-            (200, None, r#"{"updateResults":[{"generatedFields":[{"longValue":9}]}]}"#.into(), false),
-        ];
+        let mut resps = vec![(
+            200,
+            None,
+            r#"{"columnMetadata":[{"name":"id","typeName":"bigint"}],"records":[[{"longValue":7}]]}"#
+                .into(),
+            true,
+        )];
         for &(s, t, m, _) in err_cases {
             let body = if m.is_empty() {
                 r#"{"Message":"bad","RequestId":"body-rid"}"#.into()
@@ -673,19 +605,6 @@ mod tests {
         let col = &resp.response.column_metadata.expect("meta")[0];
         assert_eq!((col.name.as_str(), col.jdbc_type), ("id", 0));
 
-        let batch_req: DataApiBatchExecuteRequest = from_value(
-            json!({"resourceArn": arn, "secretArn": sec, "sql": "INSERT INTO t VALUES (1)"}),
-        )
-        .expect("batch req");
-        let batch = cli
-            .batch_execute_statement(&batch_req)
-            .await
-            .expect("batch ok");
-        assert_eq!(
-            batch.update_results[0].generated_fields,
-            vec![AwsField::Long(9)]
-        );
-
         for &(status, err_type, msg, want) in err_cases {
             let err = cli.execute_statement(&exec_req).await.expect_err("err");
             assert_eq!(err.code(), want, "{status} {err_type:?} {msg}");
@@ -707,8 +626,6 @@ mod tests {
         let head_l = captured[0].0.to_ascii_lowercase();
         assert!(head_l.contains("x-gamja-result-max-rows: 10"));
         assert!(head_l.contains("x-gamja-result-max-bytes: 1024"));
-        let batch_json: J = serde_json::from_str(&captured[1].1).expect("batch");
-        assert!(batch_json.get("parameterSets").is_none());
     }
 
     #[tokio::test]
