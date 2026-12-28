@@ -1,15 +1,16 @@
 use super::{
     VectorBenchReport,
     data::{
-        DIM_DENSE, DenseCorpus, LatencySummary, NPROBE, NUM_DENSE_DOCS, OVERSAMPLE, TOP_K,
-        build_hybrid_schema, doc_id_from_key, nanos, recall_overlap, summarize_series,
+        DIM_DENSE, DenseCorpus, LatencySummary, NUM_DENSE_DOCS, TOP_K, batch_write_items,
+        build_hybrid_schema, dense_query_req, doc_id_from_key, keys_to_doc_ids,
+        measure_recall_queries, nanos, recall_at_k, recall_overlap, summarize_series,
     },
 };
 use crate::{Result, metrics::Series, settings::Args};
 use contracts::table::{
-    AttributeValue, BatchGetReq, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
-    BatchWriteTableOps, Item, TableId, TableKey, TablePort, TableRpcResponse, VectorQueryReq,
-    VectorQueryResp, VectorSearchHit, VectorSearchPort, encode_rpc_response,
+    AttributeValue, BatchGetReq, BatchGetTableKeys, Item, TableId, TableKey, TablePort,
+    TableRpcResponse, VectorQueryReq, VectorQueryResp, VectorSearchHit, VectorSearchPort,
+    encode_rpc_response,
 };
 use serde::Serialize;
 use std::{
@@ -19,7 +20,6 @@ use std::{
 };
 use table::{engine::TableEngine, workers::SpfreshMaintainer};
 use vector::simd;
-use volume::{Store, device::Group};
 
 #[derive(Serialize)]
 pub struct CascadeEarlyStopReport {
@@ -96,47 +96,21 @@ pub fn bench_cascade_early_stopping(
     truth: &[HashSet<usize>],
 ) -> Result<CascadeEarlyStopReport> {
     let nq = corpus.queries.len();
-    let warm = VectorQueryReq {
-        table_id: tid,
-        index_name: "dense_idx".into(),
-        partition_key: None,
-        vector: corpus.queries[0].clone(),
-        top_k: TOP_K,
-        nprobe: Some(NPROBE),
-        oversample: Some(OVERSAMPLE),
-        filter: None,
-        consistent_read: false,
-        include_vector: false,
-        include_item: false,
-    };
+    let warm = dense_query_req(tid, corpus.queries[0].clone());
     let _ = engine.vector_query(&warm)?;
 
     let before = engine.vector_perf_metrics();
-    let mut series = Series::new(nq);
-    let mut hits_matched = 0usize;
-    let wall = Instant::now();
-    for (q_idx, q) in corpus.queries.iter().enumerate() {
-        let req = VectorQueryReq {
-            vector: q.clone(),
-            ..warm.clone()
-        };
-        let t0 = Instant::now();
-        let res = engine.vector_query(&req);
-        let dt = nanos(t0);
-        match res {
-            Ok(resp) => {
-                series.push(dt, 0, true);
-                let pred: Vec<usize> = resp
-                    .hits
-                    .iter()
-                    .filter_map(|h| doc_id_from_key(h.key.sk.as_ref()))
-                    .collect();
-                hits_matched += recall_overlap(&pred, &truth[q_idx]);
-            }
-            Err(_) => series.push(dt, 0, false),
-        }
-    }
-    let elapsed_ns = nanos(wall);
+    let (latency, hits_matched) = measure_recall_queries(
+        truth,
+        |q_idx| {
+            let req = VectorQueryReq {
+                vector: corpus.queries[q_idx].clone(),
+                ..warm.clone()
+            };
+            engine.vector_query(&req)
+        },
+        |resp| keys_to_doc_ids(resp.hits.iter().map(|h| &h.key)),
+    );
     let after = engine.vector_perf_metrics();
 
     let s1_screened = after
@@ -177,8 +151,8 @@ pub fn bench_cascade_early_stopping(
         rerank_evaluated: rerank_eval,
         rerank_early_stopped: rerank_stopped,
         rerank_early_stop_ratio,
-        recall_at_10: (hits_matched as f64) / ((nq * TOP_K) as f64),
-        latency: summarize_series(series, elapsed_ns),
+        recall_at_10: recall_at_k(hits_matched, nq),
+        latency,
     })
 }
 
@@ -190,53 +164,26 @@ pub fn bench_concurrent_microbatch_gemm(
 ) -> Result<MicroBatchGemmReport> {
     let threads = 32usize;
     let nq = corpus.queries.len();
-    let warm = VectorQueryReq {
-        table_id: tid,
-        index_name: "dense_idx".into(),
-        partition_key: None,
-        vector: corpus.queries[0].clone(),
-        top_k: TOP_K,
-        nprobe: Some(NPROBE),
-        oversample: Some(OVERSAMPLE),
-        filter: None,
-        consistent_read: false,
-        include_vector: false,
-        include_item: false,
-    };
+    let warm = dense_query_req(tid, corpus.queries[0].clone());
     let _ = engine.vector_query(&warm)?;
 
     // 1. Serial baseline (0-wait bypass).
     let before_serial = engine.microbatch_stats();
-    let mut serial_series = Series::new(nq);
-    let mut serial_matched = 0usize;
-    let serial_wall = Instant::now();
-    for (q_idx, q) in corpus.queries.iter().enumerate() {
-        let req = VectorQueryReq {
-            vector: q.clone(),
-            ..warm.clone()
-        };
-        let t0 = Instant::now();
-        let res = engine.vector_query(&req);
-        let dt = nanos(t0);
-        match res {
-            Ok(resp) => {
-                serial_series.push(dt, 0, true);
-                let pred: Vec<usize> = resp
-                    .hits
-                    .iter()
-                    .filter_map(|h| doc_id_from_key(h.key.sk.as_ref()))
-                    .collect();
-                serial_matched += recall_overlap(&pred, &truth[q_idx]);
-            }
-            Err(_) => serial_series.push(dt, 0, false),
-        }
-    }
-    let serial_elapsed = nanos(serial_wall);
+    let (serial_latency, serial_matched) = measure_recall_queries(
+        truth,
+        |q_idx| {
+            let req = VectorQueryReq {
+                vector: corpus.queries[q_idx].clone(),
+                ..warm.clone()
+            };
+            engine.vector_query(&req)
+        },
+        |resp| keys_to_doc_ids(resp.hits.iter().map(|h| &h.key)),
+    );
     let after_serial = engine.microbatch_stats();
     let serial_bypassed_count = after_serial
         .bypassed_count
         .saturating_sub(before_serial.bypassed_count);
-    let serial_latency = summarize_series(serial_series, serial_elapsed);
 
     // 2. Concurrent multi-thread GEMM fusion across shared L2-resident posting lists.
     let barrier = Arc::new(Barrier::new(threads));
@@ -265,11 +212,7 @@ pub fn bench_concurrent_microbatch_gemm(
                 match res {
                     Ok(resp) => {
                         samples.push((dt, true));
-                        let pred: Vec<usize> = resp
-                            .hits
-                            .iter()
-                            .filter_map(|h| doc_id_from_key(h.key.sk.as_ref()))
-                            .collect();
+                        let pred = keys_to_doc_ids(resp.hits.iter().map(|h| &h.key));
                         matched += recall_overlap(&pred, &truth_c[q_idx]);
                     }
                     Err(_) => samples.push((dt, false)),
@@ -323,6 +266,31 @@ pub fn bench_concurrent_microbatch_gemm(
     })
 }
 
+fn collect_shard_hits<E>(
+    resps: impl IntoIterator<Item = std::result::Result<VectorQueryResp, E>>,
+    partitions: usize,
+    wire_bytes: &mut u64,
+) -> (Vec<VectorSearchHit>, bool) {
+    let mut all_hits = Vec::with_capacity(partitions * TOP_K);
+    let mut ok = true;
+    for res in resps {
+        match res {
+            Ok(resp) => {
+                if let Ok(encoded) =
+                    encode_rpc_response(&TableRpcResponse::VectorQuery(resp.clone()))
+                {
+                    *wire_bytes = wire_bytes.saturating_add(encoded.len() as u64);
+                }
+                all_hits.extend(resp.hits);
+            }
+            Err(_) => ok = false,
+        }
+    }
+    all_hits.sort_by(|a, b| a.score.total_cmp(&b.score));
+    all_hits.truncate(TOP_K);
+    (all_hits, ok)
+}
+
 pub fn bench_multi_partition_pushdown(
     args: &Args,
     corpus: &DenseCorpus,
@@ -338,18 +306,16 @@ pub fn bench_multi_partition_pushdown(
     let payload_blob = "x".repeat(1024);
 
     for p in 0..partitions {
-        let group = Group::create_image(shard_dir.join(format!("shard_{p}.img")), 32 << 20)?;
-        let store = Arc::new(Store::new(group, args.settings.native_limits()?)?);
-        let slab = Arc::new(replication::slab::SlabFabric::open_embedded_container(
-            store.block_container(),
-            Some(Arc::clone(&store)),
-        )?);
-        let eng = Arc::new(TableEngine::new(store, slab));
+        let (_store, eng) = bench::open_embedded_table_engine(
+            &shard_dir.join(format!("shard_{p}.img")),
+            32 << 20,
+            args.settings.native_limits()?,
+        )?;
         eng.create_table(&schema)?;
         shards.push(eng);
     }
 
-    let mut per_shard_ops: Vec<Vec<BatchWriteOp>> = vec![Vec::new(); partitions];
+    let mut per_shard_items: Vec<Vec<Item>> = vec![Vec::new(); partitions];
     for i in 0..NUM_DENSE_DOCS {
         let p = i % partitions;
         let vec_slice = &corpus.vectors[i * DIM_DENSE..(i + 1) * DIM_DENSE];
@@ -359,33 +325,18 @@ pub fn bench_multi_partition_pushdown(
         item.insert("emb".into(), AttributeValue::V(vec_slice.to_vec()));
         item.insert("body".into(), AttributeValue::S(corpus.bodies[i].clone()));
         item.insert("payload".into(), AttributeValue::S(payload_blob.clone()));
-        per_shard_ops[p].push(BatchWriteOp::Put(item));
+        per_shard_items[p].push(item);
     }
-    for (p, ops) in per_shard_ops.into_iter().enumerate() {
-        for chunk in ops.chunks(25) {
-            shards[p].batch_write(&BatchWriteReq {
-                tables: vec![BatchWriteTableOps {
-                    table_id: tid,
-                    ops: chunk.to_vec(),
-                }],
-            })?;
-        }
+    for (p, items) in per_shard_items.into_iter().enumerate() {
+        batch_write_items(&shards[p], tid, &items)?;
         SpfreshMaintainer::new(&shards[p]).maintain_once(tid, "dense_idx")?;
     }
 
     let nq = corpus.queries.len();
     let warm_req = VectorQueryReq {
-        table_id: tid,
-        index_name: "dense_idx".into(),
-        partition_key: None,
-        vector: corpus.queries[0].clone(),
-        top_k: TOP_K,
         nprobe: Some(super::data::NUM_CLUSTERS),
         oversample: Some(8),
-        filter: None,
-        consistent_read: false,
-        include_vector: false,
-        include_item: false,
+        ..dense_query_req(tid, corpus.queries[0].clone())
     };
     for s in &shards {
         let _ = s.vector_query(&warm_req)?;
@@ -402,24 +353,11 @@ pub fn bench_multi_partition_pushdown(
             ..warm_req.clone()
         };
         let t0 = Instant::now();
-        let mut all_hits: Vec<VectorSearchHit> = Vec::with_capacity(partitions * TOP_K);
-        let mut ok = true;
-        for shard in &shards {
-            match shard.vector_query(&req) {
-                Ok(resp) => {
-                    if let Ok(encoded) =
-                        encode_rpc_response(&TableRpcResponse::VectorQuery(resp.clone()))
-                    {
-                        unpushed_wire_bytes =
-                            unpushed_wire_bytes.saturating_add(encoded.len() as u64);
-                    }
-                    all_hits.extend(resp.hits);
-                }
-                Err(_) => ok = false,
-            }
-        }
-        all_hits.sort_by(|a, b| a.score.total_cmp(&b.score));
-        all_hits.truncate(TOP_K);
+        let (_all_hits, ok) = collect_shard_hits(
+            shards.iter().map(|shard| shard.vector_query(&req)),
+            partitions,
+            &mut unpushed_wire_bytes,
+        );
         unpushed_series.push(nanos(t0), 0, ok);
     }
     let unpushed_elapsed = nanos(unpushed_wall);
@@ -453,24 +391,7 @@ pub fn bench_multi_partition_pushdown(
                 .map(|h| h.join().unwrap_or_else(|_| Err("shard panic".into())))
                 .collect()
         });
-        let mut all_hits: Vec<VectorSearchHit> = Vec::with_capacity(partitions * TOP_K);
-        let mut ok = true;
-        for res in resps {
-            match res {
-                Ok(resp) => {
-                    if let Ok(encoded) =
-                        encode_rpc_response(&TableRpcResponse::VectorQuery(resp.clone()))
-                    {
-                        pushdown_wire_bytes =
-                            pushdown_wire_bytes.saturating_add(encoded.len() as u64);
-                    }
-                    all_hits.extend(resp.hits);
-                }
-                Err(_) => ok = false,
-            }
-        }
-        all_hits.sort_by(|a, b| a.score.total_cmp(&b.score));
-        all_hits.truncate(TOP_K);
+        let (mut all_hits, ok) = collect_shard_hits(resps, partitions, &mut pushdown_wire_bytes);
 
         // Hydrate ONLY global <= TOP_K winners via BatchGet grouped by shard.
         let mut by_shard: BTreeMap<usize, Vec<TableKey>> = BTreeMap::new();
@@ -533,10 +454,7 @@ pub fn bench_multi_partition_pushdown(
             0,
             ok && all_hits.iter().all(|h| h.item.is_some()),
         );
-        let pred: Vec<usize> = all_hits
-            .iter()
-            .filter_map(|h| doc_id_from_key(h.key.sk.as_ref()))
-            .collect();
+        let pred = keys_to_doc_ids(all_hits.iter().map(|h| &h.key));
         pushdown_matched += recall_overlap(&pred, &truth[q_idx]);
     }
     let pushdown_elapsed = nanos(pushdown_wall);
@@ -557,7 +475,7 @@ pub fn bench_multi_partition_pushdown(
         unpushed_wire_bytes,
         pushdown_wire_bytes,
         payload_byte_savings_pct,
-        recall_at_10: (pushdown_matched as f64) / ((nq * TOP_K) as f64),
+        recall_at_10: recall_at_k(pushdown_matched, nq),
         unpushed_latency,
         pushdown_latency,
         speedup_p99_ratio,

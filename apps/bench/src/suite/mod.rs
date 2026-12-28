@@ -10,9 +10,9 @@ mod table_bench;
 mod table_concurrent;
 mod vector_kernels;
 
-use crate::{Result, metrics::Series, settings::Args};
+use crate::{Result, metrics::Series, settings::Args, vector::data::nanos};
 use serde::Serialize;
-use std::fs;
+use std::{fs, time::Instant};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BenchMetric {
@@ -42,6 +42,39 @@ pub struct SuiteReport {
     pub filter: String,
     pub errors: u64,
     pub benchmarks: Vec<BenchMetric>,
+}
+
+pub(super) fn run_parallel_series(
+    threads: usize,
+    ops_per_thread: usize,
+    bytes_per_op: u64,
+    worker: impl Fn(usize, &mut Vec<(u64, bool)>) + Sync,
+) -> (Series, u64) {
+    let wall = Instant::now();
+    let samples: Vec<Vec<(u64, bool)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|tid| {
+                let w = &worker;
+                scope.spawn(move || {
+                    let mut local = Vec::with_capacity(ops_per_thread);
+                    w(tid, &mut local);
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    let elapsed = nanos(wall);
+    let mut series = Series::new(threads * ops_per_thread);
+    for local in samples {
+        for (dt, ok) in local {
+            series.push(dt, if ok { bytes_per_op } else { 0 }, ok);
+        }
+    }
+    (series, elapsed)
 }
 
 pub(crate) fn summarize_metric(

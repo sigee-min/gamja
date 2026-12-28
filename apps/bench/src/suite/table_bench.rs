@@ -6,7 +6,7 @@ use crate::{
     metrics::Series,
     settings::Args,
     vector::data::{
-        DIM_DENSE, NPROBE, OVERSAMPLE, TOP_K, build_hybrid_schema, generate_dense_corpus, nanos,
+        TOP_K, build_hybrid_schema, dense_query_req, generate_dense_corpus, nanos,
         populate_dense_table,
     },
 };
@@ -14,23 +14,19 @@ use contracts::table::{
     AttributeValue, GetItemReq, Item, KeyCondition, KeyScalar, PutItemReq, QueryReq, ReturnValues,
     TableId, TableKey, TablePort, VectorQueryReq, VectorSearchPort,
 };
-use std::{collections::BTreeMap, fs, hint::black_box, sync::Arc, time::Instant};
-use table::engine::TableEngine;
-use volume::{Store, device::Group};
+use std::{collections::BTreeMap, fs, hint::black_box, time::Instant};
 
 pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
     let dir = args.directory.join("table");
     fs::create_dir(&dir)?;
 
-    let group = Group::create_image(dir.join("table.img"), args.settings.capacity_bytes)?;
     let mut limits = args.settings.native_limits()?;
     limits.max_read_views = limits.max_read_views.max(64);
-    let store = Arc::new(Store::new(group, limits)?);
-    let slab = Arc::new(replication::slab::SlabFabric::open_embedded_container(
-        store.block_container(),
-        Some(Arc::clone(&store)),
-    )?);
-    let engine = Arc::new(TableEngine::new(store, slab));
+    let (_store, engine) = bench::open_embedded_table_engine(
+        &dir.join("table.img"),
+        args.settings.capacity_bytes,
+        limits,
+    )?;
 
     let tid_kv = TableId(301);
     let tid_vec = TableId(302);
@@ -123,19 +119,7 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
     let vec_queries = args.settings.iterations.clamp(24, 200);
     let corpus = generate_dense_corpus(args.settings.seed, vec_queries);
     let _ = populate_dense_table(&engine, tid_vec, &corpus)?;
-    let warm = VectorQueryReq {
-        table_id: tid_vec,
-        index_name: "dense_idx".into(),
-        partition_key: None,
-        vector: corpus.queries[0].clone(),
-        top_k: TOP_K,
-        nprobe: Some(NPROBE),
-        oversample: Some(OVERSAMPLE),
-        filter: None,
-        consistent_read: false,
-        include_vector: false,
-        include_item: false,
-    };
+    let warm = dense_query_req(tid_vec, corpus.queries[0].clone());
     let _ = engine.vector_query(&warm)?;
     let mut vec_series = Series::new(vec_queries);
     let wall = Instant::now();
@@ -158,7 +142,6 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
     }
     let vec_elapsed = nanos(wall);
 
-    let _ = DIM_DENSE;
     Ok(vec![
         summarize_metric("table", "put_item", put_series, put_elapsed, 1, None),
         summarize_metric("table", "get_item", get_series, get_elapsed, 1, None),

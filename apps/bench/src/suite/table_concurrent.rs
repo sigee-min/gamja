@@ -3,33 +3,17 @@
 //! Exercises `TableWriteCoordinator` flat-combining, `Store::commit_kv_ops` WAL group commit,
 //! and zero-copy `Snapshot::get_with` point reads on a single hot table.
 
-use super::{BenchMetric, summarize_metric};
+use super::{BenchMetric, run_parallel_series, summarize_metric};
 use crate::{Result, metrics::Series, settings::Args, vector::data::nanos};
 use contracts::table::{
     AttributeValue, GetItemReq, Item, KeyScalar, PutItemReq, ReturnValues, TableId, TableKey,
     TablePort,
 };
-use std::{
-    collections::BTreeMap,
-    fs,
-    hint::black_box,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::BTreeMap, hint::black_box, path::Path, time::Instant};
 use table::engine::TableEngine;
-use volume::{Store, device::Group};
 
 const HOT_THREADS: usize = 16;
 const PAYLOAD_LEN: usize = 96;
-
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn build_put_req(table_id: TableId, pk: String, sk: usize, payload: &str) -> PutItemReq {
     let mut item: Item = BTreeMap::new();
@@ -67,37 +51,16 @@ fn run_seq_put(engine: &TableEngine, table_id: TableId, ops: usize) -> BenchMetr
     )
 }
 
-fn run_hot_put_16t(engine: &Arc<TableEngine>, table_id: TableId, ops_per_t: usize) -> BenchMetric {
-    let payload = Arc::new("y".repeat(PAYLOAD_LEN));
-    let wall = Instant::now();
-    let samples: Vec<Vec<(u64, bool)>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(HOT_THREADS);
-        for tid in 0..HOT_THREADS {
-            let eng = Arc::clone(engine);
-            let pad = Arc::clone(&payload);
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::with_capacity(ops_per_t);
-                for op in 0..ops_per_t {
-                    let req = build_put_req(table_id, format!("hot-{tid:02}"), op, &pad);
-                    let t0 = Instant::now();
-                    let ok = eng.put_item(&req).is_ok();
-                    local.push((nanos(t0), ok));
-                }
-                local
-            }));
+fn run_hot_put_16t(engine: &TableEngine, table_id: TableId, ops_per_t: usize) -> BenchMetric {
+    let payload = "y".repeat(PAYLOAD_LEN);
+    let (series, elapsed) = run_parallel_series(HOT_THREADS, ops_per_t, 0, |tid, local| {
+        for op in 0..ops_per_t {
+            let req = build_put_req(table_id, format!("hot-{tid:02}"), op, &payload);
+            let t0 = Instant::now();
+            let ok = engine.put_item(&req).is_ok();
+            local.push((nanos(t0), ok));
         }
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
     });
-    let elapsed = nanos(wall);
-    let mut series = Series::new(HOT_THREADS * ops_per_t);
-    for local in samples {
-        for (dt, ok) in local {
-            series.push(dt, 0, ok);
-        }
-    }
     summarize_metric(
         "storage",
         "table_concurrent_put_16t",
@@ -109,58 +72,38 @@ fn run_hot_put_16t(engine: &Arc<TableEngine>, table_id: TableId, ops_per_t: usiz
 }
 
 fn run_hot_get_16t(
-    engine: &Arc<TableEngine>,
+    engine: &TableEngine,
     table_id: TableId,
     populated_per_t: usize,
     gets_per_t: usize,
 ) -> BenchMetric {
-    let wall = Instant::now();
-    let samples: Vec<Vec<(u64, bool)>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(HOT_THREADS);
-        for tid in 0..HOT_THREADS {
-            let eng = Arc::clone(engine);
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::with_capacity(gets_per_t);
-                for op in 0..gets_per_t {
-                    let sk = op % populated_per_t;
-                    let req = GetItemReq {
-                        table_id,
-                        key: TableKey {
-                            pk: KeyScalar::String(format!("hot-{tid:02}")),
-                            sk: Some(KeyScalar::Number(sk.to_string())),
-                        },
-                        consistent_read: false,
-                        projection_expr: None,
-                        expr_attr_names: BTreeMap::new(),
-                    };
-                    let t0 = Instant::now();
-                    let res = eng.get_item(&req);
-                    let dt = nanos(t0);
-                    let ok = match res {
-                        Ok(resp) => {
-                            let hit = resp.item.is_some();
-                            black_box(resp.item);
-                            hit
-                        }
-                        Err(_) => false,
-                    };
-                    local.push((dt, ok));
+    let (series, elapsed) = run_parallel_series(HOT_THREADS, gets_per_t, 0, |tid, local| {
+        for op in 0..gets_per_t {
+            let sk = op % populated_per_t;
+            let req = GetItemReq {
+                table_id,
+                key: TableKey {
+                    pk: KeyScalar::String(format!("hot-{tid:02}")),
+                    sk: Some(KeyScalar::Number(sk.to_string())),
+                },
+                consistent_read: false,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            };
+            let t0 = Instant::now();
+            let res = engine.get_item(&req);
+            let dt = nanos(t0);
+            let ok = match res {
+                Ok(resp) => {
+                    let hit = resp.item.is_some();
+                    black_box(resp.item);
+                    hit
                 }
-                local
-            }));
+                Err(_) => false,
+            };
+            local.push((dt, ok));
         }
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
     });
-    let elapsed = nanos(wall);
-    let mut series = Series::new(HOT_THREADS * gets_per_t);
-    for local in samples {
-        for (dt, ok) in local {
-            series.push(dt, 0, ok);
-        }
-    }
     summarize_metric(
         "storage",
         "table_concurrent_get_16t",
@@ -172,21 +115,16 @@ fn run_hot_get_16t(
 }
 
 pub(super) fn table_concurrent_put_get(args: &Args, parent_dir: &Path) -> Result<Vec<BenchMetric>> {
-    let work_dir = parent_dir.join("table_concurrent_put_get");
-    fs::create_dir(&work_dir)?;
-    let _cleanup = TempDirGuard(work_dir.clone());
+    let work_dir = tempfile::tempdir_in(parent_dir)?;
 
-    let img = work_dir.join("table_concurrent.img");
-    let group = Group::create_image(&img, args.settings.capacity_bytes)?;
     let mut limits = args.settings.native_limits()?;
     limits.max_read_views = limits.max_read_views.max(64);
     limits.max_write_waiters = limits.max_write_waiters.max(64);
-    let store = Arc::new(Store::new(group, limits)?);
-    let slab = Arc::new(replication::slab::SlabFabric::open_embedded_container(
-        store.block_container(),
-        Some(Arc::clone(&store)),
-    )?);
-    let engine = Arc::new(TableEngine::new(store, slab));
+    let (_store, engine) = bench::open_embedded_table_engine(
+        &work_dir.path().join("table_concurrent.img"),
+        args.settings.capacity_bytes,
+        limits,
+    )?;
 
     let tid_seq = TableId(401);
     let tid_hot = TableId(402);
