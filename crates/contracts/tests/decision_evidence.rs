@@ -653,3 +653,23 @@ fn bounded_binary_payload_regressions() -> Result<()> {
     assert!(Operation::Bind(sel).encode(None).is_err());
     Ok(())
 }
+
+#[test]
+fn table_generation_requires_settlement() -> Result<()> {
+    use contracts::write_identity::LogicalDecisionId;
+    let mut r = decided(1);
+    let mut next = r.reservation.clone();
+    let id = LogicalDecisionId::new("table", 1, next.id.key())?;
+    next.attempt = 2;
+    next.participants[0].action = next.id.action(2, 0);
+    r.decision = Some(Outcome::Abort);
+    assert!(id.advance_table(&r, &next, 42).is_err());
+    r.acknowledged = r.reservation.participants.clone();
+    r.revision += 1;
+    let fresh = id.advance_table(&r, &next, 42)?;
+    assert_ne!(id, fresh);
+    assert!(fresh.advance_table(&r, &next, 42).is_err());
+    next.digest[0] ^= 1;
+    assert!(id.advance_table(&r, &next, 42).is_err());
+    Ok(())
+}

@@ -124,6 +124,7 @@ pub mod unified_view;
 #[cfg(feature = "object")]
 pub mod uploads;
 pub mod validation;
+pub mod write_identity;
 pub mod yaml;
 
 #[cfg(feature = "table")]

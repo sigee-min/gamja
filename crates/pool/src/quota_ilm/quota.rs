@@ -1,6 +1,6 @@
 #[path = "token_bucket.rs"]
 mod token_bucket;
-pub use contracts::ops::QuotaRule;
+pub use contracts::ops::{QuotaRule, QuotaScope};
 use model::Result;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -13,28 +13,6 @@ use std::{
 };
 pub use token_bucket::{AtomicTokenBucket, RateLimitDecision};
 use token_bucket::{ScopeRateBuckets, ScopeRateUpdate};
-
-/// Scope to which a [`QuotaRule`] applies.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum QuotaScope {
-    Tenant(String),
-    Bucket(String),
-    Volume(String),
-}
-
-impl QuotaScope {
-    pub fn tenant(id: impl Into<String>) -> Self {
-        Self::Tenant(id.into())
-    }
-
-    pub fn bucket(id: impl Into<String>) -> Self {
-        Self::Bucket(id.into())
-    }
-
-    pub fn volume(id: impl Into<String>) -> Self {
-        Self::Volume(id.into())
-    }
-}
 
 /// Capacity admission decision returned by [`QuotaEnforcer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

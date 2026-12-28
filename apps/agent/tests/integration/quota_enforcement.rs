@@ -378,3 +378,83 @@ fn controller_quota_sync_updates_lifts_and_survives_transient_outage() -> Result
     node.shutdown()?;
     ctrl_srv.shutdown()
 }
+
+#[test]
+fn logical_quota_transitions() -> Result<()> {
+    use contracts::ops::{Contribution, Fence, OwnerBinding};
+    use contracts::write_identity::{DecisionEvidence::*, *};
+    use pool::quota_ilm::transition::{Bytes, Event::*, Phase::*, transition};
+    let decision = LogicalDecisionId::new("object", 1, vec![1])?;
+    let c = Contribution {
+        decision: decision.clone(),
+        participant: 0,
+        ordinal: 0,
+        owner: OwnerBinding {
+            tenant: "a".into(),
+            dataset: DatasetId(1),
+            incarnation: 1,
+            catalog_revision: 1,
+            owner_generation: 1,
+        },
+        scopes: [QuotaScope::tenant("a"), QuotaScope::tenant("a")].into(),
+        before: 0,
+        after: 1,
+    };
+    assert_eq!(c.scopes.len(), 1);
+    let fence = Fence {
+        route_generation: 1,
+        term: 1,
+        policy_revision: 1,
+    };
+    let bytes = |committed, outstanding| Bytes {
+        committed,
+        outstanding,
+    };
+    let (empty, held, paid) = (bytes(0, 0), bytes(0, 1), bytes(1, 0));
+    let [commit, abort] = [Commit(&decision), Abort(&decision)].map(|e| Resolve(Some(e)));
+    let apply = |p, b, e| transition(p, b, &c, fence, fence, e);
+    let mut pins = std::collections::HashSet::new();
+    let mut state = (Absent, empty);
+    for serial in [1, 2] {
+        let attempt = AttemptId::new(0, 1, serial)?;
+        for index in [0, 1] {
+            assert!(pins.insert((attempt, ReferenceOrdinal::try_from(index).unwrap())));
+            state = apply(state.0, state.1, Hold)?;
+            assert_eq!(state, (Held(&c), held));
+        }
+    }
+    assert!(AttemptId::new(0, 1, 1 << 96).is_err());
+    assert!(ReferenceOrdinal::try_from(usize::MAX).is_err());
+    let (h, p, a, done) = (Held(&c), Prepared(&c), Aborted(&c), Committed(&c));
+    for (phase, b, event, expected) in [
+        (h, held, Prepare, (p, held)),
+        (h, held, Resolve(None), (h, held)),
+        (p, held, Resolve(None), (p, held)),
+        (h, held, abort, (a, empty)),
+        (p, held, abort, (a, empty)),
+        (a, empty, abort, (a, empty)),
+        (p, held, commit, (done, paid)),
+        (done, paid, commit, (done, paid)),
+    ] {
+        assert_eq!(apply(phase, b, event)?, expected);
+    }
+    let other = LogicalDecisionId::new("object", 1, vec![2])?;
+    for (phase, b, event) in [
+        (h, held, commit),
+        (a, empty, commit),
+        (done, paid, abort),
+        (p, held, Resolve(Some(Abort(&other)))),
+        (Absent, bytes(u64::MAX, 0), Hold),
+        (h, empty, abort),
+    ] {
+        assert!(apply(phase, b, event).is_err());
+    }
+    assert!(transition(h, held, &c, fence, Fence { term: 2, ..fence }, Prepare).is_err());
+    let mut edit = c.clone();
+    edit.before = 2;
+    assert!(transition(h, held, &edit, fence, fence, Hold).is_err());
+    assert!(transition(Prepared(&edit), empty, &edit, fence, fence, commit).is_err());
+    edit.owner.tenant.clear();
+    assert!(transition(Absent, empty, &edit, fence, fence, Hold).is_err());
+    Ok(())
+}

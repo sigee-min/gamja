@@ -9,6 +9,7 @@ mod auth_alg;
 mod doctor;
 mod lifecycle;
 mod limits;
+mod ownership;
 mod storage_profile;
 #[cfg(any(feature = "control", feature = "table"))]
 pub mod table_telemetry;
@@ -36,6 +37,7 @@ pub use doctor::{
 };
 pub use lifecycle::{IlmAction, IlmPolicy, IlmRule, SnapshotSchedule};
 pub use limits::{QuotaRule, TenantQuota, ZeroKnobLimits, compute_zero_knob_limits};
+pub use ownership::{Contribution, Fence, OwnerBinding, QuotaScope};
 pub use storage_profile::{
     BucketProfileBinding, COLD_RF1_RISK_STATEMENT, ColdRf1RiskAcknowledgement,
     MAX_PROFILE_REQUIRED_TAGS, MAX_STORAGE_PROFILE_ID_BYTES, MIN_PROFILE_PROBE_BYTES,
