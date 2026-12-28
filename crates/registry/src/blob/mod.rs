@@ -3,14 +3,28 @@ use crate::{
     wire::{self, Error, Reply, Result},
 };
 mod read;
-/// A HEAD response advertises the selected representation without opening a body stream.
+/// Build response headers for a blob/manifest representation (used directly for HEAD/empty
+/// responses and as the header envelope for streamed GET responses).
 pub(crate) fn head_object_reply(
     total: u64,
     media: &str,
     digest: &str,
     range: Option<(u64, u64)>,
 ) -> Reply {
-    response_headers(total, media, digest, range)
+    let (offset, length) = range.unwrap_or((0, total));
+    let mut response = wire::empty(if range.is_some() { 206 } else { 200 });
+    wire::header(&mut response, "content-type", media);
+    wire::header(&mut response, "docker-content-digest", digest);
+    wire::header(&mut response, "content-length", &length.to_string());
+    wire::header(&mut response, "accept-ranges", "bytes");
+    if range.is_some() {
+        wire::header(
+            &mut response,
+            "content-range",
+            &format!("bytes {}-{}/{}", offset, offset + length - 1, total),
+        );
+    }
+    response
 }
 
 impl Gateway {
@@ -62,21 +76,4 @@ impl Gateway {
             range,
         ))
     }
-}
-
-fn response_headers(total: u64, media: &str, digest: &str, range: Option<(u64, u64)>) -> Reply {
-    let (offset, length) = range.unwrap_or((0, total));
-    let mut response = wire::empty(if range.is_some() { 206 } else { 200 });
-    wire::header(&mut response, "content-type", media);
-    wire::header(&mut response, "docker-content-digest", digest);
-    wire::header(&mut response, "content-length", &length.to_string());
-    wire::header(&mut response, "accept-ranges", "bytes");
-    if range.is_some() {
-        wire::header(
-            &mut response,
-            "content-range",
-            &format!("bytes {}-{}/{}", offset, offset + length - 1, total),
-        );
-    }
-    response
 }

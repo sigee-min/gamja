@@ -20,7 +20,7 @@ pub use types::{
 
 use crate::ClientPeer;
 use crate::{Action, EcrAuthzRequest, server::Gateway, wire::Reply};
-use hyper::{Request, body::Body as _, body::Incoming};
+use hyper::{Request, body::Incoming};
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 use types::{
@@ -233,6 +233,35 @@ impl EcrCall<'_> {
             )),
         })
     }
+
+    async fn run_work<Resp: Serialize + Send + 'static>(
+        &self,
+        ctx: Arc<dyn EcrRequestContext>,
+        work: impl FnOnce(&crate::server::State, &dyn EcrRequestContext) -> Result<Resp, EcrError>
+        + Send
+        + 'static,
+    ) -> Result<Reply, EcrError> {
+        let resp = self
+            .gateway
+            .work(move |state| Ok(work(&state, ctx.as_ref())))
+            .await
+            .map_err(EcrError::from)??;
+        json_reply(&resp)
+    }
+
+    async fn run_repo<Req: DeserializeOwned + Send + 'static, Resp: Serialize + Send + 'static>(
+        &self,
+        action: Action,
+        repo: impl FnOnce(&Req) -> &str,
+        work: impl FnOnce(&crate::server::State, &dyn EcrRequestContext, Req) -> Result<Resp, EcrError>
+        + Send
+        + 'static,
+    ) -> Result<Reply, EcrError> {
+        let req: Req = decode_body(self.body)?;
+        let ctx = self.authorize(action, &[repo(&req)]).await?;
+        self.run_work(ctx, move |state, ctx| work(state, ctx, req))
+            .await
+    }
 }
 
 fn decode_body<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, EcrError> {
@@ -269,16 +298,11 @@ async fn dispatch(
         Err(_) => return Err(EcrError::access_denied("registry access denied")),
     }
 
-    let max_bytes = gateway.state.config.max_manifest_bytes;
-    let upper = body.size_hint().upper().unwrap_or(max_bytes as u64);
-    if upper > max_bytes as u64 {
-        return Err(EcrError::limit_exceeded("ECR request body exceeds limit"));
-    }
-    let charge = (upper as usize * 4)
-        .saturating_add(65536)
-        .min(max_bytes * 4);
-    let _memory = gateway.json_memory_size(charge).await?;
-    let bytes = crate::server::manifest_bytes(body, max_bytes).await?;
+    let (bytes, _memory) = gateway
+        .read_limited_body(body, || {
+            EcrError::limit_exceeded("ECR request body exceeds limit")
+        })
+        .await?;
     let Some(op) = EcrOperation::parse(action) else {
         return Err(EcrError::unsupported_operation(format!(
             "unsupported ECR operation '{action}'"
@@ -296,15 +320,12 @@ async fn dispatch(
 
     match op {
         EcrOperation::CreateRepository => {
-            let req: CreateRepositoryReq = decode_body(&bytes)?;
-            let ctx = call
-                .authorize(Action::Push, &[req.repository_name.as_str()])
-                .await?;
-            let resp = run_ecr_work(gateway, move |state| {
-                ops::create_repository(&state, ctx.as_ref(), req)
-            })
-            .await?;
-            json_reply(&resp)
+            call.run_repo(
+                Action::Push,
+                |r: &CreateRepositoryReq| &r.repository_name,
+                ops::create_repository,
+            )
+            .await
         }
         EcrOperation::DescribeRepositories => {
             let req: DescribeRepositoriesReq = decode_body(&bytes)?;
@@ -319,80 +340,66 @@ async fn dispatch(
             } else {
                 call.authorize(Action::Pull, &names).await?
             };
-            let resp = run_ecr_work(gateway, move |state| {
-                ops::describe_repositories(&state, ctx.as_ref(), req)
+            call.run_work(ctx, move |state, ctx| {
+                ops::describe_repositories(state, ctx, req)
             })
-            .await?;
-            json_reply(&resp)
+            .await
         }
         EcrOperation::DeleteRepository => {
-            let req: DeleteRepositoryReq = decode_body(&bytes)?;
-            let ctx = call
-                .authorize(Action::Delete, &[req.repository_name.as_str()])
-                .await?;
-            let resp = run_ecr_work(gateway, move |state| {
-                ops::delete_repository(&state, ctx.as_ref(), req)
-            })
-            .await?;
-            json_reply(&resp)
+            call.run_repo(
+                Action::Delete,
+                |r: &DeleteRepositoryReq| &r.repository_name,
+                ops::delete_repository,
+            )
+            .await
         }
         EcrOperation::ListImages => {
-            let req: ListImagesReq = decode_body(&bytes)?;
-            call.authorize(Action::Pull, &[req.repository_name.as_str()])
-                .await?;
-            let resp = run_ecr_work(gateway, move |state| ops::list_images(&state, req)).await?;
-            json_reply(&resp)
+            call.run_repo(
+                Action::Pull,
+                |r: &ListImagesReq| &r.repository_name,
+                |state, _, req| ops::list_images(state, req),
+            )
+            .await
         }
         EcrOperation::DescribeImages => {
-            let req: DescribeImagesReq = decode_body(&bytes)?;
-            let ctx = call
-                .authorize(Action::Pull, &[req.repository_name.as_str()])
-                .await?;
-            let resp = run_ecr_work(gateway, move |state| {
-                ops::describe_images(&state, ctx.as_ref(), req)
-            })
-            .await?;
-            json_reply(&resp)
+            call.run_repo(
+                Action::Pull,
+                |r: &DescribeImagesReq| &r.repository_name,
+                ops::describe_images,
+            )
+            .await
         }
         EcrOperation::BatchGetImage => {
-            let req: BatchGetImageReq = decode_body(&bytes)?;
-            let ctx = call
-                .authorize(Action::Pull, &[req.repository_name.as_str()])
-                .await?;
-            let resp = run_ecr_work(gateway, move |state| {
-                ops::batch_get_image(&state, ctx.as_ref(), req)
-            })
-            .await?;
-            json_reply(&resp)
+            call.run_repo(
+                Action::Pull,
+                |r: &BatchGetImageReq| &r.repository_name,
+                ops::batch_get_image,
+            )
+            .await
         }
         EcrOperation::BatchDeleteImage => {
-            let req: BatchDeleteImageReq = decode_body(&bytes)?;
-            call.authorize(Action::Delete, &[req.repository_name.as_str()])
-                .await?;
-            let resp =
-                run_ecr_work(gateway, move |state| ops::batch_delete_image(&state, req)).await?;
-            json_reply(&resp)
+            call.run_repo(
+                Action::Delete,
+                |r: &BatchDeleteImageReq| &r.repository_name,
+                |state, _, req| ops::batch_delete_image(state, req),
+            )
+            .await
         }
         EcrOperation::BatchCheckLayerAvailability => {
-            let req: BatchCheckLayerAvailabilityReq = decode_body(&bytes)?;
-            call.authorize(Action::Pull, &[req.repository_name.as_str()])
-                .await?;
-            let resp = run_ecr_work(gateway, move |state| {
-                ops::batch_check_layer_availability(&state, req)
-            })
-            .await?;
-            json_reply(&resp)
+            call.run_repo(
+                Action::Pull,
+                |r: &BatchCheckLayerAvailabilityReq| &r.repository_name,
+                |state, _, req| ops::batch_check_layer_availability(state, req),
+            )
+            .await
         }
         EcrOperation::PutImage => {
-            let req: PutImageReq = decode_body(&bytes)?;
-            let ctx = call
-                .authorize(Action::Push, &[req.repository_name.as_str()])
-                .await?;
-            let resp = run_ecr_work(gateway, move |state| {
-                ops::put_image(&state, ctx.as_ref(), req)
-            })
-            .await?;
-            json_reply(&resp)
+            call.run_repo(
+                Action::Push,
+                |r: &PutImageReq| &r.repository_name,
+                ops::put_image,
+            )
+            .await
         }
         EcrOperation::GetAuthorizationToken => {
             let req: GetAuthorizationTokenReq = decode_body(&bytes)?;
@@ -410,14 +417,4 @@ async fn dispatch(
             json_reply(&GetAuthorizationTokenResp { authorization_data })
         }
     }
-}
-
-async fn run_ecr_work<T: Send + 'static>(
-    gateway: &Gateway,
-    work: impl FnOnce(Arc<crate::server::State>) -> Result<T, EcrError> + Send + 'static,
-) -> Result<T, EcrError> {
-    gateway
-        .work(move |state| Ok(work(state)))
-        .await
-        .map_err(EcrError::from)?
 }

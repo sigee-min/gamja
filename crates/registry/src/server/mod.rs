@@ -10,7 +10,10 @@ use crate::{
 use bytes::Bytes;
 use contracts::{ObjectService, table::PlatformTableClient};
 use http_body_util::BodyExt;
-use hyper::{Request, body::Incoming};
+use hyper::{
+    Request,
+    body::{Body as _, Incoming},
+};
 use locks::{KeyedLockGuard, KeyedLockTable};
 use model::{DatasetId, Result as DomainResult};
 
@@ -222,6 +225,28 @@ impl Gateway {
             _external: external,
         })
     }
+    pub(crate) async fn read_limited_body<E>(
+        &self,
+        body: Incoming,
+        too_large: impl FnOnce() -> E,
+    ) -> std::result::Result<(Bytes, Memory), E>
+    where
+        E: From<Error>,
+    {
+        let max_bytes = self.state.config.max_manifest_bytes;
+        let upper = body.size_hint().upper().unwrap_or(max_bytes as u64);
+        if upper > max_bytes as u64 {
+            return Err(too_large());
+        }
+        let charge = (upper as usize * 4)
+            .saturating_add(65536)
+            .min(max_bytes * 4);
+        let memory = self.json_memory_size(charge).await?;
+        let bytes = streaming::http::collect_limited_body(body, max_bytes)
+            .await
+            .map_err(|err| Error::new(err.request_status(), "SIZE_INVALID", err.message()))?;
+        Ok((bytes, memory))
+    }
     pub(crate) fn location(&self, path: &str) -> String {
         self.state.config.public_origin.as_ref().map_or_else(
             || path.into(),
@@ -247,16 +272,6 @@ impl Gateway {
             .durable_spool_counters()
             .map_err(|err| model::Error::corruption(err.message))
     }
-}
-
-pub(crate) async fn manifest_bytes<B>(body: B, limit: usize) -> Result<Bytes>
-where
-    B: BodyExt,
-    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    streaming::http::collect_limited_body(body, limit)
-        .await
-        .map_err(|err| Error::new(err.request_status(), "SIZE_INVALID", err.message()))
 }
 
 #[cfg(test)]

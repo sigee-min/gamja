@@ -95,41 +95,10 @@ pub(crate) async fn handle(
 ) -> Result<Reply> {
     validate_reference(&reference, &method)?;
     match method {
-        http::Method::PUT => {
-            put::PutManifestCommand {
-                repo,
-                reference,
-                headers,
-                body,
-            }
-            .execute(gateway)
-            .await
-        }
-        http::Method::GET => {
-            get::GetManifestCommand {
-                repo,
-                reference,
-                headers,
-                head: false,
-            }
-            .execute(gateway)
-            .await
-        }
-        http::Method::HEAD => {
-            get::GetManifestCommand {
-                repo,
-                reference,
-                headers,
-                head: true,
-            }
-            .execute(gateway)
-            .await
-        }
-        http::Method::DELETE => {
-            delete::DeleteManifestCommand { repo, reference }
-                .execute(gateway)
-                .await
-        }
+        http::Method::PUT => put::execute(gateway, repo, reference, headers, body).await,
+        http::Method::GET => get::execute(gateway, repo, reference, headers, false).await,
+        http::Method::HEAD => get::execute(gateway, repo, reference, headers, true).await,
+        http::Method::DELETE => delete::execute(gateway, repo, reference).await,
         _ => Err(Error::new(
             405,
             "UNSUPPORTED",

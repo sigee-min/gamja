@@ -3,8 +3,8 @@ use http::{HeaderValue, Response};
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use serde_json::json;
 use std::sync::OnceLock;
-pub type Body = UnsyncBoxBody<Bytes, std::io::Error>;
-pub type Reply = Response<Body>;
+pub(crate) type Body = UnsyncBoxBody<Bytes, std::io::Error>;
+pub(crate) type Reply = Response<Body>;
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 /// OCI distribution error response.
 ///
