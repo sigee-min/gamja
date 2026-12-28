@@ -13,9 +13,9 @@ use crate::{
     ControllerContext,
     reconcile::{
         API, APPLYING, CrRun, EXPIRED, FOREIGN, INVALID, OutputIntent, PLAN, READY, ReconcileError,
-        SECRET, SecretOutput, WatchedController, build_public_client, change_action_labels,
-        deploy_error, engine_error_reason, fetch_exported_secrets, manager_id,
-        plan_resource_counts, validate_role_arn, verify_post_apply,
+        SECRET, SecretOutput, WatchedController, build_public_client, deploy_error,
+        engine_error_reason, fetch_exported_secrets, manager_id, plan_resource_counts,
+        validate_role_arn, verify_post_apply,
     },
 };
 use k8s_openapi::jiff::Timestamp;
@@ -199,14 +199,8 @@ impl PreviewController {
         if preview_spec.stack.account.is_none() {
             preview_spec.stack.account = Some(account.clone());
         }
-        let validated = spec::validate_preview(&preview_spec, &cr.name).map_err(|errors| {
-            let msg = errors
-                .iter()
-                .map(|e| format!("{:?} at {}", e.kind, e.path))
-                .collect::<Vec<_>>()
-                .join("; ");
-            ReconcileError::new(INVALID, msg)
-        })?;
+        let validated = spec::validate_preview(&preview_spec, &cr.name)
+            .map_err(|errors| deploy_error(DeployError::Validation(errors)))?;
 
         let created_at_ms = resolve_created_at_ms(cr, prior, self.clock.as_ref());
         let created_at_str = format_timestamp_ms(created_at_ms)?;
@@ -359,9 +353,6 @@ impl PreviewController {
             || summary.manager.is_none()
             || summary.spec_digest != pre_drift.plan.spec_digest.0
         {
-            if !already_applied {
-                cr.set_outcome_condition(APPLYING, APPLYING).await?;
-            }
             cr.ensure_unchanged().await?;
             let report = deploy_branch(
                 &deploy_client,
@@ -372,11 +363,7 @@ impl PreviewController {
             )
             .await
             .map_err(deploy_error)?;
-            for change in &report.apply.applied {
-                if let Some((_, event_reason)) = change_action_labels(change.action) {
-                    cr.emit_event(event_reason, event_reason, false).await;
-                }
-            }
+            cr.emit_change_events(&report.apply.applied).await;
             let post_drift = drift_branch(
                 &deploy_client,
                 &resolved,

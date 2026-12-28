@@ -4,9 +4,8 @@ use crate::{
     ControllerContext,
     reconcile::{
         APPLY, APPLYING, CrRun, DRIFTED, FOREIGN, INVALID, OutputIntent, PLAN, READY, SECRET,
-        WatchedController, build_public_client, change_action_labels, deploy_error,
-        engine_error_reason, manager_id, plan_resource_counts, validate_role_arn,
-        verify_post_apply,
+        WatchedController, build_public_client, deploy_error, engine_error_reason, manager_id,
+        plan_resource_counts, validate_role_arn, verify_post_apply,
     },
 };
 use flate2::{Compression, write::GzEncoder};
@@ -195,11 +194,7 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
             cr.emit_event("IndexRetained", &retained.to_string(), false)
                 .await;
         }
-        for change in report.applied {
-            if let Some((_, reason)) = change_action_labels(change.action) {
-                cr.emit_event(reason, reason, false).await;
-            }
-        }
+        cr.emit_change_events(&report.applied).await;
         if let Some(failed) = report.failed {
             return Err(deploy_error(DeployError::ApplyFailed(failed)).reason);
         }
