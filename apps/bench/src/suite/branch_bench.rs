@@ -4,7 +4,7 @@
 //! rows against discovering the same `10_000` changes on a `0`-pre-base baseline store (#1582).
 
 use super::{BenchMetric, summarize_metric};
-use crate::{Result, metrics::Series, settings::Args};
+use crate::{Result, metrics::Series, settings::Args, vector::data::nanos};
 use branch::keys::{
     HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, HistoryChangeKind, branch_hist_gen_key,
 };
@@ -33,63 +33,42 @@ fn populate_hist_gen_entries(
 ) -> Result<u64> {
     let put_val = HistoryChangeKind::Put.encode();
     let del_val = HistoryChangeKind::Delete.encode();
-    let mut keys_buf: Vec<Vec<u8>> = Vec::with_capacity(WRITE_BATCH_SIZE);
-
+    let mut keys_buf = Vec::with_capacity(WRITE_BATCH_SIZE);
     let mut marker_written = false;
     let mut current_gen = 0u64;
-
-    let mut remaining = pre_base_rows;
-    let mut row_id = 0u64;
-    while remaining > 0 {
-        let count = remaining.min(WRITE_BATCH_SIZE);
-        current_gen += 1;
-        keys_buf.clear();
-        for _ in 0..count {
-            let mut uk = [0u8; 12];
-            uk[..4].copy_from_slice(b"row/");
-            uk[4..].copy_from_slice(&row_id.to_be_bytes());
-            keys_buf.push(branch_hist_gen_key(current_gen, &uk)?);
-            row_id += 1;
+    let mut write_phase = |mut remaining: usize, include_deletes: bool| -> Result<u64> {
+        let mut row_id = 0u64;
+        while remaining > 0 {
+            let count = remaining.min(WRITE_BATCH_SIZE);
+            current_gen += 1;
+            keys_buf.clear();
+            for _ in 0..count {
+                let mut uk = [0u8; 12];
+                uk[..4].copy_from_slice(b"row/");
+                uk[4..].copy_from_slice(&row_id.to_be_bytes());
+                keys_buf.push(branch_hist_gen_key(current_gen, &uk)?);
+                row_id += 1;
+            }
+            let mut ops: Vec<KvOp<'_>> = Vec::with_capacity(count + 1);
+            for (idx, k) in keys_buf.iter().enumerate() {
+                let val = if include_deletes && idx % 5 == 0 {
+                    &del_val
+                } else {
+                    &put_val
+                };
+                ops.push(KvOp::Put(k.as_slice(), val));
+            }
+            if !marker_written {
+                ops.push(KvOp::Put(HIST_GEN_MARKER, &HIST_GEN_MARKER_VALUE));
+                marker_written = true;
+            }
+            store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
+            remaining -= count;
         }
-        let mut ops: Vec<KvOp<'_>> = Vec::with_capacity(count + 1);
-        for k in &keys_buf {
-            ops.push(KvOp::Put(k.as_slice(), &put_val));
-        }
-        if !marker_written {
-            ops.push(KvOp::Put(HIST_GEN_MARKER, &HIST_GEN_MARKER_VALUE));
-            marker_written = true;
-        }
-        store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
-        remaining -= count;
-    }
-
-    let base_gen = current_gen;
-    let mut post_remaining = post_base_rows;
-    let mut post_id = 0u64;
-    while post_remaining > 0 {
-        let count = post_remaining.min(WRITE_BATCH_SIZE);
-        current_gen += 1;
-        keys_buf.clear();
-        for _ in 0..count {
-            let mut uk = [0u8; 12];
-            uk[..4].copy_from_slice(b"row/");
-            uk[4..].copy_from_slice(&post_id.to_be_bytes());
-            keys_buf.push(branch_hist_gen_key(current_gen, &uk)?);
-            post_id += 1;
-        }
-        let mut ops: Vec<KvOp<'_>> = Vec::with_capacity(count + 1);
-        for (idx, k) in keys_buf.iter().enumerate() {
-            let val = if idx % 5 == 0 { &del_val } else { &put_val };
-            ops.push(KvOp::Put(k.as_slice(), val));
-        }
-        if !marker_written {
-            ops.push(KvOp::Put(HIST_GEN_MARKER, &HIST_GEN_MARKER_VALUE));
-            marker_written = true;
-        }
-        store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
-        post_remaining -= count;
-    }
-
+        Ok(current_gen)
+    };
+    let base_gen = write_phase(pre_base_rows, false)?;
+    write_phase(post_base_rows, true)?;
     Ok(base_gen)
 }
 
@@ -138,11 +117,11 @@ fn measure_drift(
     for _ in 0..samples {
         let t0 = Instant::now();
         let (discovered, keys_read) = scan_all_post_base(store, base_gen)?;
-        let elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let elapsed_ns = nanos(t0);
         let ok = discovered == POST_BASE_CHANGES && keys_read == POST_BASE_CHANGES as u64;
         series.push(elapsed_ns, bytes_per_sample, ok);
     }
-    let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    let elapsed_ns = nanos(started);
     Ok(summarize_metric(
         "branch",
         name,

@@ -5,12 +5,12 @@ use crate::{
     Result,
     metrics::Series,
     settings::Args,
-    vector::data::{Rng, nanos},
+    vector::data::{fill_bytes, nanos},
 };
+use bench::s3_fixture::S3Fixture;
 use bytes::Bytes;
 use model::{DatasetId, Error};
 use std::{
-    collections::HashMap as ObjectMap,
     fs,
     sync::{
         Arc,
@@ -18,27 +18,17 @@ use std::{
     },
     time::Instant,
 };
-#[path = "../s3_fixture.rs"]
-mod fixture;
-const DIRECTORY_ERROR: &str = "bench static directory";
-const BUCKET: &str = "bench-bucket";
-const DATASET: DatasetId = DatasetId(7);
-const ACCESS_KEY: &str = "AKBENCH0001";
-const SECRET_KEY: &str = "SKBENCH0001SECRET";
+
+const S3_FIXTURE: S3Fixture = S3Fixture {
+    bucket: "bench-bucket",
+    dataset: DatasetId(7),
+    access_key: "AKBENCH0001",
+    secret_key: "SKBENCH0001SECRET",
+    directory_error: "bench static directory",
+};
 const SMALL_BYTES: usize = 4 * 1024;
 const MEDIUM_BYTES: usize = 64 * 1024;
 const CONCURRENT_TASKS: usize = 8;
-
-fn fill_payload(seed: u64, len: usize) -> Bytes {
-    let mut rng = Rng::new(seed);
-    let mut buf = vec![0u8; len];
-    for chunk in buf.chunks_mut(8) {
-        let b = rng.next_u64().to_le_bytes();
-        let n = chunk.len();
-        chunk.copy_from_slice(&b[..n]);
-    }
-    Bytes::from(buf)
-}
 
 struct BudgetCharge {
     used: Arc<AtomicUsize>,
@@ -77,22 +67,22 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
     let dir = args.directory.join("s3");
     fs::create_dir(&dir)?;
 
-    let gateway = fixture::gateway(16, 64, Some(bounded_memory_reserve(64 * 1024 * 1024)))?;
+    let gateway = S3_FIXTURE.gateway(16, 64, Some(bounded_memory_reserve(64 * 1024 * 1024)))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()?;
 
     let iters = args.settings.iterations.clamp(128, 1024);
-    let payload_4k = fill_payload(args.settings.seed ^ 0x5333_0004, SMALL_BYTES);
-    let payload_64k = fill_payload(args.settings.seed ^ 0x5333_0064, MEDIUM_BYTES);
+    let payload_4k = Bytes::from(fill_bytes(args.settings.seed ^ 0x5333_0004, SMALL_BYTES));
+    let payload_64k = Bytes::from(fill_bytes(args.settings.seed ^ 0x5333_0064, MEDIUM_BYTES));
 
     runtime.block_on(async {
         // Warmup
         for i in 0..8 {
             let k = format!("warm/{i}");
-            let _ = fixture::put(&gateway, &k, payload_4k.clone()).await;
-            let _ = fixture::drain(&gateway, &k, SMALL_BYTES).await;
+            let _ = S3_FIXTURE.put(&gateway, &k, payload_4k.clone()).await;
+            let _ = S3_FIXTURE.drain(&gateway, &k, SMALL_BYTES).await;
         }
 
         // 1) In-process PutObject 4 KiB
@@ -101,7 +91,8 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
         for i in 0..iters {
             let key = format!("obj4k/{i:06}");
             let t0 = Instant::now();
-            let ok = fixture::put(&gateway, &key, payload_4k.clone())
+            let ok = S3_FIXTURE
+                .put(&gateway, &key, payload_4k.clone())
                 .await
                 .is_ok();
             put4k.push(nanos(t0), if ok { SMALL_BYTES as u64 } else { 0 }, ok);
@@ -114,7 +105,7 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
         for i in 0..iters {
             let key = format!("obj4k/{:06}", i % iters);
             let t0 = Instant::now();
-            let ok = fixture::drain(&gateway, &key, SMALL_BYTES).await.is_ok();
+            let ok = S3_FIXTURE.drain(&gateway, &key, SMALL_BYTES).await.is_ok();
             get4k.push(nanos(t0), if ok { SMALL_BYTES as u64 } else { 0 }, ok);
         }
         let get4k_elapsed = nanos(wall);
@@ -130,7 +121,7 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
                 for op in 0..per_task {
                     let key = format!("obj4k/{:06}", (tid * per_task + op) % iters);
                     let t0 = Instant::now();
-                    let ok = fixture::drain(&gw, &key, SMALL_BYTES).await.is_ok();
+                    let ok = S3_FIXTURE.drain(&gw, &key, SMALL_BYTES).await.is_ok();
                     local.push((nanos(t0), ok));
                 }
                 local
@@ -152,7 +143,8 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
         for i in 0..med_iters {
             let key = format!("obj64k/{i:06}");
             let t0 = Instant::now();
-            let ok = fixture::put(&gateway, &key, payload_64k.clone())
+            let ok = S3_FIXTURE
+                .put(&gateway, &key, payload_64k.clone())
                 .await
                 .is_ok();
             put64k.push(nanos(t0), if ok { MEDIUM_BYTES as u64 } else { 0 }, ok);
@@ -165,7 +157,7 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
         for i in 0..med_iters {
             let key = format!("obj64k/{:06}", i % med_iters);
             let t0 = Instant::now();
-            let ok = fixture::drain(&gateway, &key, MEDIUM_BYTES).await.is_ok();
+            let ok = S3_FIXTURE.drain(&gateway, &key, MEDIUM_BYTES).await.is_ok();
             get64k.push(nanos(t0), if ok { MEDIUM_BYTES as u64 } else { 0 }, ok);
         }
         let get64k_elapsed = nanos(wall);
@@ -220,14 +212,16 @@ fn partial_read_releases_budget_on_drop() -> Result<()> {
     use futures_util::StreamExt;
     let limit = 64 * 1024 * 1024;
     let reserve = bounded_memory_reserve(limit);
-    let gw = fixture::gateway(1, 8, Some(reserve.clone()))?;
+    let gw = S3_FIXTURE.gateway(1, 8, Some(reserve.clone()))?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
             let len = 32 * MEDIUM_BYTES;
-            fixture::put(&gw, "partial", fill_payload(1, len)).await?;
-            let mut body = fixture::get(&gw, "partial").await?;
+            S3_FIXTURE
+                .put(&gw, "partial", Bytes::from(fill_bytes(1, len)))
+                .await?;
+            let mut body = S3_FIXTURE.get(&gw, "partial").await?;
             let first = body.next().await.ok_or("empty body")??;
             assert!(first.len() < len);
             assert!(matches!(reserve(limit), Err(Error::ResourceExhausted(_))));

@@ -1,13 +1,13 @@
 //! `crates/volume` + `crates/pool` concurrent small-object, large-blob, and write-approval coalescing benchmarks.
 
-use super::{BenchMetric, summarize_metric};
+use super::{BenchMetric, run_parallel_series, summarize_metric};
 use crate::{
     Result,
     metrics::Series,
     settings::Args,
-    vector::data::{Rng, nanos},
+    vector::data::{fill_bytes, nanos},
 };
-use model::{DatasetId, Error, ObjectCondition};
+use model::{DatasetId, ObjectCondition};
 use std::{
     fs,
     io::Cursor,
@@ -24,17 +24,6 @@ const DATASET: DatasetId = DatasetId(1);
 const SMALL_BYTES: usize = 4 * 1024;
 const LARGE_BYTES: usize = 256 * 1024;
 const THREADS: usize = 4;
-
-fn fill_bytes(seed: u64, len: usize) -> Vec<u8> {
-    let mut rng = Rng::new(seed);
-    let mut out = vec![0u8; len];
-    for chunk in out.chunks_mut(8) {
-        let b = rng.next_u64().to_le_bytes();
-        let n = chunk.len();
-        chunk.copy_from_slice(&b[..n]);
-    }
-    out
-}
 
 pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
     let dir = args.directory.join("storage");
@@ -63,25 +52,14 @@ impl ApprovalWorkers {
                 let rt = Arc::clone(runtime);
                 thread::spawn(move || {
                     while !rt.is_closed_and_idle().unwrap_or(true) {
-                        match rt.dispatch_batch(Duration::from_millis(10)) {
-                            Ok(n) if n > 0 => {
-                                if rt
-                                    .pending_status()
-                                    .is_ok_and(|s| s.max_occupied() >= s.max_lane / 2)
-                                {
-                                    rt.notify_checkpoint();
-                                }
-                            }
-                            Ok(_) => {
-                                if rt
-                                    .pending_status()
-                                    .is_ok_and(|s| s.max_occupied() >= s.max_lane / 2)
-                                {
-                                    rt.notify_checkpoint();
-                                }
-                            }
-                            Err(Error::OutcomeUnknown(_)) => break,
-                            Err(_) => break,
+                        if rt.dispatch_batch(Duration::from_millis(10)).is_err() {
+                            break;
+                        }
+                        if rt
+                            .pending_status()
+                            .is_ok_and(|s| s.max_occupied() >= s.max_lane / 2)
+                        {
+                            rt.notify_checkpoint();
                         }
                     }
                 })
@@ -135,76 +113,45 @@ fn bench_pool_objects(args: &Args, dir: &std::path::Path) -> Result<Vec<BenchMet
     let objects = runtime.user_objects();
 
     let small_per_thread = (args.settings.iterations / 2).clamp(16, 128);
-    let small_payload = Arc::new(fill_bytes(args.settings.seed ^ 0x534D_414C, SMALL_BYTES));
+    let small_payload = fill_bytes(args.settings.seed ^ 0x534D_414C, SMALL_BYTES);
 
     // 1) Concurrent small-object PUT (exercises SharedPool write-approval coalescing)
-    let wall = Instant::now();
-    let put_samples: Vec<Vec<(u64, bool)>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(THREADS);
-        for tid in 0..THREADS {
-            let svc = Arc::clone(&objects);
-            let payload = Arc::clone(&small_payload);
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::with_capacity(small_per_thread);
-                for op in 0..small_per_thread {
-                    let key = format!("small/{tid:02}/{op:06}");
-                    let t0 = Instant::now();
-                    let ok = svc
-                        .put_object_bytes(DATASET, &key, &payload, ObjectCondition::Any, b"meta")
-                        .is_ok();
-                    local.push((nanos(t0), ok));
-                }
-                local
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-    let small_put_elapsed = nanos(wall);
-    let mut small_put_series = Series::new(THREADS * small_per_thread);
-    for local in put_samples {
-        for (dt, ok) in local {
-            small_put_series.push(dt, if ok { SMALL_BYTES as u64 } else { 0 }, ok);
-        }
-    }
+    let (small_put_series, small_put_elapsed) = run_parallel_series(
+        THREADS,
+        small_per_thread,
+        SMALL_BYTES as u64,
+        |tid, local| {
+            for op in 0..small_per_thread {
+                let key = format!("small/{tid:02}/{op:06}");
+                let t0 = Instant::now();
+                let ok = objects
+                    .put_object_bytes(DATASET, &key, &small_payload, ObjectCondition::Any, b"meta")
+                    .is_ok();
+                local.push((nanos(t0), ok));
+            }
+        },
+    );
 
     // 2) Concurrent small-object GET
-    let wall = Instant::now();
-    let get_samples: Vec<Vec<(u64, bool)>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(THREADS);
-        for tid in 0..THREADS {
-            let svc = Arc::clone(&objects);
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::with_capacity(small_per_thread);
-                let mut buf = Vec::with_capacity(SMALL_BYTES);
-                for op in 0..small_per_thread {
-                    let key = format!("small/{tid:02}/{op:06}");
-                    buf.clear();
-                    let t0 = Instant::now();
-                    let ok = svc
-                        .head_object(DATASET, &key)
-                        .and_then(|info| svc.get_range(&info, 0, info.size, &mut buf))
-                        .is_ok()
-                        && buf.len() == SMALL_BYTES;
-                    local.push((nanos(t0), ok));
-                }
-                local
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-    let small_get_elapsed = nanos(wall);
-    let mut small_get_series = Series::new(THREADS * small_per_thread);
-    for local in get_samples {
-        for (dt, ok) in local {
-            small_get_series.push(dt, if ok { SMALL_BYTES as u64 } else { 0 }, ok);
-        }
-    }
+    let (small_get_series, small_get_elapsed) = run_parallel_series(
+        THREADS,
+        small_per_thread,
+        SMALL_BYTES as u64,
+        |tid, local| {
+            let mut buf = Vec::with_capacity(SMALL_BYTES);
+            for op in 0..small_per_thread {
+                let key = format!("small/{tid:02}/{op:06}");
+                buf.clear();
+                let t0 = Instant::now();
+                let ok = objects
+                    .head_object(DATASET, &key)
+                    .and_then(|info| objects.get_range(&info, 0, info.size, &mut buf))
+                    .is_ok()
+                    && buf.len() == SMALL_BYTES;
+                local.push((nanos(t0), ok));
+            }
+        },
+    );
 
     // 3) Large-blob PUT (256 KiB)
     let large_iters = (args.settings.iterations / 4).clamp(8, 64);
@@ -279,39 +226,18 @@ fn bench_pool_objects(args: &Args, dir: &std::path::Path) -> Result<Vec<BenchMet
 fn bench_write_approval_coalescing(args: &Args, dir: &std::path::Path) -> Result<BenchMetric> {
     let img = dir.join("overlay_coalesce.img");
     let group = Group::create_image(&img, args.settings.capacity_bytes)?;
-    let store = Arc::new(Store::new(group, args.settings.native_limits()?)?);
+    let store = Store::new(group, args.settings.native_limits()?)?;
     let ops_per_thread = args.settings.iterations.clamp(32, 256);
-    let val = Arc::new(fill_bytes(args.settings.seed ^ 0xC0A1_E5CE, 128));
+    let val = fill_bytes(args.settings.seed ^ 0xC0A1_E5CE, 128);
 
-    let wall = Instant::now();
-    let results: Vec<Vec<(u64, bool)>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(THREADS);
-        for tid in 0..THREADS {
-            let s = Arc::clone(&store);
-            let v = Arc::clone(&val);
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::with_capacity(ops_per_thread);
-                for op in 0..ops_per_thread {
-                    let key = format!("coalesce/{tid:02}/{op:08}").into_bytes();
-                    let t0 = Instant::now();
-                    let ok = s.put_kv(&key, &v).is_ok();
-                    local.push((nanos(t0), ok));
-                }
-                local
-            }));
+    let (series, elapsed) = run_parallel_series(THREADS, ops_per_thread, 128, |tid, local| {
+        for op in 0..ops_per_thread {
+            let key = format!("coalesce/{tid:02}/{op:08}").into_bytes();
+            let t0 = Instant::now();
+            let ok = store.put_kv(&key, &val).is_ok();
+            local.push((nanos(t0), ok));
         }
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
     });
-    let elapsed = nanos(wall);
-    let mut series = Series::new(THREADS * ops_per_thread);
-    for local in results {
-        for (dt, ok) in local {
-            series.push(dt, if ok { 128 } else { 0 }, ok);
-        }
-    }
     Ok(summarize_metric(
         "storage",
         "volume_overlay_coalesce_4t",

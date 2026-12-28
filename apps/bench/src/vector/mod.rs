@@ -7,8 +7,9 @@ use self::{
     data::{
         DIM_DENSE, DIM_MV, DenseCorpus, LatencySummary, MV_QUERY_TOKENS, MV_TOKENS_PER_DOC, NPROBE,
         NUM_DENSE_DOCS, NUM_MV_DOCS, NUM_NEEDLE_DOCS, OVERSAMPLE, TOP_K, build_hybrid_schema,
-        build_multivec_schema, doc_id_from_key, generate_dense_corpus, nanos, populate_dense_table,
-        populate_multivec_table, recall_overlap, summarize_series,
+        build_multivec_schema, dense_query_req, generate_dense_corpus, hybrid_query_req,
+        keys_to_doc_ids, measure_recall_queries, nanos, populate_dense_table,
+        populate_multivec_table, recall_at_k, recall_overlap, summarize_series,
     },
     sota::{
         CascadeEarlyStopReport, MicroBatchGemmReport, MultiPartitionPushdownReport,
@@ -18,8 +19,8 @@ use self::{
 };
 use crate::{Result, metrics::Series, settings::Args};
 use contracts::table::{
-    ExecutionPath, FusionStrategy, HybridQueryReq, MultiVectorQueryReq, PayloadPredicate,
-    PayloadValue, TableId, VectorQueryReq, VectorSearchPort,
+    ExecutionPath, HybridQueryReq, MultiVectorQueryReq, PayloadPredicate, PayloadValue, TableId,
+    VectorQueryReq, VectorSearchPort,
 };
 use serde::Serialize;
 use std::{collections::HashSet, fs, sync::Arc, time::Instant};
@@ -30,7 +31,7 @@ use vector::{
     sparse::{BlockMaxWandIndex, rrf_fuse, tokenize_unicode_cjk},
     spfresh::{CentroidDirectory, InMemoryPostingStorage, search_spfresh},
 };
-use volume::{Store, device::Group};
+use volume::Store;
 
 pub use branch::human as human_branch;
 
@@ -116,68 +117,31 @@ pub struct VectorBenchReport {
     pub branch_aware_vector: BranchVectorReport,
 }
 
-fn bench_dense(engine: &TableEngine, tid: TableId, corpus: &DenseCorpus) -> Result<DenseReport> {
+fn bench_dense(
+    engine: &TableEngine,
+    tid: TableId,
+    corpus: &DenseCorpus,
+    truth: &[HashSet<usize>],
+) -> Result<DenseReport> {
     let nq = corpus.queries.len();
-    let mut truth = Vec::with_capacity(nq);
-    for q in &corpus.queries {
-        let mut dists: Vec<(f32, usize)> = (0..NUM_DENSE_DOCS)
-            .map(|i| {
-                let v = &corpus.vectors[i * DIM_DENSE..(i + 1) * DIM_DENSE];
-                (simd::l2_squared_f32(q, v), i)
-            })
-            .collect();
-        dists.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        truth.push(
-            dists
-                .into_iter()
-                .take(TOP_K)
-                .map(|(_, id)| id)
-                .collect::<HashSet<_>>(),
-        );
-    }
-
-    let warm = VectorQueryReq {
-        table_id: tid,
-        index_name: "dense_idx".into(),
-        partition_key: None,
-        vector: corpus.queries[0].clone(),
-        top_k: TOP_K,
-        nprobe: Some(NPROBE),
-        oversample: Some(OVERSAMPLE),
-        filter: None,
-        consistent_read: false,
-        include_vector: false,
-        include_item: false,
-    };
+    let warm = dense_query_req(tid, corpus.queries[0].clone());
     let _ = engine.vector_query(&warm)?;
 
-    let mut series = Series::new(nq);
-    let mut hits_matched = 0usize;
     let mut probed_sum = 0usize;
-    let wall = Instant::now();
-    for (q_idx, q) in corpus.queries.iter().enumerate() {
-        let req = VectorQueryReq {
-            vector: q.clone(),
-            ..warm.clone()
-        };
-        let t0 = Instant::now();
-        let res = engine.vector_query(&req);
-        let dt = nanos(t0);
-        match res {
-            Ok(resp) => {
-                series.push(dt, 0, true);
-                probed_sum += resp.probed_lists;
-                let pred: Vec<usize> = resp
-                    .hits
-                    .iter()
-                    .filter_map(|h| doc_id_from_key(h.key.sk.as_ref()))
-                    .collect();
-                hits_matched += recall_overlap(&pred, &truth[q_idx]);
-            }
-            Err(_) => series.push(dt, 0, false),
-        }
-    }
-    let elapsed_ns = nanos(wall);
+    let (latency, hits_matched) = measure_recall_queries(
+        truth,
+        |q_idx| {
+            let req = VectorQueryReq {
+                vector: corpus.queries[q_idx].clone(),
+                ..warm.clone()
+            };
+            engine.vector_query(&req)
+        },
+        |resp| {
+            probed_sum += resp.probed_lists;
+            keys_to_doc_ids(resp.hits.iter().map(|h| &h.key))
+        },
+    );
     Ok(DenseReport {
         engine: "TableEngine::vector_query (SPFresh RaBitQ4 + FastScan32)",
         dim: DIM_DENSE,
@@ -185,9 +149,9 @@ fn bench_dense(engine: &TableEngine, tid: TableId, corpus: &DenseCorpus) -> Resu
         queries: nq,
         nprobe: NPROBE,
         oversample: OVERSAMPLE,
-        recall_at_10: (hits_matched as f64) / ((nq * TOP_K) as f64),
+        recall_at_10: recall_at_k(hits_matched, nq),
         avg_probed_lists: (probed_sum as f64) / (nq as f64),
-        latency: summarize_series(series, elapsed_ns),
+        latency,
     })
 }
 
@@ -222,62 +186,38 @@ fn bench_hybrid(
         );
     }
 
-    let warm = HybridQueryReq {
-        table_id: tid,
-        dense_index: Some("dense_idx".into()),
-        dense_vector: Some(corpus.queries[0].clone()),
-        sparse_index: Some("bm25_idx".into()),
-        sparse_vector: None,
-        text_query: Some(corpus.query_texts[0].clone()),
-        fusion: FusionStrategy::Rrf { k: 60 },
-        payload_filter: None,
-        top_k: TOP_K,
-        nprobe: Some(NPROBE),
-        ef_search: None,
-        consistent_read: false,
-        include_item: false,
-        explain: true,
-    };
+    let warm = hybrid_query_req(
+        tid,
+        corpus.queries[0].clone(),
+        Some(corpus.query_texts[0].clone()),
+        true,
+    );
     let warm_resp = engine.hybrid_query(&warm)?;
     let exec_path = warm_resp
         .plan
         .map(|p| format!("{:?}", p.execution_path))
         .unwrap_or_else(|| "Unknown".into());
 
-    let mut series = Series::new(nq);
-    let mut hits_matched = 0usize;
-    let wall = Instant::now();
-    for (q_idx, truth_set) in truth.iter().enumerate() {
-        let req = HybridQueryReq {
-            dense_vector: Some(corpus.queries[q_idx].clone()),
-            text_query: Some(corpus.query_texts[q_idx].clone()),
-            ..warm.clone()
-        };
-        let t0 = Instant::now();
-        let res = engine.hybrid_query(&req);
-        let dt = nanos(t0);
-        match res {
-            Ok(resp) => {
-                series.push(dt, 0, true);
-                let pred: Vec<usize> = resp
-                    .items
-                    .iter()
-                    .filter_map(|h| doc_id_from_key(h.key.sk.as_ref()))
-                    .collect();
-                hits_matched += recall_overlap(&pred, truth_set);
-            }
-            Err(_) => series.push(dt, 0, false),
-        }
-    }
-    let elapsed_ns = nanos(wall);
+    let (latency, hits_matched) = measure_recall_queries(
+        &truth,
+        |q_idx| {
+            let req = HybridQueryReq {
+                dense_vector: Some(corpus.queries[q_idx].clone()),
+                text_query: Some(corpus.query_texts[q_idx].clone()),
+                ..warm.clone()
+            };
+            engine.hybrid_query(&req)
+        },
+        |resp| keys_to_doc_ids(resp.items.iter().map(|h| &h.key)),
+    );
     Ok(HybridReport {
         engine: "TableEngine::hybrid_query (SPFresh RaBitQ4 + BlockMaxWand BM25 RRF)",
         fusion: "Rrf(k=60)",
         corpus_docs: NUM_DENSE_DOCS,
         queries: nq,
         execution_path: exec_path,
-        recall_at_10: (hits_matched as f64) / ((nq * TOP_K) as f64),
-        latency: summarize_series(series, elapsed_ns),
+        recall_at_10: recall_at_k(hits_matched, nq),
+        latency,
     })
 }
 
@@ -313,23 +253,11 @@ fn bench_payload_filter(
     }
 
     let pre_req = HybridQueryReq {
-        table_id: tid,
-        dense_index: Some("dense_idx".into()),
-        dense_vector: Some(corpus.queries[0].clone()),
-        sparse_index: None,
-        sparse_vector: None,
-        text_query: None,
-        fusion: FusionStrategy::Rrf { k: 60 },
         payload_filter: Some(PayloadPredicate::Eq {
             attribute: "tier".into(),
             value: PayloadValue::Keyword("needle".into()),
         }),
-        top_k: TOP_K,
-        nprobe: Some(NPROBE),
-        ef_search: None,
-        consistent_read: false,
-        include_item: false,
-        explain: true,
+        ..hybrid_query_req(tid, corpus.queries[0].clone(), None, true)
     };
     let pre_plan_info = engine
         .hybrid_query(&pre_req)?
@@ -523,36 +451,21 @@ fn run_multivec_variant(
     };
     let _ = engine.multi_vector_query(&warm)?;
 
-    let nq = queries.len();
-    let mut series = Series::new(nq);
-    let mut hits_matched = 0usize;
-    let wall = Instant::now();
-    for (q_idx, q) in queries.iter().enumerate() {
-        let req = MultiVectorQueryReq {
-            query_vectors: q.clone(),
-            ..warm.clone()
-        };
-        let t0 = Instant::now();
-        let res = engine.multi_vector_query(&req);
-        let dt = nanos(t0);
-        match res {
-            Ok(resp) => {
-                series.push(dt, 0, true);
-                let pred: Vec<usize> = resp
-                    .items
-                    .iter()
-                    .filter_map(|h| doc_id_from_key(h.key.sk.as_ref()))
-                    .collect();
-                hits_matched += recall_overlap(&pred, &truth[q_idx]);
-            }
-            Err(_) => series.push(dt, 0, false),
-        }
-    }
-    let elapsed_ns = nanos(wall);
+    let (latency, hits_matched) = measure_recall_queries(
+        truth,
+        |q_idx| {
+            let req = MultiVectorQueryReq {
+                query_vectors: queries[q_idx].clone(),
+                ..warm.clone()
+            };
+            engine.multi_vector_query(&req)
+        },
+        |resp| keys_to_doc_ids(resp.items.iter().map(|h| &h.key)),
+    );
     Ok(MultiVecVariantReport {
         compression,
-        recall_at_10: (hits_matched as f64) / ((nq * TOP_K) as f64),
-        latency: summarize_series(series, elapsed_ns),
+        recall_at_10: recall_at_k(hits_matched, queries.len()),
+        latency,
     })
 }
 
@@ -562,20 +475,17 @@ fn open_vector_engine(args: &Args) -> Result<(Arc<Store>, Arc<TableEngine>)> {
     let store_dir = args.directory.join("store");
     fs::create_dir(&store_dir)?;
 
-    let group = Group::create_image(store_dir.join("vector.img"), args.settings.capacity_bytes)?;
     let mut limits = volume::Limits::for_memory_budget(512 << 20)?;
     // Setup compacts the full fixture while branch pins retain history for each index write.
     limits.max_write_operations = 128 * 1024;
     limits.max_transfer_bytes = 4 << 20;
     limits.cache_bytes = args.settings.metadata_cache_bytes;
     limits.max_read_views = limits.max_read_views.max(64);
-    let store = Arc::new(Store::new(group, limits)?);
-    let slab = Arc::new(replication::slab::SlabFabric::open_embedded_container(
-        store.block_container(),
-        Some(Arc::clone(&store)),
-    )?);
-    let engine = Arc::new(TableEngine::new(Arc::clone(&store), slab));
-    Ok((store, engine))
+    bench::open_embedded_table_engine(
+        &store_dir.join("vector.img"),
+        args.settings.capacity_bytes,
+        limits,
+    )
 }
 
 pub fn run_branch(args: &Args) -> Result<BranchVectorReport> {
@@ -606,7 +516,7 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
         populate_dense_table(&engine, tid_hybrid, &corpus)?;
     let dense_truth = compute_dense_truth(&corpus);
 
-    let dense = bench_dense(&engine, tid_hybrid, &corpus)?;
+    let dense = bench_dense(&engine, tid_hybrid, &corpus, &dense_truth)?;
     let hybrid = bench_hybrid(&engine, tid_hybrid, &corpus, &wand)?;
     let payload = bench_payload_filter(
         &engine,

@@ -1,6 +1,6 @@
 use super::data::{
-    DIM_DENSE, DenseCorpus, LatencySummary, NPROBE, NUM_DENSE_DOCS, OVERSAMPLE, Rng, TOP_K, nanos,
-    summarize_series,
+    DIM_DENSE, DenseCorpus, LatencySummary, NUM_DENSE_DOCS, Rng, batch_write_items,
+    dense_query_req, hybrid_query_req, nanos, summarize_series,
 };
 use crate::{Result, metrics::Series};
 use branch::{
@@ -11,10 +11,8 @@ use branch::{
 use contracts::{
     branch::{BranchId, BranchRef, BranchScope, BranchSelector, BranchStatus},
     table::{
-        AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, DeleteItemReq,
-        FusionStrategy, HybridQueryReq, Item, KeyScalar, MAX_BATCH_WRITE_ITEMS, PutItemReq,
-        ReturnValues, TableBranchContext, TableId, TableKey, TablePort, VectorQueryReq,
-        VectorSearchPort,
+        AttributeValue, DeleteItemReq, HybridQueryReq, Item, KeyScalar, PutItemReq, ReturnValues,
+        TableBranchContext, TableId, TableKey, TablePort, VectorQueryReq, VectorSearchPort,
     },
 };
 use serde::Serialize;
@@ -100,17 +98,33 @@ fn make_doc_item(id: usize, vec: Vec<f32>, body: &str, tier: &str) -> Item {
     ])
 }
 
-fn write_main_batches(engine: &TableEngine, tid: TableId, items: &[Item]) -> Result<()> {
-    for chunk in items.chunks(MAX_BATCH_WRITE_ITEMS) {
-        let ops = chunk.iter().cloned().map(BatchWriteOp::Put).collect();
-        let result = engine.batch_write(&BatchWriteReq {
-            tables: vec![BatchWriteTableOps { table_id: tid, ops }],
-        })?;
-        if !result.unprocessed.is_empty() {
-            return Err("branch benchmark corpus batch was not fully written".into());
-        }
-    }
+fn write_and_compact(
+    engine: &TableEngine,
+    tid: TableId,
+    items: &[Item],
+    label: &str,
+) -> Result<()> {
+    batch_write_items(engine, tid, items).map_err(|err| format!("write {label}: {err}"))?;
+    SpfreshMaintainer::new(engine)
+        .maintain_once(tid, "dense_idx")
+        .map_err(|err| format!("compact {label}: {err}"))?;
     Ok(())
+}
+
+fn measure_branch_queries<T>(
+    count: usize,
+    mut before: impl FnMut(usize) -> Result<()>,
+    mut run: impl FnMut(usize) -> Result<T>,
+) -> Result<LatencySummary> {
+    let mut series = Series::new(count);
+    let wall = Instant::now();
+    for q_idx in 0..count {
+        before(q_idx)?;
+        let t0 = Instant::now();
+        run(q_idx)?;
+        series.push(nanos(t0), 0, true);
+    }
+    Ok(summarize_series(series, nanos(wall)))
 }
 
 fn create_tick_table(engine: &TableEngine) -> Result<()> {
@@ -176,11 +190,7 @@ pub fn bench_branch_vector_search(
             )
         })
         .collect();
-    write_main_batches(engine, tid, &extra_docs)
-        .map_err(|err| format!("expand main corpus: {err}"))?;
-    SpfreshMaintainer::new(engine)
-        .maintain_once(tid, "dense_idx")
-        .map_err(|err| format!("compact expanded corpus: {err}"))?;
+    write_and_compact(engine, tid, &extra_docs, "expanded corpus")?;
 
     // 2) Pin an older branch and accumulate RETAINED_HISTORY_ROWS main mutations so a large
     //    history log stays retained throughout all benchmark queries.
@@ -195,11 +205,7 @@ pub fn bench_branch_vector_search(
             )
         })
         .collect();
-    write_main_batches(engine, tid, &retained_updates)
-        .map_err(|err| format!("write retained history: {err}"))?;
-    SpfreshMaintainer::new(engine)
-        .maintain_once(tid, "dense_idx")
-        .map_err(|err| format!("compact retained-history writes: {err}"))?;
+    write_and_compact(engine, tid, &retained_updates, "retained history")?;
 
     // 3) Create zero-drift branch after retained history; verify O(changed) under changing snapshots.
     let zero_bid = create_bench_branch(store, "bench-zero-drift", "ann_hybrid")?;
@@ -209,34 +215,20 @@ pub fn bench_branch_vector_search(
     };
 
     let nq = corpus.queries.len();
-    let warm_dense = VectorQueryReq {
-        table_id: tid,
-        index_name: "dense_idx".into(),
-        vector: corpus.queries[0].clone(),
-        top_k: TOP_K,
-        nprobe: Some(NPROBE),
-        oversample: Some(OVERSAMPLE),
-        partition_key: None,
-        filter: None,
-        consistent_read: false,
-        include_item: false,
-        include_vector: false,
-    };
+    let warm_dense = dense_query_req(tid, corpus.queries[0].clone());
     let _ = engine.vector_query_selector(&warm_dense, Some(&zero_sel))?;
 
-    let mut zero_d_series = Series::new(nq);
-    let zero_d_wall = Instant::now();
-    for (q_idx, q) in corpus.queries.iter().enumerate() {
-        advance_tick_snapshot(engine, q_idx)?;
-        let req = VectorQueryReq {
-            vector: q.clone(),
-            ..warm_dense.clone()
-        };
-        let t0 = Instant::now();
-        engine.vector_query_selector(&req, Some(&zero_sel))?;
-        zero_d_series.push(nanos(t0), 0, true);
-    }
-    let zero_drift_dense_latency = summarize_series(zero_d_series, nanos(zero_d_wall));
+    let zero_drift_dense_latency = measure_branch_queries(
+        nq,
+        |q_idx| advance_tick_snapshot(engine, q_idx),
+        |q_idx| {
+            let req = VectorQueryReq {
+                vector: corpus.queries[q_idx].clone(),
+                ..warm_dense.clone()
+            };
+            Ok(engine.vector_query_selector(&req, Some(&zero_sel))?)
+        },
+    )?;
 
     // 4) Create the 10,000-changed-rows branch (Set 2 overlay + Set 3 live main drift).
     let bid = create_bench_branch(store, "bench-a5", "ann_hybrid")?;
@@ -276,103 +268,79 @@ pub fn bench_branch_vector_search(
             )
         })
         .collect();
-    write_main_batches(engine, tid, &drift_items)
-        .map_err(|err| format!("write main drift: {err}"))?;
-    SpfreshMaintainer::new(engine)
-        .maintain_once(tid, "dense_idx")
-        .map_err(|err| format!("compact main drift: {err}"))?;
+    write_and_compact(engine, tid, &drift_items, "main drift")?;
 
     let _ = engine.vector_query(&warm_dense)?;
     let _ = engine.vector_query_selector(&warm_dense, Some(&sel))?;
 
     // 5) Measure Dense Main vs Branch under changing snapshots (1 main mutation before every query).
-    let mut main_d_series = Series::new(nq);
-    let main_d_wall = Instant::now();
-    for (q_idx, q) in corpus.queries.iter().enumerate() {
-        advance_main_drift_snapshot(engine, tid, drift_start + (q_idx % drift_rows), &mut rng)?;
-        let req = VectorQueryReq {
-            vector: q.clone(),
-            ..warm_dense.clone()
-        };
-        let t0 = Instant::now();
-        engine.vector_query(&req)?;
-        main_d_series.push(nanos(t0), 0, true);
-    }
-    let main_dense_latency = summarize_series(main_d_series, nanos(main_d_wall));
+    let main_dense_latency = measure_branch_queries(
+        nq,
+        |q_idx| {
+            advance_main_drift_snapshot(engine, tid, drift_start + (q_idx % drift_rows), &mut rng)
+        },
+        |q_idx| {
+            let req = VectorQueryReq {
+                vector: corpus.queries[q_idx].clone(),
+                ..warm_dense.clone()
+            };
+            Ok(engine.vector_query(&req)?)
+        },
+    )?;
 
-    let mut branch_d_series = Series::new(nq);
-    let branch_d_wall = Instant::now();
-    for (q_idx, q) in corpus.queries.iter().enumerate() {
-        advance_main_drift_snapshot(engine, tid, drift_start + (q_idx % drift_rows), &mut rng)?;
-        let req = VectorQueryReq {
-            vector: q.clone(),
-            ..warm_dense.clone()
-        };
-        let t0 = Instant::now();
-        engine.vector_query_selector(&req, Some(&sel))?;
-        branch_d_series.push(nanos(t0), 0, true);
-    }
-    let branch_dense_latency = summarize_series(branch_d_series, nanos(branch_d_wall));
+    let branch_dense_latency = measure_branch_queries(
+        nq,
+        |q_idx| {
+            advance_main_drift_snapshot(engine, tid, drift_start + (q_idx % drift_rows), &mut rng)
+        },
+        |q_idx| {
+            let req = VectorQueryReq {
+                vector: corpus.queries[q_idx].clone(),
+                ..warm_dense.clone()
+            };
+            Ok(engine.vector_query_selector(&req, Some(&sel))?)
+        },
+    )?;
 
     // 6) Measure Hybrid Main vs Branch under changing snapshots.
-    let warm_hybrid = HybridQueryReq {
-        table_id: tid,
-        dense_index: Some("dense_idx".into()),
-        dense_vector: Some(corpus.queries[0].clone()),
-        sparse_index: Some("bm25_idx".into()),
-        sparse_vector: None,
-        text_query: Some(corpus.query_texts[0].clone()),
-        fusion: FusionStrategy::Rrf { k: 60 },
-        payload_filter: None,
-        top_k: TOP_K,
-        nprobe: Some(NPROBE),
-        ef_search: None,
-        consistent_read: false,
-        include_item: false,
-        explain: false,
-    };
+    let warm_hybrid = hybrid_query_req(
+        tid,
+        corpus.queries[0].clone(),
+        Some(corpus.query_texts[0].clone()),
+        false,
+    );
     let _ = engine.hybrid_query(&warm_hybrid)?;
     let _ = engine.hybrid_query_selector(&warm_hybrid, Some(&sel))?;
 
-    let mut main_h_series = Series::new(nq);
-    let main_h_wall = Instant::now();
-    for (q_idx, (q, txt)) in corpus
-        .queries
-        .iter()
-        .zip(corpus.query_texts.iter())
-        .enumerate()
-    {
-        advance_main_drift_snapshot(engine, tid, drift_start + (q_idx % drift_rows), &mut rng)?;
-        let req = HybridQueryReq {
-            dense_vector: Some(q.clone()),
-            text_query: Some(txt.clone()),
-            ..warm_hybrid.clone()
-        };
-        let t0 = Instant::now();
-        engine.hybrid_query(&req)?;
-        main_h_series.push(nanos(t0), 0, true);
-    }
-    let main_hybrid_latency = summarize_series(main_h_series, nanos(main_h_wall));
+    let main_hybrid_latency = measure_branch_queries(
+        nq,
+        |q_idx| {
+            advance_main_drift_snapshot(engine, tid, drift_start + (q_idx % drift_rows), &mut rng)
+        },
+        |q_idx| {
+            let req = HybridQueryReq {
+                dense_vector: Some(corpus.queries[q_idx].clone()),
+                text_query: Some(corpus.query_texts[q_idx].clone()),
+                ..warm_hybrid.clone()
+            };
+            Ok(engine.hybrid_query(&req)?)
+        },
+    )?;
 
-    let mut branch_h_series = Series::new(nq);
-    let branch_h_wall = Instant::now();
-    for (q_idx, (q, txt)) in corpus
-        .queries
-        .iter()
-        .zip(corpus.query_texts.iter())
-        .enumerate()
-    {
-        advance_main_drift_snapshot(engine, tid, drift_start + (q_idx % drift_rows), &mut rng)?;
-        let req = HybridQueryReq {
-            dense_vector: Some(q.clone()),
-            text_query: Some(txt.clone()),
-            ..warm_hybrid.clone()
-        };
-        let t0 = Instant::now();
-        engine.hybrid_query_selector(&req, Some(&sel))?;
-        branch_h_series.push(nanos(t0), 0, true);
-    }
-    let branch_hybrid_latency = summarize_series(branch_h_series, nanos(branch_h_wall));
+    let branch_hybrid_latency = measure_branch_queries(
+        nq,
+        |q_idx| {
+            advance_main_drift_snapshot(engine, tid, drift_start + (q_idx % drift_rows), &mut rng)
+        },
+        |q_idx| {
+            let req = HybridQueryReq {
+                dense_vector: Some(corpus.queries[q_idx].clone()),
+                text_query: Some(corpus.query_texts[q_idx].clone()),
+                ..warm_hybrid.clone()
+            };
+            Ok(engine.hybrid_query_selector(&req, Some(&sel))?)
+        },
+    )?;
 
     let zero_drift_dense_p95_ratio =
         (zero_drift_dense_latency.p95_ns as f64) / (main_dense_latency.p95_ns.max(1) as f64);

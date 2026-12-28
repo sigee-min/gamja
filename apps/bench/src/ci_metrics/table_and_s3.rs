@@ -1,29 +1,25 @@
 //! Deterministic `table` (`table::engine::TableEngine`) and `s3` (`s3::Gateway`) scenarios.
 
 use super::{DeterministicRng, Result, StoreFixture, build_current_thread_rt};
+use crate::s3_fixture::S3Fixture;
 use bytes::Bytes;
 use contracts::table::{
     AttributeValue, GetItemReq, Item, KeyCondition, KeyScalar, PutItemReq, QueryReq, ReturnValues,
     TableId, TableKey, TablePort,
 };
 use model::DatasetId;
-use std::{
-    collections::{BTreeMap, BTreeMap as ObjectMap},
-    hint::black_box,
-    sync::Arc,
-};
-#[path = "../s3_fixture.rs"]
-mod fixture;
-const DIRECTORY_ERROR: &str = "static directory";
-use table::engine::TableEngine;
+use std::{collections::BTreeMap, hint::black_box};
 
 const TABLE_ITEMS: usize = 8;
 const TABLE_PARTITIONS: usize = 4;
 
-const BUCKET: &str = "ci-metrics-bucket";
-const DATASET: DatasetId = DatasetId(11);
-const ACCESS_KEY: &str = "AKCIMETRICS1";
-const SECRET_KEY: &str = "SKCIMETRICS1SECRET";
+const S3_FIXTURE: S3Fixture = S3Fixture {
+    bucket: "ci-metrics-bucket",
+    dataset: DatasetId(11),
+    access_key: "AKCIMETRICS1",
+    secret_key: "SKCIMETRICS1SECRET",
+    directory_error: "static directory",
+};
 const S3_SEED: u64 = 0x5300_0526_0004;
 const S3_ITERS: usize = 24;
 const S3_OBJECT_LEN: usize = 4096;
@@ -31,11 +27,7 @@ const S3_OBJECT_LEN: usize = 4096;
 pub(super) fn run_table() -> Result<u64> {
     let dir = tempfile::tempdir()?;
     let store = StoreFixture::Table.open(dir.path())?;
-    let slab = Arc::new(replication::slab::SlabFabric::open_embedded_container(
-        store.block_container(),
-        Some(Arc::clone(&store)),
-    )?);
-    let engine = TableEngine::new(store, slab);
+    let engine = crate::open_table_engine(store)?;
     let table_id = TableId(526);
     engine.create_table(&crate::build_kv_schema(table_id, "ci_metrics_kv"))?;
 
@@ -113,7 +105,7 @@ pub(super) fn run_table() -> Result<u64> {
 }
 
 pub(super) fn run_s3() -> Result<u64> {
-    let gateway = fixture::gateway(1, 8, None)?;
+    let gateway = S3_FIXTURE.gateway(1, 8, None)?;
     let mut rng = DeterministicRng::new(S3_SEED);
     let payload = Bytes::from(rng.fill_bytes(S3_OBJECT_LEN));
     let rt = build_current_thread_rt()?;
@@ -122,9 +114,9 @@ pub(super) fn run_s3() -> Result<u64> {
         let mut ops = 0u64;
         for i in 0..S3_ITERS {
             let key = format!("ci/obj-{i:04}.bin");
-            fixture::put(&gateway, &key, payload.clone()).await?;
+            S3_FIXTURE.put(&gateway, &key, payload.clone()).await?;
             ops += 1;
-            let total = fixture::drain(&gateway, &key, S3_OBJECT_LEN).await?;
+            let total = S3_FIXTURE.drain(&gateway, &key, S3_OBJECT_LEN).await?;
             black_box(total);
             ops += 1;
         }

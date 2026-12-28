@@ -4,9 +4,8 @@ mod codec_and_volume;
 mod sqs_and_rdb;
 mod table_and_s3;
 
+pub use crate::Result;
 pub use sqs_and_rdb::open_sqs_fixture;
-
-pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub struct ScenarioDef {
     pub name: &'static str,

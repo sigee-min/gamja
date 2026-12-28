@@ -2,7 +2,7 @@ use crate::{
     Result,
     metrics::Series,
     settings::Args,
-    vector::data::{LatencySummary, Rng, nanos, summarize_series},
+    vector::data::{LatencySummary, fill_bytes, nanos, summarize_series},
 };
 use serde::Serialize;
 use std::{fs, sync::Arc, time::Instant};
@@ -43,14 +43,7 @@ pub struct KvBenchReport {
 }
 
 fn fill_pattern(seed: u64, tag: u64, len: usize) -> Vec<u8> {
-    let mut rng = Rng::new(seed ^ tag.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let mut buf = vec![0u8; len];
-    for chunk in buf.chunks_mut(8) {
-        let bytes = rng.next_u64().to_le_bytes();
-        let copy_len = chunk.len();
-        chunk.copy_from_slice(&bytes[..copy_len]);
-    }
-    buf
+    fill_bytes(seed ^ tag.wrapping_mul(model::hash::SPLITMIX_GAMMA), len)
 }
 
 pub fn run(args: &Args) -> Result<KvBenchReport> {

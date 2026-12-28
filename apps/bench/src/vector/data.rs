@@ -1,9 +1,10 @@
 use crate::{Result, metrics::Series};
 use contracts::table::{
-    AttributeType, AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, DistanceMetric,
-    Item, KeyAttribute, KeyScalar, KeySchema, MultiVectorIndexSpec, PayloadFieldType,
-    PayloadIndexSpec, ProvisionedThroughput, QuantizationKind, SparseIndexSpec, SparseMetric,
-    SparseTokenizerMode, TableId, TablePort, TableSchema, VectorIndexSpec,
+    AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, DistanceMetric,
+    FusionStrategy, HybridQueryReq, Item, KeyScalar, MAX_BATCH_WRITE_ITEMS, MultiVectorIndexSpec,
+    PayloadFieldType, PayloadIndexSpec, QuantizationKind, SparseIndexSpec, SparseMetric,
+    SparseTokenizerMode, TableId, TableKey, TablePort, TableSchema, VectorIndexSpec,
+    VectorQueryReq,
 };
 use serde::Serialize;
 use std::{
@@ -53,11 +54,19 @@ impl Rng {
     }
 
     pub fn next_u64(&mut self) -> u64 {
+        let out = model::hash::splitmix64(self.0);
         self.0 = self.0.wrapping_add(model::hash::SPLITMIX_GAMMA);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        out
+    }
+
+    pub fn fill_bytes(&mut self, len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        for chunk in buf.chunks_mut(8) {
+            let bytes = self.next_u64().to_le_bytes();
+            let n = chunk.len();
+            chunk.copy_from_slice(&bytes[..n]);
+        }
+        buf
     }
 
     pub fn next_normal(&mut self) -> f32 {
@@ -90,6 +99,10 @@ pub struct DenseCorpus {
     pub is_needle: Vec<bool>,
     pub queries: Vec<Vec<f32>>,
     pub query_texts: Vec<String>,
+}
+
+pub fn fill_bytes(seed: u64, len: usize) -> Vec<u8> {
+    Rng::new(seed).fill_bytes(len)
 }
 
 pub fn nanos(start: Instant) -> u64 {
@@ -133,6 +146,91 @@ pub fn recall_overlap(predicted: &[usize], truth: &HashSet<usize>) -> usize {
     predicted.iter().filter(|id| truth.contains(id)).count()
 }
 
+pub fn recall_at_k(matched: usize, queries: usize) -> f64 {
+    (matched as f64) / ((queries * TOP_K) as f64)
+}
+
+pub fn keys_to_doc_ids<'a>(keys: impl Iterator<Item = &'a TableKey>) -> Vec<usize> {
+    keys.filter_map(|k| doc_id_from_key(k.sk.as_ref()))
+        .collect()
+}
+
+pub fn dense_query_req(table_id: TableId, vector: Vec<f32>) -> VectorQueryReq {
+    VectorQueryReq {
+        table_id,
+        index_name: "dense_idx".into(),
+        partition_key: None,
+        vector,
+        top_k: TOP_K,
+        nprobe: Some(NPROBE),
+        oversample: Some(OVERSAMPLE),
+        filter: None,
+        consistent_read: false,
+        include_vector: false,
+        include_item: false,
+    }
+}
+
+pub fn hybrid_query_req(
+    table_id: TableId,
+    dense_vector: Vec<f32>,
+    text_query: Option<String>,
+    explain: bool,
+) -> HybridQueryReq {
+    HybridQueryReq {
+        table_id,
+        dense_index: Some("dense_idx".into()),
+        dense_vector: Some(dense_vector),
+        sparse_index: text_query.as_ref().map(|_| "bm25_idx".into()),
+        sparse_vector: None,
+        text_query,
+        fusion: FusionStrategy::Rrf { k: 60 },
+        payload_filter: None,
+        top_k: TOP_K,
+        nprobe: Some(NPROBE),
+        ef_search: None,
+        consistent_read: false,
+        include_item: false,
+        explain,
+    }
+}
+
+pub fn measure_recall_queries<R, E>(
+    truth: &[HashSet<usize>],
+    mut exec: impl FnMut(usize) -> std::result::Result<R, E>,
+    mut on_ok: impl FnMut(R) -> Vec<usize>,
+) -> (LatencySummary, usize) {
+    let mut series = Series::new(truth.len());
+    let mut matched = 0usize;
+    let wall = Instant::now();
+    for (q_idx, truth_set) in truth.iter().enumerate() {
+        let t0 = Instant::now();
+        let res = exec(q_idx);
+        let dt = nanos(t0);
+        match res {
+            Ok(resp) => {
+                series.push(dt, 0, true);
+                matched += recall_overlap(&on_ok(resp), truth_set);
+            }
+            Err(_) => series.push(dt, 0, false),
+        }
+    }
+    (summarize_series(series, nanos(wall)), matched)
+}
+
+pub fn batch_write_items(engine: &TableEngine, table_id: TableId, items: &[Item]) -> Result<()> {
+    for chunk in items.chunks(MAX_BATCH_WRITE_ITEMS) {
+        let ops = chunk.iter().cloned().map(BatchWriteOp::Put).collect();
+        let result = engine.batch_write(&BatchWriteReq {
+            tables: vec![BatchWriteTableOps { table_id, ops }],
+        })?;
+        if !result.unprocessed.is_empty() {
+            return Err("benchmark batch write had unprocessed items".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn topic_word(cluster: usize) -> &'static str {
     const TOPICS: [&str; NUM_CLUSTERS] = [
         "aurora", "boreal", "cinder", "delta", "ember", "fjord", "glacier", "harbor", "indigo",
@@ -143,21 +241,6 @@ pub fn topic_word(cluster: usize) -> &'static str {
 
 pub fn build_hybrid_schema(id: TableId) -> TableSchema {
     TableSchema {
-        id,
-        name: "ann_hybrid".into(),
-        ownership: contracts::table::TableOwnership::user("root"),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: Some(KeyAttribute {
-                name: "sk".into(),
-                kind: AttributeType::Number,
-            }),
-        },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
         vector_indexes: vec![VectorIndexSpec {
             embedding: None,
             name: "dense_idx".into(),
@@ -188,36 +271,12 @@ pub fn build_hybrid_schema(id: TableId) -> TableSchema {
                 field_type: PayloadFieldType::Numeric,
             },
         ],
-        multi_vector_indexes: Vec::new(),
-        ttl: None,
-        throughput: ProvisionedThroughput::default(),
-        created_at_ms: 1_700_000_000_000,
-        incarnation: 0,
-        stream_specification: None,
-        schema_version: 0,
+        ..bench::build_kv_schema(id, "ann_hybrid")
     }
 }
 
 pub fn build_multivec_schema(id: TableId) -> TableSchema {
     TableSchema {
-        id,
-        name: "ann_multivec".into(),
-        ownership: contracts::table::TableOwnership::user("root"),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: Some(KeyAttribute {
-                name: "sk".into(),
-                kind: AttributeType::Number,
-            }),
-        },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
-        vector_indexes: Vec::new(),
-        sparse_indexes: Vec::new(),
-        payload_indexes: Vec::new(),
         multi_vector_indexes: vec![
             MultiVectorIndexSpec {
                 embedding: None,
@@ -236,12 +295,7 @@ pub fn build_multivec_schema(id: TableId) -> TableSchema {
                 compression: QuantizationKind::RaBitQ4,
             },
         ],
-        ttl: None,
-        throughput: ProvisionedThroughput::default(),
-        created_at_ms: 1_700_000_000_000,
-        incarnation: 0,
-        stream_specification: None,
-        schema_version: 0,
+        ..bench::build_kv_schema(id, "ann_multivec")
     }
 }
 
