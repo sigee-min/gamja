@@ -7,16 +7,13 @@ pub use crate::branch_owner::{BranchOwner, MAX_BRANCH_OWNER_BYTES, MAX_QUALIFIED
 pub use crate::sql_value::RdbValue as SqlValue;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{fmt, str::FromStr};
 
 pub use crate::branch_merge::{
     ApplyOutcome, ApplyReport, BranchMergeApplier, MergeCtx, MergePass, TableMergePort,
     TypedChange, TypedChangePayload,
 };
 
-/// Reserved canonical name for the default trunk branch.
-pub const MAIN_BRANCH: &str = "main";
-
+pub use crate::validation::{BranchId, MAIN_BRANCH};
 /// Envelope sentinel prefix used to carry `(branch_name, as_of_ms)` across `ObjectService`.
 pub const BRANCH_ENVELOPE_PREFIX: &str = "\x1ebr\x1e";
 
@@ -51,89 +48,6 @@ pub fn validate_merge_id(id: &str) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Validated branch identifier (`1..=128` ASCII `[a-zA-Z0-9._/-]`).
-///
-/// Rejects leading/trailing `/`, empty path segments (`//`), `.` / `..` segments,
-/// and non-ASCII or control characters.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct BranchId(String);
-
-impl BranchId {
-    /// Construct the reserved `"main"` branch identifier.
-    pub fn main() -> Self {
-        Self(MAIN_BRANCH.to_owned())
-    }
-
-    /// Parse and validate a branch identifier string.
-    pub fn parse(input: impl AsRef<str>) -> Result<Self> {
-        let s = input.as_ref();
-        Self::validate_str(s)?;
-        Ok(Self(s.to_owned()))
-    }
-
-    /// Validate a candidate branch identifier without allocating.
-    pub fn validate_str(s: &str) -> Result<()> {
-        crate::validation::validate_branch_id(s)
-    }
-
-    /// Borrow the raw branch identifier string.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Borrow the raw UTF-8 bytes of this branch identifier.
-    pub fn as_bytes(&self) -> &[u8] {
-        self.0.as_bytes()
-    }
-
-    /// Returns `true` if this identifier names the reserved `"main"` branch.
-    pub fn is_main(&self) -> bool {
-        self.0 == MAIN_BRANCH
-    }
-}
-
-impl Default for BranchId {
-    fn default() -> Self {
-        Self::main()
-    }
-}
-
-impl AsRef<str> for BranchId {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for BranchId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl FromStr for BranchId {
-    type Err = Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        Self::parse(s)
-    }
-}
-
-impl TryFrom<String> for BranchId {
-    type Error = Error;
-
-    fn try_from(value: String) -> Result<Self> {
-        Self::validate_str(&value)?;
-        Ok(Self(value))
-    }
-}
-
-impl From<BranchId> for String {
-    fn from(value: BranchId) -> Self {
-        value.0
-    }
 }
 
 /// Logical data domain owned by a branch.
