@@ -21,12 +21,12 @@ use contracts::{RequestId, controller::PeerRole};
 use gateway_kit::{
     http::{
         ClusterTlsSlot, HttpServerConfig, collect_budgeted_body, parse_content_length, request_id,
-        serve_api_http, with_request_id_span,
+        response_with_request_id, serve_api_http, with_request_id_span,
     },
     plane::{PlaneIsolation, PreAuthPermit},
     security::FrontDoorTransport,
 };
-use http::{Method, Request, Response, StatusCode, header};
+use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::{Body, Incoming};
 use model::{Error, Result, time::Clock};
@@ -485,7 +485,10 @@ where
         }
     };
     match tokio::time::timeout(timeout, fut).await {
-        Ok(Ok(Ok(val))) => json_ok_response(&val, content_type, req_id),
+        Ok(Ok(Ok(val))) => {
+            let payload = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
+            response_with_request_id(StatusCode::OK, content_type, payload, req_id)
+        }
         Ok(Ok(Err(err))) => DynamoErrorMapper::to_http_response(&err, req_id),
         Ok(Err(err)) => {
             DynamoErrorMapper::to_http_response(&DynamoErrorMapper::from_model_error(err), req_id)
@@ -501,24 +504,6 @@ where
             DynamoErrorMapper::to_http_response(&err, req_id)
         }
     }
-}
-
-fn json_ok_response(
-    val: &Value,
-    content_type: &'static str,
-    req_id: &str,
-) -> Response<Full<Bytes>> {
-    let payload = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
-    let mut resp = Response::new(Full::new(Bytes::from(payload)));
-    *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static(content_type),
-    );
-    if let Ok(v) = header::HeaderValue::from_str(req_id) {
-        resp.headers_mut().insert("x-amzn-requestid", v);
-    }
-    resp
 }
 
 /// Serve HTTP/2 + HTTP/1.1 (cluster mTLS when `tls` is set; allowlist: `Edge`, `GatewayFunction`)

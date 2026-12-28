@@ -42,7 +42,8 @@ pub use id_vault_sts::{ID_VAULT_CONNECT_TIMEOUT, ID_VAULT_REQUEST_TIMEOUT, IdVau
 #[cfg(feature = "http-mtls")]
 pub use pki::{PeerPrincipal, PeerRole};
 pub use request_id::{
-    RequestIdSpan, request_id, request_id_unavailable_response, with_request_id_span,
+    RequestIdSpan, request_id, request_id_unavailable_response, response_with_request_id,
+    set_retry_after, with_request_id_span,
 };
 pub use server::{Http1ServerConfig, HttpServerConfig, serve_http, serve_http1};
 #[cfg(feature = "http-mtls")]

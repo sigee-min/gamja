@@ -10,7 +10,7 @@ use auth::{
 use bytes::Bytes;
 use contracts::s3_events::{FUNCTION_S3_EVENT_INVOKE_PATH, FunctionS3EventInvocation};
 use function::{
-    FunctionError,
+    FunctionError, FunctionResult,
     aws::{
         LambdaHttpRequest, LambdaHttpResponse, execute,
         router::{LambdaRoute, MatchedRequest, body_too_large},
@@ -19,23 +19,24 @@ use function::{
     },
 };
 use gateway_kit::{
-    http::{ClusterTlsSlot, HttpServerConfig, request_id, serve_api_http, with_request_id_span},
+    http::{
+        BodyByteBudget, BodyCollectError, BodyReadError, ClusterTlsSlot, HttpServerConfig,
+        collect_budgeted_body, request_id, serve_api_http, with_request_id_span,
+    },
     plane::{PlaneClass, PlaneIsolation, PreAuthPermit},
     sigv4::{GatewaySigV4Authorizer, QuarantineMode},
 };
-use http::{Method, Request, Response};
+use http::{Method, Request, Response, request::Parts};
 use http_body_util::Full;
 use hyper::body::{Body, Incoming};
 use model::{Error, Result};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use streaming::http::{BodyReadError, collect_limited_body};
 use tokio::{
     net::TcpListener,
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    sync::watch,
     time::{Instant, timeout, timeout_at},
 };
 
-pub(crate) const BODY_PERMIT_BYTES: usize = 64 * 1024;
 const MIN_BODY_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
 enum StackAccess {
@@ -49,7 +50,7 @@ pub struct FunctionGatewayApp {
     s3_client: S3CodeClient,
     plane: Arc<PlaneIsolation>,
     request_timeout: Duration,
-    body_budget: Arc<Semaphore>,
+    body_budget: Arc<BodyByteBudget>,
 }
 
 impl FunctionGatewayApp {
@@ -73,11 +74,8 @@ impl FunctionGatewayApp {
         plane: Arc<PlaneIsolation>,
     ) -> Result<Arc<Self>> {
         let request_timeout = Duration::from_secs(config.request_timeout_seconds);
-        let body_budget = Arc::new(Semaphore::new(
-            config
-                .max_body_bytes
-                .max(MIN_BODY_BUDGET_BYTES)
-                .div_ceil(BODY_PERMIT_BYTES),
+        let body_budget = Arc::new(BodyByteBudget::new(
+            config.max_body_bytes.max(MIN_BODY_BUDGET_BYTES),
         ));
         let s3_client = S3CodeClient::new(
             config.region.clone(),
@@ -121,117 +119,98 @@ impl FunctionGatewayApp {
         };
         let id = req_id.to_string();
         with_request_id_span(req_id, async move {
-            let deadline = Instant::now() + self.request_timeout;
-            let preauth = match self.plane.try_acquire_preauth() {
-                Ok(permit) => permit,
-                Err(rej) => return plane_rejection_response(rej, &id),
-            };
-            let verified_peer = gateway_kit::http::verified_peer(&parts.extensions);
-            let s3_event = parts.uri.path() == FUNCTION_S3_EVENT_INVOKE_PATH;
-            if parts
-                .headers
-                .contains_key(contracts::headers::STACK_MUTATION)
-                && (s3_event || self.verifier.has_service_invocation_headers(&parts.headers))
-            {
-                return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
-            }
-            if s3_event {
-                if parts.method != Method::POST || parts.uri.query().is_some() {
-                    return LambdaHttpResponse::empty(http::StatusCode::NOT_FOUND);
-                }
-                if transport::authorize_function_s3_event(verified_peer).is_err() {
-                    return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
-                }
-            } else if verified_peer
-                .is_some_and(|peer| peer.role == contracts::controller::PeerRole::Agent)
-            {
-                return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
-            } else if !self.verifier.has_service_invocation_headers(&parts.headers) {
-                match timeout_at(
-                    deadline,
-                    self.verifier.has_active_credential(&parts.headers),
-                )
+            self.handle_request(parts, body, peer, req_id, &id)
                 .await
-                {
-                    Ok(Ok(true)) => {}
-                    Ok(Ok(false)) => {
-                        return LambdaHttpResponse::error(
-                            &FunctionError::AccessDenied(
-                                "Missing or invalid AWS credentials".into(),
-                            ),
-                            &id,
-                        );
-                    }
-                    Ok(Err(error)) => {
-                        return LambdaHttpResponse::error(&FunctionError::from(error), &id);
-                    }
-                    Err(_) => return LambdaHttpResponse::error(&deadline_error(), &id),
-                }
-            }
-            let transport = self.verifier.resolve_edge_transport(
-                peer.map(|addr| addr.ip()),
-                gateway_kit::http::verified_peer(&parts.extensions),
-                &parts.headers,
-            );
-            let matched = MatchedRequest::new(LambdaHttpRequest {
-                request_id: id.clone(),
-                method: parts.method,
-                path: parts.uri.path().to_owned(),
-                query: parts.uri.query().unwrap_or_default().to_owned(),
-                headers: parts.headers,
-                body: Bytes::new(),
-            });
-            let exact_size = body.size_hint().exact();
-            let limit = match matched.body_limit(self.service.policy(), exact_size) {
-                Ok(limit) => limit,
-                Err(error) => return LambdaHttpResponse::error(&error, &id),
-            };
-            // HTTP framing guarantees the exact length when present. Chunked requests reserve
-            // their entire route limit so concurrent streams cannot collectively overrun the budget.
-            let reserved = exact_size.map_or(limit, |size| size as usize);
-            let Ok(body_permit) = Arc::clone(&self.body_budget)
-                .try_acquire_many_owned(reserved.div_ceil(BODY_PERMIT_BYTES) as u32)
-            else {
-                return LambdaHttpResponse::error(
-                    &FunctionError::TooManyRequests(
-                        "Gateway in-flight body budget exhausted".into(),
-                    ),
-                    &id,
-                );
-            };
-            let body = match timeout_at(deadline, collect_limited_body(body, reserved)).await {
-                Ok(Ok(body)) => body,
-                Ok(Err(error)) => {
-                    let error = if error == BodyReadError::TooLarge {
-                        body_too_large(limit)
-                    } else {
-                        FunctionError::invalid("Could not read Lambda request body")
-                    };
-                    return LambdaHttpResponse::error(&error, &id);
-                }
-                Err(_) => return LambdaHttpResponse::error(&deadline_error(), &id),
-            };
-            let req = matched.with_body(body);
-            // Keep tracking invocations and writes if the connection drops or the response times out.
-            let task = tokio::spawn(with_request_id_span(req_id, async move {
-                let mut body_permit = body_permit;
-                if s3_event {
-                    self.dispatch_s3_event(preauth, req, req_id, transport)
-                        .await
-                } else {
-                    self.dispatch(preauth, req, req_id, transport, &mut body_permit)
-                        .await
-                }
-            }));
-            match timeout_at(deadline, task).await {
-                Ok(Ok(response)) => response,
-                Ok(Err(error)) => {
-                    LambdaHttpResponse::error(&FunctionError::Service(error.to_string()), &id)
-                }
-                Err(_) => LambdaHttpResponse::error(&deadline_error(), &id),
-            }
+                .unwrap_or_else(|error| LambdaHttpResponse::error(&error, &id))
         })
         .await
+    }
+
+    async fn handle_request(
+        self: Arc<Self>,
+        parts: Parts,
+        body: Incoming,
+        peer: Option<SocketAddr>,
+        req_id: contracts::RequestId,
+        id: &str,
+    ) -> FunctionResult<LambdaHttpResponse> {
+        let deadline = Instant::now() + self.request_timeout;
+        let preauth = match self.plane.try_acquire_preauth() {
+            Ok(permit) => permit,
+            Err(rej) => return Ok(plane_rejection_response(rej, id)),
+        };
+        let verified_peer = gateway_kit::http::verified_peer(&parts.extensions);
+        let s3_event = parts.uri.path() == FUNCTION_S3_EVENT_INVOKE_PATH;
+        if parts
+            .headers
+            .contains_key(contracts::headers::STACK_MUTATION)
+            && (s3_event || self.verifier.has_service_invocation_headers(&parts.headers))
+        {
+            return Ok(LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN));
+        }
+        if s3_event {
+            if parts.method != Method::POST || parts.uri.query().is_some() {
+                return Ok(LambdaHttpResponse::empty(http::StatusCode::NOT_FOUND));
+            }
+            if transport::authorize_function_s3_event(verified_peer).is_err() {
+                return Ok(LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN));
+            }
+        } else if verified_peer
+            .is_some_and(|peer| peer.role == contracts::controller::PeerRole::Agent)
+        {
+            return Ok(LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN));
+        } else if !self.verifier.has_service_invocation_headers(&parts.headers) {
+            match timeout_at(
+                deadline,
+                self.verifier.has_active_credential(&parts.headers),
+            )
+            .await
+            {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    return Err(FunctionError::AccessDenied(
+                        "Missing or invalid AWS credentials".into(),
+                    ));
+                }
+                Ok(Err(error)) => return Err(FunctionError::from(error)),
+                Err(_) => return Err(deadline_error()),
+            }
+        }
+        let transport = self.verifier.resolve_edge_transport(
+            peer.map(|addr| addr.ip()),
+            verified_peer,
+            &parts.headers,
+        );
+        let matched = MatchedRequest::new(LambdaHttpRequest {
+            request_id: id.to_owned(),
+            method: parts.method,
+            path: parts.uri.path().to_owned(),
+            query: parts.uri.query().unwrap_or_default().to_owned(),
+            headers: parts.headers,
+            body: Bytes::new(),
+        });
+        let exact_size = body.size_hint().exact();
+        let limit = matched.body_limit(self.service.policy(), exact_size)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let budgeted = collect_budgeted_body(body, exact_size, limit, &self.body_budget, remaining)
+            .await
+            .map_err(|err| map_body_collect_err(err, limit))?;
+        let req = matched.with_body(budgeted.clone_bytes());
+        // Keep tracking invocations and writes if the connection drops or the response times out.
+        let task = tokio::spawn(with_request_id_span(req_id, async move {
+            let _budgeted = budgeted;
+            if s3_event {
+                self.dispatch_s3_event(preauth, req, req_id, transport)
+                    .await
+            } else {
+                self.dispatch(preauth, req, req_id, transport).await
+            }
+        }));
+        match timeout_at(deadline, task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => Err(FunctionError::Service(error.to_string())),
+            Err(_) => Err(deadline_error()),
+        }
     }
 
     async fn dispatch(
@@ -240,12 +219,11 @@ impl FunctionGatewayApp {
         matched: MatchedRequest,
         req_id: contracts::RequestId,
         transport: gateway_kit::security::FrontDoorTransport,
-        body_permit: &mut OwnedSemaphorePermit,
-    ) -> LambdaHttpResponse {
+    ) -> FunctionResult<LambdaHttpResponse> {
         let req = matched.request();
         if self.verifier.has_service_invocation_headers(&req.headers) {
             if req.headers.contains_key(contracts::headers::STACK_MUTATION) {
-                return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
+                return Ok(LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN));
             }
             return self
                 .dispatch_service_invocation(preauth, matched, req_id, transport)
@@ -263,7 +241,7 @@ impl FunctionGatewayApp {
         };
         // POST includes Invoke, which can produce side effects through the execution role.
         let is_write = req.method != Method::GET;
-        let session = match self
+        let session = self
             .verifier
             .verify_session_at_with_freshness(
                 sig_request,
@@ -272,25 +250,16 @@ impl FunctionGatewayApp {
                 freshness,
             )
             .await
-        {
-            Ok(session) => session,
-            Err(error) => {
-                return LambdaHttpResponse::error(&auth_sigv4::map_error(error), &req.request_id);
-            }
-        };
+            .map_err(auth_sigv4::map_error)?;
         let signed = req
             .headers
             .contains_key(contracts::headers::STACK_MUTATION)
             .then(|| req.clone());
-        let used = req.body.len().div_ceil(BODY_PERMIT_BYTES);
-        let classified = match matched.classify(self.service.region(), session.namespace()) {
-            Ok(classified) => classified,
-            Err(error) => return LambdaHttpResponse::error(&error, &req_id.to_string()),
-        };
+        let classified = matched.classify(self.service.region(), session.namespace())?;
         let stack = if let Some(raw) = signed {
             let route = classified.authorization();
             if route.target_function_arn.is_some() {
-                return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
+                return Ok(LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN));
             }
             let request = SigV4Request {
                 method: raw.method.as_str(),
@@ -309,9 +278,9 @@ impl FunctionGatewayApp {
                     v.as_bytes()
                         .starts_with(contracts::stack_rpc::function::Observe::PREFIX.as_bytes())
                 }) {
-                if !matches!(classified.route(),LambdaRoute::GetFunction(t) if t.qualifier.is_none())
+                if !matches!(classified.route(), LambdaRoute::GetFunction(t) if t.qualifier.is_none())
                 {
-                    return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
+                    return Ok(LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN));
                 }
                 self.verifier
                     .authorize_function_read(request, check)
@@ -324,7 +293,7 @@ impl FunctionGatewayApp {
                     .map(StackAccess::Publish)
             };
             let Ok(allow) = allow else {
-                return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
+                return Ok(LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN));
             };
             let caller = match &allow {
                 StackAccess::Publish(a) => a.caller(),
@@ -335,24 +304,21 @@ impl FunctionGatewayApp {
                 .authz_principal()
                 .is_some_and(|p| p.arn() == caller.arn() && p.userid() == caller.userid())
             {
-                return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
+                return Ok(LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN));
             }
             Some(allow)
         } else {
             None
         };
         let resource_policy = match classified.route() {
-            LambdaRoute::Invoke { target, .. } => match self
-                .service
-                .get_effective_policy_json(session.namespace(), target)
-                .await
-            {
-                Ok(policy) => policy,
-                Err(error) => return LambdaHttpResponse::error(&error, &req_id.to_string()),
-            },
+            LambdaRoute::Invoke { target, .. } => {
+                self.service
+                    .get_effective_policy_json(session.namespace(), target)
+                    .await?
+            }
             _ => None,
         };
-        if let Err(error) = auth_sigv4::authorize(
+        auth_sigv4::authorize(
             &self.verifier,
             &session,
             classified.authorization().clone(),
@@ -361,45 +327,31 @@ impl FunctionGatewayApp {
             Some(req_id),
             freshness,
         )
-        .await
-        {
-            return LambdaHttpResponse::error(&error, &req_id.to_string());
-        }
+        .await?;
         let _plane_permit = match preauth.handoff(plane_class) {
             Ok(permit) => permit,
-            Err(rej) => return plane_rejection_response(rej, &req_id.to_string()),
+            Err(rej) => return Ok(plane_rejection_response(rej, &req_id.to_string())),
         };
-        let s3_fetcher = classified.s3_fetcher(|| {
-            // Keep charging the parsed S3 request while the download uses the same budget.
-            let reserved = body_permit.num_permits();
-            if used < reserved {
-                drop(body_permit.split(reserved - used));
-            }
-            self.s3_client.for_session(&session)
-        });
+        let s3_fetcher = classified.s3_fetcher(|| self.s3_client.for_session(&session));
         if let Some(allow) = stack {
-            let result = match &allow {
+            let body = match allow {
                 StackAccess::Publish(a)
                     if a.context().kind
                         == contracts::stack_rpc::mutation::Kind::EventSourceMapping =>
                 {
-                    self.stack_esm(allow, classified).await
+                    Box::pin(self.stack_esm(a, classified)).await?
                 }
-                _ => {
-                    self.stack_function(allow, classified, s3_fetcher.as_deref())
-                        .await
+                allow => {
+                    Box::pin(self.stack_function(allow, classified, s3_fetcher.as_deref())).await?
                 }
             };
-            return match result {
-                Ok(body) => LambdaHttpResponse {
-                    status: http::StatusCode::OK,
-                    headers: Default::default(),
-                    body,
-                },
-                Err(err) => LambdaHttpResponse::error(&err, &req_id.to_string()),
-            };
+            return Ok(LambdaHttpResponse {
+                status: http::StatusCode::OK,
+                headers: Default::default(),
+                body,
+            });
         }
-        execute(&self.service, classified, s3_fetcher).await
+        Ok(execute(&self.service, classified, s3_fetcher).await)
     }
 
     async fn stack_function(
@@ -407,11 +359,11 @@ impl FunctionGatewayApp {
         allow: StackAccess,
         request: function::aws::router::ClassifiedLambdaRequest,
         fetcher: Option<&dyn function::ports::S3CodeFetcher>,
-    ) -> function::FunctionResult<Bytes> {
+    ) -> FunctionResult<Bytes> {
         use contracts::stack_rpc::{
             self,
             function::CodeBinding,
-            mutation::{Action, Effect, ServiceCall, ServiceReply},
+            mutation::{Action, Effect, ServiceReply},
         };
         let allow = match allow {
             StackAccess::Publish(a) => a,
@@ -446,25 +398,25 @@ impl FunctionGatewayApp {
             .as_ref()
             .ok_or_else(|| FunctionError::Service("stack publication unavailable".into()))?;
         let recover = allow.context().action == Action::Recover;
-        let call = ServiceCall {
-            evaluation: allow.into_evaluation(),
-            effect: if recover {
+        let mut reply = publish_stack_with_receipt(
+            pool,
+            allow.into_evaluation(),
+            if recover {
                 Effect::Recover
             } else {
                 Effect::InspectReceipt
             },
-        };
-        let mut reply = pool.publish_stack_resource(&call).await?;
-        if !recover && matches!(reply, ServiceReply::Missing) {
-            let c = call.evaluation.context.clone();
-            let id = self
-                .service
-                .publish_stack(request, &c, fetcher, |image| {
-                    publish_stack_effect(pool, call.evaluation, Effect::Function(Box::new(image)))
-                })
-                .await?;
-            reply = ServiceReply::Published(id);
-        }
+            !recover,
+            |eval| async move {
+                let c = eval.context.clone();
+                self.service
+                    .publish_stack(request, &c, fetcher, |image| {
+                        publish_stack_effect(pool, eval, Effect::Function(Box::new(image)))
+                    })
+                    .await
+            },
+        )
+        .await?;
         // InspectReceipt matches the entire intent, including the pin. Never
         // resolve the mutable key again to answer a committed retry.
         if let (Some(code_sha256), ServiceReply::Published(incarnation)) = (digest, &reply) {
@@ -478,61 +430,49 @@ impl FunctionGatewayApp {
 
     async fn stack_esm(
         &self,
-        allow: StackAccess,
+        allow: auth::sigv4::stack::StackAllow,
         request: function::aws::router::ClassifiedLambdaRequest,
-    ) -> function::FunctionResult<Bytes> {
+    ) -> FunctionResult<Bytes> {
         use contracts::stack_rpc::{
             self,
-            mutation::{Action, Effect, Kind, ServiceCall, ServiceReply},
+            mutation::{Action, Effect},
         };
         use function::aws::{esm_router::EsmRoute, router::LambdaRoute};
-        let StackAccess::Publish(allow) = allow else {
-            return Err(FunctionError::AccessDenied(
-                "invalid EventSourceMapping stack access".into(),
-            ));
-        };
-        if allow.context().kind != Kind::EventSourceMapping {
-            return Err(FunctionError::AccessDenied(
-                "invalid EventSourceMapping stack kind".into(),
-            ));
-        }
         let pool = self
             .verifier
             .stack_pool
             .as_ref()
             .ok_or_else(|| FunctionError::Service("stack publication unavailable".into()))?;
-        if allow.context().action == Action::Recover {
+        let recover = allow.context().action == Action::Recover;
+        let initial_effect = if recover {
             let LambdaRoute::EventSourceMapping(EsmRoute::Get(uuid)) = request.route() else {
                 return Err(FunctionError::AccessDenied(
                     "invalid EventSourceMapping recovery route".into(),
                 ));
             };
-            let call = ServiceCall {
-                evaluation: allow.into_evaluation(),
-                effect: Effect::RecoverEsm(uuid.clone()),
-            };
-            let reply = pool.publish_stack_resource(&call).await?;
-            return Ok(Bytes::from(stack_rpc::encode(&reply)?));
-        }
-        let call = ServiceCall {
-            evaluation: allow.into_evaluation(),
-            effect: Effect::InspectReceipt,
+            Effect::RecoverEsm(uuid.clone())
+        } else {
+            Effect::InspectReceipt
         };
-        let mut reply = pool.publish_stack_resource(&call).await?;
-        if matches!(reply, ServiceReply::Missing) {
-            let c = call.evaluation.context.clone();
-            let id = self
-                .service
-                .publish_stack_esm(request, &c, |image| {
-                    publish_stack_effect(
-                        pool,
-                        call.evaluation,
-                        Effect::EventSourceMapping(Box::new(image)),
-                    )
-                })
-                .await?;
-            reply = ServiceReply::Published(id);
-        }
+        let reply = publish_stack_with_receipt(
+            pool,
+            allow.into_evaluation(),
+            initial_effect,
+            !recover,
+            |eval| async move {
+                let c = eval.context.clone();
+                self.service
+                    .publish_stack_esm(request, &c, |image| {
+                        publish_stack_effect(
+                            pool,
+                            eval,
+                            Effect::EventSourceMapping(Box::new(image)),
+                        )
+                    })
+                    .await
+            },
+        )
+        .await?;
         Ok(Bytes::from(stack_rpc::encode(&reply)?))
     }
 
@@ -542,15 +482,12 @@ impl FunctionGatewayApp {
         matched: MatchedRequest,
         req_id: contracts::RequestId,
         transport: gateway_kit::security::FrontDoorTransport,
-    ) -> LambdaHttpResponse {
+    ) -> FunctionResult<LambdaHttpResponse> {
         let req = matched.request();
         if !req.query.is_empty() {
-            return LambdaHttpResponse::error(
-                &FunctionError::AccessDenied(
-                    "service invocations do not permit query parameters".into(),
-                ),
-                &req.request_id,
-            );
+            return Err(FunctionError::AccessDenied(
+                "service invocations do not permit query parameters".into(),
+            ));
         }
         let invocation_type = req
             .headers
@@ -558,26 +495,21 @@ impl FunctionGatewayApp {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         if !matches!(invocation_type, "Event" | "DryRun") {
-            return LambdaHttpResponse::error(
-                &FunctionError::AccessDenied(
-                    "service invocations require X-Amz-Invocation-Type Event or DryRun".into(),
-                ),
-                &req.request_id,
-            );
+            return Err(FunctionError::AccessDenied(
+                "service invocations require X-Amz-Invocation-Type Event or DryRun".into(),
+            ));
         }
-        let verified = match self.verifier.verify_service_invocation_at(
-            req.method.as_str(),
-            &req.path,
-            invocation_type,
-            &req.headers,
-            &req.body,
-            model::time::now_secs(),
-        ) {
-            Ok(v) => v,
-            Err(error) => {
-                return LambdaHttpResponse::error(&auth_sigv4::map_error(error), &req.request_id);
-            }
-        };
+        let verified = self
+            .verifier
+            .verify_service_invocation_at(
+                req.method.as_str(),
+                &req.path,
+                invocation_type,
+                &req.headers,
+                &req.body,
+                model::time::now_secs(),
+            )
+            .map_err(auth_sigv4::map_error)?;
         self.dispatch_verified_service(preauth, matched, req_id, transport, verified)
             .await
     }
@@ -588,39 +520,20 @@ impl FunctionGatewayApp {
         matched: MatchedRequest,
         req_id: contracts::RequestId,
         transport: gateway_kit::security::FrontDoorTransport,
-    ) -> LambdaHttpResponse {
+    ) -> FunctionResult<LambdaHttpResponse> {
         let req = matched.request();
-        let invocation: FunctionS3EventInvocation = match serde_json::from_slice(&req.body) {
-            Ok(invocation) => invocation,
-            Err(_) => {
-                return LambdaHttpResponse::error(
-                    &FunctionError::invalid("invalid S3 event invocation"),
-                    &req.request_id,
-                );
-            }
-        };
+        let invocation: FunctionS3EventInvocation = serde_json::from_slice(&req.body)
+            .map_err(|_| FunctionError::invalid("invalid S3 event invocation"))?;
         if contracts::validation::validate_bucket_name(&invocation.bucket).is_err() {
-            return LambdaHttpResponse::error(
-                &FunctionError::invalid("invalid S3 source bucket"),
-                &req.request_id,
-            );
+            return Err(FunctionError::invalid("invalid S3 source bucket"));
         }
-        let Some(source_account) = invocation.source_account.clone() else {
-            return LambdaHttpResponse::error(
-                &FunctionError::AccessDenied("OwnerUnverified".into()),
-                &req.request_id,
-            );
-        };
+        let source_account = invocation
+            .source_account
+            .clone()
+            .ok_or_else(|| FunctionError::AccessDenied("OwnerUnverified".into()))?;
         let service_principal = "s3.amazonaws.com";
-        let principal = match mint_service_principal(service_principal, &source_account) {
-            Ok(principal) => principal,
-            Err(_) => {
-                return LambdaHttpResponse::error(
-                    &FunctionError::AccessDenied("OwnerUnverified".into()),
-                    &req.request_id,
-                );
-            }
-        };
+        let principal = mint_service_principal(service_principal, &source_account)
+            .map_err(|_| FunctionError::AccessDenied("OwnerUnverified".into()))?;
         let verified = VerifiedServiceInvocation {
             principal,
             claims: ServiceInvocationClaims {
@@ -643,11 +556,7 @@ impl FunctionGatewayApp {
             http::HeaderValue::from_static("Event"),
         );
         let req = MatchedRequest::new(req);
-        if let Err(error) =
-            req.body_limit(self.service.policy(), Some(req.request().body.len() as u64))
-        {
-            return LambdaHttpResponse::error(&error, &req_id.to_string());
-        }
+        req.body_limit(self.service.policy(), Some(req.request().body.len() as u64))?;
         self.dispatch_verified_service(preauth, req, req_id, transport, verified)
             .await
     }
@@ -659,12 +568,9 @@ impl FunctionGatewayApp {
         req_id: contracts::RequestId,
         transport: gateway_kit::security::FrontDoorTransport,
         verified: VerifiedServiceInvocation,
-    ) -> LambdaHttpResponse {
+    ) -> FunctionResult<LambdaHttpResponse> {
         let source_ns = verified.claims.source_account.clone();
-        let classified = match matched.classify(self.service.region(), &source_ns) {
-            Ok(c) => c,
-            Err(error) => return LambdaHttpResponse::error(&error, &req_id.to_string()),
-        };
+        let classified = matched.classify(self.service.region(), &source_ns)?;
         let target = match classified.route() {
             LambdaRoute::Invoke { target, input }
                 if matches!(
@@ -675,24 +581,17 @@ impl FunctionGatewayApp {
                 target
             }
             _ => {
-                return LambdaHttpResponse::error(
-                    &FunctionError::AccessDenied(
-                        "service principals may only invoke functions asynchronously or via DryRun"
-                            .into(),
-                    ),
-                    &req_id.to_string(),
-                );
+                return Err(FunctionError::AccessDenied(
+                    "service principals may only invoke functions asynchronously or via DryRun"
+                        .into(),
+                ));
             }
         };
-        let resource_policy = match self
+        let resource_policy = self
             .service
             .get_effective_policy_json(&source_ns, target)
-            .await
-        {
-            Ok(policy) => policy,
-            Err(error) => return LambdaHttpResponse::error(&error, &req_id.to_string()),
-        };
-        if let Err(error) = auth_sigv4::authorize_service(
+            .await?;
+        auth_sigv4::authorize_service(
             &self.verifier,
             &verified,
             classified.authorization().clone(),
@@ -700,15 +599,37 @@ impl FunctionGatewayApp {
             transport,
             Some(req_id),
         )
-        .await
-        {
-            return LambdaHttpResponse::error(&error, &req_id.to_string());
-        }
+        .await?;
         let _plane_permit = match preauth.handoff(PlaneClass::Data) {
             Ok(permit) => permit,
-            Err(rej) => return plane_rejection_response(rej, &req_id.to_string()),
+            Err(rej) => return Ok(plane_rejection_response(rej, &req_id.to_string())),
         };
-        execute(&self.service, classified, None).await
+        Ok(execute(&self.service, classified, None).await)
+    }
+}
+
+async fn publish_stack_with_receipt<F, Fut>(
+    pool: &transport::AgentPool,
+    evaluation: contracts::stack_rpc::mutation::Evaluated,
+    initial_effect: contracts::stack_rpc::mutation::Effect,
+    publish_if_missing: bool,
+    publish: F,
+) -> FunctionResult<contracts::stack_rpc::mutation::ServiceReply>
+where
+    F: FnOnce(contracts::stack_rpc::mutation::Evaluated) -> Fut,
+    Fut: std::future::Future<Output = FunctionResult<String>>,
+{
+    use contracts::stack_rpc::mutation::{ServiceCall, ServiceReply};
+    let call = ServiceCall {
+        evaluation,
+        effect: initial_effect,
+    };
+    let reply = pool.publish_stack_resource(&call).await?;
+    if publish_if_missing && matches!(reply, ServiceReply::Missing) {
+        let id = publish(call.evaluation).await?;
+        Ok(ServiceReply::Published(id))
+    } else {
+        Ok(reply)
     }
 }
 
@@ -716,7 +637,7 @@ async fn publish_stack_effect(
     pool: &transport::AgentPool,
     evaluation: contracts::stack_rpc::mutation::Evaluated,
     effect: contracts::stack_rpc::mutation::Effect,
-) -> function::FunctionResult<String> {
+) -> FunctionResult<String> {
     use contracts::stack_rpc::mutation::{ServiceCall, ServiceReply};
     match pool
         .publish_stack_resource(&ServiceCall { evaluation, effect })
@@ -726,6 +647,19 @@ async fn publish_stack_effect(
         _ => Err(FunctionError::Service(
             "unconfirmed stack publication".into(),
         )),
+    }
+}
+
+fn map_body_collect_err(err: BodyCollectError, limit: usize) -> FunctionError {
+    match err {
+        BodyCollectError::BudgetExhausted => {
+            FunctionError::TooManyRequests("Gateway in-flight body budget exhausted".into())
+        }
+        BodyCollectError::Read(BodyReadError::TooLarge) => body_too_large(limit),
+        BodyCollectError::Read(BodyReadError::TimedOut) => deadline_error(),
+        BodyCollectError::Read(BodyReadError::StreamFailed) => {
+            FunctionError::invalid("Could not read Lambda request body")
+        }
     }
 }
 

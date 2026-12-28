@@ -7,7 +7,6 @@ mod id_vault;
 pub(crate) mod plane;
 mod service;
 pub use async_worker::{AsyncWorkerConfig, AsyncWorkerPool};
-pub(crate) use handler::BODY_PERMIT_BYTES;
 pub use handler::{FunctionGatewayApp, serve_http};
 pub use id_vault::IdVaultRoleAssumer;
 pub use service::{GatewayService, GatewayServiceExtras, build_service, build_service_with_events};

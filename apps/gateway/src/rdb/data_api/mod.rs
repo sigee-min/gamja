@@ -5,7 +5,6 @@
 //! pod-local volatile transaction state.
 
 pub mod error;
-mod http_server;
 pub mod params;
 pub(crate) mod plane;
 mod result_cap;
@@ -15,7 +14,6 @@ mod stack;
 pub mod tx_token;
 pub mod types;
 
-pub use http_server::serve_data_api;
 pub use tx_token::{StatelessTxToken, TX_TOKEN_DOMAIN, TxCallerIdentity};
 
 use crate::rdb::auth::{RdsDataIdentity, RdsDataVerifier};
@@ -23,17 +21,21 @@ use auth::sigv4::SigV4Request;
 use bytes::{Buf, Bytes};
 use contracts::{
     authz::parse_arn,
+    controller::PeerRole,
     iam_actions::rds_data as iam,
     rdb::{RdbPort, RdbSessionContext},
 };
 use error::{DataApiError, body_collect_error_response, parse_json, to_http_error, to_json_vec};
 use gateway_kit::{
-    http::{BodyByteBudget, request_id, with_request_id_span},
+    http::{
+        BodyByteBudget, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body,
+        parse_content_length, request_id, response_with_request_id, serve_api_http,
+        with_request_id_span,
+    },
     plane::{PlaneIsolation, PlanePermit, PreAuthPermit},
 };
-use http::{Method, Request, Response, request::Parts};
+use http::{Method, Request, Response, StatusCode, request::Parts};
 use http_body_util::Full;
-use http_server::{collect_budgeted_body, ok_json_response};
 use hyper::body::{Body, Incoming};
 use params::{bind_parameters, rewrite_named_sql};
 use plane::{
@@ -42,7 +44,10 @@ use plane::{
 };
 use secret::{SecretResolver, resolve_and_verify_db_user, validate_secret_arn};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, watch},
+};
 use tx_token::{decode_tx_token, encode_tx_token};
 use types::{
     BatchExecuteStatementRequest, BatchExecuteStatementResponse, BeginTransactionRequest,
@@ -145,7 +150,7 @@ impl RdsDataApiApp {
 
             let body_bytes = match collect_budgeted_body(
                 body,
-                &parts.headers,
+                parse_content_length(&parts.headers),
                 self.max_body_bytes,
                 &self.body_budget,
                 self.body_read_timeout,
@@ -197,7 +202,12 @@ impl RdsDataApiApp {
 
             match result {
                 Ok(json_bytes) => {
-                    let mut resp = ok_json_response(json_bytes, &req_id);
+                    let mut resp = response_with_request_id(
+                        StatusCode::OK,
+                        "application/json",
+                        json_bytes,
+                        &req_id,
+                    );
                     if truncated {
                         result_cap::attach_truncated_header(&mut resp);
                     }
@@ -601,4 +611,29 @@ fn build_session(
         search_path: vec![sch],
         ..Default::default()
     })
+}
+
+/// Serve `:8086` HTTP/2 + HTTP/1.1 RDS Data API connections (mTLS allowlist: `Edge`) until
+/// `stopping` fires; `:5432` pgwire is served separately.
+pub async fn serve_data_api(
+    listener: TcpListener,
+    tls: Option<ClusterTlsSlot>,
+    app: Arc<RdsDataApiApp>,
+    max_connections: usize,
+    header_timeout: Duration,
+    drain_timeout: Duration,
+    stopping: watch::Receiver<bool>,
+) -> model::Result<()> {
+    serve_api_http(
+        listener,
+        tls,
+        HttpServerConfig::api(max_connections, header_timeout, drain_timeout)
+            .with_allowed_roles([PeerRole::Edge]),
+        stopping,
+        move |req, _peer| {
+            let app = Arc::clone(&app);
+            async move { app.handle_http(req).await }
+        },
+    )
+    .await
 }

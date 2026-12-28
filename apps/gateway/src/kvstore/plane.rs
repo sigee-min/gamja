@@ -6,8 +6,11 @@ use crate::kvstore::control_api::{
     native::json_error,
 };
 use bytes::Bytes;
-use gateway_kit::plane::{PlaneClass, PlaneRejection};
-use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
+use gateway_kit::{
+    http::set_retry_after,
+    plane::{PlaneClass, PlaneRejection},
+};
+use http::{HeaderMap, Method, Response, StatusCode};
 use http_body_util::Full;
 use kvstore::RespValue;
 
@@ -59,7 +62,7 @@ pub(crate) fn native_rejection_response(
         &rej.to_string(),
         req_id,
     );
-    attach_retry_after(&mut resp, rej.retry_after_secs);
+    set_retry_after(resp.headers_mut(), rej.retry_after_secs);
     resp
 }
 
@@ -76,7 +79,7 @@ pub(crate) fn elasticache_rejection_response(
         message: rej.to_string(),
     };
     let mut resp = error_response(fmt, &err, req_id);
-    attach_retry_after(&mut resp, rej.retry_after_secs);
+    set_retry_after(resp.headers_mut(), rej.retry_after_secs);
     resp
 }
 
@@ -92,11 +95,5 @@ pub(crate) fn http_preauth_rejection_response(
         elasticache_rejection_response(negotiate_wire_format(headers), rej, req_id)
     } else {
         native_rejection_response(rej, req_id)
-    }
-}
-
-fn attach_retry_after(resp: &mut Response<Full<Bytes>>, retry_after_secs: u64) {
-    if let Ok(val) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
-        resp.headers_mut().insert(header::RETRY_AFTER, val);
     }
 }

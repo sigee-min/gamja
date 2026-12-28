@@ -7,10 +7,10 @@ use function::{
     aws::{LambdaHttpResponse, router::RoutePlaneKind},
 };
 use gateway_kit::{
+    http::set_retry_after,
     plane::{PlaneClass, PlaneRejection},
     sigv4::VerificationFreshness,
 };
-use http::{HeaderValue, header};
 
 /// Classify a Lambda HTTP request into [`PlaneClass::Data`] (`Invoke` and unknown routes)
 /// or [`PlaneClass::Control`] (all management CRUD/code/config/versions/aliases/policies/ESM/tags).
@@ -44,8 +44,6 @@ pub(crate) fn plane_rejection_response(
 ) -> LambdaHttpResponse {
     let mut resp =
         LambdaHttpResponse::error(&FunctionError::TooManyRequests(rej.to_string()), request_id);
-    if let Ok(val) = HeaderValue::from_str(&rej.retry_after_secs.max(1).to_string()) {
-        resp.headers.insert(header::RETRY_AFTER, val);
-    }
+    set_retry_after(&mut resp.headers, rej.retry_after_secs);
     resp
 }
