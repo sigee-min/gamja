@@ -131,7 +131,7 @@ tower-test = "0.4"
 unicode-normalization = "=0.1.25"
 url = "2"
 # Exact pin: every rusty_v8 release bundles a different V8 engine and breaks its API.
-v8 = "=158.0.0"
+v8 = "=158.1.0"
 webpki-roots = "1.0.12"
 xmltree = "0.12"
 zeroize = "1"
