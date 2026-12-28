@@ -42,10 +42,7 @@ pub(crate) fn run(
     let (mut options, positionals) = options(args)?;
     let endpoint = options.remove("--addr").ok_or_else(usage)?;
     let client = crate::edge_client(endpoint, ca_file)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let result = runtime.block_on(async {
+    let result = crate::block_on(async {
         match (command, positionals.as_slice()) {
             ("create", &[arn, target, expression]) => {
                 let mut body = json!({
