@@ -4,12 +4,15 @@
 //! until per-cluster binding lands (https://github.com/sigee-hub/gamja/issues/1452).
 
 use super::{
-    ControlApiApp, ControlError, ControlHttpRequest, ControlOp, ControlOutput, build_response,
+    ControlApiApp, ControlError, ControlHttpRequest, ControlOp, ControlOutput,
     freshness_for_mutation,
 };
 use bytes::Bytes;
 use contracts::authz::Arn;
-use gateway_kit::plane::{PlaneClass, PreAuthPermit};
+use gateway_kit::{
+    http::response_with_request_id,
+    plane::{PlaneClass, PreAuthPermit},
+};
 use http::{Method, Response, StatusCode};
 use http_body_util::Full;
 use kvstore::{ClusterPage, KvstoreClusterRecord, validate_cluster_id};
@@ -126,7 +129,7 @@ pub(super) async fn signed_cluster(
         .await
         .and_then(|reply| contracts::stack_rpc::encode(&reply))
     {
-        Ok(bytes) => build_response(
+        Ok(bytes) => response_with_request_id(
             StatusCode::OK,
             "application/octet-stream",
             bytes,
@@ -366,7 +369,7 @@ fn op_error_response(err: ControlError, req_id: &str) -> Response<Full<Bytes>> {
 
 fn json_ok<T: Serialize>(status: StatusCode, value: &T, req_id: &str) -> Response<Full<Bytes>> {
     let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
-    build_response(status, "application/json", body, req_id)
+    response_with_request_id(status, "application/json", body, req_id)
 }
 
 pub(crate) fn json_error(
@@ -380,5 +383,5 @@ pub(crate) fn json_error(
         "RequestId": req_id,
     }))
     .unwrap_or_else(|_| b"{}".to_vec());
-    build_response(status, "application/json", body, req_id)
+    response_with_request_id(status, "application/json", body, req_id)
 }

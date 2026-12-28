@@ -1,8 +1,9 @@
 //! AWS ElastiCache Query XML & `X-Amz-Target` JSON wire parser and response encoder.
 
-use super::{ControlOp, ControlOutput, build_response};
+use super::{ControlOp, ControlOutput};
 use bytes::Bytes;
 use contracts::authz::Arn;
+use gateway_kit::http::response_with_request_id;
 use http::{HeaderMap, Response, StatusCode, header};
 use http_body_util::Full;
 use kvstore::{
@@ -594,7 +595,7 @@ pub(crate) fn ok_response(
         let _ = write!(out, "</RequestId></ResponseMetadata></{action}Response>");
         "text/xml"
     };
-    build_response(StatusCode::OK, content_type, out, req_id)
+    response_with_request_id(StatusCode::OK, content_type, out, req_id)
 }
 
 pub(crate) fn error_response(
@@ -628,5 +629,5 @@ pub(crate) fn error_response(
         out.extend_from_slice(b"</RequestId></ErrorResponse>");
         "text/xml"
     };
-    build_response(err.status, content_type, out, req_id)
+    response_with_request_id(err.status, content_type, out, req_id)
 }

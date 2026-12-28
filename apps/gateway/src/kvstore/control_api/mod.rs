@@ -34,7 +34,7 @@ use gateway_kit::{
         VerificationFreshness, VerifiedSigV4Session,
     },
 };
-use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
+use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use kvstore::{
@@ -678,20 +678,4 @@ fn map_body_collect_err(err: BodyCollectError, req_id: &str) -> Response<Full<By
             native::json_error(status, code, &read_err.to_string(), req_id)
         }
     }
-}
-
-pub(crate) fn build_response(
-    status: StatusCode,
-    content_type: &'static str,
-    body: Vec<u8>,
-    req_id: &str,
-) -> Response<Full<Bytes>> {
-    let mut resp = Response::new(Full::new(Bytes::from(body)));
-    *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    if let Ok(v) = HeaderValue::from_str(req_id) {
-        resp.headers_mut().insert("x-amzn-requestid", v);
-    }
-    resp
 }

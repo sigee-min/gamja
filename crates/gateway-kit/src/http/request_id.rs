@@ -49,6 +49,32 @@ pub fn request_id_unavailable_response<B: Default>() -> http::Response<B> {
     response
 }
 
+/// Build a full HTTP response with `Content-Type` and `x-amzn-requestid` headers.
+pub fn response_with_request_id(
+    status: http::StatusCode,
+    content_type: &'static str,
+    body: impl Into<bytes::Bytes>,
+    req_id: &str,
+) -> http::Response<http_body_util::Full<bytes::Bytes>> {
+    let mut resp = http::Response::new(http_body_util::Full::new(body.into()));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static(content_type),
+    );
+    if let Ok(v) = http::HeaderValue::from_str(req_id) {
+        resp.headers_mut().insert("x-amzn-requestid", v);
+    }
+    resp
+}
+
+/// Attach a `Retry-After` header clamped to at least 1 second.
+pub fn set_retry_after(headers: &mut http::HeaderMap, retry_after_secs: u64) {
+    if let Ok(val) = http::HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+        headers.insert(http::header::RETRY_AFTER, val);
+    }
+}
+
 #[cfg(feature = "http-mtls")]
 fn is_verified_edge_peer(parts: &Parts) -> bool {
     super::cluster_tls::verified_peer(&parts.extensions)

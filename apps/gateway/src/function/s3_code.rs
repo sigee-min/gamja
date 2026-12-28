@@ -1,6 +1,5 @@
 //! Streaming HTTP `S3CodeFetcher` adapter targeting `gw-s3` (`internal_gateways.s3_endpoint`).
 
-use crate::function::gateway::BODY_PERMIT_BYTES;
 use async_trait::async_trait;
 use auth::{
     authz::AuthzStore,
@@ -11,7 +10,10 @@ use contracts::{SecretString, headers::amz};
 use function::{
     FunctionError, FunctionResult, ports::S3CodeFetcher, runtime::parse_internal_endpoint,
 };
-use gateway_kit::sigv4::VerifiedSigV4Session;
+use gateway_kit::{
+    http::{BodyBudgetGuard, BodyByteBudget},
+    sigv4::VerifiedSigV4Session,
+};
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
     header::{AUTHORIZATION, HOST},
@@ -19,7 +21,6 @@ use http::{
 use model::{Error, Result, encoding::uri_encode};
 use parking_lot::Mutex;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use transport::http_client::{
     HttpClient, HttpClientConfig, HttpClientError, HttpRequest, ParsedUrl,
 };
@@ -32,7 +33,7 @@ pub(crate) struct S3CodeClient {
     endpoint: Option<ParsedUrl>,
     client: HttpClient,
     timeout: Duration,
-    body_budget: Arc<Semaphore>,
+    body_budget: Arc<BodyByteBudget>,
 }
 
 impl S3CodeClient {
@@ -40,7 +41,7 @@ impl S3CodeClient {
         region: String,
         s3_endpoint: Option<&str>,
         timeout: Duration,
-        body_budget: Arc<Semaphore>,
+        body_budget: Arc<BodyByteBudget>,
     ) -> Result<Self> {
         let endpoint = s3_endpoint
             .map(|url| {
@@ -75,7 +76,7 @@ impl S3CodeClient {
             access_key: session.access_key.clone(),
             secret_key: session.session.credential.secret_key.clone(),
             session_token: session.session.credential.session_token.clone(),
-            held_permit: Mutex::new(None),
+            held_guard: Mutex::new(None),
         }))
     }
 }
@@ -85,7 +86,7 @@ struct GatewayS3CodeFetcher {
     endpoint: ParsedUrl,
     client: HttpClient,
     timeout: Duration,
-    body_budget: Arc<Semaphore>,
+    body_budget: Arc<BodyByteBudget>,
     authz_store: Arc<AuthzStore>,
     caller_namespace: String,
     access_key: String,
@@ -93,7 +94,7 @@ struct GatewayS3CodeFetcher {
     session_token: Option<String>,
     /// Retained until this per-request fetcher drops after the downloaded bundle is persisted or
     /// discarded, keeping buffered bundle bytes accounted for in the shared gateway body budget.
-    held_permit: Mutex<Option<OwnedSemaphorePermit>>,
+    held_guard: Mutex<Option<BodyBudgetGuard>>,
 }
 
 #[async_trait]
@@ -106,12 +107,9 @@ impl S3CodeFetcher for GatewayS3CodeFetcher {
         max_bytes: usize,
     ) -> FunctionResult<Bytes> {
         self.verify_bucket_namespace(namespace, bucket).await?;
-        let reserved_permits = permits_for_bytes(max_bytes);
-        let mut permit = Arc::clone(&self.body_budget)
-            .try_acquire_many_owned(reserved_permits)
-            .map_err(|_| {
-                FunctionError::TooManyRequests("Gateway in-flight body budget exhausted".into())
-            })?;
+        let mut guard = self.body_budget.try_reserve(max_bytes).ok_or_else(|| {
+            FunctionError::TooManyRequests("Gateway in-flight body budget exhausted".into())
+        })?;
 
         let path = encode_s3_path(bucket, key);
         let url = format!("{}{}", self.endpoint.origin, path);
@@ -131,15 +129,10 @@ impl S3CodeFetcher for GatewayS3CodeFetcher {
 
         match response.status {
             StatusCode::OK => {
-                // Release unused reservation immediately and retain permits for the buffered
+                // Release unused reservation immediately and retain the lease for the buffered
                 // payload until the request completes and drops this fetcher.
-                let actual_permits = permits_for_bytes(response.body.len());
-                let retained = if actual_permits == 0 {
-                    None
-                } else {
-                    permit.split(actual_permits as usize)
-                };
-                *self.held_permit.lock() = retained;
+                guard.shrink_to(response.body.len());
+                *self.held_guard.lock() = (guard.reserved() > 0).then_some(guard);
                 Ok(response.body)
             }
             StatusCode::NOT_FOUND => Err(FunctionError::invalid(format!(
@@ -212,10 +205,6 @@ impl GatewayS3CodeFetcher {
         }
         Ok(headers)
     }
-}
-
-fn permits_for_bytes(bytes: usize) -> u32 {
-    bytes.div_ceil(BODY_PERMIT_BYTES) as u32
 }
 
 fn encode_s3_path(bucket: &str, key: &str) -> String {

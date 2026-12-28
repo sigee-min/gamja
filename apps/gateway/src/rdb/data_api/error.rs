@@ -3,8 +3,10 @@
 use bytes::Bytes;
 pub use contracts::rdb::DataApiErrorKind;
 use contracts::rdb::{AMZN_ERROR_TYPE, RdbError, RdbErrorCode};
-use gateway_kit::http::{BodyCollectError, BodyReadError};
-use http::{HeaderValue, Response, StatusCode, header};
+use gateway_kit::http::{
+    BodyCollectError, BodyReadError, response_with_request_id, set_retry_after,
+};
+use http::{HeaderValue, Response, StatusCode};
 use http_body_util::Full;
 use serde::Serialize;
 
@@ -111,10 +113,8 @@ pub fn to_http_error(err: &DataApiError, req_id: &str) -> Response<Full<Bytes>> 
     let status =
         StatusCode::from_u16(err.kind.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut resp = to_http_error_with_status(status, err.kind.aws_type(), &err.message, req_id);
-    if let Some(secs) = err.retry_after_secs
-        && let Ok(val) = HeaderValue::from_str(&secs.max(1).to_string())
-    {
-        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    if let Some(secs) = err.retry_after_secs {
+        set_retry_after(resp.headers_mut(), secs);
     }
     resp
 }
@@ -166,16 +166,8 @@ fn to_http_error_with_status(
     })
     .unwrap_or_else(|_| b"{\"message\":\"internal error\"}".to_vec());
 
-    let mut resp = Response::new(Full::new(Bytes::from(body)));
-    *resp.status_mut() = status;
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
+    let mut resp = response_with_request_id(status, "application/json", body, req_id);
     resp.headers_mut()
         .insert(AMZN_ERROR_TYPE, HeaderValue::from_static(aws_type));
-    if let Ok(v) = HeaderValue::from_str(req_id) {
-        resp.headers_mut().insert("x-amzn-requestid", v);
-    }
     resp
 }

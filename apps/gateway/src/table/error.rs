@@ -2,12 +2,11 @@
 
 use bytes::Bytes;
 use contracts::table::TableConflictReason;
-use gateway_kit::http::BodyCollectError;
-use http::{Response, StatusCode, header};
+use gateway_kit::http::{BodyCollectError, BodyReadError, response_with_request_id};
+use http::{Response, StatusCode};
 use http_body_util::Full;
 use model::Error;
 use serde::Serialize;
-use streaming::http::BodyReadError;
 
 pub const DYNAMO_JSON_CONTENT_TYPE: &str = "application/x-amz-json-1.0";
 const DYNAMO_TYPE_PREFIX: &str = "com.amazonaws.dynamodb.v20120810#";
@@ -313,15 +312,6 @@ impl DynamoErrorMapper {
         request_id: &str,
     ) -> Response<Full<Bytes>> {
         let payload = Self::to_json_bytes_with_request_id(err, request_id);
-        let mut resp = Response::new(Full::new(Bytes::from(payload)));
-        *resp.status_mut() = status;
-        resp.headers_mut().insert(
-            header::CONTENT_TYPE,
-            header::HeaderValue::from_static(DYNAMO_JSON_CONTENT_TYPE),
-        );
-        if let Ok(val) = header::HeaderValue::from_str(request_id) {
-            resp.headers_mut().insert("x-amzn-requestid", val);
-        }
-        resp
+        response_with_request_id(status, DYNAMO_JSON_CONTENT_TYPE, payload, request_id)
     }
 }

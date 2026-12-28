@@ -2,12 +2,13 @@
 
 use bytes::Bytes;
 use contracts::sqs::{SqsError, SqsErrorCode};
-use gateway_kit::http::BodyCollectError;
-use http::{Response, StatusCode, header};
+use gateway_kit::http::{
+    BodyCollectError, BodyReadError, response_with_request_id, set_retry_after,
+};
+use http::{HeaderValue, Response, StatusCode};
 use http_body_util::Full;
 use model::encoding::xml_escape;
 use serde_json::json;
-use streaming::http::BodyReadError;
 
 /// Content-Type for AWS SQS `awsJson1_0` protocol.
 pub const SQS_JSON_CONTENT_TYPE: &str = "application/x-amz-json-1.0";
@@ -69,19 +70,11 @@ fn to_wire_http_error(
         .into_bytes(),
     };
 
-    let mut resp = Response::new(Full::new(Bytes::from(body_bytes)));
-    *resp.status_mut() = err.status;
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static(fmt.content_type()),
-    );
+    let mut resp = response_with_request_id(err.status, fmt.content_type(), body_bytes, req_id);
     if fmt == SqsWireFormat::Json10
-        && let Ok(v) = header::HeaderValue::from_str(&format!("{};{}", err.aws_code, err.fault))
+        && let Ok(v) = HeaderValue::from_str(&format!("{};{}", err.aws_code, err.fault))
     {
         resp.headers_mut().insert("x-amzn-query-error", v);
-    }
-    if let Ok(v) = header::HeaderValue::from_str(req_id) {
-        resp.headers_mut().insert("x-amzn-requestid", v);
     }
     resp
 }
@@ -123,9 +116,7 @@ pub fn throttled_error_response(
         fmt,
         req_id,
     );
-    if let Ok(val) = header::HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
-        resp.headers_mut().insert(header::RETRY_AFTER, val);
-    }
+    set_retry_after(resp.headers_mut(), retry_after_secs);
     resp
 }
 

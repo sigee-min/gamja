@@ -24,7 +24,8 @@ use contracts::{
 use gateway_kit::{
     http::{
         BodyByteBudget, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body,
-        parse_content_length, request_id, serve_api_http, with_request_id_span,
+        parse_content_length, request_id, response_with_request_id, serve_api_http,
+        with_request_id_span,
     },
     plane::PlaneIsolation,
 };
@@ -299,16 +300,7 @@ impl SqsGatewayApp {
 
         match result {
             Ok(bytes) => {
-                let mut resp = Response::new(Full::new(bytes));
-                *resp.status_mut() = StatusCode::OK;
-                resp.headers_mut().insert(
-                    header::CONTENT_TYPE,
-                    header::HeaderValue::from_static(fmt.content_type()),
-                );
-                if let Ok(v) = header::HeaderValue::from_str(req_id) {
-                    resp.headers_mut().insert("x-amzn-requestid", v);
-                }
-                resp
+                response_with_request_id(StatusCode::OK, fmt.content_type(), bytes, req_id)
             }
             Err(err) => to_http_error(&err, fmt, req_id),
         }
