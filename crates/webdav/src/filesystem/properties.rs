@@ -74,6 +74,12 @@ pub(super) struct PropertySnapshot {
     result: FsResult<Vec<FileProperty>>,
 }
 
+fn properties_port(files: &Arc<dyn Storage>) -> Result<&dyn auth::user::storage::PropertyStorage> {
+    files.as_properties().ok_or(model::Error::InvalidArgument(
+        "file properties unsupported".into(),
+    ))
+}
+
 impl Files {
     pub(super) async fn with_properties<T>(
         &self,
@@ -89,23 +95,10 @@ impl Files {
         let mut snapshot = self.1.lock().await;
         if snapshot.as_ref().is_none_or(|s| s.path != p) {
             *snapshot = None;
-            let scope = self.0.clone();
             let path = p.to_owned();
             let result = self
-                .0
-                .state()
-                .work(move || {
-                    scope
-                        .state()
-                        .files
-                        .as_properties()
-                        .ok_or(model::Error::InvalidArgument(
-                            "file properties unsupported".into(),
-                        ))?
-                        .properties(scope.share(), &path)
-                })
-                .await
-                .map_err(|e| error(&self.0, e));
+                .work(move |files, share| properties_port(files)?.properties(share, &path))
+                .await;
             *snapshot = Some(PropertySnapshot {
                 path: p.to_owned(),
                 result,
@@ -136,26 +129,20 @@ impl Files {
         *self.1.lock().await = None;
         let (changes, statuses) = split_patch(patch);
         let node = self.node(&path).await?;
-        let scope = self.0.clone();
         let (modified, changes) = self
-            .0
-            .state()
-            .work(move || {
-                let modified = scope
-                    .state()
-                    .files
-                    .as_properties()
-                    .ok_or(model::Error::InvalidArgument(
-                        "file properties unsupported".into(),
-                    ))?
-                    .patch_properties(scope.share(), &path, &node.version, &changes)?;
+            .work(move |files, share| {
+                let modified = properties_port(files)?.patch_properties(
+                    share,
+                    &path,
+                    &node.version,
+                    &changes,
+                )?;
                 Ok((modified, changes))
             })
-            .await
-            .map_err(|e| error(&self.0, e))?;
-        self.0
-            .publish_node(modified)
-            .map_err(|_| FsError::GeneralFailure)?;
+            .await?;
+        if !self.0.publish_node(modified) {
+            return Err(FsError::GeneralFailure);
+        }
         Ok(restore_patch_xml(changes, statuses))
     }
 }

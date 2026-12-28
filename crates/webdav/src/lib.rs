@@ -103,6 +103,26 @@ struct State {
     operations: Arc<tokio::sync::RwLock<()>>,
     paths: Vec<Arc<tokio::sync::Mutex<()>>>,
 }
+const STRIPE_COUNT: usize = 64;
+
+pub(crate) fn stripe_index(scope: &str, path: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    scope.hash(&mut h);
+    path.hash(&mut h);
+    (h.finish() as usize) & (STRIPE_COUNT - 1)
+}
+
+pub(crate) fn apply_security_headers(headers: &mut http::HeaderMap) {
+    headers.insert(
+        "content-security-policy",
+        http::HeaderValue::from_static(
+            "sandbox; default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
+    headers.insert("cache-control", http::HeaderValue::from_static("no-store"));
+}
+
 #[derive(Clone)]
 pub struct Gateway(Arc<State>);
 impl Gateway {
@@ -115,6 +135,11 @@ impl Gateway {
         if config.max_file_bytes == 0 || config.max_file_bytes > i64::MAX as u64 {
             return Err(Error::InvalidArgument("invalid DAV file limit".into()));
         }
+        let make_stripes = || {
+            (0..STRIPE_COUNT)
+                .map(|_| Arc::new(tokio::sync::Mutex::new(())))
+                .collect()
+        };
         Ok(Self(Arc::new(State {
             files,
             tables,
@@ -123,13 +148,9 @@ impl Gateway {
             workers: Arc::new(Semaphore::new(State::WORKER_LANE_CAPACITY as usize)),
             transfers: Arc::new(Semaphore::new(State::TRANSFER_LANE_CAPACITY as usize)),
             closing: AtomicBool::new(false),
-            lock_stripes: (0..64)
-                .map(|_| Arc::new(tokio::sync::Mutex::new(())))
-                .collect(),
+            lock_stripes: make_stripes(),
             operations: Arc::new(tokio::sync::RwLock::new(())),
-            paths: (0..64)
-                .map(|_| Arc::new(tokio::sync::Mutex::new(())))
-                .collect(),
+            paths: make_stripes(),
         })))
     }
 }
@@ -139,12 +160,7 @@ impl State {
     const TRANSFER_LANE_CAPACITY: u32 = 2;
 
     fn lock_stripe(&self, scope_key: &str, path: &str) -> Arc<tokio::sync::Mutex<()>> {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        scope_key.hash(&mut h);
-        path.hash(&mut h);
-        let idx = (h.finish() as usize) & (self.lock_stripes.len() - 1);
-        Arc::clone(&self.lock_stripes[idx])
+        Arc::clone(&self.lock_stripes[stripe_index(scope_key, path)])
     }
 
     async fn work<T: Send + 'static>(
@@ -216,13 +232,6 @@ fn response(status: u16, text: impl Into<Bytes>) -> auth::webdav::Reply {
     );
     *r.status_mut() =
         http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
-    r.headers_mut().insert(
-        "content-security-policy",
-        http::HeaderValue::from_static(
-            "sandbox; default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
-        ),
-    );
-    r.headers_mut()
-        .insert("cache-control", http::HeaderValue::from_static("no-store"));
+    apply_security_headers(r.headers_mut());
     r
 }

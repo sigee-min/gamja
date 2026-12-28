@@ -183,7 +183,7 @@ impl WebdavOperation {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum LifecyclePhase {
+enum LifecyclePhase {
     ReceivingBody,
     Ready,
     Published(Node),
@@ -192,104 +192,69 @@ pub(crate) enum LifecyclePhase {
     Cancelled,
 }
 
-impl LifecyclePhase {
-    fn label(&self) -> &'static str {
-        match self {
-            Self::ReceivingBody => "receiving_body",
-            Self::Ready => "ready",
-            Self::Published(_) => "published",
-            Self::CollectionCompleted => "collection_completed",
-            Self::Conflicted => "conflicted",
-            Self::Cancelled => "cancelled",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LifecycleError {
-    pub(crate) from: &'static str,
-    pub(crate) action: &'static str,
-}
-
-pub(crate) struct RequestLifecycle {
+struct RequestLifecycle {
     phase: Mutex<LifecyclePhase>,
     cancel_signal: AtomicBool,
 }
 
 impl RequestLifecycle {
-    pub(crate) fn receiving_body() -> Self {
+    fn receiving_body() -> Self {
         Self {
             phase: Mutex::new(LifecyclePhase::ReceivingBody),
             cancel_signal: AtomicBool::new(false),
         }
     }
 
-    pub(crate) fn complete_body(&self) -> std::result::Result<(), LifecycleError> {
+    fn complete_body(&self) -> bool {
         let mut phase = self.phase.lock();
-        match &*phase {
-            LifecyclePhase::ReceivingBody => {
-                *phase = LifecyclePhase::Ready;
-                Ok(())
-            }
-            other => Err(LifecycleError {
-                from: other.label(),
-                action: "complete_body",
-            }),
+        if matches!(&*phase, LifecyclePhase::ReceivingBody) {
+            *phase = LifecyclePhase::Ready;
+            true
+        } else {
+            false
         }
     }
 
-    pub(crate) fn publish(&self, node: Node) -> std::result::Result<(), LifecycleError> {
+    fn publish(&self, node: Node) -> bool {
         let mut phase = self.phase.lock();
-        match &*phase {
-            LifecyclePhase::Ready => {
-                *phase = LifecyclePhase::Published(node);
-                Ok(())
-            }
-            other => Err(LifecycleError {
-                from: other.label(),
-                action: "publish",
-            }),
+        if matches!(&*phase, LifecyclePhase::Ready) {
+            *phase = LifecyclePhase::Published(node);
+            true
+        } else {
+            false
         }
     }
 
-    pub(crate) fn complete_collection(&self) -> std::result::Result<(), LifecycleError> {
+    fn complete_collection(&self) -> bool {
         let mut phase = self.phase.lock();
-        match &*phase {
-            LifecyclePhase::Ready => {
-                *phase = LifecyclePhase::CollectionCompleted;
-                Ok(())
-            }
-            other => Err(LifecycleError {
-                from: other.label(),
-                action: "complete_collection",
-            }),
+        if matches!(&*phase, LifecyclePhase::Ready) {
+            *phase = LifecyclePhase::CollectionCompleted;
+            true
+        } else {
+            false
         }
     }
 
-    pub(crate) fn mark_conflict(&self) -> std::result::Result<(), LifecycleError> {
+    fn mark_conflict(&self) {
         let mut phase = self.phase.lock();
-        match &*phase {
-            LifecyclePhase::ReceivingBody | LifecyclePhase::Ready | LifecyclePhase::Conflicted => {
-                *phase = LifecyclePhase::Conflicted;
-                Ok(())
-            }
-            other => Err(LifecycleError {
-                from: other.label(),
-                action: "mark_conflict",
-            }),
+        if matches!(
+            &*phase,
+            LifecyclePhase::ReceivingBody | LifecyclePhase::Ready | LifecyclePhase::Conflicted
+        ) {
+            *phase = LifecyclePhase::Conflicted;
         }
     }
 
-    pub(crate) fn cancel(&self) {
+    fn cancel(&self) {
         self.cancel_signal.store(true, Ordering::Release);
         *self.phase.lock() = LifecyclePhase::Cancelled;
     }
 
-    pub(crate) fn cancel_signal(&self) -> &AtomicBool {
+    fn cancel_signal(&self) -> &AtomicBool {
         &self.cancel_signal
     }
 
-    pub(crate) fn is_body_complete(&self) -> bool {
+    fn is_body_complete(&self) -> bool {
         matches!(
             &*self.phase.lock(),
             LifecyclePhase::Ready
@@ -298,11 +263,11 @@ impl RequestLifecycle {
         )
     }
 
-    pub(crate) fn is_collection_done(&self) -> bool {
+    fn is_collection_done(&self) -> bool {
         matches!(&*self.phase.lock(), LifecyclePhase::CollectionCompleted)
     }
 
-    pub(crate) fn published_node(&self) -> Option<Node> {
+    fn published_node(&self) -> Option<Node> {
         match &*self.phase.lock() {
             LifecyclePhase::Published(node) => Some(node.clone()),
             _ => None,
@@ -414,7 +379,7 @@ impl Scope {
         self.lifecycle.cancel_signal()
     }
 
-    pub(crate) fn complete_body(&self) -> std::result::Result<(), LifecycleError> {
+    pub(crate) fn complete_body(&self) -> bool {
         self.lifecycle.complete_body()
     }
 
@@ -425,7 +390,7 @@ impl Scope {
     /// Record a filesystem conflict: blocks further commits of this request and keeps the
     /// latest conflict cause for the response status.
     pub(crate) fn mark_conflict(&self, kind: ConflictKind) {
-        let _ = self.lifecycle.mark_conflict();
+        self.lifecycle.mark_conflict();
         *self.conflict.lock() = Some(kind);
     }
 
@@ -434,7 +399,7 @@ impl Scope {
         *self.conflict.lock()
     }
 
-    pub(crate) fn complete_collection(&self) -> std::result::Result<(), LifecycleError> {
+    pub(crate) fn complete_collection(&self) -> bool {
         self.lifecycle.complete_collection()
     }
 
@@ -446,7 +411,7 @@ impl Scope {
         self.lifecycle.published_node()
     }
 
-    pub(crate) fn publish_node(&self, node: Node) -> std::result::Result<(), LifecycleError> {
+    pub(crate) fn publish_node(&self, node: Node) -> bool {
         self.lifecycle.publish(node)
     }
 

@@ -35,7 +35,7 @@ impl Files {
                 epoch,
             );
             if result.is_ok() {
-                let _ = scope.complete_collection();
+                scope.complete_collection();
             }
             result
         })

@@ -98,20 +98,12 @@ impl DirStreamState {
         if self.eof {
             return Ok(false);
         }
-        let scope = self.fs.0.clone();
-        let files = scope.state().files.clone();
-        let share = scope.share().to_owned();
         let directory = self.directory.clone();
         let cursor = self.after.clone();
-        let lease = scope.binding().clone();
-        let page = scope
-            .state()
-            .work(move || {
-                let _lease = lease;
-                files.list(&share, &directory, cursor.as_deref(), 64)
-            })
-            .await
-            .map_err(|e| error(&self.fs.0, e))?;
+        let page = self
+            .fs
+            .work(move |files, share| files.list(share, &directory, cursor.as_deref(), 64))
+            .await?;
 
         let changed = !self.fs.0.operation().is_delete()
             && self.version.as_ref().is_some_and(|v| v != &page.version);
@@ -196,18 +188,25 @@ fn execute_relocate(job: RelocateJob) -> Result<()> {
 }
 
 impl Files {
-    async fn stat_fresh(&self, path: String) -> FsResult<Node> {
-        let files = self.0.state().files.clone();
-        let share = self.0.share().to_owned();
-        let lease = self.0.binding().clone();
+    pub(super) async fn work<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&Arc<dyn Storage>, &str) -> Result<T> + Send + 'static,
+    ) -> FsResult<T> {
+        let scope = self.0.clone();
         self.0
             .state()
             .work(move || {
-                let _lease = lease;
-                files.stat(&share, &path)
+                let result = job(&scope.state().files, scope.share());
+                drop(scope);
+                result
             })
             .await
             .map_err(|e| error(&self.0, e))
+    }
+
+    async fn stat_fresh(&self, path: String) -> FsResult<Node> {
+        self.work(move |files, share| files.stat(share, &path))
+            .await
     }
 
     async fn node(&self, path: &str) -> FsResult<Node> {
@@ -263,18 +262,7 @@ impl Files {
         {
             return self.copy_collection(p).await;
         }
-        let scope = self.0.clone();
-        let files = scope.state().files.clone();
-        let share = scope.share().to_owned();
-        self.0
-            .state()
-            .work(move || {
-                let result = files.mkdir(&share, &p);
-                drop(scope);
-                result
-            })
-            .await
-            .map_err(|e| error(&self.0, e))
+        self.work(move |files, share| files.mkdir(share, &p)).await
     }
 
     async fn remove(&self, dav_path: &DavPath) -> FsResult<()> {
@@ -290,18 +278,8 @@ impl Files {
         if FileKind::of(&node).is_dir() {
             node = self.stat_fresh(p.clone()).await?;
         }
-        let scope = self.0.clone();
-        let share = scope.share().to_owned();
-        let files = scope.state().files.clone();
-        self.0
-            .state()
-            .work(move || {
-                let result = files.delete(&share, &p, &node.version);
-                drop(scope);
-                result
-            })
+        self.work(move |files, share| files.delete(share, &p, &node.version))
             .await
-            .map_err(|e| error(&self.0, e))
     }
 
     async fn relocate(&self, from: String, to: String, moving: bool) -> FsResult<()> {

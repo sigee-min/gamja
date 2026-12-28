@@ -395,6 +395,35 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
         assert_eq!(deny.status, 403);
     }
 
+    let url = format!("{base}/dav/acme/folder-0/locked.txt");
+    let xml = br#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#;
+    let dav = |m: &str, h: Option<(&str, &str)>, b: &[u8]| {
+        let r = transport::http_client::HttpRequest::new(m.parse().unwrap(), url.clone());
+        let r = r.header("x-forwarded-proto", "https").unwrap();
+        let r = r.header("authorization", &bearer).unwrap();
+        let r = h.into_iter().fold(r, |r, (k, v)| r.header(k, v).unwrap());
+        client.send(r.body(b.to_vec()))
+    };
+    assert_eq!(dav("PUT", None, b"v1").await.unwrap().status, 201);
+    let r = dav("LOCK", Some(("depth", "0")), xml).await.unwrap();
+    let tok = r.headers["lock-token"].to_str().unwrap().to_owned();
+    let if_h = format!("({tok})");
+    let bad = "<urn:uuid:00000000-0000-0000-0000-000000000000>";
+    let pf = dav("PROPFIND", Some(("depth", "0")), b"").await.unwrap();
+    let body = String::from_utf8_lossy(&pf.body);
+    assert!(r.status == 200 && pf.status == 207 && body.contains(tok.trim_matches(['<', '>'])));
+    for (m, h, b, want) in [
+        ("LOCK", Some(("depth", "0")), &xml[..], 423),
+        ("LOCK", Some(("if", if_h.as_str())), &b""[..], 200),
+        ("DELETE", None, &b""[..], 423),
+        ("UNLOCK", Some(("lock-token", bad)), &b""[..], 409),
+        ("UNLOCK", Some(("lock-token", tok.as_str())), &b""[..], 204),
+    ] {
+        assert_eq!(dav(m, h, b).await.unwrap().status, want, "{m}");
+    }
+    let r2 = dav("LOCK", Some(("depth", "0")), xml).await.unwrap();
+    let if2 = format!("({})", r2.headers["lock-token"].to_str().unwrap());
+    assert!(dav("DELETE", Some(("if", &if2)), b"").await.unwrap().status == 204);
     let plane = gw.plane();
     let call = |method: &str| {
         let req = transport::http_client::HttpRequest::new(
