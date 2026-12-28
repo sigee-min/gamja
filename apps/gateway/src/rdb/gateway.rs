@@ -102,26 +102,31 @@ impl RdbGatewayNode {
 
         let max_conns = config.max_connections;
         let drain = Duration::from_secs(config.base.drain_timeout_seconds);
+        let listener_plane = Arc::clone(&plane);
         let lifecycle = boot.probes.start(
             (Self::SERVICE_NAME, "RDB gateway listeners"),
             drain,
             boot.bootstrap,
             plane,
             (boot.authority, boot.sync_tracker),
-            |stopping| async move {
-                let pg_fut =
-                    serve_pgwire(pg_listener, pg_server, max_conns, drain, stopping.clone());
-                let data_fut = serve_data_api(
-                    data_listener,
-                    boot.tls,
-                    data_app,
-                    max_conns,
-                    req_timeout,
-                    drain,
+            |stopping| {
+                crate::serve_paired_listeners(
                     stopping,
-                );
-                let (pg_res, data_res) = tokio::join!(pg_fut, data_fut);
-                pg_res.and(data_res)
+                    listener_plane,
+                    "RDB gateway listeners exited unexpectedly",
+                    move |stop| serve_pgwire(pg_listener, pg_server, max_conns, drain, stop),
+                    move |stop| {
+                        serve_data_api(
+                            data_listener,
+                            boot.tls,
+                            data_app,
+                            max_conns,
+                            req_timeout,
+                            drain,
+                            stop,
+                        )
+                    },
+                )
             },
         );
 

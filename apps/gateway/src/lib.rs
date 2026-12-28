@@ -68,69 +68,58 @@ macro_rules! impl_async_gateway {
 ))]
 pub(crate) use impl_async_gateway;
 
-/// Bounded TCP accept/drain loop shared by protocol listeners (`pgwire`, `resp`).
-///
-/// Owns semaphore concurrency limiting, bounded `JoinSet` reaping, stop-signal priority,
-/// resilient accept, `TCP_NODELAY`, and bounded shutdown drain. Returns `true` if all
-/// active connections drained within `drain_timeout`, or `false` if the deadline expired.
+/// Run two gateway listeners under one shared shutdown signal: when `stopping` fires or either
+/// listener exits early, signal the sibling and drain `plane` concurrently so new work is
+/// refused immediately within the shared drain budget, returning an error on unexpected exit.
 #[cfg(any(feature = "rdb", feature = "kvstore"))]
-pub(crate) async fn serve_tcp_listener<S, F, Fut>(
-    listener: tokio::net::TcpListener,
-    server: std::sync::Arc<S>,
-    max_connections: usize,
-    drain_timeout: std::time::Duration,
+pub(crate) async fn serve_paired_listeners<A, B>(
     mut stopping: tokio::sync::watch::Receiver<bool>,
-    handle: F,
-) -> bool
+    plane: std::sync::Arc<gateway_kit::PlaneIsolation>,
+    unexpected_msg: &'static str,
+    make_a: impl FnOnce(tokio::sync::watch::Receiver<bool>) -> A,
+    make_b: impl FnOnce(tokio::sync::watch::Receiver<bool>) -> B,
+) -> model::Result<()>
 where
-    S: Send + Sync + 'static,
-    F: Fn(tokio::net::TcpStream, std::sync::Arc<S>, tokio::sync::watch::Receiver<bool>) -> Fut
-        + Copy
-        + Send
-        + Sync
-        + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
+    A: std::future::Future<Output = model::Result<()>>,
+    B: std::future::Future<Output = model::Result<()>>,
 {
-    let max_conns = max_connections.max(1);
-    let conn_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(max_conns));
-    let mut conns = tokio::task::JoinSet::new();
+    let (pair_stop, pair_rx) = tokio::sync::watch::channel(*stopping.borrow());
+    let fut_a = make_a(pair_rx.clone());
+    let fut_b = make_b(pair_rx);
+    tokio::pin!(fut_a, fut_b);
 
-    loop {
-        tokio::select! {
-            biased;
-            res = stopping.changed() => {
-                if res.is_err() || *stopping.borrow() {
-                    break;
-                }
-            }
-            Some(_) = conns.join_next(), if !conns.is_empty() => {}
-            (stream, _) = streaming::net::accept_resilient(&listener), if conns.len() < max_conns => {
-                if *stopping.borrow() {
-                    drop(stream);
-                    break;
-                }
-                let Ok(permit) = std::sync::Arc::clone(&conn_limit).try_acquire_owned() else {
-                    drop(stream);
-                    continue;
-                };
-                let srv = std::sync::Arc::clone(&server);
-                let conn_stop = stopping.clone();
-                conns.spawn(async move {
-                    let _permit = permit;
-                    let _ = stream.set_nodelay(true);
-                    handle(stream, srv, conn_stop).await;
-                });
-            }
-        }
+    enum First {
+        A(model::Result<()>),
+        B(model::Result<()>),
+        Stop,
     }
 
-    let drained = tokio::time::timeout(drain_timeout, async {
-        while conns.join_next().await.is_some() {}
-    })
-    .await
-    .is_ok();
-    drop(conns);
-    drained
+    let first = tokio::select! {
+        res = &mut fut_a => First::A(res),
+        res = &mut fut_b => First::B(res),
+        _ = stopping.wait_for(|&stopped| stopped) => First::Stop,
+    };
+    let unexpected = !*stopping.borrow();
+    pair_stop.send_replace(true);
+    let combined = match first {
+        First::Stop => {
+            let (a, b, ()) = tokio::join!(fut_a, fut_b, plane.drain());
+            a.and(b)
+        }
+        First::A(res_a) => {
+            let (b, ()) = tokio::join!(fut_b, plane.drain());
+            res_a.and(b)
+        }
+        First::B(res_b) => {
+            let (a, ()) = tokio::join!(fut_a, plane.drain());
+            res_b.and(a)
+        }
+    };
+    combined?;
+    if unexpected {
+        return Err(model::Error::backend_message(unexpected_msg));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "function")]

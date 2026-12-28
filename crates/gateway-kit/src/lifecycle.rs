@@ -37,17 +37,7 @@ fn bootstrap_ready(
     Ok(handle)
 }
 
-/// Asynchronously bootstrap `transport` on a blocking thread and wait for initial cluster readiness.
-pub async fn bootstrap_gateway_async(
-    boot_cfg: BootstrapConfig,
-    wait_timeout: Duration,
-) -> Result<BootstrapHandle> {
-    tokio::task::spawn_blocking(move || bootstrap_gateway_sync(boot_cfg, wait_timeout))
-        .await
-        .map_err(|_| Error::ResourceExhausted("bootstrap worker failed".into()))?
-}
-
-/// Bootstrap like [`bootstrap_gateway_async`] and build the hot-reloadable `h2` + `http/1.1`
+/// Bootstrap `transport` on a blocking thread and build the hot-reloadable `h2` + `http/1.1`
 /// cluster mTLS listener slot (`None` when the active mode carries no cluster PKI).
 #[cfg(feature = "http-mtls")]
 pub async fn bootstrap_gateway_mtls_async(
@@ -468,17 +458,36 @@ impl GatewayProbes {
         );
         let (exit, exited) = tokio::sync::oneshot::channel();
         let listener = serve(stopping);
-        let listener_task = tokio::spawn(async move {
-            let result = listener.await;
-            let _ = exit.send(());
-            result
-        });
         let extra_metrics = options.extra_metrics.unwrap_or_else(|| {
             let metrics_plane = Arc::clone(&plane);
             Arc::new(move || metrics_plane.render_openmetrics())
         });
         let (ready, metrics, metrics_addr) = self.into_handles(Some(extra_metrics));
         ready.store(true, Ordering::Release);
+        let listener_ready = Arc::clone(&ready);
+        let listener_stop = stop.clone();
+        let listener_task = tokio::spawn(async move {
+            struct ExitGuard {
+                ready: Arc<AtomicBool>,
+                stop: tokio::sync::watch::Sender<bool>,
+                exit: Option<tokio::sync::oneshot::Sender<()>>,
+            }
+            impl Drop for ExitGuard {
+                fn drop(&mut self) {
+                    self.ready.store(false, Ordering::Release);
+                    self.stop.send_replace(true);
+                    if let Some(exit) = self.exit.take() {
+                        let _ = exit.send(());
+                    }
+                }
+            }
+            let _guard = ExitGuard {
+                ready: listener_ready,
+                stop: listener_stop,
+                exit: Some(exit),
+            };
+            listener.await
+        });
         GatewayLifecycle {
             drain: GatewayDrainSpec {
                 drain_timeout,

@@ -7,7 +7,6 @@ use super::h2::{
     DetectedProtocol, Http2Tuning, PrefixedIo, build_http1_builder, build_http2_builder,
     detect_protocol_bounded, normalize_h2_authority_host,
 };
-mod streams;
 use bytes::Bytes;
 use contracts::controller::PeerRole;
 use http::{Request, Response, StatusCode};
@@ -19,9 +18,6 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use model::{Error, Result};
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
-#[cfg(feature = "http-mtls")]
-pub use streams::serve_probe_https;
-use streams::serve_streams;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
@@ -33,20 +29,13 @@ enum ConnectionProtocol {
     /// Plaintext listener supporting HTTP/1.1 and prior-knowledge HTTP/2 (`h2c`),
     /// bounded by a pre-detection deadline.
     Auto,
-    /// Strictly HTTP/1.1 (used by `serve_http1`, TLS ALPN `http/1.1`,
+    /// Strictly HTTP/1.1 (used by `serve_probe_https`, TLS ALPN `http/1.1`,
     /// and TLS connections without ALPN).
+    #[cfg(feature = "http-mtls")]
     Http1Only,
     /// Strictly HTTP/2 (used by TLS ALPN `h2`), bounded by a preface startup deadline.
     #[cfg(feature = "http-mtls")]
     Http2Only,
-}
-
-/// Tuning parameters for the legacy plaintext [`serve_http1`] entrypoint.
-#[derive(Clone, Copy, Debug)]
-pub struct Http1ServerConfig {
-    pub max_connections: usize,
-    pub header_timeout: Duration,
-    pub drain_timeout: Duration,
 }
 
 /// Unified HTTP/2 + HTTP/1.1 server configuration for [`serve_http`] and [`serve_http_mtls`].
@@ -93,19 +82,6 @@ impl HttpServerConfig {
             drain_timeout,
             http2: Http2Tuning::streaming(),
             require_tls_on_non_loopback: true,
-            allowed_roles: None,
-            http1_reuse_reserve: None,
-        }
-    }
-
-    /// Convert an [`Http1ServerConfig`] into an [`HttpServerConfig`] with bounded API HTTP/2 tuning.
-    pub fn from_http1(cfg: Http1ServerConfig) -> Self {
-        Self {
-            max_connections: cfg.max_connections,
-            header_timeout: cfg.header_timeout,
-            drain_timeout: cfg.drain_timeout,
-            http2: Http2Tuning::api(),
-            require_tls_on_non_loopback: false,
             allowed_roles: None,
             http1_reuse_reserve: None,
         }
@@ -237,6 +213,7 @@ async fn serve_http_connection<I, F, Fut, B>(
     });
 
     match protocol {
+        #[cfg(feature = "http-mtls")]
         ConnectionProtocol::Http1Only => {
             serve_http1_connection(
                 stream,
@@ -298,19 +275,22 @@ fn http1_reserve(config: &HttpServerConfig) -> Option<Arc<Semaphore>> {
         .map(|reserve| Arc::new(Semaphore::new(reserve)))
 }
 
-async fn run_accept_loop<F, Fut>(
+/// Bounded TCP accept/drain loop with semaphore concurrency limiting, `JoinSet` reaping,
+/// stop-signal priority, resilient accept, and bounded shutdown drain.
+/// Returns `true` if all active connections drained within `drain_timeout`.
+pub async fn serve_tcp_connections<F, Fut>(
     listener: TcpListener,
     max_connections: usize,
     drain_timeout: Duration,
     mut stopping: watch::Receiver<bool>,
     on_conn: F,
-) -> Result<()>
+) -> bool
 where
     F: Fn(tokio::net::TcpStream, SocketAddr, watch::Receiver<bool>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
     if *stopping.borrow() {
-        return Ok(());
+        return true;
     }
     let max_conns = max_connections.max(1);
     let conn_limit = Arc::new(Semaphore::new(max_conns));
@@ -346,46 +326,86 @@ where
         while conns.try_join_next().is_some() {}
     }
 
-    let _ = tokio::time::timeout(drain_timeout, async {
+    let drained = tokio::time::timeout(drain_timeout, async {
         while conns.join_next().await.is_some() {}
     })
-    .await;
+    .await
+    .is_ok();
     conns.abort_all();
     while conns.join_next().await.is_some() {}
-    Ok(())
+    drained
 }
 
-async fn serve_http_inner<H, Fut, B>(
+async fn serve_streams<I, P, A, H, Fut, B>(
     listener: TcpListener,
     config: HttpServerConfig,
-    protocol: ConnectionProtocol,
     stopping: watch::Receiver<bool>,
+    accept: impl Fn(tokio::net::TcpStream) -> A + Send + Sync + 'static,
     handler: H,
 ) -> Result<()>
 where
-    H: Fn(Request<Incoming>, Option<SocketAddr>) -> Fut + Send + Sync + 'static,
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    P: Clone + Send + Sync + 'static,
+    A: Future<Output = Option<(I, ConnectionProtocol, P, bool)>> + Send + 'static,
+    H: Fn(Request<Incoming>, P, SocketAddr) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response<B>> + Send + 'static,
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    if config.require_tls_on_non_loopback {
-        let local = listener.local_addr().map_err(Error::backend)?;
-        if !local.ip().is_loopback() {
-            return Err(Error::InvalidArgument(
-                "plaintext serve_http requires a loopback bind when mTLS is required".into(),
-            ));
-        }
-    }
-
-    serve_streams(
+    let max_conns = config.max_connections;
+    let drain_timeout = config.drain_timeout;
+    let http1_reserve = http1_reserve(&config);
+    let config = Arc::new(config);
+    let handler = Arc::new(handler);
+    let _ = serve_tcp_connections(
         listener,
-        config,
-        protocol,
+        max_conns,
+        drain_timeout,
         stopping,
-        handler,
-        |stream| async { Some(stream) },
+        move |stream, peer, mut conn_stop| {
+            let handshake = accept(stream);
+            let h = Arc::clone(&handler);
+            let cfg = Arc::clone(&config);
+            let reserve = http1_reserve.clone();
+            async move {
+                let (stream, protocol, peer_ctx, role_allowed) = tokio::select! {
+                    biased;
+                    _ = transport::wait_for_shutdown_signal(&mut conn_stop) => return,
+                    result = tokio::time::timeout(cfg.header_timeout, handshake) => match result {
+                        Ok(Some(accepted)) => accepted,
+                        _ => return,
+                    },
+                };
+                serve_http_connection(
+                    stream,
+                    protocol,
+                    &cfg,
+                    reserve.as_ref(),
+                    conn_stop,
+                    move |mut req| {
+                        let h = Arc::clone(&h);
+                        let peer_ctx = peer_ctx.clone();
+                        async move {
+                            if !role_allowed {
+                                return reject_response(
+                                    StatusCode::FORBIDDEN,
+                                    b"unauthorized client peer role",
+                                );
+                            }
+                            if let Err(status) = normalize_h2_authority_host(&mut req) {
+                                return reject_response(status, b"invalid host or :authority");
+                            }
+                            req.extensions_mut().insert(peer);
+                            h(req, peer_ctx, peer).await.map(Either::Left)
+                        }
+                    },
+                )
+                .await;
+            }
+        },
     )
-    .await
+    .await;
+    Ok(())
 }
 
 /// Serve hardened HTTP/2 + HTTP/1.1 plaintext connections (strictly loopback-only when
@@ -403,33 +423,60 @@ where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    serve_http_inner(
+    if config.require_tls_on_non_loopback {
+        let local = listener.local_addr().map_err(Error::backend)?;
+        if !local.ip().is_loopback() {
+            return Err(Error::InvalidArgument(
+                "plaintext serve_http requires a loopback bind when mTLS is required".into(),
+            ));
+        }
+    }
+    serve_streams(
         listener,
         config,
-        ConnectionProtocol::Auto,
         stopping,
-        handler,
+        |stream| async { Some((stream, ConnectionProtocol::Auto, (), true)) },
+        move |req, (), peer| handler(req, Some(peer)),
     )
     .await
 }
 
-/// Serve hardened HTTP/1.1-only plaintext connections using [`Http1ServerConfig`].
-pub async fn serve_http1<H, Fut>(
+/// Server-authenticated HTTPS for public HTTP/1.1 health and metrics endpoints.
+/// Cluster API routes must use [`super::serve_api_http`] for verified peer identities.
+#[cfg(feature = "http-mtls")]
+pub async fn serve_probe_https<H, Fut, B>(
     listener: TcpListener,
-    config: Http1ServerConfig,
+    acceptor: tokio_rustls::TlsAcceptor,
+    config: HttpServerConfig,
     stopping: watch::Receiver<bool>,
     handler: H,
 ) -> Result<()>
 where
     H: Fn(Request<Incoming>, Option<SocketAddr>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response<Full<Bytes>>> + Send + 'static,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    serve_http_inner(
+    if config.allowed_roles.is_some() {
+        return Err(Error::InvalidArgument(
+            "peer roles require cluster mTLS".into(),
+        ));
+    }
+    serve_streams(
         listener,
-        HttpServerConfig::from_http1(config),
-        ConnectionProtocol::Http1Only,
+        config,
         stopping,
-        handler,
+        move |stream| {
+            let acceptor = acceptor.clone();
+            async move {
+                acceptor
+                    .accept(stream)
+                    .await
+                    .ok()
+                    .map(|s| (s, ConnectionProtocol::Http1Only, (), true))
+            }
+        },
+        move |req, (), peer| handler(req, Some(peer)),
     )
     .await
 }
@@ -443,93 +490,6 @@ fn select_tls_protocol(alpn: Option<&[u8]>) -> Option<ConnectionProtocol> {
         Some(b"http/1.1") | None => Some(ConnectionProtocol::Http1Only),
         Some(_) => None,
     }
-}
-
-#[cfg(feature = "http-mtls")]
-async fn serve_http_mtls_inner<H, Fut, B>(
-    listener: TcpListener,
-    tls: super::ClusterTlsSlot,
-    config: HttpServerConfig,
-    stopping: watch::Receiver<bool>,
-    handler: H,
-) -> Result<()>
-where
-    H: Fn(Request<Incoming>, pki::PeerPrincipal, SocketAddr) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response<B>> + Send + 'static,
-    B: Body<Data = Bytes> + Send + 'static,
-    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    let max_conns = config.max_connections;
-    let drain_timeout = config.drain_timeout;
-    let http1_reserve = http1_reserve(&config);
-    let config = Arc::new(config);
-    let handler = Arc::new(handler);
-    run_accept_loop(
-        listener,
-        max_conns,
-        drain_timeout,
-        stopping,
-        move |stream, peer, mut conn_stop| {
-            let h = Arc::clone(&handler);
-            let tls = Arc::clone(&tls);
-            let cfg = Arc::clone(&config);
-            let reserve = http1_reserve.clone();
-            async move {
-                let acceptor = tls.load().acceptor.clone();
-                let tls_stream = tokio::select! {
-                    biased;
-                    _ = transport::wait_for_shutdown_signal(&mut conn_stop) => return,
-                    res = tokio::time::timeout(cfg.header_timeout, acceptor.accept(stream)) => {
-                        match res {
-                            Ok(Ok(s)) => s,
-                            _ => return,
-                        }
-                    }
-                };
-                let Some(protocol) = select_tls_protocol(tls_stream.get_ref().1.alpn_protocol())
-                else {
-                    return;
-                };
-                let Ok(principal) =
-                    pki::peer_principal_from_chain(tls_stream.get_ref().1.peer_certificates())
-                else {
-                    return;
-                };
-                let role_allowed = cfg
-                    .allowed_roles
-                    .as_ref()
-                    .is_none_or(|allowed| allowed.contains(&principal.role));
-
-                serve_http_connection(
-                    tls_stream,
-                    protocol,
-                    &cfg,
-                    reserve.as_ref(),
-                    conn_stop,
-                    move |mut req| {
-                        let h = Arc::clone(&h);
-                        let principal = principal.clone();
-                        async move {
-                            if !role_allowed {
-                                return reject_response(
-                                    StatusCode::FORBIDDEN,
-                                    b"unauthorized client peer role",
-                                );
-                            }
-                            if let Err(status) = normalize_h2_authority_host(&mut req) {
-                                return reject_response(status, b"invalid host or :authority");
-                            }
-                            req.extensions_mut().insert(peer);
-                            req.extensions_mut().insert(principal.clone());
-                            h(req, principal, peer).await.map(Either::Left)
-                        }
-                    },
-                )
-                .await;
-            }
-        },
-    )
-    .await
 }
 
 /// Serve hardened HTTP/2 (`h2`) + HTTP/1.1 (`http/1.1`) over hot-reloadable cluster mTLS
@@ -551,5 +511,31 @@ where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    serve_http_mtls_inner(listener, tls, config, stopping, handler).await
+    let allowed_roles = config.allowed_roles.clone();
+    serve_streams(
+        listener,
+        config,
+        stopping,
+        move |stream| {
+            let tls = Arc::clone(&tls);
+            let allowed_roles = allowed_roles.clone();
+            async move {
+                let acceptor = tls.load().acceptor.clone();
+                let tls_stream = acceptor.accept(stream).await.ok()?;
+                let protocol = select_tls_protocol(tls_stream.get_ref().1.alpn_protocol())?;
+                let principal =
+                    pki::peer_principal_from_chain(tls_stream.get_ref().1.peer_certificates())
+                        .ok()?;
+                let allowed = allowed_roles
+                    .as_ref()
+                    .is_none_or(|roles| roles.contains(&principal.role));
+                Some((tls_stream, protocol, principal, allowed))
+            }
+        },
+        move |mut req, principal, peer| {
+            req.extensions_mut().insert(principal.clone());
+            handler(req, principal, peer)
+        },
+    )
+    .await
 }

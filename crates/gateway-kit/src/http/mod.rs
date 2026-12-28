@@ -45,6 +45,6 @@ pub use request_id::{
     RequestIdSpan, request_id, request_id_unavailable_response, response_with_request_id,
     set_retry_after, with_request_id_span,
 };
-pub use server::{Http1ServerConfig, HttpServerConfig, serve_http, serve_http1};
+pub use server::{HttpServerConfig, serve_http, serve_tcp_connections};
 #[cfg(feature = "http-mtls")]
 pub use server::{serve_http_mtls, serve_probe_https};

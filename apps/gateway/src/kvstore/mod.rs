@@ -25,5 +25,7 @@ crate::impl_async_gateway!(
     "resp",
     resp_addr,
     |config| GatewayRuntime::from_io_limits(config.io_worker_threads, config.max_blocking_workers),
-    |node| node.exit_future(),
+    |node| node
+        .lifecycle
+        .exit_future("KVStore gateway listener stopped unexpectedly"),
 );
