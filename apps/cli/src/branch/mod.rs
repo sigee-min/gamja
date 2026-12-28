@@ -99,20 +99,21 @@ async fn call<T: serde::de::DeserializeOwned>(
     client: &PublicClient,
     req: &BranchRequest,
 ) -> Result<T> {
-    let body = stack_client::deploy::branch_rpc(client, req, "")
+    use stack_client::deploy::BranchRpcError;
+
+    let body = stack_client::deploy::branch_rpc(client, req)
         .await
         .map_err(|err| match err {
-            StackBranchError::MergeConflict { keys, .. } => {
-                if let Ok(json) = serde_json::to_string(&keys) {
+            BranchRpcError::Conflict(conflict) => {
+                if let Some(StackBranchError::MergeConflict { keys, .. }) = conflict
+                    && let Ok(json) = serde_json::to_string(&keys)
+                {
                     eprintln!("{json}");
                 }
                 Error::conflict("branch operation conflict")
             }
-            StackBranchError::StackExists(_)
-            | StackBranchError::StaleCut
-            | StackBranchError::StackIdMismatch { .. }
-            | StackBranchError::StackBusy { .. } => Error::conflict("branch operation conflict"),
-            other => Error::backend(other),
+            BranchRpcError::Encode(err) => Error::backend(err),
+            BranchRpcError::Transport(err) => Error::backend(err),
         })?;
     serde_json::from_slice(&body).map_err(Error::backend)
 }

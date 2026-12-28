@@ -85,25 +85,36 @@ impl StackDeployClient {
             destroy,
         )
     }
+
+    async fn branch_rpc(&self, req: &BranchRequest, name: &str) -> Result<Bytes, StackBranchError> {
+        branch_rpc(&self.data, req)
+            .await
+            .map_err(|err| map_branch_rpc_error(err, name))
+    }
+}
+
+/// Failure from [`branch_rpc`] preserving transport errors and decoded `409 Conflict` payloads.
+#[derive(Debug)]
+pub enum BranchRpcError {
+    Encode(serde_json::Error),
+    Transport(PublicApiError),
+    Conflict(Option<StackBranchError>),
 }
 
 /// Send one signed public-edge stack-branch RPC and decode typed `409 Conflict` errors.
 pub async fn branch_rpc(
     client: &PublicClient,
     req: &BranchRequest,
-    name: &str,
-) -> Result<Bytes, StackBranchError> {
-    let payload = serde_json::to_vec(req)
-        .map_err(|e| StackBranchError::Internal(format!("encode branch request: {e}")))?;
+) -> Result<Bytes, BranchRpcError> {
+    let payload = serde_json::to_vec(req).map_err(BranchRpcError::Encode)?;
     let response = client
         .branch_call(Bytes::from(payload))
         .await
-        .map_err(|err| map_branch_api_error(err, name))?;
+        .map_err(BranchRpcError::Transport)?;
     if response.status == StatusCode::CONFLICT {
-        if let Ok(typed) = serde_json::from_slice::<StackBranchError>(&response.body) {
-            return Err(typed);
-        }
-        return Err(StackBranchError::StackExists(name.to_owned()));
+        return Err(BranchRpcError::Conflict(
+            serde_json::from_slice(&response.body).ok(),
+        ));
     }
     Ok(response.body)
 }
@@ -112,21 +123,26 @@ fn decode_branch_err(err: serde_json::Error) -> StackBranchError {
     StackBranchError::Internal(format!("decode branch response: {err}"))
 }
 
-fn map_branch_api_error(err: PublicApiError, name: &str) -> StackBranchError {
+fn map_branch_rpc_error(err: BranchRpcError, name: &str) -> StackBranchError {
     match err {
-        PublicApiError::Response {
+        BranchRpcError::Encode(e) => {
+            StackBranchError::Internal(format!("encode branch request: {e}"))
+        }
+        BranchRpcError::Conflict(Some(typed)) => typed,
+        BranchRpcError::Conflict(None) => StackBranchError::StackExists(name.to_owned()),
+        BranchRpcError::Transport(PublicApiError::Response {
             status: StatusCode::NOT_FOUND,
             ..
-        } => StackBranchError::StackNotFound(name.to_owned()),
-        PublicApiError::Response {
+        }) => StackBranchError::StackNotFound(name.to_owned()),
+        BranchRpcError::Transport(PublicApiError::Response {
             status: StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED,
             ..
-        } => StackBranchError::Unauthorized("AccessDenied".into()),
-        PublicApiError::Response {
+        }) => StackBranchError::Unauthorized("AccessDenied".into()),
+        BranchRpcError::Transport(PublicApiError::Response {
             status: StatusCode::CONFLICT,
             ..
-        } => StackBranchError::StackExists(name.to_owned()),
-        other => StackBranchError::Internal(other.to_string()),
+        }) => StackBranchError::StackExists(name.to_owned()),
+        BranchRpcError::Transport(other) => StackBranchError::Internal(other.to_string()),
     }
 }
 
@@ -189,7 +205,10 @@ impl BranchDeployClient for StackDeployClient {
     }
 
     async fn get_stack_branch(&self, name: &str) -> Result<Option<StackRef>, StackBranchError> {
-        match branch_rpc(&self.data, &BranchRequest::GetBranch(name.to_owned()), name).await {
+        match self
+            .branch_rpc(&BranchRequest::GetBranch(name.to_owned()), name)
+            .await
+        {
             Ok(body) => serde_json::from_slice(&body)
                 .map(Some)
                 .map_err(decode_branch_err),
@@ -200,7 +219,9 @@ impl BranchDeployClient for StackDeployClient {
 
     async fn create_stack_branch(&self, req: CreateStackReq) -> Result<StackRef, StackBranchError> {
         let name = req.name.clone();
-        let body = branch_rpc(&self.data, &BranchRequest::CreateBranch(req), &name).await?;
+        let body = self
+            .branch_rpc(&BranchRequest::CreateBranch(req), &name)
+            .await?;
         serde_json::from_slice(&body).map_err(decode_branch_err)
     }
 
@@ -209,12 +230,12 @@ impl BranchDeployClient for StackDeployClient {
         name: &str,
         expected_stack_id: &str,
     ) -> Result<(), StackBranchError> {
-        let body = branch_rpc(
-            &self.data,
-            &BranchRequest::DeleteBranch(DeleteStackReq::expected(name, expected_stack_id)),
-            name,
-        )
-        .await?;
+        let body = self
+            .branch_rpc(
+                &BranchRequest::DeleteBranch(DeleteStackReq::expected(name, expected_stack_id)),
+                name,
+            )
+            .await?;
         serde_json::from_slice::<()>(&body).map_err(decode_branch_err)
     }
 
