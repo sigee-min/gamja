@@ -167,9 +167,4 @@ impl LookbackCursor {
     pub const fn observe_floor_ms(&self) -> u64 {
         self.floor_ms.saturating_sub(PUBSUB_MAX_CLOCK_SKEW_MS)
     }
-
-    /// Number of remembered row keys (bounded by [`PUBSUB_MAX_WINDOW_ROWS`] + 1).
-    pub fn seen_len(&self) -> usize {
-        self.seen.len()
-    }
 }

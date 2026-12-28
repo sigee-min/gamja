@@ -37,10 +37,6 @@ pub struct PubSubBroker {
     next_seq: AtomicU32,
     ddb_polls: Arc<AtomicU64>,
     counters: AtomicCounters,
-    #[cfg(debug_assertions)]
-    local_copies: AtomicUsize,
-    #[cfg(debug_assertions)]
-    overflow_probes: AtomicUsize,
     query_permits: Arc<Semaphore>,
 }
 
@@ -70,10 +66,6 @@ impl PubSubBroker {
             next_seq: AtomicU32::new(1),
             ddb_polls: Arc::new(AtomicU64::new(0)),
             counters: AtomicCounters::default(),
-            #[cfg(debug_assertions)]
-            local_copies: AtomicUsize::new(0),
-            #[cfg(debug_assertions)]
-            overflow_probes: AtomicUsize::new(0),
             query_permits,
         })
     }
@@ -99,19 +91,6 @@ impl PubSubBroker {
                 .activation_backpressure_retries
                 .load(Ordering::Relaxed),
         }
-    }
-
-    /// Number of blocking poll queries currently queued or executing (bounded by
-    /// `max_inflight_polls`, including queries outliving a stopped poller).
-    pub fn inflight_poll_queries(&self) -> usize {
-        self.config
-            .max_inflight_polls
-            .saturating_sub(self.query_permits.available_permits())
-    }
-
-    /// Number of registered subscriber connections.
-    pub async fn subscriber_count(&self) -> usize {
-        self.state.read().await.subscribers.len()
     }
 
     /// Number of currently running active-stripe background pollers (`0` when no subscribers exist).
@@ -190,26 +169,12 @@ impl PubSubBroker {
             &self.config.pod_id,
         )?;
         let delivered = self
-            .deliver_local(scope, channel_str, || {
-                #[cfg(debug_assertions)]
-                self.local_copies.fetch_add(1, Ordering::Relaxed);
-                Bytes::copy_from_slice(payload)
-            })
+            .deliver_local(scope, channel_str, || Bytes::copy_from_slice(payload))
             .await;
 
         let table = Arc::clone(&self.table);
         let table_id = self.config.pubsub_table_id;
         Ok(move || row.put(table.as_ref(), table_id).map(|_| delivered as i64))
-    }
-
-    /// Local payload detachments and overflow membership checks for regression tests.
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn routing_work(&self) -> (usize, usize) {
-        (
-            self.local_copies.load(Ordering::Relaxed),
-            self.overflow_probes.load(Ordering::Relaxed),
-        )
     }
 
     pub(crate) fn record_skew_drop(&self) {
@@ -296,8 +261,6 @@ impl PubSubBroker {
                 let Some(slot) = st.subscribers.get(&sub_id) else {
                     return;
                 };
-                #[cfg(debug_assertions)]
-                self.overflow_probes.fetch_add(1, Ordering::Relaxed);
                 if overflowed.contains(&sub_id) {
                     return;
                 }

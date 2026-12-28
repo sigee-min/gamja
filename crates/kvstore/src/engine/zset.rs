@@ -5,13 +5,13 @@ use std::collections::{BTreeMap, HashMap};
 
 use bytes::Bytes;
 use contracts::table::order_key::ordered_f64;
-use contracts::table::{AttributeValue, Item, MAX_QUERY_LIMIT, TransactWriteAction};
+use contracts::table::{AttributeValue, Item, MAX_QUERY_LIMIT};
 
 use super::schema::{
     self, ATTR_MEMBER, ATTR_PK, ATTR_SCORE, ATTR_SK, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace,
     MAX_CMD_KEYS,
 };
-use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
+use super::storage::TxStep;
 use super::{KvEngine, QuerySkFilter, arity_err};
 use crate::resp::{RespValue, RespVersion};
 
@@ -89,7 +89,7 @@ fn zadd_atomic(
     pk: &str,
     operands: &[(&[u8], f64)],
 ) -> Result<u64, RespValue> {
-    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
+    engine.retry_tx(|| {
         let raw_meta = engine.get_raw_meta(pk)?;
         let (publication, mut meta, is_new) =
             engine.plan_value(pk, raw_meta.as_ref(), KeyType::ZSet)?;
@@ -105,22 +105,17 @@ fn zadd_atomic(
         )?;
         meta.len = meta.len.saturating_add(added);
         if actions.is_empty() {
-            if !engine.collection_unchanged(pk, current)? {
-                continue;
-            }
-            return Ok(0);
+            return Ok(if engine.collection_unchanged(pk, current)? {
+                TxStep::Done(0)
+            } else {
+                TxStep::Retry
+            });
         }
 
         let index_key = is_new.then_some((ks, raw_key));
         publication.publish_collection(engine, pk, &mut meta, index_key, &mut actions)?;
-
-        match engine.transact_write_cond(actions) {
-            Ok(()) => return Ok(added),
-            Err(WriteErr::Conflict) => continue,
-            Err(WriteErr::Fatal(e)) => return Err(e),
-        }
-    }
-    Err(conflict_err())
+        Ok(TxStep::Commit(actions, added))
+    })
 }
 
 /// `ZREM key member [member ...]`
@@ -137,12 +132,12 @@ fn zrem_atomic(
     pk: &str,
     operands: &[&[u8]],
 ) -> Result<u64, RespValue> {
-    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
+    engine.retry_tx(|| {
         let Some(prev) = engine.get_live_meta(pk)? else {
-            return Ok(0);
+            return Ok(TxStep::Done(0));
         };
         if prev.kind != KeyType::ZSet {
-            return Err(RespValue::error(ERR_WRONGTYPE));
+            return Err(RespValue::error(ERR_WRONGTYPE).into());
         }
 
         let (mut actions, removed) = members::plan(
@@ -153,38 +148,24 @@ fn zrem_atomic(
             operands.iter().map(|&member| (member, None)),
         )?;
         if removed == 0 {
-            if !engine.collection_unchanged(pk, Some(&prev))? {
-                continue;
-            }
-            return Ok(0);
+            return Ok(if engine.collection_unchanged(pk, Some(&prev))? {
+                TxStep::Done(0)
+            } else {
+                TxStep::Retry
+            });
         }
 
         let Some(remaining) = engine.checked_remove_len(pk, &prev, removed)? else {
-            continue;
+            return Ok(TxStep::Retry);
         };
-        let publication = engine.publication(pk, Some(&prev), false)?;
-        if remaining == 0 {
-            publication.retire(engine, pk, &mut actions);
-            let idx = schema::key_index_key(ks, raw_key)?;
-            actions.push(TransactWriteAction::Delete {
-                table_id: engine.table_id(),
-                key: idx,
-                condition: None,
-            });
-        } else {
-            let mut next = prev.clone();
-            next.len = remaining;
-            next.rev = KeyMeta::next_rev(Some(&prev));
-            publication.publish(engine, pk, &mut next, &mut actions);
-        }
-
-        match engine.transact_write_cond(actions) {
-            Ok(()) => return Ok(removed),
-            Err(WriteErr::Conflict) => continue,
-            Err(WriteErr::Fatal(e)) => return Err(e),
-        }
-    }
-    Err(conflict_err())
+        let mut next = prev.clone();
+        next.len = remaining;
+        next.rev = KeyMeta::next_rev(Some(&prev));
+        engine
+            .publication(pk, Some(&prev), false)?
+            .finish_collection_removal(engine, ks, raw_key, pk, &mut next, &mut actions)?;
+        Ok(TxStep::Commit(actions, removed))
+    })
 }
 
 /// `ZRANGE key start stop [WITHSCORES]`

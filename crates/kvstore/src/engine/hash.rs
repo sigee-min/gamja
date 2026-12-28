@@ -4,11 +4,11 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 use contracts::table::{
-    AttributeValue, Item, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, TableKey, TransactWriteAction,
+    AttributeValue, Item, MAX_TRANSACT_WRITE_ITEMS, TableKey, TransactWriteAction,
 };
 
 use super::schema::{self, ATTR_SK, ATTR_VAL, KeyType, Keyspace, MAX_CMD_KEYS};
-use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
+use super::storage::TxStep;
 use super::{KvEngine, QuerySkFilter, arity_err};
 use crate::resp::RespValue;
 
@@ -99,7 +99,7 @@ fn hset_atomic(
     pk: &str,
     operands: &[(&[u8], &[u8])],
 ) -> Result<u64, RespValue> {
-    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
+    engine.retry_tx(|| {
         let raw_meta = engine.get_fence(pk)?;
         let (publication, mut meta, is_new) =
             engine.plan_value(pk, raw_meta.as_ref(), KeyType::Hash)?;
@@ -132,14 +132,8 @@ fn hset_atomic(
         }
         let index_key = is_new.then_some((ks, raw_key));
         publication.publish_collection(engine, pk, &mut meta, index_key, &mut actions)?;
-
-        match engine.transact_write_cond(actions) {
-            Ok(()) => return Ok(added),
-            Err(WriteErr::Conflict) => continue,
-            Err(WriteErr::Fatal(e)) => return Err(e),
-        }
-    }
-    Err(conflict_err())
+        Ok(TxStep::Commit(actions, added))
+    })
 }
 
 /// `HMGET key field [field ...]`
@@ -210,28 +204,14 @@ pub(super) fn cmd_hgetall(
     };
 
     let prefix = schema::hash_prefix(meta.version);
-    if let Err(e) = budget.charge(super::aggregate_header_len(0), &[]) {
-        return e;
-    }
     let mut pairs = Vec::new();
-    let mut start_key = None;
-    loop {
-        let resp = match engine.query_pk(
-            &pk,
-            QuerySkFilter::BeginsWith(&prefix),
-            budget.page_limit(MAX_QUERY_LIMIT),
-            start_key,
-        ) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        if let Err(e) = append_hash_page(&mut pairs, resp.items, &prefix, &mut budget) {
-            return e;
-        }
-        match resp.last_evaluated_key {
-            Some(lk) => start_key = Some(lk),
-            None => break,
-        }
+    if let Err(e) = engine.scan_collection_pages(
+        &pk,
+        QuerySkFilter::BeginsWith(&prefix),
+        &mut budget,
+        |items, budget| append_hash_page(&mut pairs, items, &prefix, budget),
+    ) {
+        return e;
     }
     let count = pairs.len();
     engine.finish_collection_count(&pk, &meta, RespValue::Map(pairs), count, meta.len)
@@ -256,65 +236,44 @@ pub fn cmd_hincrby(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValu
         Err(e) => return e,
     };
 
-    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let raw_meta = match engine.get_fence(&pk) {
-            Ok(m) => m,
-            Err(e) => return e,
-        };
-        let (publication, mut meta, is_new_key) =
-            match engine.plan_value(&pk, raw_meta.as_ref(), KeyType::Hash) {
-                Ok(p) => p,
-                Err(e) => return e,
+    engine
+        .retry_tx(|| {
+            let raw_meta = engine.get_fence(&pk)?;
+            let (publication, mut meta, is_new_key) =
+                engine.plan_value(&pk, raw_meta.as_ref(), KeyType::Hash)?;
+            let sk = schema::hash_sk(meta.version, &args[1])?;
+            let existing_field = if is_new_key {
+                None
+            } else {
+                engine.get_item(schema::table_key(pk.clone(), sk.clone()))?
             };
-        let sk = match schema::hash_sk(meta.version, &args[1]) {
-            Ok(sk) => sk,
-            Err(e) => return e,
-        };
-        let existing_field = if is_new_key {
-            None
-        } else {
-            match engine.get_item(schema::table_key(pk.clone(), sk.clone())) {
-                Ok(item) => item,
-                Err(e) => return e,
-            }
-        };
 
-        let current = match existing_field {
-            Some(ref item) => match item.get(ATTR_VAL) {
-                Some(AttributeValue::B(b)) => match schema::parse_i64_arg(b) {
-                    Ok(v) => v,
-                    Err(_) => return RespValue::error("ERR hash value is not an integer"),
+            let current = match existing_field {
+                Some(ref item) => match item.get(ATTR_VAL) {
+                    Some(AttributeValue::B(b)) => schema::parse_i64_arg(b)
+                        .map_err(|_| RespValue::error("ERR hash value is not an integer"))?,
+                    _ => return Err(RespValue::error("ERR hash value is not an integer").into()),
                 },
-                _ => return RespValue::error("ERR hash value is not an integer"),
-            },
-            None => 0,
-        };
-        let Some(next_val) = current.checked_add(delta) else {
-            return RespValue::error("ERR increment or decrement would overflow");
-        };
+                None => 0,
+            };
+            let Some(next_val) = current.checked_add(delta) else {
+                return Err(RespValue::error("ERR increment or decrement would overflow").into());
+            };
 
-        if existing_field.is_none() {
-            meta.len = meta.len.saturating_add(1);
-        }
+            if existing_field.is_none() {
+                meta.len = meta.len.saturating_add(1);
+            }
 
-        let mut actions = vec![TransactWriteAction::Put {
-            table_id: engine.table_id(),
-            item: schema::binary_item(&pk, sk, next_val.to_string().into_bytes()),
-            condition: None,
-        }];
-        let index_key = is_new_key.then_some((ks, args[0].as_ref()));
-        if let Err(e) =
-            publication.publish_collection(engine, &pk, &mut meta, index_key, &mut actions)
-        {
-            return e;
-        }
-        match engine.transact_write_cond(actions) {
-            Ok(()) => return RespValue::integer(next_val),
-            Err(WriteErr::Conflict) => continue,
-            Err(WriteErr::Fatal(e)) => return e,
-        }
-    }
-    conflict_err()
+            let mut actions = vec![TransactWriteAction::Put {
+                table_id: engine.table_id(),
+                item: schema::binary_item(&pk, sk, next_val.to_string().into_bytes()),
+                condition: None,
+            }];
+            let index_key = is_new_key.then_some((ks, args[0].as_ref()));
+            publication.publish_collection(engine, &pk, &mut meta, index_key, &mut actions)?;
+            Ok(TxStep::Commit(actions, RespValue::integer(next_val)))
+        })
+        .unwrap_or_else(std::convert::identity)
 }
 
 pub(super) fn take_hash_field(item: &mut Item, prefix: &str) -> Result<Vec<u8>, RespValue> {

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, GetItemReq, Item, KeyCondition,
-    MAX_BATCH_GET_ITEMS, MAX_TRANSACT_WRITE_ITEMS, QueryReq, QueryResp, TableKey,
+    MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, QueryReq, QueryResp, TableKey,
     TableRpcRequestRef, TableRpcResponse, TransactWriteAction, TransactWriteReq, kv_branch::Read,
     validate_item,
 };
@@ -28,7 +28,7 @@ impl Storage {
 }
 
 /// Maximum bounded retries for optimistic TablePort write conflicts across concurrent sessions.
-pub(crate) const MAX_TX_CONFLICT_RETRIES: usize = 8;
+const MAX_TX_CONFLICT_RETRIES: usize = 8;
 
 /// Maximum bounded retries for `unprocessed` keys/items returned by `TablePort` batch APIs.
 const MAX_UNPROCESSED_RETRIES: usize = 8;
@@ -37,6 +37,19 @@ const MAX_UNPROCESSED_RETRIES: usize = 8;
 pub(crate) enum WriteErr {
     Conflict,
     Fatal(RespValue),
+}
+
+impl From<RespValue> for WriteErr {
+    fn from(err: RespValue) -> Self {
+        Self::Fatal(err)
+    }
+}
+
+/// Outcome of one optimistic write attempt inside [`KvEngine::retry_tx`].
+pub(super) enum TxStep<T> {
+    Commit(Vec<TransactWriteAction>, T),
+    Done(T),
+    Retry,
 }
 
 /// Columns required by parse_meta for liveness and conditional writes.
@@ -232,11 +245,50 @@ impl KvEngine {
         Ok(all)
     }
 
-    /// Execute an atomic `TransactWriteReq` with preflight item & frame size validation.
-    pub(crate) fn transact_write_cond(
+    /// Run an optimistic conditional write transaction with bounded CAS-conflict retries.
+    pub(super) fn retry_tx<T>(
         &self,
-        actions: Vec<TransactWriteAction>,
-    ) -> Result<(), WriteErr> {
+        mut attempt: impl FnMut() -> Result<TxStep<T>, WriteErr>,
+    ) -> Result<T, RespValue> {
+        for _ in 0..MAX_TX_CONFLICT_RETRIES {
+            match attempt() {
+                Ok(TxStep::Done(v)) => return Ok(v),
+                Ok(TxStep::Retry) | Err(WriteErr::Conflict) => continue,
+                Err(WriteErr::Fatal(e)) => return Err(e),
+                Ok(TxStep::Commit(actions, v)) => match self.transact_write_cond(actions) {
+                    Ok(()) => return Ok(v),
+                    Err(WriteErr::Conflict) => continue,
+                    Err(WriteErr::Fatal(e)) => return Err(e),
+                },
+            }
+        }
+        Err(conflict_err())
+    }
+
+    /// Charge the aggregate header once and scan all matching pages under `budget`.
+    pub(super) fn scan_collection_pages(
+        &self,
+        pk: &str,
+        sk_filter: QuerySkFilter<'_>,
+        budget: &mut super::ReplyBudget,
+        mut on_page: impl FnMut(Vec<Item>, &mut super::ReplyBudget) -> Result<(), RespValue>,
+    ) -> Result<(), RespValue> {
+        budget.charge(super::aggregate_header_len(0), &[])?;
+        let mut start_key = None;
+        loop {
+            let resp =
+                self.query_pk(pk, sk_filter, budget.page_limit(MAX_QUERY_LIMIT), start_key)?;
+            on_page(resp.items, budget)?;
+            match resp.last_evaluated_key {
+                Some(lk) => start_key = Some(lk),
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute an atomic `TransactWriteReq` with preflight item & frame size validation.
+    fn transact_write_cond(&self, actions: Vec<TransactWriteAction>) -> Result<(), WriteErr> {
         if actions.is_empty() {
             return Ok(());
         }

@@ -6,7 +6,7 @@ use bytes::Bytes;
 use contracts::table::TransactWriteAction;
 
 use super::schema::{self, KeyMeta, Keyspace, MAX_CMD_KEYS, META_SK};
-use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
+use super::storage::TxStep;
 use super::{KvEngine, arity_err};
 use crate::resp::RespValue;
 
@@ -62,12 +62,8 @@ fn del_atomic(
     ks: &Keyspace,
     operands: &[PreparedKey<'_>],
 ) -> Result<i64, RespValue> {
-    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let mut existing = match engine.generation_slots(operands.iter().map(|k| &k.pk)) {
-            Ok(slots) => slots,
-            Err(WriteErr::Conflict) => continue,
-            Err(WriteErr::Fatal(e)) => return Err(e),
-        };
+    engine.retry_tx(|| {
+        let mut existing = engine.generation_slots(operands.iter().map(|k| &k.pk))?;
         let now = engine.now_ms();
         let mut deleted: i64 = 0;
         let mut actions = Vec::with_capacity(operands.len() + existing.len());
@@ -97,14 +93,8 @@ fn del_atomic(
                 condition: None,
             });
         }
-
-        match engine.transact_write_cond(actions) {
-            Ok(()) => return Ok(deleted),
-            Err(WriteErr::Conflict) => continue,
-            Err(WriteErr::Fatal(e)) => return Err(e),
-        }
-    }
-    Err(conflict_err())
+        Ok(TxStep::Commit(actions, deleted))
+    })
 }
 
 /// `EXISTS key [key ...]`
@@ -150,61 +140,37 @@ pub fn cmd_expire(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool)
         Err(e) => return e,
     };
 
-    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let Some(prev) = (match engine.get_live_meta(&pk) {
-            Ok(m) => m,
-            Err(e) => return e,
-        }) else {
-            return RespValue::integer(0);
-        };
-
-        let publication = match engine.publication(&pk, Some(&prev), false) {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        if ttl_val <= 0 {
-            let idx_key = match schema::key_index_key(ks, &args[0]) {
-                Ok(k) => k,
-                Err(e) => return e,
+    engine
+        .retry_tx(|| {
+            let Some(prev) = engine.get_live_meta(&pk)? else {
+                return Ok(TxStep::Done(RespValue::integer(0)));
             };
+            let publication = engine.publication(&pk, Some(&prev), false)?;
+            if ttl_val <= 0 {
+                let mut actions = vec![TransactWriteAction::Delete {
+                    table_id: engine.table_id(),
+                    key: schema::key_index_key(ks, &args[0])?,
+                    condition: None,
+                }];
+                publication.retire(engine, &pk, &mut actions);
+                return Ok(TxStep::Commit(actions, RespValue::integer(1)));
+            }
 
-            let mut actions = vec![TransactWriteAction::Delete {
+            let Some(exp_ms) = expiry_deadline_ms(engine.now_ms(), ttl_val, is_ms) else {
+                return Err(RespValue::error("ERR invalid expire time").into());
+            };
+            let mut next = prev;
+            next.exp_ms = Some(exp_ms);
+            next.rev = KeyMeta::next_rev(Some(&next));
+            let mut actions = vec![TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                key: idx_key,
+                item: schema::key_index_item(ks, &args[0], next.version, next.exp_ms)?,
                 condition: None,
             }];
-            publication.retire(engine, &pk, &mut actions);
-            match engine.transact_write_cond(actions) {
-                Ok(()) => return RespValue::integer(1),
-                Err(WriteErr::Conflict) => continue,
-                Err(WriteErr::Fatal(e)) => return e,
-            }
-        }
-
-        let Some(exp_ms) = expiry_deadline_ms(engine.now_ms(), ttl_val, is_ms) else {
-            return RespValue::error("ERR invalid expire time");
-        };
-
-        let mut next = prev;
-        next.exp_ms = Some(exp_ms);
-        next.rev = KeyMeta::next_rev(Some(&next));
-        let idx_item = match schema::key_index_item(ks, &args[0], next.version, next.exp_ms) {
-            Ok(i) => i,
-            Err(e) => return e,
-        };
-        let mut actions = vec![TransactWriteAction::Put {
-            table_id: engine.table_id(),
-            item: idx_item,
-            condition: None,
-        }];
-        publication.publish(engine, &pk, &mut next, &mut actions);
-        match engine.transact_write_cond(actions) {
-            Ok(()) => return RespValue::integer(1),
-            Err(WriteErr::Conflict) => continue,
-            Err(WriteErr::Fatal(e)) => return e,
-        }
-    }
-    conflict_err()
+            publication.publish(engine, &pk, &mut next, &mut actions);
+            Ok(TxStep::Commit(actions, RespValue::integer(1)))
+        })
+        .unwrap_or_else(std::convert::identity)
 }
 
 /// `TTL key` / `PTTL key`
