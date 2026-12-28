@@ -47,7 +47,7 @@ impl Gateway {
         range: Option<(u64, u64)>,
     ) -> Result<Reply> {
         let (offset, length) = range.unwrap_or((0, opened.total));
-        let mut reply = response_headers(opened.total, &media, &digest, range);
+        let mut reply = head_object_reply(opened.total, &media, &digest, range);
         if length == 0 {
             return Ok(reply);
         }

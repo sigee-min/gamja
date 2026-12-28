@@ -4,53 +4,42 @@ use crate::{
     storage::{self, encoded},
     wire::{self, Error, Reply, Result},
 };
-use hyper::body::Body as _;
 
-pub(super) struct PutManifestCommand {
-    pub(super) repo: String,
-    pub(super) reference: String,
-    pub(super) headers: http::HeaderMap,
-    pub(super) body: hyper::body::Incoming,
-}
+pub(super) async fn execute(
+    gateway: &Gateway,
+    repo: String,
+    reference: String,
+    headers: http::HeaderMap,
+    body: hyper::body::Incoming,
+) -> Result<Reply> {
+    let (bytes, memory) = gateway
+        .read_limited_body(body, || {
+            Error::new(413, "SIZE_INVALID", "manifest too large")
+        })
+        .await?;
+    let media = extract_media_type(&headers)?;
+    let location_repo = repo.clone();
+    let (record, memory) = gateway
+        .work(move |state| {
+            let _memory = memory;
+            let record = commit_manifest(&state, &repo, reference, &bytes, media.as_deref())
+                .map_err(CommitError::into_wire)?;
+            Ok((record, _memory))
+        })
+        .await?;
 
-impl PutManifestCommand {
-    pub(super) async fn execute(self, gateway: &Gateway) -> Result<Reply> {
-        let max_bytes = gateway.state.config.max_manifest_bytes;
-        let upper = self.body.size_hint().upper().unwrap_or(max_bytes as u64);
-        if upper > max_bytes as u64 {
-            return Err(Error::new(413, "SIZE_INVALID", "manifest too large"));
-        }
-        let charge = (upper as usize * 4)
-            .saturating_add(65536)
-            .min(max_bytes * 4);
-        let memory = gateway.json_memory_size(charge).await?;
-        let bytes = crate::server::manifest_bytes(self.body, max_bytes).await?;
-        let media = extract_media_type(&self.headers)?;
-        let location_repo = self.repo.clone();
-        let repo = self.repo;
-        let reference = self.reference;
-        let (record, memory) = gateway
-            .work(move |state| {
-                let _memory = memory;
-                let record = commit_manifest(&state, &repo, reference, &bytes, media.as_deref())
-                    .map_err(CommitError::into_wire)?;
-                Ok((record, _memory))
-            })
-            .await?;
-
-        let mut response = wire::empty(201);
-        wire::header(
-            &mut response,
-            "location",
-            &gateway.location(&format!("/v2/{location_repo}/manifests/{}", record.digest)),
-        );
-        wire::header(&mut response, "docker-content-digest", &record.digest);
-        if let Some(subject) = record.subject {
-            wire::header(&mut response, "oci-subject", &subject);
-        }
-        drop(memory);
-        Ok(response)
+    let mut response = wire::empty(201);
+    wire::header(
+        &mut response,
+        "location",
+        &gateway.location(&format!("/v2/{location_repo}/manifests/{}", record.digest)),
+    );
+    wire::header(&mut response, "docker-content-digest", &record.digest);
+    if let Some(subject) = record.subject {
+        wire::header(&mut response, "oci-subject", &subject);
     }
+    drop(memory);
+    Ok(response)
 }
 
 fn extract_media_type(headers: &http::HeaderMap) -> Result<Option<String>> {

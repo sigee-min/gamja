@@ -7,20 +7,11 @@ use crate::{
 use model::ChunkId;
 use serde::{Deserialize, Serialize};
 
-pub(super) struct DeleteManifestCommand {
-    pub(super) repo: String,
-    pub(super) reference: String,
-}
-
-impl DeleteManifestCommand {
-    pub(super) async fn execute(self, gateway: &Gateway) -> Result<Reply> {
-        let repo = self.repo;
-        let reference = self.reference;
-        gateway
-            .work(move |state| remove(&state, &repo, &reference, None))
-            .await?;
-        Ok(wire::empty(202))
-    }
+pub(super) async fn execute(gateway: &Gateway, repo: String, reference: String) -> Result<Reply> {
+    gateway
+        .work(move |state| remove(&state, &repo, &reference, None))
+        .await?;
+    Ok(wire::empty(202))
 }
 
 pub(crate) fn remove(

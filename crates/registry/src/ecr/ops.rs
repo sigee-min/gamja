@@ -161,23 +161,44 @@ pub(crate) fn delete_repository(
     })
 }
 
+fn validate_image_id(
+    id: &ImageIdentifier,
+) -> Result<(), (&'static str, &'static str, &'static str)> {
+    if id
+        .image_digest
+        .as_deref()
+        .is_some_and(|d| wire::digest(d).is_err())
+    {
+        return Err((
+            "InvalidImageDigest",
+            "Invalid image digest format",
+            "invalid imageDigest",
+        ));
+    }
+    if id.image_tag.as_deref().is_some_and(|t| !wire::tag(t)) {
+        return Err((
+            "InvalidImageTag",
+            "Invalid image tag format",
+            "invalid imageTag",
+        ));
+    }
+    if id.image_digest.is_none() && id.image_tag.is_none() {
+        return Err((
+            "MissingDigestAndTag",
+            "Image identifier must contain imageDigest or imageTag",
+            "imageId must specify imageDigest or imageTag",
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_requested_id(
     state: &State,
     repo: &str,
     id: &ImageIdentifier,
 ) -> Result<Record, EcrError> {
-    if let Some(digest) = id.image_digest.as_deref() {
-        wire::digest(digest).map_err(|_| EcrError::invalid_parameter("invalid imageDigest"))?;
-    }
-    if let Some(tag) = id.image_tag.as_deref()
-        && !wire::tag(tag)
-    {
-        return Err(EcrError::invalid_parameter("invalid imageTag"));
-    }
+    validate_image_id(id).map_err(|(_, _, msg)| EcrError::invalid_parameter(msg))?;
     match (id.image_digest.as_deref(), id.image_tag.as_deref()) {
-        (None, None) => Err(EcrError::invalid_parameter(
-            "imageId must specify imageDigest or imageTag",
-        )),
         (Some(digest), Some(tag)) => {
             let rec = manifest::resolve(state, repo, tag)?;
             if rec.digest != digest {
@@ -189,6 +210,7 @@ fn resolve_requested_id(
         }
         (None, Some(tag)) => Ok(manifest::resolve(state, repo, tag)?),
         (Some(digest), None) => Ok(manifest::by_digest(state, repo, digest)?),
+        (None, None) => unreachable!("validated above"),
     }
 }
 
@@ -205,32 +227,7 @@ fn resolve_batch_id(
 }
 
 fn validate_batch_image_id(id: &ImageIdentifier) -> Result<(), ImageFailure> {
-    if id
-        .image_digest
-        .as_deref()
-        .is_some_and(|d| wire::digest(d).is_err())
-    {
-        return Err(image_failure(
-            id.clone(),
-            "InvalidImageDigest",
-            "Invalid image digest format",
-        ));
-    }
-    if id.image_tag.as_deref().is_some_and(|t| !wire::tag(t)) {
-        return Err(image_failure(
-            id.clone(),
-            "InvalidImageTag",
-            "Invalid image tag format",
-        ));
-    }
-    if id.image_digest.is_none() && id.image_tag.is_none() {
-        return Err(image_failure(
-            id.clone(),
-            "MissingDigestAndTag",
-            "Image identifier must contain imageDigest or imageTag",
-        ));
-    }
-    Ok(())
+    validate_image_id(id).map_err(|(code, reason, _)| image_failure(id.clone(), code, reason))
 }
 
 pub(crate) fn batch_get_image(
@@ -287,7 +284,7 @@ pub(crate) fn batch_delete_image(
     state: &State,
     req: BatchDeleteImageReq,
 ) -> Result<BatchDeleteImageResp, EcrError> {
-    let repo = images::image_repo(state, &req.repository_name)?;
+    let repo = ensure_repo_exists(state, &req.repository_name)?;
     check_batch_len(req.image_ids.len(), "imageIds")?;
     let mut deleted = Vec::new();
     let mut failures = Vec::new();
