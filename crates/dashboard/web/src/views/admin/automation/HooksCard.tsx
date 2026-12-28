@@ -2,7 +2,7 @@ import * as React from 'react';
 import { Play, Plus, Trash2 } from 'lucide-react';
 import { HookCreateSheet } from '@/components/admin/HookCreateSheet';
 import { agoText } from '@/components/admin/shield/PlainValues';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { hookFailureReason } from '@/components/shared/HookDlqTable';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';

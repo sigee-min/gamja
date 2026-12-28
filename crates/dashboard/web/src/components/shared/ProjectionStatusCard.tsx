@@ -1,7 +1,7 @@
 import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Copy, FolderTree, Layers, Trash2 } from 'lucide-react';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';

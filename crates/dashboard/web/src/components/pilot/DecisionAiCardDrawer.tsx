@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { useNotifications } from '@/components/shared/notifications';
 import { StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';

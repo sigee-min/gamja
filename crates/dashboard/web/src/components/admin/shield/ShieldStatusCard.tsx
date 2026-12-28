@@ -1,4 +1,4 @@
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { Card, CardContent } from '@/components/ui/card';
 import { byteText, number } from '@/lib/format';
 import { t } from '@/lib/i18n';

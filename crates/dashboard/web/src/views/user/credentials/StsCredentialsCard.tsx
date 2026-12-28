@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { FormField } from '@/components/shared/FormField';
 import { useNotifications } from '@/components/shared/notifications';
-import { CommandBlock } from '@/components/user/CommandBlock';
+import { CommandBlock } from '@/components/shared/CommandBlock';
 import { Facts } from '@/components/user/Facts';
 import {
   AlertDialog,

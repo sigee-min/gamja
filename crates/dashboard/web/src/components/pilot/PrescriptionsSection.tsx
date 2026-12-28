@@ -1,6 +1,6 @@
 import type * as React from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { ageText } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { t } from '@/lib/i18n';

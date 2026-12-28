@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import type { AdminPage } from '@/components/layout/consoleNav';
 import type { DetailTarget } from '@/components/shared/DetailSheet';
 import { ageText } from '@/components/shared/state';

@@ -1,6 +1,6 @@
 import type * as React from 'react';
 import { Bot, Cpu, HardDrive, Layers } from 'lucide-react';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { Button } from '@/components/ui/button';
 import {
   Sheet,

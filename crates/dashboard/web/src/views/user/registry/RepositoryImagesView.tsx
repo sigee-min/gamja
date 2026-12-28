@@ -3,7 +3,7 @@ import { ArrowLeft, Layers, RefreshCw, Trash2 } from 'lucide-react';
 import { Name } from '@/components/shared/Name';
 import { CursorPaginationBar, cursorEmptyMessage } from '@/components/shared/PaginationBar';
 import { ProjectionMountSection } from '@/components/shared/ProjectionMountSection';
-import { CommandBlock } from '@/components/user/CommandBlock';
+import { CommandBlock } from '@/components/shared/CommandBlock';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';

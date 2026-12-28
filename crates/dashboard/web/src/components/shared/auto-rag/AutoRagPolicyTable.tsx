@@ -1,5 +1,5 @@
 import { RotateCcw } from 'lucide-react';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { Name } from '@/components/shared/Name';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';

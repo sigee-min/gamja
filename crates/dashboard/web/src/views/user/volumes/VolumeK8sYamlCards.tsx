@@ -1,4 +1,4 @@
-import { CommandBlock } from '@/components/user/CommandBlock';
+import { CommandBlock } from '@/components/shared/CommandBlock';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import type { UserVolume } from '@/lib/types';
 import { t } from '@/lib/i18n';

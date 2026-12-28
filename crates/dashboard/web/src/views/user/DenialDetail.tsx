@@ -1,11 +1,11 @@
 import { useState } from 'react';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { Name } from '@/components/shared/Name';
 import { useNotifications } from '@/components/shared/notifications';
 import { EmptyState } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { CommandBlock } from '@/components/user/CommandBlock';
+import { CommandBlock } from '@/components/shared/CommandBlock';
 import { Facts } from '@/components/user/Facts';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { replayDenial, type Denial, type Replay, type Trace, type Source } from '@/lib/api/denials';

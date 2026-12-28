@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Plus, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { FormField } from '@/components/shared/FormField';
 import { type Operation, useNotifications } from '@/components/shared/notifications';
 import { ErrorState, StaleNotice } from '@/components/shared/state';

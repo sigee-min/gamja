@@ -2,7 +2,7 @@ import * as React from 'react';
 import { Layers, Plus, RefreshCw } from 'lucide-react';
 import { CursorPaginationBar, cursorEmptyMessage } from '@/components/shared/PaginationBar';
 import type { CursorNavigation } from '@/hooks/useCursorPage';
-import { CommandBlock } from '@/components/user/CommandBlock';
+import { CommandBlock } from '@/components/shared/CommandBlock';
 import { FormField } from '@/components/shared/FormField';
 import { ProjectionMountSection } from '@/components/shared/ProjectionMountSection';
 import { Button } from '@/components/ui/button';

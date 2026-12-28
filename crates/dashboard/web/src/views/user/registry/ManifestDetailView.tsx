@@ -5,7 +5,7 @@ import { Name } from '@/components/shared/Name';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { EmptyState, ResourceView, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
-import { CommandBlock } from '@/components/user/CommandBlock';
+import { CommandBlock } from '@/components/shared/CommandBlock';
 import { Facts } from '@/components/user/Facts';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {

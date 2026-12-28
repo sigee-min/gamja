@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { Facts } from '@/components/user/Facts';
 import { t } from '@/lib/i18n';
 import { Button } from '@/components/ui/button';
