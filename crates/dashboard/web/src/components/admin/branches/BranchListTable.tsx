@@ -1,6 +1,6 @@
 import { Check, CircleDashed, GitBranch, Minus, Trash2 } from 'lucide-react';
 import { Name } from '@/components/shared/Name';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, type SlicePagination } from '@/components/shared/PaginationBar';
 import { RowActions } from '@/components/shared/RowActions';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -19,15 +19,11 @@ import type { BranchRef, BranchStatus } from '@/lib/types';
 import { cn } from '@/lib/utils';
 
 export interface BranchListTableProps {
-  branches: BranchRef[];
+  pagination: SlicePagination<BranchRef>;
   resource: Resource<BranchRef[]>;
   metadataReady: boolean;
   /** Says why the list is empty: no branch at all, or none for the chosen filter. */
   emptyMessage: string;
-  page: number;
-  pageSize: number;
-  onPageChange: (page: number) => void;
-  onPageSizeChange: (pageSize: number) => void;
   onDiff: (branch: BranchRef) => void;
   onMerge: (branch: BranchRef) => void;
   onDelete: (branch: BranchRef) => void;
@@ -58,19 +54,14 @@ function BranchState({ status }: { status: BranchStatus }) {
 }
 
 export function BranchListTable({
-  branches,
+  pagination: paged,
   resource,
   metadataReady,
   emptyMessage,
-  page,
-  pageSize,
-  onPageChange,
-  onPageSizeChange,
   onDiff,
   onMerge,
   onDelete,
 }: BranchListTableProps) {
-  const paged = paginateSlice(branches, page, pageSize);
   const { data, error, updatedAt, refreshing, reload } = resource;
   const subject = t('adminDataView.branches.subject');
 
@@ -180,14 +171,7 @@ export function BranchListTable({
           )}
         </TableBody>
       </Table>
-      <PaginationBar
-        total={branches.length}
-        page={paged.window.page}
-        pageSize={pageSize}
-        onPageChange={onPageChange}
-        onPageSizeChange={onPageSizeChange}
-        ariaLabel={t('adminDataView.branches.pages')}
-      />
+      <PaginationBar {...paged.barProps} ariaLabel={t('adminDataView.branches.pages')} />
     </>
   );
 }

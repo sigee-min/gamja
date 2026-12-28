@@ -61,8 +61,6 @@ export function useProjectionMount({
   onMountOpenChange,
 }: UseProjectionMountParams) {
   const { done, failed } = useNotifications();
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(5);
   // Serialize server mutations across the mounted section's scope transitions.
   const [busy, setBusy] = React.useState(false);
 
@@ -168,10 +166,6 @@ export function useProjectionMount({
   return {
     projections,
     endpointHints,
-    page,
-    setPage,
-    pageSize,
-    setPageSize,
     busy,
     projectionId,
     setProjectionId,

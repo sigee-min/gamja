@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -25,13 +25,11 @@ const isScheduled = (lock: WormLockRecord) => lock.sealed_by === 'gamja-snapshot
 
 export function WormLocksTableCard({ locks, onRequestRestore }: WormLocksTableCardProps) {
   const idPrefix = React.useId();
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(5);
   const sorted = [...locks].sort(
     (a, b) =>
       Number(isScheduled(a)) - Number(isScheduled(b)) || b.sealed_at_ms - a.sealed_at_ms,
   );
-  const paged = paginateSlice(sorted, page, pageSize);
+  const paged = useSlicePagination(sorted, 5);
   const any = locks.length > 0;
   const scheduled = locks.filter(isScheduled).length;
 
@@ -101,14 +99,7 @@ export function WormLocksTableCard({ locks, onRequestRestore }: WormLocksTableCa
           </TableBody>
         </Table>
       )}
-      <PaginationBar
-        total={locks.length}
-        page={paged.window.page}
-        pageSize={pageSize}
-        onPageChange={setPage}
-        onPageSizeChange={setPageSize}
-        ariaLabel={t('deliverySecurity.locks_pagination')}
-      />
+      <PaginationBar {...paged.barProps} ariaLabel={t('deliverySecurity.locks_pagination')} />
     </Card>
   );
 }

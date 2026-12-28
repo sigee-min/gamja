@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -24,9 +24,7 @@ export function QuarantinedPrincipalsCard({
   onRequestRelease,
 }: QuarantinedPrincipalsCardProps) {
   const idPrefix = React.useId();
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(5);
-  const paged = paginateSlice(principals, page, pageSize);
+  const paged = useSlicePagination(principals, 5);
   const any = principals.length > 0;
 
   return (
@@ -89,14 +87,7 @@ export function QuarantinedPrincipalsCard({
           </TableBody>
         </Table>
       )}
-      <PaginationBar
-        total={principals.length}
-        page={paged.window.page}
-        pageSize={pageSize}
-        onPageChange={setPage}
-        onPageSizeChange={setPageSize}
-        ariaLabel={t('deliverySecurity.blocked_pagination')}
-      />
+      <PaginationBar {...paged.barProps} ariaLabel={t('deliverySecurity.blocked_pagination')} />
     </Card>
   );
 }

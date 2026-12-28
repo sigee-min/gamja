@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { RefreshCw } from 'lucide-react';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -31,8 +31,6 @@ export function VolumeListView({
   onSelectVolumeId,
 }: VolumeListViewProps) {
   const [filter, setFilter] = React.useState('');
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(10);
 
   const hasData = volumes.data !== undefined;
   const volumeList = volumes.data ?? [];
@@ -42,7 +40,7 @@ export function VolumeListView({
       .toLowerCase()
       .includes(filter.trim().toLowerCase()),
   );
-  const paged = paginateSlice(filtered, page, pageSize);
+  const paged = useSlicePagination(filtered, 10);
 
   const mountedCount = volumeList.filter((v) => {
     const state = (v.mount_state ?? '').toLowerCase();
@@ -67,7 +65,7 @@ export function VolumeListView({
           value={filter}
           onChange={(e) => {
             setFilter(e.target.value);
-            setPage(1);
+            paged.resetPage();
           }}
           placeholder={t('volumes.filter_aria', undefined, locale)}
           aria-label={t('volumes.filter_aria', undefined, locale)}
@@ -142,14 +140,7 @@ export function VolumeListView({
           </TableBody>
         </Table>
 
-        <PaginationBar
-          total={filtered.length}
-          page={paged.window.page}
-          pageSize={pageSize}
-          onPageChange={setPage}
-          onPageSizeChange={setPageSize}
-          ariaLabel={t('volumes.pagination', undefined, locale)}
-        />
+        <PaginationBar {...paged.barProps} ariaLabel={t('volumes.pagination', undefined, locale)} />
       </Card>
     </div>
   );

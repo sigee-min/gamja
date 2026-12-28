@@ -4,7 +4,7 @@ import type { TenantQuota } from '@/components/admin/types';
 import { FormField } from '@/components/shared/FormField';
 import { useNotifications } from '@/components/shared/notifications';
 import { Name } from '@/components/shared/Name';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -59,13 +59,11 @@ export function TenantQuotaCard({
   onSaved,
 }: TenantQuotaCardProps) {
   const { done, failed } = useNotifications();
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(5);
   const [open, setOpen] = React.useState(false);
   const [form, setForm] = React.useState(NEW_QUOTA);
   const [busy, setBusy] = React.useState(false);
 
-  const paged = paginateSlice(quotas ?? [], page, pageSize);
+  const paged = useSlicePagination(quotas ?? [], 5);
   const tenant = form.tenant.trim();
   const existing = quotas?.find((quota) => quota.tenant_id === tenant);
 
@@ -177,14 +175,7 @@ export function TenantQuotaCard({
             )}
           </TableBody>
         </Table>
-        <PaginationBar
-          total={paged.window.total}
-          page={paged.window.page}
-          pageSize={pageSize}
-          onPageChange={setPage}
-          onPageSizeChange={setPageSize}
-          ariaLabel={t('adminDataView.quota.pages')}
-        />
+        <PaginationBar {...paged.barProps} ariaLabel={t('adminDataView.quota.pages')} />
       </Card>
 
       <Sheet open={open} onOpenChange={setOpen}>

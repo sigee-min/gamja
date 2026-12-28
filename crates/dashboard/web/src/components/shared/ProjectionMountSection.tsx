@@ -43,11 +43,7 @@ export function ProjectionMountSection({
         locale={locale}
         resource={state.projections}
         endpointHints={state.endpointHints}
-        page={state.page}
-        pageSize={state.pageSize}
         busy={state.busy}
-        onPageChange={state.setPage}
-        onPageSizeChange={state.setPageSize}
         onUnmount={(id) => void state.handleUnmount(id)}
         onMount={showMountAction ? () => onMountOpenChange(true) : undefined}
       />

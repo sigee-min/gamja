@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { StatusLabel } from '@/components/shared/StatusLabel';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -30,13 +30,10 @@ function tokenState(token: JoinTokenSummary, atMs: number): 'ready' | 'used' | '
 }
 
 export function JoinTokensCard({ tokens, capturedAtMs, onTriggerAdminOp }: JoinTokensCardProps) {
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(5);
   const usable = (token: JoinTokenSummary) => tokenState(token, capturedAtMs) === 'ready';
-  const paged = paginateSlice(
+  const paged = useSlicePagination(
     [...tokens].sort((a, b) => Number(usable(b)) - Number(usable(a))),
-    page,
-    pageSize,
+    5,
   );
 
   return (
@@ -118,14 +115,7 @@ export function JoinTokensCard({ tokens, capturedAtMs, onTriggerAdminOp }: JoinT
           )}
         </TableBody>
       </Table>
-      <PaginationBar
-        total={tokens.length}
-        page={paged.window.page}
-        pageSize={pageSize}
-        onPageChange={setPage}
-        onPageSizeChange={setPageSize}
-        ariaLabel={t('topology.join_tokens_pagination')}
-      />
+      <PaginationBar {...paged.barProps} ariaLabel={t('topology.join_tokens_pagination')} />
     </Card>
   );
 }

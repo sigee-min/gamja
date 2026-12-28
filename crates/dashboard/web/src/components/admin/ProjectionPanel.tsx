@@ -4,7 +4,7 @@ import * as React from 'react';
 import { Copy } from 'lucide-react';
 import { formatProjectionSource } from '@/components/shared/ProjectionMountSection';
 import { Name } from '@/components/shared/Name';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { useNotifications } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
@@ -48,15 +48,13 @@ export function ProjectionPanel({ csrfToken, refreshSignal = 0 }: ProjectionPane
   const [kindFilter, setKindFilter] = React.useState<'all' | 's3_bucket' | 'oci_repository_tag'>(
     'all',
   );
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(10);
   const [busy, setBusy] = React.useState(false);
 
   const filtered = React.useMemo(
     () => data?.filter((p) => kindFilter === 'all' || p.source.kind === kindFilter) ?? [],
     [data, kindFilter],
   );
-  const paged = paginateSlice(filtered, page, pageSize);
+  const paged = useSlicePagination(filtered, 10);
 
   async function handleUnmount(id: string) {
     if (busy || !metadataReady) return;
@@ -80,7 +78,7 @@ export function ProjectionPanel({ csrfToken, refreshSignal = 0 }: ProjectionPane
           value={kindFilter}
           onValueChange={(v) => {
             setKindFilter(v as 'all' | 's3_bucket' | 'oci_repository_tag');
-            setPage(1);
+            paged.resetPage();
           }}
         >
           <SelectTrigger className="w-44" aria-label={t('adminDataView.projections.filter')}>
@@ -198,14 +196,7 @@ export function ProjectionPanel({ csrfToken, refreshSignal = 0 }: ProjectionPane
           )}
         </TableBody>
       </Table>
-      <PaginationBar
-        total={filtered.length}
-        page={paged.window.page}
-        pageSize={pageSize}
-        onPageChange={setPage}
-        onPageSizeChange={setPageSize}
-        ariaLabel={t('adminDataView.projections.pages')}
-      />
+      <PaginationBar {...paged.barProps} ariaLabel={t('adminDataView.projections.pages')} />
     </Card>
   );
 }

@@ -24,6 +24,7 @@ import { t } from '@/lib/i18n';
 import type { BranchRef, BranchScopeKind, MergeReport, MergeStrategy } from '@/lib/types';
 import { BranchCreateDialog } from './branches/BranchCreateDialog';
 import { BranchDiffDialog } from './branches/BranchDiffDialog';
+import { useSlicePagination } from '@/components/shared/PaginationBar';
 import { BranchListTable, sortBranches } from './branches/BranchListTable';
 import { BranchMergeDialog } from './branches/BranchMergeDialog';
 import { useAdminBranches } from './branches/useAdminBranches';
@@ -47,8 +48,6 @@ export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) 
   } = useAdminBranches(csrfToken, refreshSignal);
 
   const [scopeFilter, setScopeFilter] = React.useState<'all' | BranchScopeKind>('all');
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(10);
 
   const [createOpen, setCreateOpen] = React.useState(false);
   const [diffSource, setDiffSource] = React.useState<BranchRef | null>(null);
@@ -67,6 +66,7 @@ export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) 
       ),
     [branchResource.data, scopeFilter],
   );
+  const paged = useSlicePagination(filtered, 10);
 
   const closeMerge = React.useCallback(() => {
     mergeReq.invalidate();
@@ -108,7 +108,7 @@ export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) 
           value={scopeFilter}
           onValueChange={(value) => {
             setScopeFilter(value as 'all' | BranchScopeKind);
-            setPage(1);
+            paged.resetPage();
           }}
         >
           <SelectTrigger className="w-44" aria-label={t('adminDataView.branches.filter')}>
@@ -128,7 +128,7 @@ export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) 
       </CardHeader>
 
       <BranchListTable
-        branches={filtered}
+        pagination={paged}
         resource={branchResource}
         metadataReady={metadataReady}
         emptyMessage={t(
@@ -136,10 +136,6 @@ export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) 
             ? 'adminDataView.branches.empty'
             : 'adminDataView.branches.empty_kind',
         )}
-        page={page}
-        pageSize={pageSize}
-        onPageChange={setPage}
-        onPageSizeChange={setPageSize}
         onDiff={(b) => {
           setDiffSource(b);
           setDiffTarget('main');

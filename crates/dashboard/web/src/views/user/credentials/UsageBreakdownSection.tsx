@@ -1,7 +1,6 @@
-import * as React from 'react';
 import { RefreshCw } from 'lucide-react';
 import { Facts } from '@/components/user/Facts';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -29,14 +28,11 @@ export function UsageBreakdownSection({
   locale,
   onRefresh,
 }: UsageBreakdownSectionProps) {
-  const [usagePage, setUsagePage] = React.useState(1);
-  const [usagePageSize, setUsagePageSize] = React.useState(5);
-
   const hasData = usage.data !== undefined;
   const spaces = usage.data?.spaces ?? [];
   const summary = usage.data?.summary ?? null;
   const totalBytes = summary?.total_logical_bytes ?? null;
-  const pagedSpaces = paginateSlice(spaces, usagePage, usagePageSize);
+  const pagedSpaces = useSlicePagination(spaces, 5);
   const subject = t('userView.usage', undefined, locale);
 
   return (
@@ -122,14 +118,7 @@ export function UsageBreakdownSection({
             )}
           </TableBody>
         </Table>
-        <PaginationBar
-          total={spaces.length}
-          page={pagedSpaces.window.page}
-          pageSize={usagePageSize}
-          onPageChange={setUsagePage}
-          onPageSizeChange={setUsagePageSize}
-          ariaLabel={t('credentials.usage_pagination', undefined, locale)}
-        />
+        <PaginationBar {...pagedSpaces.barProps} ariaLabel={t('credentials.usage_pagination', undefined, locale)} />
       </Card>
     </>
   );

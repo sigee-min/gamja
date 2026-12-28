@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { StatusLabel } from '@/components/shared/StatusLabel';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -28,12 +28,9 @@ export function ReplicaGroupsCard({
   canOperate,
   onTriggerAdminOp,
 }: ReplicaGroupsCardProps) {
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(5);
-  const paged = paginateSlice(
+  const paged = useSlicePagination(
     [...groups].sort((a, b) => Number(b.sub_quorum_fail_closed) - Number(a.sub_quorum_fail_closed)),
-    page,
-    pageSize,
+    5,
   );
 
   return (
@@ -118,14 +115,7 @@ export function ReplicaGroupsCard({
           )}
         </TableBody>
       </Table>
-      <PaginationBar
-        total={groups.length}
-        page={paged.window.page}
-        pageSize={pageSize}
-        onPageChange={setPage}
-        onPageSizeChange={setPageSize}
-        ariaLabel={t('topology.replica_groups_pagination')}
-      />
+      <PaginationBar {...paged.barProps} ariaLabel={t('topology.replica_groups_pagination')} />
     </Card>
   );
 }
