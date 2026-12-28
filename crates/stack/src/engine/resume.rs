@@ -81,23 +81,8 @@ async fn describe(
         prepared: None,
     };
     let mut live = drivers
-        .get(node.addr.kind)?
-        .describe(node, Some(id), &mut review)
-        .await
-        .map_err(|source| EngineError::Driver {
-            addr: node.addr.clone(),
-            source,
-        })?;
-    if let Live::Present { id: actual, .. } = &live
-        && actual != id
-    {
-        return Err(EngineError::Driver {
-            addr: node.addr.clone(),
-            source: crate::engine::error::DriverError::failed(
-                "exact identity lookup returned a different ID",
-            ),
-        });
-    }
+        .describe_checked(node, Some(id), &mut review)
+        .await?;
     live.normalize_bindings(names);
     Ok((live, review.prepared))
 }

@@ -8,8 +8,7 @@ mod members;
 mod names;
 
 pub use self::members::{
-    BranchMemberKind, SUPPORTED_BRANCH_MEMBER_KINDS, is_supported_branch_member_kind,
-    member_selector_hint, member_spec_for,
+    BranchMemberKind, SUPPORTED_BRANCH_MEMBER_KINDS, member_selector_hint, member_spec_for,
 };
 pub use self::names::{
     BranchName, MAX_BRANCH_NAME_LEN, Target, TargetError, branch_physical_name,
@@ -21,7 +20,7 @@ use crate::{
     branch_policy::{MainDataResource, bind_branch_iam_policy},
     engine::{DeploymentRecord, PlanError, ResourceAddr, ResourceKind as K},
     lower::TargetResolver,
-    spec::{OnBranch, StackSpec, Trust, ValidatedStack},
+    spec::{OnBranch, Trust, ValidatedStack},
 };
 use contracts::branch_stack::{MemberService, MemberSpec, StackRef};
 use serde_json::Value;
@@ -57,60 +56,6 @@ pub struct BranchMemberEntry {
     pub branch_id: Option<String>,
 }
 
-/// Returns `(base_physical, has_override, fifo, on_branch)` for `addr` (nested sub-resources
-/// inherit their parent's `onBranch`). Single source of truth shared by `target` and `validate`.
-pub(crate) fn resource_info<'a>(
-    spec: &'a StackSpec,
-    addr: &'a ResourceAddr,
-) -> (&'a str, bool, bool, OnBranch) {
-    let l = addr.logical.as_str();
-    let found = match addr.kind {
-        K::Bucket | K::BucketPolicy | K::AutoIndex => spec
-            .buckets
-            .get(l)
-            .map(|b| (b.name.as_deref(), false, b.on_branch)),
-        K::Table => spec
-            .tables
-            .get(l)
-            .map(|t| (t.name.as_deref(), false, t.on_branch)),
-        K::RdbDatabase => spec
-            .rdb
-            .get(l)
-            .map(|d| (d.name.as_deref(), false, d.on_branch)),
-        K::RdbRole => {
-            let (db, role) = l.split_once(':').unwrap_or(("", l));
-            let on_branch = spec.rdb.get(db).map_or(OnBranch::Deploy, |d| d.on_branch);
-            return (role, false, false, on_branch);
-        }
-        K::KvCluster => spec
-            .kv
-            .get(l)
-            .map(|k| (k.name.as_deref(), false, k.on_branch)),
-        K::Queue => spec
-            .queues
-            .get(l)
-            .map(|q| (q.name.as_deref(), q.fifo, q.on_branch)),
-        K::Function => spec
-            .functions
-            .get(l)
-            .map(|f| (f.name.as_deref(), false, f.on_branch)),
-        K::Trigger => spec
-            .triggers
-            .get(l)
-            .map(|t| (t.name.as_deref(), false, t.on_branch)),
-        K::IamRole => spec
-            .iam
-            .roles
-            .get(l)
-            .map(|r| (r.name.as_deref(), false, r.on_branch)),
-        K::IamPolicy => None,
-    };
-    found.map_or(
-        (l, false, false, OnBranch::Deploy),
-        |(name, fifo, on_branch)| (name.unwrap_or(l), name.is_some(), fifo, on_branch),
-    )
-}
-
 /// Collects the canonical, sorted list of [`MemberSpec`]s to include in `StackBranchPort::create`
 /// from the non-skipped data resources in `stack` that exist in `main`'s inventory.
 pub fn collect_branch_members(
@@ -120,17 +65,17 @@ pub fn collect_branch_members(
     let spec = stack.as_spec();
     let mut members = Vec::new();
     let mut errors = Vec::new();
-    for path in stack.1.keys() {
-        let Ok(addr) = crate::lower::address(path) else {
-            continue;
-        };
-        if !addr.kind.is_data_kind() || resource_info(spec, &addr).3 == OnBranch::Skip {
+    for res in stack.resources() {
+        let addr = &res.addr;
+        if !addr.kind.is_data_kind()
+            || spec.resource_meta(addr.kind, &addr.logical).on_branch == OnBranch::Skip
+        {
             continue;
         }
-        let Some(main_item) = main.inventory().get(&addr) else {
+        let Some(main_item) = main.inventory().get(addr) else {
             continue;
         };
-        match member_spec_for(spec, &addr, main_item.physical.as_str()) {
+        match member_spec_for(spec, addr, main_item.physical.as_str()) {
             Some(member) => members.push(member),
             None => errors.push(PlanError::BranchMemberUnsupported {
                 addr: addr.clone(),
@@ -154,7 +99,6 @@ pub struct BranchTarget {
     account: String,
     dispositions: BTreeMap<ResourceAddr, ResourceDisposition>,
     physicals: BTreeMap<ResourceAddr, String>,
-    selectors: BTreeMap<ResourceAddr, String>,
     members: Vec<BranchMemberEntry>,
     unbranched_main_data: Vec<MainDataResource>,
     has_stack_ref: bool,
@@ -203,28 +147,25 @@ impl BranchTarget {
         let spec = stack.as_spec();
         let mut dispositions = BTreeMap::new();
         let mut physicals = BTreeMap::new();
-        let mut selectors = BTreeMap::new();
         let mut members = Vec::new();
         let mut errors = Vec::new();
 
         // First pass: resolve top-level data resources and non-nested resources.
-        for path in stack.1.keys() {
-            let Ok(addr) = crate::lower::address(path) else {
-                continue;
-            };
-            let (base, _, fifo, on_branch) = resource_info(spec, &addr);
-            if on_branch == OnBranch::Skip {
-                dispositions.insert(addr, ResourceDisposition::Skip);
+        for res in stack.resources() {
+            let addr = &res.addr;
+            let meta = spec.resource_meta(addr.kind, &addr.logical);
+            if meta.on_branch == OnBranch::Skip {
+                dispositions.insert(addr.clone(), ResourceDisposition::Skip);
                 continue;
             }
             if matches!(addr.kind, K::BucketPolicy | K::AutoIndex | K::RdbRole) {
                 continue;
             }
             if addr.kind.is_data_kind()
-                && let Some(main_item) = main.inventory().get(&addr)
+                && let Some(main_item) = main.inventory().get(addr)
             {
                 let main_physical = main_item.physical.as_str();
-                if let Some(member_spec) = member_spec_for(spec, &addr, main_physical) {
+                if let Some(member_spec) = member_spec_for(spec, addr, main_physical) {
                     let branch_id = branch.and_then(|s| {
                         s.members
                             .iter()
@@ -234,9 +175,6 @@ impl BranchTarget {
                             })
                             .map(|m| m.branch_id.as_str().to_owned())
                     });
-                    if let Some(id) = &branch_id {
-                        selectors.insert(addr.clone(), id.clone());
-                    }
                     members.push(BranchMemberEntry {
                         addr: addr.clone(),
                         physical: main_physical.to_owned(),
@@ -250,25 +188,23 @@ impl BranchTarget {
                     });
                 }
                 dispositions.insert(addr.clone(), ResourceDisposition::BranchMember);
-                physicals.insert(addr, main_physical.to_owned());
+                physicals.insert(addr.clone(), main_physical.to_owned());
             } else {
                 let phys = branch_physical_name(
                     addr.kind,
-                    base,
+                    meta.physical,
                     branch_name,
-                    !addr.kind.is_data_kind() && fifo,
+                    !addr.kind.is_data_kind() && meta.fifo,
                 );
                 dispositions.insert(addr.clone(), ResourceDisposition::Deploy);
-                physicals.insert(addr, phys);
+                physicals.insert(addr.clone(), phys);
             }
         }
 
         // Second pass: nested sub-resources follow their parent's disposition.
-        for path in stack.1.keys() {
-            let Ok(addr) = crate::lower::address(path) else {
-                continue;
-            };
-            if dispositions.contains_key(&addr) {
+        for res in stack.resources() {
+            let addr = &res.addr;
+            if dispositions.contains_key(addr) {
                 continue;
             }
             match addr.kind {
@@ -280,7 +216,7 @@ impl BranchTarget {
                         .unwrap_or(ResourceDisposition::Deploy);
                     dispositions.insert(addr.clone(), parent_disp);
                     if let Some(parent_phys) = physicals.get(&parent).cloned() {
-                        physicals.insert(addr, parent_phys);
+                        physicals.insert(addr.clone(), parent_phys);
                     }
                 }
                 K::RdbRole => {
@@ -293,7 +229,7 @@ impl BranchTarget {
                     dispositions.insert(addr.clone(), parent_disp);
                     if parent_disp == ResourceDisposition::Deploy {
                         let phys = branch_physical_name(K::RdbRole, role, branch_name, false);
-                        physicals.insert(addr, phys);
+                        physicals.insert(addr.clone(), phys);
                     }
                 }
                 _ => {}
@@ -324,7 +260,6 @@ impl BranchTarget {
             account: account.to_owned(),
             dispositions,
             physicals,
-            selectors,
             members,
             unbranched_main_data,
             has_stack_ref: branch.is_some(),
@@ -365,10 +300,6 @@ impl TargetResolver for BranchTarget {
             .get(addr)
             .copied()
             .unwrap_or(ResourceDisposition::Deploy)
-    }
-
-    fn branch_selector(&self, addr: &ResourceAddr) -> Option<&str> {
-        self.selectors.get(addr).map(String::as_str)
     }
 
     fn branch_members(&self) -> &[BranchMemberEntry] {

@@ -3,8 +3,8 @@ use super::{
     TriggerSource, Trust, graph::Graph,
 };
 use crate::{
-    engine::{ResourceKind as K, StackTarget},
-    target::{BranchName, branch_physical_name, resource_info, stack_branch_name},
+    engine::{ResourceAddr, ResourceKind as K, StackTarget},
+    target::{BranchName, branch_physical_name, stack_branch_name},
 };
 use contracts::{
     authz::{validate_policy_name, validate_role_name},
@@ -82,12 +82,17 @@ impl fmt::Display for SpecError {
 
 impl std::error::Error for SpecError {}
 
+/// One validated resource node and its checked logical dependencies in canonical pointer order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ValidatedResource {
+    pub(crate) path: String,
+    pub(crate) addr: ResourceAddr,
+    pub(crate) deps: Vec<ResourceAddr>,
+}
+
 /// A validated snapshot, not a mutable borrow which could invalidate the proof.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ValidatedStack(
-    StackSpec,
-    pub(crate) std::collections::BTreeMap<String, Vec<String>>,
-);
+pub struct ValidatedStack(StackSpec, Vec<ValidatedResource>);
 
 impl ValidatedStack {
     pub fn as_spec(&self) -> &StackSpec {
@@ -97,6 +102,30 @@ impl ValidatedStack {
     pub fn into_spec(self) -> StackSpec {
         self.0
     }
+
+    pub(crate) fn resources(&self) -> &[ValidatedResource] {
+        &self.1
+    }
+}
+
+fn parse_resource_path(path: &str) -> Result<ResourceAddr, ()> {
+    let parts = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
+    let (kind, name) = match parts.as_slice() {
+        ["buckets", n] => (K::Bucket, *n),
+        ["buckets", n, "policy"] => (K::BucketPolicy, *n),
+        ["buckets", n, "autoIndex"] => (K::AutoIndex, *n),
+        ["tables", n] => (K::Table, *n),
+        ["rdb", n] => (K::RdbDatabase, *n),
+        ["rdb", db, "roles", n] => return ResourceAddr::rdb_role(db, n).map_err(|_| ()),
+        ["kv", n] => (K::KvCluster, *n),
+        ["queues", n] => (K::Queue, *n),
+        ["functions", n] => (K::Function, *n),
+        ["triggers", n] => (K::Trigger, *n),
+        ["iam", "roles", n] => (K::IamRole, *n),
+        ["iam", "policies", n] => (K::IamPolicy, *n),
+        _ => return Err(()),
+    };
+    Ok(ResourceAddr::new(kind, name))
 }
 
 pub(super) fn pointer(parent: &str, field: &str) -> String {
@@ -147,6 +176,20 @@ impl Validator<'_> {
     fn resource(&mut self, parent: &str, logical: &str) -> String {
         let path = pointer(parent, logical);
         self.graph.add(&path);
+        path
+    }
+
+    fn named_resource(
+        &mut self,
+        kind: K,
+        logical: &str,
+        physical: Option<&str>,
+        fifo: bool,
+    ) -> String {
+        let path = self.resource(kind.collection_path().unwrap_or_default(), logical);
+        self.name(logical, physical, &path, |v| {
+            valid_physical_name(kind, v, fifo)
+        });
         path
     }
 
@@ -260,34 +303,20 @@ impl Validator<'_> {
             );
             return;
         };
-        let collection = match kind {
-            "bucket" => "/buckets",
-            "table" => "/tables",
-            "rdb" => "/rdb",
-            "kv" => "/kv",
-            "queue" => "/queues",
-            "function" => "/functions",
-            "trigger" => "/triggers",
-            "policy" => "/iam/policies",
-            "role" => "/iam/roles",
-            _ => {
-                self.error(
-                    path,
-                    SpecErrorKind::UnresolvedReference,
-                    "unknown logical policy resource kind",
-                );
-                return;
-            }
+        let Some(collection) = K::ref_collection(kind) else {
+            self.error(
+                path,
+                SpecErrorKind::UnresolvedReference,
+                "unknown logical policy resource kind",
+            );
+            return;
         };
         self.reference(Some(owner), collection, logical, path);
     }
 
     fn data_resources(&mut self, spec: &StackSpec) {
         for (name, bucket) in &spec.buckets {
-            let path = self.resource("/buckets", name);
-            self.name(name, bucket.name.as_deref(), &path, |v| {
-                valid_physical_name(K::Bucket, v, false)
-            });
+            let path = self.named_resource(K::Bucket, name, bucket.name.as_deref(), false);
             if let Some(policy) = &bucket.policy {
                 // The policy is applied to an existing bucket, not a prerequisite
                 // for creating that bucket. A self-referencing policy is valid.
@@ -311,10 +340,7 @@ impl Validator<'_> {
             }
         }
         for (name, table) in &spec.tables {
-            let path = self.resource("/tables", name);
-            self.name(name, table.name.as_deref(), &path, |v| {
-                valid_physical_name(K::Table, v, false)
-            });
+            let path = self.named_resource(K::Table, name, table.name.as_deref(), false);
             if table.ownership != TableOwnership::User {
                 self.error(
                     &pointer(&path, "ownership"),
@@ -329,10 +355,7 @@ impl Validator<'_> {
             }
         }
         for (name, database) in &spec.rdb {
-            let path = self.resource("/rdb", name);
-            self.name(name, database.name.as_deref(), &path, |v| {
-                valid_physical_name(K::RdbDatabase, v, false)
-            });
+            let path = self.named_resource(K::RdbDatabase, name, database.name.as_deref(), false);
             self.secret(&database.admin_secret, &pointer(&path, "adminSecret"));
             let roles_path = pointer(&path, "roles");
             for (role_name, role) in &database.roles {
@@ -355,25 +378,16 @@ impl Validator<'_> {
             }
         }
         for (name, cluster) in &spec.kv {
-            let path = self.resource("/kv", name);
-            self.name(name, cluster.name.as_deref(), &path, |v| {
-                valid_physical_name(K::KvCluster, v, false)
-            });
+            self.named_resource(K::KvCluster, name, cluster.name.as_deref(), false);
         }
         for (name, queue) in &spec.queues {
-            let path = self.resource("/queues", name);
-            self.name(name, queue.name.as_deref(), &path, |v| {
-                valid_physical_name(K::Queue, v, queue.fifo)
-            });
+            self.named_resource(K::Queue, name, queue.name.as_deref(), queue.fifo);
         }
     }
 
     fn execution_resources(&mut self, spec: &StackSpec) {
         for (name, function) in &spec.functions {
-            let path = self.resource("/functions", name);
-            self.name(name, function.name.as_deref(), &path, |v| {
-                valid_physical_name(K::Function, v, false)
-            });
+            let path = self.named_resource(K::Function, name, function.name.as_deref(), false);
             if let Some(role) = &function.role {
                 let field = pointer(&path, "role");
                 if role.starts_with("arn:") {
@@ -395,10 +409,7 @@ impl Validator<'_> {
         }
         let mut seen = BTreeSet::new();
         for (name, trigger) in &spec.triggers {
-            let path = self.resource("/triggers", name);
-            self.name(name, trigger.name.as_deref(), &path, |v| {
-                valid_physical_name(K::Trigger, v, false)
-            });
+            let path = self.named_resource(K::Trigger, name, trigger.name.as_deref(), false);
             self.reference(
                 Some(&path),
                 "/functions",
@@ -433,11 +444,7 @@ impl Validator<'_> {
             // Deduplicate by actual event-source mapping identity (physical
             // source/target names, excluding non-identifying source config such
             // as table-stream starting position). Event subscriptions are sets.
-            let physical_function = spec
-                .functions
-                .get(&trigger.function)
-                .and_then(|f| f.name.as_deref())
-                .unwrap_or(&trigger.function);
+            let physical_function = spec.resource_meta(K::Function, &trigger.function).physical;
             let source_identity = trigger_source_identity(spec, &trigger.source);
             if !seen.insert((source_identity, physical_function)) {
                 self.error(
@@ -479,19 +486,13 @@ impl Validator<'_> {
 
     fn identity_resources(&mut self, spec: &StackSpec) {
         for (name, policy) in &spec.iam.policies {
-            let path = self.resource("/iam/policies", name);
-            self.name(name, None, &path, |v| {
-                valid_physical_name(K::IamPolicy, v, false)
-            });
+            let path = self.named_resource(K::IamPolicy, name, None, false);
             self.policy(policy, &path, &path);
         }
         for (name, role) in &spec.iam.roles {
-            let path = self.resource("/iam/roles", name);
-            self.name(name, role.name.as_deref(), &path, |v| {
-                valid_physical_name(K::IamRole, v, false)
-            });
+            let path = self.named_resource(K::IamRole, name, role.name.as_deref(), false);
             if let Trust::KubernetesServiceAccount { namespace, name } = &role.trust
-                && (!dns_label(namespace) || name.len() > 253 || !name.split('.').all(dns_label))
+                && (!dns_label(namespace) || !is_k8s_subdomain(name))
             {
                 self.error(
                     &pointer(&path, "trust"),
@@ -549,11 +550,7 @@ fn trigger_source_identity<'a>(
 ) -> TriggerIdentity<'a> {
     match source {
         TriggerSource::Sqs { queue } => TriggerIdentity::Sqs {
-            queue: spec
-                .queues
-                .get(queue)
-                .and_then(|q| q.name.as_deref())
-                .unwrap_or(queue),
+            queue: spec.resource_meta(K::Queue, queue).physical,
         },
         TriggerSource::S3 {
             bucket,
@@ -565,22 +562,14 @@ fn trigger_source_identity<'a>(
             normalized_events.sort_unstable();
             normalized_events.dedup();
             TriggerIdentity::S3 {
-                bucket: spec
-                    .buckets
-                    .get(bucket)
-                    .and_then(|b| b.name.as_deref())
-                    .unwrap_or(bucket),
+                bucket: spec.resource_meta(K::Bucket, bucket).physical,
                 events: normalized_events,
                 prefix: prefix.as_deref(),
                 suffix: suffix.as_deref(),
             }
         }
         TriggerSource::TableStream { table, .. } => TriggerIdentity::TableStream {
-            table: spec
-                .tables
-                .get(table)
-                .and_then(|t| t.name.as_deref())
-                .unwrap_or(table),
+            table: spec.resource_meta(K::Table, table).physical,
         },
         TriggerSource::Schedule { expression } => TriggerIdentity::Schedule {
             expression: expression.as_str(),
@@ -595,6 +584,10 @@ fn dns_label(label: &str) -> bool {
         && label
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub(super) fn is_k8s_subdomain(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 253 && name.split('.').all(dns_label)
 }
 
 fn valid_physical_name(kind: K, v: &str, fifo: bool) -> bool {
@@ -661,8 +654,9 @@ pub fn validate(spec: &StackSpec) -> Result<ValidatedStack, Vec<SpecError>> {
     validator.identity_resources(spec);
     let dependencies = validator.graph.check(&mut validator.errors);
     let mut output_keys = std::collections::BTreeSet::new();
+    let mut by_path = BTreeMap::new();
     for path in dependencies.keys() {
-        if let Ok(addr) = crate::lower::address(path) {
+        if let Ok(addr) = parse_resource_path(path) {
             for key in crate::outputs::reserved_keys(&addr) {
                 if !output_keys.insert(key.clone()) {
                     validator.errors.push(SpecError::new(
@@ -673,13 +667,33 @@ pub fn validate(spec: &StackSpec) -> Result<ValidatedStack, Vec<SpecError>> {
                     break;
                 }
             }
+            by_path.insert(path.as_str(), addr);
         }
     }
     if validator.errors.is_empty() {
+        let addr_of = |p: &str| {
+            by_path.get(p).cloned().ok_or_else(|| {
+                SpecError::new(p, SpecErrorKind::InvalidName, "invalid resource address")
+            })
+        };
+        let resources = dependencies
+            .iter()
+            .map(|(path, edges)| {
+                Ok(ValidatedResource {
+                    path: path.clone(),
+                    addr: addr_of(path)?,
+                    deps: edges
+                        .iter()
+                        .map(|dep| addr_of(dep))
+                        .collect::<Result<_, _>>()?,
+                })
+            })
+            .collect::<Result<Vec<_>, SpecError>>()
+            .map_err(|err| vec![err])?;
         let mut validated = spec.clone();
         let mut parsed = parsed.into_iter();
         super::codec::canonicalize_policies(&mut validated, |_| parsed.next().flatten());
-        Ok(ValidatedStack(validated, dependencies))
+        Ok(ValidatedStack(validated, resources))
     } else {
         validator.errors.sort_by(|a, b| a.path.cmp(&b.path));
         Err(validator.errors)
@@ -704,16 +718,15 @@ pub fn validate_for_branch(
     let account = spec.account.as_deref().unwrap_or("root");
     let target = StackTarget::new(account, &spec.name, branch.registry_target());
     // Per kind, track (base_physical, suffixed_physical, path) for collision checks.
-    let mut per_kind: BTreeMap<K, Vec<(String, String, String)>> = BTreeMap::new();
-    for path in stack.1.keys() {
-        let Ok(addr) = crate::lower::address(path) else {
-            continue;
-        };
-        let (base, has_override, fifo, on_branch) = resource_info(spec, &addr);
-        if on_branch == OnBranch::Skip {
+    let mut per_kind: BTreeMap<K, Vec<(String, String, &str)>> = BTreeMap::new();
+    for res in stack.resources() {
+        let addr = &res.addr;
+        let path = res.path.as_str();
+        let meta = spec.resource_meta(addr.kind, &addr.logical);
+        if meta.on_branch == OnBranch::Skip {
             continue;
         }
-        if crate::registry::Key::validate_address(&target, &addr).is_err() {
+        if crate::registry::Key::validate_address(&target, addr).is_err() {
             errors.push(SpecError::new(
                 path,
                 SpecErrorKind::InvalidName,
@@ -723,12 +736,12 @@ pub fn validate_for_branch(
         if matches!(addr.kind, K::BucketPolicy | K::AutoIndex) {
             continue;
         }
-        let suffixed = branch_physical_name(addr.kind, base, branch, fifo);
-        if !valid_physical_name(addr.kind, &suffixed, fifo) {
-            let err_path = if has_override {
+        let suffixed = branch_physical_name(addr.kind, meta.physical, branch, meta.fifo);
+        if !valid_physical_name(addr.kind, &suffixed, meta.fifo) {
+            let err_path = if meta.has_override {
                 pointer(path, "name")
             } else {
-                path.clone()
+                path.to_owned()
             };
             errors.push(SpecError::new(
                 &err_path,
@@ -742,16 +755,16 @@ pub fn validate_for_branch(
         per_kind
             .entry(addr.kind)
             .or_default()
-            .push((base.to_owned(), suffixed, path.clone()));
+            .push((meta.physical.to_owned(), suffixed, path));
     }
     for (kind, entries) in per_kind {
         let mut seen_suffixed: BTreeMap<&str, &str> = BTreeMap::new();
         let bases: BTreeMap<&str, &str> = entries
             .iter()
-            .map(|(base, _, path)| (base.as_str(), path.as_str()))
+            .map(|(base, _, path)| (base.as_str(), *path))
             .collect();
         for (_, suffixed, path) in &entries {
-            if let Some(other) = seen_suffixed.insert(suffixed.as_str(), path.as_str()) {
+            if let Some(other) = seen_suffixed.insert(suffixed.as_str(), *path) {
                 errors.push(SpecError::new(
                     path,
                     SpecErrorKind::InvalidName,
@@ -760,7 +773,7 @@ pub fn validate_for_branch(
             }
             if kind.is_data_kind()
                 && let Some(other) = bases.get(suffixed.as_str())
-                && *other != path.as_str()
+                && *other != *path
             {
                 errors.push(SpecError::new(
                     path,

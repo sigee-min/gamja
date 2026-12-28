@@ -163,4 +163,31 @@ impl DriverRegistry {
             .get(&kind)
             .ok_or(EngineError::MissingDriver(kind))
     }
+
+    /// Observes `node` through its registered driver and fails closed if an exact-ID lookup
+    /// returns a different physical identity.
+    pub(crate) async fn describe_checked(
+        &self,
+        node: &ResourceNode,
+        id: Option<&PhysicalId>,
+        review: &mut Review<'_>,
+    ) -> Result<Live, EngineError> {
+        let live = self
+            .get(node.addr.kind)?
+            .describe(node, id, review)
+            .await
+            .map_err(|source| EngineError::Driver {
+                addr: node.addr.clone(),
+                source,
+            })?;
+        if let (Some(expected), Live::Present { id: actual, .. }) = (id, &live)
+            && actual != expected
+        {
+            return Err(EngineError::Driver {
+                addr: node.addr.clone(),
+                source: DriverError::failed("exact identity lookup returned a different ID"),
+            });
+        }
+        Ok(live)
+    }
 }

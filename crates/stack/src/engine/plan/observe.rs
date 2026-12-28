@@ -1,7 +1,7 @@
 //! Read-only live resource observation, ownership checks, and retained-binding verification.
 
 use crate::engine::driver::DriverRegistry;
-use crate::engine::error::{DriverError, EngineError, PlanError};
+use crate::engine::error::{EngineError, PlanError};
 use crate::engine::graph::ResourceGraph;
 use crate::engine::state::{DeploymentRecord, InventoryItem, binding_names};
 use crate::engine::types::{DeletionPolicy, Digest, Live, ResourceAddr, ResourceNode};
@@ -231,36 +231,23 @@ async fn observe(
     drivers: &DriverRegistry,
     review: &mut crate::engine::Review<'_>,
 ) -> Result<Live, EngineError> {
-    let driver = drivers.get(node.addr.kind)?;
-    // Exact probes address the stored physical name even across a rename.
-    let mut describe = async |node: &ResourceNode, id: Option<&crate::engine::PhysicalId>| {
-        driver
-            .describe(node, id, review)
-            .await
-            .map_err(|source| EngineError::Driver {
-                addr: node.addr.clone(),
-                source,
-            })
-    };
     if let Some(item) = item {
         let previous;
+        // Exact probes address the stored physical name even across a rename.
         let exact = if node.physical == item.physical {
             node
         } else {
             previous = item.probe(node.addr.clone());
             &previous
         };
-        match describe(exact, Some(&item.id)).await? {
-            Live::Present { id, .. } if id != item.id => {
-                return Err(EngineError::Driver {
-                    addr: node.addr.clone(),
-                    source: DriverError::failed("exact identity lookup returned a different ID"),
-                });
-            }
+        match drivers
+            .describe_checked(exact, Some(&item.id), review)
+            .await?
+        {
             live @ Live::Present { .. } => return Ok(live),
             Live::Absent if !desired => return Ok(Live::Absent),
             Live::Absent => {}
         }
     }
-    describe(node, None).await
+    drivers.describe_checked(node, None, review).await
 }

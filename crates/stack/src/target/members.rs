@@ -33,13 +33,6 @@ pub const SUPPORTED_BRANCH_MEMBER_KINDS: &[BranchMemberKind] = &[
     },
 ];
 
-/// Returns `true` if `kind` is declared as a supported stack-branch member kind.
-pub fn is_supported_branch_member_kind(kind: ResourceKind) -> bool {
-    SUPPORTED_BRANCH_MEMBER_KINDS
-        .iter()
-        .any(|entry| entry.kind == kind)
-}
-
 /// Returns the data-plane branch selector prefix for `service` from [`SUPPORTED_BRANCH_MEMBER_KINDS`].
 pub fn member_selector_hint(service: MemberService) -> &'static str {
     SUPPORTED_BRANCH_MEMBER_KINDS

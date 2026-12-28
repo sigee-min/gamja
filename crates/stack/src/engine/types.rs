@@ -20,7 +20,7 @@ pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
 pub const DEFAULT_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 
 macro_rules! resource_kinds {
-    ($($kind:ident => $wire:literal),+ $(,)?) => {
+    ($($kind:ident => ($wire:literal, $ref_prefix:literal, $collection:expr)),+ $(,)?) => {
         /// Closed taxonomy of declarative stack resource kinds.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         pub enum ResourceKind {
@@ -38,23 +38,41 @@ macro_rules! resource_kinds {
             pub fn parse(raw: &str) -> Option<Self> {
                 match raw { $($wire => Some(Self::$kind),)+ _ => None }
             }
+
+            /// Logical `ref:<prefix>.<name>` prefix used in IAM and bucket policy documents.
+            pub(crate) const fn ref_prefix(self) -> &'static str {
+                match self { $(Self::$kind => $ref_prefix),+ }
+            }
+
+            /// Top-level JSON pointer collection path for this kind, or `None` for nested kinds.
+            pub(crate) const fn collection_path(self) -> Option<&'static str> {
+                match self { $(Self::$kind => $collection),+ }
+            }
+
+            /// Resolves a top-level `ref:<prefix>.<logical>` prefix to its collection path.
+            pub(crate) fn ref_collection(prefix: &str) -> Option<&'static str> {
+                Self::ALL.into_iter().find_map(|k| {
+                    let col = k.collection_path()?;
+                    (k.ref_prefix() == prefix).then_some(col)
+                })
+            }
         }
     };
 }
 
 resource_kinds! {
-    Bucket => "bucket",
-    BucketPolicy => "bucketPolicy",
-    Table => "table",
-    RdbDatabase => "rdbDatabase",
-    RdbRole => "rdbRole",
-    KvCluster => "kvCluster",
-    Queue => "queue",
-    Function => "function",
-    IamPolicy => "iamPolicy",
-    IamRole => "iamRole",
-    Trigger => "trigger",
-    AutoIndex => "autoIndex",
+    Bucket => ("bucket", "bucket", Some("/buckets")),
+    BucketPolicy => ("bucketPolicy", "bucketPolicy", None),
+    Table => ("table", "table", Some("/tables")),
+    RdbDatabase => ("rdbDatabase", "rdb", Some("/rdb")),
+    RdbRole => ("rdbRole", "rdbRole", None),
+    KvCluster => ("kvCluster", "kv", Some("/kv")),
+    Queue => ("queue", "queue", Some("/queues")),
+    Function => ("function", "function", Some("/functions")),
+    IamPolicy => ("iamPolicy", "policy", Some("/iam/policies")),
+    IamRole => ("iamRole", "role", Some("/iam/roles")),
+    Trigger => ("trigger", "trigger", Some("/triggers")),
+    AutoIndex => ("autoIndex", "autoIndex", None),
 }
 
 impl ResourceKind {

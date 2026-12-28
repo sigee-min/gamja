@@ -24,9 +24,20 @@ pub use validate::{
     MAX_RESOURCES, SpecError, SpecErrorKind, ValidatedStack, validate, validate_for_branch,
 };
 
+use crate::engine::ResourceKind;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// Resolved spec metadata for one logical resource (nested sub-resources inherit parent fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResourceMeta<'a> {
+    pub(crate) physical: &'a str,
+    pub(crate) has_override: bool,
+    pub(crate) fifo: bool,
+    pub(crate) on_branch: OnBranch,
+    pub(crate) deletion_policy: DeletionPolicy,
+}
 
 pub type LogicalName = String;
 /// The containing field determines the required resource kind.
@@ -114,5 +125,62 @@ impl StackSpec {
 
     fn policies_mut(&mut self) -> impl Iterator<Item = &mut PolicyDocument> {
         policy_iter!(self, values_mut, as_mut, &mut)
+    }
+
+    /// Single source of truth for a resource's physical base name, branch disposition, FIFO flag,
+    /// and deletion policy (nested sub-resources inherit their parent's `onBranch` and bucket name).
+    pub(crate) fn resource_meta<'a>(
+        &'a self,
+        kind: ResourceKind,
+        logical: &'a str,
+    ) -> ResourceMeta<'a> {
+        use ResourceKind as K;
+        let default_del = kind.default_deletion_policy();
+        if kind == K::RdbRole {
+            let (db, role) = logical.split_once(':').unwrap_or(("", logical));
+            return ResourceMeta {
+                physical: role,
+                has_override: false,
+                fifo: false,
+                on_branch: self.rdb.get(db).map_or(OnBranch::Deploy, |d| d.on_branch),
+                deletion_policy: default_del,
+            };
+        }
+        macro_rules! meta {
+            ($map:expr) => {
+                $map.get(logical)
+                    .map(|r| (r.name.as_deref(), false, r.on_branch, r.deletion_policy))
+            };
+        }
+        let found = match kind {
+            K::Bucket | K::BucketPolicy | K::AutoIndex => self.buckets.get(logical).map(|b| {
+                let del = if kind == K::Bucket {
+                    b.deletion_policy
+                } else {
+                    default_del
+                };
+                (b.name.as_deref(), false, b.on_branch, del)
+            }),
+            K::Table => meta!(self.tables),
+            K::RdbDatabase => meta!(self.rdb),
+            K::KvCluster => meta!(self.kv),
+            K::Queue => self
+                .queues
+                .get(logical)
+                .map(|q| (q.name.as_deref(), q.fifo, q.on_branch, q.deletion_policy)),
+            K::Function => meta!(self.functions),
+            K::Trigger => meta!(self.triggers),
+            K::IamRole => meta!(self.iam.roles),
+            K::IamPolicy | K::RdbRole => None,
+        };
+        let (name, fifo, on_branch, deletion_policy) =
+            found.unwrap_or((None, false, OnBranch::Deploy, default_del));
+        ResourceMeta {
+            physical: name.unwrap_or(logical),
+            has_override: name.is_some(),
+            fifo,
+            on_branch,
+            deletion_policy,
+        }
     }
 }

@@ -45,9 +45,6 @@ pub trait TargetResolver {
     fn disposition(&self, _addr: &ResourceAddr) -> ResourceDisposition {
         ResourceDisposition::Deploy
     }
-    fn branch_selector(&self, _addr: &ResourceAddr) -> Option<&str> {
-        None
-    }
     fn branch_members(&self) -> &[BranchMemberEntry] {
         &[]
     }
@@ -125,25 +122,6 @@ impl ResourceAddr {
 
 fn invalid(path: &str) -> EngineError {
     EngineError::Serialization(format!("invalid validated resource {path}"))
-}
-pub(crate) fn address(path: &str) -> Result<ResourceAddr, EngineError> {
-    let parts = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
-    let (kind, name) = match parts.as_slice() {
-        ["buckets", n] => (K::Bucket, *n),
-        ["buckets", n, "policy"] => (K::BucketPolicy, *n),
-        ["buckets", n, "autoIndex"] => (K::AutoIndex, *n),
-        ["tables", n] => (K::Table, *n),
-        ["rdb", n] => (K::RdbDatabase, *n),
-        ["rdb", db, "roles", n] => return ResourceAddr::rdb_role(db, n).map_err(|_| invalid(path)),
-        ["kv", n] => (K::KvCluster, *n),
-        ["queues", n] => (K::Queue, *n),
-        ["functions", n] => (K::Function, *n),
-        ["triggers", n] => (K::Trigger, *n),
-        ["iam", "roles", n] => (K::IamRole, *n),
-        ["iam", "policies", n] => (K::IamPolicy, *n),
-        _ => return Err(invalid(path)),
-    };
-    Ok(ResourceAddr::new(kind, name))
 }
 
 fn resolve(policy: &mut Value, arns: &BTreeMap<String, String>) -> Result<(), EngineError> {
@@ -233,53 +211,39 @@ pub fn lower(
     stack: &ValidatedStack,
     target: &dyn TargetResolver,
 ) -> Result<ResourceGraph, EngineError> {
-    let mut root = serde_json::to_value(stack.as_spec()).map_err(|e| invalid(&e.to_string()))?;
+    let spec = stack.as_spec();
+    let mut root = serde_json::to_value(spec).map_err(|e| invalid(&e.to_string()))?;
     prepare_functions(stack, target, &mut root)?;
-    let mut names = BTreeMap::new();
+    let mut physicals = BTreeMap::new();
     let mut arns = BTreeMap::new();
-    let mut addrs = BTreeMap::new();
     let mut plan_errors = target.plan_errors().to_vec();
 
-    for path in stack.1.keys() {
-        let addr = address(path)?;
-        let disp = target.disposition(&addr);
-        addrs.insert(path.as_str(), (addr.clone(), disp));
-        if disp == ResourceDisposition::Skip {
+    for res in stack.resources() {
+        let addr = &res.addr;
+        if target.disposition(addr) == ResourceDisposition::Skip {
             continue;
         }
-        let resource = root.pointer(path).ok_or_else(|| invalid(path))?;
-        let name = match addr.kind {
-            K::RdbRole => path.rsplit('/').next(),
-            K::AutoIndex | K::BucketPolicy => {
-                stack.as_spec().buckets[&addr.logical].name.as_deref()
-            }
-            _ => resource.get("name").and_then(Value::as_str),
-        };
-        let physical = target.physical(&addr, name);
-        let prefix = match addr.kind {
-            K::RdbDatabase => "rdb",
-            K::KvCluster => "kv",
-            K::IamPolicy => "policy",
-            K::IamRole => "role",
-            k => k.as_str(),
-        };
+        let meta = spec.resource_meta(addr.kind, &addr.logical);
+        let explicit_name = (addr.kind == K::RdbRole || meta.has_override).then_some(meta.physical);
+        let physical = target.physical(addr, explicit_name);
         arns.insert(
-            format!("{prefix}.{}", addr.logical),
+            format!("{}.{}", addr.kind.ref_prefix(), addr.logical),
             target.arn(addr.kind, &physical).to_gamja_arn(),
         );
-        names.insert(path, (addr, physical));
+        physicals.insert((addr.kind, addr.logical.as_str()), physical);
     }
 
-    // Validate branch rules before constructing any nodes:
-    // - Rule 4: triggers on stack-branch members fail unless skipped.
-    // - Rule 5: references to skipped resources fail planning.
-    for (path, edges) in &stack.1 {
-        let (addr, disp) = &addrs[path.as_str()];
-        if *disp != ResourceDisposition::Deploy {
+    // Validate branch rules and bind IAM policies before emitting any graph nodes so
+    // triggers on branch members, skipped references, and unrepresentable policies all fail
+    // at plan time before any resource or permission is created.
+    let mut bound_iam_policies = BTreeMap::new();
+    for res in stack.resources() {
+        let addr = &res.addr;
+        if target.disposition(addr) != ResourceDisposition::Deploy {
             continue;
         }
         if addr.kind == K::Trigger {
-            let source_addr = match &stack.as_spec().triggers[&addr.logical].source {
+            let source_addr = match &spec.triggers[&addr.logical].source {
                 TriggerSource::TableStream { table, .. } => {
                     Some(ResourceAddr::new(K::Table, table))
                 }
@@ -296,55 +260,46 @@ pub fn lower(
             }
         }
         if addr.kind == K::Function
-            && let Some(role) = &stack.as_spec().functions[&addr.logical].role
+            && let Some(role) = &spec.functions[&addr.logical].role
+            && let Err(err) = target.validate_function_role(
+                addr,
+                role,
+                arns.contains_key(&format!("role.{role}")),
+            )
         {
-            let is_managed = arns.contains_key(&format!("role.{role}"));
-            if let Err(err) = target.validate_function_role(addr, role, is_managed) {
-                plan_errors.push(err);
-            }
+            plan_errors.push(err);
         }
-        for dep_path in edges {
-            let (dep_addr, dep_disp) = &addrs[dep_path.as_str()];
-            if *dep_disp == ResourceDisposition::Skip {
+        let mut has_skipped_dep = false;
+        for dep in &res.deps {
+            if target.disposition(dep) == ResourceDisposition::Skip {
+                has_skipped_dep = true;
                 plan_errors.push(PlanError::BranchSkippedReference {
                     addr: addr.clone(),
-                    target: dep_addr.clone(),
+                    target: dep.clone(),
                 });
             }
         }
+        if addr.kind == K::IamPolicy && !has_skipped_dep {
+            let mut desired = root
+                .pointer(&res.path)
+                .ok_or_else(|| invalid(&res.path))?
+                .clone();
+            resolve(&mut desired, &arns)?;
+            match target.bind_iam_policy(addr, &mut desired) {
+                Ok(()) => {
+                    bound_iam_policies.insert(res.path.as_str(), desired);
+                }
+                Err(errs) => plan_errors.extend(errs),
+            }
+        }
     }
-    if let Some(role) = &stack.as_spec().outputs.app_role {
+    if let Some(role) = &spec.outputs.app_role {
         let role_addr = ResourceAddr::new(K::IamRole, role);
         if target.disposition(&role_addr) == ResourceDisposition::Skip {
             plan_errors.push(PlanError::BranchSkippedReference {
                 addr: role_addr.clone(),
                 target: role_addr,
             });
-        }
-    }
-
-    // Resolve and bind IAM policies before emitting any graph nodes so unsupported actions,
-    // ambiguous targets, and unrepresentable policies fail at plan time before any resource
-    // or permission is created.
-    let mut bound_iam_policies = BTreeMap::new();
-    for (path, edges) in &stack.1 {
-        let (addr, disp) = &addrs[path.as_str()];
-        if *disp != ResourceDisposition::Deploy || addr.kind != K::IamPolicy {
-            continue;
-        }
-        let references_skipped = edges
-            .iter()
-            .any(|dep| addrs[dep.as_str()].1 == ResourceDisposition::Skip);
-        if references_skipped {
-            continue;
-        }
-        let mut desired = root.pointer(path).ok_or_else(|| invalid(path))?.clone();
-        resolve(&mut desired, &arns)?;
-        match target.bind_iam_policy(addr, &mut desired) {
-            Ok(()) => {
-                bound_iam_policies.insert(path.as_str(), desired);
-            }
-            Err(errs) => plan_errors.extend(errs),
         }
     }
     if !plan_errors.is_empty() {
@@ -358,12 +313,13 @@ pub fn lower(
     }
 
     let mut nodes = vec![];
-    for (path, edges) in &stack.1 {
-        let (_, disp) = &addrs[path.as_str()];
-        if *disp != ResourceDisposition::Deploy {
+    for res in stack.resources() {
+        let addr = &res.addr;
+        if target.disposition(addr) != ResourceDisposition::Deploy {
             continue;
         }
-        let (addr, physical) = &names[path];
+        let path = res.path.as_str();
+        let physical = &physicals[&(addr.kind, addr.logical.as_str())];
         let mut desired = root.pointer(path).ok_or_else(|| invalid(path))?.clone();
         match addr.kind {
             K::Bucket => {
@@ -378,7 +334,7 @@ pub fn lower(
                 }
             }
             K::RdbRole => {
-                let db = path.split('/').nth(2).ok_or_else(|| invalid(path))?;
+                let (db, _) = addr.logical.split_once(':').ok_or_else(|| invalid(path))?;
                 let parent = &root["rdb"][db];
                 desired["adminSecret"] = parent["adminSecret"].clone();
                 desired["cluster"] = parent["cluster"].clone();
@@ -386,7 +342,7 @@ pub fn lower(
             K::BucketPolicy => resolve(&mut desired, &arns)?,
             K::IamPolicy => {
                 desired = bound_iam_policies
-                    .remove(path.as_str())
+                    .remove(path)
                     .ok_or_else(|| invalid(path))?;
             }
             K::Function => {
@@ -396,124 +352,94 @@ pub fn lower(
                     desired["role"] = json!(arn);
                 }
                 if desired["code"]["sha256"].is_string() {
-                    desired["codeBucket"] = json!(stack.as_spec().code_bucket);
+                    desired["codeBucket"] = json!(spec.code_bucket);
                 }
             }
             K::IamRole => {
                 if let Some(policies) = desired["policies"].as_array_mut() {
                     for policy in policies.iter_mut() {
                         let name = policy.as_str().ok_or_else(|| invalid(path))?;
-                        *policy = json!(names[&format!("/iam/policies/{name}")].1);
+                        *policy = json!(physicals[&(K::IamPolicy, name)]);
                     }
                     policies.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
                     policies.dedup();
                 }
-                let is_app_role =
-                    stack.as_spec().outputs.app_role.as_deref() == Some(addr.logical.as_str());
-                if is_app_role && let Some(override_trust) = target.trust_override() {
-                    match override_trust {
-                        Trust::KubernetesServiceAccount { namespace, name } => {
-                            desired["trust"] = ksa_trust_document(namespace, name);
-                        }
-                        Trust::Document(_) | Trust::Principal { .. } => {
-                            desired["trust"] = serde_json::to_value(override_trust)
+                let override_trust = target
+                    .trust_override()
+                    .filter(|_| spec.outputs.app_role.as_deref() == Some(addr.logical.as_str()));
+                match override_trust.unwrap_or(&spec.iam.roles[&addr.logical].trust) {
+                    Trust::KubernetesServiceAccount { namespace, name } => {
+                        desired["trust"] = ksa_trust_document(namespace, name);
+                    }
+                    effective => {
+                        if override_trust.is_some() {
+                            desired["trust"] = serde_json::to_value(effective)
                                 .map_err(|e| invalid(&e.to_string()))?;
-                            if let Some(p) = desired.pointer_mut("/trust/document") {
-                                resolve(p, &arns)?;
-                            }
+                        }
+                        if let Some(p) = desired.pointer_mut("/trust/document") {
+                            resolve(p, &arns)?;
                         }
                     }
-                } else if let Trust::KubernetesServiceAccount { namespace, name } =
-                    &stack.as_spec().iam.roles[&addr.logical].trust
-                {
-                    desired["trust"] = ksa_trust_document(namespace, name);
-                } else if let Some(p) = desired.pointer_mut("/trust/document") {
-                    resolve(p, &arns)?
                 }
             }
             K::Trigger => {
-                let fn_logical = desired["function"]
-                    .as_str()
-                    .ok_or_else(|| invalid(path))?
-                    .to_owned();
-                let fn_physical = names[&format!("/functions/{fn_logical}")].1.clone();
-                let fn_arn = arns[&format!("function.{fn_logical}")].clone();
-                desired["function"] = json!(fn_physical);
-                desired["functionArn"] = json!(fn_arn);
-                let is_s3 = desired["source"].get("s3").is_some();
-                if let Some(q) = desired.get("onFailure").and_then(Value::as_str) {
+                let trigger = &spec.triggers[&addr.logical];
+                let fn_logical = trigger.function.as_str();
+                desired["function"] = json!(physicals[&(K::Function, fn_logical)]);
+                desired["functionArn"] = json!(arns[&format!("function.{fn_logical}")]);
+                if let Some(q) = trigger.on_failure.as_deref() {
                     desired["onFailure"] = json!(arns[&format!("queue.{q}")]);
-                } else if !is_s3 {
+                } else if !matches!(trigger.source, TriggerSource::S3 { .. }) {
                     desired["onFailure"] = json!("default-dlq");
                 }
-                if let Some(sqs) = desired
-                    .pointer_mut("/source/sqs")
-                    .and_then(Value::as_object_mut)
-                {
-                    let q = sqs
-                        .get("queue")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| invalid(path))?
-                        .to_owned();
-                    sqs.insert("queue".into(), json!(names[&format!("/queues/{q}")].1));
-                    sqs.insert("arn".into(), json!(arns[&format!("queue.{q}")]));
-                } else if let Some(s3) = desired
-                    .pointer_mut("/source/s3")
-                    .and_then(Value::as_object_mut)
-                {
-                    let b = s3
-                        .get("bucket")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| invalid(path))?
-                        .to_owned();
-                    s3.insert("bucket".into(), json!(names[&format!("/buckets/{b}")].1));
-                } else if let Some(stream) = desired
-                    .pointer_mut("/source/tableStream")
-                    .and_then(Value::as_object_mut)
-                {
-                    let t = stream
-                        .get("table")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| invalid(path))?
-                        .to_owned();
-                    stream.insert("table".into(), json!(names[&format!("/tables/{t}")].1));
-                } else if let Some(sched) = desired
-                    .pointer_mut("/source/schedule")
-                    .and_then(Value::as_object_mut)
-                {
-                    sched.insert("arn".into(), json!(target.schedule_arn(physical)));
+                let (ptr, key, val) = match &trigger.source {
+                    TriggerSource::Sqs { queue } => {
+                        if let Some(sqs) = desired
+                            .pointer_mut("/source/sqs")
+                            .and_then(Value::as_object_mut)
+                        {
+                            sqs.insert("arn".into(), json!(arns[&format!("queue.{queue}")]));
+                        }
+                        (
+                            "/source/sqs",
+                            "queue",
+                            physicals[&(K::Queue, queue.as_str())].clone(),
+                        )
+                    }
+                    TriggerSource::S3 { bucket, .. } => (
+                        "/source/s3",
+                        "bucket",
+                        physicals[&(K::Bucket, bucket.as_str())].clone(),
+                    ),
+                    TriggerSource::TableStream { table, .. } => (
+                        "/source/tableStream",
+                        "table",
+                        physicals[&(K::Table, table.as_str())].clone(),
+                    ),
+                    TriggerSource::Schedule { .. } => {
+                        ("/source/schedule", "arn", target.schedule_arn(physical))
+                    }
+                };
+                if let Some(obj) = desired.pointer_mut(ptr).and_then(Value::as_object_mut) {
+                    obj.insert(key.into(), json!(val));
                 }
             }
             _ => {}
         }
-        let spec = stack.as_spec();
         let deletion = if target.force_delete_policy() {
             DeletionPolicy::Delete
         } else {
-            match addr.kind {
-                K::Bucket => spec.buckets[&addr.logical].deletion_policy,
-                K::Table => spec.tables[&addr.logical].deletion_policy,
-                K::RdbDatabase => spec.rdb[&addr.logical].deletion_policy,
-                K::KvCluster => spec.kv[&addr.logical].deletion_policy,
-                K::Queue => spec.queues[&addr.logical].deletion_policy,
-                K::Function => spec.functions[&addr.logical].deletion_policy,
-                K::Trigger => spec.triggers[&addr.logical].deletion_policy,
-                K::IamRole => spec.iam.roles[&addr.logical].deletion_policy,
-                K::BucketPolicy | K::AutoIndex | K::RdbRole | K::IamPolicy => {
-                    addr.kind.default_deletion_policy()
-                }
-            }
+            spec.resource_meta(addr.kind, &addr.logical).deletion_policy
         };
         let adopt = desired
             .get("adopt")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let deps = edges
+        let deps = res
+            .deps
             .iter()
-            .filter_map(|p| {
-                let (dep_addr, dep_disp) = &addrs[p.as_str()];
-                (*dep_disp == ResourceDisposition::Deploy).then(|| dep_addr.clone())
-            })
+            .filter(|dep| target.disposition(dep) == ResourceDisposition::Deploy)
+            .cloned()
             .collect();
         nodes.push(ResourceNode::new(
             addr.clone(),
