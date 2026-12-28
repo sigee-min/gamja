@@ -874,16 +874,21 @@ pub async fn deploy_branch(
     .await?;
 
     // 3. Resolve through the single TargetResolver and apply to `branch/<name>`.
-    let resolver = BranchTarget::resolve_with_options(
-        spec,
-        &main,
-        branch,
-        client.region(),
-        &account,
-        stack_branch.as_ref(),
-        resolver_opts,
-    );
-    let graph = lower(spec, &resolver)?;
+    let (resolver, graph) = if stack_branch == initial_live {
+        (preview, preview_graph)
+    } else {
+        let resolver = BranchTarget::resolve_with_options(
+            spec,
+            &main,
+            branch,
+            client.region(),
+            &account,
+            stack_branch.as_ref(),
+            resolver_opts,
+        );
+        let graph = lower(spec, &resolver)?;
+        (resolver, graph)
+    };
     assert_no_main_graph_overlap(&graph, &main)?;
 
     let mut transition = None;

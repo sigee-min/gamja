@@ -111,8 +111,8 @@ impl Outputs {
                 .to_gamja_arn();
             env.insert(key, member.physical.clone());
             env.insert(arn_key, arn);
-            if let Some(branch_id) = resolver.branch_selector(&member.addr) {
-                env.insert(branch_id_key(&member.addr), branch_id.to_owned());
+            if let Some(branch_id) = &member.branch_id {
+                env.insert(branch_id_key(&member.addr), branch_id.clone());
             }
         }
         env

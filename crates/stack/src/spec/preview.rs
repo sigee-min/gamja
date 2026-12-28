@@ -148,20 +148,6 @@ pub struct ValidatedPreview {
     pub ttl: Duration,
 }
 
-fn is_valid_k8s_subdomain(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 253
-        && name.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
-}
-
 /// Validate a [`PreviewSpec`] against all S13 invariants and branch limits.
 pub fn validate_preview(
     spec: &PreviewSpec,
@@ -169,7 +155,7 @@ pub fn validate_preview(
 ) -> Result<ValidatedPreview, Vec<SpecError>> {
     let mut errors = Vec::new();
 
-    if !is_valid_k8s_subdomain(&spec.app_service_account) {
+    if !super::validate::is_k8s_subdomain(&spec.app_service_account) {
         errors.push(SpecError::new(
             "/appServiceAccount",
             SpecErrorKind::InvalidName,
