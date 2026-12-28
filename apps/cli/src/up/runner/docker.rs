@@ -1,11 +1,11 @@
 //! Docker CLI invocation, daemon pinning, and project locking.
 
 use super::{
-    BOOTSTRAP_OWNER_LABEL, ComposeContext, ComposeRunner, ContainerStatus, JoinTokenIssueParams,
-    ProjectContainer, ProjectVolume, VolumeInitState, is_compose_v2_version,
-    parse_compose_node_ids, parse_compose_ps_json, parse_container_ls_output,
-    parse_issued_join_token, parse_pki_verification_output, parse_volume_ls_output,
-    parse_volume_probe_report, sanitize_docker_env, summarize_failure,
+    BOOTSTRAP_OWNER_LABEL, ComposeContext, ContainerStatus, JoinTokenIssueParams, ProjectContainer,
+    ProjectVolume, VolumeInitState, is_compose_v2_version, parse_compose_node_ids,
+    parse_compose_ps_json, parse_container_ls_output, parse_issued_join_token,
+    parse_pki_verification_output, parse_volume_ls_output, parse_volume_probe_report,
+    sanitize_docker_env, summarize_failure,
 };
 use crate::up::{
     bootstrap::PkiVerification,
@@ -41,18 +41,10 @@ struct PinnedDockerTarget {
 /// Production runner backed by the local `docker` CLI and Compose v2 plugin.
 #[derive(Debug, Default)]
 pub struct DockerComposeRunner {
-    docker_bin: Option<PathBuf>,
     pinned_target: OnceLock<PinnedDockerTarget>,
 }
 
 impl DockerComposeRunner {
-    fn docker_command(&self) -> Command {
-        match self.docker_bin.as_deref() {
-            Some(bin) => Command::new(bin),
-            None => Command::new("docker"),
-        }
-    }
-
     fn spawn_docker(&self, mut cmd: Command) -> Result<Output> {
         cmd.output().map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
@@ -81,7 +73,7 @@ impl DockerComposeRunner {
         let docker_context = if docker_host.as_ref().is_some_and(|host| !host.is_empty()) {
             None
         } else {
-            let mut cmd = self.docker_command();
+            let mut cmd = Command::new("docker");
             sanitize_docker_env(&mut cmd);
             if let Some(cfg) = docker_config.as_ref() {
                 cmd.env("DOCKER_CONFIG", cfg);
@@ -117,7 +109,7 @@ impl DockerComposeRunner {
         ctx: Option<&ComposeContext>,
     ) -> Result<Output> {
         let target = self.resolve_target()?;
-        let mut cmd = self.docker_command();
+        let mut cmd = Command::new("docker");
         sanitize_docker_env(&mut cmd);
         if let Some(cfg) = target.docker_config.as_ref() {
             cmd.env("DOCKER_CONFIG", cfg);
@@ -233,8 +225,8 @@ pub(crate) fn lock_project_file(directory: &Path, daemon: &str, project: &str) -
     }
 }
 
-impl ComposeRunner for DockerComposeRunner {
-    fn lock_project(&self, project: &str) -> Result<File> {
+impl DockerComposeRunner {
+    pub(crate) fn lock_project(&self, project: &str) -> Result<File> {
         let out = self.run_docker(&["info", "--format", "{{.ID}}"], None)?;
         let id = String::from_utf8_lossy(&out.stdout);
         let id = id.trim();
@@ -252,7 +244,7 @@ impl ComposeRunner for DockerComposeRunner {
         lock_project_file(&directory, id, project)
     }
 
-    fn resolve_node_ids(
+    pub(crate) fn resolve_node_ids(
         &self,
         ctx: &ComposeContext,
         workloads: &[ServiceSpec],
@@ -269,7 +261,7 @@ impl ComposeRunner for DockerComposeRunner {
         parse_compose_node_ids(Zeroizing::new(out.stdout), workloads)
     }
 
-    fn check_docker(&self) -> Result<()> {
+    pub(crate) fn check_docker(&self) -> Result<()> {
         self.run_docker_checked(
             &["info", "--format", "{{.ServerVersion}}"],
             None,
@@ -291,19 +283,19 @@ impl ComposeRunner for DockerComposeRunner {
         Ok(())
     }
 
-    fn list_project_volumes(&self, project: &str) -> Result<Vec<ProjectVolume>> {
+    pub(crate) fn list_project_volumes(&self, project: &str) -> Result<Vec<ProjectVolume>> {
         let fields = "{{.Label \"com.docker.compose.volume\"}}\t{{.Name}}";
         let out = self.list_project_output(["volume", "ls"], project, fields, "volumes")?;
         Ok(parse_volume_ls_output(&String::from_utf8_lossy(&out)))
     }
 
-    fn list_project_containers(&self, project: &str) -> Result<Vec<ProjectContainer>> {
+    pub(crate) fn list_project_containers(&self, project: &str) -> Result<Vec<ProjectContainer>> {
         let fields = "{{.Names}}\t{{.Label \"com.docker.compose.service\"}}";
         let out = self.list_project_output(["ps", "-a"], project, fields, "containers")?;
         Ok(parse_container_ls_output(&String::from_utf8_lossy(&out)))
     }
 
-    fn inspect_volume_init(
+    pub(crate) fn inspect_volume_init(
         &self,
         ctx: &ComposeContext,
         docker_volume: &str,
@@ -320,7 +312,11 @@ impl ComposeRunner for DockerComposeRunner {
         parse_volume_probe_report(&String::from_utf8_lossy(&stdout))
     }
 
-    fn remove_empty_storage_stub(&self, ctx: &ComposeContext, docker_volume: &str) -> Result<()> {
+    pub(crate) fn remove_empty_storage_stub(
+        &self,
+        ctx: &ComposeContext,
+        docker_volume: &str,
+    ) -> Result<()> {
         let args = build_stub_cleanup_args(&ctx.cli_image, docker_volume);
         self.run_docker_checked(&args, Some(ctx), |detail| {
             format!("failed to clean zero-byte pool.img stub in `{docker_volume}`: {detail}")
@@ -328,7 +324,7 @@ impl ComposeRunner for DockerComposeRunner {
         Ok(())
     }
 
-    fn read_controller_ca_pem(
+    pub(crate) fn read_controller_ca_pem(
         &self,
         ctx: &ComposeContext,
         controller_service: &str,
@@ -354,7 +350,7 @@ impl ComposeRunner for DockerComposeRunner {
         Ok(stdout)
     }
 
-    fn verify_workload_pki(
+    pub(crate) fn verify_workload_pki(
         &self,
         ctx: &ComposeContext,
         docker_volume: &str,
@@ -380,7 +376,7 @@ impl ComposeRunner for DockerComposeRunner {
         parse_pki_verification_output(&String::from_utf8_lossy(&stdout))
     }
 
-    fn compose_ps(&self, ctx: &ComposeContext) -> Result<Vec<ContainerStatus>> {
+    pub(crate) fn compose_ps(&self, ctx: &ComposeContext) -> Result<Vec<ContainerStatus>> {
         let mut args = Self::base_compose_args(ctx, &[]);
         args.extend([
             "ps".to_owned(),
@@ -394,7 +390,7 @@ impl ComposeRunner for DockerComposeRunner {
         parse_compose_ps_json(&String::from_utf8_lossy(&stdout))
     }
 
-    fn compose_run_init(&self, ctx: &ComposeContext, init_service: &str) -> Result<()> {
+    pub(crate) fn compose_run_init(&self, ctx: &ComposeContext, init_service: &str) -> Result<()> {
         let mut args = Self::base_compose_args(ctx, &["init"]);
         args.extend(["run".to_owned(), "--rm".to_owned(), init_service.to_owned()]);
         self.run_docker_checked(&args, Some(ctx), |detail| {
@@ -403,7 +399,7 @@ impl ComposeRunner for DockerComposeRunner {
         Ok(())
     }
 
-    fn compose_up_wait(
+    pub(crate) fn compose_up_wait(
         &self,
         ctx: &ComposeContext,
         services: &[&str],
@@ -431,7 +427,7 @@ impl ComposeRunner for DockerComposeRunner {
         Ok(())
     }
 
-    fn exec_join_token_issue(
+    pub(crate) fn exec_join_token_issue(
         &self,
         ctx: &ComposeContext,
         params: &JoinTokenIssueParams<'_>,
@@ -464,7 +460,7 @@ impl ComposeRunner for DockerComposeRunner {
         parse_issued_join_token(&stdout)
     }
 
-    fn compose_down(
+    pub(crate) fn compose_down(
         &self,
         ctx: &ComposeContext,
         all_profiles: &[&str],

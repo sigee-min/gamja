@@ -23,8 +23,8 @@ use contracts::controller::PeerRole;
 use model::{Error, Result};
 use pki::cert_pem_sha256_pin;
 use runner::{
-    ComposeContext, ComposeRunner, ContainerStatus, DEFAULT_CLI_IMAGE, DockerComposeRunner,
-    JoinTokenIssueParams, ProjectVolume,
+    ComposeContext, ContainerStatus, DEFAULT_CLI_IMAGE, DockerComposeRunner, JoinTokenIssueParams,
+    ProjectVolume,
 };
 use serde::Serialize;
 use spec::{
@@ -141,7 +141,7 @@ pub fn run_status(args: &[OsString], format: OutputFormat) -> Result<()> {
 /// Fails closed with `Error::Conflict` before any state write, Docker mutation, or status report
 /// if another state directory or Docker context owns the project.
 pub(crate) fn verify_project_ownership(
-    runner: &dyn ComposeRunner,
+    runner: &DockerComposeRunner,
     project: &str,
     expected_owner_id: Option<&str>,
     state_dir: &Path,
@@ -199,7 +199,7 @@ struct AcquiredProject {
 /// `state.json` under both locks, and verify live Docker resource ownership once for every
 /// `up`, `down`, and `status` operation.
 fn acquire_project(
-    runner: &dyn ComposeRunner,
+    runner: &DockerComposeRunner,
     state_dir: Option<&Path>,
     requested_profile: Option<StackProfile>,
     requested_project: Option<&str>,
@@ -317,7 +317,7 @@ fn build_existing_context(
     Ok((saved, env_file, env_path, ctx))
 }
 
-pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary> {
+pub fn execute_up(runner: &DockerComposeRunner, args: &UpArgs) -> Result<UpSummary> {
     let AcquiredProject {
         _state_guard,
         project_guard,
@@ -546,7 +546,7 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
     })
 }
 
-pub fn execute_down(runner: &dyn ComposeRunner, args: &DownArgs) -> Result<DownSummary> {
+pub fn execute_down(runner: &DockerComposeRunner, args: &DownArgs) -> Result<DownSummary> {
     let acquired = acquire_project(
         runner,
         args.state_dir.as_deref(),
@@ -608,7 +608,10 @@ pub fn execute_down(runner: &dyn ComposeRunner, args: &DownArgs) -> Result<DownS
     })
 }
 
-pub fn execute_status(runner: &dyn ComposeRunner, args: &StatusArgs) -> Result<LocalStatusSummary> {
+pub fn execute_status(
+    runner: &DockerComposeRunner,
+    args: &StatusArgs,
+) -> Result<LocalStatusSummary> {
     let acquired = acquire_project(
         runner,
         args.state_dir.as_deref(),

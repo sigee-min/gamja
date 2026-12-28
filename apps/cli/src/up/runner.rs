@@ -8,7 +8,7 @@ mod docker;
 
 use super::{
     bootstrap::PkiVerification,
-    spec::{InitTargetKind, OptionalService, ServiceSpec, StackProfile},
+    spec::{OptionalService, ServiceSpec, StackProfile},
     state::redact_sensitive_output,
 };
 use contracts::controller::{IssuedJoinToken, PeerRole};
@@ -119,59 +119,6 @@ pub struct JoinTokenIssueParams<'a> {
     pub node_id: &'a str,
     pub ttl_secs: u64,
     pub max_uses: u32,
-}
-
-/// Dependency-inverted Compose execution port.
-pub trait ComposeRunner {
-    fn check_docker(&self) -> Result<()>;
-    fn lock_project(&self, project: &str) -> Result<File>;
-    fn resolve_node_ids(
-        &self,
-        ctx: &ComposeContext,
-        workloads: &[ServiceSpec],
-    ) -> Result<BTreeMap<String, String>>;
-    fn list_project_volumes(&self, project: &str) -> Result<Vec<ProjectVolume>>;
-    fn list_project_containers(&self, project: &str) -> Result<Vec<ProjectContainer>>;
-    fn inspect_volume_init(
-        &self,
-        ctx: &ComposeContext,
-        docker_volume: &str,
-        kind: InitTargetKind,
-    ) -> Result<VolumeInitState>;
-    fn remove_empty_storage_stub(&self, ctx: &ComposeContext, docker_volume: &str) -> Result<()>;
-    fn read_controller_ca_pem(
-        &self,
-        ctx: &ComposeContext,
-        controller_service: &str,
-        pki_dir: &str,
-    ) -> Result<Vec<u8>>;
-    fn verify_workload_pki(
-        &self,
-        ctx: &ComposeContext,
-        docker_volume: &str,
-        expected_ca_pin: &[u8; 32],
-        expected_role: PeerRole,
-        expected_node_id: &str,
-    ) -> Result<PkiVerification>;
-    fn compose_ps(&self, ctx: &ComposeContext) -> Result<Vec<ContainerStatus>>;
-    fn compose_run_init(&self, ctx: &ComposeContext, init_service: &str) -> Result<()>;
-    fn compose_up_wait(
-        &self,
-        ctx: &ComposeContext,
-        services: &[&str],
-        timeout_secs: u64,
-    ) -> Result<()>;
-    fn exec_join_token_issue(
-        &self,
-        ctx: &ComposeContext,
-        params: &JoinTokenIssueParams<'_>,
-    ) -> Result<Zeroizing<String>>;
-    fn compose_down(
-        &self,
-        ctx: &ComposeContext,
-        all_profiles: &[&str],
-        volumes: bool,
-    ) -> Result<()>;
 }
 
 pub(crate) fn is_stripped_docker_env_key(key: &str) -> bool {

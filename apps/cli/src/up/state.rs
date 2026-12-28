@@ -6,8 +6,8 @@ mod owned_files;
 
 pub use dotenv::EnvFile;
 pub(crate) use owned_files::{
-    OWNER_OVERRIDE_FILE_NAME, StagedWritePhase, discard_staged_file, owned_override_path,
-    publish_owner_override, replace_staged_file, validate_owner_override_path,
+    OWNER_OVERRIDE_FILE_NAME, discard_staged_file, owned_override_path, publish_owner_override,
+    replace_staged_file, validate_owner_override_path,
 };
 pub use owned_files::{StagingJournal, purge_state_dir};
 
@@ -249,7 +249,7 @@ pub fn prepare_state_env(
 /// invocations targeting the same state directory (including different `--project` names racing
 /// to claim an empty directory) serialize cleanly.
 ///
-/// Canonical lock order: `lock_state_dir` MUST be acquired before `ComposeRunner::lock_project`.
+/// Canonical lock order: `lock_state_dir` MUST be acquired before `DockerComposeRunner::lock_project`.
 pub(crate) fn lock_state_dir(state_dir: &Path) -> Result<File> {
     let canonical = canonicalize_best_effort(state_dir);
     let key = model::hex::encode(&model::crypto::sha256(
