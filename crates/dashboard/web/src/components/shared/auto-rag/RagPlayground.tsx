@@ -118,11 +118,11 @@ export function RagPlayground({
 
   const { loading: loadingTable, run: runMeta, reset: resetMeta } = useAsyncAction();
   const { loading: searching, run: runSearch, reset: resetSearch } = useAsyncAction();
-  const { run: runOpen, reset: resetOpen } = useAsyncAction();
   const [inputError, setInputError] = React.useState<{ at: InputPart; message: string } | null>(null);
   const { failed } = useNotifications();
   const [openingKey, setOpeningKey] = React.useState<string | null>(null);
   const [lastRun, setLastRun] = React.useState<CompletedRun | null>(null);
+  const activeBucketRef = React.useRef(bucket);
 
   const branchBlocked = isUnsupportedBranch(branchName);
   const targetTable = status?.target_table?.trim() || '';
@@ -181,9 +181,9 @@ export function RagPlayground({
   }, [branchBlocked, branchName, resetMeta, runMeta, targetTable]);
 
   React.useEffect(() => {
+    activeBucketRef.current = bucket;
     resetMeta();
     resetSearch();
-    resetOpen();
     setInputError(null);
     setOpeningKey(null);
     setLastRun(null);
@@ -196,7 +196,7 @@ export function RagPlayground({
     setPayloadOp('none');
     setPayloadVal('');
     setPayloadMax('');
-  }, [bucket, targetTable, resetMeta, resetOpen, resetSearch]);
+  }, [bucket, targetTable, resetMeta, resetSearch]);
 
   React.useEffect(() => {
     void loadTableMetadata();
@@ -334,36 +334,32 @@ export function RagPlayground({
       reads: true,
     };
     setOpeningKey(objectKey);
-    await runOpen(
-      async (signal) => {
-        const page = await getCatalog(
-          { bucket: targetBucket, prefix: objectKey, folders: false },
-          { csrf: csrfToken, signal },
-        );
-        if (signal.aborted) return;
-        const match = (page.objects ?? []).find((entry) => entry.key === objectKey && entry.version);
-        if (!match?.version) {
-          failed(operation, null, {
-            detail: t('rag_playground.source_not_found', { key: objectKey, bucket: targetBucket }, locale),
-          });
-          return;
-        }
-        const query = new URLSearchParams({
-          share: targetBucket,
-          path: objectKey,
-          version: match.version,
-        }).toString();
-        const basename = objectKey.split('/').pop() || objectKey;
-        await download(`/console/api/user/objects/download?${query}`, basename);
-      },
-      {
-        onSuccess: () => setOpeningKey(null),
-        onError: (err) => {
-          failed(operation, err);
-          setOpeningKey(null);
-        },
-      },
-    );
+    try {
+      const page = await getCatalog(
+        { bucket: targetBucket, prefix: objectKey, folders: false },
+        { csrf: csrfToken },
+      );
+      if (activeBucketRef.current !== targetBucket) return;
+      const match = (page.objects ?? []).find((entry) => entry.key === objectKey && entry.version);
+      if (!match?.version) {
+        failed(operation, null, {
+          detail: t('rag_playground.source_not_found', { key: objectKey, bucket: targetBucket }, locale),
+        });
+        return;
+      }
+      const query = new URLSearchParams({
+        share: targetBucket,
+        path: objectKey,
+        version: match.version,
+      }).toString();
+      const basename = objectKey.split('/').pop() || objectKey;
+      await download(`/console/api/user/objects/download?${query}`, basename);
+    } catch (err) {
+      if (activeBucketRef.current !== targetBucket) return;
+      failed(operation, err);
+    } finally {
+      if (activeBucketRef.current === targetBucket) setOpeningKey(null);
+    }
   };
 
   const errorAt = (part: InputPart) => (inputError?.at === part ? inputError.message : null);

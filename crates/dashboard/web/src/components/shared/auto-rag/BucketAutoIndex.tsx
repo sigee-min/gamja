@@ -145,15 +145,23 @@ export function BucketAutoIndex({
       setPendingOp(op);
       if (!operation) setLoadError(null);
       if (op !== 'reconciling') setUnsupported(false);
-      await runOpAction(task, {
-        onSuccess: () => setPendingOp(null),
-        onError: (err) => {
-          if (isAutoIndexUnsupportedError(err)) setUnsupported(true);
-          else if (operation) failed(operation, err);
-          else setLoadError(toError(err));
-          setPendingOp(null);
+      let opSignal = null as AbortSignal | null;
+      const result = await runOpAction(
+        (signal) => {
+          opSignal = signal;
+          return task(signal);
         },
-      });
+        {
+          onError: (err) => {
+            if (isAutoIndexUnsupportedError(err)) setUnsupported(true);
+            else if (operation) failed(operation, err);
+            else setLoadError(toError(err));
+          },
+        },
+      );
+      if (result.ok || !result.aborted || !opSignal?.aborted) {
+        setPendingOp(null);
+      }
     },
     [failed, runOpAction],
   );
@@ -175,7 +183,7 @@ export function BucketAutoIndex({
         try {
           const [next] = await Promise.all([
             getBucketAutoIndex(bucket, csrfToken, { signal }).catch((err) => {
-              resetProviderAction();
+              if (!signal.aborted) resetProviderAction();
               throw err;
             }),
             fetchProviders(),
