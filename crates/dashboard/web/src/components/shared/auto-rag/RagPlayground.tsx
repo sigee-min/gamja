@@ -20,7 +20,7 @@ import {
 } from '@/components/shared/vectorQuery';
 import { useNotifications } from '@/components/shared/notifications';
 import { ErrorState } from '@/components/shared/state';
-import { CommandBlock } from '@/components/user/CommandBlock';
+import { CommandBlock } from '@/components/shared/CommandBlock';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, Plus } from 'lucide-react';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { FormField } from '@/components/shared/FormField';
 import { Name } from '@/components/shared/Name';
 import { useNotifications } from '@/components/shared/notifications';

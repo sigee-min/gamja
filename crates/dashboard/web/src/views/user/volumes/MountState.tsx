@@ -1,4 +1,4 @@
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { t } from '@/lib/i18n';
 
 export function MountState({ state }: { state: string | null | undefined }) {

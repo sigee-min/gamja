@@ -1,5 +1,5 @@
 import { ShieldSection } from '@/components/admin/ShieldSection';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import { ResourceView } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';

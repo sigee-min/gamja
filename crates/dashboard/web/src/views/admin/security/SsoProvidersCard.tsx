@@ -1,6 +1,6 @@
 import type * as React from 'react';
 import type { NormalizedExternalAuthState } from '@/components/admin/types';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { number } from '@/lib/format';

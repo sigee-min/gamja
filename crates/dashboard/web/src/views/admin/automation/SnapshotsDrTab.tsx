@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { Plus } from 'lucide-react';
 import { agoText, remainingText, spanText } from '@/components/admin/shield/PlainValues';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import type { SnapshotSchedule } from '@/components/admin/types';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';

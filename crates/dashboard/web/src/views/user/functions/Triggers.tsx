@@ -1,6 +1,6 @@
 import { t } from '@/lib/i18n';
 import { useState } from 'react';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import {
   AlertDialog,
   AlertDialogAction,

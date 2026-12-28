@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { FormField } from '@/components/shared/FormField';
 import { ageText, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';

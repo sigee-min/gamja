@@ -1,4 +1,4 @@
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {

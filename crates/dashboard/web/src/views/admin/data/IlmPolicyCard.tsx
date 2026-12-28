@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Snowflake, Trash2 } from 'lucide-react';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { saveIlmPolicy } from '@/components/admin/adminApi';
 import type { IlmPolicy, IlmRule } from '@/components/admin/types';
 import { Name } from '@/components/shared/Name';

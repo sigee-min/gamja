@@ -1,4 +1,4 @@
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { latency, utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, Tier2EvidenceDossier } from '@/lib/types';

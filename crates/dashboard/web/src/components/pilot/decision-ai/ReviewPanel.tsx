@@ -1,4 +1,4 @@
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { t } from '@/lib/i18n';
 import type { AutopilotApprovalCard, Locale, Tier2AiReview } from '@/lib/types';
 import { Fact } from './Fact';

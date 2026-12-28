@@ -1,5 +1,5 @@
 import { RefreshCw } from 'lucide-react';
-import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StatusLabel } from '@/components/shared/StatusLabel';
 import { ResourceView } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import {
