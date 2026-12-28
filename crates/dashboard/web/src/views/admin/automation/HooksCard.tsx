@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Play, Plus, Trash2 } from 'lucide-react';
-import { HookCreateSheet } from '@/components/shared/HookCreateSheet';
+import { HookCreateSheet } from '@/components/admin/HookCreateSheet';
 import { useHookActions, type HookActionApi } from '@/components/shared/useHookActions';
 import { agoText } from '@/components/admin/shield/PlainValues';
 import { StatusLabel } from '@/components/shared/StatusLabel';
@@ -139,6 +139,7 @@ export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }:
     saveActionLabel: t('deliverySecurity.save_hook'),
     onUpdateHooks: onHooksChange,
     onReload,
+    awaitReloadOnSave: false,
     onTestResult: (hookId, failure) =>
       setTests((prev) => ({ ...prev, [hookId]: { failure, at: Date.now() } })),
   });
@@ -281,7 +282,6 @@ export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }:
       </Card>
 
       <HookCreateSheet
-        surface="admin"
         open={hookSheetOpen}
         onOpenChange={setHookSheetOpen}
         saving={saving}

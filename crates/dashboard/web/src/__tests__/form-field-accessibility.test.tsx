@@ -15,7 +15,7 @@ import { Input } from '@/components/ui/input';
 import { ScheduleCreateSheet } from '@/views/admin/automation/ScheduleCreateSheet';
 import { IlmPolicyCard } from '@/views/admin/data/IlmPolicyCard';
 import { TenantQuotaCard } from '@/views/admin/data/TenantQuotaCard';
-import { HookCreateSheet } from '@/components/shared/HookCreateSheet';
+import { CreateSheet } from '@/views/user/webhooks/CreateSheet';
 
 vi.mock('@/components/admin/adminApi', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/components/admin/adminApi')>()),
@@ -492,7 +492,7 @@ describe('FormField accessibility', () => {
   it('labels webhook controls and links the Event Filter label to the input, not a shortcut button', async () => {
     const user = userEvent.setup();
     render(
-      <HookCreateSheet surface="user" open onOpenChange={vi.fn()} saving={false} locale="en" onSubmit={vi.fn()} />,
+      <CreateSheet open onOpenChange={vi.fn()} saving={false} locale="en" onSubmit={vi.fn()} />,
     );
     const dialog = within(screen.getByRole('dialog'));
     for (const name of ['Webhook ID', 'Display Name', 'Destination URL']) {

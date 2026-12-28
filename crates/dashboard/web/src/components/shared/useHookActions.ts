@@ -28,6 +28,7 @@ export interface UseHookActionsOptions {
   saveActionLabel: string;
   onUpdateHooks: (updater: (prev: HookConfig[]) => HookConfig[]) => void;
   onReload: () => Promise<void> | void;
+  awaitReloadOnSave?: boolean;
   onTestResult?: (hookId: string, failure: string | null) => void;
 }
 
@@ -59,7 +60,7 @@ export function useHookActions(options: UseHookActionsOptions) {
       const name = input.name.trim();
       const url = input.url.trim();
       if (!id || !name || !url || savingRef.current) return false;
-      const { api, csrfToken, saveActionLabel, onReload } = optionsRef.current;
+      const { api, csrfToken, saveActionLabel, onReload, awaitReloadOnSave = true } = optionsRef.current;
       const operation = { action: saveActionLabel, target: name };
       savingRef.current = true;
       setSaving(true);
@@ -82,7 +83,15 @@ export function useHookActions(options: UseHookActionsOptions) {
           csrfToken,
         );
         done(operation);
-        await onReload();
+        if (awaitReloadOnSave) {
+          await onReload();
+        } else {
+          try {
+            void Promise.resolve(onReload()).catch(() => undefined);
+          } catch {
+            // Reload failures surface through the resource state, not as a save failure.
+          }
+        }
         return true;
       } catch (err) {
         failed(operation, err);
