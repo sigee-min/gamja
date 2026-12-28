@@ -5,8 +5,8 @@ use super::{
     bootstrap::{PkiVerification, verify_pki_identity},
     spec::ServiceSpec,
     state::{
-        ENV_FILE_MODE, EnvFile, SECRETS_DIR_NAME, StackState, StagedWritePhase,
-        discard_staged_file, ensure_private_dir, replace_staged_file,
+        ENV_FILE_MODE, EnvFile, SECRETS_DIR_NAME, StackState, discard_staged_file,
+        ensure_private_dir, replace_staged_file,
     },
 };
 use contracts::{
@@ -84,44 +84,6 @@ pub(crate) fn reconcile_direct_tls_material(
     env_file: &EnvFile,
     workloads: &[ServiceSpec],
     effective_node_ids: &BTreeMap<String, String>,
-) -> Result<PathBuf> {
-    reconcile_direct_tls_with_hook(
-        state_dir,
-        stack,
-        env_file,
-        workloads,
-        effective_node_ids,
-        &mut |_| Ok(()),
-    )
-}
-
-pub(crate) fn reconcile_direct_tls_with_hook(
-    state_dir: &Path,
-    stack: &mut StackState,
-    env_file: &EnvFile,
-    workloads: &[ServiceSpec],
-    effective_node_ids: &BTreeMap<String, String>,
-    after_service_leaf: &mut dyn FnMut(&str) -> Result<()>,
-) -> Result<PathBuf> {
-    reconcile_direct_tls_with_hooks(
-        state_dir,
-        stack,
-        env_file,
-        workloads,
-        effective_node_ids,
-        after_service_leaf,
-        &mut |_, _, _| Ok(()),
-    )
-}
-
-pub(crate) fn reconcile_direct_tls_with_hooks(
-    state_dir: &Path,
-    stack: &mut StackState,
-    env_file: &EnvFile,
-    workloads: &[ServiceSpec],
-    effective_node_ids: &BTreeMap<String, String>,
-    after_service_leaf: &mut dyn FnMut(&str) -> Result<()>,
-    leaf_write_hook: &mut dyn FnMut(StagedWritePhase, &Path, &Path) -> Result<()>,
 ) -> Result<PathBuf> {
     let secrets_dir = state_dir.join(SECRETS_DIR_NAME);
     let managed_root = secrets_dir.join(DIRECT_TLS_DIR_NAME);
@@ -278,10 +240,9 @@ pub(crate) fn reconcile_direct_tls_with_hooks(
     for (idx, (service, node_id)) in to_issue.into_iter().enumerate() {
         let serial = start_serial + idx as u64;
         if let Some(svc) = service {
-            write_direct_service_leaf(&mut publication, serial, svc, node_id, leaf_write_hook)?;
-            after_service_leaf(svc.service)?;
+            write_direct_service_leaf(&mut publication, serial, svc, node_id)?;
         } else {
-            write_direct_agent_root_leaf(&mut publication, serial, node_id, leaf_write_hook)?;
+            write_direct_agent_root_leaf(&mut publication, serial, node_id)?;
         }
     }
     finish_leaf_publication(state_dir, stack)?;
@@ -446,7 +407,6 @@ fn write_direct_agent_root_leaf(
     publication: &mut DirectLeafPublication<'_>,
     serial: u64,
     agent_node_id: &str,
-    leaf_write_hook: &mut dyn FnMut(StagedWritePhase, &Path, &Path) -> Result<()>,
 ) -> Result<()> {
     let agent_ips = vec![
         IpAddr::V4(Ipv4Addr::new(172, 30, 95, 10)),
@@ -469,7 +429,6 @@ fn write_direct_agent_root_leaf(
             dns_names: &agent_dns,
             ip_addrs: &agent_ips,
         },
-        leaf_write_hook,
     )
 }
 
@@ -478,7 +437,6 @@ fn write_direct_service_leaf(
     serial: u64,
     svc: &ServiceSpec,
     node_id: &str,
-    leaf_write_hook: &mut dyn FnMut(StagedWritePhase, &Path, &Path) -> Result<()>,
 ) -> Result<()> {
     let svc_dir = publication.tls_root.join(svc.service);
     fs::create_dir_all(&svc_dir)?;
@@ -493,7 +451,6 @@ fn write_direct_service_leaf(
             dns_names: &dns,
             ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
         },
-        leaf_write_hook,
     )
 }
 
@@ -509,7 +466,6 @@ fn write_direct_leaf(
     publication: &mut DirectLeafPublication<'_>,
     dir: &Path,
     params: &DirectLeafParams<'_>,
-    leaf_write_hook: &mut dyn FnMut(StagedWritePhase, &Path, &Path) -> Result<()>,
 ) -> Result<()> {
     let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
     let leaf = publication.ca.sign_leaf(&LeafCertSpec {
@@ -534,7 +490,6 @@ fn write_direct_leaf(
             &target,
             bytes,
             DIRECT_TLS_FILE_MODE,
-            leaf_write_hook,
         )?;
     }
     Ok(())

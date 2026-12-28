@@ -6,13 +6,13 @@ mod recovery;
 #[cfg(unix)]
 pub(super) use proof::EntryMatch;
 pub(super) use proof::{EntryProof, FileIdentity};
-pub(super) use recovery::remove_staged_dir_with_hook;
+pub(super) use recovery::remove_staged_dir;
 
 use super::super::StackState;
 #[cfg(unix)]
 use super::{
     super::{ensure_private_dir, generate_owner_id},
-    checkpoint, discard_staged_file, normal_segments,
+    discard_staged_file, normal_segments,
 };
 use super::{PurgePlan, StagingOwnershipLossReason, StagingOwnershipLost};
 use model::{Error, Result};
@@ -143,13 +143,6 @@ pub(super) enum CleanupStep {
     Directory,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StagedWritePhase {
-    BeforeRename,
-    RenameSynced,
-    BeforeCleanup,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct StagingProof {
     directory: EntryProof,
@@ -172,42 +165,19 @@ pub(crate) fn replace_staged_file(
     target: &Path,
     bytes: &[u8],
     mode: u32,
-    hook: &mut dyn FnMut(StagedWritePhase, &Path, &Path) -> Result<()>,
 ) -> Result<()> {
     let name = target
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| Error::InvalidArgument("invalid bootstrap staging target".into()))?;
     let staged = stage_owned_handle(state_dir, stack, target, bytes, mode)?;
-    hook(StagedWritePhase::BeforeRename, staged.path(), target)?;
-    staged.rename_to(state_dir, stack, name, || {
-        hook(StagedWritePhase::RenameSynced, staged.path(), target)
-    })?;
-    hook(StagedWritePhase::BeforeCleanup, staged.path(), target)?;
+    staged.rename_to(state_dir, stack, name)?;
     discard_staged_file(state_dir, stack)
-}
-
-pub(super) fn stage_owned_handle(
-    state_dir: &Path,
-    stack: &mut StackState,
-    target: &Path,
-    bytes: &[u8],
-    mode: u32,
-) -> Result<StagedHandle> {
-    stage_owned_handle_with_hooks(
-        state_dir,
-        stack,
-        target,
-        mode,
-        |_| Ok(()),
-        |file| Ok(file.write_all(bytes)?),
-    )
 }
 
 #[cfg(unix)]
 pub(super) struct StagedHandle {
     location: StagingLocation,
-    path: PathBuf,
     proof: StagingProof,
 }
 
@@ -221,10 +191,6 @@ struct StagingLocation {
 
 #[cfg(unix)]
 impl StagedHandle {
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub(super) fn link_to(&self, target_name: &str) -> std::io::Result<()> {
         self.verify_source().map_err(std::io::Error::other)?;
         linkat(
@@ -241,13 +207,7 @@ impl StagedHandle {
         sync_fd(&self.location.parent_fd)
     }
 
-    fn rename_to(
-        &self,
-        state_dir: &Path,
-        stack: &mut StackState,
-        target: &str,
-        after_sync: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    fn rename_to(&self, state_dir: &Path, stack: &mut StackState, target: &str) -> Result<()> {
         let previous = identity_at(&self.location.parent_fd, target)?;
         set_staging_phase(
             state_dir,
@@ -257,7 +217,6 @@ impl StagedHandle {
                 previous,
             }),
         )?;
-        checkpoint("rename intent")?;
         self.verify_source()?;
         renameat(
             &self.location.dirfd,
@@ -266,12 +225,8 @@ impl StagedHandle {
             target,
         )
         .map_err(std::io::Error::from)?;
-        checkpoint("rename applied")?;
         sync_fd(&self.location.parent_fd)?;
-        checkpoint("rename destination synced")?;
-        sync_fd(&self.location.dirfd)?;
-        checkpoint("rename source synced")?;
-        after_sync()
+        sync_fd(&self.location.dirfd)
     }
 
     fn verify_source(&self) -> Result<()> {
@@ -293,13 +248,12 @@ impl StagedHandle {
 }
 
 #[cfg(unix)]
-fn stage_owned_handle_with_hooks(
+pub(super) fn stage_owned_handle(
     state_dir: &Path,
     stack: &mut StackState,
     target: &Path,
+    bytes: &[u8],
     mode: u32,
-    before_mkdir: impl FnOnce(&Path) -> Result<()>,
-    write: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<StagedHandle> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -322,7 +276,6 @@ fn stage_owned_handle_with_hooks(
         format!("{}/{dir_name}", parent_segments.join("/"))
     };
     let dir_path = parent_dir.join(&dir_name);
-    before_mkdir(&dir_path)?;
 
     EntryProof::check_support(&parent_fd)?;
     let mut proof = StagingProof {
@@ -337,7 +290,6 @@ fn stage_owned_handle_with_hooks(
         phase: OwnedFilesPhase::Creating,
     };
     save_staging(state_dir, stack, Some(journal.clone()))?;
-    checkpoint("staging intent")?;
 
     match mkdirat(&parent_fd, &dir_name, Mode::RWXU) {
         Ok(()) => {}
@@ -363,7 +315,6 @@ fn stage_owned_handle_with_hooks(
     proof.directory.stamp(&dirfd)?;
     sync_fd(&dirfd)?;
     sync_fd(&parent_fd)?;
-    checkpoint("staging directory tagged")?;
 
     let mut marker = open_excl_file(&dirfd, STAGING_MARKER_FILE_NAME)?;
     proof.marker.stamp(&marker)?;
@@ -371,13 +322,11 @@ fn stage_owned_handle_with_hooks(
     marker.sync_all()?;
     sync_fd(&dirfd)?;
     proof.marker.record_contents(&marker)?;
-    checkpoint("staging marker tagged")?;
 
     let mut file = open_excl_file(&dirfd, STAGED_ENTRY_FILE_NAME)?;
     proof.staged.stamp(&file)?;
     file.sync_all()?;
     sync_fd(&dirfd)?;
-    checkpoint("staging file tagged")?;
 
     // During the write, the inode's nonce and identity cover partial contents.
     let mut journal = StagingJournal {
@@ -386,15 +335,13 @@ fn stage_owned_handle_with_hooks(
         ..journal
     };
     save_staging(state_dir, stack, Some(journal.clone()))?;
-    checkpoint("staging recorded")?;
 
-    write(&mut file)?;
+    file.write_all(bytes)?;
     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     file.sync_all()?;
     proof.staged.record_contents(&file)?;
     journal.proof = Some(proof.clone());
     save_staging(state_dir, stack, Some(journal))?;
-    checkpoint("staged contents synced")?;
 
     Ok(StagedHandle {
         location: StagingLocation {
@@ -403,7 +350,6 @@ fn stage_owned_handle_with_hooks(
             parent_dir,
             dir_name,
         },
-        path: dir_path.join(STAGED_ENTRY_FILE_NAME),
         proof,
     })
 }
@@ -521,10 +467,6 @@ pub(super) enum StagedHandle {}
 
 #[cfg(not(unix))]
 impl StagedHandle {
-    fn path(&self) -> &Path {
-        match *self {}
-    }
-
     pub(super) fn link_to(&self, _: &str) -> std::io::Result<()> {
         match *self {}
     }
@@ -533,25 +475,18 @@ impl StagedHandle {
         match *self {}
     }
 
-    fn rename_to(
-        &self,
-        _: &Path,
-        _: &mut StackState,
-        _: &str,
-        _: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    fn rename_to(&self, _: &Path, _: &mut StackState, _: &str) -> Result<()> {
         match *self {}
     }
 }
 
 #[cfg(not(unix))]
-fn stage_owned_handle_with_hooks(
+pub(super) fn stage_owned_handle(
     _: &Path,
     _: &mut StackState,
     _: &Path,
+    _: &[u8],
     _: u32,
-    _: impl FnOnce(&Path) -> Result<()>,
-    _: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<StagedHandle> {
     Err(Error::backend(StagedWritesUnsupported))
 }

@@ -6,13 +6,13 @@ mod staging;
 pub use purge::purge_state_dir;
 
 pub use staging::StagingJournal;
-pub(crate) use staging::{StagedWritePhase, replace_staged_file};
+pub(crate) use staging::replace_staged_file;
 
 use super::{ENV_FILE_MODE, STATE_FILE_NAME, StackState};
 use contracts::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
 use purge::PurgePlan;
-use staging::{StagingCleanup, remove_staged_dir_with_hook, stage_owned_handle};
+use staging::{StagingCleanup, remove_staged_dir, stage_owned_handle};
 use std::{
     collections::BTreeSet,
     fmt, fs,
@@ -116,29 +116,11 @@ impl fmt::Display for StagingOwnershipLost {
 }
 
 pub(crate) fn discard_staged_file(state_dir: &Path, stack: &mut StackState) -> Result<()> {
-    if let Some(warning) = discard_staged_file_reporting(state_dir, stack)? {
-        eprintln!("gamja: warning: {warning}");
-    }
-    Ok(())
-}
-
-pub(crate) fn discard_staged_file_reporting(
-    state_dir: &Path,
-    stack: &mut StackState,
-) -> Result<Option<StagingOwnershipLost>> {
-    discard_staged_file_reporting_with_hook(state_dir, stack, || Ok(()))
-}
-
-fn discard_staged_file_reporting_with_hook(
-    state_dir: &Path,
-    stack: &mut StackState,
-    before_remove: impl FnOnce() -> Result<()>,
-) -> Result<Option<StagingOwnershipLost>> {
     require_no_purge(stack)?;
     if stack.staging.is_none() {
-        return Ok(None);
+        return Ok(());
     }
-    let (outcome, _) = remove_staged_dir_with_hook(state_dir, stack, before_remove)?;
+    let (outcome, _) = remove_staged_dir(state_dir, stack)?;
     let outcome = require_safe_publication_cleanup(stack, outcome)?;
     let mut next = stack.clone();
     next.staging = None;
@@ -146,13 +128,10 @@ fn discard_staged_file_reporting_with_hook(
         next.save(state_dir)?;
     }
     *stack = next;
-    checkpoint("staging journal cleared")?;
-    Ok(match outcome {
-        StagingCleanup::None => None,
-        #[cfg(unix)]
-        StagingCleanup::Cleaned { .. } => None,
-        StagingCleanup::OwnershipLost(warning) => Some(warning),
-    })
+    if let StagingCleanup::OwnershipLost(warning) = outcome {
+        eprintln!("gamja: warning: {warning}");
+    }
+    Ok(())
 }
 
 fn require_safe_publication_cleanup(
@@ -182,11 +161,6 @@ fn require_no_purge(stack: &StackState) -> Result<()> {
             "local state purge is in progress; rerun gamja down --purge".into(),
         ));
     }
-    Ok(())
-}
-
-fn checkpoint(step: &'static str) -> Result<()> {
-    let _ = step;
     Ok(())
 }
 
@@ -236,15 +210,6 @@ pub(crate) fn publish_owner_override(
     stack: &mut StackState,
     yaml: &str,
 ) -> Result<PathBuf> {
-    publish_owner_override_with_hook(state_dir, stack, yaml, &mut || Ok(()))
-}
-
-pub(crate) fn publish_owner_override_with_hook(
-    state_dir: &Path,
-    stack: &mut StackState,
-    yaml: &str,
-    before_first_publish: &mut dyn FnMut() -> Result<()>,
-) -> Result<PathBuf> {
     discard_staged_file(state_dir, stack)?;
     let path = state_dir.join(OWNER_OVERRIDE_FILE_NAME);
     if stack.owned_files.contains(OWNER_OVERRIDE_FILE_NAME) {
@@ -279,15 +244,11 @@ pub(crate) fn publish_owner_override_with_hook(
     let digest = model::hex::encode(&model::crypto::sha256(yaml.as_bytes()));
     stack.pending_owner_override_sha256 = Some(digest);
     stack.save(state_dir)?;
-    checkpoint("owner override intent")?;
-    before_first_publish()?;
 
     let staged = stage_owned_handle(state_dir, stack, &path, yaml.as_bytes(), ENV_FILE_MODE)?;
     let publication = staged.link_to(OWNER_OVERRIDE_FILE_NAME);
     if publication.is_ok() {
-        checkpoint("owner override linked")?;
         staged.sync_parent()?;
-        checkpoint("owner override link synced")?;
     }
     discard_staged_file(state_dir, stack)?;
     match publication {
@@ -297,7 +258,6 @@ pub(crate) fn publish_owner_override_with_hook(
                 .insert(OWNER_OVERRIDE_FILE_NAME.to_owned());
             stack.pending_owner_override_sha256 = None;
             stack.save(state_dir)?;
-            checkpoint("owner override ownership saved")?;
             Ok(path)
         }
         Err(err) => {
@@ -316,14 +276,7 @@ fn replace_owned_override(
     path: &Path,
     yaml: &str,
 ) -> Result<()> {
-    replace_staged_file(
-        state_dir,
-        stack,
-        path,
-        yaml.as_bytes(),
-        ENV_FILE_MODE,
-        &mut |_, _, _| Ok(()),
-    )
+    replace_staged_file(state_dir, stack, path, yaml.as_bytes(), ENV_FILE_MODE)
 }
 
 pub(crate) fn validate_owner_override_path(

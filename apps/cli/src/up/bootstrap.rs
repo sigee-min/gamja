@@ -1,7 +1,7 @@
 //! Init-volume readiness verification and workload PKI enrollment checks for `gamja up`.
 
 use super::{
-    runner::{ComposeContext, ComposeRunner, ProjectVolume, VolumeInitState},
+    runner::{ComposeContext, DockerComposeRunner, ProjectVolume, VolumeInitState},
     spec::{InitSpec, InitTargetKind, ServiceSpec, StackProfile},
 };
 use contracts::controller::PeerRole;
@@ -143,7 +143,7 @@ pub(crate) fn index_project_volumes(volumes: &[ProjectVolume]) -> BTreeMap<Strin
 }
 
 pub(crate) fn check_workload_enrollment(
-    runner: &dyn ComposeRunner,
+    runner: &DockerComposeRunner,
     ctx: &ComposeContext,
     svc: &ServiceSpec,
     effective_node_id: &str,
@@ -168,7 +168,7 @@ pub(crate) fn check_workload_enrollment(
 }
 
 pub(crate) fn ensure_initialized_targets(
-    runner: &dyn ComposeRunner,
+    runner: &DockerComposeRunner,
     ctx: &ComposeContext,
     profile: StackProfile,
     existing_volumes: &mut BTreeMap<String, String>,
@@ -186,7 +186,7 @@ struct InspectedVolume {
 }
 
 fn ensure_single_init_target(
-    runner: &dyn ComposeRunner,
+    runner: &DockerComposeRunner,
     ctx: &ComposeContext,
     init: &InitSpec,
     existing_volumes: &mut BTreeMap<String, String>,
@@ -243,7 +243,7 @@ fn ensure_single_init_target(
 }
 
 fn inspect_init_volumes(
-    runner: &dyn ComposeRunner,
+    runner: &DockerComposeRunner,
     ctx: &ComposeContext,
     init: &InitSpec,
     existing_volumes: &BTreeMap<String, String>,

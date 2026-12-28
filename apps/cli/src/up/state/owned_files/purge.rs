@@ -1,15 +1,14 @@
 //! Durable purge of the local bootstrap file inventory.
 
-use super::{StackState, StagingOwnershipLost};
+use super::StackState;
 use model::Result;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 #[cfg(unix)]
 use super::{
-    OWNER_OVERRIDE_FILE_NAME, STATE_FILE_NAME, StagingJournal, checkpoint,
-    file_matches_sha256_no_follow, normal_segments, remove_staged_dir_with_hook,
-    require_safe_publication_cleanup,
+    OWNER_OVERRIDE_FILE_NAME, STATE_FILE_NAME, StagingJournal, file_matches_sha256_no_follow,
+    normal_segments, remove_staged_dir, require_safe_publication_cleanup,
     staging::{EntryMatch, OwnedFilesPhase, Publication, StagingCleanup, open_dir_chain, sync_fd},
 };
 #[cfg(unix)]
@@ -47,19 +46,8 @@ enum PurgeProof {
 }
 
 /// Remove bootstrap-owned files without following symlinks or deleting unrelated files.
-pub fn purge_state_dir(state_dir: &Path, saved: &StackState) -> Result<bool> {
-    let (removed_any, warning) = purge_state_dir_reporting_staging(state_dir, saved)?;
-    if let Some(warning) = warning {
-        eprintln!("gamja: warning: {warning}");
-    }
-    Ok(removed_any)
-}
-
 #[cfg(unix)]
-pub(crate) fn purge_state_dir_reporting_staging(
-    state_dir: &Path,
-    saved: &StackState,
-) -> Result<(bool, Option<StagingOwnershipLost>)> {
+pub fn purge_state_dir(state_dir: &Path, saved: &StackState) -> Result<bool> {
     let state_path = state_dir.join(STATE_FILE_NAME);
     let has_state = match fs::symlink_metadata(&state_path) {
         Ok(meta) if meta.is_file() => true,
@@ -77,8 +65,7 @@ pub(crate) fn purge_state_dir_reporting_staging(
     {
         // Keep the published targets available for verifying the staging journal. The
         // purge plan replaces that journal only after its last operation is durable.
-        let (outcome, publication) =
-            remove_staged_dir_with_hook(state_dir, &mut recovery, || Ok(()))?;
+        let (outcome, publication) = remove_staged_dir(state_dir, &mut recovery)?;
         let staging_parent = match require_safe_publication_cleanup(&recovery, outcome)? {
             StagingCleanup::None => None,
             StagingCleanup::Cleaned { parent_dir } => {
@@ -97,11 +84,13 @@ pub(crate) fn purge_state_dir_reporting_staging(
             staging_parent.as_deref(),
         )?;
         if !has_state && plan.files.is_empty() && plan.directories.is_empty() {
-            return Ok((removed_any, warning));
+            if let Some(warning) = warning {
+                eprintln!("gamja: warning: {warning}");
+            }
+            return Ok(removed_any);
         }
         recovery.staging = Some(StagingJournal::purge(OwnedFilesPhase::Purging(plan)));
         recovery.save(state_dir)?;
-        checkpoint("purge plan saved")?;
     }
 
     if let Some(OwnedFilesPhase::Purging(plan)) = recovery.staging.as_ref().map(|j| &j.phase) {
@@ -113,7 +102,6 @@ pub(crate) fn purge_state_dir_reporting_staging(
         }
         recovery.staging = Some(StagingJournal::purge(OwnedFilesPhase::RemovingState));
         recovery.save(state_dir)?;
-        checkpoint("state unlink intent")?;
     }
 
     let (root, _) = open_dir_chain(state_dir, &[])?.map_err(|_| purge_conflict(state_dir))?;
@@ -122,10 +110,11 @@ pub(crate) fn purge_state_dir_reporting_staging(
         Err(Errno::NOENT) => {}
         Err(err) => return Err(std::io::Error::from(err).into()),
     }
-    checkpoint("state unlinked")?;
     sync_fd(&root)?;
-    checkpoint("state unlink synced")?;
-    Ok((removed_any, warning))
+    if let Some(warning) = warning {
+        eprintln!("gamja: warning: {warning}");
+    }
+    Ok(removed_any)
 }
 
 #[cfg(unix)]
@@ -255,23 +244,14 @@ impl PurgeEntry {
                 false
             }
             EntryMatch::Missing => false,
-            EntryMatch::Owned => {
-                checkpoint("before purge entry removal")?;
-                match unlinkat(&parent, name, flags) {
-                    Ok(()) => true,
-                    Err(Errno::NOENT) => false,
-                    Err(Errno::NOTEMPTY | Errno::EXIST | Errno::BUSY) if kind.is_dir() => false,
-                    Err(err) => return Err(std::io::Error::from(err).into()),
-                }
-            }
+            EntryMatch::Owned => match unlinkat(&parent, name, flags) {
+                Ok(()) => true,
+                Err(Errno::NOENT) => false,
+                Err(Errno::NOTEMPTY | Errno::EXIST | Errno::BUSY) if kind.is_dir() => false,
+                Err(err) => return Err(std::io::Error::from(err).into()),
+            },
         };
-        checkpoint(if kind.is_dir() {
-            "purge directory removed"
-        } else {
-            "purge file unlinked"
-        })?;
         sync_fd(&parent)?;
-        checkpoint("purge entry removal synced")?;
         Ok(removed)
     }
 }
@@ -310,11 +290,9 @@ fn purge_conflict(path: &Path) -> Error {
     )
 }
 
+/// Remove bootstrap-owned files without following symlinks or deleting unrelated files.
 #[cfg(not(unix))]
-pub(crate) fn purge_state_dir_reporting_staging(
-    _: &Path,
-    _: &StackState,
-) -> Result<(bool, Option<StagingOwnershipLost>)> {
+pub fn purge_state_dir(_: &Path, _: &StackState) -> Result<bool> {
     Err(model::Error::InvalidArgument(
         "handle-bound local state purge is unsupported on this OS".into(),
     ))

@@ -6,7 +6,7 @@ use super::StagingOwnershipLost;
 use super::{
     CleanupStep, EntryMatch, EntryProof, FileIdentity, OwnedFilesPhase, STAGED_ENTRY_FILE_NAME,
     STAGING_DIR_PREFIX, STAGING_MARKER_FILE_NAME, STAGING_NONCE_HEX_LEN, StagingJournal,
-    StagingLocation, checkpoint, identity_at, normal_segments, open_dir_chain, open_dir_child,
+    StagingLocation, identity_at, normal_segments, open_dir_chain, open_dir_child,
     set_staging_phase, sync_fd,
 };
 use super::{Publication, StackState, StagingCleanup, StagingOwnershipLossReason};
@@ -38,10 +38,9 @@ fn parse_journal_dir(journal: &StagingJournal) -> Option<(Vec<&str>, &str)> {
 }
 
 #[cfg(unix)]
-pub(in super::super) fn remove_staged_dir_with_hook(
+pub(in super::super) fn remove_staged_dir(
     state_dir: &Path,
     stack: &mut StackState,
-    before_remove: impl FnOnce() -> Result<()>,
 ) -> Result<(StagingCleanup, Publication)> {
     let Some(journal) = stack.staging.clone() else {
         return Ok((StagingCleanup::None, Publication::Unpublished));
@@ -116,7 +115,6 @@ pub(in super::super) fn remove_staged_dir_with_hook(
         Ok(fd) => fd,
         Err(StagingOwnershipLossReason::Missing) if step == CleanupStep::Directory => {
             sync_fd(&parent_fd)?;
-            checkpoint("staging directory removal synced")?;
             return Ok((StagingCleanup::Cleaned { parent_dir }, publication));
         }
         Err(StagingOwnershipLossReason::Missing) if journal.phase == OwnedFilesPhase::Creating => {
@@ -165,19 +163,10 @@ pub(in super::super) fn remove_staged_dir_with_hook(
         }
         // The publisher may have crashed immediately after rename.
         sync_fd(&location.parent_fd)?;
-        checkpoint("recovered rename destination synced")?;
         sync_fd(&location.dirfd)?;
-        checkpoint("recovered rename source synced")?;
     }
 
-    let cleanup = location.cleanup(
-        state_dir,
-        stack,
-        &journal,
-        &publication,
-        step,
-        before_remove,
-    )?;
+    let cleanup = location.cleanup(state_dir, stack, &journal, &publication, step)?;
     Ok((cleanup, publication))
 }
 
@@ -225,7 +214,6 @@ impl StagingLocation {
         journal: &StagingJournal,
         publication: &Publication,
         first: CleanupStep,
-        before_remove: impl FnOnce() -> Result<()>,
     ) -> Result<StagingCleanup> {
         let lost = |reason| Ok(journal.ownership_lost(reason));
         let Some(proof) = &journal.proof else {
@@ -252,26 +240,19 @@ impl StagingLocation {
             {
                 set_staging_phase(state_dir, stack, phase)?;
             }
-            let (entry, entry_proof, reason, intent, applied, synced) = match step {
+            let (entry, entry_proof, reason) = match step {
                 CleanupStep::StagedFile => (
                     STAGED_ENTRY_FILE_NAME,
                     &proof.staged,
                     StagingOwnershipLossReason::StagedEntryMissingOrReplaced,
-                    "staged unlink intent",
-                    "staged unlinked",
-                    "staged unlink synced",
                 ),
                 CleanupStep::Marker => (
                     STAGING_MARKER_FILE_NAME,
                     &proof.marker,
                     StagingOwnershipLossReason::MarkerMismatch,
-                    "marker unlink intent",
-                    "marker unlinked",
-                    "marker unlink synced",
                 ),
                 CleanupStep::Directory => break,
             };
-            checkpoint(intent)?;
             // POSIX has no fd-bound unlink. The compare/unlink window inside this private
             // directory requires the same UID, which bootstrap's threat model excludes.
             match entry_proof.matches_file_at(&self.dirfd, entry)? {
@@ -281,13 +262,9 @@ impl StagingLocation {
                 }
                 EntryMatch::Missing => {}
             }
-            checkpoint(applied)?;
             sync_fd(&self.dirfd)?;
-            checkpoint(synced)?;
         }
 
-        checkpoint("staging directory removal intent")?;
-        before_remove()?;
         let Ok(current) = open_dir_child(&self.parent_fd, &self.dir_name)? else {
             return lost(StagingOwnershipLossReason::DirectoryReplaced);
         };
@@ -296,9 +273,7 @@ impl StagingLocation {
         }
         match unlinkat(&self.parent_fd, &self.dir_name, AtFlags::REMOVEDIR) {
             Ok(()) => {
-                checkpoint("staging directory removed")?;
                 sync_fd(&self.parent_fd)?;
-                checkpoint("staging directory removal synced")?;
                 Ok(StagingCleanup::Cleaned {
                     parent_dir: self.parent_dir,
                 })
@@ -338,10 +313,9 @@ fn verify_marker(
 }
 
 #[cfg(not(unix))]
-pub(in super::super) fn remove_staged_dir_with_hook(
+pub(in super::super) fn remove_staged_dir(
     _: &Path,
     stack: &mut StackState,
-    _: impl FnOnce() -> Result<()>,
 ) -> Result<(StagingCleanup, Publication)> {
     let cleanup = match stack.staging.as_ref() {
         None => StagingCleanup::None,
