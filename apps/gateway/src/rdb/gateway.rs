@@ -102,7 +102,6 @@ impl RdbGatewayNode {
 
         let max_conns = config.max_connections;
         let drain = Duration::from_secs(config.base.drain_timeout_seconds);
-        let listener_plane = Arc::clone(&plane);
         let lifecycle = boot.probes.start(
             (Self::SERVICE_NAME, "RDB gateway listeners"),
             drain,
@@ -112,8 +111,8 @@ impl RdbGatewayNode {
             |stopping| {
                 crate::serve_paired_listeners(
                     stopping,
-                    listener_plane,
                     "RDB gateway listeners exited unexpectedly",
+                    || std::future::ready(()),
                     move |stop| serve_pgwire(pg_listener, pg_server, max_conns, drain, stop),
                     move |stop| {
                         serve_data_api(

@@ -69,19 +69,20 @@ macro_rules! impl_async_gateway {
 pub(crate) use impl_async_gateway;
 
 /// Run two gateway listeners under one shared shutdown signal: when `stopping` fires or either
-/// listener exits early, signal the sibling and drain `plane` concurrently so new work is
-/// refused immediately within the shared drain budget, returning an error on unexpected exit.
+/// listener exits early, signal the sibling and run `on_drain` concurrently while waiting for the
+/// remaining listener(s) to finish, returning an error on unexpected exit.
 #[cfg(any(feature = "rdb", feature = "kvstore"))]
-pub(crate) async fn serve_paired_listeners<A, B>(
+pub(crate) async fn serve_paired_listeners<A, B, D>(
     mut stopping: tokio::sync::watch::Receiver<bool>,
-    plane: std::sync::Arc<gateway_kit::PlaneIsolation>,
     unexpected_msg: &'static str,
+    on_drain: impl FnOnce() -> D,
     make_a: impl FnOnce(tokio::sync::watch::Receiver<bool>) -> A,
     make_b: impl FnOnce(tokio::sync::watch::Receiver<bool>) -> B,
 ) -> model::Result<()>
 where
     A: std::future::Future<Output = model::Result<()>>,
     B: std::future::Future<Output = model::Result<()>>,
+    D: std::future::Future<Output = ()>,
 {
     let (pair_stop, pair_rx) = tokio::sync::watch::channel(*stopping.borrow());
     let fut_a = make_a(pair_rx.clone());
@@ -101,17 +102,18 @@ where
     };
     let unexpected = !*stopping.borrow();
     pair_stop.send_replace(true);
+    let drain_fut = on_drain();
     let combined = match first {
         First::Stop => {
-            let (a, b, ()) = tokio::join!(fut_a, fut_b, plane.drain());
+            let (a, b, ()) = tokio::join!(fut_a, fut_b, drain_fut);
             a.and(b)
         }
         First::A(res_a) => {
-            let (b, ()) = tokio::join!(fut_b, plane.drain());
+            let (b, ()) = tokio::join!(fut_b, drain_fut);
             res_a.and(b)
         }
         First::B(res_b) => {
-            let (a, ()) = tokio::join!(fut_a, plane.drain());
+            let (a, ()) = tokio::join!(fut_a, drain_fut);
             res_b.and(a)
         }
     };

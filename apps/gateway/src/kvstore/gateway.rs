@@ -180,8 +180,10 @@ impl KvGatewayNode {
             |stopping| {
                 crate::serve_paired_listeners(
                     stopping,
-                    listener_plane,
                     "KVStore listener exited unexpectedly",
+                    move || async move {
+                        listener_plane.drain().await;
+                    },
                     move |stop| serve_resp(listener, resp_server, max_conns, drain, stop),
                     move |stop| {
                         serve_control_api(
