@@ -147,13 +147,18 @@ pub async fn serve_resp(
             "direct kvstore mode is restricted to loopback; use server_tls or edge_mtls".into(),
         ));
     }
-    if !crate::serve_tcp_listener(
+    if !gateway_kit::http::serve_tcp_connections(
         listener,
-        server,
         max_connections,
         drain_timeout,
         stopping,
-        handle_connection,
+        move |stream, _peer, conn_stop| {
+            let srv = Arc::clone(&server);
+            async move {
+                let _ = stream.set_nodelay(true);
+                handle_connection(stream, srv, conn_stop).await;
+            }
+        },
     )
     .await
     {

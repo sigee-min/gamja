@@ -102,8 +102,8 @@ pub use lifecycle::BootstrappedGateway;
 #[cfg(feature = "http-mtls")]
 pub use lifecycle::bootstrap_gateway_mtls_async;
 pub use lifecycle::{
-    ExtraMetricsProvider, GatewayDrainSpec, bootstrap_gateway_async, bootstrap_gateway_sync,
-    capture_error, drain_async_gateway, remaining_drain, shutdown_all, shutdown_runtime_async,
+    ExtraMetricsProvider, GatewayDrainSpec, bootstrap_gateway_sync, capture_error,
+    drain_async_gateway, remaining_drain, shutdown_all, shutdown_runtime_async,
     start_gateway_metrics, start_gateway_metrics_with_extra,
 };
 #[cfg(feature = "authority")]

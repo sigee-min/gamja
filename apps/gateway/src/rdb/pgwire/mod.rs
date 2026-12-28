@@ -119,16 +119,19 @@ pub async fn serve_pgwire(
             "direct pgwire mode is restricted to loopback; use edge_mtls".into(),
         ));
     }
-    let _ = crate::serve_tcp_listener(
+    let _ = gateway_kit::http::serve_tcp_connections(
         listener,
-        server,
         max_connections,
         drain_timeout,
         stopping,
-        |stream, srv, mut conn_stop| async move {
-            tokio::select! {
-                _ = handle_connection(stream, srv) => {}
-                _ = transport::wait_for_shutdown_signal(&mut conn_stop) => {}
+        move |stream, _peer, mut conn_stop| {
+            let srv = Arc::clone(&server);
+            async move {
+                let _ = stream.set_nodelay(true);
+                tokio::select! {
+                    _ = handle_connection(stream, srv) => {}
+                    _ = transport::wait_for_shutdown_signal(&mut conn_stop) => {}
+                }
             }
         },
     )
@@ -150,50 +153,24 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<PgWireServer>) {
     match first {
         StartupPacket::CancelRequest { .. } => {}
         StartupPacket::SslRequest => {
-            if let Some((acceptor, require_edge_role)) = server.tls.acceptor() {
-                let write_res = run_before_deadline(deadline, async {
-                    stream.write_all(b"S").await?;
-                    stream.flush().await
-                })
-                .await;
-                if !matches!(write_res, Some(Ok(()))) {
-                    return;
+            let Some((acceptor, require_edge_role)) = server.tls.acceptor() else {
+                if write_ssl_reply(&mut stream, b"N", deadline).await {
+                    finish_ssl_startup(stream, &server, peer_ip, false, deadline).await;
                 }
-                let Some(Ok(mut tls_stream)) =
-                    run_before_deadline(deadline, acceptor.accept(stream)).await
-                else {
-                    return;
-                };
-                if require_edge_role
-                    && !verified_edge_peer(tls_stream.get_ref().1.peer_certificates())
-                {
-                    return;
-                }
-                let Some(Ok(StartupPacket::Startup { params, lease })) =
-                    run_before_deadline(deadline, read_startup_packet(&mut tls_stream, budget))
-                        .await
-                else {
-                    return;
-                };
-                let ctx = server.conn_context(peer_ip, true);
-                run_session(tls_stream, ctx, params, lease, deadline).await;
-            } else {
-                let write_res = run_before_deadline(deadline, async {
-                    stream.write_all(b"N").await?;
-                    stream.flush().await
-                })
-                .await;
-                if !matches!(write_res, Some(Ok(()))) {
-                    return;
-                }
-                let Some(Ok(StartupPacket::Startup { params, lease })) =
-                    run_before_deadline(deadline, read_startup_packet(&mut stream, budget)).await
-                else {
-                    return;
-                };
-                let ctx = server.conn_context(peer_ip, false);
-                run_session(stream, ctx, params, lease, deadline).await;
+                return;
+            };
+            if !write_ssl_reply(&mut stream, b"S", deadline).await {
+                return;
             }
+            let Some(Ok(tls_stream)) = run_before_deadline(deadline, acceptor.accept(stream)).await
+            else {
+                return;
+            };
+            if require_edge_role && !verified_edge_peer(tls_stream.get_ref().1.peer_certificates())
+            {
+                return;
+            }
+            finish_ssl_startup(tls_stream, &server, peer_ip, true, deadline).await;
         }
         StartupPacket::Startup { params, lease } => {
             if server.requires_tls() {
@@ -204,6 +181,33 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<PgWireServer>) {
             let ctx = server.conn_context(peer_ip, false);
             run_session(stream, ctx, params, lease, deadline).await;
         }
+    }
+}
+
+async fn write_ssl_reply(stream: &mut TcpStream, reply: &[u8], deadline: Instant) -> bool {
+    matches!(
+        run_before_deadline(deadline, async {
+            stream.write_all(reply).await?;
+            stream.flush().await
+        })
+        .await,
+        Some(Ok(()))
+    )
+}
+
+async fn finish_ssl_startup<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut stream: S,
+    server: &PgWireServer,
+    peer_ip: Option<std::net::IpAddr>,
+    is_tls: bool,
+    deadline: Instant,
+) {
+    let budget = &server.limits.preauth_memory_budget;
+    if let Some(Ok(StartupPacket::Startup { params, lease })) =
+        run_before_deadline(deadline, read_startup_packet(&mut stream, budget)).await
+    {
+        let ctx = server.conn_context(peer_ip, is_tls);
+        run_session(stream, ctx, params, lease, deadline).await;
     }
 }
 

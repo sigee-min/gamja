@@ -11,49 +11,23 @@ use crate::kvstore::{
 };
 use contracts::table::platform_specs::kvstore_platform_table_specs;
 use gateway_kit::{
-    AsyncGateway, BootstrappedGateway, ExtraMetricsProvider, GatewayDrainSpec, PlaneIsolation,
-    drain_async_gateway, http::ListenerTlsAcceptor, remaining_drain,
+    AsyncGateway, BootstrappedGateway, ExtraMetricsProvider, GatewayLifecycle, LifecycleOptions,
+    PlaneIsolation, http::ListenerTlsAcceptor,
 };
 use kvstore::pubsub::PubSubOrigin;
 use kvstore::{KvEngine, KvstoreControlStore, PubSubBroker, PubSubConfig};
 use model::{Error, Result, time::SystemClock};
-use std::{
-    future::{Future, ready as immediately_ready},
-    net::SocketAddr,
-    pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
-use tokio::{
-    net::TcpListener,
-    sync::{oneshot, watch},
-    task::JoinHandle,
-};
-use transport::{BootstrapHandle, MetricsServerHandle};
-
-const COMPONENT: &str = "gamja-gw-kvstore";
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::net::TcpListener;
 
 /// Running stateless `gamja-gw-kvstore` server handle.
 pub struct KvGatewayNode {
     resp_addr: SocketAddr,
     api_addr: SocketAddr,
-    metrics_addr: Option<SocketAddr>,
-    drain_timeout: Duration,
-    ready: Arc<AtomicBool>,
-    stop: watch::Sender<bool>,
-    exited: Option<oneshot::Receiver<()>>,
-    task: Option<JoinHandle<Result<()>>>,
-    sync_task: Option<JoinHandle<()>>,
     pubsub: Arc<PubSubBroker>,
     preauth_budget: Arc<PreAuthMemoryBudget>,
-    plane: Arc<PlaneIsolation>,
     executors: Arc<PlaneExecutors>,
-    authority: Option<Arc<auth::Authority>>,
-    metrics: Option<MetricsServerHandle>,
-    bootstrap: Option<BootstrapHandle>,
+    pub(crate) lifecycle: GatewayLifecycle,
 }
 
 impl KvGatewayNode {
@@ -103,14 +77,6 @@ impl KvGatewayNode {
                 ));
             }
         };
-        let (bootstrap_handle, cluster_tls, pool, probes, authority, sync_tracker) = (
-            boot.bootstrap,
-            boot.tls,
-            boot.pool,
-            boot.probes,
-            boot.authority,
-            boot.sync_tracker,
-        );
 
         let table_port = Arc::clone(platform_tables.tables());
         let engine = Arc::new(KvEngine::new(
@@ -138,10 +104,10 @@ impl KvGatewayNode {
                     max_clock_skew_secs: config.max_clock_skew_seconds,
                     allow_loopback_plaintext_auth: config.auth.allow_insecure_loopback,
                 },
-                Arc::clone(&authority),
-                Arc::clone(&sync_tracker),
+                Arc::clone(&boot.authority),
+                Arc::clone(&boot.sync_tracker),
             )
-            .with_branches(Arc::new(pool.platform_table_client()?)),
+            .with_branches(Arc::new(boot.pool.platform_table_client()?)),
         );
 
         let plane = PlaneIsolation::new(config.effective_plane_isolation())?;
@@ -170,15 +136,25 @@ impl KvGatewayNode {
         let resp_addr = listener.local_addr()?;
         let api_listener = TcpListener::bind(config.api_bind).await?;
         let api_addr = api_listener.local_addr()?;
+        if !resp_server.requires_tls() && !resp_addr.ip().is_loopback() {
+            return Err(Error::InvalidArgument(
+                "direct kvstore mode is restricted to loopback; use server_tls or edge_mtls".into(),
+            ));
+        }
+        if boot.tls.is_none() && !api_addr.ip().is_loopback() {
+            return Err(Error::InvalidArgument(
+                "plaintext serve_http requires a loopback bind when mTLS is required".into(),
+            ));
+        }
 
         let control_app = ControlApiApp::new(
             control_store,
-            Arc::clone(&authority),
-            Arc::clone(&sync_tracker),
+            Arc::clone(&boot.authority),
+            Arc::clone(&boot.sync_tracker),
             Arc::clone(&plane),
             Arc::clone(&executors),
             ControlApiConfig {
-                pool: pool.clone(),
+                pool: boot.pool.clone(),
                 region: config.region.clone(),
                 role_claim: config.authz.role_claim.clone(),
                 max_clock_skew_secs: config.max_clock_skew_seconds,
@@ -186,84 +162,51 @@ impl KvGatewayNode {
             },
         );
 
-        let (stop, stopping) = watch::channel(false);
-        let (exited_tx, exited) = oneshot::channel();
-        let (started_tx, started) = oneshot::channel();
         let max_conns = config.max_connections;
         let drain = Duration::from_secs(config.base.drain_timeout_seconds);
         let header_timeout = Duration::from_secs(config.handshake_timeout_seconds);
-        let (ready, metrics, metrics_addr) = probes.into_handles(Some(gateway_metrics(
-            Arc::clone(&pubsub),
-            Arc::clone(&plane),
-        )));
-        let listener_stop = stop.clone();
-        let listener_ready = ready.clone();
+        let extra_metrics = gateway_metrics(Arc::clone(&pubsub), Arc::clone(&plane));
         let listener_plane = Arc::clone(&plane);
-        let task = tokio::spawn(async move {
-            let resp_fut = serve_resp(listener, resp_server, max_conns, drain, stopping.clone());
-            let api_fut = serve_control_api(
-                api_listener,
-                cluster_tls,
-                control_app,
-                max_conns,
-                header_timeout,
-                drain,
-                stopping,
-            );
-            supervise_listeners(
-                resp_fut,
-                api_fut,
-                listener_plane,
-                listener_stop,
-                listener_ready,
-                started_tx,
-                exited_tx,
-            )
-            .await
-        });
-        let startup = started.await.unwrap_or_else(|_| {
-            Err(Error::backend_message(
-                "KVStore listener task failed during startup",
-            ))
-        });
-        if let Err(err) = startup {
-            let _ = task.await;
-            plane.drain().await;
-            pubsub.shutdown().await;
-            let _ = authority.quiesce(drain).await;
-            let mut failure = Some(err);
-            gateway_kit::shutdown_runtime_async(Some(bootstrap_handle), metrics, &mut failure)
-                .await;
-            return Err(failure
-                .unwrap_or_else(|| Error::backend_message("KVStore listener startup failed")));
-        }
-
-        let sync_task = Some(gateway_kit::security::spawn_authority_security_sync(
-            COMPONENT,
-            stop.subscribe(),
-            sync_tracker,
-            pool,
-            Arc::clone(&authority),
-            auth::Authority::replace_quarantine_list,
-        ));
+        let lifecycle = boot.probes.start_with(
+            (Self::SERVICE_NAME, "KVStore gateway listener"),
+            drain,
+            boot.bootstrap,
+            plane,
+            (boot.authority, boot.sync_tracker),
+            LifecycleOptions {
+                extra_metrics: Some(extra_metrics),
+                ..Default::default()
+            },
+            |stopping| {
+                crate::serve_paired_listeners(
+                    stopping,
+                    "KVStore listener exited unexpectedly",
+                    move || async move {
+                        listener_plane.drain().await;
+                    },
+                    move |stop| serve_resp(listener, resp_server, max_conns, drain, stop),
+                    move |stop| {
+                        serve_control_api(
+                            api_listener,
+                            boot.tls,
+                            control_app,
+                            max_conns,
+                            header_timeout,
+                            drain,
+                            stop,
+                        )
+                    },
+                )
+            },
+        );
 
         Ok(Self {
             resp_addr,
             api_addr,
-            metrics_addr,
-            drain_timeout: drain,
-            ready,
-            stop,
-            exited: Some(exited),
-            task: Some(task),
-            sync_task,
             pubsub,
             preauth_budget,
-            plane,
             executors,
-            authority: Some(authority),
-            metrics,
-            bootstrap: Some(bootstrap_handle),
+            lifecycle,
         })
     }
 
@@ -276,7 +219,7 @@ impl KvGatewayNode {
     }
 
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
-        self.metrics_addr
+        self.lifecycle.metrics_addr
     }
 
     pub fn pubsub(&self) -> &Arc<PubSubBroker> {
@@ -290,7 +233,7 @@ impl KvGatewayNode {
 
     /// Shared two-phase Pre-Auth / Control-Plane / Data-Plane isolation controller.
     pub fn plane(&self) -> &Arc<PlaneIsolation> {
-        &self.plane
+        self.lifecycle.plane()
     }
 
     /// Dedicated per-plane bounded blocking executors (`Control` and `Data`).
@@ -299,138 +242,21 @@ impl KvGatewayNode {
     }
 
     pub fn authority(&self) -> Option<&Arc<auth::Authority>> {
-        self.authority.as_ref()
-    }
-
-    pub(crate) fn exit_future(
-        &mut self,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
-        gateway_kit::listener_exit_future(
-            self.exited.take(),
-            "KVStore gateway listener stopped unexpectedly",
-        )
+        Some(self.lifecycle.authority())
     }
 
     /// Graceful SIGTERM shutdown: fail `/readyz`, stop listeners and drain all isolation
     /// planes concurrently within the shared shutdown budget, stop Pub/Sub pollers,
     /// quiesce `Authority`, and stop probes.
-    pub async fn shutdown(mut self) -> Result<()> {
-        let auth = self.authority.take();
+    pub async fn shutdown(self) -> Result<()> {
         let pubsub = Arc::clone(&self.pubsub);
-        drain_async_gateway(
-            GatewayDrainSpec {
-                drain_timeout: self.drain_timeout,
-                ready: self.ready,
-                metrics: self.metrics.take(),
-                stop: self.stop,
-                sync_task: self.sync_task.take(),
-                listener_task: self.task.take(),
-                listener_label: "KVStore gateway listener",
-                bootstrap: self.bootstrap.take(),
-            },
-            |deadline| async move {
+        self.lifecycle
+            .shutdown_with_quiesce(|_| async move {
                 pubsub.shutdown().await;
-                if let Some(auth) = auth {
-                    auth.quiesce(remaining_drain(deadline)).await?;
-                }
                 Ok(())
-            },
-        )
-        .await
+            })
+            .await
     }
-}
-
-/// Dropping the listener supervisor (including on a panic or cancellation)
-/// always clears readiness and signals any remaining background work.
-struct ListenerExit {
-    stop: watch::Sender<bool>,
-    ready: Arc<AtomicBool>,
-    exited: Option<oneshot::Sender<()>>,
-}
-
-impl Drop for ListenerExit {
-    fn drop(&mut self) {
-        self.ready.store(false, Ordering::Release);
-        self.stop.send_replace(true);
-        if let Some(exited) = self.exited.take() {
-            let _ = exited.send(());
-        }
-    }
-}
-
-enum FirstDone {
-    Resp,
-    Api,
-    Stop,
-}
-
-async fn supervise_listeners(
-    resp: impl Future<Output = Result<()>>,
-    api: impl Future<Output = Result<()>>,
-    plane: Arc<PlaneIsolation>,
-    stop: watch::Sender<bool>,
-    ready: Arc<AtomicBool>,
-    started: oneshot::Sender<Result<()>>,
-    exited: oneshot::Sender<()>,
-) -> Result<()> {
-    let lifecycle = ListenerExit {
-        stop,
-        ready,
-        exited: Some(exited),
-    };
-    tokio::pin!(resp, api);
-
-    // Poll both listener startup paths before declaring the gateway ready.
-    // Startup checks (e.g. control HTTP's mTLS/loopback check) run before
-    // their accept loops first yield.
-    let early_exit = tokio::select! {
-        biased;
-        result = &mut resp => Some((FirstDone::Resp, result)),
-        result = &mut api => Some((FirstDone::Api, result)),
-        () = immediately_ready(()) => None,
-    };
-    let (first_done, first_result) = if let Some((first_done, result)) = early_exit {
-        let error = result
-            .err()
-            .unwrap_or_else(|| Error::backend_message("KVStore listener exited during startup"));
-        let _ = started.send(Err(error.duplicate()));
-        (first_done, Err(error))
-    } else {
-        lifecycle.ready.store(true, Ordering::Release);
-        let _ = started.send(Ok(()));
-        let mut stop_rx = lifecycle.stop.subscribe();
-        tokio::select! {
-            result = &mut resp => (FirstDone::Resp, result),
-            result = &mut api => (FirstDone::Api, result),
-            _ = stop_rx.wait_for(|&stopped| stopped) => (FirstDone::Stop, Ok(())),
-        }
-    };
-
-    let unexpected = !*lifecycle.stop.borrow();
-    lifecycle.ready.store(false, Ordering::Release);
-    lifecycle.stop.send_replace(true);
-    // Coordinate listener drain and plane permit drain concurrently within the
-    // single shared shutdown budget enforced by `drain_async_gateway`.
-    match first_done {
-        FirstDone::Stop => {
-            let (resp_result, api_result, ()) = tokio::join!(resp, api, plane.drain());
-            resp_result.and(api_result)?;
-        }
-        FirstDone::Resp => {
-            let (api_result, ()) = tokio::join!(api, plane.drain());
-            first_result.and(api_result)?;
-        }
-        FirstDone::Api => {
-            let (resp_result, ()) = tokio::join!(resp, plane.drain());
-            first_result.and(resp_result)?;
-        }
-    }
-    if unexpected {
-        return Err(Error::backend_message(
-            "KVStore listener exited unexpectedly",
-        ));
-    }
-    Ok(())
 }
 
 fn resolve_origin(
