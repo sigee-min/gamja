@@ -197,8 +197,8 @@ impl AutopilotEngine {
         .await
     }
 
-    /// Approve a pending Tier-2 [`HumanApprovalCard`] under an explicit actor identity
-    /// (e.g., `decision-ai:openrouter:<model>`), execute it on the backend, and record BLAKE3 audit.
+    /// Approve a pending Tier-2 [`HumanApprovalCard`] under the Decision AI actor identity,
+    /// execute it on the backend, and record BLAKE3 audit.
     pub(super) async fn approve_card_with_actor(
         &mut self,
         card_id: &str,
@@ -207,11 +207,6 @@ impl AutopilotEngine {
         reason: &str,
         now_ms: u64,
     ) -> Result<ApprovedCardExecution, AutopilotError> {
-        let status_label = if actor.starts_with("decision-ai:") {
-            "auto_approved_by_decision_ai"
-        } else {
-            "approved_by_actor"
-        };
         let detail = self.build_card_audit_detail(card_id, reason);
         self.execute_card_approval(
             CardDecisionParams {
@@ -219,7 +214,7 @@ impl AutopilotEngine {
                 decided_by: actor,
                 audit_actor: actor,
                 reason,
-                audit_status: status_label,
+                audit_status: "auto_approved_by_decision_ai",
                 audit_detail: Some(detail),
                 now_ms,
             },
@@ -378,8 +373,8 @@ impl AutopilotEngine {
         })
     }
 
-    /// Reject a pending Tier-2 [`HumanApprovalCard`] under an explicit actor identity
-    /// (e.g., `decision-ai:openrouter:<model>`) and record BLAKE3 audit metadata.
+    /// Reject a pending Tier-2 [`HumanApprovalCard`] under the Decision AI actor identity
+    /// and record BLAKE3 audit metadata.
     pub(super) fn reject_card_with_actor(
         &mut self,
         card_id: &str,
@@ -387,18 +382,13 @@ impl AutopilotEngine {
         reason: &str,
         now_ms: u64,
     ) -> Result<HumanApprovalCard, AutopilotError> {
-        let status_label = if actor.starts_with("decision-ai:") {
-            "rejected_by_decision_ai"
-        } else {
-            "rejected_by_actor"
-        };
         let detail = self.build_card_audit_detail(card_id, reason);
         self.execute_card_rejection(CardDecisionParams {
             card_id,
             decided_by: actor,
             audit_actor: actor,
             reason,
-            audit_status: status_label,
+            audit_status: "rejected_by_decision_ai",
             audit_detail: Some(detail),
             now_ms,
         })

@@ -370,17 +370,6 @@ impl MaintenanceConflictGuard {
         self.local.push(marker);
     }
 
-    pub fn clear_marker(&mut self, marker_id: &str) -> bool {
-        let before = self.local.len();
-        self.local.retain(|m| m.marker_id != marker_id);
-        self.local.len() != before
-    }
-
-    pub fn prune_expired(&mut self, now_ms: u64) {
-        self.local
-            .retain(|m| m.expires_at_ms.is_none_or(|exp| now_ms <= exp));
-    }
-
     pub fn replace_controller(&mut self, snapshot: ControllerMaintenance) {
         if self
             .controller

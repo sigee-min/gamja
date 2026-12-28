@@ -179,18 +179,6 @@ pub enum PlaybookKind {
 }
 
 impl PlaybookKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DiskIoSlow => "disk_io_slow",
-            Self::QuorumDegraded => "quorum_degraded",
-            Self::HighTailLatency => "high_tail_latency",
-            Self::ScrubChecksumMismatch => "scrub_checksum_mismatch",
-            Self::CapacityPressure => "capacity_pressure",
-            Self::AuthSpike => "auth_spike",
-            Self::RansomwareSuspected => "ransomware_suspected",
-        }
-    }
-
     /// Static step template for this playbook kind.
     pub const fn steps(self) -> &'static [PlaybookStep] {
         match self {

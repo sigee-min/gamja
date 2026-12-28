@@ -110,12 +110,6 @@ impl DecisionEngine {
     }
 
     /// Coalesce duplicates and suppress maintenance conflicts before evaluating a new root.
-    pub async fn process_with_coalescer(
-        &mut self,
-        ctx: CoalescedDecisionContext<'_>,
-    ) -> Result<CoalescedDecisionOutcome, String> {
-        self.process_event(ctx, None).await
-    }
     pub(crate) async fn process_event(
         &mut self,
         ctx: CoalescedDecisionContext<'_>,

@@ -76,14 +76,6 @@ impl PlatformTableAutopilotStore {
         fence: &CommitFence,
         write: StateWrite<'_>,
     ) -> std::result::Result<u64, String> {
-        let epoch = fence.epoch.get();
-        if self.usable_epoch() != Some(epoch) || self.holder_id != fence.holder_id {
-            return Err("autopilot commit fenced".into());
-        }
-        let revision = fence
-            .revision
-            .checked_add(1)
-            .ok_or("autopilot revision exhausted")?;
         let seq = match write {
             StateWrite::Snapshot(state) => {
                 return self
@@ -104,6 +96,14 @@ impl PlatformTableAutopilotStore {
             }
             StateWrite::Cursor(seq) => seq,
         };
+        let epoch = fence.epoch.get();
+        if self.usable_epoch() != Some(epoch) || self.holder_id != fence.holder_id {
+            return Err("autopilot commit fenced".into());
+        }
+        let revision = fence
+            .revision
+            .checked_add(1)
+            .ok_or("autopilot revision exhausted")?;
         let key = CURSOR_STATE_KEY;
         let mut condition = records::cas(fence.revision);
         if fence.revision != 0 {

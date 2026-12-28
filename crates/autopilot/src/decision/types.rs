@@ -111,7 +111,7 @@ pub enum CoalescedDecisionOutcome {
     },
 }
 
-/// Inputs and mutable runtime state for [`super::DecisionEngine::process_with_coalescer`].
+/// Inputs and mutable runtime state for [`super::DecisionEngine::process_event`].
 pub struct CoalescedDecisionContext<'a> {
     pub alert: &'a AlertEvent,
     pub coalescer: &'a mut IncidentCoalescer,

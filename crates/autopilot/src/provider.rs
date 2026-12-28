@@ -172,18 +172,6 @@ impl ResponseFormat {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ChatCompletionRequest {
-    pub model: String,
-    pub messages: Vec<ChatMessage>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tools: Vec<ToolDefinition>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_choice: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub response_format: Option<ResponseFormat>,
-}
-
 #[derive(Serialize)]
 struct BorrowedChatCompletionRequest<'a> {
     model: &'a str,

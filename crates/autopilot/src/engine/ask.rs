@@ -9,17 +9,9 @@ use super::{
 };
 use crate::{
     policy::{ActionTier, ToolRegistry},
-    provider::ModelTier,
     scrubber::{ScrubReport, scrub_outbound},
 };
 use std::sync::Arc;
-
-const ASK_SYSTEM_PROMPT: &str = concat!(
-    "You are Gamja Autopilot On-Demand Admin Pilot (Plane 2). ",
-    "Explain native DecisionPrescriptions, root causes, and BLAKE3 audit status concisely using ONLY Tier-0 metadata tools. ",
-    "Whenever a pending HumanApprovalCard exists, tell the operator the exact 'confirm <card_id>' command to approve it. ",
-    "Never request data-body reads."
-);
 
 /// Result of Phase 1 (`AutopilotEngine::prepare_ask`).
 pub enum PreparedAsk<T = OperatorAnswer> {
@@ -261,13 +253,8 @@ impl AutopilotEngine {
             loop_plan: Box::new(LlmLoopPlan {
                 client: Arc::clone(&self.client),
                 backend: Arc::clone(&self.backend),
-                incident_id: None,
-                system_prompt: ASK_SYSTEM_PROMPT,
                 user_prompt,
                 tools,
-                initial_tier: ModelTier::Fast,
-                readonly_only: true,
-                maintenance_active: false,
                 now_ms,
             }),
             phase1_scrub: scrub_report,

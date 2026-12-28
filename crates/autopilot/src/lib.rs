@@ -46,9 +46,8 @@ pub use decision::{
 };
 pub use engine::{
     ApprovedCardExecution, AskExecutionPlan, AutopilotEngine, AutopilotError,
-    CompletedAskExecution, CompletedDecideReview, CompletedTicketReview, MAX_RETAINED_CARDS,
-    OperatorAnswer, PendingDecideReview, PendingTicketReview, PreparedAsk, PreparedDecide,
-    PreparedTicket, TicketOutcome, now_ms,
+    CompletedAskExecution, CompletedTier2Review, MAX_RETAINED_CARDS, OperatorAnswer,
+    PendingTier2Review, PreparedAsk, PreparedReview, TicketOutcome, TicketReviewContext, now_ms,
 };
 pub use persistence::{
     AutopilotDurabilityPort, CommitFence, DEFAULT_REPLICA_LEASE_TTL_MS, LeaseAcquireOutcome,
@@ -67,10 +66,7 @@ pub use policy::{
     descriptor, lookup_descriptor_by_normalized,
 };
 pub use provider::{
-    ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage, LlmClient, ModelTier,
-    ProviderError, ProviderStrategy, ResponseFormat, ToolCall, ToolCallFunction,
+    ChatChoice, ChatCompletionResponse, ChatMessage, LlmClient, ModelTier, ProviderError,
+    ProviderStrategy, ResponseFormat, ToolCall, ToolCallFunction,
 };
 pub use scrubber::{RedactionKind, ScrubOutcome, ScrubReport, scrub_json_value, scrub_outbound};
-
-#[cfg(any(test, feature = "test-support"))]
-pub use engine::test_support;

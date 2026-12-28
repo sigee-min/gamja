@@ -25,7 +25,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 transport = { path = "../../crates/transport", features = ["table"] }
-autopilot = { path = "../../crates/autopilot", features = ["test-support"] }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["config-test-support"] }
 contracts-test-support = { path = "../../crates/contracts-test-support", features = ["control", "table"] }
 http-body-util.workspace = true

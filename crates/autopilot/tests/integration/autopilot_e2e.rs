@@ -437,7 +437,7 @@ async fn plane1_zero_llm_coalescer_maintenance_rollback_and_human_approval() {
         json!({"scrub_lag_pct": 22}),
     );
     assert!(matches!(
-        off.ingest_ticket(a3).await.unwrap(),
+        off.handle_ticket(a3).await.unwrap(),
         TicketOutcome::Completed { .. }
     ));
     let last = backend.tier1.lock().unwrap().last().unwrap().clone();

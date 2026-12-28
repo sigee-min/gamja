@@ -7,7 +7,6 @@ publish.workspace = true
 
 [features]
 default = []
-test-support = []
 
 [dependencies]
 getrandom.workspace = true

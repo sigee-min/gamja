@@ -11,24 +11,24 @@ use crate::{
     audit::AuditLog,
     playbooks::ClusterBackend,
     policy::{ActionTier, PolicyGate, ToolDefinition},
-    provider::{
-        ChatCompletionResponse, ChatMessage, LlmClient, ModelTier, ProviderError, ToolCall,
-    },
+    provider::{ChatMessage, LlmClient, ModelTier, ToolCall},
     scrubber::{ScrubReport, scrub_outbound},
 };
 use std::sync::Arc;
 use strategies::UnlockedRunnerHost;
 
+const ASK_SYSTEM_PROMPT: &str = concat!(
+    "You are Gamja Autopilot On-Demand Admin Pilot (Plane 2). ",
+    "Explain native DecisionPrescriptions, root causes, and BLAKE3 audit status concisely using ONLY Tier-0 metadata tools. ",
+    "Whenever a pending HumanApprovalCard exists, tell the operator the exact 'confirm <card_id>' command to approve it. ",
+    "Never request data-body reads."
+);
+
 pub(super) struct LlmLoopPlan {
     pub(super) client: Arc<LlmClient>,
     pub(super) backend: Arc<dyn ClusterBackend>,
-    pub(super) incident_id: Option<String>,
-    pub(super) system_prompt: &'static str,
     pub(super) user_prompt: String,
     pub(super) tools: Vec<ToolDefinition>,
-    pub(super) initial_tier: ModelTier,
-    pub(super) readonly_only: bool,
-    pub(super) maintenance_active: bool,
     pub(super) now_ms: u64,
 }
 
@@ -45,11 +45,8 @@ pub(super) struct UnlockedLoopOutcome {
 }
 
 pub(super) struct LoopRunContext<'a> {
-    pub(super) incident_id: Option<Arc<str>>,
     pub(super) evidence_summary: Option<Arc<str>>,
     pub(super) user_prompt: &'a str,
-    pub(super) readonly_only: bool,
-    pub(super) maintenance_active: bool,
     pub(super) now_ms: u64,
     pub(super) rejected_forbidden_tools: Vec<String>,
     pub(super) total_scrub: ScrubReport,
@@ -59,44 +56,24 @@ pub(super) struct LoopRunContext<'a> {
 pub(super) async fn execute_unlocked_llm_loop(
     plan: LlmLoopPlan,
 ) -> Result<UnlockedLoopOutcome, AutopilotError> {
-    run_loop(plan, LlmClient::chat_completion).await
-}
-
-async fn run_loop(
-    plan: LlmLoopPlan,
-    mut complete: impl AsyncFnMut(
-        &LlmClient,
-        ModelTier,
-        &[ChatMessage],
-        &[ToolDefinition],
-    ) -> Result<(ChatCompletionResponse, ScrubReport), ProviderError>,
-) -> Result<UnlockedLoopOutcome, AutopilotError> {
     let LlmLoopPlan {
         client,
         backend,
-        incident_id,
-        system_prompt,
         user_prompt,
         tools,
-        initial_tier,
-        readonly_only,
-        maintenance_active,
         now_ms,
     } = plan;
 
     let max_steps = client.config().effective_max_steps();
-    let mut tier = initial_tier;
+    let mut tier = ModelTier::Fast;
     let mut messages = vec![
-        ChatMessage::system(system_prompt),
+        ChatMessage::system(ASK_SYSTEM_PROMPT),
         ChatMessage::user(user_prompt.as_str()),
     ];
     let mut host = UnlockedRunnerHost::new(backend);
     let mut ctx = LoopRunContext {
-        incident_id: incident_id.as_deref().map(Arc::from),
         evidence_summary: None,
         user_prompt: &user_prompt,
-        readonly_only,
-        maintenance_active,
         now_ms,
         rejected_forbidden_tools: Vec::new(),
         total_scrub: ScrubReport::default(),
@@ -109,7 +86,7 @@ async fn run_loop(
         steps_taken += 1;
         let actor = AuditLog::autopilot_actor(tier.model_name(client.config()));
 
-        let (resp, req_scrub) = complete(&client, tier, &messages, &tools).await?;
+        let (resp, req_scrub) = client.chat_completion(tier, &messages, &tools).await?;
         ctx.total_scrub.merge(&req_scrub);
 
         let Some(choice) = resp.choices.into_iter().next() else {
@@ -228,7 +205,7 @@ async fn dispatch_tool_call_on(
     let raw_name = tc.function.name;
     let parsed_args: serde_json::Value = serde_json::from_str(&tc.function.arguments)
         .unwrap_or_else(|_| serde_json::json!({ "raw": tc.function.arguments }));
-    let decision = PolicyGate::evaluate(&raw_name, &parsed_args, ctx.maintenance_active);
+    let decision = PolicyGate::evaluate(&raw_name, &parsed_args, false);
     let payload = strategies::dispatch_policy_decision(host, decision, actor, ctx).await;
     ChatMessage::tool_result(tc.id, raw_name, payload)
 }
