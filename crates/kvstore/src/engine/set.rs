@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, HashSet};
 
 use bytes::Bytes;
-use contracts::table::{AttributeValue, Item, MAX_QUERY_LIMIT, TableKey, TransactWriteAction};
+use contracts::table::{AttributeValue, Item, TableKey, TransactWriteAction};
 
 use super::schema::{self, ATTR_MEMBER, ATTR_PK, ATTR_SK, KeyType, Keyspace};
-use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
+use super::storage::TxStep;
 use super::{KvEngine, QuerySkFilter, arity_err};
 use crate::resp::RespValue;
 
@@ -32,7 +32,7 @@ fn sadd_atomic(
     pk: &str,
     operands: &[&[u8]],
 ) -> Result<u64, RespValue> {
-    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
+    engine.retry_tx(|| {
         let raw_meta = engine.get_raw_meta(pk)?;
         let (publication, mut meta, is_new) =
             engine.plan_value(pk, raw_meta.as_ref(), KeyType::Set)?;
@@ -54,7 +54,7 @@ fn sadd_atomic(
             for mut item in engine.batch_get_chunked(&keys)? {
                 let member = take_set_member(&mut item, meta.version)?;
                 if !requested.contains(member.as_slice()) {
-                    return Err(RespValue::error("ERR corrupt set key"));
+                    return Err(RespValue::error("ERR corrupt set key").into());
                 }
                 found.insert(member);
             }
@@ -74,23 +74,18 @@ fn sadd_atomic(
             }
         }
         if added == 0 && !is_new {
-            if !engine.collection_unchanged(pk, raw_meta.as_ref())? {
-                continue;
-            }
-            return Ok(0);
+            return Ok(if engine.collection_unchanged(pk, raw_meta.as_ref())? {
+                TxStep::Done(0)
+            } else {
+                TxStep::Retry
+            });
         }
 
         meta.len = meta.len.saturating_add(added);
         let index_key = is_new.then_some((ks, raw_key));
         publication.publish_collection(engine, pk, &mut meta, index_key, &mut actions)?;
-
-        match engine.transact_write_cond(actions) {
-            Ok(()) => return Ok(added),
-            Err(WriteErr::Conflict) => continue,
-            Err(WriteErr::Fatal(e)) => return Err(e),
-        }
-    }
-    Err(conflict_err())
+        Ok(TxStep::Commit(actions, added))
+    })
 }
 
 /// `SREM key member [member ...]`
@@ -128,34 +123,20 @@ pub(super) fn cmd_smembers(
     };
 
     let prefix = schema::set_prefix(meta.version);
-    if let Err(e) = budget.charge(super::aggregate_header_len(0), &[]) {
-        return e;
-    }
     let mut out = Vec::new();
-    let mut start_key = None;
-    loop {
-        let resp = match engine.query_pk(
-            &pk,
-            QuerySkFilter::BeginsWith(&prefix),
-            budget.page_limit(MAX_QUERY_LIMIT),
-            start_key,
-        ) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        for mut item in resp.items {
-            let member = match take_set_member(&mut item, meta.version) {
-                Ok(member) => member,
-                Err(e) => return e,
-            };
-            if let Err(e) = budget.push(&mut out, RespValue::BulkString(Bytes::from(member))) {
-                return e;
+    if let Err(e) = engine.scan_collection_pages(
+        &pk,
+        QuerySkFilter::BeginsWith(&prefix),
+        &mut budget,
+        |items, budget| {
+            for mut item in items {
+                let member = take_set_member(&mut item, meta.version)?;
+                budget.push(&mut out, RespValue::BulkString(Bytes::from(member)))?;
             }
-        }
-        match resp.last_evaluated_key {
-            Some(lk) => start_key = Some(lk),
-            None => break,
-        }
+            Ok(())
+        },
+    ) {
+        return e;
     }
     let count = out.len();
     engine.finish_collection_count(&pk, &meta, RespValue::Set(out), count, meta.len)

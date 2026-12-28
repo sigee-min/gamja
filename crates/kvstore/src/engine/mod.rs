@@ -293,14 +293,6 @@ impl KvEngine {
         self.clock.now_ms()
     }
 
-    /// Decode a `RespValue` command frame and execute it against `session`.
-    pub fn execute_frame(&self, session: &mut SessionState, frame: &RespValue) -> RespValue {
-        let Some(args) = frame.into_command_args() else {
-            return RespValue::error("ERR invalid command frame");
-        };
-        self.execute(session, &args)
-    }
-
     /// Execute a parsed command slice `[cmd, arg1, arg2, ...]` against `session`.
     pub fn execute(&self, session: &mut SessionState, cmd: &[Bytes]) -> RespValue {
         self.dispatch(
@@ -452,6 +444,7 @@ impl KvEngine {
 }
 
 /// Sort-key filter variants for bounded `QueryReq`.
+#[derive(Clone, Copy)]
 pub(crate) enum QuerySkFilter<'a> {
     All,
     BeginsWith(&'a str),

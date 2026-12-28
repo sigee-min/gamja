@@ -5,7 +5,7 @@ use contracts::table::{AttributeValue, TransactWriteAction};
 use super::{
     KvEngine,
     schema::{self, ATTR_SK, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace},
-    storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err},
+    storage::TxStep,
 };
 use crate::resp::RespValue;
 
@@ -26,13 +26,13 @@ impl Removal {
         let (pk, unique) = super::prepare_operands(ks, args, cmd, noun, schema::check_field_len)?;
         let key = &args[0];
 
-        for _ in 0..MAX_TX_CONFLICT_RETRIES {
+        engine.retry_tx(|| {
             let meta = engine.get_fence(&pk)?;
             let Some(prev) = meta.filter(|m| m.is_live(engine.now_ms())) else {
-                return Ok(0);
+                return Ok(TxStep::Done(0));
             };
             if prev.kind != kind {
-                return Err(RespValue::error(ERR_WRONGTYPE));
+                return Err(RespValue::error(ERR_WRONGTYPE).into());
             }
             let mut keys = Vec::with_capacity(unique.len());
             for operand in &unique {
@@ -40,44 +40,35 @@ impl Removal {
             }
             let existing = engine.batch_get_field_keys(&keys)?;
             if existing.is_empty() {
-                if !engine.collection_unchanged(&pk, Some(&prev))? {
-                    continue;
-                }
-                return Ok(0);
+                return Ok(if engine.collection_unchanged(&pk, Some(&prev))? {
+                    TxStep::Done(0)
+                } else {
+                    TxStep::Retry
+                });
             }
 
             let removed = existing.len();
             let Some(remaining) = engine.checked_remove_len(&pk, &prev, removed as u64)? else {
-                continue;
-            };
-            let delete = |key| TransactWriteAction::Delete {
-                table_id: engine.table_id(),
-                key,
-                condition: None,
+                return Ok(TxStep::Retry);
             };
             let mut actions = Vec::with_capacity(removed + 2);
             for mut item in existing {
                 let Some(AttributeValue::S(sk)) = item.remove(ATTR_SK) else {
-                    return Err(RespValue::error("ERR missing collection sort key"));
+                    return Err(RespValue::error("ERR missing collection sort key").into());
                 };
-                actions.push(delete(schema::table_key(&pk, sk)));
+                actions.push(TransactWriteAction::Delete {
+                    table_id: engine.table_id(),
+                    key: schema::table_key(&pk, sk),
+                    condition: None,
+                });
             }
-            let publication = engine.publication(&pk, Some(&prev), false)?;
-            if remaining == 0 {
-                publication.retire(engine, &pk, &mut actions);
-                actions.push(delete(schema::key_index_key(ks, key)?));
-            } else {
-                let mut next = prev.clone();
-                next.len = remaining;
-                next.rev = KeyMeta::next_rev(Some(&prev));
-                publication.publish(engine, &pk, &mut next, &mut actions);
-            }
-            match engine.transact_write_cond(actions) {
-                Ok(()) => return Ok(removed as i64),
-                Err(WriteErr::Conflict) => continue,
-                Err(WriteErr::Fatal(e)) => return Err(e),
-            }
-        }
-        Err(conflict_err())
+            let mut next = prev.clone();
+            next.len = remaining;
+            next.rev = KeyMeta::next_rev(Some(&prev));
+            engine
+                .publication(&pk, Some(&prev), false)?
+                .finish_collection_removal(engine, ks, key, &pk, &mut next, &mut actions)?;
+            Ok(TxStep::Commit(actions, removed as i64))
+        })
     }
 }

@@ -6,7 +6,7 @@ use bytes::Bytes;
 use contracts::table::{MAX_TRANSACT_WRITE_ITEMS, TransactWriteAction};
 
 use super::schema::{self, ERR_WRONGTYPE, KeyType, Keyspace, MAX_CMD_KEYS, META_SK};
-use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
+use super::storage::{TxStep, conflict_err};
 use super::{KvEngine, arity_err};
 use crate::resp::RespValue;
 
@@ -93,51 +93,41 @@ pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         }
     }
 
-    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let raw_meta = match engine.get_fence(&pk) {
-            Ok(m) => m,
-            Err(e) => return e,
-        };
-        let now = engine.now_ms();
-        let exp_ms = match ttl {
-            Some((duration, is_ms)) => {
-                match super::key_scan::expiry_deadline_ms(now, duration, is_ms) {
-                    Some(exp) => Some(exp),
-                    None => return RespValue::error("ERR invalid expire time in 'set' command"),
+    engine
+        .retry_tx(|| {
+            let raw_meta = engine.get_fence(&pk)?;
+            let now = engine.now_ms();
+            let exp_ms = match ttl {
+                Some((duration, is_ms)) => {
+                    let Some(exp) = super::key_scan::expiry_deadline_ms(now, duration, is_ms)
+                    else {
+                        return Err(
+                            RespValue::error("ERR invalid expire time in 'set' command").into()
+                        );
+                    };
+                    Some(exp)
                 }
+                None => None,
+            };
+            let live = raw_meta.as_ref().is_some_and(|m| m.is_live(now));
+            if (only_if_absent && live) || (only_if_present && !live) {
+                return Ok(TxStep::Done(RespValue::Null));
             }
-            None => None,
-        };
-        let live = raw_meta.as_ref().is_some_and(|m| m.is_live(now));
-        if (only_if_absent && live) || (only_if_present && !live) {
-            return RespValue::Null;
-        }
 
-        let publication = match engine.publication(&pk, raw_meta.as_ref(), true) {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-
-        let mut new_meta = publication.fresh(KeyType::String, raw_meta.as_ref());
-        new_meta.exp_ms = exp_ms;
-        new_meta.val = Some(val.to_vec());
-        let idx_item = match schema::key_index_item(ks, key, new_meta.version, new_meta.exp_ms) {
-            Ok(i) => i,
-            Err(e) => return e,
-        };
-        let mut actions = vec![TransactWriteAction::Put {
-            table_id: engine.table_id(),
-            item: idx_item,
-            condition: None,
-        }];
-        publication.publish(engine, &pk, &mut new_meta, &mut actions);
-        match engine.transact_write_cond(actions) {
-            Ok(()) => return RespValue::ok(),
-            Err(WriteErr::Conflict) => continue,
-            Err(WriteErr::Fatal(e)) => return e,
-        }
-    }
-    conflict_err()
+            let publication = engine.publication(&pk, raw_meta.as_ref(), true)?;
+            let mut new_meta = publication.fresh(KeyType::String, raw_meta.as_ref());
+            new_meta.exp_ms = exp_ms;
+            new_meta.val = Some(val.to_vec());
+            let idx_item = schema::key_index_item(ks, key, new_meta.version, new_meta.exp_ms)?;
+            let mut actions = vec![TransactWriteAction::Put {
+                table_id: engine.table_id(),
+                item: idx_item,
+                condition: None,
+            }];
+            publication.publish(engine, &pk, &mut new_meta, &mut actions);
+            Ok(TxStep::Commit(actions, RespValue::ok()))
+        })
+        .unwrap_or_else(std::convert::identity)
 }
 
 /// `MGET key [key ...]`
@@ -223,40 +213,30 @@ pub fn cmd_mset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         return RespValue::error("ERR value exceeds storage limit");
     }
 
-    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let mut plans = match engine.plan_replacements(&order) {
-            Ok(plans) => plans,
-            Err(WriteErr::Conflict) => continue,
-            Err(WriteErr::Fatal(e)) => return e,
-        };
-        let mut actions = Vec::with_capacity(order.len() * 3);
-        for pk in &order {
-            let Some(&(raw_key, raw_val)) = dedup.get(pk) else {
-                continue;
-            };
-            let Some((publication, mut meta)) = plans.remove(pk) else {
-                return RespValue::error("ERR missing publication plan");
-            };
-            let version = meta.version;
-            meta.val = Some(raw_val.to_vec());
-            publication.publish(engine, pk, &mut meta, &mut actions);
-            match schema::key_index_item(ks, raw_key, version, None) {
-                Ok(idx) => actions.push(TransactWriteAction::Put {
+    engine
+        .retry_tx(|| {
+            let mut plans = engine.plan_replacements(&order)?;
+            let mut actions = Vec::with_capacity(order.len() * 3);
+            for pk in &order {
+                let Some(&(raw_key, raw_val)) = dedup.get(pk) else {
+                    continue;
+                };
+                let Some((publication, mut meta)) = plans.remove(pk) else {
+                    return Err(RespValue::error("ERR missing publication plan").into());
+                };
+                let version = meta.version;
+                meta.val = Some(raw_val.to_vec());
+                publication.publish(engine, pk, &mut meta, &mut actions);
+                let idx = schema::key_index_item(ks, raw_key, version, None)?;
+                actions.push(TransactWriteAction::Put {
                     table_id: engine.table_id(),
                     item: idx,
                     condition: None,
-                }),
-                Err(e) => return e,
+                });
             }
-        }
-
-        match engine.transact_write_cond(actions) {
-            Ok(()) => return RespValue::ok(),
-            Err(WriteErr::Conflict) => continue,
-            Err(WriteErr::Fatal(e)) => return e,
-        }
-    }
-    conflict_err()
+            Ok(TxStep::Commit(actions, RespValue::ok()))
+        })
+        .unwrap_or_else(std::convert::identity)
 }
 
 /// `INCR key`, `DECR key`, `INCRBY key increment`
@@ -290,48 +270,32 @@ pub fn cmd_incr_by(
         Err(e) => return e,
     };
 
-    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let mut raw_meta = match engine.get_raw_meta(&pk) {
-            Ok(m) => m,
-            Err(e) => return e,
-        };
-        let payload = raw_meta.as_mut().and_then(|m| m.val.take());
-        let (publication, mut new_meta, need_index) =
-            match engine.plan_value(&pk, raw_meta.as_ref(), KeyType::String) {
-                Ok(p) => p,
-                Err(e) => return e,
+    engine
+        .retry_tx(|| {
+            let mut raw_meta = engine.get_raw_meta(&pk)?;
+            let payload = raw_meta.as_mut().and_then(|m| m.val.take());
+            let (publication, mut new_meta, need_index) =
+                engine.plan_value(&pk, raw_meta.as_ref(), KeyType::String)?;
+            let current = if need_index {
+                0
+            } else {
+                schema::parse_i64_arg(&string_payload(payload)?)?
             };
-        let current = if need_index {
-            0
-        } else {
-            match string_payload(payload).and_then(|bytes| schema::parse_i64_arg(&bytes)) {
-                Ok(v) => v,
-                Err(e) => return e,
+            let Some(next_val) = current.checked_add(delta) else {
+                return Err(RespValue::error("ERR increment or decrement would overflow").into());
+            };
+            new_meta.val = Some(next_val.to_string().into_bytes());
+            let mut actions = Vec::new();
+            if need_index {
+                let item = schema::key_index_item(ks, key, new_meta.version, new_meta.exp_ms)?;
+                actions.push(TransactWriteAction::Put {
+                    table_id: engine.table_id(),
+                    item,
+                    condition: None,
+                });
             }
-        };
-        let Some(next_val) = current.checked_add(delta) else {
-            return RespValue::error("ERR increment or decrement would overflow");
-        };
-        new_meta.val = Some(next_val.to_string().into_bytes());
-        let mut actions = Vec::new();
-        if need_index {
-            let item = match schema::key_index_item(ks, key, new_meta.version, new_meta.exp_ms) {
-                Ok(i) => i,
-                Err(e) => return e,
-            };
-            actions.push(TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item,
-                condition: None,
-            });
-        }
-        publication.publish(engine, &pk, &mut new_meta, &mut actions);
-        let write_res = engine.transact_write_cond(actions);
-        match write_res {
-            Ok(()) => return RespValue::integer(next_val),
-            Err(WriteErr::Conflict) => continue,
-            Err(WriteErr::Fatal(e)) => return e,
-        }
-    }
-    conflict_err()
+            publication.publish(engine, &pk, &mut new_meta, &mut actions);
+            Ok(TxStep::Commit(actions, RespValue::integer(next_val)))
+        })
+        .unwrap_or_else(std::convert::identity)
 }

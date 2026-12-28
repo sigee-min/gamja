@@ -85,6 +85,28 @@ impl Publication {
         }
         Ok(())
     }
+
+    pub fn finish_collection_removal(
+        self,
+        engine: &KvEngine,
+        ks: &Keyspace,
+        raw_key: &[u8],
+        pk: &str,
+        next: &mut KeyMeta,
+        actions: &mut Vec<TransactWriteAction>,
+    ) -> Result<(), RespValue> {
+        if next.len == 0 {
+            self.retire(engine, pk, actions);
+            actions.push(TransactWriteAction::Delete {
+                table_id: engine.table_id(),
+                key: schema::key_index_key(ks, raw_key)?,
+                condition: None,
+            });
+        } else {
+            self.publish(engine, pk, next, actions);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
