@@ -6,13 +6,13 @@ import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
+import type { HookFormInput } from '@/components/shared/useHookActions';
 import { t } from '@/lib/i18n';
 import type { HookPreset, Locale } from '@/lib/types';
-import type { CreateUserWebhookInput } from './useUserWebhooks';
 
 const PRESET_EVENTS = ['object.created', 'object.deleted', 'table.item.*', 'registry.image.pushed'] as const;
-const INITIAL: CreateUserWebhookInput = {
-  id: '', name: '', preset: 'webhook', url: '', eventFilter: 'object.created, object.deleted',
+const INITIAL: HookFormInput = {
+  id: '', name: '', preset: 'webhook', severity: 'info', url: '', eventFilter: 'object.created, object.deleted',
   secret: '', dedupSecs: '30', enabled: true,
 };
 
@@ -21,12 +21,12 @@ export interface CreateSheetProps {
   onOpenChange: (open: boolean) => void;
   saving: boolean;
   locale: Locale;
-  onSubmit: (input: CreateUserWebhookInput) => Promise<boolean>;
+  onSubmit: (input: HookFormInput) => Promise<boolean>;
 }
 
 export function CreateSheet({ open, onOpenChange, saving, locale, onSubmit }: CreateSheetProps) {
-  const [form, setForm] = React.useState<CreateUserWebhookInput>(INITIAL);
-  const patch = (p: Partial<CreateUserWebhookInput>) => setForm((prev) => ({ ...prev, ...p }));
+  const [form, setForm] = React.useState<HookFormInput>(INITIAL);
+  const patch = (p: Partial<HookFormInput>) => setForm((prev) => ({ ...prev, ...p }));
   const tokens = form.eventFilter.split(',').map((s) => s.trim()).filter(Boolean);
   const inputField = (labelKey: string, key: 'id' | 'name' | 'url' | 'dedupSecs' | 'secret', props?: React.ComponentProps<typeof Input>) => (
     <FormField label={t(labelKey, undefined, locale)}>

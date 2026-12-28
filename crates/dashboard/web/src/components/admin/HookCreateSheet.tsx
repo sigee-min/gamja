@@ -1,16 +1,15 @@
 import { t } from '@/lib/i18n';
 import * as React from 'react';
-import { useNotifications } from '@/components/shared/notifications';
+import type { HookFormInput } from '@/components/shared/useHookActions';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
-import { upsertHook } from '@/lib/api';
 import type { HookPreset, HookSeverity } from '@/lib/types';
 
-const INITIAL = {
-  id: '', name: '', preset: 'webhook' as HookPreset, severity: 'warning' as HookSeverity,
+const INITIAL: HookFormInput = {
+  id: '', name: '', preset: 'webhook', severity: 'warning',
   url: '', eventFilter: '', dedupSecs: '60', secret: '', enabled: true,
 };
 const PRESETS: Array<[HookPreset, string]> = [
@@ -18,18 +17,16 @@ const PRESETS: Array<[HookPreset, string]> = [
   ['teams', 'Teams'], ['pager_duty', 'PagerDuty'], ['opsgenie', 'Opsgenie'],
 ];
 
-export function HookCreateSheet({ open, onOpenChange, takenIds, csrfToken, onSaved }: {
+export function HookCreateSheet({ open, onOpenChange, takenIds, saving, onSubmit }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** Saving under one of these IDs replaces that webhook. */
   takenIds: string[];
-  csrfToken: string;
-  onSaved: () => void;
+  saving: boolean;
+  onSubmit: (input: HookFormInput) => Promise<boolean>;
 }) {
-  const { done, failed } = useNotifications();
   const [form, setForm] = React.useState(INITIAL);
-  const [busy, setBusy] = React.useState(false);
-  const patch = (p: Partial<typeof INITIAL>) => setForm((prev) => ({ ...prev, ...p }));
+  const patch = (p: Partial<HookFormInput>) => setForm((prev) => ({ ...prev, ...p }));
   const field = (id: string, labelKey: string, value: string, onChange: (v: string) => void, props?: React.ComponentProps<typeof Input>, hintKey?: string) => (
     <div className="space-y-2">
       <label htmlFor={id} className="block text-sm font-medium text-ink">{t(labelKey)}</label>
@@ -40,27 +37,9 @@ export function HookCreateSheet({ open, onOpenChange, takenIds, csrfToken, onSav
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    const id = form.id.trim();
-    const name = form.name.trim();
-    const url = form.url.trim();
-    if (!id || !name || !url) return;
-    const operation = { action: t('deliverySecurity.save_hook'), target: name };
-    setBusy(true);
-    try {
-      await upsertHook({
-        id, name, preset: form.preset, url, enabled: form.enabled,
-        dedup_window_secs: Math.max(0, Number(form.dedupSecs) || 0),
-        ...(form.secret.trim() ? { secret: form.secret.trim() } : {}),
-        filter: { event_types: form.eventFilter.split(',').map((s) => s.trim()).filter(Boolean), min_severity: form.severity, subjects: [] },
-      }, csrfToken);
-      done(operation);
+    if (await onSubmit(form)) {
       setForm((prev) => ({ ...prev, id: '', name: '', url: '', eventFilter: '', secret: '' }));
       onOpenChange(false);
-      onSaved();
-    } catch (err) {
-      failed(operation, err);
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -104,8 +83,8 @@ export function HookCreateSheet({ open, onOpenChange, takenIds, csrfToken, onSav
             </div>
           </SheetBody>
           <SheetFooter>
-            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)} disabled={busy}>{t('op.cancel')}</Button>
-            <Button type="submit" variant="primary" loading={busy}>{t('deliverySecurity.save_hook')}</Button>
+            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)} disabled={saving}>{t('op.cancel')}</Button>
+            <Button type="submit" variant="primary" loading={saving}>{t('deliverySecurity.save_hook')}</Button>
           </SheetFooter>
         </form>
       </SheetContent>
