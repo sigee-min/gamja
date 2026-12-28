@@ -8,10 +8,9 @@ mod state_io;
 mod worker;
 pub use config::Config;
 #[cfg(test)]
-use worker::{connection, process};
+use worker::process;
 use worker::{send_pair, send_record};
 mod operations;
-mod pair;
 mod reads;
 mod replay;
 
@@ -132,8 +131,6 @@ struct Shared {
     stable_writes: stable_write::Inodes,
     admission: Admission,
     administration: Mutex<()>,
-    pairs: pair::Counters,
-    batches: batch::Counters,
     reader: Mutex<Option<reads::Lane>>,
     expiry_persister: expiry_persist::ExpiryPersister,
 }
@@ -278,8 +275,6 @@ impl Server {
                 stable_writes: stable_write::Inodes::default(),
                 admission: Admission::default(),
                 administration: Mutex::new(()),
-                pairs: pair::Counters::new(),
-                batches: batch::Counters::new(),
                 reader: Mutex::new(None),
                 expiry_persister: expiry_persist::ExpiryPersister::default(),
             }),

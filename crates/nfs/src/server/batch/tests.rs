@@ -1,11 +1,9 @@
-use super::super::{
-    self as server,
-    pair::tests::{Fixture, support::RealNfsFs},
-};
+use super::super::{self as server, Config, Server, operations};
 use super::*;
-use crate::{filesystem::FileSystem, wire::*};
-use nfs_v4::{CompoundRes, ResOpData};
-use onc_xdr::Unpack;
+use crate::filesystem::FileSystem;
+use contracts::files::{FileKind, FileSetAttributes};
+use nfs_v4::{ArgOp, AttrRequest, CompoundArgs, CompoundRes, ResOpData};
+use onc_xdr::{Pack, Unpack};
 use std::{
     collections::VecDeque,
     io::Write,
@@ -15,15 +13,94 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+#[allow(dead_code)]
+#[path = "../../../tests/integration/support/mod.rs"]
+mod support;
+use support::{MemoryTableStore, RealNfsFs};
 
 const PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 
-fn fx() -> Fixture {
-    let f = Fixture::with_io_bytes(true, WRITE_BYTES);
-    f.fs.batch_limit.store(4, Ordering::Relaxed);
-    f.fs.buffers.limit.store(32 << 20, Ordering::Relaxed);
-    f
+struct Fixture {
+    server: Server,
+    fs: Arc<RealNfsFs>,
+    inode: u64,
+    handle: Vec<u8>,
 }
+impl Fixture {
+    fn new() -> Self {
+        let fs = Arc::new(RealNfsFs::new());
+        fs.batch_limit.store(4, Ordering::Relaxed);
+        fs.prepare_enabled.store(true, Ordering::Relaxed);
+        fs.buffers.limit.store(32 << 20, Ordering::Relaxed);
+        let inode = fs
+            .create(
+                1,
+                "file",
+                FileKind::File,
+                &FileSetAttributes::default(),
+                None,
+            )
+            .unwrap();
+        let mut cfg = Config::with_tables(Arc::new(MemoryTableStore::default()).client());
+        (cfg.max_io_bytes, cfg.max_record_bytes) = (WRITE_BYTES as u32, WRITE_BYTES + 4096);
+        let server = Server::bind("127.0.0.1:0", fs.clone(), cfg).unwrap();
+        let handle = operations::handle((inode, 1), &server.shared.state.lock(), fs.export_id());
+        Self {
+            server,
+            fs,
+            inode,
+            handle,
+        }
+    }
+    fn request(
+        &self,
+        xid: u32,
+        offset: u64,
+        uid: u32,
+        stateid: [u8; 16],
+        attrs: Option<u64>,
+    ) -> Vec<u8> {
+        let data = vec![xid as u8; self.server.shared.config.max_io_bytes as usize];
+        let mut ops = vec![
+            ArgOp::Putfh(self.handle.clone()),
+            ArgOp::Write {
+                stateid,
+                offset,
+                stable: 0,
+                data,
+            },
+        ];
+        if let Some(b) = attrs {
+            ops.push(ArgOp::Getattr(AttrRequest {
+                words: vec![b as u32, (b >> 32) as u32],
+            }));
+        }
+        let mut body = Vec::new();
+        CompoundArgs {
+            tag: format!("batch-{xid}"),
+            minorversion: 0,
+            ops,
+        }
+        .pack(&mut body)
+        .unwrap();
+        let mut auth = Encoder::default();
+        auth.u32(1);
+        auth.string("test");
+        for w in [uid, uid, 0] {
+            auth.u32(w);
+        }
+        let mut call = Encoder::default();
+        for w in [xid, 0, 2, 100003, 4, 1, 1] {
+            call.u32(w);
+        }
+        call.opaque(&auth.bytes);
+        call.u32(0);
+        call.opaque(&[]);
+        call.fixed(&body);
+        call.bytes
+    }
+}
+
 fn cnt(a: &AtomicUsize) -> usize {
     a.load(Ordering::Relaxed)
 }
@@ -67,21 +144,21 @@ impl Incoming {
     }
 }
 impl receive::Input for Incoming {
-    fn preview(&mut self, inode: u64, sh: &Shared) -> io::Result<receive::Available> {
+    fn preview(&mut self, inode: u64, sh: &Shared) -> io::Result<Option<receive::Frame>> {
         self.previews += 1;
         let Some(bytes) = self.frames.front() else {
-            return Ok(receive::Available::MarkerMissing);
+            return Ok(None);
         };
         let Some(credit) = sh.extra_record_credits(1) else {
-            return Ok(receive::Available::CreditRefused);
+            return Ok(None);
         };
         let Some(Ok(lease)) = sh
             .fs
             .reserve_write_buffer(inode, bytes.len() + receive::RECORD_OVERHEAD)
         else {
-            return Ok(receive::Available::Refused);
+            return Ok(None);
         };
-        Ok(receive::Available::Frame(receive::Frame {
+        Ok(Some(receive::Frame {
             bytes: bytes.clone(),
             _lease: lease,
             credit,
@@ -123,7 +200,7 @@ fn run(f: &Fixture, bytes: Vec<u8>, inc: &mut Incoming) -> Vec<bytes::Bytes> {
 
 #[test]
 fn four_complete_records_publish_once_stop_at_cap_and_release_raw_before_sender() {
-    let f = fx();
+    let f = Fixture::new();
     let calls: Vec<_> = [1 << 4, 1 << 8, 1 << 19, 1 << 63]
         .into_iter()
         .enumerate()
@@ -142,12 +219,8 @@ fn four_complete_records_publish_once_stop_at_cap_and_release_raw_before_sender(
     assert_eq!(replies.len(), 4);
     assert_eq!((inc.consumed, inc.previews, inc.frames.len()), (3, 3, 1));
     assert_eq!(
-        (
-            cnt(&f.fs.batch_calls),
-            cnt(&f.fs.write_calls),
-            cnt(&f.fs.pair_calls)
-        ),
-        (1, 0, 0)
+        (cnt(&f.fs.prepared_publications), cnt(&f.fs.write_calls)),
+        (1, 0)
     );
     for r in &replies {
         let r = decode(r);
@@ -186,14 +259,17 @@ fn four_complete_records_publish_once_stop_at_cap_and_release_raw_before_sender(
     }
 
     // Post-commit snapshot failure only fails that RPC while later suffixes retry cleanly.
-    let f = fx();
+    let f = Fixture::new();
     f.fs.post_getattr_failures.store(1, Ordering::Relaxed);
     let mut inc = Incoming::new((1..4).map(|i| call(&f, i)));
     let replies = run(&f, first(&call(&f, 0), &f), &mut inc);
     assert!(
         decode(&replies[0]).status == IO && replies[1..].iter().all(|r| decode(r).status == OK)
     );
-    assert_eq!((cnt(&f.fs.batch_calls), cnt(&f.fs.write_calls)), (1, 0));
+    assert_eq!(
+        (cnt(&f.fs.prepared_publications), cnt(&f.fs.write_calls)),
+        (1, 0)
+    );
 }
 
 #[test]
@@ -203,12 +279,11 @@ fn cross_inode_group_returns_member_results_and_never_splits_an_uncertain_commit
         (true, false, [DELAY, ACCESS]),
         (false, true, [IO, IO]),
     ] {
-        let mut f = fx();
+        let mut f = Fixture::new();
         Arc::get_mut(&mut f.server.shared)
             .unwrap()
             .config
             .cross_inode_write_groups = true;
-        f.fs.prepare_enabled.store(true, Ordering::Relaxed);
         let other =
             f.fs.create(
                 1,
@@ -244,12 +319,8 @@ fn cross_inode_group_returns_member_results_and_never_splits_an_uncertain_commit
             );
         }
         assert_eq!(
-            (
-                cnt(&f.fs.prepared_publications),
-                cnt(&f.fs.batch_calls),
-                cnt(&f.fs.write_calls)
-            ),
-            (usize::from(!reject), 0, 0)
+            (cnt(&f.fs.prepared_publications), cnt(&f.fs.write_calls)),
+            (usize::from(!reject), 0)
         );
         for (inode, val) in [(f.inode, 10), (other, 11)] {
             let bytes = f.fs.read_bytes(inode);
@@ -263,7 +334,7 @@ fn cross_inode_group_returns_member_results_and_never_splits_an_uncertain_commit
     }
 
     // Invalid batch counts replay SERVERFAULT without retry.
-    let f = fx();
+    let f = Fixture::new();
     f.fs.batch_invalid_counts.store(true, Ordering::Relaxed);
     let calls: Vec<_> = (0..4).map(|i| call(&f, i)).collect();
     let mut inc = Incoming::new(calls[1..].iter().cloned());
@@ -276,5 +347,8 @@ fn cross_inode_group_returns_member_results_and_never_splits_an_uncertain_commit
             *r
         );
     }
-    assert_eq!((cnt(&f.fs.batch_calls), cnt(&f.fs.write_calls)), (1, 0));
+    assert_eq!(
+        (cnt(&f.fs.prepared_publications), cnt(&f.fs.write_calls)),
+        (1, 0)
+    );
 }

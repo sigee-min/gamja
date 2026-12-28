@@ -192,69 +192,10 @@ impl FileSystem for RemoteExport {
             .map_err(NfsError::from)
     }
 
-    fn write_pair(
-        &self,
-        inode: u64,
-        first_offset: u64,
-        first: &[u8],
-        second_offset: u64,
-        second: &[u8],
-    ) -> Option<Result<[usize; 2]>> {
-        let ops = [
-            WriteSlice {
-                inode,
-                offset: first_offset,
-                data: first,
-                precondition: None,
-            },
-            WriteSlice {
-                inode,
-                offset: second_offset,
-                data: second,
-                precondition: None,
-            },
-        ];
-        Some(
-            self.port
-                .write_group_slices(&ops)
-                .map_err(|err| NfsError::from(err.into_error()))
-                .and_then(|counts| {
-                    counts
-                        .try_into()
-                        .map_err(|_| NfsError(crate::wire::SERVERFAULT))
-                }),
-        )
-    }
-
     fn write_batch_limit(&self, _inode: u64) -> Option<Result<usize>> {
         self.info
             .write_batch_limit
             .map(|limit| Ok(limit.min(MAX_WRITE_GROUP_OPS)))
-    }
-
-    fn write_batch(&self, inode: u64, writes: &[(u64, &[u8])]) -> Option<Result<Vec<usize>>> {
-        if writes.is_empty() || writes.len() > MAX_WRITE_GROUP_OPS {
-            return None;
-        }
-        let mut ops = [WriteSlice {
-            inode: 0,
-            offset: 0,
-            data: &[],
-            precondition: None,
-        }; MAX_WRITE_GROUP_OPS];
-        for (dst, &(offset, data)) in ops.iter_mut().zip(writes) {
-            *dst = WriteSlice {
-                inode,
-                offset,
-                data,
-                precondition: None,
-            };
-        }
-        Some(
-            self.port
-                .write_group_slices(&ops[..writes.len()])
-                .map_err(|err| NfsError::from(err.into_error())),
-        )
     }
 
     fn prepare_write_batch<'a>(

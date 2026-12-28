@@ -83,32 +83,14 @@ pub trait FileSystem: Send + Sync + 'static {
     ) -> Result<usize> {
         self.write(inode, offset, input)
     }
-    /// Optional atomic FILE_SYNC4 pair. None has no effects. Some(Err) must never be
-    /// retried as individual writes: publication may have reached stable storage.
-    /// On success both returned counts must equal their complete input lengths.
-    fn write_pair(
-        &self,
-        _inode: u64,
-        _first_offset: u64,
-        _first: &[u8],
-        _second_offset: u64,
-        _second: &[u8],
-    ) -> Option<Result<[usize; 2]>> {
-        None
-    }
     /// Optional native batch capacity. This read-only query must not publish filesystem changes.
-    /// None or a limit <= 2 keeps the existing single/pair path.
+    /// None or a limit < 2 keeps the single-write path.
     fn write_batch_limit(&self, _inode: u64) -> Option<Result<usize>> {
         None
     }
     /// Reserve receive-buffer capacity before allocation/consumption. None has no effects.
     /// The owned lease must remain alive until the corresponding allocation is dropped.
     fn reserve_write_buffer(&self, _inode: u64, _bytes: usize) -> Option<Result<Box<dyn Send>>> {
-        None
-    }
-    /// Optional atomic FILE_SYNC4 publication. None has no effects. A returned error or
-    /// invalid success counts must never trigger a retry as smaller batches or single writes.
-    fn write_batch(&self, _inode: u64, _writes: &[(u64, &[u8])]) -> Option<Result<Vec<usize>>> {
         None
     }
     fn prepare_write_batch<'a>(

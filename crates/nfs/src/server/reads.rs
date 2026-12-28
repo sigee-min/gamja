@@ -1,5 +1,5 @@
 //! A single spare reader per listener overlaps ready READs without growing a queue.
-use super::{Request, Shared, operations, pair::receive::nonblocking, replay::Read};
+use super::{Request, Shared, batch::receive::nonblocking, operations, replay::Read};
 use crate::{
     filesystem::{FileSystem, ReadPreparation},
     state::State,

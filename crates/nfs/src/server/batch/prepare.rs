@@ -1,7 +1,7 @@
-use super::super::{Config, Shared, compound, operations::Handle, pair};
+use super::super::{Config, Shared, compound, operations::Handle};
 use super::{
-    Completed, Counters, Held, MAX_RECORDS, WRITE_BYTES, commit, handle_inode, lock_state,
-    original, receive,
+    Completed, Held, MAX_RECORDS, WRITE_BYTES, commit, handle_inode, original, receive, shape,
+    validate,
 };
 use crate::rpc;
 use bytes::Bytes;
@@ -18,40 +18,25 @@ pub(super) fn coordinate(
     if shared.config.max_io_bytes as usize != WRITE_BYTES {
         return Ok(None);
     }
-    let Some(first_write) = pair::shape::parse(first, &shared.config) else {
-        if first.len() >= WRITE_BYTES {
-            shared.batches.record_first_shape_rejection();
-        }
+    let Some(first_write) = shape::parse(first, &shared.config) else {
         return Ok(None);
     };
-    match input.has_write(WRITE_BYTES)? {
-        receive::Marker::Missing => {
-            shared.batches.record_lookahead_marker_missing();
-            return Ok(None);
-        }
-        receive::Marker::Invalid => {
-            shared.batches.record_lookahead_marker_invalid();
-            return Ok(None);
-        }
-        receive::Marker::Present => {}
+    if !input.has_write(WRITE_BYTES)? {
+        return Ok(None);
     }
     let Some(inode) = handle_inode(first_write.handle) else {
         return Ok(None);
     };
     let Some(Ok(limit)) = shared.fs.write_batch_limit(inode) else {
-        shared.batches.record_batch_limit_unavailable();
         return Ok(None);
     };
-    if limit <= 2 {
-        shared.batches.record_batch_limit_pair_only();
+    if limit < 2 {
         return Ok(None);
     }
     let Some(Ok(first_lease)) = capacity
         .checked_add(receive::RECORD_OVERHEAD)
         .and_then(|bytes| shared.fs.reserve_write_buffer(inode, bytes))
     else {
-        shared.batches.record_refused();
-        shared.batches.record_fallback();
         return Ok(None);
     };
     let mut credits = Default::default();
@@ -79,7 +64,7 @@ pub(super) fn coordinate(
 
 struct FirstWrite<'a> {
     frame: &'a [u8],
-    parsed: pair::shape::Write<'a>,
+    parsed: shape::Write<'a>,
     digest: [u8; 32],
     inode: u64,
 }
@@ -92,17 +77,14 @@ struct PrepareRequest<'a> {
 }
 
 struct PreflightPreview {
-    available: Option<io::Result<receive::Available>>,
+    available: Option<io::Result<Option<receive::Frame>>>,
     digest: Option<[u8; 32]>,
 }
 
 impl PreflightPreview {
-    fn capture(available: io::Result<receive::Available>, batches: &Counters) -> Self {
+    fn capture(available: io::Result<Option<receive::Frame>>) -> Self {
         let digest = match &available {
-            Ok(receive::Available::Frame(frame)) => {
-                batches.record_preflight_ready();
-                Some(*blake3::hash(frame.body()).as_bytes())
-            }
+            Ok(Some(frame)) => Some(*blake3::hash(frame.body()).as_bytes()),
             _ => None,
         };
         Self {
@@ -116,7 +98,7 @@ impl PreflightPreview {
         input: &mut impl receive::Input,
         inode: u64,
         shared: &Shared,
-    ) -> io::Result<receive::Available> {
+    ) -> io::Result<Option<receive::Frame>> {
         self.available
             .take()
             .unwrap_or_else(|| input.preview(inode, shared))
@@ -135,7 +117,7 @@ impl PreflightPreview {
 }
 
 struct FollowerContext<'a, 'b, F> {
-    first_write: &'b pair::shape::Write<'b>,
+    first_write: &'b shape::Write<'b>,
     inode: u64,
     limit: usize,
     shared: &'a Shared,
@@ -164,13 +146,13 @@ fn prepare(
     } = request;
     // Only this connection reads the socket. Keep the first preview unconsumed,
     // and defer its result until the first RPC has passed replay and state checks.
-    let mut preflight = PreflightPreview::capture(input.preview(inode, shared), &shared.batches);
+    let mut preflight = PreflightPreview::capture(input.preview(inode, shared));
     let execute = shared.replays.exclusive()?;
     if let Some(cached) = execute.lookup(peer, first_digest)? {
         preflight.discard();
         return Ok(vec![cached]);
     }
-    let mut state = lock_state(shared)?;
+    let mut state = shared.state.lock();
     let pending_expiry = match validate_first_batch_entry(&first_write, shared, &mut state) {
         Ok(pending) => pending,
         Err(early) => {
@@ -187,7 +169,6 @@ fn prepare(
             shared.enqueue_expiry_persist(pending_expiry);
             preflight.discard();
             execute.remember(peer, [(first_digest, reply.clone())])?;
-            shared.batches.record_fallback();
             return Ok(vec![reply]);
         }
     };
@@ -220,7 +201,7 @@ fn prepare(
             return Err(err);
         }
     };
-    let (replies, state) = commit::execute_and_reply(first, handle, &held, &parsed, shared, state)?;
+    let (replies, state) = commit::execute_and_reply(first, handle, &held, &parsed, shared, state);
     execute.remember(
         peer,
         std::iter::once(first_digest)
@@ -235,39 +216,29 @@ fn prepare(
 }
 
 fn validate_first_batch_entry(
-    first_write: &pair::shape::Write<'_>,
+    first_write: &shape::Write<'_>,
     shared: &Shared,
     state: &mut crate::state::State,
 ) -> std::result::Result<Option<crate::state::PendingExpiryPersist>, Bytes> {
-    match state
+    state
         .ensure_serving()
         .and_then(|_| state.reap_expired_in_memory(shared.fs.as_ref()))
-    {
-        Ok(pending) => Ok(pending),
-        Err(error) => {
-            shared.batches.record_first_state_rejection();
-            Err(Bytes::from(rpc::accepted(
+        .map_err(|error| {
+            Bytes::from(rpc::accepted(
                 first_write.xid,
                 0,
                 &compound::response(error.0, first_write.tag, 0, &[]),
-            )))
-        }
-    }
+            ))
+        })
 }
 
 fn early_or_validate_handle(
     first: &[u8],
-    first_write: &pair::shape::Write<'_>,
+    first_write: &shape::Write<'_>,
     shared: &Shared,
     state: &mut crate::state::State,
 ) -> std::result::Result<Handle, Bytes> {
-    match pair::validate(first_write, shared, state) {
-        Ok(handle) => Ok(handle),
-        Err(_) => {
-            shared.batches.record_first_state_rejection();
-            Err(Bytes::from(original(first, shared, state)))
-        }
-    }
+    validate(first_write, shared, state).map_err(|_| Bytes::from(original(first, shared, state)))
 }
 
 fn collect_followers<'a, F>(
@@ -279,8 +250,10 @@ where
 {
     let mut held = Vec::<Held<'_>>::with_capacity(ctx.limit - 1);
     while held.len() + 1 < ctx.limit {
-        let preview = ctx.preflight.take_or_preview(input, ctx.inode, ctx.shared);
-        let Some(mut frame) = next_follower_frame(preview?, &ctx.shared.batches) else {
+        let Some(mut frame) = ctx
+            .preflight
+            .take_or_preview(input, ctx.inode, ctx.shared)?
+        else {
             break;
         };
         let Some(request) = ctx.shared.enter()? else {
@@ -303,36 +276,6 @@ where
     Ok(held)
 }
 
-fn next_follower_frame(
-    available: receive::Available,
-    batches: &Counters,
-) -> Option<receive::Frame> {
-    match available {
-        receive::Available::MarkerMissing => {
-            batches.record_preview_marker_missing();
-            None
-        }
-        receive::Available::MarkerInvalid => {
-            batches.record_preview_marker_invalid();
-            None
-        }
-        receive::Available::BodyShort => {
-            batches.record_preview_body_short();
-            None
-        }
-        receive::Available::CreditRefused => {
-            batches.record_follower_credit_refusal();
-            None
-        }
-        receive::Available::Refused => {
-            batches.record_preview_buffer_refusal();
-            batches.record_refused();
-            None
-        }
-        receive::Available::Frame(frame) => Some(frame),
-    }
-}
-
 struct AcceptedFollower {
     handle: Handle,
     offset: u64,
@@ -348,7 +291,7 @@ fn accept_follower<F>(
 where
     F: FnMut([u8; 32]) -> io::Result<bool>,
 {
-    let accepted = pair::shape::parse(frame.body(), &ctx.shared.config).and_then(|candidate| {
+    let accepted = shape::parse(frame.body(), &ctx.shared.config).and_then(|candidate| {
         let same_principal = candidate.principal.uid == ctx.first_write.principal.uid
             && candidate.principal.gid == ctx.first_write.principal.gid
             && candidate.principal.groups == ctx.first_write.principal.groups;
@@ -374,15 +317,12 @@ where
         Some((candidate, digest))
     });
     let Some((candidate, digest)) = accepted else {
-        ctx.shared.batches.record_follower_shape_rejection();
         return Ok(None);
     };
     if (ctx.is_replay)(digest)? {
-        ctx.shared.batches.record_follower_shape_rejection();
         return Ok(None);
     }
-    let Ok(candidate_handle) = pair::validate(&candidate, ctx.shared, ctx.state) else {
-        ctx.shared.batches.record_follower_state_rejection();
+    let Ok(candidate_handle) = validate(&candidate, ctx.shared, ctx.state) else {
         return Ok(None);
     };
     Ok(Some(AcceptedFollower {
@@ -394,14 +334,14 @@ where
 }
 
 fn parse_batch_writes<'a>(
-    first_write: pair::shape::Write<'a>,
+    first_write: shape::Write<'a>,
     held: &'a [Held<'a>],
     config: &Config,
-) -> io::Result<Vec<pair::shape::Write<'a>>> {
+) -> io::Result<Vec<shape::Write<'a>>> {
     let mut parsed = Vec::with_capacity(1 + held.len());
     parsed.push(first_write);
     for record in held {
-        let Some(write) = pair::shape::parse(record.frame.body(), config) else {
+        let Some(write) = shape::parse(record.frame.body(), config) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid batch record",

@@ -1,18 +1,17 @@
-use super::super::{Shared, operations::Handle, pair};
-use super::{Held, MAX_RECORDS, lock_state, original};
+use super::super::{Shared, operations::Handle};
+use super::{Held, MAX_RECORDS, original, reply, shape};
 use crate::{filesystem::WriteGroupResult, wire::*};
 use bytes::Bytes;
 use contracts::files::WriteGroupError;
-use std::io;
 
 pub(super) fn execute_and_reply<'a>(
     first: &[u8],
     handle: Handle,
     held: &[Held<'_>],
-    parsed: &[pair::shape::Write<'_>],
+    parsed: &[shape::Write<'_>],
     shared: &'a Shared,
     state: parking_lot::MutexGuard<'a, crate::state::State>,
-) -> io::Result<(Vec<Bytes>, parking_lot::MutexGuard<'a, crate::state::State>)> {
+) -> (Vec<Bytes>, parking_lot::MutexGuard<'a, crate::state::State>) {
     let writes: Vec<_> = parsed.iter().map(|r| (r.offset, r.data)).collect();
     let mut handles = [handle; MAX_RECORDS];
     for (entry, record) in handles[1..].iter_mut().zip(held) {
@@ -20,8 +19,7 @@ pub(super) fn execute_and_reply<'a>(
     }
     let handles = &handles[..writes.len()];
     let multiple = handles.iter().any(|other| *other != handle);
-    let (result, mut state) =
-        run_backend_writes(shared, state, parsed, &writes, handles, multiple)?;
+    let (result, mut state) = run_backend_writes(shared, state, parsed, &writes, handles, multiple);
     let replies = build_batch_replies(
         BatchReplyCtx {
             first,
@@ -29,28 +27,27 @@ pub(super) fn execute_and_reply<'a>(
             parsed,
             writes: &writes,
             handles,
-            multiple,
         },
         result,
         shared,
         &mut state,
     );
-    Ok((replies, state))
+    (replies, state)
 }
 
 fn run_backend_writes<'a>(
     shared: &'a Shared,
     mut state: parking_lot::MutexGuard<'a, crate::state::State>,
-    parsed: &[pair::shape::Write<'_>],
+    parsed: &[shape::Write<'_>],
     writes: &[(u64, &[u8])],
     handles: &[Handle],
     multiple: bool,
-) -> io::Result<(
+) -> (
     Option<WriteGroupResult>,
     parking_lot::MutexGuard<'a, crate::state::State>,
-)> {
+) {
     if writes.len() < 2 {
-        return Ok((None, state));
+        return (None, state);
     }
     // Keep lock/open state stable for all inodes until a cross-inode publication completes.
     let mut pin = (!multiple)
@@ -59,13 +56,12 @@ fn run_backend_writes<'a>(
         })
         .flatten();
     let Some(pin) = &mut pin else {
-        let result = timed_backend_write(shared, writes, handles, &parsed[0].principal);
-        return Ok((result, state));
+        let result = backend_write(shared, writes, handles, &parsed[0].principal);
+        return (result, state);
     };
     drop(state);
-    shared.batches.record_unlocked();
-    let result = timed_backend_write(shared, writes, handles, &parsed[0].principal);
-    state = shared.batches.time_reacquire(|| lock_state(shared))?;
+    let result = backend_write(shared, writes, handles, &parsed[0].principal);
+    state = shared.state.lock();
     pin.finish(&mut state);
     // A concurrent read/maintenance persistence failure must not reopen a fenced server.
     let result = result.map(|outcome| {
@@ -74,27 +70,15 @@ fn run_backend_writes<'a>(
             Ok(counts)
         })
     });
-    Ok((result, state))
-}
-
-fn timed_backend_write(
-    shared: &Shared,
-    writes: &[(u64, &[u8])],
-    handles: &[Handle],
-    principal: &crate::rpc::Principal,
-) -> Option<WriteGroupResult> {
-    shared
-        .batches
-        .time_backend(|| backend_write(shared, writes, handles, principal))
+    (result, state)
 }
 
 struct BatchReplyCtx<'a, 'b> {
     first: &'a [u8],
     held: &'a [Held<'b>],
-    parsed: &'a [pair::shape::Write<'b>],
+    parsed: &'a [shape::Write<'b>],
     writes: &'a [(u64, &'b [u8])],
     handles: &'a [Handle],
-    multiple: bool,
 }
 
 fn build_batch_replies(
@@ -105,7 +89,6 @@ fn build_batch_replies(
 ) -> Vec<Bytes> {
     let mut replies = Vec::with_capacity(ctx.parsed.len());
     let Some(result) = result else {
-        shared.batches.record_fallback();
         replies.push(Bytes::from(original(ctx.first, shared, state)));
         for record in ctx.held {
             replies.push(Bytes::from(original(record.frame.body(), shared, state)));
@@ -124,13 +107,6 @@ fn build_batch_replies(
             Err(WriteGroupError::failed(NfsError(SERVERFAULT)))
         }
     });
-    if result.is_ok() {
-        shared
-            .batches
-            .record_committed(ctx.writes.len() as u64, ctx.multiple);
-    } else {
-        shared.batches.record_failed();
-    }
     // All members were received before this successful common post-commit point.
     let mut post = None;
     for (index, write) in ctx.parsed.iter().enumerate() {
@@ -144,7 +120,7 @@ fn build_batch_replies(
             Err(WriteGroupError::Rejected { .. }) => Err(NfsError(DELAY)),
             Err(WriteGroupError::Failed { error }) => Err(*error),
         };
-        replies.push(Bytes::from(pair::reply::encode_cached(
+        replies.push(Bytes::from(reply::encode_cached(
             write, handle, outcome, shared, state, &mut post,
         )));
     }
@@ -171,10 +147,10 @@ fn backend_write(
         super::super::operations::access(attrs, principal, 2)
     };
     if handles.iter().all(|handle| *handle == first) {
-        let result = match shared.fs.prepare_write_batch(first.0, writes) {
-            Some(prepared) => prepared.and_then(|prepared| prepared.publish(&check)),
-            None => shared.fs.write_batch(first.0, writes)?,
-        };
+        let result = shared
+            .fs
+            .prepare_write_batch(first.0, writes)?
+            .and_then(|prepared| prepared.publish(&check));
         return Some(result.map_err(WriteGroupError::failed));
     }
     let mut group = [(0, 0, &[][..]); MAX_RECORDS];
