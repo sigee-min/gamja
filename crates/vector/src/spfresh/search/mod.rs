@@ -10,14 +10,9 @@ mod scratch;
 use super::PostingListId;
 use crate::{Error, Result};
 
-pub use exec::{
-    SpfreshSearchCtx, search_planned, search_spfresh, search_spfresh_cascade,
-    search_spfresh_with_cascade, search_spfresh_with_rerank,
-};
-pub use scratch::{
-    MAX_RERANK_BUFFER_BYTES, MAX_RERANK_CANDIDATES, SearchHit, SearchParams, SearchScratch,
-};
-pub(crate) use scratch::{bounded_candidate_cap, prepare_rerank_buffers};
+pub use exec::{SpfreshSearchCtx, search_planned, search_spfresh};
+pub(crate) use scratch::bounded_candidate_cap;
+pub use scratch::{SearchHit, SearchParams, SearchScratch};
 
 /// A validated query bound to an immutable directory (including its metric
 /// and revision). Callers can prefetch the IDs but cannot substitute a filter.

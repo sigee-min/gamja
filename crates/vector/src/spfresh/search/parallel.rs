@@ -5,28 +5,26 @@
 
 use std::{mem, ops::Range, sync::Arc};
 
-use model::{IntHashMap, exec::global_fanout_pool};
+use model::exec::global_fanout_pool;
 
 use super::super::{
     PostingListId, VectorRecordId,
     cascade::{
-        BlockScanCtx, CascadeListQuery, CascadeStats, OrderedF32, STAGE1_MIN_LIST_LEN,
-        fill_block_masks_from_s1, push_bounded, record_latest_approx, scan_rabitq4_list_blocks,
-        stage1_score_candidates,
+        BlockScanCtx, CascadeListQuery, CascadeStats, DedupMap, OrderedF32, STAGE1_MIN_LIST_LEN,
+        fill_block_masks_from_s1, prepare_rabitq4_query, push_bounded, record_latest_approx,
+        scan_rabitq4_list_blocks, stage1_score_candidates, stage1_tau,
     },
     list::PostingList,
 };
 use super::scratch::{MAX_RERANK_CANDIDATES, SearchScratch};
 use crate::{
-    DistanceMetric, PreparedQuery, Quantizer, RaBitQ4Quantizer, Result,
-    fastscan::FASTSCAN_BLOCK_LANES, simd,
+    DistanceMetric, PreparedQuery, RaBitQ4Quantizer, Result, fastscan::FASTSCAN_BLOCK_LANES, simd,
 };
 
 pub(super) const PARALLEL_MIN_LISTS: usize = 16;
 pub(super) const PARALLEL_MIN_TOTAL_VECS: usize = 8_192;
 pub(super) const MAX_SEARCH_WORKERS: usize = 4;
 
-type DedupMap = IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>;
 type PostingListPair = (PostingListId, Arc<PostingList>);
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -199,13 +197,16 @@ fn active_prepared<'a>(
     residual: &mut Vec<f32>,
     prepared: &'a mut PreparedQuery,
 ) -> Result<&'a PreparedQuery> {
-    if s.metric == DistanceMetric::L2 {
-        if let Some(rq) = s.rq.as_ref() {
-            residual.clear();
-            residual.extend(s.query.iter().zip(centroid).map(|(&q, &c)| q - c));
-            rq.prepare_query_into(residual, prepared)?;
-        }
-        Ok(prepared)
+    if let Some(rq) = s.rq.as_deref() {
+        prepare_rabitq4_query(
+            s.metric,
+            rq,
+            &s.query,
+            centroid,
+            &s.prepared,
+            residual,
+            prepared,
+        )
     } else {
         Ok(&s.prepared)
     }
@@ -414,15 +415,7 @@ pub(super) fn score_rabitq4_lists_parallel<F: FnMut(u64) -> bool>(
                             ctx.candidate_cap,
                         );
                     }
-                    let s1_tau = if scratch.stage1.upper_heap.len() >= ctx.candidate_cap {
-                        scratch
-                            .stage1
-                            .upper_heap
-                            .peek()
-                            .map_or(f32::INFINITY, |u| u.0)
-                    } else {
-                        f32::INFINITY
-                    };
+                    let s1_tau = stage1_tau(&scratch.stage1.upper_heap, ctx.candidate_cap);
                     stats.stage1_screened += entry.screened;
                     stats.stage1_kept += fill_block_masks_from_s1(
                         &w.s1_candidates[cand_off..cand_end],
@@ -458,6 +451,7 @@ pub(super) fn score_rabitq4_lists_parallel<F: FnMut(u64) -> bool>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::loader::PostingListLoader;
     use super::super::{
         SearchParams as P, SpfreshSearchCtx as Ctx, exec::search_spfresh_with_cascade_inner as s,
     };

@@ -5,27 +5,22 @@
 
 #![forbid(unsafe_code)]
 
-pub mod batch;
-pub mod cascade;
+mod batch;
+pub(crate) mod cascade;
 mod codec;
 pub mod lire;
 pub mod list;
-pub mod loader;
-pub mod microbatch;
+mod loader;
+pub(crate) mod microbatch;
 pub mod search;
 
-pub use batch::{BatchQuery, search_spfresh_batch, search_spfresh_batch_with_rerank};
 pub use cascade::CascadeStats;
 #[cfg(any(test, feature = "test-support"))]
 pub use lire::InMemoryPostingStorage;
 pub use lire::{LireOutcome, PostingStorage, VectorDelete, VectorUpsert, apply_mutations};
 pub use list::{PostingList, PostingListAppendScratch};
-pub use loader::PostingListLoader;
-pub use microbatch::{MicroBatchConfig, MicroBatchFusion, MicroBatchStats};
-pub use search::{
-    SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_spfresh,
-    search_spfresh_cascade, search_spfresh_with_cascade, search_spfresh_with_rerank,
-};
+pub use microbatch::{MicroBatchFusion, MicroBatchStats};
+pub use search::{SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_spfresh};
 
 use crate::{
     DistanceMetric, DistanceMetricExt, Error, FwhtRotator, QuantizerKind, RawEncoding, Result,

@@ -5,22 +5,104 @@
 mod rerank;
 mod stage1;
 
-pub(crate) use rerank::{RerankContext, RerankScratch, rerank_with_early_stopping};
+pub(crate) use rerank::{RerankContext, RerankWork, rerank_with_early_stopping};
 pub(crate) use stage1::{
     BlockScanCtx, FastScanBlockSlice, LaneScoreCtx, Stage1Scratch, ensure_cos_table,
-    fill_block_masks_from_s1, scan_rabitq4_list_blocks, score_block_lanes, stage1_score_candidates,
-    stage1_screen_list,
+    fill_block_masks_from_s1, scan_rabitq4_list_blocks, score_block_lanes, score_std_list,
+    stage1_score_candidates, stage1_screen_list, stage1_tau,
 };
 
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, hash_map::Entry},
+    sync::Arc,
 };
 
 use model::IntHashMap;
 
-use super::{PostingListId, VectorRecordId};
-use crate::{DistanceMetric, PreparedQuery};
+use super::{PostingListId, SpfreshConfig, VectorRecordId};
+use crate::{
+    DistanceMetric, PreparedQuery, Quantizer, QuantizerKind, RaBitQ4Quantizer, Result,
+    quantizer::make_quantizer,
+};
+
+/// Deduplication table mapping record ID to `(record_version, approx_dist, list_id, slot)`.
+pub(crate) type DedupMap = IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>;
+
+/// Single-owner search quantizer dispatch for both serial/parallel and micro-batched search.
+pub(crate) enum SearchQuantizer {
+    Rabitq4(Arc<RaBitQ4Quantizer>),
+    Std(Box<dyn Quantizer>),
+}
+
+impl SearchQuantizer {
+    pub(crate) fn new(config: &SpfreshConfig) -> Self {
+        if config.quantizer_kind == QuantizerKind::RaBitQ4 {
+            Self::Rabitq4(Arc::new(RaBitQ4Quantizer::with_seed(
+                config.dim,
+                config.rotation_seed,
+            )))
+        } else {
+            Self::Std(make_quantizer(config.quantizer_kind, config.dim))
+        }
+    }
+
+    pub(crate) fn rabitq4(&self) -> Option<&RaBitQ4Quantizer> {
+        match self {
+            Self::Rabitq4(rq) => Some(rq.as_ref()),
+            Self::Std(_) => None,
+        }
+    }
+
+    pub(crate) fn prepare_query(
+        &self,
+        metric: DistanceMetric,
+        query: &[f32],
+        prepared: &mut PreparedQuery,
+    ) -> Result<()> {
+        match self {
+            Self::Rabitq4(rq) => {
+                if metric != DistanceMetric::L2 {
+                    rq.prepare_query_into(query, prepared)?;
+                }
+            }
+            Self::Std(q) => q.prepare_query_into(query, prepared)?,
+        }
+        Ok(())
+    }
+}
+
+/// Computes the L2 residual `query - centroid` into `residual` and prepares it for `rq`.
+pub(crate) fn prepare_l2_residual(
+    rq: &RaBitQ4Quantizer,
+    query: &[f32],
+    centroid: &[f32],
+    residual: &mut Vec<f32>,
+    out: &mut PreparedQuery,
+) -> Result<()> {
+    residual.clear();
+    residual.extend(query.iter().zip(centroid).map(|(&q, &c)| q - c));
+    rq.prepare_query_into(residual, out)
+}
+
+/// Returns the active RaBitQ4 prepared query for `centroid`, preparing the L2 residual into
+/// `temp_prepared` when `metric == DistanceMetric::L2`.
+pub(crate) fn prepare_rabitq4_query<'a>(
+    metric: DistanceMetric,
+    rq: &RaBitQ4Quantizer,
+    query: &[f32],
+    centroid: &[f32],
+    shared_prepared: &'a PreparedQuery,
+    residual: &mut Vec<f32>,
+    temp_prepared: &'a mut PreparedQuery,
+) -> Result<&'a PreparedQuery> {
+    if metric == DistanceMetric::L2 {
+        prepare_l2_residual(rq, query, centroid, residual, temp_prepared)?;
+        Ok(temp_prepared)
+    } else {
+        Ok(shared_prepared)
+    }
+}
 
 /// Minimum posting list length before Stage 1 (1-bit binary sign screening) activates.
 /// Smaller lists bypass Stage 1 directly to Stage 2 FastScan with zero overhead.
@@ -137,7 +219,7 @@ pub(crate) struct CascadeListQuery<'a> {
 
 #[inline]
 pub(crate) fn record_latest_approx(
-    dedup_map: &mut IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
+    dedup_map: &mut DedupMap,
     id: VectorRecordId,
     rec_ver: u64,
     approx_dist: f32,

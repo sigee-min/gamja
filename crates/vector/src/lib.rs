@@ -42,14 +42,8 @@ pub use sparse::{
     weighted_linear_fuse_with_norm,
 };
 pub use spfresh::cascade::CascadeStats;
-pub use spfresh::microbatch::{
-    BatchQuery, MicroBatchConfig, MicroBatchFusion, MicroBatchStats, search_spfresh_batch,
-    search_spfresh_batch_with_rerank,
-};
-pub use spfresh::search::{
-    SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_spfresh_cascade,
-    search_spfresh_with_cascade,
-};
+pub use spfresh::microbatch::{MicroBatchFusion, MicroBatchStats};
+pub use spfresh::search::{SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx};
 
 /// SIMD distance evaluation extension for canonical [`DistanceMetric`].
 pub trait DistanceMetricExt {

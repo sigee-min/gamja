@@ -7,61 +7,22 @@ use std::{collections::BinaryHeap, sync::Arc};
 use model::{IntHashMap, int_hash_map_with_capacity};
 
 use super::{
-    CentroidDirectory, PostingListId, VectorRecordId,
+    CentroidDirectory, PostingListId,
     cascade::{
-        ApproxCandidate, CascadeListQuery, CascadeStats, FastScanBlockSlice, LaneScoreCtx,
-        OrderedF32, RerankCandidate, RerankContext, RerankScratch, ShortlistEntry, Stage1Scratch,
-        ensure_cos_table, record_latest_approx, rerank_with_early_stopping, score_block_lanes,
+        CascadeListQuery, CascadeStats, DedupMap, FastScanBlockSlice, LaneScoreCtx, OrderedF32,
+        RerankContext, RerankWork, SearchQuantizer, Stage1Scratch, ensure_cos_table,
+        prepare_l2_residual, rerank_with_early_stopping, score_block_lanes, score_std_list,
         stage1_screen_list,
     },
     list::PostingList,
-    loader::{PostingListLoader, validate_posting_list},
-    search::{ProbePlan, SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_planned},
+    loader::validate_posting_list,
+    search::{ProbePlan, SearchHit, SearchScratch, search_planned},
 };
 use crate::{
-    DistanceMetric, PreparedQuery, Quantizer, QuantizerKind, RaBitQ4Quantizer, Result,
+    DistanceMetric, PreparedQuery, Quantizer, RaBitQ4Quantizer, Result,
     fastscan::{FASTSCAN_BLOCK_LANES, QueryLut4},
-    quantizer::make_quantizer,
     simd,
 };
-
-/// One query inside a micro-batched [`search_spfresh_batch`] invocation.
-pub struct BatchQuery<'a> {
-    pub query: &'a [f32],
-    pub params: SearchParams,
-    pub candidate_lists: Option<&'a [PostingListId]>,
-    pub allow_id: Option<&'a (dyn Fn(u64) -> bool + Sync)>,
-}
-
-impl<'a> BatchQuery<'a> {
-    /// Creates an unfiltered [`BatchQuery`].
-    pub fn new(query: &'a [f32], params: SearchParams) -> Self {
-        Self {
-            query,
-            params,
-            candidate_lists: None,
-            allow_id: None,
-        }
-    }
-}
-
-/// Executes a fused batch of SPFresh queries reading raw vectors from loaded `PostingList`s.
-pub fn search_spfresh_batch<L>(
-    dir: &CentroidDirectory,
-    queries: &[BatchQuery<'_>],
-    load_list: L,
-) -> Result<Vec<(Vec<SearchHit>, usize, CascadeStats)>>
-where
-    L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
-{
-    let loader = PostingListLoader::new(dir.config.dim, load_list);
-    search_spfresh_batch_with_rerank(
-        dir,
-        queries,
-        |list_id| loader.load(list_id),
-        |targets, out_f32| loader.fetch_rerank(targets, out_f32),
-    )
-}
 
 struct QueryState {
     query_norm_sq: f32,
@@ -70,40 +31,7 @@ struct QueryState {
     stats: CascadeStats,
     prepared: PreparedQuery,
     s1_upper_heap: BinaryHeap<OrderedF32>,
-    dedup_map: IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
-}
-
-/// Executes a fused batch of SPFresh queries (`2..=32`+) using an external `rerank_fetch`.
-///
-/// Shares posting loads and scores queries with compatible probe order together
-/// through [`crate::simd::fastscan32_lut_blocks_batch`] scoring active queries simultaneously,
-/// and finishes with per-query provable error-bound early-stopping rerank.
-pub fn search_spfresh_batch_with_rerank<L, R>(
-    dir: &CentroidDirectory,
-    queries: &[BatchQuery<'_>],
-    load_list: L,
-    rerank_fetch: R,
-) -> Result<Vec<(Vec<SearchHit>, usize, CascadeStats)>>
-where
-    L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
-    R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
-{
-    let plans = queries
-        .iter()
-        .map(|q| {
-            Ok(PlannedQuery {
-                plan: SpfreshSearchCtx {
-                    dir,
-                    query: q.query,
-                    params: q.params,
-                    candidate_lists: q.candidate_lists,
-                }
-                .plan()?,
-                allow_id: q.allow_id,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    execute_plans(dir, plans, load_list, rerank_fetch)
+    dedup_map: DedupMap,
 }
 
 pub(super) struct PlannedQuery<'a> {
@@ -141,13 +69,11 @@ where
 
     let queries = plans.as_slice();
     let dim = dir.config.dim;
-    let is_rabitq4 = dir.config.quantizer_kind == QuantizerKind::RaBitQ4;
-    let rabitq4 = is_rabitq4.then(|| RaBitQ4Quantizer::with_seed(dim, dir.config.rotation_seed));
-    let std_quantizer: Option<Box<dyn Quantizer>> =
-        (!is_rabitq4).then(|| make_quantizer(dir.config.quantizer_kind, dim));
+    let quantizer = SearchQuantizer::new(&dir.config);
+    let is_rabitq4 = quantizer.rabitq4().is_some();
 
     let mut cos_table = Vec::new();
-    if let Some(rq) = &rabitq4 {
+    if let Some(rq) = quantizer.rabitq4() {
         ensure_cos_table(rq.padded_dim(), &mut cos_table);
     }
 
@@ -155,7 +81,7 @@ where
         states: mut q_states,
         list_assignments: list_to_queries,
         last_use: positions,
-    } = prepare_batch_queries(dir, queries, rabitq4.as_ref(), std_quantizer.as_deref())?;
+    } = prepare_batch_queries(dir, queries, &quantizer)?;
     let mut loaded_lists: IntHashMap<PostingListId, Arc<PostingList>> =
         int_hash_map_with_capacity(positions.len());
     let mut scratch = BatchScratch::new(dim);
@@ -183,33 +109,25 @@ where
             continue;
         }
 
-        if let Some(rq) = &rabitq4 {
-            score_batch_list_rabitq4(
-                BatchListTarget {
-                    metric: dir.config.metric,
-                    list_id: *list_id,
-                    list: &list,
-                    queries,
-                    active_qs,
-                },
-                rq,
-                &cos_table,
-                &mut q_states,
-                &mut scratch,
-            )?;
-        } else if let Some(sq) = &std_quantizer {
-            score_batch_list_std(
-                BatchListTarget {
-                    metric: dir.config.metric,
-                    list_id: *list_id,
-                    list: &list,
-                    queries,
-                    active_qs,
-                },
-                sq.as_ref(),
-                &mut q_states,
-                &mut scratch.decode_scratch,
-            );
+        let target = BatchListTarget {
+            metric: dir.config.metric,
+            list_id: *list_id,
+            list: &list,
+            queries,
+            active_qs,
+        };
+        match &quantizer {
+            SearchQuantizer::Rabitq4(rq) => {
+                score_batch_list_rabitq4(target, rq, &cos_table, &mut q_states, &mut scratch)?;
+            }
+            SearchQuantizer::Std(sq) => {
+                score_batch_list_std(
+                    target,
+                    sq.as_ref(),
+                    &mut q_states,
+                    &mut scratch.decode_scratch,
+                );
+            }
         }
     }
 
@@ -217,7 +135,7 @@ where
         &BatchRerankCtx {
             dir,
             queries,
-            rabitq4: rabitq4.as_ref(),
+            rabitq4: quantizer.rabitq4(),
             loaded_lists: &loaded_lists,
         },
         &mut q_states,
@@ -261,8 +179,7 @@ struct PreparedBatchQueries {
 fn prepare_batch_queries(
     dir: &CentroidDirectory,
     queries: &[PlannedQuery<'_>],
-    rabitq4: Option<&RaBitQ4Quantizer>,
-    std_quantizer: Option<&dyn Quantizer>,
+    quantizer: &SearchQuantizer,
 ) -> Result<PreparedBatchQueries> {
     // Fuse a list only if its scheduled slot follows the preceding probe.
     // A conflicting order needs another scoring slot but shares the same load.
@@ -273,13 +190,7 @@ fn prepare_batch_queries(
     for (qi, q) in queries.iter().enumerate() {
         let mut prepared = PreparedQuery::default();
         if q.plan.ctx.params.k > 0 && !dir.entries.is_empty() {
-            if let Some(rq) = rabitq4 {
-                if dir.config.metric != DistanceMetric::L2 {
-                    rq.prepare_query_into(q.plan.ctx.query, &mut prepared)?;
-                }
-            } else if let Some(sq) = std_quantizer {
-                sq.prepare_query_into(q.plan.ctx.query, &mut prepared)?;
-            }
+            quantizer.prepare_query(dir.config.metric, q.plan.ctx.query, &mut prepared)?;
             let mut next = 0;
             for &id in q.plan.list_ids() {
                 let pos = match positions.get(&id) {
@@ -345,11 +256,13 @@ fn score_batch_list_rabitq4(
     for (a_idx, &qi) in active_qs.iter().enumerate() {
         let q = &queries[qi];
         if metric == DistanceMetric::L2 {
-            scratch.query_residual.clear();
-            for (&qv, &cv) in q.plan.ctx.query.iter().zip(list.centroid.iter()) {
-                scratch.query_residual.push(qv - cv);
-            }
-            rq.prepare_query_into(&scratch.query_residual, &mut q_states[qi].prepared)?;
+            prepare_l2_residual(
+                rq,
+                q.plan.ctx.query,
+                &list.centroid,
+                &mut scratch.query_residual,
+                &mut q_states[qi].prepared,
+            )?;
         }
         scratch.centroid_dots[a_idx] = simd::dot_f32(q.plan.ctx.query, &list.centroid);
         let mut allow = |id: u64| q.allow_id.is_none_or(|f| f(id));
@@ -441,24 +354,20 @@ fn score_batch_list_std(
         queries,
         active_qs,
     } = target;
-    let code_stride = sq.code_bytes();
-    let meta_stride = sq.meta_bytes();
     for &qi in active_qs {
         let q = &queries[qi];
         let st = &mut q_states[qi];
-        for slot in 0..list.len() {
-            let id = list.record_ids[slot];
-            if !q.allow_id.is_none_or(|f| f(id)) {
-                continue;
-            }
-            st.stats.stage2_scored += 1;
-            let rec_ver = list.slot_meta.record_versions[slot];
-            let c_slice = &list.std_codes[slot * code_stride..(slot + 1) * code_stride];
-            let m_slice = &list.std_metas[slot * meta_stride..(slot + 1) * meta_stride];
-            let approx_dist =
-                sq.score_prepared(&st.prepared, metric, c_slice, m_slice, decode_scratch);
-            record_latest_approx(&mut st.dedup_map, id, rec_ver, approx_dist, list_id, slot);
-        }
+        let mut allow = |id: u64| q.allow_id.is_none_or(|f| f(id));
+        st.stats.stage2_scored += score_std_list(
+            metric,
+            sq,
+            &st.prepared,
+            list_id,
+            list,
+            &mut allow,
+            decode_scratch,
+            &mut st.dedup_map,
+        );
     }
 }
 
@@ -478,53 +387,29 @@ fn rerank_batch_queries<R>(
 where
     R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
 {
-    let mut approx_heap: BinaryHeap<ApproxCandidate> = BinaryHeap::new();
-    let mut shortlist: Vec<ShortlistEntry> = Vec::new();
-    let mut rerank_targets = Vec::new();
-    let mut rerank_vecs = Vec::new();
-    let mut rerank_heap: BinaryHeap<RerankCandidate> = BinaryHeap::new();
-    let mut temp_prepared = PreparedQuery::default();
+    let mut work = RerankWork::default();
     let mut results = Vec::with_capacity(ctx.queries.len());
 
     for (qi, st) in q_states.iter_mut().enumerate() {
         let q = &ctx.queries[qi];
-        if q.plan.ctx.params.k == 0 || st.dedup_map.is_empty() {
-            results.push((Vec::new(), st.probed_lists, st.stats));
-            continue;
-        }
-        let batch_cap = super::search::prepare_rerank_buffers(
-            &mut rerank_targets,
-            &mut rerank_vecs,
-            st.dedup_map.len(),
-            st.candidate_cap,
-            q.plan.ctx.params.k,
-            ctx.dir.config.dim,
-        )?;
         let rerank_ctx = RerankContext {
             dir: ctx.dir,
             query: q.plan.ctx.query,
             query_norm_sq: st.query_norm_sq,
             k: q.plan.ctx.params.k,
             candidate_cap: st.candidate_cap,
-            max_batch_targets: batch_cap,
             rabitq4: ctx.rabitq4,
             shared_prepared: &st.prepared,
             loaded_lists: ctx.loaded_lists,
         };
-        let mut rerank_scratch = RerankScratch {
-            dedup_map: &mut st.dedup_map,
-            approx_heap: &mut approx_heap,
-            shortlist: &mut shortlist,
-            rerank_targets: &mut rerank_targets,
-            rerank_vecs: &mut rerank_vecs,
-            rerank_heap: &mut rerank_heap,
-            query_residual: &mut scratch.query_residual,
-            temp_prepared: &mut temp_prepared,
-        };
-        let (hits, evaluated, early_stopped) =
-            rerank_with_early_stopping(&rerank_ctx, &mut rerank_scratch, rerank_fetch)?;
-        st.stats.rerank_evaluated = evaluated;
-        st.stats.rerank_early_stopped = early_stopped;
+        let hits = rerank_with_early_stopping(
+            &rerank_ctx,
+            &mut st.dedup_map,
+            &mut scratch.query_residual,
+            &mut work,
+            &mut st.stats,
+            rerank_fetch,
+        )?;
         results.push((hits, st.probed_lists, st.stats));
     }
 

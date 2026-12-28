@@ -9,46 +9,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub use super::batch::{BatchQuery, search_spfresh_batch, search_spfresh_batch_with_rerank};
 use super::{
     CentroidDirectory, PostingListId,
     cascade::CascadeStats,
     list::PostingList,
-    loader::PostingListLoader,
-    search::{ProbePlan, SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_planned},
+    search::{ProbePlan, SearchHit, SearchScratch, search_planned},
 };
 use crate::{Error, Result};
 
-/// Configuration for [`MicroBatchFusion`] concurrent query coalescing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MicroBatchConfig {
-    /// Maximum queries dispatched together (`1..=32`, default `32`). Use `1` to disable fusion.
-    pub max_batch_size: usize,
-    /// Time in microseconds a queued leader can wait to fill the batch (default `350`).
-    /// A full batch dispatches immediately. Use `0` to dispatch the available queries immediately.
-    pub batch_window_us: u64,
-}
-
-impl Default for MicroBatchConfig {
-    fn default() -> Self {
-        Self {
-            max_batch_size: 32,
-            batch_window_us: 350,
-        }
-    }
-}
-
-impl MicroBatchConfig {
-    /// Validates micro-batch configuration invariants fail-closed.
-    pub fn validate(&self) -> Result<()> {
-        if self.max_batch_size == 0 || self.max_batch_size > 32 {
-            return Err(Error::InvalidArgument(
-                "max_batch_size must be in 1..=32".into(),
-            ));
-        }
-        Ok(())
-    }
-}
+const MAX_BATCH_SIZE: usize = 32;
+const BATCH_WINDOW_US: u64 = 350;
 
 /// Telemetry counters recorded by [`MicroBatchFusion`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -67,7 +37,7 @@ type BatchItemResult = Result<(Vec<SearchHit>, usize, CascadeStats)>;
 
 struct PendingRequest {
     ticket: u64,
-    plan: Result<super::search::QueuedPlan>,
+    plan: super::search::QueuedPlan,
     allow_id: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
 }
 
@@ -99,7 +69,6 @@ impl Drop for SlotGuard<'_> {
 /// A query arriving at an idle scheduler runs immediately. Queued queries dispatch together up to
 /// the cap, and batches of at least two queries use fused execution.
 pub struct MicroBatchFusion {
-    config: MicroBatchConfig,
     state: Mutex<QueueState>,
     cv: Condvar,
 }
@@ -107,7 +76,6 @@ pub struct MicroBatchFusion {
 impl Default for MicroBatchFusion {
     fn default() -> Self {
         Self {
-            config: MicroBatchConfig::default(),
             state: Mutex::new(QueueState {
                 in_flight: false,
                 next_ticket: 0,
@@ -121,71 +89,16 @@ impl Default for MicroBatchFusion {
 }
 
 impl MicroBatchFusion {
-    /// Creates a [`MicroBatchFusion`] scheduler after validating `config`.
-    pub fn new(config: MicroBatchConfig) -> Result<Self> {
-        config.validate()?;
-        Ok(Self {
-            config,
-            ..Self::default()
-        })
-    }
-
-    /// Returns the active micro-batch configuration.
-    pub fn config(&self) -> MicroBatchConfig {
-        self.config
-    }
-
     /// Returns a snapshot of accumulated [`MicroBatchStats`].
     pub fn stats(&self) -> MicroBatchStats {
         let guard = self.state.lock();
         guard.stats
     }
 
-    /// Executes an unfiltered search reading raw vectors directly from loaded `PostingList`s.
-    pub fn search<L>(
-        &self,
-        dir: &CentroidDirectory,
-        query: &[f32],
-        params: SearchParams,
-        candidate_lists: Option<&[PostingListId]>,
-        load_list: L,
-    ) -> BatchItemResult
-    where
-        L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
-    {
-        let loader = PostingListLoader::new(dir.config.dim, load_list);
-        self.search_with_rerank(
-            SpfreshSearchCtx {
-                dir,
-                query,
-                params,
-                candidate_lists,
-            },
-            None,
-            |list_id| loader.load(list_id),
-            |targets, out_f32| loader.fetch_rerank(targets, out_f32),
-        )
-    }
-
-    /// Executes a search through the micro-batch scheduler with an external `rerank_fetch`.
+    /// Schedule an already validated query without rescoring its centroids.
     ///
     /// When the execution slot is free and no other query is queued, bypasses batch waiting
     /// immediately (`0us` wait, `bypassed_count += 1`).
-    pub fn search_with_rerank<L, R>(
-        &self,
-        ctx: SpfreshSearchCtx<'_>,
-        allow_id: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
-        load_list: L,
-        rerank_fetch: R,
-    ) -> BatchItemResult
-    where
-        L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
-        R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
-    {
-        self.schedule(ctx.dir, ctx.plan(), allow_id, load_list, rerank_fetch)
-    }
-
-    /// Schedule an already validated query without rescoring its centroids.
     pub fn search_planned<L, R>(
         &self,
         plan: ProbePlan<'_>,
@@ -197,23 +110,7 @@ impl MicroBatchFusion {
         L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
         R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
     {
-        self.schedule(plan.ctx.dir, Ok(plan), allow_id, load_list, rerank_fetch)
-    }
-
-    // Keep validation failures in the queue so every member of a failed
-    // fused batch receives the same error and the slot is released normally.
-    fn schedule<L, R>(
-        &self,
-        dir: &CentroidDirectory,
-        plan: Result<ProbePlan<'_>>,
-        allow_id: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
-        load_list: L,
-        rerank_fetch: R,
-    ) -> BatchItemResult
-    where
-        L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
-        R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
-    {
+        let dir = plan.ctx.dir;
         let mut guard = self.state.lock();
         if !guard.in_flight && guard.waiting.is_empty() {
             guard.in_flight = true;
@@ -228,7 +125,7 @@ impl MicroBatchFusion {
             };
             let mut scratch = SearchScratch::new();
             return search_planned(
-                plan?,
+                plan,
                 |id| allow_id.as_ref().is_none_or(|f| f(id)),
                 load_list,
                 rerank_fetch,
@@ -241,7 +138,7 @@ impl MicroBatchFusion {
         guard.stats.total_queries += 1;
         guard.waiting.push_back(PendingRequest {
             ticket,
-            plan: plan.map(Into::into),
+            plan: plan.into(),
             allow_id,
         });
         self.cv.notify_all();
@@ -252,12 +149,9 @@ impl MicroBatchFusion {
             }
             if !guard.in_flight && guard.waiting.front().is_some_and(|r| r.ticket == ticket) {
                 guard.in_flight = true;
-                if self.config.batch_window_us > 0
-                    && guard.waiting.len() < self.config.max_batch_size
-                {
-                    let deadline =
-                        Instant::now() + Duration::from_micros(self.config.batch_window_us);
-                    while guard.waiting.len() < self.config.max_batch_size {
+                if guard.waiting.len() < MAX_BATCH_SIZE {
+                    let deadline = Instant::now() + Duration::from_micros(BATCH_WINDOW_US);
+                    while guard.waiting.len() < MAX_BATCH_SIZE {
                         let now = Instant::now();
                         if now >= deadline {
                             break;
@@ -270,7 +164,7 @@ impl MicroBatchFusion {
                         }
                     }
                 }
-                let take_n = guard.waiting.len().min(self.config.max_batch_size).max(1);
+                let take_n = guard.waiting.len().clamp(1, MAX_BATCH_SIZE);
                 let batch: Vec<PendingRequest> = guard.waiting.drain(..take_n).collect();
                 if batch.len() == 1 {
                     guard.stats.bypassed_count += 1;
@@ -328,7 +222,7 @@ where
     let plans = batch
         .iter()
         .map(|req| {
-            let plan = req.plan.as_ref().map_err(Error::duplicate)?.bind(dir)?;
+            let plan = req.plan.bind(dir)?;
             Ok(super::batch::PlannedQuery {
                 plan,
                 allow_id: req
