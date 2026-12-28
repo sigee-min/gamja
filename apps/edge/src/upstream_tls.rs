@@ -46,16 +46,6 @@ impl UpstreamTls {
         }
     }
 
-    /// The shared slot (also used by the raw-TCP front door).
-    pub fn slot(&self) -> &ClusterTlsSlot {
-        &self.slot
-    }
-
-    /// Current slot generation.
-    pub fn generation(&self) -> u64 {
-        self.slot.load().generation
-    }
-
     /// Build the upstream [`HttpPeer`] for `addr`/`sni` from the current slot generation.
     pub fn peer(&self, addr: std::net::SocketAddr, sni: &str) -> Result<HttpPeer> {
         let id = self.identity()?;

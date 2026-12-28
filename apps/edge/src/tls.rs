@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
 
 use model::{Error, Result};
-use pingora_core::utils::tls::CertKey;
 use pki::{
     CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, cert_not_after_unix_secs,
     generate_keypair_and_pop,
@@ -35,39 +34,28 @@ pub fn install_rustls_ring_provider() {
     });
 }
 
-/// Parse PEM certificate chain + PEM private key into Pingora's `CertKey`,
-/// verifying that the leaf certificate public key matches the private key.
-pub fn parse_cert_key_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<CertKey> {
+/// Validate a PEM certificate chain and private key and verify that the leaf public key matches.
+fn validate_cert_key_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<()> {
     use pki::tls::CertChainError;
     let certs_der = pki::tls::parse_cert_chain(cert_pem).map_err(|e| match e {
         CertChainError::Empty => {
-            Error::InvalidArgument("client certificate PEM contains no certificates".into())
+            Error::InvalidArgument("certificate PEM contains no certificates".into())
         }
         CertChainError::Malformed(e) => {
-            Error::InvalidArgument(format!("invalid client certificate PEM: {e}").into())
+            Error::InvalidArgument(format!("invalid certificate PEM: {e}").into())
         }
     })?;
-    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| {
-        Error::InvalidArgument(format!("invalid client private key PEM: {e}").into())
-    })?;
-    let key_secret = key.secret_der().to_vec();
-    let certified =
-        CertifiedKey::from_der(certs_der, key, &rustls::crypto::ring::default_provider()).map_err(
-            |e| Error::InvalidArgument(format!("invalid certificate/key pair: {e}").into()),
-        )?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem)
+        .map_err(|e| Error::InvalidArgument(format!("invalid private key PEM: {e}").into()))?;
+    let certified = CertifiedKey::from_der(certs_der, key, &pki::tls::ring_crypto_provider())
+        .map_err(|e| Error::InvalidArgument(format!("invalid certificate/key pair: {e}").into()))?;
     certified.keys_match().map_err(|e| {
         Error::InvalidArgument(format!("certificate and private key do not match: {e}").into())
-    })?;
-    let certs: Vec<Vec<u8>> = certified
-        .cert
-        .into_iter()
-        .map(|c| c.as_ref().to_vec())
-        .collect();
-    Ok(CertKey::new(certs, key_secret))
+    })
 }
 
 /// Verify that the leaf certificate in `cert_pem` is not expired at `now_unix_secs`.
-pub fn validate_leaf_not_expired(cert_pem: &[u8], now_unix_secs: u64) -> Result<()> {
+fn validate_leaf_not_expired(cert_pem: &[u8], now_unix_secs: u64) -> Result<()> {
     let leaf = CertificateDer::pem_slice_iter(cert_pem)
         .next()
         .ok_or_else(|| Error::InvalidArgument("certificate PEM contains no certificates".into()))?
@@ -128,7 +116,7 @@ pub fn ensure_downstream_tls_files(
         (Some(c), Some(k)) => {
             let cert_bytes = model::fs::read_bounded(c, MAX_PEM_BYTES)?;
             let key_bytes = model::fs::read_bounded(k, MAX_PEM_BYTES)?;
-            let _ = parse_cert_key_pem(&cert_bytes, &key_bytes)?;
+            validate_cert_key_pem(&cert_bytes, &key_bytes)?;
             Ok((c.to_path_buf(), k.to_path_buf()))
         }
         (Some(_), None) | (None, Some(_)) => Err(Error::InvalidArgument(
@@ -144,7 +132,7 @@ pub fn ensure_downstream_tls_files(
                     model::fs::read_bounded(&cert_file, MAX_PEM_BYTES),
                     model::fs::read_bounded(&key_file, MAX_PEM_BYTES),
                 )
-                && parse_cert_key_pem(&cb, &kb).is_ok()
+                && validate_cert_key_pem(&cb, &kb).is_ok()
                 && validate_leaf_not_expired(&cb, model::time::now_secs()).is_ok()
                 && cert_covers_names(&cb, &required_names)
             {

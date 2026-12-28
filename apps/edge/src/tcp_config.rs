@@ -10,16 +10,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gateway_kit::defaults::check_distinct_port;
+use gateway_kit::defaults::{EnvReader, check_distinct_port};
 use model::{Error, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{DownstreamTlsMode, UpstreamTarget, parse_host_port};
+use crate::config::{DownstreamTlsMode, UpstreamTarget, reject_nfs_port, validate_upstream_target};
 use crate::router::EdgeRole;
 
-pub const DEFAULT_PGWIRE_PORT: u16 = 5432;
-pub const DEFAULT_KVSTORE_TCP_PORT: u16 = 6379;
 pub const FORBIDDEN_NFS_PORT: u16 = 2049;
 pub const DEFAULT_MAX_TCP_CONNECTIONS: usize = 1_024;
 pub const DEFAULT_MAX_CONNS_PER_IP: usize = 64;
@@ -168,12 +166,12 @@ impl TcpFrontdoorConfig {
         hosts
     }
 
-    pub fn apply_env<F>(&mut self, get: &F) -> Result<()>
+    pub(crate) fn apply_env<F>(&mut self, env: &EnvReader<F>) -> Result<()>
     where
         F: Fn(&str) -> Option<String>,
     {
         for forbidden in [model::env::EDGE_NFS_BIND, model::env::EDGE_NFS_UPSTREAM] {
-            if get(forbidden).is_some_and(|v| !v.trim().is_empty()) {
+            if env.has(forbidden) {
                 return Err(Error::InvalidArgument(
                     format!("NFS (:2049) is permanently forbidden on gamja-edge ({forbidden})")
                         .into(),
@@ -182,7 +180,7 @@ impl TcpFrontdoorConfig {
         }
         apply_listener_env(
             &mut self.pgwire,
-            get,
+            env,
             model::env::EDGE_PGWIRE_BIND,
             model::env::EDGE_PGWIRE_UPSTREAM,
             "gamja-gw-rdb:5432",
@@ -190,45 +188,18 @@ impl TcpFrontdoorConfig {
         )?;
         apply_listener_env(
             &mut self.kvstore,
-            get,
+            env,
             model::env::EDGE_KVSTORE_TCP_BIND,
             model::env::EDGE_KVSTORE_TCP_UPSTREAM,
             "gamja-gw-kvstore:6379",
             "gamja-gw-kvstore",
         )?;
-        if let Some(v) = get(model::env::EDGE_MAX_TCP_CONNECTIONS).filter(|s| !s.trim().is_empty())
-        {
-            self.max_tcp_connections = v.trim().parse().map_err(|e| {
-                Error::InvalidArgument(
-                    format!("invalid {}: {e}", model::env::EDGE_MAX_TCP_CONNECTIONS).into(),
-                )
-            })?;
-        }
-        if let Some(v) = get(model::env::EDGE_MAX_CONNS_PER_IP).filter(|s| !s.trim().is_empty()) {
-            self.max_conns_per_ip = v.trim().parse().map_err(|e| {
-                Error::InvalidArgument(
-                    format!("invalid {}: {e}", model::env::EDGE_MAX_CONNS_PER_IP).into(),
-                )
-            })?;
-        }
-        if let Some(v) =
-            get(model::env::EDGE_TCP_PREAUTH_TIMEOUT_MS).filter(|s| !s.trim().is_empty())
-        {
-            self.preauth_timeout_ms = v.trim().parse().map_err(|e| {
-                Error::InvalidArgument(
-                    format!("invalid {}: {e}", model::env::EDGE_TCP_PREAUTH_TIMEOUT_MS).into(),
-                )
-            })?;
-        }
-        if let Some(v) =
-            get(model::env::EDGE_TCP_CONNECT_TIMEOUT_MS).filter(|s| !s.trim().is_empty())
-        {
-            self.connect_timeout_ms = v.trim().parse().map_err(|e| {
-                Error::InvalidArgument(
-                    format!("invalid {}: {e}", model::env::EDGE_TCP_CONNECT_TIMEOUT_MS).into(),
-                )
-            })?;
-        }
+        gateway_kit::bind_env!(self, env;
+            parse model::env::EDGE_MAX_TCP_CONNECTIONS => max_tcp_connections,
+            parse model::env::EDGE_MAX_CONNS_PER_IP => max_conns_per_ip,
+            parse model::env::EDGE_TCP_PREAUTH_TIMEOUT_MS => preauth_timeout_ms,
+            parse model::env::EDGE_TCP_CONNECT_TIMEOUT_MS => connect_timeout_ms,
+        );
         Ok(())
     }
 
@@ -302,7 +273,7 @@ impl TcpFrontdoorConfig {
 
 fn apply_listener_env<F>(
     slot: &mut Option<TcpListenerConfig>,
-    get: &F,
+    env: &EnvReader<F>,
     bind_var: &str,
     upstream_var: &str,
     default_upstream_addr: &str,
@@ -311,17 +282,10 @@ fn apply_listener_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let bind_override = get(bind_var)
-        .filter(|s| !s.trim().is_empty())
-        .map(|raw| {
-            raw.trim()
-                .parse::<SocketAddr>()
-                .map_err(|e| Error::InvalidArgument(format!("invalid {bind_var}: {e}").into()))
-        })
-        .transpose()?;
-    let upstream_override = get(upstream_var)
-        .filter(|s| !s.trim().is_empty())
-        .map(|raw| UpstreamTarget::new(raw.trim(), default_sni));
+    let bind_override: Option<SocketAddr> = gateway_kit::config::parse_env(env, bind_var, None)?;
+    let upstream_override = env
+        .get(upstream_var)
+        .map(|raw| UpstreamTarget::new(raw, default_sni));
 
     match (slot.as_mut(), bind_override, upstream_override) {
         (Some(existing), bind_opt, upstream_opt) => {
@@ -348,37 +312,18 @@ fn validate_listener(
     http_bind: SocketAddr,
     metrics_bind: Option<SocketAddr>,
 ) -> Result<()> {
-    if cfg.bind.port() == FORBIDDEN_NFS_PORT {
-        return Err(Error::InvalidArgument(
-            format!("{label}.bind port 2049 (NFS) is permanently forbidden on gamja-edge").into(),
-        ));
-    }
+    reject_nfs_port(&format!("{label}.bind"), cfg.bind.port())?;
     check_distinct_port(http_bind, Some(cfg.bind), label)?;
     if let Some(metrics) = metrics_bind {
         check_distinct_port(metrics, Some(cfg.bind), label)?;
     }
-    validate_tcp_target(&format!("{label}.default_upstream"), &cfg.default_upstream)?;
+    validate_upstream_target(
+        &format!("{label}.default_upstream"),
+        &cfg.default_upstream,
+        true,
+    )?;
     for (sni, target) in &cfg.sni_routes.0 {
-        validate_tcp_target(&format!("{label}.sni_routes[{sni}]"), target)?;
-    }
-    Ok(())
-}
-
-fn validate_tcp_target(label: &str, target: &UpstreamTarget) -> Result<()> {
-    let (_host, port) = parse_host_port(&target.addr)?;
-    if port == FORBIDDEN_NFS_PORT {
-        return Err(Error::InvalidArgument(
-            format!(
-                "{label} targets forbidden NFS port 2049 (`{}`)",
-                target.addr
-            )
-            .into(),
-        ));
-    }
-    if target.sni.trim().is_empty() {
-        return Err(Error::InvalidArgument(
-            format!("{label} requires a non-empty SNI for cluster mTLS").into(),
-        ));
+        validate_upstream_target(&format!("{label}.sni_routes[{sni}]"), target, true)?;
     }
     Ok(())
 }
@@ -402,9 +347,6 @@ impl PerIpTracker {
         let mut map = self.counts.lock();
         let entry = map.entry(ip).or_insert(0);
         if *entry >= self.max_per_ip {
-            if *entry == 0 {
-                map.remove(&ip);
-            }
             return None;
         }
         *entry += 1;

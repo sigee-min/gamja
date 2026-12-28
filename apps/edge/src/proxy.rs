@@ -23,6 +23,7 @@ use pingora_proxy::{FailToProxy, ProxyHttp, Session};
 
 use crate::config::{
     DownstreamTlsMode, EdgeConfig, RouteLimits, UpstreamEndpoints, parse_host_port,
+    resolve_socket_addr,
 };
 use crate::probes::EdgeMetrics;
 use crate::router::{
@@ -128,22 +129,6 @@ impl EdgeProxy {
     /// Resolve an upstream endpoint asynchronously within `connect_timeout`, enforcing
     /// endpoint syntax and loopback-only plaintext policy without blocking or panicking.
     async fn resolve_upstream_addr(&self, addr: &str) -> PingoraResult<SocketAddr> {
-        let budget = Duration::from_secs(self.limits.connect_timeout_secs);
-        self.resolve_upstream_addr_with(addr, budget, || tokio::net::lookup_host(addr))
-            .await
-    }
-
-    async fn resolve_upstream_addr_with<F, Fut, I>(
-        &self,
-        addr: &str,
-        budget: Duration,
-        lookup_fn: F,
-    ) -> PingoraResult<SocketAddr>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = std::io::Result<I>>,
-        I: Iterator<Item = SocketAddr>,
-    {
         if let Err(err) = parse_host_port(addr) {
             return Err(PingoraError::explain(
                 ErrorType::HTTPStatus(502),
@@ -152,35 +137,21 @@ impl EdgeProxy {
             .into_up());
         }
 
-        let resolved = if let Ok(sock) = addr.parse::<SocketAddr>() {
-            sock
-        } else {
-            let lookup = tokio::time::timeout(budget, lookup_fn()).await;
-            let mut addrs = match lookup {
-                Ok(Ok(iter)) => iter,
-                Ok(Err(err)) => {
-                    return Err(PingoraError::explain(
-                        ErrorType::HTTPStatus(502),
-                        format!("upstream DNS resolution failed for `{addr}`: {err}"),
-                    )
-                    .into_up());
-                }
-                Err(_) => {
-                    return Err(PingoraError::explain(
-                        ErrorType::ConnectTimedout,
-                        format!("upstream DNS resolution timed out for `{addr}`"),
-                    )
-                    .into_up());
-                }
-            };
-            let Some(first) = addrs.next() else {
+        let budget = Duration::from_secs(self.limits.connect_timeout_secs);
+        let resolved = match tokio::time::timeout(budget, resolve_socket_addr(addr)).await {
+            Ok(Ok(sock)) => sock,
+            Ok(Err(err)) => {
+                return Err(
+                    PingoraError::explain(ErrorType::HTTPStatus(502), err.to_string()).into_up(),
+                );
+            }
+            Err(_) => {
                 return Err(PingoraError::explain(
-                    ErrorType::HTTPStatus(502),
-                    format!("upstream DNS returned no addresses for `{addr}`"),
+                    ErrorType::ConnectTimedout,
+                    format!("upstream DNS resolution timed out for `{addr}`"),
                 )
                 .into_up());
-            };
-            first
+            }
         };
 
         if !self.upstream_tls && !resolved.ip().is_loopback() {
