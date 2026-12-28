@@ -5,9 +5,8 @@ use super::{
     NO_PRIMARY_KEY_NOTICE, RdbTarget, SQL_RUNNER_MAX_BYTES, SQL_RUNNER_MAX_ROWS,
     SQL_RUNNER_TIMEOUT_SECS,
     client::{
-        AwsField, DataApiBeginTxRequest, DataApiExecuteRequest, DataApiResultCap,
-        DataApiRollbackTxRequest, DataApiSqlParameter, RdsDataApiTransport, field_from_value,
-        field_to_value,
+        DataApiBeginTxRequest, DataApiExecuteRequest, DataApiResultCap, DataApiRollbackTxRequest,
+        RdsDataApiTransport, field_from_value, field_to_value,
     },
     sql::{
         attach_rollback_failure, build_keyset_predicate, decode_cursor, encode_cursor,
@@ -20,7 +19,7 @@ use crate::data_source::{
     PageRequest, PageResult, Value,
 };
 use async_trait::async_trait;
-use contracts::rdb::ExecuteStatementRequest;
+use contracts::rdb::{AwsField, ExecuteStatementRequest, SqlParameter};
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
@@ -64,16 +63,8 @@ impl RdbBrowser {
             ));
         }
 
-        let db = database
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.target.database)
-            .to_owned();
-        let sch = schema
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.target.schema)
-            .to_owned();
+        let db = non_empty_trimmed(database, &self.target.database);
+        let sch = non_empty_trimmed(schema, &self.target.schema);
 
         let tx = self
             .transport
@@ -157,12 +148,40 @@ impl RdbBrowser {
         }))
     }
 
+    fn collection_schema<'a>(&'a self, collection: &'a Collection) -> &'a str {
+        collection
+            .namespace
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.target.schema)
+    }
+
+    fn quoted_table_and_columns<'a>(
+        &'a self,
+        collection: &'a Collection,
+        schema: &CollectionSchema,
+    ) -> Result<(&'a str, String, String), DataSourceError> {
+        let schema_name = self.collection_schema(collection);
+        let quoted_table = format!(
+            "{}.{}",
+            quote_ident(schema_name)?,
+            quote_ident(&collection.name)?
+        );
+        let select_cols = schema
+            .fields
+            .iter()
+            .map(|f| quote_ident(&f.name))
+            .collect::<Result<Vec<_>, _>>()?
+            .join(", ");
+        Ok((schema_name, quoted_table, select_cols))
+    }
+
     fn query_request(
         &self,
         database: &str,
         schema: &str,
         sql: String,
-        parameters: Vec<DataApiSqlParameter>,
+        parameters: Vec<SqlParameter>,
     ) -> DataApiExecuteRequest {
         DataApiExecuteRequest {
             request: ExecuteStatementRequest {
@@ -188,45 +207,62 @@ impl RdbBrowser {
         schema: &str,
         sql: &str,
     ) -> Result<super::client::DataApiExecuteResponse, DataSourceError> {
-        let mut set_ro = self.query_request(
-            database,
-            schema,
+        let tx_req =
+            |stmt: String, include_metadata: bool, result_cap: Option<DataApiResultCap>| {
+                let mut req = self.query_request(database, schema, stmt, Vec::new());
+                req.request.transaction_id = Some(tx_id.to_owned());
+                req.request.include_result_metadata = include_metadata;
+                req.result_cap = result_cap;
+                req
+            };
+
+        for setup in [
             "SET TRANSACTION READ ONLY".to_owned(),
-            Vec::new(),
-        );
-        set_ro.request.transaction_id = Some(tx_id.to_owned());
-        set_ro.request.include_result_metadata = false;
-        self.transport.execute_statement(&set_ro).await?;
-
-        let mut set_timeout = self.query_request(
-            database,
-            schema,
             format!("SET LOCAL statement_timeout = '{SQL_RUNNER_TIMEOUT_SECS}s'"),
-            Vec::new(),
-        );
-        set_timeout.request.transaction_id = Some(tx_id.to_owned());
-        set_timeout.request.include_result_metadata = false;
-        self.transport.execute_statement(&set_timeout).await?;
+        ] {
+            self.transport
+                .execute_statement(&tx_req(setup, false, None))
+                .await?;
+        }
 
-        let mut stmt = self.query_request(database, schema, sql.to_owned(), Vec::new());
-        stmt.request.transaction_id = Some(tx_id.to_owned());
-        stmt.result_cap = Some(DataApiResultCap {
+        let cap = DataApiResultCap {
             max_rows: Some(SQL_RUNNER_MAX_ROWS),
             max_bytes: Some(SQL_RUNNER_MAX_BYTES),
-        });
-        self.transport.execute_statement(&stmt).await
+        };
+        self.transport
+            .execute_statement(&tx_req(sql.to_owned(), true, Some(cap)))
+            .await
     }
 
     async fn execute_catalog_query(
         &self,
         database: &str,
         sql: &str,
-        parameters: Vec<DataApiSqlParameter>,
+        parameters: Vec<SqlParameter>,
     ) -> Result<Vec<Vec<Value>>, DataSourceError> {
         let req = self.query_request(database, &self.target.schema, sql.to_owned(), parameters);
         let resp = self.transport.execute_statement(&req).await?;
         Ok(decode_records(resp.response.records))
     }
+}
+
+fn non_empty_trimmed(opt: Option<&str>, fallback: &str) -> String {
+    opt.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+fn typed_param(
+    name: String,
+    val: &Value,
+    data_type: &str,
+) -> Result<SqlParameter, DataSourceError> {
+    Ok(SqlParameter {
+        name,
+        value: field_from_value(val)?,
+        type_hint: type_hint_for_sql_type(data_type),
+    })
 }
 
 fn decode_records(records: Option<Vec<Vec<AwsField>>>) -> Vec<Vec<Value>> {
@@ -323,18 +359,14 @@ impl DataSource for RdbBrowser {
     }
 
     async fn describe(&self, collection: &Collection) -> Result<CollectionSchema, DataSourceError> {
-        let schema_name = collection
-            .namespace
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.target.schema);
+        let schema_name = self.collection_schema(collection);
         let params = vec![
-            DataApiSqlParameter {
+            SqlParameter {
                 name: "schema".to_owned(),
                 value: AwsField::String(schema_name.to_owned()),
                 type_hint: None,
             },
-            DataApiSqlParameter {
+            SqlParameter {
                 name: "table".to_owned(),
                 value: AwsField::String(collection.name.clone()),
                 type_hint: None,
@@ -425,23 +457,8 @@ impl DataSource for RdbBrowser {
             });
         }
 
-        let schema_name = req
-            .collection
-            .namespace
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.target.schema);
-        let quoted_table = format!(
-            "{}.{}",
-            quote_ident(schema_name)?,
-            quote_ident(&req.collection.name)?
-        );
-        let select_cols = schema
-            .fields
-            .iter()
-            .map(|f| quote_ident(&f.name))
-            .collect::<Result<Vec<_>, _>>()?
-            .join(", ");
+        let (schema_name, quoted_table, select_cols) =
+            self.quoted_table_and_columns(&req.collection, &schema)?;
         let order_by = schema
             .key_fields
             .iter()
@@ -454,12 +471,9 @@ impl DataSource for RdbBrowser {
         let where_clause = if let Some(raw_cursor) = req.cursor.as_deref().filter(|s| !s.is_empty())
         {
             let cursor_vals = decode_cursor(raw_cursor, pk_cols.len())?;
-            for (i, (val, (_, data_type))) in cursor_vals.iter().zip(pk_cols.iter()).enumerate() {
-                parameters.push(DataApiSqlParameter {
-                    name: format!("pk{i}"),
-                    value: field_from_value(val)?,
-                    type_hint: type_hint_for_sql_type(data_type),
-                });
+            for (i, (val, &(_, _, data_type))) in cursor_vals.iter().zip(pk_cols.iter()).enumerate()
+            {
+                parameters.push(typed_param(format!("pk{i}"), val, data_type)?);
             }
             build_keyset_predicate(&pk_cols)?
         } else {
@@ -483,27 +497,12 @@ impl DataSource for RdbBrowser {
             rows.truncate(limit);
         }
 
-        let pk_indices: Vec<usize> = schema
-            .key_fields
-            .iter()
-            .map(|pk| {
-                schema
-                    .fields
-                    .iter()
-                    .position(|f| f.name == *pk)
-                    .ok_or_else(|| DataSourceError::Backend {
-                        message: format!("primary key column '{pk}' missing from table schema"),
-                        request_id: resp.request_id.clone(),
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
         let next_cursor = if has_more {
             rows.last()
                 .map(|last_row| {
-                    let key_vals: Vec<Value> = pk_indices
+                    let key_vals: Vec<Value> = pk_cols
                         .iter()
-                        .map(|&idx| last_row.get(idx).cloned().unwrap_or(Value::Null))
+                        .map(|&(idx, _, _)| last_row.get(idx).cloned().unwrap_or(Value::Null))
                         .collect();
                     encode_cursor(&key_vals)
                 })
@@ -531,22 +530,8 @@ impl DataSource for RdbBrowser {
             ));
         }
         let schema = self.describe(collection).await?;
-        let schema_name = collection
-            .namespace
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.target.schema);
-        let quoted_table = format!(
-            "{}.{}",
-            quote_ident(schema_name)?,
-            quote_ident(&collection.name)?
-        );
-        let select_cols = schema
-            .fields
-            .iter()
-            .map(|f| quote_ident(&f.name))
-            .collect::<Result<Vec<_>, _>>()?
-            .join(", ");
+        let (schema_name, quoted_table, select_cols) =
+            self.quoted_table_and_columns(collection, &schema)?;
 
         let validated_key = validate_unique_item_key(&schema, key)?;
         let mut predicates = Vec::with_capacity(validated_key.len());
@@ -558,11 +543,7 @@ impl DataSource for RdbBrowser {
                 quote_ident(col)?,
                 typed_param_expr(&param_name, data_type)
             ));
-            parameters.push(DataApiSqlParameter {
-                name: param_name,
-                value: field_from_value(val)?,
-                type_hint: type_hint_for_sql_type(data_type),
-            });
+            parameters.push(typed_param(param_name, val, data_type)?);
         }
 
         let sql = format!(

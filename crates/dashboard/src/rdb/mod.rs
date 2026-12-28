@@ -1,6 +1,6 @@
 //! RDB browser adapter over the `gw-rdb` AWS RDS Data API (`ExecuteStatement`,
-//! `BatchExecuteStatement`, `BeginTransaction`, `RollbackTransaction`), implementing the
-//! source-neutral [`crate::data_source::DataSource`] trait plus a read-only SQL runner.
+//! `BeginTransaction`, `RollbackTransaction`), implementing the source-neutral
+//! [`crate::data_source::DataSource`] trait plus a read-only SQL runner.
 
 pub mod browser;
 pub mod client;
@@ -8,10 +8,9 @@ mod sql;
 
 pub use browser::RdbBrowser;
 pub use client::{
-    AwsArrayValue, AwsField, DataApiBatchExecuteRequest, DataApiBatchExecuteResponse,
-    DataApiBeginTxRequest, DataApiBeginTxResponse, DataApiColumnMetadata, DataApiExecuteRequest,
-    DataApiExecuteResponse, DataApiResultCap, DataApiRollbackTxRequest, DataApiRollbackTxResponse,
-    DataApiSqlParameter, HttpRdsDataApiClient, HttpRdsDataApiConfig, RdsDataApiTransport,
+    DataApiBeginTxRequest, DataApiBeginTxResponse, DataApiExecuteRequest, DataApiExecuteResponse,
+    DataApiResultCap, DataApiRollbackTxRequest, DataApiRollbackTxResponse, HttpRdsDataApiClient,
+    HttpRdsDataApiConfig, RdsDataApiTransport,
 };
 
 use crate::data_source::Value;
