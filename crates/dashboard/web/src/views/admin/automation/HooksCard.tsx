@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { Play, Plus, Trash2 } from 'lucide-react';
-import { HookCreateSheet } from '@/components/admin/HookCreateSheet';
+import { HookCreateSheet } from '@/components/shared/HookCreateSheet';
+import { useHookActions, type HookActionApi } from '@/components/shared/useHookActions';
 import { agoText } from '@/components/admin/shield/PlainValues';
 import { StatusLabel } from '@/components/shared/StatusLabel';
 import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
@@ -8,7 +9,6 @@ import { hookFailureReason } from '@/components/shared/HookDlqTable';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { RowActions } from '@/components/shared/RowActions';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
-import { useNotifications } from '@/components/shared/notifications';
 import { StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -35,6 +35,12 @@ export const PRESET_NAMES: Record<HookPreset, string> = {
   teams: 'Teams',
   pager_duty: 'PagerDuty',
   opsgenie: 'Opsgenie',
+};
+
+const ADMIN_HOOK_API: HookActionApi = {
+  upsert: (hook, csrf) => upsertHook(hook, csrf),
+  test: (id, csrf) => testHook({ hook_id: id }, csrf),
+  remove: (id, csrf) => deleteHook(id, csrf),
 };
 
 export type FailedDeliveries = Resource<{
@@ -122,76 +128,20 @@ function eventsText(filter: HookConfig['filter'] | undefined): string {
 }
 
 export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }: HooksCardProps) {
-  const { done, failed: notDone } = useNotifications();
   const [hookSheetOpen, setHookSheetOpen] = React.useState(false);
-  const [busyHookId, setBusyHookId] = React.useState<string | null>(null);
   const [tests, setTests] = React.useState<Record<string, TestResult>>({});
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(5);
 
-  async function handleToggleHook(hook: HookConfig, nextEnabled: boolean) {
-    const operation = {
-      action: t(`deliverySecurity.${nextEnabled ? 'turn_on' : 'turn_off'}`),
-      target: hook.name,
-    };
-    setBusyHookId(hook.id);
-    try {
-      await upsertHook(
-        {
-          id: hook.id,
-          name: hook.name,
-          preset: hook.preset,
-          url: hook.url,
-          enabled: nextEnabled,
-          dedup_window_secs: hook.dedup_window_secs,
-          filter: hook.filter,
-        },
-        csrfToken,
-      );
-      onHooksChange((prev) =>
-        prev.map((h) => (h.id === hook.id ? { ...h, enabled: nextEnabled } : h)),
-      );
-      done(operation);
-    } catch (err) {
-      notDone(operation, err);
-    } finally {
-      setBusyHookId(null);
-    }
-  }
-
-  async function handleTestHook(hook: HookConfig) {
-    const operation = { action: t('deliverySecurity.send_test'), target: hook.name, reads: true };
-    setBusyHookId(hook.id);
-    try {
-      const reply: { ok: boolean; record?: { error?: string | null } } = await testHook(
-        { hook_id: hook.id },
-        csrfToken,
-      );
-      const failure = reply.ok ? null : hookFailureReason(reply.record?.error);
-      setTests((prev) => ({ ...prev, [hook.id]: { failure, at: Date.now() } }));
-      if (failure === null) done(operation);
-      else notDone(operation, null, { detail: failure });
-      await onReload();
-    } catch (err) {
-      notDone(operation, err);
-    } finally {
-      setBusyHookId(null);
-    }
-  }
-
-  async function handleDeleteHook(hook: HookConfig) {
-    const operation = { action: t('confirm.hook_action'), target: hook.name };
-    setBusyHookId(hook.id);
-    try {
-      await deleteHook(hook.id, csrfToken);
-      done(operation);
-      await onReload();
-    } catch (err) {
-      notDone(operation, err);
-    } finally {
-      setBusyHookId(null);
-    }
-  }
+  const { busyHookId, saving, saveHook, toggleHook, testHook: runTestHook, deleteHook: runDeleteHook } = useHookActions({
+    api: ADMIN_HOOK_API,
+    csrfToken,
+    saveActionLabel: t('deliverySecurity.save_hook'),
+    onUpdateHooks: onHooksChange,
+    onReload,
+    onTestResult: (hookId, failure) =>
+      setTests((prev) => ({ ...prev, [hookId]: { failure, at: Date.now() } })),
+  });
 
   const failures = new Map(
     groupFailures(failed.data?.entries ?? []).map((group) => [group.hookId, group]),
@@ -271,7 +221,7 @@ export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }:
                     <Switch
                       checked={h.enabled}
                       disabled={busyHookId === h.id}
-                      onCheckedChange={(checked) => void handleToggleHook(h, checked)}
+                      onCheckedChange={(checked) => void toggleHook(h, checked)}
                       aria-label={t('deliverySecurity.switch_label', { name: h.name })}
                     />
                   </TableCell>
@@ -280,7 +230,7 @@ export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }:
                       action="hook"
                       params={{ name: h.name, id: h.id }}
                       disabled={busyHookId === h.id}
-                      onConfirm={() => void handleDeleteHook(h)}
+                      onConfirm={() => void runDeleteHook(h)}
                     >
                       {(ask) => (
                         <RowActions
@@ -291,7 +241,7 @@ export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }:
                               ariaLabel: t('deliverySecurity.test_label', { name: h.name }),
                               icon: Play,
                               disabled: busyHookId === h.id,
-                              onClick: () => void handleTestHook(h),
+                              onClick: () => void runTestHook(h),
                             },
                           ]}
                           menu={[
@@ -331,11 +281,12 @@ export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }:
       </Card>
 
       <HookCreateSheet
+        surface="admin"
         open={hookSheetOpen}
         onOpenChange={setHookSheetOpen}
+        saving={saving}
         takenIds={hooks.map((hook) => hook.id)}
-        csrfToken={csrfToken}
-        onSaved={() => void onReload()}
+        onSubmit={saveHook}
       />
     </>
   );

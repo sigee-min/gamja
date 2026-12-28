@@ -1,11 +1,11 @@
 import { Pager } from '@/components/shared/CursorPager';
+import { HookCreateSheet } from '@/components/shared/HookCreateSheet';
 import * as React from 'react';
 import { PageTabs } from '@/components/layout/PageTabs';
 import { ResourceView } from '@/components/shared/state';
 import { TabsContent } from '@/components/ui/tabs';
 import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
-import { CreateSheet } from './webhooks/CreateSheet';
 import { DlqCard } from './webhooks/DlqCard';
 import { TableCard } from './webhooks/TableCard';
 import { useUserWebhooks } from './webhooks/useUserWebhooks';
@@ -82,7 +82,8 @@ export function UserWebhooksView({ csrfToken, locale }: UserWebhooksViewProps) {
         </ResourceView>
       </TabsContent>
 
-      <CreateSheet
+      <HookCreateSheet
+        surface="user"
         open={sheetOpen}
         onOpenChange={setSheetOpen}
         saving={saving}
