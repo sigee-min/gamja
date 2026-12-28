@@ -6,15 +6,73 @@ use std::{collections::BinaryHeap, sync::Arc};
 
 use model::IntHashMap;
 
-use super::{ApproxCandidate, RerankCandidate, ShortlistEntry, push_bounded};
+use super::{
+    ApproxCandidate, CascadeStats, DedupMap, RerankCandidate, ShortlistEntry,
+    prepare_rabitq4_query, push_bounded,
+};
 use crate::{
-    DistanceMetric, DistanceMetricExt, Error, PreparedQuery, Quantizer, RaBitQ4Quantizer, Result,
+    DistanceMetricExt, Error, PreparedQuery, RaBitQ4Quantizer, Result,
     fastscan::FASTSCAN_BLOCK_LANES,
     quantizer::read_f32_le,
     rabitq4::{RaBitQ4DistanceInput, exact_4bit_dot_and_norm_sq, rabitq4_distance_and_lower},
     simd,
     spfresh::{CentroidDirectory, PostingListId, VectorRecordId, list::PostingList, search},
 };
+
+/// Hard ceiling on the SPFresh exact-rerank `f32` vector buffer in bytes (64 MiB).
+const MAX_RERANK_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+/// Computes bounded `(batch_cap, vec_floats)` reservations for SPFresh exact reranking from the
+/// actual deduplicated candidate count, `candidate_cap`, `k`, and vector dimensionality `dim`.
+fn bounded_rerank_buffer_lens(
+    actual_candidates: usize,
+    candidate_cap: usize,
+    k: usize,
+    dim: usize,
+) -> Result<(usize, usize)> {
+    let effective_candidates = actual_candidates.min(candidate_cap);
+    if effective_candidates == 0 || k == 0 {
+        return Ok((0, 0));
+    }
+    let vec_stride_bytes = dim
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| Error::InvalidArgument("SPFresh rerank buffer byte size overflow".into()))?;
+    if vec_stride_bytes > MAX_RERANK_BUFFER_BYTES {
+        return Err(Error::InvalidArgument(
+            "SPFresh rerank buffer exceeds MAX_RERANK_BUFFER_BYTES".into(),
+        ));
+    }
+    let first_batch = k.min(effective_candidates);
+    let chunk_cap = k.clamp(4, 16).min(effective_candidates);
+    let desired_targets = first_batch.max(chunk_cap);
+    let max_targets_in_budget = MAX_RERANK_BUFFER_BYTES
+        .checked_div(vec_stride_bytes)
+        .unwrap_or(desired_targets);
+    let batch_cap = desired_targets.min(max_targets_in_budget);
+    let vec_floats = batch_cap
+        .checked_mul(dim)
+        .ok_or_else(|| Error::InvalidArgument("SPFresh rerank buffer size overflow".into()))?;
+    Ok((batch_cap, vec_floats))
+}
+
+/// Reserves reusable SPFresh exact-rerank scratch buffers with exact-capacity growth so repeated
+/// near-limit queries never trigger `Vec::reserve` 2x doubling past [`MAX_RERANK_BUFFER_BYTES`].
+fn prepare_rerank_buffers(
+    rerank_targets: &mut Vec<(PostingListId, usize, VectorRecordId)>,
+    rerank_vecs: &mut Vec<f32>,
+    actual_candidates: usize,
+    candidate_cap: usize,
+    k: usize,
+    dim: usize,
+) -> Result<usize> {
+    let (batch_cap, vec_floats) =
+        bounded_rerank_buffer_lens(actual_candidates, candidate_cap, k, dim)?;
+    rerank_targets.clear();
+    rerank_targets.reserve_exact(batch_cap);
+    rerank_vecs.clear();
+    rerank_vecs.reserve_exact(vec_floats);
+    Ok(batch_cap)
+}
 
 /// Immutable query and index context for RaBitQ4 shortlist scoring and exact reranking.
 pub(crate) struct RerankContext<'a> {
@@ -23,50 +81,56 @@ pub(crate) struct RerankContext<'a> {
     pub(crate) query_norm_sq: f32,
     pub(crate) k: usize,
     pub(crate) candidate_cap: usize,
-    pub(crate) max_batch_targets: usize,
     pub(crate) rabitq4: Option<&'a RaBitQ4Quantizer>,
     pub(crate) shared_prepared: &'a PreparedQuery,
     pub(crate) loaded_lists: &'a IntHashMap<PostingListId, Arc<PostingList>>,
 }
 
-/// Reusable mutable scratch buffers for [`rerank_with_early_stopping`].
-pub(crate) struct RerankScratch<'a> {
-    pub(crate) dedup_map: &'a mut IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
-    pub(crate) approx_heap: &'a mut BinaryHeap<ApproxCandidate>,
-    pub(crate) shortlist: &'a mut Vec<ShortlistEntry>,
-    pub(crate) rerank_targets: &'a mut Vec<(PostingListId, usize, VectorRecordId)>,
-    pub(crate) rerank_vecs: &'a mut Vec<f32>,
-    pub(crate) rerank_heap: &'a mut BinaryHeap<RerankCandidate>,
-    pub(crate) query_residual: &'a mut Vec<f32>,
-    pub(crate) temp_prepared: &'a mut PreparedQuery,
+/// Reusable owned scratch buffers for [`rerank_with_early_stopping`].
+#[derive(Debug, Default)]
+pub(crate) struct RerankWork {
+    approx_heap: BinaryHeap<ApproxCandidate>,
+    shortlist: Vec<ShortlistEntry>,
+    rerank_targets: Vec<(PostingListId, usize, VectorRecordId)>,
+    rerank_vecs: Vec<f32>,
+    rerank_heap: BinaryHeap<RerankCandidate>,
+    temp_prepared: PreparedQuery,
+}
+
+impl RerankWork {
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.approx_heap.capacity() * std::mem::size_of::<ApproxCandidate>()
+            + self.rerank_heap.capacity() * std::mem::size_of::<RerankCandidate>()
+            + self.rerank_targets.capacity()
+                * std::mem::size_of::<(PostingListId, usize, VectorRecordId)>()
+            + self.rerank_vecs.capacity() * 4
+    }
 }
 
 fn score_shortlist_4bit(
     ctx: &RerankContext<'_>,
     rq: &RaBitQ4Quantizer,
-    scratch: &mut RerankScratch<'_>,
+    query_residual: &mut Vec<f32>,
+    work: &mut RerankWork,
 ) -> Result<()> {
-    scratch
-        .shortlist
-        .sort_unstable_by_key(|c| (c.list_id, c.slot));
+    work.shortlist.sort_unstable_by_key(|c| (c.list_id, c.slot));
     let mut idx = 0usize;
-    while idx < scratch.shortlist.len() {
-        let list_id = scratch.shortlist[idx].list_id;
+    while idx < work.shortlist.len() {
+        let list_id = work.shortlist[idx].list_id;
         let list = ctx.loaded_lists.get(&list_id).ok_or(Error::NotFound)?;
         let centroid_dot_q = simd::dot_f32(ctx.query, &list.centroid);
-        let prep = if ctx.dir.config.metric == DistanceMetric::L2 {
-            scratch.query_residual.clear();
-            for (&q, &c) in ctx.query.iter().zip(list.centroid.iter()) {
-                scratch.query_residual.push(q - c);
-            }
-            rq.prepare_query_into(scratch.query_residual, scratch.temp_prepared)?;
-            &*scratch.temp_prepared
-        } else {
-            ctx.shared_prepared
-        };
+        let prep = prepare_rabitq4_query(
+            ctx.dir.config.metric,
+            rq,
+            ctx.query,
+            &list.centroid,
+            ctx.shared_prepared,
+            query_residual,
+            &mut work.temp_prepared,
+        )?;
 
-        while idx < scratch.shortlist.len() && scratch.shortlist[idx].list_id == list_id {
-            let slot = scratch.shortlist[idx].slot;
+        while idx < work.shortlist.len() && work.shortlist[idx].list_id == list_id {
+            let slot = work.shortlist[idx].slot;
             let block_idx = slot / FASTSCAN_BLOCK_LANES;
             let lane = slot % FASTSCAN_BLOCK_LANES;
             let m_slice = &list.rabitq4_metas[slot * 16..(slot + 1) * 16];
@@ -92,8 +156,8 @@ fn score_shortlist_4bit(
                 q_eff_norm_sq: prep.norm_sq,
                 centroid_dot_q,
             });
-            scratch.shortlist[idx].d_approx = d_approx;
-            scratch.shortlist[idx].d_lower = d_lower;
+            work.shortlist[idx].d_approx = d_approx;
+            work.shortlist[idx].d_lower = d_lower;
             idx += 1;
         }
     }
@@ -139,16 +203,31 @@ where
 /// exact reranking in ascending `d_approx` order with provable `d_lower > tau` early stopping.
 pub(crate) fn rerank_with_early_stopping<R>(
     ctx: &RerankContext<'_>,
-    scratch: &mut RerankScratch<'_>,
+    dedup_map: &mut DedupMap,
+    query_residual: &mut Vec<f32>,
+    work: &mut RerankWork,
+    stats: &mut CascadeStats,
     rerank_fetch: &mut R,
-) -> Result<(Vec<search::SearchHit>, usize, usize)>
+) -> Result<Vec<search::SearchHit>>
 where
     R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
 {
-    scratch.approx_heap.clear();
-    for (id, (_, distance, list_id, slot)) in scratch.dedup_map.drain() {
+    if ctx.k == 0 || dedup_map.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_batch_targets = prepare_rerank_buffers(
+        &mut work.rerank_targets,
+        &mut work.rerank_vecs,
+        dedup_map.len(),
+        ctx.candidate_cap,
+        ctx.k,
+        ctx.dir.config.dim,
+    )?;
+
+    work.approx_heap.clear();
+    for (id, (_, distance, list_id, slot)) in dedup_map.drain() {
         push_bounded(
-            scratch.approx_heap,
+            &mut work.approx_heap,
             ApproxCandidate {
                 distance,
                 list_id,
@@ -159,9 +238,9 @@ where
         );
     }
 
-    scratch.shortlist.clear();
-    for cand in scratch.approx_heap.drain() {
-        scratch.shortlist.push(ShortlistEntry {
+    work.shortlist.clear();
+    for cand in work.approx_heap.drain() {
+        work.shortlist.push(ShortlistEntry {
             d_approx: cand.distance,
             d_lower: f32::NEG_INFINITY,
             list_id: cand.list_id,
@@ -171,33 +250,31 @@ where
     }
 
     if let Some(rq) = ctx.rabitq4 {
-        score_shortlist_4bit(ctx, rq, scratch)?;
+        score_shortlist_4bit(ctx, rq, query_residual, work)?;
     }
 
-    scratch
-        .shortlist
+    work.shortlist
         .sort_by(|a, b| a.d_approx.total_cmp(&b.d_approx).then(a.id.cmp(&b.id)));
 
-    let total = scratch.shortlist.len();
+    let total = work.shortlist.len();
     let first_batch = ctx.k.min(total);
-    scratch.rerank_heap.clear();
+    work.rerank_heap.clear();
     let mut evaluated = 0usize;
     let mut early_stopped = 0usize;
 
-    let batch_cap = ctx.max_batch_targets.max(1);
+    let batch_cap = max_batch_targets.max(1);
     if first_batch > 0 {
-        for chunk in scratch.shortlist[..first_batch].chunks(batch_cap) {
-            scratch.rerank_targets.clear();
+        for chunk in work.shortlist[..first_batch].chunks(batch_cap) {
+            work.rerank_targets.clear();
             for entry in chunk {
-                scratch
-                    .rerank_targets
+                work.rerank_targets
                     .push((entry.list_id, entry.slot, entry.id));
             }
             evaluated += eval_rerank_batch(
                 ctx,
-                scratch.rerank_targets,
-                scratch.rerank_vecs,
-                scratch.rerank_heap,
+                &work.rerank_targets,
+                &mut work.rerank_vecs,
+                &mut work.rerank_heap,
                 rerank_fetch,
             )?;
         }
@@ -206,34 +283,33 @@ where
     let mut pos = first_batch;
     let chunk_cap = ctx.k.clamp(4, 16).min(batch_cap);
     while pos < total {
-        let tau = scratch
+        let tau = work
             .rerank_heap
             .peek()
             .map_or(f32::INFINITY, |worst| worst.distance);
-        scratch.rerank_targets.clear();
-        while pos < total && scratch.rerank_targets.len() < chunk_cap {
-            let entry = scratch.shortlist[pos];
+        work.rerank_targets.clear();
+        while pos < total && work.rerank_targets.len() < chunk_cap {
+            let entry = work.shortlist[pos];
             pos += 1;
-            if scratch.rerank_heap.len() >= ctx.k && entry.d_lower > tau {
+            if work.rerank_heap.len() >= ctx.k && entry.d_lower > tau {
                 early_stopped += 1;
                 continue;
             }
-            scratch
-                .rerank_targets
+            work.rerank_targets
                 .push((entry.list_id, entry.slot, entry.id));
         }
-        if !scratch.rerank_targets.is_empty() {
+        if !work.rerank_targets.is_empty() {
             evaluated += eval_rerank_batch(
                 ctx,
-                scratch.rerank_targets,
-                scratch.rerank_vecs,
-                scratch.rerank_heap,
+                &work.rerank_targets,
+                &mut work.rerank_vecs,
+                &mut work.rerank_heap,
                 rerank_fetch,
             )?;
         }
     }
 
-    let mut hits: Vec<search::SearchHit> = scratch
+    let mut hits: Vec<search::SearchHit> = work
         .rerank_heap
         .drain()
         .map(|c| search::SearchHit {
@@ -242,5 +318,7 @@ where
         })
         .collect();
     hits.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id)));
-    Ok((hits, evaluated, early_stopped))
+    stats.rerank_evaluated = evaluated;
+    stats.rerank_early_stopped = early_stopped;
+    Ok(hits)
 }

@@ -4,13 +4,11 @@
 
 use std::collections::BinaryHeap;
 
-use model::IntHashMap;
-
 use super::{
-    CascadeListQuery, OrderedF32, STAGE1_MIN_LIST_LEN, push_bounded, record_latest_approx,
+    CascadeListQuery, DedupMap, OrderedF32, STAGE1_MIN_LIST_LEN, push_bounded, record_latest_approx,
 };
 use crate::{
-    DistanceMetric,
+    DistanceMetric, PreparedQuery, Quantizer,
     fastscan::{FASTSCAN_BLOCK_LANES, FastScanBlock32},
     quantizer::read_f32_le,
     simd,
@@ -134,6 +132,16 @@ pub(crate) fn fill_block_masks_from_s1(
     kept
 }
 
+/// Returns the active Stage 1 pruning threshold `s1_tau` once `upper_heap` reaches `candidate_cap`.
+#[inline]
+pub(crate) fn stage1_tau(upper_heap: &BinaryHeap<OrderedF32>, candidate_cap: usize) -> f32 {
+    if upper_heap.len() >= candidate_cap {
+        upper_heap.peek().map_or(f32::INFINITY, |w| w.0)
+    } else {
+        f32::INFINITY
+    }
+}
+
 /// Runs Stage 1 (1-bit binary Hamming screening) on `list` when `list.len() >= STAGE1_MIN_LIST_LEN`.
 ///
 /// Maintains a cross-list error-safe `s1_upper_heap` of `candidate_cap` Stage 1 upper distance
@@ -176,14 +184,41 @@ where
         |s1_upper| push_bounded(s1_upper_heap, OrderedF32(s1_upper), candidate_cap),
     );
 
-    let s1_tau = if s1_upper_heap.len() >= candidate_cap {
-        s1_upper_heap.peek().map_or(f32::INFINITY, |w| w.0)
-    } else {
-        f32::INFINITY
-    };
+    let s1_tau = stage1_tau(s1_upper_heap, candidate_cap);
 
     let kept = fill_block_masks_from_s1(scratch.s1_candidates, s1_tau, scratch.block_masks);
     (true, screened, kept)
+}
+
+/// Scores all allowed records in a non-RaBitQ4 posting list and records their latest approximate
+/// distance in `dedup_map`, returning the number of scored slots.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_std_list<F: FnMut(u64) -> bool>(
+    metric: DistanceMetric,
+    q: &dyn Quantizer,
+    prepared: &PreparedQuery,
+    list_id: PostingListId,
+    list: &PostingList,
+    allow_id: &mut F,
+    decode_scratch: &mut Vec<f32>,
+    dedup_map: &mut DedupMap,
+) -> usize {
+    let code_stride = q.code_bytes();
+    let meta_stride = q.meta_bytes();
+    let mut scored = 0usize;
+    for slot in 0..list.len() {
+        let id = list.record_ids[slot];
+        if !allow_id(id) {
+            continue;
+        }
+        scored += 1;
+        let rec_ver = list.slot_meta.record_versions[slot];
+        let c_slice = &list.std_codes[slot * code_stride..(slot + 1) * code_stride];
+        let m_slice = &list.std_metas[slot * meta_stride..(slot + 1) * meta_stride];
+        let approx_dist = q.score_prepared(prepared, metric, c_slice, m_slice, decode_scratch);
+        record_latest_approx(dedup_map, id, rec_ver, approx_dist, list_id, slot);
+    }
+    scored
 }
 
 /// Parameter object for [`score_block_lanes`].
@@ -192,7 +227,7 @@ pub(crate) struct LaneScoreCtx<'a, F> {
     pub(crate) block: FastScanBlockSlice<'a>,
     pub(crate) query: CascadeListQuery<'a>,
     pub(crate) allow_id: Option<&'a mut F>,
-    pub(crate) dedup_map: &'a mut IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
+    pub(crate) dedup_map: &'a mut DedupMap,
 }
 
 /// Parameter object for [`scan_rabitq4_list_blocks`].
@@ -202,7 +237,7 @@ pub(crate) struct BlockScanCtx<'a, F> {
     pub(crate) block_masks: &'a [u32],
     pub(crate) query: CascadeListQuery<'a>,
     pub(crate) allow_id: Option<&'a mut F>,
-    pub(crate) dedup_map: &'a mut IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
+    pub(crate) dedup_map: &'a mut DedupMap,
 }
 
 /// Scores active lanes in one `FastScanBlock32` (`acc_u32` already computed) and updates `dedup_map`.

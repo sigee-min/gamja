@@ -10,9 +10,9 @@ use super::{CentroidDirectory, PostingListId, VectorRecordId, list::PostingList}
 use crate::{Error, Result};
 
 /// Default upper bound on posting lists retained simultaneously by one [`PostingListLoader`].
-pub const DEFAULT_MAX_CACHED_LISTS: usize = 256;
+const DEFAULT_MAX_CACHED_LISTS: usize = 256;
 /// Default heap byte budget retained simultaneously by one [`PostingListLoader`] (64 MiB).
-pub const DEFAULT_MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
 
 struct BoundedPostingCache {
     entries: IntHashMap<PostingListId, (Arc<PostingList>, usize)>,
@@ -23,8 +23,8 @@ struct BoundedPostingCache {
 }
 
 impl BoundedPostingCache {
-    fn new(max_entries: usize, max_bytes: usize, prealloc: usize) -> Self {
-        let hint = prealloc.min(max_entries).min(DEFAULT_MAX_CACHED_LISTS);
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        let hint = max_entries.min(DEFAULT_MAX_CACHED_LISTS);
         Self {
             entries: int_hash_map_with_capacity(hint),
             order: VecDeque::with_capacity(hint),
@@ -73,7 +73,7 @@ impl BoundedPostingCache {
 /// Wraps an underlying `load_list` callback, memoizes loaded [`Arc<PostingList>`] entries within
 /// strict entry-count and heap-byte budgets (`O(budget)` memory), and serves verified raw-vector
 /// rerank extraction directly from cached (or reloaded-on-eviction) posting lists.
-pub struct PostingListLoader<L> {
+pub(super) struct PostingListLoader<L> {
     dim: usize,
     load_list: RefCell<L>,
     cache: RefCell<BoundedPostingCache>,
@@ -83,19 +83,9 @@ impl<L> PostingListLoader<L>
 where
     L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
 {
-    /// Creates a [`PostingListLoader`] with default entry and byte budgets for vectors of length `dim`.
-    pub fn new(dim: usize, load_list: L) -> Self {
-        Self::with_budget(
-            dim,
-            DEFAULT_MAX_CACHED_LISTS,
-            DEFAULT_MAX_CACHED_BYTES,
-            load_list,
-        )
-    }
-
     /// Creates a [`PostingListLoader`] bounded to at most `capacity.clamp(1, DEFAULT_MAX_CACHED_LISTS)`
     /// cached posting lists and [`DEFAULT_MAX_CACHED_BYTES`].
-    pub fn with_capacity(dim: usize, capacity: usize, load_list: L) -> Self {
+    pub(super) fn with_capacity(dim: usize, capacity: usize, load_list: L) -> Self {
         let max_entries = capacity.clamp(1, DEFAULT_MAX_CACHED_LISTS);
         Self {
             dim,
@@ -103,32 +93,12 @@ where
             cache: RefCell::new(BoundedPostingCache::new(
                 max_entries,
                 DEFAULT_MAX_CACHED_BYTES,
-                max_entries,
             )),
         }
     }
 
-    /// Creates a [`PostingListLoader`] with explicit entry-count and heap-byte budgets.
-    pub fn with_budget(dim: usize, max_entries: usize, max_bytes: usize, load_list: L) -> Self {
-        Self {
-            dim,
-            load_list: RefCell::new(load_list),
-            cache: RefCell::new(BoundedPostingCache::new(max_entries, max_bytes, 0)),
-        }
-    }
-
-    /// Number of posting lists currently retained in the bounded cache.
-    pub fn cached_len(&self) -> usize {
-        self.cache.borrow().entries.len()
-    }
-
-    /// Approximate heap bytes currently retained in the bounded cache.
-    pub fn cached_bytes(&self) -> usize {
-        self.cache.borrow().used_bytes
-    }
-
     /// Loads `list_id` on cache miss and returns a shared [`Arc<PostingList>`] handle.
-    pub fn load(&self, list_id: PostingListId) -> Result<Arc<PostingList>> {
+    pub(super) fn load(&self, list_id: PostingListId) -> Result<Arc<PostingList>> {
         if let Some(cached) = self.cache.borrow().get(list_id) {
             return Ok(cached);
         }
@@ -140,7 +110,7 @@ where
     /// Extracts raw `f32` vectors for `targets` (`(list_id, slot, record_id)`) from cached
     /// posting lists (reloading on cache eviction), verifying that each `(list_id, slot)` still
     /// holds `record_id`.
-    pub fn fetch_rerank(
+    pub(super) fn fetch_rerank(
         &self,
         targets: &[(PostingListId, usize, VectorRecordId)],
         out_f32: &mut [f32],
