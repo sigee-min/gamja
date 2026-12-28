@@ -1,12 +1,7 @@
 import type { CreateProjectionRequest, ProjectionRef } from '../../types';
-import { fetchRequiredArray, jsonPost, type RequestOptions } from '../client';
+import { fetchRequiredArray, jsonPost, withQuery, type RequestOptions } from '../client';
 
 type ProjectionSourceKind = 's3_bucket' | 'oci_repository_tag';
-
-function projectionQueryString(sourceKind?: ProjectionSourceKind): string {
-  if (!sourceKind) return '';
-  return `?${new URLSearchParams({ source_kind: sourceKind }).toString()}`;
-}
 
 function createProjectionApi(scopePrefix: 'admin' | 'user') {
   const base = `/console/api/${scopePrefix}/projections`;
@@ -16,7 +11,7 @@ function createProjectionApi(scopePrefix: 'admin' | 'user') {
       options?: RequestOptions,
     ): Promise<ProjectionRef[]> =>
       fetchRequiredArray<ProjectionRef>(
-        `${base}${projectionQueryString(sourceKind)}`,
+        withQuery(base, { source_kind: sourceKind }),
         'projections',
         options,
       ),
@@ -32,8 +27,8 @@ function createProjectionApi(scopePrefix: 'admin' | 'user') {
   };
 }
 
-const adminProjections = createProjectionApi('admin');
-const userProjections = createProjectionApi('user');
+const adminProjections = /*#__PURE__*/ createProjectionApi('admin');
+const userProjections = /*#__PURE__*/ createProjectionApi('user');
 
 export const listAdminProjections = adminProjections.list;
 export const deleteAdminProjection = adminProjections.remove;

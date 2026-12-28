@@ -1,4 +1,5 @@
-import type { NormalizedExternalAuthState, OidcPreset } from '@/components/admin/types';
+import type { NormalizedExternalAuthState } from '@/components/admin/types';
+import type { OidcPreset } from '@/lib/types';
 import { Button } from '@/components/ui/button';
 import {
   Select,

@@ -2,33 +2,11 @@ import type { AdminPage } from '@/components/layout/consoleNav';
 import type { SyncState } from '@/hooks/useConsolePolling';
 import type { DetailTarget } from '@/components/shared/DetailSheet';
 import type {
-  CapacityWaterfall,
   ClusterSnapshot,
   ClusterTelemetrySummary,
   ConsoleAdminOp,
   ExternalAuthConfig,
-  MicroStoreCell,
-  OidcDiscoveryTestResp,
-  OidcPreset,
-  OverviewTelemetryBands,
-  QosPipeStats,
-  ReadWritePoint,
-  ReadWriteSeries,
-  ScimRotateTokenResp,
-  WorkloadMix,
 } from '@/lib/types';
-
-export type {
-  CapacityWaterfall,
-  MicroStoreCell,
-  OidcDiscoveryTestResp,
-  OidcPreset,
-  QosPipeStats,
-  ReadWritePoint,
-  ReadWriteSeries,
-  ScimRotateTokenResp,
-  WorkloadMix,
-};
 
 export interface AdminViewsSharedProps {
   snapshot: ClusterSnapshot;
@@ -41,8 +19,6 @@ export interface AdminViewsSharedProps {
   onRefresh: () => void;
   onNavigate: (page: AdminPage) => void;
 }
-
-export type ExtendedTelemetrySummary = ClusterTelemetrySummary & Partial<OverviewTelemetryBands>;
 
 export type NormalizedExternalAuthState = Pick<ExternalAuthConfig, 'revision' | 'oidc' | 'updated_at_ms'> & {
   saml: { [K in keyof ExternalAuthConfig['saml']]: NonNullable<ExternalAuthConfig['saml'][K]> };

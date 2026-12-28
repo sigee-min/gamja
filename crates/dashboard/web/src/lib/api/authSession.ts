@@ -1,5 +1,5 @@
 import type { AuthStatus, Session } from '../types';
-import { fetchJson, request, type RequestOptions } from './client';
+import { fetchJson, jsonPost, request, type RequestOptions } from './client';
 
 // Session & Authentication (shared across User & Admin consoles)
 export const getSession = (options?: RequestOptions) =>
@@ -9,16 +9,7 @@ export const getAuthStatus = (options?: RequestOptions) =>
   fetchJson<AuthStatus>('/auth/status', options);
 
 export const login = (password: string, options?: RequestOptions) =>
-  fetchJson<Session>('/auth/local/login', {
-    ...options,
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'admin', password }),
-  });
+  jsonPost<Session>('/auth/local/login', { username: 'admin', password }, undefined, options);
 
 export const logout = (csrf: string, options?: RequestOptions) =>
-  request<null>('/auth/logout', {
-    ...options,
-    method: 'POST',
-    headers: { 'X-CSRF-Token': csrf },
-  });
+  request<null>('/auth/logout', { ...options, method: 'POST', csrf });

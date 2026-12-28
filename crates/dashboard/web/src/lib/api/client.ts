@@ -63,6 +63,18 @@ export interface RequestOptions extends Omit<RequestInit, 'headers' | 'signal'> 
   signal?: AbortSignal;
 }
 
+export function withQuery(
+  path: string,
+  params?: Record<string, string | number | boolean | null | undefined>,
+): string {
+  const qs = new URLSearchParams();
+  for (const [key, value] of Object.entries(params ?? {})) {
+    if (value != null) qs.set(key, String(value));
+  }
+  const query = qs.toString();
+  return query ? `${path}?${query}` : path;
+}
+
 export function buildBranchHeaders(
   branchName?: string | null,
   asOfMs?: number | null,
@@ -86,7 +98,7 @@ export async function request<T = unknown>(
     timeoutMs = 12_000,
     responseType = 'json',
     successStatus,
-    csrf: _csrf,
+    csrf,
     branchName,
     asOfMs,
     headers: rawHeaders,
@@ -104,8 +116,12 @@ export async function request<T = unknown>(
 
   const bHeaders = buildBranchHeaders(branchName, asOfMs);
   const mergedHeaders =
-    rawHeaders || Object.keys(bHeaders).length > 0
-      ? { ...(rawHeaders || {}), ...bHeaders }
+    csrf !== undefined || rawHeaders || Object.keys(bHeaders).length > 0
+      ? {
+          ...(csrf !== undefined ? { 'X-CSRF-Token': csrf } : {}),
+          ...(rawHeaders || {}),
+          ...bHeaders,
+        }
       : undefined;
 
   try {
@@ -139,6 +155,24 @@ export function fetchJson<T>(path: string, options: RequestOptions = {}): Promis
   return request<T>(path, { ...options, responseType: 'json' });
 }
 
+function jsonOptions(
+  method: 'POST' | 'PUT',
+  body: unknown,
+  csrf?: string,
+  options: RequestOptions = {},
+): RequestOptions {
+  return {
+    ...options,
+    method,
+    ...(csrf !== undefined ? { csrf } : {}),
+    headers: {
+      'Content-Type': 'application/json',
+      ...options.headers,
+    },
+    body: JSON.stringify(body),
+  };
+}
+
 /** A required list envelope must not turn an invalid response into an empty list. */
 export async function fetchRequiredArray<T>(
   path: string,
@@ -151,41 +185,32 @@ export async function fetchRequiredArray<T>(
   return items;
 }
 
-function jsonRequest<T>(
-  method: 'POST' | 'PUT',
+export function postRequiredArray<T>(
   path: string,
+  field: string,
   body: unknown,
   csrf: string,
-  options: RequestOptions = {},
-): Promise<T> {
-  return fetchJson<T>(path, {
-    ...options,
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      'X-CSRF-Token': csrf,
-      ...(options.headers || {}),
-    },
-    body: JSON.stringify(body),
-  });
+  options?: RequestOptions,
+): Promise<T[]> {
+  return fetchRequiredArray<T>(path, field, jsonOptions('POST', body, csrf, options));
 }
 
 export function jsonPost<T>(
   path: string,
   body: unknown,
-  csrf: string,
-  options: RequestOptions = {},
+  csrf?: string,
+  options?: RequestOptions,
 ): Promise<T> {
-  return jsonRequest<T>('POST', path, body, csrf, options);
+  return fetchJson<T>(path, jsonOptions('POST', body, csrf, options));
 }
 
 export function jsonPut<T>(
   path: string,
   body: unknown,
   csrf: string,
-  options: RequestOptions = {},
+  options?: RequestOptions,
 ): Promise<T> {
-  return jsonRequest<T>('PUT', path, body, csrf, options);
+  return fetchJson<T>(path, jsonOptions('PUT', body, csrf, options));
 }
 
 /** Outcome of a request whose failure must stay observable instead of collapsing to `null`. */

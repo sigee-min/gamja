@@ -1,16 +1,11 @@
 import * as React from 'react';
-import {
-  loadExternalAuthState,
-  rotateScimToken,
-  saveExternalAuthState,
-  testOidcDiscovery,
-} from '@/components/admin/adminApi';
+import { loadExternalAuthState, saveExternalAuthState } from '@/components/admin/adminApi';
 import type { NormalizedExternalAuthState } from '@/components/admin/types';
 import { useNotifications } from '@/components/shared/notifications';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { useResource } from '@/hooks/useResource';
-import { ApiError } from '@/lib/api';
+import { ApiError, rotateAdminScimToken, testAdminOidcDiscovery } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { SsoProvider } from './SsoProvidersCard';
 
@@ -102,7 +97,7 @@ export function useExternalAuth(csrfToken: string) {
     };
     setDiscoveryBusy(true);
     void discovery.run(
-      () => testOidcDiscovery(issuer, csrfToken),
+      () => testAdminOidcDiscovery(issuer, csrfToken),
       resp => {
         if (!resp.ok) {
           failed(operation, null, { note: t('deliverySecurity.issuer_bad'), detail: resp.error ?? undefined });
@@ -149,7 +144,7 @@ export function useExternalAuth(csrfToken: string) {
     const operation = { action: t('confirm.scim_action'), target: 'SCIM' };
     setRotateBusy(true);
     try {
-      const resp = await rotateScimToken(csrfToken);
+      const resp = await rotateAdminScimToken(csrfToken);
       if (!resource.scope.isCurrent()) return;
       setRotatedToken(resp.token);
       done(operation);

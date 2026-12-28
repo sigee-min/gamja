@@ -1,4 +1,4 @@
-import { ApiError, jsonPost } from './client';
+import { ApiError, jsonPost, withQuery } from './client';
 
 export type FunctionRef = { FunctionName: string; FunctionArn: string };
 export type InvocationKey = { function: string; started_ms: number; request_id: string };
@@ -60,8 +60,9 @@ type DeadLetter = {
 export const redriveAction = 'lambda:RedriveDeadLetters';
 
 export function traceStream(name: string) {
-  const query = name ? '?' + new URLSearchParams({ function: name }) : '';
-  return new EventSource('/console/api/user/events/stream' + query);
+  return new EventSource(
+    withQuery('/console/api/user/events/stream', { function: name || undefined }),
+  );
 }
 
 export function functionClient(csrf: string) {

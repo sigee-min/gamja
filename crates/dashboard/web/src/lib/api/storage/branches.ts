@@ -7,43 +7,39 @@ import type {
   MergeBranchRequest,
   MergeReport,
 } from '../../types';
-import { fetchRequiredArray, jsonPost, type RequestOptions } from '../client';
+import { fetchRequiredArray, jsonPost, withQuery, type RequestOptions } from '../client';
 
-function branchQueryString(scope?: BranchScope): string {
-  if (!scope) return '';
-  const qs = new URLSearchParams({ kind: scope.kind, target: scope.target });
-  return `?${qs.toString()}`;
-}
+const BASE = '/console/api/admin/branches';
 
-function createAdminBranchApi() {
-  const base = '/console/api/admin/branches';
-  return {
-    list: (scope?: BranchScope, options?: RequestOptions): Promise<BranchRef[]> =>
-      fetchRequiredArray<BranchRef>(
-        `${base}${branchQueryString(scope)}`,
-        'branches',
-        options,
-      ),
-    create: (payload: CreateBranchRequest, csrf: string, options?: RequestOptions) =>
-      jsonPost<BranchRef>(base, payload, csrf, options),
-    diff: (payload: DiffBranchRequest, csrf: string, options?: RequestOptions) =>
-      jsonPost<BranchDiffResponse>(`${base}/diff`, payload, csrf, options),
-    merge: (payload: MergeBranchRequest, csrf: string, options?: RequestOptions) =>
-      jsonPost<MergeReport>(`${base}/merge`, payload, csrf, options),
-    remove: (branchId: string, csrf: string, options?: RequestOptions) =>
-      jsonPost<{ deleted: boolean; branch_id: string }>(
-        `${base}/delete`,
-        { branch_id: branchId },
-        csrf,
-        options,
-      ),
-  };
-}
+export const listAdminBranches = (scope?: BranchScope, options?: RequestOptions): Promise<BranchRef[]> =>
+  fetchRequiredArray<BranchRef>(
+    withQuery(BASE, scope ? { kind: scope.kind, target: scope.target } : undefined),
+    'branches',
+    options,
+  );
 
-const adminBranches = createAdminBranchApi();
+export const createAdminBranch = (
+  payload: CreateBranchRequest,
+  csrf: string,
+  options?: RequestOptions,
+) => jsonPost<BranchRef>(BASE, payload, csrf, options);
 
-export const listAdminBranches = adminBranches.list;
-export const createAdminBranch = adminBranches.create;
-export const diffAdminBranches = adminBranches.diff;
-export const mergeAdminBranch = adminBranches.merge;
-export const deleteAdminBranch = adminBranches.remove;
+export const diffAdminBranches = (
+  payload: DiffBranchRequest,
+  csrf: string,
+  options?: RequestOptions,
+) => jsonPost<BranchDiffResponse>(`${BASE}/diff`, payload, csrf, options);
+
+export const mergeAdminBranch = (
+  payload: MergeBranchRequest,
+  csrf: string,
+  options?: RequestOptions,
+) => jsonPost<MergeReport>(`${BASE}/merge`, payload, csrf, options);
+
+export const deleteAdminBranch = (branchId: string, csrf: string, options?: RequestOptions) =>
+  jsonPost<{ deleted: boolean; branch_id: string }>(
+    `${BASE}/delete`,
+    { branch_id: branchId },
+    csrf,
+    options,
+  );

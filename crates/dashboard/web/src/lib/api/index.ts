@@ -5,5 +5,6 @@ export * from './adminSecurity';
 export * from './admin';
 export * from './autopilot';
 export * from './tables';
+export * from './webhooks';
 export * from './storage';
 export * from './rdb';

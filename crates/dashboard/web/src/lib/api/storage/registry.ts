@@ -1,6 +1,8 @@
 import type { RegistryQueryResponse } from '../../types';
 import { jsonPost, type RequestOptions } from '../client';
 
+const BASE = '/console/api/user/registry';
+
 export const getRegistry = (
   {
     repository = null,
@@ -16,25 +18,23 @@ export const getRegistry = (
     after?: string | null;
   } = {},
   options: RequestOptions = {},
-) => {
-  const { csrf, ...rest } = options;
-  return jsonPost<RegistryQueryResponse>(
-    '/console/api/user/registry/query',
+) =>
+  jsonPost<RegistryQueryResponse>(
+    `${BASE}/query`,
     { repository, reference, manifests, prefix, after },
-    csrf || '',
-    rest,
+    options.csrf || '',
+    options,
   );
-};
 
 export const registryCommand = (
   command: Record<string, unknown>,
   csrf: string,
   options: RequestOptions = {},
-) => jsonPost<unknown>('/console/api/user/registry/command', command, csrf, options);
+) => jsonPost<unknown>(`${BASE}/command`, command, csrf, options);
 
 export const createUserRepository = (
   repository: string,
   csrf: string,
   options?: RequestOptions,
 ): Promise<unknown> =>
-  jsonPost<unknown>('/console/api/user/registry/repositories', { repository }, csrf, options);
+  jsonPost<unknown>(`${BASE}/repositories`, { repository }, csrf, options);

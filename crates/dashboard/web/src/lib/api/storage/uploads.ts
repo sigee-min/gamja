@@ -1,5 +1,5 @@
 import type { UploadStatusResponse } from '../../types';
-import { ApiError, apiErrorFromBody, jsonPost, type RequestOptions } from '../client';
+import { ApiError, apiErrorFromBody, jsonPost, withQuery, type RequestOptions } from '../client';
 
 export interface UploadContext {
   csrf: string;
@@ -94,7 +94,7 @@ export function uploadFile(
   }
 
   return sendXhrUpload({
-    url: `/console/api/user/${kind}/upload?${new URLSearchParams({ share, path })}`,
+    url: withQuery(`/console/api/user/${kind}/upload`, { share, path }),
     body: file,
     headers,
     abortMessage: 'Upload canceled',
@@ -142,15 +142,13 @@ export function sendUploadPart(
   { signal, onProgress }: { signal?: AbortSignal; onProgress?: (loaded: number) => void } = {},
 ): Promise<unknown> {
   return sendXhrUpload({
-    url:
-      '/console/api/user/uploads/part?' +
-      new URLSearchParams({
-        kind: ctx.kind === 'objects' ? 'bucket' : 'share',
-        share: ctx.share,
-        path: ctx.path,
-        id,
-        number: String(partNumber),
-      }),
+    url: withQuery('/console/api/user/uploads/part', {
+      kind: ctx.kind === 'objects' ? 'bucket' : 'share',
+      share: ctx.share,
+      path: ctx.path,
+      id,
+      number: partNumber,
+    }),
     body: blob,
     headers: {
       'X-CSRF-Token': ctx.csrf,

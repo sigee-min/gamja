@@ -16,9 +16,9 @@ import { replayHookPages } from '@/lib/replayHookPages';
 import { t } from '@/lib/i18n';
 
 const USER_HOOK_API: HookActionApi = {
-  upsert: (hook, csrf) => upsertUserWebhook(hook, csrf),
-  test: (id, csrf) => testUserWebhook(id, csrf),
-  remove: (id, csrf) => deleteUserWebhook(id, csrf),
+  upsert: upsertUserWebhook,
+  test: testUserWebhook,
+  remove: deleteUserWebhook,
 };
 
 async function loadOptionalWebhooks(): Promise<HookConfig[]> {

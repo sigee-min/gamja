@@ -38,9 +38,9 @@ export const PRESET_NAMES: Record<HookPreset, string> = {
 };
 
 const ADMIN_HOOK_API: HookActionApi = {
-  upsert: (hook, csrf) => upsertHook(hook, csrf),
-  test: (id, csrf) => testHook({ hook_id: id }, csrf),
-  remove: (id, csrf) => deleteHook(id, csrf),
+  upsert: upsertHook,
+  test: testHook,
+  remove: deleteHook,
 };
 
 export type FailedDeliveries = Resource<{

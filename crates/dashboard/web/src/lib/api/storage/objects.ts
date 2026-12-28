@@ -9,6 +9,7 @@ import { fetchJson, jsonPost, type RequestOptions } from '../client';
 // Both console list handlers accept 1..=64. The API boundary owns the
 // browser page size; callers select only the listing and its opaque cursor.
 const STORAGE_LIST_PAGE_SIZE = 20;
+const USER_API = '/console/api/user';
 
 export const getCatalog = (
   {
@@ -25,9 +26,9 @@ export const getCatalog = (
   options: RequestOptions = {},
 ) => {
   const { csrf, ...requestOptions } = options;
-  if (!bucket) return fetchJson<UserCatalogResponse>('/console/api/user/catalog', requestOptions);
+  if (!bucket) return fetchJson<UserCatalogResponse>(`${USER_API}/catalog`, requestOptions);
   return jsonPost<UserCatalogResponse>(
-    '/console/api/user/catalog',
+    `${USER_API}/catalog`,
     { bucket, prefix, after, limit: STORAGE_LIST_PAGE_SIZE, folders },
     csrf || '',
     requestOptions,
@@ -35,23 +36,21 @@ export const getCatalog = (
 };
 
 export const getShares = (options?: RequestOptions) =>
-  fetchJson<SharesResponse>('/console/api/user/files/shares', options);
+  fetchJson<SharesResponse>(`${USER_API}/files/shares`, options);
 
 export const getUserUsage = (options?: RequestOptions) =>
-  fetchJson<UserUsageResponse>('/console/api/user/usage', options);
+  fetchJson<UserUsageResponse>(`${USER_API}/usage`, options);
 
 export const listFiles = (
   { share, path, after }: { share: string; path?: string; after?: string | null },
   options: RequestOptions = {},
-) => {
-  const { csrf, ...rest } = options;
-  return jsonPost<FileListResponse>(
-    '/console/api/user/files/list',
+) =>
+  jsonPost<FileListResponse>(
+    `${USER_API}/files/list`,
     { share, path, after, limit: STORAGE_LIST_PAGE_SIZE },
-    csrf || '',
-    rest,
+    options.csrf || '',
+    options,
   );
-};
 
 export const mkdir = (
   share: string,
@@ -59,7 +58,7 @@ export const mkdir = (
   csrf: string,
   kind: 'files' | 'objects' = 'files',
   options?: RequestOptions,
-) => jsonPost<unknown>(`/console/api/user/${kind}/mkdir`, { share, path }, csrf, options);
+) => jsonPost<unknown>(`${USER_API}/${kind}/mkdir`, { share, path }, csrf, options);
 
 export const storageCommand = (
   command: Record<string, unknown>,
@@ -67,7 +66,7 @@ export const storageCommand = (
   kind: 'files' | 'objects' = 'files',
   options: RequestOptions = {},
 ) =>
-  jsonPost<unknown>(`/console/api/user/${kind}/command`, command, csrf, {
+  jsonPost<unknown>(`${USER_API}/${kind}/command`, command, csrf, {
     ...options,
     timeoutMs: 600_000,
   });
@@ -76,11 +75,11 @@ export const containerCommand = (
   command: Record<string, unknown>,
   csrf: string,
   options: RequestOptions = {},
-) => jsonPost<unknown>('/console/api/user/containers', command, csrf, options);
+) => jsonPost<unknown>(`${USER_API}/containers`, command, csrf, options);
 
 export const renameUserFile = (
   req: { share: string; path: string; target: string; version?: string },
   csrf: string,
   options?: RequestOptions,
 ): Promise<unknown> =>
-  jsonPost<unknown>('/console/api/user/files/rename', req, csrf, options);
+  jsonPost<unknown>(`${USER_API}/files/rename`, req, csrf, options);
