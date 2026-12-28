@@ -91,7 +91,7 @@ pub enum QueryInput {
 pub struct EmbedQuery {
     pub account: String,
     pub region: String,
-    pub branch: Option<(crate::branch::BranchId, u64, u64)>,
+    pub branch: Option<(crate::validation::BranchId, u64, u64)>,
     pub expected: IndexVersion,
     pub input: QueryInput,
     pub deadline_ms: u64,
