@@ -1,6 +1,4 @@
-use super::{
-    Operation, Shared, Stage, Trace, batch, compound, pair, reads, request_trace, stable_write,
-};
+use super::{Operation, Shared, Stage, Trace, batch, compound, reads, request_trace, stable_write};
 use crate::{rpc, wire::*};
 use bytes::Bytes;
 use std::{
@@ -92,7 +90,7 @@ pub(super) fn serve_record(
     let digest = *blake3::hash(&bytes).as_bytes();
     if let Some(response) = shared.replays.lookup(peer, digest)? {
         if let Some(trace) = trace
-            && pair::shape::parse(&bytes, &shared.config).is_some()
+            && batch::shape::parse(&bytes, &shared.config).is_some()
         {
             trace.set_operation(Operation::Write);
         }
@@ -111,75 +109,14 @@ pub(super) fn serve_record(
         mark_sent(trace);
         return Ok(());
     }
-    let is_write = pair::shape::parse(&bytes, &shared.config).is_some();
-    if is_write && let Some(trace) = trace {
+    if let Some(trace) = trace
+        && batch::shape::parse(&bytes, &shared.config).is_some()
+    {
         trace.set_operation(Operation::Write);
     }
-    let mut extra = is_write.then(|| shared.extra_record_credits(1)).flatten();
-    let second = if extra.is_some() {
-        pair::receive::available(stream, bytes.capacity(), &shared.config)?
-    } else {
-        None
-    };
-    if second.is_none() {
-        drop(extra.take());
-    }
-    let second_request = if second.is_some() {
-        shared.pairs.received();
-        shared.enter()?
-    } else {
-        None
-    };
-    let attempt = if let Some(second) = second.as_deref()
-        && second_request.is_some()
-    {
-        pair::dispatch(&bytes, &second[4..], digest, peer, shared)?
-    } else {
-        None
-    };
-    let second_trace = if trace.is_some() && !matches!(&attempt, Some(pair::Attempt::Pair(_))) {
-        second.as_deref().and_then(|frame| {
-            let trace = Trace::begin(model::io::Class::Nfs, Operation::Other)?;
-            mark_record_ready(&trace, &frame[4..]);
-            Some(trace)
-        })
-    } else {
-        None
-    };
-    let response = match attempt {
-        Some(pair::Attempt::Pair(responses)) => {
-            drop(request);
-            drop(second_request);
-            send_pair(stream, &responses[0], &responses[1], trace)?;
-            return Ok(());
-        }
-        Some(pair::Attempt::First(response)) => response,
-        None => process_miss(&bytes, peer, digest, shared, trace.map(Arc::as_ref))?,
-    };
+    let response = process_miss(&bytes, peer, digest, shared, trace.map(Arc::as_ref))?;
     drop(request);
-    send_record(stream, &response, trace)?;
-    if let Some(second) = second {
-        request_trace::with_trace(second_trace.clone(), || {
-            if let Some(trace) = &second_trace {
-                trace.mark(Stage::WorkerStart);
-            }
-            let bytes = &second[4..];
-            let response = if let Some(request) = second_request {
-                let Some(request) =
-                    reads::try_serve(bytes, stream, shared, request, second_trace.as_ref())?
-                else {
-                    return Ok(());
-                };
-                let response = process(bytes, peer, shared, second_trace.as_deref())?;
-                drop(request);
-                response
-            } else {
-                Bytes::from(dispatch(bytes, shared, false))
-            };
-            send_record(stream, &response, second_trace.as_ref())
-        })?;
-    }
-    Ok(())
+    send_record(stream, &response, trace)
 }
 
 fn mark_record_ready(trace: &Trace, bytes: &[u8]) {
@@ -231,6 +168,7 @@ pub(super) fn send_pair(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn process(
     bytes: &[u8],
     peer: IpAddr,

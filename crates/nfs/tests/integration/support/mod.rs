@@ -124,20 +124,15 @@ pub struct RealNfsFs {
     pub pinned_reads: AtomicBool,
     pub open_calls: AtomicUsize,
     pub fail_open_at: AtomicUsize,
-    pub pair_supported: AtomicBool,
-    pub pair_calls: AtomicUsize,
-    pub pair_lost_result: AtomicBool,
     pub write_calls: AtomicUsize,
     pub batch_limit: AtomicUsize,
-    pub batch_calls: AtomicUsize,
     pub batch_lost_result: AtomicBool,
     pub batch_invalid_counts: AtomicBool,
-    pub batch_decline: AtomicBool,
     pub buffers: Arc<BufferBudget>,
     pub getattr_calls: AtomicUsize,
     pub fsid_calls: AtomicUsize,
     pub export_calls: AtomicUsize,
-    pub getattr_failures: AtomicUsize,
+    pub getattr_failures: Arc<AtomicUsize>,
     pub fsid_failures: AtomicUsize,
     pub post_getattr_failures: AtomicUsize,
 }
@@ -178,6 +173,9 @@ struct ReadyWrites {
     writes: Vec<(u64, u64, Vec<u8>)>,
     denied: usize,
     lost: bool,
+    invalid_counts: bool,
+    post_getattr_failures: usize,
+    getattr_failures: Arc<AtomicUsize>,
     publications: Arc<AtomicUsize>,
     _lease: Box<dyn Send>,
 }
@@ -228,8 +226,12 @@ impl nfs::PreparedWriteBatch for ReadyWrites {
                 .map_err(WriteGroupError::failed)?;
             counts.push(written);
         }
+        self.getattr_failures
+            .store(self.post_getattr_failures, Ordering::Release);
         if self.lost {
             Err(WriteGroupError::failed(NfsError(wire::IO)))
+        } else if self.invalid_counts {
+            Ok(vec![1])
         } else {
             Ok(counts)
         }
@@ -286,20 +288,15 @@ impl RealNfsFs {
             pinned_reads: AtomicBool::new(false),
             open_calls: AtomicUsize::new(0),
             fail_open_at: AtomicUsize::new(0),
-            pair_supported: AtomicBool::new(false),
-            pair_calls: AtomicUsize::new(0),
-            pair_lost_result: AtomicBool::new(false),
             write_calls: AtomicUsize::new(0),
             batch_limit: AtomicUsize::new(0),
-            batch_calls: AtomicUsize::new(0),
             batch_lost_result: AtomicBool::new(false),
             batch_invalid_counts: AtomicBool::new(false),
-            batch_decline: AtomicBool::new(false),
             buffers: Arc::new(BufferBudget::default()),
             getattr_calls: AtomicUsize::new(0),
             fsid_calls: AtomicUsize::new(0),
             export_calls: AtomicUsize::new(0),
-            getattr_failures: AtomicUsize::new(0),
+            getattr_failures: Arc::new(AtomicUsize::new(0)),
             fsid_failures: AtomicUsize::new(0),
             post_getattr_failures: AtomicUsize::new(0),
         }
@@ -358,6 +355,9 @@ impl RealNfsFs {
             writes,
             denied,
             lost,
+            invalid_counts: self.batch_invalid_counts.load(Ordering::Relaxed),
+            post_getattr_failures: self.post_getattr_failures.load(Ordering::Relaxed),
+            getattr_failures: self.getattr_failures.clone(),
             publications: self.prepared_publications.clone(),
             _lease: lease,
         })
@@ -466,37 +466,12 @@ impl FileSystem for RealNfsFs {
         wait_gate(&self.write_gate);
         self.inner.write(inode, off, input)
     }
-    fn write_pair(
-        &self,
-        inode: u64,
-        a: u64,
-        first: &[u8],
-        b: u64,
-        second: &[u8],
-    ) -> Option<Result<[usize; 2]>> {
-        if !self.pair_supported.load(Ordering::Relaxed) {
-            return None;
-        }
-        self.pair_calls.fetch_add(1, Ordering::Relaxed);
-        wait_gate(&self.write_gate);
-        if let Err(err) = self.inner.write(inode, a, first) {
-            return Some(Err(err));
-        }
-        if let Err(err) = self.inner.write(inode, b, second) {
-            return Some(Err(err));
-        }
-        Some(if self.pair_lost_result.load(Ordering::Relaxed) {
-            Err(NfsError(wire::IO))
-        } else {
-            Ok([first.len(), second.len()])
-        })
-    }
     fn write_batch_limit(&self, _: u64) -> Option<Result<usize>> {
         let l = self.batch_limit.load(Ordering::Relaxed);
         (l != 0).then_some(Ok(l))
     }
     fn reserve_write_buffer(&self, _: u64, bytes: usize) -> Option<Result<Box<dyn Send>>> {
-        if self.batch_limit.load(Ordering::Relaxed) <= 2 {
+        if self.batch_limit.load(Ordering::Relaxed) < 2 {
             return None;
         }
         let mut used = self.buffers.used.load(Ordering::Acquire);
@@ -557,31 +532,6 @@ impl FileSystem for RealNfsFs {
         let denied = self.late_group_denial.load(Ordering::Relaxed);
         let lost = self.batch_lost_result.load(Ordering::Relaxed);
         Some(lease.map(|l| self.ready(ws, denied, lost, l)))
-    }
-    fn write_batch(&self, inode: u64, writes: &[(u64, &[u8])]) -> Option<Result<Vec<usize>>> {
-        if self.batch_limit.load(Ordering::Relaxed) <= 2
-            || self.batch_decline.load(Ordering::Relaxed)
-        {
-            return None;
-        }
-        self.batch_calls.fetch_add(1, Ordering::Relaxed);
-        wait_gate(&self.write_gate);
-        for (off, bytes) in writes {
-            if let Err(err) = self.inner.write(inode, *off, bytes) {
-                return Some(Err(err));
-            }
-        }
-        self.getattr_failures.store(
-            self.post_getattr_failures.load(Ordering::Relaxed),
-            Ordering::Release,
-        );
-        Some(if self.batch_lost_result.load(Ordering::Relaxed) {
-            Err(NfsError(wire::IO))
-        } else if self.batch_invalid_counts.load(Ordering::Relaxed) {
-            Ok(vec![1])
-        } else {
-            Ok(writes.iter().map(|(_, b)| b.len()).collect())
-        })
     }
     fn setattr(&self, inode: u64, set: &FileSetAttributes) -> Result<()> {
         self.inner.setattr(inode, set)

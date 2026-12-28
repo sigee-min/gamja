@@ -1,11 +1,13 @@
-//! Native-only opportunistic groups: up to four 64 KiB writes (one 256 KiB codec quantum).
+//! Opportunistic write groups: up to four 64 KiB writes (one 256 KiB codec quantum).
 //! This increases the service quantum, not the configured connection, I/O or Store limits.
 mod commit;
 mod prepare;
-mod receive;
+pub(super) mod receive;
+pub(super) mod reply;
+pub(super) mod shape;
 
-use super::{Request, Shared, compound, operations::Handle};
-use crate::rpc;
+use super::{Request, Shared, compound, operations};
+use crate::{rpc, state::State, wire::*};
 use bytes::Bytes;
 use std::{
     io,
@@ -15,60 +17,18 @@ use std::{
 pub(super) const MAX_RECORDS: usize = 4;
 pub(super) const WRITE_BYTES: usize = 64 * 1024;
 
-#[derive(Default)]
-pub(super) struct Counters;
-
-impl Counters {
-    #[inline]
-    pub(super) const fn new() -> Self {
-        Self
-    }
-    #[inline]
-    pub(super) fn record_first_shape_rejection(&self) {}
-    #[inline]
-    pub(super) fn record_lookahead_marker_missing(&self) {}
-    #[inline]
-    pub(super) fn record_lookahead_marker_invalid(&self) {}
-    #[inline]
-    pub(super) fn record_batch_limit_unavailable(&self) {}
-    #[inline]
-    pub(super) fn record_batch_limit_pair_only(&self) {}
-    #[inline]
-    pub(super) fn record_refused(&self) {}
-    #[inline]
-    pub(super) fn record_fallback(&self) {}
-    #[inline]
-    pub(super) fn record_preflight_ready(&self) {}
-    #[inline]
-    pub(super) fn record_first_state_rejection(&self) {}
-    #[inline]
-    pub(super) fn record_preview_marker_missing(&self) {}
-    #[inline]
-    pub(super) fn record_preview_marker_invalid(&self) {}
-    #[inline]
-    pub(super) fn record_preview_body_short(&self) {}
-    #[inline]
-    pub(super) fn record_follower_credit_refusal(&self) {}
-    #[inline]
-    pub(super) fn record_preview_buffer_refusal(&self) {}
-    #[inline]
-    pub(super) fn record_follower_shape_rejection(&self) {}
-    #[inline]
-    pub(super) fn record_follower_state_rejection(&self) {}
-    #[inline]
-    pub(super) fn record_unlocked(&self) {}
-    #[inline]
-    pub(super) fn record_committed(&self, _requests: u64, _cross_inode: bool) {}
-    #[inline]
-    pub(super) fn record_failed(&self) {}
-    #[inline]
-    pub(super) fn time_reacquire<T>(&self, f: impl FnOnce() -> T) -> T {
-        f()
-    }
-    #[inline]
-    pub(super) fn time_backend<T>(&self, f: impl FnOnce() -> T) -> T {
-        f()
-    }
+pub(super) fn validate(
+    write: &shape::Write<'_>,
+    shared: &Shared,
+    state: &mut State,
+) -> Result<operations::Handle> {
+    let handle = operations::decode_handle(write.handle, state, shared.fs.export_id())?;
+    let attrs = operations::attrs(Some(handle), shared.fs.as_ref())?;
+    operations::writable(&shared.config)?;
+    operations::regular(&attrs)?;
+    operations::check_io(state, &attrs, write.stateid, &write.principal, true)?;
+    operations::access(&attrs, &write.principal, 2)?;
+    Ok(handle)
 }
 pub(super) struct Completed {
     result: io::Result<Vec<Bytes>>,
@@ -103,7 +63,7 @@ struct Held<'a> {
     offset: u64,
     xid: u32,
     digest: [u8; 32],
-    handle: Handle,
+    handle: operations::Handle,
 }
 
 pub(super) fn dispatch(
@@ -149,12 +109,6 @@ pub(super) fn original(bytes: &[u8], shared: &Shared, state: &mut crate::state::
             &shared.config,
         ),
     )
-}
-
-pub(super) fn lock_state(
-    shared: &Shared,
-) -> io::Result<parking_lot::MutexGuard<'_, crate::state::State>> {
-    Ok(shared.state.lock())
 }
 
 #[cfg(test)]

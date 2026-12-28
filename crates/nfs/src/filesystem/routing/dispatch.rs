@@ -184,19 +184,6 @@ impl<R: MountRouter> FileSystem for RoutedFileSystem<R> {
         })
     }
 
-    fn write_pair(
-        &self,
-        inode: u64,
-        first_offset: u64,
-        first: &[u8],
-        second_offset: u64,
-        second: &[u8],
-    ) -> Option<Result<[usize; 2]>> {
-        self.optional(inode, |owner, local| {
-            owner.write_pair(local, first_offset, first, second_offset, second)
-        })
-    }
-
     fn write_batch_limit(&self, inode: u64) -> Option<Result<usize>> {
         self.optional(inode, |owner, local| owner.write_batch_limit(local))
     }
@@ -205,10 +192,6 @@ impl<R: MountRouter> FileSystem for RoutedFileSystem<R> {
         self.optional(inode, |owner, local| {
             owner.reserve_write_buffer(local, bytes)
         })
-    }
-
-    fn write_batch(&self, inode: u64, writes: &[(u64, &[u8])]) -> Option<Result<Vec<usize>>> {
-        self.optional(inode, |owner, local| owner.write_batch(local, writes))
     }
 
     fn prepare_write_batch<'a>(

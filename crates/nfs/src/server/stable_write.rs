@@ -1,5 +1,5 @@
 //! Execute one fully validated WRITE while unrelated inodes can publish independently.
-use super::{Shared, operations, pair, state_io::Pin};
+use super::{Shared, batch, operations, state_io::Pin};
 use crate::{filesystem::routing::INODE_BITS, state::State};
 use bytes::Bytes;
 use model::{
@@ -39,7 +39,7 @@ pub(super) fn try_execute(
     shared: &Shared,
     trace: Option<&Trace>,
 ) -> io::Result<Option<Bytes>> {
-    let Some(write) = pair::shape::parse(bytes, &shared.config) else {
+    let Some(write) = batch::shape::parse(bytes, &shared.config) else {
         return Ok(None);
     };
     // Preserve the original compound's reservation before WRITE and optional GETATTR.
@@ -114,7 +114,7 @@ pub(super) fn try_execute(
         let _held = stage_trace.map(|trace| trace.span(Stage::NfsStateHeld));
         pin.finish(&mut state);
         let result = result.and_then(|written| state.ensure_serving().map(|_| written));
-        Bytes::from(pair::reply::encode(
+        Bytes::from(batch::reply::encode(
             &write, handle, result, shared, &mut state,
         ))
     };
