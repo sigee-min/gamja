@@ -12,7 +12,7 @@ use gateway_kit::{
 use model::{Error, Result, env};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use transport::{BootstrapConfig, BootstrapMode, BootstrapSettings};
+use transport::{BootstrapConfig, BootstrapMode};
 
 const DEFAULT_POLL_INTERVAL_MS: u64 = 2_000;
 
@@ -255,11 +255,5 @@ impl AutopilotAppConfig {
             .and_then(|b| b.node_id.clone())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| BaseSpec::AUTOPILOT.service_name.to_owned())
-    }
-
-    /// Convenience helper for setting cluster bootstrap settings programmatically.
-    pub fn with_bootstrap(mut self, bootstrap: BootstrapSettings) -> Self {
-        self.base.bootstrap = Some(bootstrap);
-        self
     }
 }

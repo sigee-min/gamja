@@ -130,24 +130,14 @@ pub trait AutopilotDurabilityPort: Send + Sync {
         };
         self.commit(fence, StateWrite::Snapshot(&state))
     }
-    /// Return the committed card count so the live engine can discard the
-    /// same oldest resolved cards only after the checkpoint CAS succeeds.
-    fn commit_engine_with_retention(
-        &self,
-        fence: &CommitFence,
-        engine: &crate::AutopilotEngine,
-    ) -> std::result::Result<(u64, usize), String> {
-        self.commit_engine(fence, engine)
-            .map(|revision| (revision, engine.cards.len()))
-    }
     #[doc(hidden)]
     fn commit_engine_outcome(
         &self,
         fence: &CommitFence,
         engine: &crate::AutopilotEngine,
     ) -> std::result::Result<CommitOutcome, String> {
-        self.commit_engine_with_retention(fence, engine)
-            .map(|(revision, retained)| CommitOutcome::Committed(revision, retained))
+        self.commit_engine(fence, engine)
+            .map(|revision| CommitOutcome::Committed(revision, engine.cards.len()))
     }
     fn reserve_effect(
         &self,
@@ -157,19 +147,6 @@ pub trait AutopilotDurabilityPort: Send + Sync {
         Err("durable effect reservations unavailable".into())
     }
     fn verify_replica_fence(&self) -> std::result::Result<u64, String>;
-}
-
-/// Process-local audit mirror progress, independent of snapshot durability.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AuditMirrorDiagnostics {
-    /// Highest sequence acknowledged by the mirror in this store instance.
-    pub last_confirmed: u64,
-    /// Retained entries awaiting confirmation.
-    pub lag: u64,
-    /// Latest inclusive range lost from the retry window after tracking began.
-    pub last_evicted: Option<(u64, u64)>,
-    /// Highest sequence seen in a committed snapshot.
-    pub head: u64,
 }
 
 /// Distributed `_gamja.autopilot.{leases,state,audit}` store with conditional `ConditionExpression`
@@ -185,7 +162,7 @@ pub struct PlatformTableAutopilotStore {
     held_epoch: Mutex<Option<std::num::NonZeroU64>>,
     // A failed policy put may still arrive. Only a higher epoch can retire it.
     uncertain_policy_epoch: AtomicU64,
-    audit_mirror: Mutex<AuditMirrorDiagnostics>,
+    audit_mirror_through: Mutex<u64>,
     cache: Mutex<records::Cache>,
 }
 
@@ -228,7 +205,7 @@ impl PlatformTableAutopilotStore {
             bootstrap_mode: Tier2ApprovalMode::default(),
             held_epoch: Mutex::default(),
             uncertain_policy_epoch: AtomicU64::new(0),
-            audit_mirror: Mutex::default(),
+            audit_mirror_through: Mutex::new(0),
             cache: Mutex::default(),
         })
     }
@@ -359,35 +336,22 @@ impl PlatformTableAutopilotStore {
             .map_err(|e| format!("failed to read autopilot {key}: {e}"))
     }
 
-    pub fn audit_mirror_diagnostics(&self) -> AuditMirrorDiagnostics {
-        *self.audit_mirror.lock()
-    }
-
-    fn sync_audit_entries<'a>(
-        &self,
-        entries: impl DoubleEndedIterator<Item = &'a AuditEntry> + Clone,
-    ) {
-        let (Some(first), Some(last)) = (entries.clone().next(), entries.clone().next_back())
-        else {
+    fn sync_audit_entries<'a>(&self, entries: impl Iterator<Item = &'a AuditEntry>) {
+        let mut entries = entries.peekable();
+        let Some(first) = entries.peek() else {
             return;
         };
         // Serialize retries per store so an older save cannot regress progress.
-        let mut mirror = self.audit_mirror.lock();
-        let mut through = mirror.head - mirror.lag;
+        let mut through = self.audit_mirror_through.lock();
         let anchor = first.seq.saturating_sub(1);
-        if anchor > through {
-            // A newly opened store cannot infer prior replicas' mirror history.
-            if mirror.head != 0 {
-                mirror.last_evicted = Some((through + 1, anchor));
-            }
-            through = anchor;
+        if anchor > *through {
+            *through = anchor;
         }
-        mirror.head = mirror.head.max(last.seq);
         for entry in entries {
-            if entry.seq <= through {
+            if entry.seq <= *through {
                 continue;
             }
-            if entry.seq != through + 1 {
+            if entry.seq != *through + 1 {
                 break;
             }
             let Ok(payload) = serde_json::to_vec(entry) else {
@@ -428,10 +392,8 @@ impl PlatformTableAutopilotStore {
             {
                 break;
             }
-            through = entry.seq;
-            mirror.last_confirmed = through;
+            *through = entry.seq;
         }
-        mirror.lag = mirror.head - through;
     }
 }
 
@@ -464,16 +426,9 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
         fence: &CommitFence,
         engine: &crate::AutopilotEngine,
     ) -> std::result::Result<u64, String> {
-        self.commit_engine_with_retention(fence, engine)
+        self.commit_engine_outcome(fence, engine)?
+            .into_result()
             .map(|(revision, _)| revision)
-    }
-
-    fn commit_engine_with_retention(
-        &self,
-        fence: &CommitFence,
-        engine: &crate::AutopilotEngine,
-    ) -> std::result::Result<(u64, usize), String> {
-        self.commit_engine_outcome(fence, engine)?.into_result()
     }
 
     fn commit_engine_outcome(

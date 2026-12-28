@@ -40,11 +40,6 @@ pub enum TicketOutcome {
         marker_id: String,
         kind: MaintenanceKind,
     },
-    DisabledPreflightOnly {
-        incident_id: String,
-        evidence: Option<EvidenceBundle>,
-        scrub_report: ScrubReport,
-    },
     Completed {
         incident_id: String,
         model_used: String,
@@ -62,70 +57,42 @@ pub enum TicketOutcome {
     },
 }
 
-/// Result of Phase 1 (`AutopilotEngine::prepare_ticket`).
-pub enum PreparedTicket {
-    /// Ticket completed without external LLM review (coalesced, maintenance, Tier-0/1, manual/offline).
-    Done(Box<TicketOutcome>),
+/// Result of Phase 1 (`AutopilotEngine::prepare_ticket`, `prepare_event`, or `prepare_decide`).
+pub enum PreparedReview<Done, Context = ()> {
+    /// Completed without external LLM review.
+    Done(Box<Done>),
     /// Tier-2 card(s) issued and ready for unlocked Phase 2 Decision AI LLM review.
-    NeedsTier2Review(Box<PendingTicketReview>),
+    NeedsTier2Review(Box<PendingTier2Review<Context>>),
 }
 
-/// Owned Phase 2 plan for unlocked Tier-2 LLM review triggered by `handle_ticket`.
-pub struct PendingTicketReview {
+/// Ticket metadata carried across unlocked Phase 2 Tier-2 review.
+pub struct TicketReviewContext {
     incident_id: String,
-    eval: DecisionEvalResult,
     scrub_report: ScrubReport,
-    review_plan: Tier2ReviewPlan,
 }
 
-impl PendingTicketReview {
-    /// Phase 2 (Unlocked Async I/O): run Decision AI Tier-2 LLM review calls without holding any lock.
-    pub async fn execute_review(self) -> CompletedTicketReview {
-        let completed_reviews = self.review_plan.execute().await;
-        CompletedTicketReview {
-            incident_id: self.incident_id,
-            eval: self.eval,
-            scrub_report: self.scrub_report,
-            completed_reviews,
-        }
-    }
-}
-
-/// Output of Phase 2 (`PendingTicketReview::execute_review`) ready for Phase 3 (`commit_ticket`).
-pub struct CompletedTicketReview {
-    incident_id: String,
-    eval: DecisionEvalResult,
-    scrub_report: ScrubReport,
-    completed_reviews: CompletedTier2Reviews,
-}
-
-/// Result of Phase 1 (`AutopilotEngine::prepare_decide`).
-pub enum PreparedDecide {
-    /// Decision evaluation completed without external LLM review.
-    Done(Box<DecisionEvalResult>),
-    /// Tier-2 card(s) issued and ready for unlocked Phase 2 Decision AI LLM review.
-    NeedsTier2Review(Box<PendingDecideReview>),
-}
-
-/// Owned Phase 2 plan for unlocked Tier-2 LLM review triggered by `decide_now`.
-pub struct PendingDecideReview {
+/// Owned Phase 2 plan for unlocked Tier-2 LLM review.
+pub struct PendingTier2Review<Context = ()> {
+    context: Context,
     eval: DecisionEvalResult,
     review_plan: Tier2ReviewPlan,
 }
 
-impl PendingDecideReview {
+impl<Context> PendingTier2Review<Context> {
     /// Phase 2 (Unlocked Async I/O): run Decision AI Tier-2 LLM review calls without holding any lock.
-    pub async fn execute_review(self) -> CompletedDecideReview {
+    pub async fn execute_review(self) -> CompletedTier2Review<Context> {
         let completed_reviews = self.review_plan.execute().await;
-        CompletedDecideReview {
+        CompletedTier2Review {
+            context: self.context,
             eval: self.eval,
             completed_reviews,
         }
     }
 }
 
-/// Output of Phase 2 (`PendingDecideReview::execute_review`) ready for Phase 3 (`commit_decide`).
-pub struct CompletedDecideReview {
+/// Output of Phase 2 (`PendingTier2Review::execute_review`) ready for Phase 3 commit.
+pub struct CompletedTier2Review<Context = ()> {
+    context: Context,
     eval: DecisionEvalResult,
     completed_reviews: CompletedTier2Reviews,
 }
@@ -155,7 +122,7 @@ pub const MAX_RETAINED_CARDS: usize = 2_048;
 
 /// Core 2-plane AI Ops Harness runtime.
 ///
-/// - Plane 1 (`handle_ticket`, `ingest_ticket`, `decide_now`): pure-Rust deterministic Decision AI
+/// - Plane 1 (`handle_ticket`, `decide_now`): pure-Rust deterministic Decision AI
 ///   (`0` LLM calls for Tier-0/1, works offline with `api_key: None`).
 /// - Plane 2 (`ask_operator`): on-demand generative LLM Admin Pilot grounded with active
 ///   `DecisionPrescription`s & BLAKE3 audit context, with native prescription-feed fallback.
@@ -290,10 +257,6 @@ impl AutopilotEngine {
         &self.audit
     }
 
-    pub fn set_audit_max_entries(&mut self, max_entries: usize) {
-        self.audit.set_max_entries(max_entries);
-    }
-
     pub fn coalescer(&self) -> &IncidentCoalescer {
         &self.coalescer
     }
@@ -352,12 +315,51 @@ impl AutopilotEngine {
         });
     }
 
+    async fn finish_phase1_eval<Done, Context>(
+        &mut self,
+        mut eval: DecisionEvalResult,
+        review_now_ms: u64,
+        context: Context,
+        into_done: impl FnOnce(Context, DecisionEvalResult) -> Done,
+    ) -> Result<PreparedReview<Done, Context>, AutopilotError> {
+        let review_plan = self.prepare_tier2_reviews(&mut eval, review_now_ms).await;
+        self.prune_cards();
+        self.persist_engine_state()?;
+        if let Some(mut review_plan) = review_plan {
+            review_plan.ctx.attempt = self.attempt.clone();
+            return Ok(PreparedReview::NeedsTier2Review(Box::new(
+                PendingTier2Review {
+                    context,
+                    eval,
+                    review_plan,
+                },
+            )));
+        }
+        Ok(PreparedReview::Done(Box::new(into_done(context, eval))))
+    }
+
+    async fn commit_eval_review<Done, Context>(
+        &mut self,
+        completed: CompletedTier2Review<Context>,
+        into_done: impl FnOnce(Context, DecisionEvalResult) -> Done,
+    ) -> Result<Done, AutopilotError> {
+        let CompletedTier2Review {
+            context,
+            mut eval,
+            completed_reviews,
+        } = completed;
+        self.commit_tier2_reviews(&mut eval, completed_reviews)
+            .await?;
+        self.persist_engine_state()?;
+        Ok(into_done(context, eval))
+    }
+
     /// Phase 1 (Short Lock) for `handle_ticket`: coalesce, evaluate Plane 1 rules, and either
-    /// finish immediately or return a [`PendingTicketReview`] for unlocked Phase 2 LLM I/O.
+    /// finish immediately or return a [`PendingTier2Review`] for unlocked Phase 2 LLM I/O.
     pub async fn prepare_ticket(
         &mut self,
         alert: AlertEvent,
-    ) -> Result<PreparedTicket, AutopilotError> {
+    ) -> Result<PreparedReview<TicketOutcome, TicketReviewContext>, AutopilotError> {
         self.prepare_event(alert, None).await
     }
 
@@ -365,7 +367,7 @@ impl AutopilotEngine {
         &mut self,
         alert: AlertEvent,
         position: Option<(u64, u64)>,
-    ) -> Result<PreparedTicket, AutopilotError> {
+    ) -> Result<PreparedReview<TicketOutcome, TicketReviewContext>, AutopilotError> {
         self.begin_mutation()?;
         if let Some((previous, seq)) = position
             && self.outbox_replay(previous, seq)?
@@ -425,7 +427,7 @@ impl AutopilotEngine {
             CoalescedDecisionOutcome::CoalescedDuplicate {
                 incident_id,
                 suppressed_duplicates,
-            } => Ok(PreparedTicket::Done(Box::new(
+            } => Ok(PreparedReview::Done(Box::new(
                 TicketOutcome::CoalescedDuplicate {
                     incident_id,
                     suppressed_duplicates,
@@ -436,38 +438,27 @@ impl AutopilotEngine {
                 marker_id,
                 kind,
                 ..
-            } => Ok(PreparedTicket::Done(Box::new(
+            } => Ok(PreparedReview::Done(Box::new(
                 TicketOutcome::SuppressedByMaintenance {
                     incident_id,
                     marker_id,
                     kind,
                 },
             ))),
-            CoalescedDecisionOutcome::Evaluated {
-                incident_id,
-                mut eval,
-            } => {
+            CoalescedDecisionOutcome::Evaluated { incident_id, eval } => {
                 let review_now_ms = eval.prescription.created_at_ms;
-                if let Some(mut review_plan) =
-                    self.prepare_tier2_reviews(&mut eval, review_now_ms).await
-                {
-                    self.prune_cards();
-                    self.persist_engine_state()?;
-                    review_plan.ctx.attempt = self.attempt.clone();
-                    return Ok(PreparedTicket::NeedsTier2Review(Box::new(
-                        PendingTicketReview {
-                            incident_id,
-                            eval,
-                            scrub_report,
-                            review_plan,
-                        },
-                    )));
-                }
-                self.prune_cards();
-                self.persist_engine_state()?;
-                Ok(PreparedTicket::Done(Box::new(
-                    build_completed_ticket_outcome(incident_id, eval, scrub_report),
-                )))
+                self.finish_phase1_eval(
+                    eval,
+                    review_now_ms,
+                    TicketReviewContext {
+                        incident_id,
+                        scrub_report,
+                    },
+                    |ctx, eval| {
+                        build_completed_ticket_outcome(ctx.incident_id, eval, ctx.scrub_report)
+                    },
+                )
+                .await
             }
         }
     }
@@ -475,22 +466,12 @@ impl AutopilotEngine {
     /// Phase 3 (Short Lock) for `handle_ticket`: re-validate mode/card/circuit-breaker and commit.
     pub async fn commit_ticket(
         &mut self,
-        completed: CompletedTicketReview,
+        completed: CompletedTier2Review<TicketReviewContext>,
     ) -> Result<TicketOutcome, AutopilotError> {
-        let CompletedTicketReview {
-            incident_id,
-            mut eval,
-            scrub_report,
-            completed_reviews,
-        } = completed;
-        self.commit_tier2_reviews(&mut eval, completed_reviews)
-            .await?;
-        self.persist_engine_state()?;
-        Ok(build_completed_ticket_outcome(
-            incident_id,
-            eval,
-            scrub_report,
-        ))
+        self.commit_eval_review(completed, |ctx, eval| {
+            build_completed_ticket_outcome(ctx.incident_id, eval, ctx.scrub_report)
+        })
+        .await
     }
 
     /// Process an incoming operational alert deterministically through Plane 1 Decision AI
@@ -502,28 +483,20 @@ impl AutopilotEngine {
         alert: AlertEvent,
     ) -> Result<TicketOutcome, AutopilotError> {
         match self.prepare_ticket(alert).await? {
-            PreparedTicket::Done(outcome) => Ok(*outcome),
-            PreparedTicket::NeedsTier2Review(pending) => {
+            PreparedReview::Done(outcome) => Ok(*outcome),
+            PreparedReview::NeedsTier2Review(pending) => {
                 let completed = (*pending).execute_review().await;
                 self.commit_ticket(completed).await
             }
         }
     }
 
-    /// Alias for [`AutopilotEngine::handle_ticket`] matching ticket ingestion terminology.
-    pub async fn ingest_ticket(
-        &mut self,
-        alert: AlertEvent,
-    ) -> Result<TicketOutcome, AutopilotError> {
-        self.handle_ticket(alert).await
-    }
-
     /// Phase 1 (Short Lock) for `decide_now`: run Plane 1 rule evaluation and either finish
-    /// immediately or return a [`PendingDecideReview`] for unlocked Phase 2 LLM I/O.
+    /// immediately or return a [`PendingTier2Review`] for unlocked Phase 2 LLM I/O.
     pub async fn prepare_decide(
         &mut self,
         alert: AlertEvent,
-    ) -> Result<PreparedDecide, AutopilotError> {
+    ) -> Result<PreparedReview<DecisionEvalResult>, AutopilotError> {
         self.begin_mutation()?;
         let incident_id = if alert.event_id.trim().is_empty() {
             format!("decide-{}", alert.timestamp_ms)
@@ -531,7 +504,7 @@ impl AutopilotEngine {
             format!("decide-{}", alert.event_id)
         };
         let review_now_ms = alert.timestamp_ms;
-        let mut eval = self
+        let eval = self
             .decision
             .evaluate_alert(crate::decision::EvaluateAlertContext {
                 alert: &alert,
@@ -545,32 +518,16 @@ impl AutopilotEngine {
             })
             .await
             .map_err(AutopilotError::Backend)?;
-        if let Some(mut review_plan) = self.prepare_tier2_reviews(&mut eval, review_now_ms).await {
-            self.prune_cards();
-            self.persist_engine_state()?;
-            review_plan.ctx.attempt = self.attempt.clone();
-            return Ok(PreparedDecide::NeedsTier2Review(Box::new(
-                PendingDecideReview { eval, review_plan },
-            )));
-        }
-        self.prune_cards();
-        self.persist_engine_state()?;
-        Ok(PreparedDecide::Done(Box::new(eval)))
+        self.finish_phase1_eval(eval, review_now_ms, (), |(), eval| eval)
+            .await
     }
 
     /// Phase 3 (Short Lock) for `decide_now`: re-validate mode/card/circuit-breaker and commit.
     pub async fn commit_decide(
         &mut self,
-        completed: CompletedDecideReview,
+        completed: CompletedTier2Review,
     ) -> Result<DecisionEvalResult, AutopilotError> {
-        let CompletedDecideReview {
-            mut eval,
-            completed_reviews,
-        } = completed;
-        self.commit_tier2_reviews(&mut eval, completed_reviews)
-            .await?;
-        self.persist_engine_state()?;
-        Ok(eval)
+        self.commit_eval_review(completed, |(), eval| eval).await
     }
 
     /// Immediately evaluate an alert via Plane 1 [`DecisionEngine`] (bypasses 60s coalescer dedup
@@ -582,8 +539,8 @@ impl AutopilotEngine {
         alert: AlertEvent,
     ) -> Result<DecisionEvalResult, AutopilotError> {
         match self.prepare_decide(alert).await? {
-            PreparedDecide::Done(eval) => Ok(*eval),
-            PreparedDecide::NeedsTier2Review(pending) => {
+            PreparedReview::Done(eval) => Ok(*eval),
+            PreparedReview::NeedsTier2Review(pending) => {
                 let completed = (*pending).execute_review().await;
                 self.commit_decide(completed).await
             }
@@ -629,35 +586,3 @@ fn format_prescription_summary(rx: &DecisionPrescription) -> String {
 
 /// Current UNIX timestamp in milliseconds.
 pub use model::time::now_ms;
-
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_support {
-    use crate::{
-        playbooks::{BoxFuture, ClusterBackend},
-        policy::{Tier0Tool, Tier1Action, Tier2Action},
-    };
-
-    pub struct NoopBackend;
-    impl ClusterBackend for NoopBackend {
-        fn execute_tier0<'a>(
-            &'a self,
-            _: &'a Tier0Tool,
-        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
-        }
-        fn execute_tier1<'a>(
-            &'a self,
-            _: &'a Tier1Action,
-            _: &'a crate::playbooks::ExecutionContext,
-        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
-        }
-        fn execute_tier2_approved<'a>(
-            &'a self,
-            _: &'a Tier2Action,
-            _: &'a crate::playbooks::ExecutionContext,
-        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
-        }
-    }
-}

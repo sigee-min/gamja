@@ -3,7 +3,7 @@
 use super::LoopRunContext;
 use crate::{
     engine::AutopilotEngine,
-    playbooks::{ClusterBackend, ExecutionContext},
+    playbooks::ClusterBackend,
     policy::{ActionTier, ApprovalCardStatus, HumanApprovalCard, PolicyDecision, Tier2Action},
     scrubber::{ScrubReport, scrub_json_value, scrub_outbound},
 };
@@ -22,7 +22,6 @@ pub(in crate::engine) struct PendingAuditEvent {
 /// Deferred Tier-2 approval card draft captured during lock-free Phase 2 LLM execution.
 #[derive(Clone, Debug)]
 pub(in crate::engine) struct ApprovalCardDraft {
-    pub(in crate::engine) incident_id: Option<String>,
     pub(in crate::engine) action: Tier2Action,
     pub(in crate::engine) blast_radius: String,
     pub(in crate::engine) rollback_hint: String,
@@ -102,26 +101,12 @@ pub(super) async fn dispatch_policy_decision(
                 payload,
             )
         }
-        PolicyDecision::ExecuteTier1(action) => {
-            let (status, payload) = if ctx.readonly_only {
-                (
-                    "rejected_readonly_mode",
-                    r#"{"error":"read_only_mode"}"#.to_owned(),
-                )
-            } else {
-                let exec_ctx = ExecutionContext::new(actor, actor, "autonomous tier-1 execution");
-                let res = action
-                    .dispatch_backend(host.backend.as_ref(), &exec_ctx)
-                    .await;
-                finalize_backend_result(res, &mut ctx.total_scrub)
-            };
-            (
-                ActionTier::Tier1SafeAutonomous,
-                action.name().to_owned(),
-                status,
-                payload,
-            )
-        }
+        PolicyDecision::ExecuteTier1(action) => (
+            ActionTier::Tier1SafeAutonomous,
+            action.name().to_owned(),
+            "rejected_readonly_mode",
+            r#"{"error":"read_only_mode"}"#.to_owned(),
+        ),
         PolicyDecision::SuppressedByMaintenance {
             action_name,
             reason,
@@ -164,7 +149,6 @@ pub(super) async fn dispatch_policy_decision(
                 .evidence_summary
                 .get_or_insert_with(|| Arc::from(scrub_outbound(ctx.user_prompt).sanitized));
             let card_id = host.queue_approval_card(ApprovalCardDraft {
-                incident_id: ctx.incident_id.as_deref().map(str::to_owned),
                 action,
                 blast_radius,
                 rollback_hint,
@@ -216,7 +200,7 @@ impl AutopilotEngine {
         let action_name = draft.action.name().to_owned();
         let card = HumanApprovalCard {
             card_id,
-            incident_id: draft.incident_id,
+            incident_id: None,
             action: draft.action,
             action_name,
             blast_radius: draft.blast_radius,

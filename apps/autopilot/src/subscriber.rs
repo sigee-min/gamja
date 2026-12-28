@@ -257,7 +257,7 @@ async fn refresh_leadership<S: OutboxSource>(
                     engine.suspend_writes();
                     return false;
                 }
-                service.sync_after_card_decision(&engine);
+                service.publish_snapshot_and_metrics(&engine);
                 true
             } else {
                 true

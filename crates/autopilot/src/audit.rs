@@ -3,23 +3,8 @@
 use crate::{config::LlmProvider, policy::ActionTier};
 use contracts::audit::{AuditHashBuilder, GENESIS_HASH, GENESIS_HASH_HEX, is_valid_blake3_hex};
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
-
-thread_local! {
-    static ENTRY_HASH_COUNT: Cell<u64> = const { Cell::new(0) };
-    static TAIL_CLONE_COUNT: Cell<u64> = const { Cell::new(0) };
-}
-
-/// Deterministic per-thread counters of `(entry_hash_computations, recent_tail_clones)`.
-#[doc(hidden)]
-pub fn audit_work_counters() -> (u64, u64) {
-    (
-        ENTRY_HASH_COUNT.with(Cell::get),
-        TAIL_CLONE_COUNT.with(Cell::get),
-    )
-}
 
 /// Canonical zero genesis `prev_hash` (64 hex zeros).
 pub const GENESIS_PREV_HASH: &str = GENESIS_HASH_HEX;
@@ -247,20 +232,12 @@ impl AuditLog {
     }
 
     pub fn from_entries(entries: Vec<AuditEntry>) -> Self {
-        Self::from_persisted(
+        Self::from_persisted_with_status(
             entries,
             AuditCheckpoint::default(),
             DEFAULT_MAX_AUDIT_ENTRIES,
         )
-    }
-
-    /// Restore an [`AuditLog`] from persisted retained entries and [`AuditCheckpoint`].
-    pub fn from_persisted(
-        entries: Vec<AuditEntry>,
-        checkpoint: AuditCheckpoint,
-        max_entries: usize,
-    ) -> Self {
-        Self::from_persisted_with_status(entries, checkpoint, max_entries).0
+        .0
     }
 
     pub(crate) fn from_persisted_with_status(
@@ -318,12 +295,6 @@ impl AuditLog {
         self.max_entries
     }
 
-    /// Update the bounded sliding window capacity (`>= 1`), evicting oldest entries if needed.
-    pub fn set_max_entries(&mut self, max_entries: usize) {
-        self.max_entries = max_entries.max(1);
-        self.evict_to(self.max_entries);
-    }
-
     fn evict_to(&mut self, target_len: usize) {
         while self.entries.len() > target_len {
             let Some(evicted) = self.entries.pop_front() else {
@@ -352,17 +323,10 @@ impl AuditLog {
         self.chain_valid
     }
 
-    /// Sequence number of the last incrementally verified entry (`0` if empty or invalid).
-    pub fn last_verified_seq(&self) -> u64 {
-        self.last_verified_seq
-    }
-
     /// Return up to `limit` most recent audit entries in chronological order in `O(min(len, limit))`.
     pub fn recent_tail(&self, limit: usize) -> Vec<AuditEntry> {
         let skip = self.entries.len().saturating_sub(limit);
-        let tail: Vec<AuditEntry> = self.entries.iter().skip(skip).cloned().collect();
-        TAIL_CLONE_COUNT.with(|c| c.set(c.get().saturating_add(tail.len() as u64)));
-        tail
+        self.entries.iter().skip(skip).cloned().collect()
     }
 
     /// O(1) status summary without scanning or re-hashing retained entries.
@@ -597,7 +561,6 @@ impl AuditLog {
 }
 
 fn compute_entry_hash(entry: &AuditEntry) -> String {
-    ENTRY_HASH_COUNT.with(|c| c.set(c.get().saturating_add(1)));
     let mut h = AuditHashBuilder::new(HASH_DOMAIN);
     h.push_u64_le(entry.seq)
         .push_u64_le(entry.timestamp_ms)

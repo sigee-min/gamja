@@ -17,14 +17,6 @@ use autopilot::{
 };
 use transport::ControllerClient;
 
-/// Runtime backend facade combining [`ClusterBackend`] with cluster metadata snapshot &
-/// maintenance synchronization for [`crate::service::AutopilotService`].
-pub(crate) trait AutopilotRuntimeBackend: ClusterBackend {
-    fn snapshot_metadata(&self) -> Result<serde_json::Value, String>;
-    fn live_decision_snapshot(&self) -> model::Result<(String, serde_json::Value)>;
-    fn sync_maintenance_markers(&self, cluster: &str) -> model::Result<ControllerMaintenance>;
-}
-
 /// Narrow metadata-only + gated operational backend adapter over a live [`ControllerClient`].
 ///
 /// - Zero object/table/block data-body read methods exist.
@@ -75,20 +67,6 @@ impl ControllerBackend {
                 .await
                 .map_err(|_| format!("autopilot {worker_label} worker failed"))?
         })
-    }
-}
-
-impl AutopilotRuntimeBackend for ControllerBackend {
-    fn snapshot_metadata(&self) -> Result<serde_json::Value, String> {
-        ControllerBackend::snapshot_metadata(self)
-    }
-
-    fn live_decision_snapshot(&self) -> model::Result<(String, serde_json::Value)> {
-        ControllerBackend::live_decision_snapshot(self)
-    }
-
-    fn sync_maintenance_markers(&self, cluster: &str) -> model::Result<ControllerMaintenance> {
-        ControllerBackend::sync_maintenance_markers(self, cluster)
     }
 }
 

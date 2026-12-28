@@ -2,8 +2,8 @@
 
 use crate::service::AutopilotService;
 use autopilot::{
-    ApprovalCardStatus, AutopilotEngine, DecisionPrescription, HumanApprovalCard, ScrubReport,
-    Tier2Action, now_ms,
+    ApprovalCardStatus, AutopilotEngine, DecisionPrescription, HumanApprovalCard, OperatorAnswer,
+    ScrubReport, now_ms,
 };
 use model::{Error, Result};
 use serde::Serialize;
@@ -43,6 +43,62 @@ pub struct AskResponse {
     pub card: Option<HumanApprovalCard>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_result: Option<serde_json::Value>,
+}
+
+impl AskResponse {
+    pub(crate) fn from_engine(
+        engine: &AutopilotEngine,
+        answer: String,
+        prescriptions_referenced: Vec<String>,
+        audit_seq: Option<u64>,
+    ) -> Self {
+        let llm_enabled = engine.is_llm_enabled();
+        let pending = engine.pending_cards();
+        let rx_list = engine.prescriptions();
+        Self {
+            configured: true,
+            native_decision_enabled: true,
+            llm_enabled,
+            mode: pilot_mode(llm_enabled),
+            answer,
+            model_used: None,
+            escalated_to_deep: false,
+            steps_taken: 0,
+            step_cap_reached: false,
+            blocked_cards: Vec::new(),
+            rejected_forbidden_tools: Vec::new(),
+            scrub_report: Default::default(),
+            suggested_prompts: build_suggested_prompts(&pending, rx_list, llm_enabled),
+            prescriptions_referenced,
+            audit_seq,
+            decision_status: None,
+            card: None,
+            execution_result: None,
+        }
+    }
+
+    pub(crate) fn from_operator_answer(
+        engine: &AutopilotEngine,
+        question: &str,
+        ans: OperatorAnswer,
+    ) -> Self {
+        let referenced =
+            collect_referenced_prescriptions(engine.prescriptions(), question, &ans.answer);
+        let mut resp = Self::from_engine(
+            engine,
+            ans.answer,
+            referenced,
+            engine.audit_log().head_seq(),
+        );
+        resp.model_used = Some(ans.model_used);
+        resp.escalated_to_deep = ans.escalated_to_deep;
+        resp.steps_taken = ans.steps_taken;
+        resp.step_cap_reached = ans.step_cap_reached;
+        resp.blocked_cards = ans.blocked_cards;
+        resp.rejected_forbidden_tools = ans.rejected_forbidden_tools;
+        resp.scrub_report = ans.scrub_report;
+        resp
+    }
 }
 
 pub(crate) fn parse_conversational_directive(question: &str) -> Option<ConversationalDirective> {
@@ -86,13 +142,11 @@ pub(crate) fn find_matching_pending_card<'a>(
     {
         return Some(exact);
     }
-    cards.iter().rev().map(Arc::as_ref).find(|c| {
-        c.status == ApprovalCardStatus::Pending && tier2_target_matches(&c.action, target_id)
-    })
-}
-
-pub(crate) fn tier2_target_matches(action: &Tier2Action, target_id: &str) -> bool {
-    action.matches_target(target_id)
+    cards
+        .iter()
+        .rev()
+        .map(Arc::as_ref)
+        .find(|c| c.status == ApprovalCardStatus::Pending && c.action.matches_target(target_id))
 }
 
 pub(crate) fn build_suggested_prompts(
@@ -206,7 +260,7 @@ async fn execute_confirm_directive(
             "60s confirmation window expired",
             now_ms,
         )?;
-        service.sync_after_card_decision(engine);
+        service.publish_snapshot_and_metrics(engine);
         let audit_seq = engine.audit_log().head_seq();
         return build_directive_response(
             engine,
@@ -226,12 +280,12 @@ async fn execute_confirm_directive(
         Ok(exec) => exec,
         Err(err) => {
             if !matches!(err, autopilot::AutopilotError::Unavailable(_)) {
-                service.sync_after_card_decision(engine);
+                service.publish_snapshot_and_metrics(engine);
             }
             return Err(err.into());
         }
     };
-    service.sync_after_card_decision(engine);
+    service.publish_snapshot_and_metrics(engine);
     let local_seq = engine.audit_log().head_seq();
     let ctrl_seq = exec
         .execution_result
@@ -262,7 +316,7 @@ fn execute_reject_directive(
     now_ms: u64,
 ) -> Result<serde_json::Value> {
     let rejected = engine.reject_card(&card.card_id, actor_name, reason, now_ms)?;
-    service.sync_after_card_decision(engine);
+    service.publish_snapshot_and_metrics(engine);
     let audit_seq = engine.audit_log().head_seq();
     build_directive_response(
         engine,
@@ -283,29 +337,13 @@ fn directive_not_found_response(
     engine: &AutopilotEngine,
     target_id: &str,
 ) -> Result<serde_json::Value> {
-    let llm_enabled = engine.is_llm_enabled();
-    let pending = engine.pending_cards();
-    let rx_list = engine.prescriptions();
-    let resp = AskResponse {
-        configured: true,
-        native_decision_enabled: true,
-        llm_enabled,
-        mode: directive_mode(llm_enabled),
-        answer: format!("No pending Tier 2 approval card matched '{target_id}'."),
-        model_used: None,
-        escalated_to_deep: false,
-        steps_taken: 0,
-        step_cap_reached: false,
-        blocked_cards: Vec::new(),
-        rejected_forbidden_tools: Vec::new(),
-        scrub_report: Default::default(),
-        suggested_prompts: build_suggested_prompts(&pending, rx_list, llm_enabled),
-        prescriptions_referenced: collect_referenced_prescriptions(rx_list, target_id, ""),
-        audit_seq: None,
-        decision_status: Some("not_found"),
-        card: None,
-        execution_result: None,
-    };
+    let mut resp = AskResponse::from_engine(
+        engine,
+        format!("No pending Tier 2 approval card matched '{target_id}'."),
+        collect_referenced_prescriptions(engine.prescriptions(), target_id, ""),
+        None,
+    );
+    resp.decision_status = Some("not_found");
     serde_json::to_value(resp).map_err(Error::backend)
 }
 
@@ -317,37 +355,18 @@ fn build_directive_response(
     execution_result: Option<serde_json::Value>,
     audit_seq: Option<u64>,
 ) -> Result<serde_json::Value> {
-    let llm_enabled = engine.is_llm_enabled();
-    let pending = engine.pending_cards();
-    let rx_list = engine.prescriptions();
     let prescriptions_referenced = card
         .as_ref()
-        .map(|c| card_prescriptions(rx_list, &c.card_id))
+        .map(|c| card_prescriptions(engine.prescriptions(), &c.card_id))
         .unwrap_or_default();
-    let resp = AskResponse {
-        configured: true,
-        native_decision_enabled: true,
-        llm_enabled,
-        mode: directive_mode(llm_enabled),
-        answer,
-        model_used: None,
-        escalated_to_deep: false,
-        steps_taken: 0,
-        step_cap_reached: false,
-        blocked_cards: Vec::new(),
-        rejected_forbidden_tools: Vec::new(),
-        scrub_report: Default::default(),
-        suggested_prompts: build_suggested_prompts(&pending, rx_list, llm_enabled),
-        prescriptions_referenced,
-        audit_seq,
-        decision_status: Some(decision_status),
-        card,
-        execution_result,
-    };
+    let mut resp = AskResponse::from_engine(engine, answer, prescriptions_referenced, audit_seq);
+    resp.decision_status = Some(decision_status);
+    resp.card = card;
+    resp.execution_result = execution_result;
     serde_json::to_value(resp).map_err(Error::backend)
 }
 
-const fn directive_mode(llm_enabled: bool) -> &'static str {
+pub(crate) const fn pilot_mode(llm_enabled: bool) -> &'static str {
     if llm_enabled {
         "assisted"
     } else {

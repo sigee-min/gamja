@@ -52,11 +52,7 @@ impl AutopilotReadSnapshot {
             enabled: true,
             native_decision_enabled: true,
             llm_enabled,
-            mode: if llm_enabled {
-                "assisted"
-            } else {
-                "native_only"
-            },
+            mode: crate::ask_confirm::pilot_mode(llm_enabled),
             tier2_approval_mode: engine.tier2_approval_mode(),
             circuit_breaker: circuit_breaker.status(now_ms()),
             provider: cfg.provider,
