@@ -24,6 +24,7 @@ import {
   deriveSuggestedChips,
   formatAnalyzePrescriptionText,
   makePilotMessageId,
+  mergeTransientById,
   resolveInspectorTarget,
 } from './pilotDerivedState';
 import {
@@ -39,21 +40,6 @@ interface AnchoredTransientDecisions {
   generation: number;
   prescriptions: DecisionPrescription[];
   cards: AutopilotApprovalCard[];
-}
-
-function prependUniqueById<T>(
-  incoming: readonly T[],
-  existing: readonly T[],
-  getId: (item: T) => string,
-): T[] {
-  if (incoming.length === 0) {
-    return existing.slice(0, MAX_TRANSIENT_DECISIONS);
-  }
-  const incomingIds = new Set(incoming.map(getId));
-  return [...incoming, ...existing.filter((item) => !incomingIds.has(getId(item)))].slice(
-    0,
-    MAX_TRANSIENT_DECISIONS,
-  );
 }
 
 export function usePilotSession({
@@ -148,15 +134,17 @@ export function usePilotSession({
         const current = prev && prev.generation === requestGeneration ? prev : null;
         return {
           generation: requestGeneration,
-          prescriptions: prependUniqueById(
+          prescriptions: mergeTransientById(
+            current?.prescriptions,
             incomingRx,
-            current?.prescriptions ?? [],
             (rx) => rx.prescription_id,
+            MAX_TRANSIENT_DECISIONS,
           ),
-          cards: prependUniqueById(
+          cards: mergeTransientById(
+            current?.cards,
             incomingCards,
-            current?.cards ?? [],
             (card) => card.card_id,
+            MAX_TRANSIENT_DECISIONS,
           ),
         };
       });
@@ -213,7 +201,6 @@ export function usePilotSession({
       action: t('autopilot.ask_submit', undefined, locale),
       target: attachedTarget?.id,
     };
-    const token = promptReq.begin();
     const requestGeneration = statusSnapshotRef.current.generation;
     setMessages((prev) =>
       appendBoundedPilotMessage(prev, {
@@ -224,49 +211,47 @@ export function usePilotSession({
     );
     setBusy(true);
 
-    try {
-      const reply = await askAutopilot(trimmed, csrfToken, attachedTarget);
-      if (!promptReq.isCurrent(token)) return;
-      const isSameGeneration = statusSnapshotRef.current.generation === requestGeneration;
-      if (isSameGeneration && Array.isArray(reply.suggested_prompts)) {
-        setSuggestedFromServer(
-          reply.suggested_prompts.filter((p) => typeof p === 'string' && p.trim().length > 0),
-        );
-      }
-      const returnedCards = [
-        ...(reply.card ? [reply.card] : []),
-        ...(Array.isArray(reply.blocked_cards) ? reply.blocked_cards : []),
-      ];
-      if (returnedCards.length > 0) {
-        recordTransientDecisions({ cards: returnedCards }, requestGeneration);
-      }
-      const assistantMsg: PilotMessage = {
-        id: makePilotMessageId('a'),
-        role: 'assistant',
-        text: reply.answer || '-',
-        model: reply.model_used,
-        escalated: reply.escalated_to_deep,
-        steps: reply.steps_taken,
-        auditSeq: reply.audit_seq ?? null,
-        decisionStatus: reply.decision_status ?? null,
-      };
-      setMessages((prev) => appendBoundedPilotMessage(prev, assistantMsg));
-      void onAfterAction();
-    } catch (err) {
-      if (!promptReq.isCurrent(token)) return;
-      failed(operation, err);
-      setMessages((prev) =>
-        appendBoundedPilotMessage(prev, {
-          id: makePilotMessageId('e'),
+    await promptReq.run(
+      () => askAutopilot(trimmed, csrfToken, attachedTarget),
+      (reply) => {
+        const isSameGeneration = statusSnapshotRef.current.generation === requestGeneration;
+        if (isSameGeneration && Array.isArray(reply.suggested_prompts)) {
+          setSuggestedFromServer(
+            reply.suggested_prompts.filter((p) => typeof p === 'string' && p.trim().length > 0),
+          );
+        }
+        const returnedCards = [
+          ...(reply.card ? [reply.card] : []),
+          ...(Array.isArray(reply.blocked_cards) ? reply.blocked_cards : []),
+        ];
+        if (returnedCards.length > 0) {
+          recordTransientDecisions({ cards: returnedCards }, requestGeneration);
+        }
+        const assistantMsg: PilotMessage = {
+          id: makePilotMessageId('a'),
           role: 'assistant',
-          text: t('pilot.no_answer', undefined, locale),
-        }),
-      );
-    } finally {
-      if (promptReq.isCurrent(token)) {
-        setBusy(false);
-      }
-    }
+          text: reply.answer || '-',
+          model: reply.model_used,
+          escalated: reply.escalated_to_deep,
+          steps: reply.steps_taken,
+          auditSeq: reply.audit_seq ?? null,
+          decisionStatus: reply.decision_status ?? null,
+        };
+        setMessages((prev) => appendBoundedPilotMessage(prev, assistantMsg));
+        void onAfterAction();
+      },
+      (err) => {
+        failed(operation, err);
+        setMessages((prev) =>
+          appendBoundedPilotMessage(prev, {
+            id: makePilotMessageId('e'),
+            role: 'assistant',
+            text: t('pilot.no_answer', undefined, locale),
+          }),
+        );
+      },
+      () => setBusy(false),
+    );
   }
 
   async function handleRunAnalyze() {
@@ -275,52 +260,45 @@ export function usePilotSession({
       action: t('autopilot.analyze', undefined, locale),
       target: attachedTarget?.id ?? activeViewLabel,
     };
-    const token = analyzeReq.begin();
     const requestGeneration = statusSnapshotRef.current.generation;
     setAnalyzing(true);
-    try {
-      const evalResult = await runAutopilotDecide(
-        buildAnalyzePayload(attachedTarget, activeViewLabel),
-        csrfToken,
-      );
-      if (!analyzeReq.isCurrent(token)) return;
-      const isSameGeneration = statusSnapshotRef.current.generation === requestGeneration;
-      recordTransientDecisions(
-        {
-          prescriptions: evalResult?.prescription ? [evalResult.prescription] : [],
-          cards: Array.isArray(evalResult?.blocked_cards) ? evalResult.blocked_cards : [],
-        },
-        requestGeneration,
-      );
-      if (isSameGeneration && evalResult?.tier2_approval_mode) {
-        setTier2Mode(normalizeTier2Mode(evalResult.tier2_approval_mode));
-      }
-      if (isSameGeneration && evalResult?.circuit_breaker) {
-        setBreakerStatus(evalResult.circuit_breaker);
-      }
-      if (evalResult?.prescription) {
-        const rx = evalResult.prescription;
-        setMessages((prev) =>
-          appendBoundedPilotMessage(prev, {
-            id: makePilotMessageId('d'),
-            role: 'assistant',
-            text: formatAnalyzePrescriptionText(rx),
-            model: 'native-decision-engine',
-            auditSeq: rx.audit_seq,
-            decisionStatus: rx.status,
-          }),
+
+    await analyzeReq.run(
+      () => runAutopilotDecide(buildAnalyzePayload(attachedTarget, activeViewLabel), csrfToken),
+      (evalResult) => {
+        const isSameGeneration = statusSnapshotRef.current.generation === requestGeneration;
+        recordTransientDecisions(
+          {
+            prescriptions: evalResult?.prescription ? [evalResult.prescription] : [],
+            cards: Array.isArray(evalResult?.blocked_cards) ? evalResult.blocked_cards : [],
+          },
+          requestGeneration,
         );
-      }
-      setPrescriptionsOpen(true);
-      void onAfterAction();
-    } catch (err) {
-      if (!analyzeReq.isCurrent(token)) return;
-      failed(operation, err);
-    } finally {
-      if (analyzeReq.isCurrent(token)) {
-        setAnalyzing(false);
-      }
-    }
+        if (isSameGeneration && evalResult?.tier2_approval_mode) {
+          setTier2Mode(normalizeTier2Mode(evalResult.tier2_approval_mode));
+        }
+        if (isSameGeneration && evalResult?.circuit_breaker) {
+          setBreakerStatus(evalResult.circuit_breaker);
+        }
+        if (evalResult?.prescription) {
+          const rx = evalResult.prescription;
+          setMessages((prev) =>
+            appendBoundedPilotMessage(prev, {
+              id: makePilotMessageId('d'),
+              role: 'assistant',
+              text: formatAnalyzePrescriptionText(rx),
+              model: 'native-decision-engine',
+              auditSeq: rx.audit_seq,
+              decisionStatus: rx.status,
+            }),
+          );
+        }
+        setPrescriptionsOpen(true);
+        void onAfterAction();
+      },
+      (err) => failed(operation, err),
+      () => setAnalyzing(false),
+    );
   }
 
   const activeTransient =

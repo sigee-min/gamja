@@ -1,11 +1,10 @@
 import * as React from 'react';
 import { KeyRound } from 'lucide-react';
-import { useNotifications } from '@/components/shared/notifications';
 import { ErrorState, SkeletonLines } from '@/components/shared/state';
 import { CommandBlock } from '@/components/shared/CommandBlock';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { useRequestScope } from '@/hooks/useLatestRequest';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { createDavCredentials } from '@/lib/api';
 import type { DavCredentialsResponse, ShareInfo } from '@/lib/types';
 import { formatUnixUtc } from '@/lib/format';
@@ -94,20 +93,14 @@ function WebdavMount({
   endpoint: string;
   csrfToken: string;
 }) {
-  const { failed } = useNotifications();
-  const scope = useRequestScope(shareId);
+  const { loading: issuing, run } = useNotifiedAction();
   const [credentials, setCredentials] = React.useState<DavCredentialsResponse | null>(null);
-  const [issuing, setIssuing] = React.useState(false);
 
   async function issuePassword() {
-    setIssuing(true);
-    try {
-      setCredentials(await createDavCredentials(csrfToken));
-    } catch (err) {
-      if (scope.isCurrent()) failed({ action: t('files.issue_password'), target: shareId }, err);
-    } finally {
-      setIssuing(false);
-    }
+    const res = await run({ action: t('files.issue_password'), target: shareId }, () =>
+      createDavCredentials(csrfToken),
+    );
+    if (res.ok) setCredentials(res.value);
   }
 
   return (

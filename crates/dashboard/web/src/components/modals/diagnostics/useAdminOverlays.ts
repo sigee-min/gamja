@@ -2,6 +2,7 @@ import * as React from 'react';
 import type { DetailNodeAction, DetailTarget } from '@/components/shared/DetailSheet';
 import { consequenceOf } from '@/components/shared/GuardedAdminDialog';
 import { useNotifications } from '@/components/shared/notifications';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { previewAdminOp } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type {
@@ -64,18 +65,17 @@ export function useAdminOverlays({
   // A confirmation counts only for the cluster it was asked for. A report that is missing
   // for a while is no change; the last known cluster stays.
   const knownClusterId = React.useRef(clusterId);
-  // Counts up with every new request and every other cluster: what was asked for before is void.
-  const lastRequest = React.useRef(0);
+  const previewReq = useLatestRequest();
   React.useLayoutEffect(() => {
     if (!clusterId || clusterId === knownClusterId.current) return;
     if (knownClusterId.current) {
-      lastRequest.current += 1;
+      previewReq.invalidate();
       setGuardedOpen(false);
       setPendingOp(null);
       setPendingPreview(null);
     }
     knownClusterId.current = clusterId;
-  }, [clusterId]);
+  }, [clusterId, previewReq]);
 
   React.useEffect(() => {
     if (signal.aborted) return;
@@ -92,30 +92,30 @@ export function useAdminOverlays({
   const triggerAdminOp = React.useCallback(
     async (op: ConsoleAdminOp) => {
       if (!session || signal.aborted) return;
-      const request = ++lastRequest.current;
-      const outdated = () => signal.aborted || request !== lastRequest.current;
       const operation = {
         action: t(`op.action.${op.action}`),
         target: targetOf(op),
         mode: t('notify.mode_preview'),
         reads: true,
       };
-      try {
-        const preview = await previewAdminOp(op, session.csrf_token, { signal });
-        if (outdated()) return;
-        if (!consequenceOf(op, preview)) {
-          failed({ ...operation, target: preview.target }, null, { note: t('op.preview_unfit') });
-          return;
-        }
-        setPendingOp(op);
-        setPendingPreview(preview);
-        setGuardedOpen(true);
-      } catch (err) {
-        if (outdated()) return;
-        failed(operation, err);
-      }
+      await previewReq.run(
+        () => previewAdminOp(op, session.csrf_token, { signal }),
+        (preview) => {
+          if (signal.aborted) return;
+          if (!consequenceOf(op, preview)) {
+            failed({ ...operation, target: preview.target }, null, { note: t('op.preview_unfit') });
+            return;
+          }
+          setPendingOp(op);
+          setPendingPreview(preview);
+          setGuardedOpen(true);
+        },
+        (err) => {
+          if (!signal.aborted) failed(operation, err);
+        },
+      );
     },
-    [failed, session, signal],
+    [failed, previewReq, session, signal],
   );
 
   const openDetail = React.useCallback((target: DetailTarget) => {

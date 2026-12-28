@@ -1,11 +1,12 @@
 import * as React from 'react';
 import { FormField } from '@/components/shared/FormField';
 import { validateBrowserFolderName } from '@/components/shared/browserFolderName';
-import { type Operation, useNotifications } from '@/components/shared/notifications';
+import type { Operation } from '@/components/shared/notifications';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { mkdir, renameUserFile, storageCommand } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { FileEntry, Locale } from '@/lib/types';
@@ -28,28 +29,20 @@ export function FileActionDialogs({
   selectedShareId, dirPath, csrfToken, locale, mkdirOpen, onMkdirOpenChange,
   renameTarget, onRenameTargetChange, deleteEntryTarget, onDeleteEntryTargetChange, onReloadDirectory,
 }: FileActionDialogsProps) {
-  const { done, failed } = useNotifications();
+  const { loading: busy, run, done } = useNotifiedAction();
   const [folderName, setFolderName] = React.useState('');
   const [renameValue, setRenameValue] = React.useState('');
-  const [busy, setBusy] = React.useState(false);
   const folder = validateBrowserFolderName(folderName);
   const joinPath = (name: string) => (dirPath ? `${dirPath}/${name}` : name);
 
   React.useEffect(() => { setRenameValue(renameTarget?.name ?? ''); }, [renameTarget]);
 
-  async function runAction(operation: Operation, fn: () => Promise<void>) {
-    if (busy) return;
-    setBusy(true);
-    try {
+  const runAction = (operation: Operation, fn: () => Promise<void>) =>
+    run(operation, async () => {
       await fn();
       done(operation);
       await onReloadDirectory();
-    } catch (err) {
-      failed(operation, err);
-    } finally {
-      setBusy(false);
-    }
-  }
+    });
 
   function handleCreateFolder(event: React.FormEvent) {
     event.preventDefault();

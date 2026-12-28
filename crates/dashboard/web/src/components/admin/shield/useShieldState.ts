@@ -123,45 +123,48 @@ export function useShieldState(csrfToken: string, signal: AbortSignal) {
 
   const savePolicy = React.useCallback(async () => {
     if (signal.aborted || !canEditPolicy || !policyDraft || draftBase === null || savingPolicy) return;
-    const request = saveReq.begin();
-    const current = () => !signal.aborted && saveReq.isCurrent(request);
     const submittedDraftVersion = draftRevision.current.version;
     const operation = { action: t('deliverySecurity.save_rules') };
     setSavingPolicy(true);
-    try {
-      const nextPolicy: ShieldPolicy = {
-        ...policyDraft,
-        exempt_principals: parseExemptList(exemptPrincipalsText),
-        exempt_buckets: parseExemptList(exemptBucketsText),
-      };
-      const reply = await updateShieldPolicy({
-        expected_policy_revision: draftBase,
-        policy: nextPolicy,
-      }, csrfToken, { signal });
-      if (!current()) return;
-      if (!hasConfirmedPolicy(reply) || reply.policy_revision <= draftBase) {
-        setRejected(true);
-        throw new Error(t('deliverySecurity.save_unconfirmed'));
-      }
-      const saved = normalizeShieldPolicy(reply.policy);
-      setDraftBase(reply.policy_revision);
-      if (draftRevision.current.version === submittedDraftVersion) {
-        syncPolicyDraft(saved);
-        draftRevision.current.dirty = false;
-      }
-      // A read started before this write must not overwrite the saved draft.
-      draftRevision.current.version += 1;
-      setStatus((prev) => prev && prev.policy_revision <= reply.policy_revision
-        ? { ...prev, policy: saved, policy_revision: reply.policy_revision }
-        : prev);
-      done(operation);
-    } catch (err) {
-      if (!current()) return;
-      if (err instanceof ApiError && err.status === 409) setRejected(true);
-      failed(operation, err);
-    } finally {
-      if (current()) setSavingPolicy(false);
-    }
+    const nextPolicy: ShieldPolicy = {
+      ...policyDraft,
+      exempt_principals: parseExemptList(exemptPrincipalsText),
+      exempt_buckets: parseExemptList(exemptBucketsText),
+    };
+    await saveReq.run(
+      () =>
+        updateShieldPolicy(
+          { expected_policy_revision: draftBase, policy: nextPolicy },
+          csrfToken,
+          { signal },
+        ),
+      (reply) => {
+        if (signal.aborted) return;
+        if (!hasConfirmedPolicy(reply) || reply.policy_revision <= draftBase) {
+          setRejected(true);
+          failed(operation, new Error(t('deliverySecurity.save_unconfirmed')));
+          return;
+        }
+        const saved = normalizeShieldPolicy(reply.policy);
+        setDraftBase(reply.policy_revision);
+        if (draftRevision.current.version === submittedDraftVersion) {
+          syncPolicyDraft(saved);
+          draftRevision.current.dirty = false;
+        }
+        // A read started before this write must not overwrite the saved draft.
+        draftRevision.current.version += 1;
+        setStatus((prev) => prev && prev.policy_revision <= reply.policy_revision
+          ? { ...prev, policy: saved, policy_revision: reply.policy_revision }
+          : prev);
+        done(operation);
+      },
+      (err) => {
+        if (signal.aborted) return;
+        if (err instanceof ApiError && err.status === 409) setRejected(true);
+        failed(operation, err);
+      },
+      () => { if (!signal.aborted) setSavingPolicy(false); },
+    );
   }, [signal, saveReq, canEditPolicy, savingPolicy, draftBase, policyDraft, exemptPrincipalsText, exemptBucketsText, csrfToken, syncPolicyDraft, done, failed]);
 
   const executeGuardedAction = React.useCallback(

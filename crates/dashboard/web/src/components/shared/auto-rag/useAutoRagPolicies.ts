@@ -1,5 +1,6 @@
 import * as React from 'react';
-import { useNotifications } from '@/components/shared/notifications';
+import type { Operation, Outcome } from '@/components/shared/notifications';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { useResource } from '@/hooks/useResource';
 import {
   deleteAdminAutoRag,
@@ -13,6 +14,11 @@ import {
 } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { CreateAutoRagPolicyRequest } from '@/lib/types';
+
+const AUTO_RAG_API = {
+  admin: { list: listAdminAutoRag, upsert: upsertAdminAutoRag, remove: deleteAdminAutoRag, replayDlq: replayAdminAutoRagDlq },
+  user: { list: listUserAutoRag, upsert: upsertUserAutoRag, remove: deleteUserAutoRag, replayDlq: replayUserAutoRagDlq },
+} as const;
 
 function policyScopeKey(scope: 'user' | 'admin'): string {
   return `${scope}:`;
@@ -45,21 +51,34 @@ export function useAutoRagPolicies({
   defaultBucket: string | null;
   refreshSignal: number;
 }) {
-  const { done, failed } = useNotifications();
+  const api = AUTO_RAG_API[scope];
   // Serialize server mutations across the mounted panel's scope transitions.
-  const [busy, setBusy] = React.useState(false);
-  const policies = useResource(
-    (options) =>
-      (scope === 'admin' ? listAdminAutoRag : listUserAutoRag)(defaultBucket ?? undefined, options),
-    [],
-    { key: policyKey(scope, defaultBucket), pollKey: refreshSignal },
-  );
+  const { loading: busy, run, done } = useNotifiedAction();
+  const policies = useResource((options) => api.list(defaultBucket ?? undefined, options), [], {
+    key: policyKey(scope, defaultBucket),
+    pollKey: refreshSignal,
+  });
   const resourceScope = policies.scope;
   const rows = policies.data;
 
+  const runPolicyOp = React.useCallback(
+    async (
+      operation: Operation,
+      work: () => Promise<Outcome | void>,
+      buckets?: readonly string[],
+    ): Promise<boolean> =>
+      (
+        await run(operation, async () => {
+          const outcome = await work();
+          done(operation, outcome ?? undefined);
+          await resourceScope.invalidate(affectsPolicyKey(scope, buckets));
+        })
+      ).ok,
+    [run, done, resourceScope, scope],
+  );
+
   const savePolicy = React.useCallback(
-    async (payload: CreateAutoRagPolicyRequest): Promise<boolean> => {
-      if (busy) return false;
+    (payload: CreateAutoRagPolicyRequest): Promise<boolean> => {
       // Upsert identifies policies by ID, not bucket. A missing row in a filtered,
       // pending or stale snapshot cannot establish that the previous bucket is
       // unaffected. In that case every bucket in this API scope may be affected.
@@ -70,80 +89,43 @@ export function useAutoRagPolicies({
       const affectedBuckets = previous
         ? [payload.source_bucket, previous.policy.source_bucket]
         : undefined;
-      const operation = {
-        action: t(previous ? 'autorag.update_submit' : 'autorag.create_submit'),
-        target: payload.policy_id,
-      };
-      setBusy(true);
-      try {
-        if (scope === 'admin') {
-          await upsertAdminAutoRag(payload, csrfToken);
-        } else {
-          await upsertUserAutoRag(payload, csrfToken);
-        }
-        done(operation);
-        await resourceScope.invalidate(affectsPolicyKey(scope, affectedBuckets));
-        return true;
-      } catch (err) {
-        failed(operation, err);
-        return false;
-      } finally {
-        setBusy(false);
-      }
+      return runPolicyOp(
+        { action: t(previous ? 'autorag.update_submit' : 'autorag.create_submit'), target: payload.policy_id },
+        async () => { await api.upsert(payload, csrfToken); },
+        affectedBuckets,
+      );
     },
-    [busy, scope, csrfToken, done, failed, resourceScope, rows, policies.status, policies.refreshing],
+    [api, csrfToken, policies.refreshing, policies.status, rows, runPolicyOp],
   );
 
   const deletePolicy = React.useCallback(
     async (id: string) => {
       const policy = rows?.find((row) => row.policy.policy_id === id)?.policy;
-      if (busy || !policy) return;
-      const operation = { action: t('confirm.autorag_action'), target: id };
-      setBusy(true);
-      try {
-        if (scope === 'admin') {
-          await deleteAdminAutoRag(id, csrfToken);
-        } else {
-          await deleteUserAutoRag(id, csrfToken);
-        }
-        done(operation);
-        await resourceScope.invalidate(affectsPolicyKey(scope, [policy.source_bucket]));
-      } catch (err) {
-        failed(operation, err);
-      } finally {
-        setBusy(false);
-      }
+      if (!policy) return;
+      await runPolicyOp(
+        { action: t('confirm.autorag_action'), target: id },
+        async () => { await api.remove(id, csrfToken); },
+        [policy.source_bucket],
+      );
     },
-    [busy, scope, csrfToken, done, failed, resourceScope, rows],
+    [api, csrfToken, rows, runPolicyOp],
   );
 
   const replayDlq = React.useCallback(
     async (id: string) => {
       const policy = rows?.find((row) => row.policy.policy_id === id)?.policy;
-      if (busy || !policy) return;
-      const operation = { action: t('autorag.replay'), target: id };
-      setBusy(true);
-      try {
-        const res =
-          scope === 'admin'
-            ? await replayAdminAutoRagDlq(id, csrfToken)
-            : await replayUserAutoRagDlq(id, csrfToken);
-        done(operation, { rows: [[t('autorag.recovered'), String(res.recovered)]] });
-        await resourceScope.invalidate(affectsPolicyKey(scope, [policy.source_bucket]));
-      } catch (err) {
-        failed(operation, err);
-      } finally {
-        setBusy(false);
-      }
+      if (!policy) return;
+      await runPolicyOp(
+        { action: t('autorag.replay'), target: id },
+        async () => {
+          const res = await api.replayDlq(id, csrfToken);
+          return { rows: [[t('autorag.recovered'), String(res.recovered)]] };
+        },
+        [policy.source_bucket],
+      );
     },
-    [busy, scope, csrfToken, done, failed, resourceScope, rows],
+    [api, csrfToken, rows, runPolicyOp],
   );
 
-  return {
-    policies,
-    busy,
-    savePolicy,
-    deletePolicy,
-    replayDlq,
-  };
+  return { policies, busy, savePolicy, deletePolicy, replayDlq };
 }

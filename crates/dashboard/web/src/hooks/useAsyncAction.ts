@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { type Operation, useNotifications } from '@/components/shared/notifications';
 import { RequestTimeoutError } from '@/lib/api/client';
 import { isAbortError } from '@/lib/polling';
 
@@ -161,4 +162,26 @@ export function useAsyncAction(options?: UseAsyncActionOptions): AsyncActionStat
     }),
     [state.status, state.error, state.timedOut, run, reset, setError],
   );
+}
+
+/**
+ * Single-flight async action that reports unhandled errors through the
+ * notification dock and ignores overlapping calls while in flight.
+ */
+export function useNotifiedAction() {
+  const { done, failed } = useNotifications();
+  const { loading, run: runAction } = useAsyncAction();
+
+  const run = React.useCallback(
+    async <T,>(
+      operation: Operation,
+      task: (signal: AbortSignal) => Promise<T>,
+    ): Promise<AsyncActionResult<T>> => {
+      if (loading) return { ok: false, error: null, aborted: true };
+      return runAction(task, { onError: (err) => failed(operation, err) });
+    },
+    [loading, runAction, failed],
+  );
+
+  return { loading, run, done, failed };
 }
