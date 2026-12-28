@@ -264,12 +264,7 @@ async fn dispatch_dav_request(
     if let Some(kind) = scope.conflict() {
         *r.status_mut() = conflict_status(kind, &method, conditional, r.status());
     }
-    r.headers_mut().insert(
-        "content-security-policy",
-        http::HeaderValue::from_static(
-            "sandbox; default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
-        ),
-    );
+    crate::apply_security_headers(r.headers_mut());
     if scope.operation().is_read_attachment() {
         r.headers_mut().insert(
             "content-disposition",
@@ -278,8 +273,6 @@ async fn dispatch_dav_request(
     }
     r.headers_mut()
         .insert("dav", http::HeaderValue::from_static("1, 2"));
-    r.headers_mut()
-        .insert("cache-control", http::HeaderValue::from_static("no-store"));
     r.headers_mut().insert(
         "x-content-type-options",
         http::HeaderValue::from_static("nosniff"),

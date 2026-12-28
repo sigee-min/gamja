@@ -92,7 +92,7 @@ impl Body for Checked {
                         "incomplete DAV body",
                     ))))
                 } else {
-                    let _ = self.scope.complete_body();
+                    self.scope.complete_body();
                     Poll::Ready(None)
                 }
             }
@@ -135,7 +135,7 @@ pub(super) async fn validated(
         Ok(Request::from_parts(parts, checked.boxed_unsync()))
     } else {
         let bytes = control(body).await?;
-        let _ = scope.complete_body();
+        scope.complete_body();
         Ok(Request::from_parts(
             parts,
             Full::new(bytes).map_err(|e| match e {}).boxed_unsync(),

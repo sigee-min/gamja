@@ -447,11 +447,11 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> 
 
 pub(super) fn load_with_rev(
     tables: &PlatformTableClient,
+    tid: TableId,
     scope_key: &str,
     path: &str,
     token_id: &str,
 ) -> Result<Option<(Record, ChunkId)>> {
-    let tid = table_id(tables)?;
     let resp = tables.tables().get_item(&GetItemReq {
         table_id: tid,
         key: lock_key(scope_key, path, token_id),

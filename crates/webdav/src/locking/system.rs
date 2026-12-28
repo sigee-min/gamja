@@ -7,19 +7,23 @@ use super::{
         table_id,
     },
 };
-use crate::{Error, Result};
-use contracts::table::{TransactWriteAction, TransactWriteReq};
+use crate::{Error, Result, State};
+use contracts::table::{TableId, TransactWriteAction, TransactWriteReq};
 use dav_server::{davpath::DavPath, ls::*};
-use std::{
-    sync::Arc,
-    time::{Duration, UNIX_EPOCH},
-};
+use std::time::{Duration, UNIX_EPOCH};
 use xmltree::Element;
 
 fn relative(p: &DavPath) -> String {
     String::from_utf8_lossy(p.as_bytes())
         .trim_matches('/')
         .into()
+}
+
+fn clamp_timeout(timeout: Option<Duration>) -> u64 {
+    timeout
+        .unwrap_or(Duration::from_secs(600))
+        .as_secs()
+        .clamp(1, 600)
 }
 
 pub(super) fn covers(root: &str, path: &str, deep: bool) -> bool {
@@ -84,6 +88,95 @@ fn check_lock_conflicts(
     None
 }
 
+impl Locks {
+    async fn with_striped_table<T: Send + 'static>(
+        &self,
+        path: &str,
+        op: impl FnOnce(&State, TableId, &str) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let scope_key = self.scope_key.to_string();
+        let serial = self
+            .scope
+            .state()
+            .lock_stripe(&scope_key, path)
+            .lock_owned()
+            .await;
+        let state = self.scope.state().clone();
+        let held = self.scope.clone();
+        self.scope
+            .state()
+            .work(move || {
+                let _serial = serial;
+                let _held = held;
+                let tid = table_id(&state.tables)?;
+                op(&state, tid, &scope_key)
+            })
+            .await
+    }
+
+    async fn mutate_owned_lock(
+        &self,
+        path: String,
+        token_id: Result<String>,
+        exhausted_msg: &'static str,
+        build: impl Fn(
+            TableId,
+            &str,
+            &str,
+            Record,
+            model::ChunkId,
+        ) -> Result<(TransactWriteAction, Record)>
+        + Send
+        + 'static,
+    ) -> std::result::Result<Record, ()> {
+        let token_id = token_id.map_err(|_| ())?;
+        let owner = self.scope.auth().owner.clone();
+        let stripe_path = path.clone();
+        self.with_striped_table(&stripe_path, move |state, tid, scope_key| {
+            for _ in 0..MAX_CAS_RETRIES {
+                let Some((old, old_rev)) =
+                    load_with_rev(&state.tables, tid, scope_key, &path, &token_id)?
+                else {
+                    return Err(Error::NotFound);
+                };
+                if old.path != path || old.principal != owner || old.expires <= now() {
+                    return Err(Error::Unauthorized);
+                }
+                let (action, updated) = build(tid, scope_key, &token_id, old, old_rev)?;
+                match state
+                    .tables
+                    .tables()
+                    .transact_write(&TransactWriteReq::untokenized(vec![action]))
+                {
+                    Ok(_) => return Ok(updated),
+                    Err(Error::Conflict(_)) => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(Error::Conflict(exhausted_msg.into()))
+        })
+        .await
+        .map_err(|_| ())
+    }
+
+    async fn query_active_chain(&self, path: String, deep: bool) -> Result<Vec<Record>> {
+        let state = self.scope.state().clone();
+        let scope_key = self.scope_key.to_string();
+        self.scope
+            .state()
+            .work(move || {
+                let tid = table_id(&state.tables)?;
+                let ancestors = ancestor_paths(&path)?;
+                let slice = query_path_chain(&state.tables, tid, &scope_key, &ancestors, deep)?;
+                if !slice.expired.is_empty() {
+                    let _ = prune_expired(&state.tables, tid, &scope_key, &slice.expired);
+                }
+                Ok(slice.active.into_iter().map(|(_, r, _)| r).collect())
+            })
+            .await
+    }
+}
+
 impl DavLockSystem for Locks {
     fn lock(
         &self,
@@ -96,10 +189,7 @@ impl DavLockSystem for Locks {
     ) -> LsFuture<'_, std::result::Result<DavLock, DavLock>> {
         let dav_path = path.clone();
         let path = relative(path);
-        let timeout = timeout
-            .unwrap_or(Duration::from_secs(600))
-            .as_secs()
-            .clamp(1, 600);
+        let timeout = clamp_timeout(timeout);
         let locks = self.clone();
         let mut owner_bytes = Vec::new();
         if let Some(owner) = owner {
@@ -119,33 +209,18 @@ impl DavLockSystem for Locks {
             if owner.as_ref().is_some_and(|s| s.len() > 2048) {
                 return Err(sentinel);
             }
-            let scope_key = locks.scope_key.to_string();
-            let serial = Arc::new(
-                locks
-                    .scope
-                    .state()
-                    .lock_stripe(&scope_key, &path)
-                    .lock_owned()
-                    .await,
-            );
-            let state = locks.scope.state().clone();
             let owner_id = locks.scope.auth().owner.clone();
-            let held = locks.scope.clone();
             let err_sentinel = sentinel.clone();
+            let stripe_path = path.clone();
             locks
-                .scope
-                .state()
-                .work(move || {
-                    let _serial = serial;
-                    let _held = held;
-                    let tid = table_id(&state.tables)?;
+                .with_striped_table(&stripe_path, move |state, tid, scope_key| {
                     let ancestors = ancestor_paths(&path)?;
                     for _ in 0..MAX_CAS_RETRIES {
-                        let fences = load_fences(&state.tables, tid, &scope_key, &ancestors)?;
+                        let fences = load_fences(&state.tables, tid, scope_key, &ancestors)?;
                         let chain =
-                            query_path_chain(&state.tables, tid, &scope_key, &ancestors, deep)?;
+                            query_path_chain(&state.tables, tid, scope_key, &ancestors, deep)?;
                         if !chain.expired.is_empty() {
-                            prune_expired(&state.tables, tid, &scope_key, &chain.expired)?;
+                            prune_expired(&state.tables, tid, scope_key, &chain.expired)?;
                             continue;
                         }
                         if let Some(conflict) =
@@ -153,11 +228,11 @@ impl DavLockSystem for Locks {
                         {
                             return Ok(Err(conflict));
                         }
-                        let scope_slice = query_scope_locks(&state.tables, tid, &scope_key)?;
+                        let scope_slice = query_scope_locks(&state.tables, tid, scope_key)?;
                         if !scope_slice.expired.is_empty()
                             && scope_slice.active.len() >= MAX_LOCKS as usize
                         {
-                            prune_expired(&state.tables, tid, &scope_key, &scope_slice.expired)?;
+                            prune_expired(&state.tables, tid, scope_key, &scope_slice.expired)?;
                             continue;
                         }
                         if scope_slice.active.len() >= MAX_LOCKS as usize {
@@ -183,12 +258,12 @@ impl DavLockSystem for Locks {
                         let mut actions = Vec::with_capacity(ancestors.len() + 1);
                         actions.push(TransactWriteAction::Put {
                             table_id: tid,
-                            item: lock_item(&scope_key, &id, &record)?,
+                            item: lock_item(scope_key, &id, &record)?,
                             condition: Some(missing_condition()),
                         });
                         actions.push(fence_put_action(
                             tid,
-                            &scope_key,
+                            scope_key,
                             &path,
                             target_epoch.wrapping_add(1),
                             target_rev,
@@ -196,7 +271,7 @@ impl DavLockSystem for Locks {
                         ));
                         for anc in &ancestors[..ancestors.len().saturating_sub(1)] {
                             let anc_rev = fences.get(anc).map(|&(_, r)| r);
-                            actions.push(fence_check_action(tid, &scope_key, anc, anc_rev));
+                            actions.push(fence_check_action(tid, scope_key, anc, anc_rev));
                         }
 
                         match state
@@ -208,7 +283,7 @@ impl DavLockSystem for Locks {
                                 if deep {
                                     // Verify no conflicting descendant committed right before our
                                     // path fence bump; roll back cleanly if one raced in.
-                                    let sub = query_subtree(&state.tables, tid, &scope_key, &path)?;
+                                    let sub = query_subtree(&state.tables, tid, scope_key, &path)?;
                                     let conflict = sub.active.iter().find(|(_, old, _)| {
                                         old.token != record.token
                                             && old.path != path
@@ -216,17 +291,13 @@ impl DavLockSystem for Locks {
                                     });
                                     if let Some((_, old, _)) = conflict {
                                         let _ = state.tables.tables().transact_write(
-                                            &TransactWriteReq {
-                                                client_request_token: None,
-                                                items: vec![
-                                                    TransactWriteAction::Delete {
-                                                        table_id: tid,
-                                                        key: lock_key(&scope_key, &path, &id),
-                                                        condition: None,
-                                                    }
-                                                    .into(),
-                                                ],
-                                            },
+                                            &TransactWriteReq::untokenized(vec![
+                                                TransactWriteAction::Delete {
+                                                    table_id: tid,
+                                                    key: lock_key(scope_key, &path, &id),
+                                                    condition: None,
+                                                },
+                                            ]),
                                         );
                                         return Ok(Err(old
                                             .dav()
@@ -251,55 +322,22 @@ impl DavLockSystem for Locks {
         let token_id = locks.token_id(token);
         let path = relative(path);
         Box::pin(async move {
-            let token_id = token_id.map_err(|_| ())?;
-            let scope_key = locks.scope_key.to_string();
-            let serial = Arc::new(
-                locks
-                    .scope
-                    .state()
-                    .lock_stripe(&scope_key, &path)
-                    .lock_owned()
-                    .await,
-            );
-            let state = locks.scope.state().clone();
-            let owner = locks.scope.auth().owner.clone();
-            let held = locks.scope.clone();
             locks
-                .scope
-                .state()
-                .work(move || {
-                    let _serial = serial;
-                    let _held = held;
-                    let tid = table_id(&state.tables)?;
-                    for _ in 0..MAX_CAS_RETRIES {
-                        let Some((old, old_rev)) =
-                            load_with_rev(&state.tables, &scope_key, &path, &token_id)?
-                        else {
-                            return Err(Error::NotFound);
+                .mutate_owned_lock(
+                    path,
+                    token_id,
+                    "DAV unlock CAS retries exhausted",
+                    |tid, scope_key, token_id, old, old_rev| {
+                        let action = TransactWriteAction::Delete {
+                            table_id: tid,
+                            key: lock_key(scope_key, &old.path, token_id),
+                            condition: Some(rev_condition(old_rev)),
                         };
-                        if old.path != path || old.principal != owner || old.expires <= now() {
-                            return Err(Error::Unauthorized);
-                        }
-                        match state.tables.tables().transact_write(&TransactWriteReq {
-                            client_request_token: None,
-                            items: vec![
-                                TransactWriteAction::Delete {
-                                    table_id: tid,
-                                    key: lock_key(&scope_key, &path, &token_id),
-                                    condition: Some(rev_condition(old_rev)),
-                                }
-                                .into(),
-                            ],
-                        }) {
-                            Ok(_) => return Ok(()),
-                            Err(Error::Conflict(_)) => continue,
-                            Err(err) => return Err(err),
-                        }
-                    }
-                    Err(Error::Conflict("DAV unlock CAS retries exhausted".into()))
-                })
+                        Ok((action, old))
+                    },
+                )
                 .await
-                .map_err(|_| ())
+                .map(|_| ())
         })
     }
 
@@ -312,61 +350,25 @@ impl DavLockSystem for Locks {
         let locks = self.clone();
         let token_id = locks.token_id(token);
         let path = relative(path);
-        let timeout = timeout
-            .unwrap_or(Duration::from_secs(600))
-            .as_secs()
-            .clamp(1, 600);
+        let timeout = clamp_timeout(timeout);
         Box::pin(async move {
-            let token_id = token_id.map_err(|_| ())?;
-            let scope_key = locks.scope_key.to_string();
-            let serial = Arc::new(
-                locks
-                    .scope
-                    .state()
-                    .lock_stripe(&scope_key, &path)
-                    .lock_owned()
-                    .await,
-            );
-            let state = locks.scope.state().clone();
-            let owner = locks.scope.auth().owner.clone();
-            let held = locks.scope.clone();
             locks
-                .scope
-                .state()
-                .work(move || {
-                    let _serial = serial;
-                    let _held = held;
-                    let tid = table_id(&state.tables)?;
-                    for _ in 0..MAX_CAS_RETRIES {
-                        let Some((mut old, old_rev)) =
-                            load_with_rev(&state.tables, &scope_key, &path, &token_id)?
-                        else {
-                            return Err(Error::NotFound);
-                        };
-                        if old.path != path || old.principal != owner || old.expires <= now() {
-                            return Err(Error::Unauthorized);
-                        }
+                .mutate_owned_lock(
+                    path,
+                    token_id,
+                    "DAV refresh CAS retries exhausted",
+                    move |tid, scope_key, token_id, mut old, old_rev| {
                         old.expires = now() + timeout;
-                        match state.tables.tables().transact_write(&TransactWriteReq {
-                            client_request_token: None,
-                            items: vec![
-                                TransactWriteAction::Put {
-                                    table_id: tid,
-                                    item: lock_item(&scope_key, &token_id, &old)?,
-                                    condition: Some(rev_condition(old_rev)),
-                                }
-                                .into(),
-                            ],
-                        }) {
-                            Ok(_) => return old.dav(),
-                            Err(Error::Conflict(_)) => continue,
-                            Err(err) => return Err(err),
-                        }
-                    }
-                    Err(Error::Conflict("DAV refresh CAS retries exhausted".into()))
-                })
+                        let action = TransactWriteAction::Put {
+                            table_id: tid,
+                            item: lock_item(scope_key, token_id, &old)?,
+                            condition: Some(rev_condition(old_rev)),
+                        };
+                        Ok((action, old))
+                    },
+                )
                 .await
-                .map_err(|_| ())
+                .and_then(|updated| updated.dav().map_err(|_| ()))
         })
     }
 
@@ -384,25 +386,8 @@ impl DavLockSystem for Locks {
         let tokens = tokens.to_vec();
         Box::pin(async move {
             let sentinel = sentinel_lock(&dav_path, String::new(), now(), false, deep);
-            let state = locks.scope.state().clone();
-            let scope_key = locks.scope_key.to_string();
-            let path_for_query = path.clone();
             let rows = locks
-                .scope
-                .state()
-                .work(move || {
-                    let tid = table_id(&state.tables)?;
-                    let ancestors = ancestor_paths(&path_for_query)?;
-                    let slice = query_path_chain(&state.tables, tid, &scope_key, &ancestors, deep)?;
-                    if !slice.expired.is_empty() {
-                        let _ = prune_expired(&state.tables, tid, &scope_key, &slice.expired);
-                    }
-                    Ok(slice
-                        .active
-                        .into_iter()
-                        .map(|(_, r, _)| r)
-                        .collect::<Vec<_>>())
-                })
+                .query_active_chain(path.clone(), deep)
                 .await
                 .map_err(|_| sentinel.clone())?;
             let applicable = rows
@@ -432,28 +417,7 @@ impl DavLockSystem for Locks {
         let locks = self.clone();
         let path = relative(path);
         Box::pin(async move {
-            let state = locks.scope.state().clone();
-            let scope_key = locks.scope_key.to_string();
-            let path_for_query = path.clone();
-            let Ok(rows) = locks
-                .scope
-                .state()
-                .work(move || {
-                    let tid = table_id(&state.tables)?;
-                    let ancestors = ancestor_paths(&path_for_query)?;
-                    let slice =
-                        query_path_chain(&state.tables, tid, &scope_key, &ancestors, false)?;
-                    if !slice.expired.is_empty() {
-                        let _ = prune_expired(&state.tables, tid, &scope_key, &slice.expired);
-                    }
-                    Ok(slice
-                        .active
-                        .into_iter()
-                        .map(|(_, r, _)| r)
-                        .collect::<Vec<_>>())
-                })
-                .await
-            else {
+            let Ok(rows) = locks.query_active_chain(path.clone(), false).await else {
                 return Vec::new();
             };
             rows.into_iter()
@@ -471,27 +435,12 @@ impl DavLockSystem for Locks {
             if locks.scope.is_deferred_lock_destination(&path) {
                 return Ok(());
             }
-            let scope_key = locks.scope_key.to_string();
-            let serial = Arc::new(
-                locks
-                    .scope
-                    .state()
-                    .lock_stripe(&scope_key, &path)
-                    .lock_owned()
-                    .await,
-            );
-            let state = locks.scope.state().clone();
-            let held = locks.scope.clone();
+            let stripe_path = path.clone();
             locks
-                .scope
-                .state()
-                .work(move || {
-                    let _serial = serial;
-                    let _held = held;
-                    let tid = table_id(&state.tables)?;
+                .with_striped_table(&stripe_path, move |state, tid, scope_key| {
                     let mut retries = 0usize;
                     loop {
-                        let sub = query_subtree(&state.tables, tid, &scope_key, &path)?;
+                        let sub = query_subtree(&state.tables, tid, scope_key, &path)?;
                         let matching: Vec<_> = sub
                             .active
                             .into_iter()
@@ -505,7 +454,7 @@ impl DavLockSystem for Locks {
                             .into_iter()
                             .map(|(sk, _, rev)| TransactWriteAction::Delete {
                                 table_id: tid,
-                                key: path_key(&scope_key, &sk),
+                                key: path_key(scope_key, &sk),
                                 condition: Some(rev_condition(rev)),
                             })
                             .collect();

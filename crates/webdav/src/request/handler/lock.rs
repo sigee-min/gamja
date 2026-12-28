@@ -101,16 +101,9 @@ pub(super) async fn acquire_mutation_locks(
             _guard: state.operations.clone().read_owned().await,
         }
     };
-    let shard = |target_path: &str| {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        share.hash(&mut h);
-        target_path.hash(&mut h);
-        h.finish() as usize % 64
-    };
-    let mut indices = vec![shard(path)];
+    let mut indices = vec![crate::stripe_index(share, path)];
     if let Some(target) = destination {
-        indices.push(shard(target));
+        indices.push(crate::stripe_index(share, target));
     }
     indices.sort_unstable();
     indices.dedup();

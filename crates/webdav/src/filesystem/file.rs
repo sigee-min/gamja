@@ -141,36 +141,22 @@ async fn open_lock_null(
     mut node: Node,
 ) -> FsResult<Box<dyn DavFile>> {
     if previous.is_none() {
-        let f = fs.0.state().files.clone();
-        let s = fs.0.share().to_owned();
         let p = path.clone();
-        let held = fs.0.binding().clone();
-        node =
-            fs.0.state()
-                .work(move || {
-                    let _held = held;
-                    f.upload_typed(&s, &p, &mut &b""[..], "application/octet-stream")
-                })
-                .await
-                .map_err(|e| error(&fs.0, e))?;
-        fs.0.publish_node(node.clone())
-            .map_err(|_| FsError::GeneralFailure)?;
+        node = fs
+            .work(move |files, share| {
+                files.upload_typed(share, &p, &mut &b""[..], "application/octet-stream")
+            })
+            .await?;
+        if !fs.0.publish_node(node.clone()) {
+            return Err(FsError::GeneralFailure);
+        }
     }
-    Ok(Box::new(File {
-        scope: fs.0.clone(),
+    Ok(Box::new(File::new(
+        fs.0.clone(),
         path,
         node,
-        offset: 0,
-        reader: None,
-        permit: None,
-        memory: Arc::new(Mutex::new(None)),
-        prefetch: Bytes::new(),
-        prefetch_offset: 0,
-        sender: None,
-        result: None,
-        expected: None,
-        written: 0,
-    }))
+        Arc::new(Mutex::new(None)),
+    )))
 }
 
 fn acquire_transfer_resources(fs: &Files) -> FsResult<(OwnedSemaphorePermit, Memory)> {
@@ -232,21 +218,11 @@ fn open_write_stream(
         };
         let _ = tx.send(outcome);
     });
-    Ok(Box::new(File {
-        scope: fs.0.clone(),
-        path,
-        node,
-        offset: 0,
-        reader: None,
-        permit: None,
-        memory,
-        prefetch: Bytes::new(),
-        prefetch_offset: 0,
-        sender: Some(sender),
-        result: Some(result),
-        expected: o.size,
-        written: 0,
-    }))
+    let mut file = File::new(fs.0.clone(), path, node, memory);
+    file.sender = Some(sender);
+    file.result = Some(result);
+    file.expected = o.size;
+    Ok(Box::new(file))
 }
 
 async fn open_read_handle(
@@ -256,36 +232,35 @@ async fn open_read_handle(
     permit: OwnedSemaphorePermit,
     memory: Memory,
 ) -> FsResult<Box<dyn DavFile>> {
-    let f = fs.0.state().files.clone();
-    let share = fs.0.share().to_owned();
     let p = path.clone();
     let version = node.version.clone();
-    let binding = fs.0.binding().clone();
-    let reader =
-        fs.0.state()
-            .work(move || {
-                let _binding = binding;
-                f.open_read(&share, &p, &version)
-            })
-            .await
-            .map_err(|e| error(&fs.0, e))?;
-    Ok(Box::new(File {
-        scope: fs.0.clone(),
-        path,
-        node,
-        offset: 0,
-        reader: Some(Arc::from(reader)),
-        permit: Some(Arc::new(permit)),
-        memory,
-        prefetch: Bytes::new(),
-        prefetch_offset: 0,
-        sender: None,
-        result: None,
-        expected: None,
-        written: 0,
-    }))
+    let reader = fs
+        .work(move |files, share| files.open_read(share, &p, &version))
+        .await?;
+    let mut file = File::new(fs.0.clone(), path, node, memory);
+    file.reader = Some(Arc::from(reader));
+    file.permit = Some(Arc::new(permit));
+    Ok(Box::new(file))
 }
 impl File {
+    fn new(scope: Arc<Scope>, path: String, node: Node, memory: Memory) -> Self {
+        Self {
+            scope,
+            path,
+            node,
+            offset: 0,
+            reader: None,
+            permit: None,
+            memory,
+            prefetch: Bytes::new(),
+            prefetch_offset: 0,
+            sender: None,
+            result: None,
+            expected: None,
+            written: 0,
+        }
+    }
+
     async fn stopped(&mut self) -> FsError {
         self.sender.take();
         if let Some(result) = self.result.take()
@@ -424,9 +399,9 @@ impl DavFile for File {
                 .map_err(|_| FsError::GeneralFailure)?
                 .map_err(|e| error(&self.scope, e))?;
             self.node = node.clone();
-            self.scope
-                .publish_node(node)
-                .map_err(|_| FsError::GeneralFailure)?;
+            if !self.scope.publish_node(node) {
+                return Err(FsError::GeneralFailure);
+            }
             Ok(())
         })
     }
