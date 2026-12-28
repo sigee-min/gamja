@@ -18,7 +18,6 @@ const DEFAULT_ESM_CONCURRENCY: usize = 2;
 type StatusWriteFuture<'a> = Pin<Box<dyn Future<Output = FunctionResult<()>> + Send + 'a>>;
 
 struct InFlightStatusWrite<'a> {
-    uuid: String,
     result: String,
     fut: StatusWriteFuture<'a>,
 }
@@ -30,11 +29,20 @@ pub(super) struct WorkerState {
 }
 
 struct WorkerOutcomeState {
+    namespace: String,
+    uuid: String,
     consecutive_failures: u32,
     backoff_until: Option<Instant>,
     last_recorded_result: String,
     pending_result: Option<String>,
     result_retry_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerPhase {
+    Active,
+    Draining,
+    Flushing,
 }
 
 pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
@@ -49,256 +57,148 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
     let mut in_flight: JoinSet<PollOutcome> = JoinSet::new();
     let mut in_flight_write: Option<InFlightStatusWrite<'_>> = None;
     let poll_cancel = cancel.child_token();
-    let initial_result = config_rx.borrow().record.last_processing_result.clone();
-    let mut state = WorkerOutcomeState {
-        consecutive_failures: 0,
-        backoff_until: None,
-        last_recorded_result: initial_result,
-        pending_result: None,
-        result_retry_at: None,
+    let mut state = {
+        let rec = &config_rx.borrow().record;
+        WorkerOutcomeState {
+            namespace: rec.namespace.clone(),
+            uuid: rec.uuid.clone(),
+            consecutive_failures: 0,
+            backoff_until: None,
+            last_recorded_result: rec.last_processing_result.clone(),
+            pending_result: None,
+            result_retry_at: None,
+        }
     };
     let result_retry_delay = supervisor_cfg
         .initial_backoff
         .min(Duration::from_millis(200));
     let lease_ttl_ms = supervisor_cfg.lease_ttl.as_millis().max(100) as u64;
     let mut config_open = true;
+    let mut phase = WorkerPhase::Active;
+    let mut flush_started = false;
 
-    while !cancel.is_cancelled() && !force_abort.is_cancelled() {
-        let current = config_rx.borrow_and_update().clone();
-        let fence_at_ms = lease_fence_deadline_ms(current.lease_expires_at_ms, lease_ttl_ms);
+    loop {
+        if force_abort.is_cancelled() {
+            abort_worker(&mut in_flight_write, &poll_cancel, &mut in_flight).await;
+            return;
+        }
+        if phase == WorkerPhase::Active && cancel.is_cancelled() {
+            phase = WorkerPhase::Draining;
+        }
+        if phase == WorkerPhase::Draining && in_flight.is_empty() {
+            if in_flight_write.is_none() && state.pending_result.is_none() {
+                return;
+            }
+            phase = WorkerPhase::Flushing;
+            flush_started = in_flight_write.is_some();
+        }
+
+        let lease_expires_at_ms = config_rx.borrow_and_update().lease_expires_at_ms;
+        let fence_at_ms = lease_fence_deadline_ms(lease_expires_at_ms, lease_ttl_ms);
         let now = clock.now_ms();
         if now >= fence_at_ms {
-            in_flight_write = None;
-            poll_cancel.cancel();
-            break;
+            abort_worker(&mut in_flight_write, &poll_cancel, &mut in_flight).await;
+            return;
         }
-        let lease_remaining = Duration::from_millis(fence_at_ms - now);
-        let max_conc = if state.consecutive_failures > 0 {
-            1
-        } else {
-            effective_concurrency(&current.record, supervisor_cfg.node_max_concurrency)
-        };
+        let fence_remaining = Duration::from_millis(fence_at_ms - now);
 
-        if state.backoff_until.is_none() {
-            while in_flight.len() < max_conc && !poll_cancel.is_cancelled() {
-                let poller = Arc::clone(&poller);
-                let mapping = current.record.clone();
-                let task_cancel = poll_cancel.clone();
-                in_flight.spawn(async move { poller.poll_once(&mapping, &task_cancel).await });
+        match phase {
+            WorkerPhase::Active => {
+                let record = config_rx.borrow().record.clone();
+                let max_conc = if state.consecutive_failures > 0 {
+                    1
+                } else {
+                    effective_concurrency(&record, supervisor_cfg.node_max_concurrency)
+                };
+                if state.backoff_until.is_none() {
+                    while in_flight.len() < max_conc && !poll_cancel.is_cancelled() {
+                        let poller = Arc::clone(&poller);
+                        let mapping = record.clone();
+                        let task_cancel = poll_cancel.clone();
+                        in_flight
+                            .spawn(async move { poller.poll_once(&mapping, &task_cancel).await });
+                    }
+                }
+            }
+            WorkerPhase::Draining => {}
+            WorkerPhase::Flushing => {
+                if !flush_started {
+                    state.maybe_start_status_write(&store, &mut in_flight_write);
+                    flush_started = true;
+                }
+                if in_flight_write.is_none() {
+                    return;
+                }
             }
         }
 
-        let backoff_deadline = state.backoff_until;
-        let retry_deadline = if in_flight_write.is_none() && state.pending_result.is_some() {
-            state.result_retry_at
-        } else {
-            None
-        };
+        let backoff_deadline = (phase == WorkerPhase::Active)
+            .then_some(state.backoff_until)
+            .flatten();
+        let retry_deadline = (phase != WorkerPhase::Flushing
+            && in_flight_write.is_none()
+            && state.pending_result.is_some())
+        .then_some(state.result_retry_at)
+        .flatten();
 
         tokio::select! {
             biased;
             () = force_abort.cancelled() => {
-                drop(in_flight_write.take());
-                poll_cancel.cancel();
-                in_flight.shutdown().await;
+                abort_worker(&mut in_flight_write, &poll_cancel, &mut in_flight).await;
                 return;
             }
-            () = cancel.cancelled() => break,
+            () = cancel.cancelled(), if phase == WorkerPhase::Active => {
+                phase = WorkerPhase::Draining;
+            }
             res = config_rx.changed(), if config_open => {
                 if res.is_err() {
                     config_open = false;
                 }
             }
-            () = tokio::time::sleep(lease_remaining) => {
-                let latest_expires = config_rx.borrow_and_update().lease_expires_at_ms;
-                if clock.now_ms() >= lease_fence_deadline_ms(latest_expires, lease_ttl_ms) {
-                    in_flight_write = None;
-                    poll_cancel.cancel();
-                    break;
-                }
-            }
+            () = tokio::time::sleep(fence_remaining) => {}
             res = poll_status_write(&mut in_flight_write), if in_flight_write.is_some() => {
                 if let Some(write) = in_flight_write.take() {
-                    complete_status_write(
+                    state.complete_status_write(
                         &store,
-                        &current.record,
                         write,
                         res,
                         result_retry_delay,
-                        &mut state,
                         &mut in_flight_write,
                     );
                 }
             }
             Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
                 if let Ok(outcome) = res
-                    && record_outcome(
-                        outcome,
-                        &supervisor_cfg,
-                        &mut state,
-                        in_flight_write.is_some(),
-                    )
+                    && state.record_outcome(outcome, &supervisor_cfg, in_flight_write.is_some())
                 {
-                    maybe_start_status_write(
-                        &store,
-                        &current.record,
-                        &mut state,
-                        &mut in_flight_write,
-                    );
+                    state.maybe_start_status_write(&store, &mut in_flight_write);
                 }
             }
-            () = async {
-                if let Some(deadline) = backoff_deadline {
-                    tokio::time::sleep_until(deadline).await;
-                }
-            }, if backoff_deadline.is_some() => {
+            () = sleep_until_some(backoff_deadline), if backoff_deadline.is_some() => {
                 state.backoff_until = None;
-                maybe_start_status_write(&store, &current.record, &mut state, &mut in_flight_write);
+                state.maybe_start_status_write(&store, &mut in_flight_write);
             }
-            () = async {
-                if let Some(deadline) = retry_deadline {
-                    tokio::time::sleep_until(deadline).await;
-                }
-            }, if retry_deadline.is_some() => {
+            () = sleep_until_some(retry_deadline), if retry_deadline.is_some() => {
                 state.result_retry_at = None;
-                maybe_start_status_write(&store, &current.record, &mut state, &mut in_flight_write);
+                state.maybe_start_status_write(&store, &mut in_flight_write);
             }
         }
     }
+}
 
-    // Drain active batches while ownership remains valid, or abort-and-join strictly
-    // before lease expiry / on forced shutdown so no replacement owner can overlap.
-    while !in_flight.is_empty() {
-        let lease_expires_at_ms = config_rx.borrow_and_update().lease_expires_at_ms;
-        let fence_at_ms = lease_fence_deadline_ms(lease_expires_at_ms, lease_ttl_ms);
-        let now = clock.now_ms();
-        if now >= fence_at_ms {
-            drop(in_flight_write.take());
-            poll_cancel.cancel();
-            in_flight.shutdown().await;
-            return;
-        }
-        let fence_remaining = Duration::from_millis(fence_at_ms - now);
-        let retry_deadline = if in_flight_write.is_none() && state.pending_result.is_some() {
-            state.result_retry_at
-        } else {
-            None
-        };
-        tokio::select! {
-            biased;
-            () = force_abort.cancelled() => {
-                drop(in_flight_write.take());
-                poll_cancel.cancel();
-                in_flight.shutdown().await;
-                return;
-            }
-            res = config_rx.changed(), if config_open => {
-                if res.is_err() {
-                    config_open = false;
-                }
-            }
-            () = tokio::time::sleep(fence_remaining) => {
-                let latest_expires = config_rx.borrow_and_update().lease_expires_at_ms;
-                if clock.now_ms() >= lease_fence_deadline_ms(latest_expires, lease_ttl_ms) {
-                    drop(in_flight_write.take());
-                    poll_cancel.cancel();
-                    in_flight.shutdown().await;
-                    return;
-                }
-            }
-            res = poll_status_write(&mut in_flight_write), if in_flight_write.is_some() => {
-                if let Some(write) = in_flight_write.take() {
-                    let record = config_rx.borrow().record.clone();
-                    complete_status_write(
-                        &store,
-                        &record,
-                        write,
-                        res,
-                        result_retry_delay,
-                        &mut state,
-                        &mut in_flight_write,
-                    );
-                }
-            }
-            Some(res) = in_flight.join_next() => {
-                if let Ok(outcome) = res
-                    && record_outcome(
-                        outcome,
-                        &supervisor_cfg,
-                        &mut state,
-                        in_flight_write.is_some(),
-                    )
-                {
-                    let record = config_rx.borrow().record.clone();
-                    maybe_start_status_write(&store, &record, &mut state, &mut in_flight_write);
-                }
-            }
-            () = async {
-                if let Some(deadline) = retry_deadline {
-                    tokio::time::sleep_until(deadline).await;
-                }
-            }, if retry_deadline.is_some() => {
-                state.result_retry_at = None;
-                let record = config_rx.borrow().record.clone();
-                maybe_start_status_write(&store, &record, &mut state, &mut in_flight_write);
-            }
-        }
-    }
+async fn abort_worker(
+    in_flight_write: &mut Option<InFlightStatusWrite<'_>>,
+    poll_cancel: &CancellationToken,
+    in_flight: &mut JoinSet<PollOutcome>,
+) {
+    drop(in_flight_write.take());
+    poll_cancel.cancel();
+    in_flight.shutdown().await;
+}
 
-    if !force_abort.is_cancelled() && (in_flight_write.is_some() || state.pending_result.is_some())
-    {
-        let mut flush_started = in_flight_write.is_some();
-        loop {
-            let lease_expires_at_ms = config_rx.borrow_and_update().lease_expires_at_ms;
-            let fence_at_ms = lease_fence_deadline_ms(lease_expires_at_ms, lease_ttl_ms);
-            let now = clock.now_ms();
-            if now >= fence_at_ms {
-                drop(in_flight_write.take());
-                return;
-            }
-            if !flush_started {
-                let record = config_rx.borrow().record.clone();
-                maybe_start_status_write(&store, &record, &mut state, &mut in_flight_write);
-                flush_started = true;
-            }
-            if in_flight_write.is_none() {
-                break;
-            }
-            let fence_remaining = Duration::from_millis(fence_at_ms - now);
-            tokio::select! {
-                biased;
-                () = force_abort.cancelled() => {
-                    drop(in_flight_write.take());
-                    return;
-                }
-                res = config_rx.changed(), if config_open => {
-                    if res.is_err() {
-                        config_open = false;
-                    }
-                }
-                () = tokio::time::sleep(fence_remaining) => {
-                    let latest_expires = config_rx.borrow_and_update().lease_expires_at_ms;
-                    if clock.now_ms() >= lease_fence_deadline_ms(latest_expires, lease_ttl_ms) {
-                        drop(in_flight_write.take());
-                        return;
-                    }
-                }
-                res = poll_status_write(&mut in_flight_write), if in_flight_write.is_some() => {
-                    if let Some(write) = in_flight_write.take() {
-                        let record = config_rx.borrow().record.clone();
-                        complete_status_write(
-                            &store,
-                            &record,
-                            write,
-                            res,
-                            result_retry_delay,
-                            &mut state,
-                            &mut in_flight_write,
-                        );
-                    }
-                }
-            }
-        }
+async fn sleep_until_some(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        tokio::time::sleep_until(deadline).await;
     }
 }
 
@@ -322,87 +222,107 @@ fn effective_concurrency(mapping: &EventSourceMappingRecord, node_cap: usize) ->
     requested.clamp(1, node_cap.max(1))
 }
 
-fn record_outcome(
-    outcome: PollOutcome,
-    cfg: &EsmSupervisorConfig,
-    state: &mut WorkerOutcomeState,
-    write_in_flight: bool,
-) -> bool {
-    match outcome {
-        PollOutcome::Idle => {
-            if state.backoff_until.is_none() {
-                state.consecutive_failures = 0;
+impl WorkerOutcomeState {
+    fn record_outcome(
+        &mut self,
+        outcome: PollOutcome,
+        cfg: &EsmSupervisorConfig,
+        write_in_flight: bool,
+    ) -> bool {
+        match outcome {
+            PollOutcome::Idle => {
+                if self.backoff_until.is_none() {
+                    self.consecutive_failures = 0;
+                }
+                false
             }
-            false
+            PollOutcome::Processed { processing_result } => {
+                self.consecutive_failures = 0;
+                self.backoff_until = None;
+                self.set_pending_result(processing_result, write_in_flight);
+                true
+            }
+            PollOutcome::Error { processing_result } => {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                self.backoff_until =
+                    Some(Instant::now() + cfg.retry_delay(self.consecutive_failures));
+                self.set_pending_result(processing_result, write_in_flight);
+                true
+            }
         }
-        PollOutcome::Processed { processing_result } => {
-            state.consecutive_failures = 0;
-            state.backoff_until = None;
-            set_pending_result(state, processing_result, write_in_flight);
-            true
-        }
-        PollOutcome::Error { processing_result } => {
-            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-            let delay = cfg.retry_delay(state.consecutive_failures);
-            state.backoff_until = Some(Instant::now() + delay);
-            set_pending_result(state, processing_result, write_in_flight);
-            true
+    }
+
+    fn set_pending_result(&mut self, processing_result: String, write_in_flight: bool) {
+        if !write_in_flight && self.last_recorded_result == processing_result {
+            self.pending_result = None;
+            self.result_retry_at = None;
+        } else {
+            self.pending_result = Some(processing_result);
         }
     }
-}
 
-fn set_pending_result(
-    state: &mut WorkerOutcomeState,
-    processing_result: String,
-    write_in_flight: bool,
-) {
-    if !write_in_flight && state.last_recorded_result == processing_result {
-        state.pending_result = None;
-        state.result_retry_at = None;
-    } else {
-        state.pending_result = Some(processing_result);
+    fn maybe_start_status_write<'a, S: EventSourceMappingStore>(
+        &mut self,
+        store: &'a Arc<S>,
+        in_flight_write: &mut Option<InFlightStatusWrite<'a>>,
+    ) {
+        if in_flight_write.is_some() {
+            return;
+        }
+        let Some(result) = self.pending_result.as_deref() else {
+            self.result_retry_at = None;
+            return;
+        };
+        if self.last_recorded_result == result {
+            self.pending_result = None;
+            self.result_retry_at = None;
+            return;
+        }
+        self.result_retry_at = None;
+        let ns = self.namespace.clone();
+        let id = self.uuid.clone();
+        let result_for_call = result.to_owned();
+        let fut = Box::pin(async move {
+            store
+                .update_esm_processing_result(&ns, &id, &result_for_call, now_ms())
+                .await
+        });
+        *in_flight_write = Some(InFlightStatusWrite {
+            result: result.to_owned(),
+            fut,
+        });
     }
-}
 
-fn maybe_start_status_write<'a, S: EventSourceMappingStore>(
-    store: &'a Arc<S>,
-    mapping: &EventSourceMappingRecord,
-    state: &mut WorkerOutcomeState,
-    in_flight_write: &mut Option<InFlightStatusWrite<'a>>,
-) {
-    if in_flight_write.is_some() {
-        return;
-    }
-    let Some(result) = state.pending_result.as_deref() else {
-        state.result_retry_at = None;
-        return;
-    };
-    if state.last_recorded_result == result {
-        state.pending_result = None;
-        state.result_retry_at = None;
-        return;
-    }
-    state.result_retry_at = None;
-    *in_flight_write = Some(start_status_write(store, mapping, result.to_owned()));
-}
-
-fn start_status_write<'a, S: EventSourceMappingStore>(
-    store: &'a Arc<S>,
-    mapping: &EventSourceMappingRecord,
-    result: String,
-) -> InFlightStatusWrite<'a> {
-    let namespace = mapping.namespace.clone();
-    let uuid = mapping.uuid.clone();
-    let result_for_call = result.clone();
-    let fut = Box::pin(async move {
-        store
-            .update_esm_processing_result(&namespace, &uuid, &result_for_call, now_ms())
-            .await
-    });
-    InFlightStatusWrite {
-        uuid: mapping.uuid.clone(),
-        result,
-        fut,
+    fn complete_status_write<'a, S: EventSourceMappingStore>(
+        &mut self,
+        store: &'a Arc<S>,
+        write: InFlightStatusWrite<'_>,
+        outcome: FunctionResult<()>,
+        retry_delay: Duration,
+        in_flight_write: &mut Option<InFlightStatusWrite<'a>>,
+    ) {
+        match outcome {
+            Ok(()) => {
+                self.last_recorded_result = write.result;
+                self.maybe_start_status_write(store, in_flight_write);
+            }
+            Err(err) => {
+                model::log::warn(
+                    COMPONENT,
+                    "failed to persist ESM processing result; will retry",
+                    &[
+                        model::log::Field::str("uuid", &self.uuid),
+                        model::log::Field::str("error", err.detail()),
+                    ],
+                );
+                if self.pending_result.as_deref() == Some(self.last_recorded_result.as_str()) {
+                    self.pending_result = None;
+                    self.result_retry_at = None;
+                } else if self.pending_result.is_some() {
+                    self.result_retry_at = Some(Instant::now() + retry_delay);
+                }
+            }
+        }
     }
 }
 
@@ -410,43 +330,5 @@ async fn poll_status_write(slot: &mut Option<InFlightStatusWrite<'_>>) -> Functi
     match slot.as_mut() {
         Some(write) => write.fut.as_mut().await,
         None => std::future::pending().await,
-    }
-}
-
-fn complete_status_write<'a, S: EventSourceMappingStore>(
-    store: &'a Arc<S>,
-    mapping: &EventSourceMappingRecord,
-    write: InFlightStatusWrite<'_>,
-    outcome: FunctionResult<()>,
-    retry_delay: Duration,
-    state: &mut WorkerOutcomeState,
-    in_flight_write: &mut Option<InFlightStatusWrite<'a>>,
-) {
-    match outcome {
-        Ok(()) => {
-            state.last_recorded_result = write.result;
-            if state.pending_result.as_deref() == Some(state.last_recorded_result.as_str()) {
-                state.pending_result = None;
-                state.result_retry_at = None;
-            } else {
-                maybe_start_status_write(store, mapping, state, in_flight_write);
-            }
-        }
-        Err(err) => {
-            model::log::warn(
-                COMPONENT,
-                "failed to persist ESM processing result; will retry",
-                &[
-                    model::log::Field::str("uuid", &write.uuid),
-                    model::log::Field::str("error", err.detail()),
-                ],
-            );
-            if state.pending_result.as_deref() == Some(state.last_recorded_result.as_str()) {
-                state.pending_result = None;
-                state.result_retry_at = None;
-            } else if state.pending_result.is_some() {
-                state.result_retry_at = Some(Instant::now() + retry_delay);
-            }
-        }
     }
 }
