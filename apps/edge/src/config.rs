@@ -7,7 +7,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gateway_kit::defaults::{check_distinct_port, parse_bool_env};
+use gateway_kit::defaults::{
+    DEFAULT_METRICS_PORT, EnvReader, check_distinct_port, default_drain_secs, split_csv_entries,
+};
 use ipnet::IpNet;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -17,7 +19,6 @@ use crate::security::RateLimitConfig;
 use crate::tcp_config::{FORBIDDEN_NFS_PORT, TcpFrontdoorConfig};
 
 pub const DEFAULT_EDGE_PORT: u16 = 8443;
-pub const DEFAULT_METRICS_PORT: u16 = 9090;
 pub const DEFAULT_AUTO_TLS_DIR: &str = "/run/gamja/edge-tls";
 pub const DEFAULT_API_TIMEOUT_SECS: u64 = 60;
 pub const DEFAULT_STREAMING_TIMEOUT_SECS: u64 = 300;
@@ -335,7 +336,7 @@ impl EdgeConfig {
             control_rate_limit_burst: rl.burst,
             control_rate_limit_max_ips: rl.max_tracked_ips,
             limits: RouteLimits::default(),
-            drain_timeout_seconds: 30,
+            drain_timeout_seconds: default_drain_secs(),
             tcp: TcpFrontdoorConfig::default(),
         }
     }
@@ -372,12 +373,14 @@ impl EdgeConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        if let Some(v) = get(model::env::EDGE_BIND).filter(|s| !s.trim().is_empty()) {
-            self.bind = v.trim().parse().map_err(|e| {
-                Error::InvalidArgument(format!("invalid {}: {e}", model::env::EDGE_BIND).into())
-            })?;
-        }
-        if let Some(v) = get(model::env::METRICS_BIND) {
+        let env = EnvReader::new(get);
+        gateway_kit::bind_env!(self, &env;
+            parse model::env::EDGE_BIND => bind,
+            opt_str model::env::EDGE_PUBLIC_HOST => downstream_public_host,
+            bool model::env::EDGE_UPSTREAM_TLS => upstream_tls,
+            opt_str model::env::EDGE_ADMIN_CONSOLE_HOST => router.admin_console_host,
+        );
+        if let Some(v) = (env.getter())(model::env::METRICS_BIND) {
             let trimmed = v.trim();
             self.metrics_bind = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
                 None
@@ -389,26 +392,19 @@ impl EdgeConfig {
                 })?)
             };
         }
-        if let Some(v) = get(model::env::EDGE_TLS_MODE) {
+        if let Some(v) = (env.getter())(model::env::EDGE_TLS_MODE) {
             match v.trim().to_ascii_lowercase().as_str() {
                 "plaintext" | "h2c" | "off" => {
                     self.downstream_tls = DownstreamTlsMode::Plaintext;
                 }
                 "tls" | "on" | "" => {
-                    let cert = get(model::env::EDGE_TLS_CERT)
-                        .filter(|s| !s.trim().is_empty())
-                        .map(PathBuf::from);
-                    let key = get(model::env::EDGE_TLS_KEY)
-                        .filter(|s| !s.trim().is_empty())
-                        .map(PathBuf::from);
-                    let dir = get(model::env::EDGE_TLS_DIR)
-                        .filter(|s| !s.trim().is_empty())
-                        .map(PathBuf::from)
-                        .unwrap_or_else(default_auto_tls_dir);
                     self.downstream_tls = DownstreamTlsMode::Tls {
-                        cert_path: cert,
-                        key_path: key,
-                        auto_cert_dir: dir,
+                        cert_path: env.get(model::env::EDGE_TLS_CERT).map(PathBuf::from),
+                        key_path: env.get(model::env::EDGE_TLS_KEY).map(PathBuf::from),
+                        auto_cert_dir: env
+                            .get(model::env::EDGE_TLS_DIR)
+                            .map(PathBuf::from)
+                            .unwrap_or_else(default_auto_tls_dir),
                     };
                 }
                 other => {
@@ -427,56 +423,42 @@ impl EdgeConfig {
             auto_cert_dir,
         } = &mut self.downstream_tls
         {
-            if let Some(c) = get(model::env::EDGE_TLS_CERT).filter(|s| !s.trim().is_empty()) {
-                *cert_path = Some(PathBuf::from(c));
-            }
-            if let Some(k) = get(model::env::EDGE_TLS_KEY).filter(|s| !s.trim().is_empty()) {
-                *key_path = Some(PathBuf::from(k));
-            }
-            if let Some(d) = get(model::env::EDGE_TLS_DIR).filter(|s| !s.trim().is_empty()) {
+            env.set_opt_path(model::env::EDGE_TLS_CERT, cert_path);
+            env.set_opt_path(model::env::EDGE_TLS_KEY, key_path);
+            if let Some(d) = env.get(model::env::EDGE_TLS_DIR) {
                 *auto_cert_dir = PathBuf::from(d);
             }
         }
-        if let Some(v) = get(model::env::EDGE_PUBLIC_HOST).filter(|s| !s.trim().is_empty()) {
-            self.downstream_public_host = Some(v.trim().to_owned());
+        for (key, target) in [
+            (
+                model::env::EDGE_CONTROL_ALLOWED_CIDRS,
+                &mut self.control_allowed_cidrs,
+            ),
+            (
+                model::env::EDGE_ID_VAULT_ADMIN_CIDRS,
+                &mut self.id_vault_admin_cidrs,
+            ),
+            (
+                model::env::EDGE_TRUSTED_OUTER_CIDRS,
+                &mut self.trusted_outer_cidrs,
+            ),
+        ] {
+            if let Some(raw) = (env.getter())(key) {
+                *target = parse_cidr_list(key, &raw)?;
+            }
         }
-        if let Some(raw) = get(model::env::EDGE_UPSTREAM_TLS).filter(|s| !s.trim().is_empty()) {
-            self.upstream_tls = parse_bool_env(&raw)?;
-        }
-        if let Some(v) = get(model::env::EDGE_CONTROL_ALLOWED_CIDRS) {
-            self.control_allowed_cidrs =
-                parse_cidr_list(model::env::EDGE_CONTROL_ALLOWED_CIDRS, &v)?;
-        }
-        if let Some(v) = get(model::env::EDGE_ID_VAULT_ADMIN_CIDRS) {
-            self.id_vault_admin_cidrs = parse_cidr_list(model::env::EDGE_ID_VAULT_ADMIN_CIDRS, &v)?;
-        }
-        if let Some(v) = get(model::env::EDGE_TRUSTED_OUTER_CIDRS) {
-            self.trusted_outer_cidrs = parse_cidr_list(model::env::EDGE_TRUSTED_OUTER_CIDRS, &v)?;
-        }
-        if let Some(v) = get(model::env::EDGE_ADMIN_CONSOLE_HOST).filter(|s| !s.trim().is_empty()) {
-            self.router.admin_console_host = Some(v.trim().to_owned());
-        }
-        if let Some(v) = get(model::env::EDGE_KVSTORE_UPSTREAM).filter(|s| !s.trim().is_empty()) {
-            self.upstreams.gw_kvstore = Some(UpstreamTarget::new(v.trim(), "gamja-gw-kvstore"));
+        if let Some(v) = env.get(model::env::EDGE_KVSTORE_UPSTREAM) {
+            self.upstreams.gw_kvstore = Some(UpstreamTarget::new(v, "gamja-gw-kvstore"));
             self.router.kvstore_enabled = true;
         }
-        self.tcp.apply_env(&get)?;
+        self.tcp.apply_env(&env)?;
         Ok(())
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.bind.port() == FORBIDDEN_NFS_PORT {
-            return Err(Error::InvalidArgument(
-                "bind port 2049 (NFS) is permanently forbidden on gamja-edge".into(),
-            ));
-        }
-        if self
-            .metrics_bind
-            .is_some_and(|m| m.port() == FORBIDDEN_NFS_PORT)
-        {
-            return Err(Error::InvalidArgument(
-                "metrics_bind port 2049 (NFS) is permanently forbidden on gamja-edge".into(),
-            ));
+        reject_nfs_port("bind", self.bind.port())?;
+        if let Some(m) = self.metrics_bind {
+            reject_nfs_port("metrics_bind", m.port())?;
         }
         check_distinct_port(self.bind, self.metrics_bind, "metrics_bind")?;
         if self.limits.max_h2_streams == 0 {
@@ -519,31 +501,7 @@ impl EdgeConfig {
             pki::tls::parse_server_name(host)?;
         }
         for (name, target) in self.upstreams.iter_configured() {
-            let (host, port) = parse_host_port(&target.addr)?;
-            if port == FORBIDDEN_NFS_PORT {
-                return Err(Error::InvalidArgument(
-                    format!(
-                        "upstream `{name}` targets forbidden NFS port 2049 (`{}`)",
-                        target.addr
-                    )
-                    .into(),
-                ));
-            }
-            if self.upstream_tls && target.sni.trim().is_empty() {
-                return Err(Error::InvalidArgument(
-                    format!("upstream `{name}` requires a non-empty SNI when upstream_tls=true")
-                        .into(),
-                ));
-            }
-            if !self.upstream_tls && !is_loopback_host(host) {
-                return Err(Error::InvalidArgument(
-                    format!(
-                        "upstream_tls=false is restricted to loopback endpoints, but `{name}` targets `{}`",
-                        target.addr
-                    )
-                    .into(),
-                ));
-            }
+            validate_upstream_target(name, target, self.upstream_tls)?;
         }
         self.tcp.validate(
             self.role,
@@ -581,13 +539,68 @@ impl EdgeConfig {
     }
 }
 
-fn parse_cidr_list(name: &str, raw: &str) -> Result<Vec<IpNet>> {
-    let mut out = Vec::new();
-    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let net: IpNet = item.parse().map_err(|e| {
-            Error::InvalidArgument(format!("invalid CIDR `{item}` in {name}: {e}").into())
-        })?;
-        out.push(net);
+pub(crate) fn reject_nfs_port(label: &str, port: u16) -> Result<()> {
+    if port == FORBIDDEN_NFS_PORT {
+        return Err(Error::InvalidArgument(
+            format!(
+                "{label} port {FORBIDDEN_NFS_PORT} (NFS) is permanently forbidden on gamja-edge"
+            )
+            .into(),
+        ));
     }
-    Ok(out)
+    Ok(())
+}
+
+pub(crate) fn validate_upstream_target(
+    label: &str,
+    target: &UpstreamTarget,
+    upstream_tls: bool,
+) -> Result<()> {
+    let (host, port) = parse_host_port(&target.addr)?;
+    if port == FORBIDDEN_NFS_PORT {
+        return Err(Error::InvalidArgument(
+            format!(
+                "{label} targets forbidden NFS port {FORBIDDEN_NFS_PORT} (`{}`)",
+                target.addr
+            )
+            .into(),
+        ));
+    }
+    if upstream_tls && target.sni.trim().is_empty() {
+        return Err(Error::InvalidArgument(
+            format!("{label} requires a non-empty SNI when upstream_tls=true").into(),
+        ));
+    }
+    if !upstream_tls && !is_loopback_host(host) {
+        return Err(Error::InvalidArgument(
+            format!(
+                "upstream_tls=false is restricted to loopback endpoints, but {label} targets `{}`",
+                target.addr
+            )
+            .into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn resolve_socket_addr(addr: &str) -> Result<SocketAddr> {
+    if let Ok(sock) = addr.parse::<SocketAddr>() {
+        return Ok(sock);
+    }
+    tokio::net::lookup_host(addr)
+        .await
+        .map_err(|e| Error::backend_message(format!("upstream DNS resolve `{addr}`: {e}")))?
+        .next()
+        .ok_or_else(|| Error::backend_message(format!("upstream DNS `{addr}` returned no addrs")))
+}
+
+fn parse_cidr_list(name: &str, raw: &str) -> Result<Vec<IpNet>> {
+    split_csv_entries(raw)
+        .into_iter()
+        .map(|item| {
+            item.parse().map_err(|e| {
+                Error::InvalidArgument(format!("invalid CIDR `{item}` in {name}: {e}").into())
+            })
+        })
+        .collect()
 }

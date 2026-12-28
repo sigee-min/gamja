@@ -24,7 +24,7 @@ use tokio::task::JoinSet;
 use tokio_rustls::LazyConfigAcceptor;
 use tokio_rustls::server::TlsStream as ServerTlsStream;
 
-use crate::config::UpstreamTarget;
+use crate::config::{UpstreamTarget, resolve_socket_addr};
 use crate::listener::bind_serving_listener;
 use crate::probes::EdgeMetrics;
 use crate::router::EdgeRole;
@@ -79,10 +79,6 @@ impl TcpFrontdoorService {
             listener: Some(listener),
             shared,
         })
-    }
-
-    pub fn bound_addr(&self) -> SocketAddr {
-        self.bound_addr
     }
 }
 
@@ -313,7 +309,7 @@ async fn connect_upstream(
     target: &UpstreamTarget,
     shared: &TcpFrontdoorShared,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let resolved = resolve_upstream_addr(&target.addr).await?;
+    let resolved = resolve_socket_addr(&target.addr).await?;
     let mut stream = TcpStream::connect(resolved)
         .await
         .map_err(|e| Error::backend_message(format!("upstream connect {resolved}: {e}")))?;
@@ -345,15 +341,4 @@ async fn connect_upstream(
         .connect(server_name, stream)
         .await
         .map_err(|e| Error::backend_message(format!("upstream mTLS handshake: {e}")))
-}
-
-async fn resolve_upstream_addr(addr: &str) -> Result<SocketAddr> {
-    if let Ok(sock) = addr.parse::<SocketAddr>() {
-        return Ok(sock);
-    }
-    tokio::net::lookup_host(addr)
-        .await
-        .map_err(|e| Error::backend_message(format!("upstream DNS resolve `{addr}`: {e}")))?
-        .next()
-        .ok_or_else(|| Error::backend_message(format!("upstream DNS `{addr}` returned no addrs")))
 }
