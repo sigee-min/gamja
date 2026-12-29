@@ -1,9 +1,8 @@
 //! Bounded per-stream ingress delivery, independent of the shared TCP reader.
 
-use super::READER_BACKPRESSURE_TIMEOUT;
+use super::{FrameParts, READER_BACKPRESSURE_TIMEOUT};
 use crate::rpc::{
     frame::{CREDIT_UNIT_BYTES, FrameHeader, QosTier},
-    protocol::FrameParts,
     qos::{CreditGate, CreditLease, QosScheduler},
 };
 use bytes::{Bytes, BytesMut};

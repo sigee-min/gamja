@@ -1,32 +1,216 @@
 //! Framed TCP reader and 3-tier QoS vectored writer for `GJRPC01` TCP mux.
 
 use crate::rpc::{
-    frame::{FrameHeader, HEADER_BYTES, QosTier},
-    protocol::{FrameParts, FrameReadErrorMessages, read_frame_with_buf},
+    frame::{FLAG_ERROR, FLAG_FIN, FLAG_RESPONSE, FrameHeader, HEADER_BYTES, MAX_FRAME_BODY, QosTier},
     qos::{CreditGate, QosScheduler, QueuePop},
 };
 use bytes::{Bytes, BytesMut};
-use model::Result;
+use model::{Error, Result};
 use std::{io::IoSlice, sync::Arc, time::Duration};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const MAX_COALESCED_FRAMES: usize = 16;
 const MAX_BATCH_FRAMES: usize = MAX_COALESCED_FRAMES + 1;
 const MAX_BATCH_IOVECS: usize = MAX_BATCH_FRAMES * 3;
+const RETAINED_READ_BUF_CAP: usize = 512 * 1024;
 
-pub(super) const TCP_FRAME_ERRORS: FrameReadErrorMessages = FrameReadErrorMessages {
-    header_timeout: "GJRPC01 TCP frame header timed out",
-    header_eof: "GJRPC01 TCP connection closed",
-    body_timeout: "GJRPC01 TCP frame body timed out",
-    body_eof: "GJRPC01 TCP body interrupted",
-};
+/// Zero-copy frame payload composed of up to two `Bytes` segments (e.g. head + body)
+/// written via vectored I/O without intermediate buffer concatenation.
+#[derive(Clone, Debug)]
+pub(super) struct FrameParts {
+    pub(super) header: FrameHeader,
+    pub(super) head: Bytes,
+    pub(super) body: Bytes,
+}
 
-pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
+impl FrameParts {
+    pub(super) fn new(header: FrameHeader, head: Bytes, body: Bytes) -> Self {
+        Self { header, head, body }
+    }
+
+    pub(super) fn empty(header: FrameHeader) -> Self {
+        Self {
+            header,
+            head: Bytes::new(),
+            body: Bytes::new(),
+        }
+    }
+
+    pub(super) fn single(header: FrameHeader, data: Bytes) -> Self {
+        Self {
+            header,
+            head: data,
+            body: Bytes::new(),
+        }
+    }
+
+    pub(super) fn total_payload_len(&self) -> usize {
+        self.head.len() + self.body.len()
+    }
+}
+
+/// Synchronous `GJRPC01` stream framer targeting one [`QosScheduler<FrameParts>`].
+#[derive(Clone, Copy)]
+pub(super) struct FrameSink<'a> {
+    pub(super) sched: &'a QosScheduler<FrameParts>,
+    pub(super) credit_gate: &'a CreditGate,
+    pub(super) qos: QosTier,
+    pub(super) base_flags: u8,
+    pub(super) opcode: u8,
+    pub(super) stream_id: u32,
+}
+
+impl FrameSink<'_> {
+    pub(super) fn header(&self, flags: u8, payload_len: u32) -> Result<FrameHeader> {
+        FrameHeader::new(
+            self.qos,
+            flags,
+            self.opcode,
+            self.stream_id,
+            payload_len,
+            self.credit_gate.window_units(),
+        )
+    }
+
+    pub(super) fn push_framed(
+        &self,
+        head: Bytes,
+        body: Bytes,
+        is_final: bool,
+        chunk_step: usize,
+        sent_any: &mut bool,
+    ) -> Result<()> {
+        let total_len = head.len() + body.len();
+        if total_len <= MAX_FRAME_BODY {
+            let flags = self.base_flags | if is_final { FLAG_FIN } else { 0 };
+            let hdr = self.header(flags, total_len as u32)?;
+            self.sched.push(self.qos, FrameParts::new(hdr, head, body))?;
+            *sent_any = true;
+            return Ok(());
+        }
+
+        if !head.is_empty() {
+            let hdr = self.header(
+                self.base_flags,
+                model::binary::checked_u32_len(head.len(), "RPC frame head")?,
+            )?;
+            self.sched.push(self.qos, FrameParts::single(hdr, head))?;
+            *sent_any = true;
+        }
+
+        let total = body.len();
+        if total == 0 && is_final {
+            let hdr = self.header(self.base_flags | FLAG_FIN, 0)?;
+            self.sched.push(self.qos, FrameParts::empty(hdr))?;
+            *sent_any = true;
+            return Ok(());
+        }
+
+        let mut offset = 0usize;
+        while offset < total {
+            let end = (offset + chunk_step).min(total);
+            let fin = if is_final && end == total { FLAG_FIN } else { 0 };
+            let hdr = self.header(self.base_flags | fin, (end - offset) as u32)?;
+            self.sched
+                .push(self.qos, FrameParts::single(hdr, body.slice(offset..end)))?;
+            *sent_any = true;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    pub(super) fn push_reset(&self, parts: FrameParts) -> Result<()> {
+        let header = parts.header;
+        let replace = |f: &FrameParts| f.header.stream_id == header.stream_id;
+        let result = self.sched.push_reset_replacing(header.qos, parts, replace);
+        let result = match result {
+            Err(Error::ResourceExhausted(_)) if header.payload_len != 0 => {
+                // The existing FIN|ERROR abort needs a slot but no payload budget.
+                let abort = FrameParts::empty(FrameHeader {
+                    flags: header.flags & !FLAG_RESPONSE,
+                    payload_len: 0,
+                    ..header
+                });
+                self.sched.push_reset_replacing(header.qos, abort, replace)
+            }
+            result => result,
+        };
+        if matches!(&result, Err(Error::ResourceExhausted(_))) {
+            // With no reset slot left, closing the connection terminates the caller's wait.
+            self.sched.close();
+        }
+        result
+    }
+
+    pub(super) fn push_empty_reset(&self) {
+        if let Ok(hdr) = self.header(FLAG_FIN | FLAG_ERROR, 0) {
+            let _ = self.push_reset(FrameParts::empty(hdr));
+        }
+    }
+}
+
+/// Read a single `GJRPC01` TCP wire frame using a caller-owned reusable `BytesMut` buffer.
+pub(super) async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut BytesMut,
     timeout: Duration,
+    mut extend_idle: impl FnMut() -> bool,
 ) -> Result<(FrameHeader, Bytes)> {
-    read_frame_with_buf(reader, buf, timeout, &TCP_FRAME_ERRORS, || false).await
+    let mut raw_hdr = [0u8; HEADER_BYTES];
+    let (count, deadline) = loop {
+        let deadline = tokio::time::Instant::now() + timeout;
+        // Only an idle frame boundary can be extended. A partial header or
+        // payload still has the normal fixed wire-read deadline.
+        match tokio::time::timeout_at(deadline, reader.read(&mut raw_hdr)).await {
+            Ok(Ok(count)) if count != 0 => break (count, deadline),
+            Ok(_) => return Err(Error::OutcomeUnknown("GJRPC01 TCP connection closed".into())),
+            Err(_) if extend_idle() => continue,
+            Err(_) => {
+                return Err(Error::OutcomeUnknown(
+                    "GJRPC01 TCP frame header timed out".into(),
+                ));
+            }
+        }
+    };
+    if count < HEADER_BYTES {
+        tokio::time::timeout_at(deadline, reader.read_exact(&mut raw_hdr[count..]))
+            .await
+            .map_err(|_| Error::OutcomeUnknown("GJRPC01 TCP frame header timed out".into()))?
+            .map_err(|_| Error::OutcomeUnknown("GJRPC01 TCP connection closed".into()))?;
+    }
+    let hdr = FrameHeader::decode(&raw_hdr)?;
+    let payload_len = hdr.payload_len as usize;
+    if payload_len == 0 {
+        return Ok((hdr, Bytes::new()));
+    }
+    buf.clear();
+    buf.reserve(payload_len);
+    if buf.capacity() > RETAINED_READ_BUF_CAP && payload_len <= RETAINED_READ_BUF_CAP {
+        *buf = BytesMut::with_capacity(payload_len);
+    }
+    tokio::time::timeout(timeout, async {
+        while buf.len() < payload_len {
+            let remaining = (payload_len - buf.len()) as u64;
+            // Cap read_buf to `remaining` so pipelined bytes from subsequent frames stay in `reader`.
+            let n = (&mut *reader).take(remaining).read_buf(buf).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading GJRPC01 frame body",
+                ));
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| Error::OutcomeUnknown("GJRPC01 TCP frame body timed out".into()))?
+    .map_err(|_| Error::OutcomeUnknown("GJRPC01 TCP body interrupted".into()))?;
+
+    let payload = buf.split_to(payload_len).freeze();
+    if payload_len > RETAINED_READ_BUF_CAP || buf.capacity() > RETAINED_READ_BUF_CAP {
+        *buf = BytesMut::new();
+    }
+    Ok((hdr, payload))
 }
 
 async fn write_all_vectored<W: AsyncWrite + Unpin>(
@@ -77,7 +261,7 @@ async fn write_frame_batch<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-pub(crate) async fn run_writer<W: AsyncWrite + Unpin>(
+pub(super) async fn run_writer<W: AsyncWrite + Unpin>(
     mut writer: W,
     sched: Arc<QosScheduler<FrameParts>>,
     credit_gate: Arc<CreditGate>,

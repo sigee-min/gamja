@@ -49,6 +49,17 @@ pub(crate) fn rpc_runtime() -> Result<&'static tokio::runtime::Runtime> {
         .map_err(|msg| Error::backend_message(msg.clone()))
 }
 
+/// Run a blocking closure inside `tokio::task::block_in_place` when invoked on a
+/// multi-thread Tokio runtime, or run it directly on non-Tokio / current-thread runtimes.
+pub(super) fn run_in_place_if_multithread<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 /// Execute an async RPC future safely from either a sync thread or inside an existing Tokio runtime.
 pub(crate) fn block_on_rpc<F, T>(fut: F) -> Result<T>
 where
@@ -58,19 +69,15 @@ where
     let rt = rpc_runtime()?;
     match tokio::runtime::Handle::try_current() {
         Err(_) => rt.block_on(fut),
-        Ok(handle) => {
+        Ok(_) => {
             // Sync-to-async bridge onto dedicated RPC_RUNTIME when invoked from sync traits.
             #[allow(clippy::disallowed_methods)]
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             rt.spawn(async move {
                 let _ = tx.send(fut.await);
             });
-            let recv = if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| rx.recv())
-            } else {
-                rx.recv()
-            };
-            recv.map_err(|_| Error::OutcomeUnknown("GJRPC01 runtime task dropped".into()))?
+            run_in_place_if_multithread(|| rx.recv())
+                .map_err(|_| Error::OutcomeUnknown("GJRPC01 runtime task dropped".into()))?
         }
     }
 }
@@ -117,17 +124,6 @@ crate::cfg_items! {
 
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
             self.fut.as_mut().poll(cx)
-        }
-    }
-
-    /// Run a blocking closure inside `tokio::task::block_in_place` when invoked on a
-    /// multi-thread Tokio runtime, or run it directly on non-Tokio / current-thread runtimes.
-    pub(super) fn run_in_place_if_multithread<R>(f: impl FnOnce() -> R) -> R {
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(f)
-            }
-            _ => f(),
         }
     }
 

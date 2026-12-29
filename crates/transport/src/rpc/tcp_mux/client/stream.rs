@@ -5,11 +5,8 @@ use super::{
 };
 use crate::rpc::{
     RpcResponse,
-    frame::{FLAG_ERROR, FLAG_FIN, FrameHeader, QosTier, STREAM_CHUNK_BYTES},
-    protocol::{
-        FrameParts, InlineRequest, ResponseOpen, alloc_stream_id, emit_inline_request,
-        forward_response_frame, next_upload_first_frame, open_response_stream,
-    },
+    frame::{FLAG_FIN, FrameHeader, MAX_FRAME_BODY, QosTier, ResponseHead, STREAM_CHUNK_BYTES},
+    tcp_mux::{FrameParts, FrameSink},
 };
 use bytes::Bytes;
 use model::{Error, Result};
@@ -55,7 +52,7 @@ impl Drop for InFlightGuard {
         let removed = map.remove(&self.stream_id).is_some();
         let unfinished = upload_done.is_some_and(|done| !done.load(Ordering::Acquire));
         if removed || unfinished {
-            reset_upload(&self.inner, self.qos, self.opcode, self.stream_id);
+            self.inner.reset_stream(self.qos, self.opcode, self.stream_id);
         }
     }
 }
@@ -69,7 +66,7 @@ pub(super) async fn execute(
     inline_body: Option<Bytes>,
     timeout: Duration,
 ) -> Result<RpcResponse> {
-    let stream_id = alloc_stream_id(&inner.next_stream_id);
+    let stream_id = inner.alloc_stream_id();
     let (resp_tx, mut resp_rx) = mpsc::channel(8);
     let isolated = Arc::new(AtomicU8::new(ISOLATED_NONE));
     {
@@ -112,75 +109,108 @@ pub(super) async fn execute(
         })??;
 
     let (hdr, payload) = first;
-    match open_response_stream(hdr, payload, stream_id)? {
-        ResponseOpen::Buffered(resp) => Ok(resp),
-        ResponseOpen::Streaming { tx, response } => {
-            let inner = inner.clone();
-            let lifetime_token = crate::rpc::runtime::current_rpc_lifetime_token();
-            tokio::spawn(async move {
-                let _lifetime_token = lifetime_token;
-                let _guard = guard;
-                loop {
-                    let next = tokio::select! {
-                        _ = tx.closed() => return,
-                        res = tokio::time::timeout(timeout, resp_rx.recv()) => res,
+    validate_response_frame(
+        &hdr,
+        stream_id,
+        "GJRPC01 peer aborted stream",
+        "invalid GJRPC01 response frame",
+    )?;
+    let (resp_head, consumed) = ResponseHead::decode(&payload)?;
+    let first_body = payload.slice(consumed..);
+    if hdr.is_fin() {
+        return Ok(RpcResponse::buffered(
+            resp_head.status,
+            resp_head.headers,
+            first_body,
+        ));
+    }
+    let (tx, rx) = mpsc::channel::<Result<Bytes>>(4);
+    if !first_body.is_empty() && tx.try_send(Ok(first_body)).is_err() {
+        return Err(Error::OutcomeUnknown("RPC response receiver closed".into()));
+    }
+    let response = RpcResponse::streaming(resp_head.status, resp_head.headers, rx);
+    let inner = inner.clone();
+    let lifetime_token = crate::rpc::runtime::current_rpc_lifetime_token();
+    tokio::spawn(async move {
+        let _lifetime_token = lifetime_token;
+        let _guard = guard;
+        loop {
+            let next = tokio::select! {
+                _ = tx.closed() => return,
+                res = tokio::time::timeout(timeout, resp_rx.recv()) => res,
+            };
+            match next {
+                Ok(Some(Ok((frame_hdr, data)))) => {
+                    let done = match validate_response_frame(
+                        &frame_hdr,
+                        stream_id,
+                        "GJRPC01 peer aborted response stream",
+                        "mismatched GJRPC01 TCP response frame",
+                    ) {
+                        Err(err) => {
+                            let _ = tx.send(Err(err)).await;
+                            true
+                        }
+                        Ok(()) => {
+                            (!data.is_empty() && tx.send(Ok(data)).await.is_err())
+                                || frame_hdr.is_fin()
+                        }
                     };
-                    match next {
-                        Ok(Some(Ok((frame_hdr, data)))) => {
-                            let done = forward_response_frame(
-                                &tx,
-                                &frame_hdr,
-                                data,
-                                stream_id,
-                                "mismatched GJRPC01 TCP response frame",
-                            )
-                            .await;
-                            let _ = inner.sched.push(
-                                QosTier::P0,
-                                FrameParts::empty(FrameHeader::credit(
-                                    inner.credit_gate.window_units(),
-                                )),
-                            );
-                            if done {
-                                return;
-                            }
-                        }
-                        Ok(Some(Err(err))) => {
-                            send_terminal_error(&tx, err, timeout).await;
-                            return;
-                        }
-                        Ok(None) => {
-                            let err = match isolated.load(Ordering::Acquire) {
-                                ISOLATED_BACKPRESSURE => Error::ResourceExhausted(
-                                    "GJRPC01 stream consumer backpressure exceeded".into(),
-                                ),
-                                ISOLATED_WRITER_CLOSED => Error::OutcomeUnknown(
-                                    "GJRPC01 TCP mux writer terminated".into(),
-                                ),
-                                _ => Error::OutcomeUnknown(
-                                    "GJRPC01 TCP stream ended without FIN".into(),
-                                ),
-                            };
-                            send_terminal_error(&tx, err, timeout).await;
-                            return;
-                        }
-                        Err(_) => {
-                            send_terminal_error(
-                                &tx,
-                                Error::OutcomeUnknown(
-                                    "GJRPC01 TCP response stream timed out".into(),
-                                ),
-                                timeout,
-                            )
-                            .await;
-                            return;
-                        }
+                    let _ = inner.sched.push(
+                        QosTier::P0,
+                        FrameParts::empty(FrameHeader::credit(
+                            inner.credit_gate.window_units(),
+                        )),
+                    );
+                    if done {
+                        return;
                     }
                 }
-            });
-            Ok(response)
+                Ok(Some(Err(err))) => {
+                    send_terminal_error(&tx, err, timeout).await;
+                    return;
+                }
+                Ok(None) => {
+                    let err = match isolated.load(Ordering::Acquire) {
+                        ISOLATED_BACKPRESSURE => Error::ResourceExhausted(
+                            "GJRPC01 stream consumer backpressure exceeded".into(),
+                        ),
+                        ISOLATED_WRITER_CLOSED => {
+                            Error::OutcomeUnknown("GJRPC01 TCP mux writer terminated".into())
+                        }
+                        _ => Error::OutcomeUnknown("GJRPC01 TCP stream ended without FIN".into()),
+                    };
+                    send_terminal_error(&tx, err, timeout).await;
+                    return;
+                }
+                Err(_) => {
+                    send_terminal_error(
+                        &tx,
+                        Error::OutcomeUnknown("GJRPC01 TCP response stream timed out".into()),
+                        timeout,
+                    )
+                    .await;
+                    return;
+                }
+            }
         }
+    });
+    Ok(response)
+}
+
+fn validate_response_frame(
+    hdr: &FrameHeader,
+    expected_stream: u32,
+    abort_msg: &'static str,
+    mismatch_msg: &'static str,
+) -> Result<()> {
+    if !hdr.is_response() && hdr.is_error() && hdr.stream_id == expected_stream {
+        return Err(Error::ResourceExhausted(abort_msg.into()));
     }
+    if !hdr.is_response() || hdr.stream_id != expected_stream {
+        return Err(Error::Corruption(mismatch_msg.into()));
+    }
+    Ok(())
 }
 
 async fn send_request(
@@ -192,16 +222,31 @@ async fn send_request(
     upload_rx: Option<mpsc::Receiver<Result<Bytes>>>,
     inline_body: Option<Bytes>,
 ) -> Result<Option<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)>> {
+    let sink = FrameSink {
+        sched: &inner.sched,
+        credit_gate: &inner.credit_gate,
+        qos,
+        base_flags: 0,
+        opcode,
+        stream_id,
+    };
     if let Some(mut rx) = upload_rx {
-        let (first_parts, overflow, eof) = next_upload_first_frame(
-            qos,
-            opcode,
-            stream_id,
-            inner.credit_gate.window_units(),
-            head_bytes,
-            &mut rx,
-        )
-        .await?;
+        let (first_body, eof) = match rx.recv().await {
+            Some(Ok(chunk)) => (chunk, false),
+            Some(Err(err)) => return Err(err),
+            None => (Bytes::new(), true),
+        };
+        let total = head_bytes.len() + first_body.len();
+        let (first_parts, overflow, eof) = if total <= MAX_FRAME_BODY {
+            let hdr = sink.header(if eof { FLAG_FIN } else { 0 }, total as u32)?;
+            (FrameParts::new(hdr, head_bytes, first_body), None, eof)
+        } else {
+            let hdr = sink.header(
+                0,
+                model::binary::checked_u32_len(head_bytes.len(), "RPC upload head")?,
+            )?;
+            (FrameParts::single(hdr, head_bytes), Some(first_body), false)
+        };
         inner.sched.push(qos, first_parts)?;
         if !eof {
             let upload_done = Arc::new(AtomicBool::new(false));
@@ -249,20 +294,19 @@ async fn send_request(
         return Ok(None);
     }
 
-    let body = inline_body.unwrap_or_default();
-    let mut sched = &*inner.sched;
-    emit_inline_request(
-        &mut sched,
-        InlineRequest {
-            qos,
-            opcode,
-            stream_id,
-            head_bytes,
-            body,
-        },
-        || inner.credit_gate.window_units(),
-    )
-    .await?;
+    let mut sent_any = false;
+    if let Err(err) = sink.push_framed(
+        head_bytes,
+        inline_body.unwrap_or_default(),
+        true,
+        STREAM_CHUNK_BYTES,
+        &mut sent_any,
+    ) {
+        if sent_any {
+            sink.push_empty_reset();
+        }
+        return Err(err);
+    }
     Ok(None)
 }
 
@@ -334,27 +378,8 @@ impl UploadStream {
             return;
         };
         self.upload_done.store(true, Ordering::Release);
-        reset_upload(&self.inner, self.qos, self.opcode, self.stream_id);
+        self.inner.reset_stream(self.qos, self.opcode, self.stream_id);
         let _ = entry.tx.try_send(Err(err));
-    }
-}
-
-fn reset_upload(inner: &TcpMuxInner, qos: QosTier, opcode: u8, stream_id: u32) {
-    if let Ok(reset) = FrameHeader::new(
-        qos,
-        FLAG_FIN | FLAG_ERROR,
-        opcode,
-        stream_id,
-        0,
-        inner.credit_gate.window_units(),
-    ) {
-        // Reset headroom is bounded; a failed admission must not tear down
-        // healthy sibling streams on the same multiplexed connection.
-        let _ = inner
-            .sched
-            .push_reset_replacing(qos, FrameParts::empty(reset), |f| {
-                f.header.stream_id == stream_id
-            });
     }
 }
 

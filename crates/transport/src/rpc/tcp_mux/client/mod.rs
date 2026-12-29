@@ -3,11 +3,10 @@
 mod io;
 mod stream;
 
-use super::run_writer;
+use super::{FrameParts, run_writer};
 use crate::rpc::{
     RpcResponse,
-    frame::{DEFAULT_WINDOW_BYTES, FrameHeader, QosTier},
-    protocol::FrameParts,
+    frame::{DEFAULT_WINDOW_BYTES, FLAG_ERROR, FLAG_FIN, FrameHeader, QosTier},
     qos::{CreditGate, QosScheduler},
 };
 use bytes::Bytes;
@@ -52,6 +51,34 @@ impl TcpMuxInner {
     #[inline]
     fn shard_for(&self, stream_id: u32) -> &Mutex<HashMap<u32, InFlightEntry>> {
         &self.in_flight[(stream_id as usize) & IN_FLIGHT_SHARD_MASK]
+    }
+
+    fn alloc_stream_id(&self) -> u32 {
+        loop {
+            let id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    /// Replace queued frames for `stream_id` with a bounded `FIN|ERROR` reset frame.
+    /// A failed admission must not tear down healthy sibling streams on the same connection.
+    fn reset_stream(&self, qos: QosTier, opcode: u8, stream_id: u32) {
+        if let Ok(reset) = FrameHeader::new(
+            qos,
+            FLAG_FIN | FLAG_ERROR,
+            opcode,
+            stream_id,
+            0,
+            self.credit_gate.window_units(),
+        ) {
+            let _ = self
+                .sched
+                .push_reset_replacing(qos, FrameParts::empty(reset), |f| {
+                    f.header.stream_id == stream_id
+                });
+        }
     }
 }
 

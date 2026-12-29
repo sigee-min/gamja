@@ -2,10 +2,8 @@
 
 use super::{ISOLATED_BACKPRESSURE, ISOLATED_WRITER_CLOSED, InFlightEntry, TcpMuxInner};
 use crate::rpc::{
-    frame::{FLAG_ERROR, FLAG_FIN, FrameHeader},
-    protocol::FrameParts,
-    tcp_mux::READER_BACKPRESSURE_TIMEOUT,
-    tcp_mux::read_frame,
+    frame::FrameHeader,
+    tcp_mux::{READER_BACKPRESSURE_TIMEOUT, read_frame},
 };
 use bytes::{Bytes, BytesMut};
 use model::{Error, Result};
@@ -84,7 +82,7 @@ pub(super) async fn run_reader<R: AsyncRead + Unpin>(
         }
         let frame = tokio::select! {
             _ = inner.sched.closed() => break,
-            res = read_frame(&mut reader, &mut read_buf, idle_timeout) => res,
+            res = read_frame(&mut reader, &mut read_buf, idle_timeout, || false) => res,
         };
         match frame {
             Ok((hdr, payload)) => {
@@ -148,20 +146,7 @@ async fn deliver_client_frame(
                             .isolated
                             .store(ISOLATED_BACKPRESSURE, Ordering::Release);
                         remove_if_non_fin(inner, stream_id, is_fin);
-                        if let Ok(reset) = FrameHeader::new(
-                            hdr.qos,
-                            FLAG_FIN | FLAG_ERROR,
-                            hdr.opcode,
-                            stream_id,
-                            0,
-                            inner.credit_gate.window_units(),
-                        ) {
-                            let _ = inner.sched.push_reset_replacing(
-                                hdr.qos,
-                                FrameParts::empty(reset),
-                                |f| f.header.stream_id == stream_id,
-                            );
-                        }
+                        inner.reset_stream(hdr.qos, hdr.opcode, stream_id);
                     }
                 }
             }
