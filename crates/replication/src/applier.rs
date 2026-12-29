@@ -17,6 +17,7 @@ use contracts::replication::{Ballot, BallotReply, Configuration, Disks};
 pub(crate) use learner::Transfer;
 pub use learner::{CheckpointRows, PROOF_KEY};
 use model::{Error, Result};
+use std::collections::BTreeMap;
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicU64, Ordering},
@@ -48,6 +49,21 @@ pub struct ReplicaApplier {
     contact: AtomicU64,
     presence: OnceLock<Arc<LeaderPresence>>,
     disks: Disks,
+}
+
+/// Own the winners until the complete round has been accepted by its caller.
+#[derive(Default)]
+struct ElectionRound {
+    elected: BTreeMap<u32, Arc<QuorumCoordinator>>,
+}
+
+impl Drop for ElectionRound {
+    fn drop(&mut self) {
+        for coord in self.elected.values() {
+            coord.step_down(coord.term());
+            coord.shutdown();
+        }
+    }
 }
 
 impl ReplicaApplier {
@@ -431,15 +447,16 @@ impl ReplicaApplier {
         config: QuorumConfig,
         peers: Vec<QuorumPeer>,
     ) -> Result<Arc<QuorumCoordinator>> {
-        Self::campaign_lanes(std::iter::once((0, self, config)), peers)?
-            .remove(&0)
-            .ok_or_else(|| Error::conflict("missing election result"))
+        Self::campaign_lanes(std::iter::once((0, self, config)), peers, |coords| {
+            Ok(coords[&0].clone())
+        })
     }
 
-    pub fn campaign_lanes<'a>(
+    pub fn campaign_lanes<'a, T>(
         lanes: impl Iterator<Item = (u32, &'a Self, QuorumConfig)>,
         peers: Vec<QuorumPeer>,
-    ) -> Result<std::collections::BTreeMap<u32, Arc<QuorumCoordinator>>> {
+        install: impl FnOnce(&BTreeMap<u32, Arc<QuorumCoordinator>>) -> Result<T>,
+    ) -> Result<T> {
         use std::time::Instant;
         let start = Instant::now();
         // Pin every named lane before the first ballot, even those a partial
@@ -461,8 +478,12 @@ impl ReplicaApplier {
         )?;
         let mut backoff = model::ExponentialBackoff::from_millis(2, 20);
         'round: loop {
-            let mut elected = std::collections::BTreeMap::new();
+            let mut round = ElectionRound::default();
             for (id, lane, config, voters) in &lanes {
+                let std::collections::btree_map::Entry::Vacant(slot) = round.elected.entry(*id)
+                else {
+                    return Err(Error::conflict("duplicate election lane"));
+                };
                 lane.runtime.require_leadable()?;
                 let state = lane.runtime.lane().snapshot();
                 if state.restricted || state.replicating() {
@@ -473,7 +494,7 @@ impl ReplicaApplier {
                     && let Some((coord, barrier, ticket)) = lane.runtime.lane().resume()
                     && coord.term() >= config.term
                 {
-                    elected.insert(*id, lane.establish(coord, barrier, ticket)?);
+                    slot.insert(lane.establish(coord, barrier, ticket)?);
                     continue;
                 }
                 let mut ballot = config.clone();
@@ -481,15 +502,10 @@ impl ReplicaApplier {
                 if let Some(coord) =
                     crate::election::campaign(lane, ballot, peers.clone(), voters.as_ref())?
                 {
-                    elected.insert(*id, coord);
+                    slot.insert(coord);
                     continue;
                 }
-                // A partial set was never installed. Revoke it before joining
-                // its senders so shutdown cannot flush a superseded leader.
-                for coord in elected.values() {
-                    coord.step_down(term);
-                    coord.shutdown();
-                }
+                drop(round);
                 let delay = backoff.next_delay();
                 let lost =
                     || Error::conflict(format!("no voter majority for election at term {term}"));
@@ -506,7 +522,9 @@ impl ReplicaApplier {
                 term = term.next()?;
                 continue 'round;
             }
-            return Ok(elected);
+            let result = install(&round.elected)?;
+            round.elected.clear();
+            return Ok(result);
         }
     }
 

@@ -38,7 +38,7 @@ impl ReplicationCluster {
         endpoints: &[PeerEndpoint],
         transfer: bool,
     ) -> Result<contracts::replication::AuthorityTerm> {
-        let coords = ReplicaApplier::campaign_lanes(
+        ReplicaApplier::campaign_lanes(
             self.engines.lanes.iter().map(|lane| {
                 let applier = lane.applier.as_ref();
                 let mut config = QuorumConfig::new(applier.group(), applier.replica_id());
@@ -47,13 +47,15 @@ impl ReplicationCluster {
                 (lane.shard_id, applier, config)
             }),
             quorum_peers(endpoints),
-        )?;
-        let term = coords
-            .get(&0)
-            .ok_or_else(|| Error::conflict("missing primary lane"))?
-            .term();
-        self.install_primary_lanes(coords)?;
-        Ok(term)
+            |coords| {
+                let term = coords
+                    .get(&0)
+                    .ok_or_else(|| Error::conflict("missing primary lane"))?
+                    .term();
+                self.install_primary_lanes(coords)?;
+                Ok(term)
+            },
+        )
     }
 
     /// Expose `ReplicationRole::Primary` behind the verified per-shard `coordinators` map
@@ -64,17 +66,11 @@ impl ReplicationCluster {
     /// failure every shard is demoted back to Follower and the new coordinators are shut down.
     fn install_primary_lanes(
         &self,
-        coordinators: BTreeMap<u32, Arc<QuorumCoordinator>>,
+        coordinators: &BTreeMap<u32, Arc<QuorumCoordinator>>,
     ) -> Result<()> {
-        if let Some(quota) = self.control.quota.load_full()
-            && let Err(err) = quota.reload_durable_counters()
-        {
-            for coord in coordinators.values() {
-                coord.shutdown();
-            }
-            return Err(err);
+        if let Some(quota) = self.control.quota.load_full() {
+            quota.reload_durable_counters()?;
         }
-
         let install = (|| {
             self.refresh_placement()?;
             for lane in &self.engines.lanes {
@@ -100,13 +96,9 @@ impl ReplicationCluster {
                 .microstore_router
                 .refresh_s3_event_subscribers()
         })();
-        if let Err(err) = install {
+        if install.is_err() {
             self.engines.microstore_router.set_all_follower_mode();
-            for coord in coordinators.values() {
-                coord.shutdown();
-            }
-            return Err(err);
         }
-        Ok(())
+        install
     }
 }

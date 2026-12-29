@@ -863,12 +863,31 @@ mod exclusive_deadline {
                     )?),
                 });
             }
+            // Use real senders so a failed round must release every peer client.
+            use replication::lane::{Event, Role};
+            let first = &members[2];
+            let sibling = cluster.writers[0].lane();
+            sibling.send(Event::Restrict(true, false))?;
+            let candidates = [(0, first), (3, &siblings[2])].into_iter().map(|(id, m)| {
+                let mut config = QuorumConfig::new(m.group(), one);
+                config.transfer = true;
+                (id, m.as_ref(), config)
+            });
+            let error =
+                ReplicaApplier::campaign_lanes(candidates, peers.clone(), |_| Ok(())).unwrap_err();
+            assert!(
+                matches!(error, Error::Conflict(msg) if msg == "lane unavailable for election")
+            );
+            let won = first.current_term()?;
+            assert_eq!(won, promoted.term().next()?);
+            assert_eq!(cluster.roots[0].lane().snapshot().role, Role::Follower);
+            assert!(peers.iter().all(|p| Arc::strong_count(&p.client) == 1));
+            sibling.send(Event::Restrict(false, false))?;
             let (held, clock) = (cluster.roots[0].lane().clone(), sim.clone());
             second.send(
                 two,
                 one,
                 Arc::new(move |_| {
-                    use replication::lane::Role;
                     assert_eq!(held.snapshot().role, Role::Elected);
                     let lane = held.clone();
                     clock.send(
@@ -882,10 +901,9 @@ mod exclusive_deadline {
             );
             second.link(one, two, Link::LoseNext);
             second.link(one, three, Link::LoseNext);
-            let first = &members[2];
             let order = first.last_log().order;
             let lanes = [(0, first, sim), (3, &siblings[2], second)];
-            let set = ReplicaApplier::campaign_lanes(
+            let terms = ReplicaApplier::campaign_lanes(
                 lanes.into_iter().map(|(id, m, net)| {
                     let mut config = QuorumConfig::new(m.group(), one);
                     config.transfer = true;
@@ -893,10 +911,10 @@ mod exclusive_deadline {
                     (id, m.as_ref(), config)
                 }),
                 peers,
+                |set| Ok([set[&0].term(), set[&3].term()]),
             )?;
             assert_eq!(first.last_log().order, order + 2);
-            assert_eq!(set[&0].term(), promoted.term().next()?.next()?);
-            assert_eq!(set[&3].term(), set[&0].term());
+            assert_eq!(terms, [won.next()?.next()?; 2]);
             assert!(promoted.is_stepped_down());
         }
         {
