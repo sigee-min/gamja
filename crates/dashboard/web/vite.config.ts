@@ -4,6 +4,8 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { type Connect, defineConfig, type Plugin, type ResolvedConfig } from 'vite';
 
+const ROOT_DIR = new URL('.', import.meta.url).pathname;
+
 type ConsoleAppTarget = 'user' | 'admin';
 
 function resolveAppTarget(): ConsoleAppTarget {
@@ -39,7 +41,7 @@ function serveUiStaticAssets(entryHtml: string): Plugin {
         const file = UI_STATIC_ASSETS[cleanUrl.replace(server.config.base, '/console/')];
         if (!file) return next();
         res.setHeader('content-type', 'image/svg+xml');
-        res.end(readFileSync(resolve(__dirname, '../ui', file), 'utf8'));
+        res.end(readFileSync(resolve(ROOT_DIR, '../ui', file), 'utf8'));
       };
       server.middlewares.use(handler as unknown as Connect.NextHandleFunction);
     },
@@ -57,10 +59,9 @@ function renameHtmlToIndex(sourceHtml: string): Plugin {
     enforce: 'post',
     generateBundle(_options, bundle) {
       const htmlAsset = bundle[sourceHtml];
-      if (htmlAsset) {
-        htmlAsset.fileName = 'index.html';
+      if (htmlAsset && htmlAsset.type === 'asset') {
         delete bundle[sourceHtml];
-        bundle['index.html'] = htmlAsset;
+        this.emitFile({ type: 'asset', fileName: 'index.html', source: htmlAsset.source });
       }
     },
   };
@@ -80,7 +81,7 @@ function themeInitScript(): Plugin {
     },
     buildStart() {
       if (config.command === 'build') {
-        this.emitFile({ type: 'chunk', id: resolve(__dirname, 'src/theme-init.ts'), fileName });
+        this.emitFile({ type: 'chunk', id: resolve(ROOT_DIR, 'src/theme-init.ts'), fileName });
       }
     },
     transformIndexHtml: () => [
@@ -114,7 +115,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': new URL('./src', import.meta.url).pathname,
-      'react-style-singleton': resolve(__dirname, 'src/lib/csp-style-singleton.ts'),
+      'react-style-singleton': resolve(ROOT_DIR, 'src/lib/csp-style-singleton.ts'),
     },
   },
   build: {
@@ -122,7 +123,7 @@ export default defineConfig({
     emptyOutDir: true,
     cssCodeSplit: false,
     rollupOptions: {
-      input: resolve(__dirname, entryHtml),
+      input: resolve(ROOT_DIR, entryHtml),
       output: {
         entryFileNames: 'assets/console.js',
         chunkFileNames: 'assets/console-[name].js',

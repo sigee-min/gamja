@@ -1,4 +1,3 @@
-import { resolve } from 'node:path';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vitest/config';
 
@@ -7,7 +6,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': new URL('./src', import.meta.url).pathname,
-      'react-style-singleton': resolve(__dirname, 'src/lib/csp-style-singleton.ts'),
+      'react-style-singleton': new URL('./src/lib/csp-style-singleton.ts', import.meta.url).pathname,
     },
   },
   test: {
