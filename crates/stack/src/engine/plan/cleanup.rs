@@ -4,7 +4,7 @@ use super::classify::Changes;
 use crate::engine::driver::DriverRegistry;
 use crate::engine::error::{EngineError, GraphError, PlanError};
 use crate::engine::graph::{
-    PhysicalKeyRef, ResourceGraph, build_deps, for_each_upstream_pair, old_dependency_edges,
+    Deps, PhysicalKeyRef, ResourceGraph, build_deps, for_each_upstream_pair, old_dependency_edges,
     reachable, reverse_waves,
 };
 use crate::engine::state::{DeploymentRecord, InventoryItem};
@@ -39,24 +39,19 @@ impl TaskRef<'_> {
     }
 }
 
-fn cleanup_waves_from(
-    entries: &[TaskRef<'_>],
-    order: &[usize],
-    ends: &[usize],
-    extra: usize,
-) -> Vec<Vec<Cleanup>> {
-    let mut waves = Vec::with_capacity(ends.len() + extra);
-    let mut start = 0;
-    for &end in ends {
-        waves.push(
-            order[start..end]
-                .iter()
-                .map(|&idx| entries[idx].to_cleanup())
-                .collect(),
-        );
-        start = end;
-    }
-    waves
+fn retirement_tasks(
+    record: &DeploymentRecord,
+) -> impl Iterator<Item = (PhysicalKeyRef<'_>, TaskRef<'_>)> {
+    record.retiring().values().map(|row| {
+        (
+            (row.addr.kind, &row.old.id),
+            TaskRef {
+                addr: &row.addr,
+                item: &row.old,
+                prune: None,
+            },
+        )
+    })
 }
 
 /// Validates and schedules the reverse-dependency detach waves required before any
@@ -97,17 +92,7 @@ pub(super) fn validate_detach(
     }
 
     let old_edges = old_dependency_edges(existing, record.retiring().values(), observations);
-    let mut owners = BTreeMap::<PhysicalKeyRef<'_>, TaskRef<'_>>::new();
-    for retirement in record.retiring().values() {
-        owners.insert(
-            (retirement.addr.kind, &retirement.old.id),
-            TaskRef {
-                addr: &retirement.addr,
-                item: &retirement.old,
-                prune: None,
-            },
-        );
-    }
+    let mut owners: BTreeMap<_, _> = retirement_tasks(record).collect();
     for (addr, item) in existing {
         let key = (addr.kind, &item.id);
         if old_edges.contains_key(&key) {
@@ -128,7 +113,8 @@ pub(super) fn validate_detach(
             reverse.entry(dep).or_default().push(key);
         }
     }
-    let mut to_detach = BTreeSet::new();
+    let mut keys = Vec::new();
+    let mut entries = Vec::new();
     for key in reachable(
         roots.keys(),
         |key| roots.contains_key(key),
@@ -145,7 +131,8 @@ pub(super) fn validate_detach(
                         .node(task.addr)
                         .is_some_and(|node| node.deletion == DeletionPolicy::Retain));
         if !data && !retained {
-            to_detach.insert(*key);
+            keys.push(*key);
+            entries.push(*task);
             continue;
         }
 
@@ -173,13 +160,13 @@ pub(super) fn validate_detach(
     drop(reverse);
     drop(roots);
 
-    if to_detach.is_empty() {
+    if entries.is_empty() {
         return Ok(Vec::new());
     }
 
-    for &key in &to_detach {
-        if let Some(task) = owners.get(&key)
-            && task.prune.is_some()
+    drop(owners);
+    for task in &entries {
+        if task.prune.is_some()
             && graph.nodes().contains_key(task.addr)
             && let Some(change) = changes.get_mut(task.addr)
         {
@@ -188,25 +175,11 @@ pub(super) fn validate_detach(
         }
     }
 
-    // Validate both old detach (including eligible retiring identities) and cleanup ordering
-    // before any writes.
-    let (keys, entries): (Vec<_>, Vec<_>) = to_detach
-        .into_iter()
-        .filter_map(|key| owners.get(&key).copied().map(|task| (key, task)))
-        .unzip();
-    drop(owners);
     let deps = build_deps(&keys, |i| {
         old_edges.get(&keys[i]).into_iter().flatten().copied()
     });
     drop(old_edges);
-    let (order, ends) = reverse_waves(&deps, |_| true).ok_or_else(|| {
-        EngineError::Graph(GraphError::Cycle(
-            entries.iter().map(|task| task.addr.clone()).collect(),
-        ))
-    })?;
-    // Release adjacency lists before materializing owned cleanup tasks.
-    drop(deps);
-    Ok(cleanup_waves_from(&entries, &order, &ends, 0))
+    schedule_cleanup(&entries, deps, errors)
 }
 
 /// Validates and schedules post-apply cleanup waves (retirements, pruned deletes,
@@ -226,20 +199,9 @@ pub(super) fn cleanup_waves(
         .collect();
     // Physical (kind, ID) keys allow a current pruned resource and one or more old
     // replaced resources at the same logical address to participate in one ordering.
-    let mut tasks = BTreeMap::<PhysicalKeyRef<'_>, TaskRef<'_>>::new();
-    for retirement in record.retiring().values() {
-        let key = (retirement.addr.kind, &retirement.old.id);
-        if !detached_keys.contains(&key) {
-            tasks.insert(
-                key,
-                TaskRef {
-                    addr: &retirement.addr,
-                    item: &retirement.old,
-                    prune: None,
-                },
-            );
-        }
-    }
+    let mut tasks: BTreeMap<_, _> = retirement_tasks(record)
+        .filter(|(key, _)| !detached_keys.contains(key))
+        .collect();
     for change in changes.values() {
         let prune = match change.action {
             ChangeAction::Delete | ChangeAction::DisableRetain | ChangeAction::Orphan => {
@@ -272,21 +234,29 @@ pub(super) fn cleanup_waves(
             .iter()
             .map(|b| (b.addr.kind, &b.id))
     });
+    schedule_cleanup(&entries, deps, errors)
+}
+
+fn schedule_cleanup(
+    entries: &[TaskRef<'_>],
+    deps: Deps,
+    errors: &mut Vec<PlanError>,
+) -> Result<Vec<Vec<Cleanup>>, EngineError> {
     let cycle = || {
         EngineError::Graph(GraphError::Cycle(
             entries.iter().map(|t| t.addr.clone()).collect(),
         ))
     };
     let mut ordered = reverse_waves(&deps, |_| true).ok_or_else(cycle)?;
-    let (mut retiring, mut orphans) = (Vec::new(), Vec::new());
-    for (idx, task) in entries.iter().enumerate() {
-        match task.prune {
-            None => retiring.push(idx),
-            Some(ChangeAction::Orphan) => orphans.push(idx),
-            _ => {}
-        }
-    }
+    let indices = |prune| {
+        entries
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, task)| (task.prune == prune).then_some(i))
+    };
+    let orphans: Vec<_> = indices(Some(ChangeAction::Orphan)).collect();
     if !orphans.is_empty() {
+        let retiring: Vec<_> = indices(None).collect();
         if !retiring.is_empty() {
             for_each_upstream_pair(&deps, &ordered.0, &retiring, &orphans, |si, ti| {
                 errors.push(PlanError::RetainedDependentDetach {
@@ -307,19 +277,21 @@ pub(super) fn cleanup_waves(
     }
     // Release adjacency lists before materializing owned cleanup tasks.
     drop(deps);
-    let mut waves = cleanup_waves_from(
-        &entries,
-        &ordered.0,
-        &ordered.1,
-        usize::from(!orphans.is_empty()),
-    );
+    let (order, ends) = ordered;
+    let materialize = |indices: &[usize]| {
+        indices
+            .iter()
+            .map(|&idx| entries[idx].to_cleanup())
+            .collect()
+    };
+    let mut waves = Vec::with_capacity(ends.len() + usize::from(!orphans.is_empty()));
+    let mut start = 0;
+    for end in ends {
+        waves.push(materialize(&order[start..end]));
+        start = end;
+    }
     if !orphans.is_empty() {
-        waves.push(
-            orphans
-                .into_iter()
-                .map(|idx| entries[idx].to_cleanup())
-                .collect(),
-        );
+        waves.push(materialize(&orphans));
     }
     Ok(waves)
 }

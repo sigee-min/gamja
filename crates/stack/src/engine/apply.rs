@@ -6,7 +6,7 @@ use crate::engine::driver::{DriverRegistry, MutationFence};
 use crate::engine::error::{EngineError, StateError};
 use crate::engine::execute::{ExecContext, NodeExecInput, execute_cleanup, execute_node_change};
 use crate::engine::graph::ResourceGraph;
-use crate::engine::plan::{BranchPlanContext, EvaluatedPlan, PriorView, plan_with_record};
+use crate::engine::plan::{BranchPlanContext, Cleanup, EvaluatedPlan, PriorView, plan_with_record};
 use crate::engine::state::{
     DeploymentRecord, StackBranchBinding, StackStatePort, StackTarget, validate_pending_create,
 };
@@ -503,34 +503,22 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
     // Phase 0: detach the validated old dependency closure, including eligible retiring
     // identities. The plan already declares each kept detached current resource as Replace,
     // and each removed one as Delete.
-    let mut detached: Vec<_> = detach
-        .iter()
-        .flatten()
-        .filter(|task| task.prune.is_some())
-        .filter_map(|task| graph.nodes().get_key_value(&task.addr).map(|(k, _)| k))
+    let mut actions: BTreeMap<_, _> = changes
+        .into_iter()
+        .map(|c| (c.addr, (c.action, c.fields, false)))
         .collect();
-    detached.sort_unstable();
-    detached.dedup();
-    for wave in detach {
-        let failed = run_wave(
-            wave,
-            concurrency,
-            |task| execute_cleanup(ctx, task),
-            |change| report.applied.push(change),
-        )
-        .await?;
-        if failed.is_some() {
-            report.failed = failed;
-            return Ok(AttemptOutcome::Done(report));
+    for task in detach.iter().flatten().filter(|task| task.prune.is_some()) {
+        if let Some((_, _, detached)) = actions.get_mut(&task.addr) {
+            *detached = true;
         }
+    }
+    report.failed = run_cleanup_waves(ctx, detach, concurrency, &mut report.applied).await?;
+    if report.failed.is_some() {
+        return Ok(AttemptOutcome::Done(report));
     }
 
     // Phase 1: reconcile desired levels. Keep each completed identity only while
     // unconsumed dependents remain, skipping sinks and moving the final use.
-    let mut actions: BTreeMap<_, _> = changes
-        .into_iter()
-        .map(|c| (c.addr, (c.action, c.fields)))
-        .collect();
     let mut bound: BTreeMap<&ResourceAddr, (PhysicalId, usize)> = BTreeMap::new();
     let mut metadata_synced = false;
     let mut dep_counts = graph.dependent_counts();
@@ -558,7 +546,7 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
                     id,
                 });
             }
-            let (action, fields) = actions
+            let (action, fields, detached) = actions
                 .remove(addr)
                 .ok_or_else(|| StateError::Storage(format!("missing planned action for {addr}")))?;
             inputs.push((
@@ -574,7 +562,7 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
                         changes: std::sync::Arc::unwrap_or_clone(fields),
                     },
                     bindings,
-                    detached: detached.binary_search(&addr).is_ok(),
+                    detached,
                 },
             ));
         }
@@ -629,19 +617,10 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
     );
     // Cleanup, commit, and finalize need only generation and spec_changed.
     drop(bound);
-    drop((prepared, existing, detached, actions, record));
-    for wave in cleanup {
-        let failed = run_wave(
-            wave,
-            concurrency,
-            |task| execute_cleanup(ctx, task),
-            |change| report.applied.push(change),
-        )
-        .await?;
-        if failed.is_some() {
-            report.failed = failed;
-            return Ok(AttemptOutcome::Done(report));
-        }
+    drop((prepared, existing, actions, record));
+    report.failed = run_cleanup_waves(ctx, cleanup, concurrency, &mut report.applied).await?;
+    if report.failed.is_some() {
+        return Ok(AttemptOutcome::Done(report));
     }
 
     report.retained_indexes = retained_indexes;
@@ -667,6 +646,28 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
             .await?;
     }
     Ok(AttemptOutcome::Done(report))
+}
+
+async fn run_cleanup_waves<S: StackStatePort + ?Sized>(
+    ctx: ExecContext<'_, S>,
+    waves: Vec<Vec<Cleanup>>,
+    concurrency: usize,
+    applied: &mut Vec<AppliedChange>,
+) -> Result<Option<FailedChange>, EngineError> {
+    for wave in waves {
+        let failed = run_wave(
+            wave,
+            concurrency,
+            |task| execute_cleanup(ctx, task),
+            |change| applied.push(change),
+        )
+        .await?;
+        if failed.is_some() {
+            return Ok(failed);
+        }
+    }
+
+    Ok(None)
 }
 
 /// Stop scheduling on the first failure, but drain every already-dispatched task.
