@@ -162,16 +162,7 @@ impl Pool {
                     .with_atomic_writer(Arc::new(crate::filesystem::Blocks(Arc::clone(
                         &self.blob,
                     ))))?
-                    .with_native_reads(
-                        NativeBlob::read_range_at,
-                        |blob, snapshot, receipt| {
-                            let head = blob
-                                .store()
-                                .reserve_memory(size_of::<contracts::files::FileAttributes>())?;
-                            blob.pinned_body(snapshot, receipt, head, false)
-                        },
-                        NativeBlob::read_frames_at,
-                    );
+                    .with_native_reads(NativeBlob::read_range_at, NativeBlob::read_frames_at);
                 let filesystem = if let Some(port) = approval {
                     filesystem.with_approval(port)
                 } else {

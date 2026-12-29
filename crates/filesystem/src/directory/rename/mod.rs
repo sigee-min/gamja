@@ -21,7 +21,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             EntryCondition::Any,
         )
     }
-    pub fn rename_condition(
+    pub(crate) fn rename_condition(
         &self,
         source_parent: u64,
         source: &str,
@@ -36,7 +36,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             (false, None),
         )
     }
-    pub fn rename_tree_condition(&self, edit: TreeEdit<'_>) -> Result<()> {
+    pub(crate) fn rename_tree_condition(&self, edit: TreeEdit<'_>) -> Result<()> {
         self.rename_impl(
             (edit.source.parent, edit.source.name, edit.source.condition),
             (edit.target.parent, edit.target.name, edit.target.condition),

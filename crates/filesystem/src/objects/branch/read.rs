@@ -1,8 +1,9 @@
 use super::super::branch_codec::{decode_branch_entry, entry_to_object_info};
-use super::{BranchedObjectService, resolve_non_main_selector, validate_branch_key};
+use super::{BranchedObjectService, resolve_non_main_selector};
 use ::model::{DatasetId, Error, ObjectInfo, ObjectReference, Result};
 use contracts::{
     branch::BranchSelector,
+    branch_cow::branch_obj_key,
     shard::{ReadReply, ReadRequest, range_reply},
 };
 use std::io::Write;
@@ -18,7 +19,7 @@ impl BranchedObjectService {
             return self.inner.head_object(dataset, key);
         };
         let view = self.open_branch_view(sel)?;
-        let okey = validate_branch_key(dataset, key)?;
+        let okey = branch_obj_key(dataset, key)?;
         self.visible_object(
             dataset,
             key,
@@ -54,7 +55,7 @@ impl BranchedObjectService {
         };
         Some((|| {
             let view = self.open_branch_view(sel)?;
-            let okey = validate_branch_key(dataset, key)?;
+            let okey = branch_obj_key(dataset, key)?;
             if let Some(raw) = view.get(&okey)? {
                 let entry = decode_branch_entry(&raw)?;
                 let object = entry_to_object_info(dataset, key, view.as_of_generation(), &entry)?
@@ -87,7 +88,7 @@ impl BranchedObjectService {
             return self.inner.get_range(object, offset, length, output);
         };
         let _view = self.open_branch_view(sel)?;
-        let _okey = validate_branch_key(object.dataset_id, &object.key)?;
+        let _okey = branch_obj_key(object.dataset_id, &object.key)?;
         if matches!(object.reference, ObjectReference::Blob(_)) {
             super::super::read::checked_blob_receipt(object, offset, length)?;
         }

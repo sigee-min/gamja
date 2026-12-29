@@ -100,7 +100,7 @@ pub(crate) fn copy_in(tx: &WriteTransaction, from: u64, to: u64) -> Result<()> {
     Ok(())
 }
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    pub fn file_properties(&self, inode: u64) -> Result<Vec<FileProperty>> {
+    pub(crate) fn file_properties(&self, inode: u64) -> Result<Vec<FileProperty>> {
         self.require_approval_healthy()?;
         let tx = self.database.begin_read().map_err(backend)?;
         let node = tx
@@ -121,7 +121,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             None => Ok(Vec::new()),
         }
     }
-    pub fn patch_file_properties(
+    pub(crate) fn patch_file_properties(
         &self,
         parent: u64,
         name: &str,
@@ -184,7 +184,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 }
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    pub fn copy_directory_properties(&self, edit: TreeEdit<'_>) -> Result<FileAttributes> {
+    pub(crate) fn copy_directory_properties(&self, edit: TreeEdit<'_>) -> Result<FileAttributes> {
         let TreeEdit {
             source:
                 TreeEntry {

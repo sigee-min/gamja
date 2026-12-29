@@ -1,9 +1,11 @@
-use super::super::branch_codec::{dataset_obj_prefix, decode_branch_entry, entry_to_object_info};
-use super::{
-    BranchedObjectService, ObjectBranchView, resolve_non_main_selector, validate_branch_key,
-};
+use super::super::branch_codec::{decode_branch_entry, entry_to_object_info};
+use super::{BranchedObjectService, ObjectBranchView, resolve_non_main_selector};
 use ::model::{DatasetId, Error, ObjectInfo, ObjectPage, Result};
-use contracts::{ObjectService, branch::BranchSelector};
+use contracts::{
+    ObjectService,
+    branch::BranchSelector,
+    branch_cow::{branch_obj_key, branch_obj_prefix},
+};
 use std::{cmp::Ordering, collections::VecDeque};
 
 const MAX_BRANCH_SCAN_PAGE: usize = 256;
@@ -31,12 +33,12 @@ impl BranchedObjectService {
             ));
         }
         let view = self.open_branch_view(sel)?;
-        let ds_prefix = dataset_obj_prefix(dataset);
+        let ds_prefix = branch_obj_prefix(dataset);
         let mut scan_prefix = Vec::with_capacity(ds_prefix.len() + prefix.len());
         scan_prefix.extend_from_slice(&ds_prefix);
         scan_prefix.extend_from_slice(prefix.as_bytes());
         let after_key = match after {
-            Some(a) => Some(validate_branch_key(dataset, a)?),
+            Some(a) => Some(branch_obj_key(dataset, a)?),
             None => None,
         };
 

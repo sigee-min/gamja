@@ -184,7 +184,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         self.replace_object_with_size(parent, name, input, condition, metadata)
             .map(|(attrs, hash, mutation, _)| (attrs, hash, mutation))
     }
-    pub fn replace_object_with_size(
+    pub(crate) fn replace_object_with_size(
         &self,
         parent: u64,
         name: &str,
@@ -201,7 +201,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             }
         }
     }
-    pub fn replace_object_properties(
+    pub(crate) fn replace_object_properties(
         &self,
         parent: u64,
         name: &str,
@@ -223,7 +223,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             _ => Err(corrupt("unexpected property publication replay")),
         }
     }
-    pub fn replace_object_once(
+    pub(crate) fn replace_object_once(
         &self,
         parent: u64,
         name: &str,

@@ -201,10 +201,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
 
     fn reserve_open_slot(&self) -> Result<()> {
-        let cap = self.locks.max_open_inodes.load(Ordering::Acquire);
         let mut current = self.locks.opened_count.load(Ordering::Acquire);
         loop {
-            if current >= cap {
+            if current >= crate::store::MAX_OPEN_INODES {
                 return Err(Error::Resource);
             }
             match self.locks.opened_count.compare_exchange_weak(
@@ -219,7 +218,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         }
     }
 
-    pub fn open_inode(&self, inode: u64) -> Result<()> {
+    pub(crate) fn open_inode(&self, inode: u64) -> Result<()> {
         self.require_approval_healthy()?;
         let _inode = self.locks.inodes[inode as usize % 64]
             .write()
@@ -239,7 +238,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
 
     /// Drop the last reader pin independently of physical reclamation.
-    pub fn close_inode(&self, inode: u64) -> Result<()> {
+    pub(crate) fn close_inode(&self, inode: u64) -> Result<()> {
         let _inode = self.locks.inodes[inode as usize % 64]
             .write()
             .map_err(|_| Error::Resource)?;

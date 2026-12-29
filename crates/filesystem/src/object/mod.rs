@@ -7,7 +7,7 @@ mod stage;
 
 pub(crate) use pinned::NativeReads;
 pub(crate) use publish::check_condition;
-pub use read::VersionBaseFramesRequest;
+pub(crate) use read::VersionBaseFramesRequest;
 
 pub(crate) mod ledger;
 
@@ -26,4 +26,4 @@ enum StageOutcome {
     },
     Replay(::model::ObjectInfo),
 }
-pub use listing::{NativeListing, NativeListingNode};
+pub(crate) use listing::{NativeListing, NativeListingNode};

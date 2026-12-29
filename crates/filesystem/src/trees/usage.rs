@@ -172,14 +172,6 @@ pub(crate) fn retired_directory_in(tx: &WriteTransaction, node: &Node) -> Result
     retired_directory(TreeTx::Write(tx), node)
 }
 
-/// Stable owner-side precondition for quota-admitted [`crate::FileSystem::link_with_precondition`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LinkBytePrecondition {
-    pub generation: u64,
-    pub change: u64,
-    pub add_bytes: u64,
-}
-
 // Accumulate only link multiplicities per inode, not individual names. All
 // accounting walks use immutable, admitted read views outside the write budget.
 struct MultiLinkUsage {
@@ -280,56 +272,6 @@ fn retire_visible_tree_at(tx: &ReadTransaction, root: u64) -> Result<u64> {
 }
 
 impl<M: NamespacePort, B: BlobPort> crate::FileSystem<M, B> {
-    /// Measure the live logical byte increase that `link(inode, parent, _)` would stage,
-    /// using the same authoritative visibility predicate as `link`, together with a stable
-    /// precondition that `link_with_precondition` rechecks atomically before committing.
-    pub fn link_byte_precondition(&self, inode: u64, parent: u64) -> Result<LinkBytePrecondition> {
-        self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
-            let tx = self.database.begin_read().map_err(backend)?;
-            let parent_node = read_node(&tx, parent)?;
-            if parent_node.attrs.kind != FileKind::Directory {
-                return Err(Error::NotDirectory);
-            }
-            if retired_directory(TreeTx::Read(&tx), &parent_node)? {
-                return Err(Error::Stale);
-            }
-            let node = read_node(&tx, inode)?;
-            if node.attrs.kind == FileKind::Directory {
-                return Err(Error::Permission);
-            }
-            if node.attrs.nlink == 0 {
-                return Err(Error::Stale);
-            }
-            let view = TreeTx::Read(&tx);
-            let add_bytes = if node.attrs.kind == FileKind::File
-                && !super::is_private(view, &node)?
-                && live_public_links(view, &node)? == 0
-            {
-                node.attrs.size
-            } else {
-                0
-            };
-            Ok(LinkBytePrecondition {
-                generation: node.attrs.generation,
-                change: node.attrs.change,
-                add_bytes,
-            })
-        })
-    }
-
-    /// Exact replacement credit for quota admission, at the caller's live epoch.
-    /// Settle outstanding approved writes first so the admitted snapshot includes
-    /// their bytes, just as the eventual root swap does. The swap rechecks the epoch.
-    pub fn replacement_tree_bytes(&self, parent: u64, name: &str, epoch: u64) -> Result<u64> {
-        self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
-            let tx = self.database.begin_read().map_err(backend)?;
-            if super::epoch_at(&tx)? != epoch {
-                return Err(Error::Conflict);
-            }
-            self.replacement_tree_bytes_at(&tx, parent, name)
-        })
-    }
-
     /// Measure a replacement from an immutable namespace root. The caller owns
     /// the namespace lock, then checks the original live epoch in the swap's
     /// write transaction before applying this delta.

@@ -10,7 +10,7 @@ pub enum NativeCommit {
     /// Nothing was published; the caller may durably reserve/skip this identity and retry.
     OperationCollision(OperationId),
 }
-pub struct NativeObjectTarget<'a> {
+struct NativeObjectTarget<'a> {
     pub dataset: DatasetId,
     pub key: &'a str,
     pub condition: ObjectCondition,

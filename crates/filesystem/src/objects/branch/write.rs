@@ -1,9 +1,10 @@
-use super::super::branch_codec::{
-    BranchObjectEntry, encode_deleted_entry, encode_receipt_entry_meta, entry_to_object_info,
-};
-use super::{BranchedObjectService, resolve_non_main_selector, validate_branch_key};
+use super::super::branch_codec::{BranchObjectEntry, entry_to_object_info};
+use super::{BranchedObjectService, resolve_non_main_selector};
 use ::model::{DatasetId, Error, ObjectCondition, Result};
-use contracts::branch::{BranchId, BranchSelector};
+use contracts::{
+    branch::{BranchId, BranchSelector},
+    branch_cow::{branch_obj_key, encode_deleted_object_entry, encode_receipt_entry_meta},
+};
 use std::io::Read;
 
 pub(super) fn ensure_mutable_branch(sel: &BranchSelector) -> Result<()> {
@@ -39,7 +40,7 @@ impl BranchedObjectService {
         ensure_mutable_branch(sel)?;
         contracts::object_meta::validate_application_metadata(application_metadata)?;
         let view = self.open_branch_view(sel)?;
-        let okey = validate_branch_key(dataset, key)?;
+        let okey = branch_obj_key(dataset, key)?;
 
         let check = |raw: Option<&[u8]>| {
             self.classify(dataset, key, condition, view.as_of_generation(), raw)
@@ -87,8 +88,8 @@ impl BranchedObjectService {
         };
         ensure_mutable_branch(sel)?;
         let view = self.open_branch_view(sel)?;
-        let okey = validate_branch_key(dataset, key)?;
-        view.edit(&[(&okey, &encode_deleted_entry())], &|raw| {
+        let okey = branch_obj_key(dataset, key)?;
+        view.edit(&[(&okey, &encode_deleted_object_entry())], &|raw| {
             self.classify(dataset, key, condition, view.as_of_generation(), raw)
         })
         .map(drop)

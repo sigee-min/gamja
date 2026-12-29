@@ -1,5 +1,5 @@
 use crate::{format::*, model::*, object::ledger::OBJECT_OPERATIONS};
-use ::model::{CachePadded, DatasetId, PreparedReceipt};
+use ::model::DatasetId;
 use contracts::files::{FileAttributes, FileKind, FileTime};
 use contracts::{BlobPort, NamespacePort};
 #[allow(clippy::disallowed_types)]
@@ -16,7 +16,7 @@ use volume::kv::Database;
 pub(crate) const INODE_SHARDS: usize = 64;
 pub(crate) const OPENED_SHARDS: usize = 16;
 /// Default ceiling on concurrently open inodes across all shards in one filesystem instance.
-pub const MAX_OPEN_INODES: usize = 4096;
+pub(crate) const MAX_OPEN_INODES: usize = 4096;
 
 /// RAII guard holding the shared namespace lock and one exclusive parent-directory shard lock.
 /// Fields drop in declaration order (inode shard first, namespace lock last).
@@ -35,10 +35,9 @@ pub(crate) struct DirectoryAndInodeLockGuard<'a> {
 
 #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fences for filesystem inode/namespace locks.
 pub(crate) struct FsLocks {
-    pub(crate) inodes: [CachePadded<RwLock<()>>; INODE_SHARDS],
-    pub(crate) opened: [CachePadded<Mutex<HashMap<u64, u32>>>; OPENED_SHARDS],
+    pub(crate) inodes: [::model::CachePadded<RwLock<()>>; INODE_SHARDS],
+    pub(crate) opened: [::model::CachePadded<Mutex<HashMap<u64, u32>>>; OPENED_SHARDS],
     pub(crate) opened_count: AtomicUsize,
-    pub(crate) max_open_inodes: AtomicUsize,
     pub(crate) namespace: RwLock<()>,
     pub(crate) recovery: RwLock<()>,
 }
@@ -47,10 +46,9 @@ impl FsLocks {
     #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fences for filesystem inode/namespace locks.
     fn new() -> Self {
         Self {
-            inodes: std::array::from_fn(|_| CachePadded::new(RwLock::new(()))),
-            opened: std::array::from_fn(|_| CachePadded::new(Mutex::new(HashMap::new()))),
+            inodes: std::array::from_fn(|_| ::model::CachePadded::new(RwLock::new(()))),
+            opened: std::array::from_fn(|_| ::model::CachePadded::new(Mutex::new(HashMap::new()))),
             opened_count: AtomicUsize::new(0),
-            max_open_inodes: AtomicUsize::new(MAX_OPEN_INODES),
             namespace: RwLock::new(()),
             recovery: RwLock::new(()),
         }
@@ -157,18 +155,6 @@ impl<M, B> FileSystem<M, B> {
         .map_err(backend)
     }
 
-    /// Configure a stricter ceiling on concurrently open distinct inodes (capped by [`MAX_OPEN_INODES`]).
-    pub fn set_max_open_inodes(&self, limit: usize) {
-        self.locks
-            .max_open_inodes
-            .store(limit.min(MAX_OPEN_INODES), Ordering::Release);
-    }
-
-    /// Number of distinct inodes currently holding open references.
-    pub fn open_inode_count(&self) -> usize {
-        self.locks.opened_count.load(Ordering::Acquire)
-    }
-
     #[inline]
     #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for opened-inode shards.
     pub(crate) fn opened_shard(&self, inode: u64) -> &Mutex<HashMap<u64, u32>> {
@@ -177,7 +163,7 @@ impl<M, B> FileSystem<M, B> {
 }
 
 /// Read an existing filesystem's export identity without opening its recovery paths.
-pub fn read_export_identity(database: &Database, dataset: DatasetId) -> Result<[u8; 16]> {
+fn read_export_identity(database: &Database, dataset: DatasetId) -> Result<[u8; 16]> {
     let tx = database.begin_read().map_err(backend)?;
     let system = tx.open_table(SYSTEM).map_err(backend)?;
     export_identity_in(&system, dataset)
@@ -369,7 +355,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         1
     }
     /// Immutable for this filesystem incarnation; validated before initialization/open returns.
-    pub fn export_id(&self) -> Result<[u8; 16]> {
+    pub(crate) fn export_id(&self) -> Result<[u8; 16]> {
         Ok(self.export_identity)
     }
     pub(crate) fn raw_node(&self, inode: u64) -> Result<Node> {
@@ -469,34 +455,5 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             self.recover_trees()?;
             Ok(())
         })
-    }
-
-    pub fn scan_roots(
-        &self,
-        after: Option<[u8; 16]>,
-        limit: usize,
-    ) -> Result<Vec<([u8; 16], PreparedReceipt)>> {
-        if limit == 0 || limit > 128 {
-            return Err(Error::Invalid);
-        }
-        let tx = self.database.begin_read().map_err(backend)?;
-        let table = tx.open_table(BLOCKS).map_err(backend)?;
-        let lower = after.as_ref().map_or(std::ops::Bound::Unbounded, |k| {
-            std::ops::Bound::Excluded(k.as_slice())
-        });
-        let mut result = Vec::with_capacity(limit);
-        for row in table
-            .range::<&[u8]>((lower, std::ops::Bound::Unbounded))
-            .map_err(backend)?
-            .take(limit)
-        {
-            let (k, v) = row.map_err(backend)?;
-            let key = k
-                .value()
-                .try_into()
-                .map_err(|_| corrupt("invalid block key"))?;
-            result.push((key, decode_receipt(v.value())?));
-        }
-        Ok(result)
     }
 }

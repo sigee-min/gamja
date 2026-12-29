@@ -1,5 +1,4 @@
 mod batch;
-mod pair;
 mod prepare;
 use crate::{FileSystem, directory::save_node, format::*, model::*};
 use contracts::storage::Transaction as _;

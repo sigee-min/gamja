@@ -28,7 +28,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesNamespaceRe
             export_id: self.export_id()?,
             root: self.root(),
             dataset: self.dataset_id().0,
-            write_batch_limit: self.max_write_group_blocks(),
+            write_batch_limit: self.max_atomic_write_blocks(),
         })
     }
 

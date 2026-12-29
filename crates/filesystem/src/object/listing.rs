@@ -6,24 +6,24 @@ use contracts::{BlobPort, NamespacePort};
 use std::ops::Bound;
 
 /// Directory names and object metadata selected from one native root.
-pub struct NativeListing<'a, M, B> {
+pub(crate) struct NativeListing<'a, M, B> {
     files: &'a FileSystem<M, B>,
     transaction: volume::kv::ReadTransaction,
     entries: volume::kv::ReadOnlyTable<&'static [u8], &'static [u8]>,
 }
 
 /// An inode selected from a listing view. Its metadata uses that same root.
-pub struct NativeListingNode<'a> {
+pub(crate) struct NativeListingNode<'a> {
     node: Node,
     transaction: &'a volume::kv::ReadTransaction,
 }
 
 impl NativeListingNode<'_> {
-    pub fn kind(&self) -> FileKind {
+    pub(crate) fn kind(&self) -> FileKind {
         self.node.attrs.kind
     }
 
-    pub fn subdir_count(&self) -> u64 {
+    pub(crate) fn subdir_count(&self) -> u64 {
         if self.node.attrs.kind == FileKind::Directory {
             u64::from(self.node.attrs.nlink.saturating_sub(2))
         } else {
@@ -31,7 +31,7 @@ impl NativeListingNode<'_> {
         }
     }
 
-    pub fn metadata(self) -> Result<(FileAttributes, Option<ChunkId>, Vec<u8>)> {
+    pub(crate) fn metadata(self) -> Result<(FileAttributes, Option<ChunkId>, Vec<u8>)> {
         if self.node.attrs.kind != FileKind::File {
             return Err(Error::NotFound);
         }
@@ -41,7 +41,7 @@ impl NativeListingNode<'_> {
 }
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    pub fn native_listing(&self) -> Result<Option<NativeListing<'_, M, B>>> {
+    pub(crate) fn native_listing(&self) -> Result<Option<NativeListing<'_, M, B>>> {
         self.require_approval_healthy()?;
         if self.adapters.native_reads.is_none() {
             return Ok(None);
@@ -60,7 +60,12 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 }
 
 impl<M: NamespacePort, B: BlobPort> NativeListing<'_, M, B> {
-    pub fn next_entry(&self, parent: u64, name: &str, exclusive: bool) -> Result<Option<DirEntry>> {
+    pub(crate) fn next_entry(
+        &self,
+        parent: u64,
+        name: &str,
+        exclusive: bool,
+    ) -> Result<Option<DirEntry>> {
         if name.len() > 255 {
             return Err(Error::Invalid);
         }
@@ -86,7 +91,7 @@ impl<M: NamespacePort, B: BlobPort> NativeListing<'_, M, B> {
         decode_named_entry(key.value(), value.value()).map(Some)
     }
 
-    pub fn probe_entry(&self, parent: u64, name: &str) -> Result<Option<DirEntry>> {
+    pub(crate) fn probe_entry(&self, parent: u64, name: &str) -> Result<Option<DirEntry>> {
         let key = name_key(parent, name)?;
         self.entries
             .get(key.as_slice())
@@ -95,7 +100,7 @@ impl<M: NamespacePort, B: BlobPort> NativeListing<'_, M, B> {
             .transpose()
     }
 
-    pub fn node(&self, inode: u64) -> Result<NativeListingNode<'_>> {
+    pub(crate) fn node(&self, inode: u64) -> Result<NativeListingNode<'_>> {
         Ok(NativeListingNode {
             node: self.files.node_at(&self.transaction, inode)?,
             transaction: &self.transaction,

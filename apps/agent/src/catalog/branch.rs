@@ -6,10 +6,7 @@ use contracts::{
     puts::VerifiedBufferedPut,
     shard::ReadReply,
 };
-use filesystem::objects::{
-    BranchedObjectService, ObjectBranchStore, ObjectBranchView, decode_branch_object_key,
-    encode_branch_object_key,
-};
+use filesystem::objects::{BranchedObjectService, ObjectBranchStore, ObjectBranchView};
 use model::{DatasetId, Error, ObjectCondition, ObjectInfo, ObjectMutation, ObjectPage, Result};
 use parking_lot::Mutex;
 use pool::{
@@ -93,10 +90,6 @@ impl ObjectBranchStore for PoolObjectBranchStore {
         let view = self.catalog.open_view(branch_id, as_of)?;
         Ok(Arc::new(PoolObjectBranchView(view, self.runtime.clone())))
     }
-
-    fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
-        self.catalog.resolve_as_of(as_of)
-    }
 }
 
 struct ShardedBranchBackend {
@@ -148,7 +141,7 @@ struct BranchKey<'a> {
 
 impl<'a> ObjectKey<'a> {
     fn parse(raw: &'a str) -> Result<Self> {
-        Ok(match decode_branch_object_key(raw)? {
+        Ok(match BranchSelector::decode_envelope(raw)? {
             None => Self::Plain(raw),
             Some((selector, inner)) => Self::Branch(BranchKey {
                 raw,
@@ -374,10 +367,10 @@ impl ObjectService for BranchObjectRouter {
             Some(&key.selector),
         )?;
         for obj in &mut page.objects {
-            obj.key = encode_branch_object_key(&key.selector, &obj.key)?;
+            obj.key = key.selector.encode_envelope(&obj.key)?;
         }
         if let Some(cur) = page.next_cursor.as_mut() {
-            *cur = encode_branch_object_key(&key.selector, cur)?;
+            *cur = key.selector.encode_envelope(cur)?;
         }
         Ok(page)
     }

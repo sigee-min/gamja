@@ -55,7 +55,11 @@ struct Frame {
 }
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// Build privately with bounded DFS state, then replace the collection in one durable root.
-    pub fn copy_tree(&self, edit: TreeEdit<'_>, cancel: &AtomicBool) -> Result<FileAttributes> {
+    pub(crate) fn copy_tree(
+        &self,
+        edit: TreeEdit<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<FileAttributes> {
         self.require_approval_healthy()?;
         self.lifecycle
             .stages_active

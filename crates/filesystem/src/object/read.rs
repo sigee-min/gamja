@@ -22,7 +22,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
 
     /// Read a verified immutable blob receipt range through this filesystem's backing `BlobPort`.
-    pub fn read_blob_range(
+    pub(crate) fn read_blob_range(
         &self,
         receipt: &::model::PreparedReceipt,
         offset: u64,
@@ -36,7 +36,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
 }
 
-pub struct VersionBaseFramesRequest {
+pub(crate) struct VersionBaseFramesRequest {
     pub inode: u64,
     pub generation: u64,
     pub change: u64,
@@ -47,14 +47,14 @@ pub struct VersionBaseFramesRequest {
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// Capability probe only; no inode/table IO on the HTTP runtime thread.
-    pub fn has_verified_frames(&self) -> bool {
+    pub(crate) fn has_verified_frames(&self) -> bool {
         self.blob.verified_frames().is_some()
     }
 
     /// Immutable whole-base reads only. Unsupported overlays/holes return false before output.
     /// Capturing the version under its stripe linearizes this read before later inode writes;
     /// the Blob source pins its own immutable snapshot for the lifetime of emitted bytes.
-    pub fn read_version_base_frames(
+    pub(crate) fn read_version_base_frames(
         &self,
         req: VersionBaseFramesRequest,
         sink: &mut dyn contracts::frames::FrameSink,

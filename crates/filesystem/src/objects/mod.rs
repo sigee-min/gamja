@@ -6,14 +6,10 @@ mod listing_native;
 mod read;
 mod write;
 
-pub use branch::{
-    BranchedObjectService, ObjectBranchStore, ObjectBranchView, decode_branch_object_key,
-    encode_branch_object_key,
-};
+pub use branch::{BranchedObjectService, ObjectBranchStore, ObjectBranchView};
 pub use branch_codec::{
     BranchObjectEntry, decode_branch_entry, decode_branch_receipt, parse_dataset_obj_key,
 };
-pub use branch_codec::{encode_branch_object_key_bytes, encode_object_preimage};
 
 use crate::FileSystem;
 use ::model::{

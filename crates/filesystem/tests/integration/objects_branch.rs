@@ -3,7 +3,6 @@ use super::objects_support::*;
 use contracts::branch::{AsOfPoint, BranchId, BranchSelector};
 use filesystem::objects::{
     BranchedObjectService, FileObjects, ObjectBranchStore, ObjectBranchView,
-    decode_branch_object_key, encode_branch_object_key,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -164,6 +163,23 @@ impl ObjectBranchView for BranchView {
     }
 }
 
+impl BranchStore {
+    fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
+        match as_of {
+            AsOfPoint::Latest => self.store.generation(),
+            AsOfPoint::Generation(g) => Ok(g),
+            AsOfPoint::TimestampMs(ts) => self
+                .ts
+                .lock()
+                .unwrap()
+                .range(..=ts)
+                .next_back()
+                .map(|(_, &g)| g)
+                .ok_or(Error::NotFound),
+        }
+    }
+}
+
 impl ObjectBranchStore for BranchStore {
     fn open_view(
         &self,
@@ -191,20 +207,6 @@ impl ObjectBranchStore for BranchStore {
             rows: self.rows.clone(),
             cap: self.cap.load(Ordering::Relaxed),
         }))
-    }
-    fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
-        match as_of {
-            AsOfPoint::Latest => self.store.generation(),
-            AsOfPoint::Generation(g) => Ok(g),
-            AsOfPoint::TimestampMs(ts) => self
-                .ts
-                .lock()
-                .unwrap()
-                .range(..=ts)
-                .next_back()
-                .map(|(_, &g)| g)
-                .ok_or(Error::NotFound),
-        }
     }
 }
 
@@ -288,15 +290,19 @@ fn assert_paginated(
 fn branch_envelope_isolation_reopen_time_travel_and_bounded_pagination() {
     // 1. Envelope roundtrip & validation.
     let s = sel("exp/v1", Some(1_700_000_000_000));
-    let enc = encode_branch_object_key(&s, "dir/file.txt").unwrap();
+    let enc = s.encode_envelope("dir/file.txt").unwrap();
     assert_eq!(
-        decode_branch_object_key(&enc).unwrap().unwrap(),
+        BranchSelector::decode_envelope(&enc).unwrap().unwrap(),
         (s, "dir/file.txt")
     );
-    assert!(decode_branch_object_key("plain/key.txt").unwrap().is_none());
-    assert!(encode_branch_object_key(&sel("../escape", None), "a").is_err());
+    assert!(
+        BranchSelector::decode_envelope("plain/key.txt")
+            .unwrap()
+            .is_none()
+    );
+    assert!(sel("../escape", None).encode_envelope("a").is_err());
     for bad in ["\x1ebr\x1e../bad\x1e\x1ea", "\x1ebr\x1efeat\x1enonnum\x1ea"] {
-        assert!(decode_branch_object_key(bad).is_err());
+        assert!(BranchSelector::decode_envelope(bad).is_err());
     }
 
     // 2. Branch isolation, delete masking, and reopen durability.
