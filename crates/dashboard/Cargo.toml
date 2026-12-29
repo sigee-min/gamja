@@ -16,23 +16,22 @@ required-features = ["admin-ui"]
 
 [dependencies]
 async-trait.workspace = true
-auth = { path = "../auth" }
-base64.workspace = true
-contracts = { path = "../contracts", features = ["control", "rdb"] }
+contracts = { path = "../contracts", features = ["control"] }
 model = { path = "../model" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 parking_lot.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "signal"] }
-transport = { path = "../transport" }
-zeroize.workspace = true
 
 [build-dependencies]
 flate2.workspace = true
 
 [dev-dependencies]
+auth = { path = "../auth" }
 contracts-test-support = { path = "../contracts-test-support", features = ["table"] }
 flate2.workspace = true
+transport = { path = "../transport" }
+zeroize.workspace = true
 
 [lints]
 workspace = true

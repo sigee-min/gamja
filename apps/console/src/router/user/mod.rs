@@ -5,7 +5,6 @@ pub(super) mod catalogs;
 mod events_stream;
 pub(super) mod functions;
 mod hybrid;
-mod rdb;
 pub(super) mod tables;
 pub(super) mod volumes_webhooks;
 
@@ -236,7 +235,7 @@ impl UserRouterState {
             Function(op) => self.dispatch_user_functions(ctx, op).await,
             Kv(op) => self.user_ops.kv_request(auth, Some(op), body).await,
             RdbConfig => Ok(to_val(self.user_ops.rdb_config())?),
-            RdbOp => self.dispatch_user_rdb(ctx, seg).await,
+            RdbOp => self.user_ops.rdb_request(auth, seg, body).await,
             NotFound | Delegated | EventsStream | StackBranch(_) => Err(Error::NotFound.into()),
         }?;
         Ok(json_response(&value)?)

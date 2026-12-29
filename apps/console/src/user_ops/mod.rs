@@ -49,6 +49,7 @@ pub struct UserOpsService {
     pub(crate) block_volumes: BlockVolumeCatalog,
     pub(crate) endpoints: UserEndpointsResponse,
     pub(crate) function_http: transport::http_client::HttpClient,
+    pub(crate) rdb_http: transport::http_client::HttpClient,
     pub(crate) kv: Option<crate::user::kv::Gateway>,
     pub(crate) registry_region: String,
     pub(crate) rdb_region: String,
@@ -108,6 +109,7 @@ impl UserOpsService {
                     ..Default::default()
                 },
             )?,
+            rdb_http: crate::user::rdb::build_http_client(false)?,
             endpoints,
             kv: None,
             registry_region: crate::config::default_region(),
@@ -122,7 +124,7 @@ impl UserOpsService {
         endpoint: Option<String>,
         region: impl Into<String>,
         allow_insecure_http: bool,
-    ) -> Self {
+    ) -> Result<Self> {
         if endpoint.is_some() {
             self.endpoints.rdb = endpoint;
         }
@@ -131,7 +133,10 @@ impl UserOpsService {
             self.rdb_region = r;
         }
         self.rdb_allow_insecure_http = allow_insecure_http;
-        self
+        if allow_insecure_http {
+            self.rdb_http = crate::user::rdb::build_http_client(true)?;
+        }
+        Ok(self)
     }
 
     pub fn with_registry(

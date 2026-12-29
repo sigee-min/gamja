@@ -78,7 +78,7 @@ fn build_user_ops(config: &ConsoleConfig, core: &ConsoleCore) -> Result<UserOpsS
         config.rdb_endpoint.clone(),
         config.rdb_region.as_deref().unwrap_or("us-east-1"),
         config.allow_insecure_loopback,
-    );
+    )?;
     ops.kv = config
         .kvstore
         .as_ref()

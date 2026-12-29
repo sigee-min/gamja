@@ -1,6 +1,6 @@
 //! The embedded 404 page of each binary refers only to URLs that the same binary serves.
 
-use auth::http::console::ConsoleAsset;
+use contracts::console::ConsoleAsset;
 
 /// Mount of one binary and its bundle lookup.
 type Variant = (&'static str, fn(&str) -> Option<ConsoleAsset>);

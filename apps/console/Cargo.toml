@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 default = ["user", "admin"]
-user = ["dashboard/user-ui", "dep:s3", "dep:function", "dep:kvstore", "dep:tokio-rustls"]
+user = ["dashboard/user-ui", "contracts/rdb", "dep:s3", "dep:function", "dep:kvstore", "dep:tokio-rustls"]
 admin = ["dashboard/admin-ui", "dep:placement", "auth/scim-admin"]
 
 [lib]

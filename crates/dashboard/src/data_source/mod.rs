@@ -74,13 +74,6 @@ impl Value {
         }
     }
 
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Null)
     }
@@ -174,9 +167,6 @@ pub enum DataSourceError {
         message: String,
         request_id: Option<String>,
     },
-    UnsupportedAuthMethod {
-        message: String,
-    },
     ReadOnlyViolation {
         message: String,
         request_id: Option<String>,
@@ -203,17 +193,13 @@ impl DataSourceError {
             | Self::ReadOnlyViolation { request_id, .. }
             | Self::Timeout { request_id, .. }
             | Self::Backend { request_id, .. } => request_id.as_deref(),
-            Self::UnsupportedAuthMethod { .. }
-            | Self::PagingUnavailable { .. }
-            | Self::InvalidArgument(_)
-            | Self::NotFound(_) => None,
+            Self::PagingUnavailable { .. } | Self::InvalidArgument(_) | Self::NotFound(_) => None,
         }
     }
 
     pub fn code(&self) -> &'static str {
         match self {
             Self::AccessDenied { .. } => "AccessDenied",
-            Self::UnsupportedAuthMethod { .. } => "UnsupportedAuthMethod",
             Self::ReadOnlyViolation { .. } => "ReadOnlyTransaction",
             Self::Timeout { .. } => "StatementTimeout",
             Self::PagingUnavailable { .. } => "PagingUnavailable",
@@ -223,10 +209,9 @@ impl DataSourceError {
         }
     }
 
-    pub(crate) fn message(&self) -> &str {
+    pub fn message(&self) -> &str {
         match self {
             Self::AccessDenied { message, .. }
-            | Self::UnsupportedAuthMethod { message }
             | Self::ReadOnlyViolation { message, .. }
             | Self::Timeout { message, .. }
             | Self::PagingUnavailable { message }
@@ -236,45 +221,9 @@ impl DataSourceError {
         }
     }
 
-    pub(crate) fn map_message(
-        mut self,
-        f: impl FnOnce(String) -> String,
-        fallback_request_id: Option<String>,
-    ) -> Self {
-        let (msg, req_id) = match &mut self {
-            Self::AccessDenied {
-                message,
-                request_id,
-            }
-            | Self::ReadOnlyViolation {
-                message,
-                request_id,
-            }
-            | Self::Timeout {
-                message,
-                request_id,
-            }
-            | Self::Backend {
-                message,
-                request_id,
-            } => (message, Some(request_id)),
-            Self::UnsupportedAuthMethod { message }
-            | Self::PagingUnavailable { message }
-            | Self::InvalidArgument(message)
-            | Self::NotFound(message) => (message, None),
-        };
-        *msg = f(std::mem::take(msg));
-        if let Some(slot) = req_id
-            && slot.is_none()
-        {
-            *slot = fallback_request_id;
-        }
-        self
-    }
-
     pub fn http_status(&self) -> u16 {
         match self {
-            Self::AccessDenied { .. } | Self::UnsupportedAuthMethod { .. } => 403,
+            Self::AccessDenied { .. } => 403,
             Self::NotFound(_) => 404,
             Self::Timeout { .. } => 408,
             Self::ReadOnlyViolation { .. }
