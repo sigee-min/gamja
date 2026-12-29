@@ -5,8 +5,7 @@
 //! metadata `\x82rag_doc/<policy_id>/g<gen>/<key>` in bounded pages: enqueues/indexes missing
 //! or stale documents and deletes orphaned documents whose S3 objects were removed.
 //!
-//! Both synchronous explicit repair and periodic background turns share
-//! `run_reconcile` and `advance_reconcile_slice`.
+//! Explicit repair and periodic background turns share the same ordered scan.
 
 use super::{
     backfill::BucketBinding,
@@ -44,36 +43,10 @@ enum ReconcileDisposition {
     Failed(String),
 }
 
-enum ReconcileOutcome {
-    Clean(ReconcileBucketAutoIndexResp),
-    PartialFailure {
-        failed_keys: u64,
-        enqueued_missing_or_stale: u64,
-        deleted_orphans: u64,
-        first_error: String,
-    },
-}
-
-impl ReconcileOutcome {
-    fn into_manual_result(self) -> Result<ReconcileBucketAutoIndexResp> {
-        match self {
-            Self::Clean(resp) => Ok(resp),
-            Self::PartialFailure {
-                failed_keys,
-                enqueued_missing_or_stale,
-                deleted_orphans,
-                first_error,
-            } => Err(Error::backend_message(format!(
-                "bucket auto-index reconciliation failed for {failed_keys} key(s) \
-                 (indexed={enqueued_missing_or_stale}, deleted={deleted_orphans}): {first_error}"
-            ))),
-        }
-    }
-}
-
 enum ReconcileTurn {
     Paused,
-    Completed(ReconcileOutcome),
+    Clean(ReconcileBucketAutoIndexResp),
+    PartialFailure,
 }
 
 fn bound_error(err: &str) -> String {
@@ -196,6 +169,14 @@ impl RepairBudget {
         self.keys_left = self.keys_left.saturating_sub(count);
     }
 
+    fn take_page(&mut self) -> bool {
+        if self.pages_left == 0 || self.keys_left == 0 {
+            return false;
+        }
+        self.pages_left -= 1;
+        true
+    }
+
     fn take_probe(&mut self) -> bool {
         if self.keys_left == 0 {
             return false;
@@ -291,7 +272,6 @@ impl DiscoveryLane {
     }
 }
 
-#[derive(Clone)]
 struct ReconcileAuthority {
     policy_id: String,
     policy_epoch: u64,
@@ -307,28 +287,6 @@ struct ReconcileAuthority {
 }
 
 impl ReconcileAuthority {
-    fn new(
-        policy: &AutoRagPolicy,
-        job: &BucketAutoIndexJobRecord,
-        policy_epoch: u64,
-        source_dataset: Option<DatasetId>,
-        reader_ptr: usize,
-    ) -> Self {
-        Self {
-            policy_id: policy.policy_id.clone(),
-            policy_epoch,
-            policy_binding: policy.binding.clone(),
-            target_table: job.target_table.clone(),
-            table_id: job.active_table_id,
-            generation: job.active_generation,
-            provider_fingerprint: job.active_provider_fingerprint.clone(),
-            source_dataset,
-            reader_ptr,
-            started_last_reconciled_ms: job.last_reconciled_ms,
-            started_backfill_done: job.backfill_done,
-        }
-    }
-
     fn matches_policy_job(
         &self,
         policy: &AutoRagPolicy,
@@ -340,18 +298,6 @@ impl ReconcileAuthority {
             && self.policy_binding == policy.binding
             && self.reader_ptr == reader_ptr
             && self.matches_job(job)
-    }
-
-    fn matches_authority(
-        &self,
-        policy: &AutoRagPolicy,
-        job: &BucketAutoIndexJobRecord,
-        policy_epoch: u64,
-        source_dataset: Option<DatasetId>,
-        reader_ptr: usize,
-    ) -> bool {
-        self.source_dataset == source_dataset
-            && self.matches_policy_job(policy, job, policy_epoch, reader_ptr)
     }
 
     fn matches_job(&self, job: &BucketAutoIndexJobRecord) -> bool {
@@ -394,7 +340,27 @@ struct ReconcileContext<'a> {
 }
 
 impl ReconcileState {
-    fn new(authority: ReconcileAuthority, policy: &AutoRagPolicy, prior_failures: u32) -> Self {
+    fn new(
+        policy: &AutoRagPolicy,
+        job: &BucketAutoIndexJobRecord,
+        policy_epoch: u64,
+        source_dataset: Option<DatasetId>,
+        reader_ptr: usize,
+        prior_failures: u32,
+    ) -> Self {
+        let authority = ReconcileAuthority {
+            policy_id: policy.policy_id.clone(),
+            policy_epoch,
+            policy_binding: policy.binding.clone(),
+            target_table: job.target_table.clone(),
+            table_id: job.active_table_id,
+            generation: job.active_generation,
+            provider_fingerprint: job.active_provider_fingerprint.clone(),
+            source_dataset,
+            reader_ptr,
+            started_last_reconciled_ms: job.last_reconciled_ms,
+            started_backfill_done: job.backfill_done,
+        };
         Self {
             authority,
             source: PolicyObjectCursor::new(policy, None),
@@ -423,35 +389,40 @@ impl ReconcileState {
             .saturating_add(self.failed_keys)
     }
 
-    fn partial_failure(&self) -> ReconcileOutcome {
-        ReconcileOutcome::PartialFailure {
-            failed_keys: self.failed_keys,
-            enqueued_missing_or_stale: self.enqueued_missing_or_stale,
-            deleted_orphans: self.deleted_orphans,
-            first_error: self
-                .first_error
-                .clone()
-                .unwrap_or_else(|| "reconciliation failed".into()),
-        }
-    }
-}
-
-fn current_source_dataset(
-    reader_arc: &Arc<Arc<dyn AutoRagObjectReader>>,
-    bucket: &str,
-) -> Result<Option<DatasetId>> {
-    match Arc::clone(reader_arc.as_ref()).authority() {
-        Some(source) => source.dataset(bucket).map(Some),
-        None => Ok(None),
+    fn failure_error(&self) -> Error {
+        Error::backend_message(format!(
+            "bucket auto-index reconciliation failed for {} key(s) \
+             (indexed={}, deleted={}): {}",
+            self.failed_keys,
+            self.enqueued_missing_or_stale,
+            self.deleted_orphans,
+            self.first_error
+                .as_deref()
+                .unwrap_or("reconciliation failed"),
+        ))
     }
 }
 
 impl AutoRagRuntime {
+    fn reconcile_dataset(
+        &self,
+        reader_arc: &Arc<Arc<dyn AutoRagObjectReader>>,
+        bucket: &str,
+    ) -> Result<Option<DatasetId>> {
+        match Arc::clone(reader_arc.as_ref()).authority() {
+            Some(source) => source
+                .dataset(bucket)
+                .map(Some)
+                .inspect_err(|_| self.drop_reconcile_state(bucket)),
+            None => Ok(None),
+        }
+    }
+
     pub(super) fn drop_reconcile_state(&self, bucket: &str) {
         self.repair_scheduler.lock().reconciles.remove(bucket);
     }
 
-    fn record_reconcile_backoff(&self, bucket: &str, state: &ReconcileState, interval_ms: u64) {
+    fn record_reconcile_backoff(&self, bucket: &str, state: ReconcileState, interval_ms: u64) {
         if interval_ms == 0 {
             return;
         }
@@ -465,7 +436,7 @@ impl AutoRagRuntime {
         sched.reconciles.insert(
             bucket.to_owned(),
             ReconcileEntry::Retry(ReconcileBackoff {
-                authority: state.authority.clone(),
+                authority: state.authority,
                 consecutive_failures,
                 next_retry_at_ms,
             }),
@@ -643,11 +614,21 @@ impl AutoRagRuntime {
                     sched.reconciles.remove(bucket);
                 }
             }
-            let (outcome, _) =
-                self.run_reconcile(&policy, &job, expected_epoch, &reader_arc, None)?;
-            outcome
-                .ok_or_else(|| Error::conflict("reconciliation ended before completion"))?
-                .into_manual_result()
+            let mut state = ReconcileState::new(
+                &policy,
+                &job,
+                expected_epoch,
+                self.reconcile_dataset(&reader_arc, &job.bucket)?,
+                Arc::as_ptr(&reader_arc) as usize,
+                0,
+            );
+            loop {
+                match self.advance_reconcile_slice(&mut state, &policy, &reader_arc, None)? {
+                    ReconcileTurn::Clean(resp) => return Ok(resp),
+                    ReconcileTurn::PartialFailure => return Err(state.failure_error()),
+                    ReconcileTurn::Paused => continue,
+                }
+            }
         })
     }
 
@@ -695,116 +676,72 @@ impl AutoRagRuntime {
                 None => {}
             }
         }
-        Ok(self
-            .run_reconcile(
-                policy,
-                job,
-                expected_epoch,
-                reader_arc,
-                Some((page_limit, interval_ms)),
-            )?
-            .1)
-    }
-
-    fn run_reconcile(
-        &self,
-        policy: &AutoRagPolicy,
-        job: &BucketAutoIndexJobRecord,
-        expected_epoch: u64,
-        reader_arc: &Arc<Arc<dyn AutoRagObjectReader>>,
-        background: Option<(usize, u64)>,
-    ) -> Result<(Option<ReconcileOutcome>, usize)> {
         let bucket = &job.bucket;
-        let source_dataset = current_source_dataset(reader_arc, bucket).inspect_err(|_| {
-            self.drop_reconcile_state(bucket);
-        })?;
-        let reader_ptr = Arc::as_ptr(reader_arc) as usize;
-        let authority =
-            ReconcileAuthority::new(policy, job, expected_epoch, source_dataset, reader_ptr);
-        let mut state = if background.is_some() {
+        let source_dataset = self.reconcile_dataset(reader_arc, bucket)?;
+        let mut state = {
             let mut sched = self.repair_scheduler.lock();
-            let prev = sched.reconciles.remove(bucket);
+            let prev = sched.reconciles.remove(bucket).filter(|entry| {
+                let authority = entry.authority();
+                authority.source_dataset == source_dataset
+                    && authority.matches_policy_job(policy, job, expected_epoch, reader_ptr)
+            });
+            let fresh = |failures| {
+                Box::new(ReconcileState::new(
+                    policy,
+                    job,
+                    expected_epoch,
+                    source_dataset,
+                    reader_ptr,
+                    failures,
+                ))
+            };
             match prev {
-                Some(ReconcileEntry::Active(existing))
-                    if existing.authority.matches_authority(
-                        policy,
-                        job,
-                        expected_epoch,
-                        source_dataset,
-                        reader_ptr,
-                    ) =>
-                {
-                    *existing
-                }
-                Some(ReconcileEntry::Retry(retry))
-                    if retry.authority.matches_authority(
-                        policy,
-                        job,
-                        expected_epoch,
-                        source_dataset,
-                        reader_ptr,
-                    ) =>
-                {
-                    ReconcileState::new(authority, policy, retry.consecutive_failures)
-                }
-                _ if !sched.make_room() => return Ok((None, 0)),
-                _ => ReconcileState::new(authority, policy, 0),
+                Some(ReconcileEntry::Active(existing)) => existing,
+                Some(ReconcileEntry::Retry(retry)) => fresh(retry.consecutive_failures),
+                None if !sched.make_room() => return Ok(0),
+                None => fresh(0),
             }
-        } else {
-            ReconcileState::new(authority, policy, 0)
-        };
-
-        let page_limit = background.map(|(n, _)| n);
-        let worker = self.worker_for_policy(policy, expected_epoch)?;
-        let ctx = ReconcileContext {
-            policy,
-            worker: &worker,
-            reader: reader_arc.as_ref().as_ref(),
-            page_limit: page_limit.map_or(RECONCILE_PAGE_SIZE, |n| {
-                n.clamp(1, DEFAULT_REPAIR_KEYS_PER_TURN)
-            }),
         };
         let prev = state.progress_total();
-        let mut budget = page_limit.map_or_else(RepairBudget::unbounded, RepairBudget::background);
-        loop {
-            match self.advance_reconcile_slice(&mut state, &ctx, &mut budget)? {
-                ReconcileTurn::Completed(outcome) => {
-                    if let (Some((_, interval_ms)), ReconcileOutcome::PartialFailure { .. }) =
-                        (background, &outcome)
-                    {
-                        self.record_reconcile_backoff(bucket, &state, interval_ms);
-                    }
-                    return Ok((
-                        Some(outcome),
-                        (state.progress_total() - prev).max(1) as usize,
-                    ));
-                }
-                ReconcileTurn::Paused if background.is_none() => {}
-                ReconcileTurn::Paused => {
-                    let done = (state.progress_total() - prev).max(1) as usize;
-                    let mut sched = self.repair_scheduler.lock();
-                    sched
-                        .reconciles
-                        .insert(bucket.clone(), ReconcileEntry::Active(Box::new(state)));
-                    sched.record_peak();
-                    return Ok((None, done));
-                }
+        let turn =
+            self.advance_reconcile_slice(&mut state, policy, reader_arc, Some(page_limit))?;
+        let done = (state.progress_total() - prev).max(1) as usize;
+        match turn {
+            ReconcileTurn::Paused => {
+                let mut sched = self.repair_scheduler.lock();
+                sched
+                    .reconciles
+                    .insert(bucket.clone(), ReconcileEntry::Active(state));
+                sched.record_peak();
             }
+            ReconcileTurn::PartialFailure => {
+                self.record_reconcile_backoff(bucket, *state, interval_ms)
+            }
+            ReconcileTurn::Clean(_) => {}
         }
+        Ok(done)
     }
 
     fn advance_reconcile_slice(
         &self,
         state: &mut ReconcileState,
-        ctx: &ReconcileContext<'_>,
-        budget: &mut RepairBudget,
+        policy: &AutoRagPolicy,
+        reader_arc: &Arc<Arc<dyn AutoRagObjectReader>>,
+        page_limit: Option<usize>,
     ) -> Result<ReconcileTurn> {
+        let worker = self.worker_for_policy(policy, state.authority.policy_epoch)?;
+        let mut budget = page_limit.map_or_else(RepairBudget::unbounded, RepairBudget::background);
+        let ctx = &ReconcileContext {
+            policy,
+            worker: &worker,
+            reader: reader_arc.as_ref().as_ref(),
+            page_limit: page_limit.map_or(RECONCILE_PAGE_SIZE, |_| budget.keys_left),
+        };
         loop {
             if state.source_buf.is_empty() && !state.source.is_done() {
-                if budget.pages_left == 0 || budget.keys_left == 0 {
+                if !budget.take_page() {
                     return Ok(ReconcileTurn::Paused);
                 }
-                budget.pages_left -= 1;
                 let page = state
                     .source
                     .next_range_page(ctx.reader, ctx.policy, ctx.page_limit)?;
@@ -820,10 +757,9 @@ impl AutoRagRuntime {
                     .saturating_sub(page.raw_count.saturating_sub(eligible));
             }
             if state.idx_buf.is_empty() && !state.idx_eof {
-                if budget.pages_left == 0 || budget.keys_left == 0 {
+                if !budget.take_page() {
                     return Ok(ReconcileTurn::Paused);
                 }
-                budget.pages_left -= 1;
                 let page = ctx.worker.list_indexed_docs_page(
                     &state.authority.policy_id,
                     state.authority.generation,
@@ -840,17 +776,12 @@ impl AutoRagRuntime {
             if (state.source_buf.is_empty() && !state.source.is_done())
                 || (state.idx_buf.is_empty() && !state.idx_eof)
             {
-                if budget.pages_left == 0 || budget.keys_left == 0 {
-                    return Ok(ReconcileTurn::Paused);
-                }
                 continue;
             }
 
             let ord = match (state.source_buf.front(), state.idx_buf.front()) {
                 (None, None) => {
-                    return self
-                        .finish_reconcile_job(state, ctx.policy)
-                        .map(ReconcileTurn::Completed);
+                    return self.finish_reconcile_job(state, ctx.policy);
                 }
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
@@ -905,7 +836,7 @@ impl AutoRagRuntime {
         &self,
         state: &ReconcileState,
         policy: &AutoRagPolicy,
-    ) -> Result<ReconcileOutcome> {
+    ) -> Result<ReconcileTurn> {
         let worker = self.zero_egress_worker();
         let load = || -> Result<(AutoRagPolicy, BucketAutoIndexJobRecord)> {
             let p = self
@@ -942,7 +873,7 @@ impl AutoRagRuntime {
             ));
         }
         if state.failed_keys > 0 {
-            return Ok(state.partial_failure());
+            return Ok(ReconcileTurn::PartialFailure);
         }
         let reconciled_at_ms = now_ms();
         current_job.last_reconciled_ms = Some(reconciled_at_ms);
@@ -950,7 +881,7 @@ impl AutoRagRuntime {
         worker.put_bucket_job(&current_job)?;
         drop(epoch_guard);
         self.drop_reconcile_state(&policy.source_bucket);
-        Ok(ReconcileOutcome::Clean(ReconcileBucketAutoIndexResp {
+        Ok(ReconcileTurn::Clean(ReconcileBucketAutoIndexResp {
             bucket: policy.source_bucket.clone(),
             policy_id: state.authority.policy_id.clone(),
             generation: state.authority.generation,
