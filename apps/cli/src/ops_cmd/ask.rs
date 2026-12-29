@@ -53,16 +53,12 @@ pub fn run_ask(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
         Duration::from_secs(30),
     )?;
 
-    if resp.status == 401 || resp.status == 403 {
-        return Err(Error::Unauthorized);
-    }
-    if resp.status >= 400 {
-        let msg = String::from_utf8_lossy(&resp.body).into_owned();
-        return Err(Error::backend_message(format!(
-            "gamja-autopilot returned HTTP {}: {}",
-            resp.status, msg
-        )));
-    }
+    resp.check_status(false, false, |status| {
+        Error::backend_message(format!(
+            "gamja-autopilot returned HTTP {status}: {}",
+            String::from_utf8_lossy(&resp.body)
+        ))
+    })?;
 
     print_json_bytes(format, &resp.body, "invalid autopilot JSON response")
 }

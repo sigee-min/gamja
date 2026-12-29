@@ -20,6 +20,24 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
+impl HttpResponse {
+    /// Map standard HTTP API status codes (`401`/`403` -> `Unauthorized`, optional `404` -> `NotFound`).
+    pub fn check_status(
+        &self,
+        exact_200: bool,
+        map_not_found: bool,
+        on_err: impl FnOnce(u16) -> Error,
+    ) -> Result<()> {
+        match self.status {
+            200 => Ok(()),
+            201..=299 if !exact_200 => Ok(()),
+            401 | 403 => Err(Error::Unauthorized),
+            404 if map_not_found => Err(Error::NotFound),
+            status => Err(on_err(status)),
+        }
+    }
+}
+
 fn cli_http_client() -> Result<&'static HttpClient> {
     static CLIENT: OnceLock<std::result::Result<HttpClient, String>> = OnceLock::new();
     let res = CLIENT.get_or_init(|| {
@@ -37,6 +55,14 @@ fn cli_http_client() -> Result<&'static HttpClient> {
 
 pub fn origin_of(url: &str) -> Result<String> {
     Ok(parse_http_url(url)?.origin)
+}
+
+pub fn https_origin(url: &str, non_https_err: Error) -> Result<String> {
+    let origin = origin_of(url)?;
+    if !origin.starts_with("https://") {
+        return Err(non_https_err);
+    }
+    Ok(origin)
 }
 
 pub fn http_request(
@@ -76,12 +102,10 @@ pub fn mtls_http_post_json<T: Serialize>(
     payload: &T,
     timeout: Duration,
 ) -> Result<HttpResponse> {
-    let parsed = parse_http_url(url)?;
-    if !parsed.origin.starts_with("https://") {
-        return Err(Error::InvalidArgument(
-            "mTLS endpoint URL must use https://".into(),
-        ));
-    }
+    https_origin(
+        url,
+        Error::InvalidArgument("mTLS endpoint URL must use https://".into()),
+    )?;
     let (ca_pem, cert_pem, key_pem) = crate::read_tls_dir(tls_dir)?;
     let tls_cfg = pki::tls::client(&ca_pem, &cert_pem, &key_pem)?;
     let client = HttpClient::new(HttpClientConfig {

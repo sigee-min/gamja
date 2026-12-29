@@ -2,7 +2,8 @@
 
 use crate::{
     ArgCursor,
-    http_client::{http_request, origin_of},
+    http_client::{http_request, https_origin},
+    invalid,
     output::{OutputFormat, env_non_empty, print_json_bytes},
 };
 use model::{Error, Result, encoding::uri_encode};
@@ -64,13 +65,8 @@ fn request_target(args: &[OsString], default_origin: Option<String>) -> Result<S
         path.push('?');
         path.push_str(&query.join("&"));
     }
-    let origin = origin.ok_or_else(|| Error::InvalidArgument("missing Console origin".into()))?;
-    let origin = origin_of(&origin)?;
-    if !origin.starts_with("https://") {
-        return Err(Error::InvalidArgument(
-            "Console origin must use HTTPS".into(),
-        ));
-    }
+    let origin = origin.ok_or_else(|| invalid("missing Console origin"))?;
+    let origin = https_origin(&origin, invalid("Console origin must use HTTPS"))?;
     Ok(format!("{origin}{path}"))
 }
 
@@ -85,8 +81,8 @@ pub fn run(args: &[OsString], format: OutputFormat) -> Result<()> {
     }
     let url = request_target(args, env_non_empty("GAMJA_CONSOLE_URL"))?;
     let session = env_non_empty("GAMJA_CONSOLE_SESSION")
-        .ok_or_else(|| Error::InvalidArgument("missing GAMJA_CONSOLE_SESSION".into()))?;
-    let cookie = format!("gamja_session={session}");
+        .ok_or_else(|| invalid("missing GAMJA_CONSOLE_SESSION"))?;
+    let cookie = format!("{}={session}", contracts::headers::CONSOLE_SESSION_COOKIE);
     let response = http_request(
         "GET",
         &url,
@@ -94,12 +90,8 @@ pub fn run(args: &[OsString], format: OutputFormat) -> Result<()> {
         &[],
         Duration::from_secs(15),
     )?;
-    match response.status {
-        200 => print_json_bytes(format, &response.body, "invalid access-denial response"),
-        401 | 403 => Err(Error::Unauthorized),
-        404 => Err(Error::NotFound),
-        status => Err(Error::backend_message(format!(
-            "Console denial API returned HTTP {status}"
-        ))),
-    }
+    response.check_status(true, true, |status| {
+        Error::backend_message(format!("Console denial API returned HTTP {status}"))
+    })?;
+    print_json_bytes(format, &response.body, "invalid access-denial response")
 }
