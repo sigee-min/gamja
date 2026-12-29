@@ -155,8 +155,7 @@ struct AccountSweep {
     seen_cursors: BTreeSet<[u8; 32]>,
     pending: VecDeque<OrphanCandidate>,
     client: Option<Arc<PublicClient>>,
-    cleanup_cursor: Option<StackTarget>,
-    cleanup_done: bool,
+    cleanup_cursor: Option<Bound<StackTarget>>,
 }
 
 impl AccountSweep {
@@ -171,7 +170,6 @@ impl AccountSweep {
             pending: VecDeque::new(),
             client: None,
             cleanup_cursor: None,
-            cleanup_done: false,
         }
     }
 
@@ -183,7 +181,6 @@ impl AccountSweep {
         self.pending.clear();
         self.client = None;
         self.cleanup_cursor = None;
-        self.cleanup_done = false;
     }
 }
 
@@ -242,6 +239,12 @@ struct MissingEntry {
     candidate: OrphanCandidate,
 }
 
+impl MissingEntry {
+    fn eligible(&self, epoch: u64, now_ms: u64, grace_ms: u64) -> bool {
+        self.seen_epoch == epoch && now_ms.saturating_sub(self.first_seen_ms) >= grace_ms
+    }
+}
+
 struct CleanupTask {
     epoch: u64,
     acct_epoch: u64,
@@ -263,8 +266,8 @@ enum SweepPhase {
     Discovering(DiscoveryState),
     Active {
         accounts: BTreeMap<String, AccountSweep>,
-        next_account: Option<String>,
-        next_cleanup_account: Option<String>,
+        last_listing_account: Option<String>,
+        last_cleanup_account: Option<String>,
     },
 }
 
@@ -360,9 +363,8 @@ impl SweepState {
             .get(&task.target.account)
             .and_then(|m| m.get(&task.target))
             .is_some_and(|e| {
-                e.seen_epoch == task.acct_epoch
+                e.eligible(task.acct_epoch, now_ms, grace_ms)
                     && e.candidate.manager == task.candidate.manager
-                    && now_ms.saturating_sub(e.first_seen_ms) >= grace_ms
             });
         missing_ok
             && resolve_cleanup_scope(
@@ -427,20 +429,14 @@ impl SweepState {
         let Some(acct) = accounts.get_mut(account) else {
             return;
         };
-        let pass_epoch = acct.epoch;
         acct.status = AccountStatus::Complete;
-        acct.cleanup_cursor = None;
-        let empty = match self.first_missing.get_mut(account) {
-            Some(entries) => {
-                entries.retain(|_, entry| entry.seen_epoch == pass_epoch);
-                entries.is_empty()
-            }
-            None => true,
-        };
-        if empty {
+        acct.cleanup_cursor = self.first_missing.get_mut(account).and_then(|entries| {
+            entries.retain(|_, entry| entry.seen_epoch == acct.epoch);
+            (!entries.is_empty()).then_some(Bound::Unbounded)
+        });
+        if acct.cleanup_cursor.is_none() {
             self.first_missing.remove(account);
         }
-        acct.cleanup_done = empty;
     }
 
     fn next_listing_account(&mut self, budget: &SweepLimits) -> Option<(String, bool)> {
@@ -451,18 +447,19 @@ impl SweepState {
         let can_fetch = budget.max_registry_pages > 0;
         let SweepPhase::Active {
             accounts,
-            next_account,
+            last_listing_account,
             ..
         } = &mut self.phase
         else {
             return None;
         };
-        pick_round_robin(accounts, next_account, |_, acct| {
+        pick_round_robin(accounts, last_listing_account, |acct| {
             let has_pending = !acct.pending.is_empty();
             (acct.status == AccountStatus::Listing
                 && ((has_pending && can_drain) || (!has_pending && can_fetch)))
                 .then_some(has_pending)
         })
+        .map(|(account, pending)| (account.to_owned(), pending))
     }
 
     fn next_cleanup_target(
@@ -470,58 +467,47 @@ impl SweepState {
         now_ms: u64,
         grace_ms: u64,
         remaining_visits: &mut usize,
-        turn_visits: &mut usize,
     ) -> Option<NextCleanup> {
         let SweepPhase::Active {
             accounts,
-            next_cleanup_account,
+            last_cleanup_account,
             ..
         } = &mut self.phase
         else {
             return None;
         };
         while *remaining_visits > 0 {
-            let (acct_name, ()) = pick_round_robin(accounts, next_cleanup_account, |_, acct| {
-                (acct.status == AccountStatus::Complete && !acct.cleanup_done).then_some(())
+            let (account, ()) = pick_round_robin(accounts, last_cleanup_account, |acct| {
+                (acct.status == AccountStatus::Complete && acct.cleanup_cursor.is_some())
+                    .then_some(())
             })?;
-            let acct = accounts.get_mut(&acct_name)?;
-            let start = match acct.cleanup_cursor.as_ref() {
-                Some(t) => Bound::Excluded(t),
-                None => Bound::Unbounded,
-            };
-            let entries = self.first_missing.get(&acct_name);
-            let Some((target, entry)) =
-                entries.and_then(|m| m.range((start, Bound::Unbounded)).next())
-            else {
-                acct.cleanup_done = true;
+            let acct = accounts.get_mut(account)?;
+            let start = acct.cleanup_cursor.take()?;
+            let Some(entries) = self.first_missing.get(account) else {
                 continue;
             };
-            let target = target.clone();
-            let done_after = entries
-                .and_then(|m| m.range((Bound::Excluded(&target), Bound::Unbounded)).next())
-                .is_none();
-            acct.cleanup_cursor = Some(target.clone());
-            acct.cleanup_done = done_after;
+            let mut targets = entries.range((start, Bound::Unbounded));
+            let Some((target, entry)) = targets.next() else {
+                continue;
+            };
+            acct.cleanup_cursor = targets.next().map(|_| Bound::Excluded(target.clone()));
             *remaining_visits -= 1;
-            *turn_visits += 1;
-            if entry.seen_epoch != acct.epoch
-                || now_ms.saturating_sub(entry.first_seen_ms) < grace_ms
-            {
+            if !entry.eligible(acct.epoch, now_ms, grace_ms) {
                 continue;
             }
-            let cand = entry.candidate.clone();
+            let cand = &entry.candidate;
             return Some(
-                match resolve_cleanup_scope(&self.known_scopes, &target, &cand, &acct.scopes) {
+                match resolve_cleanup_scope(&self.known_scopes, target, cand, &acct.scopes) {
                     Ok(selected) => NextCleanup::Task(Box::new(CleanupTask {
                         epoch: self.epoch,
                         acct_epoch: acct.epoch,
-                        target,
-                        candidate: cand,
+                        target: target.clone(),
+                        candidate: cand.clone(),
                         selected,
                     })),
                     Err(reason) => NextCleanup::Rejected {
-                        target,
-                        manager: cand.manager,
+                        target: target.clone(),
+                        manager: cand.manager.clone(),
                         reason,
                     },
                 },
@@ -553,28 +539,24 @@ impl SweepState {
             .collect();
         self.phase = SweepPhase::Active {
             accounts,
-            next_account: None,
-            next_cleanup_account: None,
+            last_listing_account: None,
+            last_cleanup_account: None,
         };
     }
 }
 
-fn pick_round_robin<T>(
+fn pick_round_robin<'a, T>(
     accounts: &BTreeMap<String, AccountSweep>,
-    cursor: &mut Option<String>,
-    mut f: impl FnMut(&str, &AccountSweep) -> Option<T>,
-) -> Option<(String, T)> {
-    let start = cursor.as_deref().unwrap_or("");
-    let found = accounts
-        .range::<str, _>((Bound::Included(start), Bound::Unbounded))
-        .chain(accounts.range::<str, _>((Bound::Unbounded, Bound::Excluded(start))))
-        .find_map(|(k, v)| f(k, v).map(|out| (k.clone(), out)))?;
-    *cursor = accounts
-        .range::<str, _>((Bound::Excluded(found.0.as_str()), Bound::Unbounded))
-        .next()
-        .or_else(|| accounts.iter().next())
-        .map(|(k, _)| k.clone());
-    Some(found)
+    last: &'a mut Option<String>,
+    mut f: impl FnMut(&AccountSweep) -> Option<T>,
+) -> Option<(&'a str, T)> {
+    let start = last.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+    let (key, value) = accounts
+        .range::<str, _>((start, Bound::Unbounded))
+        .chain(accounts)
+        .take(accounts.len())
+        .find_map(|(key, acct)| f(acct).map(|value| (key, value)))?;
+    Some((last.insert(key.clone()), value))
 }
 
 fn record_cursor(seen: &mut BTreeSet<[u8; 32]>, cursor: &str) -> bool {
@@ -623,7 +605,7 @@ impl PreviewController {
             SweepPhase::Active { accounts, .. }
                 if accounts.values().all(|a| {
                     a.status == AccountStatus::Failed
-                        || (a.status == AccountStatus::Complete && a.cleanup_done)
+                        || (a.status == AccountStatus::Complete && a.cleanup_cursor.is_none())
                 })
         );
         if done {
@@ -900,15 +882,14 @@ impl PreviewController {
     ) -> (usize, usize) {
         let preview_res = api_resource(KIND);
         let mut destroyed = 0usize;
-        let mut visits = 0usize;
+        let initial_candidates = budget.max_candidates;
 
         while budget.max_cleanups > 0 && budget.max_lookups >= 2 && budget.max_candidates > 0 {
-            let Some(next) = self.sweep.lock().next_cleanup_target(
-                now_ms,
-                grace_ms,
-                &mut budget.max_candidates,
-                &mut visits,
-            ) else {
+            let Some(next) =
+                self.sweep
+                    .lock()
+                    .next_cleanup_target(now_ms, grace_ms, &mut budget.max_candidates)
+            else {
                 break;
             };
             let task = match next {
@@ -938,7 +919,7 @@ impl PreviewController {
                 destroyed += 1;
             }
         }
-        (destroyed, visits)
+        (destroyed, initial_candidates - budget.max_candidates)
     }
 
     async fn execute_cleanup_task(
