@@ -7,8 +7,7 @@ use std::{collections::BinaryHeap, sync::Arc};
 use model::IntHashMap;
 
 use super::{
-    ApproxCandidate, CascadeStats, DedupMap, RerankCandidate, ShortlistEntry,
-    prepare_rabitq4_query, push_bounded,
+    CascadeStats, DedupMap, OrderedF32, ShortlistEntry, prepare_rabitq4_query, push_bounded,
 };
 use crate::{
     DistanceMetricExt, Error, PreparedQuery, RaBitQ4Quantizer, Result,
@@ -86,21 +85,32 @@ pub(crate) struct RerankContext<'a> {
     pub(crate) loaded_lists: &'a IntHashMap<PostingListId, Arc<PostingList>>,
 }
 
+type Rank = (OrderedF32, VectorRecordId);
+
+// The dedup map yields each ID once, so location never breaks a ranking tie.
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct LocatedRank {
+    distance: OrderedF32,
+    id: VectorRecordId,
+    list_id: PostingListId,
+    slot: usize,
+}
+
 /// Reusable owned scratch buffers for [`rerank_with_early_stopping`].
 #[derive(Debug, Default)]
 pub(crate) struct RerankWork {
-    approx_heap: BinaryHeap<ApproxCandidate>,
+    approx_heap: BinaryHeap<LocatedRank>,
     shortlist: Vec<ShortlistEntry>,
     rerank_targets: Vec<(PostingListId, usize, VectorRecordId)>,
     rerank_vecs: Vec<f32>,
-    rerank_heap: BinaryHeap<RerankCandidate>,
+    rerank_heap: BinaryHeap<Rank>,
     temp_prepared: PreparedQuery,
 }
 
 impl RerankWork {
     pub(crate) fn capacity_bytes(&self) -> usize {
-        self.approx_heap.capacity() * std::mem::size_of::<ApproxCandidate>()
-            + self.rerank_heap.capacity() * std::mem::size_of::<RerankCandidate>()
+        self.approx_heap.capacity() * std::mem::size_of::<LocatedRank>()
+            + self.rerank_heap.capacity() * std::mem::size_of::<Rank>()
             + self.rerank_targets.capacity()
                 * std::mem::size_of::<(PostingListId, usize, VectorRecordId)>()
             + self.rerank_vecs.capacity() * 4
@@ -168,7 +178,7 @@ fn eval_rerank_batch<R>(
     ctx: &RerankContext<'_>,
     rerank_targets: &[(PostingListId, usize, VectorRecordId)],
     rerank_vecs: &mut Vec<f32>,
-    rerank_heap: &mut BinaryHeap<RerankCandidate>,
+    rerank_heap: &mut BinaryHeap<Rank>,
     rerank_fetch: &mut R,
 ) -> Result<usize>
 where
@@ -187,14 +197,7 @@ where
             .config
             .metric
             .distance(ctx.query, &rerank_vecs[i * dim..(i + 1) * dim]);
-        push_bounded(
-            rerank_heap,
-            RerankCandidate {
-                distance: exact_dist,
-                id,
-            },
-            ctx.k,
-        );
+        push_bounded(rerank_heap, (OrderedF32(exact_dist), id), ctx.k);
     }
     Ok(batch_len)
 }
@@ -228,8 +231,8 @@ where
     for (id, (_, distance, list_id, slot)) in dedup_map.drain() {
         push_bounded(
             &mut work.approx_heap,
-            ApproxCandidate {
-                distance,
+            LocatedRank {
+                distance: OrderedF32(distance),
                 list_id,
                 slot,
                 id,
@@ -241,7 +244,7 @@ where
     work.shortlist.clear();
     for cand in work.approx_heap.drain() {
         work.shortlist.push(ShortlistEntry {
-            d_approx: cand.distance,
+            d_approx: cand.distance.0,
             d_lower: f32::NEG_INFINITY,
             list_id: cand.list_id,
             slot: cand.slot,
@@ -254,44 +257,28 @@ where
     }
 
     work.shortlist
-        .sort_by(|a, b| a.d_approx.total_cmp(&b.d_approx).then(a.id.cmp(&b.id)));
+        .sort_by_key(|c| (OrderedF32(c.d_approx), c.id));
 
     let total = work.shortlist.len();
-    let first_batch = ctx.k.min(total);
     work.rerank_heap.clear();
     let mut evaluated = 0usize;
     let mut early_stopped = 0usize;
-
-    let batch_cap = max_batch_targets.max(1);
-    if first_batch > 0 {
-        for chunk in work.shortlist[..first_batch].chunks(batch_cap) {
-            work.rerank_targets.clear();
-            for entry in chunk {
-                work.rerank_targets
-                    .push((entry.list_id, entry.slot, entry.id));
-            }
-            evaluated += eval_rerank_batch(
-                ctx,
-                &work.rerank_targets,
-                &mut work.rerank_vecs,
-                &mut work.rerank_heap,
-                rerank_fetch,
-            )?;
-        }
-    }
-
-    let mut pos = first_batch;
-    let chunk_cap = ctx.k.clamp(4, 16).min(batch_cap);
+    let mut pos = 0;
     while pos < total {
-        let tau = work
-            .rerank_heap
-            .peek()
-            .map_or(f32::INFINITY, |worst| worst.distance);
+        let (chunk_cap, tau) = if work.rerank_heap.len() < ctx.k {
+            (ctx.k - work.rerank_heap.len(), None)
+        } else {
+            (
+                ctx.k.clamp(4, 16),
+                work.rerank_heap.peek().map(|&(OrderedF32(d), _)| d),
+            )
+        };
+        let chunk_cap = chunk_cap.min(max_batch_targets.max(1));
         work.rerank_targets.clear();
         while pos < total && work.rerank_targets.len() < chunk_cap {
             let entry = work.shortlist[pos];
             pos += 1;
-            if work.rerank_heap.len() >= ctx.k && entry.d_lower > tau {
+            if tau.is_some_and(|bound| entry.d_lower > bound) {
                 early_stopped += 1;
                 continue;
             }
@@ -312,12 +299,9 @@ where
     let mut hits: Vec<search::SearchHit> = work
         .rerank_heap
         .drain()
-        .map(|c| search::SearchHit {
-            id: c.id,
-            distance: c.distance,
-        })
+        .map(|(OrderedF32(distance), id)| search::SearchHit { id, distance })
         .collect();
-    hits.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id)));
+    hits.sort_by_key(|hit| (OrderedF32(hit.distance), hit.id));
     stats.rerank_evaluated = evaluated;
     stats.rerank_early_stopped = early_stopped;
     Ok(hits)
