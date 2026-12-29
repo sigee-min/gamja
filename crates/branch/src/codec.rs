@@ -16,10 +16,8 @@ use model::{
 
 /// Canonical magic header for BLAKE3-sealed [`MergeProgress`] checkpoint entries.
 pub const MERGE_PROGRESS_MAGIC: &[u8; 6] = &Magic::BranchMergeProgress.as_6();
-/// Canonical magic header for `GJBR02` BLAKE3-sealed [`BranchRef`] entries carrying optional owner.
-pub const REF_MAGIC: &[u8; 6] = &Magic::BranchRef.as_6();
-/// Binary wire format version for `GJBR02` frames.
-pub const REF_VERSION: u16 = 2;
+const REF_MAGIC: &[u8; 6] = &Magic::BranchRef.as_6();
+const REF_VERSION: u16 = 2;
 const BRANCH_REF_MIN_BODY_BYTES: usize = 2 + 2 + 1 + 1 + 2 + 8 * 4 + 1 + 1;
 const MERGE_PROGRESS_MIN_BODY_BYTES: usize = 2 + 2 + 2 + 2 + 1 + 1 + 8 + 8 + 1 + 1 + 8;
 

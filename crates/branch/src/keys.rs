@@ -26,12 +26,11 @@ pub const TS: &[u8] = BRANCH_TS_PREFIX;
 pub const OVERLAY: &[u8] = BRANCH_OVERLAY_PREFIX;
 /// Historical COW pre-image prefix for time-travel reads: `\x82branch_hi2/<escaped_key>\0\0<gen_u64_be>`.
 pub const HIST: &[u8] = BRANCH_HIST_PREFIX;
-/// Metadata prefix for the generation-ordered branch history change index.
-pub const HIST_GEN_META: &[u8] = b"\x82branch_hgen_meta/";
+const HIST_GEN_META: &[u8] = b"\x82branch_hgen_meta/";
 // Pruning permanently invalidates earlier cuts, even if the change index
 // is dropped and rebuilt. Keep its per-owner floors outside index metadata.
-pub const POOL_FLOOR: &[u8] = b"\x82branch_floor/pool";
-pub const TABLE_FLOOR: &[u8] = b"\x82branch_floor/table";
+pub(crate) const POOL_FLOOR: &[u8] = b"\x82branch_floor/pool";
+pub(crate) const TABLE_FLOOR: &[u8] = b"\x82branch_floor/table";
 pub const RDB_FLOOR: &[u8] = b"\x82branch_floor/rdb";
 
 pub(crate) const HISTORY_FLOORS: [&[u8]; 3] = [POOL_FLOOR, TABLE_FLOOR, RDB_FLOOR];
@@ -42,9 +41,8 @@ pub fn history_floor(snap: &volume::Snapshot, key: &[u8]) -> Result<u64> {
         .unwrap_or_default())
 }
 
-/// Current on-disk format version stored in [`HIST_GEN_MARKER`].
-pub const HIST_GEN_FORMAT_VERSION: u16 = 1;
-/// Encoded marker bytes for [`HIST_GEN_FORMAT_VERSION`].
+pub(crate) const HIST_GEN_FORMAT_VERSION: u16 = 1;
+/// Encoded marker bytes for the generation-ordered branch history index format version.
 pub const HIST_GEN_MARKER_VALUE: [u8; 2] = HIST_GEN_FORMAT_VERSION.to_be_bytes();
 /// Historical COW pre-image prefix for parent branch overlays: `\x82branch_oh2/<branch_id>\0<escaped_key>\0\0<gen_u64_be>`.
 pub const OHIST: &[u8] = BRANCH_OHIST_PREFIX;
@@ -52,13 +50,11 @@ pub const OHIST: &[u8] = BRANCH_OHIST_PREFIX;
 pub const STATE: &[u8] = BRANCH_STATE_PREFIX;
 /// Durable shard snapshot anchor & incarnation fence prefix: `\x82branch_anchor/<stack_id>`.
 pub const ANCHOR: &[u8] = BRANCH_ANCHOR_PREFIX;
-/// Resumable merge progress checkpoint prefix: `\x82branch_merge/<merge_id>`.
-pub const MERGE_PROGRESS: &[u8] = b"\x82branch_merge/";
+const MERGE_PROGRESS: &[u8] = b"\x82branch_merge/";
 /// Main trunk mutation tracker key.
 pub const MAIN_LAST_GEN: &[u8] = BRANCH_MAIN_LAST_GEN;
 
-/// Number of striped lock shards for per-branch overlay serialization.
-pub const BRANCH_LOCK_SHARDS: usize = 64;
+const BRANCH_LOCK_SHARDS: usize = 64;
 static CATALOG_LOCK: Mutex<()> = Mutex::new(());
 static OVERLAY_LOCKS: [CachePadded<Mutex<()>>; BRANCH_LOCK_SHARDS] =
     [const { CachePadded::new(Mutex::new(())) }; BRANCH_LOCK_SHARDS];
@@ -98,8 +94,7 @@ fn lock_shard(bytes: &[u8]) -> usize {
 pub const OVERLAY_TOMBSTONE: u8 = contracts::branch_cow::OVERLAY_TOMBSTONE;
 /// Overlay live payload marker byte (`0x01 || value`).
 pub const OVERLAY_LIVE: u8 = contracts::branch_cow::OVERLAY_LIVE;
-/// Overlay-history absent marker byte (`0x02`: key was not in the parent overlay at cutoff).
-pub const OVERLAY_ABSENT: u8 = contracts::branch_cow::OVERLAY_ABSENT;
+const OVERLAY_ABSENT: u8 = contracts::branch_cow::OVERLAY_ABSENT;
 
 /// Decoded branch overlay or historical pre-image entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,7 +205,7 @@ pub fn decode_overlay_history_value(raw: &[u8]) -> Result<OverlayHistoryEntry<'_
 }
 
 /// Validate and slice an owned [`volume::Value`] overlay entry into zero-copy [`Bytes`].
-pub fn decode_overlay_value_owner(raw: Value) -> Result<Option<Bytes>> {
+pub(crate) fn decode_overlay_value_owner(raw: Value) -> Result<Option<Bytes>> {
     match decode_overlay_value(&raw)? {
         OverlayEntry::Live(_) => Ok(Some(Bytes::from_owner(raw).slice(1..))),
         OverlayEntry::Tombstone => Ok(None),
@@ -309,15 +304,19 @@ pub(crate) fn decode_fork_timestamp_key(key: &[u8]) -> Result<(u64, u64)> {
     decode_timestamp(&rest[..16])
 }
 
+fn branch_delimited_prefix(prefix: &[u8], branch_id: &BranchId) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix.len() + branch_id.as_bytes().len() + 1);
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(branch_id.as_bytes());
+    out.push(0);
+    out
+}
+
 /// Prefix for all overlay keys belonging to `branch_id`: `\x82br/<branch_id>\0`.
 ///
 /// Using `\0` as delimiter guarantees prefix-free isolation even when `branch_id` contains `/`.
 pub fn branch_overlay_prefix(branch_id: &BranchId) -> Vec<u8> {
-    let mut prefix = Vec::with_capacity(OVERLAY.len() + branch_id.as_bytes().len() + 1);
-    prefix.extend_from_slice(OVERLAY);
-    prefix.extend_from_slice(branch_id.as_bytes());
-    prefix.push(0);
-    prefix
+    branch_delimited_prefix(OVERLAY, branch_id)
 }
 
 /// Full overlay key: `\x82br/<branch_id>\0<user_key>`.
@@ -342,15 +341,7 @@ pub fn decode_branch_overlay_key(key: &[u8]) -> Result<(BranchId, &[u8])> {
     let rest = key
         .strip_prefix(OVERLAY)
         .ok_or_else(|| Error::Corruption("invalid branch overlay key prefix".into()))?;
-    let sep = rest
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or_else(|| Error::Corruption("missing delimiter in branch overlay key".into()))?;
-    let id_str = std::str::from_utf8(&rest[..sep])
-        .map_err(|_| Error::Corruption("non-UTF8 branch_id in overlay key".into()))?;
-    let branch_id = BranchId::parse(id_str)
-        .map_err(|_| Error::Corruption("invalid branch_id in overlay key".into()))?;
-    Ok((branch_id, &rest[sep + 1..]))
+    split_branch_owner(rest, "overlay")
 }
 
 /// Decode `\x82branch_hi2/<escaped_key>\0\0<write_gen_u64_be>`.
@@ -398,24 +389,14 @@ pub fn decode_branch_hist_gen_key(key: &[u8]) -> Result<(u64, &[u8])> {
     Ok((write_gen, &rest[9..]))
 }
 
-pub use crate::change_index::{
-    BranchHistoryIndexPending, ChangeEntry, ChangePage, ChangeScanStats,
-    branch_history_index_pending, changed_since, changed_since_counted,
-    is_branch_history_index_pending, is_history_index_ready, should_stamp_ready_marker,
-};
-
 /// Prefix for all overlay pre-images belonging to `branch_id`: `\x82branch_oh2/<branch_id>\0`.
 pub fn branch_ohist_branch_prefix(branch_id: &BranchId) -> Vec<u8> {
-    let mut prefix = Vec::with_capacity(OHIST.len() + branch_id.as_bytes().len() + 1);
-    prefix.extend_from_slice(OHIST);
-    prefix.extend_from_slice(branch_id.as_bytes());
-    prefix.push(0);
-    prefix
+    branch_delimited_prefix(OHIST, branch_id)
 }
 
 /// Prefix for overlay pre-images of `user_key` on `branch_id`:
 /// `\x82branch_oh2/<branch_id>\0<escaped_key>\0\0`.
-pub fn branch_ohist_prefix(branch_id: &BranchId, user_key: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn branch_ohist_prefix(branch_id: &BranchId, user_key: &[u8]) -> Result<Vec<u8>> {
     history_prefix(&branch_ohist_branch_prefix(branch_id), user_key)
 }
 
@@ -431,19 +412,19 @@ pub fn decode_branch_ohist_key(key: &[u8]) -> Result<(BranchId, Vec<u8>, u64)> {
     let rest = key
         .strip_prefix(OHIST)
         .ok_or_else(|| Error::Corruption("invalid branch overlay history key prefix".into()))?;
-    let (branch_id, suffix) = split_overlay_owner(rest)?;
+    let (branch_id, suffix) = split_branch_owner(rest, "overlay history")?;
     let (user_key, write_gen) = decode_hist_suffix(suffix)?;
     Ok((branch_id, user_key, write_gen))
 }
 
-pub(crate) fn split_overlay_owner(rest: &[u8]) -> Result<(BranchId, &[u8])> {
+fn split_branch_owner<'a>(rest: &'a [u8], kind: &str) -> Result<(BranchId, &'a [u8])> {
     let sep = rest.iter().position(|&b| b == 0).ok_or_else(|| {
-        Error::Corruption("missing branch delimiter in overlay history key".into())
+        Error::Corruption(format!("missing branch delimiter in {kind} key").into())
     })?;
     let id_str = std::str::from_utf8(&rest[..sep])
-        .map_err(|_| Error::Corruption("non-UTF8 branch_id in overlay history key".into()))?;
+        .map_err(|_| Error::Corruption(format!("non-UTF8 branch_id in {kind} key").into()))?;
     let branch_id = BranchId::parse(id_str)
-        .map_err(|_| Error::Corruption("invalid branch_id in overlay history key".into()))?;
+        .map_err(|_| Error::Corruption(format!("invalid branch_id in {kind} key").into()))?;
     Ok((branch_id, &rest[sep + 1..]))
 }
 

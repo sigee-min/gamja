@@ -33,7 +33,7 @@ pub(crate) fn visit_history_pins_with_expiry(
 }
 
 /// Check whether any active history pin exists in `snap`, stopping at the first live pin.
-pub fn has_active_history_pin(snap: &Snapshot, now_ms: u64) -> Result<bool> {
+pub(crate) fn has_active_history_pin(snap: &Snapshot, now_ms: u64) -> Result<bool> {
     has_active_pin_matching(snap, now_ms, |_| true)
 }
 

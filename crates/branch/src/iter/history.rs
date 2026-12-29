@@ -1,5 +1,5 @@
 use super::range::{
-    RangeStep, ScanRange, clamp_forward_cursor, clamp_reverse_cursor, classify_range_step,
+    RangeStep, ScanRange, clamp_forward_cursor, classify_range_step, init_reverse_cursor,
     update_cursor,
 };
 use crate::keys::{
@@ -45,7 +45,7 @@ impl OwnedHistoryValue {
 
 /// Streaming `\x82branch_hi2/` or `\x82branch_oh2/<id>\0` scanner resolving pre-image values
 /// for historical `as_of` and nested branch cutoff reads.
-pub struct HistoryIter<'a> {
+pub(super) struct HistoryIter<'a> {
     snap: &'a Snapshot,
     prefix: Vec<u8>,
     allow_absent: bool,
@@ -65,13 +65,13 @@ pub struct HistoryIter<'a> {
 
 impl<'a> HistoryIter<'a> {
     /// Open a streaming COW pre-image history scanner over `\x82branch_hi2/` pinned to `as_of_gen`.
-    pub fn new(snap: &'a Snapshot, as_of_gen: u64, range: ScanRange<'a>) -> Result<Self> {
+    pub(super) fn new(snap: &'a Snapshot, as_of_gen: u64, range: ScanRange<'a>) -> Result<Self> {
         Self::with_prefix(snap, HIST.to_vec(), as_of_gen, range, false)
     }
 
     /// Open a streaming parent-overlay history scanner over `\x82branch_oh2/<branch_id>\0`
     /// pinned to `cutoff_gen`.
-    pub(crate) fn new_overlay_history(
+    pub(super) fn new_overlay_history(
         snap: &'a Snapshot,
         branch_id: &BranchId,
         cutoff_gen: u64,
@@ -111,18 +111,9 @@ impl<'a> HistoryIter<'a> {
                 };
                 cursor = Some(seek);
             } else {
-                let eff_end = range.reverse_upper_bound();
-                if eff_end.is_some_and(|e| e <= range.start_inclusive) {
-                    exhausted = true;
-                } else {
-                    cursor = match eff_end {
-                        Some(e) => {
-                            let v = keys::history_bound(&prefix, e);
-                            clamp_reverse_cursor(&v).or_else(|| keys::prefix_end(&prefix))
-                        }
-                        None => keys::prefix_end(&prefix),
-                    };
-                }
+                (cursor, exhausted) = init_reverse_cursor(&range, keys::prefix_end(&prefix), |e| {
+                    keys::history_bound(&prefix, e)
+                });
             }
         }
 
@@ -146,7 +137,7 @@ impl<'a> HistoryIter<'a> {
     }
 
     /// Returns `true` when no further historical pre-images remain in `range`.
-    pub const fn is_exhausted(&self) -> bool {
+    pub(super) const fn is_exhausted(&self) -> bool {
         self.exhausted && self.pos >= self.buf.len()
     }
 
@@ -178,21 +169,17 @@ impl<'a> HistoryIter<'a> {
     }
 
     /// Advance the internal pre-image buffer until an entry is ready or the scanner is exhausted.
-    pub fn ensure_buffered(&mut self) -> Result<()> {
-        self.ensure_buffered_with_limit(MAX_SCAN)
-    }
-
-    pub(crate) fn ensure_buffered_with_limit(&mut self, limit: usize) -> Result<()> {
-        self.fill(None, limit)
+    pub(super) fn ensure_buffered(&mut self) -> Result<()> {
+        self.fill(None)
     }
 
     /// A short scan should pay only for a small lookahead. Grow refills for
     /// sustained scans so a full traversal still batches history reads.
     pub(super) fn ensure_through(&mut self, key: Option<&[u8]>) -> Result<()> {
-        self.fill(key, MAX_SCAN)
+        self.fill(key)
     }
 
-    fn fill(&mut self, through: Option<&[u8]>, limit: usize) -> Result<()> {
+    fn fill(&mut self, through: Option<&[u8]>) -> Result<()> {
         while self.pos >= self.buf.len() && !self.exhausted {
             // Equal keys may span pages. In reverse the pending pre-image is
             // final only once we cross into the next key or exhaust the range.
@@ -213,7 +200,7 @@ impl<'a> HistoryIter<'a> {
                 if through.is_some() {
                     self.refill_limit
                 } else {
-                    limit
+                    MAX_SCAN
                 },
             )?;
             if through.is_some() {
@@ -228,50 +215,40 @@ impl<'a> HistoryIter<'a> {
             }
             let page = Arc::new(page);
             for (row, (hk, _)) in page.entries.iter().enumerate() {
-                if self.range.forward {
-                    if !hk.starts_with(&self.prefix)
-                        || self
-                            .hist_end
+                let out_of_bounds = !hk.starts_with(&self.prefix)
+                    || if self.range.forward {
+                        self.hist_end
                             .as_deref()
                             .is_some_and(|he| hk.as_slice() >= he)
-                    {
-                        self.exhausted = true;
-                        break;
-                    }
-                    let rest = &hk[self.prefix.len()..];
-                    let (decoded, wgen) = decode_hist_suffix(rest)?;
-                    let uk = decoded.as_slice();
-                    if classify_range_step(&self.range, uk) != RangeStep::Accept {
-                        continue;
-                    }
-                    if self.current_uk.as_deref() != Some(uk) {
-                        update_cursor(&mut self.current_uk, uk);
-                        self.current_emitted = false;
-                    }
-                    if !self.current_emitted && wgen > self.as_of_gen {
-                        let val = self.decode_value(&page, row)?;
-                        self.buf.push((uk.to_vec(), val));
-                        self.current_emitted = true;
-                    }
-                } else {
-                    if !hk.starts_with(&self.prefix) || hk.as_slice() < self.hist_start.as_slice() {
-                        self.exhausted = true;
-                        break;
-                    }
-                    let rest = &hk[self.prefix.len()..];
-                    let (decoded, wgen) = decode_hist_suffix(rest)?;
-                    let uk = decoded.as_slice();
-                    if classify_range_step(&self.range, uk) != RangeStep::Accept {
-                        continue;
-                    }
-                    if self.current_uk.as_deref() != Some(uk) {
+                    } else {
+                        hk.as_slice() < self.hist_start.as_slice()
+                    };
+                if out_of_bounds {
+                    self.exhausted = true;
+                    break;
+                }
+                let (decoded, wgen) = decode_hist_suffix(&hk[self.prefix.len()..])?;
+                let uk = decoded.as_slice();
+                if classify_range_step(&self.range, uk) != RangeStep::Accept {
+                    continue;
+                }
+                if self.current_uk.as_deref() != Some(uk) {
+                    if !self.range.forward {
                         self.flush_reverse_pending();
-                        update_cursor(&mut self.current_uk, uk);
                     }
-                    if wgen > self.as_of_gen {
-                        let val = self.decode_value(&page, row)?;
+                    update_cursor(&mut self.current_uk, uk);
+                    self.current_emitted = false;
+                }
+                if wgen > self.as_of_gen {
+                    if self.range.forward {
+                        if !self.current_emitted {
+                            let val = self.decode_value(&page, row)?;
+                            self.buf.push((uk.to_vec(), val));
+                            self.current_emitted = true;
+                        }
+                    } else {
                         // Check even candidates discarded before the next head is visible.
-                        self.pending_val = Some(val);
+                        self.pending_val = Some(self.decode_value(&page, row)?);
                     }
                 }
             }
@@ -289,24 +266,24 @@ impl<'a> HistoryIter<'a> {
     }
 
     /// Peek the current user key without advancing.
-    pub fn head_key(&self) -> Option<&[u8]> {
+    pub(super) fn head_key(&self) -> Option<&[u8]> {
         self.buf.get(self.pos).map(|(k, _)| k.as_slice())
     }
 
     /// Peek the current `(user_key, Some(live_bytes) | None /* tombstone */)` without advancing.
-    pub fn head_entry(&self) -> Option<(&[u8], Option<&[u8]>)> {
+    pub(super) fn head_entry(&self) -> Option<(&[u8], Option<&[u8]>)> {
         let (k, v) = self.buf.get(self.pos)?;
         Some((k.as_slice(), v.as_option_bytes()))
     }
 
     /// Peek the current `(user_key, OverlayHistoryEntry)` without advancing.
-    pub(crate) fn head_history_entry(&self) -> Option<(&[u8], OverlayHistoryEntry<'_>)> {
+    pub(super) fn head_history_entry(&self) -> Option<(&[u8], OverlayHistoryEntry<'_>)> {
         let (k, v) = self.buf.get(self.pos)?;
         Some((k.as_slice(), v.as_entry()))
     }
 
     /// Consume the current head entry.
-    pub fn discard_head(&mut self) {
+    pub(super) fn discard_head(&mut self) {
         self.pos += 1;
         if self.pos >= self.buf.len() {
             // Release scan leases even when the last page exhausted the iterator.

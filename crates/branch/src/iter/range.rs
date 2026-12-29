@@ -1,7 +1,8 @@
 use crate::keys::{self, is_internal_branch_key};
+use bytes::Bytes;
 use model::Result;
 use volume::{
-    Scan, Snapshot,
+    Scan, Snapshot, Value,
     tree::{MAX_KEY_BYTES, MAX_SCAN},
 };
 
@@ -105,6 +106,22 @@ pub(super) fn prefixed_key(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
     out
 }
 
+pub(super) fn init_reverse_cursor(
+    range: &ScanRange<'_>,
+    fallback: Option<Vec<u8>>,
+    encode_end: impl FnOnce(&[u8]) -> Vec<u8>,
+) -> (Option<Vec<u8>>, bool) {
+    let eff_end = range.reverse_upper_bound();
+    if eff_end.is_some_and(|e| e <= range.start_inclusive) {
+        return (None, true);
+    }
+    let cursor = match eff_end {
+        Some(e) => clamp_reverse_cursor(&encode_end(e)).or(fallback),
+        None => fallback,
+    };
+    (cursor, false)
+}
+
 /// Shared cursor + page buffer state for prefix-backed B+Tree range scanners.
 pub(super) struct PagedCursor<'a> {
     snap: &'a Snapshot,
@@ -112,8 +129,9 @@ pub(super) struct PagedCursor<'a> {
     key_prefix: Vec<u8>,
     cursor: Option<Vec<u8>>,
     exhausted: bool,
+    initial: Option<Option<Bytes>>,
     page: Option<Scan>,
-    pub(super) pos: usize,
+    pos: usize,
 }
 
 impl<'a> PagedCursor<'a> {
@@ -122,7 +140,8 @@ impl<'a> PagedCursor<'a> {
         key_prefix: &[u8],
         range: ScanRange<'a>,
         pre_exhausted: bool,
-    ) -> Result<(Self, Option<volume::Value>)> {
+        decode_initial: impl FnOnce(Value) -> Result<Option<Bytes>>,
+    ) -> Result<Self> {
         let mut initial = None;
         let mut cursor = None;
         let mut exhausted = pre_exhausted || range.is_empty();
@@ -139,51 +158,64 @@ impl<'a> PagedCursor<'a> {
                         if start_key.len() <= MAX_KEY_BYTES
                             && (!key_prefix.is_empty() || !is_internal_branch_key(&start_key))
                         {
-                            initial = snap.get(&start_key)?;
+                            initial = snap.get(&start_key)?.map(decode_initial).transpose()?;
                         }
                         cursor = Some(clamp_forward_cursor(&start_key));
                     }
                 }
             } else {
-                let eff_end = range.reverse_upper_bound();
-                if eff_end.is_some_and(|e| e <= range.start_inclusive) {
-                    exhausted = true;
-                } else {
-                    let fallback = (!key_prefix.is_empty())
-                        .then(|| keys::prefix_end(key_prefix))
-                        .flatten();
-                    cursor = match eff_end {
-                        Some(e) => {
-                            let end_key = prefixed_key(key_prefix, e);
-                            clamp_reverse_cursor(&end_key).or(fallback)
-                        }
-                        None => fallback,
-                    };
-                }
+                let fallback = (!key_prefix.is_empty())
+                    .then(|| keys::prefix_end(key_prefix))
+                    .flatten();
+                (cursor, exhausted) =
+                    init_reverse_cursor(&range, fallback, |e| prefixed_key(key_prefix, e));
             }
         }
 
-        Ok((
-            Self {
-                snap,
-                range,
-                key_prefix: key_prefix.to_vec(),
-                cursor,
-                exhausted,
-                page: None,
-                pos: 0,
-            },
+        Ok(Self {
+            snap,
+            range,
+            key_prefix: key_prefix.to_vec(),
+            cursor,
+            exhausted,
             initial,
-        ))
+            page: None,
+            pos: 0,
+        })
     }
 
-    pub(super) fn is_exhausted(&self, has_initial: bool) -> bool {
+    pub(super) fn key_prefix(&self) -> &[u8] {
+        &self.key_prefix
+    }
+
+    pub(super) fn is_exhausted(&self) -> bool {
         self.exhausted
-            && !has_initial
+            && self.initial.is_none()
             && self
                 .page
                 .as_ref()
                 .is_none_or(|p| self.pos >= p.entries.len())
+    }
+
+    pub(super) fn head_key(&self) -> Option<&[u8]> {
+        if self.initial.is_some() {
+            return Some(self.range.start_inclusive);
+        }
+        let (k, _) = self.current_entry()?;
+        k.strip_prefix(self.key_prefix.as_slice())
+    }
+
+    pub(super) fn initial_entry(&self) -> Option<(&[u8], Option<&[u8]>)> {
+        self.initial
+            .as_ref()
+            .map(|val| (self.range.start_inclusive, val.as_deref()))
+    }
+
+    pub(super) fn discard_head(&mut self) {
+        if self.initial.take().is_some() {
+            return;
+        }
+        self.pos += 1;
     }
 
     fn stop_scan(&mut self) {
@@ -194,23 +226,27 @@ impl<'a> PagedCursor<'a> {
 
     pub(super) fn refill_matching(
         &mut self,
-        mut inspect: impl FnMut(&[u8], &[u8]) -> Result<Option<RangeStep>>,
+        mut accept: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
+        if self.initial.is_some() {
+            return Ok(());
+        }
         loop {
             if let Some(page) = &self.page {
                 while self.pos < page.entries.len() {
                     let (k, v) = &page.entries[self.pos];
-                    let Some(step) = inspect(k, v)? else {
+                    let Some(uk) = k.strip_prefix(self.key_prefix.as_slice()) else {
                         self.stop_scan();
                         return Ok(());
                     };
-                    match step {
+                    match classify_range_step(&self.range, uk) {
                         RangeStep::Stop => {
                             self.stop_scan();
                             return Ok(());
                         }
                         RangeStep::Skip => self.pos += 1,
-                        RangeStep::Accept => return Ok(()),
+                        RangeStep::Accept if accept(uk, v)? => return Ok(()),
+                        RangeStep::Accept => self.pos += 1,
                     }
                 }
                 match page.next_cursor.as_deref() {

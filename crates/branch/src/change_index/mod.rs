@@ -12,46 +12,22 @@ use std::borrow::Cow;
 use volume::{Snapshot, tree::MAX_SCAN};
 
 pub use maintenance::{
-    HistoryMaintenanceGuard, HistoryMaintenanceLock, history_maintenance_lock,
     min_active_pin_generation, min_active_pin_generation_at, min_retained_history_generation,
     retained_history_floor,
 };
 pub use prune::{
-    DEFAULT_PRUNE_BATCH, PruneOwner, PrunePlan, is_rdb_owned_history_key, plan_prune_history_batch,
-    prune_history_through_with, prune_history_with, prune_unpinned_history,
+    DEFAULT_PRUNE_BATCH, PruneOwner, prune_history_with, prune_unpinned_history,
     prune_unretained_history_with,
 };
 
-/// Canonical retryable error detail for [`BranchHistoryIndexPending`].
-pub const BRANCH_HISTORY_INDEX_PENDING_MSG: &str =
+const BRANCH_HISTORY_INDEX_PENDING_MSG: &str =
     "BranchHistoryIndexPending: branch history generation index is incomplete";
 
 /// Maximum entries returned by a single [`changed_since`] scan page.
 pub const MAX_CHANGE_SCAN_LIMIT: usize = MAX_SCAN;
 
-/// Typed domain error marker returned fail-closed by [`changed_since`] until the durable
-/// [`keys::HIST_GEN_MARKER`] is committed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BranchHistoryIndexPending;
-
-impl From<BranchHistoryIndexPending> for Error {
-    fn from(_: BranchHistoryIndexPending) -> Self {
-        Error::ResourceExhausted(Cow::Borrowed(BRANCH_HISTORY_INDEX_PENDING_MSG))
-    }
-}
-
-/// Construct the canonical retryable `BranchHistoryIndexPending` error (`Error::ResourceExhausted`,
-/// HTTP 429 / RPC 503 / `is_backpressure() == true`).
-pub fn branch_history_index_pending() -> Error {
-    Error::from(BranchHistoryIndexPending)
-}
-
-/// Returns `true` when `err` is the canonical retryable [`BranchHistoryIndexPending`] error.
-pub fn is_branch_history_index_pending(err: &Error) -> bool {
-    matches!(
-        err,
-        Error::ResourceExhausted(msg) if msg.as_ref() == BRANCH_HISTORY_INDEX_PENDING_MSG
-    )
+fn branch_history_index_pending() -> Error {
+    Error::ResourceExhausted(Cow::Borrowed(BRANCH_HISTORY_INDEX_PENDING_MSG))
 }
 
 /// One generation-ordered main-trunk drift entry returned by [`changed_since`].
@@ -78,9 +54,7 @@ pub struct ChangeScanStats {
     pub index_keys_read: u64,
 }
 
-/// Returns `true` when the durable [`keys::HIST_GEN_MARKER`] is present and matches
-/// [`keys::HIST_GEN_FORMAT_VERSION`]. Fails closed with `Error::Corruption` on corrupt markers.
-pub fn is_history_index_ready(snap: &Snapshot) -> Result<bool> {
+fn is_history_index_ready(snap: &Snapshot) -> Result<bool> {
     if !marker_ready(snap)? {
         return Ok(false);
     }
@@ -151,7 +125,7 @@ pub fn require_history_index(snap: &Snapshot) -> Result<()> {
 /// via a generation-ordered range scan over `\x82branch_hgen/`.
 ///
 /// - Cost is `O(post-base changes)` + 1 seek, independent of table size and retained pre-base history.
-/// - Fails closed with retryable [`BranchHistoryIndexPending`] until [`keys::HIST_GEN_MARKER`] is set.
+/// - Fails closed with retryable `Error::ResourceExhausted` until [`keys::HIST_GEN_MARKER`] is set.
 /// - Optionally filters returned entries to keys starting with `key_prefix` (e.g. a table prefix).
 pub fn changed_since(
     snap: &Snapshot,
@@ -180,7 +154,7 @@ pub fn changed_since_counted(
     let Some(seek_start) = keys::branch_hist_gen_seek_after(base_generation) else {
         return Ok((ChangePage::default(), ChangeScanStats::default()));
     };
-    let mut scan_after: Vec<u8> = match cursor {
+    let scan_after = match cursor {
         Some(raw_cursor) => {
             keys::decode_branch_hist_gen_key(raw_cursor).map_err(|_| {
                 Error::InvalidArgument("invalid changed_since pagination cursor".into())
@@ -194,24 +168,67 @@ pub fn changed_since_counted(
         None => seek_start.to_vec(),
     };
 
-    if !snap.may_contain_prefix(keys::HIST_GEN) {
-        return Ok((ChangePage::default(), ChangeScanStats::default()));
-    }
-
     let filter = key_prefix.filter(|p| !p.is_empty());
     let target = limit.min(MAX_CHANGE_SCAN_LIMIT);
     let mut entries = Vec::with_capacity(target.min(256));
+    let (next_cursor, stats) = scan_history_gen_pages(
+        snap,
+        Some(scan_after),
+        None,
+        target,
+        |remaining| {
+            if filter.is_some() {
+                target.clamp(64, MAX_CHANGE_SCAN_LIMIT)
+            } else {
+                remaining
+            }
+        },
+        |_, raw_val, generation, user_key| {
+            if filter.is_some_and(|pfx| !user_key.starts_with(pfx)) {
+                return Ok(false);
+            }
+            let change = keys::decode_history_change_kind(raw_val)?;
+            entries.push(ChangeEntry {
+                generation,
+                key: user_key.to_vec(),
+                change,
+            });
+            Ok(true)
+        },
+    )?;
+
+    Ok((
+        ChangePage {
+            keys: entries,
+            next_cursor,
+        },
+        stats,
+    ))
+}
+
+pub(super) fn scan_history_gen_pages(
+    snap: &Snapshot,
+    mut scan_after: Option<Vec<u8>>,
+    end_exclusive: Option<&[u8]>,
+    limit: usize,
+    fetch_limit: impl Fn(usize) -> usize,
+    mut accept: impl FnMut(&[u8], &[u8], u64, &[u8]) -> Result<bool>,
+) -> Result<(Option<Vec<u8>>, ChangeScanStats)> {
+    if !snap.may_contain_prefix(keys::HIST_GEN) {
+        return Ok((None, ChangeScanStats::default()));
+    }
+
+    let mut accepted = 0usize;
     let mut stats = ChangeScanStats::default();
     let mut next_cursor: Option<Vec<u8>> = None;
 
     loop {
-        let remaining = target - entries.len();
-        let fetch_limit = if filter.is_some() {
-            target.clamp(64, MAX_CHANGE_SCAN_LIMIT)
-        } else {
-            remaining
-        };
-        let page = snap.scan_prefix(keys::HIST_GEN, Some(&scan_after), fetch_limit)?;
+        let page = snap.scan_prefix_until(
+            keys::HIST_GEN,
+            scan_after.as_deref(),
+            end_exclusive,
+            fetch_limit(limit - accepted),
+        )?;
         stats.seeks = stats.seeks.saturating_add(1);
         stats.index_keys_read = stats
             .index_keys_read
@@ -226,18 +243,12 @@ pub fn changed_since_counted(
         let mut filled = false;
         for (idx, (raw_key, raw_val)) in page.entries.iter().enumerate() {
             let (generation, user_key) = keys::decode_branch_hist_gen_key(raw_key)?;
-            if filter.is_some_and(|pfx| !user_key.starts_with(pfx)) {
+            if !accept(raw_key, raw_val, generation, user_key)? {
                 continue;
             }
-            let change = keys::decode_history_change_kind(raw_val)?;
-            entries.push(ChangeEntry {
-                generation,
-                key: user_key.to_vec(),
-                change,
-            });
-            if entries.len() == target {
-                let more_in_page = idx + 1 < page.entries.len();
-                if more_in_page || has_more {
+            accepted += 1;
+            if accepted == limit {
+                if idx + 1 < page.entries.len() || has_more {
                     next_cursor = Some(raw_key.clone());
                 } else {
                     next_cursor = None;
@@ -253,15 +264,14 @@ pub fn changed_since_counted(
         let Some((last_key, _)) = page.entries.last() else {
             break;
         };
-        scan_after.clear();
-        scan_after.extend_from_slice(last_key);
+        match &mut scan_after {
+            Some(buf) => {
+                buf.clear();
+                buf.extend_from_slice(last_key);
+            }
+            None => scan_after = Some(last_key.clone()),
+        }
     }
 
-    Ok((
-        ChangePage {
-            keys: entries,
-            next_cursor,
-        },
-        stats,
-    ))
+    Ok((next_cursor, stats))
 }

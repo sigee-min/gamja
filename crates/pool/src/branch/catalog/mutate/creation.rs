@@ -303,7 +303,6 @@ impl BranchStore {
                 let key = contracts::storage::quota_dataset_bytes_key(dataset);
                 branch::view::read_base_at(
                     &self.store.snapshot()?,
-                    None,
                     branch_ref.base_generation,
                     &key,
                 )?
