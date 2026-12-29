@@ -1,7 +1,7 @@
 //! Shared primary + per-namespace related watch pipeline for `GamjaStack` and `GamjaPreview`.
 
 use super::{
-    api_resource,
+    CrRun, ReconcileError, api_resource,
     inventory::{
         CrEntry, CrKey, MAX_CONCURRENT_INIT_PAIRS, MAX_DIRTY_NAMESPACES, MAX_STARTS_PER_TURN,
         PollBudget, RefBatch, RelatedKind, StagedRelist, WatchInventory, after_cursor, defer_drop,
@@ -880,13 +880,12 @@ pub(crate) trait WatchedController: Clone + Send + Sync + 'static {
     const WATCH_OWNED_SECRETS: bool = false;
 
     fn extract_stack_spec(obj: &DynamicObject) -> Option<stack::spec::StackSpec>;
-    fn reconcile_watched(
+    fn cluster_uid(&self) -> &str;
+    fn reconcile_resource(
         &self,
-        ctx: ControllerContext,
-        ns: String,
-        name: String,
-        expected_uid: Option<&str>,
-    ) -> impl Future<Output = Result<Option<Duration>, ()>> + Send;
+        cr: &mut CrRun<'_>,
+        prior: &serde_json::Value,
+    ) -> impl Future<Output = Result<Option<Duration>, ReconcileError>> + Send;
 
     fn sweep_interval(&self) -> Option<Duration> {
         None
@@ -1111,19 +1110,21 @@ async fn run_controller_watch<C: WatchedController>(
                 let Some(uid) = obj.uid() else {
                     return Ok::<_, std::convert::Infallible>(Action::await_change());
                 };
-                let ns = obj.namespace().unwrap_or_default();
-                let name = obj.name_any();
                 let key = CrKey {
-                    namespace: ns.clone(),
-                    name: name.clone(),
+                    namespace: obj.namespace().unwrap_or_default(),
+                    name: obj.name_any(),
                 };
                 let Some(start_init) = state.inventory.begin_reconcile(&key, &uid) else {
                     return Ok(Action::await_change());
                 };
-                let action = match state
-                    .controller
-                    .reconcile_watched(state.ctx.clone(), ns, name, Some(&uid))
-                    .await
+                let action = match CrRun::reconcile(
+                    &state.controller,
+                    &state.ctx,
+                    &key.namespace,
+                    &key.name,
+                    Some(&uid),
+                )
+                .await
                 {
                     Ok(hint) => match state.inventory.finish_reconcile_ok(
                         &key,
@@ -1141,7 +1142,7 @@ async fn run_controller_watch<C: WatchedController>(
                         }
                         None => Action::await_change(),
                     },
-                    Err(()) => match state.inventory.record_failure(&key, &uid) {
+                    Err(_) => match state.inventory.record_failure(&key, &uid) {
                         Some(delay) => Action::requeue(delay),
                         None => Action::await_change(),
                     },

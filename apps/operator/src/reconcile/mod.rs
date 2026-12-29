@@ -27,7 +27,7 @@ use stack::{
     engine::{ChangeAction, DriftReport, DriverError, EngineError, StackTarget, StateError},
 };
 use stack_client::StackRegistryClient;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use transport::public_client::PublicClient;
 
 const GROUP: &str = "stack.gamja.io";
@@ -265,15 +265,14 @@ pub(crate) struct CrRun<'a> {
 }
 
 impl<'a> CrRun<'a> {
-    pub(crate) async fn load(
+    pub(crate) async fn reconcile<C: WatchedController>(
+        controller: &'a C,
         ctx: &'a ControllerContext,
         ns: &str,
         name: &str,
-        cluster: &'a str,
-        kind: &'static str,
         expected_uid: Option<&str>,
-    ) -> Result<Option<Self>, &'static str> {
-        let gvk = api_resource(kind);
+    ) -> Result<Option<Duration>, ReconcileError> {
+        let gvk = api_resource(C::KIND);
         let api = Api::<DynamicObject>::namespaced_with(ctx.client.clone(), ns, &gvk);
         let Some(obj) = api.get_opt(name).await.map_err(|_| API)? else {
             return Ok(None);
@@ -283,7 +282,7 @@ impl<'a> CrRun<'a> {
             return Ok(None);
         }
         let deleting = obj.metadata.deletion_timestamp.is_some();
-        Ok(Some(Self {
+        let mut cr = Self {
             ctx,
             api,
             gvk,
@@ -291,10 +290,26 @@ impl<'a> CrRun<'a> {
             name: name.into(),
             ns: ns.into(),
             uid,
-            cluster,
+            cluster: controller.cluster_uid(),
             deleting,
             superseded: false,
-        }))
+        };
+        let started = std::time::Instant::now();
+        let result = match cr.prepare_lifecycle().await {
+            Ok(Some(prior)) => controller.reconcile_resource(&mut cr, &prior).await,
+            Ok(None) => Ok(None),
+            Err(reason) => Err(reason.into()),
+        };
+        let reason = result.as_ref().err().map_or(READY, |err| err.reason);
+        ctx.metrics
+            .record_reconcile(C::KIND, reason, started.elapsed());
+        if let Err(err) = &result
+            && !cr.superseded
+        {
+            cr.set_outcome_condition(reason, &err.message).await?;
+            cr.emit_event(reason, &err.message, true).await;
+        }
+        result
     }
 
     pub(crate) fn manager_id(&self) -> String {
@@ -320,7 +335,7 @@ impl<'a> CrRun<'a> {
 
     /// Ensure the cleanup finalizer is installed on active CRs and short-circuit deletes
     /// that never recorded a prior deployment. Returns `Ok(None)` when nothing remains to do.
-    pub(crate) async fn prepare_lifecycle(&mut self) -> Result<Option<Value>, &'static str> {
+    async fn prepare_lifecycle(&mut self) -> Result<Option<Value>, &'static str> {
         if !self.has_finalizer() {
             if self.deleting {
                 return Ok(None);
@@ -519,24 +534,6 @@ impl<'a> CrRun<'a> {
                 self.emit_event(reason, reason, false).await;
             }
         }
-    }
-
-    pub(crate) async fn finish_outcome(
-        &mut self,
-        started: std::time::Instant,
-        err: Option<(&'static str, &str)>,
-    ) -> Result<(), &'static str> {
-        let reason = err.map_or(READY, |(r, _)| r);
-        self.ctx
-            .metrics
-            .record_reconcile(self.gvk.kind.as_str(), reason, started.elapsed());
-        if let Some((reason, message)) = err
-            && !self.superseded
-        {
-            self.set_outcome_condition(reason, message).await?;
-            self.emit_event(reason, message, true).await;
-        }
-        Ok(())
     }
 
     /// Verify a post-apply observation has no errors or pending changes and that
