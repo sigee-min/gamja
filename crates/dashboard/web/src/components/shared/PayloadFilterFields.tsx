@@ -18,10 +18,6 @@ export interface PayloadFilterFieldsProps {
   payloadMax: string;
   onChangeMax: (val: string) => void;
   attributeControl?: React.ReactNode;
-  hideInactiveFields?: boolean;
-  valuePlaceholder?: string;
-  minValuePlaceholder?: string;
-  maxValuePlaceholder?: string;
 }
 
 export function PayloadFilterFields({
@@ -32,19 +28,13 @@ export function PayloadFilterFields({
   payloadMax,
   onChangeMax,
   attributeControl,
-  hideInactiveFields = false,
-  valuePlaceholder = 'acme / 100 / true',
-  minValuePlaceholder = 'acme / 100 / true',
-  maxValuePlaceholder = '500',
 }: PayloadFilterFieldsProps) {
-  const showFilterFields = !hideInactiveFields || payloadOp !== 'none';
-  const hasAttribute = attributeControl !== undefined;
   const id = React.useId();
 
   return (
     <div
       className={
-        hasAttribute
+        attributeControl !== undefined
           ? 'grid grid-cols-1 gap-3 md:grid-cols-4'
           : 'grid grid-cols-1 gap-3 md:grid-cols-3'
       }
@@ -67,37 +57,33 @@ export function PayloadFilterFields({
         </Select>
       </div>
 
-      {showFilterFields && (
-        <>
-          {attributeControl}
+      {attributeControl}
 
-          <div className="space-y-1">
-            <label htmlFor={`${id}-value`} className="block text-sm font-medium text-ink3">
-              {payloadOp === 'range' ? t('vector.min_value') : t('vector.filter_value')}
-            </label>
-            <Input
-              id={`${id}-value`}
-              value={payloadVal}
-              onChange={(e) => onChangeVal(e.target.value)}
-              placeholder={payloadOp === 'range' ? minValuePlaceholder : valuePlaceholder}
-              disabled={payloadOp === 'none'}
-            />
-          </div>
+      <div className="space-y-1">
+        <label htmlFor={`${id}-value`} className="block text-sm font-medium text-ink3">
+          {payloadOp === 'range' ? t('vector.min_value') : t('vector.filter_value')}
+        </label>
+        <Input
+          id={`${id}-value`}
+          value={payloadVal}
+          onChange={(e) => onChangeVal(e.target.value)}
+          placeholder="acme / 100 / true"
+          disabled={payloadOp === 'none'}
+        />
+      </div>
 
-          <div className="space-y-1">
-            <label htmlFor={`${id}-max`} className="block text-sm font-medium text-ink3">
-              {t('vector.max_value')}
-            </label>
-            <Input
-              id={`${id}-max`}
-              value={payloadMax}
-              onChange={(e) => onChangeMax(e.target.value)}
-              placeholder={maxValuePlaceholder}
-              disabled={payloadOp !== 'range'}
-            />
-          </div>
-        </>
-      )}
+      <div className="space-y-1">
+        <label htmlFor={`${id}-max`} className="block text-sm font-medium text-ink3">
+          {t('vector.max_value')}
+        </label>
+        <Input
+          id={`${id}-max`}
+          value={payloadMax}
+          onChange={(e) => onChangeMax(e.target.value)}
+          placeholder="500"
+          disabled={payloadOp !== 'range'}
+        />
+      </div>
     </div>
   );
 }
