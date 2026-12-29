@@ -658,7 +658,7 @@ impl replication::ApprovalApplyPort for Runtime {
     }
 
     fn checkpoint(&self, maximum: usize) -> Result<usize> {
-        Runtime::checkpoint(self, maximum)
+        self.try_checkpoint(maximum)
     }
 
     fn notify_checkpoint_if_needed(&self) {

@@ -53,7 +53,9 @@ fn stale() -> Error {
 impl BranchStore {
     /// Drain only before a new collect, never between its two observations.
     pub fn settle_stack_cut(&self) -> Result<()> {
-        self.settle_pending_before_snapshot()
+        self.runtime
+            .as_ref()
+            .map_or(Ok(()), |rt| rt.settle_stack_cut())
     }
 
     fn cut_shard(&self) -> u32 {

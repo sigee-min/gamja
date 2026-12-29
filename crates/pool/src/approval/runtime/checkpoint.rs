@@ -10,6 +10,10 @@ use std::{
 };
 use volume::journal::approval::ApprovalJournal;
 
+const MAX_BUSY_WAIT: Duration = Duration::from_secs(2);
+const CONTENTION_BACKOFF: ExponentialBackoff =
+    ExponentialBackoff::new(Duration::from_micros(100), Duration::from_millis(5));
+
 #[derive(Default)]
 pub(super) struct CheckpointSync {
     pub(super) in_flight: usize,
@@ -144,7 +148,7 @@ impl Runtime {
         let projection = &self.bound.shared.projection;
         let pending = || projection.has_dataset(dataset);
         if pending()? {
-            match self.checkpoint(self.checkpoint_batch_limit()) {
+            match self.try_checkpoint(self.checkpoint_batch_limit()) {
                 Err(error) if ApprovalJournal::is_checkpoint_contention(&error) => {
                     return Ok(false);
                 }
@@ -168,6 +172,41 @@ impl Runtime {
         self.settle_pending(|| Ok(!self.bound.shared.executor.pending_status()?.is_empty()))
     }
 
+    pub(crate) fn settle_stack_cut(&self) -> Result<()> {
+        // Empty checkpoint lanes can still have an earlier submission in dispatch.
+        // Drop the permit before waiting so that submission can finish.
+        let executor = &self.bound.shared.executor;
+        let _permit = self.wait_on_contention(|| {
+            if let Some(permit) = self.decisions.try_write()
+                && executor.is_idle()?
+            {
+                return Ok(permit);
+            }
+            Err(Error::ResourceExhausted(
+                ApprovalJournal::CHECKPOINT_BUSY.into(),
+            ))
+        })?;
+        self.settle_all_pending_objects()?;
+        self.wait_on_contention(|| executor.settle_payload_release())
+    }
+
+    fn wait_on_contention<T>(&self, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+        let deadline = Instant::now() + MAX_BUSY_WAIT;
+        let mut backoff = CONTENTION_BACKOFF;
+        loop {
+            let epoch = self.checkpoint_epoch()?;
+            match attempt() {
+                Err(error)
+                    if ApprovalJournal::is_checkpoint_contention(&error)
+                        && Instant::now() < deadline =>
+                {
+                    self.wait_checkpoint_progress(epoch, backoff.next_delay(), deadline)?;
+                }
+                result => return result,
+            }
+        }
+    }
+
     pub(crate) fn settle_pending_bounded(
         &self,
         has_pending: impl FnMut() -> Result<bool>,
@@ -177,6 +216,10 @@ impl Runtime {
     }
 
     pub fn checkpoint(&self, maximum: usize) -> Result<usize> {
+        self.wait_on_contention(|| self.try_checkpoint(maximum))
+    }
+
+    pub(crate) fn try_checkpoint(&self, maximum: usize) -> Result<usize> {
         let mut in_flight = CheckpointInFlight::enter(self);
         let result = io::with_class(Class::Background, || {
             Ok(self.bound.checkpoint(maximum)?.count())
@@ -210,8 +253,7 @@ impl Runtime {
         let started = Instant::now();
         let mut progressed = started;
         let mut projected = self.projected_order();
-        let mut backoff =
-            ExponentialBackoff::new(Duration::from_micros(100), Duration::from_millis(5));
+        let mut backoff = CONTENTION_BACKOFF;
         while !has_room()? && progressed.elapsed() < STALL && started.elapsed() < LIMIT {
             let deadline = (started + LIMIT).min(progressed + STALL);
             let step = backoff.next_delay();
@@ -220,7 +262,7 @@ impl Runtime {
                 .store
                 .wait_approval_walk(deadline.min(Instant::now() + step))?;
             // Contention means another caller is working; waiting on it may outlast a stall.
-            let advancing = match self.checkpoint(self.checkpoint_batch_limit()) {
+            let advancing = match self.try_checkpoint(self.checkpoint_batch_limit()) {
                 Ok(count) => count > 0,
                 Err(error) if ApprovalJournal::is_checkpoint_contention(&error) => true,
                 Err(error) => return Err(error),
@@ -278,10 +320,7 @@ impl Runtime {
         mut has_pending: impl FnMut() -> Result<bool>,
         max_records: Option<usize>,
     ) -> Result<()> {
-        const MAX_BUSY_WAIT: Duration = Duration::from_secs(2);
         const MAX_EMPTY_WAIT: Duration = Duration::from_millis(50);
-        const CONTENTION_BACKOFF: ExponentialBackoff =
-            ExponentialBackoff::new(Duration::from_micros(100), Duration::from_millis(5));
         let batch = self.checkpoint_batch_limit();
         let mut busy_deadline: Option<Instant> = None;
         let mut empty_deadline: Option<Instant> = None;
@@ -296,7 +335,7 @@ impl Runtime {
                 return Err(Error::ResourceExhausted("raw store is draining".into()));
             }
             let observed_epoch = self.checkpoint_epoch()?;
-            match self.checkpoint(batch) {
+            match self.try_checkpoint(batch) {
                 Ok(0) => {
                     let deadline =
                         *empty_deadline.get_or_insert_with(|| Instant::now() + MAX_EMPTY_WAIT);

@@ -15,6 +15,17 @@ use std::time::Duration;
 pub type CowEdit<'a> = &'a dyn Fn(&mut Transaction<'_>, KvOp<'_>) -> Result<()>;
 
 impl Store {
+    /// Include the largest possible receipt before promising overlay-only projection.
+    pub fn projection_fits_overlay(&self, ops: &[KvOp<'_>]) -> Result<bool> {
+        let receipt =
+            crate::transaction::wal_entry_bytes(ProjectionOrigin::WRITE_COST.bytes, Some(0))
+                .ok_or_else(crate::budget::exhausted)?;
+        let Some(room) = self.overlay_wal_body_limit().checked_sub(receipt) else {
+            return Ok(false);
+        };
+        Ok(validate_and_measure_ops(ops, room)?.1.is_some())
+    }
+
     pub(super) fn check_kv_write_preflight(&self, guards: &[KvGuard<'_>]) -> Result<()> {
         if self.is_fenced() {
             return Err(fenced());

@@ -578,13 +578,24 @@ pub(crate) fn prepare_batch(
         ));
     }
     let max_pages = max_pages.saturating_add(ProjectionOrigin::max_pages());
-    if max_pages > REPLICATED_PAGE_LIMIT {
-        return Err(Error::backend(AppendedPageBudgetExceeded {
-            pages_needed: max_pages,
-            limit: REPLICATED_PAGE_LIMIT,
-        }));
-    }
     let reservation = ApplyReservation::new(store, op_count)?;
+    if max_pages > REPLICATED_PAGE_LIMIT {
+        // Only a standalone acquisition can rely on this store's formatted WAL.
+        // Replicas can have different layouts and must agree on the CoW bound.
+        let local_overlay =
+            if term == Some(contracts::replication::AuthorityTerm(0)) && deadline.is_none() {
+                let edits = decode_edits(tkv1_decoder(store, &encoded_ops)?, 0, approved_key)?;
+                !edits.needs_cow && store.projection_fits_overlay(&edits.ops)?
+            } else {
+                false
+            };
+        if !local_overlay {
+            return Err(Error::backend(AppendedPageBudgetExceeded {
+                pages_needed: max_pages,
+                limit: REPLICATED_PAGE_LIMIT,
+            }));
+        }
+    }
     let op_count = u32::try_from(op_count)
         .map_err(|_| Error::InvalidArgument("TKV1 operation count exceeds u32".into()))?;
     let payload_len = u32::try_from(encoded_ops.len())
