@@ -104,64 +104,36 @@ fn measure_repository(
     max_images: usize,
 ) -> StorageSpaceUsage {
     let mut after: Option<String> = None;
-    let mut images_scanned = 0usize;
-    let mut logical_bytes = 0u64;
-    let mut any_measured = false;
+    let mut item_count = None;
+    let mut logical_bytes = None;
     let mut truncated = false;
     let mut seen_layers = BTreeSet::new();
 
-    loop {
+    'pages: loop {
         let Ok(page) = console.images(repo, true, after.as_deref(), 20) else {
-            return StorageSpaceUsage {
-                kind: StorageSpaceKind::Registry,
-                id: repo.to_owned(),
-                name: repo.to_owned(),
-                dataset: None,
-                logical_bytes: if any_measured {
-                    Some(logical_bytes)
-                } else {
-                    None
-                },
-                stored_bytes: None,
-                item_count: if images_scanned > 0 {
-                    Some(images_scanned as u64)
-                } else {
-                    None
-                },
-                truncated: true,
-                read_only: false,
-                owner: None,
-                updated_at_ms: None,
-            };
+            truncated = true;
+            break;
         };
-        if page.items.is_empty() && images_scanned == 0 {
-            return StorageSpaceUsage {
-                kind: StorageSpaceKind::Registry,
-                id: repo.to_owned(),
-                name: repo.to_owned(),
-                dataset: None,
-                logical_bytes: Some(0),
-                stored_bytes: None,
-                item_count: Some(0),
-                truncated: false,
-                read_only: false,
-                owner: None,
-                updated_at_ms: None,
-            };
+        let scanned = item_count.get_or_insert(0usize);
+        if page.items.is_empty() {
+            if *scanned == 0 {
+                logical_bytes = Some(0);
+            }
+            break;
         }
         for (idx, img) in page.items.iter().enumerate() {
-            images_scanned += 1;
+            *scanned += 1;
             if let Ok(manifest) = console.manifest(repo, &img.digest) {
-                any_measured = true;
-                logical_bytes = logical_bytes.saturating_add(manifest.image.manifest_bytes);
+                let total = logical_bytes.get_or_insert(0u64);
+                *total = total.saturating_add(manifest.image.manifest_bytes);
                 if manifest.layers.is_empty() {
                     if let Some(bytes) = manifest.image_bytes {
-                        logical_bytes = logical_bytes.saturating_add(bytes);
+                        *total = total.saturating_add(bytes);
                     }
                 } else {
                     for layer in &manifest.layers {
                         if seen_layers.insert(layer.digest.clone()) {
-                            logical_bytes = logical_bytes.saturating_add(layer.size);
+                            *total = total.saturating_add(layer.size);
                         }
                     }
                 }
@@ -169,31 +141,15 @@ fn measure_repository(
             } else {
                 truncated = true;
             }
-            if images_scanned >= max_images {
+            if *scanned >= max_images {
                 truncated |= idx + 1 < page.items.len() || page.next_cursor.is_some();
-                return StorageSpaceUsage {
-                    kind: StorageSpaceKind::Registry,
-                    id: repo.to_owned(),
-                    name: repo.to_owned(),
-                    dataset: None,
-                    logical_bytes: if any_measured {
-                        Some(logical_bytes)
-                    } else {
-                        None
-                    },
-                    stored_bytes: None,
-                    item_count: Some(images_scanned as u64),
-                    truncated,
-                    read_only: false,
-                    owner: None,
-                    updated_at_ms: None,
-                };
+                break 'pages;
             }
         }
-        match page.next_cursor {
-            Some(cursor) if !page.items.is_empty() => after = Some(cursor),
-            _ => break,
-        }
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+        after = Some(cursor);
     }
 
     StorageSpaceUsage {
@@ -201,13 +157,9 @@ fn measure_repository(
         id: repo.to_owned(),
         name: repo.to_owned(),
         dataset: None,
-        logical_bytes: if any_measured || images_scanned == 0 {
-            Some(logical_bytes)
-        } else {
-            None
-        },
+        logical_bytes,
         stored_bytes: None,
-        item_count: Some(images_scanned as u64),
+        item_count: item_count.map(|count| count as u64),
         truncated,
         read_only: false,
         owner: None,
