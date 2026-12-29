@@ -23,7 +23,7 @@ mod avx2;
 #[allow(unsafe_code)]
 mod avx512;
 
-use crate::fastscan::AlignedBlock32;
+use crate::{DistanceMetric, fastscan::AlignedBlock32};
 
 pub(crate) use scalar::finish_cosine_distance;
 pub use scalar::{cosine_distance_f32_scalar, dot_f32_scalar, l2_squared_f32_scalar};
@@ -34,41 +34,7 @@ use scalar::{dot_i8_scalar, fastscan64_lut_blocks_scalar, hamming_binary_scalar}
 /// # Panics
 /// Panics if `a.len() != b.len()`.
 pub fn l2_squared_f32(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len(), "l2_squared_f32 length mismatch");
-    if a.is_empty() {
-        return 0.0;
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            #[allow(unsafe_code)]
-            // SAFETY: NEON support was verified via `is_aarch64_feature_detected!("neon")`,
-            // and `a.len() == b.len()` was asserted above.
-            return unsafe { neon::l2_squared_f32(a, b) };
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-        {
-            #[allow(unsafe_code)]
-            // SAFETY: AVX-512F and AVX-512BW were verified via `is_x86_feature_detected!`,
-            // and `a.len() == b.len()` was asserted above.
-            return unsafe { avx512::l2_squared_f32_avx512(a, b) };
-        }
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
-            #[allow(unsafe_code)]
-            // SAFETY: AVX2 and FMA support were verified via `is_x86_feature_detected!`,
-            // and `a.len() == b.len()` was asserted above.
-            return unsafe { avx2::l2_squared_f32_avx2(a, b) };
-        }
-    }
-
-    l2_squared_f32_scalar(a, b)
+    score_f32(DistanceMetric::L2, a, b)
 }
 
 /// Computes inner product `sum(a[i] * b[i])` between `a` and `b`.
@@ -76,41 +42,7 @@ pub fn l2_squared_f32(a: &[f32], b: &[f32]) -> f32 {
 /// # Panics
 /// Panics if `a.len() != b.len()`.
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len(), "dot_f32 length mismatch");
-    if a.is_empty() {
-        return 0.0;
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            #[allow(unsafe_code)]
-            // SAFETY: NEON support was verified via `is_aarch64_feature_detected!("neon")`,
-            // and `a.len() == b.len()` was asserted above.
-            return unsafe { neon::dot_f32(a, b) };
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-        {
-            #[allow(unsafe_code)]
-            // SAFETY: AVX-512F and AVX-512BW were verified via `is_x86_feature_detected!`,
-            // and `a.len() == b.len()` was asserted above.
-            return unsafe { avx512::dot_f32_avx512(a, b) };
-        }
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
-            #[allow(unsafe_code)]
-            // SAFETY: AVX2 and FMA support were verified via `is_x86_feature_detected!`,
-            // and `a.len() == b.len()` was asserted above.
-            return unsafe { avx2::dot_f32_avx2(a, b) };
-        }
-    }
-
-    dot_f32_scalar(a, b)
+    score_f32(DistanceMetric::Dot, a, b)
 }
 
 /// Computes cosine distance `1.0 - cosine_similarity(a, b)`, returning `1.0` for zero norms.
@@ -118,20 +50,35 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 /// # Panics
 /// Panics if `a.len() != b.len()`.
 pub fn cosine_distance_f32(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len(), "cosine_distance_f32 length mismatch");
+    score_f32(DistanceMetric::Cosine, a, b)
+}
+
+// Dot returns the inner product here. DistanceMetricExt applies the distance sign.
+#[inline]
+fn score_f32(metric: DistanceMetric, a: &[f32], b: &[f32]) -> f32 {
+    let (name, empty) = match metric {
+        DistanceMetric::L2 => ("l2_squared_f32", 0.0),
+        DistanceMetric::Dot => ("dot_f32", 0.0),
+        DistanceMetric::Cosine => ("cosine_distance_f32", 1.0),
+    };
+    assert_eq!(a.len(), b.len(), "{name} length mismatch");
     if a.is_empty() {
-        return 1.0;
+        return empty;
     }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    let cosine = |(dot, na, nb)| finish_cosine_distance(dot, na, nb);
 
     #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            #[allow(unsafe_code)]
-            // SAFETY: NEON support was verified via `is_aarch64_feature_detected!("neon")`,
-            // and `a.len() == b.len()` was asserted above.
-            let (dot, na, nb) = unsafe { neon::cosine_parts_f32(a, b) };
-            return finish_cosine_distance(dot, na, nb);
-        }
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        #[allow(unsafe_code)]
+        // SAFETY: NEON is available and both slices have equal length.
+        return unsafe {
+            match metric {
+                DistanceMetric::L2 => neon::l2_squared_f32(a, b),
+                DistanceMetric::Dot => neon::dot_f32(a, b),
+                DistanceMetric::Cosine => cosine(neon::cosine_parts_f32(a, b)),
+            }
+        };
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -140,21 +87,33 @@ pub fn cosine_distance_f32(a: &[f32], b: &[f32]) -> f32 {
             && std::arch::is_x86_feature_detected!("avx512bw")
         {
             #[allow(unsafe_code)]
-            // SAFETY: AVX-512F and AVX-512BW were verified via `is_x86_feature_detected!`,
-            // and `a.len() == b.len()` was asserted above.
-            return unsafe { avx512::cosine_distance_f32_avx512(a, b) };
+            // SAFETY: AVX-512F and AVX-512BW are available and both slices have equal length.
+            return unsafe {
+                match metric {
+                    DistanceMetric::L2 => avx512::l2_squared_f32_avx512(a, b),
+                    DistanceMetric::Dot => avx512::dot_f32_avx512(a, b),
+                    DistanceMetric::Cosine => cosine(avx512::cosine_parts_f32_avx512(a, b)),
+                }
+            };
         }
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             #[allow(unsafe_code)]
-            // SAFETY: AVX2 and FMA support were verified via `is_x86_feature_detected!`,
-            // and `a.len() == b.len()` was asserted above.
-            let (dot, na, nb) = unsafe { avx2::cosine_parts_f32_avx2(a, b) };
-            return finish_cosine_distance(dot, na, nb);
+            // SAFETY: AVX2 and FMA are available and both slices have equal length.
+            return unsafe {
+                match metric {
+                    DistanceMetric::L2 => avx2::l2_squared_f32_avx2(a, b),
+                    DistanceMetric::Dot => avx2::dot_f32_avx2(a, b),
+                    DistanceMetric::Cosine => cosine(avx2::cosine_parts_f32_avx2(a, b)),
+                }
+            };
         }
     }
-
-    cosine_distance_f32_scalar(a, b)
+    match metric {
+        DistanceMetric::L2 => l2_squared_f32_scalar(a, b),
+        DistanceMetric::Dot => dot_f32_scalar(a, b),
+        DistanceMetric::Cosine => cosine_distance_f32_scalar(a, b),
+    }
 }
 
 /// Computes exact `i32` inner product of signed `i8` slices.

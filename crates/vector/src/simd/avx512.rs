@@ -15,7 +15,7 @@ use std::arch::x86_64::{
     _mm512_unpackhi_epi8, _mm512_unpacklo_epi8, _mm512_xor_si512,
 };
 
-use super::scalar::{dot_f32_scalar, dot_i8_scalar, finish_cosine_distance, l2_squared_f32_scalar};
+use super::scalar::{dot_f32_scalar, dot_i8_scalar, l2_squared_f32_scalar};
 use crate::fastscan::AlignedBlock32;
 
 // SAFETY: `ap` and `bp` must be valid to read 16 `f32` elements from `offset`.
@@ -195,17 +195,6 @@ pub(super) unsafe fn cosine_parts_f32_avx512(a: &[f32], b: &[f32]) -> (f32, f32,
         nb += y * y;
     }
     (dot, na, nb)
-}
-
-// SAFETY: Requires `avx512f,avx512bw` CPU features and `a.len() == b.len()`.
-#[target_feature(enable = "avx512f,avx512bw")]
-pub(super) unsafe fn cosine_distance_f32_avx512(a: &[f32], b: &[f32]) -> f32 {
-    if a.is_empty() {
-        return 1.0;
-    }
-    // SAFETY: Caller guaranteed `avx512f,avx512bw` and `a.len() == b.len()`.
-    let (dot, na, nb) = unsafe { cosine_parts_f32_avx512(a, b) };
-    finish_cosine_distance(dot, na, nb)
 }
 
 // SAFETY: Requires `avx512f,avx512bw,avx512vnni` CPU features and `a.len() == b.len()`.

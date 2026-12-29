@@ -121,10 +121,6 @@ pub(crate) fn validate_decode_args(
     Ok(())
 }
 
-fn score_f32_slice(metric: DistanceMetric, q: &[f32], v: &[f32]) -> f32 {
-    metric.distance(q, v)
-}
-
 #[inline]
 pub(crate) fn read_f32_le(bytes: &[u8], offset: usize) -> f32 {
     f32::from_le_bytes([
@@ -201,7 +197,7 @@ impl Quantizer for Float32Quantizer {
         scratch_f32.clear();
         let (chunks, _) = code.as_chunks::<4>();
         scratch_f32.extend(chunks.iter().map(|c| f32::from_le_bytes(*c)));
-        score_f32_slice(metric, &prepared.floats, scratch_f32)
+        metric.distance(&prepared.floats, scratch_f32)
     }
 }
 
@@ -264,7 +260,7 @@ impl Quantizer for Float16Quantizer {
     ) -> f32 {
         scratch_f32.resize(self.dim, 0.0);
         decode_f16_le(code, scratch_f32);
-        score_f32_slice(metric, &prepared.floats, scratch_f32)
+        metric.distance(&prepared.floats, scratch_f32)
     }
 }
 
