@@ -10,7 +10,9 @@ pub mod user;
 
 pub use assume::SigV4SessionError;
 pub(crate) use cache::{CachedSigningSession, SigningSessionPayload, StsSessionCache};
-pub(crate) use token::{CREDENTIAL_PREFIX, Issued, key};
+#[cfg(feature = "scim-admin")]
+pub(crate) use token::CREDENTIAL_PREFIX;
+pub(crate) use token::{Issued, key};
 pub use token::{
     STS_ACCESS_KEY_LEN, STS_ACCESS_KEY_PREFIX, SigningCredential, SigningSession,
     TemporaryCredentials, is_sts_access_key,
