@@ -203,8 +203,7 @@ impl<R: FunctionRuntime> ScheduleEventSourcePoller<R> {
             return Ok(false);
         }
         let age = self.clock.now_ms().saturating_sub(pending.claimed_at_ms);
-        let expired = age >= DURABLE_SEND_DEDUP_LIFETIME_MS;
-        let dispatched = if expired {
+        let dispatched = if age >= DURABLE_SEND_DEDUP_LIFETIME_MS {
             None
         } else {
             // A recovered dispatch may predate a change to the mapping's target.
@@ -222,7 +221,7 @@ impl<R: FunctionRuntime> ScheduleEventSourcePoller<R> {
             .complete_schedule_dispatch(mapping, pending.slot_ms)
             .await?;
         if !removed {
-            return Ok(!expired);
+            return Ok(dispatched.is_some());
         }
         if let Some((function_name, request_id)) = dispatched {
             self.service.publish_schedule_fired(
@@ -231,6 +230,7 @@ impl<R: FunctionRuntime> ScheduleEventSourcePoller<R> {
                 &mapping.uuid,
                 Some(request_id),
             );
+            Ok(true)
         } else {
             self.service.metrics().inc_schedule_dispatches_expired();
             model::log::warn(
@@ -242,8 +242,8 @@ impl<R: FunctionRuntime> ScheduleEventSourcePoller<R> {
                     model::log::Field::display("age_ms", &age),
                 ],
             );
+            Ok(false)
         }
-        Ok(!expired)
     }
 }
 
