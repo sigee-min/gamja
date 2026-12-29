@@ -1,6 +1,6 @@
 //! Canonical row and trace wire format for the shared access-denial table.
 
-pub mod trace;
+mod trace;
 
 use crate::{
     authz::{DenyKind, EvalTrace, validate_namespace},
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use self::trace::{decode_trace, encode_trace};
 
 /// Retention period for stored access denials (7 days).
-pub const ACCESS_DENIAL_TTL_SECS: u64 = 7 * 86_400;
+const ACCESS_DENIAL_TTL_SECS: u64 = 7 * 86_400;
 pub const MAX_REQUEST_ID_LEN: usize = 128;
 /// Maximum JSON body size for a denial list response.
 pub const MAX_DENIAL_PAGE_BYTES: usize = 4 * 1024 * 1024;

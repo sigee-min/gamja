@@ -51,9 +51,6 @@ impl BranchOwner {
         }
     }
 
-    pub fn subject_id(&self) -> &str {
-        &self.subject_id
-    }
     pub fn account_id(&self) -> &str {
         &self.account_id
     }

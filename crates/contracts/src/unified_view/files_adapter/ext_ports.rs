@@ -45,15 +45,7 @@ impl FilesPropertyPort for ProjectedFilesAdapter {
 
 impl FilesTreePort for ProjectedFilesAdapter {
     fn tree_epoch(&self) -> FilesResult<u64> {
-        let _ = self
-            .port
-            .getattr(
-                &self.projection_id,
-                ROOT_INODE,
-                &self.principal,
-                &self.roles,
-            )
-            .map_err(FilesError::from)?;
+        let _ = self.getattr(ROOT_INODE)?;
         Ok(1)
     }
 

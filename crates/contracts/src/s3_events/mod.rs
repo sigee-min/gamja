@@ -188,10 +188,6 @@ impl S3ObjectEventKind {
     pub const fn is_created(self) -> bool {
         matches!(self, Self::ObjectCreated(_))
     }
-
-    pub const fn is_removed(self) -> bool {
-        matches!(self, Self::ObjectRemoved(_))
-    }
 }
 
 /// Authenticated S3 source captured before approval and retained in the journal descriptor.
@@ -224,7 +220,7 @@ impl S3ObjectEvent {
     /// Convert this durable S3 outbox event into a canonical `CloudEvent` for Auto-RAG ingestion.
     #[cfg(feature = "control")]
     pub fn to_cloud_event(&self) -> Result<crate::events::CloudEvent> {
-        use crate::events::{CloudEvent, EventSeverity, MAX_EVENT_FIELD_BYTES, data_plane_events};
+        use crate::events::{CloudEvent, EventSeverity, MAX_EVENT_FIELD_BYTES};
         use model::text::truncate_utf8_owned;
 
         let event_id = format!(
@@ -237,7 +233,7 @@ impl S3ObjectEvent {
         );
         let (event_type, data) = match self.event {
             S3ObjectEventKind::ObjectCreated(_) => (
-                data_plane_events::OBJECT_CREATED,
+                "object.created",
                 serde_json::json!({
                     "bucket": self.bucket,
                     "key": self.key,
@@ -250,7 +246,7 @@ impl S3ObjectEvent {
                 }),
             ),
             S3ObjectEventKind::ObjectRemoved(_) => (
-                data_plane_events::OBJECT_DELETED,
+                "object.deleted",
                 serde_json::json!({
                     "bucket": self.bucket,
                     "key": self.key,
@@ -308,13 +304,6 @@ pub fn encode_s3_event_cursor_key(subscriber: &str) -> Vec<u8> {
     out.extend_from_slice(S3_EVENT_CURSOR_PREFIX);
     out.extend_from_slice(subscriber.as_bytes());
     out
-}
-
-/// Decode a durable per-shard subscriber cursor key `\x82s3evt_cursor/<subscriber>`.
-pub fn decode_s3_event_cursor_key(raw: &[u8]) -> Option<&str> {
-    let suffix = raw.strip_prefix(S3_EVENT_CURSOR_PREFIX)?;
-    let name = std::str::from_utf8(suffix).ok()?;
-    (!name.is_empty()).then_some(name)
 }
 
 /// Encode a durable subscriber cursor value (`seq` as 8-byte big-endian `u64`).

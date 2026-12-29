@@ -99,7 +99,7 @@ impl PlatformTableIdRecord {
         v1.service
     }
 
-    pub fn key_schema(&self) -> &KeySchema {
+    fn key_schema(&self) -> &KeySchema {
         let Self::V1(v1) = self;
         &v1.key_schema
     }

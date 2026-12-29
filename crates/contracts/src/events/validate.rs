@@ -20,7 +20,7 @@ fn validate_tenant_id_str(tenant: &str, message: &'static str) -> Result<()> {
 }
 
 /// Returns `true` when `pattern` starts with one of [`USER_ALLOWED_EVENT_PREFIXES`].
-pub fn is_user_allowed_event_type(pattern: &str) -> bool {
+fn is_user_allowed_event_type(pattern: &str) -> bool {
     USER_ALLOWED_EVENT_PREFIXES
         .iter()
         .any(|prefix| pattern.starts_with(prefix))
@@ -153,15 +153,11 @@ pub fn validate_hook_dlq_entry_id(id: &str) -> Result<()> {
 }
 
 fn validate_hook_id(id: &str) -> Result<()> {
-    if id.is_empty()
-        || id.len() > crate::validation::MAX_IDENTIFIER_BYTES
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return Err(Error::InvalidArgument("invalid hook identifier".into()));
-    }
-    Ok(())
+    crate::validation::validate_identifier(
+        id,
+        crate::validation::MAX_IDENTIFIER_BYTES,
+        "invalid hook identifier",
+    )
 }
 
 /// Validate a webhook target URL against SSRF vectors (loopback disallowed by default).

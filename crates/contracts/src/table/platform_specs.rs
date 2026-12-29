@@ -128,7 +128,7 @@ pub fn auth_denials_insert_condition() -> super::ConditionExpr {
 
 pub const TX_PENDING_INDEX: &str = "by_pending";
 pub const TX_PENDING_ID: &str = "pending_id";
-pub const SQS_QUEUE_ARN_INDEX: &str = "by_canonical_arn";
+const SQS_QUEUE_ARN_INDEX: &str = "by_canonical_arn";
 pub const SQS_DLQ_TARGET_INDEX: &str = "by_canonical_dlq_target";
 pub const SQS_MOVE_HANDLE_INDEX: &str = "by_canonical_handle";
 

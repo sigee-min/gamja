@@ -241,13 +241,6 @@ pub struct ReconcileBucketAutoIndexReq {
     pub bucket: String,
 }
 
-/// Request payload for `DeleteBucketAutoIndex`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeleteBucketAutoIndexReq {
-    pub bucket: String,
-}
-
 /// High-level lifecycle phase reported by `GetBucketAutoIndex`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

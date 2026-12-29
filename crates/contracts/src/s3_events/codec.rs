@@ -91,7 +91,7 @@ pub(super) fn tag_to_event_kind(tag: u8) -> Result<S3ObjectEventKind> {
 }
 
 /// Encode the event owner in durable event and approval records.
-pub fn write_owner(w: &mut BinaryWriter, owner: &S3EventOwner) -> Result<()> {
+pub(super) fn write_owner(w: &mut BinaryWriter, owner: &S3EventOwner) -> Result<()> {
     match owner {
         S3EventOwner::Unverified => w.write_u8(0),
         S3EventOwner::Verified {
@@ -118,7 +118,7 @@ pub fn write_owner(w: &mut BinaryWriter, owner: &S3EventOwner) -> Result<()> {
 }
 
 /// Decode the event owner from a durable event or approval record.
-pub fn read_owner(r: &mut BinaryReader<'_>) -> Result<S3EventOwner> {
+pub(super) fn read_owner(r: &mut BinaryReader<'_>) -> Result<S3EventOwner> {
     match r.read_u8()? {
         0 => Ok(S3EventOwner::Unverified),
         1 => {
@@ -136,7 +136,7 @@ pub fn read_owner(r: &mut BinaryReader<'_>) -> Result<S3EventOwner> {
     }
 }
 
-pub const MAX_ENCODED_OWNER_BYTES: usize = 5 + MAX_PRINCIPAL_BYTES + MAX_BUCKET_BYTES;
+const MAX_ENCODED_OWNER_BYTES: usize = 5 + MAX_PRINCIPAL_BYTES + MAX_BUCKET_BYTES;
 
 fn check_event_bounds(e: &S3ObjectEvent, decode: bool) -> Result<()> {
     let err = |msg: &'static str| {

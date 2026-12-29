@@ -377,11 +377,6 @@ pub fn rdb_row_encoded_bytes(values: &[RdbValue]) -> usize {
     json_encoded_len(&BorrowedRow { values })
 }
 
-/// Exact encoded JSON byte length of one projected row given value references without cloning values.
-pub fn rdb_row_values_iter_encoded_bytes(values: &[&RdbValue]) -> usize {
-    json_encoded_len(&BorrowedRow { values })
-}
-
 /// RPC frame size for a read prefix given its empty frame and encoded rows (including commas).
 pub fn rdb_query_result_prefix_frame_bytes(
     empty_frame_bytes: usize,

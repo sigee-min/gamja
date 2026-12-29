@@ -21,7 +21,7 @@ pub const PATH_LIVE_EVENTS_POLL: &str = "/v1/events/poll";
 pub const DEFAULT_LIVE_EVENT_RING_CAPACITY: usize = 16_384;
 
 /// Maximum events returned in a single `:7000` poll response.
-pub const MAX_LIVE_EVENTS_POLL_LIMIT: usize = 512;
+const MAX_LIVE_EVENTS_POLL_LIMIT: usize = 512;
 
 /// Maximum events accepted in a single `:7000` publish batch.
 pub const MAX_LIVE_EVENTS_PUBLISH_BATCH: usize = 256;
@@ -190,41 +190,9 @@ impl LiveEventRing {
         Self::new(DEFAULT_LIVE_EVENT_RING_CAPACITY)
     }
 
-    /// Maximum retained event count.
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    /// Current number of retained events.
-    pub fn len(&self) -> usize {
-        self.latest_seq().min(self.capacity as u64) as usize
-    }
-
-    /// Whether the ring currently contains zero events.
-    pub fn is_empty(&self) -> bool {
-        self.latest_seq() == 0
-    }
-
     /// Total events evicted due to ring capacity overflow (`events_ring_dropped_total`).
     pub fn dropped_total(&self) -> u64 {
         self.dropped_total.load(Ordering::Relaxed)
-    }
-
-    /// Latest sequence number assigned by this ring (`0` if never published to).
-    pub fn latest_seq(&self) -> u64 {
-        self.inner.lock().next_seq.saturating_sub(1)
-    }
-
-    /// Push one CloudEvent into the ring, dropping the oldest event if at capacity.
-    ///
-    /// Never blocks on subscribers or I/O. Returns the monotonically increasing sequence number.
-    pub fn push(&self, event: TraceCloudEvent) -> u64 {
-        let mut guard = self.inner.lock();
-        let seq = guard.push(event, self.segment_size);
-        if seq > self.capacity as u64 {
-            self.dropped_total.fetch_add(1, Ordering::Relaxed);
-        }
-        seq
     }
 
     /// Push a batch of CloudEvents under a single short lock acquisition.

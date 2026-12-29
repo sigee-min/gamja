@@ -13,15 +13,9 @@ const MAX_DECOMPRESSED_TRACE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Compressed [`EvalTrace`] ready for persistence in `_gamja.auth.denials`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EncodedTrace {
-    pub bytes: Vec<u8>,
-    pub truncated: bool,
-}
-
-/// Serialize `trace` to JSON and compress with gzip without applying any size cap.
-pub fn compress_trace_raw(trace: &EvalTrace) -> Result<Vec<u8>> {
-    let json = serde_json::to_vec(trace).map_err(Error::backend)?;
-    compress_json(&json)
+pub(super) struct EncodedTrace {
+    pub(super) bytes: Vec<u8>,
+    pub(super) truncated: bool,
 }
 
 fn compress_json(json: &[u8]) -> Result<Vec<u8>> {
@@ -39,103 +33,66 @@ fn compress_if_fits(trace: &EvalTrace, max_bytes: usize) -> Result<Option<Vec<u8
     Ok((bytes.len() <= max_bytes).then_some(bytes))
 }
 
+fn max_fitting_prefix(
+    mut lo: usize,
+    mut hi: usize,
+    max_bytes: usize,
+    mut best: Option<Vec<u8>>,
+    build: impl Fn(usize) -> EvalTrace,
+) -> Result<Option<Vec<u8>>> {
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if let Some(bytes) = compress_if_fits(&build(mid), max_bytes)? {
+            best = Some(bytes);
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Ok(best)
+}
+
 /// Compress `trace` with gzip and enforce the compressed and decoded caps.
 ///
 /// When the compressed payload exceeds [`MAX_DENIAL_TRACE_BYTES`], statements and (if needed)
 /// sources are pruned deterministically while prioritizing deciding deny statements, setting
 /// `truncated = true` on both the stored [`EvalTrace`] and [`EncodedTrace`].
-pub fn encode_trace(trace: &EvalTrace) -> Result<EncodedTrace> {
-    encode_trace_with_cap(trace, MAX_DENIAL_TRACE_BYTES)
-}
-
-/// Compress `trace` with gzip and enforce an explicit compressed byte `max_bytes` cap.
-pub fn encode_trace_with_cap(trace: &EvalTrace, max_bytes: usize) -> Result<EncodedTrace> {
-    let max_bytes = max_bytes.min(MAX_DENIAL_TRACE_BYTES);
-    if let Some(raw) = compress_if_fits(trace, max_bytes)? {
+pub(super) fn encode_trace(trace: &EvalTrace) -> Result<EncodedTrace> {
+    let max_bytes = MAX_DENIAL_TRACE_BYTES;
+    if let Some(bytes) = compress_if_fits(trace, max_bytes)? {
         return Ok(EncodedTrace {
-            bytes: raw,
+            bytes,
             truncated: trace.truncated,
         });
     }
 
-    let mut deciding_total = 0usize;
-    let mut other_total = 0usize;
-    for src in &trace.sources {
-        for stmt in &src.statements {
-            if is_deciding_statement(stmt.effect, stmt.outcome) {
-                deciding_total += 1;
-            } else {
-                other_total += 1;
-            }
-        }
-    }
-
-    // 1. Keep all deciding statements and binary-search how many non-deciding statements fit.
-    let mut best: Option<Vec<u8>> = None;
-    let candidate_deciding_only = build_pruned_trace(trace, deciding_total, 0);
-    if let Some(deciding_only_bytes) = compress_if_fits(&candidate_deciding_only, max_bytes)? {
-        best = Some(deciding_only_bytes);
-        let mut lo = 1usize;
-        let mut hi = other_total;
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
-            let candidate = build_pruned_trace(trace, deciding_total, mid);
-            if let Some(bytes) = compress_if_fits(&candidate, max_bytes)? {
-                best = Some(bytes);
-                lo = mid + 1;
-            } else if mid == 0 {
-                break;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        if let Some(bytes) = best {
-            return Ok(EncodedTrace {
-                bytes,
-                truncated: true,
-            });
-        }
-    }
-
-    // 2. Even deciding statements alone exceed budget: binary-search kept deciding statements.
-    let mut lo = 0usize;
-    let mut hi = deciding_total;
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let candidate = build_pruned_trace(trace, mid, 0);
-        if let Some(bytes) = compress_if_fits(&candidate, max_bytes)? {
-            best = Some(bytes);
-            lo = mid + 1;
-        } else if mid == 0 {
-            break;
+    let (mut deciding_total, mut other_total) = (0usize, 0usize);
+    for stmt in trace.sources.iter().flat_map(|src| &src.statements) {
+        if is_deciding_statement(stmt.effect, stmt.outcome) {
+            deciding_total += 1;
         } else {
-            hi = mid - 1;
-        }
-    }
-    if let Some(bytes) = best {
-        return Ok(EncodedTrace {
-            bytes,
-            truncated: true,
-        });
-    }
-
-    // 3. Source metadata alone exceeds budget: binary-search kept sources with empty statements.
-    let mut lo = 0usize;
-    let mut hi = trace.sources.len();
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let candidate = build_sources_only_trace(trace, mid);
-        if let Some(bytes) = compress_if_fits(&candidate, max_bytes)? {
-            best = Some(bytes);
-            lo = mid + 1;
-        } else if mid == 0 {
-            break;
-        } else {
-            hi = mid - 1;
+            other_total += 1;
         }
     }
 
-    let bytes = best.ok_or_else(|| {
+    let bytes = if let Some(deciding_only) =
+        compress_if_fits(&build_pruned_trace(trace, deciding_total, 0), max_bytes)?
+    {
+        max_fitting_prefix(1, other_total, max_bytes, Some(deciding_only), |n| {
+            build_pruned_trace(trace, deciding_total, n)
+        })?
+    } else if let Some(deciding) = max_fitting_prefix(0, deciding_total, max_bytes, None, |n| {
+        build_pruned_trace(trace, n, 0)
+    })? {
+        Some(deciding)
+    } else {
+        max_fitting_prefix(0, trace.sources.len(), max_bytes, None, |n| {
+            build_sources_only_trace(trace, n)
+        })?
+    }
+    .ok_or_else(|| {
         Error::InvalidArgument("minimal denial trace exceeds configured byte cap".into())
     })?;
     Ok(EncodedTrace {
@@ -145,7 +102,7 @@ pub fn encode_trace_with_cap(trace: &EvalTrace, max_bytes: usize) -> Result<Enco
 }
 
 /// Decompress a gzip-encoded [`EvalTrace`] with strict bounded-memory enforcement.
-pub fn decode_trace(mut compressed: &[u8]) -> Result<EvalTrace> {
+pub(super) fn decode_trace(mut compressed: &[u8]) -> Result<EvalTrace> {
     if compressed.len() > MAX_DENIAL_TRACE_BYTES {
         return Err(Error::Corruption(
             "stored denial trace exceeds 64 KiB compressed cap".into(),

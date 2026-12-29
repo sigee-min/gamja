@@ -30,9 +30,6 @@ fn validate_expr_maps_with_limit(
     values: &BTreeMap<String, AttributeValue>,
     max_attr_bytes: usize,
 ) -> Result<()> {
-    #[cfg(feature = "test-support")]
-    EXPR_VALIDATION_COUNT.with(|count| count.set(count.get() + 1));
-
     ensure(
         (1..=MAX_EXPR_BYTES).contains(&expr.len()),
         "expression string must be 1..=4096 UTF-8 bytes",
@@ -50,20 +47,6 @@ fn validate_expr_maps_with_limit(
         v.validate_with_limit(max_attr_bytes)?;
     }
     Ok(())
-}
-
-#[cfg(feature = "test-support")]
-std::thread_local! {
-    static EXPR_VALIDATION_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Counts expression map validation calls made by `f` on the current test thread.
-#[cfg(feature = "test-support")]
-pub fn count_expr_validations<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    let before = EXPR_VALIDATION_COUNT.with(std::cell::Cell::get);
-    let result = f();
-    let after = EXPR_VALIDATION_COUNT.with(std::cell::Cell::get);
-    (result, after - before)
 }
 
 pub(crate) fn validate_attr_names_map(names: &BTreeMap<String, String>) -> Result<()> {

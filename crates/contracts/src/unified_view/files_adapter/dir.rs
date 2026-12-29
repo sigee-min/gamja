@@ -1,55 +1,17 @@
 #![forbid(unsafe_code)]
-//! Directory paging (`select_nth_unstable_by` O(N + K log K) and bounded `ShardedCache` cursor paging).
+//! Directory paging with bounded `ShardedCache` cursor paging.
 
 use super::{ProjectedFilesAdapter, helpers::to_file_attributes};
 use crate::{
     files::{DirEntry, DirPage, FilesError, FilesResult, MAX_DIR_PAGE_LIMIT, NameDirPage},
-    unified_view::{ProjectedDirPage, ProjectedInode},
+    unified_view::ProjectedDirPage,
 };
-use model::cache::ShardedCache;
 
 pub(super) const MAX_COOKIE_CACHE_ENTRIES: usize = 16_384;
 
 impl ProjectedFilesAdapter {
-    pub(super) fn readdir_select_nth_page(
-        &self,
-        directory: u64,
-        limit: usize,
-        limit_err: &'static str,
-        keep: impl FnMut(&ProjectedInode) -> bool,
-        mut cmp: impl FnMut(&ProjectedInode, &ProjectedInode) -> std::cmp::Ordering,
-    ) -> FilesResult<DirPage> {
-        if limit == 0 {
-            return Err(FilesError::invalid(limit_err));
-        }
-        let capped = limit.min(MAX_DIR_PAGE_LIMIT);
-        let mut children = self
-            .port
-            .readdir(&self.projection_id, directory, &self.principal, &self.roles)
-            .map_err(FilesError::from)?;
-        children.retain(keep);
-        if children.len() > capped + 1 {
-            children.select_nth_unstable_by(capped, &mut cmp);
-            children.truncate(capped + 1);
-        }
-        children.sort_unstable_by(cmp);
-        let eof = children.len() <= capped;
-        let entries = children
-            .into_iter()
-            .take(capped)
-            .map(|node| DirEntry {
-                cookie: node.inode,
-                name: node.name,
-                inode: node.inode,
-                attrs: None,
-            })
-            .collect();
-        Ok(DirPage { entries, eof })
-    }
-
     pub(super) fn readdir_with_cursor_cache(
         &self,
-        cache: &ShardedCache<(u64, u64), String>,
         directory: u64,
         after_cookie: u64,
         limit: usize,
@@ -75,7 +37,7 @@ impl ProjectedFilesAdapter {
                     &self.roles,
                 )
                 .map_err(FilesError::from)?
-        } else if let Some(after_name) = cache.get(&(directory, after_cookie)) {
+        } else if let Some(after_name) = self.cursor_cache.get(&(directory, after_cookie)) {
             self.port
                 .readdir_page(
                     &self.projection_id,
@@ -104,7 +66,8 @@ impl ProjectedFilesAdapter {
         }
 
         for entry in &entries {
-            cache.insert((directory, entry.cookie), entry.name.clone());
+            self.cursor_cache
+                .insert((directory, entry.cookie), entry.name.clone());
         }
         Ok(DirPage {
             entries,

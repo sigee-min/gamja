@@ -21,7 +21,7 @@ pub use codec::{
     MAX_RDB_WIRE_FRAME_BYTES, RDB_WIRE_MAGIC, apply_rdb_result_cap, decode_rdb_request,
     decode_rdb_response, encode_rdb_request_ref, encode_rdb_response,
     rdb_query_result_envelope_bytes, rdb_query_result_frame_bytes,
-    rdb_query_result_prefix_frame_bytes, rdb_row_encoded_bytes, rdb_row_values_iter_encoded_bytes,
+    rdb_query_result_prefix_frame_bytes, rdb_row_encoded_bytes,
 };
 pub use data_api::{
     AMZN_ERROR_TYPE, AwsArrayValue, AwsField, BatchExecuteStatementRequest,

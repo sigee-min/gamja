@@ -9,28 +9,28 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Canonical CloudEvents specification version emitted and accepted by Gamja.
-pub const CLOUD_EVENT_SPEC_VERSION: &str = "1.0";
+pub(super) const CLOUD_EVENT_SPEC_VERSION: &str = "1.0";
 
 /// Maximum length of CloudEvents metadata string attributes (`id`, `source`, `type`, `subject`).
 pub const MAX_EVENT_FIELD_BYTES: usize = 256;
 
 /// Maximum serialized JSON byte size permitted for a `CloudEvent::data` payload (64 KiB).
-pub const MAX_EVENT_DATA_BYTES: usize = 64 * 1024;
+pub(super) const MAX_EVENT_DATA_BYTES: usize = 64 * 1024;
 
 /// Maximum number of patterns permitted in a single [`HookEventFilter`].
 pub const MAX_HOOK_FILTER_PATTERNS: usize = 64;
 
 /// Maximum dedup window for hook alert suppression (24 hours).
-pub const MAX_HOOK_DEDUP_WINDOW_SECS: u64 = 86_400;
+pub(super) const MAX_HOOK_DEDUP_WINDOW_SECS: u64 = 86_400;
 
 /// Maximum outbox replay batch limit.
-pub const MAX_OUTBOX_REPLAY_LIMIT: usize = 4096;
+pub(super) const MAX_OUTBOX_REPLAY_LIMIT: usize = 4096;
 
 /// Canonical hook ID namespace prefix for tenant/user-scoped webhooks.
-pub const USER_HOOK_ID_PREFIX: &str = "u.";
+const USER_HOOK_ID_PREFIX: &str = "u.";
 
 /// Canonical user-space event type prefixes permitted on tenant-scoped webhooks.
-pub const USER_ALLOWED_EVENT_PREFIXES: &[&str] = &[
+pub(super) const USER_ALLOWED_EVENT_PREFIXES: &[&str] = &[
     "object.",
     "s3.",
     "file.",
@@ -42,7 +42,7 @@ pub const USER_ALLOWED_EVENT_PREFIXES: &[&str] = &[
 ];
 
 /// Reserved infrastructure subject prefixes forbidden on tenant-scoped webhooks.
-pub const ADMIN_RESERVED_SUBJECT_PREFIXES: &[&str] =
+pub(super) const ADMIN_RESERVED_SUBJECT_PREFIXES: &[&str] =
     &["node:", "cluster:", "controller:", "admin:"];
 
 /// Returns `true` when `hook_id` belongs to the tenant/user-scoped hook namespace (`u.*`).
@@ -77,19 +77,6 @@ pub fn scope_user_hook_id(tenant_principal: &str, raw_id: &str) -> Result<String
         ));
     }
     Ok(scoped)
-}
-
-/// Canonical data-plane CloudEvent `type` strings shared across gateways, Auto-RAG, and webhooks.
-pub mod data_plane_events {
-    pub const OBJECT_CREATED: &str = "object.created";
-    pub const OBJECT_DELETED: &str = "object.deleted";
-    pub const FILE_WRITTEN: &str = "file.written";
-    pub const FILE_DELETED: &str = "file.deleted";
-    pub const TABLE_ITEM_PUT: &str = "table.item.put";
-    pub const TABLE_ITEM_DELETED: &str = "table.item.deleted";
-    pub const REGISTRY_IMAGE_PUSHED: &str = "registry.image.pushed";
-    pub const VOLUME_CREATED: &str = "volume.created";
-    pub const SNAPSHOT_CREATED: &str = "snapshot.created";
 }
 
 const fn default_specversion() -> String {
@@ -175,28 +162,6 @@ impl CloudEvent {
             Error::InvalidArgument("failed to serialize CloudEvent typed data".into())
         })?;
         let event = Self::new(id, source, event_type, time_ms, subject, severity, value);
-        event.validate()?;
-        Ok(event)
-    }
-
-    /// Validate and encode this event into canonical CloudEvents 1.0 JSON string.
-    pub fn to_json(&self) -> Result<String> {
-        self.validate()?;
-        serde_json::to_string(self)
-            .map_err(|_| Error::InvalidArgument("failed to encode CloudEvent JSON".into()))
-    }
-
-    /// Validate and encode this event into canonical CloudEvents 1.0 JSON bytes.
-    pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
-        self.validate()?;
-        serde_json::to_vec(self)
-            .map_err(|_| Error::InvalidArgument("failed to encode CloudEvent JSON bytes".into()))
-    }
-
-    /// Decode and validate a CloudEvents 1.0 JSON byte slice.
-    pub fn from_json_bytes(input: &[u8]) -> Result<Self> {
-        let event: Self = serde_json::from_slice(input)
-            .map_err(|_| Error::InvalidArgument("invalid CloudEvent JSON bytes".into()))?;
         event.validate()?;
         Ok(event)
     }

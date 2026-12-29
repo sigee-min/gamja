@@ -64,11 +64,6 @@ impl PlatformTableClient {
         self.directory.as_ref()
     }
 
-    /// Clears cached `TableId` mappings (for example after table recreation in tests).
-    pub fn clear_cached_ids(&self) {
-        self.ids.write().clear();
-    }
-
     /// Idempotently ensure `spec` exists and return its resolved `TableId`.
     pub fn ensure_table(&self, spec: &EnsurePlatformTableSpec) -> Result<TableId> {
         if let Some(&id) = self.ids.read().get(&spec.name) {

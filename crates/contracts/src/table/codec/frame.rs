@@ -1,9 +1,6 @@
 //! Table wire framing and bounded `binary_serde` bridge.
 
-use super::{
-    AttributeValue, FrameKind, MAX_ITEM_BYTES, MAX_WIRE_FRAME_BYTES, TABLE_WIRE_MAGIC, batch,
-    decode_attribute_input,
-};
+use super::{FrameKind, MAX_ITEM_BYTES, MAX_WIRE_FRAME_BYTES, TABLE_WIRE_MAGIC, batch};
 use crate::{
     binary_serde::{LenWidth, WireConfig, WireInput, WireSink, decode_prefix, encode_into},
     table::{
@@ -12,19 +9,10 @@ use crate::{
         schema::{EnsurePlatformTablesReply, EnsurePlatformTablesRequest},
     },
 };
-use bytes::Bytes;
 use model::{Error, Result, binary::Endian};
 use serde::{Serialize, de::DeserializeOwned};
 
 pub(super) type FrameInput<'a> = WireInput<'a>;
-
-/// Decode a frame split across ordered extents without joining it into a second buffer.
-pub fn decode_attribute_chunks_with_limit(
-    chunks: &[Bytes],
-    max_bytes: usize,
-) -> Result<AttributeValue> {
-    decode_attribute_input(FrameInput::from_chunks(chunks)?, max_bytes)
-}
 
 pub(crate) const fn table_wire_config(max_item_bytes: usize) -> WireConfig {
     WireConfig {

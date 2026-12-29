@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 //! Bucket-synchronized cache-line-aligned sliding-window table for `ShieldDetector`.
 
-use model::{Error, Result};
 use parking_lot::Mutex;
 
 pub(super) const SLOT_TABLE_LEN: usize = 1024;
@@ -104,46 +103,19 @@ impl SlotBucket {
             slots: Mutex::new([SlotState::empty(); PROBE_LEN]),
         }
     }
-
-    pub(super) fn occupied_count(&self) -> usize {
-        self.slots
-            .lock()
-            .iter()
-            .filter(|slot| slot.is_occupied())
-            .count()
-    }
-}
-
-/// Result of attempting to apply an observation to a claimed slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ClaimOutcome<T> {
-    Applied(T),
-    StaleObservation,
-    TableSaturated,
 }
 
 pub(super) fn bucket_index(tag: u64) -> usize {
     (tag as usize) & (BUCKET_COUNT - 1)
 }
 
-fn alloc_bucket_vec() -> Vec<SlotBucket> {
+pub(super) fn alloc_slot_table_infallible() -> Box<[SlotBucket; BUCKET_COUNT]> {
     let mut vec = Vec::with_capacity(BUCKET_COUNT);
     for _ in 0..BUCKET_COUNT {
         vec.push(SlotBucket::new());
     }
-    vec
-}
-
-pub(super) fn try_alloc_slot_table() -> Result<Box<[SlotBucket; BUCKET_COUNT]>> {
-    alloc_bucket_vec()
-        .into_boxed_slice()
-        .try_into()
-        .map_err(|_| Error::ResourceExhausted("failed to initialize shield slot table".into()))
-}
-
-pub(super) fn alloc_slot_table_infallible() -> Box<[SlotBucket; BUCKET_COUNT]> {
     // Size is fixed to BUCKET_COUNT == 256; fallback unreachable.
-    match alloc_bucket_vec().into_boxed_slice().try_into() {
+    match vec.into_boxed_slice().try_into() {
         Ok(arr) => arr,
         Err(_) => loop {
             std::hint::spin_loop();
@@ -172,25 +144,24 @@ pub(super) fn with_active_slot<T>(
 /// authoritative bucket, then run `f` under that bucket's lock.
 ///
 /// Never creates duplicate slots for the same `tag` and never aliases another active identity's
-/// slot: returns [`ClaimOutcome::TableSaturated`] when every slot in the bucket is actively owned
-/// by other identities, and [`ClaimOutcome::StaleObservation`] when `now_ms` precedes the active
-/// window start of `tag`'s existing slot.
+/// slot: returns `None` when every slot in the bucket is actively owned by other identities or
+/// when `now_ms` precedes the active window start of `tag`'s existing slot.
 pub(super) fn with_claimed_slot<T>(
     buckets: &[SlotBucket; BUCKET_COUNT],
     tag: u64,
     now_ms: u64,
     window_ms: u64,
     f: impl FnOnce(&mut SlotState) -> T,
-) -> ClaimOutcome<T> {
+) -> Option<T> {
     let mut bucket = buckets[bucket_index(tag)].slots.lock();
 
     // Pass 1: reuse the unique authoritative slot already owned by `tag`, if present.
     if let Some(slot) = bucket.iter_mut().find(|slot| slot.tag == tag) {
         if slot.is_before_active_window(now_ms) {
-            return ClaimOutcome::StaleObservation;
+            return None;
         }
         slot.roll_window_if_expired(now_ms, window_ms);
-        return ClaimOutcome::Applied(f(slot));
+        return Some(f(slot));
     }
 
     // Pass 2: prefer an empty slot; otherwise reclaim the oldest expired slot in the bucket.
@@ -204,13 +175,10 @@ pub(super) fn with_claimed_slot<T>(
                 .filter(|(_, slot)| slot.is_expired(now_ms, window_ms))
                 .min_by_key(|(_, slot)| slot.window_start_ms)
                 .map(|(idx, _)| idx)
-        });
-    let Some(idx) = target_idx else {
-        return ClaimOutcome::TableSaturated;
-    };
-    let slot = &mut bucket[idx];
+        })?;
+    let slot = &mut bucket[target_idx];
     slot.claim(tag, now_ms);
-    ClaimOutcome::Applied(f(slot))
+    Some(f(slot))
 }
 
 pub(super) fn hash_principal_bucket(principal: &str, bucket: &str) -> u64 {

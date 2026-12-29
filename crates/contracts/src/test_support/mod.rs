@@ -2,7 +2,7 @@
 //!
 //! All reusable in-memory port fakes live in the `contracts-test-support` crate.
 //! The empty `test-support` feature remains only for `assert_required_keys` and
-//! `table::{decision::TestDecisions, expr::count_expr_validations}`.
+//! `table::decision::TestDecisions`.
 
 /// Check required keys against the serialized writer, including explicit nulls.
 pub fn assert_required_keys<T: serde::Serialize + serde::de::DeserializeOwned>(

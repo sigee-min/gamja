@@ -624,11 +624,6 @@ pub fn generate_stack_ulid(timestamp_ms: u64) -> StackBranchResult<String> {
         .map_err(|_| StackBranchError::Internal("ulid csprng failure".into()))
 }
 
-/// Encodes a 48-bit timestamp + 80-bit random payload into a 26-char Crockford Base32 ULID.
-pub fn encode_ulid_bytes(timestamp_ms: u64, rand_bytes: &[u8; 10]) -> String {
-    Ulid::from_entropy(timestamp_ms, *rand_bytes).to_string()
-}
-
 /// Derives the deterministic per-member `BranchId`: `stk/{stack_id}/{service}/{idx:02}`.
 pub fn stack_member_branch_id(
     stack_id: &str,

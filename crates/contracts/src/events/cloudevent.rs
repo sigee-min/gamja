@@ -16,19 +16,19 @@ use model::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::CLOUD_EVENT_SPEC_VERSION;
+use super::types::CLOUD_EVENT_SPEC_VERSION;
 
 /// Canonical CloudEvents 1.0 `datacontenttype` for live trace events.
-pub const TRACE_CLOUDEVENT_DATA_CONTENT_TYPE: &str = "application/json";
+const TRACE_CLOUDEVENT_DATA_CONTENT_TYPE: &str = "application/json";
 
 /// Maximum UTF-8 byte length for any string metadata field inside [`TraceEventData`].
-pub const MAX_TRACE_FIELD_BYTES: usize = 256;
+const MAX_TRACE_FIELD_BYTES: usize = 256;
 
 /// Maximum UTF-8 byte length for coarse [`TraceEventData::error_type`] tags.
-pub const MAX_TRACE_ERROR_TYPE_BYTES: usize = 128;
+const MAX_TRACE_ERROR_TYPE_BYTES: usize = 128;
 
 /// Required byte length of lowercase hexadecimal SHA-256 payload digests.
-pub const SHA256_HEX_LEN: usize = 64;
+const SHA256_HEX_LEN: usize = 64;
 
 macro_rules! trace_event_types {
     ($($var:ident => $wire:literal, $status:literal,)+) => {
@@ -230,31 +230,12 @@ impl TraceCloudEvent {
         subject: impl Into<String>,
         data: TraceEventData,
     ) -> Self {
-        Self::new_at(
-            generate_trace_event_id(),
-            source,
-            event_type,
-            format_rfc3339_ms_utc(now_ms()),
-            subject,
-            data,
-        )
-    }
-
-    /// Build a CloudEvents 1.0 live trace envelope with explicit `id` and RFC 3339 UTC `time`.
-    pub fn new_at(
-        id: impl Into<String>,
-        source: impl Into<String>,
-        event_type: TraceEventType,
-        time: impl Into<String>,
-        subject: impl Into<String>,
-        data: TraceEventData,
-    ) -> Self {
         Self {
             specversion: CLOUD_EVENT_SPEC_VERSION.to_owned(),
-            id: id.into(),
+            id: generate_trace_event_id(),
             source: source.into(),
             event_type,
-            time: time.into(),
+            time: format_rfc3339_ms_utc(now_ms()),
             subject: subject.into(),
             datacontenttype: TRACE_CLOUDEVENT_DATA_CONTENT_TYPE.to_owned(),
             data,
@@ -369,7 +350,7 @@ impl TraceEventPublisher for NoopTraceEventPublisher {
 }
 
 /// Generate a monotonic, globally unique event id (`ULID`).
-pub fn generate_trace_event_id() -> String {
+pub(super) fn generate_trace_event_id() -> String {
     static FALLBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     Ulid::try_new()
         .unwrap_or_else(|_| {
