@@ -2,7 +2,7 @@
 
 use super::snapshot::SweepSnapshot;
 use crate::slab::{ShardTransport, SlabFabric, StripeRecord};
-use contracts::{replication::ReplicaId, slab::SlabId};
+use contracts::{replication::ReplicaId, slab::SlabRef};
 use model::{ChunkId, Error, Result, crypto::ct_eq, exec::global_fanout_pool};
 use placement::replication::ReplicaTarget;
 use std::{
@@ -19,7 +19,7 @@ pub(super) struct SlabProbe {
 
 pub(super) fn probe_slab(
     fabric: &SlabFabric,
-    slab_id: SlabId,
+    slab_id: SlabRef,
     stripes: &[Arc<StripeRecord>],
     snapshot: &SweepSnapshot,
     verify_checksums: bool,
@@ -96,7 +96,7 @@ pub(super) fn probe_slab(
 
 fn probe_shard(
     transport: &dyn ShardTransport,
-    slab_id: SlabId,
+    slab_id: SlabRef,
     stripes: &[Arc<StripeRecord>],
     idx: usize,
     rep: ReplicaId,

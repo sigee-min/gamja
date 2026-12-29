@@ -13,16 +13,9 @@ use super::{
 };
 use model::{Error, Result};
 
-/// Durable per-parent accumulators of pruned source children, stored outside
-/// `{1m,5m,1h}/` and updated atomically in the same pure-KV commit that
-/// deletes expired source rows. Deleted atomically when the parent expires.
-pub(super) const PRUNED_5M_PREFIX: &[u8] = b"\x82ops/pruned/5m/";
-pub(super) const PRUNED_1H_PREFIX: &[u8] = b"\x82ops/pruned/1h/";
-
-/// Durable dirty-window markers written atomically alongside source mutations
-/// and deleted atomically once the target window has been recomputed.
-pub(super) const DIRTY_5M_PREFIX: &[u8] = b"\x82ops/dirty/5m/";
-pub(super) const DIRTY_1H_PREFIX: &[u8] = b"\x82ops/dirty/1h/";
+pub(super) use contracts::ops::{
+    DIRTY_1H_PREFIX, DIRTY_5M_PREFIX, PRUNED_1H_PREFIX, PRUNED_5M_PREFIX,
+};
 
 /// Upper bound on windows aggregated per resolution per `downsample_and_prune`
 /// tick so CPU, allocations, and pure-KV commit volume remain bounded

@@ -26,6 +26,15 @@ use model::*;
 use s3::{Config, PersistentState};
 use sha2::Sha256;
 
+fn provision(store: &auth::authz::AuthzStore, ns: &str) {
+    store
+        .upsert_namespace(
+            &auth::authz::ActorAuthority::root(),
+            serde_json::from_value(serde_json::json!({"namespace":ns})).unwrap(),
+        )
+        .unwrap();
+}
+
 fn mem_tables() -> PlatformTableClient {
     PlatformTableClient::from_unified(Arc::new(MemTable::new()))
 }
@@ -101,6 +110,7 @@ async fn signed_http_objects_iam_policy_crc64_and_multipart_abort() {
     let authz_store =
         Arc::new(auth::authz::AuthzStore::new(authz_tables.clone(), Default::default()).unwrap());
     let json = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"]},{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::test-bucket/private/*"}]}"#;
+    provision(&authz_store, "root");
     authz_store
         .record_bucket_owner("test-bucket", "root", "1:1")
         .unwrap();

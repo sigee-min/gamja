@@ -1,5 +1,6 @@
 mod bootstrap;
 mod role;
+pub(in crate::lifecycle) use role::Standing;
 
 use crate::{
     config::{EcSettings, ReplicationConfig, ReplicationPeer, ReplicationRole},
@@ -8,34 +9,26 @@ use crate::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     agent::MaintenanceKind,
-    replication::{AutoSealStats, OrphanShardGcStats, QuorumReplica, ReplicaGroupId},
+    replication::{AutoSealStats, QuorumReplica, ReplicaGroupId},
 };
 use gateway_kit::ShutdownSignal;
 use parking_lot::Mutex;
 use pool::{MicroStoreRouter, approval::Runtime};
 use replication::{
-    Clock, MultiShardQuorumReplica, OrphanShardGc, QuorumCoordinator, ReplState, ReplicaApplier,
-    SelfHealer, ShardTransport, SlabFabric,
+    Clock, MultiShardQuorumReplica, QuorumCoordinator, ReplState, ReplicaApplier, SelfHealer,
+    ShardTransport, SlabFabric,
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, atomic::AtomicU32},
+    sync::{Arc, OnceLock, atomic::AtomicU32},
     time::Duration,
 };
-use transport::{DirectPeerPool, ReplicationClient};
-use zeroize::Zeroizing;
+use transport::{DirectPeerPool, ReplicationClient, SharedClusterMap};
 
 #[derive(Clone)]
 pub(super) struct PeerEndpoint {
     pub(super) config: ReplicationPeer,
     pub(super) client: Arc<ReplicationClient>,
-}
-
-#[derive(Clone)]
-pub(super) struct PeerTls {
-    pub(super) ca: Vec<u8>,
-    pub(super) cert: Vec<u8>,
-    pub(super) key: Zeroizing<Vec<u8>>,
 }
 
 /// Independent per-shard Tier-1 Raft consensus lane owning its own `ReplState`,
@@ -75,34 +68,43 @@ pub(super) struct ReplicationEngines {
 /// Background healing, sealing, and orphan-shard garbage collection engines.
 pub(super) struct RepairEngines {
     pub(super) healer: Arc<SelfHealer>,
-    pub(super) orphan_gc: Arc<OrphanShardGc>,
     pub(super) auto_seal_stats: Mutex<AutoSealStats>,
 }
 
 /// Active quorum role state, serialized transition lock, and retired coordinators.
+#[derive(Default)]
+pub(super) struct ElectionTimer {
+    immediate: bool,
+    pub(super) campaign_error: Option<String>,
+    clock: replication::ElectionTimer,
+}
 pub(super) struct RoleCoordinatorState {
+    pub(super) election: Mutex<ElectionTimer>,
+    /// The member's one record of its leader, shared with every lane.
+    pub(super) presence: OnceLock<Arc<replication::LeaderPresence>>,
     pub(super) role_state: ArcSwap<ActiveRoleState>,
     pub(super) role_state_lock: Mutex<()>,
     pub(super) retired_coordinators: Mutex<Vec<Arc<QuorumCoordinator>>>,
 }
 
-/// Peer transport credentials, heartbeat wakeup, and maintenance tracker handles.
+/// Peer pool, heartbeat wakeup, and maintenance tracker handles.
 pub(super) struct ClusterControlState {
     pub(super) peer_pool: ArcSwapOption<DirectPeerPool>,
-    pub(super) tls: ArcSwapOption<PeerTls>,
-    pub(super) bearer: Option<Zeroizing<String>>,
     pub(super) heartbeat_wake: ShutdownSignal,
     pub(super) retirement_wake: ShutdownSignal,
     pub(super) maintenance: ArcSwapOption<ActiveMaintenanceTracker>,
     pub(super) quota: ArcSwapOption<AgentQuotaRuntime>,
+    pub(super) catalog: ArcSwapOption<crate::catalog::Catalog>,
+    cluster_map: OnceLock<SharedClusterMap>,
 }
 
-/// Serialization locks guarding promotion, reconciliation, sealing, and orphan GC.
+/// Serialization locks guarding promotion, reconciliation, sealing, and reclaim.
 pub(super) struct ClusterOpLocks {
+    placement: Mutex<std::collections::BTreeSet<contracts::replication::ReplicaId>>,
     pub(super) promote_lock: Mutex<()>,
     pub(super) reconcile_lock: Mutex<()>,
     pub(super) auto_seal_lock: Mutex<()>,
-    pub(super) orphan_gc_lock: Mutex<()>,
+    pub(super) reclaim_lock: Mutex<()>,
 }
 
 pub struct ReplicationCluster {
@@ -120,7 +122,6 @@ pub struct ReplicationOpenParams<'a> {
     pub ec: &'a EcSettings,
     pub microstore_router: Arc<MicroStoreRouter>,
     pub tls: Option<(&'a [u8], &'a [u8], &'a [u8])>,
-    pub bearer: Option<&'a str>,
     pub heartbeat_wake: ShutdownSignal,
     pub rebalance_throttle_mbps: Arc<AtomicU32>,
     pub slab_fabric: Arc<SlabFabric>,
@@ -134,14 +135,6 @@ impl ReplicationCluster {
 
     pub fn lane_count(&self) -> usize {
         self.engines.lanes.len()
-    }
-
-    pub fn update_tls(&self, ca: &[u8], cert: &[u8], key: &[u8]) {
-        self.control.tls.store(Some(Arc::new(PeerTls {
-            ca: ca.to_vec(),
-            cert: cert.to_vec(),
-            key: Zeroizing::new(key.to_vec()),
-        })));
     }
 
     /// Attach the shared node-wide [`DirectPeerPool`] SSOT so replication peer clients
@@ -176,11 +169,21 @@ impl ReplicationCluster {
         self.control.peer_pool.load_full()
     }
 
+    /// The controller view that every campaign consults.
+    pub fn attach_cluster_map(&self, map: SharedClusterMap) {
+        let _ = self.control.cluster_map.set(map);
+    }
+
     pub fn set_maintenance_tracker(&self, tracker: Arc<ActiveMaintenanceTracker>) {
         self.control.maintenance.store(Some(tracker));
     }
 
-    pub fn set_quota_runtime(&self, quota: Arc<AgentQuotaRuntime>) {
+    pub(crate) fn attach_services(
+        &self,
+        catalog: Arc<crate::catalog::Catalog>,
+        quota: Arc<AgentQuotaRuntime>,
+    ) {
+        self.control.catalog.store(Some(catalog));
         self.control.quota.store(Some(quota));
     }
 
@@ -226,17 +229,12 @@ impl ReplicationCluster {
             .then(|| Duration::from_secs(self.meta.ec.auto_seal_interval_secs))
     }
 
-    pub fn orphan_scrub_interval(&self) -> Option<Duration> {
-        (self.meta.ec.orphan_scrub_interval_secs > 0)
-            .then(|| Duration::from_secs(self.meta.ec.orphan_scrub_interval_secs))
+    pub fn reclaim_interval(&self) -> Duration {
+        Duration::from_secs(self.meta.ec.reclaim_interval_secs)
     }
 
     pub fn auto_seal_stats(&self) -> AutoSealStats {
         *self.repair.auto_seal_stats.lock()
-    }
-
-    pub fn orphan_gc_stats(&self) -> OrphanShardGcStats {
-        self.repair.orphan_gc.stats_snapshot()
     }
 
     pub fn slab_fabric(&self) -> &Arc<SlabFabric> {

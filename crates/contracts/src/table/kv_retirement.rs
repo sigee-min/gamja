@@ -135,7 +135,7 @@ pub fn local_release_items(
     };
     let mut items = decode_release_intent_items(intent, raw)?;
     if let Some(local) = slab.pin_owner() {
-        items.retain(|(_, ptr)| owner.unwrap_or((ptr.slab_id.0 >> 32) as u32) == local);
+        items.retain(|(_, ptr)| owner.unwrap_or((ptr.slab_id.slot.0 >> 32) as u32) == local);
     }
     Ok(items)
 }

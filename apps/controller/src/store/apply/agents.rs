@@ -1,10 +1,9 @@
 use super::{ApplyRejection, ApplyResult, ops::append_outbox_event_in_tx};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AGENTS_TABLE, AUDIT_LOG, MAX_RECORDS, PrimaryClaimOutcome, REPLICA_GROUPS_TABLE,
-    ReplicaTermPolicy,
+    AGENTS_TABLE, AUDIT_LOG, MAX_RECORDS, REPLICA_GROUPS_TABLE, ReplicaTermPolicy,
     apply::events::{AgentStateChangePayload, FailoverCompletedPayload, encode_event_data},
-    commands::{AgentRoleUpdate, ApplyOutcome, RaftMeta, RestoreGroupQuorumCmd},
+    commands::{ApplyOutcome, RaftMeta, RestoreGroupQuorumCmd},
     same_membership,
     snapshot::SnapshotDelta,
 };
@@ -12,9 +11,7 @@ use contracts::{
     agent::NodeState,
     controller::{AgentRecord, AuditEntry, ReplicaGroupRecord},
     events::{CloudEvent, EventSeverity},
-    replication::{
-        AuthorityTerm, MAX_REPLICAS_PER_GROUP, ReplicaGroupId, ReplicaId, ReplicaRole, quorum_size,
-    },
+    replication::{ReplicaGroupId, ReplicaId, ReplicaRole, quorum_size},
 };
 use std::collections::HashSet;
 
@@ -30,11 +27,21 @@ fn agent_record_limit() -> u64 {
     MAX_RECORDS
 }
 
+/// What a report may do to a fence this record already holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::store) enum Release {
+    No,
+    /// The member reports Active in a role and term the group row allows.
+    Compatible,
+    /// A voter quorum confirmed that this member was elected.
+    Elected,
+}
+
 pub(in crate::store) fn apply_upsert_agent(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     mut record: Box<AgentRecord>,
-    clear_fence: bool,
+    release: Release,
 ) -> ApplyResult {
     let mut delta = SnapshotDelta::default();
     let previous = {
@@ -46,28 +53,39 @@ pub(in crate::store) fn apply_upsert_agent(
         prev
     };
     // Preserve committed operator state and effective fences against stale
-    // heartbeats. Fence release requires ClearAgentFence with Active status
-    // evidence valid under ReplicaTermPolicy against the committed group.
+    // heartbeats. A report releases a fence only with the evidence of `release`.
     let was_fenced = previous.as_ref().is_some_and(is_effectively_fenced);
-    let incoming_role = record.role;
-    let allow_clear = if clear_fence
-        && was_fenced
-        && record.node_state == NodeState::Active
-        && let Some(status) = record.last_status.as_ref()
-        && status.node_state == NodeState::Active
-        && status.role == incoming_role
+    let group = find_group_for_agent(tx, &record, previous.as_ref())?;
+    let allow_clear = was_fenced
+        && record.node_state != NodeState::Fenced
+        && record.last_status.as_ref().is_some_and(|status| {
+            status.role == record.role
+                && match release {
+                    Release::No => false,
+                    Release::Compatible => {
+                        record.node_state == NodeState::Active
+                            && status.node_state == NodeState::Active
+                            && ReplicaTermPolicy::can_clear_fenced(
+                                group.as_ref(),
+                                record.replica_id,
+                                record.role,
+                                status.last_term,
+                            )
+                    }
+                    Release::Elected => status.node_state != NodeState::Fenced,
+                }
+        });
+    if let Some(status) = record.last_status.as_mut()
+        && record.role != ReplicaRole::Standalone
+        && status.group_id.is_some()
+        && group.as_ref().is_some_and(|g| {
+            ReplicaTermPolicy::superseded(g, record.replica_id, record.role, status.last_term)
+        })
     {
-        let existing_group = find_group_for_agent(tx, &record, previous.as_ref())?;
-        ReplicaTermPolicy::can_clear_fenced(
-            existing_group.as_ref(),
-            record.replica_id,
-            incoming_role,
-            status.last_term,
-        )
-    } else {
-        false
-    };
-    reconcile_agent_replica_group(tx, &mut record, &mut delta)?;
+        record.role = ReplicaRole::Follower;
+        status.role = ReplicaRole::Follower;
+        record.node_state = NodeState::Fenced;
+    }
 
     let fenced = record.node_state == NodeState::Fenced;
     let keep_fence = was_fenced && !allow_clear;
@@ -119,37 +137,6 @@ pub(in crate::store) fn apply_upsert_agent(
         ApplyOutcome::Ok {
             revision: meta.revision,
             audit: None,
-        },
-        delta,
-    ))
-}
-
-pub(in crate::store) fn apply_commit_failover_update(
-    tx: &volume::kv::WriteTransaction<'_>,
-    meta: &mut RaftMeta,
-    group_update: Option<ReplicaGroupRecord>,
-    agent_updates: Vec<AgentRoleUpdate>,
-    audit: Option<AuditInput>,
-) -> ApplyResult {
-    let mut delta = SnapshotDelta::default();
-    if let Some(group) = group_update {
-        persist_replica_group(tx, &mut delta, group)?;
-    }
-    if !agent_updates.is_empty() {
-        apply_agent_role_updates(tx, &mut delta, agent_updates)?;
-    }
-    let failover_group = delta.topology.replica_groups.first().cloned();
-    let entry = audit
-        .map(|audit_input| {
-            record_failover_audit(tx, meta, &mut delta, failover_group.as_ref(), audit_input)
-        })
-        .transpose()?;
-    meta.revision = meta.revision.saturating_add(1);
-    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: entry,
         },
         delta,
     ))
@@ -248,37 +235,62 @@ pub(in crate::store) fn apply_restore_group_quorum(
     ))
 }
 
-/// Reconcile Tier 1 replica group registration and prevent stale-term Primary hijack.
-fn reconcile_agent_replica_group(
+/// The same record as any other report, after the group row has followed a
+/// confirmed election. An unconfirmed one only leaves the row where it is.
+pub(in crate::store) fn observe_election(
     tx: &volume::kv::WriteTransaction<'_>,
-    record: &mut AgentRecord,
-    delta: &mut SnapshotDelta,
-) -> model::Result<()> {
-    let Some(gid) = record
-        .last_status
-        .as_ref()
-        .and_then(|s| s.group_id)
-        .filter(|_| record.role != ReplicaRole::Standalone)
-    else {
-        return Ok(());
-    };
-    let reported_term = record
-        .last_status
-        .as_ref()
-        .map_or(AuthorityTerm(1), |s| s.last_term);
-
-    match load_replica_group(tx, gid)? {
-        Some(grp) => reconcile_existing_replica_group(tx, grp, reported_term, record, delta),
-        None if record.role == ReplicaRole::Primary => {
-            bootstrap_replica_group(tx, gid, reported_term, record, delta)
-        }
-        None => {
-            // A Follower heartbeated before its Primary established the group:
-            // store it in AGENTS and wait for the Primary to register the group so
-            // FailoverReconciler never prematurely promotes during initial bootstrap.
-            Ok(())
+    meta: &mut RaftMeta,
+    record: Box<AgentRecord>,
+    report: contracts::replication::ElectionReport,
+    mut votes: std::collections::BTreeSet<ReplicaId>,
+) -> ApplyResult {
+    let current = load_replica_group(tx, report.group)?;
+    let agents = tx.open_table(AGENTS_TABLE.def())?;
+    for id in votes.clone() {
+        let voter = AGENTS_TABLE.get_from(&agents, id.as_bytes().as_slice())?;
+        if id != report.leader
+            && !voter.is_some_and(|v| {
+                v.last_status
+                    .is_some_and(|s| s.group_id == Some(report.group) && s.last_term == report.term)
+            })
+        {
+            votes.remove(&id);
         }
     }
+    drop(agents);
+    let elected = ReplicaTermPolicy::accepts(current.as_ref(), report.leader, report.term)
+        && record.replica_id == report.leader
+        && record.role == ReplicaRole::Primary
+        && report.configuration.store(report.leader) == Some(report.store)
+        && record.last_status.as_ref().is_some_and(|s| {
+            s.group_id == Some(report.group)
+                && s.last_term == report.term
+                && !s.replication.as_ref().is_some_and(|r| r.fenced)
+        })
+        && ReplicaTermPolicy::confirmed(&report, &votes);
+    if !elected {
+        return apply_upsert_agent(tx, meta, record, Release::Compatible);
+    }
+    let group = ReplicaGroupRecord {
+        group_id: report.group,
+        term: report.term,
+        leader_replica: report.leader,
+        members: report.configuration.voter_ids().into_iter().collect(),
+        erasure: current.as_ref().and_then(|g| g.erasure),
+        last_promotion_ms: current.as_ref().map_or(0, |g| {
+            if report.term > g.term {
+                record.last_heartbeat_ms
+            } else {
+                g.last_promotion_ms
+            }
+        }),
+        sub_quorum_fail_closed: false,
+    };
+    group.validate()?;
+    REPLICA_GROUPS_TABLE.put(tx, group.group_id.as_bytes().as_slice(), &group)?;
+    let (result, mut delta) = apply_upsert_agent(tx, meta, record, Release::Elected)?;
+    delta.topology.replica_groups.push(group);
+    Ok((result, delta))
 }
 
 fn find_group_for_agent(
@@ -328,133 +340,6 @@ fn persist_replica_group(
     Ok(())
 }
 
-fn reconcile_existing_replica_group(
-    tx: &volume::kv::WriteTransaction<'_>,
-    mut grp: ReplicaGroupRecord,
-    reported_term: AuthorityTerm,
-    record: &mut AgentRecord,
-    delta: &mut SnapshotDelta,
-) -> model::Result<()> {
-    let mut grp_changed = ensure_group_member(&mut grp, record.replica_id);
-    if record.role == ReplicaRole::Primary {
-        grp_changed |= reconcile_primary_claim(tx, &mut grp, reported_term, record)?;
-    }
-    if grp_changed {
-        persist_replica_group(tx, delta, grp)?;
-    }
-    Ok(())
-}
-
-fn ensure_group_member(grp: &mut ReplicaGroupRecord, replica_id: ReplicaId) -> bool {
-    if grp.members.contains(&replica_id) || grp.members.len() >= MAX_REPLICAS_PER_GROUP {
-        return false;
-    }
-    grp.members.push(replica_id);
-    grp.members.sort();
-    true
-}
-
-fn reconcile_primary_claim(
-    tx: &volume::kv::WriteTransaction<'_>,
-    grp: &mut ReplicaGroupRecord,
-    reported_term: AuthorityTerm,
-    record: &mut AgentRecord,
-) -> model::Result<bool> {
-    let leader_is_follower = if reported_term == grp.term
-        && record.replica_id != grp.leader_replica
-        && grp.last_promotion_ms == 0
-    {
-        is_agent_follower(tx, grp.leader_replica)?
-    } else {
-        false
-    };
-    match ReplicaTermPolicy::evaluate_primary_claim(
-        grp,
-        record.replica_id,
-        record.role,
-        reported_term,
-        leader_is_follower,
-    ) {
-        PrimaryClaimOutcome::NotPrimary | PrimaryClaimOutcome::AcceptCurrentLeader => Ok(false),
-        PrimaryClaimOutcome::PromoteEqualTermHandoff => {
-            grp.leader_replica = record.replica_id;
-            Ok(true)
-        }
-        PrimaryClaimOutcome::DemoteRivalPrimary => {
-            record.role = ReplicaRole::Follower;
-            Ok(false)
-        }
-        PrimaryClaimOutcome::FenceStaleOrRoguePrimary => {
-            fence_stale_primary(record);
-            Ok(false)
-        }
-    }
-}
-
-fn fence_stale_primary(record: &mut AgentRecord) {
-    record.role = ReplicaRole::Follower;
-    if let Some(st) = record.last_status.as_mut() {
-        st.role = ReplicaRole::Follower;
-    }
-    record.node_state = NodeState::Fenced;
-}
-
-fn is_agent_follower(
-    tx: &volume::kv::WriteTransaction<'_>,
-    replica_id: ReplicaId,
-) -> model::Result<bool> {
-    let agents_tbl = tx.open_table(AGENTS_TABLE.def())?;
-    Ok(AGENTS_TABLE
-        .get_from(&agents_tbl, replica_id.as_bytes().as_slice())?
-        .is_some_and(|a| a.role == ReplicaRole::Follower))
-}
-
-fn bootstrap_replica_group(
-    tx: &volume::kv::WriteTransaction<'_>,
-    gid: ReplicaGroupId,
-    reported_term: AuthorityTerm,
-    record: &AgentRecord,
-    delta: &mut SnapshotDelta,
-) -> model::Result<()> {
-    let init_term = ReplicaTermPolicy::bootstrap_term(reported_term);
-    let members = collect_group_members(tx, gid, record.replica_id)?;
-    let new_grp = ReplicaGroupRecord {
-        group_id: gid,
-        leader_replica: record.replica_id,
-        term: init_term,
-        members,
-        erasure: None,
-        last_promotion_ms: 0,
-        sub_quorum_fail_closed: false,
-    };
-    persist_replica_group(tx, delta, new_grp)
-}
-
-/// Gather any Followers for `gid` that already sent heartbeats before the Primary finished booting.
-fn collect_group_members(
-    tx: &volume::kv::WriteTransaction<'_>,
-    gid: ReplicaGroupId,
-    leader_id: ReplicaId,
-) -> model::Result<Vec<ReplicaId>> {
-    let mut members = vec![leader_id];
-    let mut seen = HashSet::from([leader_id]);
-    let agents_tbl = tx.open_table(AGENTS_TABLE.def())?;
-    for row in agents_tbl.iter()? {
-        if members.len() >= MAX_REPLICAS_PER_GROUP {
-            break;
-        }
-        let (_, val) = row?;
-        let existing = AGENTS_TABLE.codec().decode(val.value())?;
-        if existing.last_status.as_ref().and_then(|s| s.group_id) == Some(gid)
-            && seen.insert(existing.replica_id)
-        {
-            members.push(existing.replica_id);
-        }
-    }
-    members.sort();
-    Ok(members)
-}
-
 fn emit_agent_state_change_event(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
@@ -496,53 +381,6 @@ fn emit_agent_state_change_event(
     );
     append_outbox_event_in_tx(tx, meta, delta, evt, record.last_heartbeat_ms)?;
     Ok(())
-}
-
-fn apply_agent_role_updates(
-    tx: &volume::kv::WriteTransaction<'_>,
-    delta: &mut SnapshotDelta,
-    agent_updates: Vec<AgentRoleUpdate>,
-) -> model::Result<()> {
-    let mut tbl = tx.open_table(AGENTS_TABLE.def())?;
-    for upd in agent_updates {
-        let Some(mut rec) = AGENTS_TABLE.get_from(&tbl, upd.replica_id.as_bytes().as_slice())?
-        else {
-            continue;
-        };
-        apply_role_update_to_record(&mut rec, &upd);
-        AGENTS_TABLE.put_into(&mut tbl, upd.replica_id.as_bytes().as_slice(), &rec)?;
-        delta.topology.agents.push(rec);
-    }
-    Ok(())
-}
-
-fn apply_role_update_to_record(rec: &mut AgentRecord, upd: &AgentRoleUpdate) {
-    rec.role = upd.role;
-    if let Some(state) = upd.node_state {
-        rec.node_state = state;
-    }
-    if let Some(hb) = upd.heartbeat_ms {
-        rec.last_heartbeat_ms = hb;
-    }
-    let Some(st) = rec.last_status.as_mut() else {
-        return;
-    };
-    st.role = upd.role;
-    if let Some(state) = upd.node_state {
-        st.node_state = state;
-    }
-    if let Some(term) = upd.term {
-        st.last_term = term;
-        if let Some(repl) = st.replication.as_mut() {
-            repl.role = upd.role;
-            repl.term = term;
-        }
-    }
-    if let Some(ord) = upd.durable_order {
-        st.last_order = st.last_order.max(ord);
-        st.committed_order = st.committed_order.max(ord);
-        st.applied_order = st.applied_order.max(ord);
-    }
 }
 
 fn record_failover_audit(

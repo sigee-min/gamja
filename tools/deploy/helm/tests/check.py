@@ -235,6 +235,7 @@ def check_webdav_auth_front_door(bin_dir: Path, binaries: tuple[str, ...], ingre
     # #962: the dedicated host keeps the public URLs but splits auth and DAV upstreams.
     dav_host = {
         **ingress_base,
+        "nfs": {"tenant": "example-tenant"},
         "webdav": {"enabled": True},
         "ingress": {**ingress_base["ingress"], "webdavHost": "dav.gamja.example.invalid"},
     }
@@ -1889,7 +1890,7 @@ def main():
             "environment": [{"name": "GAMJA_OIDC_CLIENT_SECRET", "secretName": "gamja-oidc", "key": "client-secret"}],
             "envFrom": ["gamja-extra-env"],
         },
-        "nfs": {"enabled": True, "allowedPeers": ["10.242.1.25/32"]},
+        "nfs": {"enabled": True, "tenant": "example-tenant", "allowedPeers": ["10.242.1.25/32"]},
         "registry": {
             "enabled": True,
             "publicOrigin": "https://registry.example.com",
@@ -2126,7 +2127,8 @@ def main():
         {"connection": {"mode": "direct", "directTlsSecret": ""}},
         {"s3": {"drainTimeoutSeconds": 10}},  # < requestTimeoutSeconds + 2
         {"s3": {"maxSpoolBytes": 1024}},  # < maxObjectBytes
-        {"nfs": {"enabled": True}},  # missing allowedPeers
+        {"nfs": {"enabled": True, "tenant": "example-tenant"}},  # missing allowedPeers
+        {"nfs": {"enabled": True, "allowedPeers": ["10.0.0.0/24"]}},  # missing tenant
         {"rdb": {"enabled": True, "pgTlsMode": "direct", "pgwireTlsSecretName": "gamja-pgwire-tls"}},  # no plaintext pgwire in Helm
         {"rdb": {"enabled": True, "pgwireTlsSecretName": "gamja-pgwire-tls"}, "connection": {"mode": "direct", "directTlsSecret": "direct-tls"}},
         {"rdb": {"enabled": True, "port": 8443, "pgwireTlsSecretName": "gamja-pgwire-tls"}},  # cannot share Edge HTTP listener
@@ -2257,7 +2259,7 @@ def check_gateway_templates():
             "resources": {"requests": {"cpu": "250m", "memory": "256Mi"}, "limits": {"cpu": "1", "memory": "1Gi"}},
         },
         "nfs": {
-            "enabled": True, "allowedPeers": ["10.0.0.0/24"], "replicaCount": 1, "port": 2049, "metricsPort": 9102,
+            "enabled": True, "tenant": "example-tenant", "allowedPeers": ["10.0.0.0/24"], "replicaCount": 1, "port": 2049, "metricsPort": 9102,
             "serviceType": "LoadBalancer", "externalTrafficPolicy": "Local",
             "serviceAnnotations": {"service.beta.kubernetes.io/aws-load-balancer-internal": "true"},
             "resources": {"requests": {"cpu": "300m", "memory": "384Mi"}},
@@ -2328,7 +2330,7 @@ def check_gateway_templates():
         if comp == "gw-registry":
             assert "replicas" not in dep
 
-    nfs_scaled = render({"nfs": {"enabled": True, "allowedPeers": ["10.0.0.0/24"], "replicaCount": 2}})
+    nfs_scaled = render({"nfs": {"enabled": True, "tenant": "example-tenant", "allowedPeers": ["10.0.0.0/24"], "replicaCount": 2}})
     assert "strategy" not in one(nfs_scaled, "Deployment", suffix="-gw-nfs")["spec"]
 
 

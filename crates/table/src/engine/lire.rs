@@ -9,10 +9,7 @@ use super::{
 };
 use crate::keys::{self, LireKeys};
 use contracts::{
-    slab::release_intent::{
-        build_release_intent_entry_with_op_id, decode_release_intent_items,
-        new_release_intent_op_id,
-    },
+    slab::release_intent::{build_release_intent_entry_with_op_id, new_release_intent_op_id},
     table::TableId,
 };
 use model::{Error, Result};
@@ -152,13 +149,17 @@ impl TableEngine {
                     let (live, extent) = keys.destination(key)?;
                     if committed {
                         if extent && let Some(old) = tx.get(&live)? {
-                            let prefix = keys::meta_key(
-                                table,
-                                contracts::slab::release_intent::MANIFEST_RELEASE_TAG,
-                            )?;
-                            for ptr in decode_slab_row_ptrs(&old)? {
-                                if !tx.retire_pin(table, &live, ptr, &prefix)? {
-                                    retired.push(ptr);
+                            if old.first() == Some(&contracts::slab::acquisition::row::TAG) {
+                                tx.retire_descriptor(&old)?;
+                            } else {
+                                let prefix = keys::meta_key(
+                                    table,
+                                    contracts::slab::release_intent::MANIFEST_RELEASE_TAG,
+                                )?;
+                                for ptr in decode_slab_row_ptrs(&old)? {
+                                    if !tx.retire_pin(table, &live, ptr, &prefix)? {
+                                        retired.push(ptr);
+                                    }
                                 }
                             }
                         }
@@ -167,6 +168,10 @@ impl TableEngine {
                         } else {
                             tx.put_owned(live, value.clone())?;
                         }
+                    } else if extent
+                        && value.first() == Some(&contracts::slab::acquisition::row::TAG)
+                    {
+                        tx.retire_descriptor(value)?;
                     } else if extent {
                         retired.extend(decode_slab_row_ptrs(value)?);
                     }
@@ -220,10 +225,9 @@ impl TableEngine {
             ));
         }
         if let Some((intent_key, value)) = page.entries.first() {
-            let items = decode_release_intent_items(&intent_key[prefix.len()..], value)?;
             retirement.verify(&snap)?;
             let mut tx = self.write_tx_from_snapshot(snap);
-            tx.slab_port().release_idempotent_batch(&items)?;
+            tx.drain_release_intent(&intent_key[prefix.len()..], value)?;
             tx.delete(intent_key)?;
             let pending = self.commit_write_tx_locked_deferred(ctx.table_id, ctx, tx)?;
             pending.flush();

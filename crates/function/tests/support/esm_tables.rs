@@ -1,5 +1,6 @@
 //! Four independent durable table shards for ESM restart and lease takeover tests.
 
+use contracts_test_support::test_slab;
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -11,7 +12,7 @@ use std::{
 
 use bytes::Bytes;
 use contracts::{
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
+    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabPort},
     table::{
         AbortTransactReq, BatchGetReq, BatchGetResp, CommitTransactReq, DeleteItemReq,
         DeleteItemResp, EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq,
@@ -49,7 +50,7 @@ impl SlabPort for TestSlab {
     fn put(&self, bytes: &[u8]) -> Result<ExtentPtr> {
         let mut random = [0; 8];
         getrandom::fill(&mut random).unwrap();
-        let slab_id = SlabId(u64::from_le_bytes(random).max(1));
+        let slab_id = test_slab(u64::from_le_bytes(random).max(1));
         atomic_write(&self.0.join(slab_id.to_string()), bytes, None)?;
         Ok(ExtentPtr {
             content_id: ContentId::from_bytes(bytes),

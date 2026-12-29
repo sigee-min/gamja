@@ -8,7 +8,7 @@ use crate::slab::{
     wal_codec::{OP_RESERVE_SLAB, WAL_HEADER_BYTES, encode_frame_with, encode_slab_loc_op},
     writer::StripeDir,
 };
-use contracts::slab::{SlabId, SlabLoc};
+use contracts::slab::{SlabLoc, SlabRef};
 use model::{Result, binary::BinaryWriter};
 use std::{
     collections::{HashMap, HashSet},
@@ -16,19 +16,9 @@ use std::{
 };
 
 impl MetaWalState {
-    /// Merge `loc` with the durable reservation, the authoritative complete attempted layout.
-    pub(super) fn complete_layout(&self, loc: Arc<SlabLoc>) -> Arc<SlabLoc> {
-        match self.reserved.get(&loc.slab_id) {
-            Some(reserved) => {
-                union_layout(reserved, &loc).map_or_else(|| Arc::clone(reserved), Arc::new)
-            }
-            None => loc,
-        }
-    }
-
-    pub(super) fn resolve_reservations(&mut self, slabs: impl IntoIterator<Item = SlabId>) {
+    pub(super) fn resolve_reservations(&mut self, slabs: impl IntoIterator<Item = SlabRef>) {
         for slab_id in slabs {
-            self.allocation_fence.observe(slab_id);
+            self.allocation_fence.observe(slab_id.slot);
             self.reserved.remove(&slab_id);
         }
     }
@@ -57,7 +47,7 @@ fn union_layout(prev: &SlabLoc, next: &SlabLoc) -> Option<SlabLoc> {
 
 impl MetaWal {
     /// Durably reserve `loc` (merged with any earlier reservation of the same slab) BEFORE the
-    /// first shard append targeting it, so restart recovers the minted `SlabId` and its complete
+    /// first shard append targeting it, so restart recovers the minted `SlabRef` and its complete
     /// attempted layout across every participating replica without scanning peers. No-op once the
     /// slab is published or the reservation already covers every shard of `loc`.
     pub(in crate::slab) fn reserve_slab_layout(
@@ -84,13 +74,13 @@ impl MetaWal {
             encode_slab_loc_op(w, OP_RESERVE_SLAB, &merged)
         })?;
         self.write_and_sync(&mut st, w.as_bytes())?;
-        st.allocation_fence.observe(slab_id);
+        st.allocation_fence.observe(slab_id.slot);
         st.reserved.insert(slab_id, Arc::new(merged));
         Ok(())
     }
 
     /// Unresolved durable slab reservations (allocated, possibly written, never published).
-    pub(in crate::slab) fn unresolved_reservations(&self) -> HashMap<SlabId, Arc<SlabLoc>> {
+    pub(in crate::slab) fn unresolved_reservations(&self) -> HashMap<SlabRef, Arc<SlabLoc>> {
         self.state.lock().reserved.clone()
     }
 }

@@ -12,8 +12,9 @@ use super::fifo_order::GroupHeadCas;
 use crate::extended::SLAB_SPILL_THRESHOLD_BYTES;
 use contracts::{
     slab::{
-        ExtentRootDomain, ExtentRootSink, ExtentRootVisitor, ScopedSlabWrite, SlabPort,
-        TracedExtentRoot,
+        SlabPort,
+        acquisition::{TableAcquisitions, TableBatch},
+        publication::{Journal, Publication},
     },
     sqs::{SqsError, SqsResult},
     storage::{
@@ -22,9 +23,13 @@ use contracts::{
     },
 };
 use std::{sync::Arc, time::Duration};
-use volume::{KvGuard, KvOp, Snapshot, Store, tree::MAX_SCAN};
+use volume::{KvGuard, KvOp, Store};
 
-const SQS_MSG_GLOBAL_PREFIX: &[u8] = b"SQS1\0m\0";
+pub(super) enum Group {
+    Inline,
+    Primary(Box<dyn TableAcquisitions>),
+    Embedded(Publication),
+}
 const KV_COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Compute deterministic 8-byte queue hash used as the prefix for all KV entries of `queue_pk`.
@@ -201,30 +206,71 @@ impl CellDurableStore {
             .map_err(SqsError::from_model_error)
     }
 
-    /// Store `body` inline or spilled to `SlabPort` wrapped in a [`ScopedSlabWrite`] RAII
-    /// rollback guard so any subsequent `commit_kv_ops` failure releases the extent automatically.
-    pub fn store_payload_staged(
+    fn journal(&self, scope: u64) -> Journal<'_> {
+        Journal {
+            store: self.store.as_ref(),
+            durability: self.durability.as_ref(),
+            slab: self.slab.as_ref(),
+            scope,
+        }
+    }
+
+    pub(super) fn stage_payload(
         &self,
+        live: &LiveGeneration,
+        cell: u16,
+        seq: u64,
         body: &str,
-    ) -> SqsResult<(PayloadStorage, ScopedSlabWrite<'_>)> {
+    ) -> SqsResult<(PayloadStorage, Group)> {
         let bytes = body.as_bytes();
         if bytes.len() < SLAB_SPILL_THRESHOLD_BYTES {
-            Ok((
-                PayloadStorage::Inline(bytes.to_vec()),
-                ScopedSlabWrite::new(self.slab.as_ref()),
-            ))
-        } else {
-            let (ptr, guard) = ScopedSlabWrite::put_staged(self.slab.as_ref(), bytes)
-                .map_err(SqsError::from_model_error)?;
-            Ok((PayloadStorage::Slab(ptr), guard))
+            return Ok((PayloadStorage::Inline(bytes.to_vec()), Group::Inline));
         }
+        if let Some(mut group) = self
+            .durability
+            .clone()
+            .table_acquisitions()
+            .map_err(SqsError::from_model_error)?
+        {
+            let ptr = group.put(bytes).map_err(SqsError::from_model_error)?;
+            let [(id, bound)] = group.references() else {
+                return Err(SqsError::internal("missing message acquisition"));
+            };
+            if *bound != ptr {
+                return Err(SqsError::internal("message acquisition mismatch"));
+            }
+            return Ok((PayloadStorage::Slab(ptr, id.token()), Group::Primary(group)));
+        }
+        let journal = self.journal(u64::from_be_bytes(live.qhash));
+        let mut publication = journal
+            .begin(&msg_key(&live.qhash, cell, seq))
+            .map_err(SqsError::from_model_error)?;
+        let ptr = publication
+            .put_for_owner(&journal, bytes)
+            .map_err(SqsError::from_model_error)?;
+        let token = publication
+            .first_token()
+            .map_err(SqsError::from_model_error)?;
+        Ok((
+            PayloadStorage::Slab(ptr, token),
+            Group::Embedded(publication),
+        ))
+    }
+
+    fn drain_embedded(&self, qhash: &[u8; 8]) -> model::Result<()> {
+        let prefix = qkey(b"r\0", qhash, &[]);
+        while let Some((key, value)) = self.store.scan_prefix(&prefix, None, 1)?.entries.first() {
+            self.journal(u64::from_be_bytes(*qhash))
+                .retire_intent(key, value)?;
+        }
+        Ok(())
     }
 
     pub fn load_payload(&self, storage: &PayloadStorage) -> SqsResult<String> {
         match storage {
             PayloadStorage::Inline(bytes) => String::from_utf8(bytes.clone())
                 .map_err(|_| SqsError::internal("corrupt UTF-8 inline SQS payload")),
-            PayloadStorage::Slab(ptr) => {
+            PayloadStorage::Slab(ptr, _) => {
                 let bytes = self.slab.get(ptr).map_err(SqsError::from_model_error)?;
                 String::from_utf8(bytes.to_vec())
                     .map_err(|_| SqsError::internal("corrupt UTF-8 SlabPort SQS payload"))
@@ -232,23 +278,18 @@ impl CellDurableStore {
         }
     }
 
-    pub fn release_payload(&self, storage: &PayloadStorage) {
-        if let PayloadStorage::Slab(ptr) = storage {
-            let _ = self.slab.release(ptr);
-        }
-    }
-
     /// Zero-clone persistence of a borrowed SQS message record.
-    pub fn put_message_ref(
+    pub(super) fn put_message_ref(
         &self,
         live: &LiveGeneration,
+        group: Group,
         msg: &StoredMessageRecordRef<'_>,
     ) -> SqsResult<()> {
         let qhash = &live.qhash;
         let mkey = msg_key(qhash, msg.cell, msg.seq);
         let mval = encode_cell_record_ref(&CellKvRecordRef::Message(msg))
             .map_err(SqsError::from_model_error)?;
-        self.commit_send(live, &[], &[KvOp::Put(&mkey, &mval)])?;
+        self.commit_send(live, group, &[], &[KvOp::Put(&mkey, &mval)])?;
         Ok(())
     }
 
@@ -258,15 +299,15 @@ impl CellDurableStore {
     /// Both standalone (`Store::commit_kv_ops_checked`) and replicated
     /// (`KvDurabilityPort::commit_conditional_kv_ops`) paths evaluate the exact same preconditions
     /// in commit order. Returns `Ok(true)` when committed, or `Ok(false)` when a precondition failed.
-    pub fn put_message_with_dedup_ref(
+    pub(super) fn put_message_with_dedup_ref(
         &self,
         live: &LiveGeneration,
+        group: Group,
         msg: &StoredMessageRecordRef<'_>,
-        dkey: &[u8],
-        drec: &StoredDedupRecordRef<'_>,
-        expected_dedup_raw: Option<&[u8]>,
+        dedup: (&[u8], &StoredDedupRecordRef<'_>, Option<&[u8]>),
         head: Option<&GroupHeadCas<'_>>,
     ) -> SqsResult<bool> {
+        let (dkey, drec, expected_dedup_raw) = dedup;
         let qhash = &live.qhash;
         let mkey = msg_key(qhash, msg.cell, msg.seq);
         let mval = encode_cell_record_ref(&CellKvRecordRef::Message(msg))
@@ -278,6 +319,7 @@ impl CellDurableStore {
                 .map_err(SqsError::from_model_error)?;
             self.commit_send(
                 live,
+                group,
                 &[
                     (&mkey, None),
                     (dkey, expected_dedup_raw),
@@ -292,6 +334,7 @@ impl CellDurableStore {
         } else {
             self.commit_send(
                 live,
+                group,
                 &[(&mkey, None), (dkey, expected_dedup_raw)],
                 &[KvOp::Put(&mkey, &mval), KvOp::Put(dkey, &dval)],
             )
@@ -307,7 +350,7 @@ impl CellDurableStore {
         rest: &[(&[u8], Option<&[u8]>)],
         ops: &[KvOp<'_>],
     ) -> SqsResult<bool> {
-        let committed = self.apply_guarded(scope_id, first, rest, ops)?;
+        let committed = self.apply_guarded(scope_id, first, rest, ops, Group::Inline)?;
         if committed {
             self.finish_commit(scope_id)?;
         }
@@ -320,6 +363,7 @@ impl CellDurableStore {
         first: (&[u8], Option<&[u8]>),
         rest: &[(&[u8], Option<&[u8]>)],
         ops: &[KvOp<'_>],
+        mut group: Group,
     ) -> SqsResult<bool> {
         let guards = std::iter::once(first).chain(rest.iter().copied());
         let mut batch = Vec::with_capacity(1 + rest.len() + ops.len());
@@ -343,11 +387,65 @@ impl CellDurableStore {
                 }
             });
         }
+        let admitted = self.durability.before_write(scope_id);
+        if let Group::Embedded(publication) = group {
+            let journal = self.journal(scope_id);
+            match admitted.and_then(|()| publication.publish(&journal, &batch)) {
+                Ok(_) => return Ok(true),
+                Err(err) => {
+                    publication
+                        .abandon(&journal)
+                        .map_err(SqsError::from_model_error)?;
+                    return match err {
+                        model::Error::Conflict(_) => Ok(false),
+                        _ => Err(SqsError::from_model_error(err)),
+                    };
+                }
+            }
+        }
+        admitted.map_err(SqsError::from_model_error)?;
+        let mut local_release = None;
+        if let ([KvOp::Delete(key)], (guard, Some(raw))) = (ops, first)
+            && *key == guard
+            && let CellKvRecord::Message(msg) =
+                decode_cell_record(raw).map_err(SqsError::from_model_error)?
+            && let PayloadStorage::Slab(ptr, token) = msg.payload
+        {
+            if let Some(mut g) = self
+                .durability
+                .clone()
+                .table_acquisitions()
+                .map_err(SqsError::from_model_error)?
+            {
+                g.retire(&[(token, ptr)])
+                    .map_err(SqsError::from_model_error)?;
+                group = Group::Primary(g);
+            } else {
+                let (suffix, value) = contracts::slab::release_intent::build_release_intent_entry(
+                    b"sqs-message",
+                    key,
+                    &[ptr],
+                )
+                .map_err(SqsError::from_model_error)?
+                .ok_or_else(|| SqsError::internal("missing message release"))?;
+                let intent = qkey(
+                    b"r\0",
+                    &scope_id.to_be_bytes(),
+                    &[suffix.as_slice(), &token].concat(),
+                );
+                local_release = Some((intent, value));
+            }
+        }
+        if let Some((intent, value)) = &local_release {
+            batch.push(KvBatchOp::Put(intent, value));
+        }
         let encoded = encode_tkv1_ops(batch, size_hint).map_err(SqsError::from_model_error)?;
-
-        self.durability
-            .before_write(scope_id)
-            .map_err(SqsError::from_model_error)?;
+        if let Group::Primary(mut g) = group {
+            return g
+                .publish(scope_id, TableBatch::Owner(&encoded), None, &mut [])
+                .map(|v| v.is_some())
+                .map_err(SqsError::from_model_error);
+        }
         let committed = match self
             .durability
             .commit_conditional_kv_ops(scope_id, &encoded)
@@ -362,11 +460,20 @@ impl CellDurableStore {
                         None => KvGuard::Absent(key),
                     })
                     .collect();
+                let mut edits = ops.to_vec();
+                if let Some((intent, value)) = &local_release {
+                    edits.push(KvOp::Put(intent, value));
+                }
                 self.store
-                    .commit_kv_ops_checked(&kv_guards, ops, KV_COMMIT_TIMEOUT)
+                    .commit_kv_ops_checked(&kv_guards, &edits, KV_COMMIT_TIMEOUT)
                     .map_err(SqsError::from_model_error)?
             }
         };
+        if committed && let Some((intent, value)) = local_release {
+            self.journal(scope_id)
+                .retire_intent(&intent, &value)
+                .map_err(SqsError::from_model_error)?;
+        }
         Ok(committed)
     }
 
@@ -574,87 +681,20 @@ impl CellDurableStore {
                 };
                 let key = first.key.as_slice();
                 if current.payload != *payload
-                    || !self.apply_guarded(scope, (key, Some(&raw)), &[], &[KvOp::Delete(key)])?
+                    || !self.apply_guarded(
+                        scope,
+                        (key, Some(&raw)),
+                        &[],
+                        &[KvOp::Delete(key)],
+                        Group::Inline,
+                    )?
                 {
                     return Err(SqsError::internal("message changed during cleanup"));
                 }
-                self.release_payload(payload);
                 publish(first);
                 self.finish_commit(scope)
             });
         pending.drain(..done);
         result
     }
-}
-
-/// Unified [`ExtentRootVisitor`] tracing all live `SlabPort` payload extents referenced by
-/// SQS queue cell message records (`SQS1\0m\0*`).
-pub struct SqsExtentRootVisitor {
-    stores: Vec<Arc<Store>>,
-}
-
-impl SqsExtentRootVisitor {
-    pub fn new(stores: Vec<Arc<Store>>) -> Self {
-        Self { stores }
-    }
-
-    pub fn for_store(store: Arc<Store>) -> Self {
-        Self {
-            stores: vec![store],
-        }
-    }
-}
-
-impl ExtentRootVisitor for SqsExtentRootVisitor {
-    fn domain(&self) -> ExtentRootDomain {
-        ExtentRootDomain::Sqs
-    }
-
-    fn visit_extent_roots(
-        &self,
-        store_id: Option<[u8; 16]>,
-        sink: &mut dyn ExtentRootSink,
-    ) -> model::Result<()> {
-        for store in &self.stores {
-            if store_id.is_some_and(|wanted| store.id() != wanted) {
-                continue;
-            }
-            let snap = store.snapshot()?;
-            visit_sqs_snapshot_extents(&snap, sink)?;
-        }
-        Ok(())
-    }
-}
-
-/// Trace every live `SlabPort` [`ExtentPtr`] referenced by SQS messages in `snap`.
-pub fn visit_sqs_snapshot_extents(
-    snap: &Snapshot,
-    sink: &mut dyn ExtentRootSink,
-) -> model::Result<()> {
-    if !snap.may_contain_prefix(SQS_MSG_GLOBAL_PREFIX) {
-        return Ok(());
-    }
-    let mut after: Option<Vec<u8>> = None;
-    loop {
-        let page = snap.scan_prefix(SQS_MSG_GLOBAL_PREFIX, after.as_deref(), MAX_SCAN)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        let len = page.entries.len();
-        after = page.entries.last().map(|(k, _)| k.clone());
-        for (_, val) in &page.entries {
-            if let CellKvRecord::Message(msg) = decode_cell_record(val)?
-                && let PayloadStorage::Slab(ptr) = msg.payload
-            {
-                sink.visit_extent(TracedExtentRoot {
-                    domain: ExtentRootDomain::Sqs,
-                    ptr,
-                })?;
-            }
-        }
-        if len < MAX_SCAN {
-            break;
-        }
-    }
-    Ok(())
 }

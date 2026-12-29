@@ -26,10 +26,7 @@ use gateway_kit::{ShutdownSignal, TaskSupervisor};
 use model::{DatasetId, JitterSchedule, Result};
 use pki::now_ms;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use transport::{
-    ControllerClient, SharedClusterMap, control::GroupPromotionResult,
-    control::PromotionAuditRequest,
-};
+use transport::{ControllerClient, SharedClusterMap, control::PromotionAuditRequest};
 
 /// Upper bound on how long the epoch worker waits for a shared cluster-map change before
 /// re-checking shutdown and retrying any still-unhandled epoch from local state.
@@ -76,20 +73,10 @@ fn epoch_watch_loop(
         };
 
         match repl.promote_from_cluster_epoch(&epoch_map) {
-            Ok(Some(outcome))
-                if outcome.promoted_locally
-                    && outcome.new_term
-                        == contracts::replication::AuthorityTerm(epoch_map.min_term) =>
-            {
+            Ok(Some(outcome)) => {
                 let audit_req = PromotionAuditRequest {
-                    epoch: outcome.epoch,
-                    promotions: vec![GroupPromotionResult {
-                        group_id: outcome.group_id,
-                        new_leader: outcome.winner_replica,
-                        term: outcome.new_term,
-                        durable_order: outcome.durable_order,
-                        surviving_members: repl.surviving_members(&outcome.fenced_replicas),
-                    }],
+                    epoch: epoch_map.epoch,
+                    promotions: vec![outcome],
                     reported_at_ms: now_ms(),
                 };
                 if controller.report_promotion_audit(&audit_req).is_ok() {
@@ -97,7 +84,7 @@ fn epoch_watch_loop(
                 }
                 admin.wake_heartbeat();
             }
-            Ok(Some(_)) | Ok(None) => {
+            Ok(None) => {
                 last_handled_epoch = epoch_map.epoch;
                 admin.wake_heartbeat();
             }
@@ -110,7 +97,6 @@ fn epoch_watch_loop(
                         model::log::Field::display("error", &err),
                     ],
                 );
-                last_handled_epoch = epoch_map.epoch;
                 admin.wake_heartbeat();
             }
         }
@@ -218,8 +204,6 @@ fn probe_parent_reachable(rpc_addr: &str) -> bool {
 pub(super) fn maintenance_loop(
     publications: crate::StackPublicationService,
     catalog: Arc<Catalog>,
-    quota: Arc<crate::runtime::AgentQuotaRuntime>,
-    root_files: Option<Arc<pool::Files>>,
     signal: ShutdownSignal,
 ) {
     let mut cursor = None;
@@ -231,20 +215,18 @@ pub(super) fn maintenance_loop(
     };
     recover();
     let mut share_cursors: BTreeMap<u32, Option<u64>> = BTreeMap::new();
-    let mut root_cursor: Option<u64> = None;
     let mut idx = 0usize;
     let mut schedule = JitterSchedule::new_default(Duration::from_secs(1));
     let mut next_wait = schedule.initial_phase();
     while signal.wait_interval(next_wait) {
         next_wait = schedule.next_interval();
         recover();
-        if let Ok((true, Some(ds))) = catalog.retire_step_with_finalized() {
-            quota.evict_dataset(ds);
-        }
-        quota.resync_stale_dataset_caches();
-        if let Ok(shares) = catalog.containers(ContainerKind::Share) {
+        let _ = catalog.retire_step_once();
+        if !catalog.is_follower()
+            && let Ok(shares) = catalog.containers(ContainerKind::Share)
+        {
             share_cursors.retain(|slot, _| shares.iter().any(|c| c.slot == *slot));
-            let managed: Vec<_> = shares.into_iter().filter(|c| c.slot != 0).collect();
+            let managed = shares;
             if !managed.is_empty() {
                 let c = &managed[idx % managed.len()];
                 idx = idx.wrapping_add(1);
@@ -263,18 +245,8 @@ pub(super) fn maintenance_loop(
         if signal.is_stopped() {
             break;
         }
-        if let Some(root) = &root_files {
-            let _ = root.reconcile();
-            root.resume_reclamation();
-            if let Ok(next) = root.reap_orphans(root_cursor, 32) {
-                root_cursor = next;
-            }
-        }
     }
     catalog.suspend_reclamation();
-    if let Some(root) = &root_files {
-        root.suspend_reclamation();
-    }
 }
 
 pub(super) struct ControllerLoopContext<'a> {

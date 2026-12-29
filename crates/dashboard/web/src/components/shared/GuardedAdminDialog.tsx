@@ -114,8 +114,8 @@ const IMPACTS: { [A in Exclude<AdminOpAction, 'device_op'>]: Impact<AdminOpImpac
     ]),
   },
   repl_promote: {
-    fields: { group: text, new_term: exact, min_required_order: exact, peers: texts },
-    say: (i, target) => say('op.impact.repl_promote', { target, order: digits(i.min_required_order), term: digits(i.new_term) }, [
+    fields: { group: text, min_required_order: exact, peers: texts },
+    say: (i, target) => say('op.impact.repl_promote', { target, order: digits(i.min_required_order) }, [
       fact('topology.col_group', i.group),
       ...(i.peers.length ? [fact('op.impact_value.voters', [target, ...i.peers].join('\n'))] : []),
     ]),

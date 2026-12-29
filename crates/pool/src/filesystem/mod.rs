@@ -33,6 +33,20 @@ pub(crate) fn namespace(dataset: DatasetId) -> [u8; 19] {
     key
 }
 
+pub(crate) fn publication_key(key: &[u8]) -> bool {
+    let name = namespace(DatasetId(0));
+    key.strip_prefix(model::binary::Magic::KvNamespace.as_bytes())
+        .and_then(|rest| rest.strip_prefix(&(name.len() as u16).to_be_bytes()))
+        .is_some_and(|rest| rest.len() > name.len() && rest.starts_with(&name[..name.len() - 8]))
+        || (key.starts_with(CATALOGUE) && key.len() == CATALOGUE.len() + 8)
+        || contracts::ops::decode_quota_dataset_bytes_key(key).is_some()
+        || (key.len() == crate::blob::keys::MANIFEST_PREFIX_BYTES
+            && key.starts_with(&crate::blob::keys::kind_prefix(
+                crate::blob::keys::SHARED_MANIFEST,
+            )))
+        || crate::blob::journal::manifest_key(key)
+}
+
 pub(crate) struct Blocks(pub Arc<NativeBlob>);
 struct Plan {
     blob: Arc<NativeBlob>,
@@ -73,15 +87,6 @@ impl AtomicBlockWriter for Blocks {
             2
         }
     }
-    fn prepare_stream(
-        &self,
-        dataset: DatasetId,
-        operation: model::OperationId,
-        input: &mut dyn std::io::Read,
-    ) -> Result<contracts::PreparedBlob> {
-        contracts::BlobPort::prepare_with_size(self.0.as_ref(), dataset, operation, input)
-            .map_err(Error::Storage)
-    }
     fn encode(&self, dataset: DatasetId, blocks: &[&[u8]]) -> Result<Box<dyn AtomicBlockPlan>> {
         let encoded = self
             .0
@@ -112,9 +117,9 @@ impl AtomicBlockPlan for Plan {
         transaction: &volume::kv::WriteTransaction<'_>,
     ) -> Result<Vec<PreparedReceipt>> {
         transaction
-            .with_native(|tx| {
+            .with_raw_kv(|tx| {
                 let encoded: Vec<_> = self.encoded.iter().collect();
-                self.blob.prepare_many_encoded_in(tx, &encoded)
+                self.blob.prepare_encoded_batch(tx, &encoded, None)
             })
             .map_err(Error::Storage)
     }

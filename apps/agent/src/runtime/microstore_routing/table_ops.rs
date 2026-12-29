@@ -418,7 +418,7 @@ impl MicroStoreTableRouter {
         signal.wake();
         supervisor.spawn_with_signal("gamja-kv-retire", signal, move |signal| {
             let wake = signal.clone();
-            run_sharded_loop(signal, Duration::from_secs(1), lease, || {
+            run_sharded_loop(&router, signal, Duration::from_secs(1), lease, || {
                 let count = router.step_all_shards(TableRuntime::kv_retirement_step)?;
                 if count > 0 {
                     wake.wake();
@@ -441,7 +441,7 @@ impl MicroStoreTableRouter {
             let router = Arc::clone(self);
             let mut step = step;
             supervisor.register(SupervisedWorker::spawn(name, move |signal| {
-                run_sharded_loop(signal, interval, lease, || step(&router))
+                run_sharded_loop(&router, signal, interval, lease, || step(&router))
             })?);
             Ok(())
         };
@@ -502,7 +502,9 @@ impl MicroStoreTableRouter {
                 "gamja-tbl-rag",
                 self.auto_rag_wake.clone(),
                 move |signal| {
-                    run_sharded_loop(signal, rag_interval, lease, || router.step_auto_rag())
+                    run_sharded_loop(&router, signal, rag_interval, lease, || {
+                        router.step_auto_rag()
+                    })
                 },
             )?;
         }
@@ -625,6 +627,7 @@ impl MicroStoreTableRouter {
 }
 
 fn run_sharded_loop<F>(
+    router: &MicroStoreTableRouter,
     signal: ShutdownSignal,
     interval: Duration,
     _lease: volume::budget::MemoryLease,
@@ -636,6 +639,9 @@ where
     while signal.wait_interval(interval) {
         if signal.is_stopped() {
             break;
+        }
+        if router.router.primary_shard().runtime().is_follower() {
+            continue;
         }
         if let Err(err) = step() {
             model::log::warn(

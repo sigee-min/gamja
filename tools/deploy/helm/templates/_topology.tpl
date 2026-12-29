@@ -627,6 +627,7 @@ dns_names = [{{ printf "%s-agent" $fullname | quote }}, {{ printf "%s-agent-head
 
 {{- if or $root.Values.nfs.enabled $root.Values.webdav.enabled }}
 [nfs_root]
+tenant = {{ required "nfs.tenant must name an existing namespace for NFS or WebDAV" (trim $root.Values.nfs.tenant) | quote }}
 dataset = {{ int64 $root.Values.nfs.dataset }}
 create = {{ $root.Values.nfs.create }}
 read_only = {{ $root.Values.nfs.readOnly }}

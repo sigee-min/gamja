@@ -5,7 +5,7 @@ use crate::{
     Objects,
     blob::{EncodedBlob, NativeBlob},
 };
-use contracts::{ObjectPublication, ObjectService, OperationAllocator};
+use contracts::{ObjectPublication, ObjectService};
 use filesystem::metadata::{MetadataStore, NativeCommit};
 use model::*;
 use std::{
@@ -97,11 +97,7 @@ impl SmallObjects {
                         stored_bytes: crate::blob::stored_bytes(guard.ptrs()),
                     });
                 }
-                Ok(NativeCommit::OperationCollision(_)) => {
-                    drop(guard);
-                    drop(encoded);
-                    self.blob.allocate_operation(dataset)?;
-                }
+                Ok(NativeCommit::OperationCollision(_)) => continue,
                 Err(error @ Error::OutcomeUnknown(_)) => {
                     guard.disarm();
                     return Err(error);

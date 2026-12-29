@@ -392,6 +392,7 @@ fn guardrail_b_noisy_neighbor_budget_and_credit_saturation_never_starves_platfor
 
     let limits = Limits::default();
     let owner = Arc::new(Owner::open_for_serving(&[img], limits)?);
+    let _workers = gamja_agent::lifecycle::ApprovalWorkers::start(&[(&owner, 1)])?;
     let runtime = TableRuntime::open(
         owner.raw_store(),
         owner.runtime().clone(),

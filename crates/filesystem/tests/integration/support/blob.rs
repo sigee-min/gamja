@@ -43,6 +43,28 @@ impl TestBlob {
     }
 }
 #[allow(clippy::disallowed_methods)]
+impl contracts::storage::ImmutableReferences for TestBlob {
+    fn publish(
+        &self,
+        _: &dyn contracts::storage::Transaction,
+        receipt: &PreparedReceipt,
+    ) -> Result<()> {
+        self.read_range(receipt, 0, 0, &mut std::io::sink())
+    }
+    fn cancel(
+        &self,
+        _: &dyn contracts::storage::Transaction,
+        dataset_id: DatasetId,
+        operation_id: OperationId,
+    ) -> Result<()> {
+        self.apply_decision(&OperationDecision::Aborted(model::UploadRequest {
+            dataset_id,
+            operation_id,
+            key: "block".into(),
+            expected_generation: 0,
+        }))
+    }
+}
 impl BlobPort for TestBlob {
     fn prepare_with_size(
         &self,

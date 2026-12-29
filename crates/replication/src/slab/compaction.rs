@@ -4,15 +4,17 @@
 
 use super::{
     cas_pins::SlabWritePinGuard,
-    codec::{DeltaDict, EncodedChunk, decode_chunk_bytes, encode_chunk},
+    forward::Lanes,
     packer::{PackedStripe, StagedChunk, StripePacker},
-    reader_repair::verify_plaintext,
     store::SlabFabric,
     topology::PlacementPlan,
     writer::{StripeRecord, write_packed_stripes_batch},
 };
-use contracts::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId};
-use model::{Error, Result, cdc::GearTable};
+use contracts::slab::{
+    CompactReport, ContentId, ExtentPtr, SlabRef,
+    forward::{CLOSED_KEY, Write, closed_with, retired_version},
+};
+use model::{Error, Result};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -23,6 +25,15 @@ struct ClearCompactionPacker<'a>(&'a SlabFabric);
 impl Drop for ClearCompactionPacker<'_> {
     fn drop(&mut self) {
         *self.0.compaction_packer.lock() = None;
+    }
+}
+
+/// A pass that moved its slab leaves nothing to reopen; any other way out does.
+struct ReopenDrained<'a>(&'a SlabFabric, SlabRef);
+
+impl Drop for ReopenDrained<'_> {
+    fn drop(&mut self) {
+        self.0.cas.abort_drain_slab(self.1);
     }
 }
 
@@ -77,7 +88,7 @@ impl SlabFabric {
         Ok(report)
     }
 
-    fn compact_single_slab(&self, old_slab_id: SlabId, report: &mut CompactReport) -> Result<()> {
+    fn compact_single_slab(&self, old_slab_id: SlabRef, report: &mut CompactReport) -> Result<()> {
         // Profile-bound slabs must never be repacked into the default shared compaction packer
         // (that would bypass disk_class, tier_role, or durability policy). Unreferenced (0 live)
         // profile slabs fall through to durable retirement and shard deletion below.
@@ -104,25 +115,54 @@ impl SlabFabric {
                 return Ok(());
             }
         }
+        // Moving and retiring are ledger decisions.
+        let _pass = self.passes.lock();
+        let Some(lanes) = self.move_plan()? else {
+            return Ok(());
+        };
+        let moved = self.close_and_move(old_slab_id, &lanes, report);
+        if moved.is_err() {
+            // A refusal ends with the pass; a later tick retries this.
+            let _ = self.give_up_passes();
+        }
+        moved
+    }
+
+    fn close_and_move(
+        &self,
+        old_slab_id: SlabRef,
+        lanes: &Lanes,
+        report: &mut CompactReport,
+    ) -> Result<()> {
+        let (ledger, plan) = &lanes[0];
+        // Read before the live entries: a pass planned while an earlier decision
+        // is undecided is then refused by its guard on the list.
+        let listed = self.cas.forwards.read().retired_list();
+        let version = retired_version(&listed);
+        // Closed first in every other lane: whoever leads one later has
+        // projected it, so it neither deduplicates nor packs into the slab.
+        for (lane, plan) in &lanes[1..] {
+            if plan.epoch.term.is_some() {
+                let before = lane.closed()?;
+                let held = before.as_deref().unwrap_or_default();
+                let after = Some(closed_with(held, old_slab_id, version));
+                let key = CLOSED_KEY.to_vec();
+                lane.decide(plan, &[Write { key, before, after }])?;
+            }
+        }
         self.delta_index.invalidate_slab(old_slab_id);
-        let live_extents = self.cas.begin_drain_slab(old_slab_id);
+        let mut live_extents = self.cas.begin_drain_slab(old_slab_id);
+        let _reopen = ReopenDrained(self, old_slab_id);
+        // Stripes and their rows come out in offset order.
+        live_extents.sort_unstable_by_key(|(_, ptr, _)| ptr.byte_offset);
         let old_total = self
             .cas
             .slab_usage(old_slab_id)
             .map_or(0, |(total, _)| total);
 
-        let mut old_by_cid: HashMap<ContentId, ExtentPtr> =
-            HashMap::with_capacity(live_extents.len());
-        let mut relocations: Vec<(ExtentPtr, ExtentPtr)> = Vec::with_capacity(live_extents.len());
-        let mut relocated_bytes = 0u64;
-
-        type StripeLiveChunks = BTreeMap<u32, (Arc<StripeRecord>, Vec<(ContentId, ExtentPtr)>)>;
+        type StripeLiveChunks = BTreeMap<u32, (Arc<StripeRecord>, Vec<ExtentPtr>)>;
         let mut by_stripe: StripeLiveChunks = BTreeMap::new();
-        for (cid, old_ptr, _rc) in live_extents {
-            if old_ptr.codec == Codec::Zero {
-                relocations.push((old_ptr, ExtentPtr::zero(old_ptr.raw_len)));
-                continue;
-            }
+        for (_, old_ptr, _rc) in live_extents {
             let record = self
                 .directory
                 .lookup_stripe(old_slab_id, old_ptr.byte_offset)?;
@@ -130,101 +170,37 @@ impl SlabFabric {
                 .entry(record.header.logical_offset)
                 .or_insert_with(|| (record, Vec::new()))
                 .1
-                .push((cid, old_ptr));
+                .push(old_ptr);
         }
 
+        // Live chunks move as they are stored: a delta keeps naming its base,
+        // whose new place the resolver knows.
+        let mut old_by_cid: HashMap<ContentId, ExtentPtr> = HashMap::new();
         let mut staged_chunks: Vec<StagedChunk> = Vec::new();
-        for (_stripe_off, (record, stripe_extents)) in by_stripe {
-            let stripe_bytes = self.read_verified_stripe_payload(&record)?;
-            for (cid, old_ptr) in stripe_extents {
-                let rel_start = old_ptr
+        for (record, stripe_extents) in by_stripe.values() {
+            let stripe_bytes = self.read_verified_stripe_payload(record)?;
+            for &old_ptr in stripe_extents {
+                let stored = old_ptr
                     .byte_offset
                     .checked_sub(record.header.logical_offset)
-                    .ok_or_else(|| {
-                        Error::Corruption("compaction extent precedes stripe start".into())
-                    })? as usize;
-                let rel_end = rel_start
-                    .checked_add(old_ptr.stored_len as usize)
-                    .filter(|&e| e <= stripe_bytes.len())
+                    .and_then(|start| {
+                        let start = start as usize;
+                        stripe_bytes.get(start..start + old_ptr.stored_len as usize)
+                    })
                     .ok_or_else(|| {
                         Error::Corruption("compaction extent exceeds verified stripe bounds".into())
                     })?;
-
-                let staged = match old_ptr.codec {
-                    Codec::Zero => {
-                        relocations.push((old_ptr, ExtentPtr::zero(old_ptr.raw_len)));
-                        continue;
-                    }
-                    Codec::Raw | Codec::Zstd => StagedChunk {
-                        content_id: cid,
-                        codec: old_ptr.codec,
-                        raw_len: old_ptr.raw_len,
-                        stored_len: old_ptr.stored_len,
-                        delta_base: None,
-                        stored_bytes: stripe_bytes[rel_start..rel_end].to_vec(),
-                        unique_idx: 0,
-                        refs: 1,
-                    },
-                    Codec::Delta => {
-                        let active_base = old_ptr.delta_base.map(|b| {
-                            self.cas
-                                .lookup_live_ptr(b.content_id)
-                                .and_then(|p| p.as_base())
-                                .unwrap_or(b)
-                        });
-                        if let Some(base) = active_base
-                            && base.slab_id != old_slab_id
-                        {
-                            StagedChunk {
-                                content_id: cid,
-                                codec: Codec::Delta,
-                                raw_len: old_ptr.raw_len,
-                                stored_len: old_ptr.stored_len,
-                                delta_base: Some(base),
-                                stored_bytes: stripe_bytes[rel_start..rel_end].to_vec(),
-                                unique_idx: 0,
-                                refs: 1,
-                            }
-                        } else {
-                            let base_raw = match active_base {
-                                Some(base) => Some(self.get_extent_bypass_cache(&base.into_ptr())?),
-                                None => None,
-                            };
-                            let plaintext = decode_chunk_bytes(
-                                old_ptr.codec,
-                                &stripe_bytes[rel_start..rel_end],
-                                old_ptr.raw_len,
-                                base_raw.as_deref().map(DeltaDict::Raw),
-                            )?;
-                            verify_plaintext(cid, &plaintext)?;
-                            let sketch = GearTable::DEFAULT.sketch(&plaintext);
-                            match encode_chunk(&plaintext, sketch, &self.delta_index, |_| false)? {
-                                EncodedChunk::Zero { raw_len } => {
-                                    relocations.push((old_ptr, ExtentPtr::zero(raw_len)));
-                                    continue;
-                                }
-                                EncodedChunk::Payload {
-                                    codec,
-                                    stored_bytes,
-                                    raw_len,
-                                    delta_base,
-                                } => StagedChunk {
-                                    content_id: cid,
-                                    codec,
-                                    raw_len,
-                                    stored_len: stored_bytes.len() as u32,
-                                    delta_base,
-                                    stored_bytes,
-                                    unique_idx: 0,
-                                    refs: 1,
-                                },
-                            }
-                        }
-                    }
-                };
-
-                old_by_cid.insert(cid, old_ptr);
-                staged_chunks.push(staged);
+                old_by_cid.insert(old_ptr.content_id, old_ptr);
+                staged_chunks.push(StagedChunk {
+                    content_id: old_ptr.content_id,
+                    codec: old_ptr.codec,
+                    raw_len: old_ptr.raw_len,
+                    stored_len: old_ptr.stored_len,
+                    delta_base: old_ptr.delta_base,
+                    stored_bytes: stored.to_vec(),
+                    unique_idx: 0,
+                    refs: 1,
+                });
             }
         }
 
@@ -232,66 +208,37 @@ impl SlabFabric {
         // keeping those write pins through `MetaWal` commit so reclamation cannot claim them.
         let mut slab_pins = self.cas.slab_write_pins();
         let packed_stripes = self.pack_compaction_chunks(staged_chunks, &mut slab_pins)?;
-        let new_stripes = match self.flush_compaction_stripes(
+        let mut relocations: Vec<(ExtentPtr, ExtentPtr)> = Vec::with_capacity(old_by_cid.len());
+        let mut relocated_bytes = 0u64;
+        let new_stripes = self.flush_compaction_stripes(
             packed_stripes,
             &old_by_cid,
             (&mut relocations, &mut relocated_bytes),
             &mut slab_pins,
-        ) {
-            Ok(stripes) => stripes,
-            Err(err) => {
-                drop(slab_pins);
-                self.reclaim_abandoned_slabs();
-                return Err(err);
-            }
-        };
+        )?;
 
-        let commit_res: Result<()> = (|| {
-            if let Some(wal) = &self.wal {
-                self.checkpoint_wal_if_needed()?;
-                wal.apply_compaction_commit(
-                    &self.directory,
-                    &self.cas,
-                    &self.pending_deletes,
-                    &new_stripes,
-                    &relocations,
-                    old_slab_id,
-                )?;
-                self.checkpoint_wal_if_needed()?;
-            } else {
-                for rec in &new_stripes {
-                    self.directory.insert_arc(Arc::clone(rec));
-                    self.cas.register_slab_bytes(
-                        rec.header.slab_id,
-                        u64::from(rec.header.payload_bytes),
-                    );
-                }
-                for (old_ptr, new_ptr) in &relocations {
-                    self.cas.commit_relocated(old_ptr, *new_ptr)?;
-                }
-                if let Some(loc) = self.directory.remove_slab(old_slab_id) {
-                    self.pending_deletes.lock().insert(old_slab_id, loc);
-                }
-                self.cas.mark_slab_retired(old_slab_id);
-            }
-            Ok(())
-        })();
-        if let Err(err) = commit_res {
+        if let Err(err) = self.publish_moved_stripes(&new_stripes) {
             self.record_abandoned_records(new_stripes.iter().map(Arc::as_ref));
-            drop(slab_pins);
-            self.reclaim_abandoned_slabs();
             return Err(err);
         }
-        if self.pending_deletes.lock().contains_key(&old_slab_id) {
-            self.retired_slabs.write().insert(old_slab_id);
-            self.cas.seal_slab_for_delete(old_slab_id);
-        } else {
-            self.prune_retired_slab(old_slab_id);
-        }
-        self.slab_plans.lock().remove(&old_slab_id);
-        self.slab_profiles.lock().remove(&old_slab_id);
+        let new_by_cid: HashMap<ContentId, ExtentPtr> = relocations
+            .iter()
+            .map(|(old, new)| (old.content_id, *new))
+            .collect();
+        let moved: Vec<Vec<(ExtentPtr, ExtentPtr)>> = by_stripe
+            .values()
+            .map(|(_, stripe)| {
+                let pairs = stripe
+                    .iter()
+                    .filter_map(|old| new_by_cid.get(&old.content_id).map(|new| (*old, *new)));
+                pairs.collect::<Vec<_>>()
+            })
+            .filter(|stripe| !stripe.is_empty())
+            .collect();
+        let rows = self.cas.forwards.read().plan(listed, old_slab_id, &moved);
+        // Projecting the decision moves the entries and drops the old slab.
+        ledger.decide(plan, &rows)?;
         drop(slab_pins);
-        self.reclaim_abandoned_slabs();
         report.relocated_extents += relocations.len();
 
         // Physical shard unlinks execute strictly AFTER durable MetaWal commit and are replayed
@@ -305,6 +252,22 @@ impl SlabFabric {
         Ok(())
     }
 
+    /// Stripes written for a move are recorded before it is decided, so a
+    /// refused decision leaves them for the next pass to retire.
+    fn publish_moved_stripes(&self, stripes: &[Arc<StripeRecord>]) -> Result<()> {
+        self.checkpoint_wal_if_needed()?;
+        let _published = self.publication(stripes.iter().map(|record| &*record.location))?;
+        if let Some(wal) = &self.wal {
+            return wal.apply_moved_stripes(&self.directory, &self.cas, stripes);
+        }
+        for rec in stripes {
+            self.directory.insert_arc(Arc::clone(rec));
+            self.cas
+                .register_slab_bytes(rec.header.slab_id, u64::from(rec.header.payload_bytes));
+        }
+        Ok(())
+    }
+
     fn pack_compaction_chunks(
         &self,
         staged_chunks: Vec<StagedChunk>,
@@ -315,7 +278,11 @@ impl SlabFabric {
         }
         let mut guard = self.compaction_packer.lock();
         let comp_packer = guard.get_or_insert_with(|| {
-            StripePacker::with_shared_seq(self.replica_prefix, Arc::clone(&self.next_local_seq))
+            StripePacker::with_shared_seq(
+                self.origin,
+                self.replica_prefix,
+                Arc::clone(&self.next_local_seq),
+            )
         });
         self.ensure_open_packer_slab(comp_packer);
         let mut packed_stripes = Vec::new();
@@ -339,16 +306,13 @@ impl SlabFabric {
         Ok(packed_stripes)
     }
 
-    /// Idempotently unlink all physical slab shards recorded in the durable pending-delete queue
-    /// and any newly exclusively owned abandoned slabs, persisting `CompleteDeleteSlab` to
-    /// `MetaWal` after every shard of a queued slab is deleted.
+    /// Idempotently unlink all physical slab shards recorded in the durable pending-delete queue,
+    /// persisting `CompleteDeleteSlab` to `MetaWal` after every shard of a queued slab is deleted.
     pub fn drain_pending_shard_deletes(&self) -> Result<usize> {
-        if self.wal.is_some()
-            && (!self.pending_deletes.lock().is_empty() || !self.abandoned_slabs.lock().is_empty())
-        {
+        if self.wal.is_some() && !self.pending_deletes.lock().is_empty() {
             let _ = self.checkpoint_wal_if_needed();
         }
-        let pending: Vec<SlabId> = self.pending_deletes.lock().keys().copied().collect();
+        let pending: Vec<SlabRef> = self.pending_deletes.lock().keys().copied().collect();
         let mut completed = 0usize;
         let mut first_err: Option<Error> = None;
         for slab_id in pending {
@@ -361,14 +325,6 @@ impl SlabFabric {
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
-                }
-            }
-        }
-        match self.reclaim_abandoned_slabs_inner(true) {
-            Ok(reclaimed) => completed += reclaimed,
-            Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
                 }
             }
         }

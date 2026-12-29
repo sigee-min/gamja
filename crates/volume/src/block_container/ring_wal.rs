@@ -169,7 +169,7 @@ impl RingWal {
     pub fn last_seq(&self) -> u64 {
         let mut st = self.state.lock();
         if !st.recovered && !st.delegated {
-            let _ = self.scan_frames_locked(&mut st, false, |_, _| Ok(()));
+            let _ = self.scan_frames_locked(&mut st, |_, _| Ok(()));
         }
         st.last_seq
     }
@@ -177,7 +177,7 @@ impl RingWal {
     pub fn used_bytes(&self) -> u64 {
         let mut st = self.state.lock();
         if !st.recovered && !st.delegated {
-            let _ = self.scan_frames_locked(&mut st, false, |_, _| Ok(()));
+            let _ = self.scan_frames_locked(&mut st, |_, _| Ok(()));
         }
         st.used_bytes
     }
@@ -350,7 +350,7 @@ impl RingWal {
         on_frame: impl FnMut(u64, &[u8]) -> Result<()>,
     ) -> Result<()> {
         let mut st = self.state.lock();
-        self.scan_frames_locked(&mut st, true, on_frame)?;
+        self.scan_frames_locked(&mut st, on_frame)?;
         // A wrap belongs to its following frame. Keep its cost in the
         // outstanding claim until both pieces form one contiguous span.
         let end = st
@@ -399,7 +399,7 @@ impl RingWal {
         F: FnMut(u64, &[u8]) -> Result<()>,
     {
         let mut st = self.state.lock();
-        self.scan_frames_locked(&mut st, false, on_frame)
+        self.scan_frames_locked(&mut st, on_frame)
     }
 
     /// Replay all committed frames after `checkpoint_seq`, tolerating any torn tail cleanly.
@@ -414,17 +414,12 @@ impl RingWal {
 
     fn ensure_recovered_locked(&self, st: &mut RingState) -> Result<()> {
         if !st.recovered {
-            self.scan_frames_locked(st, false, |_, _| Ok(()))?;
+            self.scan_frames_locked(st, |_, _| Ok(()))?;
         }
         Ok(())
     }
 
-    fn scan_frames_locked<F>(
-        &self,
-        st: &mut RingState,
-        overlay: bool,
-        mut on_frame: F,
-    ) -> Result<()>
+    fn scan_frames_locked<F>(&self, st: &mut RingState, mut on_frame: F) -> Result<()>
     where
         F: FnMut(u64, &[u8]) -> Result<()>,
     {
@@ -514,7 +509,7 @@ impl RingWal {
             scanned = scanned.saturating_add(padded as u64);
             expected_seq = expected_seq.saturating_add(1);
             rel = end;
-            if overlay && rel == self.data_len {
+            if rel == self.data_len {
                 // A frame ending exactly at the edge leaves no page for a sentinel.
                 rel = 0;
                 wrapped_pending = true;

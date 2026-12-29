@@ -9,10 +9,8 @@ pub(super) fn mark_root_receipt(
     root: RootReference,
     stats: &mut Stats,
 ) -> Result<()> {
-    if let Some((dataset, id, stage)) = resolve_live_root_stage(source, root)? {
-        mark_operation(source, marks, dataset, id, &stage, stats)?;
-    }
-    Ok(())
+    let (dataset, id, stage) = resolve_live_root_stage(source, root)?;
+    mark_operation(source, marks, dataset, id, &stage, stats)
 }
 
 pub(super) fn mark_operation(

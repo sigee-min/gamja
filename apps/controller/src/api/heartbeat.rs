@@ -2,7 +2,7 @@ use super::{
     ApiState,
     heartbeat_state::{
         agent_durable_fields_changed, build_agent_record, build_agent_status,
-        disk_inventory_durable_changed, group_requires_upsert, resolve_effective_state,
+        disk_inventory_durable_changed, resolve_effective_state,
     },
     response::{error_json, error_response, ok_binary, propose_error_response},
 };
@@ -33,9 +33,13 @@ struct PreparedHeartbeat {
     descriptor: NodeDescriptor,
     existing: Option<Arc<AgentRecord>>,
     existing_group: Option<ReplicaGroupRecord>,
-    leader_is_follower: bool,
+    direct: bool,
+    report: Option<contracts::replication::ElectionReport>,
+    observed: Option<(contracts::replication::ElectionReport, BTreeSet<ReplicaId>)>,
     desired_state: Option<NodeState>,
     effective_state: NodeState,
+    /// Fenced here only because the decided group row has moved past it.
+    behind: bool,
     status: AgentStatus,
     maintenance: Vec<MaintenanceKind>,
     cmd_idx: Option<usize>,
@@ -80,8 +84,6 @@ pub(super) fn handle_agent_heartbeat_batch(
     let mut missing_descriptors = Vec::new();
     let mut prepared = Vec::with_capacity(req.entries.len());
     let mut batch_descriptors: BTreeMap<ReplicaId, (u64, NodeDescriptor)> = BTreeMap::new();
-    let mut evolving_groups: BTreeMap<ReplicaGroupId, ReplicaGroupRecord> = BTreeMap::new();
-    let mut evolving_roles: BTreeMap<ReplicaId, ReplicaRole> = BTreeMap::new();
 
     for mut item in req.entries {
         let existing_by_replica = store
@@ -144,7 +146,6 @@ pub(super) fn handle_agent_heartbeat_batch(
             .flatten();
         let existing_group = resolve_latest_group(
             store,
-            &evolving_groups,
             descriptor.group_id,
             existing.as_deref(),
             item.replica_id,
@@ -153,19 +154,6 @@ pub(super) fn handle_agent_heartbeat_batch(
             .group_id
             .or_else(|| existing_group.as_ref().map(|g| g.group_id));
         let last_term = AuthorityTerm(item.last_term);
-        if group_id.is_some()
-            && !ReplicaTermPolicy::is_heartbeat_term_authorized(
-                existing_group.as_ref(),
-                store.raft_meta().cluster_epoch,
-                last_term,
-            )
-        {
-            return error_json(
-                403,
-                "heartbeat last_term exceeds controller-authorized term",
-            );
-        }
-
         let status = build_agent_status(
             &item,
             &descriptor,
@@ -173,67 +161,68 @@ pub(super) fn handle_agent_heartbeat_batch(
             &maintenance,
             existing.as_deref().and_then(|a| a.last_status.as_ref()),
         );
-        let leader_is_follower = existing_group.as_ref().is_some_and(|grp| {
-            status.role == ReplicaRole::Primary
-                && status.last_term == grp.term
-                && status.replica_id != grp.leader_replica
-                && grp.last_promotion_ms == 0
-                && evolving_roles
-                    .get(&grp.leader_replica)
-                    .copied()
-                    .or_else(|| {
-                        store
-                            .find_agent_by_replica_id(grp.leader_replica)
-                            .ok()
-                            .flatten()
-                            .map(|a| a.role)
-                    })
-                    .is_some_and(|role| role == ReplicaRole::Follower)
-        });
-        let desired_state = existing.as_ref().map(|a| a.node_state);
-        let effective_state = resolve_effective_state(
-            desired_state,
-            &status,
-            existing_group.as_ref(),
-            leader_is_follower,
-        );
-        let expected_role = ReplicaTermPolicy::effective_role(
-            existing_group.as_ref(),
-            status.replica_id,
-            status.role,
-            status.last_term,
-            leader_is_follower,
-        );
-
-        // Advance projected group/role state so subsequent same-group heartbeats in this batch
-        // reconcile against the latest membership and term/leader state.
-        if let Some(gid) = group_id
-            && effective_state != NodeState::Fenced
-            && group_requires_upsert(existing_group.as_ref(), &status, leader_is_follower)
-        {
-            let mut next_group = existing_group.clone().unwrap_or(ReplicaGroupRecord {
-                group_id: gid,
-                leader_replica: status.replica_id,
-                term: ReplicaTermPolicy::bootstrap_term(last_term),
-                members: vec![status.replica_id],
-                erasure: None,
-                last_promotion_ms: 0,
-                sub_quorum_fail_closed: false,
+        // Only a direct authenticated member can attest to a vote. A relay
+        // still contributes liveness for the rest of its authorized subtree.
+        let direct = descriptor.node_id == reporter;
+        let report = item
+            .quorum
+            .as_ref()
+            // A cordoned, draining or fenced member still votes.
+            .filter(|q| !q.fenced)
+            .and_then(|q| q.election.as_ref())
+            .filter(|r| {
+                direct
+                    && Some(r.group) == group_id
+                    && r.term == last_term
+                    && r.configuration.validate().is_ok()
+                    && r.configuration.is_voter(item.replica_id)
+                    && r.configuration.store(item.replica_id) == Some(r.store)
+                    && r.configuration.order <= item.durable_order
+                    && item.durable_order > 0
+                    && (item.role == ReplicaRole::Primary) == (r.leader == item.replica_id)
             });
-            if !next_group.members.contains(&status.replica_id) {
-                next_group.members.push(status.replica_id);
-                next_group.members.sort();
-            }
-            if status.role == ReplicaRole::Primary
-                && last_term == next_group.term
-                && next_group.last_promotion_ms == 0
-                && (status.replica_id == next_group.leader_replica || leader_is_follower)
-            {
-                next_group.leader_replica = status.replica_id;
-            }
-            evolving_groups.insert(gid, next_group);
-        }
-        evolving_roles.insert(status.replica_id, expected_role);
+        let observed = report
+            .filter(|r| {
+                r.leader == item.replica_id
+                    && ReplicaTermPolicy::accepts(existing_group.as_ref(), r.leader, r.term)
+            })
+            .and_then(|r| {
+                let cfg = &r.configuration;
+                let mut nodes = BTreeSet::from([descriptor.node_id.clone()]);
+                let mut votes = BTreeSet::from([item.replica_id]);
+                let freshness = state.consensus.config().failover_grace_ms.max(
+                    state
+                        .consensus
+                        .config()
+                        .heartbeat_interval_ms
+                        .saturating_mul(3),
+                );
+                for id in cfg.voters.keys().chain(cfg.joint.keys()) {
+                    if let Some(Some((at, node, other))) = state.reports.get(id)
+                        && now_ms.saturating_sub(at) <= freshness
+                        && other.group == r.group
+                        && other.term == r.term
+                        && other.leader == r.leader
+                        && other.configuration == *cfg
+                        && cfg.store(*id) == Some(other.store)
+                        && nodes.insert(node)
+                    {
+                        votes.insert(*id);
+                    }
+                }
+                ReplicaTermPolicy::confirmed(r, &votes).then(|| (r.clone(), votes))
+            });
+        let desired_state = existing.as_ref().map(|a| a.node_state);
+        // A confirmed election releases the fence of the member it elected.
+        let effective_state = resolve_effective_state(
+            desired_state.filter(|d| observed.is_none() || *d != NodeState::Fenced),
+            &status,
+            existing_group.as_ref().filter(|_| observed.is_none()),
+        );
+        let behind = status.node_state != NodeState::Fenced
+            && existing_group.as_ref().is_some_and(|g| {
+                ReplicaTermPolicy::superseded(g, item.replica_id, status.role, status.last_term)
+            });
         if let Some(desc) = attached_descriptor.as_ref() {
             batch_descriptors.insert(item.replica_id, (item.descriptor_hash, desc.clone()));
         }
@@ -245,9 +234,12 @@ pub(super) fn handle_agent_heartbeat_batch(
             descriptor,
             existing,
             existing_group,
-            leader_is_follower,
+            direct,
+            report: report.cloned(),
+            observed,
             desired_state,
             effective_state,
+            behind,
             status,
             maintenance,
             cmd_idx: None,
@@ -289,19 +281,12 @@ pub(super) fn handle_agent_heartbeat_batch(
     // Phase 3: Build & validate all durable Raft commands before mutating any state.
     let mut pending_commands = Vec::new();
     for entry in &mut prepared {
-        let expected_role = ReplicaTermPolicy::effective_role(
-            entry.existing_group.as_ref(),
-            entry.status.replica_id,
-            entry.status.role,
-            entry.status.last_term,
-            entry.leader_is_follower,
-        );
-        let group_needs_upsert = entry.effective_state != NodeState::Fenced
-            && group_requires_upsert(
-                entry.existing_group.as_ref(),
-                &entry.status,
-                entry.leader_is_follower,
-            );
+        let expected_role = entry.status.role;
+        let group_needs_upsert = entry.observed.as_ref().is_some_and(|(r, _)| {
+            entry.existing_group.as_ref().is_none_or(|g| {
+                g.term != r.term || !g.members.iter().eq(r.configuration.voter_ids().iter())
+            })
+        });
         let durable_changed = agent_durable_fields_changed(
             entry.existing.as_deref(),
             entry.status.replica_id,
@@ -332,19 +317,22 @@ pub(super) fn handle_agent_heartbeat_batch(
                 return error_response(err);
             }
             entry.cmd_idx = Some(pending_commands.len());
-            // `apply_upsert_agent` reconciles replica group membership/leader inside the Raft
-            // transaction against the latest committed tx state, keeping same-group batches and
-            // rejected-agent limits atomic and consistent.
+            // Only a corroborated observation may publish the elected member.
+            // The Raft transaction rechecks voter eligibility against current records.
             let record = Box::new(record);
-            pending_commands.push(
-                if entry.desired_state == Some(NodeState::Fenced)
-                    && entry.effective_state == NodeState::Active
-                {
-                    ControllerCommand::ClearAgentFence { record }
-                } else {
-                    ControllerCommand::UpsertAgent { record }
-                },
-            );
+            pending_commands.push(if let Some((report, votes)) = entry.observed.take() {
+                ControllerCommand::ObserveElection {
+                    record,
+                    report: Box::new(report),
+                    votes,
+                }
+            } else if entry.desired_state == Some(NodeState::Fenced)
+                && entry.effective_state == NodeState::Active
+            {
+                ControllerCommand::ClearAgentFence { record }
+            } else {
+                ControllerCommand::UpsertAgent { record }
+            });
         }
     }
 
@@ -367,10 +355,10 @@ pub(super) fn handle_agent_heartbeat_batch(
             Ok(o) => o,
             Err(err) => return propose_error_response(err),
         };
-        let (outcomes, first_err, max_rev) = inspect_batch_outcomes(committed, expected_outcomes);
+        let (first_err, max_rev) = inspect_batch_outcomes(committed);
         if let Some(err) = first_err {
-            // Only persist volatile caches for entries whose Raft subcommand actually committed.
-            commit_ephemeral_entries(state, &prepared, Some(&outcomes), now_ms);
+            // A rejected record does not make its reporter any less alive.
+            commit_ephemeral_entries(state, &prepared, now_ms);
             if !brake_events.is_empty() {
                 autopilot::record_gray_failure_brake_events(&state.consensus, &brake_events);
             }
@@ -382,12 +370,16 @@ pub(super) fn handle_agent_heartbeat_batch(
     if !brake_events.is_empty() {
         autopilot::record_gray_failure_brake_events(&state.consensus, &brake_events);
     }
-    commit_ephemeral_entries(state, &prepared, None, now_ms);
+    commit_ephemeral_entries(state, &prepared, now_ms);
 
     let desired_states: Vec<DesiredNodeState> = prepared
         .iter()
         .filter_map(|entry| {
-            entry.desired_state.is_some().then_some(DesiredNodeState {
+            // The data plane refuses a member that is behind by its term. Telling
+            // it to fence itself would outlive the reason.
+            let told = entry.desired_state.is_some()
+                && !(entry.behind && entry.effective_state == NodeState::Fenced);
+            told.then(|| DesiredNodeState {
                 replica_id: entry.replica_id,
                 desired_state: if entry.cmd_idx.is_some()
                     && entry.effective_state != NodeState::Fenced
@@ -421,7 +413,6 @@ pub(super) fn handle_agent_heartbeat_batch(
 
 fn resolve_latest_group(
     store: &ControllerStore,
-    evolving_groups: &BTreeMap<ReplicaGroupId, ReplicaGroupRecord>,
     desc_gid: Option<ReplicaGroupId>,
     existing: Option<&AgentRecord>,
     replica_id: ReplicaId,
@@ -430,64 +421,40 @@ fn resolve_latest_group(
         .and_then(|a| a.last_status.as_ref())
         .and_then(|s| s.group_id);
     desc_gid
-        .and_then(|gid| evolving_groups.get(&gid).cloned())
-        .or_else(|| existing_gid.and_then(|gid| evolving_groups.get(&gid).cloned()))
-        .or_else(|| {
-            evolving_groups
-                .values()
-                .find(|g| g.members.contains(&replica_id))
-                .cloned()
-        })
-        .or_else(|| {
-            desc_gid
-                .and_then(|gid| store.find_replica_group(gid).ok().flatten())
-                .or_else(|| {
-                    existing_gid.and_then(|gid| store.find_replica_group(gid).ok().flatten())
-                })
-                .or_else(|| store.find_replica_group_by_replica(replica_id))
-                .map(|arc| (*arc).clone())
-        })
+        .and_then(|gid| store.find_replica_group(gid).ok().flatten())
+        .or_else(|| existing_gid.and_then(|gid| store.find_replica_group(gid).ok().flatten()))
+        .or_else(|| store.find_replica_group_by_replica(replica_id))
+        .map(|arc| (*arc).clone())
 }
 
-fn inspect_batch_outcomes(
-    committed: ApplyOutcome,
-    expected_len: usize,
-) -> (Vec<bool>, Option<model::Error>, u64) {
+fn inspect_batch_outcomes(committed: ApplyOutcome) -> (Option<model::Error>, u64) {
     let children = match committed {
         ApplyOutcome::Batch(items) => items,
         single => vec![single],
     };
-    let mut succeeded = Vec::with_capacity(children.len().max(expected_len));
     let mut first_err = None;
     let mut max_rev = 0u64;
     for child in children {
         match child.into_result() {
-            Ok((rev, _)) => {
-                succeeded.push(true);
-                max_rev = max_rev.max(rev);
-            }
+            Ok((rev, _)) => max_rev = max_rev.max(rev),
             Err(err) => {
-                succeeded.push(false);
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
+                first_err.get_or_insert(err);
             }
         }
     }
-    (succeeded, first_err, max_rev)
+    (first_err, max_rev)
 }
 
-fn commit_ephemeral_entries(
-    state: &ApiState,
-    prepared: &[PreparedHeartbeat],
-    cmd_succeeded: Option<&[bool]>,
-    now_ms: u64,
-) {
+fn commit_ephemeral_entries(state: &ApiState, prepared: &[PreparedHeartbeat], now_ms: u64) {
     for entry in prepared {
-        if let (Some(idx), Some(mask)) = (entry.cmd_idx, cmd_succeeded)
-            && !mask.get(idx).copied().unwrap_or(false)
-        {
-            continue;
+        if entry.direct {
+            state.reports.insert(
+                entry.replica_id,
+                entry
+                    .report
+                    .clone()
+                    .map(|r| (now_ms, entry.descriptor.node_id.clone(), r)),
+            );
         }
         if let Some(desc) = entry.attached_descriptor.as_ref() {
             state

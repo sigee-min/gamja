@@ -17,7 +17,7 @@ use contracts::{
 impl BucketServices {
     pub(super) fn verify_adoption(&self, d: &Descriptor, c: &Container) -> Result<()> {
         let tables = &self.tables;
-        let instance = c.bucket_instance();
+        let instance = c.bucket_instance()?;
         if d.intent.mutation != Mutation::Create
             || owner_source(tables).verified_owner(&c.name, instance)?
                 != Some((d.intent.target.account.clone(), instance))
@@ -194,7 +194,7 @@ impl<'a> Buckets<'a> {
         if !bound && intent.mutation != Mutation::Create {
             return Err(Error::Unauthorized);
         }
-        let instance = record.container.bucket_instance();
+        let instance = record.container.bucket_instance()?;
         context.check_bucket_binding(instance)?;
         let index = self.services.as_mut().ok_or_else(changed)?;
         let runtime = index.runtime()?;
@@ -239,6 +239,7 @@ impl<'a> Buckets<'a> {
         };
         index.image = Some(image);
         self.plan = Some(Plan {
+            claim: None,
             descriptor,
             record,
             epoch,

@@ -26,7 +26,6 @@ const TABLE_KEY_PREFIX: &[u8] = contracts::storage::TABLE_KEY_PREFIX;
 const RELEASE_INTENT_PREFIX: &[u8] = contracts::slab::release_intent::RELEASE_INTENT_PREFIX;
 const ACQUISITION_PREFIX: &[u8] = contracts::slab::acquisition::PREFIX;
 const SLAB_OWNER_PREFIX: &[u8] = b"\x80repl/slab/owner/v1/";
-const SLAB_PENDING_ROW_PREFIX: &[u8] = b"\x80repl/slab/pending-row/v1/";
 const TABLE_RELEASE_PREFIX: &[u8] = contracts::slab::acquisition::row::RELEASE;
 const POOL_KV_PREFIX: &[u8] = b"KV01";
 
@@ -119,7 +118,6 @@ pub(super) fn check_quiescence(snap: &Snapshot) -> Result<(), MaintenanceError> 
         (RDB_DROPS_PREFIX, "drop checkpoint"),
         (bkeys::MERGE_PROGRESS, "branch merge"),
         (RELEASE_INTENT_PREFIX, "slab release intent"),
-        (SLAB_PENDING_ROW_PREFIX, "pending slab row acquisition"),
         (RDB_OUTBOX_CLAIM_PREFIX, "outbox claim"),
     ] {
         check_no_pending_prefix(snap, prefix, what)?;
@@ -134,6 +132,7 @@ fn is_pool_host_key(key: &[u8]) -> bool {
         || key.starts_with(b"\x80pool/blob/v1/")
         || key.starts_with(b"\x80pool/retire/release/v1/")
         || key.starts_with(b"\x80volume/")
+        || key == contracts::slab::acquisition::FLOOR
         || key.starts_with(ACQUISITION_PREFIX)
         || key.starts_with(SLAB_OWNER_PREFIX)
 }
@@ -234,7 +233,7 @@ fn classify_entry(
     k: Vec<u8>,
     v: Vec<u8>,
 ) -> Result<(), MaintenanceError> {
-    if k.starts_with(ACQUISITION_PREFIX) {
+    if k == contracts::slab::acquisition::FLOOR || k.starts_with(ACQUISITION_PREFIX) {
         out.saw_acquisition_ledger = true;
     }
     if let Some(parsed) = parse_rdb_user_key(&k)? {

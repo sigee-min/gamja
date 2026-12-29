@@ -3,7 +3,7 @@ use super::Runtime;
 use crate::object_approval;
 use bytes::Bytes;
 use contracts::{
-    NamespacePort, ObjectCloning, ObjectPublication, ObjectService,
+    ObjectCloning, ObjectPublication, ObjectService,
     frames::{FrameSink, VerifiedFrameSource},
     puts::{BufferedPut, PutPreparation, VerifiedBufferedPut},
     s3_events::{ObjectCreatedKind, publication_kind},
@@ -18,6 +18,27 @@ use std::{
 };
 
 impl Runtime {
+    pub(crate) fn stage_pages(&self, dataset: DatasetId, bytes: Vec<u8>) -> Result<()> {
+        self.require_writable()?;
+        let batch =
+            super::table_kv::ValidatedTableKvBatch::manifest(&self.bound.pool.store, bytes.into())?;
+        self.submit_kv_batch(dataset.0, batch)?
+            .ok_or_else(|| Error::conflict("manifest attempt changed"))?;
+        Ok(())
+    }
+
+    pub(crate) fn publish_roots(
+        &self,
+        guards: &[volume::KvGuard<'_>],
+        ops: &[volume::KvOp<'_>],
+    ) -> Result<bool> {
+        self.require_writable()?;
+        let payload = crate::branch::commit::encode_kv_ops_batch(guards, ops)?;
+        let batch =
+            super::table_kv::ValidatedTableKvBatch::branch(&self.bound.pool.store, payload.into())?;
+        Ok(self.submit_kv_batch(0, batch)?.is_some())
+    }
+
     /// System objects on the shared approval journal. The policy sees
     /// scope-relative destinations before any write or preparation.
     pub fn approved_protocol_objects(
@@ -36,7 +57,7 @@ impl Runtime {
         ))
     }
 
-    /// Ordinary user PUTs up to 1 MiB route through the shared approval journal.
+    /// Ordinary user PUTs route through the shared approval journal.
     pub fn user_objects(self: &Arc<Self>) -> Arc<dyn ObjectService> {
         let service: Arc<dyn ObjectService> = Arc::new(SharedObjects {
             runtime: self.clone(),
@@ -45,21 +66,22 @@ impl Runtime {
     }
 }
 
+struct ReservedBody {
+    memory: volume::budget::MemoryLease,
+    deleted: u64,
+}
+
+enum Input<'a> {
+    Stream(&'a mut dyn Read),
+    Buffered(Bytes, Option<u64>),
+    Compose([u8; 16], &'a [ObjectInfo], bool),
+}
+
 struct SharedObjects {
     runtime: Arc<Runtime>,
 }
 
 impl SharedObjects {
-    fn native_objects(&self) -> crate::objects::SmallObjects {
-        let pool = &self.runtime.bound.pool;
-        crate::objects::SmallObjects::new(
-            pool.objects.clone(),
-            pool.metadata.clone(),
-            pool.blob.clone(),
-            crate::blob::MAX_SMALL_BYTES,
-        )
-    }
-
     fn check_put(
         &self,
         dataset: DatasetId,
@@ -96,123 +118,136 @@ impl SharedObjects {
         })
     }
 
-    fn with_settled_key<T>(
+    fn publish_input(
         &self,
         dataset: DatasetId,
         key: &str,
-        scoped: bool,
-        run: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        let footprint = if scoped {
-            self.runtime.scoped_footprint(dataset, key)?
-        } else {
-            self.runtime.object_footprint(dataset, key)?
-        };
-        let _barrier = self.runtime.enter_barrier(footprint)?;
-        self.settle_key(dataset, key)?;
-        run()
-    }
-
-    fn put_small(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        body: Bytes,
+        input: Input<'_>,
         condition: ObjectCondition,
         metadata: &[u8],
-    ) -> Result<model::PutOutcome> {
-        if contracts::object_meta::active_metadata_finalizer() {
-            return self.put_streaming(dataset, key, &mut Cursor::new(body), condition, metadata);
-        }
-        if publication_kind() == Some(ObjectCreatedKind::Copy) {
-            // A streamed Copy must publish its namespace entry and outbox record before it
-            // returns, just like a native clone. The PUT journal publishes at checkpoint.
-            self.runtime.require_writable()?;
-            return self.with_settled_key(dataset, key, false, || {
-                self.native_objects()
-                    .put_object_bytes(dataset, key, &body, condition, metadata)
-            });
-        }
-
-        for attempt in 0..3 {
-            let completion = self
-                .runtime
-                .admit_put_internal(
-                    dataset,
-                    key.to_owned(),
-                    condition,
-                    metadata.to_vec(),
-                    None,
-                    0,
-                )?
-                .submit(&body, || Ok(1))?;
-            match completion.blocking_wait_object() {
-                Ok(object) => {
-                    // The approval is already durable. Materialize its COW pre-image through
-                    // the normal checkpoint, which the follower can replay after promotion.
-                    self.branch_cow_active()
-                        .and_then(|active| {
-                            if active {
-                                self.settle_key(dataset, key)?;
-                            }
-                            Ok(())
-                        })
-                        .map_err(|err| {
-                            Error::OutcomeUnknown(
-                                format!("approved PUT checkpoint failed: {err}").into(),
-                            )
-                        })?;
-                    return Ok(object);
-                }
-                Err(ref error) if attempt < 2 && crate::blob::gc::is_chunk_retired(error) => {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(crate::blob::gc::ChunkRetired::RetryExhausted.into())
-    }
-
-    fn put_streaming(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &mut dyn Read,
-        condition: ObjectCondition,
-        metadata: &[u8],
+        binding: Option<contracts::storage::RequestBinding>,
     ) -> Result<model::PutOutcome> {
         self.runtime.require_writable()?;
-        contracts::object_meta::validate_application_metadata(metadata)?;
-        contracts::validation::validate_object_key_len(key)?;
-        let current = match self.runtime.head_object(dataset, key) {
-            Ok(object) => Some(object),
-            Err(Error::NotFound) => None,
-            Err(error) => return Err(error),
+        use crate::blob::journal::Stream;
+        let pool = &self.runtime.bound.pool;
+        let new_target = || {
+            let mut target = object_approval::PutTarget::new(
+                pool,
+                dataset,
+                key.to_owned(),
+                condition,
+                metadata.to_vec(),
+            )?;
+            target.binding = binding;
+            Ok::<_, Error>(target)
         };
-        self.runtime
-            .bound
-            .pool
-            .object_storage(dataset)
-            .put_object_committing(
-                crate::storage::ObjectCommitParams {
-                    dataset,
-                    key,
-                    condition,
-                    metadata,
-                    current: current.as_ref(),
-                },
-                input,
-                |namespace, request, receipt| {
-                    let effective = contracts::object_meta::finalize_metadata(
-                        metadata,
-                        receipt.logical_bytes,
-                        receipt.content_hash,
+        let mut target = new_target()?;
+        self.check_put(dataset, key, condition, metadata)?;
+        let submit = |bytes| self.runtime.stage_pages(dataset, bytes);
+        let mut attempt = None;
+        let result = (|| {
+            let (prefix, _memory, tail) = match input {
+                Input::Compose(domain, sources, cloning) => {
+                    if domain != self.domain_id()
+                        || sources.is_empty()
+                        || (cloning && sources[0].key == key)
+                        || sources.iter().any(|s| s.dataset_id != dataset)
+                    {
+                        return Err(Error::InvalidArgument(
+                            "invalid compose domain or sources".into(),
+                        ));
+                    }
+                    for source in sources {
+                        self.settle_key(dataset, &source.key)?;
+                    }
+                    let footprint = if cloning {
+                        target.clone_source = Some(Box::new(sources[0].clone()));
+                        self.runtime
+                            .object_pair_footprint(dataset, &sources[0].key, key)?
+                    } else {
+                        target.footprint()
+                    };
+                    let stream = attempt.insert(Stream::new(dataset)?);
+                    stream.compose(&pool.blob, sources, submit)?;
+                    return self.publish(footprint, target.staged_stream(pool, stream)?);
+                }
+                Input::Buffered(body, deleted) => {
+                    if deleted.is_some_and(|generation| generation != target.deleted) {
+                        return Err(Error::conflict("key deleted during buffered upload"));
+                    }
+                    (body, None, None)
+                }
+                Input::Stream(input) => {
+                    let (prefix, memory) = crate::objects::read_bounded_prefix(
+                        input,
+                        crate::blob::MAX_SMALL_BYTES,
+                        &pool.store,
                     )?;
-                    self.with_settled_key(dataset, key, true, || {
-                        namespace.commit_object(request, receipt, condition, &effective)
-                    })
-                },
-            )
+                    (Bytes::from(prefix), Some(memory), Some(input))
+                }
+            };
+            if prefix.len() <= crate::blob::MAX_SMALL_BYTES {
+                let deleted = target.deleted;
+                for attempt in 0..3 {
+                    let footprint = target.footprint();
+                    match self.publish(footprint, target.stage(pool, &prefix)?) {
+                        Err(ref error)
+                            if attempt < 2 && crate::blob::gc::is_chunk_retired(error) =>
+                        {
+                            target = new_target()?;
+                            if target.deleted != deleted {
+                                return Err(Error::conflict("key deleted during PUT"));
+                            }
+                        }
+                        result => return result,
+                    }
+                }
+                return Err(crate::blob::gc::ChunkRetired::RetryExhausted.into());
+            }
+            let mut input = Cursor::new(prefix)
+                .chain(tail.ok_or_else(|| Error::corruption("missing stream tail"))?);
+            let stream = attempt.insert(Stream::new(dataset)?);
+            stream.prepare(&pool.blob, &mut input, submit)?;
+            let footprint = target.footprint();
+            let staged = target.staged_stream(pool, stream)?;
+            self.publish(footprint, staged)
+        })();
+        if let (Err(error), Some(stream)) = (&result, attempt)
+            && !matches!(error, Error::OutcomeUnknown(_))
+            && self.runtime.require_healthy().is_ok()
+        {
+            stream.cancel(submit)?;
+        }
+        result
+    }
+
+    fn publish(
+        &self,
+        footprint: super::Footprint,
+        staged: object_approval::StagedPut,
+    ) -> Result<model::PutOutcome> {
+        let object = self
+            .runtime
+            .admit(footprint, None, 0)?
+            .publish(
+                model::io::Class::S3,
+                Box::new(move |pool, projection, publication, ordinal| {
+                    object_approval::prepare_write(pool, projection, publication, ordinal, staged)
+                }),
+            )?
+            .blocking_wait_object()?;
+        let info = object.info();
+        self.branch_cow_active()
+            .and_then(|active| {
+                if active || publication_kind() == Some(ObjectCreatedKind::Copy) {
+                    self.settle_key(info.dataset_id, &info.key)?;
+                }
+                Ok(())
+            })
+            .map_err(|err| {
+                Error::outcome_unknown(format!("approved PUT checkpoint failed: {err}"))
+            })?;
+        Ok(object)
     }
 }
 
@@ -280,12 +315,19 @@ impl ObjectService for SharedObjects {
             Err(Error::ResourceExhausted(_)) => return Ok(None),
             Err(error) => return Err(error),
         };
+        let deleted = self
+            .runtime
+            .pool()
+            .object_storage(dataset)
+            .metadata
+            .removal_fence(dataset, key)?
+            .0;
         Ok(Some(PutPreparation::Buffered(BufferedPut::new(
             self,
             dataset,
             key.to_owned(),
             bytes,
-            Box::new(memory),
+            Box::new(ReservedBody { memory, deleted }),
         ))))
     }
 
@@ -297,24 +339,14 @@ impl ObjectService for SharedObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<model::PutOutcome> {
-        self.runtime.require_healthy()?;
-        self.check_put(dataset, key, condition, metadata)?;
-        let (prefix, _memory) = crate::objects::read_bounded_prefix(
-            input,
-            crate::blob::MAX_SMALL_BYTES,
-            &self.runtime.bound.pool.store,
-        )?;
-        if prefix.len() <= crate::blob::MAX_SMALL_BYTES {
-            self.put_small(dataset, key, Bytes::from(prefix), condition, metadata)
-        } else {
-            self.put_streaming(
-                dataset,
-                key,
-                &mut Cursor::new(prefix).chain(input),
-                condition,
-                metadata,
-            )
-        }
+        self.publish_input(
+            dataset,
+            key,
+            Input::Stream(input),
+            condition,
+            metadata,
+            None,
+        )
     }
 
     fn put_object_bytes(
@@ -325,14 +357,18 @@ impl ObjectService for SharedObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<model::PutOutcome> {
-        self.runtime.require_healthy()?;
-        self.check_put(dataset, key, condition, metadata)?;
         if bytes.len() > crate::blob::MAX_SMALL_BYTES {
-            return self.put_streaming(dataset, key, &mut bytes, condition, metadata);
+            return self.put_object(dataset, key, &mut bytes, condition, metadata);
         }
         let _memory = self.runtime.bound.pool.store.reserve_memory(bytes.len())?;
-        let body = Bytes::copy_from_slice(bytes);
-        self.put_small(dataset, key, body, condition, metadata)
+        self.publish_input(
+            dataset,
+            key,
+            Input::Buffered(Bytes::copy_from_slice(bytes), None),
+            condition,
+            metadata,
+            None,
+        )
     }
 
     fn put_verified_buffered(
@@ -345,19 +381,30 @@ impl ObjectService for SharedObjects {
     ) -> Result<model::PutOutcome> {
         self.runtime.require_healthy()?;
         let source = input.as_slice();
-        let owned = source.len() <= crate::blob::MAX_SMALL_BYTES
-            && input
-                .reservation::<volume::budget::MemoryLease>()
-                .is_some_and(|lease| {
-                    lease.bytes() >= source.len()
-                        && self.runtime.bound.pool.store.owns_memory_lease(lease)
-                });
-        if !owned {
+        let Some(reserved) = input.reservation::<ReservedBody>() else {
             return self.put_object_bytes(dataset, key, source, condition, metadata);
+        };
+        if source.len() > crate::blob::MAX_SMALL_BYTES
+            || reserved.memory.bytes() < source.len()
+            || !self
+                .runtime
+                .pool()
+                .store
+                .owns_memory_lease(&reserved.memory)
+        {
+            return Err(Error::conflict(
+                "prepared buffer changed participant or length",
+            ));
         }
-        self.check_put(dataset, key, condition, metadata)?;
-        let bytes = input.into_bytes();
-        self.put_small(dataset, key, bytes, condition, metadata)
+        let deleted = reserved.deleted;
+        self.publish_input(
+            dataset,
+            key,
+            Input::Buffered(input.into_bytes(), Some(deleted)),
+            condition,
+            metadata,
+            None,
+        )
     }
 
     fn get_range(
@@ -387,14 +434,25 @@ impl ObjectService for SharedObjects {
         self.runtime.require_writable()?;
         let footprint = self.runtime.scoped_footprint(dataset, key)?;
         let _barrier = self.runtime.enter_barrier(footprint)?;
-        if self
-            .runtime
-            .preflight_namespace_change(dataset, key, condition, 0)?
-            .is_none()
+        let (current, usage) = self.runtime.preflight_namespace_change(dataset, key, 0)?;
+        if current.is_none()
+            && let ObjectCondition::Version(expected) = condition
+            && self
+                .runtime
+                .pool()
+                .object_storage(dataset)
+                .metadata
+                .removal_fence(dataset, key)?
+                .1
+                == Some(expected)
         {
             return Ok(());
         }
-        self.runtime.approve_delete(dataset, key)
+        crate::storage::check_condition(condition, current.as_ref())?;
+        if current.is_none() {
+            return Ok(());
+        }
+        self.runtime.approve_delete(dataset, key, usage)
     }
 
     fn list_objects(
@@ -428,18 +486,25 @@ impl ObjectService for SharedObjects {
                     || object_approval::has_pending_key(projection, dataset, target)?,
             )
         })?;
-        self.runtime
-            .bound
-            .pool
-            .objects
-            .rename_object(dataset, source, target)
+        self.runtime.approve_rename(dataset, source, target)
     }
 }
 
 impl ObjectPublication for SharedObjects {
     fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
         self.runtime.require_healthy()?;
-        self.runtime.bound.pool.objects.lookup_publication(request)
+        self.runtime.settle_pending(|| {
+            object_approval::has_request(
+                &self.runtime.bound.shared.projection,
+                request.dataset_id,
+                request.request_id,
+            )
+        })?;
+        self.runtime
+            .bound
+            .pool
+            .object_storage(request.dataset_id)
+            .lookup_publication(request)
     }
 
     fn put_object_once(
@@ -447,21 +512,7 @@ impl ObjectPublication for SharedObjects {
         request: &PublicationRequest,
         input: &mut dyn Read,
     ) -> Result<model::PutOutcome> {
-        self.runtime.require_healthy()?;
-        self.runtime.bound.pool.objects.put_object_once_committing(
-            request,
-            input,
-            |publication| {
-                self.with_settled_key(request.dataset_id, &request.key, false, || {
-                    publication.reserve_publication(request)
-                })
-            },
-            |publication, upload, receipt| {
-                self.with_settled_key(request.dataset_id, &request.key, false, || {
-                    publication.commit_publication(request, upload, receipt)
-                })
-            },
-        )
+        self.publish_once(request, Input::Stream(input))
     }
 
     fn put_composed_once(
@@ -470,11 +521,43 @@ impl ObjectPublication for SharedObjects {
         domain: [u8; 16],
         sources: &[ObjectInfo],
     ) -> Result<ObjectInfo> {
+        self.publish_once(request, Input::Compose(domain, sources, false))
+            .map(model::PutOutcome::into_info)
+    }
+}
+
+impl SharedObjects {
+    fn publish_once(
+        &self,
+        request: &PublicationRequest,
+        input: Input<'_>,
+    ) -> Result<model::PutOutcome> {
         self.runtime.require_healthy()?;
-        self.with_settled_key(request.dataset_id, &request.key, false, || {
-            self.native_objects()
-                .put_composed_once(request, domain, sources)
-        })
+        let replay = || {
+            self.lookup_publication(request).map(|v| {
+                v.map(|info| model::PutOutcome::Replayed {
+                    info: info.replayed(),
+                })
+            })
+        };
+        if let Some(prior) = replay()? {
+            return Ok(prior);
+        }
+        let binding = contracts::storage::RequestBinding {
+            id: request.request_id,
+            fingerprint: request.fingerprint()?,
+        };
+        match self.publish_input(
+            request.dataset_id,
+            &request.key,
+            input,
+            request.condition,
+            &request.application_metadata,
+            Some(binding),
+        ) {
+            Err(error @ Error::Conflict(_)) => replay()?.ok_or(error),
+            result => result,
+        }
     }
 }
 
@@ -495,21 +578,15 @@ impl ObjectCloning for SharedObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
-        self.runtime.require_healthy()?;
-        let footprint =
-            self.runtime
-                .object_pair_footprint(source.dataset_id, &source.key, target)?;
-        let _barrier = self.runtime.enter_barrier(footprint)?;
-        self.runtime.settle_pending(|| {
-            let projection = &self.runtime.bound.shared.projection;
-            Ok(
-                object_approval::has_pending_key(projection, source.dataset_id, &source.key)?
-                    || object_approval::has_pending_key(projection, source.dataset_id, target)?
-                    || object_approval::is_pending_reference(projection, source)?,
-            )
-        })?;
-        self.native_objects()
-            .clone_object(domain, source, target, condition, metadata)
+        self.publish_input(
+            source.dataset_id,
+            target,
+            Input::Compose(domain, std::slice::from_ref(source), true),
+            condition,
+            metadata,
+            None,
+        )
+        .map(model::PutOutcome::into_info)
     }
 
     fn compose_objects(
@@ -520,14 +597,18 @@ impl ObjectCloning for SharedObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
-        let first = sources.first().ok_or_else(|| {
-            Error::InvalidArgument("native compose requires at least one source".into())
-        })?;
-        self.runtime.require_healthy()?;
-        self.with_settled_key(first.dataset_id, target, false, || {
-            self.native_objects()
-                .compose_objects(domain, sources, target, condition, metadata)
-        })
+        let first = sources
+            .first()
+            .ok_or_else(|| Error::InvalidArgument("compose requires sources".into()))?;
+        self.publish_input(
+            first.dataset_id,
+            target,
+            Input::Compose(domain, sources, false),
+            condition,
+            metadata,
+            None,
+        )
+        .map(model::PutOutcome::into_info)
     }
 }
 

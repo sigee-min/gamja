@@ -1,11 +1,7 @@
 //! `Weak<Runtime>`-backed `FilesApproval` bridge attached automatically by `Pool::filesystem`.
-use super::runtime::{Action, Outcome, Runtime};
+use super::runtime::Runtime;
 use crate::files_approval;
-use bytes::Bytes;
-use filesystem::{
-    ApprovedView, ApprovedWriteCheck, ApprovedWriteOutcome, CowBarrierScope, FilesApproval,
-    model::Result as FsResult,
-};
+use filesystem::{CowBarrierScope, FilesApproval, model::Result as FsResult};
 use model::{DatasetId, Error, Result};
 use std::sync::{Arc, Weak};
 
@@ -14,7 +10,20 @@ pub(super) fn install_files_approval(runtime: &Arc<Runtime>) -> Result<()> {
     runtime
         .bound
         .pool
-        .set_files_approval_factory(Arc::new(move |dataset| {
+        .set_files_approval_factory(Arc::new(move |dataset, database| {
+            let owner = weak.clone();
+            database.set_publisher(move |guards, ops| {
+                let runtime = owner
+                    .upgrade()
+                    .ok_or_else(|| Error::outcome_unknown("Files runtime closed"))?;
+                runtime.require_writable()?;
+                let payload = crate::branch::commit::encode_kv_ops_batch(guards, ops)?;
+                let batch = super::table_kv::ValidatedTableKvBatch::files(
+                    &runtime.bound.pool.store,
+                    payload.into(),
+                )?;
+                Ok(runtime.submit_kv_batch(dataset.0, batch)?.is_some())
+            });
             Arc::new(RuntimeFilesApproval {
                 runtime: weak.clone(),
                 dataset,
@@ -42,49 +51,21 @@ impl FilesApproval for RuntimeFilesApproval {
         self.healthy_runtime().map(drop)
     }
 
-    fn capture_inode(&self, inode: u64) -> Result<(volume::kv::Snapshot, Option<ApprovedView>)> {
-        let runtime = self.healthy_runtime()?;
-        files_approval::capture(&runtime.bound.shared.projection, self.dataset, Some(inode))
-    }
-
-    fn capture_dataset(&self) -> Result<(volume::kv::Snapshot, Option<ApprovedView>)> {
-        let runtime = self.healthy_runtime()?;
-        files_approval::capture(&runtime.bound.shared.projection, self.dataset, None)
-    }
-
-    fn pending_dataset_count(&self) -> Result<(volume::kv::Snapshot, u64)> {
-        let runtime = self.healthy_runtime()?;
-        files_approval::pending_dataset_count(&runtime.bound.shared.projection, self.dataset)
-    }
-
-    fn write_approved(
+    fn prepare_stream(
         &self,
-        inode: u64,
-        offset: u64,
-        body: &[u8],
-        check: ApprovedWriteCheck,
-    ) -> FsResult<ApprovedWriteOutcome> {
+        operation: model::OperationId,
+        input: &mut dyn std::io::Read,
+    ) -> Result<contracts::PreparedBlob> {
         let runtime = self.healthy_runtime()?;
-        files_approval::validate_write(self.dataset, inode, offset, body.len())?;
-        let footprint = files_approval::write_footprint(self.dataset, inode, offset, body.len());
-        let pending = runtime.admit(footprint, None, body.len())?;
-        let files = runtime.bound.pool.filesystem(self.dataset, false)?;
-        let staged = files_approval::stage_write(
-            self.dataset,
-            inode,
-            offset,
-            body.len(),
-            Bytes::copy_from_slice(body),
-        )?;
-        let completion = pending.submit(Action::Files(files, Box::new(staged), check, true), 0)?;
-        match completion.blocking_wait_raw() {
-            Ok(Outcome::Complete) => Ok(ApprovedWriteOutcome::Written(body.len())),
-            Ok(Outcome::FallbackCow) => Ok(ApprovedWriteOutcome::FallbackCow),
-            Ok(Outcome::Object(_)) => Err(filesystem::model::Error::Storage(Error::Corruption(
-                "unexpected S3 response for Files write".into(),
-            ))),
-            Err(error) => Err(error.into()),
-        }
+        runtime.require_writable()?;
+        let mut stream = crate::blob::journal::Stream::named(self.dataset, operation);
+        stream.prepare(&runtime.bound.pool.blob, input, |bytes| {
+            runtime.stage_pages(self.dataset, bytes)
+        })?;
+        Ok(contracts::PreparedBlob {
+            receipt: stream.stage.receipt(self.dataset, operation)?,
+            stored_bytes: stream.stored,
+        })
     }
 
     fn commit_approved(&self, inode: u64, offset: u64, count: u32) -> FsResult<()> {
@@ -106,9 +87,6 @@ impl FilesApproval for RuntimeFilesApproval {
             CowBarrierScope::Dataset => None,
         };
         let _barrier = runtime.enter_barrier(files_approval::cow_barrier(self.dataset, inode)?)?;
-        runtime.settle_pending(|| {
-            files_approval::has_pending(&runtime.bound.shared.projection, self.dataset, inode)
-        })?;
         run()
     }
 }

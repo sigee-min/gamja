@@ -34,21 +34,23 @@ async fn assert_chunked_code_request(
     path: &str,
     payload: Value,
     expected: StatusCode,
-) {
+) -> http::HeaderMap {
     let mut request = fixture.prepare(method, path, Some(payload));
     fixture.sign(&mut request, path);
     let mut stream = begin_body(fixture, &request, path, None).await;
-    let (status, _) = read_head(&mut stream).await;
-    assert!(status.starts_with("HTTP/1.1 100 "), "{status}");
-    let mut chunk = format!("{:x}\r\n", request.body.len()).into_bytes();
-    chunk.extend_from_slice(&request.body);
-    chunk.extend_from_slice(b"\r\n0\r\n\r\n");
-    stream.get_mut().write_all(&chunk).await.unwrap();
-    let (status, _) = read_head(&mut stream).await;
+    let (mut status, mut headers) = read_head(&mut stream).await;
+    if status.starts_with("HTTP/1.1 100 ") {
+        let mut chunk = format!("{:x}\r\n", request.body.len()).into_bytes();
+        chunk.extend_from_slice(&request.body);
+        chunk.extend_from_slice(b"\r\n0\r\n\r\n");
+        stream.get_mut().write_all(&chunk).await.unwrap();
+        (status, headers) = read_head(&mut stream).await;
+    }
     assert_eq!(
         status.split_ascii_whitespace().nth(1),
         Some(expected.as_str())
     );
+    headers
 }
 
 #[tokio::test]
@@ -111,6 +113,9 @@ async fn s3_code_permission_denial_execution_role_and_owner_lookup() {
             .as_deref(),
         Some("root")
     );
+    fixture
+        .remove_bucket_owner("deploy-bucket", "root")
+        .unwrap();
     fixture.register_bucket_owner("deploy-bucket", "team-b");
     assert_eq!(
         bucket_owner_namespace(session.authz_store(), "deploy-bucket")
@@ -516,18 +521,15 @@ async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_per
     assert_status(&third, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(third.headers[X_AMZN_ERROR_TYPE], "TooManyRequestsException");
 
-    let mut chunked = fixture.prepare(
+    let headers = assert_chunked_code_request(
+        &fixture,
         Method::POST,
         FUNCTIONS,
-        Some(s3_fn("chunked", ROLE, "deploy-bucket", "fast.zip")),
-    );
-    fixture.sign(&mut chunked, FUNCTIONS);
-    let mut stream = begin_body(&fixture, &chunked, FUNCTIONS, None).await;
-    let (status, headers) = read_head(&mut stream).await;
-    assert!(
-        status.starts_with("HTTP/1.1 429 ")
-            && headers[X_AMZN_ERROR_TYPE] == "TooManyRequestsException"
-    );
+        s3_fn("chunked", ROLE, "deploy-bucket", "fast.zip"),
+        StatusCode::TOO_MANY_REQUESTS,
+    )
+    .await;
+    assert_eq!(headers[X_AMZN_ERROR_TYPE], "TooManyRequestsException");
     assert_eq!(fixture.s3_get_count(), 2);
 
     gate.release();

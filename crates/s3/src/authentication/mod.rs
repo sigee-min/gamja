@@ -21,6 +21,13 @@ use s3s::{
 use std::sync::Arc;
 
 #[derive(Clone)]
+pub(crate) struct Creation {
+    pub namespace: String,
+    pub incarnation: u64,
+    pub epoch: u64,
+}
+
+#[derive(Clone)]
 struct Identity {
     _lease: Option<Arc<dyn Send + Sync>>,
     bucket: Option<String>,
@@ -74,6 +81,7 @@ impl S3Access for Access {
         let resource = resource(bucket, key);
         let (s3_prefix, s3_delimiter, s3_max_keys) = extract_list_params(op, context.uri().query());
 
+        let mut creation = None;
         let signed = if let Some(credentials) = context.credentials() {
             let access_key = credentials.access_key.clone();
             let session_token = token::extract(context.headers(), context.uri())?;
@@ -103,6 +111,26 @@ impl S3Access for Access {
                 _ => return Err(s3s::s3_error!(InvalidToken)),
             }
 
+            if op == "CreateBucket"
+                && let Some(authorizer) = &self.0.config.security.authorizer
+            {
+                let store = authorizer.store();
+                let (epoch, _) =
+                    run_blocking_sync(|| store.epoch_pair()).map_err(provider_error)?;
+                let principal = provider
+                    .resolve_principal(&access_key, session_token.as_deref())
+                    .await
+                    .map_err(provider_error)?
+                    .ok_or_else(|| s3s::s3_error!(AccessDenied))?;
+                let namespace = principal.namespace().to_owned();
+                let incarnation = run_blocking_sync(|| store.namespace_incarnation(&namespace))
+                    .map_err(provider_error)?;
+                creation = Some(Creation {
+                    namespace,
+                    incarnation,
+                    epoch,
+                });
+            }
             let policy = if mutation
                 && let Some(live) = provider
                     .refresh_mutation(&access_key, &credential)
@@ -140,10 +168,15 @@ impl S3Access for Access {
                 })
                 .await
                 .map_err(|_| s3s::s3_error!(ServiceUnavailable))?
-                .map(|observation| {
-                    let instance = observation.live.as_ref().map(|c| c.bucket_instance());
+                .and_then(|observation| {
+                    let instance = observation
+                        .live
+                        .as_ref()
+                        .map(|c| c.bucket_instance())
+                        .transpose()
+                        .map_err(provider_error)?;
                     lifecycle = Some(observation);
-                    (instance, None)
+                    Ok((instance, None))
                 })
             }
             Some(name) => resolve_and_enter_bucket(&self.0, name, op).await,
@@ -248,6 +281,9 @@ impl S3Access for Access {
         crate::server::bind_request_identity(&identity.principal, owner);
         if let Some(live) = lifecycle {
             context.extensions_mut().insert(live);
+        }
+        if let Some(binding) = creation {
+            context.extensions_mut().insert(binding);
         }
         context.extensions_mut().insert(identity);
         Ok(())

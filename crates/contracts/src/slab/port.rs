@@ -1,7 +1,7 @@
 //! `SlabPort` hexagonal storage trait and location/compaction descriptors.
 
 use super::{
-    ExtentPtr, SlabId,
+    ExtentPtr, SlabRef,
     acquisition::{Acquisition, AcquisitionRelease, PinSettlement},
 };
 use bytes::Bytes;
@@ -22,7 +22,7 @@ pub struct ShardLoc {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SlabLoc {
-    pub slab_id: SlabId,
+    pub slab_id: SlabRef,
     pub primary_node: String,
     pub primary_replica: [u8; 16],
     pub shards: Vec<ShardLoc>,
@@ -33,7 +33,7 @@ pub struct SlabLoc {
 #[serde(deny_unknown_fields)]
 pub struct CompactReport {
     pub scanned_slabs: usize,
-    pub eligible_slabs: Vec<SlabId>,
+    pub eligible_slabs: Vec<SlabRef>,
     pub compacted_slabs: usize,
     pub reclaimed_bytes: u64,
     pub relocated_extents: usize,
@@ -63,8 +63,7 @@ pub trait SlabPort: Send + Sync {
         Err(Error::FeatureNotActive)
     }
 
-    /// Stage a prepared logical reference, reusing a pin after a lost reply.
-    /// Only the owning journal may authorize the transition to Acquired.
+    /// Stage a local hold. Only the guarded owner decision publishes it.
     fn put_idempotent(
         &self,
         id: Acquisition,
@@ -98,6 +97,12 @@ pub trait SlabPort: Send + Sync {
     /// Return an existing receipt or durably prevent any later acquisition
     /// of this token. A missing receipt alone cannot authorize cleanup.
     fn fence_local_acquisition(&self, _token: &[u8; 32]) -> Result<Option<ExtentPtr>> {
+        Err(Error::FeatureNotActive)
+    }
+
+    /// A published row now owns the body: its release names the pointer, so
+    /// the token is settled and debits nothing.
+    fn hand_over_local(&self, _token: &[u8; 32]) -> Result<()> {
         Err(Error::FeatureNotActive)
     }
 
@@ -179,7 +184,7 @@ pub trait SlabPort: Send + Sync {
     fn compact(&self) -> Result<CompactReport>;
 
     /// Optional shard placement hint (including `Shard-0` primary affinity) for `1-hop` reads.
-    fn locate(&self, slab_id: SlabId) -> Option<SlabLoc> {
+    fn locate(&self, slab_id: SlabRef) -> Option<SlabLoc> {
         let _ = slab_id;
         None
     }
@@ -203,6 +208,7 @@ macro_rules! delegate_slab_port {
                 }
                 fn acquire_local(&self,token:[u8;32],raw:&[u8])->Result<ExtentPtr>{(**self).acquire_local(token,raw)}
                 fn fence_local_acquisition(&self,token:&[u8;32])->Result<Option<ExtentPtr>>{(**self).fence_local_acquisition(token)}
+                fn hand_over_local(&self,token:&[u8;32])->Result<()>{(**self).hand_over_local(token)}
                 fn put(&self, raw: &[u8]) -> Result<ExtentPtr> { (**self).put(raw) }
                 fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
                     (**self).put_batch(chunks)
@@ -235,7 +241,7 @@ macro_rules! delegate_slab_port {
                     (**self).pin_owner()
                 }
                 fn compact(&self) -> Result<CompactReport> { (**self).compact() }
-                fn locate(&self, slab_id: SlabId) -> Option<SlabLoc> { (**self).locate(slab_id) }
+                fn locate(&self, slab_id: SlabRef) -> Option<SlabLoc> { (**self).locate(slab_id) }
             }
         )+
     };
@@ -244,13 +250,6 @@ macro_rules! delegate_slab_port {
 delegate_slab_port!(std::sync::Arc<T>, &T);
 
 impl dyn SlabPort + '_ {
-    /// Store one raw chunk through `SlabPort::put` wrapped in a [`super::ScopedSlabWrite`]
-    /// RAII rollback guard that automatically releases the extent on `Drop` unless
-    /// `disarm_after_kv_commit()` is called.
-    pub fn put_staged(&self, raw: &[u8]) -> Result<(ExtentPtr, super::ScopedSlabWrite<'_>)> {
-        super::ScopedSlabWrite::put_staged(self, raw)
-    }
-
     /// Open a new [`super::ScopedSlabWrite`] RAII rollback guard over this [`SlabPort`].
     pub fn scoped_write(&self) -> super::ScopedSlabWrite<'_> {
         super::ScopedSlabWrite::new(self)

@@ -39,7 +39,7 @@ pub(crate) const ENTRY_PAYLOAD_HEADER_BYTES: usize = 40;
 pub(crate) const REPLICATE_ENVELOPE_OVERHEAD: usize = REPLICATE_PREFIX_BYTES
     + MAX_BATCH_ENTRIES * (ENTRY_META_HEADER_BYTES + MAX_ENTRY_BYTES + ENTRY_PAYLOAD_HEADER_BYTES);
 
-pub(crate) const FETCH_LOG_REPLY_HEADER_BYTES: usize = 29;
+pub(crate) const FETCH_LOG_REPLY_HEADER_BYTES: usize = 45;
 pub(crate) const MAX_FETCH_LOG_WIRE_BYTES: u64 = FETCH_LOG_REPLY_HEADER_BYTES as u64
     + (MAX_FETCH_LOG_ENTRIES as u64)
         * (BATCH_BODY_HEADER_BYTES as u64
@@ -197,6 +197,7 @@ pub(crate) fn write_fetch_log_reply(reply: &FetchLogReply, output: &mut dyn Writ
     header[24] = u8::from(reply.has_more);
     let batch_count = model::binary::checked_u32_len(reply.batches.len(), "fetch log batch count")?;
     header[25..29].copy_from_slice(&batch_count.to_le_bytes());
+    header[29..].copy_from_slice(&reply.source_store);
     output.write_all(&header)?;
     for batch in &reply.batches {
         batch::write_batch_body(batch, output)?;

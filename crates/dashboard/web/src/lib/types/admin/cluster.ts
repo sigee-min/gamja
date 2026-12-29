@@ -93,13 +93,6 @@ export interface AutoSealStats {
   skipped_insufficient_domains_total: number;
 }
 
-export interface OrphanGcStats {
-  pending_deletes: number;
-  deleted_remote_shards_total: number;
-  deleted_local_orphans_total: number;
-  reclaimed_shard_bytes_total: number;
-}
-
 export type SelfHealerBrake =
   | string
   | {
@@ -132,7 +125,7 @@ export interface ReplicationStatus {
   local_shard_bytes: number;
   stripe_manifests: number;
   auto_seal?: AutoSealStats;
-  orphan_gc?: OrphanGcStats;
+  left_behind_shards?: number;
   last_reconcile?: ReconcileReport | null;
 }
 

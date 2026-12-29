@@ -23,6 +23,7 @@ use crate::{
     Error, PAGE_BYTES, Result,
     device::{IoFile, Physical, direct_io, io},
 };
+use contracts::slab::StoreId;
 use model::binary::Magic;
 use std::{path::Path, sync::Arc};
 
@@ -90,6 +91,7 @@ impl BlockContainer {
         let layout = compute_layout(physical.capacity, params.slab_slot_bytes)?;
         let superblock = BlockSuperblock {
             generation: 1,
+            store_id: mint_store_id()?.0,
             pool_id: params.pool_id,
             replica_id: params.replica_id,
             disk_id: params.disk_id,
@@ -222,6 +224,11 @@ impl BlockContainer {
         &self.layout
     }
 
+    /// Identity of this formatted store.
+    pub fn store_id(&self) -> StoreId {
+        StoreId(self.superblock.store_id)
+    }
+
     pub fn pool_id(&self) -> [u8; 16] {
         self.superblock.pool_id
     }
@@ -267,6 +274,15 @@ pub(crate) fn read_superblock_for(
     }
     superblock.layout()?;
     Ok(superblock)
+}
+
+/// A store identity that no other format or volatile store will receive.
+pub fn mint_store_id() -> Result<StoreId> {
+    let mut id = [0u8; 16];
+    getrandom::fill(&mut id).map_err(Error::backend)?;
+    let id = StoreId(id);
+    id.validate()?;
+    Ok(id)
 }
 
 fn read_best_superblock(file: &IoFile) -> Result<BlockSuperblock> {

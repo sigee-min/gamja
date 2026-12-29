@@ -5,6 +5,10 @@ use model::{DatasetId, Error, Result, binary::read_u64_be};
 
 pub const PREFIX: &[u8] = b"\x82branch_ts_pin/";
 pub const RETIRE_FENCE_PREFIX: &[u8] = b"\x82branch_retire/";
+/// Rewritten with a fresh value by every new branch or WORM pin. A pin holds
+/// bodies by generation without touching their rows, so retirement is decided
+/// against the value its mark saw.
+pub const LAST_MADE: &[u8] = b"\x82branch_pin_last";
 
 const SCOPE_GLOBAL: u8 = 0;
 const SCOPE_DATASET: u8 = 1;

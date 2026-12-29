@@ -158,12 +158,12 @@ impl s3::bucket::StackPort for StackS3 {
                         }
                         // Only a committed receipt may bypass live incarnation checks.
                         (Kind::Bucket, Action::Delete(id))
-                            if instance.is_some_and(|live| {
-                                live.owner_generation != 0
-                                    && live.revision != 0
-                                    && live == bucket.bucket_instance()
-                                    && live.id() == *id
-                            }) =>
+                            if instance == Some(bucket.bucket_instance()?)
+                                && instance.is_some_and(|live| {
+                                    live.owner_generation != 0
+                                        && live.revision != 0
+                                        && live.id() == *id
+                                }) =>
                         {
                             let actions = s3::bucket::Ownership.remove(
                                 source,
@@ -172,7 +172,7 @@ impl s3::bucket::StackPort for StackS3 {
                             )?;
                             Projection::retirement(&bucket, &actions, guards)?
                         }
-                        (Kind::BucketPolicy, _) if instance == Some(bucket.bucket_instance()) => {
+                        (Kind::BucketPolicy, _) if instance == Some(bucket.bucket_instance()?) => {
                             let write = PolicyWrite {
                                 parent_id: bucket.bucket_instance_id(),
                                 expected_revision: c.expected_revision,

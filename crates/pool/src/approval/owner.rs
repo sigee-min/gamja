@@ -31,7 +31,15 @@ impl Owner {
         fabric: Option<Arc<replication::slab::SlabFabric>>,
     ) -> Result<Self> {
         let bound = Pool::open_bound_shared_with_fabric(store, fabric)?;
-        bound.pool.reconcile_publication_outbox()?;
+        let snapshot = bound.pool.store.snapshot()?;
+        crate::roots::visit_live_receipts(&snapshot, &mut |root| {
+            bound
+                .pool
+                .blob
+                .manifest_borrowed(&snapshot, &root.receipt, 0)?;
+            Ok(())
+        })?;
+        drop(snapshot);
         Ok(Self(Runtime::from_shared_pool(bound)?))
     }
 

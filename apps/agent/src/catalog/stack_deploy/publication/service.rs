@@ -377,7 +377,7 @@ impl ServiceOwner for Owners {
             if let Some(receipt) = prior {
                 let id = receipt.incarnation.0;
                 let (_, parent) = self.catalog.bound_parent(&scope, &intent, &id)?;
-                c.check_bucket_binding(parent.container.bucket_instance())?;
+                c.check_bucket_binding(parent.container.bucket_instance()?)?;
                 svc.0.router.refresh_notifications();
                 return Ok(ServiceReply::Published(id));
             }

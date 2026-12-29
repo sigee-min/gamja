@@ -2,7 +2,7 @@
 //! WORM keyspace codecs, branch-lock inspection, and offline/online GC root marking.
 
 use crate::{
-    roots::{PinBounds, RootReason, RootReference, visit_pinned_stage_receipts},
+    roots::{PinBounds, RootReference, visit_pinned_stage_receipts},
     scan_prefix_paged,
 };
 use contracts::security_shield::{WORM_LOCK_PREFIX, WormLockRecord};
@@ -14,7 +14,7 @@ pub const WORM_PIN_PREFIX: &[u8] = b"\x82worm_pin/";
 /// WORM-pinned `PreparedReceipt` prefix: `\x82worm_rcpt/<lock_id>\0<dataset_be><op_be>`.
 pub const WORM_RCPT_PREFIX: &[u8] = b"\x82worm_rcpt/";
 pub(super) const WORM_SNAP_PREFIX: &[u8] = b"\x82worm_snap/";
-pub(super) const WORM_OBJ_PREFIX: &[u8] = b"\x82worm_obj/";
+pub(crate) const WORM_OBJ_PREFIX: &[u8] = b"\x82worm_obj/";
 
 /// Return the highest `base_generation` pinned by any active WORM lock (`\x82worm_pin/`).
 ///
@@ -61,10 +61,7 @@ pub(crate) fn visit_worm_lock_receipts(
                 return Ok(());
             }
             let receipt = decode_receipt(value)?;
-            emit(RootReference {
-                receipt,
-                reason: RootReason::Live,
-            })
+            emit(RootReference { receipt })
         })?;
     }
     Ok(())
@@ -142,7 +139,7 @@ fn has_edge(snap: &Snapshot, id: &str) -> Result<bool> {
             .is_empty())
 }
 
-pub(super) fn list_worm_locks_from_snapshot(snap: &Snapshot) -> Result<Vec<WormLockRecord>> {
+pub(crate) fn list_worm_locks_from_snapshot(snap: &Snapshot) -> Result<Vec<WormLockRecord>> {
     let mut out = Vec::new();
     scan_prefix_paged(snap, WORM_LOCK_PREFIX).visit(|_, value| {
         out.push(super::codec::decode_worm_lock(value)?);
@@ -241,5 +238,27 @@ pub(super) fn decode_receipt(bytes: &[u8]) -> Result<PreparedReceipt> {
         operation_id: OperationId(model::binary::read_u128_be(&bytes[8..24])?),
         content_hash: ChunkId(model::binary::read_bytes::<32>(&bytes[24..56])?),
         logical_bytes: model::binary::read_u64_be(&bytes[56..64])?,
+    })
+}
+
+pub(crate) fn visit_inline_extents(
+    source: &Snapshot,
+    lock_id: &str,
+    emit: &mut dyn FnMut(contracts::slab::ExtentPtr) -> Result<()>,
+) -> Result<()> {
+    scan_prefix_paged(source, &worm_obj_prefix(lock_id)).visit(|_, value| {
+        for ptr in inline_extents(value)? {
+            emit(ptr)?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn inline_extents(value: &[u8]) -> Result<Vec<contracts::slab::ExtentPtr>> {
+    let entry = super::codec::decode_worm_object_entry(value)?;
+    Ok(if entry.receipt.is_none() {
+        entry.extents
+    } else {
+        Vec::new()
     })
 }

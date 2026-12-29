@@ -1,7 +1,6 @@
 use crate::audit::AuditInput;
 use contracts::{
     SecretString,
-    agent::NodeState,
     controller::{
         AuditEntry, ControlDomainRevisions, IssuedCertSummary, PeerRole, RevokeCertStatus,
     },
@@ -11,7 +10,7 @@ use contracts::{
         OidcExternalAuthConfig, OidcExternalAuthUpsertReq, SamlExternalAuthConfig,
         ScimExternalAuthConfig,
     },
-    replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
+    replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
 };
 use model::{Error, ErrorKind, Result};
 use serde::{Deserialize, Serialize};
@@ -337,22 +336,6 @@ pub struct ClientDedupRecord {
     pub outcome: ApplyOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_json: Option<String>,
-}
-
-/// Atomic per-agent role/state update applied alongside a Tier 1 failover or recovery commit.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AgentRoleUpdate {
-    pub replica_id: ReplicaId,
-    pub role: ReplicaRole,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_state: Option<NodeState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub term: Option<AuthorityTerm>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub durable_order: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub heartbeat_ms: Option<u64>,
 }
 
 /// Result produced by deterministically applying one `ControllerCommand`.

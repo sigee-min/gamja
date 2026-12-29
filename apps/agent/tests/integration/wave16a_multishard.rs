@@ -6,12 +6,12 @@
 //!    `:9090/readyz` & `AgentAdmin` degraded/fenced health transitions.
 //! 3. `MicroStoreBranchRouter` COW branch `create -> write -> diff -> merge -> delete` on a
 //!    non-zero shard (`shard_id > 0`) with exact zero residual branch keys.
-//! 4. Restart-persistent `AgentQuotaRuntime` byte ledger enforcement + clean dataset retirement
+//! 4. Recovery of committed dataset contributions across restarts and clean dataset retirement
 //!    eviction (`0` orphaned `\x82ops/quota/ds_bytes/` keys).
 //! 5. Replicated `KvDurabilityPort` for WORM / snapshot schedule / ILM cold markers across shards
 //!    and `AgentProjectionRpc` fail-closed `Error::NotFound` + `O(1)` `projection_id` routing.
 
-pub(super) use super::replicated_pair::{ReplSpec, attach_repl, k4_agent_cfg};
+pub(super) use super::replicated_pair::k4_agent_cfg;
 use super::{http_get, test_pki};
 use contracts::agent::{AgentAdmin, NodeState};
 use gamja_agent::AgentNode;

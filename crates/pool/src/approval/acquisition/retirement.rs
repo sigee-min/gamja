@@ -1,10 +1,6 @@
 //! Replaced table references leave a canonical release intent in the owner
 //! approval. Each replica drains its own pins before projecting the ack.
 use super::*;
-use contracts::slab::release_intent::{
-    RELEASE_INTENT_KEY_LEN, build_release_intent_entry, decode_release_intent_items,
-};
-
 use contracts::slab::acquisition::row::{self, RELEASE};
 
 pub(super) fn row_key(k: &[u8]) -> bool {
@@ -23,7 +19,7 @@ fn decode_row(k: &[u8], value: &[u8]) -> Result<Vec<(Acquisition, ExtentPtr)>> {
 /// of the exact descriptor or compensation for pins from this publication.
 pub(super) fn row_intents<'a>(
     ops: &[Op<'a>],
-    updates: &[(Vec<u8>, Vec<u8>, Vec<u8>)],
+    updates: &[(Vec<u8>, ExtentPtr, Vec<u8>)],
     runtime: &Runtime,
 ) -> Result<Vec<&'a [u8]>> {
     use std::collections::{BTreeMap, BTreeSet};
@@ -50,7 +46,7 @@ pub(super) fn row_intents<'a>(
             continue;
         }
         let nested = branch::keys::versioned_user_key(k)?;
-        if !contracts::table::is_stored_row(nested.as_deref().unwrap_or(k)) {
+        if !contracts::slab::acquisition::row::descriptor_key(nested.as_deref().unwrap_or(k)) {
             continue;
         }
         if matches!(op, Op::Put(..) | Op::Delete(_)) && !edited.insert(k) {
@@ -93,7 +89,7 @@ pub(super) fn row_intents<'a>(
             }
             let ledger = key(id);
             if let Some(old) = new.get(ledger.as_slice()) {
-                if Receipt::decode(&ledger, old)? != Receipt(id, State::Acquired(ptr)) {
+                if **old != ptr {
                     return Err(conflict());
                 }
             } else if !guarded
@@ -111,67 +107,66 @@ pub(super) fn row_intents<'a>(
 pub(in crate::approval) fn release_key(k: &[u8]) -> bool {
     row_key(k)
         || k.strip_prefix(RELEASE)
-            .is_some_and(|suffix| matches!(suffix.len(), 32 | RELEASE_INTENT_KEY_LEN))
+            .is_some_and(|suffix| suffix.len() == 32)
 }
 
 pub(super) fn existing(token: &[u8; 32], ptr: ExtentPtr) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok(([RELEASE, token].concat(), ptr.encode()?))
 }
 
-pub(super) fn persisted(key: &[u8], value: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
-    // Validate before the same approval deletes the table's recovery record.
-    decode_release_intent_items(key, value)?;
-    Ok(([RELEASE, key].concat(), value.to_vec()))
-}
-
-pub(super) fn intent(
-    operation: &[u8; 32],
-    ptrs: &[ExtentPtr],
-) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-    if ptrs.is_empty() {
-        return Ok(None);
+fn references(
+    snapshot: &volume::Snapshot,
+    k: &[u8],
+    value: &[u8],
+) -> Result<Vec<(Acquisition, ExtentPtr)>> {
+    if row_key(k) {
+        return decode_row(k, value);
     }
-    Ok(build_release_intent_entry(b"table/write", operation, ptrs)?
-        .map(|(k, v)| ([RELEASE, &k].concat(), v)))
-}
-
-pub(in crate::approval) fn release_on_ack(
-    store: &Store,
-    fabric: Option<&SlabFabric>,
-    key: &[u8],
-) -> Result<()> {
-    if row_key(key) {
-        if let Some(items) = store.read_projection_value(key, |value| decode_row(key, value))? {
-            let fabric = fabric.ok_or_else(conflict)?;
-            for (id, ptr) in items {
-                fabric.release_acquisition(row::release(id, ptr))?;
-            }
-        }
-        return Ok(());
-    }
-    let suffix = &key[RELEASE.len()..];
-    let items = store.read_projection_value(key, |value| {
-        if let Ok(token) = suffix.try_into() {
-            Ok(vec![(token, ExtentPtr::decode(value)?)])
-        } else {
-            decode_release_intent_items(suffix, value)
-        }
-    })?;
-    if let Some(items) = items {
-        fabric
-            .ok_or_else(conflict)?
-            .release_idempotent_batch(&items)?;
-    }
-    Ok(())
+    let token = k
+        .strip_prefix(RELEASE)
+        .filter(|t| t.len() == 32)
+        .ok_or_else(conflict)?;
+    let ledger = [PREFIX, token].concat();
+    let Receipt(id, _) = snapshot
+        .get_with(&ledger, |v| Receipt::decode(&ledger, v))?
+        .ok_or_else(conflict)?;
+    Ok(vec![(id, ExtentPtr::decode(value)?)])
 }
 
 impl Runtime {
+    /// A release retires its receipts in the decision that drops the
+    /// intent: a member that joins later learns what is held from receipts.
     pub(super) fn ack_table_releases(&self, term: AuthorityTerm, keys: &[&[u8]]) -> Result<()> {
         let store = &self.pool().store;
-        for chunk in keys.chunks(store.limits().write_limit().operations.clamp(1, 32)) {
-            let payload = encode_tkv1_ops(chunk.iter().map(|key| Op::Delete(key)), 128)?;
+        let limit = store.limits().write_limit().operations.clamp(1, 32);
+        let snapshot = store.snapshot()?;
+        let (mut intents, mut retire) = (Vec::new(), Vec::new());
+        for (next, key) in keys.iter().enumerate() {
+            intents.push(*key);
+            if let Some(items) =
+                snapshot.get_with(key, |value| references(&snapshot, key, value))?
+            {
+                for (id, ptr) in items {
+                    let ledger = super::key(id);
+                    let held = snapshot.get_with(&ledger, |v| Receipt::decode(&ledger, v))?;
+                    let receipt = held.filter(|r| r.0 == id).ok_or_else(conflict)?;
+                    if let Some(retired) = receipt.retire(ptr)? {
+                        retire.push((ledger, receipt.encode()?, retired.encode()?));
+                    }
+                }
+            }
+            if intents.len() + retire.len() < limit && next + 1 < keys.len() {
+                continue;
+            }
+            let mut ops: Vec<_> = intents.iter().map(|key| Op::Delete(key)).collect();
+            for (ledger, before, after) in &retire {
+                ops.extend([Op::AssertEq(ledger, before), Op::Put(ledger, after)]);
+            }
+            let payload = encode_tkv1_ops(ops, 128)?;
             let batch = table_kv::ValidatedTableKvBatch::acquisition(store, payload.into(), term)?;
             self.submit_kv_batch(0, batch)?;
+            intents.clear();
+            retire.clear();
         }
         Ok(())
     }

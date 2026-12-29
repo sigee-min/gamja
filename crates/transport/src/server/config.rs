@@ -16,6 +16,7 @@ use tokio::sync::Semaphore;
 
 pub struct ServerConfig {
     pub bind: SocketAddr,
+    pub ready: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     pub token: String,
     pub auth_mode: AuthMode,
     pub(crate) loopback_bearer: bool,
@@ -85,6 +86,7 @@ impl ServerConfig {
     ) -> Self {
         Self {
             bind,
+            ready: None,
             token,
             auth_mode: AuthMode::MtlsPrincipal,
             loopback_bearer,

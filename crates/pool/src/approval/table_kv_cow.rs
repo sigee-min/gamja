@@ -74,14 +74,11 @@ pub(super) fn apply_cow_kv_ops_to_store(
     };
     let timeout = Duration::from_secs(10);
     let res = match mode {
-        ApplyMode::Approved(Some(_)) => {
-            store.commit_approved_cow_projection(guards, ops, timeout, &install)
+        ApplyMode::Approved(_, expected) => {
+            store.commit_approved_cow_projection(guards, ops, timeout, &install, *expected)
         }
         ApplyMode::Local => store
             .transaction_wait_with_generation(timeout, operation)
-            .map(|(ok, generation)| ok.then_some(generation)),
-        ApplyMode::Approved(None) => store
-            .approved_cow_transaction_wait_with_generation(timeout, operation)
             .map(|(ok, generation)| ok.then_some(generation)),
     };
     if ((res.is_err() || matches!(res, Ok(None))) && puts_pin)

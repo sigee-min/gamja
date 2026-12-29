@@ -23,10 +23,6 @@ pub(crate) fn schema() -> [u8; KIND_BYTES] {
     kind_prefix(b'v')
 }
 
-pub(crate) fn operation_counter() -> [u8; KIND_BYTES] {
-    kind_prefix(b'o')
-}
-
 pub(crate) fn stage(dataset: DatasetId, operation: OperationId) -> [u8; BASE_BYTES + 16] {
     key(STAGE, dataset, &operation.0.to_be_bytes())
 }

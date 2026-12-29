@@ -2,17 +2,17 @@
 //!
 //! A reported promotion changes topology only when, inside the apply transaction, it carries the
 //! current cluster epoch, names a current group member reported by that member's own Agent
-//! principal, matches the controller-authorized group term exactly, and lists distinct current
+//! principal, matches the independently confirmed lane winner, and lists distinct current
 //! group members that satisfy quorum (including the new leader). Any failure rejects the whole
 //! batch before a group, agent, outbox, or audit record is written.
 
 use crate::audit::AuditInput;
 use crate::store::{
-    AGENTS_TABLE, REPLICA_GROUPS_TABLE, RaftMeta, RejectedKind, ReplicaTermPolicy,
+    AGENTS_TABLE, REPLICA_GROUPS_TABLE, RaftMeta, RejectedKind,
     apply::agents::is_effectively_available,
 };
 use contracts::{
-    controller::{PeerRole, ReplicaGroupRecord},
+    controller::PeerRole,
     replication::{ReplicaId, quorum_size},
 };
 use model::Result;
@@ -40,7 +40,7 @@ pub(super) fn validate_promotion_batch(
     epoch: u64,
     promotions: &[GroupPromotionResult],
     audit: &AuditInput,
-) -> Result<std::result::Result<Vec<ReplicaGroupRecord>, PromotionRejection>> {
+) -> Result<std::result::Result<(), PromotionRejection>> {
     let current_epoch = meta.cluster_epoch.max(1);
     if epoch != current_epoch {
         return Ok(Err(PromotionRejection::new(
@@ -64,7 +64,6 @@ pub(super) fn validate_promotion_batch(
     let grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
     let agents_tbl = tx.open_table(AGENTS_TABLE.def())?;
     let mut seen_groups = BTreeSet::new();
-    let mut groups = Vec::with_capacity(promotions.len());
     for promo in promotions {
         let group_hex = promo.group_id.to_hex();
         if !seen_groups.insert(promo.group_id) {
@@ -90,14 +89,10 @@ pub(super) fn validate_promotion_batch(
                 ),
             )));
         }
-        let authorized = ReplicaTermPolicy::authorized_term(Some(&grp), meta.cluster_epoch);
-        if promo.term != authorized {
+        if promo.term != grp.term || promo.new_leader != grp.leader_replica {
             return Ok(Err(PromotionRejection::new(
                 RejectedKind::Conflict,
-                format!(
-                    "promotion audit term {} for group {group_hex} does not match authorized term {}",
-                    promo.term.0, authorized.0
-                ),
+                format!("group {group_hex} has not confirmed this election"),
             )));
         }
         let leader = AGENTS_TABLE.get_from(&agents_tbl, promo.new_leader.as_bytes().as_slice())?;
@@ -155,9 +150,8 @@ pub(super) fn validate_promotion_batch(
                 ),
             )));
         }
-        groups.push(grp);
     }
-    Ok(Ok(groups))
+    Ok(Ok(()))
 }
 
 /// Distinct reported survivors that are current group members; duplicates and non-members never

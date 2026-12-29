@@ -1,7 +1,7 @@
 //! Deterministic drivers for real quorum RPCs and ordered journal writes.
 //! No storage decisions are made here. Trace positions are insertion serials.
 use crate::{Network, Timer};
-use contracts::replication::ReplicaId;
+use contracts::replication::{ReplicaId, ReplicatedBatch, ReplicatedEntry};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, io, sync::Arc};
@@ -21,8 +21,8 @@ pub struct Trace {
 pub enum Event {
     Draw(u64),
     Action(String),
-    Link([u8; 16], Link),
-    Packet([u8; 16], u64),
+    Link([u8; 16], [u8; 16], Link),
+    Packet([u8; 16], [u8; 16], u64),
     Deliver(usize),
     Arm(Cut),
     Stage(u64, usize),
@@ -36,6 +36,7 @@ pub enum Link {
     Open,
     Partition,
     LoseNext,
+    PassOnce,
     LoseReply,
     DuplicateNext,
     Delay(u64),
@@ -56,7 +57,9 @@ struct State {
     random: u64,
     now: u64,
     pending: BTreeMap<(u64, usize), Packet>,
-    links: BTreeMap<[u8; 16], Link>,
+    links: BTreeMap<(ReplicaId, ReplicaId), Link>,
+    leaders: BTreeMap<([u8; 16], u64), ReplicaId>,
+    committed: BTreeMap<([u8; 16], u64), ReplicatedEntry>,
     volatile: Vec<u8>,
     cut: Option<Cut>,
 }
@@ -121,6 +124,8 @@ impl Simulation {
             now: 0,
             pending: BTreeMap::new(),
             links: BTreeMap::new(),
+            leaders: BTreeMap::new(),
+            committed: BTreeMap::new(),
             volatile: Vec::new(),
             cut: None,
         })))
@@ -136,14 +141,18 @@ impl Simulation {
         self.0.lock().trace.clone()
     }
 
+    pub fn delay(&self, lo: u64, hi: u64) -> std::time::Duration {
+        crate::election::election_timeout(lo, hi, || self.0.lock().draw())
+    }
+
     pub fn action(&self, name: &str) {
         self.0.lock().record(Event::Action(name.into()));
     }
 
-    pub fn link(&self, peer: ReplicaId, link: Link) {
+    pub fn link(&self, source: ReplicaId, peer: ReplicaId, link: Link) {
         let mut s = self.0.lock();
-        s.record(Event::Link(peer.0, link));
-        s.links.insert(peer.0, link);
+        s.record(Event::Link(source.0, peer.0, link));
+        s.links.insert((source, peer), link);
     }
 
     pub fn arm(&self, cut: Cut) {
@@ -161,6 +170,12 @@ impl Simulation {
         s.pending.clear();
         s.cut = None;
         lost
+    }
+}
+
+impl model::time::Clock for Simulation {
+    fn now_ms(&self) -> u64 {
+        self.now()
     }
 }
 
@@ -190,14 +205,64 @@ impl Timer for Simulation {
 }
 
 impl Network for Simulation {
-    fn send(&self, peer: ReplicaId, deliver: Arc<dyn Fn(bool) + Send + Sync>) {
+    fn elected(&self, config: &crate::QuorumConfig, log: &crate::ReplicatedLog) {
+        let group = config.group.0;
+        let mut state = self.0.lock();
+        let key = (group, config.term.0);
+        assert_eq!(
+            *state.leaders.entry(key).or_insert(config.replica),
+            config.replica,
+            "two leaders in {key:?}"
+        );
+        let entries: Vec<_> = state
+            .committed
+            .range((group, 0)..=(group, u64::MAX))
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        drop(state);
+        let last = log.last_log().map_or(0, |cursor| cursor.order);
+        for entry in entries {
+            assert!(
+                last >= entry.order,
+                "lost acknowledged order {}",
+                entry.order
+            );
+            if entry.order >= log.archive().earliest_retained_order() {
+                let held = log.read(
+                    entry.order - 1,
+                    1,
+                    contracts::replication::MAX_FETCH_LOG_BYTES,
+                );
+                assert!(
+                    held.is_ok_and(|slice| slice.batches[0].entries[0] == entry),
+                    "overwritten decision"
+                );
+            }
+        }
+    }
+
+    fn committed(&self, batch: &ReplicatedBatch) {
+        let mut state = self.0.lock();
+        for entry in &batch.entries {
+            let key = (batch.group.0, entry.order);
+            assert_eq!(
+                state.committed.entry(key).or_insert_with(|| entry.clone()),
+                entry
+            );
+        }
+    }
+
+    fn send(&self, source: ReplicaId, peer: ReplicaId, deliver: Arc<dyn Fn(bool) + Send + Sync>) {
         let mut s = self.0.lock();
-        let link = s.links.get(&peer.0).copied().unwrap_or(Link::Open);
+        let link = s.links.get(&(source, peer)).copied().unwrap_or(Link::Open);
+        if link == Link::PassOnce {
+            s.links.insert((source, peer), Link::Partition);
+        }
         if matches!(link, Link::LoseNext | Link::DuplicateNext) {
-            s.links.remove(&peer.0);
+            s.links.remove(&(source, peer));
         }
         if matches!(link, Link::Partition | Link::LoseNext) {
-            s.record(Event::Packet(peer.0, 0));
+            s.record(Event::Packet(source.0, peer.0, 0));
             return;
         }
         for duplicate in [false, true]
@@ -209,7 +274,7 @@ impl Network for Simulation {
                 _ => crate::election::election_timeout(1, 10, || s.draw()).as_millis() as u64,
             };
             let at = s.now + delay;
-            let serial = s.record(Event::Packet(peer.0, at));
+            let serial = s.record(Event::Packet(source.0, peer.0, at));
             let deliver = deliver.clone();
             s.pending.insert(
                 (at, serial),

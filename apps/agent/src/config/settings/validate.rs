@@ -14,11 +14,10 @@ use std::{collections::BTreeSet, net::IpAddr, path::PathBuf};
 impl EcSettings {
     pub fn validate(&self) -> Result<()> {
         if self.auto_seal_interval_secs > 86_400
-            || self.orphan_grace_secs > 86_400
-            || self.orphan_scrub_interval_secs > 86_400
+            || !(1..=86_400).contains(&self.reclaim_interval_secs)
         {
             return Err(Error::InvalidArgument(
-                "invalid gamja-agent Tier 2 EC auto-seal or orphan GC settings".into(),
+                "invalid gamja-agent Tier 2 EC auto-seal or reclaim settings".into(),
             ));
         }
         Ok(())
@@ -176,6 +175,7 @@ impl ClusterConfig {
 
 impl NfsRootConfig {
     pub fn validate(&self) -> Result<()> {
+        contracts::authz::quota::validate_namespace(&self.tenant)?;
         if self.dataset == u64::MAX || self.root_mode.is_some_and(|m| m > 0o7777) {
             return Err(Error::InvalidArgument("invalid nfs_root settings".into()));
         }

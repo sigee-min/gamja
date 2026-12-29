@@ -45,8 +45,6 @@ pub(crate) fn live_set(
     }
     drop(stages);
 
-    // 3. Trace registered external `ExtentRootVisitor` domains (Table, RDB, SQS, etc.)
-    //    so GC and reverse-scrubbing validate 100% of live `SlabPort` `ExtentPtr` roots.
     let store_id = Some(source.id());
     for visitor in policy.extent_visitors {
         visitor.visit_extent_roots(store_id, &mut |root: contracts::slab::TracedExtentRoot| {

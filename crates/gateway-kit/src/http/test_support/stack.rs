@@ -356,8 +356,11 @@ impl ServiceOwner for Boundary {
             revision: 1,
             slot: 0,
             read_only: false,
-            creation_token: (c.kind == Kind::BucketPolicy || delete)
-                .then(|| contracts::containers::bucket_creation_token(&c.name, 1, 1)),
+            creation_token: self
+                .auth
+                .authz_store()
+                .get_bucket_owner(&c.name)?
+                .and_then(|owner| owner.creation_token),
         };
         if matches!(call.effect, Effect::Recover) {
             assert!(c.action == Action::Recover);

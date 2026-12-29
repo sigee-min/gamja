@@ -18,10 +18,31 @@ struct FaultBlob {
     inner: TestBlob,
     prepares: AtomicUsize,
     fail_prepare: AtomicUsize,
-    fail_finalize: AtomicBool,
     fail_abort: AtomicBool,
     last_receipt: Mutex<Option<PreparedReceipt>>,
     wrong_receipt: AtomicBool,
+}
+impl contracts::storage::ImmutableReferences for FaultBlob {
+    fn publish(
+        &self,
+        _: &dyn contracts::storage::Transaction,
+        receipt: &PreparedReceipt,
+    ) -> Result<()> {
+        self.read_range(receipt, 0, 0, &mut std::io::sink())
+    }
+    fn cancel(
+        &self,
+        _: &dyn contracts::storage::Transaction,
+        dataset_id: DatasetId,
+        operation_id: OperationId,
+    ) -> Result<()> {
+        self.apply_decision(&OperationDecision::Aborted(model::UploadRequest {
+            dataset_id,
+            operation_id,
+            key: "block".into(),
+            expected_generation: 0,
+        }))
+    }
 }
 impl BlobPort for FaultBlob {
     fn prepare_with_size(
@@ -52,10 +73,6 @@ impl BlobPort for FaultBlob {
         if self.fail_abort.load(Ordering::SeqCst) && matches!(d, OperationDecision::Aborted(_)) {
             return Err(model::Error::ResourceExhausted("abort".into()));
         }
-        if self.fail_finalize.load(Ordering::SeqCst) && matches!(d, OperationDecision::Committed(_))
-        {
-            return Err(io::Error::new(io::ErrorKind::ConnectionReset, "finalize").into());
-        }
         self.inner.apply_decision(d)
     }
 }
@@ -76,7 +93,6 @@ fn fault_fs(
         inner: TestBlob::new(root),
         prepares: 0.into(),
         fail_prepare: 0.into(),
-        fail_finalize: false.into(),
         fail_abort: false.into(),
         last_receipt: Mutex::default(),
         wrong_receipt: false.into(),
@@ -150,7 +166,7 @@ fn corruption_detection_and_truncate_boundaries_across_reopen() {
 }
 
 #[test]
-fn prepare_finalize_abort_reconcile_misrouted_receipt_and_orphan_grace() {
+fn prepare_abort_misrouted_receipt_and_orphan_grace() {
     let root = tempfile::tempdir().unwrap();
     let (fs, blob, store) = fault_fs(root.path());
 
@@ -176,11 +192,7 @@ fn prepare_finalize_abort_reconcile_misrouted_receipt_and_orphan_grace() {
     assert!(fs.write(rb, 0, &bytes(19, 2 * BLOCK)).is_err());
     let mut old_buf = [0; 3];
     fs.read(rb, 0, &mut old_buf).unwrap();
-    assert!(
-        fs.getattr(rb).unwrap().size == 3
-            && &old_buf == b"old"
-            && pending_decision_count(&store) == 0
-    );
+    assert!(fs.getattr(rb).unwrap().size == 3 && &old_buf == b"old");
 
     blob.prepares.store(0, Ordering::SeqCst);
     blob.fail_prepare.store(1, Ordering::SeqCst);
@@ -197,17 +209,11 @@ fn prepare_finalize_abort_reconcile_misrouted_receipt_and_orphan_grace() {
     assert!(blob.inner.read_range(&prep, 0, 0, &mut io::sink()).is_err());
 
     let fin = mk(&fs, "finalized");
-    blob.fail_finalize.store(true, Ordering::SeqCst);
     let payload = bytes(23, BLOCK + 37);
     assert_eq!(fs.write(fin, 0, &payload).unwrap(), payload.len());
     let mut out = vec![0; payload.len()];
     assert_eq!(fs.read(fin, 0, &mut out).unwrap(), payload.len());
-    assert_eq!((out, pending_decision_count(&store)), (payload.clone(), 2));
-    assert!(fs.reconcile().is_err());
-    blob.fail_finalize.store(false, Ordering::SeqCst);
-    assert_eq!(fs.reconcile().unwrap(), 2);
-    assert_eq!(pending_decision_count(&store), 0);
-
+    assert_eq!(out, payload);
     // Misrouted receipt cannot publish or abort next allocated op; restart grace protects open-unlinked orphans.
     let retry = mk(&fs, "retry");
     blob.wrong_receipt.store(true, Ordering::SeqCst);
@@ -222,6 +228,7 @@ fn prepare_finalize_abort_reconcile_misrouted_receipt_and_orphan_grace() {
     fs.open_inode(old).unwrap();
     fs.open_inode(named).unwrap();
     fs.remove(1, "old-orphan").unwrap();
+    assert!(matches!(fs.write(old, 0, b"x"), Err(Error::Stale)));
     drop((fs, blob, store));
 
     let fs = open(root.path());
@@ -290,14 +297,6 @@ fn concurrent_disjoint_writes_and_atomic_batch_rollback() {
     impl AtomicBlockWriter for Encoder {
         fn max_batch_blocks(&self) -> usize {
             self.max_blocks.load(Ordering::Relaxed)
-        }
-        fn prepare_stream(
-            &self,
-            d: DatasetId,
-            o: OperationId,
-            i: &mut dyn Read,
-        ) -> filesystem::model::Result<contracts::PreparedBlob> {
-            self.blob.prepare_with_size(d, o, i).map_err(Error::Storage)
         }
         fn encode(
             &self,

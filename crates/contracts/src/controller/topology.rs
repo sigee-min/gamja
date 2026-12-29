@@ -314,6 +314,7 @@ impl ReplicaGroupRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeartbeatRequest {
+    pub election: Option<crate::replication::ElectionReport>,
     pub status: AgentStatus,
     #[serde(default)]
     pub in_flight_maintenance: Vec<MaintenanceKind>,

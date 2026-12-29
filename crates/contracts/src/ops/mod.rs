@@ -58,26 +58,43 @@ pub const ROLLUP_1M_PREFIX: &[u8] = b"\x82ops/1m/";
 pub const ROLLUP_5M_PREFIX: &[u8] = b"\x82ops/5m/";
 pub const ROLLUP_1H_PREFIX: &[u8] = b"\x82ops/1h/";
 
+/// Durable per-parent accumulators of pruned source children, stored outside
+/// `{1m,5m,1h}/` and updated atomically in the same pure-KV commit that
+/// deletes expired source rows. Deleted atomically when the parent expires.
+pub const PRUNED_5M_PREFIX: &[u8] = b"\x82ops/pruned/5m/";
+pub const PRUNED_1H_PREFIX: &[u8] = b"\x82ops/pruned/1h/";
+
+/// Durable dirty-window markers written atomically alongside source mutations
+/// and deleted atomically once the target window has been recomputed.
+pub const DIRTY_5M_PREFIX: &[u8] = b"\x82ops/dirty/5m/";
+pub const DIRTY_1H_PREFIX: &[u8] = b"\x82ops/dirty/1h/";
+
+/// Durable replay cursor stored in the shard `volume::Store` alongside 1m rollups.
+/// Lives under `OPS_KEY_PREFIX` (`b"\x82ops/"`) outside `{1m,5m,1h}/` so resolution
+/// queries, downsampling, and TTL pruning never touch it.
+pub const RING_REPLAY_CHECKPOINT_KEY: &[u8] = b"\x82ops/ring_replay_seq";
+
+pub fn is_local_telemetry(key: &[u8]) -> bool {
+    key == RING_REPLAY_CHECKPOINT_KEY
+        || [
+            ROLLUP_1M_PREFIX,
+            ROLLUP_5M_PREFIX,
+            ROLLUP_1H_PREFIX,
+            PRUNED_5M_PREFIX,
+            PRUNED_1H_PREFIX,
+            DIRTY_5M_PREFIX,
+            DIRTY_1H_PREFIX,
+        ]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
 pub use crate::storage::{
     ILM_COLD_MARKER_PREFIX, QUOTA_DATASET_BYTES_PREFIX, SNAP_SCHED_STATE_PREFIX,
 };
-/// Fixed encoded byte length of a per-dataset logical byte counter key.
-pub const QUOTA_DATASET_BYTES_KEY_LEN: usize = QUOTA_DATASET_BYTES_PREFIX.len() + 8;
-
-/// Encode the canonical durable per-dataset logical byte counter key.
-pub fn quota_dataset_bytes_key(dataset: model::DatasetId) -> [u8; QUOTA_DATASET_BYTES_KEY_LEN] {
-    let mut key = [0u8; QUOTA_DATASET_BYTES_KEY_LEN];
-    key[..QUOTA_DATASET_BYTES_PREFIX.len()].copy_from_slice(QUOTA_DATASET_BYTES_PREFIX);
-    key[QUOTA_DATASET_BYTES_PREFIX.len()..].copy_from_slice(&dataset.0.to_be_bytes());
-    key
-}
-
-/// Decode a durable per-dataset logical byte counter key back into its [`model::DatasetId`].
-pub fn decode_quota_dataset_bytes_key(key: &[u8]) -> Option<model::DatasetId> {
-    let tail = key.strip_prefix(QUOTA_DATASET_BYTES_PREFIX)?;
-    let bytes: [u8; 8] = tail.try_into().ok()?;
-    Some(model::DatasetId(u64::from_be_bytes(bytes)))
-}
+pub use crate::storage::{
+    QUOTA_DATASET_BYTES_KEY_LEN, decode_quota_dataset_bytes_key, quota_dataset_bytes_key,
+};
 
 /// Compute the signed byte delta `new_bytes - prev_bytes` without overflow.
 pub fn signed_usage_delta(new_bytes: u64, prev_bytes: u64) -> i64 {

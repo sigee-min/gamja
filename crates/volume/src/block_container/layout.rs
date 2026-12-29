@@ -8,10 +8,10 @@ use model::binary::{
 };
 
 pub const MIN_CONTAINER_CAPACITY: u64 = 16 * 1024 * 1024;
-pub const REGION1_BYTES: u64 = 64 * 1024;
+pub const REGION1_BYTES: u64 = SLAB_INDEX_OFFSET + SLAB_INDEX_REGION_BYTES;
 pub const SUPERBLOCK_SLOT_BYTES: u64 = PAGE_BYTES as u64;
 pub const SLAB_INDEX_OFFSET: u64 = 2 * SUPERBLOCK_SLOT_BYTES;
-pub const SLAB_INDEX_SLOT_BYTES: u64 = 28 * 1024;
+pub const SLAB_INDEX_SLOT_BYTES: u64 = 52 * 1024;
 pub const SLAB_INDEX_REGION_BYTES: u64 = 2 * SLAB_INDEX_SLOT_BYTES;
 pub const MAX_DISK_ID_BYTES: usize = 128;
 
@@ -267,6 +267,8 @@ pub fn compute_layout(capacity: u64, slab_slot_bytes: Option<u64>) -> Result<Blo
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockSuperblock {
     pub generation: u64,
+    /// Minted when this store was formatted; see [`contracts::slab::StoreId`].
+    pub store_id: [u8; 16],
     pub pool_id: [u8; 16],
     pub replica_id: [u8; 16],
     pub disk_id: String,
@@ -280,7 +282,11 @@ pub struct BlockSuperblock {
 
 impl BlockSuperblock {
     pub fn validate(&self) -> Result<()> {
-        if self.generation == 0 || self.pool_id == [0; 16] || self.replica_id == [0; 16] {
+        if self.generation == 0
+            || self.store_id == [0; 16]
+            || self.pool_id == [0; 16]
+            || self.replica_id == [0; 16]
+        {
             return Err(Error::Corruption(
                 "invalid block superblock identity or generation".into(),
             ));
@@ -335,6 +341,7 @@ impl BlockSuperblock {
         let mut w = BinaryWriter::with_capacity(PAGE_BYTES - BLAKE3_TRAILER_LEN);
         w.write_u32_be(SUPERBLOCK_VERSION);
         w.write_u64_be(self.generation);
+        w.write_bytes(&self.store_id);
         w.write_bytes(&self.pool_id);
         w.write_bytes(&self.replica_id);
         let disk_bytes = self.disk_id.as_bytes();
@@ -378,6 +385,7 @@ impl BlockSuperblock {
             ));
         }
         let generation = r.read_u64_be()?;
+        let store_id: [u8; 16] = r.read_bytes()?;
         let pool_id: [u8; 16] = r.read_bytes()?;
         let replica_id: [u8; 16] = r.read_bytes()?;
         let disk_len = r.read_u16_be()? as usize;
@@ -409,6 +417,7 @@ impl BlockSuperblock {
         }
         let sb = Self {
             generation,
+            store_id,
             pool_id,
             replica_id,
             disk_id,

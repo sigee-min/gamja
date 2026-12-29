@@ -7,7 +7,7 @@ use contracts::{
     storage::{KvBatchOp, KvDurabilityPort},
 };
 use model::ChunkId;
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Store};
 
 pub(super) const KV_BATCH_SIZE: usize = 256;
@@ -16,7 +16,7 @@ const MAX_BOUND_PUBLISH_PER_BATCH: usize = 32;
 pub(super) struct PendingBatch<'a> {
     ops: Vec<(Vec<u8>, Vec<u8>)>,
     publish: Vec<AcquiredExtent>,
-    pending_guards: Vec<toast::Pending>,
+    pending: toast::Pending,
     epoch: Option<u64>,
     scratch: &'a mut ScratchTracker,
     tracked_bytes: u64,
@@ -33,7 +33,7 @@ impl<'a> PendingBatch<'a> {
         Self {
             ops: Vec::new(),
             publish: Vec::new(),
-            pending_guards: Vec::new(),
+            pending: Default::default(),
             epoch: None,
             scratch,
             tracked_bytes: 0,
@@ -67,8 +67,13 @@ impl<'a> PendingBatch<'a> {
                 "single BOUND TOAST owner group exceeds acquisition publish bound",
             ));
         }
-        let (copied, pending) = toast::copy_row(raw_tuple, Arc::clone(self.durability), owner_key)
-            .map_err(|e| toast_err(format!("rebind TOAST: {e}")))?;
+        let copied = toast::copy_row(
+            raw_tuple,
+            self.durability.as_ref(),
+            &mut self.pending,
+            owner_key,
+        )
+        .map_err(|e| toast_err(format!("rebind TOAST: {e}")))?;
         let refs =
             toast::references(&copied.bytes).map_err(|e| toast_err(format!("TOAST refs: {e}")))?;
         let Some(inc) = refs.incarnation else {
@@ -89,9 +94,6 @@ impl<'a> PendingBatch<'a> {
             ));
         }
         self.publish.extend(refs.bound());
-        if let Some(guard) = pending {
-            self.pending_guards.push(guard);
-        }
         Ok(copied.bytes)
     }
 
@@ -124,8 +126,6 @@ impl<'a> PendingBatch<'a> {
                 .iter()
                 .map(|(k, v)| KvBatchOp::Put(k.as_slice(), v.as_slice()))
                 .collect();
-            // Keep `self.pending_guards` alive across commit_references; on error they drop
-            // without calling `published(...)` so unpublished acquisitions are cancelled.
             port.commit_references(live_epoch, &self.publish, &[], &batch_ops)
                 .map_err(|e| io_err("commit BOUND TOAST references", &e))?;
         } else {
@@ -146,11 +146,7 @@ impl<'a> PendingBatch<'a> {
             .after_commit(0, generation)
             .map_err(|e| io_err("after_commit", &e))?;
         if auth_epoch.is_some() {
-            let published: HashSet<[u8; 32]> = self.publish.iter().map(|e| e.id.token()).collect();
-            for guard in &mut self.pending_guards {
-                guard.published(&published);
-            }
-            self.pending_guards.clear();
+            self.pending = Default::default();
             self.publish.clear();
             self.epoch = None;
         }

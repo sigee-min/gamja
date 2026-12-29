@@ -73,7 +73,7 @@ cfg_items! {
             handlers::{ShieldRpcExtension, ShieldRpcHandler},
             unexpected_rpc_reply,
         };
-        pub use replication::{ReplicationClient, start_replication, start_replication_tls};
+        pub use replication::{ReplicationClient, start_replication_tls};
         pub use server::{
             AuthMode, CatalogServices, ControlPlaneServices, ControllerHandler,
             ControllerHttpRequest, ControllerHttpResponse, CustomRouteFuture, CustomRouteHandler,

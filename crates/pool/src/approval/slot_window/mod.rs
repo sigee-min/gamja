@@ -3,11 +3,11 @@
 
 mod window;
 
-pub(crate) use window::{LANES, ProjectionWindow, WINDOW, lane_of};
+pub(crate) use window::{LANES, ProjectionWindow, lane_of};
 
-use crate::{approval::object_merge, block, files_approval, object_approval};
+use crate::{approval::object_merge, block, object_approval};
 use model::{DatasetId, Error, Result};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 use volume::{
     Snapshot, Store,
     budget::MemoryLease,
@@ -23,25 +23,24 @@ pub(crate) struct ProjectedEntry {
     sequence: u64,
     reader: LaneCheckpoint,
     pub(crate) order: u64,
+    pub(super) usage: Option<contracts::storage::Replacement>,
     pub(crate) kind: ProjectedKind,
 }
 
 pub(crate) enum ProjectedKind {
     Block(Box<block::approval::Entry>),
-    Files(files_approval::Installed),
     Object(Arc<object_approval::Installed>),
     Merge(Box<object_merge::Installed>),
 }
 
 impl ProjectedEntry {
-    fn is_pending_at(&self, store: &Store, snapshot: &Snapshot) -> Result<bool> {
+    pub(super) fn is_pending_at(&self, store: &Store, snapshot: &Snapshot) -> Result<bool> {
         Ok(self.sequence > self.reader.sequence(store, snapshot)?)
     }
 
     pub(crate) fn dataset(&self) -> Result<Option<DatasetId>> {
         Ok(match &self.kind {
             ProjectedKind::Block(_) => None,
-            ProjectedKind::Files(row) => Some(row.dataset),
             ProjectedKind::Object(row) => Some(row.object.dataset_id),
             ProjectedKind::Merge(row) => Some(object_merge::entry_dataset(row)?),
         })
@@ -54,18 +53,21 @@ pub(crate) fn is_dataset_retired(snapshot: &Snapshot, dataset: DatasetId) -> Res
         .is_some())
 }
 
-pub(crate) fn record_pending_usage_delta(
-    deltas: &mut BTreeMap<DatasetId, i64>,
-    dataset: DatasetId,
-    new_bytes: u64,
-    base_bytes: u64,
-) {
-    let delta = contracts::ops::signed_usage_delta(new_bytes, base_bytes);
-    let entry = deltas.entry(dataset).or_insert(0i64);
-    *entry = entry.saturating_add(delta);
-}
-
 impl ProjectionWindow {
+    pub(crate) fn has_dataset(&self, dataset: DatasetId) -> Result<bool> {
+        self.read_slots(
+            || false,
+            |slots| {
+                for row in slots.iter().flatten() {
+                    if row.dataset()? == Some(dataset) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            },
+        )
+    }
+
     /// Prepared writes and replay publish the same proof only after decoding succeeds.
     pub(crate) fn project(
         &self,
@@ -73,30 +75,13 @@ impl ProjectionWindow {
         payload: Payload<'_>,
         record: &Record,
         decision: Decision<'_>,
-        files_memory: Option<MemoryLease>,
     ) -> Result<()> {
-        let decision = Decision {
-            mutation: decision.descriptor()?,
-            ..decision
-        };
+        let (decision, usage) = super::transaction_record(&decision)?;
         let slot = self.proof_slot(&payload, record)?;
         let kind = if block::approval::matches(&decision) {
             ProjectedKind::Block(Box::new(block::approval::Entry::decode(
                 &payload, record, &decision,
             )?))
-        } else if files_approval::matches(&decision) {
-            let dataset = files_approval::dataset(&decision)?;
-            if files_memory.is_none() && pool.metadata.is_retired(dataset)? {
-                return Ok(());
-            }
-            ProjectedKind::Files(files_approval::decode(
-                self.store(),
-                &payload,
-                record,
-                &decision,
-                dataset,
-                files_memory,
-            )?)
         } else if object_approval::matches(&decision) {
             let Some(row) = object_approval::decode(self.store(), &payload, record, &decision)?
             else {
@@ -110,16 +95,24 @@ impl ProjectionWindow {
         } else {
             return Err(super::unknown_decision());
         };
-        self.insert(
-            slot,
-            Arc::new(ProjectedEntry {
-                incarnation: payload.incarnation(),
-                sequence: record.sequence(),
-                reader: payload.checkpoint_reader(),
-                order: decision.order,
-                kind,
-            }),
-        )
+        let entry = ProjectedEntry {
+            incarnation: payload.incarnation(),
+            sequence: record.sequence(),
+            reader: payload.checkpoint_reader(),
+            order: decision.order,
+            usage,
+            kind,
+        };
+        if entry.dataset()? != entry.usage.map(|image| image.dataset) {
+            return Err(Error::corruption("replacement dataset changed"));
+        }
+        if let (ProjectedKind::Object(row), Some(image)) = (&entry.kind, entry.usage)
+            && (row.object.size != image.next
+                || image.version.checked_add(1) != Some(row.object.generation))
+        {
+            return Err(Error::corruption("object differs from replacement"));
+        }
+        self.insert(slot, Arc::new(entry))
     }
 
     pub(crate) fn proof(
@@ -234,24 +227,5 @@ impl ProjectionWindow {
             },
         )?;
         Ok((snapshot, rows, memory))
-    }
-
-    /// Project occupied slots whose lane sequence is at or below `through` into a stack array.
-    pub(crate) fn pending_through<R: Copy>(
-        &self,
-        through: [u64; LANES],
-        mut map: impl FnMut(&ProjectedEntry) -> Option<R>,
-    ) -> Result<[Option<R>; WINDOW]> {
-        self.read_slots(
-            || [None; WINDOW],
-            |slots| {
-                Ok(std::array::from_fn(|index| {
-                    let record = slots[index].as_ref()?;
-                    (record.sequence <= through[lane_of(index)])
-                        .then(|| map(record))
-                        .flatten()
-                }))
-            },
-        )
     }
 }

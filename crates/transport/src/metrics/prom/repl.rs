@@ -142,24 +142,8 @@ fn render_ec_and_reconcile_metrics(
     .value(repl.auto_seal.sealed_bytes_total);
 
     enc.gauge(
-        "gamja_ec_orphan_pending_deletes",
-        "Pending obsolete Tier 2 shards awaiting grace-window deletion.",
+        "gamja_ec_left_behind_shards",
+        "Tier 2 shards known to be garbage that no retirement has removed.",
     )
-    .value(repl.orphan_gc.pending_deletes);
-
-    let orphan_deleted_total = repl
-        .orphan_gc
-        .deleted_remote_shards_total
-        .saturating_add(repl.orphan_gc.deleted_local_orphans_total);
-    enc.counter(
-        "gamja_ec_orphan_deleted_total",
-        "Total obsolete Tier 2 shards deleted via grace-window sweep.",
-    )
-    .value(orphan_deleted_total);
-
-    enc.counter(
-        "gamja_ec_orphan_reclaimed_bytes_total",
-        "Total Tier 2 shard payload bytes reclaimed by orphan shard GC.",
-    )
-    .value(repl.orphan_gc.reclaimed_shard_bytes_total);
+    .value(repl.left_behind_shards);
 }

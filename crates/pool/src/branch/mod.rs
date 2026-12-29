@@ -4,7 +4,7 @@
 
 mod appliers;
 mod catalog;
-mod commit;
+pub(crate) mod commit;
 mod diff_history;
 mod diff_merge;
 mod diff_scan;

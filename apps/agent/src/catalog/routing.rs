@@ -8,65 +8,6 @@ use contracts::{
 use model::{DatasetId, Error, Result};
 use std::{io::Write, sync::Arc};
 
-/// Routes ordinary bucket objects and shared NFS root filesystem objects.
-pub struct UserObjectRouter {
-    pub ordinary: Arc<dyn ObjectService>,
-    pub shared: Option<(DatasetId, Arc<dyn ObjectService>)>,
-}
-
-impl UserObjectRouter {
-    fn route(&self, dataset: DatasetId) -> &Arc<dyn ObjectService> {
-        if let Some((id, service)) = &self.shared
-            && *id == dataset
-        {
-            return service;
-        }
-        &self.ordinary
-    }
-}
-
-impl ObjectService for UserObjectRouter {
-    fn merge_object(&self, request: contracts::branch_merge::ObjectMerge<'_>) -> Result<()> {
-        self.route(request.dataset).merge_object(request)
-    }
-
-    contracts::delegate_object_service!(self => always_self; verified_frames, publication);
-    contracts::delegate_object_service!(self => self.ordinary; cloning_as_self);
-    contracts::delegate_object_service!(
-        self, dataset => self.route(dataset);
-        open_read,
-        head_object,
-        put_object,
-        prepare_put,
-        put_object_bytes,
-        put_verified_buffered,
-        get_range,
-        delete_object,
-        list_objects,
-        rename_object,
-    );
-}
-
-impl ObjectCloning for UserObjectRouter {
-    contracts::delegate_object_cloning!(self => self.ordinary; domain_id, max_bytes);
-    contracts::delegate_object_cloning!(
-        self, dataset => self.route(dataset), "cloning unavailable".into();
-        clone_object,
-        compose_objects,
-    );
-}
-
-impl ObjectPublication for UserObjectRouter {
-    contracts::delegate_object_publication!(
-        self, dataset => self.route(dataset), "publication unavailable".into();
-        all,
-    );
-}
-
-impl VerifiedFrameSource for UserObjectRouter {
-    contracts::delegate_verified_frame_source!(self, dataset => self.route(dataset), fallback_copy);
-}
-
 /// Catalog-admitted object service wrapper enforcing admission leases and mountpoint collision guards.
 pub struct AdmittedObjects {
     pub catalog: Arc<Catalog>,

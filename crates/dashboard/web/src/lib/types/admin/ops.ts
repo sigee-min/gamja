@@ -82,7 +82,6 @@ export type ConsoleAdminOp =
       action: 'repl_promote';
       target_node_id: string;
       group: string;
-      new_term: number;
       min_required_order: number;
       peers?: unknown[];
     }
@@ -129,7 +128,6 @@ export interface AdminOpImpacts {
   repl_step_down: { group: string; expected_term: ExactU64; drain_timeout_ms: ExactU64 };
   repl_promote: {
     group: string;
-    new_term: ExactU64;
     min_required_order: ExactU64;
     peers: string[];
   };

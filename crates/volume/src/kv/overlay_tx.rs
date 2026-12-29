@@ -16,6 +16,7 @@ pub(super) struct OverlayWriter<'db> {
     store_id: [u8; 16],
     snapshot_generation: u64,
     staged: StagedMutations,
+    publisher: Option<&'db super::database::Publisher>,
     overlay_guard: OverlayWriteGuard<'db>,
     operations: usize,
     logical_bytes: usize,
@@ -29,6 +30,7 @@ impl<'db> OverlayWriter<'db> {
     pub fn new(
         store: &Store,
         snapshot: Snapshot,
+        publisher: Option<&'db super::database::Publisher>,
         overlay_guard: OverlayWriteGuard<'db>,
     ) -> Result<Self> {
         let write_limit = store.limits().write_limit();
@@ -36,7 +38,7 @@ impl<'db> OverlayWriter<'db> {
         let snapshot_generation = snapshot.generation();
         let staged = StagedMutations {
             entries: BTreeMap::new(),
-            guards: Vec::new(),
+            guards: BTreeMap::new(),
             lease: snapshot.reserve_memory(0)?,
         };
         Ok(Self {
@@ -44,6 +46,7 @@ impl<'db> OverlayWriter<'db> {
             store_id,
             snapshot_generation,
             staged,
+            publisher,
             overlay_guard,
             operations: 0,
             logical_bytes: 0,
@@ -95,7 +98,13 @@ impl<'db> OverlayWriter<'db> {
             match writer.staged.entries.get(key) {
                 Some(Some(value)) => Ok(Some(snap.retain_bytes(value)?)),
                 Some(None) => Ok(None),
-                None => snap.get(key),
+                None => {
+                    let value = snap.get(key)?;
+                    if writer.publisher.is_some() {
+                        writer.stage_guard_op(key, value.as_deref())?;
+                    }
+                    Ok(value)
+                }
             }
         })
     }
@@ -105,6 +114,14 @@ impl<'db> OverlayWriter<'db> {
         key: &[u8],
         f: impl FnOnce(&[u8]) -> Result<R>,
     ) -> Result<Option<R>> {
+        if self.publisher.is_some() {
+            return self
+                .get(key)?
+                .as_deref()
+                .map(f)
+                .transpose()
+                .inspect_err(|_| self.failed = true);
+        }
         self.run(key.len(), |writer| {
             if key.len() > tree::MAX_KEY_BYTES {
                 return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
@@ -151,6 +168,15 @@ impl<'db> OverlayWriter<'db> {
         if self.staged.entries.contains_key(key) {
             return Ok(());
         }
+        if let Some(prior) = self.staged.guards.get(key) {
+            if prior.as_deref() == expected {
+                return Ok(());
+            }
+            self.failed = true;
+            return Err(Error::Conflict(
+                "inconsistent transaction predicates".into(),
+            ));
+        }
         let bytes = key
             .len()
             .checked_add(expected.map_or(0, <[u8]>::len))
@@ -162,6 +188,13 @@ impl<'db> OverlayWriter<'db> {
     }
 
     fn stage_write_op(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        if self.publisher.is_some()
+            && !self.staged.entries.contains_key(key)
+            && !self.staged.guards.contains_key(key)
+        {
+            let prior = self.snapshot_ref()?.get(key)?;
+            self.stage_guard_op(key, prior.as_deref())?;
+        }
         let bytes = key
             .len()
             .checked_add(value.map_or(0, <[u8]>::len))
@@ -197,27 +230,34 @@ impl<'db> OverlayWriter<'db> {
         limit: usize,
     ) -> Result<Scan> {
         self.run(cursor.map_or(0, <[u8]>::len), |writer| {
-            writer.snapshot_ref()?.scan_with_staged(
+            let page = writer.snapshot_ref()?.scan_with_staged(
                 &writer.staged.entries,
                 prefix,
                 cursor,
                 opposite,
                 reverse,
                 limit,
-            )
+            )?;
+            if writer.publisher.is_some() {
+                for (key, value) in &page.entries {
+                    writer.stage_guard_op(key, Some(value))?;
+                }
+            }
+            Ok(page)
         })
     }
 
     pub fn commit(self) -> Result<bool> {
         let Self {
             snapshot,
+            publisher,
             overlay_guard,
             staged,
             failed,
             mut commit_guards,
             ..
         } = self;
-        drop(snapshot);
+
         if failed {
             drop(staged);
             drop(overlay_guard);
@@ -229,6 +269,19 @@ impl<'db> OverlayWriter<'db> {
             commit_guards.disarm_all();
             return Ok(true);
         }
+        if let Some(publish) = publisher {
+            let (guards, ops) = staged.borrowed_batch();
+            drop(snapshot);
+            drop(overlay_guard);
+            let result = publish(&guards, &ops);
+            match result {
+                Ok(true) => commit_guards.disarm_all(),
+                Err(Error::OutcomeUnknown(_)) => commit_guards.retain_unresolved(),
+                _ => {}
+            }
+            return result;
+        }
+        drop(snapshot);
         let result = {
             let (guards, ops) = staged.borrowed_batch();
             overlay_guard.commit_kv_ops_with_generation(&guards, &ops, COMMIT_TIMEOUT)
@@ -241,7 +294,7 @@ impl<'db> OverlayWriter<'db> {
             }
             Ok(None) => Ok(false),
             Err(KvCommitFailure::MayBeDurable(error)) => {
-                commit_guards.disarm_all();
+                commit_guards.retain_unresolved();
                 Err(error)
             }
             Err(KvCommitFailure::RejectedBeforeDurability(error)) => Err(error),
@@ -288,7 +341,7 @@ impl<'db> OverlayWriter<'db> {
 
 struct StagedMutations {
     entries: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    guards: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    guards: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     lease: MemoryLease,
 }
 
@@ -314,7 +367,7 @@ impl StagedMutations {
         let charge = staging_entry_bytes(key.len(), expected.map(<[u8]>::len))?;
         self.lease.replace_allocations(charge, 0, || {
             self.guards
-                .push((key.to_vec(), expected.map(<[u8]>::to_vec)));
+                .insert(key.to_vec(), expected.map(<[u8]>::to_vec));
             Ok(())
         })
     }

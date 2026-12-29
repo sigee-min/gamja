@@ -22,10 +22,7 @@ use volume::{
     fault::{RetryClass, is_transient, retry_class},
 };
 
-/// Durable replay cursor stored in the shard `volume::Store` alongside 1m rollups.
-/// Lives under `OPS_KEY_PREFIX` (`b"\x82ops/"`) outside `{1m,5m,1h}/` so resolution
-/// queries, downsampling, and TTL pruning never touch it.
-const RING_REPLAY_CHECKPOINT_KEY: &[u8] = b"\x82ops/ring_replay_seq";
+use contracts::ops::RING_REPLAY_CHECKPOINT_KEY;
 const RING_REPLAY_SCAN_LIMIT: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -196,3 +196,115 @@ fn online_gc_bounded_reclaim_preserves_reader_snapshot_pin_without_self_pinning(
     );
     Ok(())
 }
+
+#[test]
+fn a_root_made_after_the_mark_refuses_the_retirement() -> Result<()> {
+    use crate::{Pool, SealWormSnapshotReq, approval::Runtime, blob::journal::RootProof};
+    use contracts::branch::{BranchId, BranchScope, CreateBranchReq};
+    use model::{DatasetId, ObjectCondition, ObjectReference, PreparedReceipt};
+    use std::time::Duration;
+    use volume::{Limits, journal::approval::with_dispatch};
+
+    const WAIT: Duration = Duration::from_secs(5);
+    type Root = fn(&Runtime, &PreparedReceipt) -> Result<()>;
+    let roots: [(&str, Root); 5] = [
+        ("none", |_, _| Ok(())),
+        ("clone", |rt, receipt| {
+            let store = rt.pool().raw_store();
+            let mut tx = store.begin_write_wait(WAIT)?;
+            rt.pool().blob.clone_receipt_kv(&mut tx, receipt)?;
+            tx.commit().map(drop)
+        }),
+        ("name", |rt, receipt| {
+            let store = rt.pool().raw_store();
+            let proof = RootProof::capture(&store.snapshot()?, receipt)?;
+            let (mut guards, mut ops) = (Vec::new(), Vec::new());
+            proof.stage(&mut guards, &mut ops);
+            store.commit_kv_ops_checked_with_generation(&guards, &ops, WAIT)?;
+            Ok(())
+        }),
+        ("branch", |rt, _| {
+            crate::branch::BranchStore::new(rt.pool().raw_store())
+                .create_branch(&CreateBranchReq {
+                    branch_id: BranchId::parse("cut")?,
+                    parent_branch: None,
+                    scope: BranchScope::Bucket("finance".into()),
+                    as_of: None,
+                    owner: None,
+                })
+                .map(drop)
+        }),
+        ("worm", |rt, _| {
+            let worm = rt.pool().worm_lock_store();
+            worm.seal_worm_snapshot(&SealWormSnapshotReq {
+                lock_id: "hold".into(),
+                target: contracts::security_shield::WormLockTarget {
+                    scope: "bucket:finance".into(),
+                    snapshot_id: "hold".into(),
+                    branch_id: None,
+                    base_generation: worm.capture_baseline_snapshot()?,
+                    principal_id: "user:alice".into(),
+                    reason: "hold".into(),
+                },
+                sealed_at_ms: 1,
+                retain_secs: 1,
+                sealed_by: "user".into(),
+                objects: vec![crate::WormObjectInput::inline(
+                    1,
+                    "a",
+                    1,
+                    vec![1],
+                    Vec::new(),
+                )],
+                pinned_receipts: Vec::new(),
+            })
+            .map(drop)
+        }),
+    ];
+    for (root, make) in roots {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("root.img");
+        let receipt = {
+            let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
+            // Enough chunks for a clone to share the body instead of copying it.
+            let body: Vec<u8> = (0..1u32 << 22)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                .collect();
+            let objects = pool.user_objects();
+            let put = objects
+                .put_object_bytes(DatasetId(1), "gone", &body, ObjectCondition::Missing, b"")?
+                .into_info();
+            objects.delete_object(DatasetId(1), "gone", ObjectCondition::Any)?;
+            let ObjectReference::Blob(receipt) = put.reference else {
+                return Err(model::Error::corruption("missing body receipt"));
+            };
+            receipt
+        };
+        let rt = Runtime::open(&[img], Limits::default())?;
+        let gc = OnlineGcEngine::for_runtime(rt.clone(), Default::default())?;
+        let (member, held) = (rt.clone(), receipt.clone());
+        let pending = std::cell::Cell::new(Some(make));
+        // The dispatch hook runs between the pruner's proposal and its decision.
+        with_dispatch(
+            move || {
+                if let Some(make) = pending.take() {
+                    make(&member, &held).unwrap();
+                }
+                member.dispatch_batch(Duration::ZERO).unwrap();
+            },
+            || {
+                gc.run_once(contracts::agent::OnlineGcRequest {
+                    mark_timeout_ms: 60_000,
+                    dry_run: false,
+                })
+            },
+        )?;
+        let retired = crate::blob::gc::retired(
+            &rt.pool().raw_store().snapshot()?,
+            receipt.dataset_id,
+            receipt.operation_id,
+        )?;
+        assert_eq!(retired.is_some(), root == "none", "{root}");
+    }
+    Ok(())
+}

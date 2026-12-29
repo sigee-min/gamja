@@ -2,76 +2,27 @@
 //! zero-knob tuning, telemetry ring, MicroStore, scrubber, parallel RPO=0 promotion,
 //! Object/Table/Block CoW branches, Ransomware Shield, and P2 Auto-RAG.
 
-use super::{base_cfg, bind_ephemeral_listeners, j, test_pki};
+use super::{base_cfg, bind_ephemeral_listeners, test_pki};
 use contracts::{
     ObjectService,
     agent::{AgentAdmin, MaintenanceKind},
-    block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
+    block::{BlockOwner, SECTOR_BYTES},
     controller::ClusterMapEpoch,
-    replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
-    routing::{OwnerEpoch, ShardId},
+    replication::{AuthorityTerm, ReplicaId, ReplicaRole},
 };
+use contracts_test_support::test_slab;
 use gamja_agent::{
-    AgentConfig, AgentNode,
+    AgentNode,
     config::{MemoryLimits, MicroStoreDiskSettings, resolve_zero_knob_limits_from},
-    lifecycle::{AsyncPromotionReporter, promote_groups_parallel},
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
 use placement::MediaClass;
 use pool::{Pool, TELEMETRY_RING_CAPACITY_BYTES};
 use std::{
-    fs,
-    net::SocketAddr,
-    thread,
+    fs, thread,
     time::{Duration, Instant},
 };
 use volume::Limits;
-
-pub(super) fn seed_rag_owner(
-    node: &AgentNode,
-    c: &contracts::containers::Container,
-    namespace: &str,
-) -> Result<()> {
-    let table_router = node.table_router().unwrap();
-    use contracts::{
-        containers::ownership::{BucketOwnerRecord, BucketOwnerState, bucket_owner_s3_key},
-        table::{
-            AttributeValue, PutItemReq, ReturnValues, TableId, TablePort,
-            platform_specs::auth_resource_policies_spec,
-        },
-    };
-    let table_id = TableId(882);
-    let runtime = table_router.engine_for_table(table_id)?;
-    runtime.create_table(&auth_resource_policies_spec().to_table_schema(table_id, 1)?)?;
-    let owner = BucketOwnerRecord {
-        bucket: c.name.clone(),
-        owner_namespace: namespace.into(),
-        bucket_id: Some(c.bucket_instance_id()),
-        generation: c.bucket_instance().owner_generation,
-        creation_token: c.creation_token.clone(),
-        state: BucketOwnerState::Active,
-        publication: None,
-        attempt_id: None,
-        lease_expires_at_ms: None,
-        created_at: 1,
-    };
-    runtime.put_item(&PutItemReq {
-        table_id,
-        item: [
-            ("pk".into(), AttributeValue::S("other".into())),
-            ("sk".into(), AttributeValue::S(bucket_owner_s3_key(&c.name))),
-            (
-                "val".into(),
-                AttributeValue::B(serde_json::to_vec(&owner).unwrap()),
-            ),
-        ]
-        .into_iter()
-        .collect(),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-    Ok(())
-}
 
 fn wait_for(secs: u64, mut f: impl FnMut() -> bool) -> bool {
     let dl = Instant::now() + Duration::from_secs(secs);
@@ -188,135 +139,185 @@ fn agent_zero_knob_telemetry_ring_microstore_and_scrubber() -> Result<()> {
 #[test]
 fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (lim, wid) = (
-        Limits::for_memory_budget(32 << 20)?,
-        test_pki().csi_writer_id(),
-    );
-    let mk_rep = |i| {
-        let mut b = [0u8; 16];
-        (b[0], b[15]) = (1, i);
-        ReplicaId(b)
-    };
-    let grp = {
-        let mut b = [0u8; 16];
-        (b[0], b[15]) = (1, 1);
-        ReplicaGroupId(b)
-    };
-    let acc1 = Access {
-        volume: VolumeId([1; 16]),
-        shard: ShardId(1),
-        owner_epoch: OwnerEpoch(1),
-        attachment: Attachment {
-            generation: 1,
-            writer: wid,
-        },
-    };
-
+    use super::asymmetric_replication::{acc, prep_node};
+    let wid = test_pki().csi_writer_id();
+    let acc1 = acc(wid);
     let listeners = bind_ephemeral_listeners(3);
-    let a: Vec<SocketAddr> = listeners
+    let endpoints: Vec<_> = listeners
         .iter()
-        .map(transport::PreboundListener::addr)
+        .enumerate()
+        .map(|(i, l)| (i + 1, l.addr()))
         .collect();
-    let mut ns: Vec<(ReplicaId, SocketAddr, AgentNode)> = (1u8..=3).zip(listeners).map(|(i, listener)| {
-        let root = dir.path().join(format!("g1-n{i}"));
-        fs::create_dir_all(&root).unwrap();
-        let img = root.join("pool.img");
-        {
-            let blk = Pool::create_image(&img, 32 << 20, lim.clone()).unwrap().offline_block_owner(ShardId(1));
-            blk.create(VolumeId([1; 16]), OwnerEpoch(1), (16 * SECTOR_BYTES) as u64).unwrap();
-            blk.grant(VolumeId([1; 16]), OwnerEpoch(1), Attachment { generation: 1, writer: wid }).unwrap();
-        }
-        let peers: String = (1u8..=3).filter(|&p| p != i).map(|p| format!("\n[[replication.peers]]\nreplica_id=\"{}\"\nnode=\"g1-node-{p}\"\nrack=\"rack-{p}\"\naddress=\"{}\"\nquorum=true\n", mk_rep(p).to_hex(), a[(p - 1) as usize])).collect();
+    let mut ns = Vec::new();
+    for ((i, addr), listener) in endpoints.iter().copied().zip(listeners) {
+        let peers: Vec<_> = endpoints.iter().copied().filter(|(n, _)| *n != i).collect();
         let role = if i == 1 { "primary" } else { "follower" };
-        let mut cfg: AgentConfig = toml::from_str(&format!(
-            "node_id=\"g1-node-{i}\"\nrack=\"rack-{i}\"\nreplica_id=\"{}\"\ndevices=[{:?}]\nrpc_bind=\"{}\"\ntls_dir={:?}\nallow_console_admin=true\nbuckets_enabled=false\nshares_enabled=false\n[limits]\nmemory_bytes={}\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[ec]\nauto_seal_enabled=false\nauto_seal_interval_secs=0\norphan_scrub_interval_secs=0\n[block]\nshard=1\n[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\nterm=1\ncatchup_directory={:?}\nmax_catchup_bytes={}\nrpc_timeout_ms=1000\n[replication.reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=false\n{peers}",
-            mk_rep(i).to_hex(), img.to_str().unwrap(), a[(i - 1) as usize], test_pki().tls_dir_str(), 32u64 << 20, mk_rep(i).to_hex(), grp.to_hex(), root.join("catchup").to_str().unwrap(), 16u64 << 20
-        )).unwrap();
-        cfg.network.metrics_bind = None;
-        let n = AgentNode::start_with_listener(cfg, listener).unwrap();
-        (mk_rep(i), n.rpc_addr(), n)
-    }).collect();
-
-    let (cli, p) = (test_pki().block(ns[0].1)?, vec![0xA5; SECTOR_BYTES]);
+        let mut cfg = prep_node(dir.path(), i, role, addr, wid, &peers, 64 << 20).config;
+        // Two lanes on two disks: their stores differ, their members do not.
+        let image = cfg.datasets.devices[0].clone();
+        let disks = ["img", "lane"].map(|name| {
+            serde_json::from_value(serde_json::json!({"disk_id": name,
+                "control_path": image.with_extension(name), "shards_override": 1,
+                "backing_devices": [format!("phys-{i}-{name}")]}))
+        });
+        let disks: std::result::Result<_, _> = disks.into_iter().collect();
+        cfg.storage.microstore_disks = disks.map_err(Error::backend)?;
+        gamja_agent::test_support::create_storage_images(&cfg, 64 << 20)?;
+        ns.push((AgentNode::start_with_listener(cfg.clone(), listener)?, cfg));
+    }
+    let ready = |n: &AgentNode| n.replication_cluster().unwrap().ready();
+    assert!(wait_for(20, || ns.iter().all(|(n, _)| ready(n))));
+    let (cli, p) = (
+        test_pki().block(ns[0].0.rpc_addr())?,
+        vec![0xA5; SECTOR_BYTES],
+    );
     cli.write(acc1, 0, &p)?;
     cli.write(acc1, SECTOR_BYTES as u64, &p)?;
     cli.flush(acc1)?;
-    assert!(wait_for(3, || ns[1..].iter().all(|(_, _, n)| n
-        .agent_admin()
-        .status()
-        .unwrap()
-        .applied_order
-        >= 2)));
-
-    let old1 = ns.remove(0).2;
-    let (r1, a1) = (old1.replica_id(), old1.rpc_addr());
+    let status = |n: &AgentNode| n.agent_admin().status().unwrap();
+    assert!(wait_for(3, || ns[1..]
+        .iter()
+        .all(|(n, _)| status(n).applied_order >= 2)));
+    drop(cli);
+    let (mut old1, restart) = ns.remove(0);
+    let named = |n: &AgentNode| {
+        let group = n.agent_admin().status()?.group_id.unwrap();
+        let (min_required_order, peers) = (0, vec![]);
+        n.agent_admin()
+            .promote_term(contracts::agent::PromoteTermRequest {
+                group,
+                min_required_order,
+                peers,
+            })
+    };
+    for _ in 0..2 {
+        let term = old1.agent_admin().status()?.last_term;
+        old1.shutdown()?;
+        old1 = AgentNode::start(restart.clone())?;
+        // It takes nothing over while the others hear a leader; they elect.
+        assert!(wait_for(20, || ready(&old1) && status(&old1).last_term > term));
+        named(&old1)?;
+    }
+    let cli = test_pki().block(old1.rpc_addr())?;
     let epoch = ClusterMapEpoch {
         epoch: 2,
         revision: 10,
         min_term: 2,
         decision_group: None,
-        unavailable_replicas: vec![r1],
+        unavailable_replicas: vec![old1.replica_id()],
         replica_groups: vec![],
-        agents: vec![j(&format!(
-            r#"{{"replica_id":"{}","pool_id":"{}","node_id":"g1-node-1","rack":"rack-1","rpc_addr":"{a1}","role":"primary","node_state":"fenced","labels":{{}},"last_heartbeat_ms":1000}}"#,
-            r1.to_hex(),
-            "01".repeat(16)
-        ))],
+        agents: vec![],
     };
-    assert!(
-        old1.replication_cluster()
+    let promote = |node: &AgentNode| {
+        node.replication_cluster()
             .unwrap()
-            .promote_from_cluster_epoch(&epoch)?
-            .is_none()
-    );
+            .promote_from_cluster_epoch(&epoch)
+    };
+    assert!(promote(&old1).is_err());
     assert!(matches!(
-        test_pki()
-            .block(a1)?
-            .write(acc1, (2 * SECTOR_BYTES) as u64, &vec![0x5A; SECTOR_BYTES]),
+        cli.write(acc1, (2 * SECTOR_BYTES) as u64, &vec![0x5A; SECTOR_BYTES]),
         Err(Error::Conflict(_))
     ));
     old1.shutdown()?;
 
-    let (ba, bb) = (
-        vec![ns[0].2.replication_cluster().unwrap().clone()],
-        vec![ns[1].2.replication_cluster().unwrap().clone()],
-    );
-    let (ra, rb) = thread::scope(|s| {
-        (
-            s.spawn(|| promote_groups_parallel(&ba, &epoch))
-                .join()
-                .unwrap(),
-            s.spawn(|| promote_groups_parallel(&bb, &epoch))
-                .join()
-                .unwrap(),
-        )
+    thread::scope(|s| {
+        let first = s.spawn(|| promote(&ns[0].0));
+        let second = promote(&ns[1].0);
+        for won in [first.join().unwrap(), second]
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            assert!(won.term > AuthorityTerm(epoch.min_term) && won.durable_order >= 2);
+        }
     });
-    assert!(ra.failures.is_empty() && rb.failures.is_empty());
-    let os: Vec<_> = ra.outcomes.iter().chain(&rb.outcomes).collect();
-    assert!(
-        os.len() == 2
-            && os.iter().filter(|o| o.promoted_locally).count() == 1
-            && os
-                .iter()
-                .all(|o| o.new_term == AuthorityTerm(2) && o.durable_order >= 2)
-    );
-    let reporter = AsyncPromotionReporter::new();
-    reporter.submit_async(ra).join().unwrap();
-    assert_eq!(reporter.drain_reports()[0].epoch, 2);
-
-    let np = ns
-        .iter()
-        .find(|(_, _, n)| n.agent_admin().status().unwrap().role == ReplicaRole::Primary)
-        .unwrap()
-        .1;
-    let ncli = test_pki().block(np)?;
+    let leaders = || {
+        ns.iter()
+            .filter(|(n, _)| status(n).role == ReplicaRole::Primary)
+    };
+    assert!(wait_for(20, || leaders().count() == 1));
+    let ncli = test_pki().block(leaders().next().unwrap().0.rpc_addr())?;
     let mut got = vec![0u8; SECTOR_BYTES];
     ncli.read(acc1, 0, &mut got)?;
     assert_eq!(got, vec![0xA5; SECTOR_BYTES]);
     ncli.write(acc1, (2 * SECTOR_BYTES) as u64, &vec![0x7E; SECTOR_BYTES])?;
     ncli.flush(acc1)?;
-    for (_, _, n) in ns {
-        n.shutdown()?;
+    let members = [&ns[0].0, &ns[1].0];
+    let primary = |n: &&AgentNode| {
+        let report = n.replication_cluster().unwrap().status();
+        report.is_ok_and(|r| r.role == ReplicaRole::Primary)
+    };
+    assert!(wait_for(20, || members
+        .iter()
+        .filter(|n| primary(n))
+        .count()
+        == 1));
+    let lead = *members.iter().find(|n| primary(n)).unwrap();
+    let idle = *members.iter().find(|n| !primary(n)).unwrap();
+    let cordoned = |node: &AgentNode, revision: u64, state: &str| -> Result<ClusterMapEpoch> {
+        let agent = serde_json::json!({"replica_id": node.replica_id(), "pool_id": "p",
+            "node_id": "n", "rack": "r", "rpc_addr": "127.0.0.1:1", "role": "follower",
+            "node_state": state, "last_heartbeat_ms": 1, "labels": {}});
+        let view = serde_json::json!({"epoch": 1, "revision": revision, "min_term": 1,
+            "unavailable_replicas": [], "replica_groups": [], "agents": [agent]});
+        serde_json::from_value(view).map_err(Error::backend)
+    };
+    // A trigger alone takes nothing from a leader the member still hears.
+    let mut gone = epoch.clone();
+    gone.unavailable_replicas = vec![lead.replica_id()];
+    // Twice: the first call may only take note of a newer heartbeat.
+    for _ in 0..2 {
+        let stood = idle.replication_cluster().unwrap();
+        assert!(stood.promote_from_cluster_epoch(&gone).is_err());
+    }
+    // A cordoned leader keeps leading. Standing follows the view without an epoch.
+    let leader = lead.replication_cluster().unwrap();
+    assert!(
+        leader
+            .promote_from_cluster_epoch(&cordoned(lead, 1, "cordoned")?)?
+            .is_some()
+    );
+    assert!(leader.ready());
+    let view = transport::SharedClusterMap::default();
+    idle.replication_cluster()
+        .unwrap()
+        .attach_cluster_map(view.clone());
+    let show = |revision, state| {
+        let reply = contracts::controller::WatchTopologyDeltaReply {
+            revision,
+            epoch: 1,
+            leader_id: idle.replica_id(),
+            leader_addr: String::new(),
+            delta: None,
+            full_snapshot: Some(cordoned(idle, revision, state)?),
+            active_features: None,
+            next_snapshot_cursor: None,
+        };
+        view.apply_if_current(revision - 1, reply)
+    };
+    show(1, "cordoned")?;
+    assert!(matches!(named(idle), Err(Error::Conflict(m)) if m.contains("ineligible")));
+    show(2, "active")?;
+    named(idle)?;
+    // A fenced lane ends the leadership of its member, and the healthy ones elect.
+    let old1 = AgentNode::start(restart)?;
+    let members = [&old1, &ns[0].0, &ns[1].0];
+    assert!(wait_for(20, || members.iter().all(|n| ready(n))));
+    let faulty = *members.iter().find(|n| primary(n)).unwrap();
+    for shard in faulty.microstore_router().shards().iter() {
+        let store = shard.runtime().pool().raw_store();
+        store.inject_overlay_wal_sync_failure_after_write()?;
+    }
+    let cli = test_pki().block(faulty.rpc_addr())?;
+    let _ = cli.write(acc1, 0, &p);
+    assert!(wait_for(20, || members.iter().any(|n| primary(n)
+        && ready(n)
+        && n.replica_id() != faulty.replica_id())));
+    let report = faulty.agent_admin().status()?;
+    assert!(report.role == ReplicaRole::Follower && report.replication.unwrap().fenced);
+    for n in [old1].into_iter().chain(ns.into_iter().map(|n| n.0)) {
+        // The faulted store may refuse to close cleanly.
+        let _ = n.shutdown();
     }
     Ok(())
 }
@@ -364,11 +365,10 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
     }
 
     // :7000 ObjectClient routes writes & reads across mounted shards.
-    let cat = test_pki().catalog(node.rpc_addr())?;
     let mut bucket_ids = Vec::with_capacity(8);
     for i in 1u64..=8 {
-        let c = contracts::containers::Directory::create(
-            &cat,
+        let c = test_pki().create(
+            node.rpc_addr(),
             contracts::containers::Create {
                 kind: contracts::containers::Kind::Bucket,
                 name: format!("bkt-{i}"),
@@ -391,47 +391,48 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
         assert_eq!(out, payload.as_bytes());
     }
 
-    // Per-disk fencing isolates disk-0 while disk-1/disk-2 stay healthy and serve :7000.
-    let r0 = router.shards()[0].replica_id;
-    let r1 = router.shards()[1].replica_id;
-    let r2 = router.shards()[2].replica_id;
-    let fenced = node.fence_microstore_disk("disk-0", "simulated EIO")?;
-    assert_eq!(fenced, vec![r0]);
-    assert!(node.local_backend().is_disk_fenced(r0));
-    assert!(!node.local_backend().is_disk_fenced(r1));
-    assert!(!node.local_backend().is_disk_fenced(r2));
+    // Keep the existing policy service connected while isolating a data disk.
+    let tables = contracts::table::PlatformTableClient::from_unified(std::sync::Arc::new(
+        test_pki().platform_table(node.rpc_addr())?,
+    ));
+    let auth = tables.ensure_table(&contracts::table::platform_specs::auth_policies_spec())?;
+    let authority = router.shard_for_key(&auth.0.to_be_bytes()).shard_id;
+    let isolated = (0..3)
+        .find(|id| *id != authority && *id != router.shard_for_dataset(bucket_ids[0]).shard_id)
+        .unwrap();
+    let fenced = node.fence_microstore_disk(&format!("disk-{isolated}"), "simulated EIO")?;
+    assert_eq!(fenced, vec![router.shards()[isolated as usize].replica_id]);
+    for shard in router.shards().iter() {
+        assert_eq!(
+            node.local_backend().is_disk_fenced(shard.replica_id),
+            shard.shard_id == isolated
+        );
+    }
     assert_eq!(router.healthy_shards().len(), 2);
     node.s3_event_dispatcher()
         .unwrap()
         .registry()
         .refresh_periodic(&router.primary_shard())?;
 
-    obj_client.put_object_bytes(
-        bucket_ids[0],
-        "after-fence",
-        b"healthy-disks-serving",
-        ObjectCondition::Missing,
-        &[],
-    )?;
+    obj_client
+        .put_object_bytes(
+            bucket_ids[0],
+            "after-fence",
+            b"healthy-disks-serving",
+            ObjectCondition::Missing,
+            &[],
+        )
+        .map_err(|e| Error::backend_message(format!("existing bucket write after fence: {e}")))?;
     let info = obj_client.head_object(bucket_ids[0], "after-fence")?;
     let mut after = Vec::new();
     obj_client.get_range(&info, 0, info.size, &mut after)?;
     assert_eq!(after, b"healthy-disks-serving");
 
-    // First write to a brand-new UNPINNED bucket created after fencing disk-0 must succeed
-    // on a healthy sibling shard (per-disk failure isolation without Shard-0 SPOF).
-    let unpinned_bucket = contracts::containers::Directory::create(
-        &cat,
-        contracts::containers::Create {
-            kind: contracts::containers::Kind::Bucket,
-            name: "bkt-unpinned-after-fence".into(),
-            read_only: false,
-            uid: None,
-            gid: None,
-            mode: None,
-            creation_token: None,
-        },
-    )?;
+    use contracts::containers::Directory;
+    // The existing authority can still reserve a new name after the fault.
+    let catalog = test_pki().catalog(node.rpc_addr())?;
+    let request = super::outbox_fixture::create_bucket_req("bkt-unpinned-after-fence");
+    let unpinned_bucket = catalog.create(super::replicated_pair::reserved(&tables, request)?)?;
     let unpinned_ds = DatasetId(unpinned_bucket.dataset);
     obj_client.put_object_bytes(
         unpinned_ds,
@@ -445,10 +446,10 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
     obj_client.get_range(&unpinned_info, 0, unpinned_info.size, &mut unpinned_out)?;
     assert_eq!(unpinned_out, b"unpinned-route-healthy");
 
-    // Existing buckets pinned to fenced disk-0 must fail closed instead of redirecting.
+    // Existing buckets pinned to the fenced disk must fail closed instead of redirecting.
     if let Some(&fenced_ds) = bucket_ids
         .iter()
-        .find(|&&ds| router.shard_for_dataset(ds).shard_id == 0)
+        .find(|&&ds| router.shard_for_dataset(ds).shard_id == isolated)
     {
         assert!(
             obj_client
@@ -460,9 +461,13 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
                     &[],
                 )
                 .is_err(),
-            "existing dataset pinned to fenced shard 0 must not redirect"
+            "existing dataset pinned to the fenced shard must not redirect"
         );
     }
+
+    node.fence_microstore_disk(&format!("disk-{authority}"), "policy route lost")?;
+    let request = super::outbox_fixture::create_bucket_req("unknown-authority");
+    assert!(super::replicated_pair::reserved(&tables, request).is_err());
 
     // Confirm per-disk backing_devices propagate to local SlabFabric targets without node-wide broadcast.
     let tgts = node.slab_fabric().targets_snapshot();
@@ -488,7 +493,7 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
             StorageProtectionPolicy, StorageTier,
         },
         replication::ErasureScheme,
-        slab::{SlabId, SlabPort},
+        slab::{SlabPort, SlabRef},
     };
     use gamja_agent::{
         lifecycle::StorageProfileRegistry, runtime::microstore_routing::MicroStoreObjectRouter,
@@ -591,10 +596,10 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
     let meta_store = Arc::clone(&stores["n1-nvme-hot"]);
     let mk_fabric = |tgts, tr| -> Result<Arc<SlabFabric>> {
         let mut c = SlabConfig::new(tgts);
-        c.meta_ring = Some(Arc::clone(
-            meta_store
-                .block_container()
-                .ring_wal(volume::block_container::RingLane::MetaWal),
+        let container = meta_store.block_container();
+        c.meta_ring = Some((
+            Arc::clone(container.ring_wal(volume::block_container::RingLane::MetaWal)),
+            container.store_id(),
         ));
         Ok(Arc::new(SlabFabric::new(c, tr)?))
     };
@@ -602,7 +607,7 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
     let legacy_ptr = fabric.put(&vec![0x7Eu8; 16 * 1024])?;
     assert!(
         replication::slab::plan_placement_with_policy(
-            SlabId(1),
+            test_slab(1),
             &targets,
             None,
             None,
@@ -683,7 +688,7 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
         }
         assert!(
             replication::slab::plan_placement_for_storage_profile(
-                SlabId(9),
+                test_slab(9),
                 &t,
                 None,
                 None,
@@ -696,7 +701,7 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
     }
     assert!(
         replication::slab::plan_placement_for_storage_profile(
-            SlabId(9),
+            test_slab(9),
             &targets,
             None,
             None,
@@ -737,7 +742,9 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
         .iter()
         .enumerate()
         .map(|(i, (n, ds, p))| {
-            let inst = cat_obj.containers(ContainerKind::Bucket).unwrap()[i].bucket_instance();
+            let inst = cat_obj.containers(ContainerKind::Bucket).unwrap()[i]
+                .bucket_instance()
+                .unwrap();
             BucketProfileBinding {
                 bucket_name: (*n).into(),
                 bucket_incarnation: inst.id(),
@@ -810,29 +817,27 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
             ),
             (want_hosts, want_cls, Some(want_sum.as_str()))
         );
-        let sid = SlabId(sp.slab_ids[0]);
+        let sid = sp.slab_ids[0];
         assert_eq!(fabric.slab_storage_profile(sid).as_ref(), Some(prof));
         if prof.profile_id == "cold-rf1" {
             rf1_node = sp.shard_nodes[0].clone();
         }
         written_slabs.push(sid);
     }
-    let gc_old = SlabId(
-        contracts::object_meta::decode_object(
-            obj_router
-                .put_object_bytes(
-                    DatasetId(101),
-                    "gc.bin",
-                    &payload,
-                    ObjectCondition::Missing,
-                    &[],
-                )?
-                .info(),
-        )?
-        .storage_profile
-        .unwrap()
-        .slab_ids[0],
-    );
+    let gc_old = contracts::object_meta::decode_object(
+        obj_router
+            .put_object_bytes(
+                DatasetId(101),
+                "gc.bin",
+                &payload,
+                ObjectCondition::Missing,
+                &[],
+            )?
+            .info(),
+    )?
+    .storage_profile
+    .unwrap()
+    .slab_ids[0];
     let _ =
         obj_router.put_object_bytes(DatasetId(101), "gc.bin", b"new", ObjectCondition::Any, &[])?;
     obj_router.delete_object(DatasetId(101), "gc.bin", ObjectCondition::Any)?;
@@ -878,7 +883,7 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
     let kept_chunk = &frag_payload[2 * 1024 * 1024..];
     let kept_sum = model::hex::encode(&ChunkId::from_bytes(kept_chunk).0);
     fabric.release_batch(&frag.extents[..2])?;
-    let stripe_shards = |fab: &SlabFabric, sid: SlabId| -> Vec<Vec<(u8, [u8; 16], String)>> {
+    let stripe_shards = |fab: &SlabFabric, sid: SlabRef| -> Vec<Vec<(u8, [u8; 16], String)>> {
         fab.directory()
             .slab_stripes(sid)
             .into_iter()
@@ -1057,7 +1062,7 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
             replica_id: ReplicaId([9; 16]),
             group_id: contracts::replication::ReplicaGroupId([9; 16]),
             role: gamja_agent::config::ReplicationRole::Primary,
-            term: 1,
+            membership: None,
             catchup_directory: agent_dir.join("catchup"),
             max_catchup_bytes: 1 << 20,
             rpc_timeout_ms: 5_000,
@@ -1089,18 +1094,21 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
     );
     let cat = test_pki().catalog(node.rpc_addr())?;
     let mk_bucket = |name: &str| {
-        cat.create(contracts::containers::Create {
-            kind: ContainerKind::Bucket,
-            name: name.into(),
-            read_only: false,
-            uid: None,
-            gid: None,
-            mode: None,
-            creation_token: None,
-        })
+        test_pki().create(
+            node.rpc_addr(),
+            contracts::containers::Create {
+                kind: ContainerKind::Bucket,
+                name: name.into(),
+                read_only: false,
+                uid: None,
+                gid: None,
+                mode: None,
+                creation_token: None,
+            },
+        )
     };
     let b1 = mk_bucket("ilm-b")?;
-    let b1_inst = b1.bucket_instance();
+    let b1_inst = b1.bucket_instance()?;
     let reg = Arc::new(StorageProfileRegistry::new());
     reg.replace(
         &[rf3],
@@ -1123,8 +1131,8 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
     let _ = node.retire_pending_datasets(64)?;
     let b2 = mk_bucket("ilm-b")?;
     assert!(
-        b2.bucket_instance().id() != b1_inst.id()
-            && reg.resolve_for_bucket(b2.bucket_instance())?.is_none()
+        b2.bucket_instance()?.id() != b1_inst.id()
+            && reg.resolve_for_bucket(b2.bucket_instance()?)?.is_none()
     );
     node.shutdown()?;
     let node2 = AgentNode::start(mk_agent_cfg())?;
@@ -1138,15 +1146,72 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
     node2.shutdown()
 }
 
+use contracts::slab::forward::{CLOSED_KEY, MoveLedger, Plan, Write, closed_with, retired_after};
+
+/// Stands in for a lane: one that does not lead, one whose leader moved after
+/// the plan, or a first whose order lands an earlier decision.
+struct Lane(
+    Option<std::sync::Arc<pool::approval::Runtime>>,
+    /// A body in the slab being moved, written while the move is undecided.
+    Option<(std::sync::Arc<replication::slab::SlabFabric>, Vec<u8>)>,
+);
+
+impl MoveLedger for Lane {
+    fn visit_owners(
+        &self,
+        emit: &mut dyn FnMut(contracts::slab::ExtentPtr) -> Result<()>,
+    ) -> Result<()> {
+        self.0.as_ref().unwrap().visit_owners(emit)
+    }
+
+    fn plan(&self) -> Result<Option<Plan>> {
+        self.0.as_ref().map_or(Ok(None), |order| order.plan())
+    }
+
+    fn closed(&self) -> Result<Option<Vec<u8>>> {
+        self.0.as_ref().map_or(Ok(None), |order| order.closed())
+    }
+
+    fn decide(&self, plan: &Plan, rows: &[Write]) -> Result<()> {
+        let Some((fabric, body)) = &self.1 else {
+            return Err(Error::Conflict("leadership moved".into()));
+        };
+        let order = self.0.as_ref().unwrap();
+        if rows
+            .iter()
+            .any(|r| contracts::slab::forward::row_forward_key(&r.key))
+        {
+            use contracts::slab::SlabPort;
+            assert!(matches!(fabric.put(body), Err(Error::Conflict(_))));
+            let listed = rows.last().unwrap();
+            let before = listed.before.clone();
+            let held = before.as_deref().unwrap_or_default();
+            let after = Some(retired_after(held));
+            let key = listed.key.clone();
+            order.decide(plan, &[Write { key, before, after }])?;
+        }
+        order.decide(plan, rows)
+    }
+}
+
 #[test]
 fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Result<()> {
     use contracts::{
         agent::{SealSegmentReport, SealSegmentRequest},
         slab::SlabPort,
     };
-    let pair = super::replicated_pair::K4ReplicatedAgentPair::start("guarded-seal", 84)?;
+    use replication::slab::ShardTransport;
+    let mut pair = super::replicated_pair::K4ReplicatedAgentPair::start("guarded-seal", 84)?;
     let cluster = pair.primary().replication_cluster().unwrap();
-    let fabric = pair.primary().slab_fabric();
+    let fabric = std::sync::Arc::clone(pair.primary().slab_fabric());
+    let twin = std::sync::Arc::clone(pair.follower().slab_fabric());
+    let orders = [pair.primary(), pair.follower()].map(|node| node.pool_runtime().unwrap());
+    // A follower projects, and frees its own slots, after the writer returns.
+    let caught_up = || {
+        while orders[1].projected_order() < orders[0].projected_order() {
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
     let admin = test_pki().admin(pair.primary().rpc_addr())?;
     let seal = |dry_run| admin.seal_segment(SealSegmentRequest { dry_run });
     let block = |seed, i| model::ChunkId::from_bytes(&[seed, i]).0;
@@ -1180,13 +1245,93 @@ fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Resu
     // Compaction removes this slab at once: it still counts as sealed.
     let (dead, live) = (fabric.put(&noise(2, 255))?, fabric.put(&noise(3, 64))?);
     fabric.release(&dead)?;
+    // A lane that does not lead, or is gone, lets nothing move. A lane whose
+    // leader moves after the plan refuses the closing, so nothing is decided. An
+    // earlier decision landing after a pass was planned refuses it: the bytes
+    // stay, the stripes it wrote have no owner, and the next pass retires them.
+    let lanes = |node: &gamja_agent::AgentNode| {
+        [0, 1].map(|shard| {
+            let shard = node.microstore_router().shard_by_id(shard).unwrap();
+            shard.runtime().clone()
+        })
+    };
+    let real = lanes(pair.primary());
+    let install =
+        |fabric: &replication::slab::SlabFabric, shard, lane: std::sync::Arc<dyn MoveLedger>| {
+            fabric.install_ledger(shard, std::sync::Arc::downgrade(&lane));
+            lane
+        };
+    let stand_in = |shard, order| install(&fabric, shard, std::sync::Arc::new(Lane(order, None)));
+    let restore = |shard: u32| {
+        install(&fabric, shard, real[shard as usize].clone());
+    };
+    let refused = |result: Result<SealSegmentReport>| {
+        assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+        assert_eq!(
+            fabric.get_extent_bypass_cache(&live).unwrap().as_ref(),
+            noise(3, 64)
+        );
+    };
+    let lane = stand_in(1, None);
     let report = seal(false)?;
-    assert_eq!((report.segments_sealed, report.compacted_slabs), (1, 1));
+    assert_eq!((report.segments_sealed, report.compacted_slabs), (1, 0));
+    drop(lane);
+    assert_eq!(seal(false)?.compacted_slabs, 0);
+    let lane = stand_in(1, Some(real[1].clone()));
+    refused(seal(false));
+    drop(lane);
+    restore(1);
+    // The leader of lane 0 moves too, so the pass is not given up: a member that
+    // does not lead every lane neither deduplicates into the source nor clones it.
+    let moved_on =
+        |order| std::sync::Arc::new(Lane(Some(order), None)) as std::sync::Arc<dyn MoveLedger>;
+    let lane = install(&fabric, 0, moved_on(real[0].clone()));
+    refused(seal(false));
+    let second = stand_in(1, None);
+    assert!(matches!(fabric.put(&noise(3, 64)), Err(Error::Conflict(_))));
+    assert!(matches!(fabric.pin(&live), Err(Error::Conflict(_))));
+    drop(lane);
+    // Whoever leads lane 0 next ends it without leading the other lane, and both
+    // members read what is written afterwards.
+    restore(0);
+    cluster.try_reclaim_tick()?;
+    let written = fabric.put(&noise(3, 64))?;
+    let cloned = fabric.pin(&live)?;
+    caught_up();
+    for ptr in [&written, &cloned] {
+        for member in [&fabric, &twin] {
+            let read = member.get_extent_bypass_cache(ptr)?;
+            assert_eq!(read.as_ref(), noise(3, 64));
+        }
+    }
+    fabric.release(&written)?;
+    fabric.release(&cloned)?;
+    drop(second);
+    restore(1);
+    let writing = Some((fabric.clone(), noise(3, 64)));
+    let overtaken = Lane(Some(real[0].clone()), writing);
+    let lane = install(&fabric, 0, std::sync::Arc::new(overtaken));
+    refused(seal(false));
+    drop(lane);
+    restore(0);
+    let report = seal(false)?;
+    assert_eq!((report.segments_sealed, report.compacted_slabs), (0, 2));
     assert!(report.reclaimed_bytes > 0 && report.inventory.is_none());
     dry_run_matches_the_source();
     assert!(fabric.directory().slab_stripes(dead.slab_id).is_empty());
+    // It does not pack into a closed slab either.
+    let open = fabric.active_slab_id();
+    let closing = Some(closed_with(&[], open, u64::MAX));
+    fabric.project_moves(&[(CLOSED_KEY.to_vec(), closing)])?;
+    let lane = stand_in(1, None);
+    let elsewhere = fabric.put(&noise(30, 1))?;
+    assert_ne!(elsewhere.slab_id, open);
+    drop(lane);
+    restore(1);
+    fabric.release(&elsewhere)?;
     // Beside automatic sealing each written slab is sealed exactly once.
     for seed in 4..10 {
+        caught_up();
         let ptr = fabric.put(&noise(seed, 255))?;
         let total = stats().sealed_segments_total + 1;
         let sealed = thread::scope(|s| {
@@ -1203,8 +1348,72 @@ fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Resu
     let follower = test_pki().admin(pair.follower().rpc_addr())?;
     let refused = follower.seal_segment(SealSegmentRequest { dry_run: false });
     assert!(matches!(refused, Err(Error::Conflict(_))));
+    // A move is one decision: each member resolves an old pointer to the newest
+    // place in one step, and a clone of the old pointer pins the moved bytes.
+    // A follower keeps a slab while a reference of its own names it, as after a
+    // release another lane has yet to apply; a tick frees what the list names.
+    let holds = |slab| {
+        let local = pair.follower().local_backend().list_local_shards();
+        local.unwrap().iter().any(|shard| shard.slab_id == slab)
+    };
+    // These images hold four slabs: give one back first.
+    fabric.release(&kept)?;
+    caught_up();
+    let puts = [(20, 255), (21, 255), (22, 255), (23, 64), (24, 255)].map(|(seed, n)| {
+        let bytes = noise(seed, n);
+        (fabric.put(&bytes).unwrap(), bytes)
+    });
+    let [dead @ .., (old, bytes), (other, _)] = &puts;
+    let moved = || {
+        seal(false).unwrap();
+        caught_up();
+        assert_eq!(twin.resolve(old), fabric.resolve(old));
+        assert_eq!(twin.get_extent_bypass_cache(old).unwrap().as_ref(), bytes);
+        fabric.resolve(old)
+    };
+    twin.pin(&dead[0].0)?;
+    for (ptr, _) in dead {
+        fabric.release(ptr)?;
+    }
+    let first = moved();
+    assert_ne!(first.slab_id, old.slab_id);
+    assert_eq!(fabric.pin(old)?, first);
+    fabric.release(old)?;
+    fabric.release(other)?;
+    let second = moved();
+    assert_ne!(second.slab_id, first.slab_id);
+    assert_eq!(fabric.resolve(&first), second);
+    // Still listed after a later decision replaced what the list last added.
+    assert!(holds(old.slab_id));
+    // A pin alone keeps it too.
+    let theirs = fabric.targets_snapshot();
+    let others = theirs.iter().map(|target| target.replica).collect();
+    let mut proof = twin.member_proof(Default::default(), others)?;
+    proof.prove(dead[0].0)?;
+    twin.release(&dead[0].0)?;
+    let follower_tick = || {
+        let cluster = pair.follower().replication_cluster().unwrap();
+        cluster.try_reclaim_tick().unwrap();
+        holds(old.slab_id)
+    };
+    assert!(follower_tick());
+    drop(proof);
+    assert!(!follower_tick());
+    let mut plan = orders[0].plan()?.unwrap();
+    plan.configuration = Some(vec![0]);
+    assert!(matches!(
+        orders[0].decide(&plan, &[]),
+        Err(Error::Conflict(_))
+    ));
+    assert!(orders[1].plan()?.is_none());
+    // The row leaves with the last reference.
+    fabric.release(old)?;
+    seal(false)?;
+    caught_up();
+    assert_eq!((fabric.resolve(old), twin.resolve(old)), (*old, *old));
     let dead = fabric.put(&noise(12, 255))?;
-    fabric.put(&noise(13, 64))?;
+    let shared = fabric.put(&noise(13, 64))?;
+    twin.pin(&shared)?;
     fabric.release(&dead)?;
     // Compaction fails after the seal: the caller gets the error and the seal still counts.
     let counts = || (stats().sealed_segments_total, stats().errors_total);
@@ -1212,5 +1421,32 @@ fn guarded_seal_takes_the_active_slab_once_under_the_configured_policy() -> Resu
     fabric.block_placement();
     assert!(matches!(seal(false), Err(Error::Corruption(_))));
     assert_eq!(counts(), (sealed + 1, errors + 1));
+    // The failed pass gave itself up. One whose lane 0 leader moved on cannot.
+    let lane = stand_in(1, None);
+    fabric.release(&fabric.pin(&shared)?)?;
+    drop(lane);
+    restore(1);
+    let lane = install(&fabric, 0, moved_on(real[0].clone()));
+    assert!(matches!(seal(false), Err(Error::Corruption(_))));
+    drop(lane);
+    // A restarted member, here the promoted one, finds moved bytes by the rows.
+    drop((cluster, fabric, twin, orders, real));
+    pair.restart(true)?;
+    let promoted = pair.primary().slab_fabric();
+    let first = pair.primary().microstore_router().shard_by_id(0).unwrap();
+    let lane = (
+        install(promoted, 0, moved_on(first.runtime().clone())),
+        install(promoted, 1, std::sync::Arc::new(Lane(None, None))),
+    );
+    assert!(matches!(
+        promoted.put(&noise(13, 64)),
+        Err(Error::Conflict(_))
+    ));
+    drop(lane);
+    assert_ne!(promoted.resolve(&live), live);
+    assert_eq!(
+        promoted.get_extent_bypass_cache(&live)?.as_ref(),
+        noise(3, 64)
+    );
     pair.shutdown()
 }

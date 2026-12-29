@@ -69,8 +69,7 @@ impl AgentConfig {
             parse "GAMJA_SCRUB_INTERVAL_SECS" => gc.scrub_interval_secs,
             bool "GAMJA_EC_AUTO_SEAL_ENABLED" => ec.auto_seal_enabled,
             parse "GAMJA_EC_AUTO_SEAL_INTERVAL_SECS" => ec.auto_seal_interval_secs,
-            parse "GAMJA_EC_ORPHAN_GRACE_SECS" => ec.orphan_grace_secs,
-            parse "GAMJA_EC_ORPHAN_SCRUB_INTERVAL_SECS" => ec.orphan_scrub_interval_secs,
+            parse "GAMJA_EC_RECLAIM_INTERVAL_SECS" => ec.reclaim_interval_secs,
             parse "GAMJA_ILM_INTERVAL_SECS" => lifecycle.ilm_interval_secs,
             parse "GAMJA_ILM_BATCH_SIZE" => lifecycle.ilm_batch_size,
             parse "GAMJA_SNAPSHOT_INTERVAL_SECS" => lifecycle.snapshot_interval_secs,
@@ -87,6 +86,7 @@ impl AgentConfig {
             opt_parse "GAMJA_BACKGROUND_WORKER_THREADS" => storage.background_worker_threads,
             |c, e| {
                 let dataset = gateway_kit::config::parse_env(e, env::NFS_DATASET, None)?;
+                let tenant = e.getter()("GAMJA_NFS_ROOT_TENANT");
                 let create = e.get_bool("GAMJA_NFS_CREATE")?;
                 let read_only = e.get_bool("GAMJA_NFS_READ_ONLY")?;
                 let root_mode = e
@@ -103,6 +103,7 @@ impl AgentConfig {
                     .as_mut()
                     .filter(|r| dataset.is_none_or(|d| d == r.dataset))
                 {
+                    if let Some(tenant) = tenant { root.tenant = tenant; }
                     root.create = create.unwrap_or(root.create);
                     root.read_only = read_only.unwrap_or(root.read_only);
                     root.root_mode = root_mode.or(root.root_mode);
@@ -110,6 +111,7 @@ impl AgentConfig {
                     root.root_gid = root_gid.or(root.root_gid);
                 } else if let Some(dataset) = dataset {
                     c.nfs_root = Some(NfsRootConfig {
+                        tenant: tenant.unwrap_or_default(),
                         dataset,
                         create: create.unwrap_or(true),
                         read_only: read_only.unwrap_or(false),

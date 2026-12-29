@@ -390,14 +390,11 @@ fn promotion(case: CrashCase) -> model::Result<()> {
     let initial_slabs = fabric.directory().list_slab_ids(None, usize::MAX);
     let mut objects = Vec::new();
     let promoted = open(2)?;
-    assert_eq!(
-        promoted.applier.promote_to_term(AuthorityTerm(2), order)?,
-        order
-    );
+    assert_eq!(promoted.applier.last_log().order, order);
     let peer = open(1)?;
     peer.router.set_all_follower_mode();
-    let coord = promoted.applier.assume_leadership(
-        QuorumConfig::new(GROUP, ReplicaId([2; 16]), AuthorityTerm(2)),
+    let coord = promoted.applier.campaign(
+        QuorumConfig::new(GROUP, ReplicaId([2; 16])),
         vec![QuorumPeer {
             replica: ReplicaId([1; 16]),
             node: "old-primary".into(),

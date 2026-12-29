@@ -141,10 +141,6 @@ pub(crate) fn visible_file_in(tx: &WriteTransaction, node: &Node) -> Result<bool
     visible_file(TreeTx::Write(tx), node)
 }
 
-pub(crate) fn visible_file_at(tx: &ReadTransaction, node: &Node) -> Result<bool> {
-    visible_file(TreeTx::Read(tx), node)
-}
-
 fn retired_directory(tx: TreeTx<'_, '_>, node: &Node) -> Result<bool> {
     if node.attrs.nlink == 0 {
         return Ok(true);

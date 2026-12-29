@@ -3,7 +3,7 @@
 
 use crate::{
     projection::keys as projection_keys,
-    roots::{PinBounds, RootReason, RootReference, visit_pinned_stage_receipts},
+    roots::{PinBounds, RootReference, visit_pinned_stage_receipts},
     scan_prefix_paged,
 };
 use branch::keys::{self, OverlayHistoryEntry};
@@ -112,10 +112,7 @@ fn visit_overlay_receipts(
                 for receipt in projection_keys::inode_receipts(&inode) {
                     let receipt = receipt?;
                     if seen.insert((receipt.dataset_id, receipt.operation_id)) {
-                        emit(RootReference {
-                            receipt,
-                            reason: RootReason::Live,
-                        })?;
+                        emit(RootReference { receipt })?;
                     }
                 }
             }
@@ -124,10 +121,7 @@ fn visit_overlay_receipts(
                     if receipt.dataset_id != dataset {
                         return Err(Error::corruption("branch receipt dataset mismatch"));
                     }
-                    emit(RootReference {
-                        receipt,
-                        reason: RootReason::Live,
-                    })?;
+                    emit(RootReference { receipt })?;
                 }
             }
             super::keys::ReceiptDomain::Other => {}

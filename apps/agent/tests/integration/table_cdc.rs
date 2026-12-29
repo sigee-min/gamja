@@ -2,10 +2,9 @@ use super::k4_harness::{
     DEFAULT_TEST_SHARD_COUNT, K4ReplicatedAgentPair, assert_zero_residual_storage,
 };
 use contracts::table::{
-    AttributeType, AttributeValue, CdcEventKind, DeleteItemReq, GetItemReq, Item, KeyAttribute,
-    KeyScalar, KeySchema, MAX_ITEM_BYTES, PartitionId, PollCdcReq, PutItemReq, ReturnValues,
-    StreamConsumerPort, StreamSpecification, StreamViewType, TableId, TableKey, TableOwnership,
-    TablePort, TableSpec,
+    AttributeValue, CdcEventKind, DeleteItemReq, GetItemReq, Item, KeyScalar, MAX_ITEM_BYTES,
+    PartitionId, PollCdcReq, PutItemReq, ReturnValues, StreamConsumerPort, StreamSpecification,
+    StreamViewType, TableId, TableKey, TablePort,
 };
 use contracts::{
     agent::{AgentAdmin, OnlineGcRequest},
@@ -20,32 +19,15 @@ pub(super) fn streamed_tables(node: &AgentNode) -> Result<Vec<TableId>> {
     let mut shards = BTreeSet::new();
     let mut ids = Vec::new();
     for idx in 0..64 {
-        let spec = TableSpec {
-            name: format!("cdc_recovery_{idx}"),
-            ownership: TableOwnership::user("root"),
-            key_schema: KeySchema {
-                partition_key: KeyAttribute {
-                    name: "pk".into(),
-                    kind: AttributeType::String,
-                },
-                sort_key: None,
-            },
-            lsis: vec![],
-            gsis: vec![],
-            vector_indexes: vec![],
-            sparse_indexes: vec![],
-            payload_indexes: vec![],
-            multi_vector_indexes: vec![],
-            ttl: None,
-            throughput: Default::default(),
-            created_at_ms: 1,
-            incarnation: 0,
-            stream_specification: Some(StreamSpecification {
-                enabled: true,
-                view_type: Some(StreamViewType::NewAndOldImages),
-                label_ms: 1,
-            }),
-        };
+        let mut spec = super::replicated_pair::k4_table_spec(format!("cdc_recovery_{idx}"));
+        spec.key_schema.sort_key = None;
+        spec.ttl = None;
+        spec.lsis.clear();
+        spec.stream_specification = Some(StreamSpecification {
+            enabled: true,
+            view_type: Some(StreamViewType::NewAndOldImages),
+            label_ms: 1,
+        });
         let id = router.create_table(&spec)?.id;
         ids.push(id);
         shards.insert(node.microstore_shard_for_key(&id.0.to_be_bytes()).shard_id);
@@ -169,6 +151,19 @@ fn exercise_recovery(swap_on_restart: &[bool]) -> Result<()> {
     }
 
     let node = pair.primary();
+    let engine = node
+        .table_router()
+        .unwrap()
+        .engine_for_table(ids[0])?
+        .engine()
+        .clone()
+        .with_clock(std::sync::Arc::new(|| u64::MAX))
+        .with_cdc_retention_ms(1);
+    assert_eq!(
+        table::workers::GsiApplier::new(&engine).reclaim_expired_cdc(ids[0], 16)?,
+        6
+    );
+    drop(engine);
     let mut prefixes = Vec::new();
     for id in ids {
         let shard = node.microstore_shard_for_key(&id.0.to_be_bytes());
@@ -191,34 +186,22 @@ fn exercise_recovery(swap_on_restart: &[bool]) -> Result<()> {
         slab.compact()?;
     }
     assert_clean(&pair)?;
+    let fresh = tempfile::tempdir()?;
+    pair.replace_follower(3, fresh.path())?;
     // Reopen both nodes to verify that cleanup survives replay.
     pair.restart(false)?;
     assert_clean(&pair)?;
     // Negative control: once the quorum peer is unavailable, read_fence fails closed within bound.
-    let timeout = std::time::Duration::from_millis(
-        pair.primary_cfg
-            .replication
-            .as_ref()
-            .unwrap()
-            .rpc_timeout_ms,
-    );
+    let cfg = pair.primary_cfg.replication.as_ref().unwrap();
+    let bound = std::time::Duration::from_millis(cfg.rpc_timeout_ms).saturating_mul(2);
     pair.follower.take().unwrap().shutdown()?;
     let started = std::time::Instant::now();
-    let fenced = pair
-        .primary()
-        .microstore_router()
-        .primary_shard()
-        .runtime()
-        .read_fence();
+    let lane = pair.primary().microstore_router().primary_shard();
+    let fenced = lane.runtime().read_fence();
     assert!(
         matches!(fenced, Err(model::Error::Conflict(_))),
-        "expected unavailable quorum read fence to fail closed with Conflict, got {fenced:?}"
+        "{fenced:?}"
     );
-    let elapsed = started.elapsed();
-    let bound = timeout.saturating_mul(2);
-    assert!(
-        elapsed <= bound,
-        "unavailable quorum read fence took {elapsed:?} (bound {bound:?})"
-    );
+    assert!(started.elapsed() <= bound);
     pair.shutdown()
 }

@@ -1,12 +1,10 @@
 use super::cluster::ReplicationCluster;
-use super::workers::OrphanGcTickReport;
 use contracts::{
     agent::{MaintenanceKind, SealSegmentReport, SealSegmentRequest},
     replication::ReconcileReport,
-    slab::{SlabId, SlabPort},
+    slab::SlabPort,
 };
 use model::Result;
-use replication::RetireSlabReport;
 
 impl ReplicationCluster {
     pub fn trigger_reconcile(&self) -> Result<ReconcileReport> {
@@ -92,47 +90,24 @@ impl ReplicationCluster {
         })
     }
 
-    pub fn trigger_orphan_gc(&self) -> Result<OrphanGcTickReport> {
-        let _guard = self.locks.orphan_gc_lock.lock();
-        self.run_orphan_gc_locked()
-    }
-
-    pub fn try_orphan_gc_tick(&self) -> Result<Option<OrphanGcTickReport>> {
-        let Some(_guard) = self.locks.orphan_gc_lock.try_lock() else {
-            return Ok(None);
+    /// Release what every lane has replaced or moved away from this node, then
+    /// drop its fragments of retired slabs.
+    pub fn try_reclaim_tick(&self) -> Result<()> {
+        let Some(_guard) = self.locks.reclaim_lock.try_lock() else {
+            return Ok(());
         };
-        self.run_orphan_gc_locked().map(Some)
-    }
-
-    pub fn retire_slab(&self, slab_id: SlabId) -> Result<RetireSlabReport> {
-        self.require_active_primary()?;
-        let _guard = self.locks.orphan_gc_lock.lock();
-        self.repair.orphan_gc.retire_slab(
-            &self.engines.slab_fabric,
-            slab_id,
-            self.engines.clock.now_ms(),
-        )
-    }
-
-    fn run_orphan_gc_locked(&self) -> Result<OrphanGcTickReport> {
         self.primary_lane().runtime.require_healthy()?;
-        let now_ms = self.engines.clock.now_ms();
-        let pending_sweep = if self.require_active_primary().is_ok() {
-            Some(
-                self.repair
-                    .orphan_gc
-                    .sweep_pending_deletes(&self.engines.slab_fabric, now_ms)?,
-            )
-        } else {
-            None
-        };
-        let reverse_scrub = self
-            .repair
-            .orphan_gc
-            .reverse_scrub_local(&*self.engines.local_shards, &self.engines.slab_fabric)?;
-        Ok(OrphanGcTickReport {
-            pending_sweep,
-            reverse_scrub,
-        })
+        let lanes = self.engines.lanes.iter();
+        let lanes = lanes.map(|lane| lane.state.configuration());
+        if let Some(lanes) = lanes.collect::<Result<Option<Vec<_>>>>()? {
+            self.engines.slab_fabric.release_replaced(&lanes)?;
+        }
+        // Every member drops what it still holds of the retired slabs.
+        self.engines.slab_fabric.retire_listed()?;
+        self.engines.slab_fabric.drain_pending_shard_deletes()?;
+        // The leader of lane 0 ends the closings of passes that are over and
+        // retires abandoned slabs.
+        self.engines.slab_fabric.end_closings()?;
+        Ok(())
     }
 }

@@ -146,7 +146,7 @@ fn stack_publication_and_compensation_survive_promotion() -> Result<()> {
     let catalog = pair.primary().test_catalog();
     for i in 0..64 {
         let bucket = format!("plan-source-{i}");
-        let created = catalog.create(CreateContainer {
+        let created = catalog.create_fixture(CreateContainer {
             kind: ContainerKind::Bucket,
             name: bucket.clone(),
             read_only: false,

@@ -11,6 +11,51 @@ use std::{io::Write, ops::Range};
 use volume::kv::RawKv;
 use volume::{Transaction, budget::WriteCost};
 
+/// Compare and advance the immutable body's existing epoch when an additional
+/// logical root names it. Never let a stale publisher resurrect a retired body.
+pub(crate) struct RootProof {
+    key: [u8; keys::MANIFEST_PREFIX_BYTES],
+    retired: [u8; super::gc::RETIRED.len() + 24],
+    before: [u8; Stage::ENCODED_BYTES],
+    after: [u8; Stage::ENCODED_BYTES],
+}
+
+impl RootProof {
+    pub(crate) fn capture(snapshot: &volume::Snapshot, receipt: &PreparedReceipt) -> Result<Self> {
+        let dataset = receipt.dataset_id;
+        let op = receipt.operation_id;
+        let key = keys::stage(dataset, op);
+        let retired = super::gc::retired_key(dataset, op);
+        let mut stage = snapshot
+            .get_with(&key, Stage::decode)?
+            .ok_or(Error::NotFound)?;
+        if stage.kind != StageKind::Committed
+            || stage.receipt(dataset, op)? != *receipt
+            || snapshot.get(&retired)?.is_some()
+        {
+            return Err(Error::conflict("immutable root changed"));
+        }
+        let before = stage.encode();
+        stage.republish()?;
+        Ok(Self {
+            key,
+            retired,
+            before,
+            after: stage.encode(),
+        })
+    }
+
+    pub(crate) fn stage<'a>(
+        &'a self,
+        guards: &mut Vec<volume::KvGuard<'a>>,
+        ops: &mut Vec<volume::KvOp<'a>>,
+    ) {
+        guards.push(volume::KvGuard::Equal(&self.key, &self.before));
+        guards.push(volume::KvGuard::Absent(&self.retired));
+        ops.push(volume::KvOp::Put(&self.key, &self.after));
+    }
+}
+
 pub(crate) const MAX_FRAMES: usize = super::MAX_SMALL_BYTES.div_ceil(cdc::MIN_BYTES);
 
 /// Named approvals publish one stage and one manifest row per group of pointers.
@@ -60,8 +105,9 @@ pub(crate) fn checkpoint_cost(receipt: &PreparedReceipt, ptr_count: usize) -> Wr
     cost
 }
 
-pub(crate) fn checkpoint_counter_cost(_dataset: DatasetId) -> WriteCost {
-    WriteCost::default()
+pub(crate) fn transfer_growth(growth: &mut volume::tree::Growth) {
+    growth.add(keys::MANIFEST_PREFIX_BYTES, None, 1);
+    growth.add(keys::MANIFEST_PREFIX_BYTES, Some(49), 1);
 }
 
 impl NativeBlob {
@@ -113,6 +159,7 @@ impl NativeBlob {
         tx: &mut Transaction<'_>,
         receipt: &PreparedReceipt,
         ptrs: &[ExtentPtr],
+        attempt: Option<model::OperationId>,
     ) -> Result<Vec<PreparedReceipt>> {
         let _active = self.enter()?;
         if tx.store_id() != self.inner.store.id() {
@@ -122,13 +169,19 @@ impl NativeBlob {
         }
         let dataset = receipt.dataset_id;
         let operation = receipt.operation_id;
+        if tx
+            .get(&super::gc::retired_key(dataset, operation))?
+            .is_some()
+        {
+            return Err(Error::conflict("body retired"));
+        }
         if let Some(existing) = tx.get(&keys::stage(dataset, operation))? {
             let stage = Stage::decode(&existing)?;
             if stage.kind == StageKind::Committed
                 && stage.logical == receipt.logical_bytes
-                && stage.chunks == ptrs.len() as u64
+                && (attempt.is_some() || stage.chunks == ptrs.len() as u64)
                 && stage.hash == receipt.content_hash
-                && stage.shared.is_none()
+                && stage.shared == attempt.map(Into::into)
             {
                 return Ok(vec![receipt.clone()]);
             }
@@ -139,13 +192,37 @@ impl NativeBlob {
         if tx
             .get(&keys::shared_manifest(dataset, operation.into()))?
             .is_some()
-            || tx
-                .get(&super::gc::retired_key(dataset, operation))?
-                .is_some()
         {
             return Err(Error::Corruption(
                 "journal Blob operation identity is occupied".into(),
             ));
+        }
+        if let Some(attempt) = attempt {
+            let key = keys::stage(dataset, attempt);
+            let mut stage = Stage::decode(
+                &tx.get(&key)?
+                    .ok_or_else(|| Error::corruption("missing staged manifest"))?,
+            )?;
+            let shared = keys::shared_manifest(dataset, attempt.into());
+            if stage.kind != StageKind::Prepared
+                || tx.get(&super::gc::retired_key(dataset, attempt))?.is_some()
+                || stage.hash != receipt.content_hash
+                || stage.logical != receipt.logical_bytes
+                || stage.shared.is_some()
+                || stage.chunks == 0
+                || tx.get(&shared)?.is_some()
+            {
+                return Err(Error::corruption("staged manifest differs from approval"));
+            }
+            stage.kind = StageKind::Committed;
+            stage.shared = Some(attempt.into());
+            tx.put(
+                &shared,
+                &super::format::SharedManifest::from_stage(&stage).encode(),
+            )?;
+            tx.put(&keys::stage(dataset, operation), &stage.encode())?;
+            tx.delete(&key)?;
+            return Ok(vec![receipt.clone()]);
         }
         let logical: u64 = ptrs.iter().map(|ptr| u64::from(ptr.raw_len)).sum();
         if logical != receipt.logical_bytes {
@@ -165,5 +242,240 @@ impl NativeBlob {
         };
         tx.put(&keys::stage(dataset, operation), &stage.encode())?;
         Ok(vec![stage.receipt(dataset, operation)?])
+    }
+}
+
+/// Only internal publications may compare a retirement marker or edit a manifest.
+pub(crate) fn manifest_key(key: &[u8]) -> bool {
+    use super::keys::*;
+    key.strip_prefix(super::gc::RETIRED)
+        .is_some_and(|suffix| suffix.len() == 24)
+        || key
+            .strip_prefix(PREFIX)
+            .is_some_and(|suffix| match suffix.first() {
+                Some(&STAGE) => suffix.len() == 25,
+                Some(&MANIFEST) => key.len() == MANIFEST_KEY_BYTES,
+                _ => false,
+            })
+}
+
+pub(crate) struct Stream {
+    pub attempt: model::OperationId,
+    pub stage: Stage,
+    pub stored: u64,
+    dataset: DatasetId,
+}
+
+impl Stream {
+    pub fn new(dataset: DatasetId) -> Result<Self> {
+        Ok(Self::named(dataset, super::identity::mint()?))
+    }
+
+    pub(crate) fn named(dataset: DatasetId, attempt: model::OperationId) -> Self {
+        Self {
+            attempt,
+            stage: Stage::pending(1),
+            stored: 0,
+            dataset,
+        }
+    }
+
+    pub fn prepare(
+        &mut self,
+        blob: &NativeBlob,
+        input: &mut dyn std::io::Read,
+        submit: impl Fn(Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        let _memory = blob
+            .store()
+            .reserve_memory(super::MAX_SMALL_BYTES + cdc::MAX_BYTES)?;
+        let mut batch = super::StreamChunkBatcher::new();
+        let mut hash = blake3::Hasher::new();
+        let mut flush = |batch: &mut super::StreamChunkBatcher, digest| {
+            let guard = batch.flush_into_scoped(blob.slab().as_ref())?;
+            let result = self.append(blob, guard.extents(), digest, false, &submit);
+            if result.is_ok() || matches!(result, Err(Error::OutcomeUnknown(_))) {
+                let _ = guard.disarm_after_kv_commit();
+            }
+            result
+        };
+        super::stream_fastcdc_with_sketch(input, |raw, sketch| {
+            if batch.should_flush_before(raw.len()) {
+                flush(&mut batch, None)?;
+            }
+            batch.push(raw, sketch);
+            hash.update(raw);
+            Ok(())
+        })?;
+        flush(
+            &mut batch,
+            Some(model::ChunkId(*hash.finalize().as_bytes())),
+        )
+    }
+
+    pub fn compose(
+        &mut self,
+        blob: &NativeBlob,
+        sources: &[model::ObjectInfo],
+        submit: impl Fn(Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        use model::{ChunkId, ObjectReference};
+        let _memory = blob
+            .store()
+            .reserve_memory(2 * MAX_FRAMES * size_of::<ExtentPtr>())?;
+        let mut ptrs = Vec::with_capacity(MAX_FRAMES);
+        let mut hash = super::format::manifest_hasher();
+        let mut merkle = sources.len() > 1;
+        let flush = |stream: &mut Self, ptrs: &mut Vec<ExtentPtr>, digest, merkle| {
+            let pins =
+                super::MaterializedGuard::new(blob.slab().clone(), blob.slab().pin_batch(ptrs)?);
+            let result = stream.append(blob, pins.ptrs(), digest, merkle, &submit);
+            if result.is_ok() || matches!(result, Err(Error::OutcomeUnknown(_))) {
+                pins.disarm();
+            }
+            ptrs.clear();
+            result
+        };
+        let snapshot = blob.store().snapshot()?;
+        for source in sources {
+            let ObjectReference::Blob(receipt) = &source.reference else {
+                return Err(Error::InvalidArgument(
+                    "compose requires immutable sources".into(),
+                ));
+            };
+            if receipt.dataset_id != self.dataset
+                || source.dataset_id != self.dataset
+                || receipt.logical_bytes != source.size
+                || source.content_hash != Some(receipt.content_hash)
+            {
+                return Err(Error::InvalidArgument(
+                    "compose source identity changed".into(),
+                ));
+            }
+            let stage = super::read::stage(&snapshot, self.dataset, receipt.operation_id)?;
+            if stage.kind != StageKind::Committed
+                || stage.receipt(self.dataset, receipt.operation_id)? != *receipt
+                || super::gc::retired(&snapshot, self.dataset, receipt.operation_id)?.is_some()
+            {
+                return Err(Error::conflict("compose source is no longer live"));
+            }
+            merkle |= stage.merkle_digest;
+            let mut cursor = blob.manifest_borrowed(&snapshot, receipt, 0)?;
+            while let Some((_, ptr)) = cursor.next_extent()? {
+                if ptrs.len() == MAX_FRAMES {
+                    flush(self, &mut ptrs, None, false)?;
+                }
+                let ptr = ptr.ok_or_else(|| Error::corruption("missing compose extent"))?;
+                hash.update(&ptr.content_id.0);
+                hash.update(&ptr.raw_len.to_be_bytes());
+                ptrs.push(ptr);
+            }
+        }
+        if ptrs.is_empty() {
+            self.stage.hash = ChunkId::from_bytes(&[]);
+            return Ok(());
+        }
+        let digest = if sources.len() == 1 {
+            sources[0].content_hash.ok_or(Error::Unauthorized)?
+        } else {
+            ChunkId(*hash.finalize().as_bytes())
+        };
+        flush(self, &mut ptrs, Some(digest), merkle)
+    }
+
+    fn append(
+        &mut self,
+        blob: &NativeBlob,
+        ptrs: &[ExtentPtr],
+        hash: Option<model::ChunkId>,
+        merkle: bool,
+        submit: impl Fn(Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        use contracts::storage::{KvBatchOp as Op, encode_tkv1_ops};
+        let key = keys::stage(self.dataset, self.attempt);
+        let prior = self.stage.encode();
+        let mut next = self.stage.clone();
+        let mut pages = Vec::new();
+        let generation = blob.store().generation()?.max(1);
+        for group in ptrs.chunks(MAX_BLOCK_CHUNKS) {
+            pages.push((
+                keys::manifest_key(self.dataset, self.attempt, next.logical),
+                super::format::Block::encode_extents(generation, group)?,
+            ));
+            for ptr in group {
+                next.logical = next
+                    .logical
+                    .checked_add(ptr.raw_len.into())
+                    .ok_or_else(|| Error::InvalidArgument("manifest length overflow".into()))?;
+                next.chunks += 1;
+            }
+        }
+        if let Some(hash) = hash {
+            next.kind = StageKind::Prepared;
+            next.hash = hash;
+            next.merkle_digest = merkle;
+        }
+        let encoded = next.encode();
+        let retired = super::gc::retired_key(self.dataset, self.attempt);
+        let mut ops = vec![
+            Op::AssertAbsent(&retired),
+            if self.stage.chunks == 0 {
+                Op::AssertAbsent(&key)
+            } else {
+                Op::AssertEq(&key, &prior)
+            },
+        ];
+        for (k, v) in &pages {
+            ops.push(Op::AssertAbsent(k));
+            ops.push(Op::Put(k, v));
+        }
+        ops.push(Op::Put(&key, &encoded));
+        submit(encode_tkv1_ops(ops, 0)?)?;
+        self.stage = next;
+        self.stored += super::stored_bytes(ptrs);
+        Ok(())
+    }
+
+    pub(crate) fn publish(
+        &self,
+        runtime: &crate::approval::Runtime,
+        dataset: DatasetId,
+        owner: Option<volume::KvGuard<'_>>,
+        edits: &[volume::KvOp<'_>],
+    ) -> Result<bool> {
+        if dataset != self.dataset || self.stage.kind != StageKind::Prepared {
+            return Err(Error::conflict("invalid prepared manifest"));
+        }
+        let key = keys::stage(dataset, self.attempt);
+        let retired = super::gc::retired_key(dataset, self.attempt);
+        let prepared = self.stage.encode();
+        let mut root = self.stage.clone();
+        root.kind = StageKind::Committed;
+        let encoded = root.encode();
+        let mut guards = vec![
+            volume::KvGuard::Equal(&key, &prepared),
+            volume::KvGuard::Absent(&retired),
+        ];
+        guards.extend(owner);
+        let mut ops = edits.to_vec();
+        ops.push(volume::KvOp::Put(&key, &encoded));
+        runtime.publish_roots(&guards, &ops)
+    }
+
+    pub fn cancel(&self, submit: impl FnOnce(Vec<u8>) -> Result<()>) -> Result<()> {
+        use contracts::storage::{KvBatchOp as Op, encode_tkv1_ops};
+        if self.stage.chunks == 0 && self.stage.kind != StageKind::Prepared {
+            return Ok(());
+        }
+        let key = keys::stage(self.dataset, self.attempt);
+        let mut cancelled = self.stage.clone();
+        cancelled.kind = StageKind::Aborted;
+        submit(encode_tkv1_ops(
+            [
+                Op::AssertEq(&key, &self.stage.encode()),
+                Op::Put(&key, &cancelled.encode()),
+            ],
+            0,
+        )?)
     }
 }

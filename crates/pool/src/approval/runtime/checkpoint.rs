@@ -142,19 +142,7 @@ impl Runtime {
     pub fn checkpoint_for_retirement(&self, dataset: model::DatasetId) -> Result<bool> {
         self.require_writable()?;
         let projection = &self.bound.shared.projection;
-        let pending = || -> Result<bool> {
-            projection.read_slots(
-                || false,
-                |slots| {
-                    for row in slots.iter().flatten() {
-                        if row.dataset()? == Some(dataset) {
-                            return Ok(true);
-                        }
-                    }
-                    Ok(false)
-                },
-            )
-        };
+        let pending = || projection.has_dataset(dataset);
         if pending()? {
             match self.checkpoint(self.checkpoint_batch_limit()) {
                 Err(error) if ApprovalJournal::is_checkpoint_contention(&error) => {

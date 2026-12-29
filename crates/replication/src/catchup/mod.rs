@@ -64,10 +64,6 @@ impl CatchupLog {
     /// Leader-side `FetchLog` rejection: the requested cursor was already pruned from the
     /// retained catch-up log. Byte-identical wire marker.
     pub const CURSOR_PRUNED: &'static str = "predates earliest retained order";
-    /// Follower-side catch-up rejection: the follower's durable order lags behind the leader's
-    /// earliest retained order, so log catch-up cannot close the gap. Byte-identical marker.
-    pub const FOLLOWER_LAGS_RETAINED: &'static str = "lags behind leader earliest retained order";
-
     pub(crate) fn cursor_pruned_error(after_order: u64, earliest_retained_order: u64) -> Error {
         Error::Conflict(
             format!(
@@ -76,36 +72,6 @@ impl CatchupLog {
             )
             .into(),
         )
-    }
-
-    pub(crate) fn follower_lags_retained_error(
-        durable_order: u64,
-        earliest_retained_order: u64,
-    ) -> Error {
-        Error::Conflict(
-            format!(
-                "follower durable order {durable_order} {} {earliest_retained_order}",
-                Self::FOLLOWER_LAGS_RETAINED
-            )
-            .into(),
-        )
-    }
-
-    /// Returns `true` when `error` is the leader's pruned-cursor `FetchLog` rejection.
-    pub fn is_cursor_pruned(error: &Error) -> bool {
-        matches!(error, Error::Conflict(m) if m.contains(Self::CURSOR_PRUNED))
-    }
-
-    /// Returns `true` when `error` is the follower's lags-behind-retained-log rejection.
-    pub fn is_follower_lags_retained(error: &Error) -> bool {
-        matches!(error, Error::Conflict(m) if m.contains(Self::FOLLOWER_LAGS_RETAINED))
-    }
-
-    /// Returns `true` when log catch-up cannot close the gap because the leader's
-    /// retained catch-up log has pruned past the follower's durable order (either
-    /// rejected by the leader on `FetchLog` or detected by the follower).
-    pub fn is_log_gap_pruned(error: &Error) -> bool {
-        Self::is_cursor_pruned(error) || Self::is_follower_lags_retained(error)
     }
 
     /// Open or create a durable catch-up log in `dir` capped at `max_bytes`.
@@ -133,6 +99,25 @@ impl CatchupLog {
             }),
             combiner: GroupCommitter::new(),
         })
+    }
+
+    pub(crate) fn checkpoint_file(&self) -> Result<std::fs::File> {
+        Ok(tempfile::tempfile_in(&self.dir)?)
+    }
+
+    pub(crate) fn anchor(&self, order: u64) -> Result<()> {
+        if self.last_order() < order {
+            self.truncate_from(1, 0)?;
+        }
+        let mut inner = self.inner.lock();
+        if !inner.segments.is_empty() || inner.last_order > order {
+            return Err(Error::conflict("checkpoint requires an empty archive"));
+        }
+        inner.last_order = order;
+        inner.earliest_retained_order = order
+            .checked_add(1)
+            .ok_or_else(|| Error::corruption("checkpoint order exhausted"))?;
+        Ok(())
     }
 
     fn append_target(&self, max_evictable_order: u64) -> SegmentAppendTarget<'_> {

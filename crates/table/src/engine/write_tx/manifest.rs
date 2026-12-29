@@ -5,9 +5,7 @@ use crate::{
     engine::{TableEngine, ddl::lifecycle::Retirement},
     keys,
 };
-use contracts::slab::release_intent::{
-    MANIFEST_RELEASE_TAG, build_release_intent_entry, directory_release_items,
-};
+use contracts::slab::release_intent::{MANIFEST_RELEASE_TAG, build_release_intent_entry};
 use contracts::{
     slab::{
         ExtentPtr, SlabPort,
@@ -103,7 +101,6 @@ impl ManifestWrite {
         &self,
         encoded: &[u8],
         groups: &mut [Box<dyn contracts::slab::acquisition::TableAcquisitions>],
-        releases: &mut Vec<ExtentPtr>,
     ) -> Result<u64> {
         let ops = decode_tkv1_ops(encoded, &Tkv1Limits::default(), is_authoritative_kv_key)?;
         self.publication
@@ -114,11 +111,9 @@ impl ManifestWrite {
                             self.scope,
                             contracts::slab::acquisition::TableBatch::Manifest(decision),
                             None,
-                            releases,
                             imports,
                         )?
                         .ok_or_else(|| Error::Conflict("manifest lost publication guard".into()))?;
-                    releases.clear();
                     Ok(generation)
                 } else {
                     self.durability.approve_acquisition(decision)
@@ -207,6 +202,9 @@ impl TableWriteTx {
     }
 
     pub(crate) fn retire_blob(&mut self, table: TableId, owner: &[u8], raw: &[u8]) -> Result<()> {
+        if raw.first() == Some(&contracts::slab::acquisition::row::TAG) {
+            return self.retire_descriptor(raw);
+        }
         self.retire_manifest(
             table,
             owner,
@@ -216,8 +214,21 @@ impl TableWriteTx {
 }
 
 impl TableEngine {
-    /// The owner releases before acknowledging. Pool replays that same
-    /// token on each follower before deleting the durable intent.
+    pub(in crate::engine) fn retire_manifest_intent(
+        &self,
+        table: TableId,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<()> {
+        Journal {
+            store: self.store.as_ref(),
+            slab: self.slab_port().as_ref(),
+            durability: self.bridge.durability().as_ref(),
+            scope: table.0,
+        }
+        .retire_intent(key, value)
+    }
+
     pub(in crate::engine) fn drain_manifest_releases(
         &self,
         retirement: Retirement<'_>,
@@ -231,20 +242,11 @@ impl TableEngine {
                 return Ok(());
             }
             self.bridge.before_write(ctx)?;
-            let mut items = Vec::with_capacity(page.entries.len());
             retirement.verify(&snap)?;
-            let mut tx = self.write_tx_from_snapshot(snap);
+            drop(snap);
             for (key, raw) in &page.entries {
-                items.extend(directory_release_items(
-                    self.slab_port().as_ref(),
-                    &key[prefix.len()..],
-                    raw,
-                )?);
-                tx.delete(key)?;
+                self.retire_manifest_intent(ctx.table_id, key, raw)?;
             }
-            tx.drain_intents(&items)?;
-            self.commit_write_tx_locked_deferred(ctx.table_id, ctx, tx)?
-                .flush();
         }
     }
 }

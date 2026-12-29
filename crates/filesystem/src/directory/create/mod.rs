@@ -1,5 +1,6 @@
 use crate::{FileSystem, format::*, model::*};
 use contracts::files::{FileAttributes, FileKind, FileSetAttributes, FileTime};
+use contracts::storage::Transaction as _;
 use contracts::{BlobPort, NamespacePort};
 
 use super::common::*;
@@ -117,7 +118,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             parent_node.touch(true)?;
             save_node(&tx, &parent_node)?;
             if size > 0 && crate::trees::visible_file_in(&tx, &node)? {
-                self.stage_dataset_bytes_delta(&tx, contracts::ops::signed_usage_delta(size, 0))?;
+                tx.replace_usage(self.dataset, 0, size)?;
             }
             if tx.commit_checked().map_err(uncertain)? {
                 return Ok(inode);

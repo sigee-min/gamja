@@ -9,8 +9,8 @@ use crate::{
     wire,
 };
 use contracts::{
-    controller::VoteRequest,
-    replication::{FetchLogRequest, QuorumReplica, ReadFenceRequest},
+    replication::Ballot,
+    replication::{Fetch, QuorumReplica, ReadFenceRequest},
 };
 use hyper::Response;
 use model::{Error, io::Class};
@@ -26,12 +26,19 @@ pub(crate) async fn handle(
             "replication listener does not serve Tier 1 quorum".into(),
         ));
     };
+    let Some(peer) = request.peer() else {
+        return reply_error(Error::Unauthorized);
+    };
+    let node = peer.principal().node_id.clone();
+    let owners = quorum.clone();
+    let authorize = move |id| owners.require_owner(id, &node);
     match route {
-        ReplicationRoute::Replicate => replicate_batch(request, quorum, state).await,
+        ReplicationRoute::Replicate => replicate_batch(request, quorum, state, authorize).await,
         ReplicationRoute::Fence => {
             work::message_class(request.into_body(), state, Class::Control, move |bytes| {
                 let req: ReadFenceRequest =
                     repl_wire::decode_cmd_req(bytes, repl_wire::CMD_READ_FENCE)?;
+                authorize(req.leader)?;
                 req.validate()?;
                 repl_wire::encode_read_fence_reply(quorum.read_fence(req)?)
             })
@@ -39,14 +46,14 @@ pub(crate) async fn handle(
         }
         ReplicationRoute::Vote => {
             work::message_class(request.into_body(), state, Class::Control, move |bytes| {
-                let req: VoteRequest =
-                    repl_wire::decode_cmd_req(bytes, repl_wire::CMD_REQUEST_VOTE)?;
-                req.validate()?;
-                repl_wire::encode_resp(&quorum.request_vote(req)?)
+                let req: Ballot = repl_wire::decode_cmd_req(bytes, repl_wire::CMD_REQUEST_VOTE)?;
+                authorize(req.sender())?;
+                req.group().validate()?;
+                repl_wire::encode_resp(&quorum.ballot(req)?)
             })
             .await
         }
-        ReplicationRoute::Fetch => fetch_log(request, quorum, state).await,
+        ReplicationRoute::Fetch => fetch_log(request, quorum, state, authorize).await,
     }
 }
 
@@ -54,6 +61,7 @@ async fn replicate_batch(
     request: RpcRequest,
     quorum: Arc<dyn QuorumReplica>,
     state: &ServerState,
+    authorize: impl Fn(contracts::replication::ReplicaId) -> model::Result<()> + Send + 'static,
 ) -> Response<ResponseBody> {
     let max_stream_bytes = state.config.max_stream_bytes;
     let memory_reserve = state.config.memory_reserve.clone();
@@ -79,6 +87,7 @@ async fn replicate_batch(
                     "trailing bytes in ReplicateBatch".into(),
                 ));
             }
+            authorize(batch.leader)?;
             let reply = quorum.replicate_batch(&batch)?;
             drop(batch);
             drop(leases);
@@ -92,6 +101,7 @@ async fn fetch_log(
     request: RpcRequest,
     quorum: Arc<dyn QuorumReplica>,
     state: &ServerState,
+    authorize: impl Fn(contracts::replication::ReplicaId) -> model::Result<()> + Send + 'static,
 ) -> Response<ResponseBody> {
     let permit = match work::admit_class(state, Class::Control, 4 * wire::FRAME_BYTES).await {
         Ok(permit) => permit,
@@ -107,14 +117,38 @@ async fn fetch_log(
         Ok(bytes) => bytes,
         Err(error) => return reply_error(error),
     };
-    let req: FetchLogRequest = match repl_wire::decode_cmd_req(&bytes, repl_wire::CMD_FETCH_LOG)
-        .and_then(|req: FetchLogRequest| {
-            req.validate()?;
-            Ok(req)
-        }) {
-        Ok(req) => req,
-        Err(error) => return reply_error(error),
+    let req = match repl_wire::decode_cmd_req(&bytes, repl_wire::CMD_FETCH_LOG) {
+        Ok(Fetch::Entries(req)) => {
+            if let Err(e) = authorize(req.requester) {
+                return reply_error(e);
+            }
+            req
+        }
+        Ok(Fetch::Checkpoint(req)) => {
+            if let Err(e) = authorize(req.learner.replica) {
+                return reply_error(e);
+            }
+            let mut permit = permit;
+            if let Err(err) = permit.extend(state, wire::MAX_MESSAGE) {
+                return reply_error(err);
+            }
+            let job = tokio::task::spawn_blocking(move || {
+                let encoded = quorum
+                    .checkpoint_page(req)
+                    .and_then(|page| repl_wire::encode_resp(&page));
+                (encoded, permit)
+            });
+            return match job.await {
+                Ok((Ok(bytes), _permit)) => crate::server::response(200, bytes),
+                Ok((Err(e), _)) => reply_error(e),
+                Err(_) => reply_error(Error::backend_message("checkpoint read worker failed")),
+            };
+        }
+        Err(err) => return reply_error(err),
     };
+    if let Err(err) = req.validate() {
+        return reply_error(err);
+    }
     let max_stream_bytes = state.config.max_stream_bytes;
     // The job owns the admission: a waiter that goes away must not free a running read.
     let job = tokio::task::spawn_blocking(move || (quorum.fetch_log(req), permit));

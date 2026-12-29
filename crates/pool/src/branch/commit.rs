@@ -30,7 +30,7 @@ impl OwnedKvOp {
     }
 }
 
-fn encode_kv_ops_batch(guards: &[KvGuard<'_>], ops: &[KvOp<'_>]) -> Result<Vec<u8>> {
+pub(crate) fn encode_kv_ops_batch(guards: &[KvGuard<'_>], ops: &[KvOp<'_>]) -> Result<Vec<u8>> {
     let mutations = ops.iter().map(|op| match *op {
         KvOp::Put(k, v) => KvBatchOp::Put(k, v),
         KvOp::Delete(k) => KvBatchOp::Delete(k),

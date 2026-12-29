@@ -45,7 +45,7 @@ pub fn encode_tuple(
     values: &[RdbValue],
     slab: &dyn SlabPort,
 ) -> Result<EncodedTuple> {
-    encode_row(schema_version, col_types, values, slab, None).map(|(e, _)| e)
+    encode_row(schema_version, col_types, values, slab, None)
 }
 
 pub(crate) fn encode_row(
@@ -54,10 +54,11 @@ pub(crate) fn encode_row(
     values: &[RdbValue],
     slab: &dyn SlabPort,
     context: Option<(
-        std::sync::Arc<dyn contracts::storage::KvDurabilityPort>,
+        &dyn contracts::storage::KvDurabilityPort,
         &[u8],
+        &mut toast::Pending,
     )>,
-) -> Result<(EncodedTuple, Option<toast::Pending>)> {
+) -> Result<EncodedTuple> {
     if col_types.len() != values.len() {
         return Err(Error::InvalidArgument(
             "tuple value count does not match table schema column count".into(),
@@ -75,7 +76,7 @@ pub(crate) fn encode_row(
     })?;
     let mut guard = toast::Writer {
         local: ScopedSlabWrite::new(slab),
-        pending: None,
+        incarnation: None,
         ptrs: Vec::new(),
         context,
         slab,
@@ -97,7 +98,7 @@ pub(crate) fn encode_row(
 
     let bytes = seal_versioned_frame(
         RDB_TUPLE_MAGIC,
-        if guard.incarnation().is_some() {
+        if guard.incarnation.is_some() {
             toast::BOUND
         } else if !toast_ptrs.is_empty() && guard.context.is_some() {
             toast::EMBEDDED
@@ -109,7 +110,7 @@ pub(crate) fn encode_row(
         |w| {
             w.write_u64_be(schema_version);
             w.write_u16_be(col_count);
-            if let Some(inc) = guard.incarnation() {
+            if let Some(inc) = guard.incarnation {
                 inc.encode(w);
             }
             write_toast_table(w, toast_ptrs)?;
@@ -126,13 +127,10 @@ pub(crate) fn encode_row(
     )?;
 
     let allocated_toast_ptrs = guard.local.disarm_after_kv_commit();
-    Ok((
-        EncodedTuple {
-            bytes,
-            allocated_toast_ptrs,
-        },
-        guard.pending,
-    ))
+    Ok(EncodedTuple {
+        bytes,
+        allocated_toast_ptrs,
+    })
 }
 
 /// Decode a positional `GJRDT1` tuple, rehydrating any `SlabFabric` TOAST pointers via `slab`.

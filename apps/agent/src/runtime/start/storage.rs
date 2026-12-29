@@ -1,12 +1,12 @@
 use super::super::{maintenance::ActiveMaintenanceTracker, slab::SlabPlane, tree::TreeSyncState};
 use crate::{
     config::{AgentConfig, StaticTlsPem, ZeroKnobRuntimeTuning, resolve_zero_knob_limits},
-    lifecycle::{ApprovalWorkers, ReplicationCluster},
+    lifecycle::ApprovalWorkers,
 };
 use arc_swap::ArcSwap;
 use contracts::admission::Credits;
 use gateway_kit::ShutdownSignal;
-use model::{DatasetId, Error, Result};
+use model::{Error, Result};
 use parking_lot::Mutex;
 use std::{fs, io::Read, path::Path, sync::Arc, time::Duration};
 use transport::{
@@ -16,7 +16,6 @@ use transport::{
 pub(super) struct StoragePlane {
     pub(super) zero_knob: ZeroKnobRuntimeTuning,
     pub(super) server_slot: Arc<Mutex<Option<ServerHandle>>>,
-    pub(super) repl_slot: Arc<Mutex<Option<Arc<ReplicationCluster>>>>,
     pub(super) bootstrap_handle: Option<BootstrapHandle>,
     pub(super) pki_material: Option<PkiMaterial>,
     pub(super) static_tls: Option<StaticTlsPem>,
@@ -31,7 +30,6 @@ pub(super) struct StoragePlane {
     pub(super) tree_state: Arc<TreeSyncState>,
     pub(super) microstore_router: Arc<pool::MicroStoreRouter>,
     pub(super) approval_workers: ApprovalWorkers,
-    pub(super) root_files: Option<Arc<pool::Files>>,
 }
 
 impl StoragePlane {
@@ -86,12 +84,10 @@ pub(super) fn open_storage_plane(
         .ok_or_else(|| Error::InvalidArgument("agent requires at least one storage disk".into()))?;
 
     let server_slot: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));
-    let repl_slot: Arc<Mutex<Option<Arc<ReplicationCluster>>>> = Arc::new(Mutex::new(None));
     let peer_pool_slot: Arc<Mutex<Option<Arc<DirectPeerPool>>>> = Arc::new(Mutex::new(None));
     let cluster_tls_reloader = gateway_kit::http::ClusterTlsReloader::new();
     let cluster_tls_reload = cluster_tls_reloader.callback();
     let reload_slot = server_slot.clone();
-    let reload_repl = repl_slot.clone();
     let reload_pool = peer_pool_slot.clone();
     let on_tls_reload: TlsReloadCallback = Arc::new(move |cert, key, ca| {
         let guard = reload_slot.lock();
@@ -100,9 +96,6 @@ pub(super) fn open_storage_plane(
         }
         if let Some(pool) = reload_pool.lock().as_ref() {
             pool.reload_mtls(ca, cert, key)?;
-        }
-        if let Some(repl) = reload_repl.lock().as_ref() {
-            repl.update_tls(ca, cert, key);
         }
         cluster_tls_reload(cert, key, ca)?;
         Ok(())
@@ -236,6 +229,7 @@ pub(super) fn open_storage_plane(
     slab_plane.attach_microstore_router(&microstore_router);
     slab_plane.register_microstore_shards(&microstore_router);
 
+    microstore_router.set_all_follower_mode();
     let approval_workers = {
         let shards = microstore_router.shards();
         let worker_specs: Vec<(&pool::approval::Owner, usize)> = shards
@@ -244,12 +238,10 @@ pub(super) fn open_storage_plane(
             .collect();
         ApprovalWorkers::start_deferred_checkpoints(&worker_specs)?
     };
-    let root_files = open_root_files(config, microstore_router.primary_owner().as_ref())?;
 
     Ok(StoragePlane {
         zero_knob,
         server_slot,
-        repl_slot,
         bootstrap_handle,
         pki_material,
         static_tls,
@@ -264,7 +256,6 @@ pub(super) fn open_storage_plane(
         tree_state,
         microstore_router,
         approval_workers,
-        root_files,
     })
 }
 
@@ -308,29 +299,4 @@ fn resolve_storage_disks(config: &AgentConfig) -> Result<Vec<pool::DiskSpec>> {
     Err(Error::InvalidArgument(
         "multiple independent devices require explicit [[storage.microstore_disks]] entries; implicit device collapse is not permitted".into(),
     ))
-}
-
-fn open_root_files(
-    config: &AgentConfig,
-    owner: &pool::approval::Owner,
-) -> Result<Option<Arc<pool::Files>>> {
-    let Some(nfs_cfg) = &config.nfs_root else {
-        return Ok(None);
-    };
-    let files = owner.filesystem(DatasetId(nfs_cfg.dataset), nfs_cfg.create)?;
-    files.suspend_reclamation();
-    if nfs_cfg.root_mode.is_some() || nfs_cfg.root_uid.is_some() || nfs_cfg.root_gid.is_some() {
-        files
-            .setattr(
-                files.root(),
-                &contracts::files::FileSetAttributes {
-                    mode: nfs_cfg.root_mode,
-                    uid: nfs_cfg.root_uid,
-                    gid: nfs_cfg.root_gid,
-                    ..Default::default()
-                },
-            )
-            .map_err(Error::backend)?;
-    }
-    Ok(Some(files))
 }

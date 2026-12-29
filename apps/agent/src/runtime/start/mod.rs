@@ -49,15 +49,14 @@ impl AgentNode {
         clock: std::sync::Arc<dyn model::time::Clock>,
     ) -> Result<Self> {
         let mut storage = storage::open_storage_plane(&config, clock)?;
-        // Enrolled agents always install real per-shard quorum lanes before
-        // advertising a Primary. The durable replica identity survives restart.
-        if storage.bootstrap_handle.is_some() && config.replication.is_none() {
+        if config.replication.is_none() {
             let replica = storage.slab_plane.local_replica();
             let device = config.datasets.devices.first().ok_or_else(|| {
                 model::Error::invalid_input("devices", "missing primary storage device")
             })?;
             config.replication = Some(crate::config::ReplicationConfig::single_member(
                 replica,
+                storage.pool_id,
                 device.with_file_name(format!("gamja-catchup-{}", replica.to_hex())),
             ));
             config.validate()?;
@@ -68,9 +67,7 @@ impl AgentNode {
             .as_deref()
             .map(|url| gateway_kit::http::IdVaultStsClient::new(url, storage.cluster_tls.clone()))
             .transpose()?;
-        let (data, mux_services) = services::init_data_services(&config, &storage)?;
-        let (repl_shield, mux_services) =
-            services::init_replication_and_shield(&config, &storage, &data, mux_services)?;
+        let (data, repl_shield, mux_services) = services::init_services(&config, &storage)?;
         let rpc_metrics = runtime::start_rpc_and_metrics(
             &config,
             &mut storage,
@@ -93,7 +90,6 @@ impl AgentNode {
             data: DataPlaneHandles {
                 microstore: storage.microstore_router,
                 catalog: Some(data.catalog),
-                root_files: storage.root_files,
                 block_admin: data.block_admin,
                 block_router: data.block_router,
                 table_router: Some(data.table_router),

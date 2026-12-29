@@ -8,7 +8,7 @@ use super::{
 };
 use bytes::Bytes;
 use contracts::slab::{
-    Codec, CompactReport, ExtentPtr, MAX_CHUNK_BYTES, SlabId, SlabLoc, SlabPort,
+    Codec, CompactReport, ExtentPtr, MAX_CHUNK_BYTES, SlabLoc, SlabPort, SlabRef,
     acquisition::{AcquisitionRelease, PinSettlement},
 };
 use model::{
@@ -48,6 +48,15 @@ impl SlabPort for SlabFabric {
             .ok_or_else(|| Error::conflict("acquisition requires MetaWal"))?;
         self.checkpoint_wal_if_needed()?;
         wal.fence_local_acquisition(&self.cas, token)
+    }
+
+    fn hand_over_local(&self, token: &[u8; 32]) -> Result<()> {
+        let wal = self
+            .wal
+            .as_ref()
+            .ok_or_else(|| Error::conflict("acquisition requires MetaWal"))?;
+        self.checkpoint_wal_if_needed()?;
+        wal.hand_over(&self.cas, token)
     }
 
     fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
@@ -138,8 +147,12 @@ impl SlabPort for SlabFabric {
             return Ok(Vec::new());
         }
         let multi_target = self.config.read().targets.len() > 1;
+        let ptrs: Vec<ExtentPtr> = ptrs.iter().map(|ptr| self.resolve(ptr)).collect();
+        let ptrs = ptrs.as_slice();
         for ptr in ptrs {
             ptr.validate()?;
+            let held = self.cas.entry_ptr(ptr.content_id).unwrap_or(*ptr);
+            self.writable(held.slab_id)?;
             if ptr.codec != Codec::Zero
                 && multi_target
                 && self.directory.locate(ptr.slab_id).is_none()
@@ -301,7 +314,7 @@ impl SlabPort for SlabFabric {
         self.compact_slabs_inner()
     }
 
-    fn locate(&self, slab_id: SlabId) -> Option<SlabLoc> {
+    fn locate(&self, slab_id: SlabRef) -> Option<SlabLoc> {
         self.directory.locate(slab_id)
     }
 }
@@ -333,8 +346,9 @@ impl SlabFabric {
             return publish(source);
         }
         let local = self.cas.lookup_live_ptr(source.content_id);
-        let ptr = local.unwrap_or(source);
+        let ptr = local.unwrap_or_else(|| self.resolve(&source));
         let mut pins = self.cas.slab_write_pins();
+        self.writable(ptr.slab_id)?;
         pins.pin(ptr.slab_id)?;
         if ptr.raw_len != source.raw_len || self.cas.lookup_live_ptr(source.content_id) != local {
             return Err(Error::conflict("pin candidate moved or length changed"));
@@ -343,14 +357,5 @@ impl SlabFabric {
             self.get_extent_bypass_cache(&ptr)?;
         }
         publish(ptr)
-    }
-
-    /// Only the approved Prepared -> Abandoned(None) transition proves
-    /// no pin was acquired. Persist its negative decision against late pins.
-    pub fn fence_unacquired(&self, token: [u8; 32]) -> Result<()> {
-        if self.fence_local_acquisition(&token)?.is_some() {
-            return Err(Error::corruption("pin contradicts abandoned prepare"));
-        }
-        Ok(())
     }
 }

@@ -1,18 +1,13 @@
 //! Statement-level rollback checkpoints and named `SAVEPOINT` frames for [`TxState`].
 
 use super::{ReservationMode, RollbackUndo, TxState, UniqueReservationKey};
-use crate::storage::tuple::toast::Pending;
 use contracts::rdb::{RdbError, RdbOutboxMessage, RdbResult};
 use std::collections::BTreeMap;
-
-// Drop detached preparations only after the manager releases its map lock.
-type RollbackCleanup = (RollbackUndo, Vec<Pending>);
 
 #[derive(Clone, Debug)]
 struct StagedCheckpoint {
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     allocated_toast_len: usize,
-    pending_len: usize,
     staged_vector_ops_len: usize,
     unique_reservations: BTreeMap<UniqueReservationKey, ReservationMode>,
     staged_schema_versions: BTreeMap<(u32, u32), u64>,
@@ -44,17 +39,15 @@ impl TxState {
         StagedCheckpoint {
             writes: self.writes.clone(),
             allocated_toast_len: self.allocated_toast.len(),
-            pending_len: self.pending.len(),
             staged_vector_ops_len: self.staged_vector_ops.len(),
             unique_reservations: self.unique_reservations.clone(),
             staged_schema_versions: self.staged_schema_versions.clone(),
         }
     }
 
-    fn restore_staged(&mut self, cp: StagedCheckpoint, locks: Option<usize>) -> RollbackCleanup {
+    fn restore_staged(&mut self, cp: StagedCheckpoint, locks: Option<usize>) -> RollbackUndo {
         self.allocated_toast
             .truncate_and_release(cp.allocated_toast_len);
-        let detached = self.pending.split_off(cp.pending_len);
         self.writes = cp.writes;
         self.staged_vector_ops.truncate(cp.staged_vector_ops_len);
         let (mut released_reservations, mut downgraded_reservations) = (Vec::new(), Vec::new());
@@ -68,14 +61,11 @@ impl TxState {
             }
         }
         self.staged_schema_versions = cp.staged_schema_versions;
-        (
-            RollbackUndo {
-                released_reservations,
-                downgraded_reservations,
-                row_lock_undos: locks.map_or_else(Vec::new, |n| self.row_lock_changes.split_off(n)),
-            },
-            detached,
-        )
+        RollbackUndo {
+            released_reservations,
+            downgraded_reservations,
+            row_lock_undos: locks.map_or_else(Vec::new, |n| self.row_lock_changes.split_off(n)),
+        }
     }
 
     /// Capture a statement-level rollback checkpoint before executing a DML statement.
@@ -88,11 +78,8 @@ impl TxState {
 
     /// Restore a statement-level checkpoint on mid-statement error, immediately releasing
     /// any TOAST extents allocated by the failed statement, discarding its staged vector ops,
-    /// and returning reservation changes and detached preparations for cleanup.
-    pub(in crate::mvcc) fn restore_statement(
-        &mut self,
-        cp: StatementCheckpoint,
-    ) -> RollbackCleanup {
+    /// and returning reservation changes.
+    pub(in crate::mvcc) fn restore_statement(&mut self, cp: StatementCheckpoint) -> RollbackUndo {
         let cleanup = self.restore_staged(cp.staged, None);
         self.outbox.truncate(cp.outbox_len);
         cleanup
@@ -127,12 +114,8 @@ impl TxState {
 
     /// Roll back to `name`, truncating and immediately releasing any TOAST extents allocated
     /// after that savepoint via [`contracts::slab::StagedExtents::truncate_and_release`],
-    /// discarding staged `pgvector` mutations, and returning reservation changes and detached
-    /// preparations.
-    pub(in crate::mvcc) fn rollback_to_savepoint(
-        &mut self,
-        name: &str,
-    ) -> RdbResult<RollbackCleanup> {
+    /// discarding staged `pgvector` mutations, and returning reservation changes.
+    pub(in crate::mvcc) fn rollback_to_savepoint(&mut self, name: &str) -> RdbResult<RollbackUndo> {
         let pos = self.savepoint_index(name)?;
         let frame = self.savepoints[pos].clone();
         let cleanup = self.restore_staged(frame.staged, Some(frame.row_lock_changes_len));

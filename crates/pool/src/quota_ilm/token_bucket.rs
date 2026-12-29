@@ -168,24 +168,11 @@ fn retry_after<'a>(
 }
 
 impl QuotaEnforcer {
-    /// Atomically consume IOPS and bandwidth tokens for `scope` at `now_ms`, all-or-nothing.
-    ///
-    /// Refused checks leave zero partial charges on either bucket.
-    pub fn check_rate_limit(
-        &self,
-        scope: &QuotaScope,
-        iops: u64,
-        bytes: u64,
-        now_ms: u64,
-    ) -> Result<(RateLimitDecision, RateLimitDecision)> {
-        self.check_rate_limits(std::slice::from_ref(scope), iops, bytes, now_ms)
-    }
-
     /// Atomically consume IOPS and bandwidth tokens across all deduplicated installed `scopes` at
     /// `now_ms`, all-or-nothing.
     ///
     /// If any scope throttles, no debit is committed to any scope or bucket.
-    pub fn check_rate_limits(
+    pub(in crate::quota_ilm) fn check_rate_limits(
         &self,
         scopes: &[QuotaScope],
         iops: u64,

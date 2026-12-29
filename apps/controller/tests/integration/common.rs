@@ -286,6 +286,7 @@ pub fn sample_agent_status(
 
 pub fn sample_heartbeat(status: AgentStatus) -> HeartbeatRequest {
     HeartbeatRequest {
+        election: None,
         status,
         in_flight_maintenance: vec![],
         zone: None,
@@ -667,13 +668,13 @@ impl AgentAdmin for MockAgentAdmin {
         let mut g = self.st.lock();
         g.promote_requests.push(r.clone());
         (g.term, g.role, g.node_state, g.last_order) = (
-            r.new_term,
+            g.term.next()?,
             ReplicaRole::Primary,
             NodeState::Active,
             g.last_order.max(r.min_required_order),
         );
         Ok(PromoteTermReply {
-            term: r.new_term,
+            term: g.term,
             leader: self.replica,
             durable_order: g.last_order,
         })

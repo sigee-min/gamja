@@ -3,11 +3,7 @@
 use crate::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Store};
 use contracts::slab::{
     SlabPort,
-    acquisition::{self, AcquisitionState, Receipt},
-    release_intent::{
-        RELEASE_INTENT_PREFIX, decode_acquisition_intent, decode_release_intent_items,
-        is_acquisition_intent,
-    },
+    release_intent::{RELEASE_INTENT_PREFIX, decode_release_intent_items},
 };
 use model::Result;
 
@@ -15,7 +11,7 @@ const INTENT_DRAIN_BATCH: usize = 64;
 
 /// Replay and delete all durable slab release intents persisted in `store`.
 ///
-/// Settle each bound acquisition or embedded batch idempotently before
+/// Settle each embedded batch idempotently before
 /// deleting their intent keys so a crash or transient slab failure never leaks orphan CAS
 /// references or double-releases shared extents.
 pub fn drain_slab_release_intents(store: &Store, slab: &dyn SlabPort) -> Result<usize> {
@@ -30,36 +26,14 @@ pub fn drain_slab_release_intents(store: &Store, slab: &dyn SlabPort) -> Result<
             break;
         }
         let mut items = Vec::new();
-        let mut bound = Vec::new();
         let mut intent_keys = Vec::with_capacity(page.entries.len());
         for (key, value) in &page.entries {
-            if is_acquisition_intent(value) {
-                for release in decode_acquisition_intent(key, value)? {
-                    let extent = release.extent;
-                    let k = acquisition::key(extent.id);
-                    let receipt = snap.get_with(&k, |raw| Receipt::decode(&k, raw))?;
-                    if !matches!(receipt,
-                        Some(Receipt(id, AcquisitionState::Retired(ptr, item, _)))
-                        if id == extent.id && ptr == extent.ptr && item == release.item
-                    ) {
-                        return Err(model::Error::corruption(
-                            "unverified release intent; restore retired acquisition receipt",
-                        ));
-                    }
-                    bound.push(release);
-                }
-            } else {
-                items.extend(decode_release_intent_items(key, value)?);
-            }
+            items.extend(decode_release_intent_items(key, value)?);
             intent_keys.push(key.clone());
         }
         drop(page);
         drop(snap);
 
-        for release in bound {
-            slab.release_acquisition(release)?;
-            released_total = released_total.saturating_add(1);
-        }
         if !items.is_empty() {
             slab.release_idempotent_batch(&items)?;
             released_total = released_total.saturating_add(items.len());

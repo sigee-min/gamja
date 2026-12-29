@@ -6,25 +6,15 @@ pub(super) const OP_COUNTERS: TableDefinition<u64, &[u8]> = TableDefinition::new
 pub(super) const OPERATIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("operations");
 pub(super) const OBJECTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("objects");
 pub const SCHEMA_VERSION: u64 = 2;
-const RECORD_VERSION: u8 = 2;
+const RECORD_VERSION: u8 = 3;
 const MAX_RECORD_BYTES: usize =
-    2 + 8 + 16 + 8 + 2 + MAX_OBJECT_KEY_BYTES + 8 + 32 + 8 + 4 + MAX_META_BYTES;
+    2 + 8 + 16 + 8 + 8 + 2 + MAX_OBJECT_KEY_BYTES + 8 + 32 + 8 + 4 + MAX_META_BYTES;
 
 pub(super) fn operation_key(dataset: DatasetId, operation: OperationId) -> [u8; 24] {
     let mut key = [0u8; 24];
     key[..8].copy_from_slice(&dataset.0.to_be_bytes());
     key[8..].copy_from_slice(&operation.0.to_be_bytes());
     key
-}
-
-pub(super) fn decode_operation_key(key: &[u8]) -> Result<OperationCursor> {
-    let mut cursor = binary::ByteCursor::new(key);
-    let dataset = DatasetId(cursor.read_u64_be()?);
-    let operation = OperationId(cursor.read_u128_be()?);
-    if !cursor.is_empty() {
-        return Err(Error::corruption("invalid operation key length"));
-    }
-    Ok((dataset, operation))
 }
 
 pub(super) fn object_key(dataset: DatasetId, key: &str) -> Result<Vec<u8>> {
@@ -90,6 +80,7 @@ pub(super) fn decode_description(
 
 #[derive(Debug)]
 pub(super) struct OperationRecord {
+    pub(super) deleted: u64,
     pub(super) request: UploadRequest,
     pub(super) outcome: Outcome,
     pub(super) application_metadata: Vec<u8>,
@@ -106,19 +97,24 @@ pub(super) enum Outcome {
 }
 
 impl OperationRecord {
-    const HEADER_BYTES: usize = 1 + 1 + 8 + 16 + 8 + 2 + 4;
+    const HEADER_BYTES: usize = 1 + 1 + 8 + 16 + 8 + 8 + 2 + 4;
     const COMMITTED_BYTES: usize = 8 + 32 + 8;
 
     pub(super) fn committed_len(key_bytes: usize, metadata_bytes: usize) -> usize {
         Self::HEADER_BYTES + Self::COMMITTED_BYTES + key_bytes + metadata_bytes
     }
 
-    pub(super) fn pending(request: UploadRequest) -> Self {
-        Self {
+    pub(super) fn pending(
+        request: UploadRequest,
+        tx: &volume::kv::WriteTransaction<'_>,
+    ) -> Result<Self> {
+        let deleted = deleted_in(tx, &object_key(request.dataset_id, &request.key)?)?;
+        Ok(Self {
+            deleted,
             request,
             outcome: Outcome::Pending,
             application_metadata: Vec::new(),
-        }
+        })
     }
 
     pub(super) fn check_request(&self, request: &UploadRequest) -> Result<()> {
@@ -178,6 +174,7 @@ impl OperationRecord {
         bytes.extend_from_slice(&self.request.dataset_id.0.to_be_bytes());
         bytes.extend_from_slice(&self.request.operation_id.0.to_be_bytes());
         bytes.extend_from_slice(&self.request.expected_generation.to_be_bytes());
+        bytes.extend_from_slice(&self.deleted.to_be_bytes());
         bytes.extend_from_slice(&key_len.to_be_bytes());
         bytes.extend_from_slice(self.request.key.as_bytes());
         if let Outcome::Committed {
@@ -206,6 +203,7 @@ impl OperationRecord {
         let dataset_id = DatasetId(cursor.read_u64_be()?);
         let operation_id = OperationId(cursor.read_u128_be()?);
         let expected_generation = cursor.read_u64_be()?;
+        let deleted = cursor.read_u64_be()?;
         let key_len = cursor.read_u16_be()? as usize;
         if !is_valid_object_key_len(key_len) {
             return Err(Error::corruption("invalid metadata key length"));
@@ -223,7 +221,7 @@ impl OperationRecord {
             0 => Outcome::Pending,
             1 => {
                 let generation = cursor.read_u64_be()?;
-                if expected_generation.checked_add(1) != Some(generation) {
+                if expected_generation.max(deleted).checked_add(1) != Some(generation) {
                     return Err(Error::corruption("invalid committed generation"));
                 }
                 let content_hash = ChunkId(cursor.read_bytes::<32>()?);
@@ -250,9 +248,68 @@ impl OperationRecord {
             return Err(Error::corruption("trailing metadata record bytes"));
         }
         Ok(Self {
+            deleted,
             request,
             outcome,
             application_metadata,
         })
+    }
+}
+
+pub(super) fn deletion_key(encoded: &[u8]) -> Vec<u8> {
+    [b"\x80pool/object-fence/".as_slice(), encoded].concat()
+}
+
+pub(super) fn removal(generation: u64, deleted: Option<ObjectVersion>) -> [u8; 41] {
+    let mut out = [0; 41];
+    out[..8].copy_from_slice(&generation.to_be_bytes());
+    if let Some(version) = deleted {
+        out[8] = 1;
+        out[9..].copy_from_slice(&version.0);
+    }
+    out
+}
+
+pub(super) fn decode_removal(raw: &[u8]) -> Result<(u64, Option<ObjectVersion>)> {
+    let Some((header, version)) = raw.split_last_chunk::<32>() else {
+        return Err(Error::corruption("short removal fence"));
+    };
+    let [generation @ .., kind] = header else {
+        return Err(Error::corruption("missing removal kind"));
+    };
+    let generation = binary::read_u64_be(generation)?;
+    if header.len() != 9 || generation == 0 {
+        return Err(Error::corruption("invalid removal generation"));
+    }
+    match kind {
+        0 if version == &[0; 32] => Ok((generation, None)),
+        1 => Ok((generation, Some(ObjectVersion(*version)))),
+        _ => Err(Error::corruption("invalid removal kind")),
+    }
+}
+
+pub(super) fn deleted_in(tx: &volume::kv::WriteTransaction<'_>, encoded: &[u8]) -> Result<u64> {
+    use contracts::storage::Transaction as _;
+    Ok(tx
+        .read_guarded(&deletion_key(encoded))?
+        .as_deref()
+        .map(decode_removal)
+        .transpose()?
+        .unwrap_or_default()
+        .0)
+}
+
+impl super::MetadataStore {
+    pub fn removal_fence(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+    ) -> Result<(u64, Option<ObjectVersion>)> {
+        Ok(self
+            .database
+            .raw_store()
+            .snapshot()?
+            .get_with(&deletion_key(&object_key(dataset, key)?), decode_removal)?
+            .unwrap_or_default())
     }
 }

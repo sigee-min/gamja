@@ -5,11 +5,8 @@ use crate::{
     Pool,
     approval::{
         Footprint, ObjectKey, Resource,
-        runtime::{EncodedDecision, PreparedPayload, PreparedWrite},
-        slot_window::{
-            ProjectedEntry, ProjectedKind, ProjectionWindow, is_dataset_retired,
-            record_pending_usage_delta,
-        },
+        runtime::{EncodedDecision, PreparedPayload, PreparedWrite, Reference},
+        slot_window::{ProjectedEntry, ProjectedKind, ProjectionWindow, is_dataset_retired},
     },
     blob::{MAX_SMALL_BYTES, MaterializedGuard, NativeBlob, journal},
     storage::check_condition,
@@ -18,20 +15,13 @@ use bytes::Bytes;
 use contracts::{
     s3_events::{S3EventPublicationSource, S3EventSeqGuard},
     shard::{ReadBody, ReadReply},
-    slab::ExtentPtr,
 };
 use model::{
     ChunkId, CommittedObject, DatasetId, Error, MAX_META_BYTES, MAX_OBJECT_KEY_BYTES, ObjectCommit,
     ObjectCondition, ObjectInfo, ObjectPage, ObjectReference, OperationId, PreparedReceipt, Result,
     cdc::{FastCdcParams, Sketch, slice_with_super_features},
 };
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
-    io::Write,
-    ops::Range,
-    sync::Arc,
-};
+use std::{cmp::Ordering, io::Write, ops::Range, sync::Arc};
 use volume::{
     Snapshot, Store, Transaction,
     budget::{MemoryLease, WriteCost},
@@ -46,6 +36,9 @@ pub(crate) struct PutTarget {
     dataset: DatasetId,
     key: ObjectKey,
     condition: ObjectCondition,
+    pub(crate) deleted: u64,
+    pub(crate) clone_source: Option<Box<ObjectInfo>>,
+    pub(crate) binding: Option<contracts::storage::RequestBinding>,
     metadata: Vec<u8>,
     source: Option<S3EventPublicationSource>,
     store: [u8; 16],
@@ -59,13 +52,7 @@ impl PutTarget {
         key: String,
         condition: ObjectCondition,
         metadata: Vec<u8>,
-        allow_system: bool,
     ) -> Result<Self> {
-        if !allow_system && dataset == crate::SYSTEM_DATASET {
-            return Err(Error::InvalidArgument(
-                "dataset is reserved for protocol state".into(),
-            ));
-        }
         contracts::validation::validate_object_key_len(&key)?;
         if pool.metadata.is_retired(dataset)? {
             return Err(Error::DatasetRetiring);
@@ -83,6 +70,13 @@ impl PutTarget {
             .reserve_memory(metadata.capacity() + source_bytes)?;
         Ok(Self {
             dataset,
+            deleted: pool
+                .object_storage(dataset)
+                .metadata
+                .removal_fence(dataset, &key)?
+                .0,
+            binding: None,
+            clone_source: None,
             key: ObjectKey::new(&pool.store, key)?,
             condition,
             metadata,
@@ -93,16 +87,64 @@ impl PutTarget {
     }
 
     pub(crate) fn footprint(&self) -> Footprint {
-        Footprint::Single([Access {
+        let key = Access {
             resource: Resource::Object(self.dataset.0, self.key.clone()),
             start: 0,
             end: 1,
             write: true,
-        }])
+        };
+        match self.binding {
+            Some(b) => Footprint::two(
+                key,
+                Access {
+                    resource: Resource::Publication(self.dataset.0, b.id.0),
+                    start: 0,
+                    end: 1,
+                    write: true,
+                },
+            ),
+            None => Footprint::Single([key]),
+        }
+    }
+
+    fn finalize(&mut self, logical_bytes: u64, content_hash: ChunkId) -> Result<()> {
+        if contracts::object_meta::active_metadata_finalizer() {
+            let finalized = contracts::object_meta::finalize_metadata(
+                &self.metadata,
+                logical_bytes,
+                content_hash,
+            )?;
+            self._memory.resize(
+                self._memory
+                    .bytes()
+                    .saturating_sub(self.metadata.capacity())
+                    .saturating_add(finalized.capacity()),
+            )?;
+            self.metadata = finalized;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn staged_stream(
+        mut self,
+        pool: &Pool,
+        stream: &journal::Stream,
+    ) -> Result<StagedPut> {
+        let content_hash = stream.stage.hash;
+        let logical_bytes = stream.stage.logical;
+        self.finalize(logical_bytes, content_hash)?;
+        Ok(StagedPut {
+            target: self,
+            content_hash,
+            logical_bytes,
+            attempt: (logical_bytes != 0).then_some(stream.attempt),
+            stored_bytes: stream.stored,
+            staging: MaterializedGuard::new(Arc::clone(pool.blob.slab()), Vec::new()),
+        })
     }
 
     /// Slice and write object chunks directly into `SlabFabric` before acquiring a proof lane.
-    pub(crate) fn stage(self, pool: &Pool, body: &Bytes) -> Result<StagedPut> {
+    pub(crate) fn stage(mut self, pool: &Pool, body: &Bytes) -> Result<StagedPut> {
         if self.store != pool.store.id() {
             return Err(Error::Conflict(
                 "object request belongs to another Store".into(),
@@ -131,10 +173,13 @@ impl PutTarget {
             pool.blob.slab().put_batch(&slices)?
         };
         let staging = MaterializedGuard::new(Arc::clone(pool.blob.slab()), ptrs);
+        self.finalize(logical_bytes, content_hash)?;
         Ok(StagedPut {
             target: self,
             content_hash,
             logical_bytes,
+            attempt: None,
+            stored_bytes: crate::blob::stored_bytes(staging.ptrs()),
             staging,
         })
     }
@@ -145,9 +190,11 @@ pub(crate) struct StagedPut {
     content_hash: ChunkId,
     logical_bytes: u64,
     staging: MaterializedGuard,
+    attempt: Option<OperationId>,
+    stored_bytes: u64,
 }
 
-/// Phase 1: check object condition and `validate_epoch` BEFORE deriving `operation_id`
+/// Phase 1: check the object condition before deriving `operation_id`
 /// at `survivor_offset` so rejected items never skew sibling sequence identities.
 pub(crate) fn prepare_write(
     pool: &Pool,
@@ -155,7 +202,6 @@ pub(crate) fn prepare_write(
     publication: &BatchPublication<'_>,
     survivor_offset: usize,
     staged: StagedPut,
-    validate_epoch: impl FnOnce() -> Result<u64>,
 ) -> Result<PreparedWrite> {
     let target = &staged.target;
     if !publication.belongs_to(&pool.store)
@@ -167,6 +213,19 @@ pub(crate) fn prepare_write(
         ));
     }
     let key = target.key.as_str();
+    if let Some(source) = &target.clone_source
+        && head(projection, pool, target.dataset, &source.key)? != **source
+    {
+        return Err(Error::conflict("clone source version or receipt changed"));
+    }
+    if let Some(binding) = target.binding {
+        if has_request(projection, target.dataset, binding.id)? {
+            return Err(Error::conflict("publication already approved"));
+        }
+        pool.object_storage(target.dataset)
+            .metadata
+            .check_unpublished(target.dataset, binding.id)?;
+    }
     let current = match head(projection, pool, target.dataset, key) {
         Ok(object) => Some(object),
         Err(Error::NotFound) => None,
@@ -174,21 +233,28 @@ pub(crate) fn prepare_write(
     };
     check_condition(target.condition, current.as_ref())?;
     let prev_size = current.as_ref().map_or(0, |object| object.size);
+    if target.deleted
+        != pool
+            .object_storage(target.dataset)
+            .metadata
+            .removal_fence(target.dataset, key)?
+            .0
+    {
+        return Err(Error::conflict("key deleted during PUT"));
+    }
     let generation = current
         .as_ref()
-        .map_or(0, |object| object.generation)
+        .map_or(target.deleted, |object| object.generation)
         .checked_add(1)
         .ok_or_else(|| Error::Conflict("namespace generation exhausted".into()))?;
     drop(current);
-    let delta = contracts::ops::signed_usage_delta(staged.logical_bytes, prev_size);
-    if target.dataset != DatasetId::SYSTEM {
-        volume::kv::check_guarded_u64_delta_preflight(
-            &pool.store,
-            &contracts::ops::quota_dataset_bytes_key(target.dataset),
-            delta,
-        )?;
-    }
-    let epoch = validate_epoch()?;
+    let usage = contracts::storage::Replacement::new(
+        target.dataset,
+        generation - 1,
+        prev_size,
+        staged.logical_bytes,
+    )?;
+    let epoch = 1;
     let receipt = PreparedReceipt {
         dataset_id: target.dataset,
         operation_id: OperationId(publication.operation_id(survivor_offset, 0)?),
@@ -205,7 +271,13 @@ pub(crate) fn prepare_write(
         }),
         target.metadata.clone(),
     )?;
-    let descriptor = encode_descriptor(&object, staged.staging.ptrs(), target.source.as_ref())?;
+    let descriptor = encode_descriptor(
+        &object,
+        staged.staging.ptrs(),
+        staged.attempt,
+        target.binding,
+        target.source.as_ref(),
+    )?;
     let cost = checkpoint_cost(
         pool,
         &object,
@@ -223,20 +295,36 @@ pub(crate) fn prepare_write(
         key_hash(target.dataset, key),
         &descriptor,
     )?);
-    let stored_bytes = crate::blob::stored_bytes(staged.staging.ptrs());
+    let stored_bytes = staged.stored_bytes;
     Ok(PreparedWrite {
         epoch,
         encoded: EncodedDecision::from_slice(&encoded),
-        payload: PreparedPayload::Put {
-            descriptor: Bytes::from(descriptor),
-            object: model::PutOutcome::Committed {
-                info: object,
-                stored_bytes,
+        payload: PreparedPayload::Storage {
+            image: usage,
+            admission: None,
+            payload: Bytes::from(descriptor),
+            reference: Reference::Immutable {
+                object: Box::new(model::PutOutcome::Committed {
+                    info: object,
+                    stored_bytes,
+                }),
+                staging: staged.staging,
+                _memory: memory,
             },
-            staging: staged.staging,
-            _memory: memory,
         },
     })
+}
+
+/// The body pointers an object publication record carries inline. A staged
+/// object carries none: its manifest rows were their own records.
+pub(crate) fn record_pointers(
+    mutation: &[u8],
+    payload: &[u8],
+) -> Result<Vec<contracts::slab::ExtentPtr>> {
+    if !mutation.starts_with(super::OBJ2_MAGIC) {
+        return Ok(Vec::new());
+    }
+    Ok(entry::parse_descriptor(payload)?.2.ptrs)
 }
 
 pub fn matches(decision: &Decision<'_>) -> bool {
@@ -249,14 +337,20 @@ pub(crate) fn checkpoint_growth(
     growth: &mut volume::tree::Growth,
 ) -> Result<()> {
     let _memory = store.reserve_memory(DESCRIPTOR_MEMORY)?;
-    let (object, source, ptrs) = entry::parse_descriptor(payload)?;
+    let (object, source, root) = entry::parse_descriptor(payload)?;
     namespace_growth(
         growth,
         object.key.len(),
         Some(object.application_metadata.len()),
         source.is_some(),
     );
-    journal::checkpoint_growth(growth, ptrs.len(), 1);
+    journal::checkpoint_growth(growth, root.ptrs.len(), 1);
+    if root.binding.is_some() {
+        growth.add(128, Some(49), 1);
+    }
+    if root.attempt.is_some() {
+        journal::transfer_growth(growth);
+    }
     Ok(())
 }
 
@@ -273,10 +367,11 @@ pub(crate) fn namespace_growth(
         growth.bounded(namespace, 256 + key + meta, 2);
     } else {
         growth.add(namespace, None, 1);
+        growth.add(namespace, Some(41), 1);
     }
     growth.bounded(2 * namespace, 256 + MAX_META_BYTES, 1);
     growth.bounded(2 * namespace, 1, 1);
-    growth.bounded(128, 128, 6);
+    growth.bounded(128, 128, 8);
     if event {
         growth.bounded(
             256,
@@ -302,10 +397,19 @@ fn checkpoint_cost(
     Ok(registry
         + object_cost
         + journal::checkpoint_cost(receipt, ptr_count)
-        + journal::checkpoint_counter_cost(object.dataset_id)
+        + if ptr_count == 0 && object.size != 0 {
+            WriteCost {
+                operations: 5,
+                bytes: 4 * crate::blob::keys::MANIFEST_PREFIX_BYTES
+                    + 49
+                    + crate::blob::gc::retired_key(receipt.dataset_id, receipt.operation_id).len(),
+            }
+        } else {
+            WriteCost::default()
+        }
         + WriteCost {
-            operations: 4,
-            bytes: 320,
+            operations: 6,
+            bytes: 576,
         })
 }
 
@@ -333,7 +437,7 @@ pub fn checkpoint<'store>(
         pool,
         &description.object,
         receipt,
-        description.ptrs.len(),
+        description.root.ptrs.len(),
         description.source.as_ref(),
     )?;
     if !(tx.write_cost() + cost).fits(tx.limits().write_limit()) {
@@ -344,11 +448,16 @@ pub fn checkpoint<'store>(
         .stage_native_object(
             tx,
             &description.object,
+            description.root.binding,
             description.source.as_ref(),
             event_guards,
             |raw| {
-                pool.blob
-                    .checkpoint_extents_in(raw, receipt, &description.ptrs)
+                pool.blob.checkpoint_extents_in(
+                    raw,
+                    receipt,
+                    &description.root.ptrs,
+                    description.root.attempt,
+                )
             },
         )
         .map(|tx| (tx, true))
@@ -365,7 +474,7 @@ fn describe(
     let ObjectReference::Blob(receipt) = &description.object.reference else {
         return Err(Error::corruption("S3 approval has no Blob identity"));
     };
-    if receipt.operation_id != OperationId(payload.operation_id_for(decision, 0)) {
+    if receipt.operation_id != OperationId(decision.logical_id()?.operation(0)) {
         return Err(Error::corruption(
             "S3 approval operation differs from its lane",
         ));
@@ -375,8 +484,23 @@ fn describe(
 
 pub(crate) struct Installed {
     pub(crate) object: ObjectInfo,
-    ptrs: Vec<ExtentPtr>,
+    root: entry::Root,
     _memory: MemoryLease,
+}
+
+impl Installed {
+    pub(crate) fn pending_body(
+        &self,
+    ) -> Result<(
+        &PreparedReceipt,
+        Option<OperationId>,
+        &[contracts::slab::ExtentPtr],
+    )> {
+        let ObjectReference::Blob(receipt) = &self.object.reference else {
+            return Err(Error::corruption("S3 projection has no Blob identity"));
+        };
+        Ok((receipt, self.root.attempt, &self.root.ptrs))
+    }
 }
 
 fn check_pool(projection: &ProjectionWindow, pool: &Pool) -> Result<()> {
@@ -403,13 +527,17 @@ pub(crate) fn decode(
     }
     Ok(Some(Installed {
         object: description.object,
-        ptrs: description.ptrs,
+        root: description.root,
         _memory: description.memory,
     }))
 }
 
-pub(crate) fn has_pending(projection: &ProjectionWindow) -> Result<bool> {
-    projection.any(|row| matches!(row.kind, ProjectedKind::Object(_)))
+pub(crate) fn has_request(
+    projection: &ProjectionWindow,
+    dataset: DatasetId,
+    id: ChunkId,
+) -> Result<bool> {
+    projection.any(|row| matches!(&row.kind, ProjectedKind::Object(obj) if obj.object.dataset_id == dataset && obj.root.binding.is_some_and(|b| b.id == id)))
 }
 
 pub(crate) fn has_pending_key(
@@ -450,34 +578,6 @@ fn latest_objects(rows: &[Arc<ProjectedEntry>]) -> impl Iterator<Item = &Install
         a.object.dataset_id == b.object.dataset_id && a.object.key == b.object.key
     });
     objects.into_iter().map(|(_, row)| row)
-}
-
-/// Accumulate pending logical byte deltas per dataset from an already-captured snapshot.
-pub(crate) fn accumulate_pending_dataset_deltas(
-    pool: &Pool,
-    snapshot: &Snapshot,
-    rows: &[Arc<ProjectedEntry>],
-    deltas: &mut BTreeMap<DatasetId, i64>,
-    seen: &mut BTreeSet<DatasetId>,
-) -> Result<()> {
-    for row in latest_objects(rows) {
-        let dataset = row.object.dataset_id;
-        if is_dataset_retired(snapshot, dataset)? {
-            continue;
-        }
-        seen.insert(dataset);
-        let base_size =
-            match pool
-                .metadata
-                .describe_at(snapshot.try_clone()?, dataset, &row.object.key)
-            {
-                Ok((obj, _, _)) => obj.receipt.logical_bytes,
-                Err(Error::NotFound) => 0,
-                Err(err) => return Err(err),
-            };
-        record_pending_usage_delta(deltas, dataset, row.object.size, base_size);
-    }
-    Ok(())
 }
 
 fn describe_committed(
@@ -719,12 +819,30 @@ fn read_installed(
     range: Range<u64>,
     output: &mut dyn Write,
 ) -> Result<()> {
-    let ObjectReference::Blob(receipt) = &row.object.reference else {
-        return Err(Error::corruption("S3 projection has no Blob identity"));
-    };
+    let (receipt, attempt, ptrs) = row.pending_body()?;
     if range.start == range.end {
         return Ok(());
     }
     let _work = blob.store().reserve_memory(model::cdc::MAX_BYTES + 4096)?;
-    blob.read_journal(receipt, &row.ptrs, range, output)
+    if let Some(attempt) = attempt {
+        let snapshot = blob.store().snapshot()?;
+        let mut body = receipt.clone();
+        if snapshot
+            .get(&crate::blob::keys::stage(
+                body.dataset_id,
+                body.operation_id,
+            ))?
+            .is_none()
+        {
+            body.operation_id = attempt;
+        }
+        return blob.read_range_at(
+            &snapshot,
+            &body,
+            range.start,
+            range.end - range.start,
+            output,
+        );
+    }
+    blob.read_journal(receipt, ptrs, range, output)
 }

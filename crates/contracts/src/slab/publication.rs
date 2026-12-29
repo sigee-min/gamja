@@ -1,8 +1,10 @@
 //! One pending operation per manifest. The owner index only locates the
 //! operation. The acquisition receipts are the sole authority for its pins.
+#[cfg(feature = "control")]
+use super::forward::{Plan, Write};
 use super::{
     ExtentPtr, SlabPort,
-    acquisition::{Acquisition, AcquisitionState as State, Receipt, key},
+    acquisition::{Acquisition, AcquisitionState as State, FLOOR, Operation, Receipt, key},
 };
 use crate::storage::{KvBatchOp as Op, KvDurabilityPort, encode_tkv1_ops, is_authoritative_kv_key};
 use model::{ChunkId, Error, Result};
@@ -59,14 +61,54 @@ impl Decision<'_> {
     }
 }
 
-fn new_operation(epoch: Epoch) -> Result<[u8; 32]> {
+fn new_operation(epoch: Epoch, durability: &dyn KvDurabilityPort) -> Result<Operation> {
+    if let Some(port) = durability.acquisitions() {
+        return port.issue(epoch.term.unwrap_or(0));
+    }
+    if epoch.term.is_some() {
+        return Err(conflict());
+    }
     let mut nonce = [0; 28];
     getrandom::fill(&mut nonce).map_err(Error::backend)?;
-    Ok(Acquisition::operation_id(epoch.shard, nonce))
+    Ok(Acquisition::operation_id(epoch.shard, nonce).into())
 }
 
 fn conflict() -> Error {
     Error::Conflict("stale or conflicting slab publication".into())
+}
+
+/// Move rows and the retired list, in the one order of the ledger. A row or a
+/// configuration the planner no longer finds refuses the whole decision.
+#[cfg(feature = "control")]
+pub fn decide_moves(
+    durability: &dyn KvDurabilityPort,
+    store: &dyn AcquisitionStore,
+    scope: u64,
+    plan: &Plan,
+    rows: &[Write],
+) -> Result<u64> {
+    let mut ops = Vec::with_capacity(rows.len() * 2 + 2);
+    if let Some(configuration) = &plan.configuration {
+        let key = crate::replication::Configuration::KEY;
+        ops.push(Op::AssertEq(key, configuration));
+    }
+    for row in rows {
+        ops.push(match &row.before {
+            Some(before) => Op::AssertEq(&row.key, before),
+            None => Op::AssertAbsent(&row.key),
+        });
+        ops.push(match &row.after {
+            Some(after) => Op::Put(&row.key, after),
+            None => Op::Delete(&row.key),
+        });
+    }
+    durability.approve_acquisition(&Decision {
+        epoch: plan.epoch,
+        scope,
+        store,
+        ops: &ops,
+        publishing: false,
+    })
 }
 
 pub struct Journal<'a> {
@@ -79,58 +121,114 @@ pub struct Journal<'a> {
 pub struct Publication {
     epoch: Epoch,
     index: Vec<u8>,
-    operation: [u8; 32],
+    operation: Operation,
     owner: ChunkId,
     acquired: Vec<(Acquisition, ExtentPtr)>,
 }
 
 impl Journal<'_> {
+    /// An intent carries one acquisition. Guard both the source and its receipt.
+    pub fn retire_intent(&self, intent: &[u8], value: &[u8]) -> Result<()> {
+        use super::release_intent::{directory_release_items, directory_release_suffix};
+        let epoch = self.durability.acquisition_epoch()?;
+        let suffix = directory_release_suffix(intent)
+            .or_else(|| super::release_intent::manifest_release_suffix(intent))
+            .or_else(|| {
+                if epoch.term.is_some() {
+                    return None;
+                }
+                intent
+                    .strip_prefix(crate::storage::SQS_CELL_PREFIX)?
+                    .strip_prefix(b"r\0")?
+                    .strip_prefix(&self.scope.to_be_bytes())
+            })
+            .ok_or_else(conflict)?;
+        let items = directory_release_items(suffix, value)?;
+        let [(token, ptr)] = items.as_slice() else {
+            return Err(conflict());
+        };
+        let ledger = [super::acquisition::PREFIX, token].concat();
+        let receipt = self.load(&ledger)?.ok_or_else(conflict)?;
+        if receipt.0.owner_shard() != epoch.shard {
+            return Err(conflict());
+        }
+        let Some(retired) = receipt.retire(*ptr)? else {
+            return Ok(());
+        };
+        // A local store has no projector. Its durable intent stays until the
+        // idempotent debit succeeds, including after an interrupted drain.
+        if self.durability.acquisitions().is_none() {
+            if self.slab.lookup_acquisition(token)? != Some(*ptr) {
+                return Err(conflict());
+            }
+            self.slab.release_idempotent_batch(&items)?;
+        }
+        self.submit(
+            epoch,
+            &[
+                Op::AssertEq(intent, value),
+                Op::Delete(intent),
+                Op::AssertEq(&ledger, &receipt.encode()?),
+                Op::Put(&ledger, &retired.encode()?),
+            ],
+            false,
+        )?;
+        Ok(())
+    }
+
     /// A definitive owner deletion also fences any interrupted publication
     /// that did not install a visible manifest.
     pub fn abandon_pending(&self, owner_key: &[u8]) -> Result<()> {
         let owner = ChunkId::from_bytes(owner_key);
-        if self
-            .store
-            .read_receipt(&[OWNER_PREFIX, &owner.0].concat())?
-            .is_some()
-        {
-            self.begin(owner_key)?.abandon(self)?;
+        let epoch = self.durability.acquisition_epoch()?;
+        if let Some(write) = self.pending(epoch, owner)? {
+            write.abandon(self)?;
         }
         Ok(())
     }
-
-    pub fn begin(&self, owner_key: &[u8]) -> Result<Publication> {
-        let epoch = self.durability.acquisition_epoch()?;
-        let owner = ChunkId::from_bytes(owner_key);
+    fn pending(&self, epoch: Epoch, owner: ChunkId) -> Result<Option<Publication>> {
         let index = [OWNER_PREFIX, &owner.0].concat();
-        let operation = match self.store.read_receipt(&index)? {
-            Some(bytes) => bytes
-                .try_into()
-                .map_err(|_| Error::corruption("bad pending operation"))?,
-            None => new_operation(epoch)?,
+        let Some(bytes) = self.store.read_receipt(&index)? else {
+            return Ok(None);
         };
+        let operation: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| Error::corruption("bad pending operation"))?;
         if !operation.starts_with(&epoch.shard.to_be_bytes()) {
             return Err(conflict());
         }
-        let write = Publication {
+        Ok(Some(Publication {
             epoch,
             index,
-            operation,
             owner,
+            operation: operation.into(),
             acquired: Vec::new(),
-        };
-        // Keep the owner index until a terminal release is durably replayed.
-        if matches!(
-            self.load(&key(write.reference(0, &[])?))?,
-            Some(Receipt(_, State::Abandoned(_)))
-        ) {
+        }))
+    }
+    pub fn begin(&self, owner_key: &[u8]) -> Result<Publication> {
+        let epoch = self.durability.acquisition_epoch()?;
+        let owner = ChunkId::from_bytes(owner_key);
+        if let Some(mut write) = self.pending(epoch, owner)? {
+            if let Some(port) = self.durability.acquisitions() {
+                if let Some(active) = port.resume(epoch.term.unwrap_or(0), *write.operation)? {
+                    write.operation = active;
+                    return Ok(write);
+                }
+            } else if !matches!(
+                self.load(&key(write.reference(0, &[])?))?,
+                Some(Receipt(_, State::Abandoned(_)))
+            ) {
+                return Ok(write);
+            }
             write.abandon(self)?;
-            return Ok(Publication {
-                operation: new_operation(epoch)?,
-                ..write
-            });
         }
-        Ok(write)
+        Ok(Publication {
+            epoch,
+            index: [OWNER_PREFIX, &owner.0].concat(),
+            owner,
+            operation: new_operation(epoch, self.durability)?,
+            acquired: Vec::new(),
+        })
     }
 
     fn submit(&self, epoch: Epoch, ops: &[Op<'_>], publishing: bool) -> Result<u64> {
@@ -151,9 +249,21 @@ impl Journal<'_> {
 }
 
 impl Publication {
+    fn admission(&self, journal: &Journal<'_>) -> Result<Option<std::sync::Arc<[u8]>>> {
+        journal
+            .durability
+            .acquisitions()
+            .map(|port| port.admission(self.epoch.term.unwrap_or(0), *self.operation))
+            .transpose()
+    }
+    fn finish(&self, journal: &Journal<'_>) {
+        if let Some(port) = journal.durability.acquisitions() {
+            port.finish(*self.operation);
+        }
+    }
     fn reference(&self, ordinal: usize, raw: &[u8]) -> Result<Acquisition> {
         Ok(Acquisition {
-            operation: self.operation,
+            operation: *self.operation,
             ordinal: u32::try_from(ordinal).map_err(Error::backend)?,
             owner: self.owner,
             content: super::ContentId::from_bytes(raw),
@@ -189,122 +299,101 @@ impl Publication {
             if !self.is_empty() {
                 return Err(conflict());
             }
-            self.operation = new_operation(self.epoch)?;
+            self.operation = new_operation(self.epoch, journal.durability)?;
         }
         self.put(journal, raw)
     }
 
-    /// Coalesce fresh ordinal reservations and acquisitions. If a previous
-    /// attempt reached the ledger, resolve each receipt through the ordinary
-    /// retry path, including changed content and partially staged suffixes.
+    /// A manifest is itself a durable owner of its unfinished prefix.
+    /// Reserve that prefix with its pointers in one conditional decision.
     pub fn put_batch_for_owner(
         &mut self,
         journal: &Journal<'_>,
         chunks: &[&[u8]],
     ) -> Result<Vec<ExtentPtr>> {
-        const WINDOW: usize = 16;
         let mut result = Vec::with_capacity(chunks.len());
-        for window in chunks.chunks(WINDOW) {
-            if window.len() == 1
-                || journal
-                    .load(&key(self.reference(self.acquired.len(), &[])?))?
-                    .is_some()
+        for window in chunks.chunks(16) {
+            if journal
+                .load(&key(self.reference(self.acquired.len(), &[])?))?
+                .is_some()
             {
                 for raw in window {
                     result.push(self.put_for_owner(journal, raw)?);
                 }
-                continue;
-            }
-            let rows = window
-                .iter()
-                .enumerate()
-                .map(|(i, raw)| {
-                    let id = self.reference(self.acquired.len() + i, raw)?;
-                    Ok((id, key(id), Receipt(id, State::Prepared).encode()?))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let guard = Op::AssertEq(&self.index, &self.operation);
-            let mut ops = if self.is_empty() {
-                vec![
-                    Op::AssertAbsent(&self.index),
-                    Op::Put(&self.index, &self.operation),
-                ]
             } else {
-                vec![guard]
-            };
-            for (_, k, prepared) in &rows {
-                ops.extend([Op::AssertAbsent(k), Op::Put(k, prepared)]);
+                result.extend(self.stage(journal, window)?);
             }
-            journal.submit(self.epoch, &ops, false)?;
-            let ptrs = journal.slab.stage_references(window, &mut |ptrs| {
-                if ptrs.len() != rows.len() {
-                    return Err(Error::corruption("invalid acquisition batch size"));
-                }
-                let acquired = rows
-                    .iter()
-                    .zip(ptrs)
-                    .map(|((id, _, _), ptr)| Receipt(*id, State::Acquired(*ptr)).encode())
-                    .collect::<Result<Vec<_>>>()?;
-                let mut ops = vec![guard];
-                for ((_, k, prepared), after) in rows.iter().zip(&acquired) {
-                    ops.extend([Op::AssertEq(k, prepared), Op::Put(k, after)]);
-                }
-                journal.submit(self.epoch, &ops, false)?;
-                for ((id, _, _), ptr) in rows.iter().zip(ptrs) {
-                    journal.slab.apply_acquisition(id.token(), *ptr)?;
-                }
-                Ok(ptrs.to_vec())
-            })?;
-            self.acquired
-                .extend(rows.iter().map(|row| row.0).zip(ptrs.iter().copied()));
-            result.extend(ptrs);
         }
         Ok(result)
     }
-
+    fn stage(&mut self, journal: &Journal<'_>, chunks: &[&[u8]]) -> Result<Vec<ExtentPtr>> {
+        let rows = chunks
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| {
+                let id = self.reference(self.acquired.len() + i, raw)?;
+                Ok((id, key(id)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ptrs = journal.slab.stage_references(chunks, &mut |ptrs| {
+            if ptrs.len() != rows.len() {
+                return Err(Error::corruption("invalid acquisition batch size"));
+            }
+            let values = rows
+                .iter()
+                .zip(ptrs)
+                .map(|((id, _), ptr)| Receipt(*id, State::Acquired(*ptr)).encode())
+                .collect::<Result<Vec<_>>>()?;
+            let mut ops = if self.is_empty() {
+                vec![
+                    Op::AssertAbsent(&self.index),
+                    Op::Put(&self.index, self.operation.as_ref()),
+                ]
+            } else {
+                vec![Op::AssertEq(&self.index, self.operation.as_ref())]
+            };
+            let admission = self.admission(journal)?;
+            if let Some(guard) = &admission {
+                ops.push(Op::AssertEq(FLOOR, guard));
+            }
+            for ((_, k), value) in rows.iter().zip(&values) {
+                ops.extend([Op::AssertAbsent(k), Op::Put(k, value)]);
+            }
+            let winners = match journal.submit(self.epoch, &ops, false) {
+                Ok(_) => ptrs.to_vec(),
+                Err(Error::Conflict(_)) => rows
+                    .iter()
+                    .map(|(id, k)| match journal.load(k)? {
+                        Some(Receipt(bound, State::Acquired(ptr))) if bound == *id => Ok(ptr),
+                        _ => Err(conflict()),
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                Err(e) => return Err(e),
+            };
+            if journal.durability.acquisitions().is_none() {
+                for ((id, _), ptr) in rows.iter().zip(&winners) {
+                    journal.slab.apply_acquisition(id.token(), *ptr)?;
+                }
+            }
+            Ok(winners)
+        })?;
+        self.acquired
+            .extend(rows.iter().map(|row| row.0).zip(ptrs.iter().copied()));
+        Ok(ptrs)
+    }
     pub fn put(&mut self, journal: &Journal<'_>, raw: &[u8]) -> Result<ExtentPtr> {
         let id = self.reference(self.acquired.len(), raw)?;
-        let k = key(id);
-        let prepared = Receipt(id, State::Prepared).encode()?;
-        let guard = Op::AssertEq(&self.index, &self.operation);
-        let mut row = journal.load(&k)?;
-        if row.is_none() {
-            let mut ops = vec![Op::AssertAbsent(&k), Op::Put(&k, &prepared)];
-            if id.ordinal == 0 {
-                ops.extend([
-                    Op::AssertAbsent(&self.index),
-                    Op::Put(&self.index, &self.operation),
-                ]);
-            } else {
-                ops.push(guard);
+        match journal.load(&key(id))? {
+            None => self.stage(journal, &[raw])?.pop().ok_or_else(conflict),
+            Some(Receipt(bound, State::Acquired(ptr))) if bound == id => {
+                if journal.durability.acquisitions().is_none() {
+                    journal.slab.apply_acquisition(id.token(), ptr)?;
+                }
+                self.acquired.push((id, ptr));
+                Ok(ptr)
             }
-            match journal.submit(self.epoch, &ops, false) {
-                Ok(_) => row = Some(Receipt(id, State::Prepared)),
-                Err(Error::Conflict(_)) => row = journal.load(&k)?,
-                Err(e) => return Err(e),
-            }
+            _ => Err(conflict()),
         }
-        let Receipt(bound, state) = row.ok_or_else(conflict)?;
-        if bound != id {
-            return Err(conflict());
-        }
-        if matches!(state, State::Committed(..)) {
-            return Err(conflict());
-        }
-        let ptr = Receipt(id, state).acquire(journal.slab, raw, |candidate| {
-            let acquired = Receipt(id, State::Acquired(candidate)).encode()?;
-            let ops = [guard, Op::AssertEq(&k, &prepared), Op::Put(&k, &acquired)];
-            match journal.submit(self.epoch, &ops, false) {
-                Ok(_) => Ok(candidate),
-                Err(Error::Conflict(_)) => match journal.load(&k)? {
-                    Some(Receipt(other, State::Acquired(ptr))) if other == id => Ok(ptr),
-                    _ => Err(conflict()),
-                },
-                Err(e) => Err(e),
-            }
-        })?;
-        self.acquired.push((id, ptr));
-        Ok(ptr)
     }
 
     /// The next ordinal must be absent. A shorter retry cannot silently orphan
@@ -353,21 +442,27 @@ impl Publication {
             return Err(conflict());
         }
         let mut batch = vec![
-            Op::AssertEq(&self.index, &self.operation),
+            Op::AssertEq(&self.index, self.operation.as_ref()),
             Op::AssertAbsent(&next),
             Op::Delete(&self.index),
         ];
+        let admission = self.admission(journal)?;
+        if let Some(guard) = &admission {
+            batch.push(Op::AssertEq(FLOOR, guard));
+        }
         for (k, before, after) in &rows {
             batch.extend([Op::AssertEq(k, before), Op::Put(k, after)]);
         }
         batch.extend_from_slice(ops);
-        submit(&Decision {
+        let result = submit(&Decision {
             epoch: self.epoch,
             scope: journal.scope,
             store: journal.store,
             ops: &batch,
             publishing: true,
-        })
+        });
+        self.finish(journal);
+        result
     }
 
     /// A CAS against every receipt and the owner index is the definitive
@@ -379,14 +474,15 @@ impl Publication {
             let Some(row) = journal.load(&k)? else {
                 break k;
             };
-            if row.0.owner != self.owner || row.0.operation != self.operation {
+            if row.0.owner != self.owner || row.0.operation != *self.operation {
                 return Err(conflict());
             }
             let ptr = match row.1 {
-                State::Prepared => None,
                 State::Acquired(ptr) => {
-                    journal.slab.apply_acquisition(row.0.token(), ptr)?;
-                    Some(ptr)
+                    if journal.durability.acquisitions().is_none() {
+                        journal.slab.apply_acquisition(row.0.token(), ptr)?;
+                    }
+                    ptr
                 }
                 State::Abandoned(ptr) => ptr,
                 _ => return Err(conflict()),
@@ -395,28 +491,35 @@ impl Publication {
                 k,
                 row.encode()?,
                 Receipt(row.0, State::Abandoned(ptr)).encode()?,
-                ptr.map(|ptr| (row.0.token(), ptr)),
+                (row.0.token(), ptr),
             ));
         };
         if rows.is_empty() {
+            self.finish(journal);
             return Ok(());
         }
         let mut ops = vec![
-            Op::AssertEq(&self.index, &self.operation),
+            Op::AssertEq(&self.index, self.operation.as_ref()),
             Op::AssertAbsent(&next),
         ];
         for (k, before, after, _) in &rows {
             ops.extend([Op::AssertEq(k, before), Op::Put(k, after)]);
         }
+        if journal.durability.acquisitions().is_some() {
+            ops.push(Op::Delete(&self.index));
+            journal.submit(self.epoch, &ops, false)?;
+            self.finish(journal);
+            return Ok(());
+        }
         journal.submit(self.epoch, &ops, false)?;
-        let releases = rows.iter().filter_map(|r| r.3).collect::<Vec<_>>();
+        let releases = rows.iter().map(|r| r.3).collect::<Vec<_>>();
         if !releases.is_empty() {
             journal.slab.release_idempotent_batch(&releases)?;
         }
         journal.submit(
             self.epoch,
             &[
-                Op::AssertEq(&self.index, &self.operation),
+                Op::AssertEq(&self.index, self.operation.as_ref()),
                 Op::Delete(&self.index),
             ],
             false,

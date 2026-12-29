@@ -130,6 +130,7 @@ fn storage_iops_config_contract() {
         ("GAMJA_GC_INTERVAL_SECS", "0"),
         ("GAMJA_BLOCK_SHARD", "7"),
         ("GAMJA_NFS_DATASET", "42"),
+        ("GAMJA_NFS_ROOT_TENANT", "catalog-tenant"),
         ("GAMJA_NFS_ROOT_MODE", "0o750"),
         ("GAMJA_NFS_CREATE", "false"),
     ])
@@ -158,7 +159,7 @@ fn storage_iops_config_contract() {
     }
     let base = "devices=[\"/tmp/dev0.img\"]\ntls_dir=\"/tmp/pki\"\n";
     let root = format!(
-        "{base}[nfs_root]\ndataset=42\ncreate=false\nread_only=true\nroot_mode=493\nroot_uid=1000\nroot_gid=1001\n"
+        "{base}[nfs_root]\ntenant=\"catalog-tenant\"\ndataset=42\ncreate=false\nread_only=true\nroot_mode=493\nroot_uid=1000\nroot_gid=1001\n"
     );
     let nfs = |toml: &str, k: &str, v: &str| {
         let mut c: AgentConfig = toml::from_str(toml).unwrap();
@@ -206,7 +207,6 @@ fn storage_iops_config_contract() {
             Some((42, false, false, Some(0o755), Some(1000), Some(1001))),
         ),
         (r, "GAMJA_NFS_DATASET", "42", Some(orig)),
-        (r, "GAMJA_NFS_DATASET", "99", fresh(99)),
         (base, "GAMJA_NFS_ROOT_MODE", "0o750", None),
     ] {
         assert_eq!(nfs(t, k, v).unwrap(), exp, "{k}={v}");
@@ -215,6 +215,7 @@ fn storage_iops_config_contract() {
         ("GAMJA_DEVICES", "/tmp/dev0.img"),
         ("GAMJA_TLS_DIR", "/tmp/pki"),
         ("GAMJA_NFS_DATASET", "42"),
+        ("GAMJA_NFS_ROOT_TENANT", "catalog-tenant"),
     ])
     .unwrap();
     assert_eq!(
@@ -229,6 +230,9 @@ fn storage_iops_config_contract() {
         fresh(42)
     );
     for (t, k, v) in [
+        (r, "GAMJA_NFS_DATASET", "99"),
+        (base, "GAMJA_NFS_DATASET", "42"),
+        (r, "GAMJA_NFS_ROOT_TENANT", ""),
         (r, "GAMJA_NFS_ROOT_MODE", "0o999"),
         (r, "GAMJA_NFS_ROOT_MODE", "0o10000"),
         (r, "GAMJA_NFS_ROOT_UID", "bad"),
@@ -344,14 +348,20 @@ impl ProcessGuard {
     pub(crate) fn drain_stderr(&mut self) -> String {
         fs::read_to_string(&self.stderr_path).unwrap_or_default()
     }
+    fn wait_listener(&mut self) -> SocketAddr {
+        self.wait_address(None)
+    }
     pub(crate) fn wait_ready_ephemeral(&mut self, tls: (&[u8], &[u8], &[u8])) -> SocketAddr {
+        self.wait_address(Some(tls))
+    }
+    fn wait_address(&mut self, tls: Option<(&[u8], &[u8], &[u8])>) -> SocketAddr {
         let dl = Instant::now() + Duration::from_secs(20);
-        let (ca, c, k) = tls;
         loop {
             if let Some(st) = self.child.try_wait().unwrap() {
                 panic!("agent exited ({st}):\n{}", self.drain_stderr());
             }
             if let Some(addr) = parse_ready_rpc_addr(&self.drain_stderr()) {
+                let Some((ca, c, k)) = tls else { return addr };
                 let cli = AgentClient::with_tls(ClientConfig::mtls(addr), ca, c, k);
                 if cli.is_ok_and(|c| c.status().is_ok()) {
                     return addr;
@@ -467,6 +477,252 @@ fn extension_override_contract() -> Result<()> {
 }
 
 #[test]
+fn catalog_claims_survive_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    use replication::{Timer, simulation::Simulation};
+    let pki = test_pki();
+    let sim = Simulation::new(4716, "two replicas, four shards, GC stopped");
+    sim.run_until(1_800_000_000_000);
+    let mut pair = replicated_pair::K4ReplicatedAgentPair::start_with_runtime(
+        dir.path(),
+        "claims",
+        73,
+        false,
+        [1, 2],
+        (None, sim.clone()),
+    )?;
+    let node = pair.primary();
+    let rpc = node.rpc_addr();
+    let cat = pki.catalog(rpc)?;
+    let pt = PlatformTableClient::from_unified(std::sync::Arc::new(pki.platform_table(rpc)?));
+    let mut requests = Vec::new();
+    for kind in [ContainerKind::Bucket, ContainerKind::Share] {
+        let request = Create {
+            kind,
+            ..outbox_fixture::create_bucket_req("photos")
+        };
+        assert!(matches!(
+            cat.create(request.clone()),
+            Err(Error::Unauthorized)
+        ));
+        assert!(cat.containers(kind)?.is_empty());
+        let req = replicated_pair::reserved(&pt, request.clone())?;
+        assert_eq!(replicated_pair::reserved(&pt, request)?, req);
+        let mut wrong = req.clone();
+        wrong.name = "other".into();
+        assert!(matches!(cat.create(wrong), Err(Error::Unauthorized)));
+        requests.push(req);
+    }
+    drop((cat, pt));
+    pair.restart(true)?;
+    let node = pair.primary();
+    let cat = pki.catalog(node.rpc_addr())?;
+    let mut created = Vec::new();
+    for req in requests {
+        let c = cat.create(req.clone())?;
+        assert!(!cat.has_pending(DatasetId(c.dataset))?);
+        created.push((req, c.dataset));
+    }
+    drop(cat);
+    let ds = DatasetId(created[0].1);
+    let body = vec![b'x'; contracts::MAX_BUFFERED_PUT_BYTES + 1];
+    let size = body.len() as u64;
+    let usage = || {
+        node.quota_enforcer()
+            .usage(&pool::QuotaScope::tenant("catalog-tenant"))
+            .map(|u| u.logical_bytes)
+    };
+    node.quota_runtime()
+        .sync_from_quotas(&[quota_enforcement::quota("catalog-tenant", 0, size)])?;
+    let objects = pki.objects(node.rpc_addr(), 1, "user")?;
+    let write = || {
+        objects
+            .put_object_bytes(ds, "body", &body, ObjectCondition::Missing, b"")
+            .map(|v| v.into_info())
+    };
+    let old = write()?;
+    assert_eq!(usage()?, size);
+    let stale = ObjectCondition::Version(old.version);
+    let Some(contracts::puts::PutPreparation::Buffered(late)) = node
+        .microstore_router()
+        .shard_for_dataset_healthy(ds)?
+        .user_objects()
+        .prepare_put(ds, "body", 1)?
+    else {
+        return Err(Error::corruption("missing prepared upload"));
+    };
+    let physical = || node.slab_fabric().cas_index().live_bytes();
+    let held = physical();
+    assert!(held > 0);
+    objects.delete_object(ds, "body", stale)?;
+    let committed = sim.now();
+    assert_eq!(physical(), held);
+    assert_eq!(usage()?, 0);
+    sim.run_until(committed + 1);
+    assert_eq!(sim.now(), committed + 1);
+    let next = write()?;
+    assert_eq!(next.generation, old.generation + 1);
+    assert!(matches!(
+        late.publish(vec![1], ObjectCondition::Any, b""),
+        Err(Error::Conflict(_))
+    ));
+    assert!(objects.delete_object(ds, "body", stale).is_err());
+    assert!(
+        objects
+            .put_object_bytes(ds, "body", b"x", stale, b"")
+            .is_err()
+    );
+    assert_eq!(usage()?, size);
+    use contracts::{
+        branch::{BranchId, BranchScope, BranchSelector, CreateBranchReq, DeleteBranchReq},
+        branch_rpc::BranchRpcReq,
+    };
+    let connect = |node: &AgentNode| {
+        pki.console_peer_pool()
+            .branch_client(node.rpc_addr(), Duration::from_secs(5))
+    };
+    let client = connect(node)?;
+    let branch_id = BranchId::parse("retained")?;
+    let create = || {
+        client.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
+            branch_id: branch_id.clone(),
+            scope: BranchScope::Bucket("photos".into()),
+            parent_branch: None,
+            owner: None,
+            as_of: None,
+        }))
+    };
+    assert!(create().is_err());
+    {
+        let shard = node.microstore_router().shard_for_dataset_healthy(ds)?;
+        let worm = shard.worm_lock_store();
+        let req = pool::SealWormSnapshotReq {
+            lock_id: "snapshot".into(),
+            target: contracts::security_shield::WormLockTarget {
+                scope: "bucket:photos".into(),
+                snapshot_id: "snapshot".into(),
+                branch_id: None,
+                base_generation: worm.capture_baseline_snapshot()?,
+                principal_id: "user:alice".into(),
+                reason: "hold".into(),
+            },
+            sealed_at_ms: sim.now(),
+            retain_secs: 1,
+            sealed_by: "user".into(),
+            objects: vec![pool::WormObjectInput::from_object_info(&next)],
+            pinned_receipts: Vec::new(),
+        };
+        for owners in [1, 2] {
+            node.quota_runtime()
+                .sync_from_quotas(&[quota_enforcement::quota(
+                    "catalog-tenant",
+                    0,
+                    size * owners,
+                )])?;
+            let result = worm.seal_worm_snapshot(&req);
+            if owners == 1 {
+                assert!(matches!(result, Err(Error::ResourceExhausted(_))));
+                assert!(worm.list_worm_locks()?.is_empty());
+            } else {
+                result?;
+                assert_eq!(usage()?, size * owners);
+                sim.run_until(req.sealed_at_ms + 1000);
+                worm.delete_or_expire_worm_lock(&req.lock_id, sim.now())?;
+                assert!(matches!(
+                    worm.get_worm_lock(&req.lock_id),
+                    Err(Error::NotFound)
+                ));
+            }
+            assert_eq!(usage()?, size);
+            assert_eq!(objects.head_object(ds, "body")?.version, next.version);
+        }
+    }
+    let contracts::branch_rpc::BranchRpcResp::CreatedBranch(cut) = create()? else {
+        return Err(Error::corruption("missing branch cut"));
+    };
+    assert_eq!(usage()?, size * 2);
+    let share = Some(DatasetId(created[1].1));
+    let files = pki.files(node.rpc_addr(), share)?;
+    let root = files.export_info()?.root;
+    let ino = files.create(root, "report", FileKind::File, &Default::default(), None)?;
+    let data = &body[..filesystem::BLOCK_BYTES];
+    node.quota_runtime()
+        .sync_from_quotas(&[quota_enforcement::quota("catalog-tenant", 0, size * 3)])?;
+    assert_eq!(files.write(ino, 0, data)?, data.len());
+    drop(files);
+    pair.restart(true)?;
+    let node = pair.primary();
+    let client = connect(node)?;
+    let objects = pki.objects(node.rpc_addr(), 1, "user")?;
+    let charged = || {
+        node.quota_enforcer()
+            .usage(&pool::QuotaScope::tenant("catalog-tenant"))
+            .map(|u| u.logical_bytes)
+    };
+    let files = pki.files(node.rpc_addr(), share)?;
+    let mut actual = vec![0; data.len()];
+    assert_eq!(files.read(ino, 0, &mut actual)?, data.len());
+    assert_eq!(actual, data);
+    assert_eq!(charged()?, 2 * size + data.len() as u64);
+    files.remove(root, "report")?;
+    let selected = BranchSelector {
+        branch_name: Some(branch_id.to_string()),
+        as_of_ms: None,
+    }
+    .encode_envelope("body")?;
+    assert_eq!(charged()?, size * 2);
+    for name in ["body", selected.as_str()] {
+        let mut actual = Vec::new();
+        objects.get_range(&objects.head_object(ds, name)?, 0, size, &mut actual)?;
+        assert_eq!(actual, body);
+        if name == "body" {
+            let condition = ObjectCondition::Version(next.version);
+            for lost in [true, false] {
+                let caller = pki.objects(node.rpc_addr(), 1, "user")?;
+                let reply = caller.delete_object(ds, name, condition);
+                if lost {
+                    drop(reply);
+                    sim.action("delete reply lost");
+                    assert!(matches!(
+                        objects.head_object(ds, name),
+                        Err(Error::NotFound)
+                    ));
+                } else {
+                    assert!(reply.is_ok(), "retry of committed delete: {reply:?}");
+                }
+                assert_eq!(charged()?, size);
+            }
+        }
+    }
+    let historical = BranchId::parse("historical")?;
+    client.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
+        branch_id: historical.clone(),
+        scope: cut.scope,
+        parent_branch: None,
+        owner: None,
+        as_of: Some(contracts::branch::AsOfPoint::Generation(
+            cut.base_generation,
+        )),
+    }))?;
+    assert_eq!(charged()?, size * 2);
+    for (branch_id, remaining) in [(historical, size), (branch_id, 0)] {
+        client.call(&BranchRpcReq::DeleteBranch(DeleteBranchReq { branch_id }))?;
+        assert_eq!(charged()?, remaining);
+    }
+    let rpc = node.rpc_addr();
+    let cat = pki.catalog(rpc)?;
+    let pt = PlatformTableClient::from_unified(std::sync::Arc::new(pki.platform_table(rpc)?));
+    let claims = contracts::ownership::Claims::open(&pt)?;
+    for (req, ds) in created {
+        let c = cat.create(req.clone())?;
+        assert_eq!(c.dataset, ds);
+        assert_eq!(claims.bind(&req, gid(73).0)?.tenant, "catalog-tenant");
+    }
+    assert_eq!(claims.count("catalog-tenant")?, 2);
+    pair.shutdown()
+}
+
+#[test]
 fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("agent.img");
@@ -477,35 +733,22 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
     )?);
     let pki = test_pki();
     let cfg: AgentConfig = toml::from_str(&format!(
-        "node_id=\"agent-standalone-1\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\nmetrics_bind=\"127.0.0.1:0\"\ntls_dir={:?}\nallow_console_admin=true\nbuckets_enabled=true\nshares_enabled=true\n[nfs_root]\ndataset=20\ncreate=true\nroot_mode=493\nroot_uid=0\nroot_gid=0\n[block]\nshard=1\nlocal_writer=\"{}\"\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
+        "node_id=\"agent-standalone-1\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\nmetrics_bind=\"127.0.0.1:0\"\ntls_dir={:?}\nallow_console_admin=true\nbuckets_enabled=true\nshares_enabled=true\n[nfs_root]\ntenant=\"catalog-tenant\"\ndataset=20\ncreate=true\nroot_mode=493\nroot_uid=0\nroot_gid=0\n[block]\nshard=1\nlocal_writer=\"{}\"\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
         img.to_str().unwrap(), pki.tls_dir_str(), "11".repeat(16)
     )).unwrap();
+    let mut bad = cfg.clone();
+    bad.nfs_root.as_mut().unwrap().tenant = "missing".into();
+    let closed = AgentNode::start(bad)?;
+    assert!(
+        pki.files(closed.rpc_addr(), Some(DatasetId(20)))?
+            .export_info()
+            .is_err()
+    );
+    closed.shutdown()?;
     let node = AgentNode::start(cfg)?;
     let (rpc, metrics) = (node.rpc_addr(), node.metrics_addr().unwrap());
-
-    let cat = pki.catalog(rpc)?;
-    let photos = cat.create(Create {
-        kind: ContainerKind::Bucket,
-        name: "photos".into(),
-        read_only: false,
-        uid: None,
-        gid: None,
-        mode: None,
-        creation_token: None,
-    })?;
-    assert!(
-        cat.containers(ContainerKind::Bucket)?[0].name == "photos"
-            && !cat.has_pending(DatasetId(photos.dataset))?
-    );
-    let b = cat.create(Create {
-        kind: ContainerKind::Bucket,
-        name: "logs".into(),
-        read_only: false,
-        uid: None,
-        gid: None,
-        mode: None,
-        creation_token: None,
-    })?;
+    let pt = PlatformTableClient::from_unified(std::sync::Arc::new(pki.platform_table(rpc)?));
+    let b = pki.create(rpc, outbox_fixture::create_bucket_req("logs"))?;
     let objs = pki.objects(rpc, 1, "user")?;
     let put = objs
         .put_object_bytes(
@@ -520,7 +763,6 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
     objs.get_range(&put, 0, put.size, &mut got)?;
     assert_eq!(got, b"gamja-agent-payload");
 
-    let pt = PlatformTableClient::from_unified(std::sync::Arc::new(pki.platform_table(rpc)?));
     let tid = pt.ensure_table(&s3_multipart_spec())?;
     pt.tables().put_item(&PutItemReq {
         table_id: tid,
@@ -657,19 +899,17 @@ fn static_mtls_agent_enforces_spiffe_role_rbac_and_config_guards() -> Result<()>
         ("GAMJA_TLS_DIR", tls_dir.to_str().unwrap()),
     ])?)?;
     let addr = node.rpc_addr();
-    let cat = CatalogClient::with_tls(ClientConfig::mtls(addr), &ca_pem, &sc, &sk)?;
-    let archive_ds = DatasetId(
-        cat.create(Create {
-            kind: ContainerKind::Bucket,
-            name: "archive".into(),
-            read_only: false,
-            uid: None,
-            gid: None,
-            mode: None,
-            creation_token: None,
-        })?
-        .dataset,
-    );
+    let (cert, key) = sign_leaf(&ca, now, 5, PeerRole::Console, "console-1")?;
+    let cat = CatalogClient::with_tls(ClientConfig::mtls(addr), &ca_pem, &cert, &key)?;
+    let tables = PlatformTableClient::from_unified(node.table_router().unwrap());
+    let reserved =
+        replicated_pair::reserved(&tables, outbox_fixture::create_bucket_req("archive"))?;
+    let gateway = CatalogClient::with_tls(ClientConfig::mtls(addr), &ca_pem, &sc, &sk)?;
+    assert!(matches!(
+        gateway.create(reserved.clone()),
+        Err(Error::Unauthorized)
+    ));
+    let archive_ds = DatasetId(cat.create(reserved)?.dataset);
     let s3c = ObjectClient::with_tls(ClientConfig::mtls(addr), 1, &ca_pem, &sc, &sk)?;
     s3c.clone().with_scope("user")?.put_object_bytes(
         archive_ds,
@@ -759,16 +999,7 @@ mod online_gc {
             node.microstore_router().primary_shard().raw_store(),
         );
         let data_ds = DatasetId(
-            pki.catalog(rpc)?
-                .create(Create {
-                    kind: ContainerKind::Bucket,
-                    name: "data".into(),
-                    read_only: false,
-                    uid: None,
-                    gid: None,
-                    mode: None,
-                    creation_token: None,
-                })?
+            pki.create(rpc, crate::outbox_fixture::create_bucket_req("data"))?
                 .dataset,
         );
         let objs = pki.objects(rpc, 1, "user")?;

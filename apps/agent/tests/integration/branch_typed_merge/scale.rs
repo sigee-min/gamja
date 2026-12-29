@@ -35,6 +35,7 @@ fn measure_for_table_size(total_rows: i64, changed_rows: i64) -> Result<(u64, u6
     assert_eq!(stores.shards().len(), 4);
     let tid = TableId(506);
     let shard = stores.shard_for_key_healthy(&tid.0.to_be_bytes())?;
+    let _workers = gamja_agent::lifecycle::ApprovalWorkers::start(&[(&shard.owner, 1)])?;
     let store = shard.raw_store();
     let rt = TableRuntime::open(
         Arc::clone(&store),

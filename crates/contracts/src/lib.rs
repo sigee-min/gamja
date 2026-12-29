@@ -61,6 +61,8 @@ pub mod object_condition;
 pub mod object_meta;
 #[cfg(feature = "control")]
 pub mod ops;
+#[cfg(feature = "table")]
+pub mod ownership;
 #[cfg(feature = "files")]
 pub use unified_view as projection;
 #[cfg(feature = "table")]
@@ -91,7 +93,6 @@ pub mod secret;
 pub mod serde_defaults;
 #[cfg(feature = "object")]
 pub mod shard;
-#[cfg(any(feature = "control", feature = "table"))]
 mod shared_ids;
 #[cfg(feature = "control")]
 pub mod shield;
@@ -175,12 +176,9 @@ pub use unified_view::{
 
 #[cfg(feature = "object")]
 use model::{
-    CommittedObject, DatasetId, ObjectCondition, ObjectInfo, ObjectPage, OperationCursor,
-    OperationDecision, OperationId, PreparedReceipt, Result, UploadRequest,
+    CommittedObject, DatasetId, ObjectCondition, ObjectInfo, ObjectPage, OperationDecision,
+    OperationId, PreparedReceipt, Result, UploadRequest,
 };
-
-#[cfg(feature = "object")]
-pub const MAX_DECISION_BATCH: usize = 128;
 
 #[cfg(feature = "object")]
 pub const MAX_OBJECT_BATCH: usize = 128;
@@ -189,7 +187,7 @@ pub const MAX_BUFFERED_PUT_BYTES: usize = 1024 * 1024;
 
 /// Shared embedded operation identity allocator; independent logical namespaces must not collide.
 #[cfg(feature = "object")]
-pub trait OperationAllocator: Send + Sync {
+pub trait OperationAllocator: storage::ImmutableReferences + Send + Sync {
     fn allocate_operation(&self, dataset: DatasetId) -> Result<OperationId>;
 }
 
@@ -412,29 +410,13 @@ pub trait NamespacePort: MetadataPort {
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()>;
 }
 
-#[cfg(feature = "object")]
-pub const MAX_DECISION_OUTBOX: usize = 4096;
-
-/// Durable bounded terminal-decision delivery queue, independent of retained operation history.
-#[cfg(feature = "object")]
-pub trait DecisionOutbox {
-    fn scan_outbox(
-        &self,
-        after: Option<OperationCursor>,
-        limit: usize,
-    ) -> Result<Vec<OperationDecision>>;
-    fn acknowledge(&self, decision: &OperationDecision) -> Result<()>;
-}
-
 /// Authoritative upload-decision and object-head metadata contract.
 ///
 /// Coordinates two-phase upload lifecycles (`PENDING` -> `COMMITTED` or `ABORTED`) with
-/// durable persistence and strictly ordered decision scans. Conflicting reuse of an
+/// durable persistence in the reference transaction. Conflicting reuse of an
 /// [`OperationId`] returns [`model::Error::Conflict`], and `COMMITTED` decisions are irreversible.
 #[cfg(feature = "object")]
 pub trait MetadataPort {
-    fn decision_outbox(&self) -> &dyn DecisionOutbox;
-
     /// Persist PENDING; the same operation ID with a different request must conflict.
     fn begin_upload(&self, request: &UploadRequest) -> Result<()>;
     /// Atomically publish the object and COMMITTED decision with durable persistence.
@@ -465,7 +447,7 @@ pub struct PreparedBlob {
 /// payloads before returning a [`PreparedReceipt`], validate byte ranges with checked
 /// arithmetic, and apply coordinator [`OperationDecision`] records idempotently.
 #[cfg(feature = "object")]
-pub trait BlobPort {
+pub trait BlobPort: storage::ImmutableReferences {
     fn verified_frames(&self) -> Option<&dyn frames::VerifiedBlobSource> {
         None
     }

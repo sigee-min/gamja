@@ -1,5 +1,5 @@
 //! `SlabFabric` verification, RS/LRC reconstruction, healed-slab WAL commits, and GC helpers
-//! consumed by `BitRotScrubber`, `SelfHealer`, and `OrphanShardGc`.
+//! consumed by `BitRotScrubber` and `SelfHealer`.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -9,12 +9,12 @@ use super::{
 };
 use contracts::{
     replication::ReplicaId,
-    slab::{SlabId, SlabLoc},
+    slab::{SlabId, SlabLoc, SlabRef},
 };
 use erasure::ErasureCodec;
 use model::{ChunkId, Error, Result, crypto::ct_eq, exec::global_fanout_pool, io, time::now_ms};
 use placement::ClusterMap;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 
 /// Per-shard integrity outcome recorded by [`SlabFabric::probe_stripe_shards`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,7 +106,7 @@ impl SlabFabric {
         let cfg = self.config.read();
         let policy = cfg.placement_policy.load();
         let plan = super::topology::plan_placement_with_policy(
-            SlabId(1),
+            self.slab_ref(SlabId(1)),
             &cfg.targets,
             cfg.cluster_map.as_ref(),
             cfg.primary_hint,
@@ -116,60 +116,27 @@ impl SlabFabric {
         Ok(plan.profile)
     }
 
-    /// Retire an empty or superseded slab in `StripeDir`, `CasIndex`, and `MetaWal`.
-    /// Returns `Ok(None)` (retry on a later pass) if `slab_id` is currently active, is the target
-    /// of an in-flight stripe or delta publication (slab write pin), or is already removed.
-    pub fn retire_slab_for_gc(&self, slab_id: SlabId) -> Result<Option<Arc<SlabLoc>>> {
-        self.checkpoint_wal_if_needed()?;
-        if !self.close_slab_for_retire(slab_id) {
-            return Ok(None);
-        }
-        let loc = if let Some(wal) = &self.wal {
-            let Some(loc) = wal.apply_retire_slab(&self.directory, &self.cas, slab_id)? else {
-                return Ok(None);
-            };
-            self.checkpoint_wal_if_needed()?;
-            loc
-        } else {
-            let Some(loc) = self.directory.remove_slab(slab_id) else {
-                return Ok(None);
-            };
-            self.cas.mark_slab_retired(slab_id);
-            loc
-        };
-        self.delta_index.invalidate_slab(slab_id);
-        self.slab_plans.lock().remove(&slab_id);
-        self.retired_slabs.write().insert(slab_id);
-        Ok(Some(loc))
-    }
-
-    /// Shared slab write-pin gate for retirement: under `packer` (so the active slab cannot
-    /// rotate and a packed stripe cannot pin concurrently) refuse the active slab, then close
-    /// `slab_id` through [`super::cas::CasIndex::try_close_unpinned_slab`] unless an in-flight
-    /// stripe pins it. Never waits while holding `packer`.
-    fn close_slab_for_retire(&self, slab_id: SlabId) -> bool {
-        let packer = self.packer.lock();
-        let comp_packer = self.compaction_packer.lock();
-        slab_id != packer.active_slab_id()
-            && comp_packer
-                .as_ref()
-                .is_none_or(|cp| cp.active_slab_id() != slab_id)
-            && self.cas.try_close_unpinned_slab(slab_id)
-    }
-
     /// Atomically persist repaired shard locations, offsets, and digests into `StripeDir` and `MetaWal`.
     pub fn commit_healed_slab(
         &self,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         new_location: Arc<SlabLoc>,
         new_stripes: Vec<Arc<StripeRecord>>,
     ) -> Result<bool> {
+        // Only the holders that the repair moved a fragment to are new.
+        let mut moved = (*new_location).clone();
+        if let Some(held) = self.directory.locate_arc(slab_id) {
+            moved.shards.retain(|shard| !held.shards.contains(shard));
+        }
+        let published = self.publication(std::iter::once(&moved))?;
         self.delta_index.invalidate_slab(slab_id);
+        let superseded = moved.shards.len() as u64;
         let updated = if let Some(wal) = &self.wal {
             let updated =
                 wal.apply_healed_slab(&self.directory, slab_id, new_location, new_stripes)?;
             if updated {
                 self.slab_plans.lock().remove(&slab_id);
+                drop(published);
                 self.checkpoint_wal_if_needed()?;
             }
             updated
@@ -182,6 +149,10 @@ impl SlabFabric {
             }
             updated
         };
+        if updated {
+            self.superseded_shards
+                .fetch_add(superseded, Ordering::Relaxed);
+        }
         Ok(updated)
     }
 
@@ -369,7 +340,7 @@ impl SlabFabric {
 
     /// Encode an on-disk [`SegmentHeader`] for appending repaired shards onto replacement nodes.
     pub fn encode_segment_header(
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         profile: ErasureProfile,
         epoch: u64,

@@ -123,6 +123,7 @@ pub struct TableWriteTx {
     multivec_cache: Option<MultiVectorIndexCache>,
     multivec_deltas: Vec<MultiVecDelta>,
     pub(super) staged_extents: Staging,
+    bound_releases: Vec<([u8; 32], ExtentPtr)>,
     pending_slab_releases: Vec<ExtentPtr>,
     row_releases: Vec<rows::Release>,
     savepoints: Vec<child::SavepointUndo>,
@@ -132,13 +133,20 @@ pub struct TableWriteTx {
 /// a safe wire bound before the prefix commits. Only the slab knows the eventual
 /// codec, so size each chunk as the widest pointer without hashing or staging it.
 fn sizing_extent(len: usize) -> Result<ExtentPtr> {
-    use contracts::slab::{BaseCodec, BasePtr, Codec, ContentId, SlabId};
+    use contracts::slab::{
+        BaseCodec, BasePtr, Codec, ContentId, Generation, SlabId, SlabRef, StoreId,
+    };
 
     let raw_len = u32::try_from(len)
         .map_err(|_| Error::InvalidArgument("slab chunk length exceeds u32".into()))?;
     let base = BasePtr {
         content_id: ContentId::ZERO,
-        slab_id: SlabId(1),
+        // A placeholder: only the encoded width of the pointer is used.
+        slab_id: SlabRef {
+            store: StoreId([1; 16]),
+            slot: SlabId(1),
+            generation: Generation::FIRST,
+        },
         byte_offset: 0,
         stored_len: raw_len,
         raw_len,
@@ -178,6 +186,7 @@ impl TableWriteTx {
                 bridge: super::BridgeSlot::default(),
                 groups: Vec::new(),
             },
+            bound_releases: Vec::new(),
             pending_slab_releases: Vec::new(),
             row_releases: Vec::new(),
             savepoints: Vec::new(),
@@ -264,6 +273,7 @@ impl TableWriteTx {
         self.tx_ops = 0;
         self.estimated_bytes = 8;
         self.pending_slab_releases.clear();
+        self.bound_releases.clear();
         for (key, value) in entries {
             // None of the four LIRE value formats permits an empty payload.
             let bytes = match value {

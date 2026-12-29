@@ -10,10 +10,7 @@ use filesystem::objects::{
     BranchedObjectService, ObjectBranchStore, ObjectBranchView, decode_branch_object_key,
     encode_branch_object_key,
 };
-use model::{
-    DatasetId, Error, ObjectCondition, ObjectInfo, ObjectMutation, ObjectPage, PreparedReceipt,
-    Result,
-};
+use model::{DatasetId, Error, ObjectCondition, ObjectInfo, ObjectMutation, ObjectPage, Result};
 use parking_lot::Mutex;
 use pool::{
     MicroStoreRouter, MicroStoreShard,
@@ -26,7 +23,7 @@ use std::{
 };
 
 /// [`ObjectBranchView`] backed by Wave 1's [`pool::branch::BranchOverlayView`].
-pub struct PoolObjectBranchView(BranchOverlayView);
+pub struct PoolObjectBranchView(BranchOverlayView, Arc<pool::approval::Runtime>);
 
 impl ObjectBranchView for PoolObjectBranchView {
     fn branch_id(&self) -> &BranchId {
@@ -41,24 +38,22 @@ impl ObjectBranchView for PoolObjectBranchView {
         self.0.get(key)
     }
 
-    fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.0.put(key, value)
-    }
-
-    fn put_receipt(
+    fn publish(
         &self,
         key: &[u8],
-        receipt: &PreparedReceipt,
-        app_meta: &[u8],
-        classify: &dyn Fn(Option<&[u8]>) -> Result<ObjectMutation>,
+        input: &mut dyn std::io::Read,
+        encode: &dyn Fn(&model::PreparedReceipt) -> model::Result<Vec<u8>>,
+        check: &dyn Fn(Option<&[u8]>) -> model::Result<model::ObjectMutation>,
+    ) -> model::Result<(contracts::PreparedBlob, model::ObjectMutation)> {
+        self.0.publish_object(&self.1, key, input, encode, check)
+    }
+    fn edit(
+        &self,
+        edits: &[(&[u8], &[u8])],
+        check: &dyn Fn(Option<&[u8]>) -> Result<ObjectMutation>,
     ) -> Result<ObjectMutation> {
-        self.0.put_receipt_with(key, receipt, app_meta, classify)
+        self.0.edit_objects(&self.1, edits, check)
     }
-
-    fn delete(&self, key: &[u8]) -> Result<()> {
-        self.0.delete(key)
-    }
-
     fn scan_prefix(
         &self,
         prefix: &[u8],
@@ -76,6 +71,7 @@ impl ObjectBranchView for PoolObjectBranchView {
 #[derive(Clone)]
 pub struct PoolObjectBranchStore {
     catalog: BranchStore,
+    runtime: Arc<pool::approval::Runtime>,
 }
 
 impl PoolObjectBranchStore {
@@ -83,6 +79,7 @@ impl PoolObjectBranchStore {
     pub fn for_shard(shard: &MicroStoreShard) -> Self {
         Self {
             catalog: shard.branch_store(),
+            runtime: shard.runtime().clone(),
         }
     }
 }
@@ -94,7 +91,7 @@ impl ObjectBranchStore for PoolObjectBranchStore {
         as_of: Option<AsOfPoint>,
     ) -> Result<Arc<dyn ObjectBranchView>> {
         let view = self.catalog.open_view(branch_id, as_of)?;
-        Ok(Arc::new(PoolObjectBranchView(view)))
+        Ok(Arc::new(PoolObjectBranchView(view, self.runtime.clone())))
     }
 
     fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
@@ -132,8 +129,6 @@ impl ShardedBranchBackend {
         let svc = Arc::new(BranchedObjectService::new(
             Arc::clone(&self.inner),
             branch_store,
-            shard.pool().blob(),
-            shard.pool().metadata(),
         ));
         guard.insert(shard.shard_id, Arc::clone(&svc));
         Ok(svc)

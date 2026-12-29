@@ -43,7 +43,7 @@ impl Staging {
 
 fn stored_row(key: &[u8]) -> Result<Option<bool>> {
     let Some(inner) = br::versioned_user_key(key)? else {
-        return Ok(crate::keys::is_stored_row(key).then_some(false));
+        return Ok(contracts::slab::acquisition::row::descriptor_key(key).then_some(false));
     };
     Ok(crate::keys::is_stored_row(&inner).then_some(true))
 }
@@ -59,8 +59,17 @@ fn payload(nested: bool, raw: &[u8]) -> Result<&[u8]> {
 }
 
 impl TableWriteTx {
+    pub(in crate::engine) fn retire_descriptor(&mut self, raw: &[u8]) -> Result<()> {
+        self.bound_releases.extend(
+            row::decode(raw)?
+                .into_iter()
+                .map(|(id, ptr)| (id.token(), ptr)),
+        );
+        Ok(())
+    }
+
     pub(in crate::engine) fn bind_row(&self, raw: Vec<u8>) -> Result<Vec<u8>> {
-        if !matches!(raw.first(), Some(&ROW_TAG_SLAB | &ROW_TAG_SLAB_MULTI)) {
+        if self.manifest.is_some() || self.publication.is_some() {
             return Ok(raw);
         }
         if self.sizing_only && self.staged_extents.bridge.configured() {

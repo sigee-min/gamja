@@ -18,9 +18,10 @@ use crate::catchup::FetchSlice;
 use crate::{CatchupLog, leader_match::LeaderMatch};
 use bytes::Bytes;
 use contracts::replication::{
-    AuthorityTerm, LogCursor, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, ReplicaGroupId, ReplicaId,
-    ReplicatedBatch, ReplicatedEntry, decode_shard_route, encode_shard_route,
+    AuthorityTerm, Configuration, LogCursor, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, ReplicaGroupId,
+    ReplicaId, ReplicatedBatch, ReplicatedEntry, decode_shard_route, encode_shard_route,
 };
+use contracts::slab::SlabRef;
 use model::{ChunkId, Error, Result};
 use parking_lot::Mutex;
 use std::{
@@ -39,8 +40,67 @@ pub struct RoutedShardItem<'a> {
     pub payload: Bytes,
 }
 
+/// What a member proved, held until the decision relying on it is durable.
+pub struct BodyProof<'a>(Box<dyn Fn() -> Result<()> + 'a>);
+
+impl<'a> BodyProof<'a> {
+    pub fn new(validate: impl Fn() -> Result<()> + 'a) -> Self {
+        Self(Box::new(validate))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        (self.0)()
+    }
+}
+
+/// The body this member cannot prove. A missing, unknown or different body is
+/// a refusal that names it, never a skip.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BodyRefusal {
+    pub slab: SlabRef,
+    pub shard: Option<u8>,
+}
+
+impl BodyRefusal {
+    pub fn of(error: &Error) -> Option<&Self> {
+        match error {
+            Error::Backend(cause) => cause.downcast_ref(),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for BodyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "body unproved: slab {}", self.slab)?;
+        match self.shard {
+            Some(shard) => write!(f, " shard {shard}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for BodyRefusal {}
+
 /// Narrow hexagonal port onto the local approval journal (`pool::approval::Runtime`).
 pub trait ApprovalApplyPort: Send + Sync {
+    fn checkpoint_view(&self, cursor: LogCursor) -> Result<volume::Snapshot>;
+    fn install_checkpoint(&self, cursor: LogCursor, rows: &mut crate::CheckpointRows)
+    -> Result<()>;
+
+    /// Rebuild local pins before the first archive anchor, including on interrupted install.
+    fn restore_checkpoint(&self) -> Result<()>;
+
+    /// Read back every body that `entries` assign to this member under `under`.
+    fn verify_bodies(
+        &self,
+        under: &Configuration,
+        entries: &[ReplicatedEntry],
+    ) -> Result<BodyProof<'_>>;
+
+    /// The same for the bodies that the applied rows already name.
+    fn verify_stored(&self, under: &Configuration) -> Result<BodyProof<'_>>;
+
     /// Leadership requires proven journal references and enough metadata space
     /// for outstanding reservations.
     fn require_leadable(&self) -> Result<()> {
@@ -75,7 +135,11 @@ pub trait ApprovalApplyPort: Send + Sync {
     fn append_replicated_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize>;
 
     /// Durably append an uncommitted leadership barrier created in `term`; returns its order.
-    fn append_barrier(&self, term: u64) -> Result<u64>;
+    fn append_control(
+        &self,
+        term: u64,
+        config: Option<&contracts::replication::Configuration>,
+    ) -> Result<u64>;
 
     /// Project every held entry through `order` (the caller asserts it is committed).
     fn project_through(&self, order: u64) -> Result<u64>;
@@ -219,10 +283,14 @@ impl ReplicatedLog {
     ///
     /// Returns the cursor the barrier follows and the barrier as a shippable entry. Like every
     /// appended entry it is uncommitted until a quorum of `term` holds it.
-    pub fn append_barrier(&self, term: AuthorityTerm) -> Result<(LogCursor, ReplicatedEntry)> {
+    pub fn append_control(
+        &self,
+        term: AuthorityTerm,
+        config: Option<&contracts::replication::Configuration>,
+    ) -> Result<(LogCursor, ReplicatedEntry)> {
         let _commit = self.commit.lock();
         let prev = self.last_log()?;
-        let order = self.journal()?.append_barrier(term.get())?;
+        let order = self.journal()?.append_control(term.get(), config)?;
         if order != prev.order + 1 {
             return Err(Error::Corruption(
                 "leadership barrier does not follow the held log end".into(),

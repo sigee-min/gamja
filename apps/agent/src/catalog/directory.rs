@@ -9,9 +9,15 @@ use super::{
 use contracts::{
     containers::{BucketLifecycle, Container, Create, Directory, Kind, RetireKind},
     files::{FilesError, FilesNamespaceReadPort},
+    ownership::{ClaimCatalog, Claims, ContainerClaim, OwnerRecord, OwnerState, Settlement},
 };
 use model::{DatasetId, Error, Result};
 use std::sync::Arc;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static INTERRUPT_AFTER_INSERT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 impl Catalog {
     pub(super) fn check_empty(&self, c: &Container) -> Result<()> {
@@ -20,6 +26,9 @@ impl Catalog {
             return Err(Error::Conflict("container has unfinished uploads".into()));
         }
         if kind == Kind::Share {
+            if c.slot == 0 {
+                return Err(Error::conflict("configured root cannot be deleted"));
+            }
             if self
                 .active
                 .load()
@@ -47,7 +56,7 @@ impl Catalog {
             {
                 return Err(Error::Conflict("bucket is not empty".into()));
             }
-            if self.root_nfs_dataset == Some(c.dataset) {
+            if self.root_nfs_dataset() == Some(c.dataset) {
                 let f = self.cached_files(c.dataset).ok_or(Error::NotFound)?;
                 if !f.readdir(f.root(), 0, 1)?.entries.is_empty() {
                     return Err(Error::Conflict("bucket is not empty".into()));
@@ -57,30 +66,32 @@ impl Catalog {
         Ok(())
     }
 
-    fn retire_active(&self, c: &Container) -> Result<Vec<KvMutation>> {
-        let kind = c.kind;
-        let k = container_key(kind, &c.name);
-        let bytes = self.records.load(&k)?.ok_or(Error::NotFound)?;
-        let mut r: ContainerRecord = decode(&bytes)?;
-        if !r.matches_identity(kind, &c.name)
-            || r.container.dataset != c.dataset
-            || r.container.revision != c.revision
-        {
-            return Err(Error::Conflict("retirement incarnation changed".into()));
-        }
-        r.phase = r.phase.delete()?;
-        Self::retirement_changes(&r, k)
-    }
-
-    pub(super) fn retirement_changes(r: &ContainerRecord, k: String) -> Result<Vec<KvMutation>> {
+    pub(super) fn retirement_changes(
+        &self,
+        r: &ContainerRecord,
+        k: String,
+    ) -> Result<Vec<KvMutation>> {
         let c = &r.container;
         let kind = c.kind;
+        let token = r.owner.as_deref().ok_or(Error::Unauthorized)?;
+        let mut owner = self.owner_record(token)?;
+        if !matches!(owner.state, OwnerState::Bound(id) | OwnerState::DeletePrepared(id) if id == c.dataset)
+        {
+            return Err(Error::conflict("deletion decision changed"));
+        }
+        owner.state = OwnerState::Deleted(c.dataset);
         let retire_kind = match kind {
             Kind::Bucket => RetireKind::Bucket,
             Kind::Share => RetireKind::Share,
         };
         let mut changes = vec![
-            put_kv(k.clone(), encode(r)?),
+            put_kv(owner_key(token), encode(&owner)?),
+            put_kv(format!("deleted/{k}"), encode(&c.revision)?),
+            KvMutation {
+                key: k.clone(),
+                condition: KvCondition::Any,
+                value: None,
+            },
             KvMutation {
                 key: format!("active/{k}"),
                 condition: KvCondition::Any,
@@ -93,7 +104,6 @@ impl Catalog {
                 encode(&RetiredRecord {
                     kind: retire_kind,
                     dataset: c.dataset,
-                    container_key: Some(k.clone()),
                     phase: RetirePhase::FenceHistory,
                     owner_shard: None,
                     history_shard: None,
@@ -131,7 +141,7 @@ impl Catalog {
 
     fn close_root_nfs_gate(&self, kind: Kind) -> Result<Option<super::active::ClosedGate>> {
         if kind == Kind::Share {
-            self.root_nfs_dataset
+            self.root_nfs_dataset()
                 .map(|d| self.gates[d as usize % 64].close())
                 .transpose()
         } else {
@@ -144,6 +154,7 @@ impl Catalog {
         k: &str,
         r: &Create,
         mut pending: ContainerRecord,
+        created: Option<ControlRecord>,
     ) -> Result<Container> {
         if !pending.matches_identity(r.kind, &r.name) {
             return Err(Error::corruption("invalid pending container identity"));
@@ -153,19 +164,13 @@ impl Catalog {
             || pending.uid != r.uid.unwrap_or(0)
             || pending.gid != r.gid.unwrap_or(0)
             || pending.mode != r.mode.unwrap_or(0o755)
-            || (r.kind != Kind::Bucket && pending.container.creation_token != r.creation_token)
+            || pending.container.creation_token != r.creation_token
         {
             return Err(Error::Conflict(
                 "pending creation has different settings".into(),
             ));
         }
-        let mut token_commit = None;
-        if r.kind == Kind::Bucket && pending.container.creation_token != r.creation_token {
-            pending.container.creation_token = r.creation_token.clone();
-            let bytes = encode(&pending)?;
-            token_commit = Some(self.records.commit(|_| Ok(vec![put_kv(k.into(), bytes)]))?);
-        }
-        let _root_gate = self.close_root_nfs_gate(r.kind)?;
+
         self.active.load().validate_insert(&pending.container)?;
         self.microstore_router
             .pin_dataset_healthy(DatasetId(pending.container.dataset))?;
@@ -174,9 +179,13 @@ impl Catalog {
         let bytes = encode(&pending)?;
         let committed = self.records.commit(|_| Ok(vec![put_kv(k.into(), bytes)]))?;
         let route = self.cached_route(&pending.container)?;
-        self.update_active(|active| active.insert(pending.container.clone(), route))?;
-        if let Some(token) = &token_commit {
-            self.observe_commit(token);
+        let claim = self.bound_owner(
+            pending.owner.as_deref().ok_or(Error::Unauthorized)?,
+            &pending.container,
+        )?;
+        self.update_active(|active| active.insert(pending.container.clone(), claim, route))?;
+        if let Some(commit) = &created {
+            self.observe_commit(commit);
         }
         self.observe_commit(&committed);
         Ok(pending.container)
@@ -186,7 +195,7 @@ impl Catalog {
         if kind != Kind::Share {
             return Ok(());
         }
-        if let Some(d) = self.root_nfs_dataset {
+        if let Some(d) = self.root_nfs_dataset() {
             let f = self.cached_files(d).ok_or(Error::NotFound)?;
             match f.lookup(f.root(), name) {
                 Err(FilesError::NotFound) => {}
@@ -208,7 +217,10 @@ impl Catalog {
                 .checked_add(1)
                 .filter(|n| *n < u64::MAX)
                 .ok_or_else(|| Error::ResourceExhausted("dataset identifiers exhausted".into()))?;
-            if self.active.load().datasets.contains_key(&d) {
+            if self.root_nfs_dataset() == Some(d)
+                || control.root_dataset == Some(d)
+                || self.active.load().datasets.contains_key(&d)
+            {
                 continue;
             }
             if !self
@@ -272,6 +284,21 @@ impl Directory for Catalog {
             return Ok(BucketLifecycle::Absent { retired_through });
         };
         let record: ContainerRecord = decode(&raw)?;
+        if record.phase == ContainerPhase::Reserved
+            && record.matches_identity(Kind::Bucket, name)
+            && let Some(token) = &record.owner
+            && self.owner_record(token)?.state
+                == OwnerState::DeletePrepared(record.container.dataset)
+        {
+            drop(_guard);
+            self.finish_delete(&record)?;
+            let _guard = self.mutation.lock();
+            let retired_through = self.epoch.load(std::sync::atomic::Ordering::Acquire);
+            return match self.records.load(&container_key(Kind::Bucket, name))? {
+                Some(raw) => decode::<ContainerRecord>(&raw)?.bucket_lifecycle(name),
+                None => Ok(BucketLifecycle::Absent { retired_through }),
+            };
+        }
         record.bucket_lifecycle(name)
     }
 
@@ -286,32 +313,139 @@ impl Directory for Catalog {
     fn bucket_instance(&self, name: &str) -> Result<contracts::containers::BucketInstance> {
         self.refresh_replica()?;
         if let Some(c) = self.active.load().get(Kind::Bucket, name) {
-            return Ok(c.bucket_instance());
+            return c.bucket_instance();
         }
         self.refresh_from_store_if_stale()?;
         self.active
             .load()
             .get(Kind::Bucket, name)
-            .map(|c| c.bucket_instance())
-            .ok_or(Error::NotFound)
+            .ok_or(Error::NotFound)?
+            .bucket_instance()
     }
 
     fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        self.refresh_replica()?;
-        let lease = self.gates[dataset.0 as usize % 64].enter()?;
-        if !self.active.load().datasets.contains_key(&dataset.0)
-            && self.root_nfs_dataset != Some(dataset.0)
-        {
-            self.refresh_from_store_if_stale()?;
-            if !self.active.load().datasets.contains_key(&dataset.0) {
-                return Err(Error::NotFound);
-            }
-        }
-        Ok(Box::new(lease))
+        self.enter_route(dataset)
+            .map(|(lease, _)| Box::new(lease) as Box<dyn Send + Sync>)
     }
 
     fn create(&self, r: Create) -> Result<Container> {
         validate_create(&r)?;
+        if r.creation_token.is_none() || self.is_follower() {
+            return Err(Error::Unauthorized);
+        }
+        let claims = Claims::open(self.claim_tables.get().ok_or(Error::Unauthorized)?)?;
+        let claim = if r.kind == Kind::Bucket
+            && r.creation_token.as_deref().is_some_and(|t| t.contains(':'))
+        {
+            claims.bind_bucket(&r, self.home)?
+        } else {
+            claims.bind(&r, self.home)?
+        };
+        match self.create_claimed(&claims, &claim) {
+            Ok(container) => Ok(container),
+            Err(error) => {
+                // Missing-owner CAS, never the original error, proves abort.
+                if self.cancel_claimed(&claims, &claim).is_ok() {
+                    claims.release(&claim, self)?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn delete(&self, kind: Kind, name: &str, revision: u64) -> Result<()> {
+        let key = container_key(kind, name);
+        let record = {
+            let _mutation = self.mutation.lock();
+            self.refresh_from_store_locked()?;
+            let Some(raw) = self.records.load(&key)? else {
+                return match self.records.load(&format!("deleted/{key}"))? {
+                    Some(raw) if decode::<u64>(&raw)? == revision => Ok(()),
+                    _ => Err(Error::NotFound),
+                };
+            };
+            let mut record: ContainerRecord = decode(&raw)?;
+            let c = &record.container;
+            if !record.matches_identity(kind, name) || c.revision != revision {
+                return Err(Error::conflict("container changed before deletion"));
+            }
+            if record.phase == ContainerPhase::Active {
+                let _closed = self.gates[c.dataset as usize % 64].close()?;
+                self.check_empty(c)?;
+                let token = record.owner.as_deref().ok_or(Error::Unauthorized)?;
+                let claim = self.bound_owner(token, c)?;
+                record.phase = ContainerPhase::Reserved;
+                let owner = OwnerRecord {
+                    claim,
+                    state: OwnerState::DeletePrepared(c.dataset),
+                };
+                let prepared = self.records.commit(|_| {
+                    Ok(vec![
+                        put_kv(key.clone(), encode(&record)?),
+                        put_kv(owner_key(token), encode(&owner)?),
+                        KvMutation {
+                            key: format!("active/{key}"),
+                            condition: KvCondition::Any,
+                            value: None,
+                        },
+                    ])
+                });
+                self.update_active(|active| {
+                    active.remove(kind, name);
+                    Ok(())
+                })?;
+                self.observe_commit(&prepared?);
+            } else if record.phase != ContainerPhase::Reserved {
+                return Err(Error::conflict("container is not active"));
+            }
+            record
+        };
+        self.finish_delete(&record)
+    }
+}
+
+impl Catalog {
+    fn finish_delete(&self, record: &ContainerRecord) -> Result<()> {
+        let c = &record.container;
+        let token = record.owner.as_deref().ok_or(Error::Unauthorized)?;
+        let owner = self.owner_record(token)?;
+        if owner.state == OwnerState::Deleted(c.dataset) {
+            return Ok(());
+        }
+        if owner.state != OwnerState::DeletePrepared(c.dataset) {
+            return Err(Error::conflict("container has another decision"));
+        }
+        let claims = Claims::open(self.claim_tables.get().ok_or(Error::Unauthorized)?)?;
+        claims.decide_delete(&owner.claim, c, self)?;
+        let _mutation = self.mutation.lock();
+        if self.owner_record(token)?.state == OwnerState::Deleted(c.dataset) {
+            return Ok(());
+        }
+        let key = container_key(c.kind, &c.name);
+        let committed = self.records.commit(|_| {
+            if self.records.load(&key)? != Some(encode(record)?) {
+                return Err(Error::conflict("delete target changed"));
+            }
+            self.retirement_changes(record, key)
+        })?;
+        self.observe_commit(&committed);
+        if c.kind == Kind::Share {
+            self.remove_file_entry(c.dataset);
+        }
+        if let Ok(owner) = self.owning_owner(DatasetId(c.dataset)) {
+            owner.pool().evict_dataset_caches(DatasetId(c.dataset));
+        }
+        Ok(())
+    }
+
+    fn create_record(&self, claim: &ContainerClaim) -> Result<Container> {
+        let r = claim.request.clone();
+        validate_create(&r)?;
+        if r.kind == Kind::Share
+            && let Some(root) = self.root_nfs_dataset()
+        {
+            self.admit_root(DatasetId(root))?;
+        }
         if (r.kind == Kind::Bucket && !self.buckets_enabled)
             || (r.kind == Kind::Share && !self.shares_enabled)
         {
@@ -319,16 +453,32 @@ impl Directory for Catalog {
                 "container kind is not enabled".into(),
             ));
         }
+        let k = container_key(r.kind, &r.name);
+        if let Some(raw) = self.records.load(&k)? {
+            let prior: ContainerRecord = decode(&raw)?;
+            if prior.phase == ContainerPhase::Reserved {
+                self.finish_delete(&prior)?;
+            }
+        }
         let _mutation = self.mutation.lock();
         self.refresh_from_store_locked()?;
-        self.ensure_active_capacity_and_unique(&r)?;
-
-        let k = container_key(r.kind, &r.name);
-        if let Some(bytes) = self.records.load(&k)? {
-            return self.resume_pending_create(&k, &r, decode(&bytes)?);
-        }
-
+        let token = claim.token();
         let _root_gate = self.close_root_nfs_gate(r.kind)?;
+        if let Some(bytes) = self.records.load(&k)? {
+            let pending: ContainerRecord = decode(&bytes)?;
+            if pending.owner.as_ref() != Some(&token) {
+                return Err(Error::conflict("container creation decision changed"));
+            }
+            if self.bound_owner(&token, &pending.container)? != *claim {
+                return Err(Error::Unauthorized);
+            }
+            if pending.phase == ContainerPhase::Active {
+                return Ok(pending.container);
+            }
+            self.ensure_active_capacity_and_unique(&r)?;
+            return self.resume_pending_create(&k, &r, pending, None);
+        }
+        self.ensure_active_capacity_and_unique(&r)?;
         self.ensure_no_root_nfs_conflict(r.kind, &r.name)?;
 
         let mut record: Option<ContainerRecord> = None;
@@ -351,68 +501,144 @@ impl Directory for Catalog {
             };
             self.active.load().validate_insert(&c)?;
             let pending = ContainerRecord {
+                owner: Some(token.clone()),
                 container: c,
                 phase: ContainerPhase::Creating,
                 uid: r.uid.unwrap_or(0),
                 gid: r.gid.unwrap_or(0),
                 mode: r.mode.unwrap_or(0o755),
             };
-            let changes = vec![
-                put_kv(k.clone(), encode(&pending)?),
+            let mut changes = vec![
+                KvMutation {
+                    key: k.clone(),
+                    condition: KvCondition::Missing,
+                    value: Some(encode(&pending)?),
+                },
                 put_kv(format!("active/{k}"), k.clone().into_bytes()),
             ];
+            changes.push(Self::insert_owner(claim, OwnerState::Bound(dataset))?);
             record = Some(pending);
             Ok(changes)
         })?;
-        let mut record = record.ok_or_else(|| Error::Corruption("catalog create lost".into()))?;
-        let c = record.container.clone();
-        self.microstore_router
-            .pin_dataset_healthy(DatasetId(record.container.dataset))?;
-        self.initialize(&record)?;
-        record.phase = record.phase.activate()?;
-        let bytes = encode(&record)?;
-        let activated = self
-            .records
-            .commit(|_| Ok(vec![put_kv(k.clone(), bytes)]))?;
-        let route = self.cached_route(&c)?;
-        self.update_active(|active| active.insert(c.clone(), route))?;
-        // Observed only once `active` holds the container: a failed initialization leaves the
-        // cache stale so the next Primary refresh resolves the `creating` record.
-        self.observe_commit(&created);
-        self.observe_commit(&activated);
-        Ok(c)
+        #[cfg(test)]
+        if INTERRUPT_AFTER_INSERT.replace(false) {
+            return Err(Error::outcome_unknown("interrupted container insertion"));
+        }
+        let pending = record.ok_or_else(|| Error::corruption("catalog create lost"))?;
+        self.resume_pending_create(&k, &r, pending, Some(created))
     }
+}
 
-    fn delete(&self, kind: Kind, name: &str, revision: u64) -> Result<()> {
-        let _mutation = self.mutation.lock();
-        self.refresh_from_store_locked()?;
-        let c = self
-            .active
-            .load()
-            .get(kind, name)
-            .cloned()
-            .ok_or(Error::NotFound)?;
-        if c.revision != revision {
-            return Err(Error::Conflict("container changed before deletion".into()));
-        }
-        let _closed = self.gates[c.dataset as usize % 64].close()?;
-        self.check_empty(&c)?;
-        let changes = self.retire_active(&c)?;
-        let committed = self.records.commit(|_| Ok(changes))?;
-        let share_still_bound = self.update_active(|active| {
-            active.remove(kind, name);
-            Ok(active
-                .datasets
-                .get(&c.dataset)
-                .is_some_and(|d| d.share.is_some()))
-        })?;
-        self.observe_commit(&committed);
-        if kind == Kind::Share && c.slot != 0 && !share_still_bound {
-            self.remove_file_entry(c.dataset);
-        }
-        if let Ok(owner) = self.owning_owner(DatasetId(c.dataset)) {
-            owner.pool().evict_dataset_caches(DatasetId(c.dataset));
+pub(super) fn owner_key(token: &str) -> String {
+    format!("owner/{token}")
+}
+
+impl Catalog {
+    fn check_home(&self, claim: &ContainerClaim) -> Result<()> {
+        claim.validate()?;
+        if self.is_follower() || claim.home != Some(self.home) {
+            return Err(Error::Unauthorized);
         }
         Ok(())
+    }
+    pub(super) fn insert_owner(claim: &ContainerClaim, state: OwnerState) -> Result<KvMutation> {
+        Ok(KvMutation {
+            key: owner_key(&claim.token()),
+            condition: KvCondition::Missing,
+            value: Some(encode(&OwnerRecord {
+                claim: claim.clone(),
+                state,
+            })?),
+        })
+    }
+    pub(super) fn owner_record(&self, token: &str) -> Result<OwnerRecord> {
+        let raw = self
+            .records
+            .load(&owner_key(token))?
+            .ok_or_else(|| Error::corruption("missing container owner"))?;
+        let owner: OwnerRecord = decode(&raw)?;
+        owner.claim.validate()?;
+        if owner.claim.token() != token || owner.claim.home != Some(self.home) {
+            return Err(Error::corruption("container decision mismatch"));
+        }
+        Ok(owner)
+    }
+    pub(super) fn bound_owner(&self, token: &str, c: &Container) -> Result<ContainerClaim> {
+        let owner = self.owner_record(token)?;
+        let r = &owner.claim.request;
+        if owner.claim.root_dataset != (c.kind == Kind::Share && c.slot == 0).then_some(c.dataset)
+            || owner.state != OwnerState::Bound(c.dataset)
+            || r.read_only != c.read_only
+            || r.kind != c.kind
+            || r.name != c.name
+            || r.creation_token != c.creation_token
+        {
+            return Err(Error::corruption("container owner binding mismatch"));
+        }
+        Ok(owner.claim)
+    }
+}
+impl Settlement for Catalog {
+    fn settled(&self, claim: &ContainerClaim) -> Result<bool> {
+        self.check_home(claim)?;
+        let owner = self.owner_record(&claim.token())?;
+        Ok(owner.claim == *claim && owner.state == OwnerState::Cancelled)
+    }
+
+    fn deleting(&self, claim: &ContainerClaim) -> Result<bool> {
+        self.check_home(claim)?;
+        let owner = self.owner_record(&claim.token())?;
+        Ok(owner.claim == *claim
+            && matches!(
+                owner.state,
+                OwnerState::DeletePrepared(_) | OwnerState::Deleted(_)
+            ))
+    }
+}
+impl ClaimCatalog for Catalog {
+    fn create_claimed(&self, authority: &Claims<'_>, claim: &ContainerClaim) -> Result<Container> {
+        self.check_home(claim)?;
+        if claim.root_dataset.is_some() {
+            return Err(Error::Unauthorized);
+        }
+        authority.verify_claim(claim)?;
+        self.create_record(claim)
+    }
+    fn cancel_claimed(&self, authority: &Claims<'_>, claim: &ContainerClaim) -> Result<()> {
+        self.check_home(claim)?;
+        if claim.root_dataset.is_some() {
+            return Err(Error::Unauthorized);
+        }
+        authority.verify_claim(claim)?;
+        let _mutation = self.mutation.lock();
+        if self.records.load(&owner_key(&claim.token()))?.is_some() {
+            if self.settled(claim)? {
+                return Ok(());
+            }
+            return Err(Error::conflict("container publication already started"));
+        }
+        let committed = self
+            .records
+            .commit(|_| Ok(vec![Self::insert_owner(claim, OwnerState::Cancelled)?]))?;
+        self.observe_commit(&committed);
+        Ok(())
+    }
+    fn verified_owner(&self, c: &Container) -> Result<ContainerClaim> {
+        let raw = self
+            .records
+            .load(&container_key(c.kind, &c.name))?
+            .ok_or(Error::NotFound)?;
+        let record: ContainerRecord = decode(&raw)?;
+        if record.phase != ContainerPhase::Active
+            || record.container.dataset != c.dataset
+            || record.container.revision != c.revision
+            || !record.matches_identity(c.kind, &c.name)
+        {
+            return Err(Error::conflict("container incarnation changed"));
+        }
+        let token = record
+            .owner
+            .ok_or_else(|| Error::corruption("container has no verified owner"))?;
+        self.bound_owner(&token, &record.container)
     }
 }

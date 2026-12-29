@@ -36,8 +36,7 @@ pub(crate) struct Stage {
 /// Deterministic domain-separated BLAKE3 Merkle digest over verified `(content_id, raw_len)`
 /// chunks for zero-read multi-part composed manifests (`SF-51` / `SF-64`).
 pub(crate) fn merkle_digest_for_chunks(ptrs: impl IntoIterator<Item = (ChunkId, u32)>) -> ChunkId {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"gamja/blob/merkle-manifest/v1\0");
+    let mut hasher = manifest_hasher();
     for (id, raw_len) in ptrs {
         hasher.update(&id.0);
         hasher.update(&raw_len.to_be_bytes());
@@ -46,6 +45,14 @@ pub(crate) fn merkle_digest_for_chunks(ptrs: impl IntoIterator<Item = (ChunkId, 
 }
 
 impl Stage {
+    pub(super) fn republish(&mut self) -> Result<()> {
+        self.epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| Error::conflict("body epoch exhausted"))?;
+        Ok(())
+    }
+
     pub(crate) const ENCODED_BYTES: usize = 77;
 
     pub fn pending(epoch: u64) -> Self {
@@ -268,4 +275,10 @@ impl Block {
     pub fn bytes(&self) -> u64 {
         self.ptrs.iter().map(|p| u64::from(p.raw_len)).sum()
     }
+}
+
+pub(super) fn manifest_hasher() -> blake3::Hasher {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"gamja/blob/merkle-manifest/v1\0");
+    hasher
 }

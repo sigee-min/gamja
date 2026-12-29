@@ -390,6 +390,7 @@ impl Store {
             retired: Vec::new(),
             epoch: None,
             mandatory: false,
+            projection_image: None,
             reserve: None,
             dirty: false,
             failed: false,

@@ -304,15 +304,12 @@ async fn e2e_auth_sigv4_oidc_noauth_isolation_and_pipelined_data_types() {
         RespValue::integer(5)
     );
     let (_, id) = stack.kvstore_data_table();
-    let rt = stack
-        .agent
-        .table_router()
-        .unwrap()
-        .engine_for_table(id)
-        .unwrap();
-    for _ in 0..16 {
-        rt.kv_retirement_step().unwrap();
-    }
+    std::thread::scope(|s| {
+        s.spawn(|| kvstore_generation::drain(&stack.agent, id))
+            .join()
+            .unwrap()
+    })
+    .unwrap();
     assert_eq!(
         stack.count_keyspace_rows(
             "tenant-pipe",

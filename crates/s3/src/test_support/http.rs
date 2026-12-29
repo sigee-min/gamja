@@ -20,7 +20,9 @@ pub fn static_directory(
     let containers = entries
         .into_iter()
         .map(|(name, ds)| contracts::containers::Container {
-            creation_token: Some(contracts::containers::bucket_creation_token(name, 1, 1)),
+            creation_token: Some(contracts::containers::bucket_creation_token(
+                name, 1, 1, [1; 16],
+            )),
             ..contracts_test_support::MemCatalog::container(
                 contracts::containers::Kind::Bucket,
                 name,

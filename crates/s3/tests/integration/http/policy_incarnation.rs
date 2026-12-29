@@ -4,14 +4,24 @@ use contracts::containers::ownership::PolicyPlan;
 use contracts::containers::{BucketInstance, BucketLifecycle, Container, Create, Directory, Kind};
 use contracts::headers::{BUCKET_OWNER_GENERATION, RESOURCE_INCARNATION, RESOURCE_REVISION};
 
-#[derive(Default)]
+use contracts::ownership::{Claims, ContainerClaim};
 struct Catalog {
-    current: Mutex<Option<Container>>,
-    reserved: Mutex<Option<Container>>,
-    delete_attempts: AtomicU64,
+    tables: PlatformTableClient,
+    current: Mutex<Option<(Container, ContainerClaim)>>,
     next: AtomicU64,
     reads: AtomicU64,
     active: Arc<AtomicU64>,
+}
+impl Catalog {
+    fn new(tables: &PlatformTableClient) -> Arc<Self> {
+        Arc::new(Self {
+            tables: tables.clone(),
+            current: Mutex::default(),
+            next: AtomicU64::default(),
+            reads: AtomicU64::default(),
+            active: Arc::default(),
+        })
+    }
 }
 struct Guard(Arc<AtomicU64>);
 impl Drop for Guard {
@@ -21,15 +31,6 @@ impl Drop for Guard {
 }
 impl Directory for Catalog {
     fn bucket_lifecycle(&self, name: &str) -> Result<BucketLifecycle> {
-        if let Some(c) = self
-            .reserved
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|c| c.name == name)
-        {
-            return Ok(BucketLifecycle::Reserved(c.clone()));
-        }
         Ok(self
             .containers(Kind::Bucket)?
             .into_iter()
@@ -43,13 +44,20 @@ impl Directory for Catalog {
     }
     fn containers(&self, _: Kind) -> Result<Vec<Container>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        Ok(self.current.lock().unwrap().iter().cloned().collect())
+        Ok(self
+            .current
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(c, _)| c.clone())
+            .collect())
     }
     fn create(&self, r: Create) -> Result<Container> {
         let mut current = self.current.lock().unwrap();
         if current.is_some() {
             return Err(Error::Conflict("exists".into()));
         }
+        let claim = Claims::open(&self.tables)?.bind_bucket(&r, [1; 16])?;
         let revision = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         let c = Container {
             kind: r.kind,
@@ -61,12 +69,12 @@ impl Directory for Catalog {
             read_only: false,
             creation_token: r.creation_token,
         };
-        *current = Some(c.clone());
+        *current = Some((c.clone(), claim));
         Ok(c)
     }
     fn enter(&self, ds: DatasetId) -> Result<Box<dyn Send + Sync>> {
         let current = self.current.lock().unwrap();
-        if current.as_ref().is_none_or(|c| c.dataset != ds.0) {
+        if current.as_ref().is_none_or(|(c, _)| c.dataset != ds.0) {
             return Err(Error::NotFound);
         }
         self.active.fetch_add(1, Ordering::SeqCst);
@@ -74,14 +82,16 @@ impl Directory for Catalog {
     }
     fn delete(&self, _: Kind, name: &str, revision: u64) -> Result<()> {
         let mut current = self.current.lock().unwrap();
-        self.delete_attempts.fetch_add(1, Ordering::SeqCst);
-        if self.active.load(Ordering::SeqCst) != 0
-            || current
-                .as_ref()
-                .is_none_or(|c| c.revision != revision || c.name != name)
-        {
+        let (c, claim) = current.as_ref().ok_or(Error::NotFound)?;
+        if self.active.load(Ordering::SeqCst) != 0 || c.revision != revision || c.name != name {
             return Err(Error::Conflict("busy or replaced".into()));
         }
+        let claims = Claims::open(&self.tables)?;
+        let mut actions = claims.plan_delete(claim)?;
+        actions.extend(claims.bucket_removal(c, &claim.tenant, Some(claim))?);
+        self.tables
+            .tables()
+            .transact_write(&TransactWriteReq::untokenized(actions))?;
         *current = None;
         Ok(())
     }
@@ -109,8 +119,9 @@ async fn recreation_before_epoch_sync_fences_hits_fills_and_delayed_writes() -> 
     });
     let tables = counted.into_client();
     let a = gateway_auth(&tables);
+    provision(a.store(), "root");
     let b = gateway_auth(&tables);
-    let dir = Arc::new(Catalog::default());
+    let dir = Catalog::new(&tables);
     let store = Arc::new(MemObjects::new());
     // Only B consumes the resource grant. Each gateway owns its own epoch tracker.
     let mut cfg = Config::new(memory_persistent_state(), dir.clone());
@@ -228,7 +239,7 @@ async fn recreation_before_epoch_sync_fences_hits_fills_and_delayed_writes() -> 
     assert_ne!(old, new);
     let replaced = writer.req("HEAD", bucket).await;
     assert_eq!(replaced.status, 200);
-    // Owner generations can repeat after deletion. The binding includes the incarnation.
+    assert_eq!(new.owner_generation, old.owner_generation + 1);
     assert_ne!(replaced.hdr(RESOURCE_INCARNATION), old.id());
     assert_eq!(replaced.hdr(RESOURCE_INCARNATION), new.id());
     assert_eq!(
@@ -329,16 +340,24 @@ async fn policy_reader(
 }
 
 fn parent(dir: &Catalog, store: &AuthzStore) -> Result<Container> {
-    let owner = store.record_bucket_owner("test-bucket", "root", "1:1")?;
-    dir.create(Create {
+    provision(store, "root");
+    let owner = store.reserve_bucket_owner("test-bucket", "root", None)?;
+    let c = dir.create(Create {
         kind: Kind::Bucket,
         name: owner.bucket,
         read_only: false,
         uid: None,
         gid: None,
         mode: None,
-        creation_token: owner.creation_token,
-    })
+        creation_token: owner.creation_token.clone(),
+    })?;
+    store.activate_bucket_owner(
+        &c.name,
+        owner.generation,
+        &c.bucket_instance_id(),
+        owner.creation_token.as_deref().unwrap(),
+    )?;
+    Ok(c)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -347,7 +366,7 @@ async fn wrong_positive_generation_denies_signed_and_anonymous_before_cache_fill
     let tables = mem_tables();
     let auth = gateway_auth(&tables);
     let store = auth.store();
-    let dir = Arc::new(Catalog::default());
+    let dir = Catalog::new(&tables);
     let c = parent(&dir, store)?;
     let port = tables.tables().clone();
     let PolicyPlan::Publish(mut actions) = (s3::bucket::PolicyPublisher {
@@ -409,6 +428,13 @@ async fn wrong_positive_generation_denies_signed_and_anonymous_before_cache_fill
 struct Writer;
 #[async_trait::async_trait]
 impl s3::CredentialProvider for Writer {
+    async fn resolve_principal(
+        &self,
+        key: &str,
+        _: Option<&str>,
+    ) -> Result<Option<contracts::authz::Principal>> {
+        Ok((key == ACCESS).then(http_principal))
+    }
     async fn lookup(&self, key: &str) -> Result<Option<s3::SigningCredential>> {
         Ok((key == ACCESS).then(|| s3::SigningCredential {
             secret_key: SECRET.into(),

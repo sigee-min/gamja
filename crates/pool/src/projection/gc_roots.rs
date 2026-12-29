@@ -2,10 +2,7 @@
 //! Online/offline GC root protection for active cross-protocol zero-copy projections.
 
 use super::keys;
-use crate::{
-    roots::{RootReason, RootReference},
-    scan_prefix_paged,
-};
+use crate::{roots::RootReference, scan_prefix_paged};
 use model::Result;
 use std::collections::HashSet;
 use volume::Snapshot;
@@ -28,10 +25,7 @@ pub fn visit_projection_live_receipts(
         for span in &inode.spans {
             let (receipt, _) = span.decode_receipt()?;
             if seen_ops.insert((receipt.dataset_id.0, receipt.operation_id.0)) {
-                emit(RootReference {
-                    receipt,
-                    reason: RootReason::Live,
-                })?;
+                emit(RootReference { receipt })?;
             }
         }
         Ok(())

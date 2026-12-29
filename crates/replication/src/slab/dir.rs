@@ -1,8 +1,8 @@
-//! 16-shard thread-safe stripe directory mapping `(SlabId, logical_offset)` -> `Arc<StripeRecord>`.
+//! 16-shard thread-safe stripe directory mapping `(SlabRef, logical_offset)` -> `Arc<StripeRecord>`.
 #![forbid(unsafe_code)]
 
 use super::format::StripeHeader;
-use contracts::slab::{SlabId, SlabLoc};
+use contracts::slab::{SlabLoc, SlabRef};
 use model::{CachePadded, ChunkId, Error, Result};
 use parking_lot::RwLock;
 use std::{
@@ -27,7 +27,7 @@ pub struct StripeRecord {
 
 impl StripeRecord {
     /// Stable directory position of this stripe.
-    pub fn cursor(&self) -> (SlabId, u32) {
+    pub fn cursor(&self) -> (SlabRef, u32) {
         (self.header.slab_id, self.header.logical_offset)
     }
 }
@@ -38,14 +38,14 @@ struct SlabDirEntry {
 }
 
 #[inline]
-fn dir_shard(slab_id: SlabId) -> usize {
-    (slab_id.0 as usize) & DIR_SHARD_MASK
+fn dir_shard(slab_id: SlabRef) -> usize {
+    (slab_id.slot.0 as usize) & DIR_SHARD_MASK
 }
 
-/// 16-shard thread-safe stripe directory mapping `(SlabId, logical_offset)` -> `Arc<StripeRecord>`.
+/// 16-shard thread-safe stripe directory mapping `(SlabRef, logical_offset)` -> `Arc<StripeRecord>`.
 #[derive(Default)]
 pub struct StripeDir {
-    shards: [CachePadded<RwLock<BTreeMap<SlabId, SlabDirEntry>>>; DIR_SHARDS],
+    shards: [CachePadded<RwLock<BTreeMap<SlabRef, SlabDirEntry>>>; DIR_SHARDS],
 }
 
 impl StripeDir {
@@ -103,7 +103,7 @@ impl StripeDir {
         arc_rec
     }
 
-    pub fn lookup_stripe(&self, slab_id: SlabId, byte_offset: u32) -> Result<Arc<StripeRecord>> {
+    pub fn lookup_stripe(&self, slab_id: SlabRef, byte_offset: u32) -> Result<Arc<StripeRecord>> {
         let guard = self.shards[dir_shard(slab_id)].read();
         let entry = guard.get(&slab_id).ok_or(Error::NotFound)?;
         let idx = entry
@@ -123,21 +123,21 @@ impl StripeDir {
         Ok(Arc::clone(rec))
     }
 
-    pub fn locate(&self, slab_id: SlabId) -> Option<SlabLoc> {
+    pub fn locate(&self, slab_id: SlabRef) -> Option<SlabLoc> {
         self.shards[dir_shard(slab_id)]
             .read()
             .get(&slab_id)
             .map(|e| (*e.location).clone())
     }
 
-    pub fn locate_arc(&self, slab_id: SlabId) -> Option<Arc<SlabLoc>> {
+    pub fn locate_arc(&self, slab_id: SlabRef) -> Option<Arc<SlabLoc>> {
         self.shards[dir_shard(slab_id)]
             .read()
             .get(&slab_id)
             .map(|e| Arc::clone(&e.location))
     }
 
-    pub fn remove_slab(&self, slab_id: SlabId) -> Option<Arc<SlabLoc>> {
+    pub fn remove_slab(&self, slab_id: SlabRef) -> Option<Arc<SlabLoc>> {
         self.shards[dir_shard(slab_id)]
             .write()
             .remove(&slab_id)
@@ -149,7 +149,7 @@ impl StripeDir {
     }
 
     /// Return at most `limit` active slab IDs strictly greater than `after` in ascending order.
-    pub fn list_slab_ids(&self, after: Option<SlabId>, limit: usize) -> Vec<SlabId> {
+    pub fn list_slab_ids(&self, after: Option<SlabRef>, limit: usize) -> Vec<SlabRef> {
         if limit == 0 {
             return Vec::new();
         }
@@ -172,13 +172,13 @@ impl StripeDir {
         ids.into_sorted_vec()
     }
 
-    /// Return at most `limit` records after the exclusive `(SlabId, logical_offset)`
+    /// Return at most `limit` records after the exclusive `(SlabRef, logical_offset)`
     /// cursor, in directory order, skipping the active slab. The boolean indicates
     /// whether another eligible record was observed, even when the page is full.
     pub fn page_stripes(
         &self,
-        after: Option<(SlabId, u32)>,
-        active_slab: SlabId,
+        after: Option<(SlabRef, u32)>,
+        active_slab: SlabRef,
         limit: usize,
     ) -> (Vec<Arc<StripeRecord>>, bool) {
         let start = after.map_or(Unbounded, |(slab_id, _)| Included(slab_id));
@@ -215,7 +215,7 @@ impl StripeDir {
     }
 
     /// Snapshot committed stripe records belonging to `slab_id` in offset order.
-    pub fn slab_stripes(&self, slab_id: SlabId) -> Vec<Arc<StripeRecord>> {
+    pub fn slab_stripes(&self, slab_id: SlabRef) -> Vec<Arc<StripeRecord>> {
         self.shards[dir_shard(slab_id)]
             .read()
             .get(&slab_id)
@@ -226,7 +226,7 @@ impl StripeDir {
     /// Atomically replace `slab_id`'s placement and stripe records after healing/relocation.
     pub fn replace_slab_records(
         &self,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         new_location: Arc<SlabLoc>,
         new_stripes: Vec<Arc<StripeRecord>>,
     ) -> bool {
@@ -239,9 +239,9 @@ impl StripeDir {
         true
     }
 
-    /// Snapshot all active stripe records in deterministic `(SlabId, logical_offset)` order.
+    /// Snapshot all active stripe records in deterministic `(SlabRef, logical_offset)` order.
     pub(super) fn snapshot_all_stripes(&self) -> Vec<Arc<StripeRecord>> {
-        let mut by_slab: Vec<(SlabId, Vec<Arc<StripeRecord>>)> = Vec::new();
+        let mut by_slab: Vec<(SlabRef, Vec<Arc<StripeRecord>>)> = Vec::new();
         for shard in &self.shards {
             let guard = shard.read();
             for (&id, entry) in guard.iter() {

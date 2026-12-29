@@ -38,12 +38,14 @@ impl SlabFabric {
             order.push(OrderSlot::Unique(idx));
             let hit = self.cas.lookup_live_ptr(cid);
             let sketch = if let Some(ptr) = hit {
+                self.writable(ptr.slab_id)?;
                 pins.pin(ptr.slab_id)?;
                 if self.cas.lookup_live_ptr(cid) != hit {
                     return Err(Error::Conflict("dedup candidate moved".into()));
                 }
                 Sketch::ZERO
             } else {
+                self.settled(cid)?;
                 misses.push(idx);
                 model::cdc::GearTable::DEFAULT.sketch(raw)
             };
@@ -90,8 +92,6 @@ impl SlabFabric {
                 },
             ) {
                 self.record_abandoned_records(ready.iter().map(|(r, _, _)| r.as_ref()));
-                drop(pins);
-                self.reclaim_abandoned_slabs();
                 return Err(err);
             }
         }

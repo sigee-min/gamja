@@ -164,6 +164,22 @@ impl MetadataStore {
                 last_main_gen,
             )?;
 
+            // A historical fork must see the size of the same generation as its objects.
+            let dataset = preimages[0].dataset;
+            if preimages.iter().any(|entry| entry.dataset != dataset) {
+                return Err(Error::corruption("mixed dataset history"));
+            }
+            let usage = contracts::storage::quota_dataset_bytes_key(dataset);
+            let (history, index) = branch_hist_pair_keys(&usage, write_gen)?;
+            let previous = match raw.get(&usage)? {
+                Some(bytes) => contracts::branch_cow::encode_live_overlay_value(
+                    &bytes,
+                    volume::tree::MAX_VALUE_BYTES,
+                )?,
+                None => vec![contracts::branch_cow::OVERLAY_TOMBSTONE],
+            };
+            raw.put(&history, &previous)?;
+            raw.put(&index, &HistoryChangeKind::Put.encode())?;
             for preimage in preimages {
                 let obj_key = branch_obj_key(preimage.dataset, &preimage.key)?;
                 let (hist_key, gen_key) = branch_hist_pair_keys(&obj_key, write_gen)?;

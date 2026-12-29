@@ -128,6 +128,7 @@ impl AgentAdminService {
     ) -> contracts::controller::HeartbeatRequest {
         let disks = self.build_disk_inventory();
         contracts::controller::HeartbeatRequest {
+            election: self.replication.as_ref().and_then(|r| r.election_report()),
             in_flight_maintenance: status.in_flight_maintenance.clone(),
             status,
             zone: self.zone.clone(),

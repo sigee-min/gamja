@@ -743,10 +743,15 @@ pki_dir={pki_agent:?}"
             root,
             "stack",
             91,
-            if promoted { 2 } else { 1 },
             promoted,
             [1, 2],
-            (&pki_agent, storage.clone()),
+            (
+                Some([
+                    pki.write_leaf(PeerRole::Agent, "stack-primary")?,
+                    pki.write_leaf(PeerRole::Agent, "stack-follower")?,
+                ]),
+                storage.clone(),
+            ),
         )?)
         .primary()
         .rpc_addr()
@@ -1089,7 +1094,7 @@ pki_dir={pki_agent:?}"
             Ok(())
         };
         Box::pin(adopted_lifecycle(
-            &api, &state, &drivers, &target, &log, step,
+            &api, &state, &drivers, &target, &log, store, step,
         ))
         .await?;
     }
@@ -1738,7 +1743,8 @@ async fn adopted_lifecycle(
     drivers: &DriverRegistry,
     target: &StackTarget,
     log: &Log,
-    mut step: impl FnMut(bool) -> model::Result<()>,
+    store: &auth::authz::AuthzStore,
+    mut maintain: impl FnMut(bool) -> model::Result<()> + Send,
 ) -> TestResult {
     use contracts::{
         auto_rag::{BucketAutoIndexStatus, PutBucketAutoIndexReq},
@@ -1789,8 +1795,19 @@ deletionPolicy="retain"
         ));
     };
     s3(Method::PUT, "/shop-docs", b"").await?;
+    let owner = store.get_bucket_owner("shop-docs")?.unwrap();
+    assert!(owner.claim.is_some() && owner.owner_namespace == "root");
+    assert_eq!(store.container_count("root")?, 1);
     let object = "/shop-docs/kept";
     s3(Method::PUT, object, b"retained").await?;
+    let mut step = |restart| std::thread::scope(|s| s.spawn(|| maintain(restart)).join().unwrap());
+    step(true)?;
+    assert_eq!(
+        s3(Method::GET, object, b"").await?.body.as_ref(),
+        b"retained"
+    );
+    assert_eq!(store.get_bucket_owner("shop-docs")?, Some(owner));
+    assert_eq!(store.container_count("root")?, 1);
     let head = s3(Method::HEAD, "/shop-docs", b"").await?;
     let id = head.headers[headers::RESOURCE_INCARNATION]
         .to_str()?

@@ -60,7 +60,7 @@ fn branch_gc_scans_abort_on_malformed_keys_without_partial_sweep() -> Result<()>
         ptr.encode_into(&mut buf)?;
         Ok(buf)
     };
-    let ptr_id = |p: ExtentPtr| (p.slab_id.0, p.byte_offset, p.content_id.0);
+    let ptr_id = |p: ExtentPtr| (p.slab_id, p.byte_offset, p.content_id.0);
     let branch_id = BranchId::parse("feature")?;
     let p_overlay = slab.put(b"cold-overlay-frame")?;
     let p_hist = slab.put(b"cold-hist-frame")?;
@@ -107,16 +107,17 @@ fn branch_gc_scans_abort_on_malformed_keys_without_partial_sweep() -> Result<()>
         Ok(())
     })?;
 
-    let trace_branch = |snap: &Snapshot| -> Result<BTreeSet<(u64, u32, [u8; 32])>> {
-        let visitor = BranchExtentRootVisitor::new(Arc::clone(&store));
-        let mut seen = BTreeSet::new();
-        visitor.visit_extent_roots(Some(snap.id()), &mut |root: TracedExtentRoot| {
-            assert_eq!(root.domain, ExtentRootDomain::Branch);
-            seen.insert(ptr_id(root.ptr));
-            Ok(())
-        })?;
-        Ok(seen)
-    };
+    let trace_branch =
+        |snap: &Snapshot| -> Result<BTreeSet<(contracts::slab::SlabRef, u32, [u8; 32])>> {
+            let visitor = BranchExtentRootVisitor::new(Arc::clone(&store));
+            let mut seen = BTreeSet::new();
+            visitor.visit_extent_roots(Some(snap.id()), &mut |root: TracedExtentRoot| {
+                assert_eq!(root.domain, ExtentRootDomain::Branch);
+                seen.insert(ptr_id(root.ptr));
+                Ok(())
+            })?;
+            Ok(seen)
+        };
 
     // Baseline: valid branch roots trace cleanly and valid unrelated keys are skipped.
     assert_eq!(trace_branch(&store.snapshot()?)?, valid_expected);

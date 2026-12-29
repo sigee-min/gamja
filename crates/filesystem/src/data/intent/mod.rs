@@ -1,5 +1,4 @@
 use crate::{FileSystem, format::*, model::*};
-use ::model::{OperationDecision, UploadRequest};
 use contracts::{BlobPort, NamespacePort};
 use std::io::Cursor;
 
@@ -10,19 +9,22 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             .map_err(backend)?
             .len()
             .map_err(backend)?;
-        let decisions = tx
-            .open_table(DECISIONS)
-            .map_err(backend)?
-            .len()
-            .map_err(backend)?;
-        if pending
-            .checked_add(decisions)
-            .is_none_or(|count| count >= 4096)
-        {
+        if pending >= 4096 {
             return Err(Error::Resource);
         }
         Ok(())
     }
+    pub(crate) fn prepare_content(
+        &self,
+        operation: ::model::OperationId,
+        input: &mut dyn std::io::Read,
+    ) -> ::model::Result<contracts::PreparedBlob> {
+        match &self.adapters.approval {
+            Some(approval) => approval.prepare_stream(operation, input),
+            None => self.blob.prepare_with_size(self.dataset, operation, input),
+        }
+    }
+
     pub(crate) fn prepare_block(
         &self,
         inode: u64,
@@ -38,10 +40,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             .insert(key.as_slice(), block_key(inode, block).as_slice())
             .map_err(backend)?;
         tx.commit().map_err(uncertain)?;
-        match self
-            .blob
-            .prepare_with_size(self.dataset, operation, &mut Cursor::new(bytes))
-        {
+        match self.prepare_content(operation, &mut Cursor::new(bytes)) {
+            Err(error @ ::model::Error::OutcomeUnknown(_)) => Err(error.into()),
             Ok(prepared) => {
                 let receipt = &prepared.receipt;
                 if receipt.dataset_id != self.dataset
@@ -68,18 +68,20 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let mut cursor = ::model::binary::ByteCursor::new(key);
         let dataset = ::model::DatasetId(cursor.read_u64_be()?);
         let operation = ::model::OperationId(cursor.read_u128_be()?);
-        self.blob
-            .apply_decision(&OperationDecision::Aborted(UploadRequest {
-                dataset_id: dataset,
-                operation_id: operation,
-                key: format!("filesystem/{}", operation.0),
-                expected_generation: 0,
-            }))?;
+        if dataset != self.dataset {
+            return Err(corrupt("foreign filesystem intent"));
+        }
         let tx = self.begin_write()?;
-        tx.open_table(PREPARING)
+        if tx
+            .open_table(PREPARING)
             .map_err(backend)?
             .remove(key)
-            .map_err(backend)?;
+            .map_err(backend)?
+            .is_none()
+        {
+            return Ok(());
+        }
+        self.blob.cancel(&tx, dataset, operation)?;
         tx.commit().map_err(uncertain)
     }
 

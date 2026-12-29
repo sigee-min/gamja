@@ -25,7 +25,9 @@ pub(super) fn peer_worker_loop(
         match track.queue.pop_blocking(fence) {
             PeerCommand::Shutdown => break,
             PeerCommand::Replicate { batch, votes } => {
-                let extra = track.queue.drain_contiguous_replicates(&batch);
+                let extra = track
+                    .queue
+                    .drain_contiguous_replicates(&batch, votes.configuration);
                 if extra.is_empty() {
                     handle_peer_replicate(&shared, &track, client.as_ref(), &batch, &[votes]);
                 } else {
@@ -89,7 +91,7 @@ pub(super) fn handle_peer_replicate(
     match outcome {
         ShipResult::Shipped => {
             for votes in votes_list {
-                votes.record_success();
+                votes.record_success(track.replica);
             }
         }
         ShipResult::StaleTerm(higher) if higher > shared.identity.term => {
@@ -237,7 +239,7 @@ pub(super) fn handle_peer_read_fence(
     match reply {
         Ok(ReadFenceReply::Confirmed { durable_order, .. }) => {
             track.record_durable(durable_order);
-            votes.record_success();
+            votes.record_success(track.replica);
         }
         Ok(ReadFenceReply::StaleTerm { current_term }) => {
             track.reachable.store(true, Ordering::Release);

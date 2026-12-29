@@ -7,7 +7,6 @@ use contracts::{
     object_meta,
     ops::{BucketProfileBinding, StorageProfile, StorageProtectionPolicy, StorageTier},
     replication::{ErasureScheme, ReplicaId},
-    slab::SlabId,
 };
 use gamja_agent::{
     lifecycle::StorageProfileRegistry, runtime::microstore_routing::MicroStoreObjectRouter,
@@ -108,7 +107,7 @@ fn assert_layout(
     assert!(!sp.slab_ids.is_empty(), "expected physical slab IDs");
     let (mut dir_nodes, mut dir_reps) = (BTreeSet::new(), BTreeSet::new());
     for &raw_sid in &sp.slab_ids {
-        let sid = SlabId(raw_sid);
+        let sid = raw_sid;
         assert_eq!(fabric.slab_storage_profile(sid).as_ref(), Some(profile));
         let stripes = fabric.directory().slab_stripes(sid);
         assert!(!stripes.is_empty(), "recorded slab {sid:?} missing in dir");
@@ -180,10 +179,10 @@ fn profile_publication_identity_actual_layouts_rotation_and_recovery() -> Result
     assign_unique_target_pools(&mut targets)?;
     let meta_store = meta_store.unwrap();
     let mut cfg = SlabConfig::new(targets);
-    cfg.meta_ring = Some(Arc::clone(
-        meta_store
-            .block_container()
-            .ring_wal(volume::block_container::RingLane::MetaWal),
+    let container = meta_store.block_container();
+    cfg.meta_ring = Some((
+        Arc::clone(container.ring_wal(volume::block_container::RingLane::MetaWal)),
+        container.store_id(),
     ));
     let fabric = Arc::new(SlabFabric::new(
         cfg.clone(),
@@ -197,7 +196,7 @@ fn profile_publication_identity_actual_layouts_rotation_and_recovery() -> Result
     )?);
     let container: Container =
         contracts_test_support::MemCatalog::container(ContainerKind::Bucket, "b", 201, 1);
-    let inst = container.bucket_instance();
+    let inst = container.bucket_instance()?;
     let catalog: Arc<dyn Directory> =
         Arc::new(contracts_test_support::MemCatalog::new(vec![container]));
     let hot = StorageProfile {

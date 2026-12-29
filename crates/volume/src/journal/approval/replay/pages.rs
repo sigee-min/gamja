@@ -198,7 +198,22 @@ pub(super) struct Ledger(PageCost, Mutex<Held>);
 impl Ledger {
     pub(super) fn new(store: &crate::Store, cost: PageCost) -> Result<Self> {
         Ok(Self(
-            cost,
+            Box::new(move |store, decision, payload, recovered| {
+                if let Some(raw) = decision.configuration()? {
+                    use contracts::replication::Configuration;
+                    if !payload.is_empty() || Configuration::decode(raw)?.order != decision.order {
+                        return Err(Error::corruption("invalid configuration entry"));
+                    }
+                    return RecordPages::local(
+                        store,
+                        decision,
+                        Growth::default(),
+                        true,
+                        vec![(Configuration::KEY, Some(raw.len()))],
+                    );
+                }
+                cost(store, decision, payload, recovered)
+            }),
             Mutex::new(Held {
                 reserve: store.reserve_pages(0)?,
                 demand: None,

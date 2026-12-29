@@ -131,7 +131,7 @@ fn expiry_and_recreation_survive_promotion() -> Result<()> {
     Ok(())
 }
 
-fn drain(node: &AgentNode, id: TableId) -> Result<()> {
+pub(super) fn drain(node: &AgentNode, id: TableId) -> Result<()> {
     let rt = node.table_router().unwrap().engine_for_table(id)?;
     for _ in 0..64 {
         rt.kv_retirement_step()?;
@@ -226,7 +226,7 @@ fn run_phase(root: &Path, phase: &str) -> Result<()> {
         "recover" => 3,
         _ => panic!("unknown phase {phase}"),
     };
-    let pair = K4ReplicatedAgentPair::start_in(root, "kv-generation", 61, term, term > 1)?;
+    let pair = K4ReplicatedAgentPair::start_in(root, "kv-generation", 61, term > 1)?;
     let id = pair
         .primary()
         .table_router()

@@ -7,10 +7,6 @@ use std::{
 };
 
 impl<T: MetadataPort + ?Sized> MetadataPort for Arc<T> {
-    fn decision_outbox(&self) -> &dyn DecisionOutbox {
-        (**self).decision_outbox()
-    }
-
     fn begin_upload(&self, r: &UploadRequest) -> Result<()> {
         (**self).begin_upload(r)
     }
@@ -58,6 +54,25 @@ impl<T: NamespacePort + ?Sized> NamespacePort for Arc<T> {
     }
     fn rename_object(&self, d: DatasetId, s: &str, t: &str) -> Result<()> {
         (**self).rename_object(d, s, t)
+    }
+}
+impl<T: crate::storage::ImmutableReferences + ?Sized> crate::storage::ImmutableReferences
+    for Arc<T>
+{
+    fn publish(
+        &self,
+        tx: &dyn crate::storage::Transaction,
+        receipt: &PreparedReceipt,
+    ) -> Result<()> {
+        (**self).publish(tx, receipt)
+    }
+    fn cancel(
+        &self,
+        tx: &dyn crate::storage::Transaction,
+        d: DatasetId,
+        o: OperationId,
+    ) -> Result<()> {
+        (**self).cancel(tx, d, o)
     }
 }
 impl<T: BlobPort + ?Sized> BlobPort for Arc<T> {

@@ -114,7 +114,7 @@ pub(crate) fn build_doctor_report(consensus: &ConsensusEngine) -> Result<DoctorR
             groups.len()
         ),
         remediation: (fail_closed > 0)
-            .then(|| "Restore quorum peers or run break-glass force-recover".to_owned()),
+            .then(|| "Restore a majority of the current voters".to_owned()),
     });
 
     checks.push(DoctorCheckItem {

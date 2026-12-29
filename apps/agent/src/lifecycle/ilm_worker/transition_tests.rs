@@ -3,7 +3,7 @@
 use super::{AgentIlmRuntime, StorageProfileRegistry, TransitionFaultPoint};
 use crate::catalog::Catalog;
 use contracts::{
-    containers::{Create, Directory, Kind as ContainerKind, UploadActivity},
+    containers::{Directory, Kind as ContainerKind, UploadActivity},
     controller::{AgentRecord, DiskInventoryRecord},
     object_meta::{self, ObjectMeta, S3_METADATA_VERSION},
     ops::{IlmAction, IlmPolicy, IlmRule, StorageProfile, StorageProtectionPolicy, StorageTier},
@@ -124,16 +124,8 @@ fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<
         Ok((owner, workers, cat, obj_svc, ilm))
     };
     let (owner, _workers, cat, obj_svc, ilm) = open_rt()?;
-    let mut bc = Create {
-        kind: ContainerKind::Bucket,
-        name: "ilm-b".into(),
-        read_only: false,
-        uid: None,
-        gid: None,
-        mode: None,
-        creation_token: None,
-    };
-    let ds = DatasetId(cat.create(bc.clone())?.dataset);
+    let mut bc = crate::test_support::outbox_fixture::create_bucket_req("ilm-b");
+    let ds = DatasetId(cat.create_fixture(bc.clone())?.dataset);
     let mk_prof = |id: &str, rev, class: &str, tier| StorageProfile {
         profile_id: id.into(),
         revision: rev,
@@ -476,9 +468,9 @@ fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<
     let (dflt, mut def_p) = (super::profiles::DEFAULT_COLD_PROFILE_ID, cold_a.clone());
     def_p.profile_id = dflt.into();
     bc.kind = ContainerKind::Share;
-    let sds = DatasetId(cat.create(bc.clone())?.dataset);
+    let sds = DatasetId(cat.create_fixture(bc.clone())?.dataset);
     (bc.kind, bc.name) = (ContainerKind::Bucket, "other".into());
-    let oi = cat.create(bc)?.bucket_instance();
+    let oi = cat.create_fixture(bc)?.bucket_instance()?;
     let mut bo = cold_b_bind.clone();
     (bo.bucket_name, bo.bucket_incarnation) = ("other".into(), oi.id());
     (bo.dataset_id, bo.owner_generation) = (oi.dataset.0, oi.owner_generation);

@@ -16,7 +16,6 @@ use volume::journal::approval::ApprovalJournal;
 
 const DISPATCH_WAIT: Duration = Duration::from_millis(50);
 const CHECKPOINT_WAIT: Duration = Duration::from_millis(250);
-const PUBLICATION_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const CHECKPOINT_STOPPING_BACKOFF: ExponentialBackoff = ExponentialBackoff::from_millis(1, 2);
 const CHECKPOINT_CONTENTION_BACKOFF: ExponentialBackoff = ExponentialBackoff::from_millis(2, 20);
 const CHECKPOINT_RESOURCE_BACKOFF: ExponentialBackoff = ExponentialBackoff::from_millis(5, 50);
@@ -415,7 +414,6 @@ trait CheckpointDriver {
     fn pending_total(&self) -> Result<usize>;
     fn checkpoint(&self, batch: usize) -> Result<usize>;
     fn require_healthy(&self) -> Result<()>;
-    fn retry_deferred_publications(&self, now: Instant);
     fn wait_checkpoint(&self, timeout: Duration);
 }
 
@@ -436,10 +434,6 @@ impl CheckpointDriver for Runtime {
         Runtime::require_healthy(self)
     }
 
-    fn retry_deferred_publications(&self, now: Instant) {
-        retry_deferred_publications(self, now);
-    }
-
     fn wait_checkpoint(&self, timeout: Duration) {
         Runtime::wait_checkpoint(self, timeout);
     }
@@ -451,9 +445,7 @@ fn checkpoint_loop(
     failed: Arc<WorkerFailure>,
 ) {
     let mut guard = PanicGuard::new(&failed, &runtime, &checkpoint_signal);
-    if let Err(error) =
-        run_checkpoint_loop(&*runtime, &checkpoint_signal, PUBLICATION_RETRY_INTERVAL)
-    {
+    if let Err(error) = run_checkpoint_loop(&*runtime, &checkpoint_signal) {
         failed.record(&runtime, "checkpoint", error);
     }
     guard.disarm();
@@ -462,7 +454,6 @@ fn checkpoint_loop(
 fn run_checkpoint_loop(
     driver: &impl CheckpointDriver,
     checkpoint_signal: &CheckpointSignal,
-    publication_retry_interval: Duration,
 ) -> Result<()> {
     // If startup aborted, leave the journal intact for replay with a hydrated registry.
     if !checkpoint_signal.wait_until_ready() {
@@ -473,19 +464,10 @@ fn run_checkpoint_loop(
     let mut stopping_backoff = CHECKPOINT_STOPPING_BACKOFF;
     let mut contention_backoff = CHECKPOINT_CONTENTION_BACKOFF;
     let mut resource_backoff = CHECKPOINT_RESOURCE_BACKOFF;
-    let mut next_publication_retry = Instant::now();
     loop {
         let stopping = checkpoint_signal.is_stopped();
         let pending = driver.pending_total()?;
         if pending > 0 {
-            if !stopping {
-                let now = Instant::now();
-                if now >= next_publication_retry {
-                    driver.require_healthy()?;
-                    driver.retry_deferred_publications(now);
-                    next_publication_retry = Instant::now() + publication_retry_interval;
-                }
-            }
             match io::with_class(io::Class::Background, || driver.checkpoint(batch)) {
                 Ok(0) => {
                     if stopping {
@@ -537,46 +519,9 @@ fn run_checkpoint_loop(
             break;
         }
         driver.require_healthy()?;
-        driver.retry_deferred_publications(Instant::now());
-        next_publication_retry = Instant::now() + publication_retry_interval;
         driver.wait_checkpoint(CHECKPOINT_WAIT);
     }
     Ok(())
-}
-
-/// Drive the owner's bounded live outbox retry so deferred publication notifications and
-/// acknowledgements clear without an owner restart; failures back off inside the Pool.
-fn retry_deferred_publications(runtime: &Runtime, now: Instant) {
-    let pool = runtime.pool();
-    let Some(attempt) = io::with_class(io::Class::Background, || {
-        pool.retry_deferred_publications(now)
-    }) else {
-        return;
-    };
-    let progress = pool.publication_retry_progress();
-    let applied = model::log::Field::usize("applied", attempt.applied);
-    let total = model::log::Field::u64("total_applied", progress.applied);
-    let failures = model::log::Field::u64("failures", progress.failures);
-    let pending = model::log::Field::bool("pending", attempt.pending);
-    match &attempt.error {
-        Some(error) => model::log::warn(
-            "gamja-agent",
-            "deferred publication retry failed",
-            &[
-                applied,
-                total,
-                failures,
-                pending,
-                model::log::Field::display("error", error),
-            ],
-        ),
-        None if attempt.applied > 0 => model::log::info(
-            "gamja-agent",
-            "deferred publications reconciled",
-            &[applied, total, failures, pending],
-        ),
-        None => {}
-    }
 }
 
 #[cfg(test)]
@@ -726,7 +671,7 @@ mod tests {
 
     fn run_fenced_agent() -> Result<()> {
         use crate::{
-            AgentNode, Stop,
+            AgentNode,
             config::ReplicationRole::{Follower, Primary},
             replicated_pair::{K4ReplicatedAgentPair, gid},
         };
@@ -751,59 +696,37 @@ mod tests {
             return node.shutdown();
         };
         let root = std::path::Path::new(&root);
-        let mut pair = K4ReplicatedAgentPair::start_in(root, "fenced", 27, 1, false)?;
+        let mut pair = K4ReplicatedAgentPair::start_in(root, "fenced", 27, false)?;
         let cfg = pair.primary_cfg.clone();
         model::fs::atomic_write(
             &root.join("primary.toml"),
             toml::to_string(&cfg).unwrap().as_bytes(),
             Some(0o600),
         )?;
-        let mut first = pair.primary.take();
-        let mut starts = 0;
-        let mut committed = None;
-        crate::supervise(
-            || {
-                starts += 1;
-                match first.take() {
-                    Some(node) => Ok(node),
-                    None => AgentNode::start(cfg.clone()),
-                }
-            },
-            |node| {
-                assert_eq!(node.rpc_addr(), cfg.network.rpc_bind);
-                let runtime = node.pool_runtime().unwrap();
-                if let Some(order) = committed {
-                    assert!(runtime.journal_failure().is_none());
-                    assert_eq!(runtime.projected_order(), order);
-                    assert_eq!(runtime.last_order(), order + 2);
-                    check_replica(node, Follower, b"original")?;
-                    check_replica(pair.follower(), Primary, b"after-reopen")?;
-                    check_replica(node, Follower, b"after-reopen")?;
-                    return Ok(Stop::Shutdown);
-                }
-                check_replica(node, Primary, b"original")?;
-                check_replica(pair.follower(), Follower, b"original")?;
-                pair.follower()
-                    .replication_cluster()
-                    .unwrap()
-                    .promote_term(PromoteTermRequest {
-                        group: gid(27),
-                        new_term: AuthorityTerm(2),
-                        min_required_order: runtime.projected_order(),
-                        peers: vec![],
-                        force_subquorum: false,
-                    })?;
-                check_replica(node, Follower, b"original")?;
-                // Simulate a partial projection of a stale term-1 suffix. Only
-                // the prefix committed by quorum may be visible on reopen.
-                committed = Some(runtime.projected_order());
-                fence_projection(&runtime, 1)?;
-                crate::serve_owner(node)
-            },
-            AgentNode::shutdown,
-            AgentNode::shutdown_for_reopen,
-        )?;
-        assert_eq!(starts, 2);
+        let node = pair.primary.take().unwrap();
+        check_replica(&node, Primary, b"original")?;
+        check_replica(pair.follower(), Follower, b"original")?;
+        let request = PromoteTermRequest {
+            group: gid(27),
+
+            min_required_order: node.pool_runtime().unwrap().projected_order(),
+            peers: vec![],
+        };
+        let next = pair.follower().replication_cluster().unwrap();
+        let reply = next.promote_term(request.clone())?;
+        assert_eq!(reply.term, AuthorityTerm(2));
+        check_replica(&node, Follower, b"original")?;
+        check_replica(pair.follower(), Primary, b"before-reopen")?;
+        let order = node.pool_runtime().unwrap().projected_order();
+        node.shutdown()?;
+        let mut restart = cfg;
+        restart.replication.as_mut().unwrap().role = Follower;
+        let node = AgentNode::start(restart)?;
+        assert_eq!(node.pool_runtime().unwrap().projected_order(), order);
+        check_replica(&node, Follower, b"before-reopen")?;
+        check_replica(pair.follower(), Primary, b"after-reopen")?;
+        check_replica(&node, Follower, b"after-reopen")?;
+        node.shutdown()?;
         pair.shutdown()
     }
 }

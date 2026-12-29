@@ -136,7 +136,7 @@ impl ActionCommand for PromoteHealthyStandbyCommand<'_> {
         let ctrl = ctx.controller();
         let snap = ctrl.cluster_snapshot()?;
         let (target_node_id, request) =
-            resolve_promote_term_request(&snap, self.group_id, self.standby_replica_id, false)?;
+            resolve_promote_term_request(&snap, self.group_id, self.standby_replica_id)?;
         let digest = format!("tier1:promote_standby:{}:{target_node_id}", request.group);
         let op = AdminOpKind::PromoteTerm {
             target_node_id: target_node_id.clone(),

@@ -3,8 +3,7 @@
 //!
 //! Every `MicroStoreShard` (`0..K-1`) owns its own independent Raft consensus lane identified
 //! by [`derive_shard_group_id(base_group, shard_id)`]:
-//! - Shard `0` always maps identically to `base_group`, preserving wire compatibility with
-//!   single-shard clusters and controller `PromoteTerm` / `StepDown` group addressing.
+//! - Shard `0` always maps identically to `base_group`, for controller `PromoteTerm` / `StepDown` group addressing.
 //! - Secondary shards (`shard_id > 0`) derive deterministic, collision-free BLAKE3 group IDs.
 //! - [`MultiShardQuorumReplica`] dispatches incoming `:7000` `QuorumReplica` RPCs in `O(1)`
 //!   directly to the target shard's [`ReplicaApplier`].
@@ -12,7 +11,7 @@
 use crate::ReplicaApplier;
 use arc_swap::ArcSwap;
 use contracts::{
-    controller::{VoteReply, VoteRequest},
+    replication::{Ballot, BallotReply},
     replication::{
         FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply, ReadFenceRequest,
         ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch,
@@ -52,6 +51,7 @@ pub fn derive_shard_group_id(base_group: ReplicaGroupId, shard_id: u32) -> Repli
 /// `ReplicaGroupId` to the owning shard's [`ReplicaApplier`].
 pub struct MultiShardQuorumReplica {
     replica: ReplicaId,
+    owners: HashMap<ReplicaId, String>,
     lanes: ArcSwap<HashMap<ReplicaGroupId, Arc<ReplicaApplier>>>,
     write_lock: Mutex<()>,
 }
@@ -59,6 +59,7 @@ pub struct MultiShardQuorumReplica {
 impl MultiShardQuorumReplica {
     pub fn new(
         replica: ReplicaId,
+        owners: impl IntoIterator<Item = (ReplicaId, String)>,
         initial_lanes: impl IntoIterator<Item = (ReplicaGroupId, Arc<ReplicaApplier>)>,
     ) -> Result<Self> {
         replica.validate()?;
@@ -78,6 +79,7 @@ impl MultiShardQuorumReplica {
         }
         Ok(Self {
             replica,
+            owners: owners.into_iter().collect(),
             lanes: ArcSwap::from_pointee(map),
             write_lock: Mutex::new(()),
         })
@@ -133,6 +135,9 @@ impl MultiShardQuorumReplica {
 }
 
 impl QuorumReplica for MultiShardQuorumReplica {
+    fn owner(&self, replica: ReplicaId) -> Option<&str> {
+        self.owners.get(&replica).map(String::as_str)
+    }
     fn replica_id(&self) -> ReplicaId {
         self.replica
     }
@@ -145,8 +150,15 @@ impl QuorumReplica for MultiShardQuorumReplica {
         self.applier_for(request.group)?.read_fence(request)
     }
 
-    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
-        self.applier_for(request.group)?.request_vote(request)
+    fn ballot(&self, request: Ballot) -> Result<BallotReply> {
+        self.applier_for(request.group())?.ballot(request)
+    }
+
+    fn checkpoint_page(
+        &self,
+        request: contracts::replication::CheckpointRequest,
+    ) -> Result<contracts::replication::CheckpointPage> {
+        self.applier_for(request.group)?.checkpoint_page(request)
     }
 
     fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {

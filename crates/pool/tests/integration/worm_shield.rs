@@ -298,6 +298,22 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
         ),
         Err(Error::NotFound)
     ));
+    let worm = pool.worm_lock_store();
+    let late = seal_req(
+        "late",
+        "expired",
+        None,
+        base_gen,
+        100_000,
+        60,
+        vec![],
+        vec![clean_receipt],
+    );
+    assert!(matches!(
+        worm.seal_worm_snapshot(&late),
+        Err(Error::NotFound | Error::Conflict(_))
+    ));
+    assert!(matches!(worm.get_worm_lock("late"), Err(Error::NotFound)));
 }
 
 #[test]

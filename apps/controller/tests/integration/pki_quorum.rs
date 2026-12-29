@@ -289,7 +289,7 @@ fn pki_enroll_mitm_replay_idempotency_renewal_bootstrap_and_direct_bypass() -> R
             && eps.len() == 1
             && eps[0].node_id == "agent-pki-1"
             && eps[0].address == daddr
-            && eps[0].is_primary
+            && !eps[0].is_primary
             && eps[0].ready
             && h.renew_now()?.cert_pem != prev
             && reloads.load(Ordering::Relaxed) == 1

@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use bytes::Bytes;
-use contracts::slab::{BasePtr, ContentId, SlabId};
+use contracts::slab::{BasePtr, ContentId, SlabRef};
 use model::{cache::ShardedCache, cdc::Sketch};
 use parking_lot::Mutex;
 use std::{
@@ -63,7 +63,7 @@ struct SlabBaseKeys {
 pub struct DeltaIndex {
     cache: ShardedCache<(u8, u64), Arc<DeltaBase>>,
     by_id: ShardedCache<ContentId, Arc<DeltaBase>>,
-    slab_keys: Mutex<HashMap<SlabId, SlabBaseKeys>>,
+    slab_keys: Mutex<HashMap<SlabRef, SlabBaseKeys>>,
 }
 
 impl Default for DeltaIndex {
@@ -120,7 +120,7 @@ impl DeltaIndex {
     }
 
     /// Evict stale base entries when a slab begins draining.
-    pub fn invalidate_slab(&self, slab_id: SlabId) {
+    pub fn invalidate_slab(&self, slab_id: SlabRef) {
         let removed = self.slab_keys.lock().remove(&slab_id);
         if let Some(keys) = removed {
             for id in keys.ids {

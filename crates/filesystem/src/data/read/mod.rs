@@ -71,15 +71,25 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
 
     pub fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> Result<usize> {
+        self.read_checked(inode, offset, output, |_| Ok(()))
+    }
+    pub fn read_checked(
+        &self,
+        inode: u64,
+        offset: u64,
+        output: &mut [u8],
+        check: impl FnOnce(&contracts::files::FileAttributes) -> Result<()>,
+    ) -> Result<usize> {
         if output.len() > MAX_IO {
             return Err(Error::Invalid);
         }
         let _inode = self.locks.inodes[inode as usize % 64]
             .read()
             .map_err(|_| Error::Resource)?;
-        let (tx, pending) = self.read_transaction_for_inode(inode)?;
-        let (node, pending) = self.projected_node_at(&tx, inode, pending)?;
-        self.read_projected(tx, node, pending, offset, output)
+        let tx = self.read_transaction()?;
+        let node = self.node_at(&tx, inode)?;
+        check(&node.attrs)?;
+        self.read_from_snapshot(tx, node, offset, output)
     }
     pub(crate) fn read_from_snapshot(
         &self,

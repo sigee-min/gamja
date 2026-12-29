@@ -11,7 +11,7 @@ use super::{
 use bytes::Bytes;
 use contracts::{
     replication::ReplicaId,
-    slab::{ExtentPtr, SlabAppendItem, SlabId, SlabLoc},
+    slab::{ExtentPtr, SlabAppendItem, SlabLoc, SlabRef},
 };
 use erasure::{LocalReconstructionCode, ReedSolomon};
 use model::{ChunkId, Error, Result, exec::global_fanout_pool};
@@ -115,7 +115,7 @@ pub(super) fn write_packed_stripes_batch(
                             packed: Box::new(PackedStripe {
                                 header: StripeHeader {
                                     version: StripeHeader::VERSION,
-                                    slab_id: SlabId(1),
+                                    slab_id: SlabRef::ZERO,
                                     stripe_index: 0,
                                     logical_offset: 0,
                                     payload_bytes: 1,
@@ -293,7 +293,7 @@ pub(super) fn write_packed_stripes_batch(
 
 struct OwnedAppend {
     replica: ReplicaId,
-    slab_id: SlabId,
+    slab_id: SlabRef,
     shard_index: u8,
     seg_hdr: Vec<u8>,
     stripe_hdr: Vec<u8>,

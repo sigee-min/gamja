@@ -1,33 +1,19 @@
 //! Shared approval port for integrating `FileSystem` with an external approval runtime.
 use crate::{
-    ApprovedView, FileSystem,
+    FileSystem,
     format::{backend, corrupt},
     model::Result,
 };
-use contracts::files::FileAttributes;
 use std::sync::Arc;
 
-/// Scope of a COW mutation barrier relative to pending Files journal approvals.
+/// Scope of a COW mutation barrier relative to COMMIT requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CowBarrierScope {
-    /// Settle and serialize against pending approvals for one inode only.
+    /// Serialize against COMMIT for one inode only.
     Inode(u64),
-    /// Settle and serialize against all pending approvals in this dataset.
+    /// Serialize against all COMMIT requests in this dataset.
     Dataset,
 }
-
-/// Outcome of routing a bounded write through the shared approval journal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApprovedWriteOutcome {
-    /// The write was durably approved through the journal.
-    Written(usize),
-    /// The inode is a regular file ineligible for journal approval (open-unlinked
-    /// `nlink == 0` or pending `TRUNCATES` cleanup) and must fall back to barriered COW.
-    FallbackCow,
-}
-
-/// Pure attribute check evaluated against the selected projected inode state.
-pub type ApprovedWriteCheck = Box<dyn Fn(&FileAttributes) -> Result<()> + Send>;
 
 /// Port implemented by a Pool's shared approval runtime for one `FileSystem` dataset.
 ///
@@ -37,36 +23,17 @@ pub trait FilesApproval: Send + Sync {
     /// Fail closed when the shared approval runtime has been fenced or shut down.
     fn require_healthy(&self) -> ::model::Result<()>;
 
-    /// Capture one consistent `(snapshot, pending)` view for a single inode.
-    fn capture_inode(
+    /// Persist immutable pages in the same order as their publication.
+    fn prepare_stream(
         &self,
-        inode: u64,
-    ) -> ::model::Result<(volume::kv::Snapshot, Option<ApprovedView>)>;
-
-    /// Capture one consistent `(snapshot, pending)` view for the whole dataset.
-    fn capture_dataset(&self) -> ::model::Result<(volume::kv::Snapshot, Option<ApprovedView>)>;
-
-    /// Capture one consistent `(snapshot, pending_edit_count)` for computing `live_epoch`.
-    fn pending_dataset_count(&self) -> ::model::Result<(volume::kv::Snapshot, u64)>;
-
-    /// Route a bounded regular-file write through the shared approval journal.
-    ///
-    /// Return `Ok(ApprovedWriteOutcome::FallbackCow)` ONLY when the regular file inode
-    /// is ineligible for journal approval (`nlink == 0` or pending `TRUNCATES`).
-    /// Never convert stale, permission, kind, or real conflict errors into fallback.
-    fn write_approved(
-        &self,
-        inode: u64,
-        offset: u64,
-        body: &[u8],
-        check: ApprovedWriteCheck,
-    ) -> Result<ApprovedWriteOutcome>;
+        operation: ::model::OperationId,
+        input: &mut dyn std::io::Read,
+    ) -> ::model::Result<contracts::PreparedBlob>;
 
     /// Execute an ordered `COMMIT` barrier for `inode` through the shared approval runtime.
     fn commit_approved(&self, inode: u64, offset: u64, count: u32) -> Result<()>;
 
-    /// Enter a COW mutation barrier for `scope`, settle any pending journal records
-    /// covered by `scope`, and execute `run` while holding the barrier.
+    /// Execute the mutation while holding the barrier for its scope.
     fn barrier_cow(
         &self,
         scope: CowBarrierScope,
@@ -88,31 +55,9 @@ impl<M, B> FileSystem<M, B> {
         Ok(())
     }
 
-    pub(crate) fn read_transaction_for_inode(
-        &self,
-        inode: u64,
-    ) -> Result<(volume::kv::ReadTransaction, Option<ApprovedView>)> {
-        if let Some(approval) = &self.adapters.approval {
-            approval.require_healthy()?;
-            let (snapshot, pending) = approval.capture_inode(inode)?;
-            let tx = self.database.begin_read_at(snapshot).map_err(backend)?;
-            Ok((tx, pending))
-        } else {
-            Ok((self.database.begin_read().map_err(backend)?, None))
-        }
-    }
-
-    pub(crate) fn read_transaction_for_dataset(
-        &self,
-    ) -> Result<(volume::kv::ReadTransaction, Option<ApprovedView>)> {
-        if let Some(approval) = &self.adapters.approval {
-            approval.require_healthy()?;
-            let (snapshot, pending) = approval.capture_dataset()?;
-            let tx = self.database.begin_read_at(snapshot).map_err(backend)?;
-            Ok((tx, pending))
-        } else {
-            Ok((self.database.begin_read().map_err(backend)?, None))
-        }
+    pub(crate) fn read_transaction(&self) -> Result<volume::kv::ReadTransaction> {
+        self.require_approval_healthy()?;
+        self.database.begin_read().map_err(backend)
     }
 
     pub(crate) fn with_cow_barrier<T>(

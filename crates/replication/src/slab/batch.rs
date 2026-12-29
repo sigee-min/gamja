@@ -89,9 +89,11 @@ impl SlabFabric {
             let u_idx = unique_items.len();
             seen.insert(cid, u_idx);
             resolved.push(None);
-            if self.cas.lookup_live_ptr(cid).is_some() {
+            if let Some(hit) = self.cas.lookup_live_ptr(cid) {
+                self.writable(hit.slab_id)?;
                 hit_indices.push(u_idx);
             } else {
+                self.settled(cid)?;
                 miss_indices.push(u_idx);
             }
             unique_items.push(UniqueBatchChunk {
@@ -138,6 +140,12 @@ impl SlabFabric {
                     committed_hit_rollback.push(ptr);
                 }
             }
+            for &u_idx in &vanished {
+                if let Err(err) = self.settled(unique_items[u_idx].cid) {
+                    let _ = self.release_batch(&committed_hit_rollback);
+                    return Err(err);
+                }
+            }
             miss_indices.extend(vanished);
         }
 
@@ -160,7 +168,6 @@ impl SlabFabric {
             Ok(staged) => staged,
             Err(err) => {
                 drop(slab_pins);
-                self.reclaim_abandoned_slabs();
                 if !committed_hit_rollback.is_empty() {
                     let _ = self.release_batch(&committed_hit_rollback);
                 }
@@ -172,7 +179,13 @@ impl SlabFabric {
         // any shards to peers. The pin blocks concurrent releases/compaction without mutating
         // durable WAL refcounts until `MetaWal` publication completes; if a base was already
         // lost between encoding windows, drop the stale stripes and re-stage standalone chunks.
-        let (staged, base_pin_guard) = match self.cas.try_pin_live_bases(&staged.delta_bases) {
+        // A base in a closed slab is as lost as a released one.
+        let open = staged.delta_bases.iter().all(|&base| {
+            let held = self.cas.entry_ptr(base);
+            held.is_some_and(|held| self.writable(held.slab_id).is_ok())
+        });
+        let pinned = open.then(|| self.cas.try_pin_live_bases(&staged.delta_bases));
+        let (staged, base_pin_guard) = match pinned.flatten() {
             Some(guard) => (staged, Some(guard)),
             None => {
                 drop(staged);
@@ -189,7 +202,6 @@ impl SlabFabric {
                     Ok(restaged) => (restaged, None),
                     Err(err) => {
                         drop(slab_pins);
-                        self.reclaim_abandoned_slabs();
                         if !committed_hit_rollback.is_empty() {
                             let _ = self.release_batch(&committed_hit_rollback);
                         }
@@ -213,7 +225,6 @@ impl SlabFabric {
         // CAS hit rollback can never wait on its own staged delta base pin.
         drop(base_pin_guard);
         drop(slab_pins);
-        self.reclaim_abandoned_slabs();
         if let Err(err) = commit_res {
             if !committed_hit_rollback.is_empty() {
                 let _ = contracts::slab::SlabPort::release_batch(self, &committed_hit_rollback);

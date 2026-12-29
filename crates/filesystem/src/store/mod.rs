@@ -1,5 +1,5 @@
 use crate::{format::*, model::*, object::ledger::OBJECT_OPERATIONS};
-use ::model::{CachePadded, CommittedObject, DatasetId, OperationDecision, PreparedReceipt};
+use ::model::{CachePadded, DatasetId, PreparedReceipt};
 use contracts::files::{FileAttributes, FileKind, FileTime};
 use contracts::{BlobPort, NamespacePort};
 #[allow(clippy::disallowed_types)]
@@ -124,7 +124,6 @@ pub(crate) struct FsAdapters<B> {
     pub(crate) atomic_writer: Option<Arc<dyn crate::AtomicBlockWriter>>,
     pub(crate) native_reads: Option<crate::object::NativeReads<B>>,
     pub(crate) approval: Option<Arc<dyn crate::FilesApproval>>,
-    pub(crate) track_dataset_bytes: bool,
 }
 
 impl<B> Default for FsAdapters<B> {
@@ -133,7 +132,6 @@ impl<B> Default for FsAdapters<B> {
             atomic_writer: None,
             native_reads: None,
             approval: None,
-            track_dataset_bytes: false,
         }
     }
 }
@@ -151,31 +149,12 @@ pub struct FileSystem<M, B> {
 
 impl<M, B> FileSystem<M, B> {
     pub(crate) fn begin_write(&self) -> Result<volume::kv::WriteTransaction<'_>> {
-        self.database.begin_write().map_err(backend)
-    }
-
-    pub(crate) fn begin_native_write(&self) -> Result<volume::kv::WriteTransaction<'_>> {
-        self.database.begin_native_write().map_err(backend)
-    }
-
-    /// Enable atomic per-dataset logical byte counter updates (`QUOTA_DATASET_BYTES_PREFIX`)
-    /// inside every filesystem mutation transaction.
-    pub fn with_dataset_byte_accounting(mut self, enabled: bool) -> Self {
-        self.adapters.track_dataset_bytes = enabled;
-        self
-    }
-
-    pub(crate) fn stage_dataset_bytes_delta(
-        &self,
-        tx: &volume::kv::WriteTransaction<'_>,
-        delta: i64,
-    ) -> Result<()> {
-        if !self.adapters.track_dataset_bytes || self.dataset == DatasetId::SYSTEM || delta == 0 {
-            return Ok(());
+        if self.database.has_publisher() {
+            self.database.begin_write()
+        } else {
+            self.database.begin_native_write()
         }
-        let key = contracts::ops::quota_dataset_bytes_key(self.dataset);
-        tx.with_raw_kv(|raw| volume::kv::stage_guarded_u64_delta(raw, &key, delta).map(drop))
-            .map_err(backend)
+        .map_err(backend)
     }
 
     /// Configure a stricter ceiling on concurrently open distinct inodes (capped by [`MAX_OPEN_INODES`]).
@@ -251,10 +230,17 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         blob: Arc<B>,
         publish: impl FnOnce(&volume::kv::WriteTransaction<'_>) -> Result<()>,
     ) -> Result<Self> {
-        let tx = database.begin_native_write().map_err(backend)?;
+        let tx = database.begin_write().map_err(backend)?;
         {
             let mut system = tx.open_table(SYSTEM).map_err(backend)?;
-            if system.len().map_err(backend)? != 0 {
+            if system.len().map_err(backend)? != 0
+                || tx
+                    .open_table(NODES)
+                    .map_err(backend)?
+                    .get(1)
+                    .map_err(backend)?
+                    .is_some()
+            {
                 return Err(Error::Exists);
             }
             system.insert("schema", 2).map_err(backend)?;
@@ -301,7 +287,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             tx.open_table(ENTRIES).map_err(backend)?;
             tx.open_table(COOKIES).map_err(backend)?;
             tx.open_table(BLOCKS).map_err(backend)?;
-            tx.open_table(DECISIONS).map_err(backend)?;
             tx.open_table(STAGES).map_err(backend)?;
             tx.open_table(OBJECT_META).map_err(backend)?;
             tx.open_table(PREPARING).map_err(backend)?;
@@ -340,7 +325,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             tx.open_table(ENTRIES).map_err(backend)?;
             tx.open_table(COOKIES).map_err(backend)?;
             tx.open_table(BLOCKS).map_err(backend)?;
-            tx.open_table(DECISIONS).map_err(backend)?;
             tx.open_table(STAGES).map_err(backend)?;
             tx.open_table(OBJECT_META).map_err(backend)?;
             tx.open_table(PREPARING).map_err(backend)?;
@@ -362,7 +346,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             lifecycle: FsLifecycle::new(false),
             adapters: FsAdapters::default(),
         };
-        fs.reconcile()?;
+        if !fs.database.has_publisher() {
+            fs.reconcile()?;
+        }
         Ok(fs)
     }
 
@@ -427,6 +413,16 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if node.attrs.inode != inode {
             return Err(corrupt("inode identity mismatch"));
         }
+        if node.attrs.nlink == 0
+            && self.lifecycle.reclaim_allowed.load(Ordering::Acquire)
+            && !self
+                .opened_shard(inode)
+                .lock()
+                .map_err(|_| Error::Resource)?
+                .contains_key(&inode)
+        {
+            return Err(Error::Stale);
+        }
         if self.hidden_tree_node(tx, &node)? {
             return Err(Error::Stale);
         }
@@ -436,8 +432,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         self.dataset
     }
     pub fn getattr(&self, inode: u64) -> Result<FileAttributes> {
-        let (tx, pending) = self.read_transaction_for_inode(inode)?;
-        let (node, _) = self.projected_node_at(&tx, inode, pending)?;
+        let tx = self.read_transaction()?;
+        let node = self.node_at(&tx, inode)?;
         Ok(node.attrs)
     }
     pub fn parent(&self, inode: u64) -> Result<u64> {
@@ -457,24 +453,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok(node.target)
     }
 
-    pub(crate) fn finalize(&self, receipt: &PreparedReceipt) -> Result<()> {
-        let object = CommittedObject {
-            dataset_id: receipt.dataset_id,
-            key: format!("filesystem/{}", receipt.operation_id.0),
-            generation: 1,
-            receipt: receipt.clone(),
-        };
-        self.blob
-            .apply_decision(&OperationDecision::Committed(object))?;
-        let tx = self.begin_write()?;
-        tx.open_table(DECISIONS)
-            .map_err(backend)?
-            .remove(operation_key(receipt.dataset_id, receipt.operation_id).as_slice())
-            .map_err(backend)?;
-        tx.commit().map_err(uncertain)
-    }
-
-    pub fn reconcile(&self) -> Result<usize> {
+    pub fn reconcile(&self) -> Result<()> {
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
             let _recovery = self
                 .locks
@@ -488,40 +467,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             self.recover_truncates()?;
             self.recover_stages()?;
             self.recover_trees()?;
-            let mut cursor: Option<Vec<u8>> = None;
-            let mut applied = 0;
-            loop {
-                let batch = {
-                    let tx = self.database.begin_read().map_err(backend)?;
-                    let table = tx.open_table(DECISIONS).map_err(backend)?;
-                    tx.open_table(STAGES).map_err(backend)?;
-                    tx.open_table(OBJECT_META).map_err(backend)?;
-                    tx.open_table(PREPARING).map_err(backend)?;
-                    tx.open_table(TRUNCATES).map_err(backend)?;
-                    let lower = cursor
-                        .as_deref()
-                        .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-                    let mut batch = Vec::new();
-                    for row in table
-                        .range::<&[u8]>((lower, std::ops::Bound::Unbounded))
-                        .map_err(backend)?
-                        .take(128)
-                    {
-                        let (k, v) = row.map_err(backend)?;
-                        batch.push((k.value().to_vec(), decode_receipt(v.value())?));
-                    }
-                    batch
-                };
-                if batch.is_empty() {
-                    break;
-                }
-                for (key, receipt) in batch {
-                    self.finalize(&receipt)?;
-                    cursor = Some(key);
-                    applied += 1;
-                }
-            }
-            Ok(applied)
+            Ok(())
         })
     }
 

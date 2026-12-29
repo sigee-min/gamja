@@ -1,6 +1,7 @@
 use crate::native_blob_support::*;
 use contracts::BlobPort;
-use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId, SlabPort};
+use contracts::slab::{Codec, ContentId, ExtentPtr, SlabPort};
+use contracts_test_support::test_slab;
 use model::binary::{Endian, Magic, seal_versioned_frame};
 use model::{ChunkId, DatasetId, Error, OperationId, Result};
 use pool::blob::NativeBlob;
@@ -41,14 +42,14 @@ fn payload_corruption_bounds_hash_index_range_isolation_and_cleanup_hooks() -> R
         })?;
         let first_ptr = ptrs[0];
         let region = f.store.block_container().slab_region();
-        let seg_len_buf = region.read_slot_bytes(first_ptr.slab_id.0, 0, 0, 4)?;
+        let seg_len_buf = region.read_slot_bytes(first_ptr.slab_id, 0, 0, 4)?;
         let seg_len = u64::from(u32::from_be_bytes([
             seg_len_buf[0],
             seg_len_buf[1],
             seg_len_buf[2],
             seg_len_buf[3],
         ]));
-        let stripe_len_buf = region.read_slot_bytes(first_ptr.slab_id.0, 0, 4 + seg_len, 4)?;
+        let stripe_len_buf = region.read_slot_bytes(first_ptr.slab_id, 0, 4 + seg_len, 4)?;
         let stripe_len = u64::from(u32::from_be_bytes([
             stripe_len_buf[0],
             stripe_len_buf[1],
@@ -56,9 +57,9 @@ fn payload_corruption_bounds_hash_index_range_isolation_and_cleanup_hooks() -> R
             stripe_len_buf[3],
         ]));
         let offset = 8 + seg_len + stripe_len + u64::from(first_ptr.byte_offset);
-        let mut first = region.read_range(first_ptr.slab_id.0, 0, offset, 1)?;
+        let mut first = region.read_range(first_ptr.slab_id, 0, offset, 1)?;
         first[0] ^= 0x40;
-        region.repair_range(first_ptr.slab_id.0, 0, offset, &first)?;
+        region.repair_range(first_ptr.slab_id, 0, offset, &first)?;
 
         let mut tail = Vec::new();
         f.blob
@@ -191,12 +192,23 @@ fn atomic_data_and_metadata_flush_failure_reopens_only_the_old_root() -> Result<
 fn checkpoint_reopen_restores_complete_state_or_nothing() -> Result<()> {
     let f = Fixture::new()?;
     let ring = f.store.block_container().ring_wal(RingLane::MetaWal);
+    // A frame ending exactly at the lane edge does not hide the frames after it.
+    ring.checkpoint(ring.last_seq(), None)?;
+    let first = ring.append_frame(b"a")?;
+    for _ in 1..ring.data_capacity() / 4096 {
+        ring.append_frame(b"a")?;
+    }
+    ring.checkpoint(first + 1, None)?;
+    let wrapped = ring.append_frame(b"wrapped")?;
+    assert_eq!(ring.replay()?.last().map(|(seq, _)| *seq), Some(wrapped));
+    ring.checkpoint(wrapped, None)?;
     let open = || open_test_slab_fabric(&f.store, &f.path);
     let (id, total) = (1u64.to_be_bytes(), 7u64.to_be_bytes());
+    let slab = test_slab(1).to_bytes();
     // Checkpoint start, allocation fence, profile binding and total 7, all of slab 1.
-    let bind = [&[21][..], &id, b"\0\x01p", &id, b"\0\x01c", &[0; 7], &id].concat();
-    let good = [&[0, 0, 0, 4, 16, 18][..], &id, &bind, &[11], &id, &total].concat();
-    let unknown = [&good[..good.len() - 17], &[255], &good[good.len() - 16..]].concat();
+    let bind = [&[21][..], &slab, b"\0\x01p", &id, b"\0\x01c", &[0; 7], &id].concat();
+    let good = [&[0, 0, 0, 4, 16, 18][..], &id, &bind, &[11], &slab, &total].concat();
+    let unknown = [&good[..good.len() - 41], &[255], &good[good.len() - 40..]].concat();
     let plain = [&[0, 0, 0, 3][..], &good[5..]].concat();
     let repeated = [&[0, 0, 0, 5, 16][..], &good[4..]].concat();
     // Zero chunks stands for a ring snapshot; otherwise a store checkpoint of that shape.
@@ -235,19 +247,19 @@ fn checkpoint_reopen_restores_complete_state_or_nothing() -> Result<()> {
     }
     install(&good, 1, good.len())?; // A store checkpoint the ring tail has not advanced past.
     let fabric = open()?;
-    assert_eq!(ring.checkpoint_seq(), ring.last_seq());
-    assert_eq!(fabric.cas_index().slab_usage(SlabId(1)), Some((7, 0)));
+    assert_eq!(ring.checkpoint_seq() + 1, ring.last_seq()); // This open.
+    assert_eq!(fabric.cas_index().slab_usage(test_slab(1)), Some((7, 0)));
 
     let cas = fabric.cas_index();
     let claimed = fabric.put(b"claimed")?;
     let pointer = |n: u8, slab: u64, base: Option<ExtentPtr>| ExtentPtr {
         content_id: ContentId([n; 32]),
-        slab_id: SlabId(slab),
+        slab_id: test_slab(slab),
         codec: base.map_or(Codec::Raw, |_| Codec::Delta),
         delta_base: base.and_then(|base| base.as_base()),
         ..claimed
     };
-    (2..=65_537).for_each(|slab| cas.register_slab_bytes(SlabId(slab), 1));
+    (2..=65_537).for_each(|slab| cas.register_slab_bytes(test_slab(slab), 1));
     let drained = cas.insert_live(pointer(1, 2, None), None, 3)?;
     let base = cas.insert_live(pointer(2, 3, None), None, 1)?;
     let delta = cas.insert_live(pointer(3, 4, Some(base)), None, 1)?;
@@ -255,7 +267,8 @@ fn checkpoint_reopen_restores_complete_state_or_nothing() -> Result<()> {
     cas.commit_relocated(&base, pointer(2, 5, None))?;
     let sequence = ring.checkpoint_seq();
     while ring.checkpoint_seq() == sequence {
-        fabric.fence_unacquired(ChunkId::from_bytes(&ring.last_seq().to_be_bytes()).0)?;
+        fabric.pin(&claimed)?;
+        fabric.release_batch(&[claimed])?;
     }
     let tail = fabric.put(b"tail")?;
     fabric.apply_acquisition([7; 32], claimed)?;

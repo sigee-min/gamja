@@ -160,8 +160,10 @@ fn worm_held_retirement_defers_without_head_of_line_blocking_unrelated_retiremen
 
     // Reopen and drain: the WORM-held dataset must defer in PurgeBlobs while the unrelated
     // dataset completes to exact zero residue.
+    let tables = fixture.catalog.claim_tables.get().unwrap().clone();
     drop((worm, held_shard, free_shard, fixture));
     let fixture = RetireFixture::reopen(dir.path())?;
+    fixture.catalog.claim_tables.get_or_init(|| tables);
     let (steps, finalized) = fixture.catalog.retire_all_with_finalized(64)?;
     assert!(steps > 0);
     assert_eq!(finalized, vec![free_ds]);

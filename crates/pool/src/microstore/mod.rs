@@ -172,10 +172,7 @@ impl MicroStoreShard {
 
     /// Open a shard-scoped [`crate::projection::ProjectionStore`] wired to this shard's [`KvDurabilityPort`].
     pub fn projection_store(&self) -> crate::projection::ProjectionStore {
-        self.owner
-            .pool()
-            .projection_store()
-            .with_durability(self.kv_durability())
+        crate::projection::ProjectionStore::new(self.runtime().clone())
     }
 
     /// Open a shard-scoped [`crate::branch::BranchStore`] wired to this shard's [`Runtime`].
@@ -193,7 +190,7 @@ impl MicroStoreShard {
             Arc::clone(&self.store),
             Arc::clone(self.pool().blob().slab()),
         )
-        .with_durability(self.kv_durability())
+        .with_runtime(self.runtime().clone())
     }
 }
 

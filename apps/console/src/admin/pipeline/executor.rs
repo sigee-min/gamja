@@ -122,11 +122,14 @@ impl GuardedOpPipeline<'_> {
                 "confirmation target does not match requested administrative operation".into(),
             ));
         }
-        let signed_cluster =
+        let (signed_cluster, tag, expires_at) =
             self.signer
                 .verify(session_id, actor, &validated.cmd_hash, confirmation_token)?;
         if signed_cluster != self.cluster_binding()? {
             return Err(Error::Unauthorized);
+        }
+        if matches!(validated.op, ConsoleAdminOp::ReplPromote { .. }) {
+            self.signer.consume_promotion(tag, expires_at)?;
         }
         Ok(())
     }

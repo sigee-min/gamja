@@ -2,11 +2,11 @@
 #![forbid(unsafe_code)]
 
 use super::cas::{CasEntry, CasIndex, CasState, entry_shard, slab_shard};
-use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId};
+use contracts::slab::{Codec, ContentId, ExtentPtr, SlabRef};
 use model::{Error, Result};
 use std::{collections::HashMap, sync::atomic::Ordering};
 
-pub(super) type CasCheckpointSnapshot = (Vec<(SlabId, u64)>, Vec<(ExtentPtr, u64)>);
+pub(super) type CasCheckpointSnapshot = (Vec<(SlabRef, u64)>, Vec<(ExtentPtr, u64)>);
 
 impl CasIndex {
     /// Snapshot live slab totals and CAS entries for atomic WAL checkpointing (`SF-11`).

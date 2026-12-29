@@ -10,7 +10,7 @@ use super::{
 use bytes::Bytes;
 use contracts::{
     replication::ReplicaId,
-    slab::{ContentId, ExtentPtr, SlabId},
+    slab::{ContentId, ExtentPtr, SlabLoc, SlabRef},
 };
 use erasure::reconstruct_verified;
 use model::{ChunkId, Error, Result, exec::global_fanout_pool};
@@ -235,84 +235,189 @@ impl Reader {
         Ok(Bytes::from(plaintext))
     }
 
-    /// Reconstruct `StripeDir` entries for `slab_id` across surviving cluster peers (`SF-27`).
-    pub(super) fn discover_slab_directory(&self, slab_id: SlabId) -> Result<()> {
+    /// The stripes of `slab_id` as the disks hold them. A member proof passes
+    /// the disk it writes, which is not asked, and the members' disks, which
+    /// are asked whether or not placement knows them. Each fragment is named after the disk it was found on, which may differ
+    /// from the written one; the written location is returned beside them.
+    pub(super) fn held_stripes(
+        &self,
+        slab_id: SlabRef,
+        proof: Option<(ReplicaId, Vec<ReplicaId>)>,
+    ) -> Result<(SlabLoc, Vec<StripeRecord>)> {
+        let (without, members) = proof.unzip();
+        // Absent only if every holder asked says so; a silent one may have it.
+        let mut silent = false;
         let initial_replicas: Vec<ReplicaId> = {
             let cfg = self.config.read();
             let mut reps = Vec::with_capacity(cfg.targets.len());
             for t in &cfg.targets {
-                if !t.unhealthy
-                    && self.is_replica_available(t.replica)
-                    && !reps.contains(&t.replica)
-                {
+                if reps.contains(&t.replica) || Some(t.replica) == without {
+                    continue;
+                }
+                // Proof probes every source, including the outgoing disk.
+                // A placement health hint cannot establish absence.
+                if without.is_none() && (t.unhealthy || !self.is_replica_available(t.replica)) {
+                    silent = true;
+                } else {
                     reps.push(t.replica);
+                }
+            }
+            for disk in members.into_iter().flatten() {
+                if Some(disk) != without && !reps.contains(&disk) {
+                    reps.push(disk);
                 }
             }
             reps
         };
-        if initial_replicas.is_empty() {
-            return Err(Error::NotFound);
-        }
 
         let queried: HashSet<ReplicaId> = initial_replicas.iter().copied().collect();
-        let transport = Arc::clone(&self.transport);
-        let first_replies: Vec<Option<SlabDescribePayload>> = global_fanout_pool()
-            .map(initial_replicas, move |rep| {
-                transport.describe_slab(rep, slab_id).ok().flatten()
+        let mut ask = |replicas: Vec<ReplicaId>| -> Result<Vec<(ReplicaId, SlabDescribePayload)>> {
+            let transport = Arc::clone(&self.transport);
+            let replies = global_fanout_pool().map(replicas, move |rep| {
+                (rep, transport.describe_slab(rep, slab_id))
             })?;
-
-        let mut payloads: Vec<SlabDescribePayload> = first_replies.into_iter().flatten().collect();
-        if let Some(first_loc) = payloads.first().map(|p| &p.location) {
-            let extra_replicas: Vec<ReplicaId> = first_loc
+            Ok(replies
+                .into_iter()
+                .filter_map(|(rep, reply)| {
+                    let found = reply.inspect_err(|_| silent = true).ok().flatten();
+                    found.map(|found| (rep, found))
+                })
+                .collect())
+        };
+        let mut payloads = ask(initial_replicas)?;
+        if let Some((_, first)) = payloads.first() {
+            let extra_replicas: Vec<ReplicaId> = first
+                .location
                 .shards
                 .iter()
                 .map(|s| ReplicaId(s.replica))
-                .filter(|rep| !queried.contains(rep) && self.is_replica_available(*rep))
+                .filter(|rep| {
+                    !queried.contains(rep)
+                        && Some(*rep) != without
+                        && (without.is_some() || self.is_replica_available(*rep))
+                })
                 .collect();
             if !extra_replicas.is_empty() {
-                let transport = Arc::clone(&self.transport);
-                let extra_replies = global_fanout_pool().map(extra_replicas, move |rep| {
-                    transport.describe_slab(rep, slab_id).ok().flatten()
-                })?;
-                payloads.extend(extra_replies.into_iter().flatten());
+                payloads.extend(ask(extra_replicas)?);
             }
         }
 
-        if payloads.is_empty() {
-            return Err(Error::NotFound);
+        // Every answer is about this slab, or none of them is taken: one that
+        // does not fit is never an absence.
+        let absent = || {
+            if silent {
+                Error::OutcomeUnknown("not every holder of the slab answered".into())
+            } else {
+                Error::NotFound
+            }
+        };
+        let Some(written) = payloads.first().map(|(_, p)| p.location.clone()) else {
+            return Err(absent());
+        };
+        let total = written.shards.len();
+        let fits = |p: &SlabDescribePayload| {
+            let mut stripes = p.stripes.iter();
+            p.location.slab_id == slab_id
+                && p.location.shards.len() == total
+                && stripes.all(|s| s.frame.shard_digests.len() == total)
+        };
+        if !payloads.iter().all(|(_, p)| fits(p)) {
+            return Err(Error::conflict("holders disagree on the slab"));
         }
 
-        let location = Arc::new(payloads[0].location.clone());
-        let total = location.shards.len();
+        // A disk with a partial copy loses to one with more stripes, and the
+        // written disk wins a tie.
+        let mut location = written.clone();
+        for (index, shard) in location.shards.iter_mut().enumerate() {
+            let named = shard.replica;
+            let holder = payloads.iter().map(|(disk, p)| {
+                let stripes = p.stripes.iter();
+                let held = stripes.filter(|s| usize::from(s.shard_index) == index);
+                (held.count(), disk.0 == named, disk.0)
+            });
+            if let Some((1.., _, disk)) = holder.max() {
+                shard.replica = disk;
+            }
+        }
+        let location = Arc::new(location);
+
         let mut by_offset: BTreeMap<u32, StripeRecord> = BTreeMap::new();
-        for payload in payloads {
-            if payload.location.slab_id != slab_id || payload.location.shards.len() != total {
-                continue;
-            }
+        for (disk, payload) in payloads {
             for s in payload.stripes {
                 let idx = usize::from(s.shard_index);
-                if idx >= total || s.frame.shard_digests.len() != total {
+                let named = location.shards.get(idx).map(|shard| shard.replica);
+                if named != Some(disk.0) {
                     continue;
                 }
+                let digests = || s.frame.shard_digests.iter().copied().map(ChunkId);
                 let rec = by_offset
                     .entry(s.frame.header.logical_offset)
                     .or_insert_with(|| StripeRecord {
                         header: s.frame.header,
                         location: Arc::clone(&location),
                         shard_disk_offsets: vec![None; total],
-                        shard_digests: s.frame.shard_digests.iter().copied().map(ChunkId).collect(),
+                        shard_digests: digests().collect(),
                     });
+                if rec.header != s.frame.header || !rec.shard_digests.iter().copied().eq(digests())
+                {
+                    return Err(Error::conflict("holders disagree on the stripe"));
+                }
                 rec.shard_disk_offsets[idx] = Some(s.disk_offset);
             }
         }
 
         if by_offset.is_empty() {
-            return Err(Error::NotFound);
+            return Err(absent());
         }
-        for (_off, rec) in by_offset {
-            self.directory.insert(rec);
+        Ok((written, by_offset.into_values().collect()))
+    }
+
+    /// Reconstruct `StripeDir` entries for `slab_id` across surviving cluster peers (`SF-27`).
+    pub(super) fn discover_slab_directory(&self, slab_id: SlabRef) -> Result<()> {
+        for record in self.held_stripes(slab_id, None)?.1 {
+            self.directory.insert(record);
         }
         Ok(())
+    }
+
+    /// Name each fragment in the directory after a disk that holds it now, for
+    /// a read that the named one failed. False when nothing changes.
+    pub(super) fn rename_holders(&self, slab_id: SlabRef) -> bool {
+        let Some(named) = self.directory.locate_arc(slab_id) else {
+            return false;
+        };
+        let Ok((_, held)) = self.held_stripes(slab_id, None) else {
+            return false;
+        };
+        let location = Arc::clone(&held[0].location);
+        let moved: Vec<usize> = named
+            .shards
+            .iter()
+            .zip(&location.shards)
+            .enumerate()
+            .filter_map(|(index, (old, new))| (old.replica != new.replica).then_some(index))
+            .collect();
+        if moved.is_empty() || named.shards.len() != location.shards.len() {
+            return false;
+        }
+        let stripes = self
+            .directory
+            .slab_stripes(slab_id)
+            .into_iter()
+            .map(|record| {
+                let mut record = Arc::unwrap_or_clone(record);
+                let found = held.iter().find(|held| {
+                    held.header == record.header && held.shard_digests == record.shard_digests
+                });
+                for &index in &moved {
+                    record.shard_disk_offsets[index] =
+                        found.and_then(|found| found.shard_disk_offsets[index]);
+                }
+                record.location = Arc::clone(&location);
+                Arc::new(record)
+            });
+        self.directory
+            .replace_slab_records(slab_id, Arc::clone(&location), stripes.collect())
     }
 }
 

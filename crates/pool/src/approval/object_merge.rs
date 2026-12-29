@@ -3,7 +3,7 @@
 //! cursor all move in the same checkpoint writer, including during recovery.
 use super::{
     Footprint, Resource, Runtime,
-    runtime::Action,
+    runtime::{EncodedDecision, PreparedPayload, PreparedWrite, Reference},
     slot_window::{ProjectedKind, ProjectionWindow},
 };
 use crate::{
@@ -23,7 +23,7 @@ use contracts::{
     s3_events::{ObjectRemovedKind, S3EventPublicationSource, codec::MAX_SOURCE_BYTES},
 };
 use filesystem::objects::{BranchObjectEntry, decode_branch_entry, parse_dataset_obj_key};
-use model::{CommittedObject, Error, ObjectInfo, OperationId, Result, binary};
+use model::{CommittedObject, DatasetId, Error, ObjectInfo, OperationId, Result, binary};
 use volume::{
     Transaction,
     budget::MemoryLease,
@@ -41,6 +41,7 @@ const HEADER: usize = Decision::HEADER_BYTES;
 const PREFIX: usize = MERGE_PROGRESS_MAGIC.len();
 
 pub(super) struct Stage {
+    pub usage: contracts::storage::Replacement,
     pub encoded: [u8; HEADER + PREFIX + 16],
     pub payload: Bytes,
     pub(super) memory: MemoryLease,
@@ -93,29 +94,39 @@ impl Runtime {
         &self,
         dataset: model::DatasetId,
         key: &str,
-        condition: model::ObjectCondition,
         new_size: u64,
-    ) -> Result<Option<ObjectInfo>> {
+    ) -> Result<(Option<ObjectInfo>, contracts::storage::Replacement)> {
         self.settle_object(dataset, key)?;
         let current = match self.head_object(dataset, key) {
             Ok(info) => Some(info),
             Err(Error::NotFound) => None,
             Err(error) => return Err(error),
         };
-        crate::storage::check_condition(condition, current.as_ref())?;
-        if dataset != model::DatasetId::SYSTEM {
-            let old_size = current.as_ref().map_or(0, |o| o.size);
-            volume::kv::check_guarded_u64_delta_preflight(
-                &self.bound.pool.store,
-                &contracts::ops::quota_dataset_bytes_key(dataset),
-                contracts::ops::signed_usage_delta(new_size, old_size),
-            )?;
-        }
-        Ok(current)
+        let usage = contracts::storage::Replacement::new(
+            dataset,
+            match &current {
+                Some(object) => object.generation,
+                None => {
+                    self.bound
+                        .pool
+                        .object_storage(dataset)
+                        .metadata
+                        .removal_fence(dataset, key)?
+                        .0
+                }
+            },
+            current.as_ref().map_or(0, |o| o.size),
+            new_size,
+        )?;
+        Ok((current, usage))
     }
 
-    pub(super) fn approve_delete(&self, dataset: model::DatasetId, key: &str) -> Result<()> {
-        let store = &self.bound.pool.store;
+    pub(super) fn approve_delete(
+        &self,
+        dataset: model::DatasetId,
+        key: &str,
+        usage: contracts::storage::Replacement,
+    ) -> Result<()> {
         let cursor = branch_obj_key(dataset, key)?;
         let source = self
             .bound
@@ -131,10 +142,44 @@ impl Runtime {
         } else {
             Bytes::from(cursor)
         };
+        self.approve_removal(dataset, usage, payload)
+    }
+
+    pub(super) fn approve_rename(&self, dataset: DatasetId, from: &str, to: &str) -> Result<()> {
+        let source = self.head_object(dataset, from)?;
+        if from == to {
+            return Ok(());
+        }
+        let (_, usage) = self.preflight_namespace_change(dataset, to, 0)?;
+        usage
+            .version
+            .checked_add(1)
+            .ok_or_else(|| Error::conflict("namespace generation exhausted"))?;
+        let mut data = binary::BinaryWriter::with_capacity(from.len() + to.len() + 32);
+        data.write_u8(0xff);
+        data.write_u64(source.generation, binary::Endian::Big);
+        data.write_bytes_u16(
+            from.as_bytes(),
+            model::MAX_OBJECT_KEY_BYTES,
+            "rename source",
+            binary::Endian::Big,
+        )?;
+        data.write_bytes(&branch_obj_key(dataset, to)?);
+        self.approve_removal(dataset, usage, data.into_bytes().into())
+    }
+
+    fn approve_removal(
+        &self,
+        dataset: DatasetId,
+        usage: contracts::storage::Replacement,
+        payload: Bytes,
+    ) -> Result<()> {
+        let store = &self.bound.pool.store;
         let mut encoded = [0; HEADER + PREFIX + 16];
         encoded[HEADER..HEADER + PREFIX].copy_from_slice(DELETE);
         encoded[HEADER + PREFIX..].copy_from_slice(&blake3::hash(&payload).as_bytes()[..16]);
         let stage = Stage {
+            usage,
             encoded,
             memory: store.reserve_memory(payload.len() + 1024)?,
             payload,
@@ -192,7 +237,8 @@ impl Runtime {
         // submission only takes the merge resource, never a second object lock.
         let barrier = self.enter_barrier(self.object_footprint(dataset, key)?)?;
         let size = receipt.map_or(0, |r| r.logical_bytes);
-        let current = self.preflight_namespace_change(dataset, key, condition, size)?;
+        let (current, usage) = self.preflight_namespace_change(dataset, key, size)?;
+        crate::storage::check_condition(condition, current.as_ref())?;
         let pool = &self.bound.pool;
         let snap = pool.store.snapshot()?;
         let mut progress = snap
@@ -209,9 +255,8 @@ impl Runtime {
         }
         progress.advance(ctx, ApplyReport::Applied)?;
         drop(snap);
-        let generation = current
-            .as_ref()
-            .map_or(0, |o| o.generation)
+        let generation = usage
+            .version
             .checked_add(1)
             .ok_or_else(|| Error::conflict("namespace generation exhausted"))?;
         let (cursor, entry) = merge_frames(&pool.store, &progress, receipt, metadata)?;
@@ -239,6 +284,7 @@ impl Runtime {
             .copy_from_slice(&binary::checked_u32_len(entry.len(), "merge entry")?.to_be_bytes());
         header[8..].copy_from_slice(&generation.to_be_bytes());
         let stage = Stage {
+            usage,
             encoded,
             payload: Bytes::from(body),
             memory,
@@ -256,7 +302,23 @@ impl Runtime {
             write: true,
         }]);
         self.admit(footprint, None, 0)?
-            .submit(Action::Merge(Box::new(stage)), 0)?
+            .publish(
+                model::io::Class::S3,
+                Box::new(move |_, _, _, _| {
+                    Ok(PreparedWrite {
+                        epoch: 1,
+                        encoded: EncodedDecision::from_slice(&stage.encoded),
+                        payload: PreparedPayload::Storage {
+                            image: stage.usage,
+                            admission: None,
+                            payload: stage.payload,
+                            reference: Reference::Namespace {
+                                _memory: stage.memory,
+                            },
+                        },
+                    })
+                }),
+            )?
             .blocking_wait()?;
         self.settle_merges()
     }
@@ -264,6 +326,7 @@ impl Runtime {
 
 enum Change {
     Merge(MergeProgress),
+    Rename(DatasetId, String, String, u64),
     Delete(
         model::DatasetId,
         String,
@@ -275,7 +338,7 @@ impl Change {
     fn target(&self) -> Result<(model::DatasetId, &str)> {
         match self {
             Self::Merge(progress) => target(progress),
-            Self::Delete(dataset, key, _) => Ok((*dataset, key)),
+            Self::Rename(dataset, _, key, _) | Self::Delete(dataset, key, _) => Ok((*dataset, key)),
         }
     }
 }
@@ -344,6 +407,30 @@ pub(super) fn decode(
         // A bare cursor begins with 0x82. An event identity begins with a
         // bounded big-endian bucket length (at most 256).
         let mut input = binary::BinaryReader::new(&bytes, "approved deletion");
+        if bytes.first() == Some(&0xff) {
+            input.read_u8()?;
+            let version = input.read_u64_be()?;
+            let from = std::str::from_utf8(input.read_bytes_u16(
+                model::MAX_OBJECT_KEY_BYTES,
+                "rename source",
+                binary::Endian::Big,
+            )?)
+            .map_err(|_| Error::corruption("invalid rename source"))?;
+            let (dataset, to) = parse_dataset_obj_key(input.remaining())
+                .ok_or_else(|| Error::corruption("invalid rename destination"))?;
+            if from == to
+                || from.is_empty()
+                || version == 0
+                || branch_obj_key(dataset, to)? != input.remaining()
+            {
+                return Err(Error::corruption("invalid approved rename"));
+            }
+            return Ok(Installed {
+                change: Change::Rename(dataset, from.into(), to.into(), version),
+                put: None,
+                _memory: memory,
+            });
+        }
         let source = if bytes.starts_with(BRANCH_OBJ_PREFIX) {
             None
         } else {
@@ -406,7 +493,7 @@ pub(super) fn decode(
                 {
                     return Err(Error::corruption("approved merge receipt mismatch"));
                 }
-                let operation = OperationId(payload.operation_id_for(decision, 0));
+                let operation = OperationId(decision.logical_id()?.operation(0));
                 receipt.operation_id = operation;
                 let object = ObjectInfo::from_blob(
                     CommittedObject {
@@ -435,6 +522,14 @@ pub(super) fn checkpoint_growth(
     growth: &mut volume::tree::Growth,
 ) -> Result<()> {
     if decision.mutation.starts_with(DELETE) {
+        if payload.first() == Some(&0xff) {
+            crate::object_approval::namespace_growth(
+                growth,
+                model::MAX_OBJECT_KEY_BYTES,
+                Some(model::MAX_META_BYTES),
+                false,
+            );
+        }
         crate::object_approval::namespace_growth(
             growth,
             payload.len().min(model::MAX_OBJECT_KEY_BYTES),
@@ -488,13 +583,25 @@ pub(super) fn checkpoint<'a>(
     if super::dataset::drop_retired(&mut tx, dataset)? {
         return Ok((tx, true));
     }
+    let image = entry
+        .as_ref()
+        .and_then(|e| e.usage)
+        .ok_or_else(|| Error::corruption("namespace image missing"))?;
     let progress = match &row.change {
         Change::Merge(progress) => progress,
+        Change::Rename(_, from, to, version) => {
+            return Ok((
+                pool.object_storage(dataset)
+                    .metadata
+                    .stage_native_rename(tx, from, to, *version, image)?,
+                true,
+            ));
+        }
         Change::Delete(_, _, source) => {
             return Ok((
                 pool.object_storage(dataset).metadata.stage_native_delete(
                     tx,
-                    dataset,
+                    image,
                     key,
                     source.as_ref(),
                     event_guards,
@@ -514,18 +621,18 @@ pub(super) fn checkpoint<'a>(
         return Err(Error::corruption("approved merge identity changed"));
     }
     let mut tx = if let Some((object, encoded, operation)) = &row.put {
-        if operation.0 != payload.operation_id_for(&decision, 0) {
+        if operation.0 != decision.logical_id()?.operation(0) {
             return Err(Error::corruption("wrong approved merge identity"));
         }
         // Branch merges have no S3 publication source.
         pool.metadata
-            .stage_native_object(tx, object, None, event_guards, |raw| {
+            .stage_native_object(tx, object, None, None, event_guards, |raw| {
                 pool.blob
                     .prepare_named_encoded_in(raw, &[encoded], Some(&[*operation]))
             })?
     } else {
         pool.metadata
-            .stage_native_delete(tx, dataset, key, None, event_guards)?
+            .stage_native_delete(tx, image, key, None, event_guards)?
     };
     // A follower may learn a later completion in the same commit prefix.
     if !current.completed && current.next_cursor < progress.next_cursor {

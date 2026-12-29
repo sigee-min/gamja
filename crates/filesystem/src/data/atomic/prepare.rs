@@ -1,5 +1,6 @@
 use super::{batch::MAX_BATCH_BLOCKS, *};
 use contracts::files::{FileAttributes, FileKind, WriteGroupError};
+use contracts::storage::Transaction as _;
 
 #[derive(Clone, Copy, Default)]
 struct Target {
@@ -186,16 +187,17 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     for t in first_targets() {
                         self.finish_truncate(t.inode)?;
                     }
-                    let transaction = self.begin_native_write()?;
+                    let transaction = self.begin_write()?;
                     {
                         let stages = transaction.open_table(STAGES).map_err(backend)?;
                         for t in first_targets() {
                             let reject = |error| WriteGroupError::rejected(t.inode, error);
-                            let node =
-                                node_in(&transaction, t.inode).map_err(|error| match error {
+                            let node = super::super::mutation_node(&transaction, t.inode).map_err(
+                                |error| match error {
                                     Error::NotFound | Error::Stale => reject(Error::Stale),
                                     error => error.into(),
-                                })?;
+                                },
+                            )?;
                             if node.attrs.generation != t.generation
                                 || stages.get(t.inode).map_err(backend)?.is_some()
                                 || crate::trees::private_in(&transaction, &node)?
@@ -217,7 +219,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     let mut total_growth = 0u64;
                     for t in first_targets() {
                         // Rebase on authoritative attributes and change only the explicit full blocks.
-                        let mut node = node_in(&transaction, t.inode)?;
+                        let mut node = crate::directory::node_in(&transaction, t.inode)?;
                         let old_size = node.attrs.size;
                         for write in targets.iter().filter(|write| write.inode == t.inode) {
                             node.attrs.size =
@@ -226,15 +228,15 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                         }
                         if crate::trees::visible_file_in(&transaction, &node)? {
                             total_growth = total_growth
-                                .saturating_add(node.attrs.size.saturating_sub(old_size));
+                                .checked_add(node.attrs.size - old_size)
+                                .ok_or(Error::Resource)?;
                         }
                         save_node(&transaction, &node)?;
                     }
                     if total_growth > 0 {
-                        self.stage_dataset_bytes_delta(
-                            &transaction,
-                            contracts::ops::signed_usage_delta(total_growth, 0),
-                        )?;
+                        transaction
+                            .replace_usage(self.dataset, 0, total_growth)
+                            .map_err(backend)?;
                     }
                     transaction.commit().map_err(uncertain)?;
                     Ok(prepared.counts)

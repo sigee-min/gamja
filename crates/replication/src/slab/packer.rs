@@ -1,5 +1,5 @@
 //! Stage D (part 1): Byte-exact log-structured `64 KiB` stripe packer (`0` internal padding)
-//! with deterministic per-replica `SlabId` namespacing (`SF-26`).
+//! with deterministic per-replica `SlabRef` namespacing (`SF-26`).
 #![forbid(unsafe_code)]
 
 use super::format::{
@@ -7,7 +7,9 @@ use super::format::{
 };
 use contracts::{
     replication::ReplicaId,
-    slab::{BasePtr, Codec, ContentId, ExtentPtr, SLAB_BYTES, SlabId},
+    slab::{
+        BasePtr, Codec, ContentId, ExtentPtr, Generation, SLAB_BYTES, SlabId, SlabRef, StoreId,
+    },
 };
 use model::{Error, Result};
 use std::sync::{
@@ -16,7 +18,7 @@ use std::sync::{
 };
 
 /// Derive a deterministic non-zero 32-bit namespace prefix from `replica` so cluster nodes
-/// generate cluster-wide disjoint `SlabId`s (`(prefix << 32) | local_seq`).
+/// generate cluster-wide disjoint `SlabRef`s (`(prefix << 32) | local_seq`).
 pub(super) fn replica_slab_prefix(replica: ReplicaId) -> u32 {
     let digest = blake3::hash(&replica.0);
     let b = digest.as_bytes();
@@ -54,7 +56,7 @@ pub struct PackedStripe {
 pub struct StripePacker {
     replica_prefix: u32,
     next_local_seq: Arc<AtomicU32>,
-    active_slab_id: SlabId,
+    active_slab_id: SlabRef,
     active_stripe_index: u32,
     active_logical_offset: u32,
     staging: Vec<u8>,
@@ -62,24 +64,9 @@ pub struct StripePacker {
 }
 
 impl StripePacker {
-    pub fn new(initial_slab_id: u64) -> Self {
-        let prefix = (initial_slab_id >> 32) as u32;
-        let first_seq = (initial_slab_id as u32).max(1);
-        let next_local_seq = Arc::new(AtomicU32::new(first_seq.saturating_add(1)));
+    pub(super) fn with_initial_slab(slab_id: SlabRef, next_local_seq: Arc<AtomicU32>) -> Self {
         Self {
-            replica_prefix: prefix,
-            next_local_seq,
-            active_slab_id: SlabId(((prefix as u64) << 32) | u64::from(first_seq)),
-            active_stripe_index: 0,
-            active_logical_offset: 0,
-            staging: Vec::with_capacity(SLAB_STRIPE_ALIGN_BYTES),
-            staged_chunks: Vec::new(),
-        }
-    }
-
-    pub(super) fn with_initial_slab(slab_id: SlabId, next_local_seq: Arc<AtomicU32>) -> Self {
-        Self {
-            replica_prefix: (slab_id.0 >> 32) as u32,
+            replica_prefix: (slab_id.slot.0 >> 32) as u32,
             next_local_seq,
             active_slab_id: slab_id,
             active_stripe_index: 0,
@@ -89,20 +76,24 @@ impl StripePacker {
         }
     }
 
-    pub(super) fn with_shared_seq(replica_prefix: u32, next_local_seq: Arc<AtomicU32>) -> Self {
+    pub(super) fn with_shared_seq(
+        (store, generation): (StoreId, Generation),
+        replica_prefix: u32,
+        next_local_seq: Arc<AtomicU32>,
+    ) -> Self {
         let first_seq = next_local_seq.fetch_add(1, Ordering::Relaxed).max(1);
-        Self {
-            replica_prefix,
+        let slot = SlabId(((replica_prefix as u64) << 32) | u64::from(first_seq));
+        Self::with_initial_slab(
+            SlabRef {
+                store,
+                slot,
+                generation,
+            },
             next_local_seq,
-            active_slab_id: SlabId(((replica_prefix as u64) << 32) | u64::from(first_seq)),
-            active_stripe_index: 0,
-            active_logical_offset: 0,
-            staging: Vec::with_capacity(SLAB_STRIPE_ALIGN_BYTES),
-            staged_chunks: Vec::new(),
-        }
+        )
     }
 
-    pub const fn active_slab_id(&self) -> SlabId {
+    pub const fn active_slab_id(&self) -> SlabRef {
         self.active_slab_id
     }
 
@@ -119,10 +110,13 @@ impl StripePacker {
         self.staged_chunks.clear();
     }
 
-    /// Force rotation to a new `SlabId` (used on compaction/drain or topology change).
-    pub fn rotate_slab(&mut self) -> SlabId {
+    /// Force rotation to a new `SlabRef` (used on compaction/drain or topology change).
+    pub fn rotate_slab(&mut self) -> SlabRef {
         let seq = self.next_local_seq.fetch_add(1, Ordering::Relaxed).max(1);
-        let next = SlabId(((self.replica_prefix as u64) << 32) | u64::from(seq));
+        let next = SlabRef {
+            slot: SlabId(((self.replica_prefix as u64) << 32) | u64::from(seq)),
+            ..self.active_slab_id
+        };
         self.active_slab_id = next;
         self.active_stripe_index = 0;
         self.active_logical_offset = 0;

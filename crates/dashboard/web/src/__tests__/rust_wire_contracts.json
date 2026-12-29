@@ -148,13 +148,7 @@
             "errors_total": 0,
             "last_seal_unix_ms": 1794581990000
           },
-          "orphan_gc": {
-            "pending_deletes": 0,
-            "deleted_remote_shards_total": 12,
-            "deleted_local_orphans_total": 4,
-            "reclaimed_shard_bytes_total": 268435456,
-            "reverse_scrub_runs_total": 9
-          }
+          "left_behind_shards": 12
         },
         "devices": [
           {
@@ -514,13 +508,7 @@
         "errors_total": 0,
         "last_seal_unix_ms": 1794581990000
       },
-      "orphan_gc": {
-        "pending_deletes": 0,
-        "deleted_remote_shards_total": 12,
-        "deleted_local_orphans_total": 4,
-        "reclaimed_shard_bytes_total": 268435456,
-        "reverse_scrub_runs_total": 9
-      }
+      "left_behind_shards": 12
     },
     "devices": [
       {
@@ -1520,14 +1508,13 @@
     },
     {
       "action": "repl_promote",
-      "confirmation_digest": "872961dcb1d1d5b9717692b47ac8ae34a61587117aa674ed2740baa5e2b05899",
+      "confirmation_digest": "f0ff7a72b5f9da88737dd12b566aed170df2e5d1c331cce43b5766834d56049d",
       "confirmation_token": "tok.v1.signed",
       "expected_confirmation": "node-3",
       "expires_at": 1794582060,
       "impact": {
         "group": "01010101010101010101010101010101",
         "min_required_order": "18446744073709551615",
-        "new_term": "9007199254740995",
         "peers": []
       },
       "target": "node-3",
@@ -1535,14 +1522,13 @@
     },
     {
       "action": "repl_promote",
-      "confirmation_digest": "d3f9157874473e388c06922d1ce4295c8f752390e51b828bcbe1d881a33fe3b6",
+      "confirmation_digest": "dfcd92792a209075802d593f2c4e30589ab4edf45761aaa024da8bbef786ab23",
       "confirmation_token": "tok.v1.signed",
       "expected_confirmation": "node-3",
       "expires_at": 1794582060,
       "impact": {
         "group": "01010101010101010101010101010101",
         "min_required_order": "0",
-        "new_term": "8",
         "peers": [
           "node-4"
         ]

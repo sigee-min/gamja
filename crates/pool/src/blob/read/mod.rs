@@ -10,7 +10,6 @@ use volume::{Snapshot, budget::MemoryLease};
 
 const READ_PREFETCH_WINDOW: usize = 16;
 
-mod checkpoint;
 mod frames;
 mod manifest;
 mod owned;
@@ -19,8 +18,8 @@ mod session;
 pub(super) use frames::FrameCounters;
 pub use frames::NativeFrameStats;
 use frames::check_frame_capacity;
+use manifest::WholeDigest;
 pub use manifest::{ManifestChunk, ManifestCursor};
-use manifest::{WholeDigest, manifest_id_from, stage_from};
 pub(crate) use manifest::{manifest_id, stage};
 
 fn range_end(receipt: &PreparedReceipt, offset: u64, length: u64) -> Result<u64> {

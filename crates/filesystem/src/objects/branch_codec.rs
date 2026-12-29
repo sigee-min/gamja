@@ -1,10 +1,9 @@
-//! Codec, key envelopes, and Send+Sync trait adapters for object branches.
+//! Codec and key envelopes for object branches.
 
 use ::model::{
     DatasetId, Error, MAX_META_BYTES, ObjectInfo, ObjectReference, PreparedReceipt, Result,
 };
 use contracts::{
-    BlobPort, NamespacePort,
     branch::BranchSelector,
     branch_cow::{
         BRANCH_OBJ_PREFIX, BRANCH_OBJ_RECORD_MAGIC, BRANCH_OBJ_TAG_DELETED, branch_obj_key,
@@ -13,14 +12,6 @@ use contracts::{
 };
 
 const TAG_DELETED: u8 = BRANCH_OBJ_TAG_DELETED;
-
-/// `BlobPort` adapter with `Send + Sync` bounds required by `ReadBody` and `ObjectService`.
-pub trait SyncBlobPort: BlobPort + Send + Sync {}
-impl<T: BlobPort + Send + Sync + ?Sized> SyncBlobPort for T {}
-
-/// `NamespacePort` adapter with `Send + Sync` bounds required by `ObjectService`.
-pub trait SyncNamespacePort: NamespacePort + Send + Sync {}
-impl<T: NamespacePort + Send + Sync + ?Sized> SyncNamespacePort for T {}
 
 /// Encode `(selector, key)` via [`BranchSelector::encode_envelope`].
 pub fn encode_branch_object_key(selector: &BranchSelector, key: &str) -> Result<String> {

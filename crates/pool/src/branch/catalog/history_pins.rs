@@ -121,6 +121,26 @@ impl BranchStore {
         Ok(())
     }
 
+    /// A user fork still owns its history independently of the source container.
+    pub fn retains_dataset(&self, dataset: DatasetId) -> Result<bool> {
+        let snap = self.store.snapshot()?;
+        let mut held = false;
+        crate::scan_prefix_paged(&snap, pins::PREFIX).visit(|key, value| {
+            let pin = pins::decode(key, value)?;
+            if pin.scope == HistoryPinScope::Dataset(dataset) && pin.kind == HistoryPinKind::Branch
+            {
+                let key = [
+                    crate::quota_ilm::publication::BRANCH_OWNER,
+                    pin.id.as_bytes(),
+                ]
+                .concat();
+                held |= snap.get(&key)?.is_some();
+            }
+            Ok(())
+        })?;
+        Ok(held)
+    }
+
     /// Atomically remove only this dataset's pins.
     /// Shared timestamp rows remain eligible for ordinary history pruning.
     pub fn drop_dataset_history(&self, dataset: DatasetId, kind: RetireKind) -> Result<()> {
@@ -163,7 +183,14 @@ impl BranchStore {
         }
         let dataset_prefix = branch_obj_prefix(dataset);
         let history = keys::history_namespace(&dataset_prefix);
-        let phases = [history.as_slice(), keys::OVERLAY, keys::OHIST];
+        let usage =
+            keys::branch_hist_prefix(&contracts::storage::quota_dataset_bytes_key(dataset))?;
+        let phases = [
+            history.as_slice(),
+            usage.as_slice(),
+            keys::OVERLAY,
+            keys::OHIST,
+        ];
         let resume = cursor.as_slice();
         let start = phases
             .iter()
@@ -175,14 +202,14 @@ impl BranchStore {
         for &prefix in &phases[start..] {
             let after = resume.starts_with(prefix).then_some(resume);
             // Each main-history preimage owns a second, generation-ordered index entry.
-            let limit = if prefix == history {
+            let limit = if prefix == history || prefix == usage {
                 remaining / 2
             } else {
                 remaining
             };
             let page = snap.scan_prefix(prefix, after, limit)?;
             for (key, _) in &page.entries {
-                if prefix == history {
+                if prefix == history || prefix == usage {
                     let (user_key, generation) = keys::decode_branch_hist_key(key)?;
                     let (preimage, index) = branch_hist_pair_keys(&user_key, generation)?;
                     deletes.extend([preimage, index]);
@@ -369,6 +396,10 @@ pub(super) fn stage_pins(
         owned = keys::member_identity(stack, meta, &owned)?;
     }
     ops.push(OwnedKvOp::Put(pins::owner_key(generation, kind, id), owned));
+    ops.push(OwnedKvOp::Put(
+        pins::LAST_MADE.to_vec(),
+        crate::blob::mint()?.0.to_be_bytes().to_vec(),
+    ));
     Ok(())
 }
 

@@ -381,6 +381,7 @@ impl TableEngine {
                             slab.release_idempotent_batch(&items)?;
                         }
                     } else if key.starts_with(&cdc)
+                        && !contracts::slab::acquisition::row::owned(raw)
                         && super::cdc_gate::pins::retire(
                             &mut tx,
                             id,
@@ -389,14 +390,20 @@ impl TableEngine {
                         )?
                     {
                         retired_cdc = true;
-                    } else if !(keys::is_stored_row(key)
+                    } else if !(contracts::slab::acquisition::row::descriptor_key(key)
                         && contracts::slab::acquisition::row::owned(raw))
                     {
-                        for ptr in codec::decode_slab_row_ptrs(raw)? {
-                            if tx.retire_pin(id, key, ptr, &releases)? {
-                                pinned = true;
-                            } else {
-                                ptrs.push(ptr);
+                        // The directory and staged LIRE values can own descriptors
+                        // outside the hot posting prefixes used for byte accounting.
+                        if raw.first() == Some(&contracts::slab::acquisition::row::TAG) {
+                            tx.retire_descriptor(raw)?;
+                        } else {
+                            for ptr in codec::decode_slab_row_ptrs(raw)? {
+                                if tx.retire_pin(id, key, ptr, &releases)? {
+                                    pinned = true;
+                                } else {
+                                    ptrs.push(ptr);
+                                }
                             }
                         }
                     }
@@ -504,8 +511,7 @@ impl TableEngine {
                 {
                     return Err(Error::Conflict("manifest drop advanced".into()));
                 }
-                let mut tx =
-                    write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
+                let mut tx = self.write_tx_from_snapshot(snap);
                 let mut ordinary = Vec::new();
                 for &ptr in batch {
                     if !tx.retire_pin(ctx.table_id, key, ptr, releases)? {
@@ -517,6 +523,9 @@ impl TableEngine {
                 if let Some(saved) = &expected {
                     tx.put(progress, saved)?;
                 } else {
+                    if raw.first() == Some(&contracts::slab::acquisition::row::TAG) {
+                        tx.retire_descriptor(raw)?;
+                    }
                     tx.delete(key)?;
                     tx.delete(progress)?;
                 }
@@ -539,20 +548,13 @@ impl TableEngine {
                 return Ok(());
             };
             self.bridge.before_write(ctx)?;
+            if contracts::slab::release_intent::manifest_release_suffix(key).is_some() {
+                self.retire_manifest_intent(ctx.table_id, key, value)?;
+                continue;
+            }
             let (_, pending) = self.run_write_tx_locked_deferred(ctx.table_id, ctx, |tx| {
                 if tx.value_equals(key, value)? {
-                    if let Some(intent) =
-                        contracts::slab::release_intent::manifest_release_suffix(key)
-                    {
-                        let items = contracts::slab::release_intent::directory_release_items(
-                            self.slab_port().as_ref(),
-                            intent,
-                            value,
-                        )?;
-                        tx.drain_intents(&items)?;
-                    } else {
-                        tx.drain_release_intent(&key[prefix.len()..], value)?;
-                    }
+                    tx.drain_release_intent(&key[prefix.len()..], value)?;
                     tx.delete(key)?;
                 }
                 Ok(())

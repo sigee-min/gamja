@@ -185,8 +185,11 @@ pub(crate) fn visit_release_batches(
             Ok(())
         };
         visit_nested(kind, raw, &source, slab, &mut visit)?;
-        for ptr in source {
-            visit(ptr)?;
+        // A descriptor retires its own acquisition run in the final delete.
+        if raw.first() != Some(&contracts::slab::acquisition::row::TAG) {
+            for ptr in source {
+                visit(ptr)?;
+            }
         }
     }
     if seen < resume {

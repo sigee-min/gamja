@@ -3,7 +3,7 @@
 
 use super::super::*;
 use crate::{
-    roots::{PinBounds, RootReason, RootReference, visit_pinned_committed_stages},
+    roots::{PinBounds, RootReference, visit_pinned_committed_stages},
     scan_prefix_paged,
 };
 use branch::keys::{self as bkeys, OverlayEntry, OverlayHistoryEntry};
@@ -19,9 +19,7 @@ fn emit_receipt_extents(
     root: RootReference,
     sink: &mut dyn ExtentRootSink,
 ) -> Result<()> {
-    let Some((dataset, id, stage)) = resolve_live_root_stage(source, root)? else {
-        return Ok(());
-    };
+    let (dataset, id, stage) = resolve_live_root_stage(source, root)?;
     emit_stage_extents(source, domain, dataset, id, &stage, sink)
 }
 
@@ -43,13 +41,20 @@ fn emit_stage_extents(
         if !row.key().starts_with(&prefix) {
             break;
         }
-        let block = native::Block::decode(row.value())?;
-        for &ptr in &block.ptrs {
-            ptr.validate()?;
+        for ptr in manifest_row_extents(row.value())? {
             sink.visit_extent(TracedExtentRoot { domain, ptr })?;
         }
     }
     Ok(())
+}
+
+/// The bodies one `NativeBlob` manifest row lists.
+pub(crate) fn manifest_row_extents(value: &[u8]) -> Result<Vec<contracts::slab::ExtentPtr>> {
+    let ptrs = native::Block::decode(value)?.ptrs;
+    for ptr in &ptrs {
+        ptr.validate()?;
+    }
+    Ok(ptrs)
 }
 
 /// Trace all live `ExtentPtr`s owned by `Objects` (`metadata`, `system_metadata`, projections,
@@ -64,21 +69,7 @@ pub fn visit_objects_extent_roots(source: &Snapshot, sink: &mut dyn ExtentRootSi
             emit_receipt_extents(
                 source,
                 ExtentRootDomain::Objects,
-                RootReference {
-                    receipt,
-                    reason: RootReason::Live,
-                },
-                sink,
-            )
-        })?;
-        filesystem::metadata::visit_snapshot_outbox_receipts(&tx, &mut |receipt| {
-            emit_receipt_extents(
-                source,
-                ExtentRootDomain::Objects,
-                RootReference {
-                    receipt,
-                    reason: RootReason::DecisionReplay,
-                },
+                RootReference { receipt },
                 sink,
             )
         })?;
@@ -156,6 +147,15 @@ fn visit_branch_owned_extent_roots(
     crate::branch::visit_branch_owned_receipts(source, pinned, &mut |root| {
         emit_receipt_extents(source, ExtentRootDomain::Branch, root, sink)
     })?;
+    visit_branch_frames(source, sink)
+}
+
+pub(crate) fn visit_block_owners(source: &Snapshot, sink: &mut dyn ExtentRootSink) -> Result<()> {
+    visit_block_extent_roots(source, sink)?;
+    visit_branch_frames(source, sink)
+}
+
+fn visit_branch_frames(source: &Snapshot, sink: &mut dyn ExtentRootSink) -> Result<()> {
     // Also trace cold block frame ExtentPtrs residing inside `\x82br/`, `\x82branch_hi2/`, `\x82branch_oh2/`.
     scan_prefix_paged(source, bkeys::OVERLAY).visit(|key, val| {
         let (_, uk) = bkeys::decode_branch_overlay_key(key)?;
@@ -197,7 +197,16 @@ fn emit_branch_cold_frame(
 }
 
 fn visit_worm_lock_extent_roots(source: &Snapshot, sink: &mut dyn ExtentRootSink) -> Result<()> {
-    crate::backup::worm::roots::visit_worm_lock_receipts(source, &mut |root| {
+    use crate::backup::worm::roots;
+    for lock in roots::list_worm_locks_from_snapshot(source)? {
+        roots::visit_inline_extents(source, &lock.lock_id, &mut |ptr| {
+            sink.visit_extent(TracedExtentRoot {
+                domain: ExtentRootDomain::Worm,
+                ptr,
+            })
+        })?;
+    }
+    roots::visit_worm_lock_receipts(source, &mut |root| {
         emit_receipt_extents(source, ExtentRootDomain::Worm, root, sink)
     })
 }

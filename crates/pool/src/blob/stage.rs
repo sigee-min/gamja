@@ -385,8 +385,6 @@ impl NativeBlob {
             tx.put(&keys::stage(dataset, operation), &stage.encode())?;
         }
         tx.commit()?;
-        // The decision is acknowledged only after this returns, so the unacknowledged outbox
-        // entry plus the durable ABORTED stage are the continuation for every remaining batch.
         while self.cleanup(dataset, operation, MAX_CLEANUP_BLOCKS)?.more {}
         Ok(())
     }
@@ -428,6 +426,66 @@ impl NativeBlob {
         Err(Error::Conflict(
             "retry chunk does not match durable prefix".into(),
         ))
+    }
+}
+
+impl contracts::storage::ImmutableReferences for NativeBlob {
+    fn cancel(
+        &self,
+        tx: &dyn contracts::storage::Transaction,
+        dataset: DatasetId,
+        operation: OperationId,
+    ) -> Result<()> {
+        if tx.participant()? != self.inner.store.id() {
+            return Err(Error::Unauthorized);
+        }
+        let key = keys::stage(dataset, operation);
+        let prior = tx.read_guarded(&key)?;
+        let mut stage = prior
+            .as_deref()
+            .map(Stage::decode)
+            .transpose()?
+            .unwrap_or_else(|| Stage::pending(1));
+        match stage.kind {
+            StageKind::Committed => {
+                return Err(Error::conflict("cannot cancel a published reference"));
+            }
+            StageKind::Aborted => return Ok(()),
+            _ => stage.kind = StageKind::Aborted,
+        }
+        tx.replace_guarded(&key, prior.as_deref(), Some(&stage.encode()))
+    }
+
+    fn publish(
+        &self,
+        tx: &dyn contracts::storage::Transaction,
+        receipt: &PreparedReceipt,
+    ) -> Result<()> {
+        if tx.participant()? != self.inner.store.id() {
+            return Err(Error::Unauthorized);
+        }
+        let (dataset, operation) = (receipt.dataset_id, receipt.operation_id);
+        if tx
+            .read_guarded(&super::gc::retired_key(dataset, operation))?
+            .is_some()
+        {
+            return Err(Error::NotFound);
+        }
+        let key = keys::stage(dataset, operation);
+        let prior = tx.read_guarded(&key)?.ok_or(Error::NotFound)?;
+        let mut stage = Stage::decode(&prior)?;
+        validate_commit_stage(&stage, receipt)?;
+        if let Some(id) = stage.shared {
+            let raw = tx
+                .read_guarded(&keys::shared_manifest(dataset, id))?
+                .ok_or_else(|| Error::corruption("missing shared body"))?;
+            SharedManifest::decode(&raw)?.check_stage(&stage)?;
+        }
+        if stage.kind == StageKind::Committed {
+            stage.republish()?;
+        }
+        stage.kind = StageKind::Committed;
+        tx.replace_guarded(&key, Some(&prior), Some(&stage.encode()))
     }
 }
 

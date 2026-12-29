@@ -703,7 +703,22 @@ fn publish_driver_bucket(
         creation_token: None,
     };
     let memory = Arc::new(MemTable::default());
-    let staging = PlatformTableClient::new(memory.clone(), memory);
+    let auth = contracts::table::platform_specs::auth_policies_spec();
+    let live = tables.ensure_table(&auth)?;
+    let upstream = tables.tables().clone();
+    let directory = PlatformTableClient::from_unified(memory.clone()).ensure_table(&auth)?;
+    let staging = contracts_test_support::HookedTable::new(memory.clone())
+        .on_get(move |local, req| {
+            if req.table_id != directory {
+                local.get_item(req)
+            } else {
+                upstream.get_item(&contracts::table::GetItemReq {
+                    table_id: live,
+                    ..req.clone()
+                })
+            }
+        })
+        .platform_client(memory);
     let source = staging.ensure_table(&auth_resource_policies_spec())?;
     let store = auth::authz::AuthzStore::new(staging.clone(), Default::default())?;
     let id = bucket.bucket_instance_id();
@@ -841,9 +856,7 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
     let setup = agent
         .as_ref()
         .map(|a| PlatformTableClient::from_unified(a.inner.node.table_router().expect("router")));
-    let tables = setup.as_ref().unwrap_or(&platform_tables);
-    ensure_auth_platform_tables(tables)?;
-    drop(setup);
+    ensure_auth_platform_tables(setup.unwrap_or_else(|| platform_tables.clone())).await?;
     let authority = Authority::new(platform_tables.clone(), auth_cfg).await?;
     let ext = authority.active_external_auth();
     authority.publish_registration(0, &ext).await?;

@@ -4,7 +4,7 @@
 use super::format::{ErasureProfile, SLAB_STRIPE_ALIGN_BYTES};
 use contracts::{
     replication::{ErasurePolicy, ErasureScheme, ReplicaId},
-    slab::{ShardLoc, SlabId, SlabLoc},
+    slab::{ShardLoc, SlabLoc, SlabRef},
 };
 use model::{ChunkId, Error, Result};
 use placement::{ClusterMap, PlacementPolicy, PrimarySeededRequest, replication::ReplicaTarget};
@@ -74,7 +74,7 @@ pub fn parse_manual_erasure_profile(policy: &PlacementPolicy) -> Option<ErasureP
 
 /// Plan a slab segment's shard placement under default placement policy.
 pub fn plan_placement(
-    slab_id: SlabId,
+    slab_id: SlabRef,
     targets: &[ReplicaTarget],
     cluster_map: Option<&ClusterMap>,
     primary_hint: Option<ReplicaId>,
@@ -94,7 +94,7 @@ pub fn plan_placement(
 /// (`erasure_policy`, `required_zone`, `required_labels`, `failure_domain`, `target_tier`,
 /// `preferred_media_class`, and capacity) with deterministic Primary `Shard 0` affinity (`SF-90`).
 pub fn plan_placement_with_policy(
-    slab_id: SlabId,
+    slab_id: SlabRef,
     targets: &[ReplicaTarget],
     cluster_map: Option<&ClusterMap>,
     primary_hint: Option<ReplicaId>,
@@ -163,7 +163,7 @@ pub fn plan_placement_with_policy(
         required_bytes,
         policy,
         primary_hint,
-        primary_stripe_seed: slab_id.0,
+        primary_stripe_seed: slab_id.slot.0,
     })?;
     let chosen: Vec<ReplicaTarget> = indices
         .into_iter()
@@ -204,7 +204,7 @@ pub fn plan_placement_with_policy(
 /// - `Adaptive` delegates to `plan_placement_with_policy` and never silently degrades to `Single`
 ///   on multi-node deployments.
 pub fn plan_placement_for_storage_profile(
-    slab_id: SlabId,
+    slab_id: SlabRef,
     targets: &[ReplicaTarget],
     cluster_map: Option<&ClusterMap>,
     primary_hint: Option<ReplicaId>,
@@ -370,7 +370,7 @@ pub fn plan_placement_for_storage_profile(
         required_bytes,
         policy: &policy,
         primary_hint,
-        primary_stripe_seed: slab_id.0,
+        primary_stripe_seed: slab_id.slot.0,
     })?;
     let chosen: Vec<ReplicaTarget> = indices
         .into_iter()
@@ -442,9 +442,9 @@ fn verify_disjoint_plan_targets(chosen: &[ReplicaTarget]) -> Result<()> {
     Ok(())
 }
 
-fn slab_placement_key(slab_id: SlabId) -> ChunkId {
+fn slab_placement_key(slab_id: SlabRef) -> ChunkId {
     let mut buf = [0u8; 24];
     buf[..16].copy_from_slice(b"gamja/slab/v1/pl");
-    buf[16..].copy_from_slice(&slab_id.0.to_be_bytes());
+    buf[16..].copy_from_slice(&slab_id.slot.0.to_be_bytes());
     ChunkId::from_bytes(&buf)
 }

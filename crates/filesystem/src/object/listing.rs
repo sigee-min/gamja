@@ -1,5 +1,5 @@
 use super::metadata::metadata_at;
-use crate::{ApprovedView, FileSystem, directory::decode_named_entry, format::*, model::*};
+use crate::{FileSystem, directory::decode_named_entry, format::*, model::*};
 use ::model::ChunkId;
 use contracts::files::{DirEntry, FileAttributes, FileKind};
 use contracts::{BlobPort, NamespacePort};
@@ -10,7 +10,6 @@ pub struct NativeListing<'a, M, B> {
     files: &'a FileSystem<M, B>,
     transaction: volume::kv::ReadTransaction,
     entries: volume::kv::ReadOnlyTable<&'static [u8], &'static [u8]>,
-    pending: Option<ApprovedView>,
 }
 
 /// An inode selected from a listing view. Its metadata uses that same root.
@@ -47,7 +46,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if self.adapters.native_reads.is_none() {
             return Ok(None);
         }
-        let (transaction, pending) = self.read_transaction_for_dataset()?;
+        let transaction = self.read_transaction()?;
         if self.node_at(&transaction, self.root())?.attrs.kind != FileKind::Directory {
             return Err(Error::NotDirectory);
         }
@@ -56,7 +55,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             files: self,
             transaction,
             entries,
-            pending,
         }))
     }
 }
@@ -99,11 +97,7 @@ impl<M: NamespacePort, B: BlobPort> NativeListing<'_, M, B> {
 
     pub fn node(&self, inode: u64) -> Result<NativeListingNode<'_>> {
         Ok(NativeListingNode {
-            node: self.files.projected_node_ref_at(
-                &self.transaction,
-                inode,
-                self.pending.as_ref(),
-            )?,
+            node: self.files.node_at(&self.transaction, inode)?,
             transaction: &self.transaction,
         })
     }

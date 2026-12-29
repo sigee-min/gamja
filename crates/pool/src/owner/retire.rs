@@ -10,6 +10,7 @@ const RETIRE_COMMIT_WAIT: Duration = Duration::from_secs(5);
 /// root still holds a live receipt belonging to that dataset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetireDeferred {
+    BranchHold,
     WormHold,
     ProjectionHold,
 }
@@ -36,7 +37,7 @@ pub struct DatasetResidualCounts {
 
 impl DatasetResidualCounts {
     /// Returns `true` when all dataset payload/metadata/filesystem/catalogue keys are gone
-    /// (excluding the durable quota counter, which is deleted atomically in the finalization batch).
+    /// excluding the logical contribution, which is checked independently.
     pub fn storage_is_zero(&self) -> bool {
         self.metadata_keys == 0
             && self.blob_keys == 0
@@ -56,18 +57,7 @@ impl Pool {
         self.metadata.evict_dataset(dataset);
     }
 
-    fn ensure_outbox_drained(&self, dataset: DatasetId) -> Result<()> {
-        if self.metadata.has_dataset_outbox_entries(dataset)? {
-            return Err(model::Error::Conflict(
-                "cannot discard dataset blob state while deferred decision notifications remain in outbox"
-                    .into(),
-            ));
-        }
-        Ok(())
-    }
-
     pub fn dataset_payload_hold(&self, dataset: DatasetId) -> Result<Option<RetireDeferred>> {
-        self.ensure_outbox_drained(dataset)?;
         let snap = self.store.snapshot()?;
         let mut worm_held = false;
         crate::backup::visit_worm_live_receipts(&snap, &mut |root| {
@@ -126,7 +116,7 @@ impl Pool {
         ops.extend(ack.iter().map(|(k, v)| volume::KvOp::Put(k, v)));
         if approved {
             self.store
-                .commit_approved_projection(&[], &ops, RETIRE_COMMIT_WAIT)?;
+                .commit_approved_projection(&[], &ops, RETIRE_COMMIT_WAIT, Some(true))?;
         } else if !ops.is_empty() {
             self.store.commit_kv_ops(&ops, RETIRE_COMMIT_WAIT)?;
         }

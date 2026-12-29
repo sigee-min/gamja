@@ -256,7 +256,6 @@ impl LogicalMutation {
 #[derive(Clone, Debug, Default)]
 pub struct CommitOutcome {
     pub retired_toast_to_release: Vec<ExtentPtr>,
-    pub(crate) published: std::collections::HashSet<[u8; 32]>,
 }
 
 /// Typed request for an atomic, store-serialized RDB branch/trunk mutation batch.

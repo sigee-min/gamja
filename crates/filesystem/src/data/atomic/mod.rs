@@ -1,20 +1,11 @@
 mod batch;
 mod pair;
 mod prepare;
-mod replay;
-use crate::{
-    FileSystem,
-    directory::{node_in, save_node},
-    format::*,
-    model::*,
-};
+use crate::{FileSystem, directory::save_node, format::*, model::*};
+use contracts::storage::Transaction as _;
 use contracts::{BlobPort, NamespacePort};
 use model::PreparedReceipt;
 pub use prepare::PreparedBatch;
-pub use replay::{
-    ApprovedBatch, ApprovedEdit, ApprovedPayload, ApprovedView, ApprovedWrite, WriteFragment,
-    WriteSource,
-};
 use std::{borrow::Cow, sync::Arc};
 
 enum WriteBlock<'a> {
@@ -44,9 +35,7 @@ pub trait AtomicBlockPlan: Send {
 /// Embedded storage-owner hook that encodes and streams filesystem data blocks before
 /// acquiring the shared volume write transaction.
 ///
-/// Separating CPU/blob preparation ([`AtomicBlockWriter::encode`],
-/// [`AtomicBlockWriter::prepare_stream`]) from transactional metadata commit keeps the
-/// authoritative volume writer lock-free of heavy encoding work.
+/// Encode before taking the volume writer.
 pub trait AtomicBlockWriter: Send + Sync {
     /// Return an owned, GC-pinned plan or None before effects for unsupported backends.
     fn prepare_encode(
@@ -64,12 +53,6 @@ pub trait AtomicBlockWriter: Send + Sync {
         dataset: model::DatasetId,
         blocks: &[&[u8]],
     ) -> Result<Box<dyn AtomicBlockPlan>>;
-    fn prepare_stream(
-        &self,
-        dataset: model::DatasetId,
-        operation: model::OperationId,
-        input: &mut dyn std::io::Read,
-    ) -> Result<contracts::PreparedBlob>;
 }
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
@@ -130,7 +113,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         self.commit_atomic_write(
             AtomicCommitTarget {
                 inode,
-                generation,
+                generation: Some(node.attrs.generation),
                 offset,
                 end,
                 input_len: input.len(),
@@ -206,23 +189,16 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             && target.input_len == BLOCK_BYTES
             && target.offset.is_multiple_of(BLOCK_BYTES as u64))
         .then(trace::monotonic_ns);
-        let transaction = self.begin_native_write()?;
+        let transaction = self.begin_write()?;
         let writer_ns = ready.map(|_| trace::monotonic_ns());
+        let node = super::mutation_node(&transaction, target.inode)?;
+        crate::data::write::check_write_target(&node.attrs, target.generation)?;
         let receipts = plan.publish(&transaction)?;
         verify_atomic_receipts(self.dataset, numbers.len(), hashes, &receipts)?;
-        let (old_size, new_size, live_file) = apply_atomic_blocks(
-            &transaction,
-            target.inode,
-            target.generation,
-            target.end,
-            numbers,
-            &receipts,
-        )?;
+        let (old_size, new_size, live_file) =
+            apply_atomic_blocks(&transaction, node, target.end, numbers, &receipts)?;
         if !target.stage && live_file && new_size != old_size {
-            self.stage_dataset_bytes_delta(
-                &transaction,
-                contracts::ops::signed_usage_delta(new_size, old_size),
-            )?;
+            transaction.replace_usage(self.dataset, old_size, new_size)?;
         }
         let budget = ready.and_then(|_| {
             transaction
@@ -252,7 +228,7 @@ struct AtomicCommitTarget {
     stage: bool,
 }
 
-fn verify_atomic_receipts(
+pub(super) fn verify_atomic_receipts(
     dataset: model::DatasetId,
     expected_len: usize,
     hashes: &[model::ChunkId],
@@ -277,8 +253,7 @@ fn verify_atomic_receipts(
 
 fn apply_atomic_blocks(
     transaction: &volume::kv::WriteTransaction<'_>,
-    inode: u64,
-    generation: Option<u64>,
+    mut node: Node,
     end: u64,
     numbers: &[u64],
     receipts: &[PreparedReceipt],
@@ -288,14 +263,12 @@ fn apply_atomic_blocks(
         for (number, receipt) in numbers.iter().zip(receipts) {
             table
                 .insert(
-                    block_key(inode, *number).as_slice(),
+                    block_key(node.attrs.inode, *number).as_slice(),
                     encode_receipt(receipt).as_slice(),
                 )
                 .map_err(backend)?;
         }
     }
-    let mut node = node_in(transaction, inode)?;
-    crate::data::write::check_write_target(&node.attrs, generation)?;
     let old_size = node.attrs.size;
     node.attrs.size = node.attrs.size.max(end);
     node.touch(true)?;

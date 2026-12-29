@@ -342,19 +342,18 @@ components:
             - {action: repl_step_down, target_node_id: node-2, group: '01010101010101010101010101010101', expected_term: 9007199254740993, drain_timeout_ms: 10000}
         - type: object
           additionalProperties: false
-          required: [action, target_node_id, group, new_term, min_required_order]
+          required: [action, target_node_id, group, min_required_order]
           properties:
             action: {type: string, enum: [repl_promote]}
             target_node_id: {type: string}
             group: {type: string}
-            new_term: {type: integer, minimum: 0, maximum: 18446744073709551615}
             min_required_order: {type: integer, minimum: 0, maximum: 18446744073709551615}
             peers:
               type: array
               items:
                 $ref: '#/components/schemas/PromotePeer'
           examples:
-            - {action: repl_promote, target_node_id: node-2, group: '01010101010101010101010101010101', new_term: 8, min_required_order: 0, peers: []}
+            - {action: repl_promote, target_node_id: node-2, group: '01010101010101010101010101010101', min_required_order: 0, peers: []}
         - type: object
           additionalProperties: false
           required: [action, target_node_id]
@@ -1912,6 +1911,7 @@ paths:
     post:
       tags: [Admin Cluster & Guarded Ops]
       summary: Create or update a tenant quota rule
+      description: Tenant limits bind to the verified owner. Resource limits require an explicit resource prefix.
       security:
         - SessionCookie: []
           CsrfToken: []

@@ -306,13 +306,19 @@ impl TableEngine {
 
             let mut write = self.manifest_write(table_id, &cold_key)?;
             let (manifest_bytes, total_logical_bytes, sealed_bytes, replaced_ptrs) =
-                stage(&snap, slab, existing, &to_seal, &mut |chunks| {
+                match stage(&snap, slab, existing, &to_seal, &mut |chunks| {
                     if chunks.len() == 1 {
                         write.put(chunks[0]).map(|ptr| vec![ptr])
                     } else {
                         write.put_batch(chunks)
                     }
-                })?;
+                }) {
+                    Ok(staged) => staged,
+                    Err(error) => {
+                        write.abandon()?;
+                        return Err(error);
+                    }
+                };
             let replaced_bytes: u64 = replaced_ptrs.iter().map(|p| u64::from(p.raw_len)).sum();
             let snap_for_tx = (!lock_posting_generation).then_some(snap);
             let generation = generation.map(parking_lot::RwLockUpgradableReadGuard::upgrade);

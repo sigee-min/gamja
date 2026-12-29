@@ -234,11 +234,14 @@ impl TestAgent {
     }
 }
 
-pub(crate) fn ensure_auth_platform_tables(tables: &PlatformTableClient) -> Result<()> {
-    tables.ensure_tables(&[auth_resource_policies_spec(), shield_quarantine_spec()])?;
-    let directory = tables.ensure_table(&idp_directory_spec())?;
-    auth::scim::ensure_scim_lookup_index_ready(tables.tables().as_ref(), directory)?;
-    Ok(())
+pub(crate) async fn ensure_auth_platform_tables(tables: PlatformTableClient) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        tables.ensure_tables(&[auth_resource_policies_spec(), shield_quarantine_spec()])?;
+        let directory = tables.ensure_table(&idp_directory_spec())?;
+        auth::scim::ensure_scim_lookup_index_ready(tables.tables().as_ref(), directory)
+    })
+    .await
+    .map_err(model::Error::backend)?
 }
 
 pub(crate) async fn replace_cluster_oidc_issuer(

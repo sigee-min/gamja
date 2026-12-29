@@ -1,12 +1,12 @@
 //! The sealed incarnation and the position in the pointer array identify one
 //! acquisition even when an update stores identical bytes at the same key.
 use super::*;
+use contracts::slab::acquisition::Operation;
 use contracts::{
     slab::acquisition::{AcquiredExtent, Acquisition},
     storage::KvDurabilityPort,
 };
 use model::ChunkId;
-use std::sync::Arc;
 
 pub(super) const BOUND: u16 = 2;
 pub(super) const EMBEDDED: u16 = 3;
@@ -16,6 +16,7 @@ pub(crate) struct Incarnation {
     pub operation: [u8; 32],
     pub owner: ChunkId,
     pub epoch: u64,
+    first: u32,
 }
 
 impl Incarnation {
@@ -23,7 +24,7 @@ impl Incarnation {
         Acquisition {
             operation: self.operation,
             owner: self.owner,
-            ordinal,
+            ordinal: self.first + ordinal,
             content,
         }
     }
@@ -31,84 +32,55 @@ impl Incarnation {
         w.write_bytes(&self.operation);
         w.write_bytes(&self.owner.0);
         w.write_u64_be(self.epoch);
+        w.write_u32_be(self.first);
     }
 }
 
-/// Cancellation is guarded against a winning publication, including when
-/// the caller lost the result. Keep unresolved receipts for fenced recovery.
+/// A transaction or rebuild batch owns a single reservation. Rollback
+/// discards row bytes without rewinding the ordinal cursor.
+#[derive(Default)]
 pub(crate) struct Pending {
-    durability: Arc<dyn KvDurabilityPort>,
-    incarnation: Incarnation,
-    ids: Vec<Acquisition>,
+    operation: Option<(Operation, u64)>,
+    next: u32,
 }
-
 impl Pending {
-    fn get_or_create<'a>(
-        slot: &'a mut Option<Self>,
-        durability: &Arc<dyn KvDurabilityPort>,
-        key: &[u8],
-    ) -> Result<&'a mut Self> {
-        if slot.is_none() {
-            let port = durability
-                .acquisitions()
-                .ok_or_else(|| Error::conflict("TOAST requires shard acquisition ledger"))?;
-            let (shard, epoch) = port.authority()?;
-            let mut nonce = [0; 28];
-            getrandom::fill(&mut nonce).map_err(Error::backend)?;
-            *slot = Some(Self {
-                durability: Arc::clone(durability),
-                incarnation: Incarnation {
-                    operation: Acquisition::operation_id(shard, nonce),
-                    owner: ChunkId::from_bytes(key),
-                    epoch,
-                },
-                ids: Vec::new(),
-            });
-        }
-        slot.as_mut()
-            .ok_or_else(|| Error::corruption("missing TOAST incarnation"))
-    }
-
-    fn next(&mut self, content: contracts::slab::ContentId) -> Acquisition {
-        let id = self.incarnation.id(self.ids.len() as u32, content);
-        self.ids.push(id);
-        id
-    }
-
-    pub(crate) fn published(&mut self, live: &std::collections::HashSet<[u8; 32]>) {
-        self.ids.retain(|id| !live.contains(&id.token()));
-    }
-}
-
-impl Drop for Pending {
-    fn drop(&mut self) {
-        if self.ids.is_empty() {
-            return;
-        }
-        let durability = Arc::clone(&self.durability);
-        let epoch = self.incarnation.epoch;
-        let ids = std::mem::take(&mut self.ids);
-        let cancel = move || {
-            if let Some(port) = durability.acquisitions() {
-                for id in ids {
-                    // The pending index survives a failed cancellation.
-                    let _ = port.cancel(epoch, id);
-                }
+    fn row(&mut self, durability: &dyn KvDurabilityPort, key: &[u8]) -> Result<Incarnation> {
+        let (operation, epoch) = match &self.operation {
+            Some(entry) => entry,
+            None => {
+                let port = durability
+                    .acquisitions()
+                    .ok_or_else(|| Error::conflict("missing TOAST authority"))?;
+                let (_, epoch) = port.authority()?;
+                self.operation.insert((port.issue(epoch)?, epoch))
             }
         };
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn_blocking(cancel);
-        } else {
-            cancel();
-        }
+        Ok(Incarnation {
+            operation: **operation,
+            epoch: *epoch,
+            owner: ChunkId::from_bytes(key),
+            first: self.next,
+        })
+    }
+    fn next(
+        &mut self,
+        inc: Incarnation,
+        content: contracts::slab::ContentId,
+    ) -> Result<Acquisition> {
+        let id = inc.id(self.next - inc.first, content);
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| Error::resource_exhausted("TOAST ordinal exhausted"))?;
+        Ok(id)
     }
 }
 
 pub(super) struct Writer<'a> {
     pub local: ScopedSlabWrite<'a>,
-    pub pending: Option<Pending>,
+    pub incarnation: Option<Incarnation>,
     pub ptrs: Vec<ExtentPtr>,
-    pub context: Option<(Arc<dyn KvDurabilityPort>, &'a [u8])>,
+    pub context: Option<(&'a dyn KvDurabilityPort, &'a [u8], &'a mut Pending)>,
     pub slab: &'a dyn SlabPort,
 }
 
@@ -117,12 +89,15 @@ impl Writer<'_> {
         if self.ptrs.len() >= MAX_ROW_TOAST_PTRS {
             return Err(Error::InvalidArgument("too many TOAST occurrences".into()));
         }
-        let ptr = if let Some((durability, key)) = &self.context
+        let ptr = if let Some((durability, key, pending)) = &mut self.context
             && let Some(port) = durability.acquisitions()
         {
-            let pending = Pending::get_or_create(&mut self.pending, durability, key)?;
-            let id = pending.next(contracts::slab::ContentId::from_bytes(raw));
-            port.acquire(pending.incarnation.epoch, id, raw)?
+            let inc = match self.incarnation {
+                Some(inc) => inc,
+                None => *self.incarnation.insert(pending.row(*durability, key)?),
+            };
+            let id = pending.next(inc, contracts::slab::ContentId::from_bytes(raw))?;
+            port.acquire(inc.epoch, id, raw)?
         } else {
             // In-memory single-owner adapters have no replica namespace.
             if self.context.is_some() && self.slab.pin_owner().is_some() {
@@ -132,9 +107,6 @@ impl Writer<'_> {
         };
         self.ptrs.push(ptr);
         Ok(())
-    }
-    pub fn incarnation(&self) -> Option<Incarnation> {
-        self.pending.as_ref().map(|p| p.incarnation)
     }
 }
 
@@ -156,6 +128,7 @@ pub(super) fn read(r: &mut BinaryReader<'_>, version: u16) -> Result<Option<Inca
         operation: r.read_bytes()?,
         owner: ChunkId(r.read_bytes()?),
         epoch: r.read_u64_be()?,
+        first: r.read_u32_be()?,
     }))
 }
 
@@ -183,6 +156,9 @@ pub(crate) fn references(bytes: &[u8]) -> Result<References> {
     r.read_u16_be()?;
     let incarnation = read(&mut r, version)?;
     let ptrs = read_toast_table(&mut r)?;
+    if incarnation.is_some_and(|inc| inc.first.checked_add(ptrs.len() as u32).is_none()) {
+        return Err(Error::corruption("invalid TOAST ordinal range"));
+    }
     if version == RDB_TUPLE_VERSION && !ptrs.is_empty() {
         return Err(Error::conflict(
             "legacy TOAST has no provable acquisition; preserve row and pins and restore a verified binding from backup",
@@ -195,40 +171,38 @@ pub(crate) fn references(bytes: &[u8]) -> Result<References> {
 /// moves instead preserve the whole frame, including its incarnation.
 pub(crate) fn copy_row(
     source: &[u8],
-    durability: Arc<dyn KvDurabilityPort>,
+    durability: &dyn KvDurabilityPort,
+    pending: &mut Pending,
     key: &[u8],
-) -> Result<(EncodedTuple, Option<Pending>)> {
+) -> Result<EncodedTuple> {
     let (mut r, version) = open(source)?;
     let schema = r.read_u64_be()?;
     let cols = r.read_u16_be()?;
     read(&mut r, version)?;
     let mut ptrs = read_toast_table(&mut r)?;
-    let mut pending = None;
+
     let bytes = if ptrs.is_empty() {
         source.to_vec()
     } else {
-        let guard = Pending::get_or_create(&mut pending, &durability, key)?;
+        let inc = pending.row(durability, key)?;
         let port = durability
             .acquisitions()
             .ok_or_else(|| Error::conflict("missing TOAST authority"))?;
         for ptr in &mut ptrs {
-            let id = guard.next(ptr.content_id);
-            *ptr = port.pin(guard.incarnation.epoch, id, *ptr)?;
+            let id = pending.next(inc, ptr.content_id)?;
+            *ptr = port.pin(inc.epoch, id, *ptr)?;
         }
         seal_versioned_frame(RDB_TUPLE_MAGIC, BOUND, Endian::Big, source.len(), |w| {
             w.write_u64_be(schema);
             w.write_u16_be(cols);
-            guard.incarnation.encode(w);
+            inc.encode(w);
             write_toast_table(w, &ptrs)?;
             w.write_bytes(r.read_slice(r.len())?);
             Ok(())
         })?
     };
-    Ok((
-        EncodedTuple {
-            bytes,
-            allocated_toast_ptrs: Vec::new(),
-        },
-        pending,
-    ))
+    Ok(EncodedTuple {
+        bytes,
+        allocated_toast_ptrs: Vec::new(),
+    })
 }

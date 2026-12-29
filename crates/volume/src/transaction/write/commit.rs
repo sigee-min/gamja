@@ -402,8 +402,10 @@ impl<'a> Transaction<'a> {
                 .claims
                 .release_flushed(epoch, added - retired);
         }
-        if committed.is_ok() || matches!(committed, Err(Error::OutcomeUnknown(_))) {
-            self.commit_guards.disarm_all();
+        match &committed {
+            Ok(_) => self.commit_guards.disarm_all(),
+            Err(Error::OutcomeUnknown(_)) => self.commit_guards.retain_unresolved(),
+            Err(_) => {}
         }
         committed
     }

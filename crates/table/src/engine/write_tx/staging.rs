@@ -75,19 +75,16 @@ impl TableWriteTx {
         !self.staged_extents.groups.is_empty()
     }
 
-    /// Hand off durable cleanup intents to the same replicated batch that
-    /// removes them. Standalone owners drain with their existing tokens.
-    pub(in crate::engine) fn drain_intents(
-        &mut self,
-        items: &[([u8; 32], ExtentPtr)],
-    ) -> Result<()> {
-        self.staged_extents.open()?;
-        if let Some(group) = self.staged_extents.groups.first_mut() {
-            group.retire(items)?;
-        } else {
-            self.slab_port().release_idempotent_batch(items)?;
+    pub(super) fn retire_descriptors(&mut self) -> Result<()> {
+        if self.bound_releases.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        self.staged_extents.open()?;
+        self.staged_extents
+            .groups
+            .first_mut()
+            .ok_or_else(|| Error::conflict("missing descriptor acquisition authority"))?
+            .retire(&self.bound_releases)
     }
 
     // A full drop intent can contain as many pointers as the entire store
@@ -98,8 +95,8 @@ impl TableWriteTx {
         value: &[u8],
     ) -> Result<()> {
         self.staged_extents.open()?;
-        if let Some(group) = self.staged_extents.groups.first_mut() {
-            group.retire_intent(key, value)
+        if !self.staged_extents.groups.is_empty() {
+            Err(Error::conflict("unbound replicated release"))
         } else {
             let items = contracts::slab::release_intent::decode_release_intent_items(key, value)?;
             self.slab_port().release_idempotent_batch(&items)

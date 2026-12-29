@@ -22,6 +22,12 @@ pub use commit::AppendedPageBudgetExceeded;
 /// so it releases staged external resources (such as `SlabPort` extents).
 pub trait CommitGuard: Send {
     fn disarm(&mut self);
+
+    /// A lost acknowledgement transfers physical credits to recovery. Logical
+    /// reservations must remain held until the decision can be read.
+    fn indeterminate(&mut self) {
+        self.disarm();
+    }
 }
 
 /// Ordered collection of [`CommitGuard`]s owned by a KV write transaction.
@@ -42,6 +48,13 @@ impl CommitGuards {
     }
 
     /// Disarm every attached guard and release the list without triggering rollback.
+    pub fn retain_unresolved(&mut self) {
+        for guard in &mut self.0 {
+            guard.indeterminate();
+        }
+        self.0.clear();
+    }
+
     pub fn disarm_all(&mut self) {
         for guard in &mut self.0 {
             guard.disarm();
@@ -71,6 +84,7 @@ pub struct Transaction<'a> {
     /// Pages the applied tree no longer reaches, queued once it is durable.
     retired: Vec<Address>,
     /// Writes data accepted before this transaction, so every floor is usable.
+    pub(crate) projection_image: Option<contracts::storage::Replacement>,
     mandatory: bool,
     reserve: Option<&'a mut PageReserve>,
     epoch: Option<&'a super::delta_overlay::EpochClaim>,
@@ -84,6 +98,10 @@ pub struct Transaction<'a> {
 }
 
 impl Transaction<'_> {
+    pub fn project_replacement(&mut self, image: Option<contracts::storage::Replacement>) {
+        self.projection_image = image;
+    }
+
     pub fn belongs_to(&self, store: &crate::Store) -> bool {
         std::ptr::eq(self.inner, store.inner.as_ref())
     }

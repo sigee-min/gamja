@@ -117,7 +117,9 @@ impl QuorumCoordinator {
             .shared
             .peers
             .iter()
-            .filter(|p| p.reachable.load(Ordering::Acquire))
+            .filter(|p| {
+                p.reachable.load(Ordering::Acquire) && self.configuration().is_voter(p.replica)
+            })
             .collect();
         if reachable.is_empty() {
             return;
@@ -131,11 +133,11 @@ impl QuorumCoordinator {
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _round = self.trace_round(committed, true);
         #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
-        if self.network.is_some() {
+        if self.config.network.is_some() {
             self.fan_out_votes(|votes| PeerCommand::ReadFence { request, votes });
             return;
         }
-        let votes = VoteState::new(reachable.len());
+        let votes = VoteState::new(self.replica(), reachable.len(), self.configuration_id());
         let barrier = BarrierState::new(reachable.len());
         for peer in reachable {
             let fence = PeerCommand::ReadFence {

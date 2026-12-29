@@ -223,19 +223,11 @@ pub(super) fn receive_fresh(
                 return Ok((now, out, delivered));
             }
             if stored.sent_ts_ms.saturating_add(retention_ms) <= now {
-                let deleted =
-                    match rt
-                        .durable
+                if let Err(err) =
+                    rt.durable
                         .delete_message_if_eq(&rt.qhash, cell_idx as u16, seq, &raw)
-                    {
-                        Ok(deleted) => deleted,
-                        Err(err) => {
-                            // Preserve retry state without releasing the slab payload.
-                            abort_cell!(&popped[idx_pos..], reservation, err);
-                        }
-                    };
-                if deleted {
-                    rt.durable.release_payload(&stored.payload);
+                {
+                    abort_cell!(&popped[idx_pos..], reservation, err);
                 }
                 drop_missing_inflight(rt, cell_idx, queue.fifo, seq, &mut reservation);
                 continue;

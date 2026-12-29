@@ -99,32 +99,6 @@ impl PreparedPolicy {
 }
 
 impl AuthzStore {
-    /// Include the absence check too. Stack deletion collapses the private
-    /// Deleting image into a single conditional transaction.
-    pub(super) fn retire_policy(
-        &self,
-        owner: &BucketOwnerRecord,
-        changes: &mut Vec<AuthRecordMutation>,
-    ) -> Result<()> {
-        let key = resource_s3_key(&owner.bucket);
-        let row = self.load_json_with_raw::<ResourcePolicyRecord>(&self.resources, &key)?;
-        if let Some((r, _)) = &row {
-            if r.bucket != owner.bucket
-                || Some(&r.bucket_id) != owner.bucket_id.as_ref()
-                || r.owner_generation != owner.generation
-                || r.revision == 0
-            {
-                return Err(Error::Unauthorized);
-            }
-            changes.push(self.bump_resource_epoch_mutation()?.2);
-        }
-        changes.push(AuthRecordMutation::delete(
-            key,
-            condition_for(row.as_ref().map(|(_, raw)| raw)),
-        ));
-        Ok(())
-    }
-
     pub fn get_resource_policy(&self, bucket: &str) -> Result<Option<ResourcePolicyRecord>> {
         validate_bucket_name(bucket)?;
         // Management callers have no admission. Fetch both bindings in

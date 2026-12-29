@@ -847,12 +847,12 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(gamja_ec_orphan_pending_deletes{instance=~\"$instance\"})",
-          "legendFormat": "Pending Orphans",
+          "expr": "sum(gamja_ec_left_behind_shards{instance=~\"$instance\"})",
+          "legendFormat": "Left Behind",
           "refId": "A"
         }
       ],
-      "title": "Pending Orphan Shard Deletes",
+      "title": "Left Behind Shards",
       "type": "stat"
     },
     {
@@ -976,24 +976,7 @@
         "defaults": {
           "unit": "Bps"
         },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byRegexp",
-              "options": "^orphan_deleted/s"
-            },
-            "properties": [
-              {
-                "id": "custom.axisPlacement",
-                "value": "right"
-              },
-              {
-                "id": "unit",
-                "value": "ops"
-              }
-            ]
-          }
-        ]
+        "overrides": []
       },
       "gridPos": {
         "h": 7,
@@ -1023,27 +1006,9 @@
           "expr": "rate(gamja_ec_reconcile_bytes_repaired_total{instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "repaired_B/s {{instance}}",
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rate(gamja_ec_orphan_reclaimed_bytes_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "orphan_reclaimed_B/s {{instance}}",
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rate(gamja_ec_orphan_deleted_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "orphan_deleted/s {{instance}}",
-          "refId": "C"
         }
       ],
-      "title": "EC Self-Healing Repair & Orphan Shard GC",
+      "title": "EC Self-Healing Repair",
       "type": "timeseries"
     },
     {

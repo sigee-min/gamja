@@ -236,6 +236,7 @@ impl AutoRagObjectReader for InMemBucketReader {
 }
 
 struct SingleNodeFixture {
+    _workers: crate::lifecycle::ApprovalWorkers,
     owner: Arc<pool::approval::Owner>,
     gc: OnlineGcEngine,
     tr: Arc<TableRuntime>,
@@ -254,6 +255,7 @@ impl SingleNodeFixture {
             &[img.to_path_buf()],
             limits,
         )?);
+        let _workers = crate::lifecycle::ApprovalWorkers::start(&[(&owner, 1)])?;
         let gc = OnlineGcEngine::for_runtime(owner.runtime().clone(), OnlineGcConfig::default())?;
         let cfg = TableRuntimeConfig {
             partition_id: PartitionId(1),
@@ -262,7 +264,12 @@ impl SingleNodeFixture {
         };
 
         let tr = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
-        Ok(Self { owner, gc, tr })
+        Ok(Self {
+            _workers,
+            owner,
+            gc,
+            tr,
+        })
     }
 
     fn run_gc(&self) -> Result<()> {

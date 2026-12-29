@@ -4,6 +4,7 @@
 use super::layout::{RegionBounds, SLAB_INDEX_SLOT_BYTES};
 pub use super::slab_index::{MAX_SLAB_INDEX_ENTRIES, SlabSlotEntry, SlabSlotIndex};
 use crate::{Error, Result, device::IoFile};
+use contracts::slab::SlabRef;
 use model::binary::checked_u32_len;
 use model::time::now_ms;
 use parking_lot::{Mutex, RwLock};
@@ -23,7 +24,7 @@ const SLAB_BATCH_WRITE_WINDOW_BYTES: usize = 64 * 1024;
 /// One append request for [`BlockSlabRegion::append_batch`].
 #[derive(Clone, Copy, Debug)]
 pub struct BlockSlabAppendItem<'a> {
-    pub slab_id: u64,
+    pub slab_id: SlabRef,
     pub shard_index: u8,
     pub segment_header: &'a [u8],
     pub stripe_header: &'a [u8],
@@ -197,9 +198,9 @@ impl SlotAllocator {
 }
 
 fn merge_entries<'a>(
-    base: &'a BTreeMap<(u64, u8), SlabSlotEntry>,
-    staged: &'a BTreeMap<(u64, u8), SlabSlotEntry>,
-) -> impl Iterator<Item = ((u64, u8), SlabSlotEntry)> + 'a {
+    base: &'a BTreeMap<(SlabRef, u8), SlabSlotEntry>,
+    staged: &'a BTreeMap<(SlabRef, u8), SlabSlotEntry>,
+) -> impl Iterator<Item = ((SlabRef, u8), SlabSlotEntry)> + 'a {
     let mut b = base.iter().peekable();
     let mut s = staged.iter().peekable();
     std::iter::from_fn(move || match (b.peek(), s.peek()) {
@@ -232,7 +233,7 @@ fn merge_entries<'a>(
 
 struct IndexState {
     generation: u64,
-    entries: BTreeMap<(u64, u8), SlabSlotEntry>,
+    entries: BTreeMap<(SlabRef, u8), SlabSlotEntry>,
 }
 
 /// Region 4 slab shard store backed by preallocated `slab_slot_bytes` slots and dual-slot `SlabSlotIndex`.
@@ -323,7 +324,7 @@ impl BlockSlabRegion {
         self.slot_count
     }
 
-    pub fn slot_written_bytes(&self, slab_id: u64, shard_index: u8) -> Option<u64> {
+    pub fn slot_written_bytes(&self, slab_id: SlabRef, shard_index: u8) -> Option<u64> {
         self.index
             .read()
             .entries
@@ -332,7 +333,7 @@ impl BlockSlabRegion {
     }
 
     /// Physical byte offset of `(slab_id, shard_index)`'s slot inside the backing container.
-    pub fn slot_physical_offset(&self, slab_id: u64, shard_index: u8) -> Option<u64> {
+    pub fn slot_physical_offset(&self, slab_id: SlabRef, shard_index: u8) -> Option<u64> {
         self.index
             .read()
             .entries
@@ -342,7 +343,7 @@ impl BlockSlabRegion {
 
     pub fn append_stripe(
         &self,
-        slab_id: u64,
+        slab_id: SlabRef,
         shard_index: u8,
         segment_header: &[u8],
         stripe_header: &[u8],
@@ -363,7 +364,7 @@ impl BlockSlabRegion {
             return Ok(Vec::new());
         }
         let mut alloc = self.write_lock.lock();
-        let mut staged = BTreeMap::<(u64, u8), SlabSlotEntry>::new();
+        let mut staged = BTreeMap::<(SlabRef, u8), SlabSlotEntry>::new();
         let mut data_offsets = vec![0u64; items.len()];
         let mut planned = Vec::with_capacity(items.len());
         let mut total_write_bytes = 0usize;
@@ -493,7 +494,7 @@ impl BlockSlabRegion {
 
     pub fn read_range(
         &self,
-        slab_id: u64,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         len: usize,
@@ -522,7 +523,7 @@ impl BlockSlabRegion {
 
     pub fn read_slot_bytes(
         &self,
-        slab_id: u64,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         len: usize,
@@ -532,7 +533,7 @@ impl BlockSlabRegion {
 
     pub fn repair_range(
         &self,
-        slab_id: u64,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         data: &[u8],
@@ -560,7 +561,7 @@ impl BlockSlabRegion {
         Ok(())
     }
 
-    pub fn delete_shard(&self, slab_id: u64, shard_index: u8) -> Result<()> {
+    pub fn delete_shard(&self, slab_id: SlabRef, shard_index: u8) -> Result<()> {
         let mut alloc = self.write_lock.lock();
         let target = (slab_id, shard_index);
         let (next_gen, removed, encoded) = {
@@ -585,7 +586,7 @@ impl BlockSlabRegion {
         Ok(())
     }
 
-    pub fn list_shards(&self) -> Vec<(u64, u8, SlabSlotEntry)> {
+    pub fn list_shards(&self) -> Vec<(SlabRef, u8, SlabSlotEntry)> {
         self.index
             .read()
             .entries

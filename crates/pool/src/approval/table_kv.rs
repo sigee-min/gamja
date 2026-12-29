@@ -34,7 +34,16 @@ use volume::{
 
 pub(super) type ProjectObserverSlot = parking_lot::RwLock<Option<TableKvProjectObserver>>;
 
-pub(crate) const TABLE_KV_MUTATION_BYTES: usize = 4 + 8 + 4 + 4;
+pub(crate) const TABLE_KV_MUTATION_BYTES: usize = 4 + 8 + 4 + 4 + 1;
+const GUARD: usize = TABLE_KV_MUTATION_BYTES - 1;
+
+fn verdict(mutation: &[u8]) -> Result<bool> {
+    match mutation[GUARD] {
+        1 => Ok(true),
+        2 => Ok(false),
+        _ => Err(Error::corruption("missing KV guard decision")),
+    }
+}
 const REPLICATED_PAGE_LIMIT: usize = MAX_WRITE_BYTES / PAGE_BYTES;
 static PROJECTION_PAGE_BUDGET_TRIPS: AtomicU64 = AtomicU64::new(0);
 
@@ -55,7 +64,7 @@ impl super::Runtime {
 #[derive(Clone)]
 pub(super) enum ApplyMode {
     Local,
-    Approved(Option<ProjectionOrigin>),
+    Approved(ProjectionOrigin, bool),
 }
 
 fn approved_projection_error(error: Error) -> Error {
@@ -79,6 +88,50 @@ pub(crate) fn is_allowed_tkv1_kv_key(key: &[u8]) -> bool {
 
 pub(crate) fn matches(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(TKV1_MAGIC)
+}
+
+/// The body an acquisition receipt row holds.
+pub(super) fn receipt_body(key: &[u8], value: &[u8]) -> Result<Option<contracts::slab::ExtentPtr>> {
+    use contracts::slab::acquisition::{AcquisitionState, Receipt};
+    if !acquisition::ledger_key(key) {
+        return Ok(None);
+    }
+    Ok(match Receipt::decode(key, value)?.1 {
+        AcquisitionState::Acquired(ptr) | AcquisitionState::Committed(ptr, _) => Some(ptr),
+        _ => None,
+    })
+}
+
+/// The bodies the edits of one record name: acquisition receipts and manifest
+/// rows. A record that installs nothing names none.
+pub(super) fn record_bodies(
+    store: &Store,
+    mutation: &[u8],
+    payload: &[u8],
+) -> Result<Vec<contracts::slab::ExtentPtr>> {
+    let mut bodies = Vec::new();
+    if !deadline::installs(mutation)? {
+        return Ok(bodies);
+    }
+    let manifest = crate::blob::keys::kind_prefix(crate::blob::keys::MANIFEST);
+    let mut failed = None;
+    tkv1_decoder(store, payload)?.visit(edits::approved_key, |op| {
+        let TableKvOp::Put(key, value) = op else {
+            return;
+        };
+        use crate::backup::worm::roots;
+        let listed = if key.starts_with(roots::WORM_OBJ_PREFIX) {
+            roots::inline_extents(value).map(|ptrs| bodies.extend(ptrs))
+        } else if key.starts_with(crate::block::approval::ROOT_PREFIX) {
+            crate::block::tier::decode_cold_frame_ptr(key, value).map(|ptr| bodies.extend(ptr))
+        } else if key.starts_with(&manifest) {
+            crate::gc::manifest_row_extents(value).map(|ptrs| bodies.extend(ptrs))
+        } else {
+            receipt_body(key, value).map(|ptr| bodies.extend(ptr))
+        };
+        failed = failed.take().or(listed.err());
+    })?;
+    failed.map_or(Ok(bodies), Err)
 }
 
 pub(super) fn projection_pages(
@@ -125,6 +178,7 @@ pub(super) fn tkv1_limits_for_store(store: &Store) -> Tkv1Limits {
 }
 
 pub(crate) struct ValidatedTableKvBatch {
+    pub(super) class: model::io::Class,
     deadline: Option<deadline::DeadlinePhase>,
     term: Option<contracts::replication::AuthorityTerm>,
     pub(super) cut_guard: Option<contracts::branch_stack::StackCutProof>,
@@ -132,11 +186,27 @@ pub(crate) struct ValidatedTableKvBatch {
     op_count: usize,
     max_pages: usize,
     transaction_bytes: usize,
+    conditional: bool,
+    checkpoint: Checkpoint,
 }
 
 impl ValidatedTableKvBatch {
     pub(crate) fn new(store: &Store, payload: Bytes) -> Result<Self> {
         Self::validate(store, payload, is_allowed_tkv1_kv_key)
+    }
+
+    pub(super) fn files(store: &Store, payload: Bytes) -> Result<Self> {
+        let mut batch = Self::validate(store, payload, crate::filesystem::publication_key)?;
+        batch.class = model::io::Class::Nfs;
+        Ok(batch)
+    }
+    pub(super) fn branch(store: &Store, payload: Bytes) -> Result<Self> {
+        Self::validate(store, payload, |key| {
+            is_allowed_tkv1_kv_key(key) || crate::blob::journal::manifest_key(key)
+        })
+    }
+    pub(super) fn manifest(store: &Store, payload: Bytes) -> Result<Self> {
+        Self::validate(store, payload, crate::blob::journal::manifest_key)
     }
 
     pub(super) fn acquisition(
@@ -164,12 +234,16 @@ impl ValidatedTableKvBatch {
         let op_count = decoder.operation_count();
         let mut max_pages = 0usize;
         let mut transaction_bytes = 0usize;
+        let mut conditional = false;
+        let mut checkpoint = Checkpoint::None;
         decoder.visit(allowed, |op| {
+            checkpoint.observe(op);
             let (key, value) = match op {
                 TableKvOp::Put(key, value) => (key.len(), Some(value.len())),
                 TableKvOp::Delete(key) => (key.len(), None),
                 // A transaction guard charges a get, including only the key.
                 TableKvOp::AssertAbsent(key) | TableKvOp::AssertEq(key, _) => {
+                    conditional = true;
                     transaction_bytes = transaction_bytes.saturating_add(key.len());
                     return;
                 }
@@ -178,6 +252,7 @@ impl ValidatedTableKvBatch {
             max_pages = max_pages.saturating_add(max_appended_pages([(key, value)]));
         })?;
         Ok(Self {
+            class: model::io::Class::S3,
             deadline: None,
             term: None,
             cut_guard: None,
@@ -185,6 +260,8 @@ impl ValidatedTableKvBatch {
             op_count,
             max_pages,
             transaction_bytes,
+            conditional,
+            checkpoint,
         })
     }
 
@@ -272,6 +349,7 @@ fn project_ops(
 ) -> Result<Option<u64>> {
     if mutation.len() == deadline::GUARDED_BYTES {
         return deadline::project(
+            slabs,
             store,
             decoder,
             observer,
@@ -284,12 +362,16 @@ fn project_ops(
         decoder,
         reservation,
         observer,
-        ApplyMode::Approved(origin),
+        ApplyMode::Approved(
+            origin.ok_or_else(|| Error::corruption("missing KV origin"))?,
+            verdict(mutation)?,
+        ),
         slabs,
     )
 }
 
 mod edits;
+pub(crate) use edits::Checkpoint;
 use edits::{Edits, approved_key, decode_edits};
 
 fn apply_ops_to_store(
@@ -307,19 +389,26 @@ fn apply_ops_to_store(
         ));
     }
     let origin = match &mode {
-        ApplyMode::Approved(origin) => origin.as_ref(),
+        ApplyMode::Approved(origin, _) => Some(origin),
         ApplyMode::Local => None,
     };
     let allowed = match mode {
         ApplyMode::Local => is_allowed_tkv1_kv_key,
-        ApplyMode::Approved(_) => approved_key,
+        ApplyMode::Approved(..) => approved_key,
     };
     let Edits {
         guards,
         ops: mut kv_ops,
         needs_cow,
         first_receipt,
+        checkpoint,
     } = decode_edits(decoder, usize::from(origin.is_some()), allowed)?;
+    if let Some(runtime) = slabs.runtime {
+        checkpoint.materialize(runtime)?;
+    }
+    if guards.is_empty() && matches!(mode, ApplyMode::Approved(_, false)) {
+        return Err(Error::corruption("unconditional KV refusal"));
+    }
     if let [KvOp::Put(k, v)] = kv_ops.as_slice()
         && guards.is_empty()
         && dataset::is_command(k)
@@ -330,7 +419,6 @@ fn apply_ops_to_store(
         dataset::project(pool, k, v, origin.cloned())?;
         return store.generation().map(Some);
     }
-    let fabric = slabs.pool.and_then(|p| p.blob.fabric().map(Arc::as_ref));
     let key = origin.map(ProjectionOrigin::key);
     if let Some(slab) = slabs.replay {
         retirement::release_replayed_intents(store, slab, &kv_ops, &guards)?;
@@ -339,19 +427,17 @@ fn apply_ops_to_store(
         .iter()
         .any(|op| matches!(op,KvOp::Delete(k) if acquisition::release_key(k)))
     {
-        if !guards.is_empty()
-            || !kv_ops
-                .iter()
-                .all(|op| matches!(op,KvOp::Delete(k) if acquisition::release_key(k)))
+        // Beside the intents go only the receipts they retire.
+        let receipt = acquisition::ledger_key;
+        if !guards
+            .iter()
+            .all(|g| matches!(g, KvGuard::Equal(k, _) if receipt(k)))
+            || !kv_ops.iter().all(|op| match op {
+                KvOp::Delete(k) => acquisition::release_key(k),
+                KvOp::Put(k, _) => receipt(k),
+            })
         {
             return Err(Error::corruption("invalid table release acknowledgement"));
-        }
-        // Validate the entire acknowledgement shape before touching any pin.
-        // A partial MetaWal drain retries with the same per-reference tokens.
-        for op in &kv_ops {
-            if let KvOp::Delete(k) = op {
-                acquisition::release_on_ack(store, fabric, k)?;
-            }
         }
     }
     let user_edits = kv_ops.len();
@@ -361,7 +447,7 @@ fn apply_ops_to_store(
         return store.generation().map(Some);
     }
     #[cfg(test)]
-    if matches!(mode, ApplyMode::Approved(_))
+    if matches!(mode, ApplyMode::Approved(..))
         && page_budget_tests::FORCE_PROJECTION_BUDGET_TRIP.replace(false)
     {
         return Err(Error::backend(AppendedPageBudgetExceeded {
@@ -371,17 +457,6 @@ fn apply_ops_to_store(
     }
     let timeout = Duration::from_secs(10);
     let applied = if needs_cow {
-        // Object HEAD is projected before its metadata. A later fork must not
-        // make an older PUT capture a preimage under the newly visible pin.
-        if let Some(runtime) = slabs.runtime
-            && kv_ops
-                .iter()
-                .any(|op| matches!(op, KvOp::Put(key, _) if key.starts_with(branch::keys::FORK_TS)))
-        {
-            runtime.settle_pending(|| {
-                crate::object_approval::has_pending(&runtime.bound.shared.projection)
-            })?;
-        }
         apply_cow_kv_ops_to_store(store, &guards, &kv_ops, &mode)?
     } else {
         match mode {
@@ -391,11 +466,8 @@ fn apply_ops_to_store(
             ApplyMode::Local => {
                 store.commit_kv_ops_checked_with_generation(&guards, &kv_ops, timeout)
             }
-            ApplyMode::Approved(Some(_)) => {
-                store.commit_approved_projection(&guards, &kv_ops, timeout)
-            }
-            ApplyMode::Approved(None) => {
-                store.commit_approved_kv_ops_with_generation(&guards, &kv_ops, timeout)
+            ApplyMode::Approved(_, expected) => {
+                store.commit_approved_projection(&guards, &kv_ops, timeout, Some(expected))
             }
         }?
     };
@@ -479,6 +551,7 @@ pub(crate) fn prepare_batch(
     applied: Arc<OnceLock<Option<u64>>>,
 ) -> Result<super::runtime::PreparedWrite> {
     let ValidatedTableKvBatch {
+        class: _,
         deadline,
         term,
         cut_guard,
@@ -486,6 +559,8 @@ pub(crate) fn prepare_batch(
         op_count,
         max_pages,
         transaction_bytes,
+        conditional,
+        checkpoint,
     } = batch;
     // Preparation runs before assigning a journal position to this survivor.
     let mut cost = WriteCost {
@@ -523,6 +598,7 @@ pub(crate) fn prepare_batch(
         encoded_len = encoded.len();
     }
     let dst = &mut encoded[Decision::HEADER_BYTES..];
+    dst[GUARD] = u8::from(!conditional && deadline.is_none());
     dst[..4].copy_from_slice(TKV1_MAGIC);
     dst[4..12].copy_from_slice(&table_id.to_be_bytes());
     dst[12..16].copy_from_slice(&payload_len.to_be_bytes());
@@ -534,6 +610,7 @@ pub(crate) fn prepare_batch(
         payload: super::runtime::PreparedPayload::TableKv {
             term,
             cut_guard,
+            checkpoint,
             payload: encoded_ops,
             applied,
             reservation,

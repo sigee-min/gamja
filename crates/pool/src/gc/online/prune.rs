@@ -1,4 +1,5 @@
-//! Dead-metadata pruning with `O(delta)` resurrection detection and exact-generation CAS.
+//! Retirement is an ordered, guarded decision of the primary. Removing what a
+//! retired operation held is local, after this member has projected it.
 
 use super::{MAX_CHECKPOINT_SETTLE_ROUNDS, MAX_PRUNE_CAS_RETRIES, engine::OnlineGcEngine};
 use crate::gc::{
@@ -6,9 +7,10 @@ use crate::gc::{
     mark::{self, OnlineMarks},
     native,
 };
+use contracts::branch_cow::pins;
 use model::{DatasetId, Error, OperationId, Result};
-use std::collections::BTreeSet;
-use volume::Snapshot;
+use std::collections::{BTreeMap, BTreeSet};
+use volume::{KvGuard, KvOp, Snapshot};
 
 #[derive(Default)]
 pub(super) struct PruneStats {
@@ -42,19 +44,6 @@ fn is_dead_committed_stage(
         && native::retired(source, dataset, operation)?.is_none())
 }
 
-/// Construct the canonical retired-operation KV record `(key, value)` for a dead committed stage.
-fn retired_record(
-    dataset: DatasetId,
-    operation: OperationId,
-    stage: &native::Stage,
-) -> Result<([u8; native::RETIRED.len() + 24], [u8; 41])> {
-    let receipt = stage.receipt(dataset, operation)?;
-    Ok((
-        native::retired_key(dataset, operation),
-        native::encode_retired(&receipt),
-    ))
-}
-
 /// Return `true` when the independent `SHARED_MANIFEST` header for `body` is marked live.
 fn shared_manifest_is_live(
     marks: &mut OnlineMarks,
@@ -64,8 +53,8 @@ fn shared_manifest_is_live(
     Ok(marks.get(&mark::manifest(dataset, body))?.is_some())
 }
 
-/// Retire dead stages & prune their manifest blocks safely under concurrent writers using
-/// `O(delta)` `visit_prefix_changes` + exact-generation CAS, releasing slab extents after commit.
+/// Retire dead stages, then remove the manifests of bodies that every stage has
+/// left, releasing their slab extents after commit.
 pub(super) fn prune_dead_metadata(
     engine: &OnlineGcEngine,
     snap_mark: &Snapshot,
@@ -93,10 +82,34 @@ pub(super) fn prune_dead_metadata(
         }
     }
 
+    // A follower only projects retirements; it proposes none.
+    if !engine.runtime.as_ref().is_some_and(|r| r.is_follower()) {
+        retire_dead_stages(engine, snap_mark, marks, check, &mut stats)?;
+    }
+    remove_retired_bodies(engine, marks, check, &mut stats)?;
+    Ok(stats)
+}
+
+fn batch_operations(engine: &OnlineGcEngine) -> usize {
+    (engine.store.limits().max_write_operations / 2)
+        .saturating_sub(1)
+        .max(2)
+}
+
+fn retire_dead_stages(
+    engine: &OnlineGcEngine,
+    snap_mark: &Snapshot,
+    marks: &mut OnlineMarks,
+    check: &dyn Fn() -> Result<()>,
+    stats: &mut PruneStats,
+) -> Result<()> {
+    let limit = engine.config.max_batch_chunks.min(batch_operations(engine));
     let stage_prefix = native::kind_prefix(native::STAGE);
-    let mut dead_stages: Vec<(DatasetId, OperationId, native::Stage)> = Vec::new();
-    let mut stages_export = snap_mark.try_clone()?.export(Some(&stage_prefix))?;
-    while let Some(row) = stages_export.next_row()? {
+    let pinned = snap_mark.get(pins::LAST_MADE)?;
+    let pinned = pinned.as_deref();
+    let mut dead: Vec<(DatasetId, OperationId, native::Stage)> = Vec::new();
+    let mut export = snap_mark.try_clone()?.export(Some(&stage_prefix))?;
+    while let Some(row) = export.next_row()? {
         check()?;
         if !row.key().starts_with(&stage_prefix) {
             break;
@@ -106,82 +119,177 @@ pub(super) fn prune_dead_metadata(
         if !is_dead_committed_stage(snap_mark, marks, dataset, op, &stage)? {
             continue;
         }
-        dead_stages.push((dataset, op, stage));
-        if dead_stages.len() >= engine.config.max_batch_chunks {
-            retire_dead_stage_batch(engine, snap_mark, marks, &dead_stages, &mut stats)?;
-            dead_stages.clear();
+        dead.push((dataset, op, stage));
+        if dead.len() >= limit {
+            retire_batch(engine, snap_mark, pinned, &dead, stats)?;
+            dead.clear();
         }
     }
-    drop(stages_export);
-    if !dead_stages.is_empty() {
-        retire_dead_stage_batch(engine, snap_mark, marks, &dead_stages, &mut stats)?;
+    drop(export);
+    if !dead.is_empty() {
+        retire_batch(engine, snap_mark, pinned, &dead, stats)?;
     }
-
-    Ok(stats)
+    Ok(())
 }
 
-fn retire_dead_stage_batch(
+/// Write the retirement records in one decision, guarded by what the mark saw:
+/// a new name or clone rewrites its source stage, a new pin the pin marker.
+fn retire_batch(
     engine: &OnlineGcEngine,
     snap_mark: &Snapshot,
-    marks: &mut OnlineMarks,
+    pinned: Option<&[u8]>,
     batch: &[(DatasetId, OperationId, native::Stage)],
     stats: &mut PruneStats,
 ) -> Result<()> {
-    let mut remaining: Vec<(DatasetId, OperationId, native::Stage)> = batch.to_vec();
-    let max_ops = (engine.store.limits().max_write_operations / 2)
-        .saturating_sub(1)
-        .max(2);
+    for _ in 0..MAX_PRUNE_CAS_RETRIES {
+        let snap_check = engine.store.snapshot()?;
+        let resurrected = collect_resurrected_operations(snap_mark, &snap_check, batch)?;
+        let mut rows = Vec::with_capacity(batch.len());
+        for (dataset, op, stage) in batch {
+            if resurrected.contains(&(*dataset, *op))
+                || native::retired(&snap_check, *dataset, *op)?.is_some()
+            {
+                continue;
+            }
+            rows.push((
+                native::stage(*dataset, *op),
+                stage.encode(),
+                native::retired_key(*dataset, *op),
+                native::encode_retired(&stage.receipt(*dataset, *op)?),
+            ));
+        }
+        let mut guards = Vec::with_capacity(2 * rows.len() + 1);
+        guards.push(match pinned {
+            Some(value) => KvGuard::Equal(pins::LAST_MADE, value),
+            None => KvGuard::Absent(pins::LAST_MADE),
+        });
+        let mut ops = Vec::with_capacity(rows.len());
+        for (stage_key, stage, retired_key, retired) in &rows {
+            guards.push(KvGuard::Equal(stage_key, stage));
+            guards.push(KvGuard::Absent(retired_key));
+            ops.push(KvOp::Put(retired_key, retired));
+        }
+        let applied = rows.is_empty()
+            || match &engine.runtime {
+                Some(runtime) => runtime.publish_roots(&guards, &ops)?,
+                None => engine
+                    .store
+                    .commit_kv_ops_checked_with_generation(
+                        &guards,
+                        &ops,
+                        engine.config.tx_wait_timeout,
+                    )?
+                    .is_some(),
+            };
+        if applied {
+            stats.cas_skipped += (batch.len() - rows.len()) as u64;
+            for _ in &rows {
+                stats.gc.record_retired_operation()?;
+            }
+            return Ok(());
+        }
+    }
+    stats.cas_skipped += batch.len() as u64;
+    Ok(())
+}
+
+/// The bodies of retired operations that still have rows and that no other
+/// stage keeps. A retired operation gains no root and no alias, so a body
+/// listed here stays unreachable.
+fn removable_bodies(
+    snap: &Snapshot,
+    marks: &mut OnlineMarks,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<BTreeMap<(DatasetId, OperationId), bool>> {
+    let stage_prefix = native::kind_prefix(native::STAGE);
+    let mut bodies = BTreeMap::new();
+    let mut export = snap.try_clone()?.export(Some(&stage_prefix))?;
+    while let Some(row) = export.next_row()? {
+        check()?;
+        if !row.key().starts_with(&stage_prefix) {
+            break;
+        }
+        let (dataset, op) = native::decode_stage(row.key())?;
+        if native::retired(snap, dataset, op)?.is_none() {
+            continue;
+        }
+        let stage = native::Stage::decode(row.value())?;
+        let body = stage.manifest_id(op);
+        // A canonical body gains a `SharedManifest` header when it is first
+        // cloned while its own stage keeps `shared = None`.
+        let has_header =
+            stage.shared.is_some() || snap.get(&native::shared_manifest(dataset, body))?.is_some();
+        let prefix = native::manifest_prefix(dataset, body);
+        let has_blocks = snap
+            .try_clone()?
+            .export(Some(&prefix))?
+            .next_row()?
+            .is_some_and(|row| row.key().starts_with(&prefix));
+        if (has_header || has_blocks) && !shared_manifest_is_live(marks, dataset, body)? {
+            bodies.insert((dataset, OperationId(body.0)), has_header);
+        }
+    }
+    drop(export);
+    if bodies.values().any(|has_header| *has_header) {
+        let mut export = snap.try_clone()?.export(Some(&stage_prefix))?;
+        while let Some(row) = export.next_row()? {
+            check()?;
+            if !row.key().starts_with(&stage_prefix) {
+                break;
+            }
+            let (dataset, op) = native::decode_stage(row.key())?;
+            if native::retired(snap, dataset, op)?.is_none() {
+                let body = native::Stage::decode(row.value())?.manifest_id(op);
+                bodies.remove(&(dataset, OperationId(body.0)));
+            }
+        }
+    }
+    Ok(bodies)
+}
+
+fn remove_retired_bodies(
+    engine: &OnlineGcEngine,
+    marks: &mut OnlineMarks,
+    check: &dyn Fn() -> Result<()>,
+    stats: &mut PruneStats,
+) -> Result<()> {
+    let snap_listed = engine.store.snapshot()?;
+    let mut remaining: Vec<((DatasetId, OperationId), bool)> =
+        removable_bodies(&snap_listed, marks, check)?
+            .into_iter()
+            .collect();
+    let max_ops = batch_operations(engine);
 
     while !remaining.is_empty() {
-        let mut committed = false;
-        let mut next_remaining_start = 0usize;
+        let mut next_remaining_start = None;
 
         for _ in 0..MAX_PRUNE_CAS_RETRIES {
+            check()?;
             let snap_check = engine.store.snapshot()?;
             let g_check = snap_check.generation();
-            let resurrected_ops =
-                collect_resurrected_operations(snap_mark, &snap_check, &remaining)?;
-            let mut ops_to_retire = Vec::new();
+            let changed = collect_resurrected_operations(&snap_listed, &snap_check, &[])?;
             let mut keys_to_delete = Vec::new();
             let mut released_extents = Vec::new();
             let mut done_through = 0usize;
 
-            for (idx, (dataset, op, stage)) in remaining.iter().enumerate() {
-                if resurrected_ops.contains(&(*dataset, *op)) {
+            for (idx, &((dataset, body), has_header)) in remaining.iter().enumerate() {
+                if changed.contains(&(dataset, body)) {
                     stats.cas_skipped += 1;
                     done_through = idx + 1;
                     continue;
                 }
-                if keys_to_delete.len() + ops_to_retire.len() >= max_ops {
+                if keys_to_delete.len() >= max_ops {
                     break;
                 }
-                let body = stage.manifest_id(*op);
-                // A canonical source body gains an independent `SharedManifest` header when it is
-                // first cloned while its own stage keeps `shared = None`: the header (not the
-                // operation mark) owns the blocks, exactly like every aliasing stage.
-                let has_header = stage.shared.is_some()
-                    || snap_check
-                        .get(&native::shared_manifest(*dataset, body))?
-                        .is_some();
-                let body_still_live = has_header
-                    && (shared_manifest_is_live(marks, *dataset, body)?
-                        || resurrected_ops.contains(&(*dataset, OperationId(body.0))));
-                if body_still_live {
-                    let (ret_key, ret_val) = retired_record(*dataset, *op, stage)?;
-                    ops_to_retire.push((*dataset, *op, ret_key, ret_val));
-                    done_through = idx + 1;
-                    continue;
-                }
-
-                let prefix = native::manifest_prefix(*dataset, body);
+                let id = native::ManifestId(body.0);
+                let prefix = native::manifest_prefix(dataset, id);
                 let mut export = snap_check.try_clone()?.export(Some(&prefix))?;
                 let mut body_complete = true;
-                let reserve_for_final = 1 + usize::from(has_header);
                 while let Some(row) = export.next_row()? {
                     if !row.key().starts_with(&prefix) {
                         break;
                     }
-                    if keys_to_delete.len() + ops_to_retire.len() + 1 + reserve_for_final > max_ops
+                    if keys_to_delete.len() + 1 + usize::from(has_header) > max_ops
                         && !keys_to_delete.is_empty()
                     {
                         body_complete = false;
@@ -193,26 +301,21 @@ fn retire_dead_stage_batch(
                 }
                 drop(export);
 
-                if body_complete {
-                    if has_header {
-                        keys_to_delete.push(DeleteTarget::SharedManifest(
-                            native::shared_manifest(*dataset, body).to_vec(),
-                        ));
-                    }
-                    let (ret_key, ret_val) = retired_record(*dataset, *op, stage)?;
-                    ops_to_retire.push((*dataset, *op, ret_key, ret_val));
-                    done_through = idx + 1;
-                } else {
-                    // Partial manifest batch: leave `retired_key` and `SharedManifest` intact
-                    // until the final `ManifestBlock` batch deletes the remaining blocks.
+                // The header stays until the batch that removes the last block.
+                if !body_complete {
                     break;
                 }
+                if has_header {
+                    keys_to_delete.push(DeleteTarget::SharedManifest(
+                        native::shared_manifest(dataset, id).to_vec(),
+                    ));
+                }
+                done_through = idx + 1;
             }
             drop(snap_check);
 
-            if ops_to_retire.is_empty() && keys_to_delete.is_empty() {
-                next_remaining_start = done_through;
-                committed = true;
+            if keys_to_delete.is_empty() {
+                next_remaining_start = Some(done_through);
                 break;
             }
             let mut tx = engine
@@ -221,14 +324,6 @@ fn retire_dead_stage_batch(
             if tx.generation() != g_check {
                 tx.abort()?;
                 continue;
-            }
-            let mut retired_here = 0usize;
-            for (dataset, op, ret_key, ret_val) in &ops_to_retire {
-                let stage_key = native::stage(*dataset, *op);
-                if tx.get(&stage_key)?.is_some() {
-                    tx.put(ret_key, ret_val)?;
-                    retired_here += 1;
-                }
             }
             for target in &keys_to_delete {
                 tx.delete(target.key())?;
@@ -252,25 +347,21 @@ fn retire_dead_stage_batch(
             stats
                 .gc
                 .record_released_slab_extents(released_extents.len() as u64)?;
-            for _ in 0..retired_here {
-                stats.gc.record_retired_operation()?;
-            }
             for target in &keys_to_delete {
                 match target {
                     DeleteTarget::SharedManifest(_) => stats.gc.record_pruned_shared_manifest()?,
                     DeleteTarget::ManifestBlock(_) => stats.gc.record_pruned_manifest_block()?,
                 }
             }
-            next_remaining_start = done_through;
-            committed = true;
+            next_remaining_start = Some(done_through);
             break;
         }
 
-        if !committed {
+        let Some(done) = next_remaining_start else {
             stats.cas_skipped += remaining.len() as u64;
             return Ok(());
-        }
-        remaining.drain(..next_remaining_start);
+        };
+        remaining.drain(..done);
     }
     Ok(())
 }

@@ -3,13 +3,14 @@
 #![forbid(unsafe_code)]
 
 mod ilm;
+pub(crate) mod publication;
 mod quota;
+pub use publication::{Lifetime, Ownership, Publication};
 
 pub use ilm::{
     IlmAction, IlmEvaluator, IlmObject, IlmPlan, IlmPlannedAction, IlmRule, IlmStorageClass,
     MS_PER_DAY, is_internal_system_key,
 };
 pub use quota::{
-    AtomicTokenBucket, QuotaAdmission, QuotaDecision, QuotaEnforcer, QuotaReservation, QuotaRule,
-    QuotaScope, QuotaUsage, RateLimitDecision,
+    AtomicTokenBucket, QuotaEnforcer, QuotaRule, QuotaScope, QuotaUsage, RateLimitDecision,
 };

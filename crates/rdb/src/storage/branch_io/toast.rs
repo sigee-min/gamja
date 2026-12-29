@@ -8,10 +8,7 @@ use contracts::{
     slab::{
         ExtentPtr,
         acquisition::{self, AcquiredExtent, AcquisitionRelease, AcquisitionState, Receipt},
-        release_intent::{
-            build_acquisition_intent, build_release_intent_entry, decode_acquisition_intent,
-            new_release_intent_op_id, release_intent_item_token,
-        },
+        release_intent::{build_release_intent_entry, new_release_intent_op_id},
     },
     storage::{KvBatchOp as Op, KvDurabilityPort},
 };
@@ -99,15 +96,7 @@ impl ToastBatch {
                     self.retire
                         .bound
                         .into_iter()
-                        .map(|extent| AcquisitionRelease {
-                            item: release_intent_item_token(
-                                &extent.id.operation,
-                                &op,
-                                extent.id.ordinal,
-                                &extent.ptr,
-                            ),
-                            extent,
-                        }),
+                        .map(|extent| AcquisitionRelease::new(extent, op)),
                 );
             }
             req.durability.before_write(req.scope_id)?;
@@ -117,7 +106,6 @@ impl ToastBatch {
         }
         Ok(super::CommitOutcome {
             retired_toast_to_release: self.retire.embedded,
-            published: self.publish.iter().map(|e| e.id.token()).collect(),
         })
     }
 }
@@ -152,25 +140,24 @@ impl ReclaimPage {
         edits: usize,
         retired: &mut Retirement,
     ) -> Result<bool> {
-        // A bound retirement adds the sequence assertion and intent put.
-        // Each ledger transition asserts, replaces and removes its pending key.
+        // Bound releases replace their guarded receipts in the owner decision.
         let bound = retired.bound.len();
         let assertion = usize::from(bound != 0 || self.checkpoint.is_some());
         let base = edits
             + usize::from(self.checkpoint.is_some())
-            + usize::from(bound != 0 || !retired.embedded.is_empty())
+            + usize::from(!retired.embedded.is_empty())
             + assertion;
         // Approval also bounds worst-case CoW projection pages independently
-        // of operation count. Assertions are reads, each receipt changes two keys.
+        // of operation count. Assertions are reads, each receipt changes one key.
         use volume::{
             journal::approval::ProjectionOrigin,
             tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES, max_appended_pages},
         };
-        let writes = base - assertion + 2 * bound;
+        let writes = base - assertion + bound;
         let pages = ProjectionOrigin::max_pages()
             + writes * max_appended_pages([(MAX_KEY_BYTES, Some(MAX_VALUE_BYTES))]);
         if base <= 256
-            && base + 3 * bound <= store.limits().max_write_operations.min(512)
+            && base + 2 * bound <= store.limits().max_write_operations.min(512)
             // A single row cannot be split. Let approval check its exact key
             // and value sizes if the conservative page estimate is too high.
             && (self.rows == 0 || pages <= volume::budget::MAX_WRITE_BYTES / volume::PAGE_BYTES)
@@ -280,20 +267,18 @@ impl Retirement {
             .acquisitions()
             .ok_or_else(|| Error::conflict("missing TOAST acquisition authority"))?;
         let (_, epoch) = port.authority()?;
-        let (k, v) = build_acquisition_intent(
-            b"rdb-reclaim",
-            source,
-            new_release_intent_op_id()?,
-            &self.bound,
-        )?;
-        let releases = decode_acquisition_intent(&k, &v)?;
+        let op = new_release_intent_op_id()?;
+        let releases: Vec<_> = self
+            .bound
+            .into_iter()
+            .map(|extent| AcquisitionRelease::new(extent, op))
+            .collect();
         let previous = snap.get(RDB_COMMIT_SEQ_KEY)?;
-        let mut batch = guarded_ops(&previous, ops);
-        batch.push(Op::Put(&k, &v));
+        let batch = guarded_ops(&previous, ops);
         durability.before_write(scope)?;
         port.commit_references_before(epoch, &[], &releases, &batch, deadline)?;
         durability.after_commit(scope, store.generation()?)?;
-        Ok(true)
+        Ok(false)
     }
 }
 

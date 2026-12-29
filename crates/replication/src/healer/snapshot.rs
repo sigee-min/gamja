@@ -4,7 +4,7 @@
 //! single snapshot, so a cached topology revision can never override probed peer liveness.
 
 use crate::slab::{ShardTransport, SlabFabric};
-use contracts::{replication::ReplicaId, slab::SlabId};
+use contracts::{replication::ReplicaId, slab::SlabRef};
 use model::{Result, exec::global_fanout_pool};
 use placement::{ClusterMap, replication::ReplicaTarget};
 use std::{collections::BTreeSet, sync::Arc};
@@ -81,7 +81,8 @@ fn probe_dead_replicas(
         .collect();
     let transport = Arc::clone(transport);
     let probed = global_fanout_pool().map(check, move |rep| {
-        let alive = transport.is_healthy(rep) && transport.describe_slab(rep, SlabId(1)).is_ok();
+        let alive =
+            transport.is_healthy(rep) && transport.describe_slab(rep, SlabRef::ZERO).is_ok();
         (rep, alive)
     })?;
     Ok(probed

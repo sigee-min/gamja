@@ -21,6 +21,14 @@ pub use content_slab::ContentSlab;
 pub use durability::{Fault, LocalDurability, Spy};
 pub use mem_catalog::MemCatalog;
 mod mem_slab;
+/// The slab in `slot` of one fixed test store, at its first generation.
+pub const fn test_slab(slot: u64) -> contracts::slab::SlabRef {
+    contracts::slab::SlabRef {
+        store: contracts::slab::StoreId([1; 16]),
+        slot: contracts::slab::SlabId(slot),
+        generation: contracts::slab::Generation::FIRST,
+    }
+}
 pub use mem_slab::{InlineOnly, MemSlab};
 #[cfg(feature = "sqs")]
 mod recording_sqs;

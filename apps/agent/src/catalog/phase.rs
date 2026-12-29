@@ -13,7 +13,6 @@ pub(super) enum ContainerPhase {
     Creating,
     Reserved,
     Active,
-    Deleting,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,13 +42,13 @@ impl Reservation {
         match (self, current) {
             (Self::Create, None) | (Self::Delete | Self::Policy, Some(Active)) => Some(Reserved),
             (Self::Create, Some(_))
-            | (Self::Delete | Self::Policy, None | Some(Creating | Reserved | Deleting)) => None,
+            | (Self::Delete | Self::Policy, None | Some(Creating | Reserved)) => None,
         }
     }
 
     pub(super) fn finish(self, current: ContainerPhase, outcome: Outcome) -> Option<Publication> {
         match current {
-            ContainerPhase::Creating | ContainerPhase::Active | ContainerPhase::Deleting => None,
+            ContainerPhase::Creating | ContainerPhase::Active => None,
             ContainerPhase::Reserved => Some(match (self, outcome) {
                 (Self::Create, Outcome::Commit) => Publication::Bind,
                 (Self::Create, Outcome::Abort) => Publication::Discard,
@@ -76,9 +75,7 @@ impl ContainerPhase {
         match self {
             Self::Active => Ok(RecoveryPass::Active),
             Self::Creating => Ok(RecoveryPass::Creating),
-            Self::Reserved | Self::Deleting => {
-                Err(Error::corruption("invalid active container phase"))
-            }
+            Self::Reserved => Err(Error::corruption("invalid active container phase")),
         }
     }
 
@@ -88,25 +85,13 @@ impl ContainerPhase {
             Self::Active | Self::Reserved => {
                 Err(Error::Conflict("container name is reserved".into()))
             }
-            Self::Deleting => Err(Error::Conflict(
-                "container is currently retiring; retry after cleanup completes".into(),
-            )),
-        }
-    }
-
-    pub(super) fn delete(self) -> Result<Self> {
-        match self {
-            Self::Active => Ok(Self::Deleting),
-            Self::Creating | Self::Reserved | Self::Deleting => {
-                Err(Error::Conflict("retirement incarnation changed".into()))
-            }
         }
     }
 
     pub(super) fn check_branch_create(self) -> Result<()> {
         match self {
-            Self::Deleting => Err(Error::DatasetRetiring),
-            Self::Active | Self::Creating | Self::Reserved => Ok(()),
+            Self::Reserved => Err(Error::conflict("container has an unresolved decision")),
+            Self::Active | Self::Creating => Ok(()),
         }
     }
 }
@@ -124,9 +109,6 @@ impl ContainerRecord {
         Ok(match self.phase {
             ContainerPhase::Active => BucketLifecycle::Active(self.container),
             ContainerPhase::Reserved => BucketLifecycle::Reserved(self.container),
-            ContainerPhase::Deleting => BucketLifecycle::Absent {
-                retired_through: self.container.revision,
-            },
             // A pending create can still publish this revision.
             ContainerPhase::Creating => BucketLifecycle::Absent {
                 retired_through: self.container.revision.saturating_sub(1),

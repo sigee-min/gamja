@@ -6,10 +6,7 @@ use super::{
     active::{RetirePhase, RetiredRecord, decode, encode},
     kv_store::{KvCondition, KvMutation, put_kv},
 };
-use contracts::{
-    containers::{RETIRE_RECORD_PREFIX, RetireKind},
-    ops::quota_dataset_bytes_key,
-};
+use contracts::containers::{RETIRE_RECORD_PREFIX, RetireKind};
 use model::{DatasetId, Error, Result};
 use std::sync::Arc;
 
@@ -47,23 +44,11 @@ impl Catalog {
         Ok(())
     }
 
-    fn commit_retire_with_raw_deletes(
-        &self,
-        changes: Vec<KvMutation>,
-        raw_deletes: &[&[u8]],
-    ) -> Result<()> {
-        let committed = self
-            .records
-            .commit_with_raw_deletes(|_| Ok(changes), raw_deletes)?;
-        self.observe_commit(&committed);
-        Ok(())
-    }
-
     pub(in crate::catalog) fn owning_owner(
         &self,
         dataset: DatasetId,
     ) -> Result<Arc<pool::approval::Owner>> {
-        if self.root_nfs_dataset == Some(dataset.0) {
+        if self.root_nfs_dataset() == Some(dataset.0) {
             Ok(Arc::clone(&self.pool))
         } else {
             let shard = self.microstore_router.shard_for_dataset_healthy(dataset)?;
@@ -80,7 +65,6 @@ impl Catalog {
         let record = RetiredRecord {
             kind: RetireKind::Registry,
             dataset: dataset.0,
-            container_key: None,
             phase: RetirePhase::FenceHistory,
             owner_shard: None,
             history_shard: None,
@@ -88,18 +72,34 @@ impl Catalog {
         if self.records.load(&key)?.is_some() {
             return Ok(());
         }
-        if self
-            .owning_owner(dataset)?
-            .pool()
-            .metadata()
-            .is_retired(dataset)?
+        self.refresh_from_store_locked()?;
+        if dataset == DatasetId::SYSTEM
+            || self.active.load().datasets.contains_key(&dataset.0)
+            || self.root_nfs_dataset() == Some(dataset.0)
         {
+            return Err(Error::Unauthorized);
+        }
+        let owner = self.owning_owner(dataset)?;
+        if !owner
+            .user_objects()
+            .list_objects(dataset, "", None, 1)?
+            .objects
+            .is_empty()
+            || owner
+                .runtime()
+                .durable_dataset_bytes(dataset)?
+                .unwrap_or_default()
+                != 0
+        {
+            return Err(Error::conflict(
+                "registry dataset still has live references",
+            ));
+        }
+        if owner.pool().metadata().is_retired(dataset)? {
             return Err(Error::DatasetRetiring);
         }
         self.commit_retire(vec![put_kv(key, encode(&record)?)])?;
-        if let Ok(owner) = self.owning_owner(dataset) {
-            owner.pool().evict_dataset_caches(dataset);
-        }
+        owner.pool().evict_dataset_caches(dataset);
         Ok(())
     }
 
@@ -238,7 +238,7 @@ impl Catalog {
                         .branch_store()
                         .fence_dataset_history(ds, retired.kind)?;
                 }
-                if self.root_nfs_dataset != Some(ds.0) {
+                if self.root_nfs_dataset() != Some(ds.0) {
                     retired.owner_shard = Some(
                         self.microstore_router
                             .shard_for_dataset_healthy(ds)?
@@ -255,6 +255,11 @@ impl Catalog {
                     shard
                         .branch_store()
                         .fence_dataset_history(ds, retired.kind)?;
+                }
+                for shard in &*shards {
+                    if shard.branch_store().retains_dataset(ds)? {
+                        return Ok(RecordStep::Deferred(pool::RetireDeferred::BranchHold));
+                    }
                 }
                 for shard in &*shards {
                     shard
@@ -286,16 +291,8 @@ impl Catalog {
                         return Ok(RecordStep::Advanced(None));
                     }
                 }
-                let outbox_purged = owner.runtime().purge_dataset_outbox_batch(ds)?;
-                if outbox_purged > 0 {
-                    self.commit_retire(vec![
-                        put_kv(key.to_owned(), encode(&retired)?),
-                        cursor_kv(),
-                    ])?;
-                    return Ok(RecordStep::Advanced(None));
-                }
                 if retired.kind == RetireKind::Share && pool.contains_filesystem(ds)? {
-                    let fs = if self.root_nfs_dataset == Some(ds.0) {
+                    let fs = if self.root_nfs_dataset() == Some(ds.0) {
                         self.pool.filesystem(ds, false)?
                     } else {
                         self.microstore_router
@@ -374,43 +371,8 @@ impl Catalog {
                     ])?;
                     return Ok(RecordStep::Advanced(None));
                 }
-                // A replica may have checkpointed a counter the promoted
-                // owner never saw. Replicate deletes even for local misses.
-                for shard in &*shards {
-                    if !Arc::ptr_eq(&shard.owner, &owner) {
-                        shard.runtime().delete_dataset_quota_counter(ds)?;
-                    }
-                }
-                // The route pin stays until the counter is gone, so a failed or interrupted
-                // batch below retries against the same owner regardless of current placement.
-                let quota_key = quota_dataset_bytes_key(ds);
-                let colocated_on_catalog_shard = Arc::ptr_eq(&owner, &self.pool);
-                if !colocated_on_catalog_shard {
-                    owner.runtime().delete_dataset_quota_counter(ds)?;
-                    if !pool.dataset_residual_counts(ds)?.is_zero() {
-                        retired.phase = RetirePhase::DrainPayload;
-                        self.commit_retire(vec![
-                            put_kv(key.to_owned(), encode(&retired)?),
-                            cursor_kv(),
-                        ])?;
-                        return Ok(RecordStep::Advanced(None));
-                    }
-                }
-                let container_key = retired.container_key.take();
                 retired.phase = RetirePhase::ReleaseRoute;
-                let mut changes = vec![put_kv(key.to_owned(), encode(&retired)?), cursor_kv()];
-                if let Some(container_k) = container_key {
-                    changes.push(KvMutation {
-                        key: container_k,
-                        condition: KvCondition::Any,
-                        value: None,
-                    });
-                }
-                if colocated_on_catalog_shard {
-                    self.commit_retire_with_raw_deletes(changes, &[&quota_key])?;
-                } else {
-                    self.commit_retire(changes)?;
-                }
+                self.commit_retire(vec![put_kv(key.to_owned(), encode(&retired)?), cursor_kv()])?;
             }
             RetirePhase::ReleaseRoute => {
                 // A promoted replica can still need to finish its local purge.

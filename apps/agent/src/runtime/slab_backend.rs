@@ -4,12 +4,17 @@
 
 use arc_swap::ArcSwap;
 use contracts::{
-    replication::ReplicaId,
-    slab::{SlabAppendItem, SlabId, SlabShardIo},
+    replication::{Disks, ReplicaId},
+    slab::{SlabAppendItem, SlabRef, SlabShardIo},
 };
 use model::{Error, ErrorKind, Result, cache::ShardedCache};
 use replication::slab::{BlockTransport, LocalSlabShard, ShardTransport, SlabDescribePayload};
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
 use transport::DirectPeerPool;
 use volume::block_container::BlockSlabRegion;
 
@@ -51,7 +56,7 @@ impl SlabShardIo for LocalSlabBackend {
     fn append_stripe(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         segment_header: &[u8],
         stripe_header: &[u8],
@@ -74,7 +79,7 @@ impl SlabShardIo for LocalSlabBackend {
     fn read_range(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         len: usize,
@@ -86,7 +91,7 @@ impl SlabShardIo for LocalSlabBackend {
     fn repair_range(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         data: &[u8],
@@ -94,17 +99,24 @@ impl SlabShardIo for LocalSlabBackend {
         self.block
             .repair_range(replica, slab_id, shard_index, offset, data)
     }
-
-    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
-        self.block.delete_shard(replica, slab_id, shard_index)
-    }
 }
 
 impl ShardTransport for LocalSlabBackend {
+    fn bind_allocations(&self, cas: Arc<replication::slab::CasIndex>) {
+        self.block.bind_allocations(cas);
+    }
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<()> {
+        self.block.delete_shard(replica, slab_id, shard_index)
+    }
+
+    fn is_local_disk(&self, replica: ReplicaId) -> bool {
+        self.owns_replica(replica)
+    }
+
     fn describe_slab(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
     ) -> Result<Option<SlabDescribePayload>> {
         self.block.describe_slab(replica, slab_id)
     }
@@ -123,6 +135,8 @@ impl ShardTransport for LocalSlabBackend {
 pub struct PeerTransport {
     local: Arc<LocalSlabBackend>,
     peers: Arc<ArcSwap<HashMap<ReplicaId, SocketAddr>>>,
+    /// The member that mounts each disk, from the ordered membership.
+    disk_owners: ArcSwap<HashMap<ReplicaId, ReplicaId>>,
     pool: Arc<DirectPeerPool>,
     rpc_timeout: Duration,
     degraded_until_ms: ShardedCache<ReplicaId, u64>,
@@ -138,6 +152,7 @@ impl PeerTransport {
         Self {
             local,
             peers: Arc::new(ArcSwap::from_pointee(peers)),
+            disk_owners: Default::default(),
             pool,
             rpc_timeout,
             degraded_until_ms: ShardedCache::new(256),
@@ -173,7 +188,9 @@ impl PeerTransport {
     }
 
     fn peer_addr(&self, replica: ReplicaId) -> Result<SocketAddr> {
-        self.peers.load().get(&replica).copied().ok_or_else(|| {
+        let peers = self.peers.load();
+        let owner = || peers.get(self.disk_owners.load().get(&replica)?);
+        peers.get(&replica).or_else(owner).copied().ok_or_else(|| {
             Error::OutcomeUnknown(
                 format!(
                     "no slab transport endpoint registered for replica {}",
@@ -204,7 +221,7 @@ impl SlabShardIo for PeerTransport {
     fn append_stripe(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         segment_header: &[u8],
         stripe_header: &[u8],
@@ -268,7 +285,7 @@ impl SlabShardIo for PeerTransport {
     fn read_range(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         len: usize,
@@ -292,7 +309,7 @@ impl SlabShardIo for PeerTransport {
     fn repair_range(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
         shard_index: u8,
         offset: u64,
         data: &[u8],
@@ -312,23 +329,31 @@ impl SlabShardIo for PeerTransport {
         );
         self.note_peer_result(replica, res)
     }
-
-    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
-        if self.local.owns_replica(replica) {
-            return self.local.delete_shard(replica, slab_id, shard_index);
-        }
-        let addr = self.peer_addr(replica)?;
-        self.pool
-            .slab_client(addr, self.rpc_timeout)?
-            .delete_shard(replica, slab_id, shard_index)
-    }
 }
 
 impl ShardTransport for PeerTransport {
+    fn bind_allocations(&self, cas: Arc<replication::slab::CasIndex>) {
+        self.local.bind_allocations(cas);
+    }
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabRef, shard_index: u8) -> Result<()> {
+        self.local.delete_shard(replica, slab_id, shard_index)
+    }
+
+    fn name_disks(&self, disks: &BTreeMap<ReplicaId, Disks>) {
+        let owners = disks
+            .iter()
+            .flat_map(|(member, disks)| disks.keys().map(move |disk| (*disk, *member)));
+        self.disk_owners.store(Arc::new(owners.collect()));
+    }
+
+    fn is_local_disk(&self, replica: ReplicaId) -> bool {
+        self.local.owns_replica(replica)
+    }
+
     fn describe_slab(
         &self,
         replica: ReplicaId,
-        slab_id: SlabId,
+        slab_id: SlabRef,
     ) -> Result<Option<SlabDescribePayload>> {
         if self.local.owns_replica(replica) {
             return self.local.describe_slab(replica, slab_id);

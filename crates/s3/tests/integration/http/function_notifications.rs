@@ -553,6 +553,7 @@ async fn end_to_end_signed_s3_to_function_path_validates_and_enqueues() {
             format!("{}:{}", cross_ns_bucket.dataset, cross_ns_bucket.revision),
         ),
     ] {
+        provision(authorizer.store(), ns);
         let res = authorizer
             .store()
             .reserve_bucket_owner(bucket, ns, None)

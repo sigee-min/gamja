@@ -473,8 +473,12 @@ impl ConsoleCluster {
         name: &str,
         account: &str,
     ) -> Result<contracts::containers::Container> {
-        let (cert, key) =
-            Self::sign_leaf_bytes(&self.ca, self.next_serial(), PeerRole::Console, "cat-seed")?;
+        let (cert, key) = Self::sign_leaf_bytes(
+            &self.ca,
+            self.next_serial(),
+            PeerRole::GatewayS3,
+            "cat-seed",
+        )?;
         let catalog = CatalogClient::with_tls(
             ClientConfig::mtls(self.agent.rpc_addr()),
             self.ca.cert_pem().as_bytes(),
@@ -484,7 +488,7 @@ impl ConsoleCluster {
         let reserved = authority
             .authz_store()
             .reserve_bucket_owner(name, account, None)?;
-        let bucket = catalog.create(Create {
+        let create = Create {
             kind: ContainerKind::Bucket,
             name: name.into(),
             read_only: false,
@@ -492,11 +496,12 @@ impl ConsoleCluster {
             gid: None,
             mode: None,
             creation_token: reserved.creation_token.clone(),
-        })?;
+        };
+        let bucket = catalog.create(create)?;
         authority.authz_store().activate_bucket_owner(
             &bucket.name,
             reserved.generation,
-            &bucket.bucket_instance().id(),
+            &bucket.bucket_instance()?.id(),
             reserved.creation_token.as_deref().unwrap(),
         )?;
         Ok(bucket)
@@ -834,16 +839,17 @@ async fn exec_op(sess: &ConsoleSession, op: &str) -> Value {
         )
         .await
         .unwrap();
-    sess.post_ok(
-        "/console/api/admin/ops",
-        &j(&format!(
-            r#"{{"op":{op},"confirmation_token":"{}","confirm_target":"{}"}}"#,
-            pv["confirmation_token"].as_str().unwrap(),
-            pv["expected_confirmation"].as_str().unwrap()
-        )),
-    )
-    .await
-    .unwrap()
+    let body = j(&format!(
+        r#"{{"op":{op},"confirmation_token":"{}","confirm_target":"{}"}}"#,
+        pv["confirmation_token"].as_str().unwrap(),
+        pv["expected_confirmation"].as_str().unwrap()
+    ));
+    let path = "/console/api/admin/ops";
+    let reply = sess.post_ok(path, &body).await.unwrap();
+    if body["op"]["action"] == "repl_promote" {
+        assert_eq!(sess.post(path, &body).await.unwrap().status, 401);
+    }
+    reply
 }
 
 fn sanitize_route(path: &str) -> String {
@@ -932,7 +938,7 @@ async fn console_direct_health_guards_telemetry_and_audited_admin_ops() -> Resul
             let catchup = dir.path().join("clog-direct");
             cfg.replication = Some(
                 toml::from_str(&format!(
-                    "replica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"primary\"\nterm=4\ncatchup_directory={:?}\nmax_catchup_bytes=16777216\nrpc_timeout_ms=2000\n[reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=false\n",
+                    "replica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"primary\"\ncatchup_directory={:?}\nmax_catchup_bytes=16777216\nrpc_timeout_ms=2000\n[reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=false\n",
                     replica_id.to_hex(),
                     group_id.to_hex(),
                     catchup.to_str().unwrap(),
@@ -944,23 +950,6 @@ async fn console_direct_health_guards_telemetry_and_audited_admin_ops() -> Resul
                 shard.runtime().read_fence()?;
             }
 
-            let (cat_c, cat_k) =
-                ConsoleCluster::sign_leaf_bytes(&ca, 13, PeerRole::Console, "direct-seed")?;
-            let catalog = CatalogClient::with_tls(
-                ClientConfig::mtls(agent.rpc_addr()),
-                ca.cert_pem().as_bytes(),
-                &cat_c,
-                &cat_k,
-            )?;
-            let _ = catalog.create(Create {
-                kind: ContainerKind::Bucket,
-                name: "photos".into(),
-                read_only: false,
-                uid: None,
-                gid: None,
-                mode: None,
-                creation_token: None,
-            })?;
             let spec: TableSpec = serde_json::from_str(
                 r#"{"name":"docs-vec","ownership":{"User":{"namespace":"root"}},"key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"Number"}},"lsis":[],"gsis":[],"vector_indexes":[{"name":"emb_idx","vector_attr":"emb","dimension":4,"metric":"Cosine","quantization":"Int8Scalar","nlist":4}],"sparse_indexes":[{"name":"bm25_body","attribute":"body","metric":{"Bm25":{"k1_millis":1200,"b_millis":750}},"tokenizer":"UnicodeWordCjk2Gram"}],"payload_indexes":[{"name":"pl_tenant","attribute":"tenant","field_type":"Keyword"},{"name":"pl_tags","attribute":"tags","field_type":"TagSet"}],"multi_vector_indexes":[{"name":"mv_colbert","attribute":"tok_embs","dimensions":4,"metric":"Dot","compression":"RaBitQ4"}],"ttl":{"attr_name":"ttl","enabled":true},"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1700000000000}"#,
             )
@@ -1051,6 +1040,21 @@ async fn console_direct_health_guards_telemetry_and_audited_admin_ops() -> Resul
     )
     .await?
     .with_user_addr(user.http_addr());
+    for kind in ["bucket", "share"] {
+        adm.post_ok(
+            "/console/api/user/containers",
+            &json!({"operation":"create","kind":kind,"name":"photos"}),
+        )
+        .await?;
+    }
+    assert_eq!(
+        admin
+            .authority()
+            .unwrap()
+            .authz_store()
+            .container_count("root")?,
+        2
+    );
     let snap = adm.get_ok("/console/api/snapshot").await?;
     let cl = adm.get_ok("/console/api/cluster/snapshot").await?;
     assert_eq!(snap["source"], "agent");
@@ -1160,10 +1164,10 @@ POST /console/api/admin/ops | 401 | {{"op":{gc},"confirmation_token":"v1.9999999
         r#"{"action":"node_uncordon","target_node_id":"agent-direct-1","reason":"done"}"#.into(),
         r#"{"action":"table_compact_vectors","table":"docs-vec","index_name":"emb_idx"}"#.into(),
         format!(
-            r#"{{"action":"repl_promote","target_node_id":"agent-direct-1","group":"{ghex}","new_term":5,"min_required_order":0}}"#
+            r#"{{"action":"repl_promote","target_node_id":"agent-direct-1","group":"{ghex}","min_required_order":0}}"#
         ),
         format!(
-            r#"{{"action":"repl_step_down","target_node_id":"agent-direct-1","group":"{ghex}","expected_term":5}}"#
+            r#"{{"action":"repl_step_down","target_node_id":"agent-direct-1","group":"{ghex}","expected_term":1}}"#
         ),
     ] {
         assert_eq!(exec_op(&adm, &op).await["ok"], true, "op failed: {op}");
@@ -1172,13 +1176,11 @@ POST /console/api/admin/ops | 401 | {{"op":{gc},"confirmation_token":"v1.9999999
     let agent_admin = agent.agent_admin();
     let (tel_fenced, tel_resumed) = tokio::task::spawn_blocking(move || -> Result<_> {
         let fenced = agent_admin.telemetry()?;
-        assert!(fenced.status.replication.as_ref().unwrap().fenced);
+        assert!(!fenced.status.replication.as_ref().unwrap().fenced);
         let _ = agent_admin.promote_term(contracts::agent::PromoteTermRequest {
             group: ReplicaGroupId([0x44; 16]),
-            new_term: AuthorityTerm(6),
             min_required_order: 0,
             peers: vec![],
-            force_subquorum: false,
         })?;
         let resumed = agent_admin.telemetry()?;
         Ok((fenced, resumed))
@@ -1187,9 +1189,9 @@ POST /console/api/admin/ops | 401 | {{"op":{gc},"confirmation_token":"v1.9999999
     .map_err(|_| Error::backend_message("telemetry worker failed"))??;
     assert!(tel_fenced.status.disk.gc_runs_total >= 1);
     assert_eq!(tel_fenced.status.node_state, NodeState::Fenced);
-    assert_eq!(tel_fenced.status.last_term, AuthorityTerm(5));
+    assert_eq!(tel_fenced.status.last_term, AuthorityTerm(1));
     assert_eq!(tel_resumed.status.node_state, NodeState::Active);
-    assert_eq!(tel_resumed.status.last_term, AuthorityTerm(6));
+    assert_eq!(tel_resumed.status.last_term, AuthorityTerm(2));
 
     let audit: AuditListReply = adm
         .get("/console/api/admin/audit?after_seq=0&limit=32")
@@ -1334,6 +1336,10 @@ PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":0,
 
     // Seed real buckets, shares, objects, files, quota, block volumes, and owners table.
     let bucket_a = cluster.create_owned_bucket(authority, "bucket-a", "root")?;
+    authority.authz_store().upsert_namespace(
+        &ActorAuthority::root(),
+        serde_json::from_value(json!({"namespace":"tenant-b"})).unwrap(),
+    )?;
     let bucket_b = cluster.create_owned_bucket(authority, "bucket-b", "tenant-b")?;
     let (seed_c, seed_k) = ConsoleCluster::sign_leaf_bytes(
         &cluster.ca,
@@ -1341,30 +1347,18 @@ PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":0,
         PeerRole::Console,
         "e2e-seed",
     )?;
-    let catalog = CatalogClient::with_tls(
-        ClientConfig::mtls(cluster.agent.rpc_addr()),
-        cluster.ca.cert_pem().as_bytes(),
-        &seed_c,
-        &seed_k,
-    )?;
-    let share_a = catalog.create(Create {
-        kind: ContainerKind::Share,
-        name: "share-a".into(),
-        read_only: false,
-        uid: None,
-        gid: None,
-        mode: None,
-        creation_token: None,
-    })?;
-    let _share_b = catalog.create(Create {
-        kind: ContainerKind::Share,
-        name: "share-b".into(),
-        read_only: false,
-        uid: None,
-        gid: None,
-        mode: None,
-        creation_token: None,
-    })?;
+    let mut shares = Vec::new();
+    for name in ["share-a", "share-b"] {
+        shares.push(
+            adm.post_ok(
+                "/console/api/user/containers",
+                &json!({"operation":"create","kind":"share","name":name}),
+            )
+            .await?,
+        );
+    }
+    let share_a: contracts::containers::Container =
+        serde_json::from_value(shares[0]["container"].clone()).unwrap();
     let obj_cli = ObjectClient::with_tls(
         ClientConfig::mtls(cluster.agent.rpc_addr()),
         1,
@@ -1411,7 +1405,7 @@ PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":0,
 
     let ctrl_cli = cluster.controller_client(PeerRole::Console, "quota-seed")?;
     let quota: TenantQuota = serde_json::from_value(json!({
-        "tenant_id": "bucket-a", "soft_bytes": 1_000_000, "hard_bytes": 2_000_000,
+        "tenant_id": "bucket:bucket-a", "soft_bytes": 1_000_000, "hard_bytes": 2_000_000,
         "max_iops": 1_000, "max_bandwidth_bps": 10_000_000, "warn_at_pct": 80
     }))
     .unwrap();
@@ -2090,7 +2084,17 @@ POST /console/api/user/tables/team_a_wp3b/delete | 200 | {{}}
     let status = "/console/api/user/autorag/bucket/get";
     let g1 = a.post_ok(status, &rb).await?;
     assert!(e1["enqueued_missing_or_stale"].as_u64().unwrap() <= 3);
-    assert_eq!(g1["indexed"], 3);
+    // Status counts publications. The completed reconcile must expose one row per short document.
+    let scan = "/console/api/user/tables/rag.bucket-a/items/query";
+    let page = a.post_ok(scan, &json!({"mode":"scan","limit":4})).await?;
+    assert!(page["next_cursor"].is_null());
+    let mut keys = Vec::new();
+    for item in page["items"].as_array().unwrap() {
+        assert_eq!(item["bucket"]["S"], "bucket-a");
+        keys.push(item["object_key"]["S"].as_str().unwrap());
+    }
+    keys.sort_unstable();
+    assert_eq!(keys, ["docs/b.md", "docs/c.md", "docs/raft.md"]);
     let ms = cluster.agent.microstore_router();
     let st = || {
         ms.shards()
@@ -2164,7 +2168,7 @@ POST /console/api/user/tables/team_a_wp3b/delete | 200 | {{}}
             })
             .expect("autorag authority shard");
         let rag_w = table::auto_rag::AutoRagWorker::zero_egress(rag_rt.engine().clone());
-        let mut b_inst = bucket_b.bucket_instance();
+        let mut b_inst = bucket_b.bucket_instance()?;
         b_inst.owner_generation = authority
             .authz_store()
             .get_bucket_owner("bucket-b")?

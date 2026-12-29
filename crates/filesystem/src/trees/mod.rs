@@ -3,9 +3,7 @@ mod copy;
 mod retire;
 mod usage;
 pub use usage::LinkBytePrecondition;
-pub(crate) use usage::{
-    retired_directory_in, staged_tree_bytes_at, visible_file_at, visible_file_in,
-};
+pub(crate) use usage::{retired_directory_in, staged_tree_bytes_at, visible_file_in};
 pub(crate) const ABORTED: u64 = 1 << 63;
 const OWNER_CLEANUP_BATCH: usize = 64;
 use crate::{FileSystem, format::*, model::*};
@@ -111,18 +109,7 @@ pub(crate) fn retire_in(tx: &WriteTransaction, inode: u64) -> Result<()> {
 }
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn live_epoch(&self) -> Result<u64> {
-        let (tx, pending) = if let Some(approval) = &self.adapters.approval {
-            approval.require_healthy()?;
-            let (snapshot, pending) = approval.pending_dataset_count()?;
-            (
-                self.database.begin_read_at(snapshot).map_err(backend)?,
-                pending,
-            )
-        } else {
-            (self.database.begin_read().map_err(backend)?, 0)
-        };
-        let base = epoch_at(&tx)?;
-        base.checked_add(pending).ok_or(Error::Resource)
+        epoch_at(&self.read_transaction()?)
     }
     pub(crate) fn recover_trees(&self) -> Result<()> {
         let mut after = None;

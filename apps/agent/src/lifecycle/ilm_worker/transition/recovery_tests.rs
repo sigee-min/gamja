@@ -1,7 +1,7 @@
 use super::transition_intent_key as ikey;
 use crate::test_support::outbox_fixture::create_bucket_req as bkt;
 use crate::{catalog::Catalog, lifecycle::ilm_worker::AgentIlmRuntime as Ilm};
-use contracts::{containers::Directory, object_meta, storage::KvBatchOp};
+use contracts::{object_meta, storage::KvBatchOp};
 use model::{DatasetId, Error, ObjectCondition::Any, Result};
 use pool::{MicroStoreRouter, Pool, approval::Owner};
 use std::sync::Arc;
@@ -29,7 +29,7 @@ fn recover_pending_transitions_validates_and_bounds() -> Result<()> {
         let w = crate::lifecycle::ApprovalWorkers::start(&[(&o, 1)])?;
         let r = Arc::new(MicroStoreRouter::for_primary_owner(o.clone())?);
         let c = Catalog::open(o.clone(), r.clone(), &cfg, None, Arc::new(No))?;
-        let ds = mk.then(|| c.create(bkt("ilm")).map(|x| DatasetId(x.dataset)));
+        let ds = mk.then(|| c.create_fixture(bkt("ilm")).map(|x| DatasetId(x.dataset)));
         let (s, obj) = (r.primary_shard(), r.primary_shard().user_objects());
         let ilm = Ilm::new(r, o2.runtime().clone(), c, obj.clone(), 64);
         ilm.sync_policies(std::slice::from_ref(&pol))?;

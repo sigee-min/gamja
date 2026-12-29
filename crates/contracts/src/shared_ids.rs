@@ -73,9 +73,9 @@ macro_rules! define_hex_id {
     };
 }
 
-#[cfg(feature = "control")]
 pub(crate) use define_hex_id;
 
+#[cfg(any(feature = "control", feature = "table"))]
 define_hex_id!(
     /// Persistent identity of one Tier 1 Quorum replication group.
     ReplicaGroupId,

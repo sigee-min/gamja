@@ -20,14 +20,14 @@ mod snapshot;
 mod typed;
 
 pub use commands::{
-    AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, ControllerCommand,
+    AdvanceClusterEpochCmd, ApplyOutcome, ClientDedupRecord, ControllerCommand,
     CreateGenerationTableCmd, DeduplicatedCommand, RaftMeta, RecordPromotionAuditCmd, RejectedKind,
     RenewSourceCert, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RevokeCertCmd,
     RotateScimTokenCmd, StoredExternalAuthConfig, StoredGenerationTable, TableSchemaPublication,
     TableSplitOp, TableSplitPhase,
 };
 pub use queries::PeerCertCheck;
-pub(crate) use replica_term_policy::{PrimaryClaimOutcome, ReplicaTermPolicy};
+pub(crate) use replica_term_policy::ReplicaTermPolicy;
 pub use snapshot::{
     AgentsSnapshot, PartitionDirectory, TableCatalog, default_cluster_feature_gate,
 };

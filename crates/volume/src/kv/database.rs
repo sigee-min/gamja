@@ -36,7 +36,10 @@ impl TablePaths {
     }
 }
 
+pub(super) type Publisher =
+    dyn Fn(&[crate::KvGuard<'_>], &[crate::KvOp<'_>]) -> Result<bool> + Send + Sync;
 pub struct Database {
+    pub(super) publisher: Option<Arc<Publisher>>,
     pub(super) store: Arc<crate::Store>,
     pub(super) namespace: Vec<u8>,
     #[allow(clippy::disallowed_types)]
@@ -47,6 +50,41 @@ pub struct Database {
 }
 
 impl Database {
+    /// Formatting installs empty table registries. Their row counts belong to the incoming cut.
+    pub(crate) fn empty_registry(key: &[u8], local: &[u8], incoming: &[u8]) -> Result<bool> {
+        use model::binary::{BinaryReader, Endian, Magic};
+        let Some(rest) = key.strip_prefix(Magic::KvNamespace.as_bytes()) else {
+            return Ok(false);
+        };
+        let mut reader = BinaryReader::new(rest, "table registry");
+        let namespace = reader.read_bytes_u16(encoding::MAX_NAME, "namespace", Endian::Big)?;
+        if reader.read_u8()? != 0 {
+            return Ok(false);
+        }
+        let table = reader.read_str_u16(encoding::MAX_NAME, "table name", Endian::Big)?;
+        reader.finish()?;
+        if namespace.is_empty() || table.is_empty() {
+            return Ok(false);
+        }
+        let mut schema = encoding::Registry::decode(incoming)?;
+        schema.rows = 0;
+        Ok(schema.encode()? == local)
+    }
+
+    pub fn has_publisher(&self) -> bool {
+        self.publisher.is_some()
+    }
+
+    pub fn set_publisher(
+        &mut self,
+        publish: impl Fn(&[crate::KvGuard<'_>], &[crate::KvOp<'_>]) -> Result<bool>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.publisher = Some(Arc::new(publish));
+    }
+
     /// Byte prefix shared by the table registry and all rows of a native namespace.
     pub fn native_namespace_prefix(namespace: &[u8]) -> Result<Vec<u8>> {
         encoding::namespace(namespace)
@@ -59,6 +97,7 @@ impl Database {
     pub fn raw(store: Arc<crate::Store>, namespace: &[u8]) -> Result<Self> {
         Ok(Self {
             store,
+            publisher: None,
             namespace: encoding::namespace(namespace)?,
             #[allow(clippy::disallowed_types)]
             exclusive_lock: Arc::new(std::sync::RwLock::new(())),

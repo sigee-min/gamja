@@ -1,5 +1,6 @@
 use crate::{FileSystem, format::*, model::*};
 use contracts::files::{EntryCondition, FileKind};
+use contracts::storage::Transaction as _;
 use contracts::{BlobPort, NamespacePort};
 
 use super::common::*;
@@ -77,10 +78,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 save_node(&tx, &parent_node)?;
                 if was_visible && !crate::trees::visible_file_in(&tx, &node)? && node.attrs.size > 0
                 {
-                    self.stage_dataset_bytes_delta(
-                        &tx,
-                        contracts::ops::signed_usage_delta(0, node.attrs.size),
-                    )?;
+                    tx.replace_usage(self.dataset, node.attrs.size, 0)?;
                 }
                 if !tx.commit_checked().map_err(uncertain)? {
                     attempt += 1;
@@ -89,7 +87,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     }
                     continue;
                 }
-                return self.reclaim_unlinked(inode);
+                return Ok(());
             }
         })
     }
@@ -150,10 +148,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 return Err(Error::Conflict);
             }
             if add_bytes > 0 {
-                self.stage_dataset_bytes_delta(
-                    &tx,
-                    contracts::ops::signed_usage_delta(add_bytes, 0),
-                )?;
+                tx.replace_usage(self.dataset, 0, add_bytes)?;
             }
             tx.commit().map_err(uncertain)
         })

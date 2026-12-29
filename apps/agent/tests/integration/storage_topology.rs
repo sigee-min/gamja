@@ -146,18 +146,30 @@ fn storage_topology_config_round_trip_and_rejection_table() -> model::Result<()>
         assert!(tree(dir.path())? == before);
     }
     let mapped = root.join("mapped");
+    let one = dir.path().join("one");
+    let lone = one.join("shard-000/pool.img");
     for (control, count, devices) in [
         (&root, 4, vec![]),
         (&root, 4, vec![]),
         (&root, 4, vec![root.clone()]),
         (&mapped, 4, images.clone()),
-        (&root, 1, vec![]),
-        (first, 1, vec![first.clone()]),
+        (&one, 1, vec![]),
+        (&lone, 1, vec![lone.clone()]),
     ] {
         let disk = &mut start.storage.microstore_disks[0];
         disk.control_path = control.clone();
         disk.shards_override = Some(count);
         disk.devices = devices;
+        if control == &one {
+            // Three registered stores cannot just be left out; one lane takes its own pool.
+            let mut fewer = start.clone();
+            fewer.storage.microstore_disks[0].control_path = root.clone();
+            let refused = AgentNode::start(fewer).err().unwrap().to_string();
+            assert!(refused.contains("requires relocation"), "{refused}");
+            start.identity.expected_pool_id = None;
+            fs::create_dir(&one)?;
+            gamja_agent::test_support::create_storage_images(&start, cap)?;
+        }
         let create = start.identity.expected_pool_id.is_none();
         let node = AgentNode::start(start.clone())?;
         start.identity.expected_pool_id = Some(node.pool_id_hex());
@@ -173,8 +185,8 @@ fn storage_topology_config_round_trip_and_rejection_table() -> model::Result<()>
         node.shutdown()?;
     }
     let data = root.join("data");
-    volume::device::Group::open(std::slice::from_ref(first))?.join_image(&data, cap)?;
-    start.storage.microstore_disks[0].devices = vec![data, first.clone()];
+    volume::device::Group::open(std::slice::from_ref(&lone))?.join_image(&data, cap)?;
+    start.storage.microstore_disks[0].devices = vec![data, lone.clone()];
     let node = AgentNode::start(start)?;
     let fs = node.microstore_router().shards()[0].filesystem(model::DatasetId(42), false)?;
     fs.lookup(fs.root(), "marker-0")?;

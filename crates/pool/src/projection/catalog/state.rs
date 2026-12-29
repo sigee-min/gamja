@@ -4,12 +4,12 @@ use super::{
     super::{keys, overlay, read},
     sync::catalog_lock,
 };
-use crate::blob::NativeBlob;
+use crate::approval::Runtime;
 use contracts::{
-    BlobPort, OperationAllocator,
+    BlobPort,
     files::FilesError,
     frames::FrameSink,
-    storage::{KvDurabilityPort, NoopKvDurabilityPort},
+    storage::KvDurabilityPort,
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, ProjectedDirPage, ProjectedInode,
         ProjectedInodeKind, ProjectionActor, ProjectionId, ProjectionPort, ProjectionRef,
@@ -82,30 +82,20 @@ pub(crate) fn is_confirmed_reclaimed_entry(
 pub struct ProjectionStore {
     pub(super) store: Arc<Store>,
     pub(super) blob: Arc<dyn BlobPort + Send + Sync>,
-    pub(super) allocator: Arc<dyn OperationAllocator + Send + Sync>,
+    runtime: Arc<Runtime>,
     pub(super) durability: Arc<dyn KvDurabilityPort>,
     pub(super) clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl ProjectionStore {
-    /// Open a projection store backed by `volume::Store` and [`NativeBlob`].
-    pub fn new(store: Arc<Store>, blob: Arc<NativeBlob>) -> Self {
-        let allocator: Arc<dyn OperationAllocator + Send + Sync> =
-            Arc::clone(&blob) as Arc<dyn OperationAllocator + Send + Sync>;
-        let blob_port: Arc<dyn BlobPort + Send + Sync> = blob;
+    pub(crate) fn new(runtime: Arc<Runtime>) -> Self {
         Self {
-            store,
-            blob: blob_port,
-            allocator,
-            durability: Arc::new(NoopKvDurabilityPort),
+            store: runtime.pool().raw_store(),
+            blob: runtime.pool().blob(),
+            durability: runtime.clone(),
+            runtime,
             clock_ms: Arc::new(now_ms),
         }
-    }
-
-    /// Attach a shard-scoped [`KvDurabilityPort`] for Tier-1 fencing and replication.
-    pub fn with_durability(mut self, durability: Arc<dyn KvDurabilityPort>) -> Self {
-        self.durability = durability;
-        self
     }
 
     /// Attach a deterministic millisecond clock (useful for tests).
@@ -442,8 +432,7 @@ impl ProjectionPort for ProjectionStore {
             overlay::OverlayWriteContext {
                 store: &self.store,
                 durability: &self.durability,
-                blob: self.blob.as_ref(),
-                allocator: self.allocator.as_ref(),
+                runtime: &self.runtime,
             },
             &mounted,
             inode,

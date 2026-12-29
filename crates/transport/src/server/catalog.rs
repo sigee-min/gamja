@@ -148,6 +148,14 @@ fn dispatch(
             let req: Create = d.json_request()?;
             d.finish()?;
             rbac::authorize_catalog_mutation(role, req.kind)?;
+            let s3 = req.kind == Kind::Bucket
+                && req
+                    .creation_token
+                    .as_deref()
+                    .is_some_and(|t| contracts::containers::bucket_attempt(&req.name, t).is_ok());
+            if s3 != (role == Some(PeerRole::GatewayS3)) {
+                return Err(Error::Unauthorized);
+            }
             Encoder::json_response(&directory.create(req)?)
         }
         CMD_DELETE => {
@@ -175,8 +183,8 @@ fn dispatch(
                     .containers(Kind::Share)?
                     .into_iter()
                     .find(|c| c.name == name)
-                    .map(|c| c.bucket_instance())
-                    .ok_or(Error::NotFound)?,
+                    .ok_or(Error::NotFound)?
+                    .bucket_instance()?,
             };
             Encoder::json_response(&instance)
         }

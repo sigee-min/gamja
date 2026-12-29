@@ -7,7 +7,6 @@ use super::{base_cfg, test_pki};
 use contracts::{
     ObjectService,
     agent::{AgentAdmin, DeviceOpRequest, NodeState},
-    containers::{Create, Directory, Kind as ContainerKind},
 };
 use gamja_agent::AgentNode;
 use model::{DatasetId, Error, ObjectCondition, Result};
@@ -114,17 +113,11 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
         })
         .collect();
     let archive_ds = DatasetId(
-        pki.catalog(node1.rpc_addr())?
-            .create(Create {
-                kind: ContainerKind::Bucket,
-                name: "archive".into(),
-                read_only: false,
-                uid: None,
-                gid: None,
-                mode: None,
-                creation_token: None,
-            })?
-            .dataset,
+        pki.create(
+            node1.rpc_addr(),
+            crate::outbox_fixture::create_bucket_req("archive"),
+        )?
+        .dataset,
     );
     let objs1 = pki.objects(node1.rpc_addr(), 1, "user")?;
     for (key, payload) in &objects {

@@ -33,6 +33,11 @@ impl ConsoleHttpHandler {
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let _request = self.authority.enter_http_request()?;
+        let store = self.authority.authz_store().clone();
+        let epoch = tokio::task::spawn_blocking(move || store.epoch_pair())
+            .await
+            .map_err(Error::backend)??
+            .0;
         let a = self
             .authority
             .resolve_session_access(cookie, Some(csrf))
@@ -79,7 +84,16 @@ impl ConsoleHttpHandler {
                     }))
                 }
                 Operation::Create => {
-                    let container = port.create(Create {
+                    let role =
+                        contracts::authz::parse_arn(a.role.as_deref().ok_or(Error::Unauthorized)?)?;
+                    if role.account.is_empty()
+                        || a.authz_principal
+                            .as_ref()
+                            .is_some_and(|p| p.namespace() != role.namespace)
+                    {
+                        return Err(Error::Unauthorized);
+                    }
+                    let mut request = Create {
                         kind: command.kind,
                         name: command.name,
                         read_only: command.read_only,
@@ -87,7 +101,14 @@ impl ConsoleHttpHandler {
                         gid: command.gid,
                         mode: command.mode,
                         creation_token: None,
-                    })?;
+                    };
+                    let claim = a.authorizer.store().reserve_container(
+                        &role.namespace,
+                        epoch,
+                        request.clone(),
+                    )?;
+                    request.creation_token = Some(claim.token());
+                    let container = port.create(request)?;
                     Ok(serde_json::json!({"container": container}))
                 }
                 Operation::Delete => {

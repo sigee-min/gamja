@@ -253,6 +253,7 @@ pub(super) struct RawWriter<'db> {
     pub backend: RefCell<WriterBackend<'db>>,
     pub namespace: Vec<u8>,
     pub tables: RefCell<Vec<TableState>>,
+    policy: Option<Arc<dyn super::PublicationPolicy>>,
     pub failed: Cell<bool>,
     table_paths: Option<TablePathCache>,
     shard_idx: Option<usize>,
@@ -288,6 +289,7 @@ impl Database {
     ) -> WriteTransaction<'db> {
         WriteTransaction {
             writer: Box::new(RawWriter {
+                policy: self.store.inner.admission_policy.get().cloned(),
                 backend: RefCell::new(backend),
                 namespace: self.namespace.clone(),
                 tables: RefCell::new(Vec::new()),
@@ -351,7 +353,12 @@ impl Database {
         let overlay_guard = self.store.begin_overlay_write_wait(NATIVE_WRITE_WAIT)?;
         let snapshot = self.store.snapshot()?;
         let observed = inspect(&snapshot)?;
-        let overlay = OverlayWriter::new(&self.store, snapshot, overlay_guard)?;
+        let overlay = OverlayWriter::new(
+            &self.store,
+            snapshot,
+            self.publisher.as_deref(),
+            overlay_guard,
+        )?;
         Ok((
             self.wrap_write(
                 WriterBackend::Overlay(overlay),
@@ -371,7 +378,12 @@ impl Database {
             .map_err(|_| Error::Conflict("native database write lock poisoned".into()))?;
         let overlay_guard = self.store.begin_overlay_write_wait(NATIVE_WRITE_WAIT)?;
         let snapshot = self.store.snapshot()?;
-        let overlay = OverlayWriter::new(&self.store, snapshot, overlay_guard)?;
+        let overlay = OverlayWriter::new(
+            &self.store,
+            snapshot,
+            self.publisher.as_deref(),
+            overlay_guard,
+        )?;
         Ok(self.wrap_write(
             WriterBackend::Overlay(overlay),
             None,
@@ -438,6 +450,29 @@ impl ReadTransaction {
 }
 
 impl<'db> WriteTransaction<'db> {
+    pub(super) fn guard_replacement(&self, image: contracts::storage::Replacement) -> Result<()> {
+        let mut backend = self.writer.transaction_ref()?;
+        self.writer.run_failable(|| {
+            if let WriterBackend::Native(tx) = &mut *backend
+                && let Some(expected) = tx.projection_image
+            {
+                if (expected.dataset, expected.previous, expected.next)
+                    != (image.dataset, image.previous, image.next)
+                {
+                    return Err(Error::corruption(
+                        "checkpoint differs from approved replacement",
+                    ));
+                }
+            } else if let Some(policy) = self.writer.policy.as_ref() {
+                let raw = backend.as_raw_kv_mut();
+                if let Some(guard) = policy.enroll(raw.store_id(), image)? {
+                    raw.attach_commit_guard(guard);
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn with_raw_kv<T>(&self, operation: impl FnOnce(&mut dyn RawKv) -> Result<T>) -> Result<T> {
         let mut backend = self.writer.transaction_ref()?;
         self.writer

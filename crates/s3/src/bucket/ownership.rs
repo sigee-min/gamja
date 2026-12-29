@@ -1,5 +1,5 @@
 //! Ask AuthzStore for its conditional writes without exposing the private
-//! ownership key/codec or publishing an intermediate Creating/Deleting row.
+//! ownership key or publishing a provisional owner.
 use auth::authz::{AuthzStore, BucketOwnerRecord, BucketOwnerState};
 use contracts::{
     containers::{
@@ -34,14 +34,14 @@ impl contracts::containers::ownership::BucketPolicy for PolicyPublisher<'_> {
             .get_bucket_owner(&bucket.name)?
             .ok_or(Error::Unauthorized)?;
         if owner.owner_namespace != principal.namespace()
-            || owner.active_instance(&bucket.name)? != bucket.bucket_instance()
+            || owner.active_instance(&bucket.name)? != bucket.bucket_instance()?
             || owner.creation_token != bucket.creation_token
         {
             return Err(Error::Unauthorized);
         }
         let arn = contracts::authz::Arn::s3_bucket(&bucket.name).to_gamja_arn();
         let mut req = auth::authz::AuthzRequest::new(action, &arn);
-        req.bucket_instance = Some(bucket.bucket_instance());
+        req.bucket_instance = Some(bucket.bucket_instance()?);
         req.inline_policy_json = self.inline_policy;
         req.session_policy_json = self.session_policy;
         if principal.auth_method() != contracts::authz::AuthMethod::SigV4
@@ -85,7 +85,7 @@ impl contracts::containers::ownership::BucketPolicy for PolicyPublisher<'_> {
         self.authorizer.store().plan_bucket_policy(
             &auth::authz::ActorAuthority::from_principal(principal),
             &bucket.name,
-            bucket.bucket_instance(),
+            bucket.bucket_instance()?,
             condition,
             write.document.clone(),
         )
@@ -103,17 +103,22 @@ fn invalid() -> Error {
 }
 
 impl Plan {
-    fn open(source: OwnerSource) -> Result<(Arc<Self>, AuthzStore)> {
+    fn tables(source: OwnerSource) -> Result<(Arc<Self>, PlatformTableClient)> {
         let schema = source.schema.clone();
         let plan = Arc::new(Self {
             source,
             rows: Mutex::default(),
             writes: Mutex::default(),
         });
-        let store = AuthzStore::new(
-            PlatformTableClient::new(plan.clone(), schema),
-            Default::default(),
-        )?;
+        let tables = PlatformTableClient::new(plan.clone(), schema);
+        // ExistingPolicyTables resolves the existing schema without provisioning it.
+        tables.ensure_table(&platform_specs::auth_policies_spec())?;
+        tables.ensure_table(&platform_specs::auth_resource_policies_spec())?;
+        Ok((plan, tables))
+    }
+    fn open(source: OwnerSource) -> Result<(Arc<Self>, AuthzStore)> {
+        let (plan, tables) = Self::tables(source)?;
+        let store = AuthzStore::new(tables, Default::default())?;
         Ok((plan, store))
     }
 
@@ -172,22 +177,8 @@ impl BucketOwnership for Ownership {
         bucket: &Container,
         account: &str,
     ) -> Result<Vec<TransactWriteAction>> {
-        let (plan, store) = Plan::open(source)?;
-        let id = bucket.bucket_instance_id();
-        let owner = store
-            .get_bucket_owner(&bucket.name)?
-            .ok_or(Error::NotFound)?;
-        if owner.owner_namespace != account
-            || owner.bucket_id.as_deref() != Some(&id)
-            || owner.creation_token != bucket.creation_token
-        {
-            return Err(Error::Unauthorized);
-        }
-        let (generation, attempt) = store
-            .mark_bucket_owner_deleting(&bucket.name, &id, bucket.creation_token.as_deref())?
-            .ok_or(Error::NotFound)?;
-        store.finalize_delete_bucket_owner(&bucket.name, &id, generation, attempt)?;
-        plan.finish()
+        let (_, tables) = Plan::tables(source)?;
+        contracts::ownership::Claims::open(&tables)?.bucket_removal(bucket, account, None)
     }
 }
 
@@ -197,25 +188,41 @@ impl BucketOwnership for Ownership {
 pub(super) fn reserve(
     tables: &PlatformTableClient,
     name: &str,
-    account: &str,
-    retired_through: u64,
+    creation: &crate::authentication::Creation,
 ) -> Result<BucketOwnerRecord> {
     let port = tables.tables().clone();
+    // The gateway can provision resource policies, but only read the tenant directory.
+    tables.ensure_table(&platform_specs::auth_resource_policies_spec())?;
     let (plan, store) = Plan::open(OwnerSource {
-        schema: tables.ensure().clone(),
+        schema: Arc::new(contracts::containers::ownership::ExistingPolicyTables(
+            tables.directory().ok_or(Error::Unauthorized)?.clone(),
+        )),
         read: Arc::new(move |req| port.get_item(req)),
     })?;
-    if let Some(row) = store.get_bucket_owner_record(name)?
-        && row.state != BucketOwnerState::Creating
-        && !row.deleting_through(name, retired_through)?
-    {
-        return Err(Error::Conflict("bucket ownership is still reserved".into()));
+    let claims = contracts::ownership::Claims::open(tables)?;
+    if let Some(row) = store.get_bucket_owner_record(name)? {
+        if row.state != BucketOwnerState::Creating {
+            return Err(Error::Conflict("bucket ownership is still reserved".into()));
+        }
+        // Resume only the decision already bound by the catalog, even after lease expiry.
+        if row.state == BucketOwnerState::Creating
+            && row.claim.is_some()
+            && row.owner_namespace == creation.namespace
+            && row.tenant_incarnation == creation.incarnation
+            && claims.epoch()? == creation.epoch
+        {
+            return Ok(row);
+        }
     }
-    let reserved = store.reserve_bucket_owner(name, account, None)?;
-    let items = std::mem::take(&mut *plan.writes.lock());
+    let reserved = store.reserve_bucket_owner(name, &creation.namespace, None)?;
+    if reserved.tenant_incarnation != creation.incarnation {
+        return Err(Error::Unauthorized);
+    }
+    let mut items = std::mem::take(&mut *plan.writes.lock());
     if items.len() != 1 {
         return Err(invalid());
     }
+    items.push(Arc::new(claims.epoch_guard(creation.epoch)));
     tables.tables().transact_write(&TransactWriteReq {
         client_request_token: None,
         items,
@@ -225,14 +232,21 @@ pub(super) fn reserve(
 
 impl TablePort for Plan {
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        let mut rows = self.rows.lock();
-        if let Some((_, resp)) = rows.iter().find(|(r, _)| r == req) {
+        if !matches!(&req.key.sk,Some(KeyScalar::String(sk)) if sk.starts_with(contracts::containers::ownership::BUCKET_OWNER_S3_PREFIX))
+        {
+            return (self.source.read)(req);
+        }
+        if let Some((_, resp)) = self.rows.lock().iter().find(|(r, _)| r == req) {
             return Ok(resp.clone());
         }
-        if rows.len() >= 4 {
-            return Err(invalid());
-        }
         let resp = (self.source.read)(req)?;
+        let mut rows = self.rows.lock();
+        if let Some((prior, existing)) = rows.first() {
+            if prior != req {
+                return Err(invalid());
+            }
+            return Ok(existing.clone());
+        }
         rows.push((req.clone(), resp.clone()));
         Ok(resp)
     }
@@ -243,12 +257,12 @@ impl TablePort for Plan {
         }
         if let [action] = req.items.as_slice() {
             let mut rows = self.rows.lock();
-            let [(read, resp)] = rows.as_mut_slice() else {
+            let Some((_, resp)) = rows
+                .iter_mut()
+                .find(|(r, _)| r.table_id == action.table_id())
+            else {
                 return Err(invalid());
             };
-            if read.table_id != action.table_id() {
-                return Err(invalid());
-            }
             let TransactWriteAction::Put {
                 item,
                 condition: Some(_),

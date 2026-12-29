@@ -58,16 +58,6 @@ impl EncodedBlob {
                 .sum::<usize>();
         self._memory.resize(retained)
     }
-
-    /// Reclaim the owned raw block buffer and its memory lease after staging a checkpoint block.
-    pub(crate) fn reclaim_checkpoint_block(mut self) -> Option<(Vec<u8>, MemoryLease)> {
-        if self.chunks.len() == 1
-            && let Some(Payload::Owned(bytes)) = self.chunks[0].payload.take()
-        {
-            return Some((bytes, self._memory));
-        }
-        None
-    }
 }
 
 /// Transaction-bound adapter that keeps `StagedExtents` armed until KV commit succeeds.
@@ -99,6 +89,10 @@ impl MaterializedGuard {
         &self.ptrs
     }
 
+    pub(crate) fn cancel_unpublished(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
     pub(crate) fn disarm(&self) {
         self.armed.store(false, Ordering::Release);
     }
@@ -113,39 +107,6 @@ impl Drop for MaterializedGuard {
 }
 
 impl NativeBlob {
-    pub(crate) fn encode_checkpoint_block(
-        &self,
-        dataset: DatasetId,
-        bytes: Vec<u8>,
-        mut memory: MemoryLease,
-    ) -> Result<EncodedBlob> {
-        let logical = filesystem::BLOCK_BYTES;
-        if bytes.len() != logical {
-            return Err(Error::InvalidArgument(
-                "invalid materialized Files block".into(),
-            ));
-        }
-        memory.resize(bytes.capacity() + size_of::<EncodedBlob>() + size_of::<Chunk>() + 512)?;
-        let hash = ChunkId::from_bytes(&bytes);
-        let sketch = model::cdc::GearTable::DEFAULT.sketch(&bytes);
-        Ok(EncodedBlob {
-            store_id: self.store().id(),
-            dataset,
-            hash,
-            logical: logical as u64,
-            chunks: vec![Chunk {
-                hash,
-                sketch,
-                logical: logical as u32,
-                payload: Some(Payload::Owned(bytes)),
-                verified: None,
-                staged: None,
-            }],
-            body_backing: None,
-            _memory: memory,
-        })
-    }
-
     /// Encode trusted small data before acquiring the Store writer. Retained payload remains budget-leased.
     pub fn encode_small(&self, dataset: DatasetId, bytes: &[u8]) -> Result<EncodedBlob> {
         self.encode_small_inner(dataset, SmallInput::Borrowed(bytes))
@@ -394,16 +355,7 @@ impl NativeBlob {
         self.prepare_encoded_batch(tx, encoded, names)
     }
 
-    pub(crate) fn prepare_files_encoded_in(
-        &self,
-        tx: &mut Transaction<'_>,
-        encoded: &[&EncodedBlob],
-        names: &[model::OperationId],
-    ) -> Result<Vec<PreparedReceipt>> {
-        self.prepare_encoded_batch(tx, encoded, Some(names))
-    }
-
-    fn prepare_encoded_batch(
+    pub(crate) fn prepare_encoded_batch(
         &self,
         tx: &mut dyn volume::kv::RawKv,
         encoded: &[&EncodedBlob],
@@ -435,29 +387,20 @@ impl NativeBlob {
                 "native atomic Blob batch exceeds limits".into(),
             ));
         }
-        let mut next = if names.is_none() {
-            super::identity::counter(tx)?
-        } else {
-            0
-        };
+        if names.is_some_and(|names| names.len() != encoded.len()) {
+            return Err(Error::InvalidArgument("named receipt count differs".into()));
+        }
         let mut operations = Vec::with_capacity(encoded.len());
-        if let Some(names) = names {
-            if names.len() != encoded.len() {
-                return Err(Error::InvalidArgument("named receipt count differs".into()));
+        for (i, blob) in encoded.iter().enumerate() {
+            let operation = match names {
+                Some(names) => names[i],
+                None => super::identity::mint()?,
+            };
+            if operations.contains(&operation) {
+                return Err(Error::corruption("duplicate Blob operation identity"));
             }
-            for (blob, &operation) in encoded.iter().zip(names) {
-                if operations.contains(&operation) {
-                    return Err(Error::Corruption(
-                        "journal Blob operation identity is occupied".into(),
-                    ));
-                }
-                Self::check_named_operation(tx, blob.dataset, operation)?;
-                operations.push(operation);
-            }
-        } else {
-            for blob in encoded {
-                operations.push(super::identity::choose(tx, blob.dataset, &mut next)?);
-            }
+            Self::check_named_operation(tx, blob.dataset, operation)?;
+            operations.push(operation);
         }
         let sources: Vec<_> = encoded.iter().map(|blob| blob.chunks.as_slice()).collect();
         let (stored_ptrs, guard) = materialize_and_store_extents(self, &sources)?;
@@ -475,9 +418,6 @@ impl NativeBlob {
             };
             tx.put(&keys::stage(blob.dataset, operation), &stage.encode())?;
             receipts.push(stage.receipt(blob.dataset, operation)?);
-        }
-        if names.is_none() {
-            tx.put(&keys::operation_counter(), &next.to_be_bytes())?;
         }
         if !guard.is_empty() {
             tx.attach_commit_guard(Box::new(StagedExtentsCommitGuard(guard)));

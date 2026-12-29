@@ -312,6 +312,7 @@ s3:
 
 # Opt-in NFSv4.0 Gateway (`gamja-gw-nfs`, :2049 TCP + :9090 probes/metrics)
 nfs:
+  tenant: ""
   enabled: false
   replicaCount: 1
   port: 2049
