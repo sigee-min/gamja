@@ -91,6 +91,17 @@ pub struct FunctionTarget {
     pub qualifier: Option<Qualifier>,
 }
 
+impl FunctionTarget {
+    pub(crate) fn arn(&self, region: &str, namespace: &str) -> Arn {
+        function_arn(
+            region,
+            namespace,
+            &self.name,
+            self.qualifier.as_ref().map(|q| q as &dyn fmt::Display),
+        )
+    }
+}
+
 /// `module.export` handler split into its bundle module path and exported binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HandlerRef<'a> {
@@ -425,12 +436,17 @@ pub(super) fn validate_code_source(
     }
 }
 
+/// Build the canonical AWS Lambda error for an oversized ZIP bundle.
+pub fn zip_too_large_error(max_bytes: usize) -> FunctionError {
+    FunctionError::RequestTooLarge(format!(
+        "Zipped size must be smaller than {max_bytes} bytes"
+    ))
+}
+
 /// Validate raw ZIP bundle bytes against [`MAX_ZIP_BYTES`] and the ZIP local header signature.
 pub fn validate_zip_bytes(bytes: Bytes) -> FunctionResult<Bytes> {
     if bytes.len() > MAX_ZIP_BYTES {
-        return Err(FunctionError::RequestTooLarge(format!(
-            "Zipped size must be smaller than {MAX_ZIP_BYTES} bytes"
-        )));
+        return Err(zip_too_large_error(MAX_ZIP_BYTES));
     }
     if !bytes.starts_with(ZIP_LOCAL_HEADER) {
         return Err(FunctionError::invalid(
@@ -441,13 +457,7 @@ pub fn validate_zip_bytes(bytes: Bytes) -> FunctionResult<Bytes> {
 }
 
 /// Maximum base64-encoded length that can represent [`MAX_ZIP_BYTES`].
-pub const MAX_ENCODED_ZIP_BYTES: usize = MAX_ZIP_BYTES.div_ceil(3) * 4;
-
-fn zip_too_large_err() -> FunctionError {
-    FunctionError::RequestTooLarge(format!(
-        "Zipped size must be smaller than {MAX_ZIP_BYTES} bytes"
-    ))
-}
+const MAX_ENCODED_ZIP_BYTES: usize = MAX_ZIP_BYTES.div_ceil(3) * 4;
 
 /// Decode a base64 `ZipFile` in place without allocating a second full-size buffer,
 /// rejecting oversized inputs before decoding and enforcing [`MAX_ZIP_BYTES`] during decode.
@@ -455,7 +465,7 @@ pub fn decode_zip_file(encoded: String) -> FunctionResult<Bytes> {
     let mut buf = encoded.into_bytes();
     let total_len = buf.len();
     if total_len > MAX_ENCODED_ZIP_BYTES {
-        return Err(zip_too_large_err());
+        return Err(zip_too_large_error(MAX_ZIP_BYTES));
     }
     if !total_len.is_multiple_of(4) {
         return Err(FunctionError::invalid("'ZipFile' must be base64-encoded"));
@@ -482,7 +492,7 @@ pub fn decode_zip_file(encoded: String) -> FunctionResult<Bytes> {
             .map_err(|_| FunctionError::invalid("'ZipFile' must be base64-encoded"))?;
         write_pos += written;
         if write_pos > MAX_ZIP_BYTES {
-            return Err(zip_too_large_err());
+            return Err(zip_too_large_error(MAX_ZIP_BYTES));
         }
         read_pos += chunk_len;
     }

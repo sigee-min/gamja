@@ -397,19 +397,13 @@ impl<R: FunctionRuntime> FunctionService<R> {
         expected: Option<&str>,
         update: CodeUpdate,
     ) -> FunctionResult<(FunctionRecord, crate::ports::CleanupIntent)> {
-        for _ in 0..COMMIT_ATTEMPTS {
+        retry_commit(name, expected.is_none(), || async {
             let current = self.load_at_revision(ns, name, expected).await?;
-            match self
-                .metadata
+            self.metadata
                 .update_function_code(ns, name, update.clone(), &current.revision_id)
                 .await
-            {
-                Ok(committed) => return Ok(committed),
-                Err(FunctionError::PreconditionFailed(_)) if expected.is_none() => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(update_in_progress(name))
+        })
+        .await
     }
 
     fn configuration_update(
@@ -450,26 +444,21 @@ impl<R: FunctionRuntime> FunctionService<R> {
     ) -> FunctionResult<FunctionConfiguration> {
         let runtime = request.runtime.as_deref().map(parse_runtime).transpose()?;
         let expected = request.revision_id.as_deref();
-        for _ in 0..COMMIT_ATTEMPTS {
+        let (record, role_changed) = retry_commit(name, expected.is_none(), || async {
             let current = self.load_at_revision(ns, name, expected).await?;
             let (update, role_changed) =
                 self.configuration_update(current.settings, &request, runtime)?;
-            match self
+            let record = self
                 .metadata
                 .update_function_configuration(ns, name, update, &current.revision_id)
-                .await
-            {
-                Ok(record) => {
-                    if role_changed {
-                        self.runtime.invalidate_credentials(ns, name).await;
-                    }
-                    return Ok(self.configuration(ns, name, None, record.into()));
-                }
-                Err(FunctionError::PreconditionFailed(_)) if expected.is_none() => {}
-                Err(error) => return Err(error),
-            }
+                .await?;
+            Ok((record, role_changed))
+        })
+        .await?;
+        if role_changed {
+            self.runtime.invalidate_credentials(ns, name).await;
         }
-        Err(update_in_progress(name))
+        Ok(self.configuration(ns, name, None, record.into()))
     }
 
     pub(crate) async fn delete_function(
@@ -640,10 +629,25 @@ fn next_marker<T>(has_more: bool, last: Option<&T>, key: impl Fn(&T) -> String) 
     last.filter(|_| has_more).map(key)
 }
 
-fn update_in_progress(name: &str) -> FunctionError {
-    FunctionError::ResourceConflict(format!(
+pub(super) async fn retry_commit<T, F, Fut>(
+    name: &str,
+    retry_on_conflict: bool,
+    mut attempt: F,
+) -> FunctionResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = FunctionResult<T>>,
+{
+    for _ in 0..COMMIT_ATTEMPTS {
+        match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(FunctionError::PreconditionFailed(_)) if retry_on_conflict => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(FunctionError::ResourceConflict(format!(
         "The operation cannot be performed at this time. An update is in progress for resource: {name}"
-    ))
+    )))
 }
 
 /// Lambda timestamp format, e.g. `2026-12-08T03:39:38.123+0000`.

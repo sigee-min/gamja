@@ -151,7 +151,7 @@ pub enum LambdaRoute {
     RedriveDeadLetters(crate::dlq::RedriveDeadLettersRequest),
 }
 
-/// Request parsed by [`classify_request`], bound to the namespace it was classified for.
+/// Request parsed by [`MatchedRequest::classify`], bound to the namespace it was classified for.
 pub struct ClassifiedLambdaRequest {
     pub(super) request_id: String,
     pub(super) namespace: String,
@@ -210,15 +210,6 @@ impl ClassifiedLambdaRequest {
     pub fn route(&self) -> &LambdaRoute {
         &self.route
     }
-}
-
-/// Resolve an already buffered request for a caller in the verified namespace.
-pub fn classify_request(
-    req: &LambdaHttpRequest,
-    region: &str,
-    namespace: &str,
-) -> FunctionResult<ClassifiedLambdaRequest> {
-    MatchedRequest::new(req.clone()).classify(region, namespace)
 }
 
 impl MatchedRequest {

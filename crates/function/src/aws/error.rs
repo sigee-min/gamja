@@ -86,7 +86,7 @@ impl FunctionError {
     }
 
     /// Whether a failed write is known not to have taken effect.
-    pub const fn is_definite_rejection(&self) -> bool {
+    pub(crate) const fn is_definite_rejection(&self) -> bool {
         !matches!(self, Self::Service(_))
     }
 }

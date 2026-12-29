@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-use contracts::table::{MAX_TRANSACT_WRITE_ITEMS, TableKey, TransactWriteAction};
+use contracts::table::{ConditionExpr, MAX_TRANSACT_WRITE_ITEMS, TableKey, TransactWriteAction};
 
 use super::{
     invocations::invocation_pk,
     metadata::PlatformFunctionMetadataStore,
-    rows::{Row, conflict, not_found},
+    rows::{Row, RowTable, StoredRecord, conflict, not_found},
 };
 use crate::{
     FunctionError, FunctionResult,
@@ -64,6 +64,58 @@ impl FunctionKey {
 }
 
 impl PlatformFunctionMetadataStore {
+    pub(super) async fn put_child_cas<
+        T: StoredRecord + serde::Serialize + Clone + Send + 'static,
+    >(
+        &self,
+        table: RowTable,
+        key: FunctionKey,
+        (sk, rev): (String, String),
+        record: T,
+        check_target: Option<Option<&'static str>>,
+        condition: impl Fn(&RowTable, Option<Row<T>>) -> FunctionResult<ConditionExpr> + Send + 'static,
+    ) -> FunctionResult<T> {
+        let row_key = table.key(&key.child_partition, &sk);
+        self.blocking(move |store| {
+            store.transact_with_parent(&key, |_| {
+                let cond = condition(&table, table.read::<T>(&store.client, row_key.clone())?)?;
+                let mut actions = Vec::with_capacity(2);
+                if let Some(latest_err) = check_target
+                    && let Some(check) = store.check_qualifier_target(&key, &sk, latest_err)?
+                {
+                    actions.push(check);
+                }
+                actions.push(table.put(table.item(row_key.clone(), &record, &rev)?, Some(cond)));
+                Ok((actions, record.clone()))
+            })
+        })
+        .await
+    }
+
+    pub(super) async fn delete_child_cas<T: StoredRecord + Send + 'static>(
+        &self,
+        table: RowTable,
+        namespace: &str,
+        function_name: &str,
+        kind: &'static str,
+        label: &str,
+        check_revision: impl Fn(&T) -> FunctionResult<String> + Send + 'static,
+    ) -> FunctionResult<()> {
+        let key = FunctionKey::new(namespace, function_name);
+        let row_key = table.key(&key.child_partition, label);
+        let label = label.to_owned();
+        self.blocking(move |store| {
+            store.transact_with_parent(&key, |_| {
+                let old = table
+                    .read::<T>(&store.client, row_key.clone())?
+                    .ok_or_else(|| not_found(kind, &label))?;
+                let rev = check_revision(&old.record)?;
+                Ok((vec![table.delete(row_key.clone(), Some(old.cas(&rev)))], ()))
+            })
+        })
+        .await
+    }
+
     pub(super) fn check_qualifier_target(
         &self,
         key: &FunctionKey,
@@ -187,57 +239,39 @@ impl PlatformFunctionMetadataStore {
         Ok(self.transact(actions, delete_parent)?.then_some(intent))
     }
 
+    fn page_all_children<T: StoredRecord>(
+        &self,
+        table: &RowTable,
+        key: &FunctionKey,
+        remaining: &mut usize,
+        capacity: usize,
+    ) -> FunctionResult<Vec<T>> {
+        let page = table.page::<T>(&self.client, &key.child_partition, None, *remaining, |_| {
+            true
+        })?;
+        if page.has_more {
+            // A series of independent deletes cannot fulfill the one-commit port contract.
+            return Err(FunctionError::ResourceConflict(format!(
+                "Delete published versions or aliases (or event invoke configs / policies) before deleting a function with more than {capacity} children"
+            )));
+        }
+        *remaining -= page.items.len();
+        Ok(page.items)
+    }
+
     pub(super) fn delete_plan(
         &self,
         key: &FunctionKey,
         parent: &Row<FunctionRecord>,
         capacity: usize,
     ) -> FunctionResult<(Vec<TransactWriteAction>, CleanupIntent)> {
-        let versions = self.versions.page::<FunctionVersionRecord>(
-            &self.client,
-            &key.child_partition,
-            None,
-            capacity,
-            |_| true,
-        )?;
-        let aliases = self.aliases.page::<AliasRecord>(
-            &self.client,
-            &key.child_partition,
-            None,
-            capacity - versions.items.len(),
-            |_| true,
-        )?;
-        let configs = self.event_invoke_configs.page::<EventInvokeConfigRecord>(
-            &self.client,
-            &key.child_partition,
-            None,
-            capacity - versions.items.len() - aliases.items.len(),
-            |_| true,
-        )?;
-        let policies = self.policies.page::<FunctionPolicyRecord>(
-            &self.client,
-            &key.child_partition,
-            None,
-            capacity - versions.items.len() - aliases.items.len() - configs.items.len(),
-            |_| true,
-        )?;
-        if versions.has_more || aliases.has_more || configs.has_more || policies.has_more {
-            // A series of independent deletes cannot fulfill the one-commit port contract.
-            return Err(FunctionError::ResourceConflict(format!(
-                "Delete published versions or aliases (or event invoke configs / policies) before deleting a function with more than {capacity} children"
-            )));
-        }
-
-        let mut actions = Vec::with_capacity(
-            versions.items.len()
-                + aliases.items.len()
-                + configs.items.len()
-                + policies.items.len()
-                + 1,
-        );
+        let mut remaining = capacity;
+        let versions: Vec<FunctionVersionRecord> =
+            self.page_all_children(&self.versions, key, &mut remaining, capacity)?;
+        let mut actions = Vec::with_capacity(versions.len() + 1);
         let mut deleted_blob_keys = vec![parent.record.code.blob_key.clone()];
-        let mut deleted_versions = Vec::with_capacity(versions.items.len());
-        for version in versions.items {
+        let mut deleted_versions = Vec::with_capacity(versions.len());
+        for version in versions {
             deleted_versions.push(version.version);
             actions.push(
                 self.versions
@@ -245,16 +279,28 @@ impl PlatformFunctionMetadataStore {
             );
             deleted_blob_keys.push(version.code.blob_key);
         }
-        for alias in aliases.items {
+        for alias in
+            self.page_all_children::<AliasRecord>(&self.aliases, key, &mut remaining, capacity)?
+        {
             actions.push(self.aliases.delete(key.alias(self, &alias.name), None));
         }
-        for config in configs.items {
+        for config in self.page_all_children::<EventInvokeConfigRecord>(
+            &self.event_invoke_configs,
+            key,
+            &mut remaining,
+            capacity,
+        )? {
             actions.push(
                 self.event_invoke_configs
                     .delete(key.event_invoke_config(self, &config.qualifier), None),
             );
         }
-        for policy in policies.items {
+        for policy in self.page_all_children::<FunctionPolicyRecord>(
+            &self.policies,
+            key,
+            &mut remaining,
+            capacity,
+        )? {
             actions.push(
                 self.policies
                     .delete(key.policy(self, &policy.qualifier), None),

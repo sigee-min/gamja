@@ -17,7 +17,7 @@ use contracts::{
 
 use super::{
     metadata::{FunctionKey, PlatformFunctionMetadataStore},
-    rows::{Row, attr_str, attr_u64, decode, not_found, row_image},
+    rows::{Row, RowTable, attr_str, attr_u64, decode, not_found, row_image},
     service_error,
 };
 use crate::{
@@ -481,7 +481,7 @@ impl PlatformFunctionMetadataStore {
                     .expr_attr_values
                     .insert(":marker".into(), AttributeValue::S(marker));
             }
-            let mut query = QueryReq {
+            let query = QueryReq {
                 table_id: store.event_source_mappings.id,
                 key_condition,
                 index_name: Some(ESM_BY_POLL_STATE_INDEX.into()),
@@ -495,36 +495,38 @@ impl PlatformFunctionMetadataStore {
                 limit: max_items.saturating_add(1).clamp(1, DISCOVERY_QUERY_LIMIT),
                 exclusive_start_key: None,
             };
-            let mut items = Vec::new();
-            let has_more = 'pages: loop {
-                let page = match store.client.tables().query(&query) {
-                    // The Table RPC reports an oversized frame as InvalidArgument.
-                    // Retry this read with the same cursor and a smaller row budget.
-                    Err(model::Error::InvalidArgument(_)) if query.limit > 1 => {
-                        query.limit /= 2;
-                        continue;
-                    }
-                    result => result.map_err(service_error)?,
+            RowTable::collect_query(&store.client, query, max_items, true, |item| {
+                let decoded = decode_esm_row(item)?;
+                Ok(
+                    (decoded.row.record.state == EventSourceMappingState::Enabled).then_some(
+                        LeasedEventSourceMapping {
+                            record: decoded.row.record,
+                            lease: decoded.lease,
+                        },
+                    ),
+                )
+            })
+        })
+        .await
+    }
+
+    async fn mutate_esm_row<T: Default + Send + 'static>(
+        &self,
+        namespace: &str,
+        uuid: &str,
+        update: impl Fn(&mut EsmRow) -> Option<T> + Send + 'static,
+    ) -> FunctionResult<T> {
+        let (ns, uuid) = (namespace.to_owned(), uuid.to_owned());
+        self.blocking(move |store| {
+            store.retry(|| {
+                let Some(mut old) = store.read_esm_row(&ns, &uuid)? else {
+                    return Ok(Some(T::default()));
                 };
-                for item in page.items {
-                    let decoded = decode_esm_row(item)?;
-                    if decoded.row.record.state != EventSourceMappingState::Enabled {
-                        continue;
-                    }
-                    if items.len() == max_items {
-                        break 'pages true;
-                    }
-                    items.push(LeasedEventSourceMapping {
-                        record: decoded.row.record,
-                        lease: decoded.lease,
-                    });
-                }
-                let Some(cursor) = page.last_evaluated_key else {
-                    break false;
+                let Some(result) = update(&mut old) else {
+                    return Ok(Some(T::default()));
                 };
-                query.exclusive_start_key = Some(cursor);
-            };
-            Ok(Page { items, has_more })
+                Ok(store.put_esm_row(&old)?.then_some(result))
+            })
         })
         .await
     }
@@ -536,28 +538,19 @@ impl PlatformFunctionMetadataStore {
         if req.owner.trim().is_empty() {
             return Err(FunctionError::invalid("missing lease owner"));
         }
-        let (ns, uuid, owner) = (
-            req.namespace.to_owned(),
-            req.uuid.to_owned(),
-            req.owner.to_owned(),
-        );
+        let owner = req.owner.to_owned();
         let (now_ms, ttl_ms) = (req.now_ms, req.ttl_ms);
-        self.blocking(move |store| {
-            store.retry(|| {
-                let Some(mut old) = store.read_esm_row(&ns, &uuid)? else {
-                    return Ok(Some(None));
-                };
-                if old.row.record.state != EventSourceMappingState::Enabled
-                    || !old.lease.is_available_for(&owner, now_ms)
-                {
-                    return Ok(Some(None));
-                }
-                old.lease = EsmLease {
-                    owner: Some(owner.clone()),
-                    expires_at_ms: now_ms.saturating_add(ttl_ms),
-                };
-                Ok(store.put_esm_row(&old)?.then_some(Some(old.row.record)))
-            })
+        self.mutate_esm_row(req.namespace, req.uuid, move |old| {
+            if old.row.record.state != EventSourceMappingState::Enabled
+                || !old.lease.is_available_for(&owner, now_ms)
+            {
+                return None;
+            }
+            old.lease = EsmLease {
+                owner: Some(owner.clone()),
+                expires_at_ms: now_ms.saturating_add(ttl_ms),
+            };
+            Some(Some(old.row.record.clone()))
         })
         .await
     }
@@ -568,18 +561,13 @@ impl PlatformFunctionMetadataStore {
         uuid: &str,
         owner: &str,
     ) -> FunctionResult<()> {
-        let (ns, uuid, owner) = (namespace.to_owned(), uuid.to_owned(), owner.to_owned());
-        self.blocking(move |store| {
-            store.retry(|| {
-                let Some(mut old) = store.read_esm_row(&ns, &uuid)? else {
-                    return Ok(Some(()));
-                };
-                if old.lease.owner.as_deref() != Some(owner.as_str()) {
-                    return Ok(Some(()));
-                }
-                old.lease = EsmLease::default();
-                Ok(store.put_esm_row(&old)?.then_some(()))
-            })
+        let owner = owner.to_owned();
+        self.mutate_esm_row(namespace, uuid, move |old| {
+            if old.lease.owner.as_deref() != Some(owner.as_str()) {
+                return None;
+            }
+            old.lease = EsmLease::default();
+            Some(())
         })
         .await
     }
@@ -591,19 +579,14 @@ impl PlatformFunctionMetadataStore {
         result: &str,
         now_ms: u64,
     ) -> FunctionResult<()> {
-        let (ns, uuid, result) = (namespace.to_owned(), uuid.to_owned(), result.to_owned());
-        self.blocking(move |store| {
-            store.retry(|| {
-                let Some(mut old) = store.read_esm_row(&ns, &uuid)? else {
-                    return Ok(Some(()));
-                };
-                if old.row.record.last_processing_result == result {
-                    return Ok(Some(()));
-                }
-                old.row.record.last_processing_result.clone_from(&result);
-                old.row.record.last_modified_ms = now_ms;
-                Ok(store.put_esm_row(&old)?.then_some(()))
-            })
+        let result = result.to_owned();
+        self.mutate_esm_row(namespace, uuid, move |old| {
+            if old.row.record.last_processing_result == result {
+                return None;
+            }
+            old.row.record.last_processing_result.clone_from(&result);
+            old.row.record.last_modified_ms = now_ms;
+            Some(())
         })
         .await
     }

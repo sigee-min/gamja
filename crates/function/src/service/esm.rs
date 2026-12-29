@@ -1,6 +1,6 @@
 //! Event Source Mapping (ESM) control-plane CRUD and function-deletion hygiene.
 
-use super::{COMMIT_ATTEMPTS, FunctionService, next_marker, update_in_progress};
+use super::{FunctionService, next_marker, retry_commit};
 use crate::{
     aws::{
         error::{FunctionError, FunctionResult},
@@ -10,7 +10,7 @@ use crate::{
             ListEventSourceMappingsResponse, UpdateEventSourceMappingRequest,
             normalize_response_types, validate_esm_bounds,
         },
-        validation::{FunctionTarget, function_arn},
+        validation::FunctionTarget,
     },
     esm::record::{
         DEFAULT_ESM_BATCH_SIZE, ESM_RESULT_FUNCTION_NOT_FOUND, ESM_RESULT_NO_RECORDS,
@@ -39,6 +39,23 @@ fn destination(
     Ok(Some(validated.on_failure.is_some().then_some(validated)))
 }
 
+fn state_for_enabled(enabled: bool) -> EventSourceMappingState {
+    if enabled {
+        EventSourceMappingState::Enabled
+    } else {
+        EventSourceMappingState::Disabled
+    }
+}
+
+fn reject_schedule_batch_options(any_set: bool) -> FunctionResult<()> {
+    if any_set {
+        return Err(FunctionError::invalid(
+            "SQS batching and scaling options do not apply to schedules",
+        ));
+    }
+    Ok(())
+}
+
 impl<R: FunctionRuntime> FunctionService<R> {
     pub fn metadata(&self) -> &PlatformFunctionMetadataStore {
         &self.metadata
@@ -63,15 +80,12 @@ impl<R: FunctionRuntime> FunctionService<R> {
             is_stream,
         )?;
         let source = if is_schedule {
-            if request.batch_size.is_some()
-                || request.maximum_batching_window_in_seconds.is_some()
-                || request.scaling_config.is_some()
-                || request.function_response_types.is_some()
-            {
-                return Err(FunctionError::invalid(
-                    "SQS batching and scaling options do not apply to schedules",
-                ));
-            }
+            reject_schedule_batch_options(
+                request.batch_size.is_some()
+                    || request.maximum_batching_window_in_seconds.is_some()
+                    || request.scaling_config.is_some()
+                    || request.function_response_types.is_some(),
+            )?;
             EventSource::Schedule(Schedule::new(
                 request
                     .schedule_expression
@@ -108,21 +122,8 @@ impl<R: FunctionRuntime> FunctionService<R> {
             .and_then(|cfg| cfg.maximum_concurrency);
         validate_esm_bounds(batch_size, batching_window, max_concurrency, is_stream)?;
         let response_types = normalize_response_types(request.function_response_types);
-        let fn_arn = function_arn(
-            &self.region,
-            ns,
-            &target.name,
-            target
-                .qualifier
-                .as_ref()
-                .map(|q| q as &dyn std::fmt::Display),
-        )
-        .to_gamja_arn();
-        let state = if enabled {
-            EventSourceMappingState::Enabled
-        } else {
-            EventSourceMappingState::Disabled
-        };
+        let fn_arn = target.arn(&self.region, ns).to_gamja_arn();
+        let state = state_for_enabled(enabled);
         let record = EventSourceMappingRecord {
             destination_config: destination(request.destination_config.as_ref(), &self.region, ns)?
                 .flatten(),
@@ -193,15 +194,13 @@ impl<R: FunctionRuntime> FunctionService<R> {
         if current_target.region != region {
             return Err(FunctionError::Service("corrupt stored FunctionArn".into()));
         }
-        if matches!(current.source, EventSource::Schedule(_))
-            && (request.batch_size.is_some()
-                || request.maximum_batching_window_in_seconds.is_some()
-                || request.scaling_config.is_some()
-                || request.function_response_types.is_some())
-        {
-            return Err(FunctionError::invalid(
-                "SQS batching and scaling options do not apply to schedules",
-            ));
+        if matches!(current.source, EventSource::Schedule(_)) {
+            reject_schedule_batch_options(
+                request.batch_size.is_some()
+                    || request.maximum_batching_window_in_seconds.is_some()
+                    || request.scaling_config.is_some()
+                    || request.function_response_types.is_some(),
+            )?;
         }
         let old_stream = match &current.source {
             EventSource::TableStream(s) => Some(s),
@@ -234,13 +233,7 @@ impl<R: FunctionRuntime> FunctionService<R> {
             Some(t) => (
                 t.name.clone(),
                 t.qualifier.as_ref().map(ToString::to_string),
-                function_arn(
-                    region,
-                    ns,
-                    &t.name,
-                    t.qualifier.as_ref().map(|q| q as &dyn std::fmt::Display),
-                )
-                .to_gamja_arn(),
+                t.arn(region, ns).to_gamja_arn(),
             ),
             None => (
                 current.function_name.clone(),
@@ -248,17 +241,8 @@ impl<R: FunctionRuntime> FunctionService<R> {
                 current_target.to_gamja_arn(),
             ),
         };
-        let (state, reason) = if enabled {
-            (
-                EventSourceMappingState::Enabled,
-                ESM_STATE_REASON_USER.to_owned(),
-            )
-        } else {
-            (
-                EventSourceMappingState::Disabled,
-                ESM_STATE_REASON_USER.to_owned(),
-            )
-        };
+        let state = state_for_enabled(enabled);
+        let reason = ESM_STATE_REASON_USER.to_owned();
         let source_arn = source_arn.to_gamja_arn();
         let mut source = stream.map_or_else(|| current.source.clone(), EventSource::TableStream);
         match &mut source {
@@ -323,7 +307,7 @@ impl<R: FunctionRuntime> FunctionService<R> {
         if let Some(t) = &target {
             self.resolve(ns, t).await?;
         }
-        for _ in 0..COMMIT_ATTEMPTS {
+        let saved = retry_commit(uuid, true, || async {
             let current = self
                 .metadata
                 .get_event_source_mapping(ns, uuid)
@@ -338,19 +322,12 @@ impl<R: FunctionRuntime> FunctionService<R> {
                 target.as_ref(),
                 &request,
             )?;
-            match self
-                .metadata
+            self.metadata
                 .update_event_source_mapping(next, &current_rev)
                 .await
-            {
-                Ok(saved) => {
-                    return EventSourceMappingConfiguration::from_record(&self.region, saved);
-                }
-                Err(FunctionError::PreconditionFailed(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(update_in_progress(uuid))
+        })
+        .await?;
+        EventSourceMappingConfiguration::from_record(&self.region, saved)
     }
 
     pub(crate) async fn delete_event_source_mapping(
@@ -370,15 +347,10 @@ impl<R: FunctionRuntime> FunctionService<R> {
         ns: &str,
         filter: EsmListFilter,
     ) -> FunctionResult<ListEventSourceMappingsResponse> {
-        let target_fn_arn = filter.function_target.as_ref().map(|t| {
-            function_arn(
-                &self.region,
-                ns,
-                &t.name,
-                t.qualifier.as_ref().map(|q| q as &dyn std::fmt::Display),
-            )
-            .to_gamja_arn()
-        });
+        let target_fn_arn = filter
+            .function_target
+            .as_ref()
+            .map(|t| t.arn(&self.region, ns).to_gamja_arn());
         let target_fn_name = filter
             .function_target
             .as_ref()

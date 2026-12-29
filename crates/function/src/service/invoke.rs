@@ -8,7 +8,7 @@ use crate::{
     aws::{
         error::{FunctionError, FunctionResult},
         types::{InvocationType, LogType},
-        validation::{FunctionTarget, MAX_LOG_TAIL_BYTES, Qualifier, function_arn},
+        validation::{FunctionTarget, MAX_LOG_TAIL_BYTES, Qualifier},
     },
     ports::{FunctionErrorKind, FunctionRuntime, InvocationOutcome, InvocationRequest},
     record::{AsyncInvocationEnvelope, InvocationSource, InvocationStatus},
@@ -17,10 +17,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use contracts::events::TraceEventType;
 use model::time::now_ms;
-use std::{
-    fmt,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 /// Invocation parameters taken from the request headers and body.
 pub struct InvokeInput {
@@ -71,14 +68,7 @@ impl<R: FunctionRuntime> FunctionService<R> {
         target: &FunctionTarget,
         input: InvokeInput,
     ) -> FunctionResult<InvokeOutput> {
-        let payload = if input.payload.is_empty() {
-            Bytes::from_static(b"{}")
-        } else {
-            serde_json::from_slice::<serde::de::IgnoredAny>(&input.payload).map_err(|e| {
-                FunctionError::invalid(format!("Could not parse request body into json: {e}"))
-            })?;
-            input.payload
-        };
+        let payload = normalize_json_payload(input.payload)?;
         if input.invocation_type == InvocationType::DryRun {
             self.resolve(ns, target).await?;
             return Ok(InvokeOutput::Validated);
@@ -173,14 +163,7 @@ impl<R: FunctionRuntime> FunctionService<R> {
                 input.payload.len()
             )));
         }
-        let payload = if input.payload.is_empty() {
-            Bytes::from_static(b"{}")
-        } else {
-            serde_json::from_slice::<serde::de::IgnoredAny>(&input.payload).map_err(|e| {
-                FunctionError::invalid(format!("Could not parse request body into json: {e}"))
-            })?;
-            input.payload
-        };
+        let payload = normalize_json_payload(input.payload)?;
         let slot = self.runtime.acquire_slot()?;
         let code_bytes = self.bundles.get_bundle(&snapshot.code.blob_key).await?;
         let input = InvokeInput { payload, ..input };
@@ -198,9 +181,8 @@ impl<R: FunctionRuntime> FunctionService<R> {
         input: InvokeInput,
     ) -> FunctionResult<InvokeOutput> {
         let max_payload = self.policy.max_payload_bytes;
-        let settings = snapshot.settings;
-        let instance_id = snapshot.instance_id;
-        let qualifier = target.qualifier.as_ref().map(|q| q as &dyn fmt::Display);
+        let instance_id = snapshot.instance_id.clone();
+        let log_type = input.log_type;
         let started_ms = now_ms();
         let started_at = Instant::now();
         let req_id_for_record = input.request_id.clone();
@@ -216,32 +198,8 @@ impl<R: FunctionRuntime> FunctionService<R> {
             error_type: None,
             payload: &req_payload_for_record,
         });
-        let outcome = match self
-            .runtime
-            .invoke_with_slot(
-                slot,
-                InvocationRequest {
-                    request_id: input.request_id,
-                    namespace: ns.to_owned(),
-                    function_arn: function_arn(&self.region, ns, &target.name, qualifier)
-                        .to_aws_arn(),
-                    function_name: target.name.clone(),
-                    executed_version: snapshot.version.to_string(),
-                    role_arn: settings.role_arn,
-                    handler: settings.handler,
-                    runtime: settings.runtime,
-                    memory_mb: settings.memory_mb,
-                    timeout_secs: settings.timeout_secs,
-                    environment: settings.environment,
-                    code_bytes,
-                    code_sha256: snapshot.code.sha256_base64,
-                    payload: input.payload,
-                    log_type: input.log_type,
-                    deadline: Instant::now() + Duration::from_secs(settings.timeout_secs.into()),
-                },
-            )
-            .await
-        {
+        let request = self.invocation_request(ns, target, snapshot, code_bytes, input);
+        let outcome = match self.runtime.invoke_with_slot(slot, request).await {
             Ok(outcome) => outcome,
             Err(err) => {
                 let duration_ms = started_at.elapsed().as_millis() as u64;
@@ -334,7 +292,7 @@ impl<R: FunctionRuntime> FunctionService<R> {
             function_error,
             log_result: outcome
                 .log_tail
-                .filter(|_| input.log_type == LogType::Tail)
+                .filter(|_| log_type == LogType::Tail)
                 .map(|log| STANDARD.encode(log_tail(&log))),
         })
     }
@@ -353,10 +311,8 @@ impl<R: FunctionRuntime> FunctionService<R> {
                 envelope.function_instance_id.as_deref(),
             )
             .await?;
-        let qualifier = target.qualifier.as_ref().map(|q| q as &dyn fmt::Display);
         Ok(ResolvedAsyncTarget {
-            function_arn: function_arn(&self.region, &envelope.namespace, &target.name, qualifier)
-                .to_aws_arn(),
+            function_arn: target.arn(&self.region, &envelope.namespace).to_aws_arn(),
             function_instance_id: snapshot.instance_id,
             executed_version: snapshot.version.to_string(),
             role_arn: snapshot.settings.role_arn,
@@ -378,45 +334,55 @@ impl<R: FunctionRuntime> FunctionService<R> {
                 envelope.function_instance_id.as_deref(),
             )
             .await?;
-        let settings = snapshot.settings;
-        let qualifier = target.qualifier.as_ref().map(|q| q as &dyn fmt::Display);
-        let function_arn =
-            function_arn(&self.region, &envelope.namespace, &target.name, qualifier).to_aws_arn();
         let resolved = ResolvedAsyncTarget {
-            function_arn: function_arn.clone(),
-            function_instance_id: snapshot.instance_id,
+            function_arn: target.arn(&self.region, &envelope.namespace).to_aws_arn(),
+            function_instance_id: snapshot.instance_id.clone(),
             executed_version: snapshot.version.to_string(),
-            role_arn: settings.role_arn.clone(),
-            timeout_secs: settings.timeout_secs,
+            role_arn: snapshot.settings.role_arn.clone(),
+            timeout_secs: snapshot.settings.timeout_secs,
         };
-        let outcome = self
-            .runtime
-            .invoke_with_slot(
-                slot,
-                InvocationRequest {
-                    request_id: envelope.request_id.clone(),
-                    namespace: envelope.namespace.clone(),
-                    function_arn,
-                    function_name: target.name.clone(),
-                    executed_version: resolved.executed_version.clone(),
-                    role_arn: settings.role_arn,
-                    handler: settings.handler,
-                    runtime: settings.runtime,
-                    memory_mb: settings.memory_mb,
-                    timeout_secs: settings.timeout_secs,
-                    environment: settings.environment,
-                    code_bytes,
-                    code_sha256: snapshot.code.sha256_base64,
-                    payload: Bytes::from(envelope.payload.clone()),
-                    log_type: LogType::None,
-                    deadline: Instant::now() + Duration::from_secs(settings.timeout_secs.into()),
-                },
-            )
-            .await?;
+        let input = InvokeInput {
+            request_id: envelope.request_id.clone(),
+            invocation_type: InvocationType::Event,
+            log_type: LogType::None,
+            payload: Bytes::from(envelope.payload.clone()),
+        };
+        let request =
+            self.invocation_request(&envelope.namespace, &target, snapshot, code_bytes, input);
+        let outcome = self.runtime.invoke_with_slot(slot, request).await?;
         Ok(AsyncExecutionResult {
             target: resolved,
             outcome,
         })
+    }
+
+    fn invocation_request(
+        &self,
+        ns: &str,
+        target: &FunctionTarget,
+        snapshot: FunctionSnapshot,
+        code_bytes: Bytes,
+        input: InvokeInput,
+    ) -> InvocationRequest {
+        let settings = snapshot.settings;
+        InvocationRequest {
+            request_id: input.request_id,
+            namespace: ns.to_owned(),
+            function_arn: target.arn(&self.region, ns).to_aws_arn(),
+            function_name: target.name.clone(),
+            executed_version: snapshot.version.to_string(),
+            role_arn: settings.role_arn,
+            handler: settings.handler,
+            runtime: settings.runtime,
+            memory_mb: settings.memory_mb,
+            timeout_secs: settings.timeout_secs,
+            environment: settings.environment,
+            code_bytes,
+            code_sha256: snapshot.code.sha256_base64,
+            payload: input.payload,
+            log_type: input.log_type,
+            deadline: Instant::now() + Duration::from_secs(settings.timeout_secs.into()),
+        }
     }
 
     async fn resolve_instance(
@@ -468,6 +434,16 @@ fn envelope_target(envelope: &AsyncInvocationEnvelope) -> FunctionResult<Functio
 }
 
 /// Last [`MAX_LOG_TAIL_BYTES`] of `log`, starting on a character boundary.
+fn normalize_json_payload(payload: Bytes) -> FunctionResult<Bytes> {
+    if payload.is_empty() {
+        return Ok(Bytes::from_static(b"{}"));
+    }
+    serde_json::from_slice::<serde::de::IgnoredAny>(&payload).map_err(|e| {
+        FunctionError::invalid(format!("Could not parse request body into json: {e}"))
+    })?;
+    Ok(payload)
+}
+
 fn log_tail(log: &str) -> &str {
     let mut start = log.len().saturating_sub(MAX_LOG_TAIL_BYTES);
     while !log.is_char_boundary(start) {

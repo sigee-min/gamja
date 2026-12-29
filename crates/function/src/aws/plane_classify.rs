@@ -1,5 +1,5 @@
 //! Single-source-of-truth Lambda HTTP method+segment route table shared by the router
-//! ([`super::router::classify_request`]), body-limit selector, and plane/freshness classifier.
+//! ([`MatchedRequest::classify`]), body-limit selector, and plane/freshness classifier.
 
 use super::{
     dlq_router::{GAMJA_FUNCTION_TARGET_PREFIX, X_AMZ_TARGET},
@@ -22,7 +22,7 @@ pub enum RoutePlaneKind {
     Unknown,
 }
 
-/// Canonical `(method, path, X-Amz-Target)` route match shared by `classify_request` and
+/// Canonical `(method, path, X-Amz-Target)` route match shared by `MatchedRequest::classify` and
 /// `MatchedRequest::body_limit`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RouteMatch {

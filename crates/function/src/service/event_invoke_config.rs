@@ -1,6 +1,6 @@
 //! `EventInvokeConfig` CRUD and effective-config resolution.
 
-use super::{COMMIT_ATTEMPTS, FunctionService, next_marker, update_in_progress};
+use super::{FunctionService, next_marker, retry_commit};
 use crate::{
     aws::{
         error::{FunctionError, FunctionResult},
@@ -97,7 +97,7 @@ impl<R: FunctionRuntime> FunctionService<R> {
     ) -> FunctionResult<FunctionEventInvokeConfigResponse> {
         self.resolve(ns, target).await?;
         let qualifier = qualifier_key(target);
-        for _ in 0..COMMIT_ATTEMPTS {
+        let saved = retry_commit(&target.name, true, || async {
             let current = self
                 .metadata
                 .get_event_invoke_config(ns, &target.name, &qualifier)
@@ -134,17 +134,12 @@ impl<R: FunctionRuntime> FunctionService<R> {
                 revision_id: crate::new_uuid_v4()?,
                 last_modified_ms: now_ms(),
             };
-            match self
-                .metadata
+            self.metadata
                 .update_event_invoke_config(next, &current.revision_id)
                 .await
-            {
-                Ok(saved) => return Ok(self.event_invoke_response(ns, saved)),
-                Err(FunctionError::PreconditionFailed(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(update_in_progress(&target.name))
+        })
+        .await?;
+        Ok(self.event_invoke_response(ns, saved))
     }
 
     pub(crate) async fn delete_event_invoke_config(
