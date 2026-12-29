@@ -40,6 +40,50 @@ fn bind_execution_role(f: &Fixture) {
 }
 
 #[tokio::test]
+async fn shutdown_reaches_quiesce_with_discovery_blocked() {
+    use function::esm::{EsmSupervisor, EsmSupervisorConfig};
+    use gateway_kit::remaining_drain;
+    use std::time::{Duration, Instant};
+    let mut f = Fixture::start(PassRole::Lambda).await;
+    let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let blocked = parking_lot::Mutex::new(blocked);
+    let tables = contracts_test_support::HookedTable::new(f.table().clone())
+        .on_query(move |port, req| {
+            entered.send(()).unwrap();
+            let _ = blocked.lock().recv();
+            port.query(req)
+        })
+        .platform_client(f.table().clone());
+    let store = function::store::PlatformFunctionMetadataStore::new(tables).unwrap();
+    let esm = EsmSupervisor::spawn(
+        store.into(),
+        vec![],
+        EsmSupervisorConfig::from_gateway("gw".into(), 1),
+    );
+    started.recv().await.unwrap();
+    let workers = f.take_workers().unwrap();
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(100);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        esm.shutdown(remaining_drain(deadline)).await;
+        eprintln!("ESM shutdown took {:?}", start.elapsed());
+        workers.shutdown(remaining_drain(deadline)).await;
+        f.app.plane().drain().await;
+        f.service
+            .shutdown_invocation_writer(remaining_drain(deadline))
+            .await;
+        f.authority()
+            .quiesce(remaining_drain(deadline))
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    drop(release);
+}
+
+#[tokio::test]
 async fn signed_function_publication_checks_revision_and_cleans_up() {
     use contracts::{
         headers::STACK_MUTATION,

@@ -66,24 +66,22 @@ fn real_bundles() -> ObjectCodeBundleStore {
 }
 
 #[derive(Default)]
-struct SqsFaultState {
+struct SqsState {
     deleted: Vec<(String, String)>,
     receipt_to_msg: BTreeMap<String, String>,
-    deny_receive: bool,
-    deny_delete: bool,
     receive_calls: usize,
 }
 
-/// Real `sqs::SqsEngine` behind `InternalPlatformBridge` with deterministic authz denial toggles.
+/// Real `sqs::SqsEngine` behind `InternalPlatformBridge`.
 struct RealSqsBridge {
     _dir: tempfile::TempDir,
     engine: Arc<SqsEngine>,
-    state: Arc<Mutex<SqsFaultState>>,
+    state: Arc<Mutex<SqsState>>,
     notify_delete: Arc<Notify>,
 }
 
 impl RealSqsBridge {
-    async fn new() -> (Arc<Self>, Arc<Mutex<SqsFaultState>>, Arc<Notify>) {
+    async fn new() -> (Arc<Self>, Arc<Mutex<SqsState>>, Arc<Notify>) {
         let dir = tempfile::tempdir().expect("create sqs esm dir");
         let group =
             Group::create_image(dir.path().join("sqs.img"), 32 << 20).expect("create sqs image");
@@ -112,7 +110,7 @@ impl RealSqsBridge {
             })
             .await
             .expect("create fifo queue");
-        let state = Arc::new(Mutex::new(SqsFaultState::default()));
+        let state = Arc::new(Mutex::new(SqsState::default()));
         let notify = Arc::new(Notify::new());
         let bridge = Arc::new(Self {
             _dir: dir,
@@ -161,18 +159,7 @@ impl InternalPlatformBridge for RealSqsBridge {
         let queue_url = body["QueueUrl"].as_str().unwrap_or("").to_owned();
         match target {
             "AmazonSQS.ReceiveMessage" => {
-                let deny = {
-                    let mut st = self.state.lock();
-                    st.receive_calls += 1;
-                    st.deny_receive
-                };
-                if deny {
-                    return Ok(InternalCallResponse {
-                        status: StatusCode::FORBIDDEN,
-                        headers: HeaderMap::new(),
-                        body: Bytes::from_static(b"{\"__type\":\"AccessDeniedException\"}"),
-                    });
-                }
+                self.state.lock().receive_calls += 1;
                 let max = body["MaxNumberOfMessages"].as_u64().unwrap_or(10) as u32;
                 let resp = self
                     .engine
@@ -221,13 +208,6 @@ impl InternalPlatformBridge for RealSqsBridge {
                 })
             }
             "AmazonSQS.DeleteMessageBatch" => {
-                if self.state.lock().deny_delete {
-                    return Ok(InternalCallResponse {
-                        status: StatusCode::FORBIDDEN,
-                        headers: HeaderMap::new(),
-                        body: Bytes::from_static(b"{\"__type\":\"AccessDeniedException\"}"),
-                    });
-                }
                 let mut ok = Vec::new();
                 if let Some(entries) = body["Entries"].as_array() {
                     for entry in entries {
@@ -277,44 +257,24 @@ impl InternalPlatformBridge for RealSqsBridge {
     }
 }
 
-type InvokeHandler = Arc<dyn Fn(Value) -> InvocationOutcome + Send + Sync>;
-
 struct MockRuntime {
     bridge: Arc<dyn InternalPlatformBridge>,
-    invocations: Arc<Mutex<Vec<Value>>>,
-    invocation_roles: Mutex<Vec<String>>,
-    observed_version_role: Arc<Mutex<Vec<(String, String)>>>,
-    on_invoke: Option<Arc<dyn Fn() + Send + Sync>>,
-    handler: Arc<Mutex<InvokeHandler>>,
+    invocations: Mutex<Vec<Value>>,
     in_flight: Arc<AtomicUsize>,
-    max_observed_in_flight: Arc<AtomicUsize>,
-    invoke_delay: Arc<Mutex<Duration>>,
-    gate_started: Arc<Notify>,
-    gate_release: Arc<Notify>,
-    use_gate: Arc<AtomicBool>,
+    max_observed_in_flight: AtomicUsize,
+    invoke_delay: Mutex<Duration>,
+    gate_started: Notify,
 }
 
 impl MockRuntime {
     fn new(bridge: Arc<dyn InternalPlatformBridge>) -> Self {
-        let default_handler: InvokeHandler = Arc::new(|_| InvocationOutcome {
-            payload: Bytes::from_static(b"{\"ok\":true}"),
-            function_error: None,
-            log_tail: None,
-            executed_version: "$LATEST".into(),
-        });
         Self {
             bridge,
-            invocations: Arc::new(Mutex::new(Vec::new())),
-            invocation_roles: Mutex::default(),
-            observed_version_role: Arc::new(Mutex::new(Vec::new())),
-            on_invoke: None,
-            handler: Arc::new(Mutex::new(default_handler)),
+            invocations: Mutex::default(),
             in_flight: Arc::new(AtomicUsize::new(0)),
-            max_observed_in_flight: Arc::new(AtomicUsize::new(0)),
-            invoke_delay: Arc::new(Mutex::new(Duration::ZERO)),
-            gate_started: Arc::new(Notify::new()),
-            gate_release: Arc::new(Notify::new()),
-            use_gate: Arc::new(AtomicBool::new(false)),
+            max_observed_in_flight: AtomicUsize::default(),
+            invoke_delay: Mutex::default(),
+            gate_started: Notify::new(),
         }
     }
 }
@@ -332,28 +292,25 @@ impl FunctionRuntime for MockRuntime {
         _slot: Self::Slot,
         req: InvocationRequest,
     ) -> FunctionResult<InvocationOutcome> {
-        if let Some(hook) = &self.on_invoke {
-            hook();
-        }
-        self.observed_version_role
-            .lock()
-            .push((req.executed_version.clone(), req.role_arn.clone()));
-        self.invocation_roles.lock().push(req.role_arn);
         let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        let _guard = crate::ChildGuard {
+            counter: self.in_flight.clone(),
+            on_zero: None,
+        };
         self.max_observed_in_flight.fetch_max(cur, Ordering::SeqCst);
         let event: Value = serde_json::from_slice(&req.payload).unwrap_or(Value::Null);
-        self.invocations.lock().push(event.clone());
-        if self.use_gate.load(Ordering::SeqCst) {
-            self.gate_started.notify_waiters();
-            self.gate_release.notified().await;
-        }
+        self.invocations.lock().push(event);
+        self.gate_started.notify_one();
         let delay = *self.invoke_delay.lock();
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
-        let outcome = (self.handler.lock())(event);
-        self.in_flight.fetch_sub(1, Ordering::SeqCst);
-        Ok(outcome)
+        Ok(InvocationOutcome {
+            payload: Bytes::from_static(b"{\"ok\":true}"),
+            function_error: None,
+            log_tail: None,
+            executed_version: "$LATEST".into(),
+        })
     }
 }
 
@@ -437,7 +394,7 @@ async fn setup() -> (
     Arc<MemTable>,
     PlatformFunctionMetadataStore,
     Arc<RealSqsBridge>,
-    Arc<Mutex<SqsFaultState>>,
+    Arc<Mutex<SqsState>>,
     Arc<Notify>,
     Arc<TestService>,
 ) {
@@ -593,6 +550,103 @@ async fn ac2_standard_and_fifo_sqs_trigger_and_delete_on_success() {
             None,
         )
         .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_discovery_or_renewal() {
+    use tokio::time::{Instant, advance};
+    let ms = Duration::from_millis;
+    for (invoke_ms, budget, release_at) in [
+        (0, 0, None),
+        (0, 100, None),
+        (0, 100, Some(50)),
+        (110, 100, Some(75)),
+        (500, 100, Some(75)),
+    ] {
+        let renew = invoke_ms > 0;
+        let (table, metadata, bridge, sqs, _, service) = setup().await;
+        seed_service_function(&service, "scaled").await;
+        let uuid = create_esm(
+            &service,
+            json!({"EventSourceArn": STD_QUEUE_ARN, "FunctionName": "scaled"}),
+        )
+        .await;
+        bridge.send("/acme/orders", "work", None).await;
+        let runtime = service.runtime();
+        *runtime.invoke_delay.lock() = ms(invoke_ms);
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = Mutex::new(blocked);
+        let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let pause = move || {
+            entered.send(()).unwrap();
+            let _ = blocked.lock().recv();
+        };
+        let hook = contracts_test_support::HookedTable::new(table.clone());
+        let hook = if renew {
+            let puts = AtomicUsize::new(0);
+            hook.on_put(move |port, req| {
+                if puts.fetch_add(1, Ordering::SeqCst) == 1 {
+                    pause();
+                }
+                port.put_item(req)
+            })
+        } else {
+            hook.on_query(move |port, req| {
+                let mut page = port.query(req)?;
+                pause();
+                page.items.resize(101, page.items[0].clone());
+                Ok(page)
+            })
+        };
+        let store = PlatformFunctionMetadataStore::new(hook.platform_client(table)).unwrap();
+        let sup = spawn_sqs_sup(&store, &service, "a", 1);
+        drop(store);
+        if renew {
+            runtime.gate_started.notified().await;
+            advance(ms(25)).await;
+        }
+        started.recv().await.unwrap();
+        let start = Instant::now();
+        let stop = tokio::spawn(sup.shutdown(ms(budget)));
+        tokio::task::yield_now().await;
+        if let Some(delay) = release_at {
+            advance(ms(delay)).await;
+            release.send(()).unwrap();
+        }
+        if renew {
+            tokio::task::yield_now().await;
+            assert_eq!(runtime.in_flight.load(Ordering::SeqCst), 1);
+        } else {
+            advance(ms(budget) - start.elapsed()).await;
+            tokio::task::yield_now().await;
+            assert!(stop.is_finished());
+        }
+        stop.await.unwrap();
+        assert!(start.elapsed() <= ms(budget));
+        drop(release);
+        assert!(started.recv().await.is_none());
+        assert_eq!(runtime.in_flight.load(Ordering::SeqCst), 0);
+        assert_eq!(sqs.lock().receive_calls, usize::from(renew));
+        let forced = invoke_ms == 500;
+        assert_eq!(sqs.lock().deleted.len(), usize::from(renew && !forced));
+        let lease = schedule::lease(&metadata).await;
+        assert_eq!(lease.owner.as_deref(), forced.then_some("a"));
+        if forced {
+            for now_ms in [lease.expires_at_ms - 1, lease.expires_at_ms] {
+                let next = metadata
+                    .acquire_or_renew_esm_lease(EsmLeaseRequest {
+                        namespace: NS,
+                        uuid: &uuid,
+                        owner: "b",
+                        now_ms,
+                        ttl_ms: 250,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(next.is_some(), now_ms == lease.expires_at_ms);
+            }
+        }
     }
 }
 

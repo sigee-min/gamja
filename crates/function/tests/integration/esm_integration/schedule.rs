@@ -46,7 +46,7 @@ fn replica_with_interval(
     )
 }
 
-async fn lease(store: &PlatformFunctionMetadataStore) -> function::esm::EsmLease {
+pub(super) async fn lease(store: &PlatformFunctionMetadataStore) -> function::esm::EsmLease {
     store
         .list_enabled_event_source_mappings(None, 1)
         .await

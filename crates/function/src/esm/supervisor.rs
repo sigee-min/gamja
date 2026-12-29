@@ -8,18 +8,14 @@ use super::{
 use crate::{ports::EsmLeaseRequest, store::PlatformFunctionMetadataStore};
 use model::time::{Clock, SystemClock};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     future::Future,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{
-    sync::{oneshot, watch},
-    task::JoinHandle,
-    time::Instant,
-};
+use tokio::{sync::watch, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 const COMPONENT: &str = "gamja-function-esm";
@@ -83,24 +79,11 @@ impl AbortOnDrop {
         Poll::Pending
     }
 
-    async fn join(mut self) {
-        if let Some(handle) = self.0.take() {
-            let _ = handle.await;
-        }
-    }
-
     async fn join_mut(&mut self) {
         if let Some(handle) = self.0.as_mut() {
             let _ = handle.await;
         }
         self.0 = None;
-    }
-
-    async fn abort_and_join(mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-            let _ = handle.await;
-        }
     }
 }
 
@@ -140,7 +123,7 @@ struct DrainingWorker {
 /// Running ESM supervisor task with graceful cancellation and batch drain.
 pub struct EsmSupervisor {
     cancel: CancellationToken,
-    shutdown_tx: Option<oneshot::Sender<Duration>>,
+    shutdown_tx: watch::Sender<Option<Instant>>,
     handle: AbortOnDrop,
 }
 
@@ -161,24 +144,24 @@ impl EsmSupervisor {
     ) -> Self {
         let cancel = CancellationToken::new();
         let loop_cancel = cancel.clone();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(None);
         let handle = tokio::spawn(async move {
-            Supervisor::new(store, pollers, config, clock)
-                .run(loop_cancel, shutdown_rx)
+            Supervisor::new(store, pollers, config, clock, shutdown_rx)
+                .run(loop_cancel)
                 .await;
         });
         Self {
             cancel,
-            shutdown_tx: Some(shutdown_tx),
+            shutdown_tx,
             handle: AbortOnDrop::new(handle),
         }
     }
 
-    /// Stop discovering new ESMs, cancel all active pollers, drain in-flight batches, and release leases.
+    /// Stop discovery and drain batches, status writes and leases within one budget.
+    /// Forced cancellation allows 50 ms total for worker joins. Unreleased leases expire.
     pub async fn shutdown(mut self, timeout: Duration) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(timeout);
-        }
+        let deadline = Instant::now() + timeout;
+        self.shutdown_tx.send_replace(Some(deadline));
         self.cancel.cancel();
         self.handle.join_mut().await;
     }
@@ -196,9 +179,13 @@ struct Supervisor {
     config: EsmSupervisorConfig,
     clock: Arc<dyn Clock>,
     lease_ttl_ms: u64,
-    workers: HashMap<(String, String), ActiveWorker>,
+    shutdown: watch::Receiver<Option<Instant>>,
+}
+
+#[derive(Default)]
+struct Workers {
+    active: HashMap<(String, String), ActiveWorker>,
     draining: HashMap<(String, String), DrainingWorker>,
-    force_abort: CancellationToken,
 }
 
 impl Supervisor {
@@ -207,6 +194,7 @@ impl Supervisor {
         pollers: Vec<Arc<dyn EventSourcePoller>>,
         config: EsmSupervisorConfig,
         clock: Arc<dyn Clock>,
+        shutdown: watch::Receiver<Option<Instant>>,
     ) -> Self {
         let lease_ttl_ms = config.lease_ttl.as_millis().max(100) as u64;
         Self {
@@ -215,31 +203,33 @@ impl Supervisor {
             config,
             clock,
             lease_ttl_ms,
-            workers: HashMap::new(),
-            draining: HashMap::new(),
-            force_abort: CancellationToken::new(),
+            shutdown,
         }
     }
 
-    async fn run(
-        mut self,
-        cancel: CancellationToken,
-        mut shutdown_rx: oneshot::Receiver<Duration>,
-    ) {
-        loop {
-            self.reconcile_once(&cancel).await;
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                () = tokio::time::sleep(self.config.reconcile_interval) => {}
-            }
+    async fn run(self, cancel: CancellationToken) {
+        let mut workers = Workers::default();
+        // Blocking table calls may finish after cancellation. Keep every live
+        // handle in the maps and discard the interrupted sweep's result.
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {}
+            () = async {
+                loop {
+                    self.reconcile_once(&cancel, &mut workers).await;
+                    tokio::time::sleep(self.config.reconcile_interval).await;
+                }
+            } => {}
         }
 
-        let timeout = shutdown_rx.try_recv().unwrap_or(Duration::ZERO);
-        for (key, worker) in self.workers.drain() {
-            start_draining(key, worker, true, &mut self.draining);
+        let Some(deadline) = *self.shutdown.borrow() else {
+            return;
+        };
+        for (key, worker) in workers.active {
+            start_draining(key, worker, true, &mut workers.draining);
         }
-        self.shutdown_drain(timeout).await;
+        self.shutdown_drain(deadline, workers.draining.into_values().collect())
+            .await;
     }
 
     async fn renew_slot(&self, slot: &mut WorkerSlot, now: u64, warn_msg: &str) -> LeaseRenewal {
@@ -296,9 +286,7 @@ impl Supervisor {
         }
     }
 
-    async fn shutdown_drain(&mut self, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
-        let mut remaining: Vec<DrainingWorker> = self.draining.drain().map(|(_, w)| w).collect();
+    async fn shutdown_drain(&self, deadline: Instant, mut remaining: Vec<DrainingWorker>) {
         remaining.sort_by(|a, b| {
             (&a.slot.namespace, &a.slot.uuid).cmp(&(&b.slot.namespace, &b.slot.uuid))
         });
@@ -314,12 +302,11 @@ impl Supervisor {
         };
 
         'drain: while !remaining.is_empty() && Instant::now() < deadline {
-            let tick = next_renew.min(deadline);
             let finished_idx = tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(deadline) => break 'drain,
                 idx = wait_any_worker(&mut remaining) => Some(idx),
-                () = tokio::time::sleep_until(tick) => None,
+                () = tokio::time::sleep_until(next_renew) => None,
             };
 
             if let Some(idx) = finished_idx {
@@ -347,9 +334,10 @@ impl Supervisor {
                 }
             } else {
                 for worker in &mut remaining {
-                    if tokio::time::timeout_at(deadline, self.renew_draining(worker))
-                        .await
-                        .is_err()
+                    if Instant::now() >= deadline
+                        || tokio::time::timeout_at(deadline, self.renew_draining(worker))
+                            .await
+                            .is_err()
                     {
                         break 'drain;
                     }
@@ -358,29 +346,26 @@ impl Supervisor {
             }
         }
 
-        if !remaining.is_empty() {
-            self.force_abort.cancel();
-            for mut worker in remaining {
-                if tokio::time::timeout(FORCE_ABORT_GRACE, worker.slot.handle.join_mut())
-                    .await
-                    .is_err()
-                {
-                    worker.slot.handle.abort_and_join().await;
-                }
+        // Workers abort their polls at the shared deadline. Allow one grace
+        // period for joins, then abort survivors on drop and leave leases to expire.
+        let _ = tokio::time::timeout_at(deadline + FORCE_ABORT_GRACE, async {
+            for worker in &mut remaining {
+                worker.slot.handle.join_mut().await;
             }
-        }
+        })
+        .await;
     }
 
-    async fn reap_finished_draining(&mut self) {
-        let finished: Vec<(String, String)> = self
+    async fn reap_finished_draining(&self, workers: &mut Workers) {
+        let finished: Vec<(String, String)> = workers
             .draining
             .iter()
             .filter(|(_, w)| w.slot.handle.is_finished())
             .map(|(k, _)| k.clone())
             .collect();
         for key in finished {
-            if let Some(worker) = self.draining.remove(&key) {
-                worker.slot.handle.join().await;
+            if let Some(mut worker) = workers.draining.remove(&key) {
+                worker.slot.handle.join_mut().await;
                 if worker.release_lease {
                     let _ = self
                         .store
@@ -395,25 +380,25 @@ impl Supervisor {
         }
     }
 
-    fn fence_expired_workers(&mut self, now: u64) {
-        let expired: Vec<(String, String)> = self
-            .workers
+    fn fence_expired_workers(workers: &mut Workers, now: u64) {
+        let expired: Vec<(String, String)> = workers
+            .active
             .iter()
             .filter(|(_, w)| now >= w.slot.lease_expires_at_ms)
             .map(|(k, _)| k.clone())
             .collect();
         for key in expired {
-            if let Some(worker) = self.workers.remove(&key) {
-                start_draining(key, worker, false, &mut self.draining);
+            if let Some(worker) = workers.active.remove(&key) {
+                start_draining(key, worker, false, &mut workers.draining);
             }
         }
     }
 
-    async fn reconcile_once(&mut self, root_cancel: &CancellationToken) {
-        self.reap_finished_draining().await;
-        self.workers.retain(|_, w| !w.slot.handle.is_finished());
+    async fn reconcile_once(&self, root_cancel: &CancellationToken, workers: &mut Workers) {
+        self.reap_finished_draining(workers).await;
+        workers.active.retain(|_, w| !w.slot.handle.is_finished());
 
-        let enabled = match list_all_enabled(&self.store).await {
+        let enabled = match list_all_enabled(&self.store, root_cancel).await {
             Ok(items) => items,
             Err(err) => {
                 model::log::warn(
@@ -421,7 +406,7 @@ impl Supervisor {
                     "failed to list enabled event source mappings",
                     &[model::log::Field::str("error", err.detail())],
                 );
-                self.fence_expired_workers(self.clock.now_ms());
+                Self::fence_expired_workers(workers, self.clock.now_ms());
                 return;
             }
         };
@@ -447,23 +432,24 @@ impl Supervisor {
                 continue;
             };
 
-            if let Some(mut worker) = self.workers.remove(&key) {
-                match self
-                    .renew_slot(&mut worker.slot, now, "failed to renew ESM lease")
-                    .await
-                {
-                    LeaseRenewal::Renewed | LeaseRenewal::TransientError => {
-                        self.workers.insert(key, worker);
-                    }
-                    LeaseRenewal::Lost => start_draining(key, worker, true, &mut self.draining),
-                    LeaseRenewal::Expired => start_draining(key, worker, false, &mut self.draining),
+            if let Entry::Occupied(mut worker) = workers.active.entry(key.clone()) {
+                let outcome = self
+                    .renew_slot(&mut worker.get_mut().slot, now, "failed to renew ESM lease")
+                    .await;
+                match outcome {
+                    LeaseRenewal::Renewed | LeaseRenewal::TransientError => {}
+                    LeaseRenewal::Lost | LeaseRenewal::Expired => start_draining(
+                        key,
+                        worker.remove(),
+                        matches!(outcome, LeaseRenewal::Lost),
+                        &mut workers.draining,
+                    ),
                 }
                 continue;
             }
 
-            if let Some(mut worker) = self.draining.remove(&key) {
-                self.renew_draining(&mut worker).await;
-                self.draining.insert(key, worker);
+            if let Some(worker) = workers.draining.get_mut(&key) {
+                self.renew_draining(worker).await;
                 continue;
             }
 
@@ -496,6 +482,9 @@ impl Supervisor {
                 }
             };
 
+            if root_cancel.is_cancelled() {
+                return;
+            }
             let expires_at = now.saturating_add(self.lease_ttl_ms);
             let worker_cancel = root_cancel.child_token();
             let (config_tx, config_rx) = watch::channel(WorkerState {
@@ -508,10 +497,10 @@ impl Supervisor {
                 config_rx,
                 self.config.clone(),
                 worker_cancel.clone(),
-                self.force_abort.clone(),
+                self.shutdown.clone(),
                 Arc::clone(&self.clock),
             ));
-            self.workers.insert(
+            workers.active.insert(
                 key,
                 ActiveWorker {
                     slot: WorkerSlot {
@@ -527,15 +516,15 @@ impl Supervisor {
         }
 
         // Drain any worker whose ESM is no longer Enabled (disabled or deleted) without blocking reconciliation.
-        let stale_keys: Vec<(String, String)> = self
-            .workers
+        let stale_keys: Vec<(String, String)> = workers
+            .active
             .keys()
             .filter(|k| !active_keys.contains(*k))
             .cloned()
             .collect();
         for key in stale_keys {
-            if let Some(worker) = self.workers.remove(&key) {
-                start_draining(key, worker, true, &mut self.draining);
+            if let Some(worker) = workers.active.remove(&key) {
+                start_draining(key, worker, true, &mut workers.draining);
             }
         }
     }
@@ -571,6 +560,7 @@ fn start_draining(
 
 async fn list_all_enabled(
     store: &Arc<PlatformFunctionMetadataStore>,
+    cancel: &CancellationToken,
 ) -> crate::FunctionResult<Vec<super::record::LeasedEventSourceMapping>> {
     let mut all = Vec::new();
     let mut marker: Option<String> = None;
@@ -585,8 +575,8 @@ async fn list_all_enabled(
         };
         all.extend(page.items);
         match next {
-            Some(m) => marker = Some(m),
-            None => return Ok(all),
+            Some(m) if !cancel.is_cancelled() => marker = Some(m),
+            _ => return Ok(all),
         }
     }
 }
