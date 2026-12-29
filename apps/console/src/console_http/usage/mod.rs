@@ -63,12 +63,12 @@ impl ConsoleHttpHandler {
         };
 
         let role_catalog = access.allows_registry(&self.registry_region, "catalog", "*");
-        let can_catalog_registry = self.user_registry.as_ref().map_or(role_catalog, |reg| {
-            (access.registry_only || role_catalog)
-                && identity
-                    .as_ref()
-                    .is_none_or(|id| reg.grants(id, None).catalog)
-        });
+        let has_user_registry = self.user_registry.is_some();
+        let can_catalog_registry = if has_user_registry {
+            access.registry_only || role_catalog
+        } else {
+            role_catalog
+        };
 
         // Pass only target names (never identity claims) so providers avoid scanning
         // unauthorized buckets/shares when catalog/files ports are wired.
@@ -95,7 +95,6 @@ impl ConsoleHttpHandler {
 
         let user_catalog = self.user_catalog.clone();
         let user_files = self.user_files.clone();
-        let user_registry = self.user_registry.clone();
         let registry_region = self.registry_region.clone();
 
         let report = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -104,7 +103,7 @@ impl ConsoleHttpHandler {
                 usage_provider: Some(usage_provider.as_ref()),
                 user_catalog: user_catalog.as_deref(),
                 user_files: user_files.as_deref(),
-                user_registry: user_registry.as_deref(),
+                has_user_registry,
                 registry_region: &registry_region,
                 access: &access,
                 identity: identity.as_ref(),

@@ -6,7 +6,7 @@
 
 mod usage;
 
-pub use auth::user::remote_files::{ContainerListCache, SHARE_CACHE_TTL as BUCKET_CACHE_TTL};
+use auth::user::remote_files::{ContainerListCache, SHARE_CACHE_TTL};
 
 use super::catalog::{Catalog as UserCatalog, Entry, Page};
 use auth::user::storage::{Directory as ListingDir, MoveOutcome, Node, Share, Storage};
@@ -22,11 +22,10 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 /// Stateless remote S3 bucket adapter implementing [`UserCatalog`] and [`Storage`].
-pub struct RemoteBucketStorage {
+pub(crate) struct RemoteBucketStorage {
     catalog: Arc<dyn ContainerDirectory>,
     objects: Arc<dyn ObjectService>,
     buckets_cache: ContainerListCache,
@@ -35,34 +34,22 @@ pub struct RemoteBucketStorage {
 
 impl RemoteBucketStorage {
     /// Creates a new remote bucket adapter backed by `catalog` and `objects`.
-    pub fn new(catalog: Arc<dyn ContainerDirectory>, objects: Arc<dyn ObjectService>) -> Self {
+    pub(crate) fn new(
+        catalog: Arc<dyn ContainerDirectory>,
+        objects: Arc<dyn ObjectService>,
+    ) -> Self {
         Self {
             catalog,
             objects,
-            buckets_cache: ContainerListCache::new(ContainerKind::Bucket, BUCKET_CACHE_TTL),
-            shares_cache: ContainerListCache::new(ContainerKind::Share, BUCKET_CACHE_TTL),
+            buckets_cache: ContainerListCache::new(ContainerKind::Bucket, SHARE_CACHE_TTL),
+            shares_cache: ContainerListCache::new(ContainerKind::Share, SHARE_CACHE_TTL),
         }
     }
 
-    /// Invalidates cached bucket and share container lists so the next lookup refreshes.
-    pub fn invalidate_cache(&self) {
-        self.buckets_cache.invalidate();
-        self.shares_cache.invalidate();
-    }
-
-    /// Updates the bucket-list cache TTL (for example in tests or runtime tuning).
-    pub fn set_cache_ttl(&self, ttl: Duration) {
-        self.buckets_cache.set_ttl(ttl);
-    }
-
     /// Returns the underlying container directory handle.
-    pub fn catalog(&self) -> &Arc<dyn ContainerDirectory> {
+    #[cfg(feature = "user")]
+    pub(crate) fn catalog(&self) -> &Arc<dyn ContainerDirectory> {
         &self.catalog
-    }
-
-    /// Returns the underlying object service handle.
-    pub fn objects(&self) -> &Arc<dyn ObjectService> {
-        &self.objects
     }
 
     fn share_metadata(c: &Container) -> Share {

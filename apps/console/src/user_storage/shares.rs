@@ -1,13 +1,11 @@
 //! Console policy configuration and flat type alias over [`auth::user::remote_files::RemoteFilesStorage`].
 
-pub use auth::user::remote_files::FilesPortFactory;
-
-use auth::user::remote_files::{RemoteFilesPolicy, RemoteFilesStorage};
+use auth::user::remote_files::{FilesPortFactory, RemoteFilesPolicy, RemoteFilesStorage};
 use contracts::containers::Directory as ContainerDirectory;
 use std::sync::Arc;
 
 /// Console-specific file-share policy (rejects conditional overwrite target versions).
-pub struct ConsoleFilesPolicy;
+pub(crate) struct ConsoleFilesPolicy;
 
 impl RemoteFilesPolicy for ConsoleFilesPolicy {
     fn allow_conditional_overwrite(&self) -> bool {
@@ -17,10 +15,10 @@ impl RemoteFilesPolicy for ConsoleFilesPolicy {
 
 /// Flat remote POSIX file-share storage adapter for `gamja-console` backed directly by
 /// [`auth::user::remote_files::RemoteFilesStorage`] with zero delegation-macro indirection.
-pub type RemoteFileShareStorage = RemoteFilesStorage<ConsoleFilesPolicy>;
+pub(crate) type RemoteFileShareStorage = RemoteFilesStorage<ConsoleFilesPolicy>;
 
 /// Constructs a [`RemoteFileShareStorage`] configured with [`ConsoleFilesPolicy`].
-pub fn new_file_share_storage(
+pub(crate) fn new_file_share_storage(
     catalog: Arc<dyn ContainerDirectory>,
     open_files: Arc<FilesPortFactory>,
     public_host: String,

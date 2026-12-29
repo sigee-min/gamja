@@ -8,7 +8,9 @@ use auth::{
     http::wire::{body, json_no_store_response},
 };
 use bytes::Bytes;
-pub use contracts::console::{ConsoleAsset, ConsoleUi};
+use contracts::console::ConsoleAsset;
+#[cfg(feature = "admin")]
+use contracts::console::ConsoleUi;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode,
     header::{

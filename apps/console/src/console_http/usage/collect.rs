@@ -1,10 +1,7 @@
 //! Permission-filtered storage usage collection over rollup-backed telemetry providers.
 
 use super::scan::{scan_bucket_filtered, scan_share_filtered};
-use crate::user_storage::{
-    Catalog as UserCatalog,
-    registry::{Grants, Registry as UserRegistry},
-};
+use crate::user_storage::Catalog as UserCatalog;
 use auth::{
     identity::Identity,
     user::{Access, storage::Storage as UserStorage},
@@ -21,7 +18,7 @@ pub(super) struct UsageCollectContext<'a> {
     pub(super) usage_provider: Option<&'a dyn StorageUsageProvider>,
     pub(super) user_catalog: Option<&'a dyn UserCatalog>,
     pub(super) user_files: Option<&'a dyn UserStorage>,
-    pub(super) user_registry: Option<&'a dyn UserRegistry>,
+    pub(super) has_user_registry: bool,
     pub(super) registry_region: &'a str,
     pub(super) access: &'a Access,
     pub(super) identity: Option<&'a Identity>,
@@ -186,33 +183,14 @@ fn non_empty_name_or_id(space: &StorageSpaceUsage) -> &str {
     }
 }
 
-fn all_registry_grants() -> Grants {
-    Grants {
-        any_access: true,
-        any_pull: true,
-        any_push: true,
-        catalog: true,
-        pull: true,
-        push: true,
-        delete: true,
-        ..Default::default()
-    }
-}
-
 fn registry_repo_access(ctx: &UsageCollectContext<'_>, repo: &str) -> (bool, bool) {
     let allows = |action| {
         ctx.access
             .allows_registry(ctx.registry_region, action, repo)
     };
-    let Some(port) = ctx.user_registry else {
+    if !ctx.has_user_registry {
         return (allows("pull"), allows("push") || allows("delete"));
-    };
-    let grants = ctx
-        .identity
-        .map_or_else(all_registry_grants, |id| port.grants(id, Some(repo)));
+    }
     let role = |action| ctx.identity.is_none() || ctx.access.registry_only || allows(action);
-    (
-        grants.pull && role("pull"),
-        (grants.push && role("push")) || (grants.delete && role("delete")),
-    )
+    (role("pull"), role("push") || role("delete"))
 }

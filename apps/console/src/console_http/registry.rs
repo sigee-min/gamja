@@ -1,6 +1,7 @@
 //! Registry metadata stays behind the signed console session and repository authorization boundary.
 use super::*;
-use crate::user_storage::registry::{Grants, Registry};
+use crate::registry_view::RemoteRegistryView;
+use contracts::registry::Registry as _;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Query {
@@ -23,37 +24,21 @@ struct Command {
 struct Access {
     policy: auth::user::Access,
     identity: Option<auth::identity::Identity>,
-    port: Arc<dyn Registry>,
+    port: Arc<RemoteRegistryView>,
     region: String,
 }
 impl Access {
-    fn grants(&self, repo: Option<&str>) -> Grants {
-        self.identity.as_ref().map_or_else(
-            || Grants {
-                any_access: true,
-                any_pull: true,
-                any_push: true,
-                catalog: true,
-                pull: true,
-                push: true,
-                delete: true,
-                ..Default::default()
-            },
-            |id| self.port.grants(id, repo),
-        )
-    }
-    fn allows(&self, action: &str, repo: &str, enabled: bool) -> bool {
-        enabled
-            && (self.identity.is_none()
-                || self.policy.registry_only
-                || self.policy.allows_registry(&self.region, action, repo))
+    fn allows(&self, action: &str, repo: &str) -> bool {
+        self.identity.is_none()
+            || self.policy.registry_only
+            || self.policy.allows_registry(&self.region, action, repo)
     }
 }
 impl ConsoleHttpHandler {
     async fn registry_work<T: Send + 'static>(
         &self,
-        port: Arc<dyn Registry>,
-        f: impl FnOnce(&dyn Registry) -> Result<T> + Send + 'static,
+        port: Arc<RemoteRegistryView>,
+        f: impl FnOnce(&RemoteRegistryView) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let permit = self.authority.try_acquire_catalog_slot()?;
         tokio::task::spawn_blocking(move || {
@@ -113,10 +98,9 @@ impl ConsoleHttpHandler {
         if c.repository.len() > 255 {
             return Err(Error::InvalidArgument("repository too long".into()));
         }
-        let grants = access.grants(Some(&c.repository));
         match c.operation.as_str() {
             "create" => {
-                if !access.allows("push", &c.repository, grants.push) {
+                if !access.allows("push", &c.repository) {
                     return Err(Error::Unauthorized);
                 }
                 self.registry_work(access.port.clone(), move |p| {
@@ -125,7 +109,7 @@ impl ConsoleHttpHandler {
                 .await?;
             }
             "delete" => {
-                if !access.allows("delete", &c.repository, grants.delete) {
+                if !access.allows("delete", &c.repository) {
                     return Err(Error::Unauthorized);
                 }
                 let reference = c
@@ -163,15 +147,9 @@ impl ConsoleHttpHandler {
         )?;
         let q: Query = body_json(request).await?;
         validate_registry_query(&q)?;
-        let grants = access.grants(q.repository.as_deref());
-        let endpoint = (grants.any_access || access.identity.is_none())
-            .then(|| access.port.endpoint().to_owned());
+        let endpoint = Some(access.port.endpoint().to_owned());
         let repo = q.repository.as_deref().unwrap_or("*").to_owned();
-        let revision = format!(
-            "{}:{}",
-            access.policy.revision.as_deref().unwrap_or(""),
-            access.port.policy_revision()
-        );
+        let revision = format!("{}:authz", access.policy.revision.as_deref().unwrap_or(""));
         let (scope, cursor_scope) = if q.manifests {
             ("registry:manifests", repo.clone())
         } else if q.repository.is_some() {
@@ -194,18 +172,18 @@ impl ConsoleHttpHandler {
             revision: &revision,
             after,
         };
-        let caps = RegistryCaps::from_access(access, &grants, &repo, endpoint);
+        let caps = RegistryCaps::from_access(access, &repo, endpoint);
         if let Some(reference) = q.reference {
             let repo_name = q
                 .repository
                 .ok_or(Error::InvalidArgument("repository required".into()))?;
             return self
-                .registry_manifest_response(access, &grants, &caps, repo_name, reference)
+                .registry_manifest_response(access, &caps, repo_name, reference)
                 .await;
         }
         if let Some(repository) = q.repository {
             return self
-                .registry_images_response(access, &grants, &caps, cursor, repository, q.manifests)
+                .registry_images_response(access, &caps, cursor, repository, q.manifests)
                 .await;
         }
         self.registry_repositories_response(access, &caps, cursor, q.prefix)
@@ -215,7 +193,6 @@ impl ConsoleHttpHandler {
     async fn registry_manifest_response(
         &self,
         access: &Access,
-        grants: &Grants,
         caps: &RegistryCaps,
         repository: String,
         reference: String,
@@ -235,15 +212,14 @@ impl ConsoleHttpHandler {
             "can_pull": caps.can_pull,
             "can_push": caps.can_push,
             "can_delete": caps.can_delete,
-            "pull_aliases": grants.pull_aliases,
-            "push_aliases": grants.push_aliases,
+            "pull_aliases": [],
+            "push_aliases": [],
         }))
     }
 
     async fn registry_images_response(
         &self,
         access: &Access,
-        grants: &Grants,
         caps: &RegistryCaps,
         cursor: RegistryCursor<'_>,
         repository: String,
@@ -258,8 +234,8 @@ impl ConsoleHttpHandler {
                 "can_pull": false,
                 "can_push": caps.can_push,
                 "can_delete": caps.can_delete,
-                "pull_aliases": grants.pull_aliases,
-                "push_aliases": grants.push_aliases,
+                "pull_aliases": [],
+                "push_aliases": [],
             }));
         }
         let after = cursor.after;
@@ -293,8 +269,8 @@ impl ConsoleHttpHandler {
             "can_pull": caps.can_pull,
             "can_push": caps.can_push,
             "can_delete": caps.can_delete,
-            "pull_aliases": grants.pull_aliases,
-            "push_aliases": grants.push_aliases,
+            "pull_aliases": [],
+            "push_aliases": [],
         }))
     }
 
@@ -327,8 +303,7 @@ impl ConsoleHttpHandler {
                 "registry page exceeds bounds".into(),
             ));
         }
-        page.items
-            .retain(|name| access.allows("pull", name, access.grants(Some(name)).pull));
+        page.items.retain(|name| access.allows("pull", name));
         page.next_cursor = page
             .next_cursor
             .map(|c| {
@@ -386,20 +361,19 @@ struct RegistryCaps {
 }
 
 impl RegistryCaps {
-    fn from_access(access: &Access, grants: &Grants, repo: &str, endpoint: Option<String>) -> Self {
+    fn from_access(access: &Access, repo: &str, endpoint: Option<String>) -> Self {
         let target = if repo.is_empty() { "*" } else { repo };
-        let can_catalog = access.allows("catalog", "*", grants.catalog);
-        let can_connect = access.allows("pull", target, grants.any_pull)
-            || access.allows("push", target, grants.any_push);
-        let can_create = access.allows("push", target, grants.any_push);
+        let can_catalog = access.allows("catalog", "*");
+        let can_connect = access.allows("pull", target) || access.allows("push", target);
+        let can_create = access.allows("push", target);
         Self {
             repo: repo.to_owned(),
             endpoint,
             can_catalog,
             can_connect,
-            can_pull: access.allows("pull", repo, grants.pull),
-            can_push: access.allows("push", repo, grants.push),
-            can_delete: access.allows("delete", repo, grants.delete),
+            can_pull: access.allows("pull", repo),
+            can_push: access.allows("push", repo),
+            can_delete: access.allows("delete", repo),
             can_create,
         }
     }

@@ -2,10 +2,6 @@
 //! and `PlatformTableClient` (`_gamja.registry.*`) (zero local storage state).
 
 #[cfg(feature = "user")]
-use crate::user_storage::registry::{Grants, Registry as ConsoleUserRegistry};
-#[cfg(feature = "user")]
-use auth::identity::Identity;
-#[cfg(feature = "user")]
 use contracts::registry::{Image, Manifest, Page};
 use contracts::{ObjectService, registry::Registry, table::PlatformTableClient};
 use dashboard::usage::{MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage};
@@ -22,7 +18,7 @@ pub struct RemoteRegistryView {
 }
 
 impl RemoteRegistryView {
-    pub fn new(
+    pub(crate) fn new(
         objects: Arc<dyn ObjectService>,
         tables: PlatformTableClient,
         endpoint: String,
@@ -41,7 +37,7 @@ impl RemoteRegistryView {
 
     /// Collect bounded logical usage across OCI container registry repositories.
     /// Deduplicates layer digests per repository and marks `truncated` when scan caps are hit.
-    pub fn collect_usage(
+    pub(crate) fn collect_usage(
         &self,
         filter: Option<&[String]>,
         max_repos: usize,
@@ -94,6 +90,11 @@ impl RemoteRegistryView {
             spaces.extend(measured);
         }
         Ok((spaces, list_truncated))
+    }
+
+    #[cfg(feature = "user")]
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 }
 
@@ -246,34 +247,5 @@ impl Registry for RemoteRegistryView {
 
     fn delete(&self, repo: &str, reference: &str, revision: &str) -> Result<()> {
         self.console.delete(repo, reference, revision)
-    }
-}
-
-#[cfg(feature = "user")]
-impl ConsoleUserRegistry for RemoteRegistryView {
-    fn has_native_grants(&self) -> bool {
-        false
-    }
-
-    fn endpoint(&self) -> &str {
-        &self.endpoint
-    }
-
-    fn policy_revision(&self) -> &str {
-        "authz"
-    }
-
-    fn grants(&self, _identity: &Identity, _repo: Option<&str>) -> Grants {
-        Grants {
-            any_access: true,
-            any_pull: true,
-            any_push: true,
-            catalog: true,
-            pull: true,
-            push: true,
-            delete: true,
-            pull_aliases: Vec::new(),
-            push_aliases: Vec::new(),
-        }
     }
 }

@@ -9,7 +9,7 @@ use model::{DatasetId, Error, Result};
 impl RemoteBucketStorage {
     /// Collect bounded logical usage telemetry across S3 buckets.
     /// Never fabricates zeros when a bucket cannot be scanned (`logical_bytes: None`).
-    pub fn collect_usage(
+    pub(crate) fn collect_usage(
         &self,
         filter: Option<&[String]>,
         max_items_per_bucket: usize,

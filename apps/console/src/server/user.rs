@@ -71,11 +71,7 @@ fn build_user_ops(config: &ConsoleConfig, core: &ConsoleCore) -> Result<UserOpsS
         endpoints,
     })?
     .with_registry(
-        core.backends
-            .user
-            .registry_view
-            .as_ref()
-            .map(|v| Arc::clone(v) as _),
+        core.backends.user.registry_view.clone(),
         config.registry_region.clone(),
     )
     .with_rdb_config(
@@ -112,11 +108,7 @@ impl ConsoleUserNode {
             user_files: Some(Arc::clone(&backends.user.file_share_storage) as _),
             user_usage: Some(Arc::clone(&backends.usage_provider) as _),
             uploads: Some(remote_uploads),
-            user_registry: backends
-                .user
-                .registry_view
-                .as_ref()
-                .map(|v| Arc::clone(v) as _),
+            user_registry: backends.user.registry_view.clone(),
             registry_region: config.registry_region.clone(),
         });
         let router = start_user_router(UserRouterParams {

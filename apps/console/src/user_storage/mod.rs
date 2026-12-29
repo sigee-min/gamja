@@ -5,22 +5,18 @@
 // Shared: bucket/share adapters behind the read-only usage aggregation (`storage_usage`) the
 // Admin Console cluster view and the User Portal usage page both call.
 pub mod catalog;
-pub mod remote_buckets;
+pub(crate) mod remote_buckets;
 mod share_usage;
 mod shares;
 
-// User Portal browsing, upload, and registry-grant ports (`gamja-console-user` only).
+// User Portal browsing listing helpers (`gamja-console-user` only).
 #[cfg(feature = "user")]
-pub mod listing;
-#[cfg(feature = "user")]
-pub mod registry;
-#[cfg(feature = "user")]
-pub mod uploads;
+pub(crate) mod listing;
 
 pub use catalog::{Catalog, Entry, Page};
-pub use remote_buckets::RemoteBucketStorage;
-pub use share_usage::collect_share_usage;
-pub use shares::{RemoteFileShareStorage, new_file_share_storage};
+pub(crate) use remote_buckets::RemoteBucketStorage;
+pub(crate) use share_usage::collect_share_usage;
+pub(crate) use shares::{RemoteFileShareStorage, new_file_share_storage};
 
 use contracts::containers::Container;
 use dashboard::usage::{StorageSpaceKind, StorageSpaceUsage};
