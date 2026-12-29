@@ -67,7 +67,7 @@ pub(super) async fn exercise(
     endpoint: &str,
     client: Arc<PublicClient>,
     cli: Arc<PublicClient>,
-    create_fault: &CreateFault,
+    faults: &Faults,
 ) -> Result<()> {
     let cluster = Arc::new(Mutex::new(Cluster {
         cr: json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":"GamjaStack","metadata":{"uid":"shop-uid","resourceVersion":"1","name":"shop","namespace":"tenant-a","generation":1},
@@ -192,7 +192,7 @@ pub(super) async fn exercise(
         cr["spec"]["name"] = json!(stack_name);
         cr["spec"].as_object_mut().expect("spec").remove("outputs");
         cluster.lock().cr = cr;
-        *create_fault.lock() = Some((status, payload));
+        *faults.create.lock() = Some((status, payload));
         let before = reconcile_count(expected);
         assert_eq!(run().await, Err(expected), "{stack_name}");
         assert_eq!(reconcile_count(expected), before + 1, "{stack_name}");
@@ -274,8 +274,16 @@ pub(super) async fn exercise(
         .acquire_lease(&target, "competing", LeaseIntent::Apply, ttl)
         .await
         .expect("competing destroy");
-    assert_eq!(run().await, Err("StackBusy"));
-    {
+    for (fail_read, reason) in [(true, "PlanError"), (false, "StackBusy")] {
+        registry.get(&target).await.expect("read deployment");
+        registry
+            .check_lease(&target, &lease)
+            .await
+            .expect("competing lease visible");
+        *faults.registry_read.lock() = fail_read;
+        assert_eq!(run().await, Err(reason));
+        assert!(!*faults.registry_read.lock());
+        assert_eq!(delay().await, "2");
         let c = cluster.lock();
         assert_eq!(
             c.cr["metadata"]["finalizers"],
