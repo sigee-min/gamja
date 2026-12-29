@@ -16,7 +16,6 @@ path = "src/main.rs"
 [dependencies]
 auth = { path = "../../crates/auth" }
 flate2.workspace = true
-tokio-stream.workspace = true
 futures-util = { workspace = true }
 stack-client = { path = "../../crates/stack-client" }
 base64.workspace = true
@@ -51,9 +50,7 @@ mlua = { workspace = true }
 jsonschema = { workspace = true }
 contracts-test-support = { path = "../../crates/contracts-test-support", features = ["table"] }
 contracts = { path = "../../crates/contracts", features = ["table"] }
-ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
 id-vault = { path = "../../crates/id-vault", features = ["test-support"] }
-jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 tokio = { workspace = true, features = ["test-util"] }
 serde_yaml_ng.workspace = true
 tempfile.workspace = true

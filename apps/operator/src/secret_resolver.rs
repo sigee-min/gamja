@@ -1,8 +1,12 @@
 //! Namespace-bound Secrets Manager calls. Only the nonsecret version fence is journaled.
+use crate::reconcile::{DENIED, SECRET};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use http::Request;
+use http::{Request, StatusCode};
+use k8s_openapi::api::core::v1::Secret;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use stack::spec::{SecretRef, StackSpec, ValidatedStack};
+use std::collections::BTreeMap;
 use transport::public_client::{PublicApiError, PublicClient, ServiceId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +28,63 @@ pub struct Resolver<'a> {
     pub cluster_uid: &'a str,
     pub namespace: &'a str,
     pub uid: &'a str,
+}
+
+async fn secrets_manager_json(
+    client: &PublicClient,
+    op: &str,
+    body: &Value,
+) -> Result<Value, Option<PublicApiError>> {
+    let req = Request::post("/")
+        .header("content-type", "application/x-amz-json-1.1")
+        .header("x-amz-target", format!("secretsmanager.{op}"))
+        .body(bytes::Bytes::from(body.to_string()))
+        .map_err(|_| None)?;
+    let reply = client
+        .call(ServiceId::SecretsManager, req)
+        .await
+        .map_err(Some)?;
+    serde_json::from_slice(&reply.body).map_err(|_| None)
+}
+
+fn decode_secret_bytes(payload: &Value) -> Option<Vec<u8>> {
+    match (
+        payload["SecretString"].as_str(),
+        payload["SecretBinary"].as_str(),
+    ) {
+        (Some(text), None) => Some(text.as_bytes().to_vec()),
+        (None, Some(binary)) => STANDARD.decode(binary).ok(),
+        _ => None,
+    }
+}
+
+/// Fetch secret values for `stack.outputs.exportSecrets` using the deploy credentials.
+pub(crate) async fn fetch_exported_secrets(
+    client: &PublicClient,
+    exports: &BTreeMap<String, SecretRef>,
+) -> Result<BTreeMap<String, Vec<u8>>, &'static str> {
+    let mut out = BTreeMap::new();
+    for (env_key, reference) in exports {
+        let SecretRef::SecretArn { secret_arn } = reference else {
+            return Err(SECRET);
+        };
+        let payload = secrets_manager_json(
+            client,
+            "GetSecretValue",
+            &json!({"SecretId": secret_arn.as_str()}),
+        )
+        .await
+        .map_err(|err| match err {
+            Some(PublicApiError::Response {
+                status: StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED,
+                ..
+            }) => DENIED,
+            _ => SECRET,
+        })?;
+        let bytes = decode_secret_bytes(&payload).ok_or(SECRET)?;
+        out.insert(env_key.clone(), bytes);
+    }
+    Ok(out)
 }
 
 impl Resolver<'_> {
@@ -49,20 +110,14 @@ impl Resolver<'_> {
                 Err(_) => body["SecretBinary"] = json!(STANDARD.encode(bytes)),
             }
         }
-        let req = Request::post("/")
-            .header("content-type", "application/x-amz-json-1.1")
-            .header("x-amz-target", format!("secretsmanager.{op}"))
-            .body(bytes::Bytes::from(body.to_string()))
-            .map_err(|_| Failure::Rejected)?;
-        let reply = self
-            .client
-            .call(ServiceId::SecretsManager, req)
+        secrets_manager_json(self.client, op, &body)
             .await
             .map_err(|err| match err {
-                PublicApiError::Response { code, .. } if code.is_not_found() => Failure::Missing,
+                Some(PublicApiError::Response { code, .. }) if code.is_not_found() => {
+                    Failure::Missing
+                }
                 _ => Failure::Rejected,
-            })?;
-        serde_json::from_slice(&reply.body).map_err(|_| Failure::Rejected)
+            })
     }
 
     /// A pending create may recover a lost reply only for this exact controller.
@@ -81,16 +136,8 @@ impl Resolver<'_> {
             Err(err) => return Err(err),
             Ok(current) => {
                 let live = version(&current)?;
-                let same = match (
-                    current["SecretString"].as_str(),
-                    current["SecretBinary"].as_str(),
-                ) {
-                    (Some(text), None) => model::crypto::sha256(text.as_bytes()),
-                    (None, Some(binary)) => model::crypto::sha256(
-                        &STANDARD.decode(binary).map_err(|_| Failure::Rejected)?,
-                    ),
-                    _ => return Err(Failure::Rejected),
-                } == model::crypto::sha256(value);
+                let existing = decode_secret_bytes(&current).ok_or(Failure::Rejected)?;
+                let same = model::crypto::sha256(&existing) == model::crypto::sha256(value);
                 if let Some(old) = expected {
                     if live != *old
                         && !(same
@@ -145,10 +192,6 @@ fn version(reply: &Value) -> Result<Version, Failure> {
     }
     Ok(version)
 }
-
-use k8s_openapi::api::core::v1::Secret;
-use stack::spec::{SecretRef, StackSpec, ValidatedStack};
-use std::collections::BTreeMap;
 
 /// Group by Secret, then by key, so every consumer sees the same source snapshot.
 pub(crate) fn grouped(

@@ -9,8 +9,7 @@ use crate::{
     ControllerContext, IdentityError,
     secret_resolver::{Checkpoint, Failure, Resolver, Version},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
-use http::{Request, StatusCode};
+use contracts::stack_rpc::Summary;
 use k8s_openapi::{
     ByteString,
     api::core::v1::{ConfigMap, Event, Secret},
@@ -25,32 +24,32 @@ use kube::{
 use serde_json::{Value, json};
 use stack::{
     deploy::DeployError,
-    engine::{ChangeAction, DriverError, EngineError, StateError},
-    spec::SecretRef,
+    engine::{ChangeAction, DriftReport, DriverError, EngineError, StackTarget, StateError},
 };
+use stack_client::StackRegistryClient;
 use std::{collections::BTreeMap, sync::Arc};
-use transport::public_client::{PublicApiError, PublicClient, ServiceId};
+use transport::public_client::PublicClient;
 
-pub const GROUP: &str = "stack.gamja.io";
-pub const VERSION: &str = "v1alpha1";
-pub const FINALIZER: &str = "stack.gamja.io/cleanup";
+const GROUP: &str = "stack.gamja.io";
+const VERSION: &str = "v1alpha1";
+const FINALIZER: &str = "stack.gamja.io/cleanup";
 pub const INVALID: &str = "ValidationFailed";
-pub const SECRET: &str = "SecretResolveFailed";
-pub const API: &str = "KubernetesError";
+pub(crate) const SECRET: &str = "SecretResolveFailed";
+pub(crate) const API: &str = "KubernetesError";
 pub const DENIED: &str = "AccessDenied";
-pub const FOREIGN: &str = "ManagedElsewhere";
+pub(crate) const FOREIGN: &str = "ManagedElsewhere";
 pub const PLAN: &str = "PlanError";
 pub const APPLY: &str = "ApplyFailed";
-pub const READY: &str = "Reconciled";
-pub const EXPIRED: &str = "Expired";
+pub(crate) const READY: &str = "Reconciled";
+pub(crate) const EXPIRED: &str = "Expired";
 pub const ROLE_ARN_REQUIRED: &str = "RoleArnRequired";
-pub const NAMESPACE_NOT_ENROLLED: &str = "NamespaceNotEnrolled";
-pub const STACK_BUSY: &str = "StackBusy";
-pub const APPLYING: &str = "Applying";
-pub const DRIFTED: &str = "Drifted";
-pub const MAIN_DEPLOYMENT_MISSING: &str = "MainDeploymentMissing";
+const NAMESPACE_NOT_ENROLLED: &str = "NamespaceNotEnrolled";
+const STACK_BUSY: &str = "StackBusy";
+pub(crate) const APPLYING: &str = "Applying";
+pub(crate) const DRIFTED: &str = "Drifted";
+const MAIN_DEPLOYMENT_MISSING: &str = "MainDeploymentMissing";
 
-pub type Journal = BTreeMap<String, Option<Version>>;
+pub(crate) type Journal = BTreeMap<String, Option<Version>>;
 
 /// Typed reconcile failure carrying a stable Kubernetes condition reason and sanitized message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,37 +59,26 @@ pub struct ReconcileError {
 }
 
 impl ReconcileError {
-    pub fn new(reason: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(reason: &'static str, message: impl Into<String>) -> Self {
         Self {
             reason,
             message: message.into(),
-        }
-    }
-
-    pub fn from_reason(reason: &'static str) -> Self {
-        Self {
-            reason,
-            message: reason.to_owned(),
         }
     }
 }
 
 impl From<&'static str> for ReconcileError {
     fn from(reason: &'static str) -> Self {
-        Self::from_reason(reason)
+        Self::new(reason, reason)
     }
 }
 
-pub fn api_resource(kind: &'static str) -> ApiResource {
+pub(crate) fn api_resource(kind: &'static str) -> ApiResource {
     ApiResource::from_gvk(&GroupVersionKind::gvk(GROUP, VERSION, kind))
 }
 
-pub fn manager_id(cluster: &str, ns: &str, name: &str) -> String {
-    format!("operator:{cluster}/{ns}/{name}")
-}
-
 /// Parse an operator manager coordinate `"operator:{cluster}/{ns}/{name}"`.
-pub fn parse_operator_manager(manager: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn parse_operator_manager(manager: &str) -> Option<(&str, &str, &str)> {
     let rest = manager.strip_prefix("operator:")?;
     let mut parts = rest.split('/');
     let cluster = parts.next()?;
@@ -119,7 +107,7 @@ pub fn validate_role_arn(
 }
 
 /// Acquire namespace-scoped Web-Identity STS credentials and build a signed `PublicClient`.
-pub async fn build_public_client(
+pub(crate) async fn build_public_client(
     ctx: &ControllerContext,
     ns: &str,
     role: &str,
@@ -188,18 +176,16 @@ pub fn deploy_error(err: DeployError) -> ReconcileError {
             let reason = engine_error_reason(engine, APPLY);
             ReconcileError::new(reason, engine.to_string())
         }
-        DeployError::State(StateError::ManagedElsewhere { .. }) => {
-            ReconcileError::from_reason(FOREIGN)
-        }
-        DeployError::State(StateError::StackBusy { .. }) => ReconcileError::from_reason(STACK_BUSY),
+        DeployError::State(StateError::ManagedElsewhere { .. }) => ReconcileError::from(FOREIGN),
+        DeployError::State(StateError::StackBusy { .. }) => ReconcileError::from(STACK_BUSY),
         DeployError::State(ref state) => ReconcileError::new(APPLY, state.to_string()),
         DeployError::Branch(contracts::branch_stack::StackBranchError::Unauthorized(_)) => {
-            ReconcileError::from_reason(DENIED)
+            ReconcileError::from(DENIED)
         }
         DeployError::Branch(_) => ReconcileError::new(APPLY, err.to_string()),
         DeployError::ApplyFailed(failed) => {
             if failed.access_denied {
-                ReconcileError::from_reason(DENIED)
+                ReconcileError::from(DENIED)
             } else {
                 ReconcileError::new(APPLY, format!("mutation failed for {}", failed.addr))
             }
@@ -211,7 +197,7 @@ pub fn deploy_error(err: DeployError) -> ReconcileError {
     }
 }
 
-pub fn change_action_labels(action: ChangeAction) -> Option<(&'static str, &'static str)> {
+fn change_action_labels(action: ChangeAction) -> Option<(&'static str, &'static str)> {
     match action {
         ChangeAction::Create => Some(("create", "Created")),
         ChangeAction::Delete => Some(("delete", "Deleted")),
@@ -221,7 +207,7 @@ pub fn change_action_labels(action: ChangeAction) -> Option<(&'static str, &'sta
     }
 }
 
-pub fn plan_resource_counts(plan: &stack::engine::Plan, total: usize) -> Value {
+pub(crate) fn plan_resource_counts(plan: &stack::engine::Plan, total: usize) -> Value {
     let mut counts = json!({"total": total, "create": 0, "update": 0, "delete": 0, "orphan": 0});
     for change in &plan.changes {
         if let Some((key, _)) = change_action_labels(change.action) {
@@ -231,37 +217,26 @@ pub fn plan_resource_counts(plan: &stack::engine::Plan, total: usize) -> Value {
     counts
 }
 
-/// Verify a post-apply observation has no errors or pending changes and that
-/// target ownership and committed spec digest still match before publishing readiness.
-/// Returns the committed inventory size for status resource counts.
-pub async fn verify_post_apply(
-    registry: &stack_client::StackRegistryClient,
-    target: &stack::engine::StackTarget,
+/// Fetch a stack registry target and fail closed if another manager owns it.
+pub(crate) async fn registry_get_owned(
+    client: &Arc<PublicClient>,
+    target: &StackTarget,
     manager: &str,
-    expected_spec_digest: &str,
-    post_drift: &stack::engine::DriftReport,
-    pending_reason: &'static str,
-) -> Result<usize, ReconcileError> {
-    if post_drift.plan.has_errors() {
-        return Err(deploy_error(DeployError::Engine(EngineError::PlanErrors(
-            post_drift.plan.errors.clone(),
-        ))));
+) -> Result<(StackRegistryClient, Summary, Vec<u8>), &'static str> {
+    let registry = StackRegistryClient::public(client.clone(), vec![]);
+    let (summary, _, stored) = registry.get(target).await.map_err(|_| PLAN)?;
+    if summary
+        .manager
+        .as_ref()
+        .is_some_and(|owner| owner != manager)
+    {
+        return Err(FOREIGN);
     }
-    if post_drift.has_drift {
-        return Err(pending_reason.into());
-    }
-    let (summary, record, _) = registry.get(target).await.map_err(|_| PLAN)?;
-    if summary.manager.as_deref() != Some(manager) {
-        return Err(FOREIGN.into());
-    }
-    if summary.spec_digest != expected_spec_digest {
-        return Err(pending_reason.into());
-    }
-    Ok(record.inventory().len())
+    Ok((registry, summary, stored))
 }
 
 /// Desired state of the optional `{name}-gamja` output Secret.
-pub enum SecretOutput {
+pub(crate) enum SecretOutput {
     /// Not managed by this CR kind (`GamjaStack`).
     Unmanaged,
     /// Must be absent if owned by this CR (`GamjaPreview` without `exportSecrets`).
@@ -270,87 +245,27 @@ pub enum SecretOutput {
     Present(BTreeMap<String, Vec<u8>>),
 }
 
-/// Desired output publication or retirement intent for a verified `CrRun`.
-pub enum OutputIntent {
-    Publish {
-        config_map: BTreeMap<String, String>,
-        secret: SecretOutput,
-    },
-    Retire {
-        include_secret: bool,
-    },
-}
-
-impl OutputIntent {
-    pub fn publish_config_map(config_map: BTreeMap<String, String>) -> Self {
-        Self::Publish {
-            config_map,
-            secret: SecretOutput::Unmanaged,
-        }
-    }
-}
-
 fn is_version_conflict(err: &kube::Error) -> bool {
     matches!(err, kube::Error::Api(e) if matches!(e.code, 409 | 412))
 }
 
-/// Fetch secret values for `stack.outputs.exportSecrets` using the deploy credentials.
-pub async fn fetch_exported_secrets(
-    client: &PublicClient,
-    exports: &BTreeMap<String, SecretRef>,
-) -> Result<BTreeMap<String, Vec<u8>>, &'static str> {
-    let mut out = BTreeMap::new();
-    for (env_key, reference) in exports {
-        let SecretRef::SecretArn { secret_arn } = reference else {
-            return Err(SECRET);
-        };
-        let body = json!({"SecretId": secret_arn.as_str()});
-        let req = Request::post("/")
-            .header("content-type", "application/x-amz-json-1.1")
-            .header("x-amz-target", "secretsmanager.GetSecretValue")
-            .body(bytes::Bytes::from(body.to_string()))
-            .map_err(|_| SECRET)?;
-        let reply = client
-            .call(ServiceId::SecretsManager, req)
-            .await
-            .map_err(|err| match err {
-                PublicApiError::Response {
-                    status: StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED,
-                    ..
-                } => DENIED,
-                _ => SECRET,
-            })?;
-        let payload: Value = serde_json::from_slice(&reply.body).map_err(|_| SECRET)?;
-        let bytes = match (
-            payload["SecretString"].as_str(),
-            payload["SecretBinary"].as_str(),
-        ) {
-            (Some(text), None) => text.as_bytes().to_vec(),
-            (None, Some(binary)) => STANDARD.decode(binary).map_err(|_| SECRET)?,
-            _ => return Err(SECRET),
-        };
-        out.insert(env_key.clone(), bytes);
-    }
-    Ok(out)
-}
-
 /// Shared custom-resource handle encapsulating finalizers, status patches, conditions,
 /// events, secret journaling, and owned output ConfigMap/Secret lifecycle.
-pub struct CrRun<'a> {
-    pub ctx: &'a ControllerContext,
-    pub api: Api<DynamicObject>,
-    pub gvk: ApiResource,
-    pub obj: DynamicObject,
-    pub name: String,
-    pub ns: String,
-    pub uid: String,
-    pub cluster: &'a str,
-    pub deleting: bool,
-    pub superseded: bool,
+pub(crate) struct CrRun<'a> {
+    pub(crate) ctx: &'a ControllerContext,
+    api: Api<DynamicObject>,
+    gvk: ApiResource,
+    pub(crate) obj: DynamicObject,
+    pub(crate) name: String,
+    pub(crate) ns: String,
+    pub(crate) uid: String,
+    pub(crate) cluster: &'a str,
+    pub(crate) deleting: bool,
+    superseded: bool,
 }
 
 impl<'a> CrRun<'a> {
-    pub async fn load(
+    pub(crate) async fn load(
         ctx: &'a ControllerContext,
         ns: &str,
         name: &str,
@@ -382,9 +297,13 @@ impl<'a> CrRun<'a> {
         }))
     }
 
+    pub(crate) fn manager_id(&self) -> String {
+        format!("operator:{}/{}/{}", self.cluster, self.ns, self.name)
+    }
+
     /// Confirm the live CR still has the same UID, generation, and deletion state
     /// before publishing status updates or fresh outputs.
-    pub async fn ensure_unchanged(&mut self) -> Result<(), &'static str> {
+    pub(crate) async fn ensure_unchanged(&mut self) -> Result<(), &'static str> {
         let Some(current) = self.api.get_opt(&self.name).await.map_err(|_| API)? else {
             self.superseded = true;
             return Err(APPLYING);
@@ -401,7 +320,7 @@ impl<'a> CrRun<'a> {
 
     /// Ensure the cleanup finalizer is installed on active CRs and short-circuit deletes
     /// that never recorded a prior deployment. Returns `Ok(None)` when nothing remains to do.
-    pub async fn prepare_lifecycle(&mut self) -> Result<Option<Value>, &'static str> {
+    pub(crate) async fn prepare_lifecycle(&mut self) -> Result<Option<Value>, &'static str> {
         if !self.has_finalizer() {
             if self.deleting {
                 return Ok(None);
@@ -416,7 +335,7 @@ impl<'a> CrRun<'a> {
         Ok(Some(prior))
     }
 
-    pub fn has_finalizer(&self) -> bool {
+    fn has_finalizer(&self) -> bool {
         self.obj.finalizers().iter().any(|f| f == FINALIZER)
     }
 
@@ -435,7 +354,7 @@ impl<'a> CrRun<'a> {
         Ok(())
     }
 
-    pub async fn set_finalizer(&mut self, add: bool) -> Result<(), &'static str> {
+    pub(crate) async fn set_finalizer(&mut self, add: bool) -> Result<(), &'static str> {
         let mut items = self.obj.finalizers().to_vec();
         if add {
             if !items.iter().any(|f| f == FINALIZER) {
@@ -457,7 +376,7 @@ impl<'a> CrRun<'a> {
         self.apply_patch_result(res)
     }
 
-    pub async fn save_status(&mut self, status: Value) -> Result<(), &'static str> {
+    pub(crate) async fn save_status(&mut self, status: Value) -> Result<(), &'static str> {
         let patch = json!({
             "metadata": {
                 "resourceVersion": self.obj.resource_version().ok_or(API)?
@@ -471,7 +390,7 @@ impl<'a> CrRun<'a> {
         self.apply_patch_result(res)
     }
 
-    pub fn load_secret_journal(&self) -> Result<Journal, &'static str> {
+    pub(crate) fn load_secret_journal(&self) -> Result<Journal, &'static str> {
         let mut journal = Journal::new();
         if let Some(entries) = self.obj.data["status"].get("secretVersions") {
             for entry in entries.as_array().ok_or(SECRET)? {
@@ -489,7 +408,7 @@ impl<'a> CrRun<'a> {
         Ok(journal)
     }
 
-    pub async fn checkpoint_secrets(&mut self, journal: &Journal) -> Result<(), &'static str> {
+    async fn checkpoint_secrets(&mut self, journal: &Journal) -> Result<(), &'static str> {
         let versions: Vec<_> = journal
             .iter()
             .map(|(name, v)| {
@@ -554,7 +473,7 @@ impl<'a> CrRun<'a> {
     }
 
     /// Atomically patch additional status fields together with `observedGeneration` and outcome conditions.
-    pub async fn save_status_with_outcome(
+    pub(crate) async fn save_status_with_outcome(
         &mut self,
         status: Value,
         reason: &'static str,
@@ -566,7 +485,7 @@ impl<'a> CrRun<'a> {
     }
 
     /// Standard GamjaStack/GamjaPreview condition transition for a reconcile outcome reason.
-    pub async fn set_outcome_condition(
+    pub(crate) async fn set_outcome_condition(
         &mut self,
         reason: &'static str,
         message: &str,
@@ -575,7 +494,7 @@ impl<'a> CrRun<'a> {
             .await
     }
 
-    pub async fn emit_event(&self, reason: &str, message: &str, warning: bool) {
+    pub(crate) async fn emit_event(&self, reason: &str, message: &str, warning: bool) {
         let events = Api::<Event>::namespaced(self.ctx.client.clone(), &self.ns);
         let now = Timestamp::now().to_string();
         let Ok(event) = serde_json::from_value(json!({
@@ -594,7 +513,7 @@ impl<'a> CrRun<'a> {
         let _ = events.create(&PostParams::default(), &event).await;
     }
 
-    pub async fn emit_change_events(&self, applied: &[stack::engine::AppliedChange]) {
+    pub(crate) async fn emit_change_events(&self, applied: &[stack::engine::AppliedChange]) {
         for change in applied {
             if let Some((_, reason)) = change_action_labels(change.action) {
                 self.emit_event(reason, reason, false).await;
@@ -620,12 +539,57 @@ impl<'a> CrRun<'a> {
         Ok(())
     }
 
-    pub async fn resolve_secrets(
+    /// Verify a post-apply observation has no errors or pending changes and that
+    /// target ownership and committed spec digest still match before publishing readiness.
+    /// Returns the committed inventory size for status resource counts.
+    pub(crate) async fn verify_post_apply(
+        &mut self,
+        registry: &StackRegistryClient,
+        target: &StackTarget,
+        post_drift: &DriftReport,
+        pending_reason: &'static str,
+        pending_total: Option<usize>,
+    ) -> Result<usize, ReconcileError> {
+        if post_drift.plan.has_errors() {
+            return Err(deploy_error(DeployError::Engine(EngineError::PlanErrors(
+                post_drift.plan.errors.clone(),
+            ))));
+        }
+        if post_drift.has_drift {
+            self.ensure_unchanged().await?;
+            let total = match pending_total {
+                Some(total) => total,
+                None => registry
+                    .get(target)
+                    .await
+                    .map_err(|_| PLAN)?
+                    .1
+                    .inventory()
+                    .len(),
+            };
+            self.save_status(json!({
+                "resources": plan_resource_counts(&post_drift.plan, total)
+            }))
+            .await?;
+            return Err(pending_reason.into());
+        }
+        let manager = self.manager_id();
+        let (summary, record, _) = registry.get(target).await.map_err(|_| PLAN)?;
+        if summary.manager.as_deref() != Some(manager.as_str()) {
+            return Err(FOREIGN.into());
+        }
+        if summary.spec_digest != post_drift.plan.spec_digest.0 {
+            return Err(pending_reason.into());
+        }
+        Ok(record.inventory().len())
+    }
+
+    pub(crate) async fn resolve_secrets(
         &mut self,
         client: &PublicClient,
         input: stack::spec::ValidatedStack,
-        journal: &mut Journal,
     ) -> Result<stack::spec::ValidatedStack, &'static str> {
+        let mut journal = self.load_secret_journal()?;
         let ns = self.ns.clone();
         let uid = self.uid.clone();
         let resolver = Resolver {
@@ -634,13 +598,15 @@ impl<'a> CrRun<'a> {
             namespace: &ns,
             uid: &uid,
         };
-        resolver
-            .resolve(self.ctx.client.clone(), input, journal, self)
+        let resolved = resolver
+            .resolve(self.ctx.client.clone(), input, &mut journal, self)
             .await
-            .map_err(|_| SECRET)
+            .map_err(|_| SECRET)?;
+        stack::spec::ResolvedStackSpec::try_from(resolved.clone()).map_err(|_| SECRET)?;
+        Ok(resolved)
     }
 
-    pub async fn cleanup_secrets(
+    async fn cleanup_secrets(
         &self,
         client: &PublicClient,
         journal: Journal,
@@ -766,60 +732,58 @@ impl<'a> CrRun<'a> {
         }
     }
 
-    /// Reconcile desired output ConfigMap/Secret state for this verified CR run.
+    /// Publish owned `{name}-gamja` ConfigMap (and optional Secret) for this verified CR run.
     /// Returns the `status.outputs` merge-patch object when managing a Secret slot (`GamjaPreview`).
-    pub async fn apply_outputs(
+    pub(crate) async fn publish_outputs(
         &mut self,
-        intent: OutputIntent,
-    ) -> Result<Option<Value>, &'static str> {
+        config_map: BTreeMap<String, String>,
+        secret: SecretOutput,
+    ) -> Result<Value, &'static str> {
         self.ensure_unchanged().await?;
         let name = format!("{}-gamja", self.name);
-        match intent {
-            OutputIntent::Publish { config_map, secret } => {
-                // Retire removed credentials before updating the ConfigMap.
-                if matches!(secret, SecretOutput::Absent) {
-                    self.delete_owned_resource::<Secret>(&name).await?;
-                }
-                self.sync_owned_resource(&name, config_map, ConfigMap::default(), |cm| {
-                    &mut cm.data
-                })
-                .await?;
-                match secret {
-                    SecretOutput::Unmanaged => Ok(None),
-                    SecretOutput::Absent => {
-                        Ok(Some(json!({"configMap": name, "secret": Value::Null})))
-                    }
-                    SecretOutput::Present(data) => {
-                        let encoded = data.into_iter().map(|(k, v)| (k, ByteString(v))).collect();
-                        let base = Secret {
-                            type_: Some("Opaque".into()),
-                            ..Default::default()
-                        };
-                        self.sync_owned_resource(&name, encoded, base, |s| &mut s.data)
-                            .await?;
-                        Ok(Some(json!({"configMap": name, "secret": name})))
-                    }
-                }
-            }
-            OutputIntent::Retire { include_secret } => {
-                if include_secret {
-                    self.delete_owned_resource::<Secret>(&name).await?;
-                }
-                self.delete_owned_resource::<ConfigMap>(&name).await?;
-                Ok(None)
+        // Retire removed credentials before updating the ConfigMap.
+        if matches!(secret, SecretOutput::Absent) {
+            self.delete_owned_resource::<Secret>(&name).await?;
+        }
+        self.sync_owned_resource(&name, config_map, ConfigMap::default(), |cm| &mut cm.data)
+            .await?;
+        match secret {
+            SecretOutput::Unmanaged => Ok(Value::Null),
+            SecretOutput::Absent => Ok(json!({"configMap": name, "secret": Value::Null})),
+            SecretOutput::Present(data) => {
+                let encoded = data.into_iter().map(|(k, v)| (k, ByteString(v))).collect();
+                let base = Secret {
+                    type_: Some("Opaque".into()),
+                    ..Default::default()
+                };
+                self.sync_owned_resource(&name, encoded, base, |s| &mut s.data)
+                    .await?;
+                Ok(json!({"configMap": name, "secret": name}))
             }
         }
     }
 
+    /// Delete owned `{name}-gamja` Kubernetes output resources for this verified CR run.
+    pub(crate) async fn retire_output_objects(
+        &mut self,
+        include_secret: bool,
+    ) -> Result<(), &'static str> {
+        self.ensure_unchanged().await?;
+        let name = format!("{}-gamja", self.name);
+        if include_secret {
+            self.delete_owned_resource::<Secret>(&name).await?;
+        }
+        self.delete_owned_resource::<ConfigMap>(&name).await
+    }
+
     /// Retire owned Kubernetes output resources before cleaning up journaled Secrets Manager entries.
-    pub async fn retire_outputs(
+    pub(crate) async fn retire_outputs(
         &mut self,
         client: &PublicClient,
         journal: Journal,
         include_secret: bool,
     ) -> Result<(), &'static str> {
-        self.apply_outputs(OutputIntent::Retire { include_secret })
-            .await?;
+        self.retire_output_objects(include_secret).await?;
         self.cleanup_secrets(client, journal).await
     }
 }

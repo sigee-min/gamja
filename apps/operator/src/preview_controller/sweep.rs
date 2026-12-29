@@ -18,7 +18,7 @@
 //!     (4096 × 32 B = 128 KiB worst case per active discovery/account).
 //! - Locks are never held across `.await`; every async step revalidates captured epochs and scope.
 
-use super::{KIND, PreviewController};
+use super::{KIND, PreviewController, deploy_client_for};
 use crate::{
     ControllerContext,
     reconcile::{api_resource, build_public_client, parse_operator_manager, validate_role_arn},
@@ -30,10 +30,10 @@ use kube::{
 use model::crypto::sha256;
 use stack::{
     deploy::destroy_branch,
-    engine::{ApplyOptions, StackTarget},
+    engine::StackTarget,
     target::{BranchName, Target},
 };
-use stack_client::{StackDeployClient, StackRegistryClient};
+use stack_client::StackRegistryClient;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Bound,
@@ -43,9 +43,9 @@ use std::{
 use transport::public_client::PublicClient;
 
 /// Default interval between leader-only orphan sweeps (10 minutes).
-pub const DEFAULT_ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(600);
+pub(super) const DEFAULT_ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(600);
 /// Default grace period after a preview CR disappears before destroying its branch (1 hour).
-pub const DEFAULT_ORPHAN_GRACE_PERIOD: Duration = Duration::from_secs(3600);
+pub(super) const DEFAULT_ORPHAN_GRACE_PERIOD: Duration = Duration::from_secs(3600);
 /// Hard cap on pages traversed per discovery kind or account listing pass.
 const MAX_PAGES_PER_PASS: usize = 4096;
 const DISCOVERY_KINDS: [(&str, &str, &str); 2] = [
@@ -98,16 +98,16 @@ pub struct SweepScope {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OrphanCandidate {
-    pub stack: String,
-    pub branch: BranchName,
-    pub manager: String,
-    pub cr_namespace: String,
-    pub cr_name: String,
+struct OrphanCandidate {
+    stack: String,
+    branch: BranchName,
+    manager: String,
+    cr_namespace: String,
+    cr_name: String,
 }
 
 /// Pure eligibility filter refusing non-branch targets (incl. `main`), `cli`, and other clusters.
-pub fn orphan_candidate(
+fn orphan_candidate(
     this_cluster_uid: &str,
     registry_key: &str,
     manager: Option<&str>,
@@ -393,13 +393,9 @@ impl SweepState {
         if !matches!(self.phase, SweepPhase::Active { .. }) {
             return;
         }
-        let prev_changed = prev.is_some();
-        let affected: Vec<String> = prev
-            .map(|p| p.scope.account)
-            .into_iter()
-            .chain([scope.account.clone()])
-            .collect();
-        for target_account in affected {
+        let prev_account = prev.map(|p| p.scope.account);
+        let prev_changed = prev_account.is_some();
+        for target_account in prev_account.into_iter().chain([scope.account.clone()]) {
             let needs_reset = matches!(
                 &self.phase,
                 SweepPhase::Active { accounts, .. }
@@ -421,11 +417,7 @@ impl SweepState {
 
     fn abort_discovery(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
-        if let SweepPhase::Discovering(disc) = &mut self.phase {
-            *disc = DiscoveryState::default();
-        } else {
-            self.phase = SweepPhase::default();
-        }
+        self.phase = SweepPhase::default();
     }
 
     fn finish_account_listing(&mut self, account: &str) {
@@ -451,7 +443,12 @@ impl SweepState {
         acct.cleanup_done = empty;
     }
 
-    fn next_listing_account(&mut self, can_drain: bool, can_fetch: bool) -> Option<(String, bool)> {
+    fn next_listing_account(&mut self, budget: &SweepLimits) -> Option<(String, bool)> {
+        if budget.max_lookups == 0 {
+            return None;
+        }
+        let can_drain = budget.max_candidates > 0;
+        let can_fetch = budget.max_registry_pages > 0;
         let SweepPhase::Active {
             accounts,
             next_account,
@@ -727,10 +724,7 @@ impl PreviewController {
     ) {
         let preview_res = api_resource(KIND);
         loop {
-            let can_drain = budget.max_candidates > 0 && budget.max_lookups > 0;
-            let can_fetch = budget.max_registry_pages > 0 && budget.max_lookups > 0;
-            let Some((account, has_pending)) =
-                self.sweep.lock().next_listing_account(can_drain, can_fetch)
+            let Some((account, has_pending)) = self.sweep.lock().next_listing_account(budget)
             else {
                 break;
             };
@@ -937,132 +931,148 @@ impl PreviewController {
                 }
             };
             budget.max_lookups -= 2;
-
-            // Revalidate live CR absence immediately before destroy.
-            let api = Api::<DynamicObject>::namespaced_with(
-                ctx.client.clone(),
-                &task.candidate.cr_namespace,
-                &preview_res,
-            );
-            match api.get_opt(&task.candidate.cr_name).await {
-                Ok(None) => {}
-                Ok(Some(_)) => {
-                    self.sweep.lock().clear_missing(task.epoch, &task.target);
-                    continue;
-                }
-                Err(_) => continue,
-            }
-
-            let destroy_client = match build_public_client(
-                ctx,
-                &task.selected.scope.namespace,
-                &task.selected.scope.role_arn,
-            )
-            .await
+            if self
+                .execute_cleanup_task(ctx, &preview_res, task, now_ms, grace_ms, budget)
+                .await
             {
-                Ok(client) => client,
-                Err(err) => {
-                    model::log::warn(
-                        "gamja-operator",
-                        "orphan preview cleanup skipped: scope client failed",
-                        &[
-                            model::log::Field::display("target", &task.target),
-                            model::log::Field::str("manager", &task.candidate.manager),
-                            model::log::Field::str("namespace", &task.selected.scope.namespace),
-                            model::log::Field::str("role_arn", &task.selected.scope.role_arn),
-                            model::log::Field::str("error", err),
-                        ],
-                    );
-                    continue;
-                }
-            };
-
-            if !self
-                .sweep
-                .lock()
-                .is_cleanup_current(&task, now_ms, grace_ms)
-            {
-                continue;
-            }
-
-            // Revalidate authoritative registry ownership and target immediately before destroy.
-            let registry = StackRegistryClient::public(destroy_client.clone(), vec![]);
-            let Ok((summary, _, _)) = registry.get(&task.target).await else {
-                continue;
-            };
-            let key = format!("{}/{}", task.target.stack, task.target.target);
-            if !orphan_candidate(&self.cluster_uid, &key, summary.manager.as_deref())
-                .is_some_and(|fresh| fresh.manager == task.candidate.manager)
-            {
-                self.sweep.lock().clear_missing(task.epoch, &task.target);
-                continue;
-            }
-
-            // Re-check leadership, account epoch, complete status, grace, and current scope right before destroy.
-            if !self
-                .sweep
-                .lock()
-                .is_cleanup_current(&task, now_ms, grace_ms)
-            {
-                continue;
-            }
-
-            budget.max_cleanups -= 1;
-            let deploy_client =
-                StackDeployClient::public(destroy_client).with_apply_options(ApplyOptions {
-                    holder: format!("orphan-sweep-{}", self.cluster_uid),
-                    ..Default::default()
-                });
-            let started = std::time::Instant::now();
-            match destroy_branch(
-                &deploy_client,
-                &task.target.account,
-                &task.candidate.stack,
-                &task.candidate.branch,
-                &task.candidate.manager,
-            )
-            .await
-            {
-                Ok(_) => {
-                    let mut state = self.sweep.lock();
-                    if state.epoch == task.epoch {
-                        state.clear_missing(task.epoch, &task.target);
-                        if state
-                            .known_scopes
-                            .get(&task.candidate.manager)
-                            .is_some_and(|e| {
-                                Some(e.rev) == task.selected.recorded_rev
-                                    && e.scope == task.selected.scope
-                            })
-                        {
-                            state.known_scopes.remove(&task.candidate.manager);
-                        }
-                    }
-                    drop(state);
-                    ctx.metrics.record_reconcile(
-                        "GamjaPreviewOrphanSweep",
-                        "Destroyed",
-                        started.elapsed(),
-                    );
-                    destroyed += 1;
-                }
-                Err(err) => {
-                    ctx.metrics.record_reconcile(
-                        "GamjaPreviewOrphanSweep",
-                        "Failed",
-                        started.elapsed(),
-                    );
-                    model::log::warn(
-                        "gamja-operator",
-                        "orphan preview sweep failed",
-                        &[
-                            model::log::Field::display("target", &task.target),
-                            model::log::Field::display("error", &err),
-                        ],
-                    );
-                }
+                destroyed += 1;
             }
         }
         (destroyed, visits)
+    }
+
+    async fn execute_cleanup_task(
+        &self,
+        ctx: &ControllerContext,
+        preview_res: &kube::core::ApiResource,
+        task: CleanupTask,
+        now_ms: u64,
+        grace_ms: u64,
+        budget: &mut SweepLimits,
+    ) -> bool {
+        // Revalidate live CR absence immediately before destroy.
+        let api = Api::<DynamicObject>::namespaced_with(
+            ctx.client.clone(),
+            &task.candidate.cr_namespace,
+            preview_res,
+        );
+        match api.get_opt(&task.candidate.cr_name).await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                self.sweep.lock().clear_missing(task.epoch, &task.target);
+                return false;
+            }
+            Err(_) => return false,
+        }
+
+        let destroy_client = match build_public_client(
+            ctx,
+            &task.selected.scope.namespace,
+            &task.selected.scope.role_arn,
+        )
+        .await
+        {
+            Ok(client) => client,
+            Err(err) => {
+                model::log::warn(
+                    "gamja-operator",
+                    "orphan preview cleanup skipped: scope client failed",
+                    &[
+                        model::log::Field::display("target", &task.target),
+                        model::log::Field::str("manager", &task.candidate.manager),
+                        model::log::Field::str("namespace", &task.selected.scope.namespace),
+                        model::log::Field::str("role_arn", &task.selected.scope.role_arn),
+                        model::log::Field::str("error", err),
+                    ],
+                );
+                return false;
+            }
+        };
+
+        if !self
+            .sweep
+            .lock()
+            .is_cleanup_current(&task, now_ms, grace_ms)
+        {
+            return false;
+        }
+
+        // Revalidate authoritative registry ownership and target immediately before destroy.
+        let registry = StackRegistryClient::public(destroy_client.clone(), vec![]);
+        let Ok((summary, _, _)) = registry.get(&task.target).await else {
+            return false;
+        };
+        let key = format!("{}/{}", task.target.stack, task.target.target);
+        if !orphan_candidate(&self.cluster_uid, &key, summary.manager.as_deref())
+            .is_some_and(|fresh| fresh.manager == task.candidate.manager)
+        {
+            self.sweep.lock().clear_missing(task.epoch, &task.target);
+            return false;
+        }
+
+        // Re-check leadership, account epoch, complete status, grace, and current scope right before destroy.
+        if !self
+            .sweep
+            .lock()
+            .is_cleanup_current(&task, now_ms, grace_ms)
+        {
+            return false;
+        }
+
+        budget.max_cleanups -= 1;
+        let deploy_client = deploy_client_for(
+            &destroy_client,
+            format!("orphan-sweep-{}", self.cluster_uid),
+        );
+        let started = std::time::Instant::now();
+        match destroy_branch(
+            &deploy_client,
+            &task.target.account,
+            &task.candidate.stack,
+            &task.candidate.branch,
+            &task.candidate.manager,
+        )
+        .await
+        {
+            Ok(_) => {
+                let mut state = self.sweep.lock();
+                if state.epoch == task.epoch {
+                    state.clear_missing(task.epoch, &task.target);
+                    if state
+                        .known_scopes
+                        .get(&task.candidate.manager)
+                        .is_some_and(|e| {
+                            Some(e.rev) == task.selected.recorded_rev
+                                && e.scope == task.selected.scope
+                        })
+                    {
+                        state.known_scopes.remove(&task.candidate.manager);
+                    }
+                }
+                drop(state);
+                ctx.metrics.record_reconcile(
+                    "GamjaPreviewOrphanSweep",
+                    "Destroyed",
+                    started.elapsed(),
+                );
+                true
+            }
+            Err(err) => {
+                ctx.metrics.record_reconcile(
+                    "GamjaPreviewOrphanSweep",
+                    "Failed",
+                    started.elapsed(),
+                );
+                model::log::warn(
+                    "gamja-operator",
+                    "orphan preview sweep failed",
+                    &[
+                        model::log::Field::display("target", &task.target),
+                        model::log::Field::display("error", &err),
+                    ],
+                );
+                false
+            }
+        }
     }
 }

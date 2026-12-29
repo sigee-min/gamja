@@ -5,16 +5,16 @@
 //! `TokenRequest` -> STS `WebIdentityProvider` credential management.
 #![forbid(unsafe_code)]
 
-pub mod config;
+mod config;
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod crd;
-pub mod identity;
+mod identity;
 mod leader;
-pub mod metrics;
+mod metrics;
 pub mod preview_controller;
 pub mod reconcile;
-pub mod runtime;
+mod runtime;
 pub mod secret_resolver;
 pub mod server;
 pub mod stack_controller;

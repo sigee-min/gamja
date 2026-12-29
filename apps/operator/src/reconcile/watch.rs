@@ -1,7 +1,7 @@
 //! Shared primary + per-namespace related watch pipeline for `GamjaStack` and `GamjaPreview`.
 
 use super::{
-    GROUP, VERSION, api_resource,
+    api_resource,
     inventory::{
         CrEntry, CrKey, MAX_CONCURRENT_INIT_PAIRS, MAX_DIRTY_NAMESPACES, MAX_STARTS_PER_TURN,
         PollBudget, RefBatch, RelatedKind, StagedRelist, WatchInventory, after_cursor, defer_drop,
@@ -59,7 +59,6 @@ fn extract_cr<C: WatchedController>(obj: &DynamicObject) -> Option<(CrKey, CrEnt
     Some((
         CrKey {
             namespace,
-            kind: C::KIND,
             name: obj.name_any(),
         },
         CrEntry {
@@ -71,11 +70,10 @@ fn extract_cr<C: WatchedController>(obj: &DynamicObject) -> Option<(CrKey, CrEnt
     ))
 }
 
-fn cr_key_uid(obj: &DynamicObject, kind: &'static str) -> Option<(CrKey, String)> {
+fn cr_key_uid(obj: &DynamicObject) -> Option<(CrKey, String)> {
     Some((
         CrKey {
             namespace: obj.namespace()?,
-            kind,
             name: obj.name_any(),
         },
         obj.uid().unwrap_or_default(),
@@ -99,7 +97,7 @@ type RelatedMetaStream =
 
 fn map_watch_event<K: Resource>(
     event: WatchEvent<PartialObjectMeta<K>>,
-    kind: &'static str,
+    kind: &str,
     api_version: &str,
 ) -> WatchEvent<RelatedObj> {
     let project = |obj: PartialObjectMeta<K>| {
@@ -153,7 +151,6 @@ struct RelatedWatchTracker {
     inventory: WatchInventory,
     namespace: String,
     epoch: u64,
-    kind: &'static str,
     rel: RelatedKind,
     match_secret_refs: bool,
     match_owner: bool,
@@ -302,7 +299,6 @@ impl RelatedWatchTracker {
                         &self.namespace,
                         self.epoch,
                         self.rel,
-                        self.kind,
                         batch,
                     ) else {
                         return false;
@@ -383,7 +379,6 @@ impl TrackedWatcher {
                     &self.tracker.namespace,
                     self.tracker.epoch,
                     self.tracker.rel,
-                    self.tracker.kind,
                     &mut batch,
                 ) else {
                     return self.fence(batch.out);
@@ -558,8 +553,6 @@ pub(super) struct NamespaceSyncState {
 
 struct NamespaceWatchScheduler {
     client: kube::Client,
-    kind: &'static str,
-    api_version: String,
     gvk: ApiResource,
     inventory: WatchInventory,
     watch_owned_secrets: bool,
@@ -586,21 +579,20 @@ impl NamespaceWatchScheduler {
             + 'static,
         K::DynamicType: Default,
     {
-        let kind = self.kind;
-        let api_version = self.api_version.clone();
+        let kind = self.gvk.kind.clone();
+        let api_version = self.gvk.api_version.clone();
         let stream = watcher::watcher(
             Api::<PartialObjectMeta<K>>::namespaced(self.client.clone(), ns),
             Default::default(),
         )
         .default_backoff()
-        .map(move |res| res.map(|ev| map_watch_event(ev, kind, &api_version)))
+        .map(move |res| res.map(|ev| map_watch_event(ev, &kind, &api_version)))
         .boxed();
         TrackedWatcher {
             tracker: RelatedWatchTracker {
                 inventory: self.inventory.clone(),
                 namespace: ns.to_owned(),
                 epoch,
-                kind,
                 rel,
                 match_secret_refs: rel == RelatedKind::Secret,
                 match_owner: rel == RelatedKind::ConfigMap || self.watch_owned_secrets,
@@ -863,8 +855,6 @@ fn related_watch_stream(
 ) -> Pin<Box<dyn Stream<Item = ObjectRef<DynamicObject>> + Send>> {
     Box::pin(NamespaceWatchScheduler {
         client,
-        kind,
-        api_version: format!("{GROUP}/{VERSION}"),
         gvk: api_resource(kind),
         inventory,
         watch_owned_secrets,
@@ -1013,7 +1003,7 @@ impl<C: WatchedController, S> PrimaryWatchStream<C, S> {
                 }
             }
             Ok(WatchEvent::Delete(obj)) => {
-                if let Some((key, uid)) = cr_key_uid(&obj, C::KIND) {
+                if let Some((key, uid)) = cr_key_uid(&obj) {
                     self.inventory.delete_live(&key, &uid);
                 }
             }
@@ -1085,7 +1075,7 @@ async fn run_controller_watch<C: WatchedController>(
         .default_backoff()
         .filter(move |event| {
             let keep = match event {
-                Ok(WatchEvent::Delete(obj)) => cr_key_uid(obj, C::KIND)
+                Ok(WatchEvent::Delete(obj)) => cr_key_uid(obj)
                     .is_some_and(|(key, uid)| del_guard.should_apply_delete(&key, &uid)),
                 _ => true,
             };
@@ -1125,7 +1115,6 @@ async fn run_controller_watch<C: WatchedController>(
                 let name = obj.name_any();
                 let key = CrKey {
                     namespace: ns.clone(),
-                    kind: C::KIND,
                     name: name.clone(),
                 };
                 let Some(start_init) = state.inventory.begin_reconcile(&key, &uid) else {
@@ -1237,8 +1226,6 @@ async fn namespace_watch_scheduler_releases_ready_queue_and_parent_waker_on_drop
     ready.register_waker(&pw);
     let mut sched = NamespaceWatchScheduler {
         client: kube::Client::new(svc, "default"),
-        kind: "GamjaStack",
-        api_version: format!("{GROUP}/{VERSION}"),
         gvk: api_resource("GamjaStack"),
         inventory,
         watch_owned_secrets: true,

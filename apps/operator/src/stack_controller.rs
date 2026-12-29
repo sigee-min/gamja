@@ -3,9 +3,9 @@
 use crate::{
     ControllerContext,
     reconcile::{
-        APPLY, APPLYING, CrRun, DRIFTED, FOREIGN, INVALID, OutputIntent, PLAN, READY, SECRET,
-        WatchedController, build_public_client, deploy_error, engine_error_reason, manager_id,
-        plan_resource_counts, validate_role_arn, verify_post_apply,
+        APPLY, APPLYING, CrRun, DRIFTED, INVALID, PLAN, READY, SecretOutput, WatchedController,
+        build_public_client, deploy_error, engine_error_reason, plan_resource_counts,
+        registry_get_owned, validate_role_arn,
     },
 };
 use flate2::{Compression, write::GzEncoder};
@@ -106,40 +106,36 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
     }
     let client = build_public_client(cr.ctx, &cr.ns, &role).await?;
     let target = StackTarget::new(&account, &stack_name, "main");
-    let manager = manager_id(cr.cluster, &cr.ns, &cr.name);
-    let registry = StackRegistryClient::public(client.clone(), vec![]);
-    let (summary, _, stored) = registry.get(&target).await.map_err(|_| PLAN)?;
-    if summary
-        .manager
-        .as_ref()
-        .is_some_and(|owner| owner != &manager)
-    {
-        return Err(FOREIGN);
-    }
+    let manager = cr.manager_id();
+    let (registry, summary, stored) = registry_get_owned(&client, &target, &manager).await?;
     if prior.is_null() {
         cr.save_status(json!({"deployment": deployment})).await?;
     }
-    let mut journal = cr.load_secret_journal()?;
     let cfg = &cr.ctx.config;
     let scope = MainTarget {
         account: &account,
         region: &cfg.region,
     };
-    let (graph, compressed, outputs) = if let Some(input) = input {
-        let resolved = cr.resolve_secrets(&client, input, &mut journal).await?;
-        spec::ResolvedStackSpec::try_from(resolved.clone()).map_err(|_| SECRET)?;
+    let (graph, compressed, outputs, delete_journal) = if let Some(input) = input {
+        let resolved = cr.resolve_secrets(&client, input).await?;
         let graph = lower(&resolved, &scope).map_err(|_| INVALID)?;
         let outputs =
             Outputs::for_target(&resolved, &graph, &scope, &cfg.gamja_endpoint, &cfg.region);
         let mut gzip = GzEncoder::new(vec![], Compression::fast());
         gzip.write_all(spec::to_toml(resolved.as_spec()).as_bytes())
             .map_err(|_| INVALID)?;
-        (graph, gzip.finish().map_err(|_| INVALID)?, Some(outputs))
+        (
+            graph,
+            gzip.finish().map_err(|_| INVALID)?,
+            Some(outputs),
+            None,
+        )
     } else {
         (
             ResourceGraph::new(vec![]).map_err(|_| INVALID)?,
             stored,
             None,
+            Some(cr.load_secret_journal()?),
         )
     };
     let state = StackRegistryClient::public(client.clone(), compressed).managed(
@@ -202,28 +198,18 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
             .await
             .map_err(|e| engine_error_reason(&e, PLAN))?;
         let pending_reason = if drift_detected { DRIFTED } else { APPLYING };
-        if post_drift.has_drift && !post_drift.plan.has_errors() {
-            cr.ensure_unchanged().await?;
-            cr.save_status(json!({
-                "resources": plan_resource_counts(&post_drift.plan, graph.len())
-            }))
-            .await?;
-            return Err(pending_reason);
-        }
-        verify_post_apply(
+        cr.verify_post_apply(
             &registry,
             &target,
-            &manager,
-            &graph.spec_digest().0,
             &post_drift,
             pending_reason,
+            Some(graph.len()),
         )
         .await
         .map_err(|e| e.reason)?;
     }
     if let Some(data) = outputs {
-        cr.apply_outputs(OutputIntent::publish_config_map(data))
-            .await?;
+        cr.publish_outputs(data, SecretOutput::Unmanaged).await?;
         cr.ensure_unchanged().await?;
         cr.save_status_with_outcome(
             json!({
@@ -235,7 +221,8 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
         )
         .await
     } else {
-        cr.retire_outputs(&client, journal, false).await?;
+        cr.retire_outputs(&client, delete_journal.unwrap_or_default(), false)
+            .await?;
         cr.ensure_unchanged().await?;
         state.delete(&target).await.map_err(|_| APPLY)?;
         cr.ensure_unchanged().await?;
