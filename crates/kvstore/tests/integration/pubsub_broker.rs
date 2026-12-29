@@ -7,14 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{MockClock, RealKvTable, publish_on_test_worker};
+use common::{MockClock, RealKvTable, encode_bytes, publish_on_test_worker};
 use contracts::table::{AttributeValue, TableId};
-use kvstore::pubsub::{
-    ATTR_CH, ATTR_PAYLOAD, ATTR_PK, ATTR_SK, ATTR_TTL_SECS, MAX_SUBSCRIPTIONS_PER_CONN,
-    PUBSUB_TTL_SECS, PubSubBroker, PubSubConfig, PubSubScope, channel_stripe, parse_origin_pod,
-    pubsub_pk,
-};
-use kvstore::resp::{RespValue, RespVersion, encode_to_bytes};
+use kvstore::engine::schema::key_stripe;
+use kvstore::pubsub::{PubSubBroker, PubSubConfig, PubSubScope};
+use kvstore::resp::{RespValue, RespVersion};
 use model::time::Clock;
 
 const PUBSUB_TABLE_ID: TableId = TableId(9002);
@@ -50,11 +47,11 @@ async fn local_exact_and_pattern_pubsub_and_resp2_vs_resp3_encoding() {
         .unwrap();
     assert_eq!(ack.len(), 1);
     assert_eq!(
-        encode_to_bytes(&ack[0], RespVersion::Resp2),
+        encode_bytes(&ack[0], RespVersion::Resp2),
         Bytes::from_static(b"*3\r\n$9\r\nsubscribe\r\n$14\r\norders.created\r\n:1\r\n")
     );
     assert_eq!(
-        encode_to_bytes(&ack[0], RespVersion::Resp3),
+        encode_bytes(&ack[0], RespVersion::Resp3),
         Bytes::from_static(b">3\r\n$9\r\nsubscribe\r\n$14\r\norders.created\r\n:1\r\n")
     );
 
@@ -64,7 +61,7 @@ async fn local_exact_and_pattern_pubsub_and_resp2_vs_resp3_encoding() {
         .unwrap();
     assert_eq!(pack.len(), 1);
     assert_eq!(
-        encode_to_bytes(&pack[0], RespVersion::Resp3),
+        encode_bytes(&pack[0], RespVersion::Resp3),
         Bytes::from_static(b">3\r\n$10\r\npsubscribe\r\n$8\r\norders.*\r\n:1\r\n")
     );
 
@@ -175,34 +172,26 @@ async fn cross_pod_fanout_row_format_zero_local_echo_and_tenant_isolation() {
     assert_eq!(delivered, 1);
 
     // Verify exact `_gamja.kvstore.pubsub` row format and 30s TTL.
-    let expected_stripe = channel_stripe(b"chat.room1");
-    let expected_pk = pubsub_pk("tenant-a", "prod", 0, expected_stripe);
-    assert_eq!(
-        expected_pk,
-        format!("P:tenant-a:prod:0:{expected_stripe:02}")
-    );
-    assert_eq!(
-        pubsub_pk("tenant-a", "prod", 12, 3),
-        "P:tenant-a:prod:12:03"
-    );
+    let expected_stripe = key_stripe(b"chat.room1");
+    let expected_pk = format!("P:tenant-a:prod:0:{expected_stripe:02}");
     assert_eq!(table.row_count(), 1);
     let rows = table.rows_for_pk(&expected_pk);
     assert_eq!(rows.len(), 1);
     let (sk, item) = rows.into_iter().next().unwrap();
-    assert_eq!(parse_origin_pod(&sk), Some("pod-a"));
-    assert_eq!(item.get(ATTR_PK), Some(&AttributeValue::S(expected_pk)));
-    assert_eq!(item.get(ATTR_SK), Some(&AttributeValue::S(sk)));
+    assert_eq!(sk.splitn(3, ':').nth(2), Some("pod-a"));
+    assert_eq!(item.get("pk"), Some(&AttributeValue::S(expected_pk)));
+    assert_eq!(item.get("sk"), Some(&AttributeValue::S(sk)));
     assert_eq!(
-        item.get(ATTR_CH),
+        item.get("ch"),
         Some(&AttributeValue::S("chat.room1".to_owned()))
     );
     assert_eq!(
-        item.get(ATTR_PAYLOAD),
+        item.get("payload"),
         Some(&AttributeValue::B(b"hello-world".to_vec()))
     );
-    let expected_ttl = (clock.now_ms() / 1_000) + PUBSUB_TTL_SECS;
+    let expected_ttl = (clock.now_ms() / 1_000) + 30;
     assert_eq!(
-        item.get(ATTR_TTL_SECS),
+        item.get("ttl_secs"),
         Some(&AttributeValue::N(expected_ttl.to_string()))
     );
 
@@ -355,14 +344,15 @@ async fn max_subscriptions_per_connection_cap_enforced() {
     let scope = PubSubScope::new("tenant-a", "default");
     let sub = broker.register_subscriber(scope).await.unwrap();
 
-    let channels: Vec<Bytes> = (0..MAX_SUBSCRIPTIONS_PER_CONN)
+    const MAX_SUBSCRIPTIONS: usize = 1_024;
+    let channels: Vec<Bytes> = (0..MAX_SUBSCRIPTIONS)
         .map(|i| Bytes::from(format!("ch-{i}")))
         .collect();
     let acks = broker.subscribe(sub.id(), &channels).await.unwrap();
-    assert_eq!(acks.len(), MAX_SUBSCRIPTIONS_PER_CONN);
+    assert_eq!(acks.len(), MAX_SUBSCRIPTIONS);
     assert_eq!(
         broker.subscription_count(sub.id()).await,
-        Some(MAX_SUBSCRIPTIONS_PER_CONN)
+        Some(MAX_SUBSCRIPTIONS)
     );
 
     // One more exact channel or pattern must fail closed.

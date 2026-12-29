@@ -2,17 +2,17 @@
 
 mod connection;
 mod generation;
-pub mod hash;
-pub mod key_scan;
-pub mod list;
+mod hash;
+mod key_scan;
+mod list;
 mod multi_get;
 mod removal;
 mod reply_budget;
 pub mod schema;
-pub mod set;
+mod set;
 pub(crate) mod storage;
-pub mod string;
-pub mod zset;
+mod string;
+mod zset;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -26,17 +26,16 @@ use contracts::table::{
 use model::cache::ShardedCache;
 use model::time::Clock;
 
-use crate::auth::AuthVerifier;
+use crate::auth::StaticPasswordAuth;
 use crate::resp::{
     MAX_FRAME_BYTES, RespValue, RespVersion, encoded_len,
     encoder::{aggregate_header_len, map_header_len},
 };
 use reply_budget::ReplyBudget;
 
-pub use schema::{
-    ERR_NOAUTH, ERR_WRONGTYPE, KEYSPACE_STRIPES, KeyMeta, KeyType, Keyspace, MAX_CMD_KEYS,
-    MAX_DB_INDEX, MAX_FIELD_BYTES, MAX_KEY_BYTES,
-};
+pub use schema::{ERR_NOAUTH, KEYSPACE_STRIPES, Keyspace, MAX_DB_INDEX, MAX_KEY_BYTES};
+use schema::{ERR_WRONGTYPE, KeyMeta, KeyType, MAX_CMD_KEYS};
+pub use string::MAX_MSET_KEYS;
 
 /// Per-connection mutable session state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +87,11 @@ impl SessionState {
     }
 
     /// Execute engine HELLO with the configured synchronous verifier.
-    pub fn hello(&mut self, args: &[Bytes], verifier: Option<&dyn AuthVerifier>) -> RespValue {
+    pub(crate) fn hello(
+        &mut self,
+        args: &[Bytes],
+        verifier: Option<&StaticPasswordAuth>,
+    ) -> RespValue {
         let hello = match Hello::parse(args) {
             Ok(hello) => hello,
             Err(err) => return err,
@@ -235,19 +238,19 @@ pub struct KvEngine {
     table_id: TableId,
     table: Storage,
     clock: Arc<dyn Clock>,
-    auth: Option<Arc<dyn AuthVerifier>>,
+    auth: Option<StaticPasswordAuth>,
     scan_cursors: ShardedCache<(Keyspace, u64), ScanCursorState>,
     next_scan_cursor: AtomicU64,
 }
 
 impl KvEngine {
     /// Create a new command engine parameterized by `table_id`, `TablePort`, `Clock`,
-    /// and optional `AuthVerifier`.
+    /// and optional `StaticPasswordAuth`.
     pub fn new(
         table_id: TableId,
         table: Arc<dyn TablePort>,
         clock: Arc<dyn Clock>,
-        auth: Option<Arc<dyn AuthVerifier>>,
+        auth: Option<StaticPasswordAuth>,
     ) -> Self {
         Self {
             table_id,
@@ -284,7 +287,7 @@ impl KvEngine {
     }
 
     /// Return the configured `TableId`.
-    pub const fn table_id(&self) -> TableId {
+    pub(crate) const fn table_id(&self) -> TableId {
         self.table_id
     }
 
@@ -341,7 +344,7 @@ impl KvEngine {
         // Handshake & disconnect commands allowed prior to authentication.
         match name.as_str() {
             "AUTH" => return self.cmd_auth(session, args),
-            "HELLO" => return session.hello(args, self.auth.as_deref()),
+            "HELLO" => return session.hello(args, self.auth.as_ref()),
             "QUIT" => return self.cmd_quit(session, args),
             _ => {}
         }
@@ -490,7 +493,7 @@ const INVALID_CLIENT_NAME: &str =
     "ERR Client names cannot contain spaces, newlines or special characters.";
 
 /// Parse the UTF-8 name for HELLO and CLIENT SETNAME. The empty name clears it.
-pub fn parse_client_name(raw: &[u8]) -> Result<&str, RespValue> {
+fn parse_client_name(raw: &[u8]) -> Result<&str, RespValue> {
     let name = std::str::from_utf8(raw).map_err(|_| RespValue::error("ERR invalid client name"))?;
     if name.len() > 128 || name.bytes().any(|b| b < 0x21) {
         return Err(RespValue::error(INVALID_CLIENT_NAME));

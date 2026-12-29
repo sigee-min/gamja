@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{BufMut, BytesMut};
 
 use super::value::{RespValue, RespVersion};
 
@@ -249,13 +249,6 @@ pub(crate) fn map_header_len(count: usize, version: RespVersion) -> usize {
 /// `<tag><count>\r\n`
 pub(crate) const fn aggregate_header_len(count: usize) -> usize {
     1 + decimal_len_usize(count) + 2
-}
-
-/// Convenience helper returning an encoded `Bytes` buffer.
-pub fn encode_to_bytes(value: &RespValue, version: RespVersion) -> Bytes {
-    let mut out = BytesMut::new();
-    encode_frame(value, version, &mut out);
-    out.freeze()
 }
 
 fn write_single_line(data: &[u8], out: &mut BytesMut) {

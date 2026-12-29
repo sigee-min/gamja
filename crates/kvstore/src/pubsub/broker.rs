@@ -70,10 +70,6 @@ impl PubSubBroker {
         })
     }
 
-    pub fn pod_id(&self) -> &str {
-        &self.config.pod_id
-    }
-
     /// Total number of `_gamja.kvstore.pubsub` poll queries executed by this broker.
     pub fn ddb_poll_count(&self) -> u64 {
         self.ddb_polls.load(Ordering::Relaxed)
@@ -107,12 +103,11 @@ impl PubSubBroker {
         let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(self.config.max_subscriber_queue_msgs);
         let (disconnect_tx, disconnect_rx) = watch::channel(None);
-        let queued_bytes = Arc::new(AtomicUsize::new(0));
         let slot = SubscriberSlot {
             commands: Arc::default(),
-            scope: scope.clone(),
+            scope,
             tx,
-            queued_bytes: Arc::clone(&queued_bytes),
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
             max_bytes: self.config.max_subscriber_queue_bytes,
             disconnect_tx,
             channels: BTreeSet::new(),
@@ -121,15 +116,13 @@ impl PubSubBroker {
         self.state.write().await.subscribers.insert(id, slot);
         Ok(SubscriberHandle {
             id,
-            scope,
-            queued_bytes,
             rx,
             disconnect_rx,
         })
     }
 
     /// Remove an idle subscriber and cancel any stripe pollers that become idle. A
-    /// subscriber the broker already evicted keeps its [`DisconnectReason`].
+    /// subscriber the broker already evicted keeps its disconnect reason.
     pub async fn disconnect(&self, sub_id: u64) {
         self.state.write().await.evict_subscriber(sub_id, None);
     }
@@ -198,7 +191,7 @@ impl PubSubBroker {
     /// Steady-state window fault: disconnect every local subscriber routed through
     /// `(scope, stripe)` with an explicit reason and drop the stripe's poller state.
     /// No-op if the calling poller was already stopped (its stripe was replaced or idle).
-    pub(crate) async fn reset_stripe(
+    pub(super) async fn reset_stripe(
         &self,
         scope: &PubSubScope,
         stripe: u8,

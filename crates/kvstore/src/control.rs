@@ -6,11 +6,9 @@
 mod record;
 mod validation;
 
-pub use self::record::{AWS_WIRE_ENGINE, ClusterEndpoint, KvstoreClusterRecord};
+pub use self::record::{ClusterEndpoint, KvstoreClusterRecord};
 pub use self::validation::{
-    CANONICAL_ENGINE, MAX_CLUSTER_ID_LEN, MAX_CLUSTER_TAGS, MAX_ENDPOINT_HOST_LEN,
-    MAX_NAMESPACE_LEN, MAX_TAG_KEY_LEN, MAX_TAG_VALUE_LEN, validate_cluster_id, validate_namespace,
-    validate_tag_keys, validate_tags,
+    MAX_CLUSTER_TAGS, validate_cluster_id, validate_tag_keys, validate_tags,
 };
 
 use self::record::{
@@ -18,7 +16,7 @@ use self::record::{
     STACK_SCOPE, bind, cluster_key, cond_expr, encode_tags, get_item_req, item_to_record,
     new_version, record_to_item, stack_binding, version_condition,
 };
-use self::validation::{normalize_engine, validate_cluster_ref};
+use self::validation::{normalize_engine, validate_cluster_ref, validate_namespace};
 use contracts::{
     stack_rpc::mutation::{Action, MutationContext},
     table::{

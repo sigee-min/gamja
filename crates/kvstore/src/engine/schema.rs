@@ -28,16 +28,15 @@ pub const MAX_KEY_BYTES: usize = 512;
 pub const MAX_FIELD_BYTES: usize = 480;
 
 /// Maximum number of keys or pairs accepted by a single multi-key command.
-pub const MAX_CMD_KEYS: usize = 1_024;
+pub(super) const MAX_CMD_KEYS: usize = 1_024;
 
 /// Maximum length of `namespace` or `cluster` identifier.
-pub const MAX_TENANT_SEGMENT_BYTES: usize = 128;
+const MAX_TENANT_SEGMENT_BYTES: usize = 128;
 
-pub use self::row::{
-    ATTR_HEAD, ATTR_LEN, ATTR_REV, ATTR_TAIL, ATTR_VAL, attr_not_exists_condition, get_i64_attr,
-    get_u64_attr, meta_cas_condition, meta_item, parse_meta,
+pub use self::row::{ATTR_HEAD, ATTR_TAIL, ATTR_VAL, get_u64_attr, meta_item, parse_meta};
+pub(super) use self::row::{
+    ATTR_LEN, ATTR_REV, attr_not_exists_condition, binary_item, meta_cas_condition, take_bytes,
 };
-pub(super) use self::row::{binary_item, take_bytes};
 use self::row::{insert_expiry, n_attr, s_attr};
 pub use super::generation::is_generation_watermark;
 /// Primary key, metadata root/watermark, and shared metadata attribute names.
@@ -99,7 +98,8 @@ impl Keyspace {
 mod metadata;
 mod row;
 
-pub use self::metadata::{KeyMeta, KeyType, is_live, ttl_secs_for};
+pub(super) use self::metadata::is_live;
+pub use self::metadata::{KeyMeta, KeyType, ttl_secs_for};
 
 /// Deterministic 64-bit FNV-1a hash modulo `KEYSPACE_STRIPES` (16).
 pub fn key_stripe(raw_key: &[u8]) -> u8 {
@@ -235,7 +235,7 @@ pub fn hash_sk(version: u64, field: &[u8]) -> Result<String, RespValue> {
 }
 
 /// Hash version prefix `H:{ver_hex16}:`.
-pub fn hash_prefix(version: u64) -> String {
+pub(super) fn hash_prefix(version: u64) -> String {
     format!("{HASH}{version:016x}:")
 }
 
@@ -245,29 +245,29 @@ pub fn list_sk(version: u64, seq: i64) -> String {
 }
 
 /// Set sub-row sort key `E:{ver_hex16}:{member_hex}`.
-pub fn set_sk(version: u64, member: &[u8]) -> Result<String, RespValue> {
+pub(super) fn set_sk(version: u64, member: &[u8]) -> Result<String, RespValue> {
     sort_sk(SET, version, None, member)
 }
 
 /// Set version prefix `E:{ver_hex16}:`.
-pub fn set_prefix(version: u64) -> String {
+pub(super) fn set_prefix(version: u64) -> String {
     format!("{SET}{version:016x}:")
 }
 
 /// ZSet member sub-row sort key `ZM:{ver_hex16}:{member_hex}`.
-pub fn zset_member_sk(version: u64, member: &[u8]) -> Result<String, RespValue> {
+pub(super) fn zset_member_sk(version: u64, member: &[u8]) -> Result<String, RespValue> {
     sort_sk(ZM, version, None, member)
 }
 
 /// ZSet score-order sub-row sort key `ZS:{ver_hex16}:{ordered_f64_hex16}:{member_hex}`.
 ///
 /// Lowercase hex preserves exact raw-byte lexicographical tie-break order.
-pub fn zset_score_sk(version: u64, score: f64, member: &[u8]) -> Result<String, RespValue> {
+pub(super) fn zset_score_sk(version: u64, score: f64, member: &[u8]) -> Result<String, RespValue> {
     sort_sk(ZS, version, Some(ordered_f64(score)), member)
 }
 
 /// ZSet score-order prefix `ZS:{ver_hex16}:`.
-pub fn zset_score_prefix(version: u64) -> String {
+pub(super) fn zset_score_prefix(version: u64) -> String {
     format!("{ZS}{version:016x}:")
 }
 
@@ -288,7 +288,7 @@ fn index_coords(ks: &Keyspace, key: &[u8]) -> Result<(String, String), RespValue
 }
 
 /// Build a keyspace stripe index item for `SCAN`.
-pub fn key_index_item(
+pub(super) fn key_index_item(
     ks: &Keyspace,
     key: &[u8],
     version: u64,
@@ -312,7 +312,7 @@ pub fn key_index_key(ks: &Keyspace, key: &[u8]) -> Result<TableKey, RespValue> {
 }
 
 /// Parse an ASCII base-10 `i64` command argument.
-pub fn parse_i64_arg(raw: &[u8]) -> Result<i64, RespValue> {
+pub(super) fn parse_i64_arg(raw: &[u8]) -> Result<i64, RespValue> {
     std::str::from_utf8(raw)
         .ok()
         .and_then(|s| s.parse::<i64>().ok())
@@ -325,7 +325,7 @@ pub(super) fn parse_range_args(start: &[u8], stop: &[u8]) -> Result<(i64, i64), 
 }
 
 /// Parse an ASCII `f64` command argument, rejecting `NaN` fail-closed and normalizing `-0.0`.
-pub fn parse_f64_arg(raw: &[u8]) -> Result<f64, RespValue> {
+pub(super) fn parse_f64_arg(raw: &[u8]) -> Result<f64, RespValue> {
     let err = || RespValue::error("ERR value is not a valid float");
     let s = std::str::from_utf8(raw).map_err(|_| err())?;
     let v = match s.to_ascii_lowercase().as_str() {
@@ -340,7 +340,7 @@ pub fn parse_f64_arg(raw: &[u8]) -> Result<f64, RespValue> {
 }
 
 /// Normalize Redis-style inclusive `[start, stop]` indices (supporting negatives) against `len`.
-pub fn normalize_range(start: i64, stop: i64, len: u64) -> Option<(usize, usize)> {
+pub(super) fn normalize_range(start: i64, stop: i64, len: u64) -> Option<(usize, usize)> {
     let len_i64 = i64::try_from(len).ok()?;
     if len_i64 == 0 {
         return None;

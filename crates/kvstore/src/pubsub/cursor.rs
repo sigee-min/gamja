@@ -30,11 +30,11 @@ use super::ddb_fanout::{DdbPubSubEvent, window_floor_sk};
 
 /// Maximum supported cross-pod lag (ms): publisher clock behind the reader plus commit
 /// delay plus one poll interval. Also the width of the observation band below the floor.
-pub const PUBSUB_MAX_CLOCK_SKEW_MS: u64 = 2_000;
+pub(super) const PUBSUB_MAX_CLOCK_SKEW_MS: u64 = 2_000;
 
 /// Maximum rows one stripe window (delivery window + observation band) may hold. Exceeding
 /// it fails a baseline activation or resets the stripe in steady state.
-pub const PUBSUB_MAX_WINDOW_ROWS: usize = 4_096;
+const PUBSUB_MAX_WINDOW_ROWS: usize = 4_096;
 
 /// Retain the exact suffix, including for legacy rows. A fingerprint can
 /// alias distinct publishers at the same millisecond and sequence.
@@ -65,7 +65,7 @@ impl<'a> RowKey<'a> {
 
 /// What to do with one row read from the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Admission {
+pub(super) enum Admission {
     /// First sighting inside the delivery window after the baseline: deliver once.
     Deliver,
     /// Already seen, baseline history, or below the observation band: never deliver.
@@ -76,7 +76,7 @@ pub enum Admission {
 
 /// The window can no longer guarantee exact suppression and delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowFault {
+pub(super) enum WindowFault {
     /// More than [`PUBSUB_MAX_WINDOW_ROWS`] rows in the window.
     Overflow,
     /// Part of the delivery window was never observed by a completed cycle.
@@ -85,21 +85,15 @@ pub enum WindowFault {
 
 /// Per-stripe delivery-window cursor (see the module docs for the contract).
 #[derive(Debug)]
-pub struct LookbackCursor {
+pub(super) struct LookbackCursor {
     floor_ms: u64,
     covered_floor_ms: Option<u64>,
     seen: BTreeSet<RowKey<'static>>,
 }
 
-impl Default for LookbackCursor {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl LookbackCursor {
     /// A cursor whose first cycle is the activation baseline.
-    pub const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             floor_ms: 0,
             covered_floor_ms: None,
@@ -108,13 +102,13 @@ impl LookbackCursor {
     }
 
     /// `true` until the baseline cycle completes.
-    pub const fn in_baseline(&self) -> bool {
+    const fn in_baseline(&self) -> bool {
         self.covered_floor_ms.is_none()
     }
 
     /// Start a cycle at reader time `now_ms`: advance the monotonic floor, prune the seen
     /// set to the observation band, and return the exclusive query cursor.
-    pub fn begin_cycle(&mut self, now_ms: u64) -> Result<String, WindowFault> {
+    pub(super) fn begin_cycle(&mut self, now_ms: u64) -> Result<String, WindowFault> {
         let floor = self
             .floor_ms
             .max(now_ms.saturating_sub(PUBSUB_MAX_CLOCK_SKEW_MS));
@@ -130,7 +124,7 @@ impl LookbackCursor {
     }
 
     /// Classify one row of the current cycle; each row identity is admitted at most once.
-    pub fn admit(&mut self, event: &DdbPubSubEvent) -> Result<Admission, WindowFault> {
+    pub(super) fn admit(&mut self, event: &DdbPubSubEvent) -> Result<Admission, WindowFault> {
         // Repeated window scans borrow the suffix. Allocate only on first sight.
         let key = RowKey::of(event);
         if event.ts_ms < self.observe_floor_ms() || self.seen.contains(&key) {
@@ -154,17 +148,12 @@ impl LookbackCursor {
     }
 
     /// Mark the end of one complete scan of the window (all pages read).
-    pub const fn end_cycle(&mut self) {
+    pub(super) const fn end_cycle(&mut self) {
         self.covered_floor_ms = Some(self.floor_ms);
     }
 
-    /// Current inclusive delivery floor timestamp (ms).
-    pub const fn floor_ms(&self) -> u64 {
-        self.floor_ms
-    }
-
     /// Current inclusive observation-band floor timestamp (ms).
-    pub const fn observe_floor_ms(&self) -> u64 {
+    const fn observe_floor_ms(&self) -> u64 {
         self.floor_ms.saturating_sub(PUBSUB_MAX_CLOCK_SKEW_MS)
     }
 }

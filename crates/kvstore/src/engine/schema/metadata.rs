@@ -33,7 +33,7 @@ impl KeyType {
     }
 
     /// Compact DDB attribute tag stored in `"t"`.
-    pub const fn as_tag(self) -> &'static str {
+    pub(super) const fn as_tag(self) -> &'static str {
         self.entry().0
     }
 
@@ -81,7 +81,7 @@ impl KeyMeta {
     }
 
     /// Deterministic millisecond liveness check (`kind != Deleted && exp_ms > now_ms`).
-    pub const fn is_live(&self, now_ms: u64) -> bool {
+    pub(in crate::engine) const fn is_live(&self, now_ms: u64) -> bool {
         !matches!(self.kind, KeyType::Deleted) && is_live(self.exp_ms, now_ms)
     }
 
@@ -96,7 +96,7 @@ impl KeyMeta {
     }
 
     /// Monotonic revision bump for optimistic CAS concurrency control.
-    pub const fn next_rev(prev: Option<&Self>) -> u64 {
+    pub(in crate::engine) const fn next_rev(prev: Option<&Self>) -> u64 {
         match prev {
             Some(m) => m.rev.saturating_add(1),
             None => 1,
@@ -105,7 +105,7 @@ impl KeyMeta {
 }
 
 /// Deterministic millisecond liveness check (`exp_ms > now_ms`).
-pub const fn is_live(exp_ms: Option<u64>, now_ms: u64) -> bool {
+pub(in crate::engine) const fn is_live(exp_ms: Option<u64>, now_ms: u64) -> bool {
     match exp_ms {
         Some(exp) => exp > now_ms,
         None => true,

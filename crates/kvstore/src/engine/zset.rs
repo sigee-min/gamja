@@ -43,7 +43,7 @@ fn score_value(value: &AttributeValue) -> Option<f64> {
 }
 
 /// `ZADD key score member [score member ...]`
-pub fn cmd_zadd(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_zadd(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
         return arity_err("ZADD");
     }
@@ -119,7 +119,7 @@ fn zadd_atomic(
 }
 
 /// `ZREM key member [member ...]`
-pub fn cmd_zrem(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_zrem(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     super::prepare_operands(ks, args, "ZREM", "members", schema::check_field_len)
         .and_then(|(pk, unique)| zrem_atomic(engine, ks, &args[0], &pk, &unique))
         .map_or_else(std::convert::identity, |n| RespValue::integer(n as i64))
@@ -284,7 +284,7 @@ pub(super) fn cmd_zrange(
 }
 
 /// `ZSCORE key member`
-pub fn cmd_zscore(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_zscore(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if args.len() != 2 {
         return arity_err("ZSCORE");
     }

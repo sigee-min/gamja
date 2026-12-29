@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetResp, BatchGetTableItems, BatchWriteReq, BatchWriteResp,
     BatchWriteTableOps, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, Item, KeyCondition,
@@ -15,11 +15,19 @@ use contracts::table::{
     TransactWriteReq, TransactWriteResp, platform_specs::kvstore_data_spec,
 };
 use contracts_test_support::{MemSlab, TestTablePort, impl_table_port};
-use kvstore::{KvEngine, PubSubBroker, PubSubScope, RespValue, SessionState};
+use kvstore::pubsub::PubSubScope;
+use kvstore::{KvEngine, PubSubBroker, RespValue, RespVersion, SessionState, encode_frame};
 use model::{Error, Result};
 use parking_lot::Mutex;
 use table::engine::TableEngine;
 use volume::{Limits, Store, device::Group};
+
+#[allow(dead_code)]
+pub fn encode_bytes(value: &RespValue, version: RespVersion) -> Bytes {
+    let mut out = BytesMut::new();
+    encode_frame(value, version, &mut out);
+    out.freeze()
+}
 
 #[allow(dead_code)]
 pub async fn publish_on_test_worker(

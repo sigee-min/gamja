@@ -12,7 +12,7 @@ use bytes::Bytes;
 use common::{MockClock, RealKvTable};
 use contracts::table::{AttributeValue, TableId, TablePort};
 use contracts_test_support::HookedTable;
-use kvstore::pubsub::{PubSubBroker, PubSubConfig, PubSubScope, pubsub_pk};
+use kvstore::pubsub::{PubSubBroker, PubSubConfig, PubSubScope};
 use kvstore::resp::RespValue;
 use model::Error;
 use tokio::sync::oneshot;
@@ -66,11 +66,9 @@ impl FaultingTablePort {
                 let mode = match s.mode.load(Ordering::SeqCst) {
                     MODE_MIXED_STRIPES => {
                         let pk = req.key_condition.expr_attr_values.get(":pk");
-                        if pk == Some(&AttributeValue::S(pubsub_pk("tenant-a", "default", 0, 0))) {
+                        if pk == Some(&AttributeValue::S("P:tenant-a:default:0:00".into())) {
                             MODE_ALWAYS_RESOURCE_EXHAUSTED
-                        } else if pk
-                            == Some(&AttributeValue::S(pubsub_pk("tenant-a", "default", 0, 1)))
-                        {
+                        } else if pk == Some(&AttributeValue::S("P:tenant-a:default:0:01".into())) {
                             MODE_BACKEND_ERROR
                         } else {
                             MODE_OK

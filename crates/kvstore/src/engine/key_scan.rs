@@ -51,7 +51,7 @@ fn prepare_keys<'a>(
 }
 
 /// `DEL key [key ...]`
-pub fn cmd_del(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_del(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     prepare_keys("DEL", ks, args)
         .and_then(|keys| del_atomic(engine, ks, &keys))
         .map_or_else(|e| e, RespValue::integer)
@@ -98,7 +98,7 @@ fn del_atomic(
 }
 
 /// `EXISTS key [key ...]`
-pub fn cmd_exists(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_exists(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     prepare_keys("EXISTS", ks, args)
         .and_then(|keys| {
             let meta_keys: Vec<_> = keys
@@ -126,7 +126,12 @@ pub(super) fn expiry_deadline_ms(now: u64, ttl: i64, is_ms: bool) -> Option<u64>
 }
 
 /// `EXPIRE key seconds` / `PEXPIRE key milliseconds`
-pub fn cmd_expire(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool) -> RespValue {
+pub(super) fn cmd_expire(
+    engine: &KvEngine,
+    ks: &Keyspace,
+    args: &[Bytes],
+    is_ms: bool,
+) -> RespValue {
     let cmd_name = if is_ms { "PEXPIRE" } else { "EXPIRE" };
     if args.len() != 2 {
         return arity_err(cmd_name);
@@ -174,7 +179,7 @@ pub fn cmd_expire(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool)
 }
 
 /// `TTL key` / `PTTL key`
-pub fn cmd_ttl(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool) -> RespValue {
+pub(super) fn cmd_ttl(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool) -> RespValue {
     let cmd_name = if is_ms { "PTTL" } else { "TTL" };
     if args.len() != 1 {
         return arity_err(cmd_name);
@@ -205,7 +210,7 @@ pub fn cmd_ttl(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool) ->
 }
 
 /// `TYPE key`
-pub fn cmd_type(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_type(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if args.len() != 1 {
         return arity_err("TYPE");
     }

@@ -120,7 +120,7 @@ async fn seed(stack: &LiveKvStoreStack, keys: usize) {
             RespValue::integer(1)
         );
         let names: Vec<_> = (0..keys).map(|i| format!("user:{i}")).collect();
-        for chunk in names.chunks(kvstore::engine::string::MAX_MSET_KEYS) {
+        for chunk in names.chunks(kvstore::engine::MAX_MSET_KEYS) {
             let mut args = vec!["MSET"];
             for name in chunk {
                 args.extend([name.as_str(), "v"])

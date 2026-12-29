@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 
 use contracts::table::{
-    AttributeValue, BatchGetReq, BatchGetTableKeys, GetItemReq, Item, KeyCondition,
-    MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, QueryReq, QueryResp, TableKey,
-    TableRpcRequestRef, TableRpcResponse, TransactWriteAction, TransactWriteReq, kv_branch::Read,
-    validate_item,
+    AttributeValue, BatchGetReq, BatchGetResp, BatchGetTableKeys, GetItemReq, GetItemResp, Item,
+    KeyCondition, MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, QueryReq,
+    QueryResp, TableKey, TableRpcRequestRef, TableRpcResponse, TransactWriteAction,
+    TransactWriteReq, kv_branch::Read, validate_item,
 };
 use model::ErrorKind;
 
@@ -16,6 +16,26 @@ use super::{KvEngine, QuerySkFilter, Storage};
 use crate::resp::RespValue;
 
 impl Storage {
+    fn get_item(&self, req: GetItemReq) -> model::Result<GetItemResp> {
+        match self {
+            Self::Main(table) => table.get_item(&req),
+            Self::Branch(port, b) => match port.read(b, Read::Get(req))? {
+                TableRpcResponse::GetItem(resp) => Ok(resp),
+                _ => Err(model::Error::Unauthorized),
+            },
+        }
+    }
+
+    fn batch_get(&self, req: BatchGetReq) -> model::Result<BatchGetResp> {
+        match self {
+            Self::Main(table) => table.batch_get(&req),
+            Self::Branch(port, b) => match port.read(b, Read::Batch(req))? {
+                TableRpcResponse::BatchGet(resp) => Ok(resp),
+                _ => Err(model::Error::Unauthorized),
+            },
+        }
+    }
+
     fn query(&self, req: QueryReq) -> model::Result<QueryResp> {
         match self {
             Self::Main(table) => table.query(&req),
@@ -23,6 +43,13 @@ impl Storage {
                 TableRpcResponse::Query(resp) => Ok(resp),
                 _ => Err(model::Error::Unauthorized),
             },
+        }
+    }
+
+    fn transact_write(&self, req: &TransactWriteReq) -> model::Result<()> {
+        match self {
+            Self::Main(table) => table.transact_write(req).map(|_| ()),
+            Self::Branch(port, b) => port.transact(b, req),
         }
     }
 }
@@ -80,17 +107,10 @@ impl KvEngine {
             projection_expr,
             expr_attr_names: BTreeMap::new(),
         };
-        match &self.table {
-            Storage::Main(table) => table.get_item(&req),
-            Storage::Branch(port, b) => {
-                port.read(b, Read::Get(req)).and_then(|reply| match reply {
-                    TableRpcResponse::GetItem(resp) => Ok(resp),
-                    _ => Err(model::Error::Unauthorized),
-                })
-            }
-        }
-        .map(|r| r.item)
-        .map_err(map_table_err)
+        self.table
+            .get_item(req)
+            .map(|r| r.item)
+            .map_err(map_table_err)
     }
 
     pub(super) fn get_fence(&self, pk: &str) -> Result<Option<KeyMeta>, RespValue> {
@@ -214,17 +234,7 @@ impl KvEngine {
                         expr_attr_names: BTreeMap::new(),
                     }],
                 };
-                let resp = match &self.table {
-                    Storage::Main(table) => table.batch_get(&req),
-                    Storage::Branch(port, b) => {
-                        port.read(b, Read::Batch(req))
-                            .and_then(|reply| match reply {
-                                TableRpcResponse::BatchGet(resp) => Ok(resp),
-                                _ => Err(model::Error::Unauthorized),
-                            })
-                    }
-                }
-                .map_err(map_table_err)?;
+                let resp = self.table.batch_get(req).map_err(map_table_err)?;
                 let mut next_pending = Vec::new();
                 for t in resp.tables {
                     all.extend(t.items);
@@ -310,11 +320,7 @@ impl KvEngine {
                     "ERR request exceeds TablePort frame budget: {e}"
                 )))
             })?;
-        match &self.table {
-            Storage::Main(table) => table.transact_write(&req).map(|_| ()),
-            Storage::Branch(port, b) => port.transact(b, &req),
-        }
-        .map_err(map_write_err)
+        self.table.transact_write(&req).map_err(map_write_err)
     }
 
     /// Execute a bounded `QueryReq` on partition key `pk` in forward order.
