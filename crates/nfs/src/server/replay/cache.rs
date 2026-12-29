@@ -73,15 +73,8 @@ impl<Guard> Execution<'_, Guard> {
         self.cache.lookup(peer, digest)
     }
 
-    pub fn remember(
-        &self,
-        peer: IpAddr,
-        replies: impl IntoIterator<Item = ([u8; 32], Bytes)>,
-    ) -> io::Result<()> {
-        let mut completed = self.cache.completed()?;
-        for (digest, response) in replies {
-            completed.remember(peer, digest, response);
-        }
+    pub fn remember(&self, peer: IpAddr, digest: [u8; 32], response: Bytes) -> io::Result<()> {
+        self.cache.completed()?.remember(peer, digest, response);
         Ok(())
     }
 }

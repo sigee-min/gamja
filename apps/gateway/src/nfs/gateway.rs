@@ -77,54 +77,41 @@ impl NfsGatewayNode {
         ));
         let gateway_principal = config.principal.clone();
         let projection_principal = projections.as_ref().map(|p| p.principal.clone());
-        let root_files: Option<Arc<dyn FilesPort>> = config.root_dataset.map(|ds| {
-            let dataset = DatasetId(ds);
-            let share_name = lookup_share_name(catalog.as_ref(), dataset);
-            let principals = share_principals(
-                gateway_principal.as_deref(),
-                projection_principal.as_deref(),
-                dataset,
-                share_name.as_deref(),
-                true,
-            );
-            Arc::new(QuarantineFilesDecorator::for_principals(
-                pool.pooled_files(Some(dataset)),
-                principals,
+        let wrap_port = {
+            let (pool, catalog, quarantine, tracker) = (
+                pool.clone(),
+                Arc::clone(&catalog),
                 Arc::clone(&quarantine),
                 Arc::clone(&security_sync_tracker),
-            )) as Arc<dyn FilesPort>
-        });
-
-        let export_id = if root_files.is_some() {
-            [0u8; 16]
-        } else {
-            derive_export_id(config.state_dataset)
-        };
-
-        let pool_for_shares = pool.clone();
-        let catalog_for_shares = Arc::clone(&catalog);
-        let quarantine_for_shares = Arc::clone(&quarantine);
-        let tracker_for_shares = Arc::clone(&security_sync_tracker);
-        let base_exports = RemoteExports::new(
-            export_id,
-            catalog,
-            root_files,
-            Arc::new(move |dataset: DatasetId| {
-                let share_name = lookup_share_name(catalog_for_shares.as_ref(), dataset);
+            );
+            move |dataset: DatasetId, is_root: bool| -> Arc<dyn FilesPort> {
+                let share_name = lookup_share_name(catalog.as_ref(), dataset);
                 let principals = share_principals(
                     gateway_principal.as_deref(),
                     projection_principal.as_deref(),
                     dataset,
                     share_name.as_deref(),
-                    false,
+                    is_root,
                 );
-                Ok(Arc::new(QuarantineFilesDecorator::for_principals(
-                    pool_for_shares.pooled_files(Some(dataset)),
+                Arc::new(QuarantineFilesDecorator::for_principals(
+                    pool.pooled_files(Some(dataset)),
                     principals,
-                    Arc::clone(&quarantine_for_shares),
-                    Arc::clone(&tracker_for_shares),
-                )) as Arc<dyn FilesPort>)
-            }),
+                    Arc::clone(&quarantine),
+                    Arc::clone(&tracker),
+                ))
+            }
+        };
+        let root_files = config.root_dataset.map(|ds| wrap_port(DatasetId(ds), true));
+        let export_id = if root_files.is_some() {
+            [0u8; 16]
+        } else {
+            derive_export_id(config.state_dataset)
+        };
+        let base_exports = RemoteExports::new(
+            export_id,
+            catalog,
+            root_files,
+            Arc::new(move |dataset: DatasetId| Ok(wrap_port(dataset, false))),
         )?;
         let exports = Arc::new(UnifiedExports::new_with_quarantine(
             base_exports,
@@ -168,7 +155,7 @@ impl NfsGatewayNode {
         let (metrics, metrics_addr) =
             start_gateway_metrics(config.base.metrics_bind, ready.clone(), pool.clone())?;
 
-        let sync_worker = spawn_security_sync_worker(
+        let sync_worker = SecuritySyncHandle::spawn(
             pool,
             Arc::clone(&quarantine),
             Arc::clone(&security_sync_tracker),
@@ -367,15 +354,6 @@ fn sync_security_once(
         || Ok(()),
     );
     res
-}
-
-fn spawn_security_sync_worker(
-    pool: transport::AgentPool,
-    quarantine: Arc<QuarantineSet>,
-    tracker: Arc<SecuritySyncTracker>,
-    interval: Duration,
-) -> Result<SecuritySyncHandle> {
-    SecuritySyncHandle::spawn(pool, quarantine, tracker, interval)
 }
 
 fn lookup_share_name(catalog: &dyn Directory, dataset: DatasetId) -> Option<String> {

@@ -94,7 +94,7 @@ fn serve(
             *spare = Lane::start(shared.fs.clone()).ok();
         }
         if spare.is_some()
-            && let Some(credit) = shared.extra_record_credits(1)
+            && let Some(credit) = shared.extra_record_credit()
         {
             second_request = shared.enter()?;
             if second_request.is_some() {

@@ -71,7 +71,7 @@ impl NfsError {
     /// operations such as `READ` and `GETATTR` may not return), so
     /// [`model::Error::NotFound`] is `STALE` here. Every other error is
     /// classified by [`From<model::Error> for NfsError`].
-    pub fn for_handle(error: model::Error) -> Self {
+    pub(crate) fn for_handle(error: model::Error) -> Self {
         match error {
             model::Error::NotFound => Self(STALE),
             other => Self::from_operation("resolve handle", other),

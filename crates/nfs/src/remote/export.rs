@@ -54,12 +54,6 @@ impl FileSystem for RemoteExport {
 
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage> {
         self.port
-            .readdir(directory, after_cookie, limit.min(MAX_DIR_PAGE_LIMIT))
-            .map_err(NfsError::from)
-    }
-
-    fn readdir_plus(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage> {
-        self.port
             .readdir_plus(directory, after_cookie, limit.min(MAX_DIR_PAGE_LIMIT))
             .map_err(NfsError::from)
     }
@@ -96,12 +90,6 @@ impl FileSystem for RemoteExport {
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> Result<usize> {
         self.port
             .read(inode, offset, output)
-            .map_err(NfsError::from)
-    }
-
-    fn write(&self, inode: u64, offset: u64, input: &[u8]) -> Result<usize> {
-        self.port
-            .write(inode, offset, input)
             .map_err(NfsError::from)
     }
 

@@ -137,7 +137,7 @@ fn execute_locku(
                 return Err(BAD_STATEID.into());
             }
             State::check_state_sequence(id, lock.sequence)?;
-            let ranges = unlock_ranges(&lock.ranges, &range);
+            let ranges = subtract_range(&lock.ranges, &range);
             if total - lock.ranges.len() + ranges.len() > state.max_states {
                 return Err(RESOURCE.into());
             }
@@ -151,23 +151,23 @@ fn execute_locku(
     )
 }
 
-fn unlock_ranges(held_ranges: &[LockRange], range: &LockRange) -> Vec<LockRange> {
-    let mut ranges = Vec::new();
+fn subtract_range(held_ranges: &[LockRange], cut: &LockRange) -> Vec<LockRange> {
+    let mut ranges = Vec::with_capacity(held_ranges.len() + 2);
     for held in held_ranges {
-        if held.end <= range.offset || held.offset >= range.end {
+        if held.end <= cut.offset || held.offset >= cut.end {
             ranges.push(held.clone());
             continue;
         }
-        if held.offset < range.offset {
+        if held.offset < cut.offset {
             ranges.push(LockRange {
                 offset: held.offset,
-                end: range.offset,
+                end: cut.offset,
                 kind: held.kind,
             });
         }
-        if held.end > range.end {
+        if held.end > cut.end {
             ranges.push(LockRange {
-                offset: range.end,
+                offset: cut.end,
                 end: held.end,
                 kind: held.kind,
             });
@@ -360,27 +360,7 @@ fn apply_lock(
 }
 
 fn replace_ranges(previous: &[LockRange], added: &LockRange) -> Vec<LockRange> {
-    let mut ranges = Vec::with_capacity(previous.len() + 2);
-    for held in previous {
-        if held.end <= added.offset || held.offset >= added.end {
-            ranges.push(held.clone());
-        } else {
-            if held.offset < added.offset {
-                ranges.push(LockRange {
-                    offset: held.offset,
-                    end: added.offset,
-                    kind: held.kind,
-                });
-            }
-            if held.end > added.end {
-                ranges.push(LockRange {
-                    offset: added.end,
-                    end: held.end,
-                    kind: held.kind,
-                });
-            }
-        }
-    }
+    let mut ranges = subtract_range(previous, added);
     let mut added = added.clone();
     added.kind = if state::write_lock(added.kind) { 2 } else { 1 };
     ranges.push(added);

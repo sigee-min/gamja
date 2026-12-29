@@ -16,7 +16,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     time::{Duration, Instant},
 };
-pub(crate) use types::WritePins;
 pub use types::{
     Cached, Client, Denied, Lock, LockRange, Open, Owner, OwnerKey, range, write_lock,
 };

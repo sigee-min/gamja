@@ -11,21 +11,11 @@ use crate::{
 use model::io::trace::{Stage, Trace};
 use std::{io, sync::atomic::Ordering};
 
-/// Execution access strategy for the unified NFSv4 compound engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::server) enum AccessStrategy {
-    /// Full stateful read-write compound execution under `State` lock.
-    ReadWrite,
-    /// Lock-free stateless read-only metadata execution without `State` or replay-log locks.
-    ReadOnlyFast,
-}
-
-/// Single canonical NFSv4.0 compound decoder and executor parameterized by [`AccessStrategy`].
+/// Single canonical NFSv4.0 compound decoder and executor parameterized by [`StateAccess`].
 pub(in crate::server) struct CompoundExecutor<'a> {
     principal: &'a Principal,
     fs: &'a dyn FileSystem,
     config: &'a Config,
-    strategy: AccessStrategy,
     state: StateAccess<'a>,
     trace: Option<&'a Trace>,
 }
@@ -42,7 +32,6 @@ impl<'a> CompoundExecutor<'a> {
             principal,
             fs,
             config,
-            strategy: AccessStrategy::ReadWrite,
             state: StateAccess::ReadWrite(state),
             trace,
         }
@@ -57,17 +46,12 @@ impl<'a> CompoundExecutor<'a> {
             principal,
             fs: shared.fs.as_ref(),
             config: &shared.config,
-            strategy: AccessStrategy::ReadOnlyFast,
             state: StateAccess::ReadOnlyFast {
                 secret: &shared.handle_secret,
                 lease_secs: shared.config.lease.as_secs().max(1) as u32,
             },
             trace,
         }
-    }
-
-    pub(in crate::server) fn execute(self, bytes: &[u8]) -> Vec<u8> {
-        self.execute_with_expiry(bytes).0
     }
 
     pub(in crate::server) fn execute_with_expiry(
@@ -91,9 +75,7 @@ impl<'a> CompoundExecutor<'a> {
             _ => return (response(BADXDR, tag, 0, &[]), None),
         };
         let mut pending_expiry = None;
-        if self.strategy == AccessStrategy::ReadWrite
-            && let Ok(state) = self.state.state_mut()
-        {
+        if let Ok(state) = self.state.state_mut() {
             match state
                 .ensure_serving()
                 .and_then(|_| state.reap_expired_in_memory(self.fs))
@@ -117,7 +99,7 @@ impl<'a> CompoundExecutor<'a> {
                     break;
                 }
             };
-            let op_trace = if self.strategy == AccessStrategy::ReadWrite
+            let op_trace = if !self.state.is_read_only()
                 && matches!(opcode, 5 | 25 | 38)
                 && super::request_trace::enabled()
             {
@@ -206,7 +188,7 @@ impl<'a> CompoundExecutor<'a> {
         }
         if let Some(trace) = self.trace {
             trace.set_status(status);
-        } else if self.strategy == AccessStrategy::ReadWrite
+        } else if !self.state.is_read_only()
             && super::request_trace::enabled()
             && let Some(trace) = super::request_trace::current()
         {
@@ -247,19 +229,10 @@ impl CompoundExecutor<'_> {
         let _storage = storage_trace
             .as_ref()
             .map(|span_trace| span_trace.span(Stage::Storage));
-        let reply = CompoundExecutor::read_only_fast(&principal, shared, trace).execute(call.body);
+        let (reply, _) = CompoundExecutor::read_only_fast(&principal, shared, trace)
+            .execute_with_expiry(call.body);
         Ok(Some(rpc::accepted(call.xid, 0, &reply)))
     }
-}
-
-pub(super) fn run_with_expiry(
-    bytes: &[u8],
-    principal: &Principal,
-    state: &mut State,
-    fs: &dyn FileSystem,
-    config: &Config,
-) -> (Vec<u8>, Option<crate::state::PendingExpiryPersist>) {
-    CompoundExecutor::read_write(principal, state, fs, config, None).execute_with_expiry(bytes)
 }
 
 pub(super) fn paused(bytes: &[u8]) -> Vec<u8> {

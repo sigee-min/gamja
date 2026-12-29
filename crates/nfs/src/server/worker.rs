@@ -88,19 +88,14 @@ pub(super) fn serve_record(
         return send_record(stream, &response, trace);
     }
     let digest = *blake3::hash(&bytes).as_bytes();
-    if let Some(response) = shared.replays.lookup(peer, digest)? {
-        if let Some(trace) = trace
-            && stable_write::parse(&bytes, &shared.config).is_some()
-        {
-            trace.set_operation(Operation::Write);
-        }
-        drop(request);
-        return send_record(stream, &response, trace);
-    }
     if let Some(trace) = trace
         && stable_write::parse(&bytes, &shared.config).is_some()
     {
         trace.set_operation(Operation::Write);
+    }
+    if let Some(response) = shared.replays.lookup(peer, digest)? {
+        drop(request);
+        return send_record(stream, &response, trace);
     }
     let response = process_miss(&bytes, peer, digest, shared, trace.map(Arc::as_ref))?;
     drop(request);
@@ -175,7 +170,7 @@ fn process_miss(
         trace.mark_nfs_replay_claim();
     }
     let response = Bytes::from(dispatch(bytes, shared, true));
-    execute.remember(peer, [(digest, response.clone())])?;
+    execute.remember(peer, digest, response.clone())?;
     Ok(response)
 }
 
@@ -231,13 +226,14 @@ pub(super) fn dispatch(bytes: &[u8], shared: &Shared, allow_state: bool) -> Vec<
     drop(state_wait);
     let _state_held = trace.as_ref().map(|trace| trace.span(Stage::NfsStateHeld));
     shared.sync_state_flags(&state);
-    let (reply, pending_expiry) = compound::run_with_expiry(
-        call.body,
+    let (reply, pending_expiry) = compound::CompoundExecutor::read_write(
         &call.principal,
         &mut state,
         shared.fs.as_ref(),
         &shared.config,
-    );
+        None,
+    )
+    .execute_with_expiry(call.body);
     shared.sync_state_flags(&state);
     drop(state);
     drop(_state_held);
