@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useNotifications } from '@/components/shared/notifications';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { useCursorPage } from '@/hooks/useCursorPage';
 import { useResource } from '@/hooks/useResource';
 import { createUserRepository, getRegistry, getUserUsage, registryCommand } from '@/lib/api';
@@ -15,14 +15,13 @@ export function useRegistryState({
   selectedRepo: string | null;
   onReposLoaded?: (repos: string[]) => void;
 }) {
-  const { done, failed } = useNotifications();
+  const { loading: busy, run, done } = useNotifiedAction();
 
   const [prefixInput, setPrefixInput] = React.useState('');
   const [submittedPrefix, setSubmittedPrefix] = React.useState('');
 
   const [createRepoOpen, setCreateRepoOpen] = React.useState(false);
   const [newRepoName, setNewRepoName] = React.useState('');
-  const [busy, setBusy] = React.useState(false);
 
   const [mode, setMode] = React.useState<'tags' | 'manifests'>('tags');
   const [selectedManifestScope, setSelectedManifestScope] = React.useState<{
@@ -123,30 +122,24 @@ export function useRegistryState({
   async function handleCreateRepo(event: React.FormEvent) {
     event.preventDefault();
     const trimmed = newRepoName.trim();
-    if (!trimmed || busy) return;
+    if (!trimmed) return;
     const operation = { action: t('userView.new_repository'), target: trimmed };
-    setBusy(true);
-    try {
+    await run(operation, async () => {
       await createUserRepository(trimmed, csrfToken);
       setCreateRepoOpen(false);
       setNewRepoName('');
       done(operation);
       await Promise.all([reposResource.scope.invalidate(() => true), usageResource.reload()]);
-    } catch (err) {
-      failed(operation, err);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   async function handleDeleteImage() {
-    if (!selectedRepo || !deleteTarget || busy) return;
+    if (!selectedRepo || !deleteTarget) return;
     const operation = {
       action: t('registry.delete_ref_title'),
       target: `${selectedRepo}:${deleteTarget.reference}`,
     };
-    setBusy(true);
-    try {
+    await run(operation, async () => {
       await registryCommand(
         {
           operation: 'delete',
@@ -164,11 +157,7 @@ export function useRegistryState({
       );
       // A deletion affects this repository in either list mode, even after navigation.
       await imagesResource.scope.invalidate((key) => key?.startsWith(repositoryScopePrefix) ?? false);
-    } catch (err) {
-      failed(operation, err);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   function openMountFor(repo: string, reference = 'latest') {

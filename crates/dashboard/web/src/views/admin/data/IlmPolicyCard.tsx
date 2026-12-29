@@ -6,7 +6,6 @@ import type { IlmPolicy, IlmRule } from '@/components/admin/types';
 import { Name } from '@/components/shared/Name';
 import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { FormField } from '@/components/shared/FormField';
-import { useNotifications } from '@/components/shared/notifications';
 import { TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -35,6 +34,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { t } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 
@@ -70,14 +70,13 @@ export function IlmPolicyCard({
   csrfToken,
   onSaved,
 }: IlmPolicyCardProps) {
-  const { done, failed } = useNotifications();
+  const { loading: ilmBusy, run, done } = useNotifiedAction();
   const [ilmSheetOpen, setIlmSheetOpen] = React.useState(false);
   const [ilmPolicyId, setIlmPolicyId] = React.useState('');
   const [ilmDataset, setIlmDataset] = React.useState('');
   const [ilmPrefix, setIlmPrefix] = React.useState('logs/');
   const [ilmAction, setIlmAction] = React.useState<'transition_cold' | 'expire'>('transition_cold');
   const [ilmDays, setIlmDays] = React.useState('30');
-  const [ilmBusy, setIlmBusy] = React.useState(false);
 
   const rows = React.useMemo(() => ruleRows(ilmPolicies ?? []), [ilmPolicies]);
   const pagedIlm = useSlicePagination(rows, 5);
@@ -86,8 +85,7 @@ export function IlmPolicyCard({
     e.preventDefault();
     if (!ilmPolicyId.trim() || !ilmDataset.trim()) return;
     const operation = { action: t('adminDataView.ilm.save'), target: ilmPolicyId.trim() };
-    setIlmBusy(true);
-    try {
+    await run(operation, async () => {
       const days = Math.max(1, Number(ilmDays) || 30);
       await saveIlmPolicy(
         {
@@ -113,11 +111,7 @@ export function IlmPolicyCard({
       setIlmPolicyId('');
       setIlmDataset('');
       await onSaved();
-    } catch (err) {
-      failed(operation, err);
-    } finally {
-      setIlmBusy(false);
-    }
+    });
   }
 
   const existing = ilmPolicies?.find((policy) => policy.policy_id === ilmPolicyId.trim());

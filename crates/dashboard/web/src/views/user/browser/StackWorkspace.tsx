@@ -20,6 +20,7 @@ import {
 } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { CursorPaginationBar, cursorEmptyMessage } from '@/components/shared/PaginationBar';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { useCursorPage } from '@/hooks/useCursorPage';
 import { useResource } from '@/hooks/useResource';
 import { byteText, utcTimestamp } from '@/lib/format';
@@ -301,8 +302,7 @@ function Create({ resources, csrf, locale, done, close }: Props & { done: (s: St
   const [mode, setMode] = useState('now');
   const [time, setTime] = useState('');
   const [point, choose] = useState<Point>();
-  const [busy, setBusy] = useState(false);
-  const { failed } = useNotifications();
+  const { loading: busy, run } = useNotifiedAction();
   const picker: Picker = (service, resource) => {
     const member = { service: service.toLowerCase() as Member['service'], resource };
     const match = members.find((m) => m.service === member.service && m.resource === resource);
@@ -315,13 +315,9 @@ function Create({ resources, csrf, locale, done, close }: Props & { done: (s: St
     };
   };
   async function submit() {
-    setBusy(true);
-    try {
+    await run({ action: t('userView.create_branch'), target: name.trim() }, async () => {
       done(await stacks(csrf).create(name.trim(), members, mode === 'time' ? time : '', point));
-    } catch (e) {
-      failed({ action: t('userView.create_branch'), target: name.trim() }, e);
-      setBusy(false);
-    }
+    });
   }
   const disabled = busy || !name.trim() || !members.length ||
     (mode === 'time' && !Number.isFinite(Date.parse(time))) ||
@@ -511,8 +507,8 @@ function Confirm({ action, stack, csrf, locale, changed, refreshStack, close }: 
   const [strategy, setStrategy] = useState<Strategy>('fail_on_conflict');
   const [id] = useState(() => crypto.randomUUID());
   const [point, choose] = useState<Point>();
-  const [busy, setBusy] = useState(false);
-  const { notify, done, failed } = useNotifications();
+  const { loading: busy, run, done, failed } = useNotifiedAction();
+  const { notify } = useNotifications();
   const rollback = action === 'Rollback';
   const merge = action === 'Merge' ? { merge_id: id, strategy } : undefined;
   const api = stacks(csrf);
@@ -528,18 +524,15 @@ function Confirm({ action, stack, csrf, locale, changed, refreshStack, close }: 
     : current && p.eligible && (strategy !== 'fail_on_conflict' || p.conflict_count === 0);
   const operation = { action: t(`userView.ask_${action}`), target: stack.name };
   // The next try starts from the branch as it is then, with a new check.
-  const end = (error: unknown, reads = false) => {
-    failed(reads ? { ...operation, mode: t('notify.mode_preview'), reads } : operation, error);
+  useEffect(() => {
+    if (!preview.error) return;
+    failed({ ...operation, mode: t('notify.mode_preview'), reads: true }, preview.error);
     close();
     refreshStack();
-  };
-  useEffect(() => {
-    if (preview.error) end(preview.error, true);
   }, [preview.error]);
   async function apply() {
-    if (!allowed || busy || preview.refreshing) return;
-    setBusy(true);
-    try {
+    if (!allowed || preview.refreshing) return;
+    const res = await run(operation, async () => {
       if (rollback && point) {
         const result = await api.rollback(stack, point);
         changed();
@@ -557,8 +550,10 @@ function Confirm({ action, stack, csrf, locale, changed, refreshStack, close }: 
         if (pending) notify({ tone: 'info', title: t('userView.merge_started', { name: stack.name }) });
         else done(operation);
       }
-    } catch (e) {
-      end(e);
+    });
+    if (!res.ok && !res.aborted) {
+      close();
+      refreshStack();
     }
   }
   const names = { name: stack.name, members: memberNames(stack.members), point: point?.name ?? '' };

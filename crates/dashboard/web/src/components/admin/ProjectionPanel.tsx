@@ -5,7 +5,6 @@ import { Copy } from 'lucide-react';
 import { formatProjectionSource } from '@/components/shared/ProjectionMountSection';
 import { Name } from '@/components/shared/Name';
 import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
-import { useNotifications } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
 import { Card, CardHeader } from '@/components/ui/card';
@@ -24,6 +23,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { deleteAdminProjection, listAdminProjections } from '@/lib/api';
 import { useResource } from '@/hooks/useResource';
@@ -36,7 +36,7 @@ export interface ProjectionPanelProps {
 }
 
 export function ProjectionPanel({ csrfToken, refreshSignal = 0 }: ProjectionPanelProps) {
-  const { done, failed } = useNotifications();
+  const { loading: busy, run, done } = useNotifiedAction();
   const { copy } = useCopyToClipboard();
   const { status, data, error, updatedAt, refreshing, reload } = useResource(
     (options) => listAdminProjections(undefined, options),
@@ -48,7 +48,6 @@ export function ProjectionPanel({ csrfToken, refreshSignal = 0 }: ProjectionPane
   const [kindFilter, setKindFilter] = React.useState<'all' | 's3_bucket' | 'oci_repository_tag'>(
     'all',
   );
-  const [busy, setBusy] = React.useState(false);
 
   const filtered = React.useMemo(
     () => data?.filter((p) => kindFilter === 'all' || p.source.kind === kindFilter) ?? [],
@@ -57,18 +56,13 @@ export function ProjectionPanel({ csrfToken, refreshSignal = 0 }: ProjectionPane
   const paged = useSlicePagination(filtered, 10);
 
   async function handleUnmount(id: string) {
-    if (busy || !metadataReady) return;
+    if (!metadataReady) return;
     const operation = { action: t('confirm.projection_action'), target: id };
-    setBusy(true);
-    try {
+    await run(operation, async () => {
       await deleteAdminProjection(id, csrfToken);
       done(operation);
       await reload();
-    } catch (err) {
-      failed(operation, err);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   return (

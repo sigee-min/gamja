@@ -2,8 +2,8 @@ import * as React from 'react';
 import { loadExternalAuthState, saveExternalAuthState } from '@/components/admin/adminApi';
 import type { NormalizedExternalAuthState } from '@/components/admin/types';
 import { useNotifications } from '@/components/shared/notifications';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { useResource } from '@/hooks/useResource';
 import { ApiError, rotateAdminScimToken, testAdminOidcDiscovery } from '@/lib/api';
 import { t } from '@/lib/i18n';
@@ -23,9 +23,8 @@ export function useExternalAuth(csrfToken: string) {
   const current = resource.data?.settings;
   const [draft, setDraft] = React.useState<Draft | null>(null);
   const [oidcSecretInput, setOidcSecretInput] = React.useState('');
-  const discovery = useLatestRequest();
+  const { loading: discoveryBusy, run: runDiscovery, reset: resetDiscovery } = useAsyncAction();
   const [issuerMissing, setIssuerMissing] = React.useState(false);
-  const [discoveryBusy, setDiscoveryBusy] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [rotatedToken, setRotatedToken] = React.useState<string | null>(null);
   const [rotateBusy, setRotateBusy] = React.useState(false);
@@ -36,8 +35,7 @@ export function useExternalAuth(csrfToken: string) {
   const editable = ready && !!draft && !conflict;
 
   function clearDiscovery() {
-    discovery.invalidate();
-    setDiscoveryBusy(false);
+    resetDiscovery();
     setIssuerMissing(false);
   }
 
@@ -95,10 +93,8 @@ export function useExternalAuth(csrfToken: string) {
       target: issuer,
       reads: true,
     };
-    setDiscoveryBusy(true);
-    void discovery.run(
-      () => testAdminOidcDiscovery(issuer, csrfToken),
-      resp => {
+    void runDiscovery(() => testAdminOidcDiscovery(issuer, csrfToken), {
+      onSuccess: resp => {
         if (!resp.ok) {
           failed(operation, null, { note: t('deliverySecurity.issuer_bad'), detail: resp.error ?? undefined });
           return;
@@ -110,9 +106,8 @@ export function useExternalAuth(csrfToken: string) {
           ],
         });
       },
-      err => failed(operation, err),
-      () => setDiscoveryBusy(false),
-    );
+      onError: err => failed(operation, err),
+    });
   }
 
   async function save() {

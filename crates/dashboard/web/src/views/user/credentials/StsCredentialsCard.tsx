@@ -1,6 +1,5 @@
 import * as React from 'react';
 import { FormField } from '@/components/shared/FormField';
-import { useNotifications } from '@/components/shared/notifications';
 import { CommandBlock } from '@/components/shared/CommandBlock';
 import { Facts } from '@/components/user/Facts';
 import {
@@ -17,6 +16,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { ApiError, issueUserStsCredentials, revokeUserStsCredentials } from '@/lib/api';
 import { utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
@@ -48,18 +48,14 @@ export function StsCredentialsCard({ csrfToken, locale, endpoints, canRevoke }: 
   const [scope, setScope] = React.useState<Scope>('all');
   const [duration, setDuration] = React.useState('3600');
   const [sessionName, setSessionName] = React.useState('');
-  const [busy, setBusy] = React.useState(false);
+  const { loading: busy, run, done, failed } = useNotifiedAction();
   const [issued, setIssued] = React.useState<Issuance | null>(null);
   const [revoking, setRevoking] = React.useState<Issuance | null>(null);
   const title = React.useRef<HTMLHeadingElement>(null);
-  const { done, failed } = useNotifications();
 
   async function handleIssue(e: React.FormEvent) {
     e.preventDefault();
-    if (busy) return;
-    const operation = { action: t('userView.key_create', undefined, locale) };
-    setBusy(true);
-    try {
+    await run({ action: t('userView.key_create', undefined, locale) }, async () => {
       const credentials = await issueUserStsCredentials(
         {
           scope,
@@ -69,11 +65,7 @@ export function StsCredentialsCard({ csrfToken, locale, endpoints, canRevoke }: 
         csrfToken,
       );
       setIssued({ credentials, scope, csrfToken });
-    } catch (err) {
-      failed(operation, err);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   async function handleRevoke(target: Issuance) {

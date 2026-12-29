@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { hookFailureReason } from '@/components/shared/HookDlqTable';
-import { useNotifications, type Operation } from '@/components/shared/notifications';
+import type { Operation } from '@/components/shared/notifications';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { t } from '@/lib/i18n';
 import type { HookConfig, HookPreset, HookSeverity, HookUpsertRequest } from '@/lib/types';
 
@@ -33,10 +34,8 @@ export interface UseHookActionsOptions {
 }
 
 export function useHookActions(options: UseHookActionsOptions) {
-  const { done, failed } = useNotifications();
+  const { loading: saving, run: runSave, done, failed } = useNotifiedAction();
   const [busyHookId, setBusyHookId] = React.useState<string | null>(null);
-  const [saving, setSaving] = React.useState(false);
-  const savingRef = React.useRef(false);
   const optionsRef = React.useRef(options);
   optionsRef.current = options;
 
@@ -59,12 +58,10 @@ export function useHookActions(options: UseHookActionsOptions) {
       const id = input.id.trim();
       const name = input.name.trim();
       const url = input.url.trim();
-      if (!id || !name || !url || savingRef.current) return false;
+      if (!id || !name || !url) return false;
       const { api, csrfToken, saveActionLabel, onReload, awaitReloadOnSave = true } = optionsRef.current;
       const operation = { action: saveActionLabel, target: name };
-      savingRef.current = true;
-      setSaving(true);
-      try {
+      const res = await runSave(operation, async () => {
         await api.upsert(
           {
             id,
@@ -92,16 +89,10 @@ export function useHookActions(options: UseHookActionsOptions) {
             // Reload failures surface through the resource state, not as a save failure.
           }
         }
-        return true;
-      } catch (err) {
-        failed(operation, err);
-        return false;
-      } finally {
-        savingRef.current = false;
-        setSaving(false);
-      }
+      });
+      return res.ok;
     },
-    [done, failed],
+    [done, runSave],
   );
 
   const toggleHook = React.useCallback(

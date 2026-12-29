@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useNotifications } from '@/components/shared/notifications';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { useResource } from '@/hooks/useResource';
 import {
   createUserProjection,
@@ -60,9 +60,8 @@ export function useProjectionMount({
   mountOpen,
   onMountOpenChange,
 }: UseProjectionMountParams) {
-  const { done, failed } = useNotifications();
   // Serialize server mutations across the mounted section's scope transitions.
-  const [busy, setBusy] = React.useState(false);
+  const { loading: busy, run, done } = useNotifiedAction();
 
   const [projectionId, setProjectionId] = React.useState('');
   const [exportPath, setExportPath] = React.useState('');
@@ -101,14 +100,13 @@ export function useProjectionMount({
 
   async function handleMount(event: React.FormEvent) {
     event.preventDefault();
-    if (!projectionId.trim() || !exportPath.trim() || !targetName.trim() || busy) return;
+    if (!projectionId.trim() || !exportPath.trim() || !targetName.trim()) return;
     const operation = {
       action: t('projections.mount_submit'),
       target: `${projectionId.trim()} → ${exportPath.trim()}`,
       mode: t(modeKind === 'read_only' ? 'projections.mode_ro' : 'projections.mode_cow'),
     };
-    setBusy(true);
-    try {
+    await run(operation, async () => {
       const source: ProjectionSource =
         sourceKind === 's3_bucket'
           ? {
@@ -140,27 +138,18 @@ export function useProjectionMount({
       done(operation);
       if (projections.scope.isCurrent()) onMountOpenChange(false);
       await projections.scope.invalidate(affectsProjectionKey(source));
-    } catch (err) {
-      failed(operation, err);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   async function handleUnmount(id: string) {
     const projection = projections.data?.find((p) => p.projection_id === id);
-    if (busy || !projection) return;
+    if (!projection) return;
     const operation = { action: t('confirm.projection_action'), target: id };
-    setBusy(true);
-    try {
+    await run(operation, async () => {
       await deleteUserProjection(id, csrfToken);
       done(operation);
       await projections.scope.invalidate(affectsProjectionKey(projection.source));
-    } catch (err) {
-      failed(operation, err);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   return {

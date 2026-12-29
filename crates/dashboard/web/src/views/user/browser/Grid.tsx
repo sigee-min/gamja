@@ -2,12 +2,12 @@ import { useState } from 'react';
 import { CommandBlock } from '@/components/shared/CommandBlock';
 import { RdbSqlRunnerPanel } from '@/components/user/rdb/RdbSqlRunnerPanel';
 import { Button } from '@/components/ui/button';
-import { useNotifications } from '@/components/shared/notifications';
 import { ErrorState, SkeletonLines, StaleNotice } from '@/components/shared/state';
 import { FormField } from '@/components/shared/FormField';
 import { Input } from '@/components/ui/input';
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { useCursorPage } from '@/hooks/useCursorPage';
 import { useResource } from '@/hooks/useResource';
 import { jsonPost } from '@/lib/api/client';
@@ -24,19 +24,12 @@ const summary =
 function Sql({ selection: { source, collection } }: { selection: Selection }) {
   const [sql, setSql] = useState('');
   const [result, setResult] = useState<RdbSqlRunnerResult | null>(null);
-  const [running, setRunning] = useState(false);
-  const { failed } = useNotifications();
+  const { loading: running, run: runSql } = useNotifiedAction();
   async function run() {
-    const operation = { action: t('userView.sql_run'), target: collection.container_id, reads: true };
-    setRunning(true);
-    setResult(null);
-    try {
+    await runSql({ action: t('userView.sql_run'), target: collection.container_id, reads: true }, async () => {
+      setResult(null);
       setResult(await runRdbSqlQuery({ ...source.target!, database: collection.container_id, schema: collection.namespace, sql }, source.csrf));
-    } catch (e) {
-      failed(operation, e);
-    } finally {
-      setRunning(false);
-    }
+    });
   }
   return (
     <details>
@@ -219,8 +212,7 @@ function RowCommand({ selection, fields, row }: { selection: Selection; fields: 
 
 function BranchEditor({ selection, value, saved }: { selection: Selection; value: unknown; saved: () => void }) {
   const [error, setError] = useState<string>();
-  const { done, failed } = useNotifications();
-  const [busy, setBusy] = useState(false);
+  const { loading: busy, run, done } = useNotifiedAction();
   const { branchName, csrf } = selection.source;
   return (
     <form
@@ -236,16 +228,12 @@ function BranchEditor({ selection, value, saved }: { selection: Selection; value
           return;
         }
         setError(undefined);
-        setBusy(true);
         const operation = { action: t('userView.save_to_branch'), target: selection.collection.container_id };
-        try {
+        await run(operation, async () => {
           await putUserTableItem(selection.collection.container_id, item, csrf, { branchName });
           done(operation);
           saved();
-        } catch (err) {
-          failed(operation, err);
-          setBusy(false);
-        }
+        });
       }}
     >
       <FormField label={t('userView.branch_item')} error={error}>

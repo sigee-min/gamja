@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { useNotifications } from '@/components/shared/notifications';
 import { useHookActions, type HookActionApi } from '@/components/shared/useHookActions';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { useResource } from '@/hooks/useResource';
 import {
   ApiError,
@@ -45,9 +46,9 @@ async function loadOptionalWebhookDlq(cursor?: string): ReturnType<typeof getUse
 }
 
 export function useUserWebhooks(csrfToken: string) {
-  const { notify, done, failed } = useNotifications();
+  const { notify } = useNotifications();
+  const { loading: replayingAll, run: runReplayAll, done, failed } = useNotifiedAction();
   const [busyDlqId, setBusyDlqId] = React.useState<string | null>(null);
-  const [replayingAll, setReplayingAll] = React.useState(false);
 
   const hooksResource = useResource<HookConfig[]>(loadOptionalWebhooks, []);
   const [cursor, setCursor] = React.useState<string>();
@@ -86,24 +87,22 @@ export function useUserWebhooks(csrfToken: string) {
 
   const replayAll = React.useCallback(async () => {
     const entries = dlqResource.data?.entries ?? [];
-    if (entries.length === 0 || replayingAll) return;
-    setReplayingAll(true);
-    try {
-      const result = await replayHookPages(
-        (cursor) => getUserWebhookDlq(undefined, cursor),
-        (id) => replayUserWebhookDlq(id, csrfToken),
-      );
-      notify({
-        tone: result.failed > 0 ? 'warning' : 'success',
-        title: t('webhooks.replay_finished', { ok: result.succeeded, failed: result.failed }),
-      });
-    } catch (err) {
-      failed({ action: t('webhooks.replay_all') }, err);
-    } finally {
-      await loadAll();
-      setReplayingAll(false);
-    }
-  }, [csrfToken, dlqResource.data, loadAll, replayingAll, notify, failed]);
+    if (entries.length === 0) return;
+    await runReplayAll({ action: t('webhooks.replay_all') }, async () => {
+      try {
+        const result = await replayHookPages(
+          (cursor) => getUserWebhookDlq(undefined, cursor),
+          (id) => replayUserWebhookDlq(id, csrfToken),
+        );
+        notify({
+          tone: result.failed > 0 ? 'warning' : 'success',
+          title: t('webhooks.replay_finished', { ok: result.succeeded, failed: result.failed }),
+        });
+      } finally {
+        await loadAll();
+      }
+    });
+  }, [csrfToken, dlqResource.data, loadAll, notify, runReplayAll]);
 
   return {
     hooksResource,
