@@ -9,7 +9,7 @@ use contracts::rdb::{RdbError, RdbErrorCode, RdbResult, RdbValue, check_float_ra
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-pub fn as_bool(v: &RdbValue) -> RdbResult<Option<bool>> {
+pub(crate) fn as_bool(v: &RdbValue) -> RdbResult<Option<bool>> {
     match v {
         RdbValue::Null => Ok(None),
         RdbValue::Bool(b) => Ok(Some(*b)),

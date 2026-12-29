@@ -4956,17 +4956,12 @@ checksum = "ebe3170012078772481d436f07d89252ed3334a1173de1ea99247459a2931313"
 name = "rdb"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "blake3",
  "branch",
- "bytes",
  "contracts",
  "contracts-test-support",
- "getrandom 0.4.4",
- "hmac",
  "model",
  "parking_lot 0.13.0",
- "sha2",
  "table",
  "tempfile",
  "tokio",

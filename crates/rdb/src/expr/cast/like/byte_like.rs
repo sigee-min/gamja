@@ -1,4 +1,3 @@
-use super::{LikeSegment, match_like_segs};
 use contracts::rdb::{RdbError, RdbErrorCode, RdbResult};
 use std::borrow::Cow;
 
@@ -23,15 +22,12 @@ fn runs_match(runs: &[(usize, Cow<'_, [u8]>)], slice: &[u8]) -> bool {
         .all(|(off, b)| slice[*off..*off + b.len()] == **b)
 }
 
-impl LikeSegment for ByteSeg<'_> {
-    type Text = [u8];
-    type Ctx = ();
-
+impl ByteSeg<'_> {
     fn is_empty(&self) -> bool {
         matches!(self, Self::Lit(b) if b.is_empty())
     }
 
-    fn strip<'t>(&self, text: &'t [u8], (): (), rev: bool) -> Option<&'t [u8]> {
+    fn strip<'t>(&self, text: &'t [u8], rev: bool) -> Option<&'t [u8]> {
         match self {
             Self::Lit(b) if rev => text.strip_suffix(b.as_ref()),
             Self::Lit(b) => text.strip_prefix(b.as_ref()),
@@ -47,7 +43,7 @@ impl LikeSegment for ByteSeg<'_> {
         }
     }
 
-    fn find_and_strip<'t>(&self, text: &'t [u8], (): ()) -> Option<&'t [u8]> {
+    fn find_and_strip<'t>(&self, text: &'t [u8]) -> Option<&'t [u8]> {
         match self {
             Self::Lit(b) => find_bytes(text, b).map(|i| &text[i + b.len()..]),
             Self::Runs { len, runs } => {
@@ -70,6 +66,24 @@ impl LikeSegment for ByteSeg<'_> {
                 None
             }
         }
+    }
+}
+
+fn match_byte_segs(text: &[u8], segs: &[ByteSeg<'_>]) -> bool {
+    let Some((first, rest_segs)) = segs.split_first() else {
+        return false;
+    };
+    let Some(rest) = first.strip(text, false) else {
+        return false;
+    };
+    match rest_segs.split_last() {
+        None => rest.is_empty(),
+        Some((last, mid)) => last.strip(rest, true).is_some_and(|m| {
+            mid.iter()
+                .filter(|s| !s.is_empty())
+                .try_fold(m, |m, seg| seg.find_and_strip(m))
+                .is_some()
+        }),
     }
 }
 
@@ -113,7 +127,7 @@ pub(in crate::expr::cast) fn like_match_bytes(text: &[u8], pattern: &[u8]) -> Rd
         overflow: Vec::new(),
     };
     parse_byte_segs(pattern, &mut segs)?;
-    Ok(match_like_segs(text, segs.as_slice(), ()))
+    Ok(match_byte_segs(text, segs.as_slice()))
 }
 
 fn parse_byte_segs<'a>(pattern: &'a [u8], segs: &mut SegList<'a>) -> RdbResult<()> {

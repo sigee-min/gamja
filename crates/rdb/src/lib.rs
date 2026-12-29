@@ -17,7 +17,6 @@ pub mod sql;
 pub mod storage;
 pub mod vector_idx;
 
-pub use catalog::{RdbCatalog, RoleMeta, TableMeta};
 pub use exec::{RdbConfig, RdbEngine};
 pub use storage::{
     RdbExtentRootVisitor, RdbStoreRouter, SingleStoreRouter, shard_key_for_database,

@@ -5,23 +5,22 @@ mod like;
 mod numeric;
 
 use super::jsonb::validate_jsonb;
-pub use compare::compare_values;
-pub(crate) use compare::{hash_sql_key, sql_key_eq};
+pub(crate) use compare::{compare_values, hash_sql_key, sql_key_eq};
 use contracts::rdb::{
     RdbColumnType, RdbError, RdbErrorCode, RdbResult, RdbValue, parse_bytea_text,
-    parse_numeric_text,
+    parse_numeric_text, parse_uuid, parse_vector_text,
 };
 pub(super) use contracts::rdb::{invalid_numeric, parse_decimal};
-pub use contracts::rdb::{parse_uuid, parse_vector_text};
-pub use like::like_match;
+pub(crate) use like::like_match;
 use like::like_match_bytes;
+pub(crate) use numeric::to_f64;
 pub(super) use numeric::to_f64_checked;
+pub use numeric::to_i64;
 use numeric::{as_int_i64, cast_float, cast_int, is_num};
-pub use numeric::{to_f64, to_i64};
 use std::borrow::Cow;
 
 /// Cast or coerce `val` to `target` column type with PostgreSQL-compatible error codes (`22P02`, `22003`).
-pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue> {
+pub(crate) fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue> {
     if val.is_null() {
         return Ok(RdbValue::Null);
     }
@@ -118,7 +117,7 @@ pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue>
     }
 }
 
-pub fn to_vector(val: &RdbValue) -> RdbResult<Vec<f32>> {
+pub(crate) fn to_vector(val: &RdbValue) -> RdbResult<Vec<f32>> {
     to_vector_cow(val).map(Cow::into_owned)
 }
 
@@ -149,7 +148,7 @@ pub(super) fn to_vector_cow(val: &RdbValue) -> RdbResult<Cow<'_, [f32]>> {
         .ok_or_else(|| RdbError::invalid_text_rep("vector must have at least 1 dimension"))
 }
 
-pub fn to_timestamp_us(val: &RdbValue) -> RdbResult<i64> {
+pub(crate) fn to_timestamp_us(val: &RdbValue) -> RdbResult<i64> {
     match val {
         RdbValue::Timestamp(us) | RdbValue::Timestamptz(us) => Ok(*us),
         RdbValue::Int8(n) => Ok(*n),

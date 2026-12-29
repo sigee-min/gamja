@@ -39,7 +39,6 @@ pub(super) fn record_key(record: &CatalogRecord) -> RdbResult<RowKey> {
         CatalogRecord::Index(i) => {
             db_row(i.db_id, "index_key", qualified_key(&i.schema_name, &i.name))
         }
-        CatalogRecord::Snapshot(s) => db_row(s.db_id, "snapshot_id", s.snapshot_id.clone()),
         CatalogRecord::Cluster(_) => {
             return Err(RdbError::internal("cluster uses dedicated item builder"));
         }

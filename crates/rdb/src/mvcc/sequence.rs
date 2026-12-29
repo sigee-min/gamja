@@ -162,7 +162,7 @@ impl TxManager {
     }
 
     /// Monotonically recover `commit_seq` and verify `NUMERIC` key format across `stores`.
-    pub fn recover_from_stores(&self, stores: &[Arc<Store>]) -> RdbResult<u64> {
+    pub(crate) fn recover_from_stores(&self, stores: &[Arc<Store>]) -> RdbResult<u64> {
         for store in stores {
             self.ensure_store_seq_recovered(store)?;
         }

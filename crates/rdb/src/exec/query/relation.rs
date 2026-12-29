@@ -56,25 +56,43 @@ pub(super) struct TableScanOpts<'a> {
     pub(super) allow_vector_topk: bool,
 }
 
-pub(super) struct TableScanOutcome {
-    pub(super) rel: MaterializedRelation,
-    pub(super) filter_applied: bool,
-    pub(super) filter_bound: bool,
-    pub(super) order_applied: bool,
-    pub(super) offset_limit_applied: bool,
-    pub(super) streamed_result: Option<RdbQueryResult>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FilterState {
+    Unbound,
+    Bound,
+    Applied,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PagePushdown {
+    None,
+    LimitOnly,
+    OrderAndLimit,
+}
+
+pub(super) enum TableScanOutcome {
+    Streamed(RdbQueryResult),
+    Materialized {
+        rel: MaterializedRelation,
+        filter: FilterState,
+        page: PagePushdown,
+    },
 }
 
 impl TableScanOutcome {
-    fn unpushed(rel: MaterializedRelation, filter_bound: bool) -> Self {
-        Self {
+    fn unpushed(rel: MaterializedRelation, inline_filter: Option<&Expr>) -> RdbResult<Self> {
+        let filter = match inline_filter {
+            Some(pred) => {
+                bind_expr_columns(pred, &mut ColumnIndex::new(&rel.columns))?;
+                FilterState::Bound
+            }
+            None => FilterState::Unbound,
+        };
+        Ok(Self::Materialized {
             rel,
-            filter_applied: false,
-            filter_bound,
-            order_applied: false,
-            offset_limit_applied: false,
-            streamed_result: None,
-        }
+            filter,
+            page: PagePushdown::None,
+        })
     }
 }
 
@@ -132,33 +150,21 @@ impl RdbEngine {
         let (tbl, indexes) = match resolved {
             ResolvedRelation::Cte => {
                 let cte = &sctx.ctes[&tref.name];
-                let columns: Vec<_> = cte
-                    .columns
-                    .iter()
-                    .map(|(_, c)| (Some(alias.to_owned()), c.clone()))
-                    .collect();
-                if let Some(pred) = opts.inline_filter {
-                    bind_expr_columns(pred, &mut ColumnIndex::new(&columns))?;
-                }
-                return Ok(TableScanOutcome::unpushed(
-                    MaterializedRelation {
-                        columns,
-                        col_types: cte.col_types.clone(),
-                        row_locks: None,
-                        rows: cte.rows.clone(),
-                    },
-                    opts.inline_filter.is_some(),
-                ));
+                let rel = MaterializedRelation {
+                    columns: cte
+                        .columns
+                        .iter()
+                        .map(|(_, c)| (Some(alias.to_owned()), c.clone()))
+                        .collect(),
+                    col_types: cte.col_types.clone(),
+                    row_locks: None,
+                    rows: cte.rows.clone(),
+                };
+                return TableScanOutcome::unpushed(rel, opts.inline_filter);
             }
             ResolvedRelation::Virtual(virt) => {
                 let rel = MaterializedRelation::from_meta(alias, &virt.columns, virt.rows);
-                if let Some(pred) = opts.inline_filter {
-                    bind_expr_columns(pred, &mut ColumnIndex::new(&rel.columns))?;
-                }
-                return Ok(TableScanOutcome::unpushed(
-                    rel,
-                    opts.inline_filter.is_some(),
-                ));
+                return TableScanOutcome::unpushed(rel, opts.inline_filter);
             }
             ResolvedRelation::Table { tbl, indexes } => (tbl, indexes),
         };
@@ -251,18 +257,26 @@ impl RdbEngine {
                 self.execute_access_plan(&plan, &spec, outbox)?;
             (None, rows, streamed_result)
         };
-        Ok(TableScanOutcome {
+        if let Some(result) = streamed_result {
+            return Ok(TableScanOutcome::Streamed(result));
+        }
+        Ok(TableScanOutcome::Materialized {
             rel: MaterializedRelation {
                 columns,
                 col_types,
                 row_locks,
                 rows,
             },
-            filter_applied: opts.inline_filter.is_some(),
-            filter_bound: opts.inline_filter.is_some(),
-            order_applied: pk_order_matched && pushdown_order_limit,
-            offset_limit_applied: pushdown_order_limit,
-            streamed_result,
+            filter: if opts.inline_filter.is_some() {
+                FilterState::Applied
+            } else {
+                FilterState::Unbound
+            },
+            page: match (pushdown_order_limit, pk_order_matched) {
+                (false, _) => PagePushdown::None,
+                (true, false) => PagePushdown::LimitOnly,
+                (true, true) => PagePushdown::OrderAndLimit,
+            },
         })
     }
 }

@@ -6,35 +6,12 @@ use byte_like::invalid_like_escape;
 pub(super) use byte_like::like_match_bytes;
 use contracts::rdb::RdbResult;
 
-trait LikeSegment {
-    type Text: AsRef<[u8]> + ?Sized;
-    type Ctx: Copy;
-
-    fn is_empty(&self) -> bool;
-    fn strip<'t>(&self, text: &'t Self::Text, ctx: Self::Ctx, rev: bool) -> Option<&'t Self::Text>;
-    fn find_and_strip<'t>(&self, text: &'t Self::Text, ctx: Self::Ctx) -> Option<&'t Self::Text>;
-}
-
-fn match_like_segs<S: LikeSegment>(text: &S::Text, segs: &[S], ctx: S::Ctx) -> bool {
-    segs.split_first()
-        .and_then(|(first, rest)| Some((first.strip(text, ctx, false)?, rest)))
-        .is_some_and(|(rest, rest_segs)| match rest_segs.split_last() {
-            None => rest.as_ref().is_empty(),
-            Some((last, mid)) => last.strip(rest, ctx, true).is_some_and(|m| {
-                mid.iter()
-                    .filter(|s| !s.is_empty())
-                    .try_fold(m, |m, seg| seg.find_and_strip(m, ctx))
-                    .is_some()
-            }),
-        })
-}
-
 const PLAIN: u8 = 0;
 const ESCAPED: u8 = 1;
 const WILD: u8 = 2;
 
 /// SQL `LIKE` / `ILIKE` matcher supporting `%`, `_`, and default `\` escaping.
-pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> RdbResult<bool> {
+pub(crate) fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> RdbResult<bool> {
     let t_low = (case_insensitive && !text.is_ascii()).then(|| text.to_lowercase());
     let p_low = (case_insensitive && !pattern.is_ascii()).then(|| pattern.to_lowercase());
     let fold = case_insensitive && (t_low.is_none() || p_low.is_none());

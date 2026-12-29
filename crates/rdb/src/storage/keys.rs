@@ -10,13 +10,13 @@ pub const RDB_NS_PREFIX: &[u8] = b"\x83rdb/";
 
 /// Returns `true` when `key` is a primary RDB row key (`\x83rdb/r...`).
 #[inline]
-pub fn is_rdb_row_key(key: &[u8]) -> bool {
+pub(crate) fn is_rdb_row_key(key: &[u8]) -> bool {
     key.starts_with(RDB_NS_PREFIX) && key.get(RDB_NS_PREFIX.len()) == Some(&b'r')
 }
 
 /// Extract `(root_db_id, table_oid)` from a primary RDB row key (`\x83rdb/r<db><oid>...`).
 #[inline]
-pub fn parse_row_key_table(key: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn parse_row_key_table(key: &[u8]) -> Option<(u32, u32)> {
     let base = RDB_NS_PREFIX.len() + 1;
     if !is_rdb_row_key(key) || key.len() < base + 8 {
         return None;
@@ -40,7 +40,7 @@ fn key_prefix(tag: u8, root_db_id: u32, table_oid: Option<u32>, extra: usize) ->
 }
 
 /// Prefix covering all primary rows across every table of `root_db_id`.
-pub fn db_row_prefix(root_db_id: u32) -> Vec<u8> {
+pub(crate) fn db_row_prefix(root_db_id: u32) -> Vec<u8> {
     key_prefix(b'r', root_db_id, None, 0)
 }
 
@@ -57,17 +57,17 @@ pub fn table_row_key(root_db_id: u32, table_oid: u32, encoded_pk: &[u8]) -> Vec<
 }
 
 /// Prefix covering all secondary index entries across every table of `root_db_id`.
-pub fn db_index_prefix(root_db_id: u32) -> Vec<u8> {
+pub(crate) fn db_index_prefix(root_db_id: u32) -> Vec<u8> {
     key_prefix(b'i', root_db_id, None, 0)
 }
 
 /// Prefix covering all secondary index entries belonging to `(root_db_id, table_oid)`.
-pub fn table_all_indexes_prefix(root_db_id: u32, table_oid: u32) -> Vec<u8> {
+pub(crate) fn table_all_indexes_prefix(root_db_id: u32, table_oid: u32) -> Vec<u8> {
     key_prefix(b'i', root_db_id, Some(table_oid), 0)
 }
 
 /// Encode the prefix covering all entries of secondary index `(root_db_id, table_oid, index_oid)`.
-pub fn index_prefix(root_db_id: u32, table_oid: u32, index_oid: u32) -> Vec<u8> {
+pub(crate) fn index_prefix(root_db_id: u32, table_oid: u32, index_oid: u32) -> Vec<u8> {
     let mut out = key_prefix(b'i', root_db_id, Some(table_oid), 4);
     out.extend_from_slice(&index_oid.to_be_bytes());
     out
@@ -96,17 +96,17 @@ pub fn index_entry_key(
 }
 
 /// Prefix covering all sequence keys across every table of `root_db_id`.
-pub fn db_sequence_prefix(root_db_id: u32) -> Vec<u8> {
+pub(crate) fn db_sequence_prefix(root_db_id: u32) -> Vec<u8> {
     key_prefix(b'q', root_db_id, None, 0)
 }
 
 /// Prefix covering all sequence keys for `(root_db_id, table_oid)`.
-pub fn table_sequence_prefix(root_db_id: u32, table_oid: u32) -> Vec<u8> {
+pub(crate) fn table_sequence_prefix(root_db_id: u32, table_oid: u32) -> Vec<u8> {
     key_prefix(b'q', root_db_id, Some(table_oid), 0)
 }
 
 /// Byte width of an encoded live sequence counter value (`i64` in big-endian order).
-pub const SEQUENCE_VALUE_LEN: usize = 8;
+pub(crate) const SEQUENCE_VALUE_LEN: usize = 8;
 
 /// Encode the sequence counter key for `(root_db_id, table_oid, col_idx)` (`SERIAL`/`IDENTITY` or synthetic rowid).
 pub fn sequence_key(root_db_id: u32, table_oid: u32, col_idx: u16) -> Vec<u8> {
@@ -117,7 +117,7 @@ pub fn sequence_key(root_db_id: u32, table_oid: u32, col_idx: u16) -> Vec<u8> {
 
 /// Decode a live sequence counter value (exactly 8 big-endian bytes).
 #[inline]
-pub fn decode_sequence_value(bytes: &[u8]) -> Option<i64> {
+pub(crate) fn decode_sequence_value(bytes: &[u8]) -> Option<i64> {
     let raw: [u8; SEQUENCE_VALUE_LEN] = bytes.try_into().ok()?;
     Some(i64::from_be_bytes(raw))
 }
@@ -145,7 +145,7 @@ pub(crate) fn order_value_min_len(val: &RdbValue) -> usize {
 /// Map an `f32` vector component to a big-endian-orderable `u64` that preserves `-0.0`
 /// (`0x8000_0000`) distinct from `+0.0`, delegating all other values to [`ordered_f64`].
 #[inline]
-pub fn ordered_vector_f32(x: f32) -> u64 {
+pub(crate) fn ordered_vector_f32(x: f32) -> u64 {
     if x.to_bits() == (-0.0f32).to_bits() {
         0x7fff_ffff_ffff_ffffu64
     } else {

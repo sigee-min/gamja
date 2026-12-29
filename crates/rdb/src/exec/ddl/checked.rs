@@ -29,10 +29,7 @@ use std::{collections::BTreeMap, ops::ControlFlow};
 
 pub(super) struct AddColumnCheck {
     default_val: RdbValue,
-    need_null_check: bool,
-    is_seq: bool,
-    need_unique_backfill: bool,
-    failed_check: Option<String>,
+    nonempty_rejection: Option<RdbError>,
     bound_fks: Vec<BoundForeignKey>,
 }
 
@@ -123,9 +120,31 @@ impl RdbEngine {
                 TableConstraint::ForeignKey { .. } | TableConstraint::Unique { .. } => {}
             }
         }
-        let is_seq = column.is_serial || column.is_identity;
-        let need_null_check = !column.nullable && default_val.is_null();
-        let need_unique_backfill = column.is_unique && !default_val.is_null();
+        let nonempty_rejection = if let Some(name) = failed_check {
+            Some(
+                CheckConstraintCtx {
+                    table: &tbl.name,
+                    name: &name,
+                    subject: "column default",
+                }
+                .violation(),
+            )
+        } else if column.is_serial || column.is_identity {
+            Some(RdbError::feature_not_supported(
+                "ALTER TABLE ADD COLUMN SERIAL/IDENTITY on a nonempty table is not supported",
+            ))
+        } else if column.is_unique && !default_val.is_null() {
+            Some(RdbError::feature_not_supported(
+                "ALTER TABLE ADD COLUMN UNIQUE with a non-null default on a nonempty table requires index backfill and is not supported",
+            ))
+        } else if !column.nullable && default_val.is_null() {
+            Some(RdbError::not_null_violation(format!(
+                "column \"{}\" of relation \"{}\" contains null values",
+                column.name, tbl.name
+            )))
+        } else {
+            None
+        };
         let first_new_con = tbl.constraints.len();
         tbl.columns.push(column);
         tbl.constraints.extend(constraints);
@@ -145,20 +164,12 @@ impl RdbEngine {
         if default_val.is_null() {
             bound_fks.clear();
         }
-        if !need_null_check
-            && !is_seq
-            && !need_unique_backfill
-            && failed_check.is_none()
-            && bound_fks.is_empty()
-        {
+        if nonempty_rejection.is_none() && bound_fks.is_empty() {
             return Ok(None);
         }
         Ok(Some(AddColumnCheck {
             default_val,
-            need_null_check,
-            is_seq,
-            need_unique_backfill,
-            failed_check,
+            nonempty_rejection,
             bound_fks,
         }))
     }
@@ -320,10 +331,6 @@ impl RdbEngine {
         check: &AddColumnCheck,
     ) -> RdbResult<()> {
         let (original, updated) = primary;
-        let needs_empty_check = check.need_null_check
-            || check.is_seq
-            || check.need_unique_backfill
-            || check.failed_check.is_some();
 
         // Pre-fetch bound parent metadata before holding `store_commit_lock`.
         let (fk_targets, dep_tables) = ParentFkTarget::prepare(
@@ -331,7 +338,7 @@ impl RdbEngine {
             db.db_id,
             original,
             &check.bound_fks,
-            !needs_empty_check,
+            check.nonempty_rejection.is_none(),
         )?;
         let default_val = std::slice::from_ref(&check.default_val);
         let (fences, has_rows) =
@@ -350,32 +357,8 @@ impl RdbEngine {
                 Ok(has_rows)
             })?;
 
-        if has_rows {
-            if let Some(name) = &check.failed_check {
-                return Err(CheckConstraintCtx {
-                    table: &updated.name,
-                    name,
-                    subject: "column default",
-                }
-                .violation());
-            }
-            if check.is_seq {
-                return Err(RdbError::feature_not_supported(
-                    "ALTER TABLE ADD COLUMN SERIAL/IDENTITY on a nonempty table is not supported",
-                ));
-            }
-            if check.need_unique_backfill {
-                return Err(RdbError::feature_not_supported(
-                    "ALTER TABLE ADD COLUMN UNIQUE with a non-null default on a nonempty table requires index backfill and is not supported",
-                ));
-            }
-            if check.need_null_check {
-                let col_name = updated.columns.last().map_or("", |c| c.name.as_str());
-                return Err(RdbError::not_null_violation(format!(
-                    "column \"{col_name}\" of relation \"{}\" contains null values",
-                    updated.name
-                )));
-            }
+        if has_rows && let Some(err) = &check.nonempty_rejection {
+            return Err(err.clone());
         }
 
         self.publish_fenced_catalog(session, cluster, primary, &dep_tables, new_indexes, fences)

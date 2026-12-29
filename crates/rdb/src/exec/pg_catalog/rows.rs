@@ -3,9 +3,9 @@
 use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbRow, RdbValue};
 
 /// Virtual table scan result `(column_metas, rows)`.
-pub struct VirtualTableData {
-    pub columns: Vec<RdbColumnMeta>,
-    pub rows: Vec<RdbRow>,
+pub(crate) struct VirtualTableData {
+    pub(crate) columns: Vec<RdbColumnMeta>,
+    pub(crate) rows: Vec<RdbRow>,
 }
 
 /// Wrap column values into a virtual catalog row.

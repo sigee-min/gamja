@@ -6,10 +6,7 @@
 
 mod delivery;
 
-pub use delivery::{
-    DEFAULT_OUTBOX_LEASE_MS, OUTBOX_ENTRY_ID_ATTRIBUTE, OutboxDelivery, RDB_OUTBOX_CLAIM_PREFIX,
-    outbox_entry_id,
-};
+pub use delivery::OutboxDelivery;
 
 use contracts::{
     rdb::{RdbError, RdbOutboxMessage, RdbResult},
@@ -31,13 +28,13 @@ pub(crate) struct Committed {
 }
 
 /// Reserved shard KV prefix for committed, pending-delivery RDB SQS outbox records.
-pub const RDB_OUTBOX_PREFIX: &[u8] = b"\x83rdb_ob/";
+pub(crate) const RDB_OUTBOX_PREFIX: &[u8] = b"\x83rdb_ob/";
 const RDB_OUTBOX_MAGIC: &[u8; 6] = &Magic::RdbOutboxV1.as_6();
 const RDB_OUTBOX_VERSION: u16 = 1;
 const MAX_OUTBOX_BYTES: usize = 512 * 1024;
 
 /// Encode a deterministic, commit-ordered KV key for one outbox record.
-pub fn encode_outbox_key(commit_seq: u64, tx_id: u64, index: u32) -> Vec<u8> {
+pub(crate) fn encode_outbox_key(commit_seq: u64, tx_id: u64, index: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(RDB_OUTBOX_PREFIX.len() + 20);
     out.extend_from_slice(RDB_OUTBOX_PREFIX);
     out.extend_from_slice(&commit_seq.to_be_bytes());
@@ -47,7 +44,7 @@ pub fn encode_outbox_key(commit_seq: u64, tx_id: u64, index: u32) -> Vec<u8> {
 }
 
 /// Encode an [`RdbOutboxMessage`] into a BLAKE3-sealed `GJRDO1` binary frame.
-pub fn encode_outbox_record(msg: &RdbOutboxMessage) -> Result<Vec<u8>> {
+pub(crate) fn encode_outbox_record(msg: &RdbOutboxMessage) -> Result<Vec<u8>> {
     seal_versioned_frame(
         RDB_OUTBOX_MAGIC,
         RDB_OUTBOX_VERSION,
@@ -78,7 +75,7 @@ pub fn encode_outbox_record(msg: &RdbOutboxMessage) -> Result<Vec<u8>> {
 }
 
 /// Decode and BLAKE3-verify a `GJRDO1` binary frame into [`RdbOutboxMessage`].
-pub fn decode_outbox_record(bytes: &[u8]) -> Result<RdbOutboxMessage> {
+pub(crate) fn decode_outbox_record(bytes: &[u8]) -> Result<RdbOutboxMessage> {
     if bytes.len() > MAX_OUTBOX_BYTES {
         return Err(Error::corruption("rdb outbox record exceeds bound"));
     }
@@ -112,7 +109,7 @@ pub fn decode_outbox_record(bytes: &[u8]) -> Result<RdbOutboxMessage> {
 
 /// Validate an SQS queue destination (`https://...` URL or canonical `arn:{aws,gamja}:sqs:...`)
 /// before staging a transactional outbox message.
-pub fn validate_outbox_destination(queue_url_or_arn: &str) -> RdbResult<()> {
+pub(crate) fn validate_outbox_destination(queue_url_or_arn: &str) -> RdbResult<()> {
     if queue_url_or_arn.starts_with("arn:") {
         parse_queue_arn(queue_url_or_arn)
             .map_err(|e| RdbError::invalid_text_rep(format!("invalid SQS queue ARN: {e}")))?;

@@ -5,23 +5,17 @@ use crate::sql::ast::Expr;
 use contracts::rdb::{RdbError, RdbResult, RdbValue};
 
 /// Bound column metadata + values for evaluating expressions against a row (or joined row).
-pub struct EvalRow<'a> {
-    pub columns: &'a [(Option<String>, String)],
-    pub values: &'a [RdbValue],
+pub(crate) struct EvalRow<'a> {
+    pub(crate) columns: &'a [(Option<String>, String)],
+    pub(crate) values: &'a [RdbValue],
 }
 
 impl<'a> EvalRow<'a> {
-    pub fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             columns: &[],
             values: &[],
         }
-    }
-
-    pub fn lookup(&self, table: Option<&str>, col: &str) -> RdbResult<RdbValue> {
-        RowLookup::Cols(self.columns)
-            .get(self.values, &[], table, col)
-            .cloned()
     }
 }
 

@@ -1,4 +1,4 @@
-//! CRUD operations on `_gamja.rdb.{databases,schemas,tables,indexes,roles,snapshots}`.
+//! CRUD operations on `_gamja.rdb.{databases,schemas,tables,indexes,roles}`.
 
 mod batch;
 mod items;
@@ -6,8 +6,8 @@ mod items;
 pub(super) use items::{build_database_item, build_role_item, build_schema_item};
 
 use super::{
-    DatabaseMeta, EnsuredRdbTables, IndexMeta, RdbCatalog, RoleMeta, SchemaMeta, SnapshotMeta,
-    TableMeta, codec::CatalogRecord, decode_item_record, normalize_ident,
+    DatabaseMeta, EnsuredRdbTables, IndexMeta, RdbCatalog, RoleMeta, SchemaMeta, TableMeta,
+    codec::CatalogRecord, decode_item_record, normalize_ident,
 };
 use contracts::{
     rdb::{RdbError, RdbResult},
@@ -54,7 +54,7 @@ impl RdbCatalog {
         Ok(Some(db))
     }
 
-    pub fn put_database(&self, db: &DatabaseMeta) -> RdbResult<()> {
+    pub(crate) fn put_database(&self, db: &DatabaseMeta) -> RdbResult<()> {
         let t = self.ensure_tables()?;
         let item = build_database_item(db)?;
         self.put_catalog_object(t.databases, &db.cluster_id, &db.name, item)?;
@@ -79,7 +79,7 @@ impl RdbCatalog {
         }
     }
 
-    pub fn delete_database(&self, cluster_id: &str, db_name: &str) -> RdbResult<()> {
+    pub(crate) fn delete_database(&self, cluster_id: &str, db_name: &str) -> RdbResult<()> {
         let cid = normalize_ident(cluster_id, "default");
         let name = db_name.to_ascii_lowercase();
         let tables = self.ensure_tables()?;
@@ -97,7 +97,7 @@ impl RdbCatalog {
         Ok(())
     }
 
-    pub fn list_databases(&self, cluster_id: &str) -> RdbResult<Vec<DatabaseMeta>> {
+    pub(crate) fn list_databases(&self, cluster_id: &str) -> RdbResult<Vec<DatabaseMeta>> {
         let cid = normalize_ident(cluster_id, "default");
         self.list_records(
             |t| t.databases,
@@ -113,7 +113,11 @@ impl RdbCatalog {
         )
     }
 
-    pub fn get_schema(&self, db_id: u32, schema_name: &str) -> RdbResult<Option<SchemaMeta>> {
+    pub(crate) fn get_schema(
+        &self,
+        db_id: u32,
+        schema_name: &str,
+    ) -> RdbResult<Option<SchemaMeta>> {
         let sk = schema_name.to_ascii_lowercase();
         self.get_record(
             |t| t.schemas,
@@ -124,16 +128,16 @@ impl RdbCatalog {
         )
     }
 
-    pub fn put_schema(&self, schema: &SchemaMeta) -> RdbResult<()> {
+    pub(crate) fn put_schema(&self, schema: &SchemaMeta) -> RdbResult<()> {
         self.put_raw(self.ensure_tables()?.schemas, build_schema_item(schema)?)
     }
 
-    pub fn delete_schema(&self, db_id: u32, schema_name: &str) -> RdbResult<()> {
+    pub(crate) fn delete_schema(&self, db_id: u32, schema_name: &str) -> RdbResult<()> {
         let sk = schema_name.to_ascii_lowercase();
         self.delete_raw(self.ensure_tables()?.schemas, &db_id.to_string(), Some(&sk))
     }
 
-    pub fn list_schemas(&self, db_id: u32) -> RdbResult<Vec<SchemaMeta>> {
+    pub(crate) fn list_schemas(&self, db_id: u32) -> RdbResult<Vec<SchemaMeta>> {
         self.list_records(|t| t.schemas, "db_id", &db_id.to_string(), variant!(Schema))
     }
 
@@ -177,7 +181,7 @@ impl RdbCatalog {
             .filter(|t| t.schema_name == schema_name && t.name == table_name))
     }
 
-    pub fn put_table(&self, cluster_id: &str, table: &TableMeta) -> RdbResult<()> {
+    pub(crate) fn put_table(&self, cluster_id: &str, table: &TableMeta) -> RdbResult<()> {
         let t = self.ensure_tables()?;
         self.put_raw(t.tables, build_item(CatalogRecord::Table(table.clone()))?)?;
         let epoch = self.bump_epoch(cluster_id)?;
@@ -185,7 +189,7 @@ impl RdbCatalog {
         Ok(())
     }
 
-    pub fn delete_table(
+    pub(crate) fn delete_table(
         &self,
         cluster_id: &str,
         db_id: u32,
@@ -221,14 +225,14 @@ impl RdbCatalog {
             .collect())
     }
 
-    pub fn put_index(&self, cluster_id: &str, index: &IndexMeta) -> RdbResult<()> {
+    pub(crate) fn put_index(&self, cluster_id: &str, index: &IndexMeta) -> RdbResult<()> {
         let t = self.ensure_tables()?;
         self.put_raw(t.indexes, build_item(CatalogRecord::Index(index.clone()))?)?;
         let _ = self.bump_epoch(cluster_id)?;
         Ok(())
     }
 
-    pub fn delete_index(
+    pub(crate) fn delete_index(
         &self,
         cluster_id: &str,
         db_id: u32,
@@ -260,13 +264,17 @@ impl RdbCatalog {
             .collect())
     }
 
-    pub fn get_role(&self, cluster_id: &str, role_name: &str) -> RdbResult<Option<RoleMeta>> {
+    pub(crate) fn get_role(
+        &self,
+        cluster_id: &str,
+        role_name: &str,
+    ) -> RdbResult<Option<RoleMeta>> {
         let cid = normalize_ident(cluster_id, "default");
         let sk = role_name.to_ascii_lowercase();
         self.get_record(|t| t.roles, &cid, &sk, variant!(Role), "role")
     }
 
-    pub fn put_role(&self, role: &RoleMeta) -> RdbResult<()> {
+    pub(crate) fn put_role(&self, role: &RoleMeta) -> RdbResult<()> {
         let t = self.ensure_tables()?;
         let item = build_role_item(role)?;
         self.put_catalog_object(t.roles, &role.cluster_id, &role.name, item)
@@ -282,13 +290,13 @@ impl RdbCatalog {
         }
     }
 
-    pub fn delete_role(&self, cluster_id: &str, role_name: &str) -> RdbResult<()> {
+    pub(crate) fn delete_role(&self, cluster_id: &str, role_name: &str) -> RdbResult<()> {
         let cid = normalize_ident(cluster_id, "default");
         let sk = role_name.to_ascii_lowercase();
         self.delete_raw(self.ensure_tables()?.roles, &cid, Some(&sk))
     }
 
-    pub fn list_roles(&self, cluster_id: &str) -> RdbResult<Vec<RoleMeta>> {
+    pub(crate) fn list_roles(&self, cluster_id: &str) -> RdbResult<Vec<RoleMeta>> {
         let cid = normalize_ident(cluster_id, "default");
         self.list_records(|t| t.roles, "cluster_id", &cid, variant!(Role))
     }
@@ -323,22 +331,5 @@ impl RdbCatalog {
                 Err(e) => Some(Err(e)),
             })
             .collect()
-    }
-
-    pub fn put_snapshot(&self, snap: &SnapshotMeta) -> RdbResult<()> {
-        let t = self.ensure_tables()?;
-        self.put_raw(
-            t.snapshots,
-            build_item(CatalogRecord::Snapshot(snap.clone()))?,
-        )
-    }
-
-    pub fn list_snapshots(&self, db_id: u32) -> RdbResult<Vec<SnapshotMeta>> {
-        self.list_records(
-            |t| t.snapshots,
-            "db_id",
-            &db_id.to_string(),
-            variant!(Snapshot),
-        )
     }
 }

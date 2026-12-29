@@ -6,8 +6,7 @@ use super::{
     read_branch_state_snap, read_persisted_commit_seq_snap,
 };
 use crate::{
-    TableMeta,
-    catalog::DatabaseMeta,
+    catalog::{DatabaseMeta, TableMeta},
     storage::{
         keys::{db_row_prefix, encode_order_key},
         tuple::decode_tuple,
