@@ -17,10 +17,8 @@ use contracts::{
     storage::{KvDurabilityPort, NoopKvDurabilityPort},
 };
 use parking_lot::RwLock;
+pub(crate) use persist::directory_pointer;
 use persist::{VectorIndexMeta, hydrate_persisted_index, purge_persisted_index};
-pub(crate) use persist::{
-    directory_pointer, validated_vector_index_dim, verify_persisted_vector_index,
-};
 use std::{collections::BTreeMap, sync::Arc};
 use vector::{
     DistanceMetric, QuantizerKind,
@@ -36,24 +34,6 @@ pub type VectorIndexKey = (u32, u32);
 
 /// `(primary_key_bytes, distance)` hit returned from a vector Top-K search.
 pub type VectorSearchHit = (Vec<u8>, f32);
-
-/// Expected persisted vector index configuration derived from a pinned catalog entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ExpectedVectorConfig {
-    pub(crate) method: IndexMethod,
-    pub(crate) metric: DistanceMetric,
-    pub(crate) dim: Option<usize>,
-}
-
-impl ExpectedVectorConfig {
-    pub(crate) fn from_index_meta(meta: &IndexMeta, dim: Option<u32>) -> Self {
-        Self {
-            method: meta.method,
-            metric: effective_metric(meta),
-            dim: dim.map(|d| d as usize),
-        }
-    }
-}
 
 pub(super) fn effective_metric(meta: &IndexMeta) -> DistanceMetric {
     meta.vector_op_class
@@ -188,7 +168,7 @@ impl VectorIndexRegistry {
         if guard.contains_key(&key) {
             return Ok(true);
         }
-        let Some(hydrated) = hydrate_persisted_index(key, store, slab, None)? else {
+        let Some(hydrated) = hydrate_persisted_index(key, store, slab)? else {
             return Ok(false);
         };
         persist::drain_directory_release(key, store, self.durability_for(store)?.as_ref(), slab)?;

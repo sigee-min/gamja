@@ -197,21 +197,6 @@ pub fn check_store_numeric_key_format(
     Ok(())
 }
 
-/// Consume and strictly validate a single canonical `0x04` (`NUMERIC`) order-key component
-/// (after the `0x04` tag byte has already been consumed). Single shared authority with the
-/// offline vector inspector (`maintenance::vector_key_rebuild::inspect::provenance`).
-pub(crate) fn consume_canonical_numeric_component(
-    cur: &mut &[u8],
-) -> std::result::Result<(), NumericKeyFormatError> {
-    let mut buf = Vec::new();
-    match classify_numeric_component(cur, &mut buf)? {
-        NumericEncoding::Canonical => Ok(()),
-        NumericEncoding::Legacy => Err(NumericKeyFormatError::Legacy(
-            "legacy ASCII NUMERIC key component".into(),
-        )),
-    }
-}
-
 fn inspect_entry(
     state: &mut ScanState,
     prefix: &[u8],

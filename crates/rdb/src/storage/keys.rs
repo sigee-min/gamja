@@ -105,9 +105,6 @@ pub fn table_sequence_prefix(root_db_id: u32, table_oid: u32) -> Vec<u8> {
     key_prefix(b'q', root_db_id, Some(table_oid), 0)
 }
 
-/// Byte width of the suffix after the `q` tag in a sequence counter key (`db: u32`, `oid: u32`, `col_idx: u16`).
-pub const SEQUENCE_KEY_TAIL_LEN: usize = 4 + 4 + 2;
-
 /// Byte width of an encoded live sequence counter value (`i64` in big-endian order).
 pub const SEQUENCE_VALUE_LEN: usize = 8;
 
@@ -116,16 +113,6 @@ pub fn sequence_key(root_db_id: u32, table_oid: u32, col_idx: u16) -> Vec<u8> {
     let mut out = key_prefix(b'q', root_db_id, Some(table_oid), 2);
     out.extend_from_slice(&col_idx.to_be_bytes());
     out
-}
-
-/// Parse the exact 10-byte tail (`root_db_id`, `table_oid`, `col_idx`) after `\x83rdb/q`.
-#[inline]
-pub fn parse_sequence_key_tail(tail: &[u8]) -> Option<(u32, u32, u16)> {
-    let bytes: &[u8; SEQUENCE_KEY_TAIL_LEN] = tail.try_into().ok()?;
-    let root_db_id = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let table_oid = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let col_idx = u16::from_be_bytes([bytes[8], bytes[9]]);
-    Some((root_db_id, table_oid, col_idx))
 }
 
 /// Decode a live sequence counter value (exactly 8 big-endian bytes).
@@ -155,18 +142,8 @@ pub(crate) fn order_value_min_len(val: &RdbValue) -> usize {
     }
 }
 
-/// Legacy vector component encoder retained solely for offline source-key derivation
-/// in `vector_key_rebuild/inspect/{index,provenance}.rs`.
-#[inline]
-fn legacy_vector_f32(x: f32) -> u64 {
-    ordered_f64(x as f64)
-}
-
 /// Map an `f32` vector component to a big-endian-orderable `u64` that preserves `-0.0`
 /// (`0x8000_0000`) distinct from `+0.0`, delegating all other values to [`ordered_f64`].
-///
-/// Single shared encoding authority for both the offline vector-key rebuild (#3642) and
-/// the gated runtime writer cutover (#3635 / #3641).
 #[inline]
 pub fn ordered_vector_f32(x: f32) -> u64 {
     if x.to_bits() == (-0.0f32).to_bits() {
@@ -181,17 +158,9 @@ pub(crate) fn encode_order_key_into<'a>(
     out: &mut Vec<u8>,
     values: impl Iterator<Item = &'a RdbValue> + Clone,
 ) {
-    encode_order_key_into_with(out, values, ordered_vector_f32);
-}
-
-fn encode_order_key_into_with<'a>(
-    out: &mut Vec<u8>,
-    values: impl Iterator<Item = &'a RdbValue> + Clone,
-    vec_f32: fn(f32) -> u64,
-) {
     out.reserve(values.clone().map(order_value_min_len).sum());
     for val in values {
-        encode_order_value_with(out, val, vec_f32);
+        encode_order_value(out, val);
     }
 }
 
@@ -206,47 +175,6 @@ pub(crate) fn encode_key_with_values<'a>(
     values: impl Iterator<Item = &'a RdbValue> + Clone,
     suffix: Option<&[u8]>,
 ) -> Vec<u8> {
-    encode_key_with_values_using(
-        tag,
-        root_db_id,
-        table_oid,
-        index_oid,
-        values,
-        suffix,
-        ordered_vector_f32,
-    )
-}
-
-/// Offline source-key derivation only (`vector_key_rebuild/inspect`): same as
-/// [`encode_key_with_values`], using [`legacy_vector_f32`] for vector components.
-pub(crate) fn encode_legacy_key_with_values<'a>(
-    tag: u8,
-    root_db_id: u32,
-    table_oid: u32,
-    index_oid: Option<u32>,
-    values: impl Iterator<Item = &'a RdbValue> + Clone,
-    suffix: Option<&[u8]>,
-) -> Vec<u8> {
-    encode_key_with_values_using(
-        tag,
-        root_db_id,
-        table_oid,
-        index_oid,
-        values,
-        suffix,
-        legacy_vector_f32,
-    )
-}
-
-fn encode_key_with_values_using<'a>(
-    tag: u8,
-    root_db_id: u32,
-    table_oid: u32,
-    index_oid: Option<u32>,
-    values: impl Iterator<Item = &'a RdbValue> + Clone,
-    suffix: Option<&[u8]>,
-    vec_f32: fn(f32) -> u64,
-) -> Vec<u8> {
     let extra = usize::from(index_oid.is_some()) * 4
         + suffix.map_or(0, |pk| 1 + pk.len())
         + values.clone().map(order_value_min_len).sum::<usize>();
@@ -255,7 +183,7 @@ fn encode_key_with_values_using<'a>(
         out.extend_from_slice(&oid.to_be_bytes());
     }
     for val in values {
-        encode_order_value_with(&mut out, val, vec_f32);
+        encode_order_value(&mut out, val);
     }
     if let Some(pk) = suffix {
         out.push(0x00);
@@ -271,18 +199,7 @@ pub fn encode_order_key(values: &[RdbValue]) -> Vec<u8> {
     out
 }
 
-/// Direct binding to [`encode_order_key`] for the canonical signed-zero vector key encoding.
-pub use self::encode_order_key as encode_target_order_key;
-
-/// Offline source-key derivation only (`vector_key_rebuild/inspect`): encode a composite tuple
-/// of SQL values using [`legacy_vector_f32`] for vector components.
-pub fn encode_legacy_order_key(values: &[RdbValue]) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode_order_key_into_with(&mut out, values.iter(), legacy_vector_f32);
-    out
-}
-
-fn encode_order_value_with(out: &mut Vec<u8>, val: &RdbValue, vec_f32: fn(f32) -> u64) {
+fn encode_order_value(out: &mut Vec<u8>, val: &RdbValue) {
     match val {
         RdbValue::Null => out.push(0x00),
         RdbValue::Bool(b) => {
@@ -333,14 +250,14 @@ fn encode_order_value_with(out: &mut Vec<u8>, val: &RdbValue, vec_f32: fn(f32) -
             out.push(0x09);
             out.extend_from_slice(&(v.len() as u32).to_be_bytes());
             for &x in v {
-                out.extend_from_slice(&vec_f32(x).to_be_bytes());
+                out.extend_from_slice(&ordered_vector_f32(x).to_be_bytes());
             }
         }
         RdbValue::Array(elems) => {
             out.push(0x0A);
             out.extend_from_slice(&(elems.len() as u32).to_be_bytes());
             for elem in elems {
-                encode_order_value_with(out, elem, vec_f32);
+                encode_order_value(out, elem);
             }
         }
     }
