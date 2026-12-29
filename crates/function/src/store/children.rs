@@ -102,8 +102,7 @@ impl PlatformFunctionMetadataStore {
         expected: Option<&str>,
     ) -> FunctionResult<()> {
         let alias_key = key.alias(self, &record.name);
-        self.retry(|| {
-            let parent = self.require_function(key)?;
+        self.transact_with_parent(key, |_| {
             let old = self
                 .aliases
                 .read::<AliasRecord>(&self.client, alias_key.clone())?;
@@ -117,7 +116,7 @@ impl PlatformFunctionMetadataStore {
                 (None, None) => self.aliases.existence(false),
             };
 
-            let mut actions = Vec::with_capacity(3);
+            let mut actions = Vec::with_capacity(2);
             if let VersionRef::Published(version) = record.target {
                 let version_key = key.version(self, version);
                 self.versions
@@ -125,13 +124,11 @@ impl PlatformFunctionMetadataStore {
                     .ok_or_else(|| not_found("Version", &version.to_string()))?;
                 actions.push(self.versions.check_exists(version_key));
             }
-            actions.push(TransactWriteAction::Put {
-                table_id: self.aliases.id,
-                item: self.alias_item(alias_key.clone(), record)?,
-                condition: Some(condition),
-            });
-            let parent = self.replace_parent(key, &parent, &parent.record)?;
-            Ok(self.transact(actions, parent)?.then_some(()))
+            actions.push(
+                self.aliases
+                    .put(self.alias_item(alias_key.clone(), record)?, Some(condition)),
+            );
+            Ok((actions, ()))
         })
     }
 
@@ -174,24 +171,6 @@ impl PlatformFunctionMetadataStore {
             self.replace_parent(key, parent, &parent.record)?,
         )?;
         Ok(committed.then_some(intent))
-    }
-
-    pub(super) fn delete_alias_sync(&self, key: &FunctionKey, alias: &str) -> FunctionResult<()> {
-        let alias_key = key.alias(self, alias);
-        let cfg_key = key.event_invoke_config(self, alias);
-        let pol_key = key.policy(self, alias);
-        self.retry(|| {
-            let parent = self.require_function(key)?;
-            let committed = self.transact(
-                vec![
-                    self.aliases.delete(alias_key.clone(), None),
-                    self.event_invoke_configs.delete(cfg_key.clone(), None),
-                    self.policies.delete(pol_key.clone(), None),
-                ],
-                self.replace_parent(key, &parent, &parent.record)?,
-            )?;
-            Ok(committed.then_some(()))
-        })
     }
 
     pub(super) fn delete_all(

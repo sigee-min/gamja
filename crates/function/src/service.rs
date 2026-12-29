@@ -39,9 +39,7 @@ use crate::{
             validate_timeout, validate_zip_bytes,
         },
     },
-    ports::{
-        AsyncInvocationQueue, CleanupIntent, FunctionRuntime, RuntimePolicyConfig, S3CodeFetcher,
-    },
+    ports::{AsyncInvocationQueue, FunctionRuntime, RuntimePolicyConfig, S3CodeFetcher},
     record::{
         CodeArtifact, CodeUpdate, ConfigurationUpdate, FunctionRecord, FunctionSettings,
         FunctionVersionRecord, VersionRef, code_blob_key,
@@ -350,17 +348,8 @@ impl<R: FunctionRuntime> FunctionService<R> {
             .await?;
         let blob_key = update.code.blob_key.clone();
         let committed = self.commit_code(ns, name, expected, update).await;
-        let (record, replaced) = self.discard_if_rejected(committed, blob_key).await?;
-        self.try_cleanup(&CleanupIntent {
-            id: record.revision_id.clone(),
-            namespace: ns.to_owned(),
-            function_name: name.to_owned(),
-            deleted_blob_keys: vec![replaced],
-            versions: Vec::new(),
-            deleted_instance_id: None,
-            deleted_invocation_partition: None,
-        })
-        .await;
+        let (record, intent) = self.discard_if_rejected(committed, blob_key).await?;
+        self.try_cleanup(&intent).await;
         if request.publish {
             return self.publish_committed(&record).await;
         }
@@ -400,14 +389,14 @@ impl<R: FunctionRuntime> FunctionService<R> {
         ))
     }
 
-    /// Swap in new code, returning the updated record and the blob key it stopped referencing.
+    /// Swap in new code, returning the updated record and its durable cleanup intent.
     async fn commit_code(
         &self,
         ns: &str,
         name: &str,
         expected: Option<&str>,
         update: CodeUpdate,
-    ) -> FunctionResult<(FunctionRecord, String)> {
+    ) -> FunctionResult<(FunctionRecord, crate::ports::CleanupIntent)> {
         for _ in 0..COMMIT_ATTEMPTS {
             let current = self.load_at_revision(ns, name, expected).await?;
             match self
@@ -415,7 +404,7 @@ impl<R: FunctionRuntime> FunctionService<R> {
                 .update_function_code(ns, name, update.clone(), &current.revision_id)
                 .await
             {
-                Ok(record) => return Ok((record, current.code.blob_key)),
+                Ok(committed) => return Ok(committed),
                 Err(FunctionError::PreconditionFailed(_)) if expected.is_none() => {}
                 Err(error) => return Err(error),
             }

@@ -47,19 +47,7 @@ impl PlatformFunctionMetadataStore {
     ) -> FunctionResult<Option<Checkpoint>> {
         let key = self.esm_checkpoints.key(&mapping_key(m), shard);
         self.blocking(move |store| {
-            let Some(item) = store
-                .client
-                .tables()
-                .get_item(&GetItemReq {
-                    table_id: store.esm_checkpoints.id,
-                    key,
-                    consistent_read: true,
-                    projection_expr: None,
-                    expr_attr_names: Default::default(),
-                })
-                .map_err(service_error)?
-                .item
-            else {
+            let Some(item) = store.esm_checkpoints.get_item(&store.client, key)? else {
                 return Ok(None);
             };
             Ok(Some(Checkpoint {
@@ -125,11 +113,7 @@ impl PlatformFunctionMetadataStore {
             );
             let etag = attr_str(&item, ETAG)?.to_owned();
             (
-                TransactWriteAction::Put {
-                    table_id: table.id,
-                    item,
-                    condition: Some(condition),
-                },
+                table.put(item, Some(condition)),
                 Some(Checkpoint {
                     next,
                     revision,
@@ -155,11 +139,10 @@ impl PlatformFunctionMetadataStore {
                 let table = &store.event_source_mappings;
                 let fence = if next.is_none() {
                     stream.drained_shards.insert(shard.clone());
-                    TransactWriteAction::Put {
-                        table_id: table.id,
-                        item: store.esm_item(&row.row.record, &row.lease, None)?,
-                        condition: Some(condition),
-                    }
+                    table.put(
+                        store.esm_item(&row.row.record, &row.lease, None)?,
+                        Some(condition),
+                    )
                 } else {
                     TransactWriteAction::ConditionCheck {
                         table_id: table.id,
@@ -177,22 +160,7 @@ impl PlatformFunctionMetadataStore {
     // Deleting mappings cannot be leased or updated. Resume a bounded sweep on delete retry.
     pub(super) fn clear_checkpoints(&self, m: &EventSourceMappingRecord) -> FunctionResult<()> {
         let pk = mapping_key(m);
-        let query = QueryReq {
-            table_id: self.esm_checkpoints.id,
-            key_condition: KeyCondition {
-                expression: "#pk = :pk".into(),
-                expr_attr_names: [("#pk".into(), "esm_key".into())].into(),
-                expr_attr_values: [(":pk".into(), AttributeValue::S(pk.clone()))].into(),
-            },
-            index_name: None,
-            filter: None,
-            selection: Default::default(),
-            expr_attr_names: Default::default(),
-            consistent_read: true,
-            scan_index_forward: true,
-            limit: 25,
-            exclusive_start_key: None,
-        };
+        let query = self.esm_checkpoints.partition_query(&pk, 25);
         loop {
             let rows = self
                 .client
@@ -212,8 +180,7 @@ impl PlatformFunctionMetadataStore {
                     ))
                 })
                 .collect::<FunctionResult<Vec<_>>>()?;
-            let req = TransactWriteReq::untokenized(items);
-            if !retry_item_lock(|| self.client.tables().transact_write(&req))? {
+            if !self.transact_items(items)? {
                 return Err(service_error("Checkpoint cleanup failed"));
             }
         }

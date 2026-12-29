@@ -11,8 +11,7 @@ use std::{
 };
 
 use contracts::table::{
-    AttributeValue, Item, KeyCondition, KeyScalar, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS,
-    QueryReq, TableKey, TransactWriteAction, TransactWriteReq,
+    AttributeValue, Item, MAX_TRANSACT_WRITE_ITEMS, TransactWriteAction,
     platform_specs::FUNCTION_INVOCATIONS_TTL_ATTR,
 };
 use parking_lot::{Condvar, Mutex};
@@ -23,13 +22,12 @@ use tokio::{
 
 use super::{
     metadata::{FunctionKey, PlatformFunctionMetadataStore},
-    rows::{attr_str, attr_u64, not_found, retry_item_lock},
+    rows::{attr_str, attr_u64, not_found},
     service_error,
 };
 use crate::{
     FunctionResult,
     invocations::PendingInvocationWrite,
-    ports::Page,
     record::{InvocationRecord, InvocationSource, InvocationStatus},
 };
 
@@ -232,57 +230,6 @@ fn decode_record(item: &Item) -> FunctionResult<InvocationRecord> {
 }
 
 impl PlatformFunctionMetadataStore {
-    pub(super) fn page_invocation_keys(
-        &self,
-        pk: &str,
-        max_items: usize,
-    ) -> FunctionResult<Page<TableKey>> {
-        let mut query = QueryReq {
-            table_id: self.invocations.id,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: "#pk = :pk".into(),
-                expr_attr_names: [("#pk".into(), PK_ATTR.into())].into(),
-                expr_attr_values: [(":pk".into(), AttributeValue::S(pk.to_owned()))].into(),
-            },
-            filter: None,
-            selection: Default::default(),
-            expr_attr_names: Default::default(),
-            scan_index_forward: true,
-            limit: max_items.saturating_add(1).clamp(1, MAX_QUERY_LIMIT),
-            exclusive_start_key: None,
-            consistent_read: true,
-        };
-        let mut items = Vec::new();
-        loop {
-            let page = self.client.tables().query(&query).map_err(service_error)?;
-            for item in page.items {
-                let Some(AttributeValue::S(sk)) = item.get(SK_ATTR) else {
-                    return Err(service_error("missing invocation sort key"));
-                };
-                if items.len() == max_items {
-                    return Ok(Page {
-                        items,
-                        has_more: true,
-                    });
-                }
-                items.push(TableKey {
-                    pk: KeyScalar::String(pk.to_owned()),
-                    sk: Some(KeyScalar::String(sk.clone())),
-                });
-            }
-            match page.last_evaluated_key {
-                Some(last_key) => query.exclusive_start_key = Some(last_key),
-                None => {
-                    return Ok(Page {
-                        items,
-                        has_more: false,
-                    });
-                }
-            }
-        }
-    }
-
     pub(super) fn put_invocation_record_sync(
         &self,
         record: InvocationRecord,
@@ -305,11 +252,7 @@ impl PlatformFunctionMetadataStore {
         let key = FunctionKey::new(&record.namespace, &record.function_name);
         let item = encode_record(record);
         self.transact(
-            vec![TransactWriteAction::Put {
-                table_id: self.invocations.id,
-                item,
-                condition,
-            }],
+            vec![self.invocations.put(item, condition)],
             self.functions.check_attr_eq(
                 key.parent(self),
                 FUNCTION_INSTANCE_ID_ATTR,
@@ -320,28 +263,37 @@ impl PlatformFunctionMetadataStore {
 
     /// Delete up to `MAX_PURGE_BATCHES_PER_PASS * MAX_TRANSACT_WRITE_ITEMS` invocation rows in
     /// `partition` via single-table transactions. Returns `Ok(true)` if more rows remain.
-    pub(super) fn purge_invocation_partition_sync(&self, partition: &str) -> FunctionResult<bool> {
-        for _ in 0..MAX_PURGE_BATCHES_PER_PASS {
-            let page = self.page_invocation_keys(partition, MAX_TRANSACT_WRITE_ITEMS)?;
-            if page.items.is_empty() {
-                return Ok(false);
+    pub(crate) async fn purge_invocation_partition(&self, partition: &str) -> FunctionResult<bool> {
+        let partition = partition.to_owned();
+        self.blocking(move |store| {
+            for _ in 0..MAX_PURGE_BATCHES_PER_PASS {
+                let page = store.invocations.page_items(
+                    &store.client,
+                    &partition,
+                    None,
+                    MAX_TRANSACT_WRITE_ITEMS,
+                    |item| {
+                        Ok(Some(
+                            store.invocations.key(&partition, attr_str(&item, SK_ATTR)?),
+                        ))
+                    },
+                )?;
+                if page.items.is_empty() {
+                    return Ok(false);
+                }
+                let items: Vec<TransactWriteAction> = page
+                    .items
+                    .into_iter()
+                    .map(|key| store.invocations.delete(key, None))
+                    .collect();
+                store.transact_items(items)?;
+                if !page.has_more {
+                    return Ok(false);
+                }
             }
-            let items: Vec<TransactWriteAction> = page
-                .items
-                .into_iter()
-                .map(|key| TransactWriteAction::Delete {
-                    table_id: self.invocations.id,
-                    key,
-                    condition: None,
-                })
-                .collect();
-            let req = TransactWriteReq::untokenized(items);
-            retry_item_lock(|| self.client.tables().transact_write(&req))?;
-            if !page.has_more {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+            Ok(true)
+        })
+        .await
     }
 
     fn spawn_put_invocation_record(&self, record: InvocationRecord) -> PendingInvocationWrite {
