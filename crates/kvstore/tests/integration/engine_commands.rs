@@ -14,7 +14,7 @@ use kvstore::{Keyspace, KvEngine, RespValue, RespVersion, SessionState, StaticPa
 
 fn make_engine(
     initial_ms: u64,
-    auth: Option<Arc<dyn kvstore::AuthVerifier>>,
+    auth: Option<StaticPasswordAuth>,
 ) -> (KvEngine, Arc<RealKvTable>, Arc<MockClock>) {
     let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(initial_ms));
@@ -24,7 +24,7 @@ fn make_engine(
 
 #[test]
 fn connection_auth_hello_select_client_and_quit() {
-    let auth = Arc::new(StaticPasswordAuth::new("default", "s3cr3t"));
+    let auth = StaticPasswordAuth::new("default", "s3cr3t");
     let (engine, _table, _clock) = make_engine(1_000, Some(auth));
     let mut sess = SessionState::new(42, "tenant-a", "cluster-1", true);
 
@@ -931,7 +931,7 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
             };
             assert_eq!(got, RespValue::error(msg), "{cmd:?} {ver:?}");
             assert_eq!(
-                kvstore::resp::encode_to_bytes(&got, ver),
+                common::encode_bytes(&got, ver),
                 format!("-{msg}\r\n").as_bytes()
             );
             if paged {

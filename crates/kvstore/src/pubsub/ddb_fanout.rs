@@ -15,43 +15,36 @@ use super::state::PubSubScope;
 use crate::resp::RespValue;
 
 /// Number of partition stripes (`00..=15`) per `(namespace, cluster, db)` for Pub/Sub fan-out.
-pub const PUBSUB_STRIPES: u8 = 16;
+pub(super) const PUBSUB_STRIPES: u8 = crate::engine::KEYSPACE_STRIPES;
 
 /// Short TTL (seconds) for cross-pod Pub/Sub fan-out rows in `_gamja.kvstore.pubsub`.
-pub const PUBSUB_TTL_SECS: u64 = 30;
-
-/// Maximum logical row count requested through `poll_pubsub_stripe`.
-pub const PUBSUB_QUERY_LIMIT: usize = 256;
+const PUBSUB_TTL_SECS: u64 = 30;
 
 /// Rows per physical Query RPC. Each of the five flat attributes needs two
 /// u32 lengths and a tag in addition to validated name/value bytes. Reserve
 /// both continuation scalars and 64 bytes for frame tags, counts and lengths.
-pub const PUBSUB_PAGE_ROWS: usize = {
+pub(super) const PUBSUB_PAGE_ROWS: usize = {
+    const MAX_ROWS: usize = 256;
     let row = MAX_ITEM_BYTES + 4 + 5 * (4 + 1 + 4);
     let page = MAX_PARTITION_KEY_BYTES + MAX_SORT_KEY_BYTES + 64;
     let rows = (MAX_PLATFORM_WIRE_FRAME_BYTES - page) / row;
     assert!(rows > 0);
-    if rows < PUBSUB_QUERY_LIMIT {
-        rows
-    } else {
-        PUBSUB_QUERY_LIMIT
-    }
+    if rows < MAX_ROWS { rows } else { MAX_ROWS }
 };
 
 /// Default base interval for active-stripe DDB polling (jittered via `JitterSchedule`).
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Primary key and payload attribute names for `_gamja.kvstore.pubsub`.
-pub const ATTR_PK: &str = "pk";
-pub const ATTR_SK: &str = "sk";
-pub const ATTR_CH: &str = "ch";
-pub const ATTR_PAYLOAD: &str = "payload";
-pub const ATTR_TTL_SECS: &str = "ttl_secs";
+const ATTR_PK: &str = "pk";
+const ATTR_SK: &str = "sk";
+const ATTR_CH: &str = "ch";
+const ATTR_PAYLOAD: &str = "payload";
+const ATTR_TTL_SECS: &str = "ttl_secs";
 
 /// Decoded cross-pod Pub/Sub event read from `_gamja.kvstore.pubsub`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DdbPubSubEvent {
-    pub sk: String,
+pub(super) struct DdbPubSubEvent {
     pub ts_ms: u64,
     pub seq: u32,
     pub origin_pod: String,
@@ -60,46 +53,35 @@ pub struct DdbPubSubEvent {
 }
 
 /// Deterministic 16-way stripe index (`0..16`) for a Pub/Sub channel name.
-pub fn channel_stripe(channel: &[u8]) -> u8 {
-    (fnv1a64(channel) % u64::from(PUBSUB_STRIPES)) as u8
-}
-
-/// Deterministic 64-bit FNV-1a hash for channel striping.
-fn fnv1a64(data: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in data {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+pub(super) fn channel_stripe(channel: &[u8]) -> u8 {
+    crate::engine::schema::key_stripe(channel)
 }
 
 /// Format the `_gamja.kvstore.pubsub` partition key: `P:{ns}:{cluster}:{db}:{stripe:02}`.
-pub fn pubsub_pk(namespace: &str, cluster: &str, db: u8, stripe: u8) -> String {
+pub(super) fn pubsub_pk(namespace: &str, cluster: &str, db: u8, stripe: u8) -> String {
     format!("P:{namespace}:{cluster}:{db}:{stripe:02}")
 }
 
 /// Format the `_gamja.kvstore.pubsub` sort key: `{ts_ms_hex16}:{seq_hex8}:{pod_id}`.
-pub fn pubsub_sk(ts_ms: u64, seq: u32, pod_id: &str) -> String {
+fn pubsub_sk(ts_ms: u64, seq: u32, pod_id: &str) -> String {
     format!("{ts_ms:016x}:{seq:08x}:{pod_id}")
 }
 
 /// Format the inclusive lookback floor cursor at `ts_ms`: every row published at
 /// `>= ts_ms` (with `seq >= 1`) satisfies `sk > window_floor_sk(ts_ms)`.
-pub fn window_floor_sk(ts_ms: u64) -> String {
+pub(super) fn window_floor_sk(ts_ms: u64) -> String {
     format!("{ts_ms:016x}:00000000:")
 }
 
 /// Parsed `{ts_ms_hex16}:{seq_hex8}:{pod_id}` sort key components.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PubSubSortKey<'a> {
-    pub ts_ms: u64,
-    pub seq: u32,
-    pub origin_pod: &'a str,
+struct PubSubSortKey<'a> {
+    ts_ms: u64,
+    seq: u32,
+    origin_pod: &'a str,
 }
 
 /// Parse a `_gamja.kvstore.pubsub` sort key; `None` for malformed rows.
-pub fn parse_pubsub_sk(sk: &str) -> Option<PubSubSortKey<'_>> {
+fn parse_pubsub_sk(sk: &str) -> Option<PubSubSortKey<'_>> {
     let mut parts = sk.splitn(3, ':');
     let ts = parts.next()?;
     let seq = parts.next()?;
@@ -114,22 +96,15 @@ pub fn parse_pubsub_sk(sk: &str) -> Option<PubSubSortKey<'_>> {
     })
 }
 
-/// Extract the `origin_pod` segment from a sort key `{ts_ms_hex16}:{seq_hex8}:{pod_id}`.
-pub fn parse_origin_pod(sk: &str) -> Option<&str> {
-    parse_pubsub_sk(sk).map(|key| key.origin_pod)
-}
-
 /// One fully validated `_gamja.kvstore.pubsub` fan-out row, built before any local delivery
 /// so a rejected publish never mutates subscriber queues.
-#[derive(Debug, Clone)]
-pub struct PubSubRow {
-    pub sk: String,
+pub(super) struct PubSubRow {
     item: Item,
 }
 
 impl PubSubRow {
     /// Build and validate one short-TTL (`ts_secs + 30`) fan-out row.
-    pub fn build(
+    pub(super) fn build(
         scope: &PubSubScope,
         channel: &str,
         payload: &[u8],
@@ -144,7 +119,7 @@ impl PubSubRow {
 
         let mut item: Item = BTreeMap::new();
         item.insert(ATTR_PK.to_owned(), AttributeValue::S(pk));
-        item.insert(ATTR_SK.to_owned(), AttributeValue::S(sk.clone()));
+        item.insert(ATTR_SK.to_owned(), AttributeValue::S(sk));
         item.insert(ATTR_CH.to_owned(), AttributeValue::S(channel.to_owned()));
         item.insert(ATTR_PAYLOAD.to_owned(), AttributeValue::B(Vec::new()));
         item.insert(
@@ -160,11 +135,11 @@ impl PubSubRow {
             ));
         }
         item.insert(ATTR_PAYLOAD.to_owned(), AttributeValue::B(payload.to_vec()));
-        Ok(Self { sk, item })
+        Ok(Self { item })
     }
 
     /// Persist this validated row to `_gamja.kvstore.pubsub`.
-    pub fn put(self, table: &dyn TablePort, table_id: TableId) -> Result<String, RespValue> {
+    pub(super) fn put(self, table: &dyn TablePort, table_id: TableId) -> Result<(), RespValue> {
         let req = PutItemReq {
             table_id,
             item: self.item,
@@ -174,35 +149,13 @@ impl PubSubRow {
         table
             .put_item(&req)
             .map_err(|e| RespValue::error(format!("ERR pubsub fanout write failed: {e}")))?;
-        Ok(self.sk)
+        Ok(())
     }
-}
-
-/// Query one page of up to `limit` (`<= 256`) rows with `sk > after_sk` for one stripe.
-pub fn poll_pubsub_stripe(
-    table: &dyn TablePort,
-    table_id: TableId,
-    pk: &str,
-    after_sk: &str,
-    limit: usize,
-) -> model::Result<Vec<DdbPubSubEvent>> {
-    let mut remaining = limit.clamp(1, PUBSUB_QUERY_LIMIT);
-    let mut after = after_sk.to_owned();
-    let mut events = Vec::new();
-    while remaining > 0 {
-        let page = poll_page(table, table_id, pk, &after, remaining)?;
-        events.extend(page.events);
-        let Some(next) = page.next else { break };
-        after = next;
-        remaining -= page.rows;
-    }
-    Ok(events)
 }
 
 pub(super) struct StripePage {
     pub events: Vec<DdbPubSubEvent>,
     pub next: Option<String>,
-    rows: usize,
 }
 
 pub(super) fn poll_page(
@@ -267,10 +220,9 @@ pub(super) fn poll_page(
             ts_ms: key.ts_ms,
             seq: key.seq,
             origin_pod: key.origin_pod.to_owned(),
-            sk,
             channel,
             payload,
         });
     }
-    Ok(StripePage { events, next, rows })
+    Ok(StripePage { events, next })
 }

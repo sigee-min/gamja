@@ -23,7 +23,7 @@ pub use crate::engine::schema::Keyspace as PubSubScope;
 /// caller's payload once, channel and pattern names are copied per delivery, and remote
 /// payloads are decoded into fresh allocations), so the wire term bounds the retained
 /// payload storage: a queued frame never pins a larger request buffer.
-pub fn queued_frame_charge(frame: &RespValue) -> usize {
+fn queued_frame_charge(frame: &RespValue) -> usize {
     let wire = encoded_len(frame, RespVersion::Resp2).max(encoded_len(frame, RespVersion::Resp3));
     let elements = match frame {
         RespValue::Push(items) | RespValue::Array(items) => items.len(),
@@ -35,7 +35,7 @@ pub fn queued_frame_charge(frame: &RespValue) -> usize {
 
 /// Why the broker disconnected a subscriber connection. The first reason recorded wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DisconnectReason {
+pub(super) enum DisconnectReason {
     /// The subscriber's bounded outbound queue overflowed its message or byte cap.
     SlowConsumer,
     /// The cross-pod row window of one of its stripes exceeded `PUBSUB_MAX_WINDOW_ROWS`.
@@ -104,20 +104,14 @@ impl Drop for QueuedPubSubFrame {
 
 /// Receiver handle owned by one subscribed client connection.
 pub struct SubscriberHandle {
-    pub(crate) id: u64,
-    pub(crate) scope: PubSubScope,
-    pub(crate) queued_bytes: Arc<AtomicUsize>,
-    pub(crate) rx: mpsc::Receiver<QueuedPubSubFrame>,
-    pub(crate) disconnect_rx: watch::Receiver<Option<DisconnectReason>>,
+    pub(super) id: u64,
+    pub(super) rx: mpsc::Receiver<QueuedPubSubFrame>,
+    pub(super) disconnect_rx: watch::Receiver<Option<DisconnectReason>>,
 }
 
 impl SubscriberHandle {
     pub const fn id(&self) -> u64 {
         self.id
-    }
-
-    pub fn scope(&self) -> &PubSubScope {
-        &self.scope
     }
 
     /// Receive the next pushed Pub/Sub frame (`None` if disconnected).
@@ -153,24 +147,14 @@ impl SubscriberHandle {
         }
     }
 
-    /// Resolves once the broker evicts this subscriber (see [`DisconnectReason`]).
+    /// Resolves once the broker evicts this subscriber.
     pub async fn wait_disconnected(&mut self) {
         let _ = self.disconnect_rx.wait_for(Option::is_some).await;
     }
 
-    /// Bytes currently charged against this subscriber's outbound queue cap.
-    pub fn queued_bytes(&self) -> usize {
-        self.queued_bytes.load(Ordering::Acquire)
-    }
-
-    /// Why the broker evicted this subscriber, if it did.
-    pub fn disconnect_reason(&self) -> Option<DisconnectReason> {
-        *self.disconnect_rx.borrow()
-    }
-
-    /// Returns `true` once the broker evicted this subscriber for any [`DisconnectReason`].
+    /// Returns `true` once the broker evicted this subscriber for any reason.
     pub fn is_disconnected(&self) -> bool {
-        self.disconnect_reason().is_some()
+        self.disconnect_rx.borrow().is_some()
     }
 }
 
@@ -180,7 +164,7 @@ pub(crate) struct SubscriberSlot {
     pub(crate) tx: mpsc::Sender<QueuedPubSubFrame>,
     pub(crate) queued_bytes: Arc<AtomicUsize>,
     pub(crate) max_bytes: usize,
-    pub(crate) disconnect_tx: watch::Sender<Option<DisconnectReason>>,
+    pub(super) disconnect_tx: watch::Sender<Option<DisconnectReason>>,
     pub(crate) channels: BTreeSet<String>,
     pub(crate) patterns: BTreeSet<String>,
 }
@@ -206,7 +190,7 @@ impl SubscriberSlot {
 
     /// Record the eviction reason (first one wins). Visible to the connection immediately,
     /// even before the registration is removed under the broker write lock.
-    pub(crate) fn mark_disconnected(&self, reason: DisconnectReason) {
+    pub(super) fn mark_disconnected(&self, reason: DisconnectReason) {
         self.disconnect_tx.send_if_modified(|cur| {
             if cur.is_some() {
                 return false;
@@ -427,7 +411,7 @@ impl BrokerState {
     }
 
     /// Remove a subscriber registration, recording `reason` (if any) for its connection.
-    pub(crate) fn evict_subscriber(&mut self, sub_id: u64, reason: Option<DisconnectReason>) {
+    pub(super) fn evict_subscriber(&mut self, sub_id: u64, reason: Option<DisconnectReason>) {
         let Some(slot) = self.subscribers.remove(&sub_id) else {
             return;
         };

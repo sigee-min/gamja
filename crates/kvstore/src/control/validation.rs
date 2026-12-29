@@ -3,13 +3,13 @@
 use model::{Error, Result};
 use std::{collections::BTreeMap, net::IpAddr};
 
-pub const CANONICAL_ENGINE: &str = "kvstore";
+const CANONICAL_ENGINE: &str = "kvstore";
 pub const MAX_CLUSTER_TAGS: usize = 50;
-pub const MAX_TAG_KEY_LEN: usize = 128;
-pub const MAX_TAG_VALUE_LEN: usize = 256;
-pub const MAX_CLUSTER_ID_LEN: usize = 63;
-pub const MAX_NAMESPACE_LEN: usize = 128;
-pub const MAX_ENDPOINT_HOST_LEN: usize = 255;
+const MAX_TAG_KEY_LEN: usize = 128;
+const MAX_TAG_VALUE_LEN: usize = 256;
+const MAX_CLUSTER_ID_LEN: usize = 63;
+const MAX_NAMESPACE_LEN: usize = 128;
+const MAX_ENDPOINT_HOST_LEN: usize = 255;
 
 pub(super) fn validate_cluster_ref(namespace: &str, cluster_id: &str) -> Result<()> {
     validate_namespace(namespace)?;
@@ -35,7 +35,7 @@ pub fn validate_cluster_id(cluster_id: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn validate_namespace(namespace: &str) -> Result<()> {
+pub(super) fn validate_namespace(namespace: &str) -> Result<()> {
     if namespace.is_empty()
         || namespace.len() > MAX_NAMESPACE_LEN
         || namespace.contains(':')

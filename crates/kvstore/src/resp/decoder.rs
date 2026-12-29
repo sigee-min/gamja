@@ -11,22 +11,22 @@ use super::parse::{
 use super::value::RespValue;
 
 /// Maximum allowed byte length of a bulk string, bulk error, or verbatim string (`4 MiB`).
-pub const MAX_BULK_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BULK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum allowed number of elements in an array, map, set, push, or inline command.
-pub const MAX_ARRAY_LEN: usize = 1_024;
+const MAX_ARRAY_LEN: usize = 1_024;
 
 /// Maximum allowed byte length of a single line (inline command or simple/header line, `64 KiB`).
-pub const MAX_INLINE_LINE_BYTES: usize = 64 * 1024;
+pub(super) const MAX_INLINE_LINE_BYTES: usize = 64 * 1024;
 
 /// Maximum allowed recursive nesting depth for aggregate frames.
-pub const MAX_NESTING_DEPTH: usize = 8;
+const MAX_NESTING_DEPTH: usize = 8;
 
 /// Maximum allowed total wire byte length of a single RESP frame (including all descendants).
 pub const MAX_FRAME_BYTES: usize = MAX_BULK_BYTES + MAX_INLINE_LINE_BYTES;
 
 /// Maximum allowed total decoded RESP nodes across all descendants in a single frame.
-pub const MAX_FRAME_NODES: usize = 4_096;
+const MAX_FRAME_NODES: usize = 4_096;
 
 /// Structured protocol decode error returned fail-closed before allocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,7 +122,7 @@ enum OpenContainer {
 ///
 /// Retains parse progress across fragmented reads so previously parsed prefix
 /// elements are never re-scanned or rebuilt, while enforcing per-frame byte
-/// (`MAX_FRAME_BYTES`) and total node (`max_frame_nodes() <= MAX_FRAME_NODES`) budgets
+/// (`MAX_FRAME_BYTES`) and total node (`<= MAX_FRAME_NODES`) budgets
 /// before allocation.
 pub struct RespDecoder {
     line_offset: usize,
@@ -158,13 +158,8 @@ impl RespDecoder {
         self.max_nodes = max_nodes.clamp(1, MAX_FRAME_NODES);
     }
 
-    /// Current per-frame decoded node budget.
-    pub const fn max_frame_nodes(&self) -> usize {
-        self.max_nodes
-    }
-
     /// Reset all in-progress frame state (called automatically after completing a frame or on error).
-    pub fn reset(&mut self) {
+    fn reset(&mut self) {
         self.line_offset = 0;
         self.pos = 0;
         self.nodes_reserved = 0;
@@ -435,14 +430,6 @@ impl RespDecoder {
             }
         }
     }
-}
-
-/// Decode a single complete RESP2, RESP3, or inline command frame from `buf`.
-///
-/// For streaming connections receiving fragmented frames, prefer [`RespDecoder`]
-/// so partial prefix progress is preserved across reads without re-scanning.
-pub fn decode_frame(buf: &mut BytesMut) -> Result<Option<RespValue>, RespDecodeError> {
-    RespDecoder::new().decode(buf)
 }
 
 fn check_incomplete_frame_bound(buf_len: usize) -> Result<(), RespDecodeError> {

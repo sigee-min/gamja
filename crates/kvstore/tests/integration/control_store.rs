@@ -6,9 +6,8 @@ use crate::common;
 use common::{MockClock, RealKvTable};
 use contracts::table::TableId;
 use kvstore::{
-    AWS_WIRE_ENGINE, CANONICAL_ENGINE, CLUSTER_STATUS_AVAILABLE, ClusterEndpoint,
-    CreateClusterInput, DEFAULT_KVSTORE_PORT, KvstoreControlStore, MAX_CLUSTER_TAGS,
-    ModifyClusterInput,
+    CLUSTER_STATUS_AVAILABLE, ClusterEndpoint, CreateClusterInput, DEFAULT_KVSTORE_PORT,
+    KvstoreControlStore, MAX_CLUSTER_TAGS, ModifyClusterInput,
 };
 use model::ErrorKind;
 use std::{collections::BTreeMap, sync::Arc};
@@ -42,8 +41,8 @@ fn crud_and_conditional_semantics() {
     assert_eq!(created.namespace, "acme");
     assert_eq!(created.cluster_id, "prod-cache");
     assert_eq!(created.status, CLUSTER_STATUS_AVAILABLE);
-    assert_eq!(created.engine, CANONICAL_ENGINE);
-    assert_eq!(created.aws_wire_engine(), AWS_WIRE_ENGINE);
+    assert_eq!(created.engine, "kvstore");
+    assert_eq!(created.aws_wire_engine(), "valkey");
     assert_eq!(created.endpoint_host, "edge.example.test");
     assert_eq!(created.endpoint_port, DEFAULT_KVSTORE_PORT);
     assert_eq!(created.created_at_secs, 1_700_000_000);

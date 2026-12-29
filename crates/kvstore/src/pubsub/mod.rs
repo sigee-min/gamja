@@ -21,30 +21,22 @@
 //!   becomes visible behind an already scanned page may be delivered later.
 //!   A paginated query is not a visibility snapshot; no verification pass is
 //!   needed to establish this Redis-style boundary.
-//! - Rows becoming visible after `Tr` within [`PUBSUB_MAX_CLOCK_SKEW_MS`] are
+//! - Rows becoming visible after `Tr` within `PUBSUB_MAX_CLOCK_SKEW_MS` are
 //!   delivered exactly once, subject to the existing skew-drop, queue and
 //!   window-fault rules. Baseline overflow fails activation; steady-state
 //!   overflow or an unobserved window gap disconnects the affected stripe.
 
-pub mod broker;
-pub mod config;
-pub mod cursor;
-pub mod ddb_fanout;
+mod broker;
+mod config;
+mod cursor;
+mod ddb_fanout;
 mod poller;
 mod state;
 
 pub use broker::PubSubBroker;
 pub use config::{
-    DEFAULT_ACTIVATION_TIMEOUT, DEFAULT_MAX_INFLIGHT_POLLS, DEFAULT_MAX_SUBSCRIBER_QUEUE_BYTES,
-    DEFAULT_MAX_SUBSCRIBER_QUEUE_MSGS, MAX_CHANNEL_BYTES, MAX_POLL_INTERVAL,
-    MAX_SUBSCRIPTIONS_PER_CONN, MIN_POLL_INTERVAL, PubSubConfig, PubSubCounters, PubSubOrigin,
+    DEFAULT_ACTIVATION_TIMEOUT, DEFAULT_MAX_INFLIGHT_POLLS, MAX_POLL_INTERVAL, MIN_POLL_INTERVAL,
+    PubSubConfig, PubSubCounters, PubSubOrigin,
 };
-pub use cursor::{
-    Admission, LookbackCursor, PUBSUB_MAX_CLOCK_SKEW_MS, PUBSUB_MAX_WINDOW_ROWS, WindowFault,
-};
-pub use ddb_fanout::{
-    ATTR_CH, ATTR_PAYLOAD, ATTR_PK, ATTR_SK, ATTR_TTL_SECS, DEFAULT_POLL_INTERVAL, DdbPubSubEvent,
-    PUBSUB_QUERY_LIMIT, PUBSUB_STRIPES, PUBSUB_TTL_SECS, PubSubRow, PubSubSortKey, channel_stripe,
-    parse_origin_pod, parse_pubsub_sk, poll_pubsub_stripe, pubsub_pk, pubsub_sk, window_floor_sk,
-};
-pub use state::{DisconnectReason, PubSubScope, SubscriberHandle, queued_frame_charge};
+pub use ddb_fanout::DEFAULT_POLL_INTERVAL;
+pub use state::{PubSubScope, SubscriberHandle};

@@ -19,7 +19,7 @@ pub(super) fn string_payload(val: Option<Vec<u8>>) -> Result<Vec<u8>, RespValue>
 }
 
 /// `GET key`
-pub fn cmd_get(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_get(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if args.len() != 1 {
         return arity_err("GET");
     }
@@ -43,7 +43,7 @@ pub fn cmd_get(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
 }
 
 /// `SET key value [EX seconds | PX milliseconds] [NX | XX]`
-pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if args.len() < 2 {
         return arity_err("SET");
     }
@@ -171,7 +171,7 @@ pub(super) fn cmd_mget(
 }
 
 /// `MSET key value [key value ...]` (committed atomically via a single `TransactWriteReq`).
-pub fn cmd_mset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_mset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if args.is_empty() || !args.len().is_multiple_of(2) {
         return arity_err("MSET");
     }
@@ -240,7 +240,7 @@ pub fn cmd_mset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
 }
 
 /// `INCR key`, `DECR key`, `INCRBY key increment`
-pub fn cmd_incr_by(
+pub(super) fn cmd_incr_by(
     engine: &KvEngine,
     ks: &Keyspace,
     args: &[Bytes],

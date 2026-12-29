@@ -1,20 +1,7 @@
-//! Clean authentication callback boundary for KVStore sessions.
+//! Constant-time password authentication for standalone KVStore sessions.
 
 use contracts::SecretString;
 use model::crypto::ct_eq;
-
-/// Port trait for verifying `AUTH` / `HELLO ... AUTH` credentials.
-///
-/// Implementations live in higher layers (e.g., gateways) so `crates/kvstore`
-/// remains strictly isolated from `crates/auth`.
-pub trait AuthVerifier: Send + Sync {
-    /// Verify `(username, password)`.
-    ///
-    /// For single-argument `AUTH <password>`, `username` is `"default"`.
-    /// Returns `Ok(())` on success, or `Err(error_message)` on rejection
-    /// (without a leading `-`).
-    fn verify(&self, username: &str, password: &str) -> Result<(), String>;
-}
 
 /// Simple constant-time single-password verifier for tests and basic setups.
 ///
@@ -34,10 +21,8 @@ impl StaticPasswordAuth {
             password: SecretString::new(password),
         }
     }
-}
 
-impl AuthVerifier for StaticPasswordAuth {
-    fn verify(&self, username: &str, password: &str) -> Result<(), String> {
+    pub(crate) fn verify(&self, username: &str, password: &str) -> Result<(), String> {
         let user_ok = ct_eq(username.as_bytes(), self.username.as_bytes());
         let pass_ok = ct_eq(
             password.as_bytes(),

@@ -12,7 +12,7 @@ use std::{
     hash::BuildHasher,
 };
 
-pub const AWS_WIRE_ENGINE: &str = "valkey";
+const AWS_WIRE_ENGINE: &str = "valkey";
 pub(super) const ATTR_PK: &str = "pk";
 const ATTR_SK: &str = "sk";
 pub(super) const ATTR_STATUS: &str = "status";

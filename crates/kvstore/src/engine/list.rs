@@ -15,7 +15,7 @@ use crate::resp::RespValue;
 const CORRUPT_LIST_ELEMENT: &str = "ERR corrupt list element";
 
 /// `LPUSH key element [element ...]` / `RPUSH key element [element ...]`
-pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> RespValue {
+pub(super) fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> RespValue {
     let cmd_name = if left { "LPUSH" } else { "RPUSH" };
     if args.len() < 2 {
         return arity_err(cmd_name);

@@ -13,7 +13,7 @@ use super::{KvEngine, QuerySkFilter, arity_err};
 use crate::resp::RespValue;
 
 /// `HGET key field`
-pub fn cmd_hget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_hget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if args.len() != 2 {
         return arity_err("HGET");
     }
@@ -40,7 +40,7 @@ pub fn cmd_hget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
 }
 
 /// `HSET key field value [field value ...]`
-pub fn cmd_hset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_hset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
         return arity_err("HSET");
     }
@@ -218,12 +218,12 @@ pub(super) fn cmd_hgetall(
 }
 
 /// `HDEL key field [field ...]`
-pub fn cmd_hdel(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_hdel(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     super::removal::HDEL.remove(engine, ks, args)
 }
 
 /// `HINCRBY key field increment`
-pub fn cmd_hincrby(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_hincrby(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if args.len() != 3 {
         return arity_err("HINCRBY");
     }

@@ -12,11 +12,11 @@ use contracts::table::{AttributeValue, ConditionExpr, Item};
 use super::metadata::{KeyMeta, KeyType, ttl_secs_for};
 use crate::resp::RespValue;
 
-pub const ATTR_REV: &str = "r";
+pub(in crate::engine) const ATTR_REV: &str = "r";
 pub const ATTR_VAL: &str = "val";
 pub const ATTR_HEAD: &str = "head";
 pub const ATTR_TAIL: &str = "tail";
-pub const ATTR_LEN: &str = "len";
+pub(in crate::engine) const ATTR_LEN: &str = "len";
 
 pub(super) fn s_attr(v: impl Into<String>) -> AttributeValue {
     AttributeValue::S(v.into())
@@ -41,7 +41,7 @@ pub(super) fn insert_expiry(item: &mut Item, exp_ms: Option<u64>) {
 ///
 /// When `prev` is `Some`, fences `(inc, r, v, t, exp_ms)` with a non-reused lifetime
 /// identifier so tombstone removal + same-type recreation cannot satisfy a stale fence (ABA).
-pub fn meta_cas_condition(prev: Option<&KeyMeta>) -> ConditionExpr {
+pub(in crate::engine) fn meta_cas_condition(prev: Option<&KeyMeta>) -> ConditionExpr {
     let Some(m) = prev else {
         return attr_not_exists_condition();
     };
@@ -68,7 +68,7 @@ pub fn meta_cas_condition(prev: Option<&KeyMeta>) -> ConditionExpr {
 }
 
 /// Build an `attribute_not_exists(pk)` condition expression.
-pub fn attr_not_exists_condition() -> ConditionExpr {
+pub(in crate::engine) fn attr_not_exists_condition() -> ConditionExpr {
     ConditionExpr {
         expression: format!("attribute_not_exists({ATTR_PK})"),
         expr_attr_names: BTreeMap::new(),
@@ -199,6 +199,6 @@ pub fn get_u64_attr(item: &Item, name: &str) -> Result<Option<u64>, RespValue> {
 }
 
 /// Extract optional `i64` attribute from a DDB `Item`.
-pub fn get_i64_attr(item: &Item, name: &str) -> Result<Option<i64>, RespValue> {
+fn get_i64_attr(item: &Item, name: &str) -> Result<Option<i64>, RespValue> {
     get_num_attr(item, name, "integer")
 }

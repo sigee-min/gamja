@@ -20,16 +20,16 @@ pub const MIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub const MAX_POLL_INTERVAL: Duration = Duration::from_millis(PUBSUB_MAX_CLOCK_SKEW_MS / 2);
 
 /// Default maximum queued messages per subscriber before slow-consumer disconnect.
-pub const DEFAULT_MAX_SUBSCRIBER_QUEUE_MSGS: usize = 256;
+const DEFAULT_MAX_SUBSCRIBER_QUEUE_MSGS: usize = 256;
 
 /// Default maximum queued bytes per subscriber (`256 KiB`) before slow-consumer disconnect.
-pub const DEFAULT_MAX_SUBSCRIBER_QUEUE_BYTES: usize = 256 * 1024;
+const DEFAULT_MAX_SUBSCRIBER_QUEUE_BYTES: usize = 256 * 1024;
 
 /// Hard maximum active subscriptions (exact channels + patterns) per connection.
-pub const MAX_SUBSCRIPTIONS_PER_CONN: usize = 1_024;
+pub(super) const MAX_SUBSCRIPTIONS_PER_CONN: usize = 1_024;
 
 /// Maximum UTF-8 byte length for a Pub/Sub channel or pattern name.
-pub const MAX_CHANNEL_BYTES: usize = 512;
+pub(super) const MAX_CHANNEL_BYTES: usize = 512;
 
 /// Default broker-wide cap on outstanding (queued or executing) blocking poll queries.
 /// Baselines and steady polls share agent RPC workers with AUTH and PUBLISH.

@@ -3,9 +3,7 @@ use crate::common;
 use bytes::Bytes;
 use common::{MockClock, RealKvTable, exec};
 use contracts::table::{AttributeValue, KeyScalar, TableId, TableKey};
-use kvstore::{
-    KvEngine, RespValue, RespVersion, SessionState, engine::schema, resp::encode_to_bytes,
-};
+use kvstore::{KvEngine, RespValue, RespVersion, SessionState, encoded_len, engine::schema};
 use std::sync::{Arc, atomic::Ordering};
 
 fn fixture(version: RespVersion) -> (KvEngine, SessionState, Arc<RealKvTable>) {
@@ -95,10 +93,10 @@ fn exact_fit_and_one_byte_short_after_prior_pipeline_reply() {
                 }
                 assert_eq!(expected, RespValue::Array(pairs));
             }
-            let bytes = encode_to_bytes(&expected, version).len();
+            let bytes = encoded_len(&expected, version);
             for short in [0, 1] {
                 let prior = RespValue::Integer(10);
-                let mut remaining = encode_to_bytes(&prior, version).len() + bytes - short;
+                let mut remaining = encoded_len(&prior, version) + bytes - short;
                 assert_eq!(
                     run(&engine, &mut session, &["LLEN", "drift"], &mut remaining),
                     prior
@@ -130,8 +128,7 @@ fn pop_rejects_before_commit_in_both_directions() {
                     parts.push("2");
                 }
                 let single = RespValue::bulk("α");
-                let mut bytes =
-                    encode_to_bytes(if count { &before } else { &single }, version).len();
+                let mut bytes = encoded_len(if count { &before } else { &single }, version);
                 assert_eq!(
                     run(&engine, &mut session, &parts, &mut (bytes - 1)),
                     RespValue::error("ERR list pop exceeds response frame limit")
@@ -165,7 +162,7 @@ fn mget_bounds_reads_and_charges_nulls_and_duplicates() {
             RespValue::Null,
             RespValue::bulk(value),
         ]);
-        let size = encode_to_bytes(&expected, version).len();
+        let size = encoded_len(&expected, version);
         assert_eq!(
             run(&engine, &mut session, &parts, &mut (size - 1)),
             overflow()
@@ -209,7 +206,7 @@ fn scan_charges_nested_array_and_cursor_digit_growth() {
             );
         }
         let expected = RespValue::Array(vec![RespValue::bulk("10"), first[1].clone()]);
-        let mut size = encode_to_bytes(&expected, version).len();
+        let mut size = encoded_len(&expected, version);
         assert_eq!(
             run(&engine, &mut session, &parts, &mut (size - 1)),
             overflow()
