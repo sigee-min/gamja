@@ -2,7 +2,7 @@ import * as React from 'react';
 import type { DetailNodeAction, DetailTarget } from '@/components/shared/DetailSheet';
 import { consequenceOf } from '@/components/shared/GuardedAdminDialog';
 import { useNotifications } from '@/components/shared/notifications';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { previewAdminOp } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type {
@@ -65,17 +65,17 @@ export function useAdminOverlays({
   // A confirmation counts only for the cluster it was asked for. A report that is missing
   // for a while is no change; the last known cluster stays.
   const knownClusterId = React.useRef(clusterId);
-  const previewReq = useLatestRequest();
+  const { run: runPreview, reset: resetPreview } = useAsyncAction();
   React.useLayoutEffect(() => {
     if (!clusterId || clusterId === knownClusterId.current) return;
     if (knownClusterId.current) {
-      previewReq.invalidate();
+      resetPreview();
       setGuardedOpen(false);
       setPendingOp(null);
       setPendingPreview(null);
     }
     knownClusterId.current = clusterId;
-  }, [clusterId, previewReq]);
+  }, [clusterId, resetPreview]);
 
   React.useEffect(() => {
     if (signal.aborted) return;
@@ -98,9 +98,8 @@ export function useAdminOverlays({
         mode: t('notify.mode_preview'),
         reads: true,
       };
-      await previewReq.run(
-        () => previewAdminOp(op, session.csrf_token, { signal }),
-        (preview) => {
+      await runPreview(() => previewAdminOp(op, session.csrf_token, { signal }), {
+        onSuccess: (preview) => {
           if (signal.aborted) return;
           if (!consequenceOf(op, preview)) {
             failed({ ...operation, target: preview.target }, null, { note: t('op.preview_unfit') });
@@ -110,12 +109,12 @@ export function useAdminOverlays({
           setPendingPreview(preview);
           setGuardedOpen(true);
         },
-        (err) => {
+        onError: (err) => {
           if (!signal.aborted) failed(operation, err);
         },
-      );
+      });
     },
-    [failed, previewReq, session, signal],
+    [failed, runPreview, session, signal],
   );
 
   const openDetail = React.useCallback((target: DetailTarget) => {

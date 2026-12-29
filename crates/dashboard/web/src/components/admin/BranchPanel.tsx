@@ -18,7 +18,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { number } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { BranchRef, BranchScopeKind, MergeReport, MergeStrategy } from '@/lib/types';
@@ -55,7 +55,7 @@ export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) 
   const [mergeSource, setMergeSource] = React.useState<BranchRef | null>(null);
   const [mergeStrategy, setMergeStrategy] = React.useState<MergeStrategy>('fail_on_conflict');
   const [mergeConflictReport, setMergeConflictReport] = React.useState<MergeReport | null>(null);
-  const mergeReq = useLatestRequest();
+  const { run: runMerge, reset: resetMerge } = useAsyncAction();
   const [deleteTarget, setDeleteTarget] = React.useState<BranchRef | null>(null);
 
   const branches = branchResource.data ?? [];
@@ -69,10 +69,10 @@ export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) 
   const paged = useSlicePagination(filtered, 10);
 
   const closeMerge = React.useCallback(() => {
-    mergeReq.invalidate();
+    resetMerge();
     setMergeSource(null);
     setMergeConflictReport(null);
-  }, [mergeReq]);
+  }, [resetMerge]);
 
   // A failed refresh must expose the retry notice, even if a metadata-dependent
   // dialog was already open when the refresh started.
@@ -87,12 +87,13 @@ export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) 
   async function handleMerge(event: React.FormEvent) {
     event.preventDefault();
     if (!mergeSource || busy || !metadataReady) return;
-    const token = mergeReq.begin();
     setMergeConflictReport(null);
-    const outcome = await mergeBranch(mergeSource.branch_id, mergeStrategy);
-    if (!mergeReq.isCurrent(token)) return;
-    if (outcome.kind === 'committed') closeMerge();
-    if (outcome.kind === 'conflict') setMergeConflictReport(outcome.report);
+    await runMerge(() => mergeBranch(mergeSource.branch_id, mergeStrategy), {
+      onSuccess: (outcome) => {
+        if (outcome.kind === 'committed') closeMerge();
+        if (outcome.kind === 'conflict') setMergeConflictReport(outcome.report);
+      },
+    });
   }
 
   async function handleDelete() {
@@ -142,7 +143,7 @@ export function BranchPanel({ csrfToken, refreshSignal = 0 }: BranchPanelProps) 
           void runDiff(b.branch_id, 'main');
         }}
         onMerge={(b) => {
-          mergeReq.invalidate();
+          resetMerge();
           setMergeConflictReport(null);
           setMergeSource(b);
           setMergeStrategy('fail_on_conflict');

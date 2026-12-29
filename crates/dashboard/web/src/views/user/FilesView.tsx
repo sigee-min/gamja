@@ -3,8 +3,8 @@ import { FileActionDialogs } from '@/components/user/files/FileActionDialogs';
 import { ShareDirectoryPanel } from '@/components/user/files/ShareDirectoryPanel';
 import { ShareListPanel } from '@/components/user/files/ShareListPanel';
 import { ShareMountCards, type WebdavAccess } from '@/components/user/files/ShareMountCards';
-import { useLatestRequest, useRequestScope, type RequestScope } from '@/hooks/useLatestRequest';
 import { useCursorPage } from '@/hooks/useCursorPage';
+import { useRequestScope, useResource, type RequestScope } from '@/hooks/useResource';
 import { useStorageUpload } from '@/hooks/useStorageUpload';
 import {
   ApiError,
@@ -13,7 +13,6 @@ import {
   getUserUsage,
   listFiles,
   settle,
-  toError,
 } from '@/lib/api';
 import type {
   ContainerRecord,
@@ -32,6 +31,16 @@ export interface FilesViewProps {
   onSharesLoaded?: (shares: ShareInfo[]) => void;
 }
 
+interface SharesSnapshot {
+  shares: ShareInfo[];
+  containers: ContainerRecord[];
+  canCreateShare: boolean;
+  webdav: WebdavAccess & { csrfToken: string };
+  usage: UserUsageResponse | null;
+  usageError: Error | null;
+  keepContainers?: boolean;
+}
+
 export function FilesView({
   csrfToken,
   locale,
@@ -39,65 +48,61 @@ export function FilesView({
   onSelectShareId,
   onSharesLoaded,
 }: FilesViewProps) {
-  const [shares, setShares] = React.useState<ShareInfo[]>([]);
-  const [containers, setContainers] = React.useState<ContainerRecord[]>([]);
-  const [canCreateShare, setCanCreateShare] = React.useState(false);
-  const [webdav, setWebdav] = React.useState<(WebdavAccess & { csrfToken: string }) | null>(null);
-  const [usage, setUsage] = React.useState<UserUsageResponse | null>(null);
-  const [loadingShares, setLoadingShares] = React.useState(true);
-  const [sharesError, setSharesError] = React.useState<Error | null>(null);
-  const [sharesUpdatedAt, setSharesUpdatedAt] = React.useState<number | null>(null);
-  const [usageError, setUsageError] = React.useState<Error | null>(null);
-
-  const sharesReq = useLatestRequest();
-
-  const loadShares = React.useCallback(async () => {
-    const token = sharesReq.begin();
-    setLoadingShares(true);
-    try {
+  const sharesResource = useResource<SharesSnapshot>(
+    async ({ signal }) => {
       const [res, usageRes] = await Promise.all([getShares(), settle(getUserUsage())]);
-      if (!sharesReq.isCurrent(token)) return;
-      setShares(res.shares ?? []);
-      setSharesError(null);
-      setSharesUpdatedAt(Date.now());
-      setWebdav({
-        csrfToken,
-        endpoint: res.webdav_endpoint ?? null,
-        shareIds: res.webdav_shares ?? [],
-      });
-      if (usageRes.ok) setUsage(usageRes.value);
-      setUsageError(usageRes.ok ? null : usageRes.error);
-      onSharesLoaded?.(res.shares ?? []);
+      const shares = res.shares ?? [];
+      if (!signal.aborted) onSharesLoaded?.(shares);
 
+      let containers: ContainerRecord[] = [];
+      let canCreateShare = false;
+      let keepContainers = false;
       try {
         const contRes = (await containerCommand(
           { operation: 'list', kind: 'share', name: '' },
           csrfToken,
         )) as { containers?: ContainerRecord[]; can_create?: boolean };
-        if (!sharesReq.isCurrent(token)) return;
-        setContainers(contRes.containers ?? []);
-        setCanCreateShare(contRes.can_create === true);
+        containers = contRes.containers ?? [];
+        canCreateShare = contRes.can_create === true;
       } catch (err) {
-        if (!sharesReq.isCurrent(token)) return;
-        if (err instanceof ApiError && err.status === 404) {
-          setContainers([]);
-          setCanCreateShare(false);
-        }
+        if (!(err instanceof ApiError && err.status === 404)) keepContainers = true;
       }
-    } catch (err) {
-      if (!sharesReq.isCurrent(token)) return;
-      setSharesError(toError(err));
-      setWebdav(null);
-    } finally {
-      if (sharesReq.isCurrent(token)) {
-        setLoadingShares(false);
-      }
-    }
-  }, [sharesReq, csrfToken, onSharesLoaded]);
 
-  React.useEffect(() => {
-    void loadShares();
-  }, [loadShares]);
+      return {
+        shares,
+        containers,
+        canCreateShare,
+        webdav: {
+          csrfToken,
+          endpoint: res.webdav_endpoint ?? null,
+          shareIds: res.webdav_shares ?? [],
+        },
+        usage: usageRes.ok ? usageRes.value : null,
+        usageError: usageRes.ok ? null : usageRes.error,
+        keepContainers,
+      };
+    },
+    [csrfToken],
+    {
+      reconcile: (prev, next) => ({
+        ...next,
+        usage: next.usageError ? (prev?.usage ?? null) : next.usage,
+        containers: next.keepContainers ? (prev?.containers ?? []) : next.containers,
+        canCreateShare: next.keepContainers ? (prev?.canCreateShare ?? false) : next.canCreateShare,
+      }),
+    },
+  );
+
+  const shares = sharesResource.data?.shares ?? [];
+  const containers = sharesResource.data?.containers ?? [];
+  const canCreateShare = sharesResource.data?.canCreateShare ?? false;
+  const webdav = sharesResource.error ? null : (sharesResource.data?.webdav ?? null);
+  const usage = sharesResource.data?.usage ?? null;
+  const usageError = sharesResource.data?.usageError ?? null;
+  const loadingShares = sharesResource.refreshing;
+  const sharesError = sharesResource.error;
+  const sharesUpdatedAt = sharesResource.updatedAt;
+  const loadShares = sharesResource.reload;
 
   if (!selectedShareId) {
     return (

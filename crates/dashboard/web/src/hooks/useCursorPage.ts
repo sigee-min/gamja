@@ -1,6 +1,5 @@
 import * as React from 'react';
-import { useRequestScope } from './useLatestRequest';
-import { useResource, type Resource } from './useResource';
+import { useRequestScope, useResource, type Resource } from './useResource';
 
 export interface CursorNavigation {
   page: number;

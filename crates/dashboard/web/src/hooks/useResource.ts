@@ -2,6 +2,35 @@ import * as React from 'react';
 import { toError } from '@/lib/api';
 import { createPollingController, type PollingController } from '@/lib/polling';
 
+export interface RequestScope {
+  key: string;
+  isCurrent: () => boolean;
+}
+
+/**
+ * Bind delayed dispatch to a committed selection, including a new visit to the
+ * same key after navigating away.
+ */
+export function useRequestScope(key: string): RequestScope {
+  const current = React.useRef<RequestScope | null>(null);
+  const scope = React.useMemo<RequestScope>(() => {
+    const selection: RequestScope = {
+      key,
+      isCurrent: () => current.current === selection,
+    };
+    return selection;
+  }, [key]);
+
+  React.useLayoutEffect(() => {
+    current.current = scope;
+    return () => {
+      current.current = null;
+    };
+  }, [scope]);
+
+  return scope;
+}
+
 export type ResourceStatus = 'loading' | 'ready' | 'error';
 
 export interface ResourceScope {
