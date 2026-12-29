@@ -24,16 +24,8 @@ impl RemoteExport {
         Ok(Self { port, info })
     }
 
-    pub fn info(&self) -> FilesExportInfo {
-        self.info
-    }
-
     pub fn dataset(&self) -> DatasetId {
         self.info.dataset_id()
-    }
-
-    pub fn port(&self) -> &Arc<dyn FilesPort> {
-        &self.port
     }
 }
 

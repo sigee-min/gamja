@@ -37,7 +37,7 @@ impl InodeAddress {
         Ok((u64::from(shard.0) << INODE_BITS) | local)
     }
 
-    pub(super) fn attributes(self, mut attributes: FileAttributes) -> Result<FileAttributes> {
+    pub(crate) fn attributes(self, mut attributes: FileAttributes) -> Result<FileAttributes> {
         if attributes.inode != self.local {
             return Err(NfsError(SERVERFAULT));
         }
@@ -46,7 +46,7 @@ impl InodeAddress {
     }
 }
 
-pub(super) fn local_write_group<'a>(
+pub(crate) fn local_write_group<'a>(
     writes: &[(u64, u64, &'a [u8])],
     entries: &mut [(u64, u64, &'a [u8])],
 ) -> Result<Option<InodeAddress>> {
@@ -64,7 +64,7 @@ pub(super) fn local_write_group<'a>(
     Ok(Some(address))
 }
 
-pub(super) fn qualify_dir_page(shard: ShardId, mut page: DirPage, limit: usize) -> Result<DirPage> {
+pub(crate) fn qualify_dir_page(shard: ShardId, mut page: DirPage, limit: usize) -> Result<DirPage> {
     if page.entries.len() > limit {
         return Err(NfsError(SERVERFAULT));
     }
@@ -78,7 +78,7 @@ pub(super) fn qualify_dir_page(shard: ShardId, mut page: DirPage, limit: usize) 
     Ok(page)
 }
 
-pub(super) fn group_error(
+pub(crate) fn group_error(
     shard: ShardId,
     failure: WriteGroupError<NfsError>,
 ) -> WriteGroupError<NfsError> {

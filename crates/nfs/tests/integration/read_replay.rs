@@ -34,6 +34,7 @@ fn read_data(bytes: &[u8]) -> Vec<u8> {
 
 struct Fix {
     fs: Arc<RealNfsFs>,
+    store: Arc<MemoryTableStore>,
     inode: u64,
     srv: nfs::RunningServer,
     c: Client,
@@ -49,7 +50,8 @@ fn fixture() -> Fix {
     };
     let inode = fs.create(1, "file", FileKind::File, &sa, None).unwrap();
     fs.write(inode, 0, b"first!!").unwrap();
-    let mut cfg = Config::with_tables(Arc::new(MemoryTableStore::default()).client());
+    let store = Arc::new(MemoryTableStore::default());
+    let mut cfg = Config::with_tables(store.client());
     cfg.max_reply_bytes = cfg.max_io_bytes as usize + 4096;
     cfg.max_record_bytes = cfg.max_reply_bytes;
     let srv = start_srv(fs.clone(), cfg);
@@ -58,6 +60,7 @@ fn fixture() -> Fix {
     let (file, open) = open_existing(&mut c, &root, id, "file", b"owner");
     Fix {
         fs,
+        store,
         inode,
         srv,
         c,
@@ -71,6 +74,7 @@ fn fixture() -> Fix {
 fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
     let Fix {
         fs,
+        store,
         inode,
         srv,
         mut c,
@@ -114,8 +118,13 @@ fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
     gate.release();
     assert_eq!(w.join().unwrap().status, 0);
     *fs.read_gate.lock().unwrap() = None;
-    let tok = srv.freeze(Duration::from_secs(2)).unwrap();
-    assert!(srv.export_handoff(&tok).unwrap().len() < large.len());
+    let _tok = srv.freeze(Duration::from_secs(2)).unwrap();
+    assert!(
+        store
+            .last_put_bytes
+            .load(std::sync::atomic::Ordering::Acquire)
+            < large.len()
+    );
     srv.resume().unwrap();
 
     // Duplicate WRITE and mixed OPEN+READ / CLOSE+READ replay exact mutation replies.

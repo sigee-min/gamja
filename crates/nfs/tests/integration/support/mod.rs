@@ -12,7 +12,6 @@ use nfs::{
     Config, RunningServer, Server,
     filesystem::*,
     remote::RemoteExport,
-    rpc,
     wire::{self, Encoder, NfsError, Result},
 };
 use nfs_v4::{
@@ -22,7 +21,7 @@ use nfs_v4::{
 use onc_xdr::{Pack, Unpack};
 use std::{
     collections::BTreeMap,
-    io::Write,
+    io::{Read, Write},
     net::TcpStream,
     sync::{
         Arc, Condvar, Mutex,
@@ -35,6 +34,7 @@ use std::{
 pub struct MemoryTableStore {
     pub inner: MemTable,
     pub fail_after_apply: AtomicBool,
+    pub last_put_bytes: AtomicUsize,
 }
 
 impl MemoryTableStore {
@@ -48,6 +48,9 @@ impl contracts_test_support::TestTablePort for MemoryTableStore {
         Some(&self.inner)
     }
     fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
+        if let Some(contracts::table::AttributeValue::B(val)) = req.item.get("val") {
+            self.last_put_bytes.store(val.len(), Ordering::Release);
+        }
         let resp = self.inner.put_item(req)?;
         if self.fail_after_apply.swap(false, Ordering::SeqCst) {
             return Err(model::Error::OutcomeUnknown("lost reply".into()));
@@ -108,7 +111,6 @@ pub struct RealNfsFs {
     _dir: tempfile::TempDir,
     _pool: pool::Pool,
     inner: Arc<RemoteExport>,
-    export_id_override: Option<[u8; 16]>,
     open_counts: Mutex<BTreeMap<u64, usize>>,
     generation_overrides: Mutex<BTreeMap<u64, u64>>,
     pub prepare_enabled: AtomicBool,
@@ -121,7 +123,6 @@ pub struct RealNfsFs {
     pub getattr_hook: Mutex<Option<GetattrHook>>,
     pub read_calls: AtomicUsize,
     pub read_pressure_at: AtomicUsize,
-    pub pinned_reads: AtomicBool,
     pub open_calls: AtomicUsize,
     pub fail_open_at: AtomicUsize,
     pub write_calls: AtomicUsize,
@@ -135,17 +136,6 @@ pub struct RealNfsFs {
     pub getattr_failures: Arc<AtomicUsize>,
     pub fsid_failures: AtomicUsize,
     pub post_getattr_failures: AtomicUsize,
-}
-
-struct Pinned(Vec<u8>, Option<Arc<WriteGate>>);
-impl contracts::shard::ReadBody for Pinned {
-    fn copy(self: Box<Self>, off: u64, len: u64, out: &mut dyn Write) -> model::Result<()> {
-        if let Some(g) = self.1 {
-            g.wait();
-        }
-        out.write_all(&self.0[off as usize..(off + len) as usize])?;
-        Ok(())
-    }
 }
 
 pub struct BufferBudget {
@@ -272,7 +262,6 @@ impl RealNfsFs {
             _dir: dir,
             _pool: pool,
             inner,
-            export_id_override: None,
             open_counts: Mutex::new(BTreeMap::new()),
             generation_overrides: Mutex::new(BTreeMap::new()),
             prepare_enabled: AtomicBool::new(false),
@@ -285,7 +274,6 @@ impl RealNfsFs {
             getattr_hook: Mutex::new(None),
             read_calls: AtomicUsize::new(0),
             read_pressure_at: AtomicUsize::new(0),
-            pinned_reads: AtomicBool::new(false),
             open_calls: AtomicUsize::new(0),
             fail_open_at: AtomicUsize::new(0),
             write_calls: AtomicUsize::new(0),
@@ -301,10 +289,6 @@ impl RealNfsFs {
             post_getattr_failures: AtomicUsize::new(0),
         }
     }
-    pub fn with_export_id(mut self, id: [u8; 16]) -> Self {
-        self.export_id_override = Some(id);
-        self
-    }
     pub fn opens(&self, inode: u64) -> usize {
         self.open_counts
             .lock()
@@ -315,8 +299,7 @@ impl RealNfsFs {
     }
     #[allow(dead_code)]
     pub fn export_id_raw(&self) -> [u8; 16] {
-        self.export_id_override
-            .unwrap_or_else(|| self.inner.export_id())
+        self.inner.export_id()
     }
     #[allow(dead_code)]
     pub fn getattr_raw(&self, inode: u64) -> FileAttributes {
@@ -366,15 +349,12 @@ impl RealNfsFs {
 impl FileSystem for RealNfsFs {
     fn export_id(&self) -> [u8; 16] {
         self.export_calls.fetch_add(1, Ordering::Relaxed);
-        self.export_id_override
-            .unwrap_or_else(|| self.inner.export_id())
+        self.inner.export_id()
     }
     fn fsid(&self, _: u64) -> Result<[u8; 16]> {
         self.fsid_calls.fetch_add(1, Ordering::Relaxed);
         dec_fail(&self.fsid_failures)?;
-        Ok(self
-            .export_id_override
-            .unwrap_or_else(|| self.inner.export_id()))
+        Ok(self.inner.export_id())
     }
     fn root(&self) -> u64 {
         self.inner.root()
@@ -440,26 +420,6 @@ impl FileSystem for RealNfsFs {
             return Err(NfsError(wire::DELAY));
         }
         self.inner.read(inode, off, out)
-    }
-    fn prepare_read(&self, inode: u64) -> Option<Result<ReadPreparation>> {
-        self.pinned_reads.load(Ordering::Acquire).then(|| {
-            let attributes = self.inner.getattr(inode)?;
-            let mut buf = vec![0u8; attributes.size as usize];
-            let mut pos = 0;
-            while pos < buf.len() {
-                let n = self.inner.read(inode, pos as u64, &mut buf[pos..])?;
-                if n == 0 {
-                    break;
-                }
-                pos += n;
-            }
-            buf.truncate(pos);
-            let g = self.read_gate.lock().unwrap().clone();
-            Ok(ReadPreparation {
-                attributes,
-                body: Some(Box::new(Pinned(buf, g))),
-            })
-        })
     }
     fn write(&self, inode: u64, off: u64, input: &[u8]) -> Result<usize> {
         self.write_calls.fetch_add(1, Ordering::Relaxed);
@@ -648,9 +608,18 @@ impl Client {
             self.socket.write_all(&hdr.to_be_bytes()).unwrap();
             self.socket.write_all(part).unwrap();
         }
-        rpc::read_record(&mut self.socket, 1024 * 1024)
-            .unwrap()
-            .unwrap()
+        let mut out = Vec::new();
+        loop {
+            let mut hdr = [0u8; 4];
+            self.socket.read_exact(&mut hdr).unwrap();
+            let marker = u32::from_be_bytes(hdr);
+            let start = out.len();
+            out.resize(start + (marker & 0x7fff_ffff) as usize, 0);
+            self.socket.read_exact(&mut out[start..]).unwrap();
+            if marker >> 31 != 0 {
+                return out;
+            }
+        }
     }
     pub fn identity(&mut self, name: &[u8]) -> u64 {
         let r = self.call(vec![ArgOp::Setclientid {

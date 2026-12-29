@@ -5,9 +5,9 @@ extern crate self as nfs;
 pub mod filesystem;
 pub mod remote;
 mod replay_log;
-pub mod rpc;
-pub mod server;
-pub mod state;
+mod rpc;
+mod server;
+mod state;
 pub mod wire;
 
 pub use filesystem::{FileSystem, PreparedWriteBatch};

@@ -27,32 +27,6 @@ impl fmt::Debug for HandoffToken {
             .finish()
     }
 }
-impl HandoffToken {
-    pub fn encode(&self) -> [u8; 64] {
-        let mut bytes = [0; 64];
-        bytes[..16].copy_from_slice(&self.export);
-        bytes[16..32].copy_from_slice(&self.id);
-        bytes[32..].copy_from_slice(&self.digest);
-        bytes
-    }
-    pub fn decode(bytes: &[u8]) -> std::io::Result<Self> {
-        let invalid = || {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "handoff token must contain64 bytes",
-            )
-        };
-        if bytes.len() != 64 {
-            return Err(invalid());
-        }
-        let mut cursor = model::binary::ByteCursor::new(bytes);
-        Ok(Self {
-            export: cursor.read_bytes().map_err(|_| invalid())?,
-            id: cursor.read_bytes().map_err(|_| invalid())?,
-            digest: cursor.read_bytes().map_err(|_| invalid())?,
-        })
-    }
-}
 pub(super) struct Capture {
     pub(super) instant: Instant,
     pub(super) wall: u64,
@@ -164,19 +138,6 @@ impl State {
         }
         Ok(())
     }
-    pub(crate) fn export_snapshot(&self, token: &HandoffToken) -> Result<bytes::Bytes> {
-        if token.export != self.export || self.lifecycle.frozen_id() != Some(token.id) {
-            return Err(NfsError(STALE_CLIENTID));
-        }
-        let bytes = self
-            .persistence
-            .load_handoff(token.id)?
-            .ok_or(NfsError(NOENT))?;
-        if blake3::hash(&bytes).as_bytes() != &token.digest {
-            return Err(NfsError(SERVERFAULT));
-        }
-        Ok(bytes)
-    }
     pub(crate) fn restore(
         persistence: Persistence,
         fs: &dyn FileSystem,
@@ -229,30 +190,6 @@ impl State {
         }
         let _ = decoded.state.persistence.remove_handoff(token.id);
         Ok((decoded.state, decoded.replays))
-    }
-    pub(crate) fn import(
-        persistence: Persistence,
-        export: [u8; 16],
-        config: &Config,
-        token: &HandoffToken,
-        bytes: &[u8],
-    ) -> Result<()> {
-        let current = persistence.load_control()?;
-        let decoded = decode(persistence, export, config, token, bytes)?;
-        if current
-            .as_ref()
-            .is_some_and(|body| body != &decoded.control)
-        {
-            return Err(NfsError(STALE_CLIENTID));
-        }
-        decoded.state.persistence.save_handoff(token.id, bytes)?;
-        if current.is_none() {
-            decoded
-                .state
-                .persistence
-                .replace_control(&decoded.control)?;
-        }
-        Ok(())
     }
 }
 
