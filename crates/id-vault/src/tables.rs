@@ -94,6 +94,61 @@ pub struct VaultStore {
     pub(crate) ids: VaultTables,
 }
 
+pub(crate) enum QueryIndex<'a> {
+    TenantGroup(Option<&'a str>),
+    Primary(Option<&'a str>),
+    Secondary(&'a str, &'a str),
+}
+
+impl QueryIndex<'_> {
+    fn request(self, table_id: TableId, pk: &str, forward: bool, limit: usize) -> QueryReq {
+        let (index, prefix) = match self {
+            Self::Primary(prefix) => (None, prefix),
+            Self::TenantGroup(prefix) => {
+                (Some(("gsi_tenant_group", "gsi_tenant_group_pk")), prefix)
+            }
+            Self::Secondary(name, attr) => (Some((name, attr)), None),
+        };
+        let mut names = BTreeMap::new();
+        let mut values = BTreeMap::new();
+        let expression = if let Some((_, attr)) = index {
+            names.insert("#gpk".to_owned(), attr.to_owned());
+            values.insert(":v".to_owned(), AttributeValue::S(pk.to_owned()));
+            if let Some(prefix) = prefix {
+                names.insert("#gsk".to_owned(), "gsi_tenant_group_sk".to_owned());
+                values.insert(":p".to_owned(), AttributeValue::S(prefix.to_owned()));
+                "#gpk = :v AND begins_with(#gsk, :p)"
+            } else {
+                "#gpk = :v"
+            }
+        } else {
+            values.insert(":pk".to_owned(), AttributeValue::S(pk.to_owned()));
+            if let Some(prefix) = prefix {
+                values.insert(":skp".to_owned(), AttributeValue::S(prefix.to_owned()));
+                "pk = :pk AND begins_with(sk, :skp)"
+            } else {
+                "pk = :pk"
+            }
+        };
+        QueryReq {
+            table_id,
+            index_name: index.map(|(name, _)| name.to_owned()),
+            key_condition: KeyCondition {
+                expression: expression.to_owned(),
+                expr_attr_names: names,
+                expr_attr_values: values,
+            },
+            filter: None,
+            selection: Default::default(),
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: index.is_none(),
+            scan_index_forward: forward,
+            limit: limit.clamp(1, MAX_QUERY_LIMIT),
+            exclusive_start_key: None,
+        }
+    }
+}
+
 impl VaultStore {
     pub fn new(table: Arc<dyn TablePort>, ids: VaultTables) -> Self {
         Self { table, ids }
@@ -221,41 +276,8 @@ impl VaultStore {
         forward: bool,
         limit: usize,
     ) -> Result<Vec<Item>> {
-        let req = Self::pk_query(table_id, pk, sk_prefix, forward, limit);
+        let req = QueryIndex::Primary(sk_prefix).request(table_id, pk, forward, limit);
         Ok(self.table.query(&req)?.items)
-    }
-
-    fn pk_query(
-        table_id: TableId,
-        pk: &str,
-        sk_prefix: Option<&str>,
-        forward: bool,
-        limit: usize,
-    ) -> QueryReq {
-        let mut expr_attr_values = BTreeMap::new();
-        expr_attr_values.insert(":pk".to_owned(), AttributeValue::S(pk.to_owned()));
-        let expression = if let Some(prefix) = sk_prefix {
-            expr_attr_values.insert(":skp".to_owned(), AttributeValue::S(prefix.to_owned()));
-            "pk = :pk AND begins_with(sk, :skp)".to_owned()
-        } else {
-            "pk = :pk".to_owned()
-        };
-        QueryReq {
-            table_id,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression,
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values,
-            },
-            filter: None,
-            selection: Default::default(),
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-            scan_index_forward: forward,
-            limit: limit.clamp(1, MAX_QUERY_LIMIT),
-            exclusive_start_key: None,
-        }
     }
 
     /// Visit a forward partition range one consistent page at a time.
@@ -267,7 +289,7 @@ impl VaultStore {
         prefix: Option<&str>,
         mut visit: impl FnMut(&Item) -> Result<()>,
     ) -> Result<()> {
-        let mut req = Self::pk_query(table_id, pk, prefix, true, MAX_QUERY_LIMIT);
+        let mut req = QueryIndex::Primary(prefix).request(table_id, pk, true, MAX_QUERY_LIMIT);
         loop {
             let page = self.table.query(&req)?;
             if page.items.len() > req.limit {
@@ -312,74 +334,20 @@ impl VaultStore {
         pk_val: &str,
         limit: usize,
     ) -> Result<Vec<Item>> {
-        let resp = self.table.query(&QueryReq {
-            table_id,
-            index_name: Some(index_name.to_owned()),
-            key_condition: KeyCondition {
-                expression: "#gpk = :v".to_owned(),
-                expr_attr_names: BTreeMap::from([("#gpk".to_owned(), pk_attr.to_owned())]),
-                expr_attr_values: BTreeMap::from([(
-                    ":v".to_owned(),
-                    AttributeValue::S(pk_val.to_owned()),
-                )]),
-            },
-            filter: None,
-            selection: Default::default(),
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: false,
-            scan_index_forward: true,
-            limit: limit.clamp(1, 1024),
-            exclusive_start_key: None,
-        })?;
-        Ok(resp.items)
-    }
-
-    pub(crate) fn tenant_group(&self, gsi_pk: &str, sk_prefix: Option<&str>) -> QueryReq {
-        let mut names = BTreeMap::from([("#gpk".to_owned(), "gsi_tenant_group_pk".to_owned())]);
-        let mut values = BTreeMap::from([(":v".to_owned(), AttributeValue::S(gsi_pk.to_owned()))]);
-        let expression = if let Some(prefix) = sk_prefix {
-            names.insert("#gsk".to_owned(), "gsi_tenant_group_sk".to_owned());
-            values.insert(":p".to_owned(), AttributeValue::S(prefix.to_owned()));
-            "#gpk = :v AND begins_with(#gsk, :p)".to_owned()
-        } else {
-            "#gpk = :v".to_owned()
-        };
-        QueryReq {
-            table_id: self.ids.vault_secrets,
-            index_name: Some("gsi_tenant_group".to_owned()),
-            key_condition: KeyCondition {
-                expression,
-                expr_attr_names: names,
-                expr_attr_values: values,
-            },
-            filter: None,
-            selection: Default::default(),
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: false,
-            scan_index_forward: true,
-            limit: MAX_QUERY_LIMIT,
-            exclusive_start_key: None,
-        }
-    }
-
-    pub(crate) fn versions(&self, pk: &str, prefix: &str) -> QueryReq {
-        Self::pk_query(
-            self.ids.vault_secrets,
-            pk,
-            Some(prefix),
-            true,
-            MAX_QUERY_LIMIT,
-        )
+        let query =
+            QueryIndex::Secondary(index_name, pk_attr).request(table_id, pk_val, true, limit);
+        Ok(self.table.query(&query)?.items)
     }
 
     /// Never fetch more rows than can still fit. Even if every row is filtered
     /// out, stop at the scan or RPC budget and preserve the storage cursor.
     pub(crate) fn list_page<T>(
         &self,
-        mut query: QueryReq,
+        index: QueryIndex<'_>,
         page: ListRequest<'_>,
         mut project: impl FnMut(Item) -> Result<Option<T>>,
     ) -> Result<(Vec<T>, Option<String>)> {
+        let mut query = index.request(self.ids.vault_secrets, page.partition, true, page.limit);
         let mut rows = Vec::new();
         let mut budget = MAX_QUERY_LIMIT;
         query.exclusive_start_key = page.start;
