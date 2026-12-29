@@ -5,7 +5,7 @@
 use crate::{Error, Result};
 
 /// Fixed maximum posting count per Block-Max WAND block.
-pub const BLOCK_SIZE: usize = 128;
+pub(crate) const BLOCK_SIZE: usize = 128;
 
 /// Small multiplicative slack (`1 + 1e-5`) ensuring floating-point rounding never
 /// causes Block-Max WAND to falsely prune a boundary candidate.
@@ -151,7 +151,7 @@ impl PostingBlock {
     }
 }
 
-/// Inverted posting list partitioned into blocks of up to [`BLOCK_SIZE`] (128) documents.
+/// Inverted posting list partitioned into blocks of up to 128 documents.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PostingList {
     pub blocks: Vec<PostingBlock>,
@@ -159,15 +159,6 @@ pub struct PostingList {
 }
 
 impl PostingList {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Total number of postings stored across all blocks.
-    pub fn total_postings(&self) -> usize {
-        self.blocks.iter().map(PostingBlock::len).sum()
-    }
-
     /// Insert or replace one posting. The supplied length is authoritative for
     /// this document. Only a replacement or split needs other lengths.
     pub fn upsert(
@@ -178,7 +169,7 @@ impl PostingList {
         avg_dl: f32,
         params: Bm25Params,
         mut lookup: impl FnMut(u64) -> Result<u32>,
-    ) -> Result<BlockChange> {
+    ) -> Result<()> {
         if !weight.is_finite() || weight <= 0.0 {
             return Err(Error::InvalidArgument(
                 "sparse posting weight must be finite and positive".into(),
@@ -204,11 +195,11 @@ impl PostingList {
                 let (tf, len) = block.extrema_except(doc_id, &mut lookup)?;
                 block.weights[pos] = weight;
                 block.set_bounds(tf.max(weight), len.min(dl), avg_dl, params);
-                return Ok(BlockChange::Updated(index));
+                return Ok(());
             }
             Err(pos) => pos,
         };
-        let change = if block.len() == BLOCK_SIZE {
+        if block.len() == BLOCK_SIZE {
             // Stage only the full block until both halves have been read.
             let mut left = block.clone();
             left.doc_ids.insert(pos, doc_id);
@@ -227,7 +218,6 @@ impl PostingList {
             }
             *block = left;
             self.blocks.insert(index + 1, right);
-            BlockChange::Split(index)
         } else {
             block.doc_ids.insert(pos, doc_id);
             block.weights.insert(pos, weight);
@@ -237,50 +227,36 @@ impl PostingList {
                 avg_dl,
                 params,
             );
-            BlockChange::Updated(index)
-        };
+        }
         self.doc_freq += 1;
-        Ok(change)
+        Ok(())
     }
 
-    /// Remove a posting, returning None when absent. Only survivors of the
-    /// affected block are looked up, before any mutation takes place.
+    /// Remove a posting when present. Only survivors of the affected block are
+    /// looked up, before any mutation takes place.
     pub fn remove<E>(
         &mut self,
         doc_id: u64,
         avg_dl: f32,
         params: Bm25Params,
         mut lookup: impl FnMut(u64) -> std::result::Result<u32, E>,
-    ) -> std::result::Result<Option<BlockChange>, E> {
+    ) -> std::result::Result<(), E> {
         let index = self.blocks.partition_point(|b| b.max_doc_id < doc_id);
         let Some(block) = self.blocks.get_mut(index) else {
-            return Ok(None);
+            return Ok(());
         };
         let Ok(pos) = block.doc_ids.binary_search(&doc_id) else {
-            return Ok(None);
+            return Ok(());
         };
-        let change = if block.len() == 1 {
+        if block.len() == 1 {
             self.blocks.remove(index);
-            BlockChange::Removed(index)
         } else {
             let (tf, len) = block.extrema_except(doc_id, &mut lookup)?;
             block.doc_ids.remove(pos);
             block.weights.remove(pos);
             block.set_bounds(tf, len, avg_dl, params);
-            BlockChange::Updated(index)
-        };
+        }
         self.doc_freq -= 1;
-        Ok(Some(change))
+        Ok(())
     }
-}
-
-/// Block slots touched by a successful posting mutation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockChange {
-    /// One new or modified block at this index.
-    Updated(usize),
-    /// Two resulting blocks starting at this index.
-    Split(usize),
-    /// The block at this former index was removed.
-    Removed(usize),
 }

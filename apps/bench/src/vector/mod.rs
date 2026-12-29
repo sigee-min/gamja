@@ -23,12 +23,17 @@ use contracts::table::{
     VectorQueryReq, VectorSearchPort,
 };
 use serde::Serialize;
-use std::{collections::HashSet, fs, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    sync::Arc,
+    time::Instant,
+};
 use table::engine::TableEngine;
 use vector::{
-    FilterExecutionPlan, OptimizerConfig, PayloadIndex, SearchParams, SearchScratch, max_sim_exact,
-    plan_filter, simd,
-    sparse::{BlockMaxWandIndex, rrf_fuse, tokenize_unicode_cjk},
+    Bm25Params, FilterExecutionPlan, OptimizerConfig, PayloadIndex, SearchParams, SearchScratch,
+    max_sim_exact, plan_filter, rrf_fuse_detailed, simd,
+    sparse::{bm25_idf, bm25_tf, tokenize_for_bm25, tokenize_unicode_cjk},
     spfresh::{CentroidDirectory, InMemoryPostingStorage, search_spfresh},
 };
 use volume::Store;
@@ -155,14 +160,57 @@ fn bench_dense(
     })
 }
 
-fn bench_hybrid(
-    engine: &TableEngine,
-    tid: TableId,
-    corpus: &DenseCorpus,
-    wand: &BlockMaxWandIndex,
-) -> Result<HybridReport> {
+fn exact_bm25_top_k(
+    postings: &HashMap<u32, Vec<(u64, f32)>>,
+    doc_lens: &[u32],
+    avg_dl: f32,
+    q_terms: &[(u32, u32)],
+    top_k: usize,
+) -> Vec<(u64, f32)> {
+    let n = doc_lens.len() as u64;
+    let params = Bm25Params::default();
+    let mut scores: HashMap<u64, f32> = HashMap::new();
+    for &(tid, qtf) in q_terms {
+        if qtf == 0 {
+            continue;
+        }
+        let Some(list) = postings.get(&tid) else {
+            continue;
+        };
+        let scale = bm25_idf(list.len() as u64, n) * (qtf as f32);
+        if scale <= 0.0 {
+            continue;
+        }
+        for &(doc_id, tf) in list {
+            let dl = doc_lens[doc_id as usize] as f32;
+            *scores.entry(doc_id).or_insert(0.0) += scale * bm25_tf(tf, dl, avg_dl, params);
+        }
+    }
+    let mut ranked: Vec<(u64, f32)> = scores.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(top_k);
+    ranked
+}
+
+fn bench_hybrid(engine: &TableEngine, tid: TableId, corpus: &DenseCorpus) -> Result<HybridReport> {
     let nq = corpus.queries.len();
     let leg_k = TOP_K.saturating_mul(4).clamp(64, 1024);
+    let mut doc_lens = Vec::with_capacity(NUM_DENSE_DOCS);
+    let mut total_dl = 0u64;
+    let mut postings: HashMap<u32, Vec<(u64, f32)>> = HashMap::new();
+    for (i, body) in corpus.bodies.iter().enumerate().take(NUM_DENSE_DOCS) {
+        let (tfs, dl) = tokenize_for_bm25(body);
+        let eff_dl = dl.max(1);
+        doc_lens.push(eff_dl);
+        total_dl = total_dl.saturating_add(u64::from(eff_dl));
+        for (tid, tf) in tfs {
+            if tf > 0 {
+                postings.entry(tid).or_default().push((i as u64, tf as f32));
+            }
+        }
+    }
+    let avg_dl = (total_dl as f64 / doc_lens.len().max(1) as f64).max(1.0) as f32;
+
     let mut truth = Vec::with_capacity(nq);
     for q_idx in 0..nq {
         let qv = &corpus.queries[q_idx];
@@ -176,12 +224,12 @@ fn bench_hybrid(
         dense_exact.truncate(leg_k);
 
         let q_terms = tokenize_unicode_cjk(&corpus.query_texts[q_idx]);
-        let sparse_exact = wand.brute_force_bm25(&q_terms, leg_k, |_| true)?;
-        let fused = rrf_fuse(&dense_exact, &sparse_exact, 60, TOP_K);
+        let sparse_exact = exact_bm25_top_k(&postings, &doc_lens, avg_dl, &q_terms, leg_k);
+        let fused = rrf_fuse_detailed(&dense_exact, &sparse_exact, 60, TOP_K);
         truth.push(
             fused
                 .into_iter()
-                .map(|(id, _)| id as usize)
+                .map(|h| h.id as usize)
                 .collect::<HashSet<_>>(),
         );
     }
@@ -512,12 +560,12 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
 
     let num_queries = args.settings.iterations.clamp(20, 500);
     let corpus = generate_dense_corpus(args.settings.seed, num_queries);
-    let (wand, payload_idx, spfresh_dir, spfresh_storage) =
+    let (payload_idx, spfresh_dir, spfresh_storage) =
         populate_dense_table(&engine, tid_hybrid, &corpus)?;
     let dense_truth = compute_dense_truth(&corpus);
 
     let dense = bench_dense(&engine, tid_hybrid, &corpus, &dense_truth)?;
-    let hybrid = bench_hybrid(&engine, tid_hybrid, &corpus, &wand)?;
+    let hybrid = bench_hybrid(&engine, tid_hybrid, &corpus)?;
     let payload = bench_payload_filter(
         &engine,
         tid_hybrid,

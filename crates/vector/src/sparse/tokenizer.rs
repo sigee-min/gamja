@@ -100,14 +100,6 @@ fn emit_tokens(text: &str, mut emit: impl FnMut(&str)) {
     flush_cjk(&mut cjk_tail, &mut emit);
 }
 
-/// Extracts normalized lowercase Unicode word tokens and CJK 2-grams (with unigram fallback
-/// for single-character CJK spans) in document order.
-pub fn tokenize_unicode_cjk_tokens(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    emit_tokens(text, |token| tokens.push(token.to_owned()));
-    tokens
-}
-
 /// Tokenizes `text` into sorted `(term_id, term_frequency)` pairs suitable for BM25 indexing
 /// and querying.
 pub fn tokenize_unicode_cjk(text: &str) -> Vec<(u32, u32)> {

@@ -11,18 +11,11 @@ use std::cmp::Ordering;
 
 use model::{IntHashMap, int_hash_map_with_capacity};
 
-pub use bm25::{BLOCK_SIZE, Bm25Params, PostingBlock, PostingList, bm25_idf, bm25_tf};
-pub use codec::{
-    SPARSE_BLOCK_MAGIC, SPARSE_INDEX_MAGIC, SPARSE_LIST_MAGIC, decode_posting_block,
-    decode_posting_list, decode_wand_index, encode_posting_block, encode_posting_list,
-    encode_wand_index,
-};
-pub use tokenizer::{
-    is_cjk, term_id, tokenize_for_bm25, tokenize_unicode_cjk, tokenize_unicode_cjk_tokens,
-};
+pub use bm25::{Bm25Params, PostingList, bm25_idf, bm25_tf};
+pub use codec::{decode_posting_list, encode_posting_list};
+pub use tokenizer::{is_cjk, term_id, tokenize_for_bm25, tokenize_unicode_cjk};
 pub use wand::{
-    BlockMaxWandIndex, SearchStats, SparseScoreMode, WandSearchScratch, coalesce_sparse_terms,
-    coalesce_sparse_terms_in_place, coalesce_sparse_terms_into,
+    SparseScoreMode, WandSearchScratch, coalesce_sparse_terms, coalesce_sparse_terms_in_place,
     wand_search_lists_with_df_and_scratch, wand_search_lists_with_scratch,
 };
 
@@ -44,23 +37,10 @@ pub struct HybridFuseHit {
     pub sparse_rank: Option<u32>,
 }
 
-/// Reciprocal Rank Fusion (`score = sum_list 1 / (k + rank_1based)`).
+/// Reciprocal Rank Fusion returning fused scores alongside 1-based `dense_rank` / `sparse_rank`.
 ///
 /// Assumes `dense` and `sparse` are ordered best-first (rank 1 at index 0).
 /// Duplicate document IDs within the same list retain their highest rank.
-pub fn rrf_fuse(
-    dense: &[(u64, f32)],
-    sparse: &[(u64, f32)],
-    k: u32,
-    top_k: usize,
-) -> Vec<(u64, f32)> {
-    rrf_fuse_detailed(dense, sparse, k, top_k)
-        .into_iter()
-        .map(|h| (h.id, h.score))
-        .collect()
-}
-
-/// Reciprocal Rank Fusion returning fused scores alongside 1-based `dense_rank` / `sparse_rank`.
 pub fn rrf_fuse_detailed(
     dense: &[(u64, f32)],
     sparse: &[(u64, f32)],

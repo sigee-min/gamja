@@ -116,12 +116,8 @@ define_magics! {
     S3ObjectEvent => b"GJS3EV01",
 
     // --- Vector indexes (crates/vector) ---
-    /// Sparse BM25 block-max WAND posting block (`crates/vector/src/sparse/codec.rs`).
-    VectorSparseBlock => b"GJSBLK01",
     /// Sparse BM25 posting list (`crates/vector/src/sparse/codec.rs`).
     VectorSparseList => b"GJSLST01",
-    /// Sparse BM25 WAND index (`crates/vector/src/sparse/codec.rs`).
-    VectorSparseIndex => b"GJSIDX01",
     /// SPFresh posting list frame (`crates/vector/src/spfresh/mod.rs`).
     VectorSpfreshPosting => b"GJSPFR01",
     /// SPFresh centroid directory frame (`crates/vector/src/spfresh/mod.rs`).

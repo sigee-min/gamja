@@ -1,4 +1,4 @@
-//! Cold Tier 2 `SlabPort` range-read tiering for sparse `BlockMaxWandIndex` posting buckets.
+//! Cold Tier 2 `SlabPort` range-read tiering for sparse posting buckets.
 
 use crate::{
     engine::{
