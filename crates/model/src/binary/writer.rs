@@ -121,24 +121,6 @@ impl BinaryWriter {
         self.buf.extend_from_slice(&value.to_le_bytes());
     }
 
-    /// Write a `u128` using explicit `endian` byte order.
-    pub fn write_u128(&mut self, value: u128, endian: Endian) {
-        match endian {
-            Endian::Big => self.write_u128_be(value),
-            Endian::Little => self.write_u128_le(value),
-        }
-    }
-
-    /// Write a big-endian `u128`.
-    pub fn write_u128_be(&mut self, value: u128) {
-        self.buf.extend_from_slice(&value.to_be_bytes());
-    }
-
-    /// Write a little-endian `u128`.
-    pub fn write_u128_le(&mut self, value: u128) {
-        self.buf.extend_from_slice(&value.to_le_bytes());
-    }
-
     fn check_write_len(len: usize, max_len: usize, field: &'static str) -> Result<()> {
         if len > max_len {
             return Err(Error::invalid_input(

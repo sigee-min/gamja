@@ -26,12 +26,6 @@ impl<T> CachePadded<T> {
     pub const fn new(value: T) -> Self {
         Self(value)
     }
-
-    /// Unwraps the inner value.
-    #[inline]
-    pub fn into_inner(self) -> T {
-        self.0
-    }
 }
 
 impl<T> Deref for CachePadded<T> {

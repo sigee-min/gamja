@@ -74,14 +74,6 @@ impl ShardedCounter {
         }
         total
     }
-
-    /// Resets all 16 shards to `0` using [`Ordering::Relaxed`].
-    #[inline]
-    pub fn reset(&self) {
-        for shard in &self.shards {
-            shard.store(0, Ordering::Relaxed);
-        }
-    }
 }
 
 impl Default for ShardedCounter {
@@ -139,12 +131,6 @@ impl AtomicPeak {
     #[must_use]
     pub fn load(&self) -> u64 {
         self.inner.load(Ordering::Relaxed)
-    }
-
-    /// Resets the stored peak to `0` using [`Ordering::Relaxed`].
-    #[inline]
-    pub fn reset(&self) {
-        self.inner.store(0, Ordering::Relaxed);
     }
 }
 

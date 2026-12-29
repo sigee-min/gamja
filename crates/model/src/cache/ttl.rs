@@ -22,8 +22,7 @@ fn add_ttl(base: Instant, ttl: Duration) -> Instant {
     base.checked_add(ttl).unwrap_or(base)
 }
 
-/// Bounded-capacity CLOCK cache with per-entry monotonic [`Instant`] TTL,
-/// lazy read-path expiry, and explicit [`Self::purge_expired`] compaction.
+/// Bounded-capacity CLOCK cache with per-entry monotonic [`Instant`] TTL and lazy read-path expiry.
 #[derive(Debug)]
 pub struct TtlCache<K, V> {
     inner: ClockCache<K, TtlEntry<V>>,
@@ -38,12 +37,6 @@ impl<K: Eq + Hash, V> TtlCache<K, V> {
             inner: ClockCache::new(capacity),
             ttl,
         }
-    }
-
-    /// Returns the default per-entry TTL.
-    #[inline]
-    pub const fn ttl(&self) -> Duration {
-        self.ttl
     }
 
     /// Updates the default TTL and recalculates entry deadlines relative to their insertion time.
@@ -124,19 +117,7 @@ impl<K: Eq + Hash, V> TtlCache<K, V> {
             .map(|prev| prev.value)
     }
 
-    /// Inserts `(key, value)` with the cache's default TTL at [`Instant::now()`] only when no
-    /// live (non-expired) entry for `key` exists, returning `true` when inserted.
-    #[inline]
-    pub fn insert_if_absent(&mut self, key: K, value: V) -> bool
-    where
-        K: Clone,
-    {
-        self.insert_if_absent_at(key, value, Instant::now())
-    }
-
-    /// Inserts `(key, value)` with the cache's default TTL at monotonic `now` only when no live
-    /// (non-expired) entry for `key` exists, returning `true` when inserted.
-    pub fn insert_if_absent_at(&mut self, key: K, value: V, now: Instant) -> bool
+    fn insert_if_absent_at(&mut self, key: K, value: V, now: Instant) -> bool
     where
         K: Clone,
     {
@@ -157,8 +138,7 @@ impl<K: Eq + Hash, V> TtlCache<K, V> {
         self.remove_at(key, Instant::now())
     }
 
-    /// Removes `key`, returning its value only if it had not expired at monotonic `now`.
-    pub fn remove_at<Q>(&mut self, key: &Q, now: Instant) -> Option<V>
+    fn remove_at<Q>(&mut self, key: &Q, now: Instant) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
@@ -169,19 +149,11 @@ impl<K: Eq + Hash, V> TtlCache<K, V> {
             .map(|prev| prev.value)
     }
 
-    /// Removes all entries expired at [`Instant::now()`], returning the number purged.
-    #[inline]
-    pub fn purge_expired(&mut self) -> usize {
-        self.purge_expired_at(Instant::now())
-    }
-
-    /// Removes all entries expired at monotonic `now`, returning the number purged.
-    pub fn purge_expired_at(&mut self, now: Instant) -> usize {
+    fn purge_expired_at(&mut self, now: Instant) -> usize {
         self.inner.retain(|_, entry| entry.expires_at > now)
     }
 
-    /// Drops all cached entries.
-    pub fn clear(&mut self) {
+    fn clear(&mut self) {
         self.inner.clear();
     }
 }
@@ -219,11 +191,6 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
         Self { shard_mask, shards }
     }
 
-    #[inline]
-    pub fn shard_count(&self) -> usize {
-        self.shards.len()
-    }
-
     pub fn capacity(&self) -> usize {
         self.shards.iter().map(|s| s.read().capacity()).sum()
     }
@@ -237,26 +204,8 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
         self.len() == 0
     }
 
-    pub fn shard_len(&self, index: usize) -> Option<usize> {
-        self.shards.get(index).map(|s| s.read().len())
-    }
-
     /// Looks up `key` under a shared shard read lock, lazily removing an expired entry if seen.
     pub fn get<Q>(&self, key: &Q) -> Option<V>
-    where
-        K: Borrow<Q>,
-        Q: Eq + Hash + ?Sized,
-        V: Clone,
-    {
-        self.get_with_hooks(key, Instant::now, || {})
-    }
-
-    fn get_with_hooks<Q>(
-        &self,
-        key: &Q,
-        mut now: impl FnMut() -> Instant,
-        on_before_write_lock: impl FnOnce(),
-    ) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
@@ -268,13 +217,12 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
             if !shard.inner.contains_key(key) {
                 return None;
             }
-            if let Some(val) = shard.get_at(key, now()) {
+            if let Some(val) = shard.get_at(key, Instant::now()) {
                 return Some(val.clone());
             }
         }
-        on_before_write_lock();
         let mut shard = self.shards[idx].write();
-        let write_now = now();
+        let write_now = Instant::now();
         if let Some(val) = shard.get_at(key, write_now) {
             return Some(val.clone());
         }
@@ -300,29 +248,15 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
     where
         K: Clone,
     {
-        self.insert_if_absent_with_hooks(key, value, Instant::now, || {})
-    }
-
-    fn insert_if_absent_with_hooks(
-        &self,
-        key: K,
-        value: V,
-        mut now: impl FnMut() -> Instant,
-        on_before_write_lock: impl FnOnce(),
-    ) -> bool
-    where
-        K: Clone,
-    {
         let idx = shard_index(&key, self.shard_mask);
         {
             let shard = self.shards[idx].read();
-            if shard.inner.contains_key(&key) && shard.get_at(&key, now()).is_some() {
+            if shard.inner.contains_key(&key) && shard.get_at(&key, Instant::now()).is_some() {
                 return false;
             }
         }
-        on_before_write_lock();
         let mut shard = self.shards[idx].write();
-        shard.insert_if_absent_at(key, value, now())
+        shard.insert_if_absent_at(key, value, Instant::now())
     }
 
     pub fn remove<Q>(&self, key: &Q) -> Option<V>
@@ -336,16 +270,10 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
     }
 
     pub fn purge_expired(&self) -> usize {
-        self.purge_expired_with_now(Instant::now)
-    }
-
-    fn purge_expired_with_now(&self, mut now: impl FnMut() -> Instant) -> usize {
+        let now = Instant::now();
         self.shards
             .iter()
-            .map(|s| {
-                let mut shard = s.write();
-                shard.purge_expired_at(now())
-            })
+            .map(|s| s.write().purge_expired_at(now))
             .sum()
     }
 

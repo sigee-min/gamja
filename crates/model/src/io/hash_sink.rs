@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Streaming [`std::io::Write`] adapter computing a BLAKE3 digest and exact byte count.
+//! Streaming [`std::io::Write`] adapter computing a BLAKE3 digest.
 
 use crate::ChunkId;
 use std::io::{self, Write};
@@ -9,18 +9,12 @@ use std::io::{self, Write};
 #[derive(Default)]
 pub struct Blake3Sink {
     hasher: blake3::Hasher,
-    written: u64,
 }
 
 impl Blake3Sink {
     /// Create a new empty [`Blake3Sink`].
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Return the total number of bytes hashed so far.
-    pub const fn bytes_written(&self) -> u64 {
-        self.written
     }
 
     /// Finalize the stream and return the 32-byte BLAKE3 digest as a [`ChunkId`].
@@ -37,7 +31,6 @@ impl Blake3Sink {
 impl Write for Blake3Sink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.hasher.update(buf);
-        self.written = self.written.saturating_add(buf.len() as u64);
         Ok(buf.len())
     }
 

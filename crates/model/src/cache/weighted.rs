@@ -11,20 +11,19 @@ struct WeightedEntry<V> {
     weight_bytes: usize,
 }
 
-/// Byte-budgeted CLOCK (Second-Chance) cache with `&self` read-hit tracking.
+/// Byte-budgeted CLOCK (Second-Chance) shard with `&self` read-hit tracking.
 ///
 /// Tracks `used_bytes()` against `max_bytes`. Entries larger than `max_bytes`
 /// (or any entry when `max_bytes == 0`) are rejected without evicting existing entries.
 #[derive(Debug)]
-pub struct WeightedCache<K, V> {
+struct WeightedCache<K, V> {
     max_bytes: usize,
     total_bytes: usize,
     inner: ClockCache<K, WeightedEntry<V>>,
 }
 
 impl<K: Eq + Hash, V> WeightedCache<K, V> {
-    /// Creates an empty byte-budgeted CLOCK cache capped at `max_bytes`.
-    pub fn new(max_bytes: usize) -> Self {
+    fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
             total_bytes: 0,
@@ -32,42 +31,22 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
         }
     }
 
-    /// Maximum byte budget configured for this cache.
     #[inline]
-    pub const fn max_bytes(&self) -> usize {
+    const fn max_bytes(&self) -> usize {
         self.max_bytes
     }
 
-    /// Total weight in bytes of all currently cached entries.
     #[inline]
-    pub const fn used_bytes(&self) -> usize {
+    const fn used_bytes(&self) -> usize {
         self.total_bytes
     }
 
-    /// Number of currently cached entries.
     #[inline]
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.inner.len()
     }
 
-    /// Returns `true` when no entries are cached.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
-    /// Returns `true` if `key` is currently present without altering its reference bit.
-    #[inline]
-    pub fn contains_key<Q>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Eq + Hash + ?Sized,
-    {
-        self.inner.contains_key(key)
-    }
-
-    /// Looks up `key` under a shared reference, setting its CLOCK reference bit.
-    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    fn get<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
@@ -75,10 +54,7 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
         self.inner.get(key).map(|entry| &entry.value)
     }
 
-    /// Inserts or updates `(key, value)` with weight `weight_bytes`, returning the previous
-    /// value if `key` existed. Oversized entries are rejected (and any stale entry for `key`
-    /// is invalidated).
-    pub fn insert(&mut self, key: K, value: V, weight_bytes: usize) -> Option<V>
+    fn insert(&mut self, key: K, value: V, weight_bytes: usize) -> Option<V>
     where
         K: Clone,
     {
@@ -89,34 +65,6 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
         let referenced = prev.is_some();
         self.insert_fresh(key, value, weight_bytes, referenced);
         prev
-    }
-
-    /// Returns a reference to the cached value for `key`, or inserts `(key, value, weight_bytes)`
-    /// if missing. Returns `None` if `key` was missing and `weight_bytes` exceeds `max_bytes`.
-    pub fn get_or_insert(&mut self, key: K, weight_bytes: usize, value: V) -> Option<&V>
-    where
-        K: Clone,
-    {
-        self.get_or_insert_with(key, || (value, weight_bytes))
-    }
-
-    /// Returns a reference to the cached value for `key`, or constructs and inserts
-    /// `init() -> (value, weight_bytes)` if missing. Returns `None` if the newly constructed
-    /// entry exceeds `max_bytes`.
-    pub fn get_or_insert_with<F>(&mut self, key: K, init: F) -> Option<&V>
-    where
-        K: Clone,
-        F: FnOnce() -> (V, usize),
-    {
-        if self.inner.contains_key(&key) {
-            return self.get(&key);
-        }
-        let (value, weight_bytes) = init();
-        if !self.fits(weight_bytes) {
-            return None;
-        }
-        let idx = self.insert_fresh(key, value, weight_bytes, false);
-        self.inner.peek_at(idx).map(|entry| &entry.value)
     }
 
     /// Removes `key` from the cache, returning its value and reclaiming its byte weight.
@@ -183,7 +131,7 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
 
 type WeightedShard<K, V> = CachePadded<RwLock<WeightedCache<K, V>>>;
 
-/// Cache-line-padded sharded [`WeightedCache`] for concurrent byte-budgeted workloads.
+/// Cache-line-padded sharded byte-budgeted CLOCK cache for concurrent workloads.
 pub struct ShardedWeightedClockCache<K, V> {
     shard_mask: usize,
     shards: Box<[WeightedShard<K, V>]>,
@@ -191,9 +139,10 @@ pub struct ShardedWeightedClockCache<K, V> {
 
 impl<K: Eq + Hash, V> fmt::Debug for ShardedWeightedClockCache<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let max_bytes: usize = self.shards.iter().map(|s| s.read().max_bytes()).sum();
         f.debug_struct("ShardedWeightedClockCache")
             .field("shards", &self.shards.len())
-            .field("max_bytes", &self.max_bytes())
+            .field("max_bytes", &max_bytes)
             .field("used_bytes", &self.used_bytes())
             .field("len", &self.len())
             .finish()
@@ -223,15 +172,6 @@ impl<K: Eq + Hash, V> ShardedWeightedClockCache<K, V> {
         Self { shard_mask, shards }
     }
 
-    #[inline]
-    pub fn shard_count(&self) -> usize {
-        self.shards.len()
-    }
-
-    pub fn max_bytes(&self) -> usize {
-        self.shards.iter().map(|s| s.read().max_bytes()).sum()
-    }
-
     pub fn used_bytes(&self) -> usize {
         self.shards.iter().map(|s| s.read().used_bytes()).sum()
     }
@@ -243,14 +183,6 @@ impl<K: Eq + Hash, V> ShardedWeightedClockCache<K, V> {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    pub fn shard_len(&self, index: usize) -> Option<usize> {
-        self.shards.get(index).map(|s| s.read().len())
-    }
-
-    pub fn shard_used_bytes(&self, index: usize) -> Option<usize> {
-        self.shards.get(index).map(|s| s.read().used_bytes())
     }
 
     pub fn get<Q>(&self, key: &Q) -> Option<V>

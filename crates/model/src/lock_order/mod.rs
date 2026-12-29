@@ -374,23 +374,13 @@ pub struct OrderedRwLock<const LEVEL: u8, T: ?Sized> {
 }
 
 impl<const LEVEL: u8, T> OrderedRwLock<LEVEL, T> {
-    pub const fn new(value: T) -> Self {
-        Self::new_in(LockDomain::GLOBAL, value)
-    }
-
     #[allow(clippy::disallowed_types)] // Deliberate fail-closed poisoning wrapper.
-    pub const fn new_in(domain: LockDomain, value: T) -> Self {
-        #[cfg(not(debug_assertions))]
-        let _ = domain;
+    pub const fn new(value: T) -> Self {
         Self {
             #[cfg(debug_assertions)]
-            domain: domain.raw_id(),
+            domain: LockDomain::GLOBAL.raw_id(),
             inner: RwLock::new(value),
         }
-    }
-
-    pub fn into_inner(self) -> LockResult<T> {
-        self.inner.into_inner()
     }
 }
 
@@ -419,19 +409,6 @@ impl<const LEVEL: u8, T: ?Sized> OrderedRwLock<LEVEL, T> {
         }
     }
 
-    pub fn try_read(&self) -> TryLockResult<OrderedRwLockReadGuard<'_, LEVEL, T>> {
-        let domain = self.domain_id();
-        #[cfg(debug_assertions)]
-        stack::assert_ascending(domain, LEVEL);
-        match self.inner.try_read() {
-            Ok(guard) => Ok(OrderedRwLockReadGuard::from_inner(domain, guard)),
-            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
-            Err(TryLockError::Poisoned(poison)) => Err(TryLockError::Poisoned(PoisonError::new(
-                OrderedRwLockReadGuard::from_inner(domain, poison.into_inner()),
-            ))),
-        }
-    }
-
     pub fn write(&self) -> LockResult<OrderedRwLockWriteGuard<'_, LEVEL, T>> {
         let domain = self.domain_id();
         #[cfg(debug_assertions)]
@@ -443,39 +420,6 @@ impl<const LEVEL: u8, T: ?Sized> OrderedRwLock<LEVEL, T> {
                 poison.into_inner(),
             ))),
         }
-    }
-
-    pub fn try_write(&self) -> TryLockResult<OrderedRwLockWriteGuard<'_, LEVEL, T>> {
-        let domain = self.domain_id();
-        #[cfg(debug_assertions)]
-        stack::assert_ascending(domain, LEVEL);
-        match self.inner.try_write() {
-            Ok(guard) => Ok(OrderedRwLockWriteGuard::from_inner(domain, guard)),
-            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
-            Err(TryLockError::Poisoned(poison)) => Err(TryLockError::Poisoned(PoisonError::new(
-                OrderedRwLockWriteGuard::from_inner(domain, poison.into_inner()),
-            ))),
-        }
-    }
-
-    pub fn is_poisoned(&self) -> bool {
-        self.inner.is_poisoned()
-    }
-
-    pub fn get_mut(&mut self) -> LockResult<&mut T> {
-        self.inner.get_mut()
-    }
-}
-
-impl<const LEVEL: u8, T: Default> Default for OrderedRwLock<LEVEL, T> {
-    fn default() -> Self {
-        Self::new(T::default())
-    }
-}
-
-impl<const LEVEL: u8, T> From<T> for OrderedRwLock<LEVEL, T> {
-    fn from(value: T) -> Self {
-        Self::new(value)
     }
 }
 

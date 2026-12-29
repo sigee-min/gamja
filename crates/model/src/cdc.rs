@@ -1,8 +1,8 @@
 //! Zero-dependency pure-Rust FastCDC Gear-hash content-defined chunking primitives.
 //!
 //! Shared across `crates/blob`, `crates/registry`, and `crates/table` so all CDC
-//! subsystems use one canonical parameter set, Gear-hash mask pair, single-buffer
-//! streaming driver, and resumable pair scanner.
+//! subsystems use one canonical parameter set, Gear-hash mask pair, and single-buffer
+//! streaming driver.
 
 use crate::{Error, Result};
 use std::io::{self, Read};
@@ -111,18 +111,11 @@ impl GearTable {
     /// Canonical workspace-wide deterministic Gear-hash lookup table.
     pub const DEFAULT: Self = Self::from_array(default_gear_array());
 
-    /// Return a `'static` reference to the canonical deterministic Gear-hash table.
-    pub fn default_gear_table() -> &'static Self {
-        &Self::DEFAULT
-    }
-
-    /// Wrap a precomputed 256-entry Gear-hash table.
-    pub const fn from_array(gear: [u64; 256]) -> Self {
+    const fn from_array(gear: [u64; 256]) -> Self {
         Self { gear }
     }
 
-    /// Build a deterministic Gear-hash table by evaluating `entry_fn` for each byte `0..=255`.
-    pub fn from_generator(mut entry_fn: impl FnMut(u8) -> u64) -> Self {
+    fn from_generator(mut entry_fn: impl FnMut(u8) -> u64) -> Self {
         let mut gear = [0u64; 256];
         for (i, slot) in gear.iter_mut().enumerate() {
             *slot = entry_fn(i as u8);
@@ -140,11 +133,6 @@ impl GearTable {
             let b = digest.as_bytes();
             u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
         })
-    }
-
-    /// Borrow the underlying 256-entry Gear-hash lookup table.
-    pub const fn as_array(&self) -> &[u64; 256] {
-        &self.gear
     }
 
     /// Find the next FastCDC cut length in `input` (`0..=input.len().min(params.max_bytes)`).
@@ -169,21 +157,6 @@ impl GearTable {
             }
         }
         len
-    }
-
-    /// Stream `input` through a single reusable `params.max_bytes` buffer, yielding FastCDC chunks.
-    pub fn stream_chunks(
-        &self,
-        input: &mut dyn Read,
-        params: FastCdcParams,
-        on_chunk: impl FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        stream_chunks_with(
-            input,
-            params.max_bytes,
-            |buf| Ok(self.cut_next(buf, params)),
-            on_chunk,
-        )
     }
 
     /// Find the next FastCDC cut length and compute `[u64; 3]` super-features in one byte pass.
@@ -290,13 +263,6 @@ impl Sketch {
     /// Return the three 64-bit super-features.
     pub const fn as_array(self) -> [u64; 3] {
         self.0
-    }
-
-    /// Count how many of the three super-features match `other` (`0..=3`).
-    pub const fn similarity_matches(self, other: Self) -> usize {
-        (self.0[0] == other.0[0]) as usize
-            + (self.0[1] == other.0[1]) as usize
-            + (self.0[2] == other.0[2]) as usize
     }
 }
 
@@ -445,125 +411,4 @@ pub fn stream_chunks_with(
         length -= cut;
     }
     Ok(())
-}
-
-/// Precomputed pair-scan Gear-hash parameters (regular + left-shifted lookup tables and masks).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PairGearTable {
-    pub strict: u64,
-    pub relaxed: u64,
-    pub gear: [u64; 256],
-    pub shifted: [u64; 256],
-}
-
-impl PairGearTable {
-    /// Construct a pair-scan parameter set from masks and regular/shifted 256-entry Gear tables.
-    pub const fn new(strict: u64, relaxed: u64, gear: [u64; 256], shifted: [u64; 256]) -> Self {
-        Self {
-            strict,
-            relaxed,
-            gear,
-            shifted,
-        }
-    }
-}
-
-/// Resumable 8-byte-unrolled FastCDC pair scanner over a growing uncut prefix.
-#[derive(Clone, Debug)]
-pub struct PairScanner {
-    offset: usize,
-    hash: u64,
-    params: FastCdcParams,
-    table: &'static PairGearTable,
-}
-
-impl PairScanner {
-    /// Create a fresh resumable pair scanner for `table` and `params`.
-    pub const fn new(table: &'static PairGearTable, params: FastCdcParams) -> Self {
-        Self {
-            offset: params.min_bytes,
-            hash: 0,
-            params,
-            table,
-        }
-    }
-
-    /// Pass the same uncut prefix with any newly received suffix appended.
-    ///
-    /// A returned cut resets internal state for the next chunk prefix.
-    pub fn cut(&mut self, input: &[u8], eof: bool) -> Option<usize> {
-        let len = input.len().min(self.params.max_bytes);
-        let even = len & !1;
-        let cut = self
-            .scan_to(input, even.min(self.params.target_bytes), self.table.strict)
-            .or_else(|| self.scan_to(input, even, self.table.relaxed))
-            .or_else(|| (len == self.params.max_bytes || (eof && len != 0)).then_some(len));
-        if cut.is_some() {
-            self.offset = self.params.min_bytes;
-            self.hash = 0;
-        }
-        cut
-    }
-
-    fn scan_to(&mut self, input: &[u8], end: usize, mask: u64) -> Option<usize> {
-        if self.offset >= end {
-            return None;
-        }
-        let shifted_mask = mask << 1;
-        let mut hash = self.hash;
-        let mut offset = self.offset;
-        let gear = &self.table.gear;
-        let shifted = &self.table.shifted;
-        let (blocks, remainder) = input[offset..end].as_chunks::<8>();
-        for &[a, b, c, d, e, f, g, h] in blocks {
-            let h0 = (hash << 2).wrapping_add(shifted[a as usize]);
-            let h1 = h0.wrapping_add(gear[b as usize]);
-            let h2 = (h1 << 2).wrapping_add(shifted[c as usize]);
-            let h3 = h2.wrapping_add(gear[d as usize]);
-            let h4 = (h3 << 2).wrapping_add(shifted[e as usize]);
-            let h5 = h4.wrapping_add(gear[f as usize]);
-            let h6 = (h5 << 2).wrapping_add(shifted[g as usize]);
-            let h7 = h6.wrapping_add(gear[h as usize]);
-            if h0 & shifted_mask == 0 {
-                return Some(offset);
-            }
-            if h1 & mask == 0 {
-                return Some(offset + 1);
-            }
-            if h2 & shifted_mask == 0 {
-                return Some(offset + 2);
-            }
-            if h3 & mask == 0 {
-                return Some(offset + 3);
-            }
-            if h4 & shifted_mask == 0 {
-                return Some(offset + 4);
-            }
-            if h5 & mask == 0 {
-                return Some(offset + 5);
-            }
-            if h6 & shifted_mask == 0 {
-                return Some(offset + 6);
-            }
-            if h7 & mask == 0 {
-                return Some(offset + 7);
-            }
-            offset += 8;
-            hash = h7;
-        }
-        for &[a, b] in remainder.as_chunks::<2>().0 {
-            hash = (hash << 2).wrapping_add(shifted[a as usize]);
-            if hash & shifted_mask == 0 {
-                return Some(offset);
-            }
-            hash = hash.wrapping_add(gear[b as usize]);
-            if hash & mask == 0 {
-                return Some(offset + 1);
-            }
-            offset += 2;
-        }
-        self.offset = offset;
-        self.hash = hash;
-        None
-    }
 }

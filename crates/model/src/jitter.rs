@@ -23,8 +23,7 @@ static FALLBACK_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// Stateful periodic timer schedule with randomized initial phase and per-tick jitter.
 ///
 /// Backed by a lightweight SplitMix64 PRNG seeded from OS entropy via `getrandom`
-/// in production ([`Self::new_random`], [`Self::new_default`]) or an explicit
-/// seed in deterministic unit tests ([`Self::from_seed`]).
+/// ([`Self::new_random`], [`Self::new_default`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JitterSchedule {
     base: Duration,
@@ -35,26 +34,16 @@ pub struct JitterSchedule {
 impl JitterSchedule {
     /// Create a schedule seeded from OS entropy with `jitter_bps` clamped to `0..=5_000`.
     pub fn new_random(base: Duration, jitter_bps: u16) -> Self {
-        Self::from_seed(base, jitter_bps, os_entropy_seed())
+        Self {
+            base,
+            jitter_bps: jitter_bps.min(MAX_JITTER_BPS),
+            state: os_entropy_seed(),
+        }
     }
 
     /// Create an OS-seeded schedule using [`DEFAULT_JITTER_BPS`] (`±20%`).
     pub fn new_default(base: Duration) -> Self {
         Self::new_random(base, DEFAULT_JITTER_BPS)
-    }
-
-    /// Create a deterministic schedule from an explicit `seed` (`jitter_bps` clamped to `0..=5_000`).
-    pub const fn from_seed(base: Duration, jitter_bps: u16, seed: u64) -> Self {
-        let clamped_bps = if jitter_bps > MAX_JITTER_BPS {
-            MAX_JITTER_BPS
-        } else {
-            jitter_bps
-        };
-        Self {
-            base,
-            jitter_bps: clamped_bps,
-            state: seed,
-        }
     }
 
     /// Configured nominal base interval.

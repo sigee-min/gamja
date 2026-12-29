@@ -35,7 +35,6 @@ pub use backoff::ExponentialBackoff;
 pub use bandwidth::BandwidthBucket;
 pub use cache::{
     ClockCache, ShardedCache, ShardedTtlClockCache, ShardedWeightedClockCache, TtlCache,
-    WeightedCache,
 };
 pub use cache_padded::{CACHE_LINE_ALIGN, CachePadded};
 pub use hash::{

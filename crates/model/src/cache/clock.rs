@@ -5,10 +5,7 @@
 //! concurrently across all cores without write-lock upgrades.
 
 use super::shard_index;
-use crate::{
-    CachePadded,
-    time::{Clock, SystemClock},
-};
+use crate::{CachePadded, time::Clock};
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::{
     borrow::Borrow,
@@ -130,12 +127,6 @@ impl<K: Eq + Hash, V> ClockCache<K, V> {
         self.slots
             .iter()
             .filter_map(|slot| slot.as_ref().map(|entry| &entry.value))
-    }
-
-    /// Looks up the slot at `idx` without modifying its reference bit.
-    #[inline]
-    pub(super) fn peek_at(&self, idx: usize) -> Option<&V> {
-        self.slots.get(idx)?.as_ref().map(|slot| &slot.value)
     }
 
     /// Inserts or updates `(key, value)` without evicting, setting the new slot's reference bit.
@@ -333,25 +324,10 @@ impl<K: Eq + Hash, V> ShardedCache<K, V> {
         Self::build(capacity, shard_count, None, None)
     }
 
-    /// Creates a bounded sharded CLOCK cache where entries expire after `ttl` using [`SystemClock`].
-    pub fn with_ttl(capacity: usize, ttl: Duration) -> Self {
-        Self::with_ttl_and_clock(capacity, ttl, Arc::new(SystemClock))
-    }
-
     /// Creates a bounded sharded CLOCK cache with deterministic TTL expiration driven by `clock`.
     pub fn with_ttl_and_clock(capacity: usize, ttl: Duration, clock: Arc<dyn Clock>) -> Self {
-        Self::with_shards_and_ttl(capacity, DEFAULT_SHARDS, ttl, clock)
-    }
-
-    /// Creates a bounded sharded CLOCK cache with explicit shard count, `ttl`, and `clock`.
-    pub fn with_shards_and_ttl(
-        capacity: usize,
-        shard_count: usize,
-        ttl: Duration,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
         let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
-        Self::build(capacity, shard_count, Some(ttl_ms), Some(clock))
+        Self::build(capacity, DEFAULT_SHARDS, Some(ttl_ms), Some(clock))
     }
 
     fn build(
@@ -408,12 +384,6 @@ impl<K: Eq + Hash, V> ShardedCache<K, V> {
         now_ms >= exp
     }
 
-    /// Returns the number of active shards.
-    #[inline]
-    pub fn shard_count(&self) -> usize {
-        self.shards.len()
-    }
-
     /// Returns the total bounded capacity summed across all shards.
     pub fn capacity(&self) -> usize {
         self.shards
@@ -437,11 +407,6 @@ impl<K: Eq + Hash, V> ShardedCache<K, V> {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// Returns the current entry count of shard `index`, or `None` if out of bounds.
-    pub fn shard_len(&self, index: usize) -> Option<usize> {
-        self.shards.get(index).map(|s| s.read().len())
     }
 
     /// Looks up `key` under a shared shard read lock, lazily evicting expired TTL entries.
