@@ -23,7 +23,11 @@ use transport::{
 const REGION: &str = "us-east-1";
 const ROLE: &str = "arn:gamja:iam::acme:role/TenantARole";
 
-pub(super) type CreateFault = parking_lot::Mutex<Option<(StatusCode, &'static [u8])>>;
+#[derive(Default)]
+struct Faults {
+    create: parking_lot::Mutex<Option<(StatusCode, &'static [u8])>>,
+    registry_read: parking_lot::Mutex<bool>,
+}
 
 pub(super) struct Agent {
     pub(super) inner: TestAgent,
@@ -107,8 +111,8 @@ pub(super) async fn exercise(
     let (lost, mut replies) = tokio::sync::mpsc::unbounded_channel();
     let lose = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let drop_reply = lose.clone();
-    let create_fault: Arc<CreateFault> = Arc::default();
-    let fault = create_fault.clone();
+    let faults: Arc<Faults> = Arc::default();
+    let fault = faults.clone();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = calls.clone();
     let indexed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -117,7 +121,9 @@ pub(super) async fn exercise(
     let server = tokio::spawn(serve_api_http(
         listener,
         None,
-        HttpServerConfig::api(4, Duration::from_secs(5), Duration::from_millis(200)),
+        // Keep idle fixture sockets out of the next reconcile.
+        HttpServerConfig::api(4, Duration::from_secs(5), Duration::from_millis(200))
+            .with_http1_reuse_reserve(0),
         rx,
         move |req, peer| {
             count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -128,6 +134,25 @@ pub(super) async fn exercise(
             let indexed = indexed.clone();
             let gateway = slot.lock().clone().expect("running");
             async move {
+                if *fault.registry_read.lock() {
+                    use contracts::stack_rpc::{self, Call, Operation::GetDeployment};
+                    let (_, body) = req.into_parts();
+                    let bytes = body.collect().await.expect("registry body").to_bytes();
+                    let call: Call<stack::registry::Registry> =
+                        stack_rpc::decode(&bytes).expect("registry call");
+                    assert!(matches!(
+                        call.op,
+                        GetDeployment {
+                            state_only: false,
+                            ..
+                        }
+                    ));
+                    *fault.registry_read.lock() = false;
+                    return Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(Full::new(Bytes::new()))
+                        .expect("registry unavailable");
+                }
                 if req.uri().path() == "/operator-docs" {
                     use contracts::stack_rpc::{
                         self,
@@ -187,7 +212,7 @@ pub(super) async fn exercise(
                     .get(headers::amz::TARGET)
                     .map(|v| v.as_bytes())
                     == Some(b"AmazonSQS.CreateQueue")
-                    && let Some((status, payload)) = fault.lock().take()
+                    && let Some((status, payload)) = fault.create.lock().take()
                 {
                     return Response::builder()
                         .status(status)
@@ -264,7 +289,7 @@ pub(super) async fn exercise(
             &endpoint,
             client(&endpoint, operator.clone()),
             client(&endpoint, local(svc, "cli").await?),
-            &create_fault,
+            &faults,
         ))
         .await?;
         let _ = stop.send(true);
