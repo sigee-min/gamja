@@ -4,7 +4,7 @@ use super::{FailureRouteOutcome, FunctionService};
 use crate::{
     aws::validation::function_arn,
     esm::EventSourceMappingRecord,
-    ports::{CodeBundleStore, FunctionErrorKind, FunctionMetadataStore, FunctionRuntime},
+    ports::{FunctionErrorKind, FunctionRuntime},
     record::AsyncInvocationEnvelope,
 };
 use contracts::events::{
@@ -49,7 +49,7 @@ impl TraceFailure {
 }
 
 /// Metadata for one function invocation lifecycle CloudEvent.
-pub struct InvocationEventInput<'a> {
+pub(crate) struct InvocationEventInput<'a> {
     pub event_type: TraceEventType,
     pub namespace: &'a str,
     pub function_name: &'a str,
@@ -62,7 +62,7 @@ pub struct InvocationEventInput<'a> {
 }
 
 /// Metadata for one ESM batch or checkpoint CloudEvent.
-pub struct EsmEventInput<'a> {
+struct EsmEventInput<'a> {
     pub event_type: TraceEventType,
     pub namespace: &'a str,
     pub function_name: &'a str,
@@ -74,36 +74,27 @@ pub struct EsmEventInput<'a> {
     pub error_type: Option<TraceFailure>,
 }
 
-impl<M, C, R> FunctionService<M, C, R>
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-    R: FunctionRuntime,
-{
+impl<R: FunctionRuntime> FunctionService<R> {
     /// Attach a non-blocking CloudEvents publisher (e.g. `AsyncLiveEventPublisher`).
     pub fn with_event_publisher(mut self, publisher: Arc<dyn TraceEventPublisher>) -> Self {
         self.event_publisher = publisher;
         self
     }
 
-    pub fn event_publisher(&self) -> &Arc<dyn TraceEventPublisher> {
-        &self.event_publisher
-    }
-
     /// Publish a function invocation CloudEvent (`started`, `succeeded`, `failed`, `retrying`, `dead_lettered`).
-    pub fn publish_invocation_event(&self, input: InvocationEventInput<'_>) {
+    pub(crate) fn publish_invocation_event(&self, input: InvocationEventInput<'_>) {
         self.event_publisher
             .publish(build_invocation_event(&self.region, input));
     }
 
     /// Publish an ESM batch/checkpoint CloudEvent (`polled`, `settled`, `failed`, `checkpoint.advanced`).
-    pub fn publish_esm_event(&self, input: EsmEventInput<'_>) {
+    fn publish_esm_event(&self, input: EsmEventInput<'_>) {
         self.event_publisher
             .publish(build_esm_event(&self.region, input));
     }
 
     /// Publish a `gamja.schedule.fired` CloudEvent for a scheduled function trigger.
-    pub fn publish_schedule_fired(
+    pub(crate) fn publish_schedule_fired(
         &self,
         namespace: &str,
         function_name: &str,
@@ -122,11 +113,11 @@ where
     }
 
     /// Emit `gamja.esm.batch.polled` and return a lightweight tracer for the batch lifecycle.
-    pub fn trace_esm_batch<'a>(
+    pub(crate) fn trace_esm_batch<'a>(
         &'a self,
         mapping: &'a EventSourceMappingRecord,
         batch_size: u32,
-    ) -> EsmBatchTracer<'a, M, C, R> {
+    ) -> EsmBatchTracer<'a, R> {
         self.publish_esm_event(EsmEventInput {
             event_type: TraceEventType::EsmBatchPolled,
             namespace: &mapping.namespace,
@@ -235,19 +226,14 @@ where
 }
 
 /// Scoped helper tracking one polled ESM batch through settlement or failure.
-pub struct EsmBatchTracer<'a, M, C, R> {
-    service: &'a FunctionService<M, C, R>,
+pub(crate) struct EsmBatchTracer<'a, R> {
+    service: &'a FunctionService<R>,
     mapping: &'a EventSourceMappingRecord,
     batch_size: u32,
     started_at: Instant,
 }
 
-impl<M, C, R> EsmBatchTracer<'_, M, C, R>
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-    R: FunctionRuntime,
-{
+impl<R: FunctionRuntime> EsmBatchTracer<'_, R> {
     pub fn failed(&self, error_type: TraceFailure) {
         self.service.publish_esm_event(EsmEventInput {
             event_type: TraceEventType::EsmBatchFailed,

@@ -1,7 +1,7 @@
 //! Persisted Function records and their pure state transitions.
 //!
-//! Every [`crate::ports::FunctionMetadataStore`] applies these transitions inside its own atomic
-//! commit, so record semantics live here once rather than in each adapter.
+//! [`crate::store::PlatformFunctionMetadataStore`] applies these transitions inside atomic
+//! commits, so record semantics live here once.
 
 use crate::aws::{
     error::{FunctionError, FunctionResult},
@@ -13,16 +13,16 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
 /// Wire name of the mutable, unpublished version.
-pub const LATEST: &str = "$LATEST";
+pub(crate) const LATEST: &str = "$LATEST";
 /// Default async retry attempts when no `EventInvokeConfig` is set.
-pub const DEFAULT_MAX_RETRY_ATTEMPTS: u32 = 2;
+pub(crate) const DEFAULT_MAX_RETRY_ATTEMPTS: u32 = 2;
 /// Maximum allowed `MaximumRetryAttempts`.
-pub const MAX_RETRY_ATTEMPTS: u32 = 2;
+pub(crate) const MAX_RETRY_ATTEMPTS: u32 = 2;
 /// Minimum allowed `MaximumEventAgeInSeconds`.
-pub const MIN_EVENT_AGE_SECS: u32 = 60;
+pub(crate) const MIN_EVENT_AGE_SECS: u32 = 60;
 /// Maximum and default allowed `MaximumEventAgeInSeconds` (6 hours).
-pub const MAX_EVENT_AGE_SECS: u32 = 21_600;
-pub const DEFAULT_MAX_EVENT_AGE_SECS: u32 = MAX_EVENT_AGE_SECS;
+pub(crate) const MAX_EVENT_AGE_SECS: u32 = 21_600;
+pub(crate) const DEFAULT_MAX_EVENT_AGE_SECS: u32 = MAX_EVENT_AGE_SECS;
 
 /// `$LATEST` or a published version number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -112,7 +112,7 @@ pub struct CodeArtifact {
 }
 
 /// Blob key owned by the record revision that introduced it.
-pub fn code_blob_key(namespace: &str, function_name: &str, revision_id: &str) -> String {
+pub(crate) fn code_blob_key(namespace: &str, function_name: &str, revision_id: &str) -> String {
     format!("code/{namespace}/{function_name}/{revision_id}")
 }
 
@@ -139,7 +139,7 @@ pub struct FunctionRecord {
 
 /// Immutable published version, keyed by `(namespace, name, version)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FunctionVersionRecord {
+pub(crate) struct FunctionVersionRecord {
     pub namespace: String,
     pub name: String,
     pub version: u64,
@@ -152,7 +152,7 @@ pub struct FunctionVersionRecord {
 
 /// Named pointer to a version, keyed by `(namespace, function_name, name)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AliasRecord {
+pub(crate) struct AliasRecord {
     pub namespace: String,
     pub function_name: String,
     pub name: String,
@@ -180,7 +180,7 @@ pub struct DestinationConfig {
 
 /// Per-qualifier asynchronous invocation configuration, keyed by `(namespace/function_name, qualifier)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EventInvokeConfigRecord {
+pub(crate) struct EventInvokeConfigRecord {
     pub namespace: String,
     pub function_name: String,
     /// `"$LATEST"`, published version number, or alias name.
@@ -193,7 +193,7 @@ pub struct EventInvokeConfigRecord {
 }
 
 impl EventInvokeConfigRecord {
-    pub fn check_revision(&self, expected: &str) -> FunctionResult<()> {
+    pub(crate) fn check_revision(&self, expected: &str) -> FunctionResult<()> {
         check_revision(&self.revision_id, expected)
     }
 }
@@ -201,7 +201,7 @@ impl EventInvokeConfigRecord {
 /// Per-qualifier resource-based IAM policy document, keyed by `(namespace/function_name, qualifier)`.
 /// Unqualified function policies use `qualifier = ""`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FunctionPolicyRecord {
+pub(crate) struct FunctionPolicyRecord {
     pub namespace: String,
     pub function_name: String,
     /// `""` for unqualified function policy, published version number, or alias name.
@@ -212,13 +212,13 @@ pub struct FunctionPolicyRecord {
 }
 
 impl FunctionPolicyRecord {
-    pub fn check_revision(&self, expected: &str) -> FunctionResult<()> {
+    pub(crate) fn check_revision(&self, expected: &str) -> FunctionResult<()> {
         check_revision(&self.revision_id, expected)
     }
 }
 
 /// Maximum UTF-8 byte length of `DeadLetterFailure::last_error_message` (4 KiB).
-pub const MAX_FAILURE_ERROR_MESSAGE_BYTES: usize = 4 * 1024;
+pub(crate) const MAX_FAILURE_ERROR_MESSAGE_BYTES: usize = 4 * 1024;
 
 /// Origin of a failed event routed to the default per-account function DLQ.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,7 +294,7 @@ impl InvocationSource {
 
 /// Durable invocation attempt outcome stored in `_gamja.function.invocations` (no payload).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InvocationRecord {
+pub(crate) struct InvocationRecord {
     pub namespace: String,
     pub function_name: String,
     pub function_instance_id: String,
@@ -338,7 +338,7 @@ pub struct AsyncInvocationEnvelope {
 
 /// Replacement `$LATEST` code.
 #[derive(Clone, Debug)]
-pub struct CodeUpdate {
+pub(crate) struct CodeUpdate {
     pub code: CodeArtifact,
     pub revision_id: String,
     pub last_modified_ms: u64,
@@ -346,7 +346,7 @@ pub struct CodeUpdate {
 
 /// Complete replacement `$LATEST` settings.
 #[derive(Clone, Debug)]
-pub struct ConfigurationUpdate {
+pub(crate) struct ConfigurationUpdate {
     pub settings: FunctionSettings,
     pub revision_id: String,
     pub last_modified_ms: u64,
@@ -354,7 +354,7 @@ pub struct ConfigurationUpdate {
 
 /// Publish commit. `code` is the version's own copy of the `$LATEST` bundle.
 #[derive(Clone, Debug)]
-pub struct VersionPublish {
+pub(crate) struct VersionPublish {
     /// Overrides the function description on the published version.
     pub description: Option<String>,
     pub code: CodeArtifact,
@@ -366,24 +366,24 @@ pub struct VersionPublish {
 
 impl FunctionRecord {
     /// Fail with `PreconditionFailedException` unless `expected` is the current revision.
-    pub fn check_revision(&self, expected: &str) -> FunctionResult<()> {
+    pub(crate) fn check_revision(&self, expected: &str) -> FunctionResult<()> {
         check_revision(&self.revision_id, expected)
     }
 
-    pub fn apply_code(&mut self, update: CodeUpdate) {
+    pub(crate) fn apply_code(&mut self, update: CodeUpdate) {
         self.code = update.code;
         self.revision_id = update.revision_id;
         self.last_modified_ms = update.last_modified_ms;
     }
 
-    pub fn apply_configuration(&mut self, update: ConfigurationUpdate) {
+    pub(crate) fn apply_configuration(&mut self, update: ConfigurationUpdate) {
         self.settings = update.settings;
         self.revision_id = update.revision_id;
         self.last_modified_ms = update.last_modified_ms;
     }
 
     /// Allocate the next version number and freeze `$LATEST` into it.
-    pub fn apply_publish(
+    pub(crate) fn apply_publish(
         &mut self,
         publish: VersionPublish,
     ) -> FunctionResult<FunctionVersionRecord> {
@@ -411,21 +411,21 @@ impl FunctionRecord {
     }
 
     /// Merge `tags` over the existing ones, leaving the record unchanged on failure.
-    pub fn apply_tags(&mut self, tags: BTreeMap<String, String>) -> FunctionResult<()> {
+    pub(crate) fn apply_tags(&mut self, tags: BTreeMap<String, String>) -> FunctionResult<()> {
         let added = tags.keys().filter(|k| !self.tags.contains_key(*k)).count();
         validate_tag_count(self.tags.len() + added)?;
         self.tags.extend(tags);
         Ok(())
     }
 
-    pub fn remove_tags(&mut self, keys: &[String]) {
+    pub(crate) fn remove_tags(&mut self, keys: &[String]) {
         self.tags.retain(|key, _| !keys.contains(key));
     }
 }
 
 impl AliasRecord {
     /// Fail with `PreconditionFailedException` unless `expected` is the current revision.
-    pub fn check_revision(&self, expected: &str) -> FunctionResult<()> {
+    pub(crate) fn check_revision(&self, expected: &str) -> FunctionResult<()> {
         check_revision(&self.revision_id, expected)
     }
 }

@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use contracts::ObjectService;
@@ -11,10 +10,7 @@ use model::{
 };
 
 use super::service_error;
-use crate::{
-    FunctionError, FunctionResult,
-    ports::{CodeBundleStore, StoredBundleMeta},
-};
+use crate::{FunctionError, FunctionResult, ports::StoredBundleMeta};
 
 pub struct ObjectCodeBundleStore {
     inner: Arc<BundleStorage>,
@@ -60,9 +56,12 @@ impl BundleStorage {
     }
 }
 
-#[async_trait]
-impl CodeBundleStore for ObjectCodeBundleStore {
-    async fn put_bundle(&self, blob_key: &str, bytes: Bytes) -> FunctionResult<StoredBundleMeta> {
+impl ObjectCodeBundleStore {
+    pub(crate) async fn put_bundle(
+        &self,
+        blob_key: &str,
+        bytes: Bytes,
+    ) -> FunctionResult<StoredBundleMeta> {
         let key = blob_key.to_owned();
         self.blocking(move |storage| {
             let _guard = storage.io.read();
@@ -80,7 +79,7 @@ impl CodeBundleStore for ObjectCodeBundleStore {
         .await
     }
 
-    async fn get_bundle(&self, blob_key: &str) -> FunctionResult<Bytes> {
+    pub(crate) async fn get_bundle(&self, blob_key: &str) -> FunctionResult<Bytes> {
         if let Some(bytes) = self.inner.cache.get(blob_key) {
             return Ok(bytes);
         }
@@ -116,7 +115,7 @@ impl CodeBundleStore for ObjectCodeBundleStore {
         .await
     }
 
-    async fn delete_bundles(&self, blob_keys: &[String]) -> FunctionResult<()> {
+    pub(crate) async fn delete_bundles(&self, blob_keys: &[String]) -> FunctionResult<()> {
         let keys = blob_keys.to_vec();
         self.blocking(move |storage| {
             let _guard = storage.io.write();

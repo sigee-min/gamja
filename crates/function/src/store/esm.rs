@@ -5,7 +5,6 @@ mod schedule;
 mod stream;
 pub(crate) use stream::Checkpoint;
 
-use async_trait::async_trait;
 use contracts::{
     authz::parse_arn,
     stack_rpc::function::{EsmParentFence, EsmProjection},
@@ -32,7 +31,7 @@ use crate::{
         },
         schedule::PendingScheduleDispatch,
     },
-    ports::{EsmLeaseRequest, EsmListQuery, EventSourceMappingStore, Page},
+    ports::{EsmLeaseRequest, EsmListQuery, Page},
     record::FunctionRecord,
 };
 
@@ -566,9 +565,8 @@ fn esm_row_image(item: &Item) -> FunctionResult<contracts::stack_rpc::function::
     })
 }
 
-#[async_trait]
-impl EventSourceMappingStore for PlatformFunctionMetadataStore {
-    async fn create_event_source_mapping(
+impl PlatformFunctionMetadataStore {
+    pub(crate) async fn create_event_source_mapping(
         &self,
         record: EventSourceMappingRecord,
     ) -> FunctionResult<EventSourceMappingRecord> {
@@ -576,7 +574,7 @@ impl EventSourceMappingStore for PlatformFunctionMetadataStore {
             .await
     }
 
-    async fn get_event_source_mapping(
+    pub async fn get_event_source_mapping(
         &self,
         namespace: &str,
         uuid: &str,
@@ -586,7 +584,7 @@ impl EventSourceMappingStore for PlatformFunctionMetadataStore {
             .await
     }
 
-    async fn update_event_source_mapping(
+    pub(crate) async fn update_event_source_mapping(
         &self,
         record: EventSourceMappingRecord,
         expected_revision_id: &str,
@@ -596,7 +594,7 @@ impl EventSourceMappingStore for PlatformFunctionMetadataStore {
             .await
     }
 
-    async fn delete_event_source_mapping(
+    pub async fn delete_event_source_mapping(
         &self,
         namespace: &str,
         uuid: &str,
@@ -606,7 +604,7 @@ impl EventSourceMappingStore for PlatformFunctionMetadataStore {
             .await
     }
 
-    async fn list_event_source_mappings(
+    pub(crate) async fn list_event_source_mappings(
         &self,
         query: EsmListQuery<'_>,
     ) -> FunctionResult<Page<EventSourceMappingRecord>> {
@@ -648,7 +646,7 @@ impl EventSourceMappingStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn list_enabled_event_source_mappings(
+    pub async fn list_enabled_event_source_mappings(
         &self,
         marker: Option<&str>,
         max_items: usize,
@@ -658,7 +656,7 @@ impl EventSourceMappingStore for PlatformFunctionMetadataStore {
             .await
     }
 
-    async fn acquire_or_renew_esm_lease(
+    pub async fn acquire_or_renew_esm_lease(
         &self,
         req: EsmLeaseRequest<'_>,
     ) -> FunctionResult<Option<EventSourceMappingRecord>> {
@@ -674,7 +672,7 @@ impl EventSourceMappingStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn release_esm_lease(
+    pub(crate) async fn release_esm_lease(
         &self,
         namespace: &str,
         uuid: &str,
@@ -685,7 +683,7 @@ impl EventSourceMappingStore for PlatformFunctionMetadataStore {
             .await
     }
 
-    async fn update_esm_processing_result(
+    pub(crate) async fn update_esm_processing_result(
         &self,
         namespace: &str,
         uuid: &str,
@@ -696,9 +694,7 @@ impl EventSourceMappingStore for PlatformFunctionMetadataStore {
         self.blocking(move |store| store.update_processing_result_sync(&ns, &uuid, &result, now_ms))
             .await
     }
-}
 
-impl PlatformFunctionMetadataStore {
     pub(crate) async fn stack_plan_esm_create(
         &self,
         record: EventSourceMappingRecord,

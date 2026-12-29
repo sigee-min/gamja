@@ -5,18 +5,10 @@ mod async_invocation;
 
 pub use async_invocation::{AsyncInvocationDelivery, AsyncInvocationQueue};
 
-use crate::{
-    aws::{
-        error::FunctionResult,
-        types::{LogType, SupportedRuntime},
-        validation::MIN_MEMORY_MB,
-    },
-    esm::record::{EventSourceMappingRecord, LeasedEventSourceMapping},
-    invocations::InvocationRecordStore,
-    record::{
-        AliasRecord, CodeUpdate, ConfigurationUpdate, EventInvokeConfigRecord,
-        FunctionPolicyRecord, FunctionRecord, FunctionVersionRecord, VersionPublish, VersionRef,
-    },
+use crate::aws::{
+    error::FunctionResult,
+    types::{LogType, SupportedRuntime},
+    validation::MIN_MEMORY_MB,
 };
 use async_trait::async_trait;
 use auth::TemporaryCredentials;
@@ -39,7 +31,7 @@ pub struct Page<T> {
 
 /// Durable intent to reclaim bundles and deleted function invocation rows.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct CleanupIntent {
+pub(crate) struct CleanupIntent {
     pub id: String,
     pub namespace: String,
     pub function_name: String,
@@ -51,305 +43,9 @@ pub struct CleanupIntent {
     pub deleted_invocation_partition: Option<String>,
 }
 
-/// Durable function, version, alias, and tag metadata.
-///
-/// Contract shared by every method:
-/// - Each mutation is one atomic, linearizable commit built from the transitions in
-///   [`crate::record`].
-/// - A missing parent function, version, or alias is `ResourceNotFound`; `get_*` return `None`.
-/// - `expected_revision_id` is always compared; a mismatch is `PreconditionFailed` and changes
-///   nothing. [`crate::FunctionService`] owns the read-and-retry loop.
-/// - An ambiguous commit must be `FunctionError::Service`. Any other error promises that nothing was
-///   written, and the service then deletes the bundle it uploaded for that commit.
-/// - Markers are exclusive lower bounds. `max_items` is at least 1.
-#[async_trait]
-pub trait FunctionMetadataStore:
-    EventSourceMappingStore + FunctionPolicyStore + InvocationRecordStore + Send + Sync + 'static
-{
-    /// Insert a new function; `ResourceConflict` if `(namespace, name)` exists.
-    async fn create_function(&self, record: FunctionRecord) -> FunctionResult<()>;
-
-    async fn get_function(
-        &self,
-        namespace: &str,
-        name: &str,
-    ) -> FunctionResult<Option<FunctionRecord>>;
-
-    async fn list_functions(
-        &self,
-        namespace: &str,
-        marker: Option<&str>,
-        max_items: usize,
-    ) -> FunctionResult<Page<FunctionRecord>>;
-
-    async fn update_function_code(
-        &self,
-        namespace: &str,
-        name: &str,
-        update: CodeUpdate,
-        expected_revision_id: &str,
-    ) -> FunctionResult<FunctionRecord>;
-
-    async fn update_function_configuration(
-        &self,
-        namespace: &str,
-        name: &str,
-        update: ConfigurationUpdate,
-        expected_revision_id: &str,
-    ) -> FunctionResult<FunctionRecord>;
-
-    /// Atomically write the updated function and its new version record.
-    async fn publish_version(
-        &self,
-        namespace: &str,
-        name: &str,
-        publish: VersionPublish,
-        expected_revision_id: &str,
-    ) -> FunctionResult<FunctionVersionRecord>;
-
-    async fn get_version(
-        &self,
-        namespace: &str,
-        name: &str,
-        version: u64,
-    ) -> FunctionResult<Option<FunctionVersionRecord>>;
-
-    /// List published versions in ascending numeric (not lexicographic) order, without `$LATEST`.
-    async fn list_versions(
-        &self,
-        namespace: &str,
-        name: &str,
-        marker: Option<u64>,
-        max_items: usize,
-    ) -> FunctionResult<Page<FunctionVersionRecord>>;
-
-    /// Insert an alias; `ResourceConflict` if it exists, `ResourceNotFound` if its function or
-    /// target version does not.
-    async fn create_alias(&self, record: AliasRecord) -> FunctionResult<()>;
-
-    async fn get_alias(
-        &self,
-        namespace: &str,
-        function_name: &str,
-        alias: &str,
-    ) -> FunctionResult<Option<AliasRecord>>;
-
-    /// List aliases by name, optionally only those pointing at `target`.
-    async fn list_aliases(
-        &self,
-        namespace: &str,
-        function_name: &str,
-        target: Option<VersionRef>,
-        marker: Option<&str>,
-        max_items: usize,
-    ) -> FunctionResult<Page<AliasRecord>>;
-
-    /// Replace an alias; `ResourceNotFound` if its target version does not exist.
-    async fn update_alias(
-        &self,
-        record: AliasRecord,
-        expected_revision_id: &str,
-    ) -> FunctionResult<()>;
-
-    /// Delete an alias. Succeeds if the function exists and the alias does not.
-    async fn delete_alias(
-        &self,
-        namespace: &str,
-        function_name: &str,
-        alias: &str,
-    ) -> FunctionResult<()>;
-
-    /// Merge tags. Must not change `revision_id`, and must not be lost to a concurrent update.
-    async fn tag_resource(
-        &self,
-        namespace: &str,
-        name: &str,
-        tags: BTreeMap<String, String>,
-    ) -> FunctionResult<()>;
-
-    /// Remove tags; absent keys are ignored. Same concurrency rules as [`Self::tag_resource`].
-    async fn untag_resource(
-        &self,
-        namespace: &str,
-        name: &str,
-        tag_keys: &[String],
-    ) -> FunctionResult<()>;
-
-    async fn list_tags(
-        &self,
-        namespace: &str,
-        name: &str,
-    ) -> FunctionResult<BTreeMap<String, String>>;
-
-    /// With `version: None`, delete the function with all its versions and aliases, leaving no
-    /// rows behind. With `Some`, delete that version only; `ResourceConflict` if an alias points
-    /// at it. Returns the blob key of every deleted function and version record.
-    async fn delete_function(
-        &self,
-        namespace: &str,
-        name: &str,
-        version: Option<u64>,
-    ) -> FunctionResult<CleanupIntent>;
-
-    async fn list_pending_cleanups(
-        &self,
-        marker: Option<&str>,
-        max_items: usize,
-    ) -> FunctionResult<Page<CleanupIntent>>;
-
-    /// Check whether any of the targeted rows still references an intent's code.
-    async fn cleanup_ready(&self, intent: &CleanupIntent) -> FunctionResult<bool>;
-
-    /// Acknowledge an intent only after successful idempotent object and invocation deletion.
-    async fn ack_cleanup(&self, id: &str) -> FunctionResult<()>;
-
-    /// Delete one bounded pass of invocation rows belonging to a deleted function's
-    /// `deleted_invocation_partition`. Returns `Ok(true)` if additional rows remain to be purged.
-    async fn purge_invocation_partition(&self, _partition: &str) -> FunctionResult<bool> {
-        Ok(false)
-    }
-
-    /// Upsert an async event invoke config for `(namespace, function_name, qualifier)`.
-    /// Returns `ResourceNotFound` if the target function or qualifier does not exist.
-    async fn put_event_invoke_config(
-        &self,
-        record: EventInvokeConfigRecord,
-    ) -> FunctionResult<EventInvokeConfigRecord>;
-
-    async fn get_event_invoke_config(
-        &self,
-        namespace: &str,
-        function_name: &str,
-        qualifier: &str,
-    ) -> FunctionResult<Option<EventInvokeConfigRecord>>;
-
-    /// Optimistically update an existing event invoke config using CAS on `expected_revision_id`.
-    async fn update_event_invoke_config(
-        &self,
-        record: EventInvokeConfigRecord,
-        expected_revision_id: &str,
-    ) -> FunctionResult<EventInvokeConfigRecord>;
-
-    /// Delete an existing event invoke config. Returns `ResourceNotFound` if absent.
-    async fn delete_event_invoke_config(
-        &self,
-        namespace: &str,
-        function_name: &str,
-        qualifier: &str,
-    ) -> FunctionResult<()>;
-
-    /// List event invoke configs for a function in ascending qualifier order.
-    async fn list_event_invoke_configs(
-        &self,
-        namespace: &str,
-        function_name: &str,
-        marker: Option<&str>,
-        max_items: usize,
-    ) -> FunctionResult<Page<EventInvokeConfigRecord>>;
-}
-
-/// Durable Function resource-based IAM policy persistence (`_gamja.function.policies`).
-#[async_trait]
-pub trait FunctionPolicyStore: Send + Sync + 'static {
-    async fn get_function_policy(
-        &self,
-        namespace: &str,
-        function_name: &str,
-        qualifier: &str,
-    ) -> FunctionResult<Option<FunctionPolicyRecord>>;
-
-    /// Atomically create or update a function resource policy with optional `RevisionId` CAS.
-    /// Returns `PreconditionFailed` on revision mismatch and `ResourceNotFound` if the function
-    /// or qualifier does not exist.
-    async fn put_function_policy(
-        &self,
-        record: FunctionPolicyRecord,
-        expected_revision_id: Option<&str>,
-    ) -> FunctionResult<FunctionPolicyRecord>;
-
-    /// Atomically delete a function resource policy when its last statement is removed,
-    /// guarded by `expected_revision_id` CAS.
-    async fn delete_function_policy(
-        &self,
-        namespace: &str,
-        function_name: &str,
-        qualifier: &str,
-        expected_revision_id: &str,
-    ) -> FunctionResult<()>;
-}
-
-/// Durable Event Source Mapping (ESM) metadata and multi-replica lease persistence.
-#[async_trait]
-pub trait EventSourceMappingStore: Send + Sync + 'static {
-    /// Insert a new Event Source Mapping; `ResourceConflict` if an active mapping for the same
-    /// `(namespace, event_source_arn, function_arn)` already exists.
-    async fn create_event_source_mapping(
-        &self,
-        record: EventSourceMappingRecord,
-    ) -> FunctionResult<EventSourceMappingRecord>;
-
-    async fn get_event_source_mapping(
-        &self,
-        namespace: &str,
-        uuid: &str,
-    ) -> FunctionResult<Option<EventSourceMappingRecord>>;
-
-    /// Optimistically update an ESM using CAS on `expected_revision_id`.
-    async fn update_event_source_mapping(
-        &self,
-        record: EventSourceMappingRecord,
-        expected_revision_id: &str,
-    ) -> FunctionResult<EventSourceMappingRecord>;
-
-    /// Delete an ESM and return its last persisted record, or `ResourceNotFound` if absent.
-    async fn delete_event_source_mapping(
-        &self,
-        namespace: &str,
-        uuid: &str,
-    ) -> FunctionResult<EventSourceMappingRecord>;
-
-    /// List ESMs in a namespace matching the optional source/function filters.
-    async fn list_event_source_mappings(
-        &self,
-        query: EsmListQuery<'_>,
-    ) -> FunctionResult<Page<EventSourceMappingRecord>>;
-
-    /// List all `Enabled` ESMs across namespaces using the `by_poll_state` GSI (never `ScanReq`).
-    async fn list_enabled_event_source_mappings(
-        &self,
-        marker: Option<&str>,
-        max_items: usize,
-    ) -> FunctionResult<Page<LeasedEventSourceMapping>>;
-
-    /// Acquire or renew a multi-replica poll lease on an `Enabled` ESM row via CAS.
-    /// Returns `Ok(Some(updated_record))` when leased by `req.owner`, or `Ok(None)` when another
-    /// replica holds an unexpired lease, or the ESM is disabled/deleted.
-    async fn acquire_or_renew_esm_lease(
-        &self,
-        req: EsmLeaseRequest<'_>,
-    ) -> FunctionResult<Option<EventSourceMappingRecord>>;
-
-    /// Release a lease owned by `owner` on graceful shutdown or disable.
-    async fn release_esm_lease(
-        &self,
-        namespace: &str,
-        uuid: &str,
-        owner: &str,
-    ) -> FunctionResult<()>;
-
-    /// Record `last_processing_result` on an ESM row without altering user-configured fields.
-    async fn update_esm_processing_result(
-        &self,
-        namespace: &str,
-        uuid: &str,
-        result: &str,
-        now_ms: u64,
-    ) -> FunctionResult<()>;
-}
-
-/// Filter and pagination parameters for [`FunctionMetadataStore::list_event_source_mappings`].
+/// Filter and pagination parameters for listing event source mappings.
 #[derive(Clone, Copy, Debug)]
-pub struct EsmListQuery<'a> {
+pub(crate) struct EsmListQuery<'a> {
     pub namespace: &'a str,
     pub event_source_arn: Option<&'a str>,
     pub function_arn: Option<&'a str>,
@@ -358,7 +54,7 @@ pub struct EsmListQuery<'a> {
     pub max_items: usize,
 }
 
-/// Parameters for [`FunctionMetadataStore::acquire_or_renew_esm_lease`].
+/// Parameters for acquiring or renewing an event source mapping poll lease.
 #[derive(Clone, Copy, Debug)]
 pub struct EsmLeaseRequest<'a> {
     pub namespace: &'a str,
@@ -370,23 +66,10 @@ pub struct EsmLeaseRequest<'a> {
 
 /// Digest and size of a stored bundle.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredBundleMeta {
+pub(crate) struct StoredBundleMeta {
     /// Standard base64 SHA-256 of the bundle, as reported in `CodeSha256`.
     pub sha256_base64: String,
     pub code_size: u64,
-}
-
-/// Immutable code bundle blobs. A key is written once and never reused, so reads may be cached.
-#[async_trait]
-pub trait CodeBundleStore: Send + Sync + 'static {
-    /// Durably store a bundle before returning.
-    async fn put_bundle(&self, blob_key: &str, bytes: Bytes) -> FunctionResult<StoredBundleMeta>;
-
-    /// Read a bundle; `ResourceNotFound` if the key is absent.
-    async fn get_bundle(&self, blob_key: &str) -> FunctionResult<Bytes>;
-
-    /// Delete bundles. Idempotent: absent keys succeed.
-    async fn delete_bundles(&self, blob_keys: &[String]) -> FunctionResult<()>;
 }
 
 /// Fetches deployment ZIP packages from Gamja's S3 gateway on behalf of an authorized caller.
@@ -489,7 +172,7 @@ pub enum InternalService {
 
 impl InternalService {
     /// SigV4 service name the target gateway verifies.
-    pub const fn signing_name(self) -> &'static str {
+    pub(crate) const fn signing_name(self) -> &'static str {
         match self {
             Self::S3 => "s3",
             Self::Sqs => "sqs",

@@ -8,7 +8,7 @@ use contracts::{
 };
 use function::esm::{
     EventSource, PollOutcome,
-    schedule::{PendingScheduleDispatch, ScheduleEventSourcePoller, ScheduleSlotStore},
+    schedule::{PendingScheduleDispatch, ScheduleEventSourcePoller},
 };
 use model::time::{Clock, format_rfc3339_utc};
 use std::collections::BTreeSet;

@@ -11,7 +11,7 @@ use super::{
     },
 };
 use crate::{
-    ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime, S3CodeFetcher},
+    ports::{FunctionRuntime, S3CodeFetcher},
     service::{FunctionService, InvokeOutput},
 };
 use http::{HeaderValue, StatusCode};
@@ -21,16 +21,11 @@ use std::{future::Future, sync::Arc};
 ///
 /// Mutations run on a detached task, so a client disconnect cannot drop one between its bundle and
 /// metadata writes.
-pub async fn execute<M, C, R>(
-    service: &Arc<FunctionService<M, C, R>>,
+pub async fn execute<R: FunctionRuntime>(
+    service: &Arc<FunctionService<R>>,
     classified: ClassifiedLambdaRequest,
     s3_fetcher: Option<Arc<dyn S3CodeFetcher>>,
-) -> LambdaHttpResponse
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-    R: FunctionRuntime,
-{
+) -> LambdaHttpResponse {
     let ClassifiedLambdaRequest {
         request_id,
         namespace,
@@ -56,16 +51,14 @@ where
 }
 
 /// Classify, authorize, and execute a request from a verified caller in `namespace`.
-pub async fn dispatch<M, C, R, A, F>(
-    service: &Arc<FunctionService<M, C, R>>,
+pub async fn dispatch<R, A, F>(
+    service: &Arc<FunctionService<R>>,
     req: &LambdaHttpRequest,
     namespace: &str,
     s3_fetcher: Option<Arc<dyn S3CodeFetcher>>,
     authorize: A,
 ) -> LambdaHttpResponse
 where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
     R: FunctionRuntime,
     A: FnOnce(RouteAuthorization) -> F,
     F: Future<Output = FunctionResult<()>>,
@@ -80,17 +73,12 @@ where
     }
 }
 
-async fn run_route<M, C, R>(
-    service: &FunctionService<M, C, R>,
+async fn run_route<R: FunctionRuntime>(
+    service: &FunctionService<R>,
     ns: &str,
     route: LambdaRoute,
     s3_fetcher: Option<Arc<dyn S3CodeFetcher>>,
-) -> FunctionResult<LambdaHttpResponse>
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-    R: FunctionRuntime,
-{
+) -> FunctionResult<LambdaHttpResponse> {
     use LambdaHttpResponse as Response;
     const OK: StatusCode = StatusCode::OK;
     const CREATED: StatusCode = StatusCode::CREATED;

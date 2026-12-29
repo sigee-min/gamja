@@ -17,7 +17,7 @@ mod sqs_redrive;
 
 pub use code::ObjectCodeBundleStore;
 pub use metadata::PlatformFunctionMetadataStore;
-pub use sqs_queue::{FUNCTION_INTERNAL_SQS_NAMESPACE, SqsAsyncInvocationQueue};
+pub use sqs_queue::SqsAsyncInvocationQueue;
 
 fn service_error(error: impl std::fmt::Display) -> crate::FunctionError {
     crate::FunctionError::Service(error.to_string())

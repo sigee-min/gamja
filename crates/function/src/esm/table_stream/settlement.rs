@@ -29,7 +29,7 @@ struct Discard<'a> {
     reason: &'static str,
 }
 
-impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
+impl<R: SqsPollerRuntime> Cycle<R> {
     pub(super) async fn trim(
         &self,
         shard: &str,
@@ -96,7 +96,7 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
             "batchSize":discard.end-discard.first},
             "condition":discard.reason,"approximateInvokeCount":discard.attempts})
         .to_string();
-        let envelope = Service::<C, R>::snapshot_envelope(
+        let envelope = FunctionService::<R>::snapshot_envelope(
             &m.namespace,
             &mapping_target(m)?,
             &self.snapshot,

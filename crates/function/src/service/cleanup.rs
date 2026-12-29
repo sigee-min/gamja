@@ -3,23 +3,18 @@
 use super::FunctionService;
 use crate::{
     FunctionResult,
-    ports::{CleanupIntent, CodeBundleStore, FunctionMetadataStore, FunctionRuntime},
+    ports::{CleanupIntent, FunctionRuntime},
 };
 
 const CLEANUP_PAGE_SIZE: usize = 16;
 
-impl<M, C, R> FunctionService<M, C, R>
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-    R: FunctionRuntime,
-{
+impl<R: FunctionRuntime> FunctionService<R> {
     /// Process one bounded page. Failed entries stay eligible on the next full pass.
     pub async fn reconcile_pending_cleanups(&self) -> FunctionResult<()> {
         let mut cursor = self.cleanup_cursor.lock().await;
         let page = self
             .metadata
-            .list_pending_cleanups(cursor.as_deref(), CLEANUP_PAGE_SIZE)
+            .cleanup_page(cursor.as_deref(), CLEANUP_PAGE_SIZE)
             .await?;
         *cursor = if page.has_more {
             page.items.last().map(|intent| intent.id.clone())
@@ -47,7 +42,7 @@ where
 
     async fn finish_cleanup(&self, intent: &CleanupIntent) -> FunctionResult<()> {
         // The coordinator can make the intent visible before the other participants.
-        if !self.metadata.cleanup_ready(intent).await? {
+        if !self.metadata.cleanup_unreferenced(intent.clone()).await? {
             return Ok(());
         }
         if let Some(partition) = intent.deleted_invocation_partition.as_deref()
@@ -59,7 +54,7 @@ where
         self.bundles
             .delete_bundles(&intent.deleted_blob_keys)
             .await?;
-        self.metadata.ack_cleanup(&intent.id).await
+        self.metadata.remove_cleanup(&intent.id).await
     }
 
     /// Remove a freshly written bundle if its metadata commit was rejected. After an ambiguous

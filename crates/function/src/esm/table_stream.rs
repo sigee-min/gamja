@@ -7,9 +7,7 @@ use super::{
     record::{ESM_RESULT_FUNCTION_NOT_FOUND, ESM_RESULT_OK, TableStream},
 };
 use crate::{
-    FunctionError, FunctionResult, FunctionService,
-    ports::{CodeBundleStore, InternalService},
-    store::{Checkpoint, PlatformFunctionMetadataStore},
+    FunctionError, FunctionResult, FunctionService, ports::InternalService, store::Checkpoint,
 };
 use async_trait::async_trait;
 use auth::TemporaryCredentials;
@@ -19,21 +17,19 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-type Service<C, R> = FunctionService<PlatformFunctionMetadataStore, C, R>;
-
-pub struct TableStreamPoller<C, R> {
-    service: Arc<Service<C, R>>,
+pub struct TableStreamPoller<R> {
+    service: Arc<FunctionService<R>>,
     config: EsmSupervisorConfig,
 }
 
-impl<C, R> TableStreamPoller<C, R> {
-    pub fn new(service: Arc<Service<C, R>>, config: EsmSupervisorConfig) -> Self {
+impl<R> TableStreamPoller<R> {
+    pub fn new(service: Arc<FunctionService<R>>, config: EsmSupervisorConfig) -> Self {
         Self { service, config }
     }
 }
 
-struct Cycle<C, R> {
-    service: Arc<Service<C, R>>,
+struct Cycle<R> {
+    service: Arc<FunctionService<R>>,
     config: EsmSupervisorConfig,
     mapping: EventSourceMappingRecord,
     stream: TableStream,
@@ -84,7 +80,7 @@ fn sequence(record: &Value) -> FunctionResult<u64> {
 }
 
 #[async_trait]
-impl<C: CodeBundleStore, R: SqsPollerRuntime> EventSourcePoller for TableStreamPoller<C, R> {
+impl<R: SqsPollerRuntime> EventSourcePoller for TableStreamPoller<R> {
     fn supports(&self, arn: &str) -> bool {
         contracts::authz::parse_arn(arn)
             .is_ok_and(|a| a.canonical_service() == "table" && a.resource.contains("/stream/"))
@@ -117,7 +113,7 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> EventSourcePoller for TableStreamP
     }
 }
 
-impl<C: CodeBundleStore, R: SqsPollerRuntime> TableStreamPoller<C, R> {
+impl<R: SqsPollerRuntime> TableStreamPoller<R> {
     async fn poll(
         &self,
         m: &EventSourceMappingRecord,
@@ -171,7 +167,7 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> TableStreamPoller<C, R> {
     }
 }
 
-impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
+impl<R: SqsPollerRuntime> Cycle<R> {
     async fn creds(&self) -> FunctionResult<Arc<TemporaryCredentials>> {
         self.service
             .runtime()

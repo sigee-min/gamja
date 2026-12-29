@@ -27,7 +27,7 @@ use crate::{
 };
 
 /// Internal SQS namespace isolating `_gamja.function.*` queues from tenant queues.
-pub const FUNCTION_INTERNAL_SQS_NAMESPACE: &str = SYSTEM_QUEUE_NAMESPACE;
+const FUNCTION_INTERNAL_SQS_NAMESPACE: &str = SYSTEM_QUEUE_NAMESPACE;
 /// 1 MiB queue message limit so a 256 KiB JSON payload + envelope overhead fits comfortably.
 const ASYNC_QUEUE_MAX_MESSAGE_SIZE: &str = "1048576";
 /// 24 hours retention, comfortably exceeding `MaximumEventAgeInSeconds` (6 hours).

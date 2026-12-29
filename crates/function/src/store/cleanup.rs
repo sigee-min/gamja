@@ -50,7 +50,7 @@ impl PlatformFunctionMetadataStore {
         })
     }
 
-    pub(super) async fn cleanup_page(
+    pub(crate) async fn cleanup_page(
         &self,
         marker: Option<&str>,
         max_items: usize,
@@ -68,7 +68,7 @@ impl PlatformFunctionMetadataStore {
         .await
     }
 
-    pub(super) async fn cleanup_unreferenced(&self, intent: CleanupIntent) -> FunctionResult<bool> {
+    pub(crate) async fn cleanup_unreferenced(&self, intent: CleanupIntent) -> FunctionResult<bool> {
         self.blocking(move |store| {
             let key = FunctionKey::new(&intent.namespace, &intent.function_name);
             let table_keys = |table_id, keys| BatchGetTableKeys {
@@ -134,7 +134,7 @@ impl PlatformFunctionMetadataStore {
         .await
     }
 
-    pub(super) async fn remove_cleanup(&self, id: &str) -> FunctionResult<()> {
+    pub(crate) async fn remove_cleanup(&self, id: &str) -> FunctionResult<()> {
         let key = self.versions.key(CLEANUP_PARTITION, id);
         self.blocking(move |store| {
             store

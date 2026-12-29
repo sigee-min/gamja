@@ -1,15 +1,12 @@
 #![forbid(unsafe_code)]
 
-use async_trait::async_trait;
 use contracts::table::TransactWriteAction;
 
 use super::{
     metadata::{FunctionKey, PlatformFunctionMetadataStore},
     rows::not_found,
 };
-use crate::{
-    FunctionError, FunctionResult, ports::FunctionPolicyStore, record::FunctionPolicyRecord,
-};
+use crate::{FunctionError, FunctionResult, record::FunctionPolicyRecord};
 
 impl PlatformFunctionMetadataStore {
     pub(super) fn put_function_policy_sync(
@@ -86,9 +83,8 @@ impl PlatformFunctionMetadataStore {
     }
 }
 
-#[async_trait]
-impl FunctionPolicyStore for PlatformFunctionMetadataStore {
-    async fn get_function_policy(
+impl PlatformFunctionMetadataStore {
+    pub(crate) async fn get_function_policy(
         &self,
         namespace: &str,
         function_name: &str,
@@ -105,7 +101,7 @@ impl FunctionPolicyStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn put_function_policy(
+    pub(crate) async fn put_function_policy(
         &self,
         record: FunctionPolicyRecord,
         expected_revision_id: Option<&str>,
@@ -118,7 +114,7 @@ impl FunctionPolicyStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn delete_function_policy(
+    pub(crate) async fn delete_function_policy(
         &self,
         namespace: &str,
         function_name: &str,

@@ -17,7 +17,8 @@ use crate::{
         ESM_STATE_REASON_FUNCTION_DELETED, ESM_STATE_REASON_USER, EventSource,
         EventSourceMappingRecord, EventSourceMappingState, Schedule,
     },
-    ports::{CodeBundleStore, EsmListQuery, FunctionMetadataStore, FunctionRuntime},
+    ports::{EsmListQuery, FunctionRuntime},
+    store::PlatformFunctionMetadataStore,
 };
 use model::time::now_ms;
 
@@ -38,13 +39,8 @@ fn destination(
     Ok(Some(validated.on_failure.is_some().then_some(validated)))
 }
 
-impl<M, C, R> FunctionService<M, C, R>
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-    R: FunctionRuntime,
-{
-    pub fn metadata(&self) -> &M {
+impl<R: FunctionRuntime> FunctionService<R> {
+    pub fn metadata(&self) -> &PlatformFunctionMetadataStore {
         &self.metadata
     }
 
@@ -476,9 +472,7 @@ fn esm_not_found(uuid: &str) -> FunctionError {
     FunctionError::ResourceNotFound(format!("The resource you requested does not exist: {uuid}"))
 }
 
-impl<C: CodeBundleStore, R: FunctionRuntime>
-    FunctionService<crate::store::PlatformFunctionMetadataStore, C, R>
-{
+impl<R: FunctionRuntime> FunctionService<R> {
     /// Plan a signed stack Event Source Mapping mutation using the same request
     /// validators as ordinary Lambda ESM CRUD, then hand the projection to the
     /// lease-fenced Agent publication commit.

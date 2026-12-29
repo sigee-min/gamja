@@ -2,7 +2,6 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use async_trait::async_trait;
 use contracts::table::{
     AttributeValue, ConditionExpr, Item, PlatformTableClient, PutItemReq, ReturnValues, TableKey,
     TransactWriteAction, TransactWriteReq,
@@ -22,7 +21,7 @@ use super::{
 };
 use crate::{
     FunctionError, FunctionResult,
-    ports::{CleanupIntent, FunctionMetadataStore, Page},
+    ports::{CleanupIntent, Page},
     record::{
         AliasRecord, CodeUpdate, ConfigurationUpdate, EventInvokeConfigRecord, FunctionRecord,
         FunctionVersionRecord, VersionPublish, VersionRef,
@@ -174,11 +173,7 @@ impl PlatformFunctionMetadataStore {
             Ok(committed.then_some((record, result)))
         })
     }
-}
-
-#[async_trait]
-impl FunctionMetadataStore for PlatformFunctionMetadataStore {
-    async fn create_function(&self, record: FunctionRecord) -> FunctionResult<()> {
+    pub async fn create_function(&self, record: FunctionRecord) -> FunctionResult<()> {
         self.blocking(move |store| {
             let key = store.functions.key(&record.namespace, &record.name);
             let item = store.function_item(key, &record)?;
@@ -191,7 +186,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn get_function(
+    pub(crate) async fn get_function(
         &self,
         namespace: &str,
         name: &str,
@@ -206,7 +201,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn list_functions(
+    pub(crate) async fn list_functions(
         &self,
         namespace: &str,
         marker: Option<&str>,
@@ -226,7 +221,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn update_function_code(
+    pub(crate) async fn update_function_code(
         &self,
         namespace: &str,
         name: &str,
@@ -261,7 +256,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn update_function_configuration(
+    pub(crate) async fn update_function_configuration(
         &self,
         namespace: &str,
         name: &str,
@@ -280,7 +275,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn publish_version(
+    pub(crate) async fn publish_version(
         &self,
         namespace: &str,
         name: &str,
@@ -314,7 +309,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn get_version(
+    pub(crate) async fn get_version(
         &self,
         namespace: &str,
         name: &str,
@@ -330,7 +325,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn list_versions(
+    pub(crate) async fn list_versions(
         &self,
         namespace: &str,
         name: &str,
@@ -352,7 +347,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn create_alias(&self, record: AliasRecord) -> FunctionResult<()> {
+    pub(crate) async fn create_alias(&self, record: AliasRecord) -> FunctionResult<()> {
         self.blocking(move |store| {
             let key = FunctionKey::new(&record.namespace, &record.function_name);
             store.write_alias(&key, &record, None)
@@ -360,7 +355,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn get_alias(
+    pub(crate) async fn get_alias(
         &self,
         namespace: &str,
         function_name: &str,
@@ -376,7 +371,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn list_aliases(
+    pub(crate) async fn list_aliases(
         &self,
         namespace: &str,
         function_name: &str,
@@ -402,7 +397,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn update_alias(
+    pub(crate) async fn update_alias(
         &self,
         record: AliasRecord,
         expected_revision_id: &str,
@@ -415,7 +410,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn delete_alias(
+    pub(crate) async fn delete_alias(
         &self,
         namespace: &str,
         function_name: &str,
@@ -427,7 +422,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
             .await
     }
 
-    async fn tag_resource(
+    pub(crate) async fn tag_resource(
         &self,
         namespace: &str,
         name: &str,
@@ -441,7 +436,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn untag_resource(
+    pub(crate) async fn untag_resource(
         &self,
         namespace: &str,
         name: &str,
@@ -459,7 +454,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn list_tags(
+    pub(crate) async fn list_tags(
         &self,
         namespace: &str,
         name: &str,
@@ -469,7 +464,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
             .await
     }
 
-    async fn delete_function(
+    pub(crate) async fn delete_function(
         &self,
         namespace: &str,
         name: &str,
@@ -487,29 +482,13 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         })
         .await
     }
-    async fn list_pending_cleanups(
-        &self,
-        marker: Option<&str>,
-        max_items: usize,
-    ) -> FunctionResult<Page<CleanupIntent>> {
-        self.cleanup_page(marker, max_items).await
-    }
-
-    async fn cleanup_ready(&self, intent: &CleanupIntent) -> FunctionResult<bool> {
-        self.cleanup_unreferenced(intent.clone()).await
-    }
-
-    async fn ack_cleanup(&self, id: &str) -> FunctionResult<()> {
-        self.remove_cleanup(id).await
-    }
-
-    async fn purge_invocation_partition(&self, partition: &str) -> FunctionResult<bool> {
+    pub(crate) async fn purge_invocation_partition(&self, partition: &str) -> FunctionResult<bool> {
         let partition = partition.to_owned();
         self.blocking(move |store| store.purge_invocation_partition_sync(&partition))
             .await
     }
 
-    async fn put_event_invoke_config(
+    pub(crate) async fn put_event_invoke_config(
         &self,
         record: EventInvokeConfigRecord,
     ) -> FunctionResult<EventInvokeConfigRecord> {
@@ -520,7 +499,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn get_event_invoke_config(
+    pub(crate) async fn get_event_invoke_config(
         &self,
         namespace: &str,
         function_name: &str,
@@ -536,7 +515,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn update_event_invoke_config(
+    pub(crate) async fn update_event_invoke_config(
         &self,
         record: EventInvokeConfigRecord,
         expected_revision_id: &str,
@@ -549,7 +528,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn delete_event_invoke_config(
+    pub(crate) async fn delete_event_invoke_config(
         &self,
         namespace: &str,
         function_name: &str,
@@ -561,7 +540,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
             .await
     }
 
-    async fn list_event_invoke_configs(
+    pub(crate) async fn list_event_invoke_configs(
         &self,
         namespace: &str,
         function_name: &str,
@@ -582,9 +561,6 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         })
         .await
     }
-}
-
-impl PlatformFunctionMetadataStore {
     pub(crate) async fn stack_plan(
         &self,
         ns: &str,
