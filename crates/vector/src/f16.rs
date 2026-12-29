@@ -114,30 +114,3 @@ pub fn decode_f16_le(src: &[u8], dst: &mut [f32]) {
         *out = f16_to_f32(bits);
     }
 }
-
-/// Computes SIMD-accelerated `f32` inner product over raw IEEE-754 `f16` (`u16`) bit slices.
-///
-/// # Panics
-/// Panics if `a.len() != b.len()`.
-#[inline]
-pub fn dot_f16(a: &[u16], b: &[u16]) -> f32 {
-    crate::simd::dot_f16(a, b)
-}
-
-/// Computes SIMD-accelerated squared L2 distance over raw IEEE-754 `f16` (`u16`) bit slices.
-///
-/// # Panics
-/// Panics if `a.len() != b.len()`.
-#[inline]
-pub fn l2_squared_f16(a: &[u16], b: &[u16]) -> f32 {
-    crate::simd::l2_squared_f16(a, b)
-}
-
-/// Computes SIMD-accelerated cosine distance over raw IEEE-754 `f16` (`u16`) bit slices.
-///
-/// # Panics
-/// Panics if `a.len() != b.len()`.
-#[inline]
-pub fn cosine_distance_f16(a: &[u16], b: &[u16]) -> f32 {
-    crate::simd::cosine_distance_f16(a, b)
-}

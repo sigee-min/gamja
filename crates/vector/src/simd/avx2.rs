@@ -1,4 +1,4 @@
-//! x86_64 AVX2/FMA/F16C vector distance, scoring, and FastScan LUT kernels.
+//! x86_64 AVX2/FMA vector distance, scoring, and FastScan LUT kernels.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -7,19 +7,16 @@ use std::arch::x86_64::{
     _mm_cvtsi128_si64, _mm_cvtss_f32, _mm_extract_epi64, _mm_hadd_ps, _mm_loadu_si128,
     _mm_shuffle_epi32, _mm_unpackhi_epi64, _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32,
     _mm256_add_epi64, _mm256_add_ps, _mm256_and_si256, _mm256_castps256_ps128,
-    _mm256_castsi256_si128, _mm256_cvtepi8_epi16, _mm256_cvtepu16_epi32, _mm256_cvtph_ps,
-    _mm256_extractf128_ps, _mm256_extracti128_si256, _mm256_fmadd_ps, _mm256_load_si256,
-    _mm256_loadu_ps, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_sad_epu8, _mm256_set_m128i,
-    _mm256_set1_epi8, _mm256_setr_epi8, _mm256_setzero_ps, _mm256_setzero_si256,
-    _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256, _mm256_sub_ps,
-    _mm256_unpackhi_epi8, _mm256_unpacklo_epi8, _mm256_xor_si256,
+    _mm256_castsi256_si128, _mm256_cvtepi8_epi16, _mm256_cvtepu16_epi32, _mm256_extractf128_ps,
+    _mm256_extracti128_si256, _mm256_fmadd_ps, _mm256_load_si256, _mm256_loadu_ps,
+    _mm256_loadu_si256, _mm256_madd_epi16, _mm256_sad_epu8, _mm256_set_m128i, _mm256_set1_epi8,
+    _mm256_setr_epi8, _mm256_setzero_ps, _mm256_setzero_si256, _mm256_shuffle_epi8,
+    _mm256_srli_epi16, _mm256_storeu_si256, _mm256_sub_ps, _mm256_unpackhi_epi8,
+    _mm256_unpacklo_epi8, _mm256_xor_si256,
 };
 
-use super::scalar::{
-    dot_f16_scalar, dot_f32_scalar, dot_i8_scalar, hamming_binary_scalar, l2_squared_f16_scalar,
-    l2_squared_f32_scalar,
-};
-use crate::{f16::f16_to_f32, fastscan::AlignedBlock32};
+use super::scalar::{dot_f32_scalar, dot_i8_scalar, hamming_binary_scalar, l2_squared_f32_scalar};
+use crate::fastscan::AlignedBlock32;
 
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -238,25 +235,6 @@ pub(super) unsafe fn hamming_binary_avx2(a: &[u8], b: &[u8]) -> u32 {
 }
 
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn fastscan32_lut_avx2(
-    packed_codes: &[u8],
-    luts: &[[u8; 16]],
-    out_u32: &mut [u32; 32],
-) {
-    assert_eq!(luts.len() % 2, 0, "fastscan32 luts len must be even");
-    let num_pairs = luts.len() / 2;
-    assert_eq!(
-        packed_codes.len(),
-        num_pairs * 32,
-        "fastscan32 packed_codes length mismatch"
-    );
-    // SAFETY: Caller verified `num_pairs == luts.len() / 2` and `packed_codes` has `num_pairs * 32` bytes.
-    unsafe {
-        fastscan32_lut_avx2_ptr::<false>(packed_codes.as_ptr(), num_pairs, luts, out_u32);
-    }
-}
-
-#[target_feature(enable = "avx2")]
 pub(super) unsafe fn fastscan32_lut_blocks_avx2(
     packed_blocks: &[AlignedBlock32],
     luts: &[[u8; 16]],
@@ -271,21 +249,6 @@ pub(super) unsafe fn fastscan32_lut_blocks_avx2(
     );
     let code_ptr = packed_blocks.as_ptr().cast::<u8>();
     debug_assert_eq!(code_ptr.align_offset(32), 0);
-    // SAFETY: `AlignedBlock32` is 32-byte aligned and 32 bytes in size, so every
-    // `code_ptr.add(pair_idx * 32)` satisfies `_mm256_load_si256` alignment and bounds.
-    unsafe {
-        fastscan32_lut_avx2_ptr::<true>(code_ptr, num_pairs, luts, out_u32);
-    }
-}
-
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn fastscan32_lut_avx2_ptr<const ALIGNED: bool>(
-    code_ptr: *const u8,
-    num_pairs: usize,
-    luts: &[[u8; 16]],
-    out_u32: &mut [u32; 32],
-) {
     let mask_0f = _mm256_set1_epi8(0x0F);
     let zero = _mm256_setzero_si256();
     let mut acc32 = [_mm256_setzero_si256(); 4];
@@ -297,18 +260,11 @@ unsafe fn fastscan32_lut_avx2_ptr<const ALIGNED: bool>(
         let mut acc_hi16 = _mm256_setzero_si256();
 
         while pair_idx < chunk_end {
-            // SAFETY: `pair_idx < num_pairs`, so `code_ptr.add(pair_idx * 32)` has 32 valid bytes
-            // (and 32-byte alignment when `ALIGNED` is true), and `luts[2 * pair_idx]` /
-            // `luts[2 * pair_idx + 1]` are 16-byte arrays within bounds.
+            // SAFETY: `AlignedBlock32` is 32-byte aligned and 32 bytes in size, `pair_idx < num_pairs`,
+            // and `luts[2 * pair_idx]` / `luts[2 * pair_idx + 1]` are 16-byte arrays within bounds.
             let (codes, lut128_lo, lut128_hi) = unsafe {
-                let ptr = code_ptr.add(pair_idx * 32).cast::<__m256i>();
-                let codes = if ALIGNED {
-                    _mm256_load_si256(ptr)
-                } else {
-                    _mm256_loadu_si256(ptr)
-                };
                 (
-                    codes,
+                    _mm256_load_si256(code_ptr.add(pair_idx * 32).cast::<__m256i>()),
                     _mm_loadu_si128(luts.get_unchecked(2 * pair_idx).as_ptr().cast::<__m128i>()),
                     _mm_loadu_si128(
                         luts.get_unchecked(2 * pair_idx + 1)
@@ -386,144 +342,6 @@ fn fastscan_step_u16_avx2(
     *acc_hi16 = _mm256_add_epi16(*acc_hi16, _mm256_unpackhi_epi8(res_hi, zero));
 }
 
-// SAFETY: `ap` and `bp` must be valid to read 8 `u16` elements (`16` bytes) from `offset`.
-#[target_feature(enable = "avx2,fma,f16c")]
-#[inline]
-unsafe fn load_f16x8_pair(ap: *const u16, bp: *const u16, offset: usize) -> (__m256, __m256) {
-    // SAFETY: Caller guarantees 8 `u16` elements are readable at `offset` in both pointers.
-    unsafe {
-        (
-            _mm256_cvtph_ps(_mm_loadu_si128(ap.add(offset).cast::<__m128i>())),
-            _mm256_cvtph_ps(_mm_loadu_si128(bp.add(offset).cast::<__m128i>())),
-        )
-    }
-}
-
-// SAFETY: Requires `avx2,fma,f16c` CPU features and `a.len() == b.len()`.
-#[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn dot_f16_avx2_f16c(a: &[u16], b: &[u16]) -> f32 {
-    let len = a.len();
-    let (ap, bp) = (a.as_ptr(), b.as_ptr());
-    let mut offset = 0usize;
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
-
-    while offset + 16 <= len {
-        // SAFETY: `offset + 16 <= len` keeps all four 8-element `u16` loads in bounds.
-        let (a0, b0) = unsafe { load_f16x8_pair(ap, bp, offset) };
-        // SAFETY: `offset + 16 <= len` keeps the upper 8-element `u16` loads in bounds.
-        let (a1, b1) = unsafe { load_f16x8_pair(ap, bp, offset + 8) };
-        acc0 = _mm256_fmadd_ps(a0, b0, acc0);
-        acc1 = _mm256_fmadd_ps(a1, b1, acc1);
-        offset += 16;
-    }
-    while offset + 8 <= len {
-        // SAFETY: `offset + 8 <= len` keeps both 8-element `u16` loads in bounds.
-        let (a0, b0) = unsafe { load_f16x8_pair(ap, bp, offset) };
-        acc0 = _mm256_fmadd_ps(a0, b0, acc0);
-        offset += 8;
-    }
-    // SAFETY: AVX2 is active in this `target_feature` function.
-    let mut sum = unsafe { hsum_ps(_mm256_add_ps(acc0, acc1)) };
-    if offset < len {
-        sum += dot_f16_scalar(&a[offset..], &b[offset..]);
-    }
-    sum
-}
-
-// SAFETY: Requires `avx2,fma,f16c` CPU features and `a.len() == b.len()`.
-#[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn l2_squared_f16_avx2_f16c(a: &[u16], b: &[u16]) -> f32 {
-    let len = a.len();
-    let (ap, bp) = (a.as_ptr(), b.as_ptr());
-    let mut offset = 0usize;
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
-
-    while offset + 16 <= len {
-        // SAFETY: `offset + 16 <= len` keeps all four 8-element `u16` loads in bounds.
-        let (a0, b0) = unsafe { load_f16x8_pair(ap, bp, offset) };
-        // SAFETY: `offset + 16 <= len` keeps the upper 8-element `u16` loads in bounds.
-        let (a1, b1) = unsafe { load_f16x8_pair(ap, bp, offset + 8) };
-        let (d0, d1) = (_mm256_sub_ps(a0, b0), _mm256_sub_ps(a1, b1));
-        acc0 = _mm256_fmadd_ps(d0, d0, acc0);
-        acc1 = _mm256_fmadd_ps(d1, d1, acc1);
-        offset += 16;
-    }
-    while offset + 8 <= len {
-        // SAFETY: `offset + 8 <= len` keeps both 8-element `u16` loads in bounds.
-        let (a0, b0) = unsafe { load_f16x8_pair(ap, bp, offset) };
-        let d0 = _mm256_sub_ps(a0, b0);
-        acc0 = _mm256_fmadd_ps(d0, d0, acc0);
-        offset += 8;
-    }
-    // SAFETY: AVX2 is active in this `target_feature` function.
-    let mut sum = unsafe { hsum_ps(_mm256_add_ps(acc0, acc1)) };
-    if offset < len {
-        sum += l2_squared_f16_scalar(&a[offset..], &b[offset..]);
-    }
-    sum
-}
-
-// SAFETY: Requires `avx2,fma,f16c` CPU features and `a.len() == b.len()`.
-#[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn cosine_parts_f16_avx2_f16c(a: &[u16], b: &[u16]) -> (f32, f32, f32) {
-    let len = a.len();
-    let (ap, bp) = (a.as_ptr(), b.as_ptr());
-    let mut offset = 0usize;
-    let mut dot_acc = _mm256_setzero_ps();
-    let mut na_acc = _mm256_setzero_ps();
-    let mut nb_acc = _mm256_setzero_ps();
-
-    while offset + 8 <= len {
-        // SAFETY: `offset + 8 <= len` keeps both 8-element `u16` loads in bounds.
-        let (va, vb) = unsafe { load_f16x8_pair(ap, bp, offset) };
-        dot_acc = _mm256_fmadd_ps(va, vb, dot_acc);
-        na_acc = _mm256_fmadd_ps(va, va, na_acc);
-        nb_acc = _mm256_fmadd_ps(vb, vb, nb_acc);
-        offset += 8;
-    }
-    // SAFETY: AVX2 is active in this `target_feature` function.
-    let mut dot = unsafe { hsum_ps(dot_acc) };
-    // SAFETY: AVX2 is active in this `target_feature` function.
-    let mut na = unsafe { hsum_ps(na_acc) };
-    // SAFETY: AVX2 is active in this `target_feature` function.
-    let mut nb = unsafe { hsum_ps(nb_acc) };
-    for (&x, &y) in a[offset..].iter().zip(b[offset..].iter()) {
-        let (fx, fy) = (f16_to_f32(x), f16_to_f32(y));
-        dot += fx * fy;
-        na += fx * fx;
-        nb += fy * fy;
-    }
-    (dot, na, nb)
-}
-
-// SAFETY: Requires `avx2`, even `luts.len()`, and `packed_codes.len() == (luts.len() / 2) * 64`.
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn fastscan64_lut_avx2(
-    packed_codes: &[u8],
-    luts: &[[u8; 16]],
-    out_u32: &mut [u32; 64],
-) {
-    assert_eq!(luts.len() % 2, 0, "fastscan64 luts len must be even");
-    let num_pairs = luts.len() / 2;
-    assert_eq!(
-        packed_codes.len(),
-        num_pairs * 64,
-        "fastscan64 packed_codes length mismatch"
-    );
-    // SAFETY: Caller verified `num_pairs == luts.len() / 2` and `packed_codes` has `num_pairs * 64` bytes.
-    unsafe {
-        fastscan64_lut_avx2_ptr::<false>(
-            packed_codes.as_ptr(),
-            std::ptr::null(),
-            num_pairs,
-            luts,
-            out_u32,
-        );
-    }
-}
-
 // SAFETY: Requires `avx2`, even `luts.len()`, and `blocks_lo.len() == blocks_hi.len() == luts.len() / 2`.
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn fastscan64_lut_blocks_avx2(
@@ -548,23 +366,6 @@ pub(super) unsafe fn fastscan64_lut_blocks_avx2(
     let hi_ptr = blocks_hi.as_ptr().cast::<u8>();
     debug_assert_eq!(lo_ptr.align_offset(32), 0);
     debug_assert_eq!(hi_ptr.align_offset(32), 0);
-    // SAFETY: Both `blocks_lo` and `blocks_hi` are 32-byte aligned slices of `num_pairs * 32` bytes.
-    unsafe {
-        fastscan64_lut_avx2_ptr::<true>(lo_ptr, hi_ptr, num_pairs, luts, out_u32);
-    }
-}
-
-// SAFETY: When `FROM_BLOCKS` is true, `lo_ptr` and `hi_ptr` must be 32-byte aligned slices of
-// `num_pairs * 32` bytes; when false, `lo_ptr` must be valid for `num_pairs * 64` bytes.
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn fastscan64_lut_avx2_ptr<const FROM_BLOCKS: bool>(
-    lo_ptr: *const u8,
-    hi_ptr: *const u8,
-    num_pairs: usize,
-    luts: &[[u8; 16]],
-    out_u32: &mut [u32; 64],
-) {
     let mask_0f = _mm256_set1_epi8(0x0F);
     let zero = _mm256_setzero_si256();
     let mut acc32 = [_mm256_setzero_si256(); 8];
@@ -578,23 +379,12 @@ unsafe fn fastscan64_lut_avx2_ptr<const FROM_BLOCKS: bool>(
         let mut acc_hi16_b = _mm256_setzero_si256();
 
         while pair_idx < chunk_end {
-            // SAFETY: `pair_idx < num_pairs`, so both 32-byte code halves and both LUTs are in bounds.
+            // SAFETY: Both `blocks_lo` and `blocks_hi` are 32-byte aligned slices of
+            // `num_pairs * 32` bytes, `pair_idx < num_pairs`, and both LUTs are in bounds.
             let (codes_a, codes_b, lut128_lo, lut128_hi) = unsafe {
-                let (ca, cb) = if FROM_BLOCKS {
-                    (
-                        _mm256_load_si256(lo_ptr.add(pair_idx * 32).cast::<__m256i>()),
-                        _mm256_load_si256(hi_ptr.add(pair_idx * 32).cast::<__m256i>()),
-                    )
-                } else {
-                    let base = lo_ptr.add(pair_idx * 64);
-                    (
-                        _mm256_loadu_si256(base.cast::<__m256i>()),
-                        _mm256_loadu_si256(base.add(32).cast::<__m256i>()),
-                    )
-                };
                 (
-                    ca,
-                    cb,
+                    _mm256_load_si256(lo_ptr.add(pair_idx * 32).cast::<__m256i>()),
+                    _mm256_load_si256(hi_ptr.add(pair_idx * 32).cast::<__m256i>()),
                     _mm_loadu_si128(luts.get_unchecked(2 * pair_idx).as_ptr().cast::<__m128i>()),
                     _mm_loadu_si128(
                         luts.get_unchecked(2 * pair_idx + 1)
