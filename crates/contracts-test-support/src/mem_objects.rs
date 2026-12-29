@@ -32,7 +32,6 @@ struct State {
 pub struct MemObjects {
     state: Mutex<State>,
     export_id: [u8; 16],
-    strict_delete: bool,
     cloning: bool,
 }
 
@@ -47,19 +46,12 @@ impl MemObjects {
         Self {
             state: Mutex::new(State::default()),
             export_id: [1; 16],
-            strict_delete: false,
             cloning: false,
         }
     }
 
     pub fn with_export_id(mut self, export_id: [u8; 16]) -> Self {
         self.export_id = export_id;
-        self
-    }
-
-    /// Return [`Error::NotFound`] when deleting a key that does not exist under [`ObjectCondition::Any`].
-    pub fn with_strict_delete(mut self, strict: bool) -> Self {
-        self.strict_delete = strict;
         self
     }
 
@@ -262,11 +254,7 @@ impl ObjectService for MemObjects {
             .get(&(dataset.0, key.to_owned()))
             .map(|s| s.info.clone());
         match condition {
-            ObjectCondition::Any => {
-                if current.is_none() && self.strict_delete {
-                    return Err(Error::NotFound);
-                }
-            }
+            ObjectCondition::Any => {}
             ObjectCondition::Missing => {
                 if current.is_some() {
                     return Err(Error::Conflict("object already exists".into()));

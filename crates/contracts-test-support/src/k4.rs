@@ -44,9 +44,6 @@ impl<F: Fixture> K4<F> {
         Ok(())
     }
 
-    pub fn config(&self) -> &F {
-        &self.config
-    }
     pub fn shutdown(mut self) -> Result<()> {
         self.stop()
     }

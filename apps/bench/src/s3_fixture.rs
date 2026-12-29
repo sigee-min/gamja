@@ -2,10 +2,11 @@
 
 use crate::Result;
 use bytes::Bytes;
+use contracts::containers::Kind;
 use contracts::table::PlatformTableClient;
-use contracts_test_support::{MemObjects, MemTable};
+use contracts_test_support::{MemCatalog, MemObjects, MemTable};
 use futures_util::StreamExt;
-use model::{DatasetId, Error};
+use model::DatasetId;
 use s3s::{
     S3, S3Request,
     auth::Credentials,
@@ -20,49 +21,6 @@ pub struct S3Fixture {
     pub dataset: DatasetId,
     pub access_key: &'static str,
     pub secret_key: &'static str,
-    pub directory_error: &'static str,
-}
-
-impl contracts::containers::Directory for S3Fixture {
-    fn containers(
-        &self,
-        kind: contracts::containers::Kind,
-    ) -> model::Result<Vec<contracts::containers::Container>> {
-        if kind != contracts::containers::Kind::Bucket {
-            return Ok(Vec::new());
-        }
-        Ok(vec![contracts::containers::Container {
-            kind: contracts::containers::Kind::Bucket,
-            id: self.bucket.to_owned(),
-            name: self.bucket.to_owned(),
-            dataset: self.dataset.0,
-            revision: 1,
-            slot: 0,
-            read_only: false,
-            creation_token: None,
-        }])
-    }
-
-    fn create(
-        &self,
-        _: contracts::containers::Create,
-    ) -> model::Result<contracts::containers::Container> {
-        Err(Error::InvalidArgument(self.directory_error.into()))
-    }
-
-    fn delete(&self, _: contracts::containers::Kind, _: &str, _: u64) -> model::Result<()> {
-        Err(Error::InvalidArgument(self.directory_error.into()))
-    }
-
-    fn enter(&self, _: DatasetId) -> model::Result<Box<dyn Send + Sync>> {
-        Ok(Box::new(()))
-    }
-
-    fn bucket(&self, name: &str) -> model::Result<DatasetId> {
-        (name == self.bucket)
-            .then_some(self.dataset)
-            .ok_or(Error::NotFound)
-    }
 }
 
 impl s3::CredentialProvider for S3Fixture {
@@ -141,7 +99,13 @@ impl S3Fixture {
         let objects = Arc::new(MemObjects::new());
         let parts = Arc::new(MemObjects::new());
         let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
-        let mut cfg = s3::Config::new(s3::PersistentState { tables, parts }, Arc::new(self));
+        let directory = Arc::new(MemCatalog::read_only(vec![MemCatalog::container(
+            Kind::Bucket,
+            self.bucket,
+            self.dataset.0,
+            0,
+        )]));
+        let mut cfg = s3::Config::new(s3::PersistentState { tables, parts }, directory);
         cfg.security.credential_provider = Some(Arc::new(self));
         cfg.limits.storage_workers = workers;
         cfg.limits.read_workers = workers;

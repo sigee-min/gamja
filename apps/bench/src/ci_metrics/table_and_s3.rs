@@ -18,7 +18,6 @@ const S3_FIXTURE: S3Fixture = S3Fixture {
     dataset: DatasetId(11),
     access_key: "AKCIMETRICS1",
     secret_key: "SKCIMETRICS1SECRET",
-    directory_error: "static directory",
 };
 const S3_SEED: u64 = 0x5300_0526_0004;
 const S3_ITERS: usize = 24;

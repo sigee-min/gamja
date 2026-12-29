@@ -24,7 +24,6 @@ const S3_FIXTURE: S3Fixture = S3Fixture {
     dataset: DatasetId(7),
     access_key: "AKBENCH0001",
     secret_key: "SKBENCH0001SECRET",
-    directory_error: "bench static directory",
 };
 const SMALL_BYTES: usize = 4 * 1024;
 const MEDIUM_BYTES: usize = 64 * 1024;

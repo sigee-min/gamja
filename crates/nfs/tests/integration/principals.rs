@@ -21,10 +21,7 @@ fn fs_mode_666() -> Arc<RealNfsFs> {
 
 #[test]
 fn machine_clientid_isolates_cross_uid_state_locks_share_deny_and_handoff() {
-    let (fs, cfg) = (
-        fs_mode_666(),
-        Config::with_tables(Arc::new(MemoryTableStore::default()).client()),
-    );
+    let (fs, cfg) = (fs_mode_666(), Config::with_tables(mem_tables()));
     let old = start_srv(fs.clone(), cfg.clone());
     let mut c = Client::connect(old.local_addr());
     c.uid = 0;
@@ -123,10 +120,7 @@ fn machine_clientid_isolates_cross_uid_state_locks_share_deny_and_handoff() {
     new.shutdown().unwrap();
 
     // Same machine owner name under another UID cannot bypass share_deny.
-    let srv = start_srv(
-        fs_mode_666(),
-        Config::with_tables(Arc::new(MemoryTableStore::default()).client()),
-    );
+    let srv = start_srv(fs_mode_666(), Config::with_tables(mem_tables()));
     let mut c = Client::connect(srv.local_addr());
     c.uid = 0;
     let (id, root) = (c.identity(b"machine"), c.root());

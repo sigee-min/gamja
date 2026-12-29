@@ -8,17 +8,16 @@ use contracts::{
     branch::{BranchId, BranchRef, BranchScope, BranchStatus},
     branch_rpc::{BranchRpcReq, BranchRpcResp, StackBranchRpcReq, StackBranchRpcResp},
     table::{
-        AbortTransactReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp,
-        BatchGetTableKeys, BatchWriteReq, BatchWriteResp, BranchTableRpcReq, BranchTableRpcResp,
-        CommitTransactReq, CompactVectorsReq, CompactVectorsResp, ConditionCheck, DeleteItemReq,
-        DeleteItemResp, DistanceMetric, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
-        HybridScoredItem, Item, KeyAttribute, KeySchema, MultiVectorIndexSpec, MultiVectorQueryReq,
-        MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
-        PlatformTableClient, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-        QuantizationKind, QueryReq, QueryResp, ScanReq, ScanResp, ScoredTableItem, SparseIndexSpec,
-        SparseMetric, SparseTokenizerMode, TableConflict, TableId, TableKey, TableMetricsSnapshot,
-        TableName, TableOwnership, TablePort, TableScanPort, TableSchema, TableSpec,
-        TransactWriteAction, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        AttributeType, AttributeValue, BatchGetReq, BatchGetResp, BatchGetTableKeys,
+        BranchTableRpcReq, BranchTableRpcResp, CompactVectorsReq, CompactVectorsResp,
+        ConditionCheck, DeleteItemReq, DeleteItemResp, DistanceMetric, GetItemReq, GetItemResp,
+        HybridQueryReq, HybridQueryResp, HybridScoredItem, Item, KeyAttribute, KeySchema,
+        MultiVectorIndexSpec, MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort,
+        PartitionDirectorySnapshot, PartitionRange, PlatformTableClient, PrepareTransactReq,
+        PrepareTransactResp, PutItemReq, PutItemResp, QuantizationKind, QueryReq, QueryResp,
+        ScanReq, ScanResp, ScoredTableItem, SparseIndexSpec, SparseMetric, SparseTokenizerMode,
+        TableConflict, TableId, TableKey, TableName, TableOwnership, TablePort, TableScanPort,
+        TableSchema, TableSpec, TransactWriteAction, UpdateItemReq, UpdateItemResp,
         VectorCompression, VectorIndexSpec, VectorQueryReq, VectorQueryResp, VectorSearchHit,
         VectorSearchPort,
         expr::scan_segment,
@@ -145,7 +144,10 @@ fn map_cond(err: model::Error, check: ConditionCheck) -> model::Error {
     }
 }
 
-impl TablePort for RecordingBackend {
+impl contracts_test_support::TestTablePort for RecordingBackend {
+    fn delegate(&self) -> Option<&dyn TablePort> {
+        Some(self.mem.as_ref())
+    }
     fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
         self.mem
             .put_item(req)
@@ -173,12 +175,6 @@ impl TablePort for RecordingBackend {
         }
         self.mem.query(req)
     }
-    fn batch_get_snapshot(&self, entry: &BatchGetTableKeys) -> model::Result<BatchGetResp> {
-        if entry.table_id == self.schema.id {
-            self.recorded.lock().batch_gets.push(entry.clone());
-        }
-        self.mem.batch_get_snapshot(entry)
-    }
     fn batch_get(&self, req: &BatchGetReq) -> model::Result<BatchGetResp> {
         for table in &req.tables {
             if table.table_id == self.schema.id {
@@ -186,12 +182,6 @@ impl TablePort for RecordingBackend {
             }
         }
         self.mem.batch_get(req)
-    }
-    fn batch_write(&self, req: &BatchWriteReq) -> model::Result<BatchWriteResp> {
-        self.mem.batch_write(req)
-    }
-    fn transact_write(&self, req: &TransactWriteReq) -> model::Result<TransactWriteResp> {
-        self.mem.transact_write(req)
     }
     fn prepare_transact_item(
         &self,
@@ -207,14 +197,15 @@ impl TablePort for RecordingBackend {
             .prepare_transact_item(req)
             .map_err(|e| map_cond(e, check))
     }
-    fn commit_transact(&self, req: &CommitTransactReq) -> model::Result<()> {
-        self.mem.commit_transact(req)
-    }
-    fn abort_transact(&self, req: &AbortTransactReq) -> model::Result<()> {
-        self.mem.abort_transact(req)
-    }
-    fn table_metrics(&self, table_id: TableId) -> model::Result<TableMetricsSnapshot> {
-        self.mem.table_metrics(table_id)
+}
+
+impl TablePort for RecordingBackend {
+    contracts_test_support::impl_table_port!();
+    fn batch_get_snapshot(&self, entry: &BatchGetTableKeys) -> model::Result<BatchGetResp> {
+        if entry.table_id == self.schema.id {
+            self.recorded.lock().batch_gets.push(entry.clone());
+        }
+        self.mem.batch_get_snapshot(entry)
     }
 }
 
