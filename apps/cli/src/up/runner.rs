@@ -201,46 +201,46 @@ pub fn parse_issued_join_token(raw: &str) -> Result<Zeroizing<String>> {
     Ok(token)
 }
 
-pub fn parse_compose_ps_json(raw: &str) -> Result<Vec<ContainerStatus>> {
+pub fn parse_compose_ps_json(raw: &str) -> Result<BTreeMap<String, ContainerStatus>> {
+    let mut services = BTreeMap::new();
+    let mut record = |item: serde_json::Value| {
+        let field = |key: &str| {
+            item.get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let service = field("Service");
+        if !service.is_empty() {
+            services.insert(
+                service.clone(),
+                ContainerStatus {
+                    service,
+                    state: field("State"),
+                    health: field("Health"),
+                    status: field("Status"),
+                },
+            );
+        }
+    };
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let values: Vec<serde_json::Value> = if trimmed.starts_with('[') {
-        serde_json::from_str(trimmed).map_err(|err| {
+    if trimmed.starts_with('[') {
+        let items: Vec<_> = serde_json::from_str(trimmed).map_err(|err| {
             Error::backend_message(format!("invalid docker compose ps JSON array: {err}"))
-        })?
+        })?;
+        items.into_iter().for_each(record);
     } else {
-        trimmed
+        for line in trimmed
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
-            .map(|line| {
-                serde_json::from_str(line).map_err(|err| {
-                    Error::backend_message(format!("invalid docker compose ps NDJSON line: {err}"))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
-
-    let json_str = |val: &serde_json::Value, key: &str| {
-        val.get(key)
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_owned()
-    };
-    Ok(values
-        .into_iter()
-        .filter_map(|item| {
-            let service = json_str(&item, "Service");
-            (!service.is_empty()).then(|| ContainerStatus {
-                service,
-                state: json_str(&item, "State"),
-                health: json_str(&item, "Health"),
-                status: json_str(&item, "Status"),
-            })
-        })
-        .collect())
+        {
+            record(serde_json::from_str(line).map_err(|err| {
+                Error::backend_message(format!("invalid docker compose ps NDJSON line: {err}"))
+            })?);
+        }
+    }
+    Ok(services)
 }
 
 fn parse_tab3_lines(raw: &str) -> impl Iterator<Item = (&str, &str, Option<String>)> {

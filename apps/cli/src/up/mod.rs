@@ -39,7 +39,7 @@ use state::{
     owned_override_path, prepare_state_env, purge_state_dir, resolve_admin_password_path,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     ffi::OsString,
     fs::File,
     path::{Path, PathBuf},
@@ -92,15 +92,7 @@ pub struct LocalStatusSummary {
     pub admin_console_url: String,
     pub s3_endpoint: String,
     pub admin_password_file: PathBuf,
-    pub services: Vec<ServiceHealthRow>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ServiceHealthRow {
-    pub service: String,
-    pub state: String,
-    pub health: String,
-    pub status: String,
+    pub services: Vec<ContainerStatus>,
 }
 
 /// Return true if the default local state directory already has a bootstrapped stack.
@@ -418,7 +410,17 @@ pub fn execute_up(runner: &DockerComposeRunner, args: &UpArgs) -> Result<UpSumma
     let mut started_services = Vec::new();
     let mut tokens_issued_count = 0usize;
 
-    let ps_by_service = index_ps(runner.compose_ps(&ctx)?);
+    let ps_by_service = runner.compose_ps(&ctx)?;
+    let needs_start = |service: &str| {
+        !ps_by_service
+            .get(service)
+            .is_some_and(ContainerStatus::is_running_healthy)
+    };
+    let mut start = |services: &[&str]| -> Result<()> {
+        runner.compose_up_wait(&ctx, services, args.timeout_secs)?;
+        started_services.extend(services.iter().map(|s| (*s).to_owned()));
+        Ok(())
+    };
     let mut existing_volumes = index_project_volumes(&initial_inventory.volumes);
 
     ensure_initialized_targets(runner, &ctx, profile, &mut existing_volumes)?;
@@ -427,25 +429,13 @@ pub fn execute_up(runner: &DockerComposeRunner, args: &UpArgs) -> Result<UpSumma
         .controller_services()
         .iter()
         .copied()
-        .filter(|svc| {
-            !ps_by_service
-                .get(*svc)
-                .is_some_and(ContainerStatus::is_running_healthy)
-        })
+        .filter(|svc| needs_start(svc))
         .collect();
-    if !controllers_to_start.is_empty() {
-        runner.compose_up_wait(&ctx, &controllers_to_start, args.timeout_secs)?;
-        started_services.extend(controllers_to_start.iter().map(|s| (*s).to_owned()));
-    }
+    start(&controllers_to_start)?;
 
     let workloads_to_start: Vec<ServiceSpec> = workloads
-        .iter()
-        .copied()
-        .filter(|svc| {
-            !ps_by_service
-                .get(svc.service)
-                .is_some_and(ContainerStatus::is_running_healthy)
-        })
+        .into_iter()
+        .filter(|svc| needs_start(svc.service))
         .collect();
 
     if !workloads_to_start.is_empty() {
@@ -522,11 +512,7 @@ pub fn execute_up(runner: &DockerComposeRunner, args: &UpArgs) -> Result<UpSumma
                 .filter(|s| workload_startup_tier(s.role) == tier)
                 .map(|s| s.service)
                 .collect();
-            if names.is_empty() {
-                continue;
-            }
-            runner.compose_up_wait(&ctx, &names, args.timeout_secs)?;
-            started_services.extend(names.iter().map(|s| (*s).to_owned()));
+            start(&names)?;
         }
     }
 
@@ -627,40 +613,35 @@ pub fn execute_status(
         acquired.project_guard,
     )?;
 
-    let ps_by_service = index_ps(runner.compose_ps(&ctx)?);
-    let mut expected_services: Vec<&str> = saved.profile.controller_services().to_vec();
-    for svc in enabled_workloads(saved.profile, &saved.with) {
-        expected_services.push(svc.service);
-    }
-
-    let mut rows = Vec::with_capacity(expected_services.len());
-    let mut healthy_count = 0usize;
-    for svc in &expected_services {
-        match ps_by_service.get(*svc) {
-            Some(st) => {
-                if st.is_running_healthy() {
-                    healthy_count += 1;
-                }
-                rows.push(ServiceHealthRow {
-                    service: st.service.clone(),
-                    state: st.state.clone(),
-                    health: st.health.clone(),
-                    status: st.status.clone(),
-                });
-            }
-            None => rows.push(ServiceHealthRow {
-                service: (*svc).to_owned(),
-                state: "not_created".to_owned(),
-                health: "none".to_owned(),
-                status: "not created".to_owned(),
-            }),
-        }
-    }
+    let ps_by_service = runner.compose_ps(&ctx)?;
+    let workloads = enabled_workloads(saved.profile, &saved.with);
+    let services: Vec<_> = saved
+        .profile
+        .controller_services()
+        .iter()
+        .copied()
+        .chain(workloads.iter().map(|svc| svc.service))
+        .map(|service| {
+            ps_by_service
+                .get(service)
+                .cloned()
+                .unwrap_or_else(|| ContainerStatus {
+                    service: service.to_owned(),
+                    state: "not_created".to_owned(),
+                    health: "none".to_owned(),
+                    status: "not created".to_owned(),
+                })
+        })
+        .collect();
+    let healthy_count = services
+        .iter()
+        .filter(|row| row.is_running_healthy())
+        .count();
+    let expected_count = services.len();
 
     let default_pw_path = acquired.abs_state_dir.join("secrets/admin-password");
     let admin_pw_path = resolve_admin_password_path(&env_file, &ctx.compose_dir, &default_pw_path);
     let endpoints = derive_endpoints(&env_file, &admin_pw_path);
-    let expected_count = expected_services.len();
 
     Ok(LocalStatusSummary {
         mode: "local",
@@ -674,7 +655,7 @@ pub fn execute_status(
         admin_console_url: endpoints.admin_console_url,
         s3_endpoint: endpoints.s3_endpoint,
         admin_password_file: endpoints.admin_password_file,
-        services: rows,
+        services,
     })
 }
 
@@ -713,13 +694,6 @@ pub(crate) fn paths_match(a: &Path, b: &Path) -> bool {
     let ca = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
     let cb = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
     ca == cb
-}
-
-pub(crate) fn index_ps(items: Vec<ContainerStatus>) -> BTreeMap<String, ContainerStatus> {
-    items
-        .into_iter()
-        .map(|item| (item.service.clone(), item))
-        .collect()
 }
 
 fn merge_with_services(

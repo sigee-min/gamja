@@ -376,7 +376,10 @@ impl DockerComposeRunner {
         parse_pki_verification_output(&String::from_utf8_lossy(&stdout))
     }
 
-    pub(crate) fn compose_ps(&self, ctx: &ComposeContext) -> Result<Vec<ContainerStatus>> {
+    pub(crate) fn compose_ps(
+        &self,
+        ctx: &ComposeContext,
+    ) -> Result<BTreeMap<String, ContainerStatus>> {
         let mut args = Self::base_compose_args(ctx, &[]);
         args.extend([
             "ps".to_owned(),
