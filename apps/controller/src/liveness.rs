@@ -129,11 +129,9 @@ impl LivenessLeaseTable {
     pub fn record_heartbeat(
         &self,
         replica_id: ReplicaId,
-        _node_id: &str,
         now_ms: u64,
         in_flight_maintenance: Vec<MaintenanceKind>,
         last_status: Option<AgentStatus>,
-        _reported_degraded: bool,
     ) {
         let shard = self.shard(replica_id);
         {
@@ -163,7 +161,7 @@ impl LivenessLeaseTable {
     }
 
     /// Refresh volatile liveness for a node reported alive via upward tree aggregation.
-    pub fn record_alive(&self, replica_id: ReplicaId, _node_id: &str, now_ms: u64) {
+    pub fn record_alive(&self, replica_id: ReplicaId, now_ms: u64) {
         let shard = self.shard(replica_id);
         {
             let guard = shard.read();

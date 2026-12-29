@@ -217,15 +217,13 @@ fn record_alive_reports(
     if let Some(reporter_rec) = by_node.get(reporter) {
         consensus
             .ephemeral()
-            .record_alive(reporter_rec.replica_id, &reporter_rec.node_id, now_ms);
+            .record_alive(reporter_rec.replica_id, now_ms);
     }
     let mut accepted_alive = 0usize;
     let mut recover_to_active = Vec::new();
     for node_id in &req.alive_nodes {
         if let Some(agent) = by_node.get(node_id.as_str()) {
-            consensus
-                .ephemeral()
-                .record_alive(agent.replica_id, node_id, now_ms);
+            consensus.ephemeral().record_alive(agent.replica_id, now_ms);
             consensus
                 .ephemeral()
                 .clear_gray_failure_brake(agent.replica_id);

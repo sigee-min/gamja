@@ -203,24 +203,16 @@ impl EphemeralRuntime {
     pub(crate) fn record_heartbeat(
         &self,
         replica_id: ReplicaId,
-        node_id: &str,
         now_ms: u64,
         in_flight_maintenance: Vec<MaintenanceKind>,
         last_status: Option<AgentStatus>,
-        reported_degraded: bool,
     ) {
-        self.liveness.record_heartbeat(
-            replica_id,
-            node_id,
-            now_ms,
-            in_flight_maintenance,
-            last_status,
-            reported_degraded,
-        );
+        self.liveness
+            .record_heartbeat(replica_id, now_ms, in_flight_maintenance, last_status);
     }
 
-    pub fn record_alive(&self, replica_id: ReplicaId, node_id: &str, now_ms: u64) {
-        self.liveness.record_alive(replica_id, node_id, now_ms);
+    pub fn record_alive(&self, replica_id: ReplicaId, now_ms: u64) {
+        self.liveness.record_alive(replica_id, now_ms);
     }
 
     pub(crate) fn effective_heartbeat_ms(

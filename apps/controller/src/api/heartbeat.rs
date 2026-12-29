@@ -470,11 +470,9 @@ fn commit_ephemeral_entries(state: &ApiState, prepared: &[PreparedHeartbeat], no
         // Record volatile liveness/telemetry in EphemeralRuntime RAM (0 Raft WAL fsyncs, 0 revision bumps).
         state.consensus.ephemeral().record_heartbeat(
             entry.status.replica_id,
-            &entry.status.node_id,
             now_ms,
             entry.maintenance.clone(),
             Some(entry.status.clone()),
-            entry.status.node_state == NodeState::Degraded,
         );
     }
 }
