@@ -22,8 +22,10 @@ mod stream;
 pub mod test_support;
 use stream::stream_range_snapshot;
 
-pub(crate) use reconcile::{InFlightSplitGuard, abort_and_unfence_split, resolve_target_primary};
-pub use reconcile::{reconcile_all_table_splits, reconcile_table_split};
+pub(crate) use reconcile::{
+    InFlightSplitGuard, abort_and_unfence_split, reconcile_all_table_splits, reconcile_table_split,
+    resolve_target_primary,
+};
 
 use crate::{
     admin_proxy::parse_agent_addr,

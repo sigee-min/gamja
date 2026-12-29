@@ -41,7 +41,7 @@ fn log_term_at(
 impl ControllerStore {
     /// Build a new `ReplicatedBatch` at `last_log_order + 1` and durably append it to the
     /// segmented `replication::CatchupLog`.
-    pub fn stage_leader_batch(
+    pub(crate) fn stage_leader_batch(
         &self,
         term: AuthorityTerm,
         command: &ControllerCommand,
@@ -89,7 +89,7 @@ impl ControllerStore {
 
     /// Fetch whole batches strictly after `after_order` from local `replication::CatchupLog`,
     /// bounded by `max_entries` batches and `max_bytes` of payload (at least one batch when any exists).
-    pub fn fetch_batches_after(
+    pub(crate) fn fetch_batches_after(
         &self,
         after_order: u64,
         max_entries: usize,
@@ -102,7 +102,7 @@ impl ControllerStore {
 
     /// Follower handler for `QuorumReplica::replicate_batch`:
     /// validates term & log predecessor, fsyncs `catchup.log`, and applies newly committed entries.
-    pub fn handle_replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
+    pub(crate) fn handle_replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
         batch.validate()?;
         if batch.group != self.group_id {
             return Err(Error::InvalidArgument(
@@ -234,7 +234,7 @@ impl ControllerStore {
 
     /// Log cursor `(order, term)` of this replica's commit point, advertised by the leader in
     /// heartbeats so followers can verify it against their own log before committing.
-    pub fn commit_cursor(&self) -> Result<(u64, AuthorityTerm)> {
+    pub(crate) fn commit_cursor(&self) -> Result<(u64, AuthorityTerm)> {
         let guard = self.lock_inner()?;
         let committed = guard.meta.committed_order;
         let term = log_term_at(
@@ -253,7 +253,7 @@ impl ControllerStore {
 
     /// Whether the local log holds an entry at `order` created in `term`. By Log Matching this
     /// also proves the whole prefix through `order` agrees with the log that produced the cursor.
-    pub fn log_matches(&self, order: u64, term: AuthorityTerm) -> Result<bool> {
+    pub(crate) fn log_matches(&self, order: u64, term: AuthorityTerm) -> Result<bool> {
         let guard = self.lock_inner()?;
         Ok(log_term_at(
             &guard.log,
@@ -266,7 +266,7 @@ impl ControllerStore {
     /// Follower commit on a leader heartbeat: advance to `leader_commit` only when the local
     /// entry at that order carries `leader_commit_term`. A missing or divergent entry commits
     /// nothing; the leader repairs the log through `replicate_batch` first.
-    pub fn commit_matching(
+    pub(crate) fn commit_matching(
         &self,
         leader_commit: u64,
         leader_commit_term: AuthorityTerm,
@@ -294,7 +294,10 @@ impl ControllerStore {
     }
 
     /// Advance `committed_order` and deterministically apply all entries up to `target_commit`.
-    pub fn apply_committed_up_to(&self, target_commit: u64) -> Result<Vec<(u64, ApplyOutcome)>> {
+    pub(crate) fn apply_committed_up_to(
+        &self,
+        target_commit: u64,
+    ) -> Result<Vec<(u64, ApplyOutcome)>> {
         let mut guard = self.lock_inner()?;
         let (last_order, _) = log_last_cursor(
             &guard.log,
@@ -312,7 +315,7 @@ impl ControllerStore {
     }
 
     /// Serve `QuorumReplica::fetch_log` from the bounded segmented `replication::CatchupLog`.
-    pub fn handle_fetch_log(&self, req: FetchLogRequest) -> Result<FetchLogReply> {
+    pub(crate) fn handle_fetch_log(&self, req: FetchLogRequest) -> Result<FetchLogReply> {
         req.validate()?;
         if req.group != self.group_id {
             return Err(Error::InvalidArgument("FetchLog group mismatch".into()));

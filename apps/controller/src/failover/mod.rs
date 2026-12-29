@@ -9,7 +9,7 @@
 
 mod force_recover;
 
-pub use force_recover::execute_force_recover;
+pub(crate) use force_recover::execute_force_recover;
 
 use crate::{
     api::{error_response, ok_json, propose_error_response},
@@ -44,7 +44,7 @@ use transport::{
 static QUORUM_RESTORE_PROPOSE_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 /// Background 1-commit epoch failover detector hosted by [`crate::ControllerNode`].
-pub struct FailoverReconciler {
+pub(crate) struct FailoverReconciler {
     worker: Option<SupervisedWorker>,
 }
 
@@ -52,7 +52,7 @@ impl FailoverReconciler {
     /// Start the leader-gated background failover detector thread.
     /// When `failover_grace_ms == 0` or `failover_check_interval_ms == 0`, the background loop is
     /// disabled (manual reconcile ops still work when `failover_grace_ms > 0`).
-    pub fn start(consensus: Arc<ConsensusEngine>) -> Result<Self> {
+    pub(crate) fn start(consensus: Arc<ConsensusEngine>) -> Result<Self> {
         if !consensus.config().background_failover_reconciler_enabled() {
             return Ok(Self { worker: None });
         }

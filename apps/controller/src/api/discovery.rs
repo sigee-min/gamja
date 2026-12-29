@@ -116,33 +116,33 @@ pub(super) async fn handle_watch_delta(
         Err(err) => return propose_error_response(err),
     };
     let consensus = state.consensus.clone();
-    let ephemeral = state.ephemeral.clone();
     run_blocking("watch-delta worker failed", move || {
+        let build_reply = |since_rev: u64, max_entries: Option<usize>| {
+            let ephemeral = consensus.ephemeral();
+            let (revision, epoch, delta, full_snapshot, gate) = consensus
+                .store()
+                .watch_topology_delta(since_rev, max_entries, |agents| {
+                    ephemeral.merge_agents(agents)
+                });
+            WatchTopologyDeltaReply {
+                revision,
+                epoch,
+                leader_id,
+                leader_addr: leader_addr.to_string(),
+                delta,
+                full_snapshot,
+                active_features: gate
+                    .filter(|_| include_features)
+                    .map(|g| g.active_features.clone()),
+                next_snapshot_cursor: None,
+            }
+        };
         let query_since = if req.snapshot_cursor.is_some() {
             0
         } else {
             req.since_revision
         };
-        let (revision, epoch, delta, full_snapshot, gate) = match ephemeral.watch_topology_delta(
-            consensus.as_ref(),
-            query_since,
-            req.max_delta_entries,
-        ) {
-            Ok(res) => res,
-            Err(err) => return error_response(err),
-        };
-        let reply = WatchTopologyDeltaReply {
-            revision,
-            epoch,
-            leader_id,
-            leader_addr: leader_addr.to_string(),
-            delta,
-            full_snapshot,
-            active_features: gate
-                .filter(|_| include_features)
-                .map(|g| g.active_features.clone()),
-            next_snapshot_cursor: None,
-        };
+        let reply = build_reply(query_since, req.max_delta_entries);
         if reply.full_snapshot.is_some() {
             let cursor = req
                 .snapshot_cursor
@@ -159,23 +159,7 @@ pub(super) async fn handle_watch_delta(
             Err(_) if reply.delta.is_some() => {
                 // Covered incremental delta exceeded the binary frame budget; fall back cleanly
                 // to the bounded paged full-resync path instead of failing closed.
-                let (full_rev, full_epoch, full_delta, full_snap, gate) =
-                    match ephemeral.watch_topology_delta(consensus.as_ref(), 0, None) {
-                        Ok(res) => res,
-                        Err(err) => return error_response(err),
-                    };
-                let full_reply = WatchTopologyDeltaReply {
-                    revision: full_rev,
-                    epoch: full_epoch,
-                    leader_id,
-                    leader_addr: leader_addr.to_string(),
-                    delta: full_delta,
-                    full_snapshot: full_snap,
-                    active_features: gate
-                        .filter(|_| include_features)
-                        .map(|g| g.active_features.clone()),
-                    next_snapshot_cursor: None,
-                };
+                let full_reply = build_reply(0, None);
                 match contracts::controller::binary_codec::encode_full_resync_page(
                     &full_reply,
                     None,
@@ -206,7 +190,10 @@ pub(super) fn handle_cluster_snapshot(state: &ApiState) -> ControllerHttpRespons
         Ok(None) => [0u8; 32],
         Err(err) => return error_response(err),
     };
-    let agents = state.ephemeral.merge_agents(&store.agents_snapshot());
+    let agents = state
+        .consensus
+        .ephemeral()
+        .merge_agents(&store.agents_snapshot());
     let replica_groups = match store.list_replica_groups_arc() {
         Ok(g) => g,
         Err(err) => return error_response(err),

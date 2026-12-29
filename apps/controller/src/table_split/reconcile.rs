@@ -364,9 +364,9 @@ pub(super) fn recovered_reply(
 /// Aggregate failure returned by [`reconcile_all_table_splits`] when one or more
 /// independent table split operations fail during a sweep.
 #[derive(Debug)]
-pub struct TableSplitReconcileSweepError {
-    pub reconciled: usize,
-    pub failures: Vec<(TableId, Error)>,
+struct TableSplitReconcileSweepError {
+    reconciled: usize,
+    failures: Vec<(TableId, Error)>,
 }
 
 impl fmt::Display for TableSplitReconcileSweepError {
@@ -389,27 +389,31 @@ impl fmt::Display for TableSplitReconcileSweepError {
 
 impl std::error::Error for TableSplitReconcileSweepError {}
 
-fn run_reconcile_sweep<F>(
-    table_ids: impl IntoIterator<Item = TableId>,
-    mut reconcile_one: F,
-) -> std::result::Result<usize, ProposeError>
-where
-    F: FnMut(TableId) -> std::result::Result<bool, ProposeError>,
-{
+/// Deterministically reconcile all persisted in-flight [`TableSplitOp`] records on the leader
+/// that are not actively driven by this controller process.
+///
+/// Each table is reconciled independently: per-table failures are retained for retry and
+/// collected into a [`TableSplitReconcileSweepError`] instead of aborting the sweep, while
+/// leadership or quorum loss stops advancing further operations immediately.
+pub(crate) fn reconcile_all_table_splits(
+    consensus: &ConsensusEngine,
+) -> std::result::Result<usize, ProposeError> {
+    let _ = consensus.require_leader()?;
+    let ops = consensus.store().list_table_split_ops();
     let mut reconciled = 0usize;
     let mut failures: Vec<(TableId, Error)> = Vec::new();
-    for table_id in table_ids {
-        let Ok(_guard) = InFlightSplitGuard::try_acquire(table_id) else {
+    for op in ops {
+        let Ok(_guard) = InFlightSplitGuard::try_acquire(op.table_id) else {
             continue;
         };
-        match reconcile_one(table_id) {
+        match reconcile_table_split(consensus, op.table_id) {
             Ok(true) => reconciled += 1,
             Ok(false) => {}
             Err(err @ (ProposeError::NotLeader(_) | ProposeError::NoQuorum(_))) => {
                 return Err(err);
             }
             Err(ProposeError::Other(err)) => {
-                failures.push((table_id, err));
+                failures.push((op.table_id, err));
             }
         }
     }
@@ -423,20 +427,4 @@ where
             },
         )))
     }
-}
-
-/// Deterministically reconcile all persisted in-flight [`TableSplitOp`] records on the leader
-/// that are not actively driven by this controller process.
-///
-/// Each table is reconciled independently: per-table failures are retained for retry and
-/// collected into a [`TableSplitReconcileSweepError`] instead of aborting the sweep, while
-/// leadership or quorum loss stops advancing further operations immediately.
-pub fn reconcile_all_table_splits(
-    consensus: &ConsensusEngine,
-) -> std::result::Result<usize, ProposeError> {
-    let _ = consensus.require_leader()?;
-    let ops = consensus.store().list_table_split_ops();
-    run_reconcile_sweep(ops.into_iter().map(|op| op.table_id), |table_id| {
-        reconcile_table_split(consensus, table_id)
-    })
 }

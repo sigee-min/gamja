@@ -5,7 +5,7 @@
 use crate::store::AgentsSnapshot;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
-    agent::{AgentStatus, MaintenanceKind, NodeState},
+    agent::{AgentStatus, MaintenanceKind},
     controller::AgentRecord,
     replication::ReplicaId,
 };
@@ -15,7 +15,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -37,24 +37,18 @@ struct LeaseMeta {
 }
 
 struct LeaseEntry {
-    node_id: String,
     last_heartbeat_ms: AtomicU64,
-    reported_degraded: AtomicBool,
     meta: ArcSwap<LeaseMeta>,
 }
 
 impl LeaseEntry {
     fn new(
-        node_id: String,
         last_heartbeat_ms: u64,
         in_flight_maintenance: Vec<MaintenanceKind>,
         last_status: Option<AgentStatus>,
-        reported_degraded: bool,
     ) -> Self {
         Self {
-            node_id,
             last_heartbeat_ms: AtomicU64::new(last_heartbeat_ms),
-            reported_degraded: AtomicBool::new(reported_degraded),
             meta: ArcSwap::from_pointee(LeaseMeta {
                 in_flight_maintenance,
                 last_status,
@@ -126,7 +120,7 @@ impl LivenessLeaseTable {
     /// Returns `true` if `now_ms` falls within `leader_grace_window_ms` of `leader_elected_at_ms`.
     /// Used by deterministic time-controlled reconciliation; production wall-clock checks
     /// continue using monotonic [`Self::in_leader_grace_window`].
-    pub fn in_leader_grace_window_at(&self, now_ms: u64) -> bool {
+    pub(crate) fn in_leader_grace_window_at(&self, now_ms: u64) -> bool {
         let elected_ms = self.leader_elected_at_ms.load(Ordering::Acquire);
         elected_ms != 0 && now_ms.saturating_sub(elected_ms) < self.leader_grace_window_ms
     }
@@ -135,22 +129,17 @@ impl LivenessLeaseTable {
     pub fn record_heartbeat(
         &self,
         replica_id: ReplicaId,
-        node_id: &str,
+        _node_id: &str,
         now_ms: u64,
         in_flight_maintenance: Vec<MaintenanceKind>,
         last_status: Option<AgentStatus>,
-        reported_degraded: bool,
+        _reported_degraded: bool,
     ) {
         let shard = self.shard(replica_id);
         {
             let guard = shard.read();
-            if let Some(entry) = guard.get(&replica_id)
-                && entry.node_id == node_id
-            {
+            if let Some(entry) = guard.get(&replica_id) {
                 entry.last_heartbeat_ms.store(now_ms, Ordering::Release);
-                entry
-                    .reported_degraded
-                    .store(reported_degraded, Ordering::Release);
                 entry.meta.store(Arc::new(LeaseMeta {
                     in_flight_maintenance,
                     last_status,
@@ -159,14 +148,8 @@ impl LivenessLeaseTable {
             }
         }
         let mut guard = shard.write();
-        if let Some(entry) = guard.get_mut(&replica_id) {
-            if entry.node_id != node_id {
-                entry.node_id = node_id.to_owned();
-            }
+        if let Some(entry) = guard.get(&replica_id) {
             entry.last_heartbeat_ms.store(now_ms, Ordering::Release);
-            entry
-                .reported_degraded
-                .store(reported_degraded, Ordering::Release);
             entry.meta.store(Arc::new(LeaseMeta {
                 in_flight_maintenance,
                 last_status,
@@ -175,33 +158,25 @@ impl LivenessLeaseTable {
         }
         guard.insert(
             replica_id,
-            LeaseEntry::new(
-                node_id.to_owned(),
-                now_ms,
-                in_flight_maintenance,
-                last_status,
-                reported_degraded,
-            ),
+            LeaseEntry::new(now_ms, in_flight_maintenance, last_status),
         );
     }
 
     /// Refresh volatile liveness for a node reported alive via upward tree aggregation.
-    pub fn record_alive(&self, replica_id: ReplicaId, node_id: &str, now_ms: u64) {
+    pub fn record_alive(&self, replica_id: ReplicaId, _node_id: &str, now_ms: u64) {
         let shard = self.shard(replica_id);
         {
             let guard = shard.read();
             if let Some(entry) = guard.get(&replica_id) {
                 entry.last_heartbeat_ms.fetch_max(now_ms, Ordering::AcqRel);
-                entry.reported_degraded.store(false, Ordering::Release);
                 return;
             }
         }
         let mut guard = shard.write();
-        let entry = guard.entry(replica_id).or_insert_with(|| {
-            LeaseEntry::new(node_id.to_owned(), now_ms, Vec::new(), None, false)
-        });
+        let entry = guard
+            .entry(replica_id)
+            .or_insert_with(|| LeaseEntry::new(now_ms, Vec::new(), None));
         entry.last_heartbeat_ms.fetch_max(now_ms, Ordering::AcqRel);
-        entry.reported_degraded.store(false, Ordering::Release);
     }
 
     pub fn lease_count(&self) -> usize {
@@ -229,7 +204,7 @@ impl LivenessLeaseTable {
     /// Merge volatile RAM heartbeat timestamps & status onto durable `AgentRecord`s,
     /// borrowing directly from the persistent snapshot view without an intermediate `Vec`
     /// and sharing unchanged `Arc<AgentRecord>` handles without cloning.
-    pub fn merge_agents(&self, agents: &AgentsSnapshot) -> Vec<Arc<AgentRecord>> {
+    pub(crate) fn merge_agents(&self, agents: &AgentsSnapshot) -> Vec<Arc<AgentRecord>> {
         let guards: [_; LIVENESS_SHARDS] = std::array::from_fn(|idx| self.shards[idx].read());
         if guards.iter().all(|g| g.is_empty()) {
             return agents.to_vec();
@@ -243,15 +218,6 @@ impl LivenessLeaseTable {
             }
         }
         out
-    }
-
-    /// Merge volatile RAM heartbeat timestamp & status onto a single durable `AgentRecord`.
-    pub fn merge_agent(&self, mut agent: AgentRecord) -> AgentRecord {
-        let guard = self.shard(agent.replica_id).read();
-        if let Some(entry) = guard.get(&agent.replica_id) {
-            apply_entry_to_record(&mut agent, entry);
-        }
-        agent
     }
 }
 
@@ -287,9 +253,6 @@ fn overlay_entry_arc(agent: &Arc<AgentRecord>, entry: &LeaseEntry) -> Arc<AgentR
     let new_hb = (last_heartbeat_ms > agent.last_heartbeat_ms).then_some(last_heartbeat_ms);
     let meta = entry.meta.load();
     let new_status = compute_overlaid_status(agent, &meta);
-    if entry.reported_degraded.load(Ordering::Acquire) && agent.node_state == NodeState::Active {
-        // Volatile signal only; durable state stays authoritative unless transitioned.
-    }
     if new_hb.is_none() && new_status.is_none() {
         return Arc::clone(agent);
     }
@@ -301,18 +264,4 @@ fn overlay_entry_arc(agent: &Arc<AgentRecord>, entry: &LeaseEntry) -> Arc<AgentR
         updated.last_status = Some(status);
     }
     Arc::new(updated)
-}
-
-fn apply_entry_to_record(agent: &mut AgentRecord, entry: &LeaseEntry) {
-    let last_heartbeat_ms = entry.last_heartbeat_ms.load(Ordering::Acquire);
-    if last_heartbeat_ms > agent.last_heartbeat_ms {
-        agent.last_heartbeat_ms = last_heartbeat_ms;
-    }
-    let meta = entry.meta.load();
-    if let Some(status) = compute_overlaid_status(agent, &meta) {
-        agent.last_status = Some(status);
-    }
-    if entry.reported_degraded.load(Ordering::Acquire) && agent.node_state == NodeState::Active {
-        // Volatile signal only; durable state stays authoritative unless transitioned.
-    }
 }

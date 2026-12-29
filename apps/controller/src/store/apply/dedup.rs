@@ -57,7 +57,7 @@ pub(super) fn apply_deduplicated_command(
     let mut ring_tbl = tx.open_table(CLIENT_DEDUP_RING)?;
     ring_tbl.insert(seq.to_be_bytes().as_slice(), dedup.request_id.as_bytes())?;
 
-    let prune_before = seq.saturating_sub(ctx.max_dedup_entries.max(1) as u64);
+    let prune_before = seq.saturating_sub(crate::store::MAX_CLIENT_DEDUP_ENTRIES as u64);
     if prune_before > 0 {
         let mut stale = Vec::new();
         for row in ring_tbl.iter()? {

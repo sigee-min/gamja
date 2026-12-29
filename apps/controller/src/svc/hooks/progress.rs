@@ -1,8 +1,9 @@
 use super::{
-    Arc, AuthorityTerm, ConsensusEngine, ControllerCommand, ControllerStore, HookDlqEntry,
-    OutboxEventRecord, ProposeError,
+    Arc, AuthorityTerm, ConsensusEngine, ControllerCommand, ControllerStore, OutboxEventRecord,
+    ProposeError,
 };
 use crate::store::{HookTarget, PinnedEvent};
+use contracts::events::HookDlqEntry;
 use hooks::DeliveryProgress;
 use model::{Error, Result as ModelResult};
 

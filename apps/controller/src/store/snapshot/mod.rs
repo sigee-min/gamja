@@ -10,11 +10,12 @@ mod topology;
 pub use agent_index::AgentsSnapshot;
 use catalog::CatalogSnapshot;
 pub(in crate::store) use catalog::CatalogSnapshotDelta;
-pub use catalog::{PartitionDirectory, PlatformTableIds, TableCatalog};
+pub(crate) use catalog::TableCatalog;
+pub(in crate::store) use catalog::{PartitionDirectory, PlatformTableIds};
 pub(in crate::store) use db_load::build_snapshot_from_db;
 use ops::OpsSnapshot;
 pub(in crate::store) use ops::OpsSnapshotDelta;
-pub use persistent_map::PersistentMap;
+pub(in crate::store) use persistent_map::PersistentMap;
 use security::SecuritySnapshot;
 pub(in crate::store) use security::SecuritySnapshotDelta;
 use topology::{EphemeralDeltaRing, TopologySnapshot};
@@ -24,7 +25,7 @@ use super::{commands::RaftMeta, replication::log_last_cursor};
 use contracts::ops::ClusterFeatureGate;
 use replication::CatchupLog;
 
-pub fn default_cluster_feature_gate() -> ClusterFeatureGate {
+pub(super) fn default_cluster_feature_gate() -> ClusterFeatureGate {
     ClusterFeatureGate {
         min_node_version: env!("CARGO_PKG_VERSION").to_owned(),
         supported_features: vec![

@@ -12,15 +12,13 @@ mod types;
 
 pub(crate) use exec::{CONTROLLER_API_BLOCKING_WORKERS, ConsensusExecError};
 pub use read::{ReadConsistency, ReadLeader};
-pub(crate) use types::ControllerTlsMaterial;
 pub use types::{ConsensusRole, ProposeError};
 
 use crate::{
     config::{ControllerConfig, ControllerPeerConfig},
-    planes::{EphemeralControlPlane, EphemeralRuntime, SelfReplicaView},
+    ephemeral::{EphemeralRuntime, SelfReplicaView},
     store::ControllerStore,
 };
-use arc_swap::ArcSwap;
 use contracts::{
     controller::{ControllerPeerStatus, LeaderRedirect},
     replication::{AuthorityTerm, ReplicaId},
@@ -30,30 +28,25 @@ use exec::{ConsensusExecutor, DEFAULT_MAX_LINEARIZABLE_READS};
 use gateway_kit::{ShutdownSignal, SupervisedWorker};
 use model::{Result, time::Clock, token_bucket::MonotonicClock};
 use parking_lot::{FairMutex, Mutex, MutexGuard};
-use peers::{PeerRpcTransport, TlsPeerTransport};
+use peers::TlsPeerTransport;
 use pki::now_ms;
 use read::PendingReads;
 use std::{sync::Arc, time::Instant};
 use tokio::sync::watch;
 use transport::DirectPeerPool;
-use types::{ConsensusState, ProposeQueue, random_election_timeout};
+use types::{ConsensusState, ControllerTlsMaterial, ProposeQueue, random_election_timeout};
 use zeroize::Zeroizing;
 
 /// Thread-safe Raft-lite consensus & quorum replication coordinator for `gamja-controller`.
-///
-/// Implements [`crate::planes::DurableControlPlane`] for strongly consistent Raft state while
-/// delegating high-churn volatile runtime state (agent liveness, peer health, ephemeral events,
-/// and webhook caches) to an injected [`EphemeralControlPlane`].
 pub struct ConsensusEngine {
     pub(in crate::consensus) config: ControllerConfig,
     pub(in crate::consensus) advertise_addr: Arc<str>,
     pub(in crate::consensus) peers: Arc<[Arc<ControllerPeerConfig>]>,
     pub(in crate::consensus) store: Arc<ControllerStore>,
-    pub(in crate::consensus) tls: Arc<ArcSwap<ControllerTlsMaterial>>,
     pub(in crate::consensus) peer_pool: DirectPeerPool,
     pub(in crate::consensus) dispatcher: PeerRpcDispatcher,
     pub(in crate::consensus) state: Mutex<ConsensusState>,
-    pub(in crate::consensus) lease_clock: Arc<dyn Clock>,
+    pub(in crate::consensus) lease_clock: MonotonicClock,
     pub(in crate::consensus) propose_lock: Mutex<()>,
     pub(in crate::consensus) propose_queue: Mutex<ProposeQueue>,
     // Concurrent creates read the same catalog watermark before group commit.
@@ -62,7 +55,7 @@ pub struct ConsensusEngine {
     heartbeat_round: Mutex<()>,
     pending_reads: PendingReads,
     pub(in crate::consensus) executor: ConsensusExecutor,
-    pub(in crate::consensus) ephemeral: Arc<dyn EphemeralControlPlane>,
+    pub(in crate::consensus) ephemeral: Arc<EphemeralRuntime>,
     pub(in crate::consensus) revision_tx: watch::Sender<u64>,
     pub(in crate::consensus) shutdown_signal: ShutdownSignal,
     pub(in crate::consensus) worker: Mutex<Option<SupervisedWorker>>,
@@ -77,58 +70,22 @@ impl ConsensusEngine {
         key_pem: Zeroizing<Vec<u8>>,
     ) -> Result<Arc<Self>> {
         let leader_grace_ms = config.heartbeat_interval_ms.saturating_mul(2);
-        let ephemeral: Arc<dyn EphemeralControlPlane> = Arc::new(EphemeralRuntime::new(
+        let ephemeral = Arc::new(EphemeralRuntime::new(
             leader_grace_ms,
             &config.peers,
             &store,
         )?);
-        Self::with_ephemeral(config, store, ephemeral, ca_pem, cert_pem, key_pem)
-    }
-
-    /// Construct a [`ConsensusEngine`] wired to an explicit [`EphemeralControlPlane`] port.
-    pub fn with_ephemeral(
-        config: ControllerConfig,
-        store: Arc<ControllerStore>,
-        ephemeral: Arc<dyn EphemeralControlPlane>,
-        ca_pem: Vec<u8>,
-        cert_pem: Vec<u8>,
-        key_pem: Zeroizing<Vec<u8>>,
-    ) -> Result<Arc<Self>> {
-        let tls = Arc::new(ArcSwap::from_pointee(ControllerTlsMaterial {
+        let peer_pool = if ca_pem.is_empty() && cert_pem.is_empty() && key_pem.is_empty() {
+            DirectPeerPool::new_plaintext()
+        } else {
+            DirectPeerPool::new_mtls(&ca_pem, &cert_pem, &key_pem)?
+        };
+        let transport = Arc::new(TlsPeerTransport::new(ControllerTlsMaterial {
             ca_pem,
             cert_pem,
             key_pem,
         }));
-        let transport: Arc<dyn PeerRpcTransport> =
-            Arc::new(TlsPeerTransport::new(Arc::clone(&tls)));
-        Self::build(
-            config,
-            store,
-            ephemeral,
-            tls,
-            transport,
-            Arc::new(MonotonicClock::new()),
-            DEFAULT_MAX_LINEARIZABLE_READS,
-        )
-    }
-
-    fn build(
-        config: ControllerConfig,
-        store: Arc<ControllerStore>,
-        ephemeral: Arc<dyn EphemeralControlPlane>,
-        tls: Arc<ArcSwap<ControllerTlsMaterial>>,
-        transport: Arc<dyn PeerRpcTransport>,
-        lease_clock: Arc<dyn Clock>,
-        max_linearizable_reads: usize,
-    ) -> Result<Arc<Self>> {
-        let peer_pool = {
-            let mat = tls.load();
-            if mat.ca_pem.is_empty() && mat.cert_pem.is_empty() && mat.key_pem.is_empty() {
-                DirectPeerPool::new_plaintext()
-            } else {
-                DirectPeerPool::new_mtls(&mat.ca_pem, &mat.cert_pem, &mat.key_pem)?
-            }
-        };
+        let lease_clock = MonotonicClock::new();
         let mut meta = store.raft_meta();
         let now = Instant::now();
         let lease_now_ms = lease_clock.now_ms();
@@ -158,14 +115,14 @@ impl ConsensusEngine {
             ephemeral.on_become_leader(now_ms());
         }
         let dispatcher = PeerRpcDispatcher::new(&peers, Arc::clone(&store), transport);
-        let executor = ConsensusExecutor::new(config.node_id.clone(), max_linearizable_reads);
+        let executor =
+            ConsensusExecutor::new(config.node_id.clone(), DEFAULT_MAX_LINEARIZABLE_READS);
 
         let engine = Arc::new(Self {
             config,
             advertise_addr,
             peers,
             store,
-            tls,
             peer_pool,
             dispatcher,
             state: Mutex::new(ConsensusState {
@@ -201,7 +158,7 @@ impl ConsensusEngine {
     }
 
     /// Start the background election / heartbeat driver thread (no-op for `r=1`).
-    pub fn start_background(self: &Arc<Self>) -> Result<()> {
+    pub(crate) fn start_background(self: &Arc<Self>) -> Result<()> {
         if self.config.peers.is_empty() {
             return Ok(());
         }
@@ -238,7 +195,7 @@ impl ConsensusEngine {
             .await
     }
 
-    pub fn shutdown(&self) {
+    pub(crate) fn shutdown(&self) {
         self.shutdown_signal.notify_shutdown();
         self.executor.shutdown();
         self.dispatcher.stop_accepting();
@@ -248,7 +205,7 @@ impl ConsensusEngine {
         self.dispatcher.join_workers();
     }
 
-    pub fn config(&self) -> &ControllerConfig {
+    pub(crate) fn config(&self) -> &ControllerConfig {
         &self.config
     }
 
@@ -256,30 +213,14 @@ impl ConsensusEngine {
         &self.store
     }
 
-    /// Access the decoupled [`EphemeralControlPlane`] port for volatile runtime state.
-    pub fn ephemeral(&self) -> &Arc<dyn EphemeralControlPlane> {
+    /// Access the volatile ephemeral runtime state.
+    pub(crate) fn ephemeral(&self) -> &Arc<EphemeralRuntime> {
         &self.ephemeral
     }
 
     /// Access the bounded outbound direct-peer client pool (`AgentClient` / `TableClient` / RPC extensions).
-    pub fn peer_pool(&self) -> &DirectPeerPool {
+    pub(crate) fn peer_pool(&self) -> &DirectPeerPool {
         &self.peer_pool
-    }
-
-    /// Atomically reload controller mTLS credentials and invalidate stale cached peer clients.
-    pub fn reload_tls(
-        &self,
-        ca_pem: Vec<u8>,
-        cert_pem: Vec<u8>,
-        key_pem: Zeroizing<Vec<u8>>,
-    ) -> Result<()> {
-        self.peer_pool.reload_mtls(&ca_pem, &cert_pem, &key_pem)?;
-        self.tls.store(Arc::new(ControllerTlsMaterial {
-            ca_pem,
-            cert_pem,
-            key_pem,
-        }));
-        Ok(())
     }
 
     pub fn subscribe_revision(&self) -> watch::Receiver<u64> {
@@ -295,7 +236,7 @@ impl ConsensusEngine {
     }
 
     /// Term for which this leader has committed its startup Raft Noop barrier, if any.
-    pub fn barrier_committed_term(&self) -> Option<u64> {
+    pub(crate) fn barrier_committed_term(&self) -> Option<u64> {
         self.state.lock().barrier_committed_term
     }
 
@@ -337,7 +278,7 @@ impl ConsensusEngine {
         }
     }
 
-    pub fn leader_redirect(&self, message: &str) -> LeaderRedirect {
+    pub(crate) fn leader_redirect(&self, message: &str) -> LeaderRedirect {
         let st = self.state.lock();
         LeaderRedirect {
             leader_id: st.leader_id,
@@ -348,7 +289,7 @@ impl ConsensusEngine {
     }
 
     /// Return current status of all controller replicas (self + peers) for `ClusterSnapshot`.
-    pub fn controller_statuses(&self) -> Vec<ControllerPeerStatus> {
+    pub(crate) fn controller_statuses(&self) -> Vec<ControllerPeerStatus> {
         let (is_leader, leader_id) = {
             let st = self.state.lock();
             (st.role == ConsensusRole::Leader, st.leader_id)

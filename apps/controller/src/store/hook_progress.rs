@@ -48,7 +48,7 @@ impl HookTarget {
 
 impl ControllerStore {
     /// Both the revision and all registrations come from one published snapshot.
-    pub fn hook_registrations(&self) -> (u64, Vec<Arc<HookRegistration>>) {
+    pub(crate) fn hook_registrations(&self) -> (u64, Vec<Arc<HookRegistration>>) {
         let snap = self.snapshot.load();
         (
             snap.topology.meta.domain_revisions.hooks,
@@ -56,7 +56,7 @@ impl ControllerStore {
         )
     }
 
-    pub fn verify_hook_pin(&self, record: &OutboxEventRecord) -> model::Result<()> {
+    pub(crate) fn verify_hook_pin(&self, record: &OutboxEventRecord) -> model::Result<()> {
         let snap = self.snapshot.load();
         if !snap
             .ops
@@ -71,11 +71,11 @@ impl ControllerStore {
         Ok(())
     }
 
-    pub fn hook_record_pinned(&self, seq: u64) -> bool {
+    pub(crate) fn hook_record_pinned(&self, seq: u64) -> bool {
         self.snapshot.load().ops.hook_batch.get(&seq).is_some()
     }
 
-    pub fn hook_dispatch_batch(
+    pub(crate) fn hook_dispatch_batch(
         &self,
         cursor: u64,
         limit: usize,
@@ -87,7 +87,7 @@ impl ControllerStore {
         Ok(snap.ops.hook_batch.values().take(limit).cloned().collect())
     }
 
-    pub fn hook_target_complete(&self, target: &HookTarget) -> bool {
+    pub(crate) fn hook_target_complete(&self, target: &HookTarget) -> bool {
         let snap = self.snapshot.load();
         target.seq <= snap.topology.meta.outbox_dispatch_cursor
             || snap.ops.hook_outcomes.get(target).is_some()

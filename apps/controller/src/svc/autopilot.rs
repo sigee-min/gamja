@@ -1,6 +1,6 @@
 //! Day-2 Auto-Pilot controller endpoints and safety guards:
 //! - `/v1/ctrl/drain` (`DrainNodeRequest`/`DrainNodeReply` setting `NodeState::Maintenance` + evacuations)
-//! - `/v1/ctrl/placement-policy` (`PlacementPolicyRecord` / `ClusterPlacementPolicyRecord`)
+//! - `/v1/ctrl/placement-policy` (`PlacementPolicyRecord`)
 //! - `/v1/ctrl/erasure-status` (Zero-Knob `ErasurePolicy::Auto` resolution + `next_upgrade_hint`)
 //! - Gray-Failure Detector (`Degraded`) with Hard Cascading Isolation Brake + `CloudEvent` emission.
 
@@ -14,15 +14,12 @@ use crate::{
     api::{error_response, ok_json, propose_error_response},
     audit::AuditInput,
     consensus::ConsensusEngine,
-    planes::GrayFailureBrakeNotice,
+    ephemeral::GrayFailureBrakeNotice,
     store::ControllerCommand,
 };
 use contracts::{
     agent::{AgentAdmin, NodeState, NodeStateRequest},
-    controller::{
-        AgentRecord, DrainNodeReply, DrainNodeRequest, PeerRole, PlacementPolicyRecord,
-        ReplicaGroupRecord,
-    },
+    controller::{AgentRecord, DrainNodeReply, DrainNodeRequest, PeerRole, ReplicaGroupRecord},
     events::CloudEvent,
     replication::{ReplicaId, quorum_size, resolve_scheme},
 };
@@ -30,9 +27,6 @@ use model::{Error, Result};
 use pki::{PeerPrincipal, now_ms};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use transport::{ControllerHttpResponse, control::ErasureStatusReply};
-
-/// Canonical placement policy alias matching Day-2 Auto-Pilot control-plane schema.
-pub type ClusterPlacementPolicyRecord = PlacementPolicyRecord;
 
 /// Result of running the Gray-Failure Detector + Hard Cascading Isolation Brake.
 #[derive(Clone, Debug)]
@@ -49,7 +43,7 @@ pub struct GrayFailureDecision {
 ///
 /// When blocked, refuses state changes and emits canonical `CloudEvent`
 /// `node.gray_failure_brake_triggered`.
-pub fn evaluate_gray_failure_brake(
+pub(crate) fn evaluate_gray_failure_brake(
     consensus: &ConsensusEngine,
     agents: &[Arc<AgentRecord>],
     groups: &[Arc<ReplicaGroupRecord>],
