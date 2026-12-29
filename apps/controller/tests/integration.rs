@@ -38,6 +38,29 @@ mod integration {
     };
     use transport::{ShieldRpcExtension, ShieldRpcHandler, ShieldRpcReq, ShieldRpcResp};
 
+    #[test]
+    fn single_nodes_hold_advertised_listeners_until_shutdown() -> Result<()> {
+        let start = |id| {
+            SingleNode::start_with(id, |cfg| {
+                assert_eq!(cfg.advertise_addr, format!("https://{}", cfg.bind));
+                assert_eq!(
+                    std::net::TcpListener::bind(cfg.bind).unwrap_err().kind(),
+                    std::io::ErrorKind::AddrInUse
+                );
+            })
+        };
+        let a = start("listener-a")?;
+        let b = start("listener-b")?;
+        assert_ne!(a.cfg.bind, b.cfg.bind);
+        for node in [a, b] {
+            common::topology(&node.admin)?;
+            let addr = node.cfg.bind;
+            node.shutdown()?;
+            assert!(std::net::TcpStream::connect(addr).is_err());
+        }
+        Ok(())
+    }
+
     #[derive(Default)]
     struct MockWormShieldState {
         locks: Mutex<BTreeMap<String, u64>>,

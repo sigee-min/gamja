@@ -363,7 +363,7 @@ fn controller_rpc_delivery_contracts() -> Result<()> {
     let mut srvs = Vec::new();
     let o = [0u8, 1].map(|id| {
         let (sc, sk) = tp.issue_bytes(PeerRole::Controller, "m").unwrap();
-        let (port, st) = (super::common::free_port(), st.clone());
+        let st = st.clone();
         let h: Arc<transport::ControllerHandler> = Arc::new(move |req| {
             let mut g = st.lock();
             g.0.push((id, req.content_type, req.body));
@@ -371,14 +371,19 @@ fn controller_rpc_delivery_contracts() -> Result<()> {
             Box::pin(async move { (tokio::time::sleep(Duration::from_millis(ms)).await, r).1 })
         });
         let m = Ms::default().with_controller_api(h);
-        let cfg = Sc::mtls((Ipv4Addr::LOCALHOST, port).into());
-        srvs.push(transport::start_controller_tls(cfg, m, &sc, &sk, tp.ca_bytes()).unwrap());
-        format!("https://127.0.0.1:{port}")
+        let cfg = Sc::mtls((Ipv4Addr::LOCALHOST, 0).into());
+        let server = transport::start_controller_tls(cfg, m, &sc, &sk, tp.ca_bytes()).unwrap();
+        let url = format!("https://{}", server.address());
+        srvs.push(server);
+        url
     });
     let ok_b = bc::encode_watch_topology_delta_reply(&de(
         r#"{"revision":1,"epoch":1,"leader_id":"00000000000000000000000000000001","leader_addr":"https://127.0.0.1:1"}"#,
     ))?;
-    let dead = format!("https://127.0.0.1:{}", super::common::free_port());
+    let dead = format!(
+        "https://{}",
+        transport::PreboundListener::bind_loopback_ephemeral()?.addr()
+    );
     let s = [o.to_vec(), vec![dead, o[1].clone()]];
     let clis = s.map(|v| ControllerClient::connect_mtls(v, tp.ca_bytes(), &cc, &ck).unwrap());
     clis[0].with_timeout(Duration::from_millis(80))?;
