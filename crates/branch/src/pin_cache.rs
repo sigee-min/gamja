@@ -19,12 +19,9 @@ use std::{
 };
 use volume::{Snapshot, Transaction};
 
-/// Pin presence is unknown (initial or post-delete); next write must scan `keys::PIN` once.
-pub const STATE_UNKNOWN: u8 = 0;
-/// Verified zero active `\x82branch_pin/` entries exist in the backing store.
-pub const STATE_ABSENT: u8 = 1;
-/// At least one active `\x82branch_pin/` entry exists (or is being committed).
-pub const STATE_PRESENT: u8 = 2;
+const STATE_UNKNOWN: u8 = 0;
+const STATE_ABSENT: u8 = 1;
+const STATE_PRESENT: u8 = 2;
 
 const STATE_MASK: u64 = 0b11;
 const EPOCH_SHIFT: u32 = 2;
@@ -48,8 +45,7 @@ const fn unpack_epoch(packed: u64) -> u64 {
     packed >> EPOCH_SHIFT
 }
 
-/// Direct scan-backed check for any history pin entry inside a write `Transaction`.
-pub fn has_any_branch_pins_tx(tx: &mut Transaction<'_>) -> Result<bool> {
+fn has_any_branch_pins_tx(tx: &mut Transaction<'_>) -> Result<bool> {
     let scan = tx.scan(Some(pins::PREFIX), 1)?;
     Ok(scan
         .entries
@@ -69,7 +65,6 @@ pub struct BranchPinPresenceCache {
     frontier: RwLock<()>,
     table_history: parking_lot::Mutex<()>,
     packed: CachePadded<AtomicU64>,
-    scan_count: AtomicU64,
 }
 
 #[cfg(feature = "test-frontier")]
@@ -115,13 +110,12 @@ impl Default for BranchPinPresenceCache {
 }
 
 impl BranchPinPresenceCache {
-    /// Construct a cache initialized to [`STATE_UNKNOWN`] (fail-closed until verified).
+    /// Construct a cache initialized to `UNKNOWN` (fail-closed until verified).
     pub fn new() -> Self {
         Self {
             frontier: RwLock::new(()),
             table_history: parking_lot::Mutex::new(()),
             packed: CachePadded::new(AtomicU64::new(pack(0, STATE_UNKNOWN))),
-            scan_count: AtomicU64::new(0),
         }
     }
 
@@ -162,15 +156,10 @@ impl BranchPinPresenceCache {
         self.frontier.write()
     }
 
-    /// Record that a `\x82branch_pin/` entry is about to be committed.
-    ///
-    /// MUST be called **before** committing the pin transaction so no concurrent or
-    /// subsequent write can ever observe a stale [`STATE_ABSENT`] state.
-    pub fn note_pin_created(&self) {
+    fn transition(&self, state: u8) {
         let mut cur = self.packed.load(Ordering::Acquire);
         loop {
-            let next_epoch = unpack_epoch(cur).wrapping_add(1) & EPOCH_MASK;
-            let next = pack(next_epoch, STATE_PRESENT);
+            let next = pack(unpack_epoch(cur).wrapping_add(1) & EPOCH_MASK, state);
             match self
                 .packed
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
@@ -179,28 +168,25 @@ impl BranchPinPresenceCache {
                 Err(actual) => cur = actual,
             }
         }
+    }
+
+    /// Record that a `\x82branch_pin/` entry is about to be committed.
+    ///
+    /// MUST be called **before** committing the pin transaction so no concurrent or
+    /// subsequent write can ever observe a stale `ABSENT` state.
+    pub fn note_pin_created(&self) {
+        self.transition(STATE_PRESENT);
     }
 
     /// Record that a `\x82branch_pin/` entry was deleted (or a pin creation rolled back).
     ///
-    /// Transitions atomically to `(epoch + 1, STATE_UNKNOWN)` so the next write re-verifies
+    /// Transitions atomically to `(epoch + 1, UNKNOWN)` so the next write re-verifies
     /// once via `keys::PIN` scan and settles accurately to `ABSENT` or `PRESENT`.
     pub fn note_pin_deleted(&self) {
-        let mut cur = self.packed.load(Ordering::Acquire);
-        loop {
-            let next_epoch = unpack_epoch(cur).wrapping_add(1) & EPOCH_MASK;
-            let next = pack(next_epoch, STATE_UNKNOWN);
-            match self
-                .packed
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return,
-                Err(actual) => cur = actual,
-            }
-        }
+        self.transition(STATE_UNKNOWN);
     }
 
-    /// Returns `true` when the cache is currently marked [`STATE_PRESENT`] (including during an
+    /// Returns `true` when the cache is currently marked `PRESENT` (including during an
     /// in-flight `note_pin_created` transition before the pin transaction finishes committing).
     #[inline]
     pub fn is_present(&self) -> bool {
@@ -208,13 +194,13 @@ impl BranchPinPresenceCache {
     }
 
     /// Return whether any `\x82branch_pin/` entries exist in `tx`, hitting an O(1) atomic
-    /// fast path when cached as [`STATE_ABSENT`].
+    /// fast path when cached as `ABSENT`.
     pub fn has_any_pins_tx(&self, tx: &mut Transaction<'_>) -> Result<bool> {
         self.has_any_pins_with(|| has_any_branch_pins_tx(tx))
     }
 
     /// Return whether any `\x82branch_pin/` entries exist in `snap`, hitting an O(1) atomic
-    /// fast path when cached as [`STATE_ABSENT`].
+    /// fast path when cached as `ABSENT`.
     pub fn has_any_pins_snap(&self, snap: &Snapshot) -> Result<bool> {
         self.has_any_pins_with(|| has_any_branch_pins_snap(snap))
     }
@@ -228,17 +214,12 @@ impl BranchPinPresenceCache {
         if unpack_state(before) == STATE_ABSENT {
             return Ok(false);
         }
-        self.scan_count.fetch_add(1, Ordering::Relaxed);
         let present = scan()?;
         self.settle_after_scan(before, present);
         Ok(present)
     }
 
-    /// Attempt to settle the cached state after observing `present` for a scan started at `before`.
-    ///
-    /// Fails closed if `mutation_epoch` or `state` changed concurrently, and never downgrades
-    /// `PRESENT -> ABSENT` without an intervening `note_pin_deleted()` (`UNKNOWN`) transition.
-    pub fn settle_after_scan(&self, before: u64, present: bool) {
+    fn settle_after_scan(&self, before: u64, present: bool) {
         let state_before = unpack_state(before);
         let epoch_before = unpack_epoch(before);
         let desired_state = if present {
@@ -255,22 +236,6 @@ impl BranchPinPresenceCache {
         let _ = self
             .packed
             .compare_exchange(before, desired, Ordering::AcqRel, Ordering::Acquire);
-    }
-
-    pub fn state(&self) -> u8 {
-        unpack_state(self.packed.load(Ordering::Acquire))
-    }
-
-    pub fn mutation_epoch(&self) -> u64 {
-        unpack_epoch(self.packed.load(Ordering::Acquire))
-    }
-
-    pub fn scan_count(&self) -> u64 {
-        self.scan_count.load(Ordering::Acquire)
-    }
-
-    pub fn snapshot_token(&self) -> u64 {
-        self.packed.load(Ordering::Acquire)
     }
 }
 
@@ -321,13 +286,13 @@ fn new_cache(entry: &mut Entry) -> Arc<BranchPinPresenceCache> {
     install(&mut entry.pins, BranchPinPresenceCache::new())
 }
 
-/// Reopened stores start in [`STATE_UNKNOWN`].
+/// Reopened stores start in `UNKNOWN`.
 pub fn for_store(id: [u8; 16]) -> Arc<BranchPinPresenceCache> {
     shared(id, |e| &e.pins, new_cache)
 }
 
 /// Never create a cache on a write path that should fall back to scanning pins.
-pub fn lookup_store(id: [u8; 16]) -> Option<Arc<BranchPinPresenceCache>> {
+fn lookup_store(id: [u8; 16]) -> Option<Arc<BranchPinPresenceCache>> {
     shard(id).read().get(&id)?.pins.upgrade()
 }
 

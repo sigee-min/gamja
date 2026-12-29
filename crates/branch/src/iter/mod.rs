@@ -5,8 +5,9 @@ mod history;
 mod overlay;
 mod range;
 
-pub use history::HistoryIter;
-pub use overlay::{BaseRangeScanner, HeadEntry, RangeScanner};
+use history::HistoryIter;
+pub use overlay::RangeScanner;
+use overlay::{BaseRangeScanner, HeadEntry};
 pub use range::ScanRange;
 
 use crate::keys::HIST;
@@ -50,7 +51,6 @@ impl MergeLayer<'_> {
 /// optional `as_of_gen` history, and base snapshot.
 pub(crate) fn scan_merged_layers(
     snap: &Snapshot,
-    base_snapshot: Option<&Snapshot>,
     chain: &[BranchId],
     overlay_cutoffs: &[Option<u64>],
     as_of_gen: u64,
@@ -62,18 +62,13 @@ pub(crate) fn scan_merged_layers(
     }
 
     let mut layers = overlay_layers(snap, chain, overlay_cutoffs, range)?;
-    let pinned_base = match base_snapshot {
-        Some(base) if crate::view::effective_latest_gen(base)? == as_of_gen => Some(base),
-        _ => None,
-    };
-    if pinned_base.is_none() && snap.may_contain_prefix(HIST) {
+    if snap.may_contain_prefix(HIST) {
         let history = HistoryIter::new(snap, as_of_gen, range)?;
         if !history.is_exhausted() {
             layers.push(MergeLayer::History(history));
         }
     }
-    let base_snap = pinned_base.unwrap_or(snap);
-    let base = BaseRangeScanner::new(base_snap, range)?;
+    let base = BaseRangeScanner::new(snap, range)?;
     if !base.is_exhausted() {
         layers.push(MergeLayer::Base(base));
     }

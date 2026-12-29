@@ -20,7 +20,6 @@ use crate::{
 use bytes::Bytes;
 use contracts::branch::{AsOfPoint, BranchId, BranchSelector, BranchStatus};
 use model::{Error, Result};
-use std::borrow::Cow;
 use std::sync::Arc;
 use volume::{Snapshot, Store};
 
@@ -41,18 +40,8 @@ pub use as_of::{
     catalog_timestamp, effective_latest_gen, main_last_write_gen, resolve_as_of_snapshot,
 };
 
-/// Read a base-layer key as of `as_of_gen`, using `base_snapshot` if pinned or `\x82branch_hi2/`.
-pub fn read_base_at(
-    snap: &Snapshot,
-    base_snapshot: Option<&Snapshot>,
-    as_of_gen: u64,
-    key: &[u8],
-) -> Result<Option<Bytes>> {
-    if let Some(base) = base_snapshot
-        && effective_latest_gen(base)? == as_of_gen
-    {
-        return Ok(base.get(key)?.map(Bytes::from_owner));
-    }
+/// Read a base-layer key as of `as_of_gen` using `\x82branch_hi2/` pre-images and `snap`.
+pub fn read_base_at(snap: &Snapshot, as_of_gen: u64, key: &[u8]) -> Result<Option<Bytes>> {
     if let Some(value) = first_change_after(snap, as_of_gen, key, |value| {
         Ok(match keys::decode_overlay_value(value)? {
             OverlayEntry::Live(bytes) => Some(Bytes::copy_from_slice(bytes)),
@@ -208,23 +197,13 @@ impl View {
 
     /// Point lookup across ancestor overlays, falling back to `as_of_gen`.
     pub fn get_key(&self, snap: &Snapshot, user_key: &[u8]) -> Result<Option<Bytes>> {
-        self.get_key_with_base(snap, None, user_key)
-    }
-
-    /// Point lookup across ancestor overlays, falling back to `base_snapshot` or `as_of_gen`.
-    pub fn get_key_with_base(
-        &self,
-        snap: &Snapshot,
-        base_snapshot: Option<&Snapshot>,
-        user_key: &[u8],
-    ) -> Result<Option<Bytes>> {
         for (idx, bid) in self.chain.iter().enumerate() {
             let cutoff = self.overlay_cutoffs.get(idx).copied().flatten();
             if let Some(resolved) = read_branch_overlay_at(snap, bid, cutoff, user_key)? {
                 return Ok(resolved);
             }
         }
-        read_base_at(snap, base_snapshot, self.as_of_gen, user_key)
+        read_base_at(snap, self.as_of_gen, user_key)
     }
 
     /// Streaming k-way merged range scan across ancestor overlays, history, and base snapshot.
@@ -237,45 +216,20 @@ impl View {
         forward: bool,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        self.scan_with_base(
+        scan_merged_layers(
             snap,
-            ScanArgs {
-                base_snapshot: None,
-                range: ScanRange {
-                    start_inclusive,
-                    end_exclusive,
-                    after_exclusive,
-                    forward,
-                },
+            &self.chain,
+            &self.overlay_cutoffs,
+            self.as_of_gen,
+            ScanRange {
+                start_inclusive,
+                end_exclusive,
+                after_exclusive,
+                forward,
             },
             visit,
         )
     }
-
-    /// Streaming k-way merged range scan with an optional pinned `base_snapshot`.
-    pub fn scan_with_base(
-        &self,
-        snap: &Snapshot,
-        args: ScanArgs<'_>,
-        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
-    ) -> Result<()> {
-        scan_merged_layers(
-            snap,
-            args.base_snapshot,
-            &self.chain,
-            &self.overlay_cutoffs,
-            self.as_of_gen,
-            args.range,
-            visit,
-        )
-    }
-}
-
-/// Parameters for [`View::scan_with_base`].
-#[derive(Clone, Copy)]
-pub struct ScanArgs<'a> {
-    pub base_snapshot: Option<&'a Snapshot>,
-    pub range: ScanRange<'a>,
 }
 
 /// Isolated COW branch & time-travel read overlay view over `volume::Store`.
@@ -285,7 +239,6 @@ pub struct OverlayView {
     branch_id: BranchId,
     resolved: View,
     historical: Option<Arc<Snapshot>>,
-    base_snapshot: Option<Arc<Snapshot>>,
 }
 
 impl OverlayView {
@@ -300,19 +253,7 @@ impl OverlayView {
             historical: as_of
                 .filter(|point| !point.is_latest())
                 .map(|_| Arc::new(snap)),
-            base_snapshot: None,
         })
-    }
-
-    /// Attach an exact pinned base `Snapshot` matching `as_of_generation` for direct base reads.
-    pub fn with_base_snapshot(mut self, base: Arc<Snapshot>) -> Result<Self> {
-        if effective_latest_gen(&base)? != self.resolved.as_of_gen {
-            return Err(Error::InvalidArgument(
-                "base snapshot generation does not match branch as_of_generation".into(),
-            ));
-        }
-        self.base_snapshot = Some(base);
-        Ok(self)
     }
 
     /// Borrow the underlying `volume::Store`.
@@ -338,8 +279,7 @@ impl OverlayView {
     /// Pin one Store snapshot for a series of lookups and scans using this overlay's branch resolution.
     pub fn snapshot(&self) -> Result<OverlaySnapshot<'_>> {
         Ok(OverlaySnapshot {
-            resolved: Cow::Borrowed(&self.resolved),
-            base_snapshot: self.base_snapshot.as_deref(),
+            resolved: &self.resolved,
             snapshot: match &self.historical {
                 Some(snapshot) => Arc::clone(snapshot),
                 None => Arc::new(self.store.snapshot()?),
@@ -350,18 +290,6 @@ impl OverlayView {
     /// Read `key` through the bounded parent overlay chain as zero-copy [`Bytes`].
     pub fn get_bytes(&self, key: &[u8]) -> Result<Option<Bytes>> {
         self.snapshot()?.get_bytes(key)
-    }
-
-    /// Zero-copy point lookup passing the resolved value slice directly to `visit`.
-    pub fn get_with<T>(
-        &self,
-        key: &[u8],
-        visit: impl FnOnce(&[u8]) -> Result<T>,
-    ) -> Result<Option<T>> {
-        match self.get_bytes(key)? {
-            Some(bytes) => Ok(Some(visit(&bytes)?)),
-            None => Ok(None),
-        }
     }
 
     /// Read `key` through the bounded parent overlay chain, falling back to `as_of_generation`.
@@ -385,30 +313,8 @@ impl OverlayView {
 
 /// Point lookups and merged prefix scans through one branch resolution and one pinned Store snapshot.
 pub struct OverlaySnapshot<'a> {
-    resolved: Cow<'a, View>,
-    base_snapshot: Option<&'a Snapshot>,
+    resolved: &'a View,
     snapshot: Arc<Snapshot>,
-}
-
-impl OverlaySnapshot<'static> {
-    /// Resolve `branch_id` (optionally at `as_of`) against an already-pinned Store snapshot.
-    pub fn from_snapshot(
-        snapshot: Snapshot,
-        branch_id: &BranchId,
-        as_of: Option<AsOfPoint>,
-    ) -> Result<Self> {
-        let resolved = View::open_branch(&snapshot, branch_id, as_of)?;
-        Ok(Self {
-            resolved: Cow::Owned(resolved),
-            base_snapshot: None,
-            snapshot: Arc::new(snapshot),
-        })
-    }
-
-    /// Open one pinned Store snapshot and resolve `branch_id` (optionally at `as_of`) against it.
-    pub fn open(store: &Store, branch_id: &BranchId, as_of: Option<AsOfPoint>) -> Result<Self> {
-        Self::from_snapshot(store.snapshot()?, branch_id, as_of)
-    }
 }
 
 impl OverlaySnapshot<'_> {
@@ -419,8 +325,7 @@ impl OverlaySnapshot<'_> {
 
     /// Resolve a key, including parent cutoffs and the view's historical base.
     pub fn get_bytes(&self, key: &[u8]) -> Result<Option<Bytes>> {
-        self.resolved
-            .get_key_with_base(&self.snapshot, self.base_snapshot, key)
+        self.resolved.get_key(&self.snapshot, key)
     }
 
     /// Read `key` through the bounded parent overlay chain, falling back to `as_of_generation`.
@@ -442,17 +347,12 @@ impl OverlaySnapshot<'_> {
         }
         let end = keys::prefix_end(prefix);
         let mut out = Vec::with_capacity(limit.min(volume::tree::MAX_SCAN));
-        self.resolved.scan_with_base(
+        self.resolved.scan_merged_range(
             &self.snapshot,
-            ScanArgs {
-                base_snapshot: self.base_snapshot,
-                range: ScanRange {
-                    start_inclusive: prefix,
-                    end_exclusive: end.as_deref(),
-                    after_exclusive: after,
-                    forward: true,
-                },
-            },
+            prefix,
+            end.as_deref(),
+            after,
+            true,
             |k, v| {
                 out.push((k.to_vec(), v.to_vec()));
                 Ok(out.len() < limit)

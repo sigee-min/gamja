@@ -127,10 +127,8 @@ impl DeltaCut {
     /// cannot transfer a key, and a tombstone has no claimant.
     pub(crate) fn transferred(&self, index: &[u8], pk: &[u8]) -> Result<bool> {
         if self.restore_cut.is_some() {
-            return Ok(
-                read_base_at(&self.snap, None, self.meta.base_generation, index)?
-                    .is_some_and(|owner| owner.as_ref() != pk),
-            );
+            return Ok(read_base_at(&self.snap, self.meta.base_generation, index)?
+                .is_some_and(|owner| owner.as_ref() != pk));
         }
         let key = keys::branch_overlay_key(&self.meta.branch_id, index)?;
         let Some(bytes) = self.snap.get(&key)? else {
@@ -261,7 +259,7 @@ impl DeltaCut {
         let decode =
             |bytes: &[u8]| decode_tuple(bytes, &types, &missing, adapter.engine.slab.as_ref());
         let read_at = |seq| {
-            read_base_at(&self.snap, None, seq, key)?
+            read_base_at(&self.snap, seq, key)?
                 .as_deref()
                 .map(decode)
                 .transpose()

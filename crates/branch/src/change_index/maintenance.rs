@@ -1,7 +1,4 @@
 use crate::keys;
-pub use crate::pin_cache::{
-    HistoryMaintenanceGuard, HistoryMaintenanceLock, history_maintenance_lock,
-};
 use model::Result;
 use volume::{Snapshot, tree::MAX_SCAN};
 
@@ -33,8 +30,7 @@ fn pin_floor(
     Ok(min)
 }
 
-/// Return the lowest generation referenced by any retained timestamp (`\x82branch_ts/`).
-pub fn min_retained_timestamp_generation(snap: &Snapshot) -> Result<Option<u64>> {
+fn min_retained_timestamp_generation(snap: &Snapshot) -> Result<Option<u64>> {
     let mut min_gen: Option<u64> = None;
     snap.scan_prefix_iter(keys::TS, MAX_SCAN).visit(|key, _| {
         let (_, gen_num) = keys::decode_branch_ts_key(key)?;

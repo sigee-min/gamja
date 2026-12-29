@@ -8,7 +8,7 @@ use model::Result;
 impl BranchStore {
     /// Enumerate main-trunk keys changed strictly after `base_generation` via `\x82branch_hgen/`.
     ///
-    /// Fails closed with retryable [`branch::BranchHistoryIndexPending`] until the format marker
+    /// Fails closed with retryable `Error::ResourceExhausted` until the format marker
     /// is committed.
     pub fn changed_since(
         &self,
