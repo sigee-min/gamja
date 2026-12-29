@@ -763,6 +763,7 @@ pub struct TlsClusterHarness {
     pub ctrl_srv: ServerHandle,
     pub origin: String,
     pub objects: Arc<MemObjects>,
+    pub registry_objects: Arc<MemObjects>,
     pub catalog: Arc<MemCatalog>,
     pub tables: Arc<MemTable>,
     pub dlq: Arc<Mutex<Vec<HookDlqEntry>>>,
@@ -820,13 +821,14 @@ impl TlsClusterHarness {
         let (group1, rep1) = (MemTable::GROUP_ID, ReplicaId([1; 16]));
         let mut ag_cfg = ServerConfig::mtls(SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)));
         (ag_cfg.allow_console_admin, ag_cfg.max_connections) = (true, 64);
+        let registry_objects = Arc::new(MemObjects::default());
         let objs = ObjectServices::scoped()
             .with_scope("user", objects.clone())
             .with_scope(
                 "tenant:web-multipart-parts",
                 Arc::new(MemObjects::default()),
             )
-            .with_scope("protocol:registry", Arc::new(MemObjects::default()));
+            .with_scope("protocol:registry", registry_objects.clone());
         let vec_stub = VectorSearchStub::new(tables.clone());
         let tbls = TableServices::new(tables.clone())
             .with_scan(tables.clone())
@@ -1031,6 +1033,7 @@ impl TlsClusterHarness {
             agent_srv,
             ctrl_srv,
             origin,
+            registry_objects,
             objects,
             catalog,
             tables,

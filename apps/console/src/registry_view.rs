@@ -123,21 +123,19 @@ fn measure_repository(
         }
         for (idx, img) in page.items.iter().enumerate() {
             *scanned += 1;
-            if let Ok(manifest) = console.manifest(repo, &img.digest) {
+            if let Ok((manifest, config_bytes)) =
+                console.manifest_with_config_size(repo, &img.digest)
+            {
                 let total = logical_bytes.get_or_insert(0u64);
-                *total = total.saturating_add(manifest.image.manifest_bytes);
-                if manifest.layers.is_empty() {
-                    if let Some(bytes) = manifest.image_bytes {
-                        *total = total.saturating_add(bytes);
-                    }
-                } else {
-                    for layer in &manifest.layers {
-                        if seen_layers.insert(layer.digest.clone()) {
-                            *total = total.saturating_add(layer.size);
-                        }
+                *total = total
+                    .saturating_add(manifest.image.manifest_bytes)
+                    .saturating_add(config_bytes);
+                for layer in manifest.layers {
+                    if seen_layers.insert(layer.digest) {
+                        *total = total.saturating_add(layer.size);
                     }
                 }
-                truncated |= manifest.descriptors_truncated;
+                truncated |= manifest.manifest_truncated || manifest.descriptors_truncated;
             } else {
                 truncated = true;
             }

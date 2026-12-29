@@ -174,7 +174,8 @@ async fn browser_five_stores_one_session() -> Result<()> {
     auth.publish_registration(1, &auth.active_external_auth())
         .await?;
     let policy = json!({"Version":"2012-10-17","Statement":[
-        {"Effect":"Allow","Action":["tables-console:List","tables-console:Describe","tables-console:Query","s3:ListAllMyBuckets","rds-data:*","secretsmanager:GetSecretValue","kvstore:*"],"Resource":"*"},
+        {"Effect":"Allow","Action":["storage:Status","registry:Catalog","tables-console:List","tables-console:Describe","tables-console:Query","s3:ListAllMyBuckets","rds-data:*","secretsmanager:GetSecretValue","kvstore:*"],"Resource":"*"},
+        {"Effect":"Allow","Action":"registry:Pull","Resource":"arn:gamja:registry:us-east-1:root:repository/team-a/app"},
         {"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject"],"Resource":["arn:aws:s3:::bucket-a","arn:aws:s3:::bucket-a/*"]}
     ]});
     let role = json!({
@@ -188,6 +189,7 @@ async fn browser_five_stores_one_session() -> Result<()> {
         .await;
     auth.sync_authz_epoch()?;
     let a = Session::login_oidc(&h).await?;
+    check_registry_usage(&h, &a).await?;
     let table = json!({
         "name":"team_a_docs","partition_key":{"name":"pk","kind":"S"},
         "vector_indexes":[{"name":"emb_idx","vector_attr":"emb","dimension":2,"metric":"cosine","quantization":"f32"}]
@@ -350,4 +352,98 @@ async fn browser_five_stores_one_session() -> Result<()> {
         task.abort()
     }
     h.shutdown().await
+}
+
+async fn check_registry_usage(h: &TlsClusterHarness, reader: &Session) -> Result<()> {
+    use registry::{Action, ClientPeer, Gateway, PersistentState};
+    use sha2::{Digest, Sha256};
+    use transport::http_client::HttpRequest;
+    struct Writer;
+    #[async_trait::async_trait]
+    impl registry::Authorizer for Writer {
+        async fn authorize(
+            &self,
+            _: &ClientPeer,
+            _: &http::HeaderMap,
+            _: Option<&str>,
+            _: Action,
+        ) -> Result<Option<String>> {
+            Ok(Some("writer".into()))
+        }
+        fn challenge(&self, _: Option<&str>, _: Action) -> String {
+            unreachable!()
+        }
+    }
+    let tables = contracts::table::PlatformTableClient::from_unified(h.tables.clone());
+    let gateway = Gateway::with_persistent_state(
+        PersistentState::new(h.registry_objects.clone(), tables),
+        registry::Config::stateless(model::DatasetId::SYSTEM),
+        Arc::new(Writer),
+    )?;
+    let rc = gateway.console();
+    let repo = "team-a/app";
+    contracts::registry::Registry::create_repository(&rc, repo)?;
+    contracts::registry::Registry::create_repository(&rc, "team-b/other")?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}/v2/{repo}", listener.local_addr()?);
+    let (stop, rx) = tokio::sync::oneshot::channel();
+    let srv =
+        tokio::spawn(async move { gateway.serve(listener, None, async { _ = rx.await }).await });
+    let client = transport::http_client::HttpClient::new(Default::default())?;
+    let mut descriptors = Vec::new();
+    for data in [
+        br#"{"architecture":"amd64","os":"linux","created":"2026-11-14T00:00:00Z"}"#.as_slice(),
+        b"layer-one",
+    ] {
+        let digest = format!("sha256:{}", model::hex::encode(&Sha256::digest(data)));
+        let req = HttpRequest::post(format!("{base}/blobs/uploads/?digest={digest}"))
+            .header("content-type", "application/octet-stream")
+            .unwrap()
+            .body(data);
+        assert_eq!(client.send(req).await.unwrap().status, 201);
+        descriptors.push(serde_json::json!({"digest":digest,"size":data.len(),"mediaType":"application/octet-stream"}));
+    }
+    let media = "application/vnd.oci.image.manifest.v1+json";
+    let mut image = serde_json::json!({"schemaVersion":2,"mediaType":media,"config":descriptors[0],"layers":[descriptors[1]]});
+    let mut total = 0;
+    let url = "/console/api/user/usage";
+    for (count, extra) in [0, 79, 70, 70, 0].into_iter().enumerate() {
+        if count != 0 {
+            if count == 3 {
+                image["layers"] = serde_json::json!([]);
+            }
+            let mut body = format!("{image}{}", " ".repeat(count));
+            if count == 4 {
+                body.push_str(&" ".repeat(64 * 1024));
+            }
+            total += body.len() + extra;
+            let req = HttpRequest::put(format!("{base}/manifests/tag-{count}"))
+                .header("content-type", media)
+                .unwrap()
+                .body(body);
+            assert_eq!(client.send(req).await.unwrap().status, 201);
+        }
+        let usage = reader.get_j(url).await;
+        let space = usage["spaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == repo)
+            .unwrap();
+        assert_eq!(space["logical_bytes"], total);
+        assert_eq!(space["item_count"], count);
+        assert_eq!(space["truncated"], count == 4);
+        assert_eq!(usage["summary"]["registry_count"], 1);
+        assert_eq!(
+            usage["summary"]["total_logical_bytes"],
+            total + b"s3-obj".len()
+        );
+        assert_eq!(usage["summary"]["registry_logical_bytes"], total);
+        assert_eq!(usage["summary"]["truncated"], count == 4);
+    }
+    let preview = contracts::registry::Registry::manifest(&rc, repo, "tag-4")?;
+    assert!(preview.manifest_truncated && !preview.descriptors_truncated);
+    stop.send(()).unwrap();
+    srv.await.unwrap()?;
+    Ok(())
 }

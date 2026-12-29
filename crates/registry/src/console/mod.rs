@@ -50,6 +50,18 @@ impl Console {
         })
     }
 
+    /// Return the bounded detail and its config descriptor size for repository accounting.
+    /// A truncated preview contributes no descriptor bytes.
+    pub fn manifest_with_config_size(
+        &self,
+        repo: &str,
+        reference: &str,
+    ) -> Result<(Manifest, u64)> {
+        self.work(2 * 1024 * 1024, |state| {
+            detail::read(state, repo, reference)
+        })
+    }
+
     fn work<T>(&self, bytes: usize, f: impl FnOnce(&State) -> wire::Result<T>) -> Result<T> {
         let state = match &self.state {
             ConsoleState::Strong(state) => Arc::clone(state),
@@ -221,9 +233,8 @@ impl Registry for Console {
     }
 
     fn manifest(&self, repo: &str, reference: &str) -> Result<Manifest> {
-        self.work(2 * 1024 * 1024, |state| {
-            detail::read(state, repo, reference)
-        })
+        self.manifest_with_config_size(repo, reference)
+            .map(|(manifest, _)| manifest)
     }
 
     fn create_repository(&self, repo: &str) -> Result<()> {

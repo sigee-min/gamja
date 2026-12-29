@@ -28,7 +28,7 @@ fn preview_blob(
     read.body.copy(0, length, &mut bytes)?;
     Ok((bytes, live.size > length))
 }
-pub(super) fn read(state: &State, repo: &str, reference: &str) -> wire::Result<Manifest> {
+pub(super) fn read(state: &State, repo: &str, reference: &str) -> wire::Result<(Manifest, u64)> {
     wire::repository(repo)?;
     let _guard = state.lock_repository(repo);
     if !wire::tag(reference) && wire::digest(reference).is_err() {
@@ -58,6 +58,7 @@ pub(super) fn read(state: &State, repo: &str, reference: &str) -> wire::Result<M
     let mut platforms = Vec::new();
     let mut layers = Vec::new();
     let mut image_bytes = None;
+    let mut config_bytes = 0;
     let mut created = None;
     let mut descriptors_truncated = false;
     if let Some(doc) = document {
@@ -75,15 +76,16 @@ pub(super) fn read(state: &State, repo: &str, reference: &str) -> wire::Result<M
                 }
             }
         }
+        config_bytes = doc
+            .get("config")
+            .and_then(|v| v.get("size"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         if let Some(descriptors) = doc.get("layers").and_then(Value::as_array) {
             descriptors_truncated = descriptors.len() > 128;
-            image_bytes = descriptors.iter().try_fold(
-                doc.get("config")
-                    .and_then(|v| v.get("size"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                |sum, d| sum.checked_add(d.get("size")?.as_u64()?),
-            );
+            image_bytes = descriptors.iter().try_fold(config_bytes, |sum, d| {
+                sum.checked_add(d.get("size")?.as_u64()?)
+            });
             for d in descriptors.iter().take(128) {
                 if let (Some(digest), Some(media_type), Some(size)) = (
                     text(d, "digest"),
@@ -118,7 +120,7 @@ pub(super) fn read(state: &State, repo: &str, reference: &str) -> wire::Result<M
             }
         }
     }
-    Ok(Manifest {
+    let manifest = Manifest {
         image,
         image_bytes,
         created,
@@ -130,5 +132,6 @@ pub(super) fn read(state: &State, repo: &str, reference: &str) -> wire::Result<M
         annotations: record.annotations,
         manifest_preview: String::from_utf8_lossy(&bytes).into_owned(),
         manifest_truncated: truncated,
-    })
+    };
+    Ok((manifest, config_bytes))
 }
