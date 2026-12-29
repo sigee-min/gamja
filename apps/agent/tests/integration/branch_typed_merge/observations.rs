@@ -303,9 +303,8 @@ fn build_gsi_merge_fixture(rt: &TableRuntime, tid: TableId, name: &str) -> Resul
         }
         let owner = if on_idx { idx_group } else { other_group };
         deltas.entry(owner).or_default().push((raw, owner_live));
-        if owner_live {
-            rows.insert(comp, item);
-        }
+        // Keep base rows readable so only index tombstones can mask them.
+        rows.insert(comp, item);
     }
     for v in deltas.values_mut() {
         v.sort_by(|a, b| a.0.cmp(&b.0));
