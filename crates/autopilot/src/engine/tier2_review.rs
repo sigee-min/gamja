@@ -341,7 +341,6 @@ impl AutopilotEngine {
 
     fn sync_prescription_from_history(&self, prescription: &mut DecisionPrescription) {
         if let Some(stored) = self
-            .decision
             .prescriptions()
             .iter()
             .rev()
@@ -509,7 +508,7 @@ impl AutopilotEngine {
         if let Some(stored) = self.cards.iter_mut().find(|c| c.card_id == card_id) {
             Arc::make_mut(stored).ai_review = Some(review.clone());
         }
-        self.decision.attach_card_review(card_id, review);
+        self.decision.history.attach_card_review(card_id, review);
     }
 }
 

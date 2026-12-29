@@ -1,13 +1,9 @@
 //! Plane 1: Event-Driven Pure-Rust Native Decision Engine (`0` background LLM calls).
 
-use std::collections::VecDeque;
-use std::sync::Arc;
-
 use super::{
     features::ClusterFeatureVector,
     history::{DefaultAdvisoryArgs, MaintenanceSuppressionArgs, PrescriptionHistory},
     pipeline::{NATIVE_DECISION_ACTOR, evaluate_matched_rule},
-    review::Tier2AiReview,
     rules::RuleSet,
     types::RuleEvalContext,
 };
@@ -15,7 +11,7 @@ use crate::{
     audit::AuditLog,
     coalescer::CoalesceDecision,
     playbooks::{PlaybookKind, collect_preflight_evidence},
-    policy::{ActionTier, ApprovalCardStatus},
+    policy::ActionTier,
 };
 
 pub use super::types::{
@@ -40,7 +36,7 @@ impl ValidatedRules {
 /// Tier-2 HumanApprovalCard issuance, and BLAKE3 audit logging.
 pub struct DecisionEngine {
     rules: ValidatedRules,
-    history: PrescriptionHistory,
+    pub(crate) history: PrescriptionHistory,
 }
 
 impl Default for DecisionEngine {
@@ -68,40 +64,6 @@ impl DecisionEngine {
     pub fn reload_rules(&mut self, rules: RuleSet) -> Result<usize, String> {
         self.rules = ValidatedRules::new(rules)?;
         Ok(self.rules().rules.len())
-    }
-
-    pub fn prescriptions(&self) -> &VecDeque<Arc<DecisionPrescription>> {
-        self.history.entries()
-    }
-
-    pub fn list_prescriptions(&self) -> Vec<DecisionPrescription> {
-        self.history.clone_list()
-    }
-
-    /// Synchronize a [`DecisionPrescription`] status when its Tier-2 [`crate::HumanApprovalCard`] is decided.
-    pub fn sync_card_status(&mut self, card_id: &str, status: ApprovalCardStatus) {
-        self.history.sync_card_status(card_id, status);
-    }
-
-    pub(crate) fn card_prescription_status(&self, card_id: &str) -> Option<PrescriptionStatus> {
-        self.history.card_prescription_status(card_id)
-    }
-
-    pub(crate) fn set_card_prescription_status(
-        &mut self,
-        card_id: &str,
-        status: PrescriptionStatus,
-    ) {
-        self.history.set_card_prescription_status(card_id, status);
-    }
-
-    pub(crate) fn restore_history(&mut self, prescriptions: Vec<DecisionPrescription>) {
-        self.history.restore(prescriptions);
-    }
-
-    /// Attach a scrubbed [`Tier2AiReview`] to the [`DecisionPrescription`] linked to `card_id`.
-    pub fn attach_card_review(&mut self, card_id: &str, review: Tier2AiReview) {
-        self.history.attach_card_review(card_id, review);
     }
 
     /// Coalesce duplicates and suppress maintenance conflicts before evaluating a new root.

@@ -80,7 +80,7 @@ impl AutopilotEngine {
         });
         self.cards = state.cards.into_iter().map(Arc::new).collect();
         self.next_card_seq = state.next_card_seq.max(min_next_seq).max(1);
-        self.decision.restore_history(state.prescriptions);
+        self.decision.history.restore(state.prescriptions);
         self.tier2_approval_mode = mode;
         self.policy_epoch = epoch;
         self.audit = restored;
@@ -260,7 +260,6 @@ impl AutopilotEngine {
         }
 
         let prev_card = self.cards[idx].clone();
-        let prev_rx_status = self.decision.card_prescription_status(params.card_id);
         let audit_ckpt = self.audit.rollback_checkpoint();
         let in_flight_detail = Self::format_action_audit_detail(
             &action,
@@ -275,8 +274,7 @@ impl AutopilotEngine {
             card.decided_by = Some(params.decided_by.to_owned());
             card.decision_reason = Some(params.reason.to_owned());
         }
-        self.decision
-            .sync_card_status(params.card_id, ApprovalCardStatus::InFlight);
+        let prev_rx_status = self.decision.history.sync_card_status(&self.cards[idx]);
         let in_flight_actor = format!("{}:in_flight", params.audit_actor);
         self.append_card_audit(
             params.now_ms,
@@ -295,6 +293,7 @@ impl AutopilotEngine {
             self.cards[idx] = prev_card;
             if let Some(status) = prev_rx_status {
                 self.decision
+                    .history
                     .set_card_prescription_status(params.card_id, status);
             }
             self.audit.rollback(audit_ckpt);
@@ -331,8 +330,7 @@ impl AutopilotEngine {
         };
 
         Arc::make_mut(&mut self.cards[idx]).status = ApprovalCardStatus::Approved;
-        self.decision
-            .sync_card_status(params.card_id, ApprovalCardStatus::Approved);
+        self.decision.history.sync_card_status(&self.cards[idx]);
 
         self.append_card_audit(
             params.now_ms,
@@ -400,7 +398,6 @@ impl AutopilotEngine {
     ) -> Result<HumanApprovalCard, AutopilotError> {
         let idx = self.find_pending_card(params.card_id)?;
         let previous = self.cards.clone();
-        let status = self.decision.card_prescription_status(params.card_id);
         let checkpoint = self.audit.rollback_checkpoint();
         let card = Arc::make_mut(&mut self.cards[idx]);
         card.status = ApprovalCardStatus::Rejected;
@@ -408,8 +405,7 @@ impl AutopilotEngine {
         card.decided_by = Some(params.decided_by.to_owned());
         card.decision_reason = Some(params.reason.to_owned());
         let action_name = card.action_name.clone();
-        self.decision
-            .sync_card_status(params.card_id, ApprovalCardStatus::Rejected);
+        let status = self.decision.history.sync_card_status(&self.cards[idx]);
 
         self.append_card_audit(
             params.now_ms,
@@ -426,6 +422,7 @@ impl AutopilotEngine {
             self.audit.rollback(checkpoint);
             if let Some(status) = status {
                 self.decision
+                    .history
                     .set_card_prescription_status(params.card_id, status);
             }
             return Err(err);

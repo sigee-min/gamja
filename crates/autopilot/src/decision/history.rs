@@ -12,7 +12,7 @@ use crate::{
     audit::AuditLog,
     coalescer::{AlertEvent, MaintenanceKind},
     playbooks::EvidenceBundle,
-    policy::{ActionTier, ApprovalCardStatus},
+    policy::{ActionTier, ApprovalCardStatus, HumanApprovalCard},
     scrubber::scrub_outbound,
 };
 
@@ -40,7 +40,7 @@ pub(super) struct DefaultAdvisoryArgs<'a> {
 }
 
 /// Bounded ring buffer of recent [`DecisionPrescription`] records.
-pub(super) struct PrescriptionHistory {
+pub(crate) struct PrescriptionHistory {
     prescriptions: VecDeque<Arc<DecisionPrescription>>,
     last_prescription_seq: u64,
 }
@@ -53,15 +53,8 @@ impl PrescriptionHistory {
         }
     }
 
-    pub(super) fn entries(&self) -> &VecDeque<Arc<DecisionPrescription>> {
+    pub(crate) fn entries(&self) -> &VecDeque<Arc<DecisionPrescription>> {
         &self.prescriptions
-    }
-
-    pub(super) fn clone_list(&self) -> Vec<DecisionPrescription> {
-        self.prescriptions
-            .iter()
-            .map(|rx| rx.as_ref().clone())
-            .collect()
     }
 
     pub(super) fn next_sequence(&self) -> Result<u64, String> {
@@ -82,37 +75,39 @@ impl PrescriptionHistory {
         self.prescriptions.push_back(Arc::new(prescription));
     }
 
-    pub(super) fn sync_card_status(&mut self, card_id: &str, status: ApprovalCardStatus) {
-        let new_status = match status {
+    pub(crate) fn sync_card_status(
+        &mut self,
+        card: &HumanApprovalCard,
+    ) -> Option<PrescriptionStatus> {
+        let new_status = match card.status {
             ApprovalCardStatus::Pending => PrescriptionStatus::PendingApproval,
             ApprovalCardStatus::InFlight => PrescriptionStatus::InFlight,
             ApprovalCardStatus::Approved => PrescriptionStatus::Approved,
             ApprovalCardStatus::Rejected => PrescriptionStatus::Rejected,
         };
-        self.set_card_prescription_status(card_id, new_status);
+        self.set_card_prescription_status(&card.card_id, new_status)
     }
 
-    pub(super) fn set_card_prescription_status(
+    fn for_card_mut(&mut self, card_id: &str) -> impl Iterator<Item = &mut DecisionPrescription> {
+        self.prescriptions
+            .iter_mut()
+            .filter(move |rx| rx.approval_card_id.as_deref() == Some(card_id))
+            .map(Arc::make_mut)
+    }
+
+    pub(crate) fn set_card_prescription_status(
         &mut self,
         card_id: &str,
         new_status: PrescriptionStatus,
-    ) {
-        for rx in &mut self.prescriptions {
-            if rx.approval_card_id.as_deref() == Some(card_id) {
-                Arc::make_mut(rx).status = new_status;
-            }
+    ) -> Option<PrescriptionStatus> {
+        let mut previous = None;
+        for rx in self.for_card_mut(card_id) {
+            previous = Some(std::mem::replace(&mut rx.status, new_status));
         }
+        previous
     }
 
-    pub(super) fn card_prescription_status(&self, card_id: &str) -> Option<PrescriptionStatus> {
-        self.prescriptions
-            .iter()
-            .rev()
-            .find(|rx| rx.approval_card_id.as_deref() == Some(card_id))
-            .map(|rx| rx.status)
-    }
-
-    pub(super) fn restore(&mut self, prescriptions: Vec<DecisionPrescription>) {
+    pub(crate) fn restore(&mut self, prescriptions: Vec<DecisionPrescription>) {
         // Even an expired entry can hold the highest allocated ID.
         let max_seq = prescriptions
             .iter()
@@ -128,11 +123,9 @@ impl PrescriptionHistory {
             .extend(prescriptions.into_iter().skip(skip).map(Arc::new));
     }
 
-    pub(super) fn attach_card_review(&mut self, card_id: &str, review: Tier2AiReview) {
-        for rx in &mut self.prescriptions {
-            if rx.approval_card_id.as_deref() == Some(card_id) {
-                Arc::make_mut(rx).ai_review = Some(review.clone());
-            }
+    pub(crate) fn attach_card_review(&mut self, card_id: &str, review: Tier2AiReview) {
+        for rx in self.for_card_mut(card_id) {
+            rx.ai_review = Some(review.clone());
         }
     }
 

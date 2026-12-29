@@ -556,6 +556,7 @@ async fn plane1_zero_llm_coalescer_maintenance_rollback_and_human_approval() {
     assert!(
         b2.tier2.lock().unwrap().is_empty() && qd.rx.status == PrescriptionStatus::PendingApproval
     );
+    let pending = e3.prescriptions().back().unwrap().clone();
     let app = e3
         .approve_card(&qd.cards[0].card_id, "bob", 1_700_000_020_000)
         .await
@@ -569,6 +570,7 @@ async fn plane1_zero_llm_coalescer_maintenance_rollback_and_human_approval() {
         .unwrap()
         .status;
     assert_eq!(rx_st, PrescriptionStatus::Approved);
+    assert_eq!(pending.status, PrescriptionStatus::PendingApproval);
 
     // 5. Node and rack drain advice promises a state request only, never removal or moved data.
     for (subject, kind, action) in [
@@ -983,6 +985,10 @@ async fn decision_ai_tier2_approve_reject_fallbacks_circuit_breaker_and_modes() 
         .unwrap();
     assert_eq!(rej.blocked_cards[0].status, ApprovalCardStatus::Rejected);
     assert_eq!(rej.prescription.status, PrescriptionStatus::Rejected);
+    let history = eng.list_prescriptions();
+    assert_eq!(history[0].status, PrescriptionStatus::Approved);
+    assert_eq!(history[0].ai_review.as_ref(), Some(rev));
+    assert_eq!(history[1], rej.prescription);
     assert_eq!(backend.tier2.lock().unwrap().len(), 1);
 
     // 2. Safe fallbacks: air-gapped, low confidence, escalate_to_human, invalid JSON, HTTP 500.

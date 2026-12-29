@@ -382,11 +382,7 @@ impl PlatformTableAutopilotStore {
                 Some(engine.circuit_breaker().window.clone()),
             ),
             engine.cards.iter().map(records::Source::Shared),
-            engine
-                .decision
-                .prescriptions()
-                .iter()
-                .map(records::Source::Shared),
+            engine.prescriptions().iter().map(records::Source::Shared),
             engine.audit.entries().iter(),
         )
     }
