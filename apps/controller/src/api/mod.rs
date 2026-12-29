@@ -31,7 +31,6 @@ use crate::{
         lifecycle, mutations,
     },
     ops_telemetry,
-    planes::EphemeralControlPlane,
     store::PeerCertCheck,
     svc::{autopilot, ops as ops_svc, shield::ShieldService},
     table_api::{
@@ -87,7 +86,6 @@ const SNAPSHOT_ROLES: &[PeerRole] = &[
 
 pub(crate) struct ApiState {
     pub(crate) consensus: Arc<ConsensusEngine>,
-    pub(crate) ephemeral: Arc<dyn EphemeralControlPlane>,
     pub(crate) k8s_enroll: Option<K8sEnrollConfig>,
     /// Serializes CA serial allocation + leaf signing + quorum commit so concurrent enrollments
     /// never collide on `next_serial`.
@@ -100,11 +98,9 @@ pub(crate) struct ApiState {
 
 impl ApiState {
     fn new(consensus: Arc<ConsensusEngine>) -> Arc<Self> {
-        let ephemeral = Arc::clone(consensus.ephemeral());
         let k8s_enroll = K8sEnrollConfig::load_for_state_dir(&consensus.config().state_dir);
         Arc::new(Self {
             consensus,
-            ephemeral,
             k8s_enroll,
             ca_sign_lock: Mutex::new(()),
             reports: ShardedCache::new(MAX_FULL_RESYNC_RECORDS),

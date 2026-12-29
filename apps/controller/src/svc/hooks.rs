@@ -9,8 +9,7 @@ use crate::{
 };
 use contracts::{
     events::{
-        CloudEvent, EventSeverity, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry,
-        OutboxEventRecord,
+        CloudEvent, EventSeverity, HookDeliveryRecord, HookDeliveryStatus, OutboxEventRecord,
     },
     replication::AuthorityTerm,
 };
@@ -20,7 +19,6 @@ use model::{Error, Result};
 use parking_lot::Mutex;
 use pki::now_ms;
 use std::{
-    future::Future,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -31,18 +29,14 @@ use std::{
 const HOOKS_UNSYNCED_SENTINEL: u64 = u64::MAX;
 
 /// Thread-safe wrapper synchronizing `crates/hooks::HookEngine` with Raft-persisted hook configs & DLQ.
-pub struct ControllerHooks {
+pub(crate) struct ControllerHooks {
     engine: HookEngine,
     last_synced_hooks_rev: AtomicU64,
     sync_lock: Mutex<()>,
 }
 
 impl ControllerHooks {
-    pub fn new() -> Result<Self> {
-        Self::new_with_loopback(false)
-    }
-
-    pub fn new_with_loopback(allow_loopback: bool) -> Result<Self> {
+    pub(crate) fn new_with_loopback(allow_loopback: bool) -> Result<Self> {
         let cfg = HookDispatcherConfig {
             max_retries: 2,
             base_backoff_ms: 25,
@@ -59,7 +53,7 @@ impl ControllerHooks {
         })
     }
 
-    pub fn sync_from_store(&self, store: &ControllerStore) -> Result<()> {
+    pub(crate) fn sync_from_store(&self, store: &ControllerStore) -> Result<()> {
         let meta = store.raft_meta();
         self.engine
             .seed_seq(meta.hook_dlq_head_seq.saturating_add(1));
@@ -69,17 +63,9 @@ impl ControllerHooks {
         {
             return Ok(());
         }
-        self.refresh(store, || store.hook_registrations())
-    }
-
-    fn refresh(
-        &self,
-        store: &ControllerStore,
-        mut read: impl FnMut() -> (u64, Vec<Arc<crate::store::HookRegistration>>),
-    ) -> Result<()> {
         let _guard = self.sync_lock.lock();
         loop {
-            let (revision, stored) = read();
+            let (revision, stored) = store.hook_registrations();
             if revision != HOOKS_UNSYNCED_SENTINEL
                 && self.last_synced_hooks_rev.load(Ordering::Acquire) == revision
             {
@@ -97,7 +83,7 @@ impl ControllerHooks {
         }
     }
 
-    pub async fn test_hook(
+    pub(crate) async fn test_hook(
         &self,
         consensus: &Arc<ConsensusEngine>,
         hook_id: &str,
@@ -133,16 +119,22 @@ impl ControllerHooks {
             ));
         }
         if let Some(dlq_entry) = report.dlq_entry {
-            persist_dlq_entry(consensus, dlq_entry)
-                .await
-                .map_err(after_delivery)?;
+            propose_blocking(
+                consensus,
+                "hook DLQ persist worker failed",
+                ControllerCommand::UpsertHookDlq {
+                    entry: Box::new(dlq_entry),
+                },
+            )
+            .await
+            .map_err(after_delivery)?;
         }
         report
             .record
             .ok_or_else(|| Error::OutcomeUnknown("missing delivery record from hook test".into()))
     }
 
-    pub async fn replay_dlq(
+    pub(crate) async fn replay_dlq(
         &self,
         consensus: &Arc<ConsensusEngine>,
         entry_id: &str,
@@ -163,18 +155,30 @@ impl ControllerHooks {
             .ok_or_else(|| Error::OutcomeUnknown("missing DLQ replay delivery record".into()))?;
 
         if let Some(updated) = report.dlq_entry {
-            persist_dlq_entry(consensus, updated)
-                .await
-                .map_err(after_delivery)?;
+            propose_blocking(
+                consensus,
+                "hook DLQ persist worker failed",
+                ControllerCommand::UpsertHookDlq {
+                    entry: Box::new(updated),
+                },
+            )
+            .await
+            .map_err(after_delivery)?;
         } else if record.status == HookDeliveryStatus::Delivered {
-            remove_dlq_entry(consensus, entry_id.to_owned())
-                .await
-                .map_err(after_delivery)?;
+            propose_blocking(
+                consensus,
+                "hook DLQ remove worker failed",
+                ControllerCommand::RemoveHookDlq {
+                    entry_id: entry_id.to_owned(),
+                },
+            )
+            .await
+            .map_err(after_delivery)?;
         }
         Ok(record)
     }
 
-    pub async fn dispatch_outbox_records<R: std::borrow::Borrow<OutboxEventRecord>>(
+    pub(crate) async fn dispatch_outbox_records<R: std::borrow::Borrow<OutboxEventRecord>>(
         &self,
         consensus: &Arc<ConsensusEngine>,
         authority: AuthorityTerm,
@@ -214,9 +218,15 @@ impl ControllerHooks {
                     .require_leader_term(authority)
                     .map_err(after_delivery)?;
                 if let Some(entry) = report.dlq_entry {
-                    persist_dlq_entry(consensus, entry)
-                        .await
-                        .map_err(after_delivery)?;
+                    propose_blocking(
+                        consensus,
+                        "hook DLQ persist worker failed",
+                        ControllerCommand::UpsertHookDlq {
+                            entry: Box::new(entry),
+                        },
+                    )
+                    .await
+                    .map_err(after_delivery)?;
                 }
             } else {
                 let revision = self.last_synced_hooks_rev.load(Ordering::Acquire);
@@ -237,50 +247,8 @@ impl ControllerHooks {
 
 const OUTBOX_CATCHUP_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-trait OutboxDispatchDriver {
-    fn can_dispatch(&self) -> bool;
-    fn current_cursor(&self) -> u64;
-    fn list_after(&self, cursor: u64, limit: usize) -> Result<Vec<Arc<OutboxEventRecord>>>;
-    fn dispatch_record(
-        &self,
-        record: Arc<OutboxEventRecord>,
-    ) -> impl Future<Output = Result<()>> + Send;
-    fn advance_cursor(&self, seq: u64) -> impl Future<Output = Result<()>> + Send;
-}
-
-struct ConsensusOutboxDriver {
-    consensus: Arc<ConsensusEngine>,
-}
-
-impl OutboxDispatchDriver for ConsensusOutboxDriver {
-    fn can_dispatch(&self) -> bool {
-        self.consensus.is_leader()
-            && self.consensus.has_active_quorum()
-            && self.consensus.store().has_enabled_hooks()
-    }
-
-    fn current_cursor(&self) -> u64 {
-        self.consensus.store().outbox_dispatch_cursor()
-    }
-
-    fn list_after(&self, cursor: u64, limit: usize) -> Result<Vec<Arc<OutboxEventRecord>>> {
-        self.consensus.store().hook_dispatch_batch(cursor, limit)
-    }
-
-    async fn dispatch_record(&self, record: Arc<OutboxEventRecord>) -> Result<()> {
-        let authority = self.consensus.require_leader()?;
-        self.consensus
-            .ephemeral()
-            .hooks()
-            .dispatch_outbox_records(&self.consensus, authority, &[record], None)
-            .await
-    }
-
-    async fn advance_cursor(&self, seq: u64) -> Result<()> {
-        persist_outbox_dispatch_cursor(&self.consensus, seq)
-            .await
-            .map_err(Into::into)
-    }
+fn can_dispatch_outbox(consensus: &ConsensusEngine) -> bool {
+    consensus.is_leader() && consensus.has_active_quorum() && consensus.store().has_enabled_hooks()
 }
 
 enum BatchDrainOutcome {
@@ -288,8 +256,8 @@ enum BatchDrainOutcome {
     Halted,
 }
 
-async fn drain_outbox_batch<D: OutboxDispatchDriver>(
-    driver: &D,
+async fn drain_outbox_batch(
+    consensus: &Arc<ConsensusEngine>,
     signal: &ShutdownSignal,
     cursor: u64,
     batch: Vec<Arc<OutboxEventRecord>>,
@@ -299,7 +267,7 @@ async fn drain_outbox_batch<D: OutboxDispatchDriver>(
     let mut halted = false;
 
     for record in batch {
-        if signal.is_stopped() || !driver.can_dispatch() {
+        if signal.is_stopped() || !can_dispatch_outbox(consensus) {
             halted = true;
             break;
         }
@@ -310,7 +278,14 @@ async fn drain_outbox_batch<D: OutboxDispatchDriver>(
                 halted = true;
                 break;
             }
-            res = driver.dispatch_record(record) => res,
+            res = async {
+                let authority = consensus.require_leader()?;
+                consensus
+                    .ephemeral()
+                    .hooks()
+                    .dispatch_outbox_records(consensus, authority, &[record], None)
+                    .await
+            } => res,
         };
         match dispatch_res {
             Ok(()) => {
@@ -335,14 +310,18 @@ async fn drain_outbox_batch<D: OutboxDispatchDriver>(
     let Some(commit_seq) = last_succeeded_seq else {
         return BatchDrainOutcome::Halted;
     };
-    if signal.is_stopped() || !driver.can_dispatch() {
+    if signal.is_stopped() || !can_dispatch_outbox(consensus) {
         return BatchDrainOutcome::Halted;
     }
 
     let cursor_res = tokio::select! {
         biased;
         _ = signal.wait_shutdown_async() => return BatchDrainOutcome::Halted,
-        res = driver.advance_cursor(commit_seq) => res,
+        res = propose_blocking(
+            consensus,
+            "outbox cursor persist worker failed",
+            ControllerCommand::SetOutboxDispatchCursor { seq: commit_seq },
+        ) => res.map_err(Error::from),
     };
     if let Err(err) = cursor_res {
         model::log::warn(
@@ -366,16 +345,19 @@ async fn drain_outbox_batch<D: OutboxDispatchDriver>(
     }
 }
 
-async fn drain_outbox_catchup<D: OutboxDispatchDriver>(driver: &D, signal: &ShutdownSignal) {
-    if signal.is_stopped() || !driver.can_dispatch() {
+async fn drain_outbox_catchup(consensus: &Arc<ConsensusEngine>, signal: &ShutdownSignal) {
+    if signal.is_stopped() || !can_dispatch_outbox(consensus) {
         return;
     }
-    let mut cursor = driver.current_cursor();
+    let mut cursor = consensus.store().outbox_dispatch_cursor();
     loop {
-        if signal.is_stopped() || !driver.can_dispatch() {
+        if signal.is_stopped() || !can_dispatch_outbox(consensus) {
             break;
         }
-        let batch = match driver.list_after(cursor, OUTBOX_DISPATCH_BATCH_LIMIT) {
+        let batch = match consensus
+            .store()
+            .hook_dispatch_batch(cursor, OUTBOX_DISPATCH_BATCH_LIMIT)
+        {
             Ok(records) => records,
             Err(err) => {
                 model::log::warn(
@@ -392,7 +374,7 @@ async fn drain_outbox_catchup<D: OutboxDispatchDriver>(driver: &D, signal: &Shut
         if batch.is_empty() {
             break;
         }
-        match drain_outbox_batch(driver, signal, cursor, batch).await {
+        match drain_outbox_batch(consensus, signal, cursor, batch).await {
             BatchDrainOutcome::Completed {
                 cursor: next_cursor,
                 full_batch,
@@ -407,13 +389,13 @@ async fn drain_outbox_catchup<D: OutboxDispatchDriver>(driver: &D, signal: &Shut
     }
 }
 
-async fn run_outbox_dispatch_loop<D: OutboxDispatchDriver>(
+async fn run_outbox_dispatch_loop(
     rx: &mut tokio::sync::broadcast::Receiver<u64>,
     signal: &ShutdownSignal,
     catchup_interval: Duration,
-    driver: &D,
+    consensus: &Arc<ConsensusEngine>,
 ) {
-    drain_outbox_catchup(driver, signal).await;
+    drain_outbox_catchup(consensus, signal).await;
 
     let mut schedule = model::JitterSchedule::new_default(catchup_interval);
     let catchup = tokio::time::sleep(schedule.next_interval());
@@ -425,8 +407,8 @@ async fn run_outbox_dispatch_loop<D: OutboxDispatchDriver>(
             _ = signal.wait_shutdown_async() => break,
             recv = rx.recv() => match recv {
                 Ok(seq) => {
-                    if seq > driver.current_cursor() {
-                        drain_outbox_catchup(driver, signal).await;
+                    if seq > consensus.store().outbox_dispatch_cursor() {
+                        drain_outbox_catchup(consensus, signal).await;
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -435,12 +417,12 @@ async fn run_outbox_dispatch_loop<D: OutboxDispatchDriver>(
                         "outbox broadcast receiver lagged; running durable catch-up drain",
                         &[model::log::Field::u64("skipped", skipped)],
                     );
-                    drain_outbox_catchup(driver, signal).await;
+                    drain_outbox_catchup(consensus, signal).await;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             },
             () = &mut catchup => {
-                drain_outbox_catchup(driver, signal).await;
+                drain_outbox_catchup(consensus, signal).await;
                 catchup
                     .as_mut()
                     .reset(tokio::time::Instant::now() + schedule.next_interval());
@@ -450,16 +432,16 @@ async fn run_outbox_dispatch_loop<D: OutboxDispatchDriver>(
 }
 
 /// Start background leader-only outbox-to-webhook dispatcher worker on the injected Tokio runtime.
-pub fn start_outbox_dispatcher(
+pub(crate) fn start_outbox_dispatcher(
     consensus: Arc<ConsensusEngine>,
     runtime: tokio::runtime::Handle,
 ) -> Result<SupervisedWorker> {
     let node_id = consensus.config().node_id.clone();
     let mut rx = consensus.store().subscribe_outbox();
-    let driver = ConsensusOutboxDriver { consensus };
     SupervisedWorker::spawn(format!("gamja-ctrl-hooks-{node_id}"), move |signal| {
         runtime.block_on(async move {
-            run_outbox_dispatch_loop(&mut rx, &signal, OUTBOX_CATCHUP_POLL_INTERVAL, &driver).await;
+            run_outbox_dispatch_loop(&mut rx, &signal, OUTBOX_CATCHUP_POLL_INTERVAL, &consensus)
+                .await;
         });
         Ok(())
     })
@@ -472,46 +454,17 @@ fn after_delivery(err: ProposeError) -> Error {
     err.after_external_effect().into()
 }
 
-async fn persist_outbox_dispatch_cursor(
+async fn propose_blocking(
     consensus: &Arc<ConsensusEngine>,
-    seq: u64,
+    worker_err: &'static str,
+    command: ControllerCommand,
 ) -> std::result::Result<(), ProposeError> {
     let consensus = consensus.clone();
     tokio::task::spawn_blocking(move || {
-        let outcome = consensus.propose(ControllerCommand::SetOutboxDispatchCursor { seq })?;
+        let outcome = consensus.propose(command)?;
         let _ = outcome.into_result()?;
         Ok(())
     })
     .await
-    .map_err(|_| Error::OutcomeUnknown("outbox cursor persist worker failed".into()))?
-}
-
-async fn persist_dlq_entry(
-    consensus: &Arc<ConsensusEngine>,
-    entry: HookDlqEntry,
-) -> std::result::Result<(), ProposeError> {
-    let consensus = consensus.clone();
-    tokio::task::spawn_blocking(move || {
-        let outcome = consensus.propose(ControllerCommand::UpsertHookDlq {
-            entry: Box::new(entry),
-        })?;
-        let _ = outcome.into_result()?;
-        Ok(())
-    })
-    .await
-    .map_err(|_| Error::OutcomeUnknown("hook DLQ persist worker failed".into()))?
-}
-
-async fn remove_dlq_entry(
-    consensus: &Arc<ConsensusEngine>,
-    entry_id: String,
-) -> std::result::Result<(), ProposeError> {
-    let consensus = consensus.clone();
-    tokio::task::spawn_blocking(move || {
-        let outcome = consensus.propose(ControllerCommand::RemoveHookDlq { entry_id })?;
-        let _ = outcome.into_result()?;
-        Ok(())
-    })
-    .await
-    .map_err(|_| Error::OutcomeUnknown("hook DLQ remove worker failed".into()))?
+    .map_err(|_| Error::OutcomeUnknown(worker_err.into()))?
 }

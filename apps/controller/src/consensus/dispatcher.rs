@@ -5,7 +5,7 @@
 //! peers can never accumulate unbounded OS threads or in-flight RPCs.
 
 use super::peers::{
-    CatchUpTask, PeerReplicateResult, PeerRpcTransport, catch_up_peer, replicate_to_single_peer,
+    CatchUpTask, PeerReplicateResult, TlsPeerTransport, catch_up_peer, replicate_to_single_peer,
 };
 use crate::{
     config::ControllerPeerConfig, election_timing::VOTE_RPC_TIMEOUT, store::ControllerStore,
@@ -120,7 +120,7 @@ enum PeerWork {
 
 struct PeerShared {
     peer: Arc<ControllerPeerConfig>,
-    transport: Arc<dyn PeerRpcTransport>,
+    transport: Arc<TlsPeerTransport>,
     store: Arc<ControllerStore>,
     mailbox: Mutex<PeerMailbox>,
     wake: Condvar,
@@ -138,7 +138,7 @@ impl PeerChannel {
     fn new(
         peer: Arc<ControllerPeerConfig>,
         store: Arc<ControllerStore>,
-        transport: Arc<dyn PeerRpcTransport>,
+        transport: Arc<TlsPeerTransport>,
     ) -> Self {
         let shared = Arc::new(PeerShared {
             peer: Arc::clone(&peer),
@@ -232,7 +232,7 @@ impl PeerRpcDispatcher {
     pub(super) fn new(
         peers: &[Arc<ControllerPeerConfig>],
         store: Arc<ControllerStore>,
-        transport: Arc<dyn PeerRpcTransport>,
+        transport: Arc<TlsPeerTransport>,
     ) -> Self {
         let channels = peers
             .iter()

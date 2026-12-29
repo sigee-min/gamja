@@ -28,11 +28,11 @@ impl AgentsSnapshot {
         self.agents.is_empty()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &Arc<AgentRecord>> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Arc<AgentRecord>> {
         self.agents.values()
     }
 
-    pub fn to_vec(&self) -> Vec<Arc<AgentRecord>> {
+    pub(crate) fn to_vec(&self) -> Vec<Arc<AgentRecord>> {
         let mut out = Vec::with_capacity(self.len());
         out.extend(self.iter().cloned());
         out

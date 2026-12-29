@@ -113,7 +113,6 @@ pub(in crate::store) struct ApplyContext<'a> {
     dlq_bytes: &'a std::cell::Cell<usize>,
     hook_batch: &'a std::cell::RefCell<super::snapshot::PersistentMap<u64, Arc<OutboxEventRecord>>>,
     pub(super) loopback_admitted: bool,
-    pub(super) max_dedup_entries: usize,
 }
 
 pub(super) fn apply_locked(
@@ -152,7 +151,6 @@ pub(super) fn apply_locked(
             dlq_bytes: &dlq_bytes,
             hook_batch: &hook_batch,
             loopback_admitted,
-            max_dedup_entries: guard.max_dedup_entries,
         };
 
         let tx = db.begin_write()?;

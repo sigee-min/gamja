@@ -145,11 +145,10 @@ impl From<ProposeError> for Error {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct ControllerTlsMaterial {
-    pub ca_pem: Vec<u8>,
-    pub cert_pem: Vec<u8>,
-    pub key_pem: Zeroizing<Vec<u8>>,
+pub(super) struct ControllerTlsMaterial {
+    pub(super) ca_pem: Vec<u8>,
+    pub(super) cert_pem: Vec<u8>,
+    pub(super) key_pem: Zeroizing<Vec<u8>>,
 }
 
 pub(super) fn random_election_timeout(config: &ControllerConfig) -> Duration {

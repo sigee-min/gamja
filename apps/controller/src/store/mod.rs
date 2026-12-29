@@ -7,13 +7,12 @@
 mod apply;
 mod commands;
 mod hook_progress;
-pub mod publication;
+pub(crate) mod publication;
 pub use hook_progress::{HookRegistration, HookTarget, PinnedEvent};
 mod platform_ownership;
 mod queries;
 mod queries_ops;
 mod queries_topology;
-pub use queries_topology::TopologyWatch;
 mod replica_term_policy;
 mod replication;
 mod snapshot;
@@ -26,11 +25,10 @@ pub use commands::{
     RotateScimTokenCmd, StoredExternalAuthConfig, StoredGenerationTable, TableSchemaPublication,
     TableSplitOp, TableSplitPhase,
 };
-pub use queries::PeerCertCheck;
+pub(crate) use queries::PeerCertCheck;
 pub(crate) use replica_term_policy::ReplicaTermPolicy;
-pub use snapshot::{
-    AgentsSnapshot, PartitionDirectory, TableCatalog, default_cluster_feature_gate,
-};
+pub use snapshot::AgentsSnapshot;
+pub(crate) use snapshot::TableCatalog;
 pub(crate) use typed::{TypedKvCodec, TypedStoreTable};
 
 use crate::{
@@ -112,14 +110,11 @@ pub(crate) fn group_health(
 /// KV database namespace for `gamja-controller` state.
 pub const NAMESPACE: &[u8] = b"gamja-controller";
 
-/// Default sparse `volume::Store` backing capacity (64 MiB).
-pub const STATE_CAPACITY_BYTES: u64 = DEFAULT_STATE_CAPACITY_BYTES;
-
 /// Bounded `TopologyDelta` history ring buffer capacity.
-pub const MAX_DELTA_RING: usize = 4096;
+pub(crate) const MAX_DELTA_RING: usize = 4096;
 
 /// Bounded local catch-up log ceiling (4 MiB).
-pub const MAX_CATCHUP_LOG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CATCHUP_LOG_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) const MAX_RECORDS: u64 = 65_536;
 pub(super) const COMMAND_MUTATION_TAG: &[u8] =
@@ -213,7 +208,7 @@ pub(super) const REBALANCE_THROTTLE_CODEC: TypedKvCodec<RebalanceThrottleRecord>
     TypedKvCodec::new("corrupt ops_state rebalance_throttle record");
 
 pub(crate) const MAX_OUTBOX_EVENTS: usize = 4096;
-pub const MAX_CLIENT_DEDUP_ENTRIES: usize = 4096;
+pub(super) const MAX_CLIENT_DEDUP_ENTRIES: usize = 4096;
 pub(super) const META_KEY: &[u8] = b"meta";
 pub(super) const CA_ROOT_KEY: &[u8] = b"root";
 pub(super) const OPS_FEATURE_GATE_KEY: &[u8] = b"feature_gate";
@@ -223,7 +218,6 @@ pub(super) const OPS_EXTERNAL_AUTH_KEY: &[u8] = b"external_auth";
 pub struct ControllerStore {
     pub(in crate::store) group_id: ReplicaGroupId,
     pub(in crate::store) replica_id: ReplicaId,
-    pub(in crate::store) state_capacity_bytes: u64,
     pub(in crate::store) wal_syncs: Arc<AtomicU64>,
     pub(in crate::store) db: Database,
     #[allow(clippy::disallowed_types)]
@@ -237,17 +231,21 @@ pub(in crate::store) struct StoreInner {
     pub(in crate::store) meta: RaftMeta,
     pub(in crate::store) log: CatchupLog,
     pub(in crate::store) allow_loopback_hooks: bool,
-    pub(in crate::store) max_dedup_entries: usize,
 }
 
 impl ControllerStore {
     /// Open or initialize the controller's default 64 MiB sparse `volume::Store` + KV tables + catch-up log.
     pub fn open(state_dir: &Path, group_id: ReplicaGroupId, replica_id: ReplicaId) -> Result<Self> {
-        Self::open_with_capacity(state_dir, group_id, replica_id, STATE_CAPACITY_BYTES)
+        Self::open_with_capacity(
+            state_dir,
+            group_id,
+            replica_id,
+            DEFAULT_STATE_CAPACITY_BYTES,
+        )
     }
 
     /// Open or initialize the controller's sparse `volume::Store` with configurable `state_capacity_bytes`.
-    pub fn open_with_capacity(
+    pub(crate) fn open_with_capacity(
         state_dir: &Path,
         group_id: ReplicaGroupId,
         replica_id: ReplicaId,
@@ -313,7 +311,6 @@ impl ControllerStore {
         let store = Self {
             group_id,
             replica_id,
-            state_capacity_bytes,
             wal_syncs,
             db,
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for controller durable store.
@@ -321,7 +318,6 @@ impl ControllerStore {
                 meta,
                 log,
                 allow_loopback_hooks: false,
-                max_dedup_entries: MAX_CLIENT_DEDUP_ENTRIES,
             }),
             snapshot: ArcSwap::from_pointee(initial_snapshot),
             outbox_tx,
@@ -335,27 +331,16 @@ impl ControllerStore {
         Ok(store)
     }
 
-    pub fn state_capacity_bytes(&self) -> u64 {
-        self.state_capacity_bytes
-    }
-
-    pub fn set_allow_loopback_hooks(&self, allow: bool) {
+    pub(crate) fn set_allow_loopback_hooks(&self, allow: bool) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.allow_loopback_hooks = allow;
         }
     }
 
-    pub fn allow_loopback_hooks(&self) -> bool {
+    pub(crate) fn allow_loopback_hooks(&self) -> bool {
         self.inner
             .lock()
             .is_ok_and(|guard| guard.allow_loopback_hooks)
-    }
-
-    /// Adjust the bounded client `request_id` deduplication ring capacity (`[1, MAX_CLIENT_DEDUP_ENTRIES]`).
-    pub fn set_max_dedup_entries(&self, cap: usize) -> Result<()> {
-        let mut guard = self.lock_inner()?;
-        guard.max_dedup_entries = cap.clamp(1, MAX_CLIENT_DEDUP_ENTRIES);
-        Ok(())
     }
 
     pub fn wal_sync_count(&self) -> u64 {
@@ -376,19 +361,11 @@ impl ControllerStore {
         Ok(())
     }
 
-    pub fn group_id(&self) -> ReplicaGroupId {
-        self.group_id
-    }
-
-    pub fn replica_id(&self) -> ReplicaId {
-        self.replica_id
-    }
-
     pub fn raft_meta(&self) -> RaftMeta {
         self.snapshot.load().topology.meta.clone()
     }
 
-    pub fn last_log_cursor(&self) -> (u64, AuthorityTerm) {
+    pub(crate) fn last_log_cursor(&self) -> (u64, AuthorityTerm) {
         self.snapshot.load().topology.last_cursor
     }
 
@@ -406,7 +383,7 @@ impl ControllerStore {
         self.snapshot.store(Arc::new(next));
     }
 
-    pub fn persist_term_and_vote(
+    pub(crate) fn persist_term_and_vote(
         &self,
         new_term: u64,
         voted_for: Option<ReplicaId>,

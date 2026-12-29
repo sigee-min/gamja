@@ -13,17 +13,17 @@ use std::sync::Arc;
 use transport::control::RuntimeLimitsReply;
 
 impl ControllerStore {
-    pub fn subscribe_outbox(&self) -> tokio::sync::broadcast::Receiver<u64> {
+    pub(crate) fn subscribe_outbox(&self) -> tokio::sync::broadcast::Receiver<u64> {
         self.outbox_tx.subscribe()
     }
 
     /// Return the Raft-persisted monotonic webhook outbox dispatch cursor.
-    pub fn outbox_dispatch_cursor(&self) -> u64 {
+    pub(crate) fn outbox_dispatch_cursor(&self) -> u64 {
         self.snapshot.load().topology.meta.outbox_dispatch_cursor
     }
 
     /// Look up a recently committed outbox record by its `CloudEvent` id (O(1) tail scan).
-    pub fn find_outbox_event_by_id(&self, event_id: &str) -> Option<Arc<OutboxEventRecord>> {
+    pub(crate) fn find_outbox_event_by_id(&self, event_id: &str) -> Option<Arc<OutboxEventRecord>> {
         self.snapshot
             .load()
             .ops
@@ -34,11 +34,11 @@ impl ControllerStore {
     }
 
     /// Return `true` if at least one enabled webhook is configured in the replicated store.
-    pub fn has_enabled_hooks(&self) -> bool {
+    pub(crate) fn has_enabled_hooks(&self) -> bool {
         self.snapshot.load().ops.enabled_hooks != 0
     }
 
-    pub fn list_outbox_events(
+    pub(crate) fn list_outbox_events(
         &self,
         since_seq: u64,
         limit: usize,
@@ -55,7 +55,7 @@ impl ControllerStore {
             .collect())
     }
 
-    pub fn replay_outbox_events(
+    pub(crate) fn replay_outbox_events(
         &self,
         from_seq: u64,
         to_seq: Option<u64>,
@@ -73,7 +73,7 @@ impl ControllerStore {
             .collect())
     }
 
-    pub fn list_newest_outbox_events(
+    pub(crate) fn list_newest_outbox_events(
         &self,
         since_seq: u64,
         limit: usize,
@@ -82,7 +82,7 @@ impl ControllerStore {
     }
 
     /// Return the latest retained outbox sequence number (`0` when the outbox is empty).
-    pub fn latest_outbox_seq(&self) -> u64 {
+    pub(crate) fn latest_outbox_seq(&self) -> u64 {
         self.snapshot
             .load()
             .ops
@@ -91,7 +91,7 @@ impl ControllerStore {
             .map_or(0, |(seq, _)| *seq)
     }
 
-    pub fn list_hooks(&self) -> Result<Vec<HookConfig>> {
+    pub(crate) fn list_hooks(&self) -> Result<Vec<HookConfig>> {
         Ok(self
             .snapshot
             .load()
@@ -102,10 +102,10 @@ impl ControllerStore {
             .collect())
     }
 
-    pub fn hook_dlq_count(&self) -> usize {
+    pub(crate) fn hook_dlq_count(&self) -> usize {
         self.snapshot.load().ops.hook_dlq.len()
     }
-    pub fn list_hook_dlq(&self, query: HookDlqQuery) -> Result<HookDlqPage> {
+    pub(crate) fn list_hook_dlq(&self, query: HookDlqQuery) -> Result<HookDlqPage> {
         let ops = &self.snapshot.load().ops;
         let mut page = HookDlqPage::default();
         if let Some(id) = query.entry_id {
@@ -161,17 +161,17 @@ impl ControllerStore {
         Ok(page)
     }
 
-    pub fn get_hook_dlq(&self, entry_id: &str) -> Result<Option<Arc<HookDlqEntry>>> {
+    pub(crate) fn get_hook_dlq(&self, entry_id: &str) -> Result<Option<Arc<HookDlqEntry>>> {
         Ok(super::HOOK_DLQ_TABLE
             .get_read(&self.db.begin_read()?, entry_id.as_bytes())?
             .map(Arc::new))
     }
 
-    pub fn list_tenant_quotas(&self) -> Result<Vec<Arc<TenantQuota>>> {
+    pub(crate) fn list_tenant_quotas(&self) -> Result<Vec<Arc<TenantQuota>>> {
         Ok(self.snapshot.load().ops.quotas.values().cloned().collect())
     }
 
-    pub fn list_ilm_policies(&self) -> Result<Vec<Arc<IlmPolicy>>> {
+    pub(crate) fn list_ilm_policies(&self) -> Result<Vec<Arc<IlmPolicy>>> {
         Ok(self
             .snapshot
             .load()
@@ -182,7 +182,7 @@ impl ControllerStore {
             .collect())
     }
 
-    pub fn list_storage_profiles(&self) -> Result<Vec<Arc<contracts::ops::StorageProfile>>> {
+    pub(crate) fn list_storage_profiles(&self) -> Result<Vec<Arc<contracts::ops::StorageProfile>>> {
         Ok(self
             .snapshot
             .load()
@@ -193,7 +193,7 @@ impl ControllerStore {
             .collect())
     }
 
-    pub fn get_storage_profile(
+    pub(crate) fn get_storage_profile(
         &self,
         profile_id: &str,
     ) -> Result<Option<Arc<contracts::ops::StorageProfile>>> {
@@ -206,7 +206,7 @@ impl ControllerStore {
             .cloned())
     }
 
-    pub fn list_bucket_profile_bindings(
+    pub(crate) fn list_bucket_profile_bindings(
         &self,
     ) -> Result<Vec<Arc<contracts::ops::BucketProfileBinding>>> {
         Ok(self
@@ -219,7 +219,7 @@ impl ControllerStore {
             .collect())
     }
 
-    pub fn list_snapshot_schedules(&self) -> Result<Vec<Arc<SnapshotSchedule>>> {
+    pub(crate) fn list_snapshot_schedules(&self) -> Result<Vec<Arc<SnapshotSchedule>>> {
         Ok(self
             .snapshot
             .load()
@@ -238,11 +238,7 @@ impl ControllerStore {
         )
     }
 
-    pub fn feature_gate(&self) -> Arc<ClusterFeatureGate> {
-        Arc::clone(&self.snapshot.load().topology.feature_gate)
-    }
-
-    pub fn external_auth_config(&self) -> ExternalAuthConfig {
+    pub(crate) fn external_auth_config(&self) -> ExternalAuthConfig {
         self.snapshot
             .load()
             .security
@@ -258,11 +254,11 @@ impl ControllerStore {
             .to_runtime_config()
     }
 
-    pub fn shield_policy(&self) -> Arc<ShieldPolicy> {
+    pub(crate) fn shield_policy(&self) -> Arc<ShieldPolicy> {
         Arc::clone(&self.snapshot.load().security.shield_policy)
     }
 
-    pub fn get_worm_lock(&self, lock_id: &str) -> Result<Arc<WormLockRecord>> {
+    pub(crate) fn get_worm_lock(&self, lock_id: &str) -> Result<Arc<WormLockRecord>> {
         self.snapshot
             .load()
             .security
@@ -272,7 +268,7 @@ impl ControllerStore {
             .ok_or(Error::NotFound)
     }
 
-    pub fn get_quarantined_principal(
+    pub(crate) fn get_quarantined_principal(
         &self,
         principal_id: &str,
     ) -> Option<Arc<QuarantinedPrincipal>> {
@@ -284,7 +280,7 @@ impl ControllerStore {
             .cloned()
     }
 
-    pub fn shield_status(&self) -> ShieldStatusReply {
+    pub(crate) fn shield_status(&self) -> ShieldStatusReply {
         let snap = self.snapshot.load();
         ShieldStatusReply {
             policy_revision: snap.topology.meta.shield_policy_revision,

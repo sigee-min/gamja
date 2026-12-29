@@ -27,7 +27,7 @@ struct ProbedMember {
 }
 
 /// Execute explicit operator quorum manual recovery (`POST /v1/ctrl/admin/force-recover`).
-pub fn execute_force_recover(
+pub(crate) fn execute_force_recover(
     consensus: &ConsensusEngine,
     caller: &PeerPrincipal,
     req: ForceRecoverRequest,

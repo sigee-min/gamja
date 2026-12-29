@@ -5,14 +5,14 @@ use std::{collections::BTreeMap, sync::Arc};
 
 /// Wait-free read projection of all quorum-committed table schemas.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TableCatalog {
+pub(crate) struct TableCatalog {
     // Derived lookup only. The single persisted row remains keyed by policy.
     pub(in crate::store) rag_by_id: PersistentMap<TableId, Arc<str>>,
-    pub rag_bindings: PersistentMap<Arc<str>, Arc<contracts::table::RagBinding>>,
-    pub tables: PersistentMap<Arc<str>, Arc<TableSchema>>,
-    pub table_ids: PersistentMap<TableId, Arc<str>>,
+    pub(crate) rag_bindings: PersistentMap<Arc<str>, Arc<contracts::table::RagBinding>>,
+    pub(in crate::store) tables: PersistentMap<Arc<str>, Arc<TableSchema>>,
+    pub(in crate::store) table_ids: PersistentMap<TableId, Arc<str>>,
     /// Hidden staging/draining generation tables keyed by `TableId` (excluded from `list_tables`).
-    pub generation_tables: PersistentMap<TableId, Arc<StoredGenerationTable>>,
+    pub(in crate::store) generation_tables: PersistentMap<TableId, Arc<StoredGenerationTable>>,
 }
 
 impl TableCatalog {
@@ -27,15 +27,15 @@ impl TableCatalog {
 
 /// Wait-free read projection of all quorum-committed table partition directories.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PartitionDirectory {
-    pub partitions: PersistentMap<TableId, Arc<PartitionDirectorySnapshot>>,
+pub(in crate::store) struct PartitionDirectory {
+    pub(in crate::store) partitions: PersistentMap<TableId, Arc<PartitionDirectorySnapshot>>,
 }
 
 /// Wait-free read projection of committed platform-table name -> `TableId` bindings (#889).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PlatformTableIds {
-    pub by_name: PersistentMap<Arc<str>, Arc<PlatformTableIdRecord>>,
-    pub by_id: PersistentMap<TableId, Arc<str>>,
+pub(in crate::store) struct PlatformTableIds {
+    pub(in crate::store) by_name: PersistentMap<Arc<str>, Arc<PlatformTableIdRecord>>,
+    pub(in crate::store) by_id: PersistentMap<TableId, Arc<str>>,
 }
 
 impl PlatformTableIds {

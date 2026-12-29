@@ -1,6 +1,6 @@
 use super::types::ControllerTlsMaterial;
 use crate::{config::ControllerPeerConfig, store::ControllerStore};
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwapOption;
 use contracts::{
     controller::{
         ConsensusHeartbeat, ConsensusHeartbeatReply, ReadIndexReply, ReadIndexRequest, VoteReply,
@@ -16,93 +16,43 @@ use std::{
 };
 use transport::ConsensusPeerClient;
 
-/// Outbound consensus RPC transport abstraction for a single peer replica.
-pub(super) trait PeerRpcTransport: Send + Sync + 'static {
-    fn request_vote(
-        &self,
-        peer: &ControllerPeerConfig,
-        req: &VoteRequest,
-        timeout: Duration,
-    ) -> Result<VoteReply>;
-
-    fn heartbeat(
-        &self,
-        peer: &ControllerPeerConfig,
-        hb: &ConsensusHeartbeat,
-        timeout: Duration,
-    ) -> Result<ConsensusHeartbeatReply>;
-
-    fn read_index(
-        &self,
-        peer: &ControllerPeerConfig,
-        req: &ReadIndexRequest,
-        timeout: Duration,
-    ) -> Result<ReadIndexReply>;
-
-    fn replicate_batch(
-        &self,
-        peer: &ControllerPeerConfig,
-        batch: &ReplicatedBatch,
-        timeout: Duration,
-    ) -> Result<ReplicateReply>;
-}
-
-struct CachedConsensusClient {
-    material: Arc<ControllerTlsMaterial>,
-    client: Arc<ConsensusPeerClient>,
-}
-
-/// Production mTLS consensus RPC transport backed by a cached keep-alive [`ConsensusPeerClient`].
-///
-/// Reuses the warm [`ConsensusPeerClient`] across steady-state Raft votes, heartbeats, and log
-/// replications with zero per-RPC PEM re-parsing or TLS handshakes, rebuilding only when
-/// `Arc::ptr_eq` detects that [`ControllerTlsMaterial`] rotated.
+/// Production mTLS consensus RPC transport backed by a lazily initialized, cached keep-alive
+/// [`ConsensusPeerClient`], avoiding per-RPC PEM re-parsing and TLS handshakes.
 pub(super) struct TlsPeerTransport {
-    tls: Arc<ArcSwap<ControllerTlsMaterial>>,
-    cached: ArcSwapOption<CachedConsensusClient>,
-    rebuild_lock: Mutex<()>,
+    tls: ControllerTlsMaterial,
+    cached: ArcSwapOption<ConsensusPeerClient>,
+    init_lock: Mutex<()>,
 }
 
 impl TlsPeerTransport {
-    pub(super) fn new(tls: Arc<ArcSwap<ControllerTlsMaterial>>) -> Self {
+    pub(super) fn new(tls: ControllerTlsMaterial) -> Self {
         Self {
             tls,
             cached: ArcSwapOption::empty(),
-            rebuild_lock: Mutex::new(()),
+            init_lock: Mutex::new(()),
         }
     }
 
     pub(super) fn client(&self) -> Result<Arc<ConsensusPeerClient>> {
-        let current = self.tls.load();
-        if let Some(entry) = &*self.cached.load()
-            && Arc::ptr_eq(&entry.material, &current)
-        {
-            return Ok(Arc::clone(&entry.client));
+        if let Some(client) = &*self.cached.load() {
+            return Ok(Arc::clone(client));
         }
 
-        let _guard = self.rebuild_lock.lock();
-        let current = self.tls.load();
-        if let Some(entry) = &*self.cached.load()
-            && Arc::ptr_eq(&entry.material, &current)
-        {
-            return Ok(Arc::clone(&entry.client));
+        let _guard = self.init_lock.lock();
+        if let Some(client) = &*self.cached.load() {
+            return Ok(Arc::clone(client));
         }
 
         let client = Arc::new(ConsensusPeerClient::new(
-            &current.ca_pem,
-            &current.cert_pem,
-            &current.key_pem,
+            &self.tls.ca_pem,
+            &self.tls.cert_pem,
+            &self.tls.key_pem,
         )?);
-        self.cached.store(Some(Arc::new(CachedConsensusClient {
-            material: Arc::clone(&current),
-            client: Arc::clone(&client),
-        })));
+        self.cached.store(Some(Arc::clone(&client)));
         Ok(client)
     }
-}
 
-impl PeerRpcTransport for TlsPeerTransport {
-    fn request_vote(
+    pub(super) fn request_vote(
         &self,
         peer: &ControllerPeerConfig,
         req: &VoteRequest,
@@ -111,7 +61,7 @@ impl PeerRpcTransport for TlsPeerTransport {
         self.client()?.request_vote(&peer.addr, req, timeout)
     }
 
-    fn heartbeat(
+    pub(super) fn heartbeat(
         &self,
         peer: &ControllerPeerConfig,
         hb: &ConsensusHeartbeat,
@@ -120,7 +70,7 @@ impl PeerRpcTransport for TlsPeerTransport {
         self.client()?.consensus_heartbeat(&peer.addr, hb, timeout)
     }
 
-    fn read_index(
+    pub(super) fn read_index(
         &self,
         peer: &ControllerPeerConfig,
         req: &ReadIndexRequest,
@@ -129,7 +79,7 @@ impl PeerRpcTransport for TlsPeerTransport {
         self.client()?.read_index(&peer.addr, req, timeout)
     }
 
-    fn replicate_batch(
+    pub(super) fn replicate_batch(
         &self,
         peer: &ControllerPeerConfig,
         batch: &ReplicatedBatch,
@@ -178,7 +128,7 @@ const SHIP_FETCH_BYTES: usize = 2 * 1024 * 1024;
 /// follower from the local catch-up log through `batch.last_order()`.
 pub(super) fn replicate_to_single_peer(
     peer: &ControllerPeerConfig,
-    transport: &dyn PeerRpcTransport,
+    transport: &TlsPeerTransport,
     store: &ControllerStore,
     batch: &ReplicatedBatch,
     deadline: Instant,
@@ -249,7 +199,7 @@ pub(super) fn repair_from(
 /// Background repair of a lagging or divergent follower up to the leader's current log end.
 pub(super) fn catch_up_peer(
     peer: &ControllerPeerConfig,
-    transport: &dyn PeerRpcTransport,
+    transport: &TlsPeerTransport,
     store: &ControllerStore,
     task: &CatchUpTask,
     should_yield: &dyn Fn() -> bool,
@@ -282,7 +232,7 @@ struct ShipRange {
 /// (or is behind), so shipping restarts from the cursor it reports.
 fn ship_log(
     peer: &ControllerPeerConfig,
-    transport: &dyn PeerRpcTransport,
+    transport: &TlsPeerTransport,
     store: &ControllerStore,
     range: ShipRange,
     deadline: Instant,

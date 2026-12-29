@@ -13,12 +13,12 @@ pub mod config;
 pub mod consensus;
 pub mod election_timing;
 pub mod enroll_k8s;
+mod ephemeral;
 pub mod failover;
 pub mod liveness;
 mod metrics;
 mod ops_api;
 mod ops_telemetry;
-pub mod planes;
 pub mod store;
 pub mod svc;
 mod table_api;
@@ -27,10 +27,7 @@ mod table_split;
 pub use table_split::test_support as split_test_support;
 mod tree;
 
-pub use planes::{
-    DurableControlPlane, EphemeralControlPlane, EphemeralRuntime, PeerHealth, PeerHealthTable,
-    PeerProbeEpoch, SelfReplicaView,
-};
+pub use ephemeral::EphemeralRuntime;
 
 use config::{ControllerConfig, ensure_single_node_pki, init_cluster, validate_ensemble};
 use consensus::{ConsensusEngine, ConsensusRole};
@@ -52,7 +49,6 @@ use transport::{
 pub struct ControllerNode {
     config: ControllerConfig,
     store: Arc<ControllerStore>,
-    ephemeral: Arc<EphemeralRuntime>,
     consensus: Arc<ConsensusEngine>,
     failover: Option<FailoverReconciler>,
     ddl_worker: Option<SupervisedWorker>,
@@ -101,17 +97,9 @@ impl ControllerNode {
             config.state_capacity_bytes,
         )?);
         store.set_allow_loopback_hooks(config.allow_loopback_hooks);
-        let leader_grace_ms = config.heartbeat_interval_ms.saturating_mul(2);
-        let ephemeral = Arc::new(EphemeralRuntime::new(
-            leader_grace_ms,
-            &config.peers,
-            &store,
-        )?);
-        let ephemeral_port: Arc<dyn EphemeralControlPlane> = ephemeral.clone();
-        let consensus = ConsensusEngine::with_ephemeral(
+        let consensus = ConsensusEngine::new(
             config.clone(),
             store.clone(),
-            ephemeral_port,
             ca_pem.clone(),
             cert_pem.clone(),
             key_pem.clone(),
@@ -156,7 +144,6 @@ impl ControllerNode {
         Ok(Self {
             config,
             store,
-            ephemeral,
             consensus,
             failover,
             ddl_worker,
@@ -172,9 +159,6 @@ impl ControllerNode {
             .map_or(self.config.bind, ServerHandle::address)
     }
 
-    pub fn advertise_addr(&self) -> &str {
-        &self.config.advertise_addr
-    }
     pub fn metrics_address(&self) -> Option<SocketAddr> {
         self.metrics.as_ref().map(MetricsServerHandle::address)
     }
@@ -194,22 +178,13 @@ impl ControllerNode {
         &self.consensus
     }
 
-    pub fn reconcile_table_splits(&self) -> std::result::Result<usize, consensus::ProposeError> {
-        table_split::reconcile_all_table_splits(&self.consensus)
-    }
-
     pub fn has_background_failover_reconciler(&self) -> bool {
         self.failover.is_some()
     }
 
-    /// Explicit [`DurableControlPlane`] facade for Raft-replicated state and proposals.
-    pub fn durable(&self) -> &dyn DurableControlPlane {
-        self.consensus.as_ref()
-    }
-
-    /// Explicit [`EphemeralControlPlane`] facade for volatile heartbeats, peer health, and telemetry.
-    pub fn ephemeral(&self) -> &dyn EphemeralControlPlane {
-        self.ephemeral.as_ref()
+    /// Access volatile ephemeral runtime state (heartbeats, peer health, hooks).
+    pub fn ephemeral(&self) -> &EphemeralRuntime {
+        self.consensus.ephemeral()
     }
 
     pub fn is_finished(&self) -> bool {

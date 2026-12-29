@@ -161,12 +161,8 @@ fn leader_grace_window_suppresses_expired_lease_during_grace_and_fences_after_gr
     );
     assert_eq!(gwin, 600);
     let t_after = elected + gwin;
-    c.node()
-        .ephemeral()
-        .record_alive(r2, "ctrl-grace-agent-2", t_after);
-    c.node()
-        .ephemeral()
-        .record_alive(r3, "ctrl-grace-agent-3", t_after);
+    c.node().ephemeral().record_alive(r2, t_after);
+    c.node().ephemeral().record_alive(r3, t_after);
 
     let all_active = [
         (r1, NodeState::Active),

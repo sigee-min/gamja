@@ -378,20 +378,13 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
         assert!(
             table.in_leader_grace_window() && table.effective_heartbeat_ms(r1, t0 - 120_000) == t0
         );
-        table.record_heartbeat(
-            r1,
-            "skewed-forward",
-            t0 + 60_000,
-            vec![MaintenanceKind::Scrub],
-            None,
-            false,
-        );
+        table.record_heartbeat(r1, t0 + 60_000, vec![MaintenanceKind::Scrub], None);
         assert!(
             table.effective_heartbeat_ms(r1, t0) == t0 + 60_000
                 && t0.saturating_sub(t0 + 60_000) == 0
         );
-        table.record_alive(r2, "mono-agent", t0 + 500);
-        table.record_alive(r2, "mono-agent", t0 - 10_000);
+        table.record_alive(r2, t0 + 500);
+        table.record_alive(r2, t0 - 10_000);
         assert_eq!(table.effective_heartbeat_ms(r2, 0), t0 + 500);
         table.on_step_down();
         assert!(
@@ -478,8 +471,8 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
         !ephemeral.in_leader_grace_window()
     }));
     let fresh_ms = now_ms();
-    ephemeral.record_alive(r_new, "writer-new", fresh_ms);
-    ephemeral.record_alive(r_fol, "writer-fol", fresh_ms);
+    ephemeral.record_alive(r_new, fresh_ms);
+    ephemeral.record_alive(r_fol, fresh_ms);
 
     reconcile_once(c.node().consensus())?;
     let snap1 = c.admin.cluster_snapshot()?;

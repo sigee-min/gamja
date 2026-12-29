@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-pub type TopologyWatch = (
+pub(crate) type TopologyWatch = (
     u64,
     u64,
     Option<TopologyDelta>,
@@ -20,7 +20,7 @@ pub type TopologyWatch = (
 impl ControllerStore {
     /// Wait-free incremental `TopologyDelta` lookup (or `requires_full_resync` + `ClusterMapEpoch`
     /// fallback when `since_revision == 0` or `since_revision` fell out of the bounded ring).
-    pub fn watch_topology_delta(
+    pub(crate) fn watch_topology_delta(
         &self,
         since_revision: u64,
         max_delta_entries: Option<usize>,

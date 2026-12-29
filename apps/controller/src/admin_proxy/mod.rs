@@ -60,7 +60,7 @@ impl AdminOpMeta {
 
 /// Failure returned by [`execute_admin_op`], keeping explicit `403` role refusals
 /// distinct from consensus/storage proposal errors.
-pub enum AdminExecuteError {
+pub(crate) enum AdminExecuteError {
     Forbidden(&'static str),
     Propose(ProposeError),
 }
@@ -79,7 +79,7 @@ impl From<Error> for AdminExecuteError {
 
 /// Execute a guarded administrative operation on the active controller leader
 /// (`Validate -> Authorize -> Execute -> Audit/Event`) with optional `request_id` deduplication.
-pub fn execute_admin_op(
+pub(crate) fn execute_admin_op(
     consensus: &ConsensusEngine,
     caller: &PeerPrincipal,
     req: AdminOpRequest,

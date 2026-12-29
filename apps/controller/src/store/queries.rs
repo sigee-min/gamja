@@ -1,7 +1,6 @@
 use super::{
     AUDIT_LOG, AgentsSnapshot, CA_ROOT_KEY, CA_STATE_TABLE, CLIENT_DEDUP_TABLE, ControllerStore,
-    ISSUED_CERTS_TABLE, PartitionDirectory, TableCatalog, commands::ClientDedupRecord,
-    read_raft_meta_in_read,
+    ISSUED_CERTS_TABLE, TableCatalog, commands::ClientDedupRecord, read_raft_meta_in_read,
 };
 use crate::{
     audit::{list_audit_entries, verify_stored_audit_chain},
@@ -23,7 +22,7 @@ use std::{cmp::Ordering, sync::Arc};
 
 /// Result of checking a peer certificate against the active CA and `ISSUED_CERTS_TABLE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PeerCertCheck {
+pub(crate) enum PeerCertCheck {
     Active,
     Revoked,
     IssuerMismatch,
@@ -55,7 +54,7 @@ impl ControllerStore {
         Ok(self.snapshot.load().topology.ca_root.clone())
     }
 
-    pub fn get_issued_cert(&self, serial: u64) -> Result<Option<IssuedCertRecord>> {
+    pub(crate) fn get_issued_cert(&self, serial: u64) -> Result<Option<IssuedCertRecord>> {
         let tx = self.db.begin_read()?;
         ISSUED_CERTS_TABLE.get_read(&tx, &serial.to_be_bytes())
     }
@@ -63,7 +62,7 @@ impl ControllerStore {
     /// Verify a peer's certificate against the active CA and the persisted `ISSUED_CERTS_TABLE`.
     /// Fails closed on any storage read error or if issued certificate records exist without an
     /// initialized Root CA.
-    pub fn check_peer_cert(&self, cert: &pki::LeafCertIdentity) -> Result<PeerCertCheck> {
+    pub(crate) fn check_peer_cert(&self, cert: &pki::LeafCertIdentity) -> Result<PeerCertCheck> {
         let tx = self.db.begin_read()?;
         let Some(ca) = CA_STATE_TABLE.get_read(&tx, CA_ROOT_KEY)? else {
             let has_issued = tx
@@ -100,7 +99,10 @@ impl ControllerStore {
     }
 
     /// List public metadata for persisted issued peer certificates in ascending `serial` order.
-    pub fn list_issued_certs(&self, req: &IssuedCertListRequest) -> Result<IssuedCertListReply> {
+    pub(crate) fn list_issued_certs(
+        &self,
+        req: &IssuedCertListRequest,
+    ) -> Result<IssuedCertListReply> {
         req.validate()?;
         let tx = self.db.begin_read()?;
         let ca = CA_STATE_TABLE.get_read(&tx, CA_ROOT_KEY)?.ok_or_else(|| {
@@ -159,7 +161,11 @@ impl ControllerStore {
 
     /// Return `true` iff `peer` is an active, non-revoked, unexpired enrolled `PeerRole::Autopilot`
     /// leaf certificate recorded in quorum state.
-    pub fn is_registered_autopilot_peer(&self, peer: &pki::PeerPrincipal, now_ms: u64) -> bool {
+    pub(crate) fn is_registered_autopilot_peer(
+        &self,
+        peer: &pki::PeerPrincipal,
+        now_ms: u64,
+    ) -> bool {
         peer.role == contracts::controller::PeerRole::Autopilot
             && self
                 .snapshot
@@ -174,12 +180,15 @@ impl ControllerStore {
                 })
     }
 
-    pub fn get_client_dedup(&self, request_id: &str) -> Result<Option<ClientDedupRecord>> {
+    pub(crate) fn get_client_dedup(&self, request_id: &str) -> Result<Option<ClientDedupRecord>> {
         let tx = self.db.begin_read()?;
         CLIENT_DEDUP_TABLE.get_read(&tx, request_id.as_bytes())
     }
 
-    pub fn get_join_token(&self, token_id: &[u8; 16]) -> Result<Option<Arc<JoinTokenRecord>>> {
+    pub(crate) fn get_join_token(
+        &self,
+        token_id: &[u8; 16],
+    ) -> Result<Option<Arc<JoinTokenRecord>>> {
         Ok(self
             .snapshot
             .load()
@@ -189,7 +198,7 @@ impl ControllerStore {
             .cloned())
     }
 
-    pub fn list_join_tokens(&self) -> Result<Vec<Arc<JoinTokenSummary>>> {
+    pub(crate) fn list_join_tokens(&self) -> Result<Vec<Arc<JoinTokenSummary>>> {
         Ok(self
             .snapshot
             .load()
@@ -208,7 +217,7 @@ impl ControllerStore {
 
     /// Capture metadata, durable agents, and replica groups from one immutable snapshot
     /// at a single durable revision so callers can overlay ephemeral liveness without tearing.
-    pub fn topology_snapshot_bundle(
+    pub(crate) fn topology_snapshot_bundle(
         &self,
     ) -> (
         super::RaftMeta,
@@ -258,7 +267,7 @@ impl ControllerStore {
             .cloned())
     }
 
-    pub fn find_replica_group_by_replica(
+    pub(crate) fn find_replica_group_by_replica(
         &self,
         replica_id: ReplicaId,
     ) -> Option<Arc<ReplicaGroupRecord>> {
@@ -302,7 +311,7 @@ impl ControllerStore {
         verify_stored_audit_chain(&table, meta.audit_head_seq, meta.audit_head_hash)
     }
 
-    pub fn token_and_cert_counts(&self, now_ms: u64) -> Result<(usize, usize)> {
+    pub(crate) fn token_and_cert_counts(&self, now_ms: u64) -> Result<(usize, usize)> {
         let snap = self.snapshot.load();
         let active_tokens = snap
             .topology
@@ -314,13 +323,8 @@ impl ControllerStore {
     }
 
     /// Wait-free `Arc` handle to the full `TableCatalog`.
-    pub fn table_catalog(&self) -> Arc<TableCatalog> {
+    pub(crate) fn table_catalog(&self) -> Arc<TableCatalog> {
         Arc::clone(&self.snapshot.load().catalog.table_catalog)
-    }
-
-    /// Wait-free `Arc` handle to the full `PartitionDirectory`.
-    pub fn partition_directory(&self) -> Arc<PartitionDirectory> {
-        Arc::clone(&self.snapshot.load().catalog.partition_directory)
     }
 
     pub fn get_table_by_name(&self, name: &str) -> Result<Option<TableSchema>> {
@@ -365,7 +369,7 @@ impl ControllerStore {
         })
     }
 
-    pub fn get_table_by_id(&self, table_id: TableId) -> Result<Option<TableSchema>> {
+    pub(crate) fn get_table_by_id(&self, table_id: TableId) -> Result<Option<TableSchema>> {
         let snap = self.snapshot.load();
         if snap.catalog.pending_ddl.contains_key(&table_id) {
             return Err(Error::OutcomeUnknown("unresolved table publication".into()));
@@ -388,22 +392,7 @@ impl ControllerStore {
             .map(|g| g.schema.clone()))
     }
 
-    pub fn list_tables(&self) -> Result<Vec<TableSchema>> {
-        let snap = self.snapshot.load();
-        if !snap.catalog.pending_ddl.is_empty() {
-            return Err(Error::OutcomeUnknown("unresolved table publication".into()));
-        }
-
-        Ok(snap
-            .catalog
-            .table_catalog
-            .tables
-            .values()
-            .map(|s| (**s).clone())
-            .collect())
-    }
-
-    pub fn list_tables_page(
+    pub(crate) fn list_tables_page(
         &self,
         exclusive_start: Option<&str>,
         limit: usize,
@@ -455,7 +444,7 @@ impl ControllerStore {
             .map(|op| (**op).clone())
     }
 
-    pub fn list_table_split_ops(&self) -> Vec<crate::store::TableSplitOp> {
+    pub(crate) fn list_table_split_ops(&self) -> Vec<crate::store::TableSplitOp> {
         let snap = self.snapshot.load();
         snap.catalog
             .split_ops
@@ -464,7 +453,7 @@ impl ControllerStore {
             .collect()
     }
 
-    pub fn get_table_schema_publication(
+    pub(crate) fn get_table_schema_publication(
         &self,
         table_id: TableId,
     ) -> Option<crate::store::TableSchemaPublication> {
@@ -475,7 +464,9 @@ impl ControllerStore {
             .map(|p| (**p).clone())
     }
 
-    pub fn list_table_schema_publications(&self) -> Vec<crate::store::TableSchemaPublication> {
+    pub(crate) fn list_table_schema_publications(
+        &self,
+    ) -> Vec<crate::store::TableSchemaPublication> {
         let snap = self.snapshot.load();
         snap.catalog
             .schema_publications
@@ -484,7 +475,7 @@ impl ControllerStore {
             .collect()
     }
 
-    pub fn allocate_split_op_id(&self) -> u64 {
+    pub(crate) fn allocate_split_op_id(&self) -> u64 {
         let snap = self.snapshot.load();
         let max_active = snap
             .catalog
@@ -503,14 +494,14 @@ impl ControllerStore {
 
     /// Next `TableId` from the single catalog allocator ([`TableIdCatalog`]): strictly above the
     /// durable watermark, every user table id, and every platform-table binding.
-    pub fn allocate_table_id(&self) -> Result<TableId> {
+    pub(crate) fn allocate_table_id(&self) -> Result<TableId> {
         let (watermark, max_assigned) = self.table_id_floor();
         TableIdCatalog::next_id(watermark, max_assigned)
     }
 
     /// Next user-table `TableId`: like [`Self::allocate_table_id`] but inside the catalog's user
     /// range, disjoint from platform tables agents still create locally (#889).
-    pub fn allocate_user_table_id(&self) -> Result<TableId> {
+    pub(crate) fn allocate_user_table_id(&self) -> Result<TableId> {
         let (watermark, max_assigned) = self.table_id_floor();
         TableIdCatalog::next_user_id(watermark, max_assigned)
     }
@@ -532,7 +523,7 @@ impl ControllerStore {
     }
 
     /// Committed platform-table binding for `name`, if any.
-    pub fn get_platform_table_id(&self, name: &str) -> Option<Arc<PlatformTableIdRecord>> {
+    pub(crate) fn get_platform_table_id(&self, name: &str) -> Option<Arc<PlatformTableIdRecord>> {
         self.snapshot
             .load()
             .catalog
@@ -543,7 +534,7 @@ impl ControllerStore {
     }
 
     /// Name of the committed table (user table or platform binding) holding `table_id`.
-    pub fn table_id_holder(&self, table_id: TableId) -> Option<Arc<str>> {
+    pub(crate) fn table_id_holder(&self, table_id: TableId) -> Option<Arc<str>> {
         let snap = self.snapshot.load();
         snap.catalog
             .table_catalog
@@ -572,7 +563,7 @@ impl ControllerStore {
         )
     }
 
-    pub fn allocate_replica_group_id(&self) -> Result<ReplicaGroupId> {
+    pub(crate) fn allocate_replica_group_id(&self) -> Result<ReplicaGroupId> {
         let snap = self.snapshot.load();
         for _ in 0..16 {
             let mut bytes = [0u8; 16];
@@ -589,7 +580,7 @@ impl ControllerStore {
         ))
     }
 
-    pub fn get_placement_policy(
+    pub(crate) fn get_placement_policy(
         &self,
         policy_id: &str,
     ) -> Result<Option<Arc<PlacementPolicyRecord>>> {
@@ -602,12 +593,12 @@ impl ControllerStore {
             .cloned())
     }
 
-    pub fn default_placement_policy(&self) -> Arc<PlacementPolicyRecord> {
+    pub(crate) fn default_placement_policy(&self) -> Arc<PlacementPolicyRecord> {
         self.snapshot.load().topology.default_policy()
     }
 
     /// Resolve the default and enumerate named overrides from one revision.
-    pub fn placement_plan_policies(
+    pub(crate) fn placement_plan_policies(
         &self,
     ) -> (Arc<PlacementPolicyRecord>, Vec<Arc<PlacementPolicyRecord>>) {
         let snap = self.snapshot.load();

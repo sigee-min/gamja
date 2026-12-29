@@ -5,7 +5,6 @@ use crate::{
     api::{error_response, ok_json, propose_error_response},
     audit::AuditInput,
     consensus::ConsensusEngine,
-    planes::{DurableControlPlane, EphemeralControlPlane},
     store::{AdvanceClusterEpochCmd, ControllerCommand},
     svc::autopilot,
 };
@@ -20,6 +19,7 @@ use contracts::{
 use model::Result;
 use pki::{PeerPrincipal, now_ms};
 use std::{
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
@@ -29,11 +29,15 @@ use transport::{
 };
 
 /// Build the sorted, deduplicated list of live (non-`Fenced`) node IDs for deterministic `k = 32` tree routing.
-pub fn compute_sorted_live_nodes(agents: &[AgentRecord]) -> Vec<String> {
+fn compute_sorted_live_nodes<A: Borrow<AgentRecord>>(
+    agents: impl IntoIterator<Item = A>,
+) -> Vec<String> {
     let mut nodes: Vec<String> = agents
-        .iter()
-        .filter(|a| !matches!(a.node_state, NodeState::Fenced))
-        .map(|a| a.node_id.clone())
+        .into_iter()
+        .filter_map(|a| {
+            let a = a.borrow();
+            (!matches!(a.node_state, NodeState::Fenced)).then(|| a.node_id.clone())
+        })
         .collect();
     nodes.sort();
     nodes.dedup();
@@ -41,18 +45,9 @@ pub fn compute_sorted_live_nodes(agents: &[AgentRecord]) -> Vec<String> {
 }
 
 /// Build the current epoch-stamped `ClusterMapEpoch` merged with ephemeral liveness leases.
-pub fn build_cluster_map_epoch(consensus: &ConsensusEngine) -> Result<ClusterMapEpoch> {
-    consensus.ephemeral().cluster_map_epoch(consensus)
-}
-
-/// Build the current epoch-stamped `ClusterMapEpoch` strictly from the durable and ephemeral plane ports.
-pub(crate) fn build_cluster_map_epoch_from_planes(
-    durable: &dyn DurableControlPlane,
-    ephemeral: &dyn EphemeralControlPlane,
-) -> Result<ClusterMapEpoch> {
-    let store = durable.store();
-    let (meta, durable_agents, replica_groups) = store.topology_snapshot_bundle();
-    let agents = ephemeral.merge_agents(&durable_agents);
+fn build_cluster_map_epoch(consensus: &ConsensusEngine) -> Result<ClusterMapEpoch> {
+    let (meta, durable_agents, replica_groups) = consensus.store().topology_snapshot_bundle();
+    let agents = consensus.ephemeral().merge_agents(&durable_agents);
     let unavailable_replicas: Vec<ReplicaId> = agents
         .iter()
         .filter(|a| matches!(a.node_state, NodeState::Fenced | NodeState::Maintenance))
@@ -188,19 +183,8 @@ pub(crate) fn authorized_subtree_for_agents(
     agents: &crate::store::AgentsSnapshot,
     reporter: &str,
 ) -> Option<BTreeSet<String>> {
-    let live_nodes = compute_sorted_live_nodes_arc(agents);
+    let live_nodes = compute_sorted_live_nodes(agents.iter().map(Arc::as_ref));
     authorized_subtree(&live_nodes, reporter)
-}
-
-fn compute_sorted_live_nodes_arc(agents: &crate::store::AgentsSnapshot) -> Vec<String> {
-    let mut nodes: Vec<String> = agents
-        .iter()
-        .filter(|a| !matches!(a.node_state, NodeState::Fenced))
-        .map(|a| a.node_id.clone())
-        .collect();
-    nodes.sort();
-    nodes.dedup();
-    nodes
 }
 
 fn authorized_subtree(live_nodes: &[String], reporter: &str) -> Option<BTreeSet<String>> {
@@ -233,15 +217,13 @@ fn record_alive_reports(
     if let Some(reporter_rec) = by_node.get(reporter) {
         consensus
             .ephemeral()
-            .record_alive(reporter_rec.replica_id, &reporter_rec.node_id, now_ms);
+            .record_alive(reporter_rec.replica_id, now_ms);
     }
     let mut accepted_alive = 0usize;
     let mut recover_to_active = Vec::new();
     for node_id in &req.alive_nodes {
         if let Some(agent) = by_node.get(node_id.as_str()) {
-            consensus
-                .ephemeral()
-                .record_alive(agent.replica_id, node_id, now_ms);
+            consensus.ephemeral().record_alive(agent.replica_id, now_ms);
             consensus
                 .ephemeral()
                 .clear_gray_failure_brake(agent.replica_id);

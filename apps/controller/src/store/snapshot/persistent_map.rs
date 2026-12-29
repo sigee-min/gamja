@@ -28,7 +28,7 @@ impl<K, V> Node<K, V> {
 /// Cloning is `O(1)` (a single root `Arc` refcount bump). Single-key mutations copy only the
 /// `O(log N)` root-to-leaf path (`<= 4` nodes for 65,536 entries), leaving all unaffected
 /// subtrees shared across immutable snapshot versions.
-pub struct PersistentMap<K, V> {
+pub(crate) struct PersistentMap<K, V> {
     root: Option<Arc<Node<K, V>>>,
     len: usize,
 }
@@ -80,19 +80,19 @@ impl<K: Ord + Clone, V: Clone> FromIterator<(K, V)> for PersistentMap<K, V> {
 }
 
 impl<K, V> PersistentMap<K, V> {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { root: None, len: 0 }
     }
 
-    pub const fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.len
     }
 
-    pub const fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    pub(crate) fn get<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q> + Ord,
         Q: Ord + ?Sized,
@@ -112,7 +112,7 @@ impl<K, V> PersistentMap<K, V> {
         }
     }
 
-    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q> + Ord,
         Q: Ord + ?Sized,
@@ -120,7 +120,7 @@ impl<K, V> PersistentMap<K, V> {
         self.get(key).is_some()
     }
 
-    pub fn first_key_value(&self) -> Option<(&K, &V)> {
+    pub(crate) fn first_key_value(&self) -> Option<(&K, &V)> {
         let mut cur = self.root.as_deref()?;
         loop {
             match cur {
@@ -134,7 +134,7 @@ impl<K, V> PersistentMap<K, V> {
         }
     }
 
-    pub fn last_key_value(&self) -> Option<(&K, &V)> {
+    pub(crate) fn last_key_value(&self) -> Option<(&K, &V)> {
         let mut cur = self.root.as_deref()?;
         loop {
             match cur {
@@ -148,7 +148,7 @@ impl<K, V> PersistentMap<K, V> {
         }
     }
 
-    pub fn insert(&mut self, key: K, val: V) -> Option<V>
+    pub(crate) fn insert(&mut self, key: K, val: V) -> Option<V>
     where
         K: Ord + Clone,
         V: Clone,
@@ -177,7 +177,7 @@ impl<K, V> PersistentMap<K, V> {
         res.replaced
     }
 
-    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    pub(crate) fn remove<Q>(&mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q> + Ord + Clone,
         Q: Ord + ?Sized,
@@ -213,7 +213,7 @@ impl<K, V> PersistentMap<K, V> {
         removed
     }
 
-    pub fn pop_first(&mut self) -> Option<(K, V)>
+    pub(crate) fn pop_first(&mut self) -> Option<(K, V)>
     where
         K: Ord + Clone,
         V: Clone,
@@ -222,7 +222,7 @@ impl<K, V> PersistentMap<K, V> {
         self.remove(&first_key).map(|v| (first_key, v))
     }
 
-    pub fn iter(&self) -> Iter<'_, K, V> {
+    pub(crate) fn iter(&self) -> Iter<'_, K, V> {
         let mut stack = Vec::new();
         if let Some(root) = self.root.as_deref() {
             push_leftmost(&mut stack, root);
@@ -230,7 +230,7 @@ impl<K, V> PersistentMap<K, V> {
         Iter { stack }
     }
 
-    pub fn rev_iter(&self) -> RevIter<'_, K, V> {
+    pub(crate) fn rev_iter(&self) -> RevIter<'_, K, V> {
         let mut stack = Vec::new();
         if let Some(root) = self.root.as_deref() {
             push_rightmost(&mut stack, root);
@@ -239,7 +239,7 @@ impl<K, V> PersistentMap<K, V> {
     }
 
     /// Iterate all entries whose key compares `>=` the target bound (`cmp(k) != Ordering::Less`).
-    pub fn range_from_by(&self, cmp: impl Fn(&K) -> Ordering) -> Iter<'_, K, V> {
+    pub(crate) fn range_from_by(&self, cmp: impl Fn(&K) -> Ordering) -> Iter<'_, K, V> {
         let mut stack = Vec::new();
         let Some(mut cur) = self.root.as_deref() else {
             return Iter { stack };
@@ -265,7 +265,7 @@ impl<K, V> PersistentMap<K, V> {
         Iter { stack }
     }
 
-    pub fn range_from<Q>(&self, start_inclusive: &Q) -> Iter<'_, K, V>
+    pub(crate) fn range_from<Q>(&self, start_inclusive: &Q) -> Iter<'_, K, V>
     where
         K: Borrow<Q> + Ord,
         Q: Ord + ?Sized,
@@ -273,11 +273,11 @@ impl<K, V> PersistentMap<K, V> {
         self.range_from_by(|k| k.borrow().cmp(start_inclusive))
     }
 
-    pub fn values(&self) -> impl Iterator<Item = &V> {
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
         self.iter().map(|(_, v)| v)
     }
 
-    pub fn rev_values(&self) -> impl Iterator<Item = &V> {
+    pub(crate) fn rev_values(&self) -> impl Iterator<Item = &V> {
         self.rev_iter().map(|(_, v)| v)
     }
 }
@@ -485,7 +485,7 @@ fn rebalance_child<K: Clone, V: Clone>(
     }
 }
 
-pub struct Iter<'a, K, V> {
+pub(crate) struct Iter<'a, K, V> {
     stack: Vec<(&'a Node<K, V>, usize)>,
 }
 
@@ -535,7 +535,7 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
     }
 }
 
-pub struct RevIter<'a, K, V> {
+pub(crate) struct RevIter<'a, K, V> {
     stack: Vec<(&'a Node<K, V>, usize)>,
 }
 

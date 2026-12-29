@@ -236,18 +236,6 @@ impl ControllerConfig {
         }
         self.validate()
     }
-
-    /// Return all controller seed URLs (self + peers) in deterministic order.
-    pub fn all_seeds(&self) -> Vec<String> {
-        let mut seeds = Vec::with_capacity(1 + self.peers.len());
-        seeds.push(self.advertise_addr.clone());
-        for peer in &self.peers {
-            if !seeds.contains(&peer.addr) {
-                seeds.push(peer.addr.clone());
-            }
-        }
-        seeds
-    }
 }
 
 /// Validate that a slice of controller configs describes one consistent quorum ensemble.

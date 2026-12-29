@@ -257,7 +257,7 @@ pub(super) fn handle_agent_heartbeat_batch(
         .collect();
     let mut brake_events = Vec::new();
     if !degrading_candidates.is_empty() {
-        let all_agents = state.ephemeral.merge_agents(&agents_snapshot);
+        let all_agents = state.consensus.ephemeral().merge_agents(&agents_snapshot);
         let all_groups = store.list_replica_groups_arc().unwrap_or_default();
         let decision = autopilot::evaluate_gray_failure_brake(
             &state.consensus,
@@ -462,16 +462,17 @@ fn commit_ephemeral_entries(state: &ApiState, prepared: &[PreparedHeartbeat], no
                 .insert(entry.replica_id, (entry.descriptor_hash, desc.clone()));
         }
         if entry.status.node_state == NodeState::Active {
-            state.ephemeral.clear_gray_failure_brake(entry.replica_id);
+            state
+                .consensus
+                .ephemeral()
+                .clear_gray_failure_brake(entry.replica_id);
         }
-        // Record volatile liveness/telemetry in EphemeralControlPlane RAM (0 Raft WAL fsyncs, 0 revision bumps).
-        state.ephemeral.record_heartbeat(
+        // Record volatile liveness/telemetry in EphemeralRuntime RAM (0 Raft WAL fsyncs, 0 revision bumps).
+        state.consensus.ephemeral().record_heartbeat(
             entry.status.replica_id,
-            &entry.status.node_id,
             now_ms,
             entry.maintenance.clone(),
             Some(entry.status.clone()),
-            entry.status.node_state == NodeState::Degraded,
         );
     }
 }

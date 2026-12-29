@@ -65,7 +65,7 @@ impl AuditInput {
 
 /// Append one immutable BLAKE3 hash-chained entry to `audit_table`, advancing `(head_seq, head_hash)`
 /// and enforcing the bounded 32,768-entry retention ring by evicting only the oldest expired slot.
-pub fn append_audit_entry(
+pub(crate) fn append_audit_entry(
     audit_table: &mut Table<'_, '_, &[u8], &[u8]>,
     head_seq: &mut u64,
     head_hash: &mut [u8; 32],
@@ -107,7 +107,7 @@ pub fn append_audit_entry(
 
 /// Read up to `limit` audit entries strictly after `after_seq`, verifying every returned entry's
 /// BLAKE3 hash chain before returning to callers.
-pub fn list_audit_entries(
+pub(crate) fn list_audit_entries(
     audit_table: &ReadOnlyTable<&[u8], &[u8]>,
     after_seq: u64,
     limit: usize,
@@ -139,7 +139,7 @@ pub fn list_audit_entries(
 }
 
 /// Verify the ENTIRE retained `audit_log` table end-to-end against `(expected_head_seq, expected_head_hash)`.
-pub fn verify_stored_audit_chain(
+pub(crate) fn verify_stored_audit_chain(
     audit_table: &ReadOnlyTable<&[u8], &[u8]>,
     expected_head_seq: u64,
     expected_head_hash: [u8; 32],
