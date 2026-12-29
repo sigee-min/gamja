@@ -13,5 +13,4 @@ pub mod validation;
 pub mod wire;
 
 pub use execute::{dispatch, execute};
-pub use router::classify_request;
 pub use wire::{LambdaHttpRequest, LambdaHttpResponse};

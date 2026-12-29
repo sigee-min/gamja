@@ -12,31 +12,20 @@ impl PlatformFunctionMetadataStore {
         record: EventInvokeConfigRecord,
     ) -> FunctionResult<EventInvokeConfigRecord> {
         let key = FunctionKey::new(&record.namespace, &record.function_name);
-        let cfg_key = key.event_invoke_config(self, &record.qualifier);
-        self.blocking(move |store| {
-            store.transact_with_parent(&key, |_| {
-                let old = store
-                    .event_invoke_configs
-                    .read::<EventInvokeConfigRecord>(&store.client, cfg_key.clone())?;
-                let condition = match old {
+        let meta = (record.qualifier.clone(), record.revision_id.clone());
+        self.put_child_cas(
+            self.event_invoke_configs.clone(),
+            key,
+            meta,
+            record,
+            Some(None),
+            |table, old| {
+                Ok(match old {
                     Some(old) => old.cas(&old.record.revision_id),
-                    None => store.event_invoke_configs.existence(false),
-                };
-                let mut actions = Vec::with_capacity(2);
-                if let Some(check) = store.check_qualifier_target(&key, &record.qualifier, None)? {
-                    actions.push(check);
-                }
-                actions.push(store.event_invoke_configs.put(
-                    store.event_invoke_configs.item(
-                        cfg_key.clone(),
-                        &record,
-                        &record.revision_id,
-                    )?,
-                    Some(condition),
-                ));
-                Ok((actions, record.clone()))
-            })
-        })
+                    None => table.existence(false),
+                })
+            },
+        )
         .await
     }
 
@@ -57,26 +46,21 @@ impl PlatformFunctionMetadataStore {
         expected_revision_id: &str,
     ) -> FunctionResult<EventInvokeConfigRecord> {
         let key = FunctionKey::new(&record.namespace, &record.function_name);
-        let cfg_key = key.event_invoke_config(self, &record.qualifier);
+        let meta = (record.qualifier.clone(), record.revision_id.clone());
+        let qualifier = record.qualifier.clone();
         let expected = expected_revision_id.to_owned();
-        self.blocking(move |store| {
-            store.transact_with_parent(&key, |_| {
-                let old = store
-                    .event_invoke_configs
-                    .read::<EventInvokeConfigRecord>(&store.client, cfg_key.clone())?
-                    .ok_or_else(|| not_found("EventInvokeConfig", &record.qualifier))?;
+        self.put_child_cas(
+            self.event_invoke_configs.clone(),
+            key,
+            meta,
+            record,
+            None,
+            move |_, old| {
+                let old = old.ok_or_else(|| not_found("EventInvokeConfig", &qualifier))?;
                 old.record.check_revision(&expected)?;
-                let action = store.event_invoke_configs.put(
-                    store.event_invoke_configs.item(
-                        cfg_key.clone(),
-                        &record,
-                        &record.revision_id,
-                    )?,
-                    Some(old.cas(&expected)),
-                );
-                Ok((vec![action], record.clone()))
-            })
-        })
+                Ok(old.cas(&expected))
+            },
+        )
         .await
     }
 
@@ -86,21 +70,14 @@ impl PlatformFunctionMetadataStore {
         function_name: &str,
         qualifier: &str,
     ) -> FunctionResult<()> {
-        let key = FunctionKey::new(namespace, function_name);
-        let cfg_key = key.event_invoke_config(self, qualifier);
-        let qualifier = qualifier.to_owned();
-        self.blocking(move |store| {
-            store.transact_with_parent(&key, |_| {
-                let old = store
-                    .event_invoke_configs
-                    .read::<EventInvokeConfigRecord>(&store.client, cfg_key.clone())?
-                    .ok_or_else(|| not_found("EventInvokeConfig", &qualifier))?;
-                let action = store
-                    .event_invoke_configs
-                    .delete(cfg_key.clone(), Some(old.cas(&old.record.revision_id)));
-                Ok((vec![action], ()))
-            })
-        })
+        self.delete_child_cas::<EventInvokeConfigRecord>(
+            self.event_invoke_configs.clone(),
+            namespace,
+            function_name,
+            "EventInvokeConfig",
+            qualifier,
+            |record| Ok(record.revision_id.clone()),
+        )
         .await
     }
 

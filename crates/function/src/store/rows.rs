@@ -382,30 +382,26 @@ impl RowTable {
         })
     }
 
-    fn collect_items<T>(
-        &self,
+    pub fn collect_query<T>(
         client: &PlatformTableClient,
-        index: Option<&str>,
-        key_condition: KeyCondition,
+        mut query: QueryReq,
         max_items: usize,
-        extra: usize,
+        halve_on_invalid_arg: bool,
         map: impl Fn(Item) -> FunctionResult<Option<T>>,
     ) -> FunctionResult<Page<T>> {
-        let mut query = QueryReq {
-            table_id: self.id,
-            key_condition,
-            index_name: index.map(str::to_owned),
-            filter: None,
-            selection: Default::default(),
-            expr_attr_names: Default::default(),
-            consistent_read: true,
-            scan_index_forward: true,
-            limit: max_items.saturating_add(extra).clamp(1, MAX_QUERY_LIMIT),
-            exclusive_start_key: None,
-        };
         let mut items = Vec::new();
         loop {
-            let page = client.tables().query(&query).map_err(service_error)?;
+            let page = match client.tables().query(&query) {
+                // The Table RPC reports an oversized frame as InvalidArgument.
+                // Retry this read with the same cursor and a smaller row budget.
+                Err(model::Error::InvalidArgument(_))
+                    if halve_on_invalid_arg && query.limit > 1 =>
+                {
+                    query.limit /= 2;
+                    continue;
+                }
+                result => result.map_err(service_error)?,
+            };
             for item in page.items {
                 if let Some(mapped) = map(item)? {
                     if items.len() == max_items {
@@ -425,5 +421,29 @@ impl RowTable {
             };
             query.exclusive_start_key = Some(cursor);
         }
+    }
+
+    fn collect_items<T>(
+        &self,
+        client: &PlatformTableClient,
+        index: Option<&str>,
+        key_condition: KeyCondition,
+        max_items: usize,
+        extra: usize,
+        map: impl Fn(Item) -> FunctionResult<Option<T>>,
+    ) -> FunctionResult<Page<T>> {
+        let query = QueryReq {
+            table_id: self.id,
+            key_condition,
+            index_name: index.map(str::to_owned),
+            filter: None,
+            selection: Default::default(),
+            expr_attr_names: Default::default(),
+            consistent_read: true,
+            scan_index_forward: true,
+            limit: max_items.saturating_add(extra).clamp(1, MAX_QUERY_LIMIT),
+            exclusive_start_key: None,
+        };
+        Self::collect_query(client, query, max_items, false, map)
     }
 }

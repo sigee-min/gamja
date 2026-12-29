@@ -1,6 +1,6 @@
 //! Alias operations.
 
-use super::{COMMIT_ATTEMPTS, FunctionService, next_marker, update_in_progress};
+use super::{FunctionService, next_marker, retry_commit};
 use crate::{
     aws::{
         error::{FunctionError, FunctionResult},
@@ -96,7 +96,7 @@ impl<R: FunctionRuntime> FunctionService<R> {
             .as_deref()
             .map(str::parse::<VersionRef>)
             .transpose()?;
-        for _ in 0..COMMIT_ATTEMPTS {
+        let record = retry_commit(alias, request.revision_id.is_none(), || async {
             let mut record = self.load_alias(ns, function_name, alias).await?;
             if let Some(expected) = &request.revision_id {
                 record.check_revision(expected)?;
@@ -107,17 +107,13 @@ impl<R: FunctionRuntime> FunctionService<R> {
             if let Some(description) = &request.description {
                 record.description.clone_from(description);
             }
-            match self
-                .metadata
+            self.metadata
                 .update_alias(record.clone(), &current_revision)
-                .await
-            {
-                Ok(()) => return Ok(self.alias_configuration(record)),
-                Err(FunctionError::PreconditionFailed(_)) if request.revision_id.is_none() => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(update_in_progress(alias))
+                .await?;
+            Ok(record)
+        })
+        .await?;
+        Ok(self.alias_configuration(record))
     }
 
     pub(crate) async fn delete_alias(

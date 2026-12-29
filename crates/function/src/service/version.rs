@@ -1,6 +1,6 @@
 //! Version publishing and listing.
 
-use super::{COMMIT_ATTEMPTS, FunctionService, next_marker, update_in_progress};
+use super::{FunctionService, next_marker, retry_commit};
 use crate::{
     aws::{
         error::{FunctionError, FunctionResult},
@@ -47,7 +47,7 @@ impl<R: FunctionRuntime> FunctionService<R> {
             validate_description(description)?;
         }
         let expected = request.revision_id.as_deref();
-        for _ in 0..COMMIT_ATTEMPTS {
+        let version = retry_commit(name, expected.is_none(), || async {
             let current = self.load_at_revision(ns, name, expected).await?;
             if let Some(sha) = &request.code_sha256
                 && *sha != current.code.sha256_base64
@@ -63,12 +63,18 @@ impl<R: FunctionRuntime> FunctionService<R> {
                     .get_version(ns, name, current.last_version)
                     .await?
             {
-                return Ok(self.version_configuration(ns, name, last));
+                return Ok(last);
             }
             let bundle = match self.bundles.get_bundle(&current.code.blob_key).await {
                 Ok(bundle) => bundle,
                 // A concurrent code update replaced this bundle; reload the record.
-                Err(FunctionError::ResourceNotFound(_)) => continue,
+                Err(error @ FunctionError::ResourceNotFound(_)) => {
+                    if expected.is_none() {
+                        return Err(FunctionError::PreconditionFailed(String::new()));
+                    }
+                    self.load_at_revision(ns, name, expected).await?;
+                    return Err(error);
+                }
                 Err(error) => return Err(error),
             };
             let version_revision_id = crate::new_uuid_v4()?;
@@ -87,13 +93,10 @@ impl<R: FunctionRuntime> FunctionService<R> {
                 .metadata
                 .publish_version(ns, name, publish, &current.revision_id)
                 .await;
-            match self.discard_if_rejected(published, blob_key).await {
-                Ok(version) => return Ok(self.version_configuration(ns, name, version)),
-                Err(FunctionError::PreconditionFailed(_)) if expected.is_none() => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(update_in_progress(name))
+            self.discard_if_rejected(published, blob_key).await
+        })
+        .await?;
+        Ok(self.version_configuration(ns, name, version))
     }
 
     /// List `$LATEST` followed by published versions.

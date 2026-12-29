@@ -8,7 +8,8 @@ use auth::{
 use bytes::Bytes;
 use contracts::{SecretString, headers::amz};
 use function::{
-    FunctionError, FunctionResult, ports::S3CodeFetcher, runtime::parse_internal_endpoint,
+    FunctionError, FunctionResult, aws::validation::zip_too_large_error, ports::S3CodeFetcher,
+    runtime::parse_internal_endpoint,
 };
 use gateway_kit::{ByteBudget, ByteLease, sigv4::VerifiedSigV4Session};
 use http::{
@@ -220,9 +221,7 @@ fn encode_s3_path(bucket: &str, key: &str) -> String {
 
 fn map_http_error(err: HttpClientError, max_bytes: usize) -> FunctionError {
     match err {
-        HttpClientError::BodyTooLarge(_) => FunctionError::RequestTooLarge(format!(
-            "Zipped size must be smaller than {max_bytes} bytes"
-        )),
+        HttpClientError::BodyTooLarge(_) => zip_too_large_error(max_bytes),
         other => FunctionError::Service(format!("failed to fetch function code from S3: {other}")),
     }
 }

@@ -87,9 +87,4 @@ impl LambdaRoute {
             ),
         }
     }
-
-    /// Whether the route belongs to the control plane (#795) rather than the invocation data plane.
-    pub const fn is_control_plane(&self) -> bool {
-        !matches!(self, Self::Invoke { .. })
-    }
 }

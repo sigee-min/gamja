@@ -1,11 +1,11 @@
 //! Resource-based IAM policy operations (`AddPermission`, `GetPolicy`, `RemovePermission`).
 
-use super::{COMMIT_ATTEMPTS, FunctionService, update_in_progress};
+use super::{FunctionService, retry_commit};
 use crate::{
     aws::{
         error::{FunctionError, FunctionResult},
         policy_router::{AddPermissionRequest, AddPermissionResponse, GetPolicyResponse},
-        validation::{FunctionTarget, Qualifier, function_arn},
+        validation::{FunctionTarget, Qualifier},
     },
     ports::FunctionRuntime,
     record::{FunctionPolicyRecord, VersionRef},
@@ -51,22 +51,14 @@ impl<R: FunctionRuntime> FunctionService<R> {
         validate_optional_field(request.source_account.as_deref(), "SourceAccount", 128)?;
 
         self.resolve(ns, target).await?;
-        let resource_arn = function_arn(
-            &self.region,
-            ns,
-            &target.name,
-            target
-                .qualifier
-                .as_ref()
-                .map(|q| q as &dyn std::fmt::Display),
-        );
+        let resource_arn = target.arn(&self.region, ns);
         let statement = build_statement(&request, &resource_arn.to_gamja_arn());
         let mut wire_statement = statement.clone();
         render_resource(&mut wire_statement, &resource_arn)?;
         let statement_json = serde_json::to_string(&wire_statement)
             .map_err(|e| FunctionError::Service(format!("serialize policy statement: {e}")))?;
 
-        for _ in 0..COMMIT_ATTEMPTS {
+        retry_commit(&target.name, request.revision_id.is_none(), || async {
             let current = self
                 .metadata
                 .get_function_policy(ns, &target.name, &qualifier)
@@ -116,23 +108,15 @@ impl<R: FunctionRuntime> FunctionService<R> {
                 revision_id: crate::new_uuid_v4()?,
                 last_modified_ms: now_ms(),
             };
-            match self
-                .metadata
+            self.metadata
                 .put_function_policy(record, expected_rev.as_deref())
-                .await
-            {
-                Ok(_) => {
-                    return Ok(AddPermissionResponse {
-                        statement: statement_json,
-                    });
-                }
-                Err(FunctionError::PreconditionFailed(_)) if request.revision_id.is_none() => {
-                    continue;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(update_in_progress(&target.name))
+                .await?;
+            Ok(())
+        })
+        .await?;
+        Ok(AddPermissionResponse {
+            statement: statement_json,
+        })
     }
 
     pub(crate) async fn get_policy(
@@ -149,15 +133,7 @@ impl<R: FunctionRuntime> FunctionService<R> {
             .ok_or_else(|| {
                 FunctionError::ResourceNotFound("The resource you requested does not exist.".into())
             })?;
-        let resource_arn = function_arn(
-            &self.region,
-            ns,
-            &target.name,
-            target
-                .qualifier
-                .as_ref()
-                .map(|q| q as &dyn std::fmt::Display),
-        );
+        let resource_arn = target.arn(&self.region, ns);
         let mut doc = parse_policy_doc(&record.policy_json)?;
         for statement in &mut doc.statement {
             render_resource(statement, &resource_arn)?;
@@ -180,7 +156,7 @@ impl<R: FunctionRuntime> FunctionService<R> {
         validate_statement_id(statement_id)?;
         self.resolve(ns, target).await?;
 
-        for _ in 0..COMMIT_ATTEMPTS {
+        retry_commit(&target.name, revision_id.is_none(), || async {
             let current = self
                 .metadata
                 .get_function_policy(ns, &target.name, &qualifier)
@@ -206,7 +182,7 @@ impl<R: FunctionRuntime> FunctionService<R> {
                 )));
             }
 
-            let commit = if doc.statement.is_empty() {
+            if doc.statement.is_empty() {
                 self.metadata
                     .delete_function_policy(ns, &target.name, &qualifier, &current.revision_id)
                     .await
@@ -226,14 +202,9 @@ impl<R: FunctionRuntime> FunctionService<R> {
                     .put_function_policy(record, Some(&current.revision_id))
                     .await
                     .map(|_| ())
-            };
-            match commit {
-                Ok(()) => return Ok(()),
-                Err(FunctionError::PreconditionFailed(_)) if revision_id.is_none() => continue,
-                Err(err) => return Err(err),
             }
-        }
-        Err(update_in_progress(&target.name))
+        })
+        .await
     }
 
     /// Fetch the stored resource policy JSON (if any) applicable to `target` for authorization.

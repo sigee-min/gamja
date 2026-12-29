@@ -4,7 +4,7 @@ use super::{
     error::{FunctionError, FunctionResult},
     esm_router::EsmRoute,
     policy_router::PolicyRoute,
-    router::{ClassifiedLambdaRequest, LambdaRoute, RouteAuthorization, classify_request},
+    router::{ClassifiedLambdaRequest, LambdaRoute, MatchedRequest, RouteAuthorization},
     wire::{
         LambdaHttpRequest, LambdaHttpResponse, X_AMZ_EXECUTED_VERSION, X_AMZ_FUNCTION_ERROR,
         X_AMZ_LOG_RESULT,
@@ -63,7 +63,7 @@ where
     A: FnOnce(RouteAuthorization) -> F,
     F: Future<Output = FunctionResult<()>>,
 {
-    let classified = match classify_request(req, service.region(), namespace) {
+    let classified = match MatchedRequest::new(req.clone()).classify(service.region(), namespace) {
         Ok(classified) => classified,
         Err(error) => return LambdaHttpResponse::error(&error, &req.request_id),
     };
