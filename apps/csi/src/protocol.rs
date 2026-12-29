@@ -3,8 +3,10 @@ use crate::{
     config::{self, Route},
     csi,
 };
+#[cfg(any(target_os = "linux", test))]
+use contracts::block::{VolumeId, VolumeLayout};
 use contracts::{
-    block::{BlockRouteOwner, VolumeId, VolumeLayout},
+    block::BlockRouteOwner,
     routing::{OwnerEpoch, ShardId},
 };
 use model::Error;
@@ -39,6 +41,7 @@ pub struct PublishGrant {
 }
 
 impl PublishGrant {
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn placement(&self, volume: VolumeId) -> model::Result<(VolumeLayout, u64)> {
         let layout = VolumeLayout::new(
             volume,
@@ -103,7 +106,8 @@ impl<'a> WriterIdentity<'a> {
     }
 }
 
-pub fn parse_node_id(node: &str) -> Result<[u8; 16], Status> {
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_node_id(node: &str) -> Result<[u8; 16], Status> {
     WriterIdentity::parse(node)
         .map(|identity| identity.writer)
         .map_err(|error| match error {
@@ -112,7 +116,7 @@ pub fn parse_node_id(node: &str) -> Result<[u8; 16], Status> {
         })
 }
 
-pub fn check_capabilities(capabilities: &[csi::VolumeCapability]) -> Result<(), Status> {
+pub(crate) fn check_capabilities(capabilities: &[csi::VolumeCapability]) -> Result<(), Status> {
     use csi::volume_capability::{AccessType, access_mode::Mode};
     if capabilities.is_empty()
         || capabilities.iter().any(|capability| {

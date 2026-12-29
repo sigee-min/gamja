@@ -202,18 +202,12 @@ impl Kubernetes {
             {"op":"test", "path":"/metadata/resourceVersion", "value": node.metadata.resource_version},
             {"op":"add", "path":"/spec/taints", "value":node.spec.taints}
         ])).map_err(|_| Error::InvalidArgument("invalid out-of-service patch".into()))?;
-        let session = self.session()?;
-        let uri: Uri = format!("{}/api/v1/nodes/{name}", self.origin)
-            .parse()
-            .map_err(|_| Error::InvalidArgument("invalid Kubernetes worker URI".into()))?;
-        let response = self.agent.send(
+        let response = self.session()?.send(
             Method::PATCH,
-            &uri,
-            &[
-                ("authorization", session.auth.as_str()),
-                ("content-type", "application/json-patch+json"),
-            ],
+            &format!("/api/v1/nodes/{name}"),
+            "application/json-patch+json",
             &patch,
+            "invalid Kubernetes worker URI",
             "Kubernetes out-of-service patch failed",
         )?;
         if !response.status.is_success() {
@@ -226,6 +220,30 @@ impl Kubernetes {
 }
 
 impl Session<'_> {
+    pub(super) fn send(
+        &self,
+        method: Method,
+        path: &str,
+        content_type: &str,
+        body: &[u8],
+        uri_error: &'static str,
+        failure: &'static str,
+    ) -> Result<https::Response> {
+        let uri: Uri = format!("{}{path}", self.api.origin)
+            .parse()
+            .map_err(|_| Error::InvalidArgument(uri_error.into()))?;
+        self.api.agent.send(
+            method,
+            &uri,
+            &[
+                ("authorization", self.auth.as_str()),
+                ("content-type", content_type),
+            ],
+            body,
+            failure,
+        )
+    }
+
     fn get<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,

@@ -3,8 +3,8 @@
 
 use super::{
     super::store::{
-        Attachment, DELETED_TOMBSTONE_TTL_MS, LanePhase, MAX_DELETED_TOMBSTONES, Phase,
-        PlatformTableCsiStore, Volume,
+        DELETED_TOMBSTONE_TTL_MS, MAX_DELETED_TOMBSTONES, Phase, PlatformTableCsiStore, Volume,
+        select_tombstones_to_purge,
     },
     Control,
 };
@@ -143,25 +143,14 @@ impl Ledger {
         if self.tombstones.is_empty() {
             return Ok(0);
         }
-        let mut to_purge: Vec<(String, usize)> = Vec::new();
-        let mut retained: Vec<(u64, String, usize)> = Vec::new();
-        for (id, tombstone) in &self.tombstones {
-            if now_ms.saturating_sub(tombstone.deleted_at_ms) >= ttl_ms {
-                to_purge.push((id.clone(), tombstone.lanes));
-            } else {
-                retained.push((tombstone.deleted_at_ms, id.clone(), tombstone.lanes));
-            }
-        }
-        if retained.len() > max_tombstones {
-            retained.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            let overflow = retained.len() - max_tombstones;
-            for (_, id, lanes) in retained.into_iter().take(overflow) {
-                to_purge.push((id, lanes));
-            }
-        }
-        if to_purge.is_empty() {
-            return Ok(0);
-        }
+        let to_purge = select_tombstones_to_purge(
+            self.tombstones
+                .iter()
+                .map(|(id, tombstone)| (tombstone.deleted_at_ms, id.clone(), tombstone.lanes)),
+            now_ms,
+            ttl_ms,
+            max_tombstones,
+        );
         for (id, lanes) in &to_purge {
             self.store.delete_tombstone(id, *lanes)?;
             self.tombstones.remove(id);
@@ -174,12 +163,9 @@ impl Ledger {
             return Ok(None);
         }
         let layout = Control::layout(record)?;
-        let staging = match &record.attachment {
-            Attachment::MovingLane { request, phase } if *phase != LanePhase::Published => {
-                Some(&request.intent.change.destination)
-            }
-            _ => None,
-        };
+        let staging = record
+            .staged_lane_change()
+            .map(|change| &change.destination);
         let mut allocs = Vec::with_capacity(record.routes.len() + usize::from(staging.is_some()));
         for route in record.routes.iter().chain(staging) {
             let shard_bytes = layout

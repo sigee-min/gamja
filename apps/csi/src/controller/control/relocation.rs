@@ -476,9 +476,7 @@ impl Control {
                 "relocated stripe has no data range".into(),
             ))?;
         let mut destination_used = store.pool_bytes(&target.route.pool)?;
-        if matches!(&record.attachment, Attachment::MovingLane { request, phase }
-            if *phase != LanePhase::Published && request.intent.change == *change)
-        {
+        if record.staged_lane_change() == Some(change) {
             destination_used = destination_used
                 .checked_sub(bytes)
                 .ok_or_else(|| Error::Corruption("missing CSI lane staging reservation".into()))?;

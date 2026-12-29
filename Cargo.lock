@@ -2203,7 +2203,6 @@ dependencies = [
  "parking_lot 0.13.0",
  "pki",
  "placement",
- "pool",
  "prost",
  "prost-build",
  "prost-types",
@@ -2211,7 +2210,6 @@ dependencies = [
  "rustix 1.1.7",
  "serde",
  "serde_json",
- "table",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -2221,7 +2219,6 @@ dependencies = [
  "tonic-prost-build",
  "tower",
  "transport",
- "volume",
  "zeroize",
 ]
 

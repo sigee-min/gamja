@@ -1,6 +1,6 @@
 //! Fixed-layout handoff of a controller grant to the Linux block data path.
 use crate::config;
-pub use crate::protocol::PublishGrant;
+use crate::protocol::PublishGrant;
 use contracts::block::{Attachment, MAX_BLOCK_IO_BYTES, SECTOR_BYTES, VolumeId};
 use model::{Error, Result};
 use std::net::SocketAddr;
@@ -12,7 +12,7 @@ const ROUTE_BYTES: usize = 56;
 
 /// Serialize the published stripe order. The attachment and map epochs come from the grant.
 /// The transport authenticates connections to these endpoints separately.
-pub fn encode(
+pub(crate) fn encode(
     grant: &PublishGrant,
     volume: VolumeId,
     writer: [u8; 16],

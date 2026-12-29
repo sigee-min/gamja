@@ -253,21 +253,9 @@ async fn live_relocation(
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if let [role, request @ ..] = args.as_slice()
-        && role == "relocate-lane"
-    {
-        return match lane_rpc::command(request).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                model::log::error("gamja-csi", &error.to_string(), &[]);
-                ExitCode::FAILURE
-            }
-        };
-    }
-    let relocation = match args.as_slice() {
+async fn run(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    match args {
+        [role, request @ ..] if role == "relocate-lane" => lane_rpc::command(request).await,
         [role, config, intent]
             if matches!(
                 role.to_str(),
@@ -279,90 +267,50 @@ async fn main() -> ExitCode {
                 )
             ) =>
         {
-            Some(live_relocation(role, Path::new(config), Path::new(intent), None).await)
+            live_relocation(role, Path::new(config), Path::new(intent), None).await
         }
-        [role, config, intent, grant] if role == "resume-relocation" => Some(
+        [role, config, intent, grant] if role == "resume-relocation" => {
             live_relocation(
                 role,
                 Path::new(config),
                 Path::new(intent),
                 Some(Path::new(grant)),
             )
-            .await,
-        ),
-        _ => None,
-    };
-    if let Some(result) = relocation {
-        return match result {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                model::log::error("gamja-csi", &error.to_string(), &[]);
-                ExitCode::FAILURE
-            }
-        };
-    }
-    if let [cmd, url] = args.as_slice()
-        && cmd == "probe"
-    {
-        let Some(url) = url.to_str() else {
-            model::log::error("gamja-csi", "probe URL must be UTF-8", &[]);
-            return ExitCode::FAILURE;
-        };
-        return match transport::probe_loopback(url) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                model::log::error("gamja-csi", &error.to_string(), &[]);
-                ExitCode::FAILURE
-            }
-        };
-    }
-    if let [cmd, role, config_path] = args.as_slice()
-        && cmd == "check-config"
-        && role == "controller"
-    {
-        return match ControllerConfig::read(Path::new(config_path))
-            .and_then(|cfg| cfg.effective_metrics_bind().map(|_| ()))
-        {
-            Ok(()) => {
-                println!("gamja-csi controller configuration is valid.");
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                model::log::error("gamja-csi", &error.to_string(), &[]);
-                ExitCode::FAILURE
-            }
-        };
-    }
-    if let [role, configuration, relocation] = args.as_slice()
-        && role == "publish-relocation"
-    {
-        let result = ControllerConfig::read(Path::new(configuration)).and_then(|config| {
+            .await
+        }
+        [cmd, url] if cmd == "probe" => {
+            let url = url.to_str().ok_or("probe URL must be UTF-8")?;
+            transport::probe_loopback(url)?;
+            Ok(())
+        }
+        [cmd, role, config_path] if cmd == "check-config" && role == "controller" => {
+            ControllerConfig::read(Path::new(config_path))?.effective_metrics_bind()?;
+            println!("gamja-csi controller configuration is valid.");
+            Ok(())
+        }
+        [role, configuration, relocation] if role == "publish-relocation" => {
+            let config = ControllerConfig::read(Path::new(configuration))?;
             let change = gamja_csi::config::read_config(Path::new(relocation))?;
-            Controller::rebind(&config, change)
-        });
-        return match result {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                model::log::error("gamja-csi", &error.to_string(), &[]);
-                ExitCode::FAILURE
-            }
-        };
+            Controller::rebind(&config, change)?;
+            Ok(())
+        }
+        [role, config] => match role.to_str() {
+            Some("controller") => controller(Path::new(config)).await,
+            #[cfg(target_os = "linux")]
+            Some("node") => node(Path::new(config)).await,
+            _ => Err("expected CSI controller or Linux node role".into()),
+        },
+        _ => Err(
+            "usage: gamja-csi controller|node <config.toml> | relocate-lane <socket> <prepare|catch-up|hold|cut-over|resume|complete> <document> [grant.json] | publish-relocation <config.toml> <move.toml> | hold-relocation|hold-lane-relocation|fence-relocation|publish-live-relocation <config.toml> <intent.toml> | resume-relocation <config.toml> <intent.toml> <grant.json>"
+                .into(),
+        ),
     }
-    let [role, config] = args.as_slice() else {
-        model::log::error(
-            "gamja-csi",
-            "usage: gamja-csi controller|node <config.toml> | relocate-lane <socket> <prepare|catch-up|hold|cut-over|resume|complete> <document> [grant.json] | publish-relocation <config.toml> <move.toml> | hold-relocation|hold-lane-relocation|fence-relocation|publish-live-relocation <config.toml> <intent.toml> | resume-relocation <config.toml> <intent.toml> <grant.json>",
-            &[],
-        );
-        return ExitCode::FAILURE;
-    };
-    let result = match role.to_str() {
-        Some("controller") => controller(Path::new(config)).await,
-        #[cfg(target_os = "linux")]
-        Some("node") => node(Path::new(config)).await,
-        _ => Err("expected CSI controller or Linux node role".into()),
-    };
-    match result {
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match run(&args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             model::log::error("gamja-csi", &error.to_string(), &[]);

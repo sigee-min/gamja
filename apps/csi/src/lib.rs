@@ -6,7 +6,8 @@ mod protocol;
 pub mod config;
 pub mod controller;
 pub mod failover;
-pub mod kernel_map;
+#[cfg(any(target_os = "linux", test))]
+mod kernel_map;
 #[cfg(target_os = "linux")]
 pub mod node;
 
