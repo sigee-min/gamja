@@ -58,8 +58,8 @@ export const ADMIN_PAGES: readonly PageDef<AdminPage>[] = ADMIN_PAGE_DEFS;
 /** User Portal pages in navigation order; the first entry is the home page. */
 export const USER_PAGES: readonly PageDef<UserPage>[] = USER_PAGE_DEFS;
 
-export const ADMIN_HOME_PAGE: AdminPage = ADMIN_PAGE_DEFS[0].id;
-export const USER_HOME_PAGE: UserPage = USER_PAGE_DEFS[0].id;
+export const ADMIN_HOME_PAGE: (typeof ADMIN_PAGE_DEFS)[0]['id'] = 'overview';
+export const USER_HOME_PAGE: (typeof USER_PAGE_DEFS)[0]['id'] = 'browser';
 
 /** Returns the page whose id equals `id`, or `null` when `id` is not a page of `pages`. */
 export function findPage<P extends string>(pages: readonly PageDef<P>[], id: string): PageDef<P> | null {

@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
-import * as ts from 'typescript/unstable/ast';
-import { API } from 'typescript/unstable/sync';
+import * as ts from 'typescript/ast';
+import { API } from 'typescript/sync';
 import { describe, expect, it } from 'vitest';
 import {
   MISSING_VALUE,
@@ -325,7 +325,7 @@ describe('lib/i18n translation interpolation', () => {
   it('has a text in both languages for every key in the code of both consoles', () => {
     const web = resolve(__dirname, '../..');
     const api = new API({ cwd: web });
-    const project = api.updateSnapshot({ openProject: `${web}/tsconfig.json` }).getProjects()[0]!;
+    const project = api.createSnapshot({ openProjects: [`${web}/tsconfig.json`] }).getProjects()[0]!;
     const { checker, program } = project;
     const entries = Object.keys(DICT.en);
     const domains = new Set(entries.map((key) => key.split('.')[0]));

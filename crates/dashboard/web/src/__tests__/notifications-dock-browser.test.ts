@@ -176,7 +176,7 @@ createRoot(document.getElementById('root')).render(
   return {
     name: 'gamja-dock-browser-harness',
     resolveId(id) {
-      if (id === HARNESS_MODULE_ID) {
+      if (id === HARNESS_MODULE_ID || id === HARNESS_VIRTUAL_ID) {
         return HARNESS_VIRTUAL_ID;
       }
       return null;
