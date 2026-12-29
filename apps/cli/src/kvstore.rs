@@ -6,13 +6,13 @@ use crate::{
     command_spec::{CliCommandSpec, CommandCategory},
     http_client::{HttpResponse, http_post_json, http_request},
     invalid,
-    output::{OutputFormat, print_value},
+    output::{OutputFormat, env_non_empty, print_value},
     text,
 };
 use model::{Error, Result, encoding::uri_encode};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap, env, ffi::OsString, fmt::Write as _, process::ExitCode, time::Duration,
+    collections::BTreeMap, ffi::OsString, fmt::Write as _, process::ExitCode, time::Duration,
 };
 
 const BASE_PATH: &str = "/v1/kvstore/clusters";
@@ -138,13 +138,13 @@ fn parse(args: &[OsString]) -> Result<Option<Parsed<'_>>> {
 fn dispatch((addr, token, op): Parsed<'_>, format: OutputFormat) -> Result<()> {
     let base = addr
         .map(str::to_owned)
-        .or_else(|| env::var("GAMJA_KVSTORE_API_URL").ok())
+        .or_else(|| env_non_empty("GAMJA_KVSTORE_API_URL"))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_ADDR.to_owned());
     let auth = token
         .map(str::to_owned)
-        .or_else(|| env::var("GAMJA_KVSTORE_TOKEN").ok())
-        .or_else(|| env::var("GAMJA_TOKEN").ok())
+        .or_else(|| env_non_empty("GAMJA_KVSTORE_TOKEN"))
+        .or_else(|| env_non_empty("GAMJA_TOKEN"))
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .map(|tok| {
@@ -195,21 +195,16 @@ fn render_api_response(resp: HttpResponse, format: OutputFormat) -> Result<()> {
     let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or_else(
         |_| json!({ "status": resp.status, "body": String::from_utf8_lossy(&resp.body) }),
     );
-    if resp.status >= 400 {
+    resp.check_status(false, true, |status| {
         let msg = parsed["error"]["message"]
             .as_str()
             .unwrap_or("kvstore API request failed")
             .to_owned();
-        return match resp.status {
-            401 | 403 => Err(Error::Unauthorized),
-            404 => Err(Error::NotFound),
-            409 => Err(Error::Conflict(msg.into())),
-            400 => Err(invalid(msg)),
-            _ => Err(Error::backend_message(format!(
-                "kvstore API returned HTTP {}: {msg}",
-                resp.status
-            ))),
-        };
-    }
+        match status {
+            409 => Error::Conflict(msg.into()),
+            400 => invalid(msg),
+            _ => Error::backend_message(format!("kvstore API returned HTTP {status}: {msg}")),
+        }
+    })?;
     print_value(format, &parsed)
 }

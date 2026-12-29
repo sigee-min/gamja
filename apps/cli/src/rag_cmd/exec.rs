@@ -2,7 +2,7 @@
 
 use super::parse::RagCommand;
 use crate::{
-    http_client::{HttpResponse, http_request, origin_of},
+    http_client::{HttpResponse, http_request, https_origin},
     output::{OutputFormat, env_non_empty, print_json_bytes},
     remote::ConnectionFlags,
 };
@@ -27,8 +27,8 @@ fn console_request(
     csrf: &str,
     post: impl FnOnce(&str, &str, &[(&str, &str)], &[u8], Duration) -> Result<HttpResponse>,
 ) -> Result<HttpResponse> {
-    let origin = origin_of(url)?;
-    if !origin.starts_with("https://") || session.is_empty() || csrf.is_empty() {
+    let origin = https_origin(url, Error::Unauthorized)?;
+    if session.is_empty() || csrf.is_empty() {
         return Err(Error::Unauthorized);
     }
     let cookie = format!("{}={session}", contracts::headers::CONSOLE_SESSION_COOKIE);
@@ -85,13 +85,10 @@ pub(super) fn execute(conn: &ConnectionFlags, fmt: OutputFormat, cmd: RagCommand
                 &env("GAMJA_CONSOLE_CSRF")?,
                 http_request,
             )?;
-            match reply.status {
-                200 => print_json_bytes(fmt, &reply.body, "invalid Auto-RAG response"),
-                401 | 403 => Err(Error::Unauthorized),
-                s => Err(Error::backend_message(format!(
-                    "Console Auto-RAG returned HTTP {s}"
-                ))),
-            }
+            reply.check_status(true, false, |s| {
+                Error::backend_message(format!("Console Auto-RAG returned HTTP {s}"))
+            })?;
+            print_json_bytes(fmt, &reply.body, "invalid Auto-RAG response")
         }
         RagCommand::Create(req) => {
             let client = connect()?;

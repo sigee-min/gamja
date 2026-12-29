@@ -4,7 +4,8 @@
 use crate::{
     ArgCursor,
     http_client::{http_post_json, http_request},
-    output::{self, OutputFormat},
+    invalid,
+    output::{self, OutputFormat, env_non_empty},
     text,
 };
 use model::{
@@ -22,10 +23,11 @@ use zeroize::Zeroizing;
 /// ingress origin (Compose default `https://localhost`).
 const DEFAULT_VAULT_ADDR: &str = "https://localhost";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const USAGE: &str = "Usage:\n  gamja vault init [--threshold <k>] [--shares <n>] [--addr <url>] [--token <tok>]\n  gamja vault unseal <idx:b64_share> [--addr <url>] [--token <tok>]\n  gamja vault login [--role <role> --jwt <token> | --username <u> --password <p>] [--no-save] [--addr <url>]\n  gamja vault get <path> [--key <field>] [--addr <url>] [--token <tok>]\n  gamja vault put <path> <k=v>... [--json <json>] [--addr <url>] [--token <tok>]\n  gamja vault run --path <path> [--path <path>...] [--addr <url>] [--token <tok>] -- <cmd> [args...]";
 
 pub fn run(args: &[OsString], format: OutputFormat) -> Result<()> {
     let [sub_os, rest @ ..] = args else {
-        return Err(Error::InvalidArgument(usage().into()));
+        return Err(invalid(USAGE));
     };
     match text(sub_os)? {
         "init" => cmd_init(rest, format),
@@ -35,17 +37,13 @@ pub fn run(args: &[OsString], format: OutputFormat) -> Result<()> {
         "put" => cmd_put(rest, format),
         "run" => cmd_run(rest),
         "-h" | "--help" | "help" => {
-            println!("{}", usage());
+            println!("{USAGE}");
             Ok(())
         }
-        other => Err(Error::InvalidArgument(
-            format!("unknown vault subcommand `{other}`\n{}", usage()).into(),
-        )),
+        other => Err(invalid(format!(
+            "unknown vault subcommand `{other}`\n{USAGE}"
+        ))),
     }
-}
-
-fn usage() -> &'static str {
-    "Usage:\n  gamja vault init [--threshold <k>] [--shares <n>] [--addr <url>] [--token <tok>]\n  gamja vault unseal <idx:b64_share> [--addr <url>] [--token <tok>]\n  gamja vault login [--role <role> --jwt <token> | --username <u> --password <p>] [--no-save] [--addr <url>]\n  gamja vault get <path> [--key <field>] [--addr <url>] [--token <tok>]\n  gamja vault put <path> <k=v>... [--json <json>] [--addr <url>] [--token <tok>]\n  gamja vault run --path <path> [--path <path>...] [--addr <url>] [--token <tok>] -- <cmd> [args...]"
 }
 
 #[derive(Default)]
@@ -58,8 +56,8 @@ impl VaultEndpointOpts {
     fn resolve_addr(&self) -> String {
         self.addr
             .clone()
-            .or_else(|| env::var(VAULT_ADDR).ok())
-            .or_else(|| env::var(ID_VAULT_URL).ok())
+            .or_else(|| env_non_empty(VAULT_ADDR))
+            .or_else(|| env_non_empty(ID_VAULT_URL))
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_VAULT_ADDR.to_owned())
             .trim_end_matches('/')
@@ -70,10 +68,8 @@ impl VaultEndpointOpts {
         if let Some(tok) = &self.token {
             return Ok(tok.clone());
         }
-        if let Ok(tok) = env::var(VAULT_TOKEN)
-            && !tok.trim().is_empty()
-        {
-            return Ok(Zeroizing::new(tok.trim().to_owned()));
+        if let Some(tok) = env_non_empty(VAULT_TOKEN) {
+            return Ok(Zeroizing::new(tok));
         }
         if let Some(path) = token_file_path()
             && path.is_file()
@@ -86,16 +82,26 @@ impl VaultEndpointOpts {
         }
         Err(Error::Unauthorized)
     }
-    fn post_authed(&self, path: &str, body: &Value, format: OutputFormat) -> Result<()> {
-        let token = self.resolve_token()?;
+
+    fn send(&self, path: &str, authed: bool, body: Option<&Value>) -> Result<Value> {
+        let token = authed.then(|| self.resolve_token()).transpose()?;
+        let header = token.as_ref().map(|t| [("X-Vault-Token", t.as_str())]);
+        let headers = header.as_ref().map_or(&[][..], |h| &h[..]);
         let url = format!("{}{path}", self.resolve_addr());
-        let resp = http_post_json(
-            &url,
-            &[("X-Vault-Token", token.as_str())],
-            body,
-            HTTP_TIMEOUT,
-        )?;
-        print_value(&parse_vault_json_resp(&resp)?, format)
+        let resp = match body {
+            Some(payload) => http_post_json(&url, headers, payload, HTTP_TIMEOUT)?,
+            None => http_request("GET", &url, headers, &[], HTTP_TIMEOUT)?,
+        };
+        let parsed: Value = serde_json::from_slice(&resp.body)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&resp.body) }));
+        resp.check_status(false, true, |s| {
+            Error::backend_message(format!("vault HTTP {s}: {parsed}"))
+        })?;
+        Ok(parsed)
+    }
+
+    fn get_secret(&self, secret_path: &str) -> Result<Value> {
+        self.send(&format!("/v1/secret/data/{secret_path}"), true, None)
     }
 
     fn parse(
@@ -123,53 +129,46 @@ fn token_file_path() -> Option<PathBuf> {
     env::var_os("HOME").map(|h| PathBuf::from(h).join(".gamja").join("vault-token"))
 }
 
-fn unexpected(arg: &str) -> Error {
-    Error::InvalidArgument(format!("unexpected argument `{arg}`").into())
-}
-
 fn cmd_init(args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut threshold: u8 = 1;
-    let mut shares: u8 = 1;
+    let (mut threshold, mut shares) = (1u8, 1u8);
     let opts = VaultEndpointOpts::parse(args, |s, cur| {
         match s {
-            "--threshold" => {
-                threshold = parse_u8_flag(cur, "--threshold", "--threshold requires a value")?
-            }
-            "--shares" => shares = parse_u8_flag(cur, "--shares", "--shares requires a value")?,
-            _ => return Err(unexpected(s)),
+            "--threshold" => threshold = cur.next_num("--threshold requires a value")?,
+            "--shares" => shares = cur.next_num("--shares requires a value")?,
+            _ => return Err(invalid(format!("unexpected argument `{s}`"))),
         }
         Ok(())
     })?;
-    opts.post_authed(
+    let val = opts.send(
         "/v1/sys/init",
-        &json!({ "secret_threshold": threshold, "secret_shares": shares }),
-        format,
-    )
+        true,
+        Some(&json!({ "secret_threshold": threshold, "secret_shares": shares })),
+    )?;
+    print_value(&val, format)
 }
 
 fn cmd_unseal(args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut share_key: Option<String> = None;
+    let mut share_key = None;
     let opts = VaultEndpointOpts::parse(args, |s, cur| {
         if s == "--share" {
             share_key = Some(cur.next_string("--share requires a value")?);
         } else if !s.starts_with('-') && share_key.is_none() {
             share_key = Some(s.to_owned());
         } else {
-            return Err(unexpected(s));
+            return Err(invalid(format!("unexpected argument `{s}`")));
         }
         Ok(())
     })?;
-    let key = share_key
-        .ok_or_else(|| Error::InvalidArgument("unseal requires <idx:b64_share>".into()))?;
-    opts.post_authed("/v1/sys/unseal", &json!({ "key": key }), format)
+    let key = share_key.ok_or_else(|| invalid("unseal requires <idx:b64_share>"))?;
+    print_value(
+        &opts.send("/v1/sys/unseal", true, Some(&json!({ "key": key })))?,
+        format,
+    )
 }
 
 fn cmd_login(args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut role: Option<String> = None;
-    let mut jwt: Option<Zeroizing<String>> = None;
-    let mut username: Option<String> = None;
-    let mut password: Option<Zeroizing<String>> = None;
-    let mut no_save = false;
+    let (mut role, mut jwt, mut username, mut password, mut no_save) =
+        (None, None, None, None, false);
     let opts = VaultEndpointOpts::parse(args, |s, cur| {
         match s {
             "--role" => role = Some(cur.next_string("--role requires a value")?),
@@ -181,51 +180,37 @@ fn cmd_login(args: &[OsString], format: OutputFormat) -> Result<()> {
                 ));
             }
             "--no-save" => no_save = true,
-            _ => return Err(unexpected(s)),
+            _ => return Err(invalid(format!("unexpected argument `{s}`"))),
         }
         Ok(())
     })?;
 
-    let addr = opts.resolve_addr();
-    let (val, token): (Value, Zeroizing<String>) = if let Some(jwt_tok) = jwt {
-        let role = role.unwrap_or_else(|| "default".into());
-        let resp = http_post_json(
-            &format!("{addr}/v1/auth/jwt/login"),
-            &[],
-            &json!({ "role": role, "jwt": jwt_tok.as_str() }),
-            HTTP_TIMEOUT,
-        )?;
-        let val = parse_vault_json_resp(&resp)?;
-        let tok = val
-            .get("auth")
-            .and_then(|a| a.get("client_token"))
-            .and_then(Value::as_str)
-            .map(|s| Zeroizing::new(s.to_owned()))
-            .ok_or_else(|| Error::backend_message("missing auth.client_token in login reply"))?;
-        (val, tok)
+    let (path, payload, token_ptr, missing) = if let Some(jwt_tok) = jwt {
+        (
+            "/v1/auth/jwt/login",
+            json!({ "role": role.unwrap_or_else(|| "default".into()), "jwt": jwt_tok.as_str() }),
+            "/auth/client_token",
+            "missing auth.client_token in login reply",
+        )
     } else if let (Some(user), Some(pass)) = (username, password) {
-        let resp = http_post_json(
-            &format!("{addr}/v1/idp/token"),
-            &[],
-            &json!({
-                "grant_type": "password",
-                "username": user,
-                "password": pass.as_str(),
-            }),
-            HTTP_TIMEOUT,
-        )?;
-        let val = parse_vault_json_resp(&resp)?;
-        let tok = val
-            .get("access_token")
-            .and_then(Value::as_str)
-            .map(|s| Zeroizing::new(s.to_owned()))
-            .ok_or_else(|| Error::backend_message("missing access_token in login reply"))?;
-        (val, tok)
+        (
+            "/v1/idp/token",
+            json!({ "grant_type": "password", "username": user, "password": pass.as_str() }),
+            "/access_token",
+            "missing access_token in login reply",
+        )
     } else {
-        return Err(Error::InvalidArgument(
-            "login requires either --jwt <token> or --username <u> --password <p>".into(),
+        return Err(invalid(
+            "login requires either --jwt <token> or --username <u> --password <p>",
         ));
     };
+
+    let val = opts.send(path, false, Some(&payload))?;
+    let token = val
+        .pointer(token_ptr)
+        .and_then(Value::as_str)
+        .map(|s| Zeroizing::new(s.to_owned()))
+        .ok_or_else(|| Error::backend_message(missing))?;
 
     if !no_save && let Some(path) = token_file_path() {
         atomic_write(&path, token.as_bytes(), Some(0o600))?;
@@ -234,23 +219,21 @@ fn cmd_login(args: &[OsString], format: OutputFormat) -> Result<()> {
 }
 
 fn cmd_get(args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut path_arg: Option<String> = None;
-    let mut field_key: Option<String> = None;
+    let (mut path_arg, mut field_key) = (None, None);
     let opts = VaultEndpointOpts::parse(args, |s, cur| {
         if s == "--key" {
             field_key = Some(cur.next_string("--key requires a value")?);
         } else if !s.starts_with('-') && path_arg.is_none() {
             path_arg = Some(s.trim_start_matches('/').to_owned());
         } else {
-            return Err(unexpected(s));
+            return Err(invalid(format!("unexpected argument `{s}`")));
         }
         Ok(())
     })?;
-    let secret_path =
-        path_arg.ok_or_else(|| Error::InvalidArgument("get requires <secret_path>".into()))?;
-    let val = fetch_secret_data(&opts, &secret_path)?;
-    let data = val.get("data").and_then(|d| d.get("data")).unwrap_or(&val);
+    let secret_path = path_arg.ok_or_else(|| invalid("get requires <secret_path>"))?;
+    let val = opts.get_secret(&secret_path)?;
     if let Some(k) = field_key {
+        let data = val.pointer("/data/data").unwrap_or(&val);
         let field = data.get(&k).ok_or(Error::NotFound)?;
         match field.as_str() {
             Some(s) => println!("{s}"),
@@ -262,9 +245,7 @@ fn cmd_get(args: &[OsString], format: OutputFormat) -> Result<()> {
 }
 
 fn cmd_put(args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut path_arg: Option<String> = None;
-    let mut raw_json: Option<String> = None;
-    let mut pairs: Map<String, Value> = Map::new();
+    let (mut path_arg, mut raw_json, mut pairs) = (None, None, Map::new());
     let opts = VaultEndpointOpts::parse(args, |s, cur| {
         if s == "--json" {
             raw_json = Some(cur.next_string("--json requires a value")?);
@@ -273,40 +254,40 @@ fn cmd_put(args: &[OsString], format: OutputFormat) -> Result<()> {
         } else if let Some((k, v)) = s.split_once('=') {
             pairs.insert(k.to_owned(), Value::String(v.to_owned()));
         } else {
-            return Err(unexpected(s));
+            return Err(invalid(format!("unexpected argument `{s}`")));
         }
         Ok(())
     })?;
-    let secret_path =
-        path_arg.ok_or_else(|| Error::InvalidArgument("put requires <secret_path>".into()))?;
+    let secret_path = path_arg.ok_or_else(|| invalid("put requires <secret_path>"))?;
     let payload_data: Value = if let Some(j) = raw_json {
-        serde_json::from_str(&j)
-            .map_err(|_| Error::InvalidArgument("invalid --json object".into()))?
+        serde_json::from_str(&j).map_err(|_| invalid("invalid --json object"))?
     } else if !pairs.is_empty() {
         Value::Object(pairs)
     } else {
-        return Err(Error::InvalidArgument(
-            "put requires at least one key=value pair or --json".into(),
+        return Err(invalid(
+            "put requires at least one key=value pair or --json",
         ));
     };
 
-    opts.post_authed(
+    let val = opts.send(
         &format!("/v1/secret/data/{secret_path}"),
-        &json!({ "data": payload_data }),
-        format,
-    )
+        true,
+        Some(&json!({ "data": payload_data })),
+    )?;
+    print_value(&val, format)
 }
 
 fn cmd_run(args: &[OsString]) -> Result<()> {
-    let split = args.iter().position(|a| a == "--").ok_or_else(|| {
-        Error::InvalidArgument("vault run requires `-- <command> [args...]`".into())
-    })?;
+    let split = args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or_else(|| invalid("vault run requires `-- <command> [args...]`"))?;
     let (flag_args, cmd_args) = (&args[..split], &args[split + 1..]);
     if cmd_args.is_empty() {
-        return Err(Error::InvalidArgument("missing command after `--`".into()));
+        return Err(invalid("missing command after `--`"));
     }
 
-    let mut paths: Vec<String> = Vec::new();
+    let mut paths = Vec::new();
     let opts = VaultEndpointOpts::parse(flag_args, |s, cur| {
         if s == "--path" {
             paths.push(
@@ -317,15 +298,13 @@ fn cmd_run(args: &[OsString]) -> Result<()> {
         } else if !s.starts_with('-') {
             paths.push(s.trim_start_matches('/').to_owned());
         } else {
-            return Err(Error::InvalidArgument(
-                format!("unexpected flag `{s}`").into(),
-            ));
+            return Err(invalid(format!("unexpected flag `{s}`")));
         }
         Ok(())
     })?;
     if paths.is_empty() {
-        return Err(Error::InvalidArgument(
-            "vault run requires at least one --path <secret_path>".into(),
+        return Err(invalid(
+            "vault run requires at least one --path <secret_path>",
         ));
     }
 
@@ -341,13 +320,10 @@ fn cmd_run(args: &[OsString]) -> Result<()> {
     if status.success() {
         Ok(())
     } else {
-        Err(Error::InvalidArgument(
-            format!(
-                "child command exited with status {}",
-                status.code().unwrap_or(-1)
-            )
-            .into(),
-        ))
+        Err(invalid(format!(
+            "child command exited with status {}",
+            status.code().unwrap_or(-1)
+        )))
     }
 }
 
@@ -357,12 +333,8 @@ fn collect_secret_env(
 ) -> Result<BTreeMap<String, Zeroizing<String>>> {
     let mut out = BTreeMap::new();
     for path in paths {
-        let val = fetch_secret_data(opts, path)?;
-        let Some(obj) = val
-            .get("data")
-            .and_then(|d| d.get("data"))
-            .and_then(Value::as_object)
-        else {
+        let val = opts.get_secret(path)?;
+        let Some(obj) = val.pointer("/data/data").and_then(Value::as_object) else {
             return Err(Error::backend_message(format!(
                 "secret at `{path}` did not contain an object at data.data"
             )));
@@ -379,40 +351,10 @@ fn collect_secret_env(
     Ok(out)
 }
 
-fn fetch_secret_data(opts: &VaultEndpointOpts, secret_path: &str) -> Result<Value> {
-    let token = opts.resolve_token()?;
-    let url = format!("{}/v1/secret/data/{}", opts.resolve_addr(), secret_path);
-    let resp = http_request(
-        "GET",
-        &url,
-        &[("X-Vault-Token", token.as_str())],
-        &[],
-        HTTP_TIMEOUT,
-    )?;
-    parse_vault_json_resp(&resp)
-}
-
-fn parse_vault_json_resp(resp: &crate::http_client::HttpResponse) -> Result<Value> {
-    let body: Value = serde_json::from_slice(&resp.body)
-        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&resp.body) }));
-    match resp.status {
-        200..=299 => Ok(body),
-        401 | 403 => Err(Error::Unauthorized),
-        404 => Err(Error::NotFound),
-        s => Err(Error::backend_message(format!("vault HTTP {s}: {body}"))),
-    }
-}
-
 fn print_value(val: &Value, format: OutputFormat) -> Result<()> {
     if format == OutputFormat::Yaml {
         println!("{}", serde_json::to_string(val).map_err(Error::backend)?);
         return Ok(());
     }
     output::print_value(OutputFormat::Json, val)
-}
-
-fn parse_u8_flag(cur: &mut ArgCursor<'_>, flag: &str, missing: &'static str) -> Result<u8> {
-    let s = cur.next_str(missing)?;
-    s.parse::<u8>()
-        .map_err(|_| Error::InvalidArgument(format!("invalid integer for {flag}: {s}").into()))
 }
