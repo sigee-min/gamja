@@ -1,25 +1,24 @@
 //! Server-side `GJRPC01` multiplexed TCP connection handler and stream table.
 
 use super::{
-    MAX_CONCURRENT_STREAMS, MAX_DISCARDING_STREAMS,
+    FrameParts, FrameSink, MAX_CONCURRENT_STREAMS, MAX_DISCARDING_STREAMS,
     ingress::{Ingress, IngressSender},
-    run_writer,
-    writer::TCP_FRAME_ERRORS,
+    read_frame, run_writer,
 };
 use crate::{
     rpc::{
-        frame::{DEFAULT_WINDOW_BYTES, FLAG_RESPONSE, FrameHeader, MAX_FRAME_BODY},
-        protocol::{
-            FrameEmit, FrameParts, decode_inbound_request, read_frame_with_buf,
-            stream_response_frames,
+        frame::{
+            DEFAULT_WINDOW_BYTES, FLAG_ERROR, FLAG_FIN, FLAG_RESPONSE, FrameHeader, MAX_FRAME_BODY,
+            RequestHead, ResponseHead, STREAM_CHUNK_BYTES,
         },
-        qos::{CreditGate, CreditLease, QosScheduler},
+        qos::{CreditGate, CreditLease, QosScheduler, tier_for_opcode},
     },
-    server::{PeerConnection, ServerState, dispatch, limits::InboundBody},
+    server::{PeerConnection, ResponseBody, ServerState, dispatch, limits::InboundBody},
 };
 use bytes::{Bytes, BytesMut};
-use hyper::Response;
-use model::{Error, Result};
+use http_body_util::BodyExt;
+use hyper::{HeaderMap, Response};
+use model::Error;
 use parking_lot::Mutex;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
@@ -231,7 +230,7 @@ impl ServerMuxConn {
                 biased;
                 _ = crate::http_server::wait_for_shutdown_signal(stopping) => return true,
                 _ = self.sched.closed() => return false,
-                res = read_frame_with_buf(&mut reader, &mut read_buf, timeout, &TCP_FRAME_ERRORS, || {
+                res = read_frame(&mut reader, &mut read_buf, timeout, || {
                     // A pending delivery has its own bounded progress deadline.
                     // Give the connection a fresh idle interval once it drains.
                     let pending = has_pending();
@@ -313,7 +312,7 @@ impl ServerMuxConn {
             return false;
         }
         let resp = crate::server::reply_error(Error::ResourceExhausted(reason.into()));
-        push_response_frames(&self.sched, &self.credit_gate, hdr, resp).await;
+        stream_response_frames(&self.sched, &self.credit_gate, hdr, resp).await;
         true
     }
 
@@ -368,7 +367,7 @@ impl ServerMuxConn {
             if !hdr.is_fin() && !self.active_streams.mark_discarding(hdr.stream_id) {
                 return false;
             }
-            push_response_frames(
+            stream_response_frames(
                 &self.sched,
                 &self.credit_gate,
                 &hdr,
@@ -380,23 +379,26 @@ impl ServerMuxConn {
             return true;
         }
 
-        let (req_head, headers, first_body) = match decode_inbound_request(&payload) {
-            Ok(parts) => parts,
-            Err(err) => {
+        let (req_head, first_body) = match RequestHead::decode(&payload) {
+            Ok((head, head_consumed)) => (head, payload.slice(head_consumed..)),
+            Err(_) => {
                 drop(lease);
                 if !hdr.is_fin() && !self.active_streams.mark_discarding(hdr.stream_id) {
                     return false;
                 }
-                push_response_frames(
+                stream_response_frames(
                     &self.sched,
                     &self.credit_gate,
                     &hdr,
-                    crate::server::reply_error(err),
+                    crate::server::reply_error(Error::InvalidArgument(
+                        "invalid GJRPC01 request head".into(),
+                    )),
                 )
                 .await;
                 return true;
             }
         };
+        let headers = req_head.headers;
 
         let first_body_empty = first_body.is_empty();
         if hdr.is_fin()
@@ -470,7 +472,7 @@ impl ServerMuxConn {
             let timed_out = {
                 let request = async {
                     let response = dispatch::handle_rpc(rpc_req, state_c).await;
-                    push_response_frames(&sched_c, &gate_c, &hdr, response).await;
+                    stream_response_frames(&sched_c, &gate_c, &hdr, response).await;
                 };
                 if let Some(ingress) = ingress {
                     tokio::pin!(request);
@@ -494,7 +496,7 @@ impl ServerMuxConn {
             if timed_out {
                 // Dropping the request first signals its upload cancel guard and
                 // releases the body receiver before emitting the terminal response.
-                push_response_frames(
+                stream_response_frames(
                     &sched_c,
                     &gate_c,
                     &hdr,
@@ -542,41 +544,72 @@ impl ServerMuxConn {
     }
 }
 
-impl FrameEmit for &QosScheduler<FrameParts> {
-    async fn emit(&mut self, parts: FrameParts) -> Result<()> {
-        let qos = parts.header.qos;
-        self.push(qos, parts)
+async fn stream_response_frames(
+    sched: &QosScheduler<FrameParts>,
+    credit_gate: &CreditGate,
+    req_hdr: &FrameHeader,
+    response: Response<ResponseBody>,
+) {
+    let status = response.status().as_u16();
+    let base_flags = FLAG_RESPONSE
+        | if (200..300).contains(&status) {
+            0
+        } else {
+            FLAG_ERROR
+        };
+    let Ok(head_bytes) = ResponseHead::encode_parts(status, response.headers()) else {
+        return;
+    };
+    let sink = FrameSink {
+        sched,
+        credit_gate,
+        qos: tier_for_opcode(req_hdr.opcode),
+        base_flags,
+        opcode: req_hdr.opcode,
+        stream_id: req_hdr.stream_id,
+    };
+
+    let mut body = response.into_body();
+    let mut head_pending: Option<Bytes> = Some(head_bytes);
+    let mut pending: Option<(Bytes, Bytes)> = None;
+    let mut sent_any = false;
+    while let Some(Ok(frame)) = body.frame().await {
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        if let Some((prev_head, prev_body)) = pending.take()
+            && sink
+                .push_framed(prev_head, prev_body, false, MAX_FRAME_BODY, &mut sent_any)
+                .is_err()
+        {
+            emit_response_queue_reset(&sink, sent_any);
+            return;
+        }
+        let prefix = head_pending.take().unwrap_or_default();
+        pending = Some((prefix, data));
     }
 
-    async fn emit_stream_reset(&mut self, parts: FrameParts) -> Result<()> {
-        let header = parts.header;
-        let replace = |f: &FrameParts| f.header.stream_id == header.stream_id;
-        let result = self.push_reset_replacing(header.qos, parts, replace);
-        let result = match result {
-            Err(Error::ResourceExhausted(_)) if header.payload_len != 0 => {
-                // The existing FIN|ERROR abort needs a slot but no payload budget.
-                let abort = FrameParts::empty(FrameHeader {
-                    flags: header.flags & !FLAG_RESPONSE,
-                    payload_len: 0,
-                    ..header
-                });
-                self.push_reset_replacing(header.qos, abort, replace)
-            }
-            result => result,
-        };
-        if matches!(&result, Err(Error::ResourceExhausted(_))) {
-            // With no reset slot left, closing the connection terminates the caller's wait.
-            self.close();
-        }
-        result
+    let (final_head, final_body) = pending
+        .or_else(|| head_pending.map(|h| (h, Bytes::new())))
+        .unwrap_or_default();
+    if sink
+        .push_framed(final_head, final_body, true, STREAM_CHUNK_BYTES, &mut sent_any)
+        .is_err()
+    {
+        emit_response_queue_reset(&sink, sent_any);
     }
 }
 
-async fn push_response_frames(
-    mut sched: &QosScheduler<FrameParts>,
-    credit_gate: &CreditGate,
-    req_hdr: &FrameHeader,
-    response: Response<crate::server::ResponseBody>,
-) {
-    let _ = stream_response_frames(&mut sched, req_hdr, response, credit_gate).await;
+fn emit_response_queue_reset(sink: &FrameSink<'_>, sent_any: bool) {
+    if !sent_any
+        && let Ok(head) = ResponseHead::encode_parts(503, &HeaderMap::new())
+        && let Ok(hdr) = sink.header(FLAG_RESPONSE | FLAG_FIN | FLAG_ERROR, head.len() as u32)
+    {
+        let _ = sink.push_reset(FrameParts::single(hdr, head));
+        return;
+    }
+    sink.push_empty_reset();
 }

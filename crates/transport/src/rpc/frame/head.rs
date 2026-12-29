@@ -14,7 +14,7 @@ use model::{Error, Result, binary::ByteCursor};
 pub struct RequestHead {
     pub path: String,
     pub declared_len: Option<u64>,
-    pub headers: Vec<(String, Vec<u8>)>,
+    pub headers: HeaderMap,
 }
 
 impl RequestHead {
@@ -97,17 +97,13 @@ impl RequestHead {
             total,
         ))
     }
-
-    pub fn to_header_map(&self) -> Result<HeaderMap> {
-        build_header_map(&self.headers, invalid_arg)
-    }
 }
 
 /// Response status & header envelope carried at the start of a `GJRPC01` response stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResponseHead {
     pub status: u16,
-    pub headers: Vec<(String, Vec<u8>)>,
+    pub headers: HeaderMap,
 }
 
 impl ResponseHead {
@@ -157,10 +153,6 @@ impl ResponseHead {
         cur.finish()?;
         Ok((Self { status, headers }, total))
     }
-
-    pub fn to_header_map(&self) -> Result<HeaderMap> {
-        build_header_map(&self.headers, Error::corruption)
-    }
 }
 
 fn invalid_arg(msg: &'static str) -> Error {
@@ -196,15 +188,12 @@ fn write_headers<'a>(
     Ok(())
 }
 
-fn read_headers(
-    cur: &mut ByteCursor<'_>,
-    err: fn(&'static str) -> Error,
-) -> Result<Vec<(String, Vec<u8>)>> {
+fn read_headers(cur: &mut ByteCursor<'_>, err: fn(&'static str) -> Error) -> Result<HeaderMap> {
     let hdr_count = usize::from(cur.read_u8()?);
     if hdr_count > limits::HEADER_COUNT {
         return Err(err("too many GJRPC01 headers"));
     }
-    let mut headers = Vec::with_capacity(hdr_count);
+    let mut map = HeaderMap::with_capacity(hdr_count);
     for _ in 0..hdr_count {
         let nlen = cur.read_u16_be()? as usize;
         if nlen == 0 || nlen > 256 || cur.len() < nlen {
@@ -212,26 +201,14 @@ fn read_headers(
         }
         let name = cur
             .read_str(nlen)
-            .map_err(|_| err("non-UTF8 GJRPC01 header name"))?
-            .to_owned();
+            .map_err(|_| err("non-UTF8 GJRPC01 header name"))?;
+        let hname = hyper::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| err("invalid RPC header name"))?;
         let vlen = cur.read_u16_be()? as usize;
         if cur.len() < vlen {
             return Err(err("invalid GJRPC01 header value"));
         }
-        headers.push((name, cur.read_slice(vlen)?.to_vec()));
-    }
-    Ok(headers)
-}
-
-fn build_header_map(
-    headers: &[(String, Vec<u8>)],
-    err: fn(&'static str) -> Error,
-) -> Result<HeaderMap> {
-    let mut map = HeaderMap::with_capacity(headers.len());
-    for (name, val) in headers {
-        let hname = hyper::header::HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| err("invalid RPC header name"))?;
-        let hval = hyper::header::HeaderValue::from_bytes(val)
+        let hval = hyper::header::HeaderValue::from_bytes(cur.read_slice(vlen)?)
             .map_err(|_| err("invalid RPC header value"))?;
         map.append(hname, hval);
     }

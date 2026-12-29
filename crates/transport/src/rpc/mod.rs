@@ -11,7 +11,6 @@ pub(crate) use runtime::{block_on_rpc, rpc_runtime};
 crate::cfg_items! {
     feature = "rpc" => {
     pub mod frame;
-    pub mod protocol;
     pub mod qos;
     pub mod tcp_mux;
 
@@ -252,12 +251,7 @@ crate::cfg_items! {
                     .execute(opcode, qos, head_bytes, None, Some(inline), timeout)
                     .await
             });
-            evict_after(
-                &self.inner.lanes[lane_idx].session,
-                &session,
-                TcpMuxClient::is_closed,
-                res,
-            )
+            evict_after(&self.inner.lanes[lane_idx].session, &session, res)
         }
 
         #[cfg(feature = "table")]
@@ -295,12 +289,7 @@ crate::cfg_items! {
                 Ok((session, call_res))
             })
             .await?;
-            evict_after(
-                &self.inner.lanes[lane_idx].session,
-                &session,
-                TcpMuxClient::is_closed,
-                res,
-            )
+            evict_after(&self.inner.lanes[lane_idx].session, &session, res)
         }
 
         fn send_reader(&self, spec: SendSpec, reader: &mut dyn Read) -> Result<RpcResponse> {
@@ -363,12 +352,7 @@ crate::cfg_items! {
                     "GJRPC01 upload task terminated unexpectedly".into(),
                 ))
             });
-            evict_after(
-                &self.inner.lanes[lane_idx].session,
-                &session,
-                TcpMuxClient::is_closed,
-                res,
-            )
+            evict_after(&self.inner.lanes[lane_idx].session, &session, res)
         }
     }
 
@@ -378,14 +362,13 @@ crate::cfg_items! {
     /// Reusability depends only on the connection state, never on the domain
     /// error kind the call returned (a closed session can surface as
     /// `Unauthorized`, `Io` or a remote typed error as well as `OutcomeUnknown`).
-    fn evict_after<S, R>(
-        slot: &ArcSwapOption<S>,
-        failed: &Arc<S>,
-        is_closed: impl Fn(&S) -> bool,
+    fn evict_after<R>(
+        slot: &ArcSwapOption<TcpMuxClient>,
+        failed: &Arc<TcpMuxClient>,
         res: Result<R>,
     ) -> Result<R> {
-        if res.is_err() && is_closed(failed) {
-            slot.compare_and_swap(failed, None::<Arc<S>>);
+        if res.is_err() && failed.is_closed() {
+            slot.compare_and_swap(failed, None::<Arc<TcpMuxClient>>);
         }
         res
     }

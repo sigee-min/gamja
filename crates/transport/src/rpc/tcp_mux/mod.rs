@@ -12,7 +12,7 @@ mod writer;
 
 pub(crate) use client::TcpMuxClient;
 pub(crate) use server::serve_connection;
-pub(super) use writer::{read_frame, run_writer};
+use writer::{FrameParts, FrameSink, read_frame, run_writer};
 
 use std::time::Duration;
 
