@@ -42,7 +42,7 @@ use crate::{
     ports::{AsyncInvocationQueue, FunctionRuntime, RuntimePolicyConfig, S3CodeFetcher},
     record::{
         CodeArtifact, CodeUpdate, ConfigurationUpdate, FunctionRecord, FunctionSettings,
-        FunctionVersionRecord, VersionRef, code_blob_key,
+        FunctionVersionRecord, VersionRef,
     },
     store::{ObjectCodeBundleStore, PlatformFunctionMetadataStore},
 };
@@ -50,7 +50,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use contracts::stack_rpc::{function::CodeBinding, mutation::MutationContext};
 use model::time::{format_rfc3339_utc, now_ms};
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{fmt, sync::Arc};
 
 /// Attempts at an optimistic commit, or a read racing one, before giving up.
 const COMMIT_ATTEMPTS: usize = 8;
@@ -203,25 +203,23 @@ impl<R: FunctionRuntime> FunctionService<R> {
 
         let revision_id = crate::new_uuid_v4()?;
         let instance_id = crate::new_uuid_v4()?;
-        let mut record = FunctionRecord {
-            code: CodeArtifact {
-                blob_key: code_blob_key(ns, &name, &revision_id),
-                sha256_base64: String::new(),
-                code_size: 0,
-            },
+        let last_modified_ms = now_ms();
+        let code = self
+            .bundles
+            .put_bundle(ns, &name, &revision_id, bundle)
+            .await?;
+        Ok(FunctionRecord {
             namespace: ns.to_owned(),
-            name: name.clone(),
+            name,
             settings,
-            tags: BTreeMap::new(),
+            tags,
+            code,
             revision_id,
-            last_modified_ms: now_ms(),
+            last_modified_ms,
             last_version: 0,
             published_revision_id: None,
             instance_id,
-        };
-        record.apply_tags(tags)?;
-        record.code = self.store_bundle(record.code.blob_key, bundle).await?;
-        Ok(record)
+        })
     }
 
     pub(crate) async fn create_function(
@@ -250,10 +248,8 @@ impl<R: FunctionRuntime> FunctionService<R> {
         let blob_key = record.code.blob_key.clone();
         let created = self.metadata.create_function(record.clone()).await;
         self.discard_if_rejected(created, blob_key).await?;
-        if publish {
-            return self.publish_committed(&record).await;
-        }
-        Ok(self.configuration(ns, &name, None, record.into()))
+        self.committed_configuration(ns, &name, record, publish)
+            .await
     }
 
     /// Project only the authorized parent row. No tag or code lookup by name.
@@ -350,10 +346,8 @@ impl<R: FunctionRuntime> FunctionService<R> {
         let committed = self.commit_code(ns, name, expected, update).await;
         let (record, intent) = self.discard_if_rejected(committed, blob_key).await?;
         self.try_cleanup(&intent).await;
-        if request.publish {
-            return self.publish_committed(&record).await;
-        }
-        Ok(self.configuration(ns, name, None, record.into()))
+        self.committed_configuration(ns, name, record, request.publish)
+            .await
     }
 
     async fn prepare_code_update(
@@ -377,7 +371,8 @@ impl<R: FunctionRuntime> FunctionService<R> {
         .await?;
         let revision_id = crate::new_uuid_v4()?;
         let code = self
-            .store_bundle(code_blob_key(ns, name, &revision_id), bundle)
+            .bundles
+            .put_bundle(ns, name, &revision_id, bundle)
             .await?;
         Ok((
             record,
@@ -581,15 +576,6 @@ impl<R: FunctionRuntime> FunctionService<R> {
         validate_memory(settings.memory_mb, &self.policy)?;
         validate_timeout(settings.timeout_secs, &self.policy)?;
         validate_environment(&settings.environment)
-    }
-
-    async fn store_bundle(&self, blob_key: String, bundle: Bytes) -> FunctionResult<CodeArtifact> {
-        let meta = self.bundles.put_bundle(&blob_key, bundle).await?;
-        Ok(CodeArtifact {
-            blob_key,
-            sha256_base64: meta.sha256_base64,
-            code_size: meta.code_size,
-        })
     }
 
     fn configuration(

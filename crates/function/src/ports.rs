@@ -64,14 +64,6 @@ pub struct EsmLeaseRequest<'a> {
     pub ttl_ms: u64,
 }
 
-/// Digest and size of a stored bundle.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct StoredBundleMeta {
-    /// Standard base64 SHA-256 of the bundle, as reported in `CodeSha256`.
-    pub sha256_base64: String,
-    pub code_size: u64,
-}
-
 /// Fetches deployment ZIP packages from Gamja's S3 gateway on behalf of an authorized caller.
 #[async_trait]
 pub trait S3CodeFetcher: Send + Sync + 'static {

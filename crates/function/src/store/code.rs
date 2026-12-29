@@ -10,7 +10,7 @@ use model::{
 };
 
 use super::service_error;
-use crate::{FunctionError, FunctionResult, ports::StoredBundleMeta};
+use crate::{FunctionError, FunctionResult, record::CodeArtifact};
 
 pub struct ObjectCodeBundleStore {
     inner: Arc<BundleStorage>,
@@ -59,13 +59,16 @@ impl BundleStorage {
 impl ObjectCodeBundleStore {
     pub(crate) async fn put_bundle(
         &self,
-        blob_key: &str,
+        namespace: &str,
+        function_name: &str,
+        revision_id: &str,
         bytes: Bytes,
-    ) -> FunctionResult<StoredBundleMeta> {
-        let key = blob_key.to_owned();
+    ) -> FunctionResult<CodeArtifact> {
+        let key = format!("code/{namespace}/{function_name}/{revision_id}");
         self.blocking(move |storage| {
             let _guard = storage.io.read();
-            let meta = StoredBundleMeta {
+            let code = CodeArtifact {
+                blob_key: key.clone(),
                 sha256_base64: STANDARD.encode(sha256(&bytes)),
                 code_size: bytes.len() as u64,
             };
@@ -74,7 +77,7 @@ impl ObjectCodeBundleStore {
                 .put_object_bytes(storage.dataset, &key, &bytes, ObjectCondition::Missing, &[])
                 .map_err(service_error)?;
             storage.remember(key, bytes);
-            Ok(meta)
+            Ok(code)
         })
         .await
     }
