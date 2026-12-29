@@ -1,8 +1,8 @@
 use crate::{
     engine::{
         codec::{
-            declared_bytes, decode_row_from_write_tx_with_limit, decode_slab_row_ptrs,
-            row_is_expired, stored_row_logical_bytes,
+            declared_bytes, decode_row_with_limit, decode_slab_row_ptrs, row_is_expired,
+            stored_row_logical_bytes,
         },
         write_tx::TableWriteTx,
     },
@@ -47,7 +47,7 @@ pub(crate) fn load_row_preimage_tx(
 ) -> Result<RowPreimage> {
     Ok(tx
         .with_value(row_key, |raw| {
-            let item = decode_row_from_write_tx_with_limit(tx, raw, max_item_bytes)?;
+            let item = decode_row_with_limit(tx.slab_port(), raw, max_item_bytes)?;
             let releases = decode_slab_row_ptrs(raw)?;
             let logical_bytes = if releases.is_empty() {
                 stored_row_logical_bytes(raw)?
@@ -66,21 +66,11 @@ pub(crate) fn load_row_preimage_tx(
 }
 
 /// Reads an existing `Item` at `(table_id, key)` inside `tx`, returning `(old_item, logical_bytes)`.
-pub fn load_row_tx(
+pub(crate) fn load_row_tx(
     tx: &TableWriteTx,
     table_id: TableId,
     key: &TableKey,
 ) -> Result<Option<(Item, usize)>> {
-    load_row_tx_with_limit(tx, table_id, key, MAX_ITEM_BYTES)
-}
-
-/// Reads an existing `Item` at `(table_id, key)` inside `tx` enforcing `max_item_bytes`.
-pub fn load_row_tx_with_limit(
-    tx: &TableWriteTx,
-    table_id: TableId,
-    key: &TableKey,
-    max_item_bytes: usize,
-) -> Result<Option<(Item, usize)>> {
-    let preimage = load_row_preimage_tx(tx, &keys::row_key(table_id, key)?, max_item_bytes)?;
+    let preimage = load_row_preimage_tx(tx, &keys::row_key(table_id, key)?, MAX_ITEM_BYTES)?;
     Ok(preimage.item.map(|item| (item, preimage.logical_bytes)))
 }

@@ -5,7 +5,7 @@ use crate::{
     engine::{
         TableEngine,
         branch_view::{ReadView, non_main_selector},
-        codec::{PreparedTxRecord, decode_row_from_snapshot_with_limit, row_is_expired, tx_cdc},
+        codec::{PreparedTxRecord, decode_row_with_limit, row_is_expired, tx_cdc},
         projection::{enforce_split_range_snapshot, validate_key_against_schema},
     },
     expr::CompiledProjection,
@@ -19,13 +19,12 @@ use model::{Error, Result};
 use volume::Snapshot;
 
 fn decode_live_row(
-    snap: &Snapshot,
     slab: &dyn SlabPort,
     raw: &[u8],
     proj: Option<&CompiledProjection>,
     max_item_bytes: usize,
 ) -> Result<Item> {
-    let doc = decode_row_from_snapshot_with_limit(snap, slab, raw, max_item_bytes)?;
+    let doc = decode_row_with_limit(slab, raw, max_item_bytes)?;
     Ok(match proj {
         Some(p) => p.apply_owned(doc),
         None => doc,
@@ -33,7 +32,6 @@ fn decode_live_row(
 }
 
 pub(in crate::engine) fn decode_and_project_row(
-    snap: &Snapshot,
     slab: &dyn SlabPort,
     raw: &[u8],
     proj: Option<&CompiledProjection>,
@@ -42,7 +40,7 @@ pub(in crate::engine) fn decode_and_project_row(
     if row_is_expired(raw) {
         return Ok(None);
     }
-    decode_live_row(snap, slab, raw, proj, max_item_bytes).map(Some)
+    decode_live_row(slab, raw, proj, max_item_bytes).map(Some)
 }
 
 impl TableEngine {
@@ -122,7 +120,6 @@ impl TableEngine {
             };
             let item = view.with_live_row(&snap, &r_key, |raw| {
                 decode_live_row(
-                    &snap,
                     self.slab_port().as_ref(),
                     raw,
                     proj.as_ref(),

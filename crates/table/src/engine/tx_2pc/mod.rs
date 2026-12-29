@@ -6,7 +6,7 @@ mod recovery;
 
 pub(super) type GcCursor = (u64, Vec<u8>);
 
-pub use self::gc::{TX_DONE_TTL_MS, TX_TOKEN_TTL_MS};
+pub use self::gc::TX_TOKEN_TTL_MS;
 
 use self::actions::{PlannedAction, extract_action_key, plan_action};
 use self::gc::{

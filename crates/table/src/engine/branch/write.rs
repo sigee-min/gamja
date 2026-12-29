@@ -6,7 +6,7 @@ use crate::{
         branch_view::{
             BranchTransition, apply_branch_transition, non_main_selector, require_writable_branch,
         },
-        codec::{decode_row_from_snapshot, row_is_expired},
+        codec::{decode_row_with_limit, row_is_expired},
         pipeline::{PreparedDelete, PreparedPut, PreparedUpdate, check_condition},
         projection::{GsiOwner, enforce_split_range_snapshot},
         write_tx::{StagedValue, TableWriteTx},
@@ -15,7 +15,7 @@ use crate::{
     keys,
 };
 use branch::{
-    ChangePage, ChangeScanStats, DEFAULT_PRUNE_BATCH, PruneOwner, View,
+    DEFAULT_PRUNE_BATCH, PruneOwner, View,
     keys::{
         HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, HistoryChangeKind, OVERLAY_TOMBSTONE, TS,
         branch_hist_pair_keys, branch_ts_key, encode_live_value, lock_overlay,
@@ -111,33 +111,6 @@ struct BranchItemWrite<'a> {
 }
 
 impl TableEngine {
-    /// Enumerate main-trunk keys modified strictly after `base_generation` via `\x82branch_hgen/`.
-    ///
-    /// Fails closed with retryable [`branch::BranchHistoryIndexPending`] until the history index
-    /// format marker is committed.
-    pub fn changed_since(
-        &self,
-        key_prefix: Option<&[u8]>,
-        base_generation: u64,
-        cursor: Option<&[u8]>,
-        limit: usize,
-    ) -> Result<ChangePage> {
-        let snap = self.store.snapshot()?;
-        branch::changed_since(&snap, key_prefix, base_generation, cursor, limit)
-    }
-
-    /// Identical to [`Self::changed_since`], also returning seek and index-key read counters.
-    pub fn changed_since_counted(
-        &self,
-        key_prefix: Option<&[u8]>,
-        base_generation: u64,
-        cursor: Option<&[u8]>,
-        limit: usize,
-    ) -> Result<(ChangePage, ChangeScanStats)> {
-        let snap = self.store.snapshot()?;
-        branch::changed_since_counted(&snap, key_prefix, base_generation, cursor, limit)
-    }
-
     fn prune_batch_limit(&self) -> usize {
         DEFAULT_PRUNE_BATCH.min((self.store.limits().write_limit().operations / 4).max(1))
     }
@@ -430,7 +403,9 @@ impl TableEngine {
                 let raw = view.get_key(snap, &r_key)?;
                 let old_item = raw
                     .as_ref()
-                    .map(|raw| decode_row_from_snapshot(snap, tx.slab_port(), raw))
+                    .map(|raw| {
+                        decode_row_with_limit(tx.slab_port(), raw, contracts::table::MAX_ITEM_BYTES)
+                    })
                     .transpose()?;
                 let logical_old = old_item
                     .as_ref()

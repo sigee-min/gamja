@@ -9,8 +9,8 @@ use crate::{
         TableEngine, WriteContext, WriteOpKind,
         cdc_gate::CdcEmission,
         codec::{
-            SplitFenceState, decode_row_from_snapshot_with_limit, release_slab_row_tx,
-            row_is_expired, stored_row_logical_bytes,
+            SplitFenceState, decode_row_with_limit, release_slab_row_tx, row_is_expired,
+            stored_row_logical_bytes,
         },
         projection::{
             ItemTransition, SecondaryProjections, apply_item_transition, load_split_state_tx,
@@ -154,7 +154,7 @@ impl TableEngine {
                 if can_forward_slab_row_zero_copy(slab, v)? {
                     append_split_snapshot_raw_row(&mut out, &key, v)?;
                 } else {
-                    let item = decode_row_from_snapshot_with_limit(&snap, slab, v, max_item_bytes)?;
+                    let item = decode_row_with_limit(slab, v, max_item_bytes)?;
                     append_split_snapshot_row(&mut out, &key, &item, max_item_bytes)?;
                 }
                 if out.len() > MAX_SPLIT_SNAPSHOT_BYTES || (row_count > 0 && out.len() > budget) {
@@ -393,11 +393,8 @@ impl TableEngine {
                 if super::kv_retirement::owns(schema)
                     || !SecondaryProjections::for_schema(schema).is_empty()
                 {
-                    let item = super::codec::decode_row_from_write_tx_with_limit(
-                        tx,
-                        &raw,
-                        schema.max_item_bytes(),
-                    )?;
+                    let item =
+                        decode_row_with_limit(tx.slab_port(), &raw, schema.max_item_bytes())?;
                     project(tx, &key, &item, Some(&raw))?;
                 } else {
                     let r_key = keys::row_key(schema.id, &key)?;

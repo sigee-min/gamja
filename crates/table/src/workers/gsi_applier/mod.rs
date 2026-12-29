@@ -1,11 +1,10 @@
 mod reclaim;
 
-pub use self::reclaim::CdcReclaimStep;
 pub(crate) use self::reclaim::scan_cdc_after_snap;
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
-        cdc_gate::{GSI_CURSOR_META, has_async_gsi, read_u64_meta_snap, read_u64_meta_tx},
+        cdc_gate::{GSI_CURSOR_META, read_u64_meta_snap, read_u64_meta_tx},
         codec::encode_lsi_value_with_limit,
         projection::{extract_gsi_keys, project_gsi_item},
         stream_gen::load_stream_gens_for_poll,
@@ -83,7 +82,7 @@ impl<'a> GsiApplier<'a> {
         self.engine.bridge.before_write(&ctx)?;
         let advanced = self.engine.execute_write_tx(table_id, &ctx, |tx| {
             let schema = self.engine.get_table_schema_for_write(tx, table_id)?;
-            if !has_async_gsi(&schema) {
+            if !schema.has_async_gsi() {
                 return Ok(false);
             }
             let current = read_u64_meta_tx(tx, table_id, GSI_CURSOR_META, INVALID_GSI_ACK)?;
@@ -183,7 +182,7 @@ impl<'a> GsiApplier<'a> {
             return Ok(GsiApplyStep::default());
         }
         let schema = self.engine.get_table_schema(table_id)?;
-        if !has_async_gsi(&schema) {
+        if !schema.has_async_gsi() {
             return Ok(GsiApplyStep::default());
         }
         let snap = self.engine.store.snapshot()?;
@@ -256,7 +255,7 @@ impl<'a> GsiApplier<'a> {
 
     /// Atomically applies a routed batch of [`GsiMutation`] puts/deletes onto this owning
     /// partition in one write transaction.
-    pub fn apply_gsi_mutations(&self, req: &ApplyGsiBatchReq) -> Result<()> {
+    pub(crate) fn apply_gsi_mutations(&self, req: &ApplyGsiBatchReq) -> Result<()> {
         let schema = self.engine.get_table_schema(req.table_id)?;
         req.validate_with_limit(schema.max_item_bytes())?;
         let mut ops: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();

@@ -41,46 +41,11 @@ impl FlatMultiVec {
         Ok(Self { dim, data })
     }
 
-    /// Embedding dimensionality of each token vector (`0` when empty).
-    #[inline]
-    pub fn dim(&self) -> usize {
-        self.dim
-    }
-
-    /// Number of token vectors stored in this matrix.
-    #[inline]
-    pub fn num_tokens(&self) -> usize {
-        self.data.len().checked_div(self.dim).unwrap_or(0)
-    }
-
-    /// Returns `true` when this matrix contains zero tokens.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
-
-    /// Returns the underlying contiguous token float buffer.
-    #[inline]
-    pub fn as_slice(&self) -> &[f32] {
-        &self.data
-    }
-
     /// Iterates over each token as a contiguous `&[f32]` slice without panicking when `dim == 0`.
     #[inline]
     pub fn tokens(&self) -> ChunksExact<'_, f32> {
         // `dim == 0` guarantees `data.is_empty()`, so `chunks_exact(1)` safely yields zero items.
         self.data.chunks_exact(self.dim.max(1))
-    }
-
-    /// Returns the `idx`-th token vector slice, or `None` if out of bounds or empty.
-    #[inline]
-    pub fn token(&self, idx: usize) -> Option<&[f32]> {
-        if self.dim == 0 {
-            return None;
-        }
-        let start = idx.checked_mul(self.dim)?;
-        let end = start.checked_add(self.dim)?;
-        self.data.get(start..end)
     }
 }
 

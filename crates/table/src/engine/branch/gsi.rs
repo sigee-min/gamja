@@ -3,7 +3,7 @@
 use crate::{
     engine::{
         TableEngine,
-        codec::{decode_row_from_snapshot, row_is_expired},
+        codec::{decode_row_with_limit, row_is_expired},
         projection::{GsiOwner, GsiPage, enforce_split_range_snapshot},
         scanner::{
             GsiCandidate, PageCollector, PreparedQuery, ResolvedIndex, gsi_batch_size,
@@ -113,7 +113,11 @@ impl TableEngine {
                     rows.push(
                         raw.filter(|raw| !row_is_expired(raw))
                             .map(|raw| {
-                                decode_row_from_snapshot(&snap, self.slab_port().as_ref(), &raw)
+                                decode_row_with_limit(
+                                    self.slab_port().as_ref(),
+                                    &raw,
+                                    contracts::table::MAX_ITEM_BYTES,
+                                )
                             })
                             .transpose()?,
                     );

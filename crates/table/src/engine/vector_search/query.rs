@@ -2,7 +2,7 @@ use super::DenseCandidateQuery;
 use crate::{
     engine::{
         TableEngine,
-        codec::decode_row_from_snapshot,
+        codec::decode_row_with_limit,
         hybrid_search::find_vector_spec,
         projection::{enforce_split_range_snapshot, key_matches_partition},
     },
@@ -127,7 +127,11 @@ impl TableEngine {
             }
             self.cold_runtime.perf().record_item_hydration_read();
             let Some(item) = snap.get_with(&r_key, |raw_row| {
-                decode_row_from_snapshot(snap, self.slab_port().as_ref(), raw_row)
+                decode_row_with_limit(
+                    self.slab_port().as_ref(),
+                    raw_row,
+                    contracts::table::MAX_ITEM_BYTES,
+                )
             })?
             else {
                 continue;

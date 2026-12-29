@@ -8,9 +8,16 @@ mod hybrid;
 mod table;
 mod vector;
 
-pub use hybrid::*;
-pub use table::*;
-pub use vector::*;
+pub(crate) use hybrid::*;
+pub(crate) use table::*;
+pub(crate) use vector::*;
+
+pub use table::{
+    cdc_pin_prefix, cdc_prefix, cdc_release_prefix, decode_row_key, gsi_key, gsi_table_prefix,
+    kv_retirement_prefix, lsi_table_prefix, parse_row_key, row_key, row_prefix, split_gsi_prefix,
+    ttl_prefix,
+};
+pub use vector::vec_delta_index_prefix;
 
 use contracts::table::{
     KeyScalar, TABLE_KEY_PREFIX, TableId, TableKey,
@@ -67,7 +74,7 @@ pub fn deterministic_index_id(name: &str) -> u32 {
 }
 
 /// Computes the exclusive lexicographical upper bound for all keys starting with `prefix`.
-pub use branch::keys::prefix_end;
+pub(crate) use branch::keys::prefix_end;
 
 fn check_key_len(len: usize) -> Result<()> {
     if len > volume::tree::MAX_KEY_BYTES {
@@ -163,7 +170,7 @@ pub fn meta_key(table_id: TableId, suffix: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Encodes a `String` or `Binary` `KeyScalar` without its trailing terminator for `begins_with` scans.
-pub fn encode_scalar_prefix(scalar: &KeyScalar) -> Result<Vec<u8>> {
+pub(crate) fn encode_scalar_prefix(scalar: &KeyScalar) -> Result<Vec<u8>> {
     let validated = scalar.validated()?;
     match scalar {
         KeyScalar::String(_) | KeyScalar::Binary(_) => {
@@ -183,7 +190,7 @@ pub fn encode_scalar_prefix(scalar: &KeyScalar) -> Result<Vec<u8>> {
 }
 
 /// Decodes one order-encoded `KeyScalar` from `input`, returning `(scalar, remaining_bytes)`.
-pub fn decode_order_key(input: &[u8]) -> Result<(KeyScalar, &[u8])> {
+pub(crate) fn decode_order_key(input: &[u8]) -> Result<(KeyScalar, &[u8])> {
     let (&tag, rest) = input
         .split_first()
         .ok_or_else(|| Error::Corruption("empty order-encoded key scalar".into()))?;

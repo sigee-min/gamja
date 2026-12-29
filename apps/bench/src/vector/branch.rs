@@ -9,7 +9,7 @@ use branch::{
     should_stamp_ready_marker,
 };
 use contracts::{
-    branch::{BranchId, BranchRef, BranchScope, BranchSelector, BranchStatus},
+    branch::{BranchId, BranchRef, BranchScope, BranchStatus},
     table::{
         AttributeValue, DeleteItemReq, HybridQueryReq, Item, KeyScalar, PutItemReq, ReturnValues,
         TableBranchContext, TableId, TableKey, TablePort, VectorQueryReq, VectorSearchPort,
@@ -209,14 +209,14 @@ pub fn bench_branch_vector_search(
 
     // 3) Create zero-drift branch after retained history; verify O(changed) under changing snapshots.
     let zero_bid = create_bench_branch(store, "bench-zero-drift", "ann_hybrid")?;
-    let zero_sel = BranchSelector {
+    let zero_ctx = TableBranchContext {
         branch_name: Some(zero_bid.as_str().to_owned()),
         as_of_ms: None,
     };
 
     let nq = corpus.queries.len();
     let warm_dense = dense_query_req(tid, corpus.queries[0].clone());
-    let _ = engine.vector_query_selector(&warm_dense, Some(&zero_sel))?;
+    let _ = engine.vector_query_branch(&warm_dense, Some(&zero_ctx))?;
 
     let zero_drift_dense_latency = measure_branch_queries(
         nq,
@@ -226,17 +226,13 @@ pub fn bench_branch_vector_search(
                 vector: corpus.queries[q_idx].clone(),
                 ..warm_dense.clone()
             };
-            Ok(engine.vector_query_selector(&req, Some(&zero_sel))?)
+            Ok(engine.vector_query_branch(&req, Some(&zero_ctx))?)
         },
     )?;
 
     // 4) Create the 10,000-changed-rows branch (Set 2 overlay + Set 3 live main drift).
     let bid = create_bench_branch(store, "bench-a5", "ann_hybrid")?;
     let ctx = TableBranchContext {
-        branch_name: Some(bid.as_str().to_owned()),
-        as_of_ms: None,
-    };
-    let sel = BranchSelector {
         branch_name: Some(bid.as_str().to_owned()),
         as_of_ms: None,
     };
@@ -271,7 +267,7 @@ pub fn bench_branch_vector_search(
     write_and_compact(engine, tid, &drift_items, "main drift")?;
 
     let _ = engine.vector_query(&warm_dense)?;
-    let _ = engine.vector_query_selector(&warm_dense, Some(&sel))?;
+    let _ = engine.vector_query_branch(&warm_dense, Some(&ctx))?;
 
     // 5) Measure Dense Main vs Branch under changing snapshots (1 main mutation before every query).
     let main_dense_latency = measure_branch_queries(
@@ -298,7 +294,7 @@ pub fn bench_branch_vector_search(
                 vector: corpus.queries[q_idx].clone(),
                 ..warm_dense.clone()
             };
-            Ok(engine.vector_query_selector(&req, Some(&sel))?)
+            Ok(engine.vector_query_branch(&req, Some(&ctx))?)
         },
     )?;
 
@@ -310,7 +306,7 @@ pub fn bench_branch_vector_search(
         false,
     );
     let _ = engine.hybrid_query(&warm_hybrid)?;
-    let _ = engine.hybrid_query_selector(&warm_hybrid, Some(&sel))?;
+    let _ = engine.hybrid_query_branch(&warm_hybrid, Some(&ctx))?;
 
     let main_hybrid_latency = measure_branch_queries(
         nq,
@@ -338,7 +334,7 @@ pub fn bench_branch_vector_search(
                 text_query: Some(corpus.query_texts[q_idx].clone()),
                 ..warm_hybrid.clone()
             };
-            Ok(engine.hybrid_query_selector(&req, Some(&sel))?)
+            Ok(engine.hybrid_query_branch(&req, Some(&ctx))?)
         },
     )?;
 

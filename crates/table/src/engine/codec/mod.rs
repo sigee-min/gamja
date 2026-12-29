@@ -2,7 +2,7 @@
 
 pub(crate) mod cold_manifest;
 mod meta;
-pub mod tx_cdc;
+pub(crate) mod tx_cdc;
 
 use crate::engine::write_tx::TableWriteTx;
 use bytes::Bytes;
@@ -15,18 +15,17 @@ use contracts::{
         encode_item_into_with_limit,
     },
 };
-pub(crate) use meta::{ImportProgress, SplitImport};
-pub use meta::{
-    SpfreshMapEntry, SplitFenceState, TableCounters, VecIndexManifest, decode_spfresh_table_key,
+pub(crate) use meta::{
+    ImportProgress, SpfreshMapEntry, SplitImport, TableCounters, decode_spfresh_table_key,
     decode_vec_delta, decode_vec_delta_into, encode_spfresh_table_key, encode_vec_delta_live,
     encode_vec_delta_tombstone, pk_hash_u64,
 };
+pub use meta::{SplitFenceState, VecIndexManifest};
 use model::{Error, Result};
 use std::borrow::Cow;
 use std::ops::Deref;
-pub use tx_cdc::{
-    PreparedTxRecord, decode_cdc_from_snapshot_with_limit, decode_lock_holder,
-    encode_cdc_for_write_tx_with_limit, encode_lock_holder, hash_opt_item,
+pub(crate) use tx_cdc::{
+    PreparedTxRecord, decode_cdc_with_limit, decode_lock_holder, encode_lock_holder, hash_opt_item,
     parse_pk_ord_from_row_key,
 };
 use volume::Snapshot;
@@ -112,15 +111,10 @@ impl Deref for RawOrSlab<'_> {
 }
 
 /// Encodes an `Item` using `contracts::table` `GJTB01` binary codec enforcing `max_item_bytes`.
-pub fn encode_item_bytes_with_limit(item: &Item, max_item_bytes: usize) -> Result<Vec<u8>> {
+pub(crate) fn encode_item_bytes_with_limit(item: &Item, max_item_bytes: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(128);
     encode_item_into_with_limit(item, max_item_bytes, &mut out)?;
     Ok(out)
-}
-
-/// Decodes a `GJTB01`-encoded `Item` enforcing `max_item_bytes`.
-pub fn decode_item_bytes_with_limit(bytes: &[u8], max_item_bytes: usize) -> Result<Item> {
-    decode_item_with_limit(bytes, max_item_bytes)
 }
 
 /// Decodes a `ROW_TAG_SLAB` or `ROW_TAG_SLAB_MULTI` value into its [`ExtentPtr`] list.
@@ -374,7 +368,7 @@ pub fn encode_row_for_write_tx(
 
 /// Serializes an `Item` for B+Tree storage enforcing `max_item_bytes`, spilling payloads
 /// `>= 4 KiB` to `SlabPort` (`ROW_TAG_SLAB` or `ROW_TAG_SLAB_MULTI` when exceeding `MAX_CHUNK_BYTES`).
-pub fn encode_row_for_write_tx_with_limit(
+pub(crate) fn encode_row_for_write_tx_with_limit(
     tx: &mut TableWriteTx,
     item: &Item,
     old_raw: Option<&[u8]>,
@@ -391,40 +385,17 @@ pub fn encode_row_for_write_tx_with_limit(
     })
 }
 
-/// Reads and decodes a stored row value from a read-only `volume::Snapshot` + `SlabPort`.
-pub fn decode_row_from_snapshot(_snap: &Snapshot, slab: &dyn SlabPort, raw: &[u8]) -> Result<Item> {
-    decode_row_with(raw, slab, MAX_ITEM_BYTES)
-}
-
-/// Reads and decodes a stored row value from a `volume::Snapshot` + `SlabPort` enforcing `max_item_bytes`.
-pub fn decode_row_from_snapshot_with_limit(
-    _snap: &Snapshot,
+/// Decodes a stored row value via [`SlabPort`] enforcing `max_item_bytes`.
+pub(crate) fn decode_row_with_limit(
     slab: &dyn SlabPort,
     raw: &[u8],
-    max_item_bytes: usize,
-) -> Result<Item> {
-    decode_row_with(raw, slab, max_item_bytes)
-}
-
-/// Reads and decodes a stored row value from an active `TableWriteTx` enforcing `max_item_bytes`.
-pub fn decode_row_from_write_tx_with_limit(
-    tx: &TableWriteTx,
-    raw: &[u8],
-    max_item_bytes: usize,
-) -> Result<Item> {
-    decode_row_with(raw, tx.slab_port(), max_item_bytes)
-}
-
-pub(super) fn decode_row_with(
-    raw: &[u8],
-    slab: &dyn SlabPort,
     max_item_bytes: usize,
 ) -> Result<Item> {
     let (&tag, body) = raw
         .split_first()
         .ok_or_else(|| Error::corruption("empty stored row value"))?;
     match row_payload_tag(tag) {
-        ROW_TAG_INLINE => decode_item_bytes_with_limit(body, max_item_bytes),
+        ROW_TAG_INLINE => decode_item_with_limit(body, max_item_bytes),
         ROW_TAG_SLAB => decode_slab_item(slab, tag, &[ExtentPtr::decode(body)?], max_item_bytes),
         ROW_TAG_SLAB_MULTI | row::TAG => {
             decode_slab_item(slab, tag, &decode_slab_row_ptrs(raw)?, max_item_bytes)
@@ -446,7 +417,7 @@ pub(super) fn decode_slab_item(
     if let [ptr] = ptrs
         && row_payload_tag(tag) == ROW_TAG_SLAB
     {
-        return decode_item_bytes_with_limit(&read_single(slab, ptr)?, max_item_bytes);
+        return decode_item_with_limit(&read_single(slab, ptr)?, max_item_bytes);
     }
     let mut chunks = Vec::with_capacity(ptrs.len());
     read_chunks(slab, ptrs, |chunk| {
@@ -500,7 +471,7 @@ pub(crate) fn decode_tagged_payload_prefix<'a>(
 }
 
 /// Returns the logical item byte size from a stored row value without loading external payloads.
-pub fn stored_row_logical_bytes(raw: &[u8]) -> Result<usize> {
+pub(crate) fn stored_row_logical_bytes(raw: &[u8]) -> Result<usize> {
     let (&tag, rest) = raw
         .split_first()
         .ok_or_else(|| Error::corruption("empty stored row value"))?;
@@ -521,7 +492,10 @@ pub(crate) fn stored_raw_or_slab_bytes(raw: &[u8]) -> Result<usize> {
 }
 
 /// Encodes a projected LSI entry enforcing `max_item_bytes` before deciding pointer-only fallback.
-pub fn encode_lsi_value_with_limit(projected: &Item, max_item_bytes: usize) -> Result<Vec<u8>> {
+pub(crate) fn encode_lsi_value_with_limit(
+    projected: &Item,
+    max_item_bytes: usize,
+) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(256);
     out.push(LSI_TAG_INLINE);
     encode_item_into_with_limit(projected, max_item_bytes, &mut out)?;
@@ -533,12 +507,15 @@ pub fn encode_lsi_value_with_limit(projected: &Item, max_item_bytes: usize) -> R
 }
 
 /// Decodes a stored LSI entry enforcing `max_item_bytes`.
-pub fn decode_lsi_value_with_limit(raw: &[u8], max_item_bytes: usize) -> Result<Option<Item>> {
+pub(crate) fn decode_lsi_value_with_limit(
+    raw: &[u8],
+    max_item_bytes: usize,
+) -> Result<Option<Item>> {
     let (&tag, rest) = raw
         .split_first()
         .ok_or_else(|| Error::corruption("empty LSI entry value"))?;
     match tag {
-        LSI_TAG_INLINE => Ok(Some(decode_item_bytes_with_limit(rest, max_item_bytes)?)),
+        LSI_TAG_INLINE => Ok(Some(decode_item_with_limit(rest, max_item_bytes)?)),
         LSI_TAG_BASE_PTR if rest.is_empty() => Ok(None),
         _ => Err(Error::corruption("unknown LSI entry value tag")),
     }

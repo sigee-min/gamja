@@ -5,7 +5,7 @@ use super::{PageCollector, PreparedQuery, PreparedScan, pk_segment, primary_sk_b
 use crate::{
     engine::{
         branch_view::ReadView,
-        codec::{decode_row_from_snapshot_with_limit, parse_pk_ord_from_row_key, row_is_expired},
+        codec::{decode_row_with_limit, parse_pk_ord_from_row_key, row_is_expired},
         projection::validate_key_against_schema,
     },
     keys,
@@ -66,7 +66,7 @@ pub(super) fn execute_primary_query(
                 return Ok(false);
             }
             let key = keys::decode_row_key(req.table_id, k)?;
-            let item = decode_row_from_snapshot_with_limit(snap, slab, v, max_item_bytes)?;
+            let item = decode_row_with_limit(slab, v, max_item_bytes)?;
             page.accept(key, item)?;
             Ok(true)
         },
@@ -104,7 +104,7 @@ pub(super) fn execute_base_scan(
                 }
             }
             let key = keys::decode_row_key(req.table_id, k)?;
-            let item = decode_row_from_snapshot_with_limit(snap, slab, v, max_item_bytes)?;
+            let item = decode_row_with_limit(slab, v, max_item_bytes)?;
             page.accept(key, item)?;
             Ok(!page.is_full())
         },

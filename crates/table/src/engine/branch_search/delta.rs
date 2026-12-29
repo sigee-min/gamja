@@ -1,10 +1,10 @@
 //! Bounded three-set branch delta collector (`overlay ∪ main drift`), snapshot-keyed cache,
 //! and O(k) generation-bounded incremental refresh across snapshot advances.
 
-use super::{BranchSearchBudget, BranchSearchTooLarge};
+use super::{BranchSearchTooLarge, MAX_EXACT_ROWS};
 use crate::{
     engine::{
-        codec::{decode_row_from_snapshot, row_is_expired},
+        codec::{decode_row_with_limit, row_is_expired},
         hybrid::{
             cache::resolve_doc_id_from_snap,
             codec::{SparseDocRecord, extract_payload_attrs},
@@ -63,7 +63,6 @@ pub(crate) struct DeltaCollectReq<'a> {
     pub(crate) view: &'a View,
     pub(crate) table_id: TableId,
     pub(crate) prefix: DeltaScanPrefix<'a>,
-    pub(crate) budget: BranchSearchBudget,
     pub(crate) store: &'a Store,
 }
 
@@ -133,7 +132,6 @@ impl BranchDeltaCache {
         let cached = self.inner.read().get(&key).cloned();
         if let Some(cached) = cached {
             if cached.snap_gen == snap_gen && cached.overlay_gens == overlay_gens {
-                check_budget(cached.exact_rows, req.budget)?;
                 return Ok(cached);
             }
             if cached.incremental_safe
@@ -160,7 +158,6 @@ impl BranchDeltaCache {
             && existing.snap_gen == snap_gen
             && existing.overlay_gens == collected.overlay_gens
         {
-            check_budget(existing.exact_rows, req.budget)?;
             return Ok(existing);
         }
         if cache.get(key).is_none_or(|existing| {
@@ -177,7 +174,6 @@ impl BranchDeltaCache {
         existing: Arc<BranchDelta>,
         req: DeltaCollectReq<'_>,
     ) -> Result<Arc<BranchDelta>> {
-        check_budget(existing.exact_rows, req.budget)?;
         let base_gen = existing.snap_gen;
         let snap_gen = req.snap.generation();
         let overlay_gens = existing.overlay_gens.clone();
@@ -202,7 +198,6 @@ impl BranchDeltaCache {
             && current.snap_gen == snap_gen
             && current.overlay_gens == overlay_gens
         {
-            check_budget(current.exact_rows, req.budget)?;
             return Ok(current);
         }
 
@@ -354,7 +349,7 @@ pub(super) fn record_shadowed_row(
     ordinal
 }
 
-/// Snapshot-consistent Set 2 (overlay) + Set 3 (main drift) materialized within [`BranchSearchBudget`].
+/// Snapshot-consistent Set 2 (overlay) + Set 3 (main drift) materialized within `MAX_EXACT_ROWS`.
 pub(crate) struct BranchDelta {
     pub(crate) snap_gen: u64,
     overlay_gens: Vec<u64>,
@@ -396,10 +391,12 @@ impl BranchDelta {
                 };
                 let key = keys::decode_row_key(req.table_id, raw_uk)?;
                 if !shadowed.contains_key(&key) {
-                    check_budget(shadowed.len().saturating_add(1), req.budget)?;
+                    check_budget(shadowed.len().saturating_add(1))?;
                     let item = val_opt
                         .filter(|raw| !row_is_expired(raw))
-                        .map(|raw| decode_row_from_snapshot(req.snap, req.slab, raw))
+                        .map(|raw| {
+                            decode_row_with_limit(req.slab, raw, contracts::table::MAX_ITEM_BYTES)
+                        })
                         .transpose()?;
                     record_shadowed_row(&mut shadowed, &mut live_rows, key, item);
                 }
@@ -414,7 +411,7 @@ impl BranchDelta {
                 if shadowed.contains_key(&key) {
                     return Ok(());
                 }
-                check_budget(shadowed.len().saturating_add(1), req.budget)?;
+                check_budget(shadowed.len().saturating_add(1))?;
                 let preimage =
                     read_hist_preimage(req.snap, req.slab, req.view, &raw_key, write_gen)?;
                 drift_preimage_lookups = drift_preimage_lookups.saturating_add(1);
@@ -657,7 +654,7 @@ fn scan_incremental_drift(
         let was_shadowed = existing.shadowed.contains_key(&key);
         if !was_shadowed {
             new_shadowed = new_shadowed.saturating_add(1);
-            check_budget(existing.exact_rows.saturating_add(new_shadowed), req.budget)?;
+            check_budget(existing.exact_rows.saturating_add(new_shadowed))?;
         }
         touched.push(RawTouchedKey {
             key,
@@ -821,11 +818,11 @@ fn apply_prepared_updates(delta: &mut BranchDelta, plan: IncrementalRefreshPlan)
     delta.drift_preimage_lookups = plan.preimage_lookups;
 }
 
-fn check_budget(exact_rows: usize, budget: BranchSearchBudget) -> Result<()> {
-    if exact_rows > budget.max_exact_rows {
+fn check_budget(exact_rows: usize) -> Result<()> {
+    if exact_rows > MAX_EXACT_ROWS {
         return Err(BranchSearchTooLarge {
             exact_rows,
-            max_exact_rows: budget.max_exact_rows,
+            max_exact_rows: MAX_EXACT_ROWS,
         }
         .into());
     }
@@ -841,9 +838,11 @@ fn read_hist_preimage(
 ) -> Result<Option<Item>> {
     let hist_key = branch_hist_key(raw_user_key, write_gen)?;
     snap.get_with(&hist_key, |raw| match decode_overlay_value(raw)? {
-        OverlayEntry::Live(raw_val) if !row_is_expired(raw_val) => {
-            Ok(Some(decode_row_from_snapshot(snap, slab, raw_val)?))
-        }
+        OverlayEntry::Live(raw_val) if !row_is_expired(raw_val) => Ok(Some(decode_row_with_limit(
+            slab,
+            raw_val,
+            contracts::table::MAX_ITEM_BYTES,
+        )?)),
         _ => Ok(None),
     })?
     .ok_or_else(|| {

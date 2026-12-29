@@ -31,11 +31,6 @@ impl CompiledProjection {
         self.paths.iter().filter_map(AttrPath::top_attr)
     }
 
-    /// Applies the projection to `item`, returning a sparse `Item`.
-    pub fn apply(&self, item: &Item) -> Result<Item> {
-        Ok(project_map(Cow::Borrowed(item), &self.paths, 0))
-    }
-
     /// Move selected leaves out of a newly decoded row. Even when the
     /// projection keeps a large binary, only one candidate owns its bytes.
     pub(crate) fn apply_owned(&self, item: Item) -> Item {

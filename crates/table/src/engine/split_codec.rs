@@ -1,9 +1,9 @@
 //! Binary codec for cursor-paginated partition split snapshot frames.
 
-use crate::{engine::codec::decode_item_bytes_with_limit, keys};
+use crate::keys;
 use contracts::table::{
-    Item, MAX_WIRE_FRAME_BYTES, TableId, TableKey, TableSchema, decode_table_schema,
-    encode_item_into_with_limit, encode_table_schema,
+    Item, MAX_WIRE_FRAME_BYTES, TableId, TableKey, TableSchema, codec::decode_item_with_limit,
+    decode_table_schema, encode_item_into_with_limit, encode_table_schema,
 };
 use model::{
     Error, Result,
@@ -291,7 +291,7 @@ pub(super) fn decode_split_snapshot(
                 raw: payload.to_vec(),
             });
         } else {
-            let item = decode_item_bytes_with_limit(payload, schema.max_item_bytes())?;
+            let item = decode_item_with_limit(payload, schema.max_item_bytes())?;
             let item_key = verified_split_key(&schema, &key, &item)?;
             rows.push(SplitSnapshotRow::InlineItem {
                 key: item_key,

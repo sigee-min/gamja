@@ -4,11 +4,8 @@ use super::{GsiApplier, INVALID_CDC_SEQ, INVALID_GSI_ACK};
 use crate::{
     engine::{
         WriteContext, WriteOpKind,
-        cdc_gate::{
-            GSI_CURSOR_META, has_async_gsi, is_cdc_stream_expired, read_u64_meta_snap,
-            read_u64_meta_tx,
-        },
-        codec::{decode_cdc_from_snapshot_with_limit, release_slab_blob_tx},
+        cdc_gate::{GSI_CURSOR_META, is_cdc_stream_expired, read_u64_meta_snap, read_u64_meta_tx},
+        codec::{decode_cdc_with_limit, release_slab_blob_tx},
         projection::{load_counters_tx, save_counters_tx},
         store_io::scan_snapshot_range,
         stream_gen::{
@@ -69,7 +66,7 @@ impl GsiApplier<'_> {
         let incarnation_fp = schema.incarnation_fingerprint();
         let snap = self.engine.store.snapshot()?;
         let high = read_u64_meta_snap(&snap, table_id, b"cdc_seq", INVALID_CDC_SEQ)?;
-        let eligible_upper = if has_async_gsi(&schema) {
+        let eligible_upper = if schema.has_async_gsi() {
             high.min(read_u64_meta_snap(
                 &snap,
                 table_id,
@@ -120,8 +117,7 @@ impl GsiApplier<'_> {
         let mut last_seen_seq = None;
         let mut hit_budget = false;
         scan_snapshot_range(&snap, &start, end.as_deref(), None, true, |k, v| {
-            let record = decode_cdc_from_snapshot_with_limit(
-                &snap,
+            let record = decode_cdc_with_limit(
                 self.engine.slab_port().as_ref(),
                 v,
                 schema.max_item_bytes(),
@@ -173,7 +169,7 @@ impl GsiApplier<'_> {
                 return Ok(0);
             }
             load_stored_stream_gens_tx(tx, table_id, current.stream_specification.as_ref())?;
-            let upper = if has_async_gsi(&current) {
+            let upper = if current.has_async_gsi() {
                 read_u64_meta_tx(tx, table_id, GSI_CURSOR_META, INVALID_GSI_ACK)?
             } else {
                 u64::MAX
@@ -268,7 +264,7 @@ pub(crate) fn scan_cdc_after_snap(
     let mut records = Vec::new();
     let mut wire_bytes = 0usize;
     scan_snapshot_range(snap, &start, end.as_deref(), None, true, |_, v| {
-        let rec = decode_cdc_from_snapshot_with_limit(snap, slab, v, max_item_bytes)?;
+        let rec = decode_cdc_with_limit(slab, v, max_item_bytes)?;
         let rec_bytes = encoded_cdc_record_wire_bytes(&rec)?;
         if !records.is_empty() && wire_bytes.saturating_add(rec_bytes) > MAX_CDC_POLL_WIRE_BYTES {
             return Ok(false);

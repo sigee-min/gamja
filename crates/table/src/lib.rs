@@ -6,6 +6,6 @@
 
 pub mod auto_rag;
 pub mod engine;
-pub mod expr;
+pub(crate) mod expr;
 pub mod keys;
 pub mod workers;

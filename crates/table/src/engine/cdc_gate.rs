@@ -17,7 +17,7 @@ pub const CDC_STREAM_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Controls whether [`crate::engine::projection::apply_item_transition`] may emit a `/cdc/` record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CdcEmission {
+pub(crate) enum CdcEmission {
     /// Gate `/cdc/` emission on active consumer demand:
     /// Asynchronous GSI/vector upkeep or metadata-enabled external streams.
     DemandGated,
@@ -25,19 +25,10 @@ pub enum CdcEmission {
     Suppress,
 }
 
-/// Returns `true` when `schema` requires asynchronous `GsiApplier` projection (user tables with GSIs).
-///
-/// Platform-managed tables materialize GSIs synchronously in the write transaction and never
-/// emit `/cdc/` records for GSI maintenance.
-#[inline]
-pub const fn has_async_gsi(schema: &TableSchema) -> bool {
-    schema.has_async_gsi()
-}
-
 /// Canonical SSOT predicate deciding whether a table mutation emits a `/cdc/` outbox record.
 #[inline]
-pub fn should_emit_cdc(schema: &TableSchema) -> bool {
-    has_async_gsi(schema)
+fn should_emit_cdc(schema: &TableSchema) -> bool {
+    schema.has_async_gsi()
         || !schema.vector_indexes.is_empty()
         || !schema.sparse_indexes.is_empty()
         || !schema.payload_indexes.is_empty()
@@ -46,7 +37,7 @@ pub fn should_emit_cdc(schema: &TableSchema) -> bool {
 }
 
 /// Retention uses the configured wall-clock window; a clock moving backwards cannot expire data.
-pub const fn is_cdc_stream_expired(
+pub(crate) const fn is_cdc_stream_expired(
     record_timestamp_ms: u64,
     now_ms: u64,
     retention_ms: u64,

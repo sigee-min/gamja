@@ -5,7 +5,7 @@
 //! - Set 3: main drift rows since base via `\x82branch_hgen/` + `\x82branch_hist/` pre-images.
 
 use super::{
-    BranchSearchBudget, MAX_MAIN_REQUERIES, TopKEntry, collect_branch_delta,
+    MAX_MAIN_REQUERIES, TopKEntry, collect_branch_delta,
     delta::{BranchDelta, ShadowedRows},
     hydrate_main_row_optional, push_top_k,
 };
@@ -36,7 +36,6 @@ pub(super) fn execute_dense_branch_query(
     engine: &TableEngine,
     req: &VectorQueryReq,
     sel: &BranchSelector,
-    budget: BranchSearchBudget,
 ) -> Result<VectorQueryResp> {
     req.validate()?;
     let _generation = engine.read_posting_generation(req.table_id)?;
@@ -53,7 +52,6 @@ pub(super) fn execute_dense_branch_query(
         sel,
         req.table_id,
         resolved.target_pk.as_ref(),
-        budget,
     )?;
 
     let filter_multiplier = if filter.is_some() { 16 } else { 1 };

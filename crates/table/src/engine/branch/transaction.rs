@@ -1,7 +1,7 @@
 //! One conditional KV command owns one overlay generation, including derived rows.
 use crate::engine::{
     TableEngine, WriteContext, WriteOpKind,
-    codec::{decode_row_from_snapshot, encode_row_for_write_tx, row_is_expired},
+    codec::{decode_row_with_limit, encode_row_for_write_tx, row_is_expired},
     pipeline::check_condition,
     projection::{enforce_split_range_snapshot, validate_key_against_schema},
 };
@@ -107,7 +107,13 @@ impl TableEngine {
                         let old = view
                             .get_key(snap, &row)?
                             .filter(|raw| !row_is_expired(raw))
-                            .map(|raw| decode_row_from_snapshot(snap, tx.slab_port(), &raw))
+                            .map(|raw| {
+                                decode_row_with_limit(
+                                    tx.slab_port(),
+                                    &raw,
+                                    contracts::table::MAX_ITEM_BYTES,
+                                )
+                            })
                             .transpose()?;
                         check_condition(
                             Some(&condition),
