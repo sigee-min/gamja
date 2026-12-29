@@ -1,8 +1,8 @@
 use crate::{
-    engine::{ResourceAddr, ResourceKind, ResourceKind as K},
+    engine::{PlanError, ResourceAddr, ResourceKind, ResourceKind as K},
     spec::StackSpec,
 };
-use contracts::branch_stack::{MemberService, MemberSpec};
+use contracts::branch_stack::MemberService;
 
 /// Single-source descriptor for a data resource kind supported as a CoW stack-branch member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,25 +49,24 @@ fn table_has_vector_indexes(spec: &StackSpec, logical: &str) -> bool {
     })
 }
 
-/// Resolves the [`MemberSpec`] for a data resource in `main`'s inventory using
-/// [`SUPPORTED_BRANCH_MEMBER_KINDS`]. Returns `None` if the kind is not yet supported.
-pub(crate) fn member_spec_for(
+pub(super) fn member_service_for(
     spec: &StackSpec,
     addr: &ResourceAddr,
-    physical: &str,
-) -> Option<MemberSpec> {
+    errors: &mut Vec<PlanError>,
+) -> Option<MemberService> {
     let prefer_vector = addr.kind == K::Table && table_has_vector_indexes(spec, &addr.logical);
-    let mut fallback = None;
-    for entry in SUPPORTED_BRANCH_MEMBER_KINDS
+    let service = SUPPORTED_BRANCH_MEMBER_KINDS
         .iter()
-        .filter(|e| e.kind == addr.kind)
-    {
-        if prefer_vector && entry.service == MemberService::Vector {
-            return Some(MemberSpec::new(entry.service, physical));
-        }
-        fallback.get_or_insert(entry);
+        .filter(|entry| entry.kind == addr.kind)
+        .min_by_key(|entry| prefer_vector && entry.service != MemberService::Vector)
+        .map(|entry| entry.service);
+    if service.is_none() {
+        errors.push(PlanError::BranchMemberUnsupported {
+            addr: addr.clone(),
+            kind: addr.kind,
+        });
     }
-    fallback.map(|entry| MemberSpec::new(entry.service, physical))
+    service
 }
 
 /// Returns `true` if `service` is one of the declared member services for `kind`.

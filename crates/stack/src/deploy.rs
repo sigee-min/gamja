@@ -317,8 +317,7 @@ fn verify_stack_branch(existing: &StackRef, expected: &[MemberSpec]) -> Result<(
         .iter()
         .map(|m| MemberSpec::new(m.service, &m.resource))
         .collect();
-    actual.sort();
-    actual.dedup();
+    crate::engine::state::canonicalize_members(&mut actual);
     if actual != expected {
         return Err(DeployError::BranchMemberMismatch {
             name: existing.name.clone(),
