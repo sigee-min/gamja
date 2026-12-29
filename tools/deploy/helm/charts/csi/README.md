@@ -20,7 +20,7 @@ to those owners using the route and writer generation issued by the controller.
    kubelet mount propagation.
 3. Enable Kubernetes Projected ServiceAccount enrollment (`audience: gamja-enroll`)
    on `gamja-controller` so the CSI controller auto-enrolls a `PeerRole::CsiController`
-   SPIFFE mTLS certificate and persists CSI metadata durably in `_gamja.csi.*` platform tables.
+   SPIFFE mTLS certificate and persists CSI metadata durably in `_gamja.csi.volumes`.
 
 Example storage agent configuration for one existing Pool:
 
@@ -61,8 +61,7 @@ docker build -f tools/deploy/docker/csi/Dockerfile -t registry.example.com/gamja
 Set `controller.clusterId` and `controller.controllerSeeds` in release values. The
 CSI controller is stateless on Kubernetes — it enrolls via Projected ServiceAccount
 tokens (`audience: gamja-enroll`), discovers active Block owners dynamically from
-`gamja-controller`, and stores volume/snapshot state in `_gamja.csi.*` platform
-tables with zero local PVC.
+`gamja-controller`, and stores volume state in `_gamja.csi.volumes` without a local PVC.
 
 ```yaml
 image:

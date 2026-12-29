@@ -1,4 +1,4 @@
-//! Distributed SQL catalog persisted in `_gamja.rdb.{clusters,databases,schemas,tables,indexes,roles,snapshots}`
+//! Distributed SQL catalog persisted in `_gamja.rdb.{clusters,databases,schemas,tables,indexes,roles}`
 //! via [`PlatformTableClient`] with conditional CAS OID/epoch allocation and bounded
 //! epoch-keyed caches (`model::cache::ShardedCache`).
 
@@ -42,7 +42,6 @@ pub(super) struct EnsuredRdbTables {
     pub(super) tables: TableId,
     pub(super) indexes: TableId,
     pub(super) roles: TableId,
-    pub(super) snapshots: TableId,
 }
 
 /// Distributed `_gamja.rdb.*` catalog with conditional CAS metadata updates and bounded
@@ -134,17 +133,16 @@ impl RdbCatalog {
             .client
             .ensure_tables(&specs)
             .map_err(RdbError::from_model_error)?;
-        if ids.len() != 7 {
+        let [clusters, databases, schemas, tables, indexes, roles] = *ids.as_slice() else {
             return Err(RdbError::internal("missing ensured _gamja.rdb.* tables"));
-        }
+        };
         let ensured = EnsuredRdbTables {
-            clusters: ids[0],
-            databases: ids[1],
-            schemas: ids[2],
-            tables: ids[3],
-            indexes: ids[4],
-            roles: ids[5],
-            snapshots: ids[6],
+            clusters,
+            databases,
+            schemas,
+            tables,
+            indexes,
+            roles,
         };
         *guard = Some(ensured);
         Ok(ensured)
