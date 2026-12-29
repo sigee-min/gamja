@@ -135,62 +135,41 @@ scalar_col_type_tags! {
     Timestamptz => 13,
 }
 
-pub(super) fn write_constraint(w: &mut BinaryWriter, c: &TableConstraint) -> Result<()> {
-    let (tag, name) = match c {
-        TableConstraint::PrimaryKey { name, .. } => (1, name),
-        TableConstraint::Unique { name, .. } => (2, name),
-        TableConstraint::Check { name, .. } => (3, name),
-        TableConstraint::ForeignKey { name, .. } => (4, name),
+macro_rules! constraint_codec {
+    ($($tag:literal => $variant:ident { $($field:ident: $write:ident, $read:ident);+ $(;)? }),+ $(,)?) => {
+        pub(super) fn write_constraint(w: &mut BinaryWriter, c: &TableConstraint) -> Result<()> {
+            match c {
+                $(TableConstraint::$variant { name, $($field),+ } => {
+                    w.write_u8($tag);
+                    write_str(w, name)?;
+                    $($write(w, $field)?;)+
+                })+
+            }
+            Ok(())
+        }
+
+        pub(super) fn read_constraint(r: &mut BinaryReader<'_>) -> Result<TableConstraint> {
+            match r.read_u8()? {
+                $($tag => Ok(TableConstraint::$variant {
+                    name: read_str(r)?,
+                    $($field: $read(r)?,)+
+                }),)+
+                _ => Err(Error::corruption("unknown table constraint tag")),
+            }
+        }
     };
-    w.write_u8(tag);
-    write_str(w, name)?;
-    match c {
-        TableConstraint::PrimaryKey { columns, .. } | TableConstraint::Unique { columns, .. } => {
-            write_str_vec(w, columns)
-        }
-        TableConstraint::Check { expr_sql, .. } => write_str(w, expr_sql),
-        TableConstraint::ForeignKey {
-            columns,
-            ref_schema,
-            ref_table,
-            ref_columns,
-            ..
-        } => {
-            write_str_vec(w, columns)?;
-            write_str(w, ref_schema)?;
-            write_str(w, ref_table)?;
-            write_str_vec(w, ref_columns)
-        }
-    }
 }
 
-pub(super) fn read_constraint(r: &mut BinaryReader<'_>) -> Result<TableConstraint> {
-    let tag = r.read_u8()?;
-    if !(1..=4).contains(&tag) {
-        return Err(Error::corruption("unknown table constraint tag"));
-    }
-    let name = read_str(r)?;
-    Ok(match tag {
-        1 => TableConstraint::PrimaryKey {
-            name,
-            columns: read_str_vec(r)?,
-        },
-        2 => TableConstraint::Unique {
-            name,
-            columns: read_str_vec(r)?,
-        },
-        3 => TableConstraint::Check {
-            name,
-            expr_sql: read_str(r)?,
-        },
-        _ => TableConstraint::ForeignKey {
-            name,
-            columns: read_str_vec(r)?,
-            ref_schema: read_str(r)?,
-            ref_table: read_str(r)?,
-            ref_columns: read_str_vec(r)?,
-        },
-    })
+constraint_codec! {
+    1 => PrimaryKey { columns: write_str_vec, read_str_vec },
+    2 => Unique { columns: write_str_vec, read_str_vec },
+    3 => Check { expr_sql: write_str, read_str },
+    4 => ForeignKey {
+        columns: write_str_vec, read_str_vec;
+        ref_schema: write_str, read_str;
+        ref_table: write_str, read_str;
+        ref_columns: write_str_vec, read_str_vec;
+    },
 }
 
 fn check_vector_dim(dim: u32) -> std::result::Result<u32, String> {
