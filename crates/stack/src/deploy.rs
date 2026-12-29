@@ -436,27 +436,11 @@ async fn create_and_record_stack_branch(
             verify_stack_branch(&created, expected_members)?;
             Ok(created)
         }
-        Err(StackBranchError::StackExists(_)) => {
-            // Retries replay the exact persisted create request (name, members, as_of,
-            // creation_token), so StackExists proves the live branch was not created by this
-            // intent; clear the unconfirmed intent and never adopt a live branch by name or members.
-            let _ = client
-                .journal_deployment(branch_target, lease, JournalEntry::StackBranchCleared)
-                .await;
-            if let Ok(Some(existing)) = client.get_stack_branch(&sb_name).await {
-                return Err(ownership_error(
-                    &sb_name,
-                    StackBranchOwnershipError::MissingRecordedStackId {
-                        live_stack_id: existing.stack_id,
-                    },
-                ));
-            }
-            Err(DeployError::Branch(StackBranchError::StackExists(sb_name)))
-        }
         Err(err) => {
             if matches!(
                 err,
-                StackBranchError::InvalidArgument(_)
+                StackBranchError::StackExists(_)
+                    | StackBranchError::InvalidArgument(_)
                     | StackBranchError::MemberNotFound { .. }
                     | StackBranchError::Unauthorized(_)
                     | StackBranchError::UnsupportedService(_)
@@ -465,28 +449,21 @@ async fn create_and_record_stack_branch(
                     .journal_deployment(branch_target, lease, JournalEntry::StackBranchCleared)
                     .await;
             }
+            // Exact replay cannot return StackExists for our intent. Never adopt by name.
+            if matches!(err, StackBranchError::StackExists(_)) {
+                if let Ok(Some(existing)) = client.get_stack_branch(&sb_name).await {
+                    return Err(ownership_error(
+                        &sb_name,
+                        StackBranchOwnershipError::MissingRecordedStackId {
+                            live_stack_id: existing.stack_id,
+                        },
+                    ));
+                }
+                return Err(DeployError::Branch(StackBranchError::StackExists(sb_name)));
+            }
             Err(DeployError::Branch(err))
         }
     }
-}
-
-async fn check_branch_record(
-    client: &(impl BranchDeployClient + ?Sized),
-    sb_name: &str,
-    record: &DeploymentRecord,
-    members: &[MemberSpec],
-) -> Result<Option<StackRef>, DeployError> {
-    if record.stack_branch().is_none() && members.is_empty() {
-        return Ok(None);
-    }
-    let live = client.get_stack_branch(sb_name).await?;
-    if let Some(existing) =
-        verify_branch_ownership(sb_name, record, live.as_ref(), OwnershipMode::Plan)?
-    {
-        verify_stack_branch(existing, members)?;
-        return Ok(live);
-    }
-    Ok(None)
 }
 
 fn plan_stale(expected: &Digest, actual: Digest) -> DeployError {
@@ -500,57 +477,61 @@ async fn ensure_stack_branch(
     client: &(impl BranchDeployClient + ?Sized),
     branch_target: &StackTarget,
     sb_name: &str,
-    members: Vec<MemberSpec>,
+    members: &[MemberSpec],
     manager: &str,
     expected_prior: Option<(&DeploymentRecord, &Digest)>,
 ) -> Result<(Option<StackRef>, Option<OwnedBranchTransition>), DeployError> {
+    use std::ops::ControlFlow::{Break, Continue};
+
     let load_checked = || async {
-        let rec = client.load_deployment(branch_target).await?;
-        if let Some((expected_rec, expected_digest)) = expected_prior
-            && rec != *expected_rec
+        let record = client.load_deployment(branch_target).await?;
+        let stale = expected_prior.filter(|(prior, _)| record != **prior);
+        let binding = record.stack_branch();
+        if stale.is_none() && binding.is_some_and(StackBranchBinding::is_pending) {
+            return Ok(Continue(record));
+        }
+        let live = if binding.is_none() && members.is_empty() {
+            None
+        } else {
+            client.get_stack_branch(sb_name).await?
+        };
+        if let Some(existing) =
+            verify_branch_ownership(sb_name, &record, live.as_ref(), OwnershipMode::Plan)?
         {
-            let _ = check_branch_record(client, sb_name, &rec, &members).await?;
-            return Err(plan_stale(expected_digest, Digest::default()));
+            verify_stack_branch(existing, members)?;
         }
-        Ok(rec)
+        if let Some((_, digest)) = stale {
+            return Err(plan_stale(digest, Digest::default()));
+        }
+        Ok(if live.is_some() || members.is_empty() {
+            Break(live)
+        } else {
+            Continue(record)
+        })
     };
-    let initial = load_checked().await?;
-    // Reject an unowned pre-existing branch or mismatched owned branch before acquiring a lease.
-    if !matches!(
-        initial.stack_branch(),
-        Some(StackBranchBinding::PendingCreate { .. })
-    ) {
-        let existing = check_branch_record(client, sb_name, &initial, &members).await?;
-        if existing.is_some() || members.is_empty() {
-            return Ok((existing, None));
-        }
+    if let Break(existing) = load_checked().await? {
+        return Ok((existing, None));
     }
 
     let lease = client
         .acquire_deployment_lease(branch_target, manager, false)
         .await?;
     let outcome = async {
-        let record = load_checked().await?;
-        let req = match record.stack_branch() {
+        let record = match load_checked().await? {
+            Break(existing) => return Ok((existing, None)),
+            Continue(record) => record,
+        };
+        let (creation_token, as_of, request_members) = match record.stack_branch() {
             Some(StackBranchBinding::PendingCreate {
-                name,
                 creation_token,
                 as_of,
-                members: pending_members,
+                members,
+                ..
             }) => {
                 verify_branch_ownership(sb_name, &record, None, OwnershipMode::Plan)?;
-                CreateStackReq {
-                    name: name.clone(),
-                    members: pending_members.clone(),
-                    as_of: *as_of,
-                    creation_token: Some(creation_token.clone()),
-                }
+                (creation_token.clone(), *as_of, members.as_slice())
             }
             _ => {
-                let existing = check_branch_record(client, sb_name, &record, &members).await?;
-                if existing.is_some() || members.is_empty() {
-                    return Ok((existing, None));
-                }
                 let creation_token = generate_creation_token()?;
                 let as_of = AsOfPoint::Latest;
                 client
@@ -561,20 +542,21 @@ async fn ensure_stack_branch(
                             name: sb_name.to_owned(),
                             creation_token: creation_token.clone(),
                             as_of,
-                            members: members.clone(),
+                            members: members.to_vec(),
                         },
                     )
                     .await?;
-                CreateStackReq {
-                    name: sb_name.to_owned(),
-                    members: members.clone(),
-                    as_of,
-                    creation_token: Some(creation_token),
-                }
+                (creation_token, as_of, members)
             }
         };
+        let req = CreateStackReq {
+            name: sb_name.to_owned(),
+            members: request_members.to_vec(),
+            as_of,
+            creation_token: Some(creation_token),
+        };
         let created =
-            create_and_record_stack_branch(client, branch_target, &lease, req, &members).await?;
+            create_and_record_stack_branch(client, branch_target, &lease, req, members).await?;
         let transition = OwnedBranchTransition::new(
             record.stack_branch().cloned(),
             sb_name.to_owned(),
@@ -845,7 +827,7 @@ pub async fn deploy_branch(
         client,
         &prepared.target,
         &prepared.name,
-        plan_ctx.members.clone(),
+        &plan_ctx.members,
         manager,
         expected_prior,
     )
