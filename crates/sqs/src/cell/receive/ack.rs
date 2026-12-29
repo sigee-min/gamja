@@ -8,7 +8,10 @@ use super::super::{
     codec::{MoveClaim, StoredMessageRecord},
     wheel::TimerKind,
 };
-use super::{install_visibility_timer, publish_ready, release_inflight_to_ready};
+use super::{
+    InflightRelease, ReleaseTarget, ReleaseTimer, install_visibility_timer, publish_ready,
+    release_inflight_to_ready,
+};
 use crate::catalog::QueueRecord;
 use contracts::sqs::{
     ChangeMessageVisibilityReq, ExecutionAdmission, MAX_VISIBILITY_TIMEOUT_SECS, SqsError,
@@ -417,17 +420,24 @@ impl QueueRuntime {
             self.wheel_wake.notify_one();
             return Ok(());
         }
-        let spill = (exact || idx.move_claim == MoveClaim::ExternalExact)
-            && non_inflight >= self.max_resident_per_cell;
+        let target = if (exact || idx.move_claim == MoveClaim::ExternalExact)
+            && non_inflight >= self.max_resident_per_cell
+        {
+            ReleaseTarget::Spill
+        } else {
+            ReleaseTarget::ReadyQueue
+        };
         let Some((_, was_claim)) = release_inflight_to_ready(
             self,
             &mut shard,
             queue.fifo,
             seq,
-            Some(new_deadline),
-            None,
-            true,
-            spill,
+            InflightRelease {
+                deadline: Some(new_deadline),
+                receipt_gen: None,
+                target,
+                timer: ReleaseTimer::Cancel,
+            },
         ) else {
             return Err(not_inflight());
         };

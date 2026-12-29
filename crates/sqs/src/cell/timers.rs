@@ -4,7 +4,9 @@ use super::{
     ExpiredDlqCandidate, MsgIndex, MsgState, NUM_CELLS, QueueRuntime,
     codec::MoveClaim,
     enqueue_ready_in_shard,
-    receive::{publish_ready, release_inflight_to_ready},
+    receive::{
+        InflightRelease, ReleaseTarget, ReleaseTimer, publish_ready, release_inflight_to_ready,
+    },
     refill::RefillTimerResult,
     wheel::{TimerEntry, TimerKind},
 };
@@ -197,9 +199,23 @@ impl QueueRuntime {
         else {
             return Ok(TimerDispatchOutcome::Obsolete);
         };
-        let spill = idx.move_claim != MoveClaim::None && non_inflight >= self.max_resident_per_cell;
+        let target =
+            if idx.move_claim != MoveClaim::None && non_inflight >= self.max_resident_per_cell {
+                ReleaseTarget::Spill
+            } else {
+                ReleaseTarget::ReadyQueue
+            };
         let Some((_, was_claim)) = release_inflight_to_ready(
-            self, &mut shard, queue.fifo, entry.seq, None, None, false, spill,
+            self,
+            &mut shard,
+            queue.fifo,
+            entry.seq,
+            InflightRelease {
+                deadline: None,
+                receipt_gen: None,
+                target,
+                timer: ReleaseTimer::Fired,
+            },
         ) else {
             return Ok(TimerDispatchOutcome::Obsolete);
         };

@@ -186,35 +186,58 @@ pub(in crate::cell) fn install_visibility_timer(
     tid
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+pub(in crate::cell) enum ReleaseTarget {
+    ReadyQueue,
+    Spill,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::cell) enum ReleaseTimer {
+    Fired,
+    Cancel,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::cell) struct InflightRelease {
+    pub(in crate::cell) deadline: Option<u64>,
+    pub(in crate::cell) receipt_gen: Option<u64>,
+    pub(in crate::cell) target: ReleaseTarget,
+    pub(in crate::cell) timer: ReleaseTimer,
+}
+
 pub(in crate::cell) fn release_inflight_to_ready(
     rt: &QueueRuntime,
     shard: &mut CellShard,
     fifo: bool,
     seq: u64,
-    deadline: Option<u64>,
-    new_gen: Option<u64>,
-    cancel_timer: bool,
-    spill: bool,
+    release: InflightRelease,
 ) -> Option<(u64, bool)> {
     let idx = shard.msgs.get_mut(&seq)?;
     let old_timer = idx.visibility_timer_id.take();
     let was_claim = std::mem::replace(&mut idx.move_claim, MoveClaim::None) != MoveClaim::None;
-    if let Some(d) = deadline {
+    if let Some(d) = release.deadline {
         idx.visible_at_ms = d;
     }
-    let receipt_gen = new_gen.unwrap_or_else(|| idx.receipt_gen.saturating_add(1));
+    let receipt_gen = release
+        .receipt_gen
+        .unwrap_or_else(|| idx.receipt_gen.saturating_add(1));
     idx.receipt_gen = receipt_gen;
     idx.state = MsgState::Ready;
     let group_id = idx.group_id.clone();
     shard.release_fifo_inflight(fifo, group_id.as_deref());
-    if spill {
-        shard.msgs.remove(&seq);
-        shard.record_spill(seq);
-    } else {
-        enqueue_ready_in_shard(shard, fifo, seq, group_id.as_deref());
+    match release.target {
+        ReleaseTarget::Spill => {
+            shard.msgs.remove(&seq);
+            shard.record_spill(seq);
+        }
+        ReleaseTarget::ReadyQueue => {
+            enqueue_ready_in_shard(shard, fifo, seq, group_id.as_deref());
+        }
     }
-    if cancel_timer && let Some(tid) = old_timer {
+    if matches!(release.timer, ReleaseTimer::Cancel)
+        && let Some(tid) = old_timer
+    {
         rt.wheel.lock().cancel(tid);
     }
     Some((receipt_gen, was_claim))

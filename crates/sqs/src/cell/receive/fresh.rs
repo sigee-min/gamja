@@ -1,8 +1,9 @@
 //! Fresh SQS delivery and move-claim state transitions (independent leaf; never calls coordinator or replay).
 
 use super::{
-    ack, drop_missing_inflight, encode_receipt_handle, install_visibility_timer, prepare_message,
-    publish_ready, release_inflight_to_ready, requeue_uncommitted,
+    InflightRelease, ReleaseTarget, ReleaseTimer, ack, drop_missing_inflight,
+    encode_receipt_handle, install_visibility_timer, prepare_message, publish_ready,
+    release_inflight_to_ready, requeue_uncommitted,
 };
 use crate::{
     catalog::QueueRecord,
@@ -304,10 +305,12 @@ pub(super) fn receive_fresh(
                         &mut shard,
                         queue.fifo,
                         seq,
-                        Some(vis_deadline),
-                        None,
-                        true,
-                        false,
+                        InflightRelease {
+                            deadline: Some(vis_deadline),
+                            receipt_gen: None,
+                            target: ReleaseTarget::ReadyQueue,
+                            timer: ReleaseTimer::Cancel,
+                        },
                     )
                     .map(|(g, _)| g);
                 } else if let Some(idx) = shard.msgs.get_mut(&seq) {
