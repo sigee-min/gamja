@@ -33,6 +33,24 @@ impl ProfileSnapshot {
         let mut binding_map = BTreeMap::new();
         for b in bindings {
             b.validate()?;
+            let profile = profile_map.get(&b.profile_id).ok_or_else(|| {
+                Error::Conflict(
+                    format!(
+                        "bucket incarnation '{}' references missing storage profile '{}'",
+                        b.bucket_incarnation, b.profile_id
+                    )
+                    .into(),
+                )
+            })?;
+            if b.profile_revision > profile.revision {
+                return Err(Error::Conflict(
+                    format!(
+                        "bucket incarnation '{}' references storage profile '{}@{}' newer than fetched revision {}",
+                        b.bucket_incarnation, b.profile_id, b.profile_revision, profile.revision
+                    )
+                    .into(),
+                ));
+            }
             binding_map.insert(b.bucket_incarnation.clone(), b.clone());
         }
         Ok(Self {
