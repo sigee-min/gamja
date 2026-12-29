@@ -1,7 +1,6 @@
 //! Watch ownership inventory: committed CR snapshots, Secret reference edges,
 //! live namespace membership epochs, init catchup, staged relists, and per-CR retry backoff.
 
-use super::watch::{NamespaceSyncState, NamespaceWatchPair};
 use kube::{api::DynamicObject, core::ApiResource};
 use kube_runtime::reflector::ObjectRef;
 use std::{
@@ -123,11 +122,36 @@ pub(super) fn after_cursor(cursor: Option<&str>) -> (Bound<&str>, Bound<&str>) {
     }
 }
 
-pub(super) fn take_at<'a, V>(
-    it: &mut std::iter::Peekable<std::collections::btree_map::Range<'a, String, V>>,
-    key: &str,
-) -> Option<&'a V> {
-    it.next_if(|(k, _)| k.as_str() == key).map(|(_, v)| v)
+/// Visit each key once in order, stopping at the limit or when the visitor requests a pause.
+/// Return the last visited key for resumption, or None when all ranges are exhausted.
+pub(super) fn scan_ordered<'a, V, const N: usize>(
+    ranges: [&mut dyn Iterator<Item = (&'a String, V)>; N],
+    limit: usize,
+    mut pause: impl FnMut(&'a String, [Option<V>; N]) -> bool,
+) -> Option<&'a String> {
+    let mut ranges = ranges.map(Iterator::peekable);
+    let mut last = None;
+    for _ in 0..limit {
+        let key = ranges
+            .iter_mut()
+            .filter_map(|it| it.peek().map(|(k, _)| *k))
+            .min()?;
+        let values = ranges
+            .each_mut()
+            .map(|it| it.next_if(|(k, _)| *k == key).map(|(_, v)| v));
+        last = Some(key);
+        if pause(key, values) {
+            break;
+        }
+    }
+    last
+}
+
+#[derive(Default)]
+pub(super) struct NamespaceSyncState {
+    cursor: Option<String>,
+    dirty_first: bool,
+    pub(super) scratch: Vec<(String, Option<u64>)>,
 }
 
 fn update_secret_edges(
@@ -728,23 +752,24 @@ impl WatchInventory {
             .is_some_and(|live| live.epoch == epoch)
     }
 
-    pub(super) fn take_namespace_updates(
+    pub(super) fn take_namespace_updates<P>(
         &self,
         sync: &mut NamespaceSyncState,
-        active: &BTreeMap<String, NamespaceWatchPair>,
-        starting: &BTreeMap<String, NamespaceWatchPair>,
+        active: &BTreeMap<String, P>,
+        starting: &BTreeMap<String, P>,
         pending: &BTreeMap<String, u64>,
+        epoch: impl Fn(&P) -> u64,
     ) -> bool {
         sync.scratch.clear();
         {
             let mut inner = self.inner.write();
-            if inner.dirty_overflow && !sync.active {
+            if inner.dirty_overflow && sync.cursor.is_none() {
                 inner.dirty_overflow = false;
                 inner.dirty_namespaces.clear();
-                sync.active = true;
-                sync.cursor = None;
                 sync.dirty_first = true;
-            } else if !inner.dirty_namespaces.is_empty() && (!sync.active || sync.dirty_first) {
+            } else if !inner.dirty_namespaces.is_empty()
+                && (sync.cursor.is_none() || sync.dirty_first)
+            {
                 sync.dirty_first = false;
                 for _ in 0..MAX_DIRTY_NAMESPACES {
                     let Some(ns) = inner.dirty_namespaces.pop_first() else {
@@ -753,8 +778,10 @@ impl WatchInventory {
                     let epoch = inner.live_namespaces.get(&ns).map(|live| live.epoch);
                     sync.scratch.push((ns, epoch));
                 }
-                return sync.active || inner.dirty_overflow || !inner.dirty_namespaces.is_empty();
-            } else if sync.active {
+                return sync.cursor.is_some()
+                    || inner.dirty_overflow
+                    || !inner.dirty_namespaces.is_empty();
+            } else if sync.cursor.is_some() {
                 sync.dirty_first = true;
             } else {
                 return false;
@@ -762,60 +789,28 @@ impl WatchInventory {
         }
 
         let inner = self.inner.read();
-        let start_bound = after_cursor(sync.cursor.as_deref());
-        let mut live_it = inner
+        let bound = after_cursor(sync.cursor.as_deref());
+        let mut live = inner
             .live_namespaces
-            .range::<str, _>(start_bound)
-            .peekable();
-        let mut active_it = active.range::<str, _>(start_bound).peekable();
-        let mut starting_it = starting.range::<str, _>(start_bound).peekable();
-        let mut pending_it = pending.range::<str, _>(start_bound).peekable();
-
-        let mut visited = 0usize;
-        let mut exhausted = false;
-        let mut last_key = String::new();
-        while visited < MAX_DIRTY_NAMESPACES {
-            let next_key = [
-                live_it.peek().map(|(k, _)| k.as_str()),
-                active_it.peek().map(|(k, _)| k.as_str()),
-                starting_it.peek().map(|(k, _)| k.as_str()),
-                pending_it.peek().map(|(k, _)| k.as_str()),
-            ]
-            .into_iter()
-            .flatten()
-            .min();
-            let Some(key) = next_key else {
-                exhausted = true;
-                break;
-            };
-            last_key.clear();
-            last_key.push_str(key);
-            let desired = take_at(&mut live_it, &last_key).map(|live| live.epoch);
-            let a_ep = take_at(&mut active_it, &last_key).map(|p| p.epoch);
-            let s_ep = take_at(&mut starting_it, &last_key).map(|p| p.epoch);
-            let p_ep = take_at(&mut pending_it, &last_key).copied();
-            visited += 1;
-
-            let unchanged = desired.is_some_and(|epoch| {
-                matches!(
-                    (a_ep, s_ep, p_ep),
-                    (Some(e), None, None) | (None, Some(e), None) | (None, None, Some(e)) if e == epoch
-                )
-            });
-            if !unchanged {
-                sync.scratch.push((last_key.clone(), desired));
-            }
-        }
-        if exhausted {
-            sync.cursor = None;
-            let more = inner.dirty_overflow || !inner.dirty_namespaces.is_empty();
-            drop(inner);
-            sync.active = false;
-            more
-        } else {
-            sync.cursor = Some(last_key);
-            true
-        }
+            .range::<str, _>(bound)
+            .map(|(k, v)| (k, v.epoch));
+        let pair = |(k, v)| (k, epoch(v));
+        let mut active = active.range::<str, _>(bound).map(pair);
+        let mut starting = starting.range::<str, _>(bound).map(pair);
+        let mut pending = pending.range::<str, _>(bound).map(|(k, v)| (k, *v));
+        sync.cursor = scan_ordered(
+            [&mut live, &mut active, &mut starting, &mut pending],
+            MAX_DIRTY_NAMESPACES,
+            |key, [desired, active, starting, pending]| {
+                let scheduled = [active, starting, pending].into_iter().flatten();
+                if !scheduled.eq(desired) {
+                    sync.scratch.push((key.clone(), desired));
+                }
+                false
+            },
+        )
+        .cloned();
+        sync.cursor.is_some() || inner.dirty_overflow || !inner.dirty_namespaces.is_empty()
     }
 
     pub(super) fn record_failure(&self, key: &CrKey, uid: &str) -> Option<Duration> {
