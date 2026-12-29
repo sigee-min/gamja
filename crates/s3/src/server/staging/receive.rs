@@ -6,7 +6,6 @@ use std::io;
 use bytes::Bytes;
 use contracts::{
     ObjectService,
-    puts::PutPreparation,
     upload::{UploadCancelGuard, UploadControl},
 };
 use futures_util::StreamExt;
@@ -16,12 +15,10 @@ use s3s::{S3Result, dto::StreamingBlob, stream::ByteStream};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{
-    PutBuffer, PutMemory, StagedBacking, StagedBody, hashes::BodyHashes, preparation,
-    reserve_buffered,
+    PutBuffer, StagedBacking, StagedBody, TargetPlan, hashes::BodyHashes, plan_target, preparation,
 };
 use crate::{
     Gateway,
-    object::storage_error,
     server::{internal, md5_batch, request::upload_error},
 };
 
@@ -74,7 +71,6 @@ struct PartStreamTask {
 impl PartStreamTask {
     async fn start(gateway: &Gateway, dataset: DatasetId, key: String) -> S3Result<Self> {
         let permit = gateway.acquire_worker(false).await?;
-        let slot = crate::server::request::storage_slot().await?;
         let parts = gateway
             .state
             .config
@@ -92,7 +88,6 @@ impl PartStreamTask {
         let worker_control = control.clone();
         let handle = crate::server::storage_task(move || {
             let _permit = permit;
-            let _slot = slot;
             let mut reader = ChannelReader::new(
                 rx,
                 "multipart stream aborted",
@@ -187,7 +182,16 @@ impl Gateway {
     ) -> S3Result<StagedBody> {
         let (dataset, key) = part;
         let expected_len = resolve_expected_len(declared, body.as_ref());
-        let planned = self.plan_part_backing(expected_len, dataset, key)?;
+        let planned = self.plan_backing(
+            &self.state.config.multipart.persistent_state.parts,
+            expected_len,
+            dataset,
+            key,
+            PlannedBacking::PartStream {
+                dataset,
+                key: key.to_owned(),
+            },
+        )?;
         self.receive_body(body, headers, planned, expected_len, None)
             .await
     }
@@ -204,7 +208,13 @@ impl Gateway {
     ) -> S3Result<StagedBody> {
         let (dataset, key) = object;
         let expected_len = resolve_expected_len(declared, body.as_ref());
-        let planned = self.plan_put_backing(expected_len, dataset, key)?;
+        let planned = self.plan_backing(
+            &self.state.storage,
+            expected_len,
+            dataset,
+            key,
+            PlannedBacking::InMemory,
+        )?;
         self.receive_body(body, headers, planned, expected_len, wire_digest)
             .await
     }
@@ -228,83 +238,26 @@ impl Gateway {
         .await
     }
 
-    fn plan_from_service(
+    fn plan_backing(
         &self,
         service: &std::sync::Arc<dyn ObjectService>,
         expected_len: Option<i64>,
         dataset: DatasetId,
         key: &str,
-        allow_native: bool,
-    ) -> S3Result<Option<PlannedBacking>> {
-        let bounded = expected_len
-            .and_then(|length| usize::try_from(length).ok())
-            .filter(|&length| {
-                length != 0 && length as u64 <= self.state.config.limits.max_object_bytes
-            });
-        let Some(length) = bounded else {
-            return Ok(None);
+        fallback: PlannedBacking,
+    ) -> S3Result<PlannedBacking> {
+        let Some(length) = expected_len.and_then(|length| u64::try_from(length).ok()) else {
+            return Ok(fallback);
         };
-        if let Some(prep) = service
-            .clone()
-            .prepare_put(dataset, key, length)
-            .map_err(storage_error)?
-        {
-            match prep {
-                PutPreparation::Ingest(put) => {
-                    return Ok(Some(PlannedBacking::Prepared {
-                        expected: length as u64,
-                        put,
-                    }));
+        Ok(
+            match plan_target(&self.state.config, service, dataset, key, length)? {
+                TargetPlan::Prepared { expected, put } => {
+                    PlannedBacking::Prepared { expected, put }
                 }
-                PutPreparation::Buffered(plan) if length <= contracts::MAX_BUFFERED_PUT_BYTES => {
-                    if !plan.matches(dataset, key, length) {
-                        return Err(storage_error(model::Error::Corruption(
-                            "prepared PUT belongs to another request".into(),
-                        )));
-                    }
-                    if let Some(buf) = PutBuffer::with_capacity(length, PutMemory::Owner(plan)) {
-                        return Ok(Some(PlannedBacking::Buffered(buf)));
-                    }
-                }
-                PutPreparation::Buffered(_) => {}
-            }
-        }
-        if length <= contracts::MAX_BUFFERED_PUT_BYTES
-            && let Some(buf) = reserve_buffered(&self.state.config, length, allow_native)
-        {
-            return Ok(Some(PlannedBacking::Buffered(buf)));
-        }
-        Ok(None)
-    }
-
-    fn plan_part_backing(
-        &self,
-        expected_len: Option<i64>,
-        dataset: DatasetId,
-        key: &str,
-    ) -> S3Result<PlannedBacking> {
-        let parts = &self.state.config.multipart.persistent_state.parts;
-        if let Some(planned) = self.plan_from_service(parts, expected_len, dataset, key, false)? {
-            return Ok(planned);
-        }
-        Ok(PlannedBacking::PartStream {
-            dataset,
-            key: key.to_owned(),
-        })
-    }
-
-    fn plan_put_backing(
-        &self,
-        expected_len: Option<i64>,
-        dataset: DatasetId,
-        key: &str,
-    ) -> S3Result<PlannedBacking> {
-        if let Some(planned) =
-            self.plan_from_service(&self.state.storage, expected_len, dataset, key, true)?
-        {
-            return Ok(planned);
-        }
-        Ok(PlannedBacking::InMemory)
+                TargetPlan::Buffered(buf) => PlannedBacking::Buffered(buf),
+                TargetPlan::Stream => fallback,
+            },
+        )
     }
 
     async fn open_receive_sink(
@@ -370,8 +323,7 @@ impl Gateway {
         wire_digest: Option<[u8; 32]>,
     ) -> S3Result<StagedBody> {
         let request_trace = crate::server::request_trace();
-        let (_digest_activity, mut hashes, _md5_batched) =
-            self.begin_body_hashes(&planned, headers, wire_digest);
+        let (_digest_activity, mut hashes) = self.begin_body_hashes(&planned, headers, wire_digest);
         let known_empty = expected_len == Some(0)
             || body
                 .as_ref()
@@ -403,7 +355,7 @@ impl Gateway {
         planned: &PlannedBacking,
         headers: &http::HeaderMap,
         wire_digest: Option<[u8; 32]>,
-    ) -> (Option<md5_batch::BodyActivity<'_>>, BodyHashes, bool) {
+    ) -> (Option<md5_batch::BodyActivity<'_>>, BodyHashes) {
         let digest_activity = match planned {
             PlannedBacking::Prepared { expected, .. } if *expected >= md5_batch::WINDOW as u64 => {
                 Some(self.state.md5_queue.begin_body())
@@ -416,9 +368,8 @@ impl Gateway {
             .and_then(|_| {
                 self.state.config.admission.memory_reserve.as_ref()?(md5_batch::WINDOW).ok()
             });
-        let md5_batched = batch_charge.is_some();
         let hashes = BodyHashes::new(headers, wire_digest, batch_charge);
-        (digest_activity, hashes, md5_batched)
+        (digest_activity, hashes)
     }
 
     async fn stream_body_chunks(
@@ -430,17 +381,11 @@ impl Gateway {
         known_empty: bool,
         request_trace: Option<&std::sync::Arc<model::io::trace::Trace>>,
     ) -> S3Result<()> {
-        let mut ingress = super::super::request::body_ingress();
         if let Some(mut body) = body {
             loop {
                 let receiving =
                     request_trace.map(|trace| trace.span(model::io::trace::Stage::Receive));
-                let next = if let Some(ingress) = &mut ingress {
-                    std::future::poll_fn(|cx| ingress.poll(cx, |cx| body.poll_next_unpin(cx)))
-                        .await?
-                } else {
-                    body.next().await
-                };
+                let next = body.next().await;
                 drop(receiving);
                 let Some(chunk) = next else { break };
                 let chunk =

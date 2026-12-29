@@ -13,7 +13,7 @@ hmac = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 gateway-kit = { path = "../gateway-kit", features = ["authority", "http-mtls"] }
 auth = { path = "../auth" }
-contracts = { path = "../contracts", features = ["object", "control", "async-admission", "sqs", "table"] }
+contracts = { path = "../contracts", features = ["object", "control", "sqs", "table"] }
 contracts-test-support = { path = "../contracts-test-support", optional = true, features = ["object", "table", "sqs"] }
 model = { path = "../model" }
 streaming = { path = "../streaming", features = ["frames"] }
@@ -21,7 +21,6 @@ streaming = { path = "../streaming", features = ["frames"] }
 s3s.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time"] }
-tokio-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http.workspace = true

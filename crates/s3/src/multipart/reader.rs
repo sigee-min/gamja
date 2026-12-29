@@ -51,7 +51,7 @@ pub(super) struct PartsReader {
 }
 
 impl PartsReader {
-    pub fn new(
+    pub(super) fn new(
         state: Arc<crate::server::State>,
         upload: String,
         dataset: u64,

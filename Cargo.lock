@@ -5386,7 +5386,6 @@ dependencies = [
  "streaming",
  "tempfile",
  "tokio",
- "tokio-util",
  "zeroize",
 ]
 

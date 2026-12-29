@@ -9,7 +9,6 @@ use super::staging::Quota;
 
 /// Shared owner charge retained until the final stream frame is dropped.
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
-pub type PutMemoryReserve = dyn Fn(usize) -> Result<Box<dyn std::any::Any + Send>> + Send + Sync;
 
 #[derive(Clone)]
 pub struct PersistentState {
@@ -112,11 +111,6 @@ impl Default for S3LimitsConfig {
 #[derive(Clone, Default)]
 pub struct S3AdmissionConfig {
     pub memory_reserve: Option<Arc<MemoryReserve>>,
-    /// Preserve the native reservation's identity when publishing a verified buffered PUT.
-    pub put_memory_reserve: Option<Arc<PutMemoryReserve>>,
-    pub node_credits: Option<Arc<contracts::admission::Credits>>,
-    /// Reserve bytes on ingress and acquire a node request slot for storage work.
-    pub staged_credits: bool,
 }
 
 #[derive(Clone)]
@@ -142,10 +136,6 @@ impl Config {
 }
 
 pub(super) fn validate(config: &Config, internal: bool) -> Result<()> {
-    validate_limits(config, internal)
-}
-
-fn validate_limits(config: &Config, internal: bool) -> Result<()> {
     let sec = &config.security;
     let lim = &config.limits;
     let mp = &config.multipart;

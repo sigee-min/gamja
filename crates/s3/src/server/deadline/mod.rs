@@ -1,8 +1,8 @@
 //! Per-request (per-HTTP/2-stream) deadline token: one deadline bounds admission, the request
 //! body, the handler, and the streamed response body. The response body is the shared
-//! [`gateway_kit::http::DeadlineBody`] watchdog, so the admission permit and request I/O lease
-//! are released exactly when the body ends, fails, its stream is reset, or the deadline passes
-//! (even while hyper never polls it). Generated error payloads get their own write budget.
+//! [`gateway_kit::http::DeadlineBody`] watchdog, so the admission permit is released exactly
+//! when the body ends, fails, its stream is reset, or the deadline passes (even while hyper
+//! never polls it). Generated error payloads get their own write budget.
 use gateway_kit::http::{DeadlineBody, DeadlineLease};
 use model::io::trace::{RESPONSE_ID_HEADER, Stage, Trace};
 use parking_lot::Mutex;
@@ -16,7 +16,6 @@ pub(super) type ResponseBody = DeadlineBody<Body>;
 pub(super) struct Token {
     pub(super) at: Instant,
     permit: Mutex<Option<Box<dyn Send + Sync>>>,
-    io: Mutex<Option<Arc<super::request::RequestIo>>>,
     trace: Option<Arc<Trace>>,
 }
 
@@ -25,13 +24,8 @@ impl Token {
         Arc::new(Self {
             at: Instant::now() + timeout,
             permit: Mutex::new(None),
-            io: Mutex::new(None),
             trace,
         })
-    }
-
-    pub(super) fn hold_io(&self, io: Arc<super::request::RequestIo>) {
-        *self.io.lock() = Some(io);
     }
 
     fn mark_reply(&self, response: &mut http::Response<Body>) {
@@ -74,7 +68,6 @@ impl DeadlineLease for Token {
         if completed && let Some(trace) = &self.trace {
             trace.mark(Stage::ReplySent);
         }
-        self.io.lock().take();
         drop(self.permit.lock().take());
     }
 }
