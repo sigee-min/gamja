@@ -26,12 +26,6 @@ pub trait PreparedWriteBatch: Send {
 /// NFS-status instantiation of the single [`WriteGroupError`] contract.
 pub type WriteGroupResult = std::result::Result<Vec<usize>, WriteGroupError<NfsError>>;
 
-/// Attributes and optional immutable data from the same lookup.
-pub struct ReadPreparation {
-    pub attributes: FileAttributes,
-    pub body: Option<Box<dyn contracts::shard::ReadBody>>,
-}
-
 /// Full persistent inode filesystem contract served by the NFSv4 server.
 pub trait FileSystem: Send + Sync + 'static {
     fn export_id(&self) -> [u8; 16];
@@ -65,10 +59,6 @@ pub trait FileSystem: Send + Sync + 'static {
         target: &str,
     ) -> Result<()>;
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> Result<usize>;
-    /// A returned body must retain the same inode version through unlink and CLOSE.
-    fn prepare_read(&self, _inode: u64) -> Option<Result<ReadPreparation>> {
-        None
-    }
     /// FILE_SYNC4 semantics: data and all modified filesystem metadata are stable on success.
     fn write(&self, inode: u64, offset: u64, input: &[u8]) -> Result<usize>;
     /// Supply the inode version authorized by the WRITE operation. A backend that approves a

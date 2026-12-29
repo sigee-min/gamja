@@ -1,6 +1,5 @@
 use crate::support::*;
 use contracts::files::FileKind;
-use nfs::state::persistence::MAX_STATE_BYTES;
 use nfs::{Config, HandoffToken, Server, filesystem::FileSystem, wire};
 use nfs_v4::{ArgOp, CompoundArgs, CreateType4, Fattr4, LockType4, ResOpData};
 use onc_xdr::Pack;
@@ -61,8 +60,6 @@ fn native_planned_handoff_preserves_identity_locks_verifier_and_exactly_once_rep
     let removed = a.raw(&rm, Some(700));
     let tok = old.freeze(Duration::from_secs(2)).unwrap();
     assert!(old.is_paused() && old.freeze(Duration::from_secs(2)).unwrap() == tok);
-    assert_eq!(HandoffToken::decode(&tok.encode()).unwrap(), tok);
-    assert!(old.export_handoff(&tok).unwrap().len() < MAX_STATE_BYTES);
     assert_eq!(a.fh(&file, op_read(open, 0, 10)).status, wire::DELAY);
     drop(a);
     old.shutdown().unwrap();

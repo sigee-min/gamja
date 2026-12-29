@@ -11,7 +11,5 @@ mod principals;
 mod protocol;
 #[path = "integration/read_replay.rs"]
 mod read_replay;
-#[path = "integration/routed_owners.rs"]
-mod routed_owners;
 #[path = "integration/support/mod.rs"]
 mod support;

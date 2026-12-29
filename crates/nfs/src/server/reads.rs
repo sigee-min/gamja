@@ -1,13 +1,8 @@
 //! A single spare reader per listener overlaps ready READs without growing a queue.
 use super::{Request, Shared, batch::receive::nonblocking, operations, replay::Read};
-use crate::{
-    filesystem::{FileSystem, ReadPreparation},
-    state::State,
-    wire::*,
-};
-use contracts::shard::ReadBody;
+use crate::{filesystem::FileSystem, state::State, wire::*};
 use std::{
-    io::{self, Cursor, Read as _},
+    io::{self, Read as _},
     net::TcpStream,
     sync::{Arc, mpsc},
     thread::{self, JoinHandle},
@@ -115,7 +110,7 @@ fn serve(
     let state_wait = trace.map(|trace| trace.span(super::Stage::NfsStateWait));
     let mut state = shared.state.lock();
     drop(state_wait);
-    let mut state_held = trace.map(|trace| trace.span(super::Stage::NfsStateHeld));
+    let state_held = trace.map(|trace| trace.span(super::Stage::NfsStateHeld));
     let fs = shared.fs.as_ref();
     // Expire in memory before preparing either read so reaping cannot close a prepared inode.
     let mut pending_expiry = None;
@@ -136,17 +131,6 @@ fn serve(
     } else {
         None
     };
-    // Unlink, CLOSE and expiry can run while immutable bodies retain the authorized root.
-    // Fallback/locked reads (budget backpressure, non-regular inodes, or non-pinned backends) keep state exclusion.
-    let state = (!first_reply.can_release_state()
-        || second
-            .as_ref()
-            .is_some_and(|reply| !reply.can_release_state()))
-    .then_some(state);
-    if state.is_none() {
-        drop(state_held.take());
-        shared.enqueue_expiry_persist(pending_expiry.take());
-    }
     let body = trace.map(|trace| trace.span(super::Stage::NfsReadBody));
     let (first_reply, second_reply) = if let Some(job) = second {
         if let Some(spare) = lane.as_ref().and_then(|guard| guard.as_ref())
@@ -218,16 +202,11 @@ struct Reply {
     data: Option<ReadData>,
 }
 struct ReadData {
-    source: ReadSource,
+    inode: u64,
     size: u64,
     offset: u64,
     count: usize,
     payload: usize,
-}
-
-enum ReadSource {
-    Locked(u64),
-    Pinned(Option<Box<dyn ReadBody>>),
 }
 
 enum ReadResult {
@@ -239,10 +218,8 @@ impl ReadResult {
     fn finish(self, retry: Option<&dyn FileSystem>) -> Vec<u8> {
         match self {
             Self::Complete(wire) => wire,
-            // Both attempts released their Store leases. Retry resource pressure serially.
-            Self::Failed(reply, error @ NfsError(RESOURCE | DELAY))
-                if !reply.can_release_state() =>
-            {
+            // Retry transient resource pressure serially once the overlapped read finishes.
+            Self::Failed(reply, error @ NfsError(RESOURCE | DELAY)) => {
                 if let Some(fs) = retry {
                     reply.run(fs).finish(None)
                 } else {
@@ -270,37 +247,11 @@ impl ReadResult {
 }
 
 impl Reply {
-    fn can_release_state(&self) -> bool {
-        self.data
-            .as_ref()
-            .is_none_or(|data| matches!(data.source, ReadSource::Pinned(_)))
-    }
-
     fn run(mut self, fs: &dyn FileSystem) -> ReadResult {
-        if let Some(data) = &mut self.data {
+        if let Some(data) = &self.data {
             let payload = data.payload;
             let output = &mut self.wire[payload..payload + data.count];
-            let result = match &mut data.source {
-                ReadSource::Locked(inode) => fs.read(*inode, data.offset, output),
-                ReadSource::Pinned(_) if data.count == 0 => Ok(0),
-                ReadSource::Pinned(body) => {
-                    let mut cursor = Cursor::new(output);
-                    match body.take() {
-                        Some(body) => body
-                            .copy(data.offset, data.count as u64, &mut cursor)
-                            .map_err(pinned_copy_error)
-                            .and_then(|()| {
-                                if cursor.position() == data.count as u64 {
-                                    Ok(data.count)
-                                } else {
-                                    Err(NfsError(SERVERFAULT))
-                                }
-                            }),
-                        None => Err(NfsError(SERVERFAULT)),
-                    }
-                }
-            };
-            let n = match result {
+            let n = match fs.read(data.inode, data.offset, output) {
                 Ok(n) if n <= data.count && (n != 0 || data.count == 0) => n,
                 Ok(_) => return ReadResult::Failed(self, NfsError(SERVERFAULT)),
                 Err(error) => return ReadResult::Failed(self, error),
@@ -326,16 +277,7 @@ fn prepare(read: Read<'_>, state: &mut State, shared: &Shared, serving: Result<(
             return Err(NfsError(RESOURCE));
         }
         let handle = operations::decode_handle(read.handle, state, fs.export_id())?;
-        let (attrs, body) = match fs.prepare_read(handle.0) {
-            Some(Ok(ReadPreparation { attributes, body })) => {
-                (operations::handle_attributes(handle, Ok(attributes))?, body)
-            }
-            None | Some(Err(NfsError(RESOURCE | DELAY))) => {
-                (operations::attrs(Some(handle), fs)?, None)
-            }
-            Some(Err(NfsError(NOENT))) => return Err(NfsError(STALE)),
-            Some(Err(error)) => return Err(error),
-        };
+        let attrs = operations::attrs(Some(handle), fs)?;
         opcode = 25;
         if read.tag.len() + config.max_io_bytes as usize + 104 > config.max_reply_bytes {
             return Err(NfsError(RESOURCE));
@@ -343,9 +285,7 @@ fn prepare(read: Read<'_>, state: &mut State, shared: &Shared, serving: Result<(
         let principal = read.call.principal(config.root_squash);
         operations::check_read(&attrs, state, read.state, &principal)?;
         Ok(ReadData {
-            source: body.map_or(ReadSource::Locked(attrs.inode), |body| {
-                ReadSource::Pinned(Some(body))
-            }),
+            inode: attrs.inode,
             size: attrs.size,
             offset: read.offset,
             count: attrs
@@ -387,18 +327,5 @@ fn prepare(read: Read<'_>, state: &mut State, shared: &Shared, serving: Result<(
     Reply {
         wire: out.bytes,
         data,
-    }
-}
-
-/// Status of a failed copy out of a pinned read body.
-///
-/// The payload is bound to the client's filehandle, so errors take the
-/// handle context ([`NfsError::for_handle`]: a vanished payload is `STALE`).
-/// Exhaustion while copying is transfer backpressure, not a capacity limit,
-/// so it is pre-matched as `NFS4ERR_DELAY` and the client retries the READ.
-fn pinned_copy_error(error: model::Error) -> NfsError {
-    match error {
-        model::Error::ResourceExhausted(_) => NfsError(DELAY),
-        other => NfsError::for_handle(other),
     }
 }

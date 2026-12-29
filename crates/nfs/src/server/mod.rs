@@ -213,15 +213,6 @@ impl Server {
     ) -> io::Result<Self> {
         Self::bind_inner(address, filesystem, config, Some(token))
     }
-    pub fn import_handoff(
-        config: &Config,
-        token: &crate::HandoffToken,
-        bytes: &[u8],
-    ) -> io::Result<()> {
-        config.validate()?;
-        let persistence = persistence(config, token.export);
-        State::import(persistence, token.export, config, token, bytes).map_err(io::Error::other)
-    }
     fn bind_inner(
         address: impl ToSocketAddrs,
         filesystem: Arc<dyn FileSystem>,
@@ -397,10 +388,6 @@ impl RunningServer {
                 .freeze_snapshot(replays, &self.shared.config)
                 .map_err(io::Error::other)
         })
-    }
-    pub fn export_handoff(&self, token: &crate::HandoffToken) -> io::Result<bytes::Bytes> {
-        let state = self.shared.state.lock();
-        state.export_snapshot(token).map_err(io::Error::other)
     }
     pub fn resume(&self) -> io::Result<()> {
         let _administration = self.shared.administration.lock();

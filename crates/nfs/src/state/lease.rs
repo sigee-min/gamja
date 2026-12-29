@@ -76,14 +76,6 @@ impl State {
         if !self.expiry_due(Instant::now()) {
             return Ok(None);
         }
-        self.reap_expired_in_memory_with_limit(fs, MAX_EXPIRY_BATCH)
-    }
-
-    fn reap_expired_in_memory_with_limit(
-        &mut self,
-        fs: &dyn FileSystem,
-        max_batch: usize,
-    ) -> Result<Option<PendingExpiryPersist>> {
         self.next_expiry = None;
         let started = Instant::now();
         if self.clients.len() != self.client_deadlines.len() {
@@ -104,12 +96,11 @@ impl State {
             if self.io_clients.contains_key(&id) {
                 continue;
             }
-            // Authoritative timestamp check (handles direct test mutations of `client.touched`).
             if client.touched.elapsed() < self.lease {
                 stale_entries.push((deadline, id));
                 continue;
             }
-            if dead.len() >= max_batch {
+            if dead.len() >= MAX_EXPIRY_BATCH {
                 more_due = true;
                 break;
             }
@@ -121,14 +112,6 @@ impl State {
             if let Some(client) = self.clients.get(&id) {
                 let touched = client.touched;
                 self.index_client_deadline(id, touched);
-            }
-        }
-        // Fallback check if any test mutated `client.touched` backwards without touching `lease_index`.
-        if dead.is_empty() && max_batch == usize::MAX {
-            for (&id, c) in &self.clients {
-                if !self.io_clients.contains_key(&id) && c.touched.elapsed() >= self.lease {
-                    dead.push(id);
-                }
             }
         }
 
@@ -208,19 +191,6 @@ impl State {
                 removed_clients,
             }))
         }
-    }
-
-    pub fn expire(&mut self, fs: &dyn FileSystem) -> Result<()> {
-        // Public callers may mutate the public state maps, so this entry always scans
-        // and synchronously persists any removed client identities via per-client deletes.
-        let pending = self.reap_expired_in_memory_with_limit(fs, usize::MAX)?;
-        if let Some(pending) = pending
-            && let Err(err) = pending.persist()
-        {
-            self.mark_fenced();
-            return Err(err);
-        }
-        Ok(())
     }
 
     pub(super) fn expiry_due(&self, now: Instant) -> bool {

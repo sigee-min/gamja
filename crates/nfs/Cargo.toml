@@ -11,7 +11,7 @@ blake3.workspace = true
 bytes.workspace = true
 getrandom.workspace = true
 parking_lot.workspace = true
-contracts = { path = "../contracts", features = ["object", "files", "control", "table"] }
+contracts = { path = "../contracts", features = ["files", "control", "table"] }
 model = { path = "../model" }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
