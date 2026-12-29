@@ -298,29 +298,21 @@ fn branch_parsing_validation_lowering_outputs_and_plan_errors() {
             "{errs:?}"
         );
     }
-    let collision = validated(&stack_toml(
-        "shop",
-        "[tables.orders]\npartitionKey = { name = \"pk\", type = \"S\" }\n[tables.orders-pr]\nname = \"orders--pr-1\"\npartitionKey = { name = \"pk\", type = \"S\" }\n",
-    ));
-    assert!(
-        validate_for_branch(&collision, &short)
-            .unwrap_err()
-            .iter()
-            .any(|e| e.message.contains("collides"))
-    );
 
     // Resolution, lowering, outputs, trust override, and plan errors.
     let main_stack = validated(FIXTURE_SPEC);
     let main = main_record_in(&main_stack, REGION);
     let branch_toml = format!(
-        "{}\n[tables.orders2]\npartitionKey = {{ name = \"pk\", type = \"S\" }}\ndeletionPolicy = \"retain\"\n[functions.admin-job]\nruntime = \"js\"\nhandler = \"admin.handler\"\ncode = {{ bucket = \"code-bucket\", key = \"admin.zip\" }}\nrole = \"worker\"\nonBranch = \"skip\"\nsecrets = {{ ADMIN_KEY = {{ secretArn = \"{SKIPPED_SECRET_ARN}\" }} }}\n",
+        "{}\n[tables.big]\nname = '{}'\nonBranch = 'skip'\npartitionKey = {{ name = 'pk', type = 'S' }}\n[tables.orders2]\npartitionKey = {{ name = \"pk\", type = \"S\" }}\ndeletionPolicy = \"retain\"\n[functions.admin-job]\nruntime = \"js\"\nhandler = \"admin.handler\"\ncode = {{ bucket = \"code-bucket\", key = \"admin.zip\" }}\nrole = \"worker\"\nonBranch = \"skip\"\nsecrets = {{ ADMIN_KEY = {{ secretArn = \"{SKIPPED_SECRET_ARN}\" }} }}\n",
         FIXTURE_SPEC.replace(
             r#"Resource = ["ref:bucket.assets/*", "ref:table.orders"]"#,
             r#"Resource = ["ref:bucket.assets/*", "ref:table.orders", "ref:table.orders2"]"#,
-        )
+        ),
+        "t".repeat(250),
     );
     let branch_stack = validated(&branch_toml);
     assert_eq!(SUPPORTED_BRANCH_MEMBER_KINDS.len(), 3);
+    validate_for_branch(&branch_stack, &short).unwrap();
     let members = collect_branch_members(&branch_stack, &main).unwrap();
     assert_eq!(
         members,
@@ -348,6 +340,7 @@ fn branch_parsing_validation_lowering_outputs_and_plan_errors() {
     );
     let graph = lower(&branch_stack, &resolver).unwrap();
     for omitted in [
+        addr(ResourceKind::Table, "big"),
         addr(ResourceKind::Bucket, "assets"),
         addr(ResourceKind::AutoIndex, "assets"),
         addr(ResourceKind::Table, "orders"),
@@ -847,6 +840,20 @@ async fn deploy_destroy_idempotency_crash_resume_and_main_overlap_guard() {
             .unwrap_err(),
         DeployError::Validation(_)
     ));
+    for mode in ["", "onBranch = 'skip'"] {
+        let collision = validated(&stack_toml(
+            "shop",
+            &format!(
+                "[tables.orders]\npartitionKey = {{ name = 'pk', type = 'S' }}\n[tables.orders-pr]\nname = 'orders--pr-1'\npartitionKey = {{ name = 'pk', type = 'S' }}\n{mode}"
+            ),
+        ));
+        assert!(matches!(
+            deploy_branch(&client, &collision, &branch, "cli", &opts).await,
+            Err(DeployError::Validation(errors)) if errors.iter().any(|e|
+                e.kind == SpecErrorKind::InvalidName && e.path == "/tables/orders"
+                && e.message.contains("collides with main resource /tables/orders-pr"))
+        ));
+    }
     assert_eq!(client.calls.load(SeqCst), 0);
 
     let spec = validated(FIXTURE_SPEC);

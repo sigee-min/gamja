@@ -690,12 +690,15 @@ pub fn validate_for_branch(
     }
     let account = spec.account.as_deref().unwrap_or("root");
     let target = StackTarget::new(account, &spec.name, branch.registry_target());
-    // Per kind, track (base_physical, suffixed_physical, path) for collision checks.
-    let mut per_kind: BTreeMap<K, Vec<(String, String, &str)>> = BTreeMap::new();
+    let mut main_names = BTreeMap::new();
+    let mut candidates = Vec::new();
     for res in stack.resources() {
         let addr = &res.addr;
         let path = res.path.as_str();
         let meta = spec.resource_meta(addr.kind, &addr.logical);
+        if addr.kind.is_data_kind() {
+            main_names.insert((addr.kind, meta.physical), path);
+        }
         if meta.on_branch == OnBranch::Skip {
             continue;
         }
@@ -725,37 +728,26 @@ pub fn validate_for_branch(
                 ),
             ));
         }
-        per_kind
-            .entry(addr.kind)
-            .or_default()
-            .push((meta.physical.to_owned(), suffixed, path));
+        candidates.push((addr.kind, suffixed, path));
     }
-    for (kind, entries) in per_kind {
-        let mut seen_suffixed: BTreeMap<&str, &str> = BTreeMap::new();
-        let bases: BTreeMap<&str, &str> = entries
-            .iter()
-            .map(|(base, _, path)| (base.as_str(), *path))
-            .collect();
-        for (_, suffixed, path) in &entries {
-            if let Some(other) = seen_suffixed.insert(suffixed.as_str(), *path) {
-                errors.push(SpecError::new(
-                    path,
-                    SpecErrorKind::InvalidName,
-                    format!("branch physical name `{suffixed}` collides with {other}"),
-                ));
-            }
-            if kind.is_data_kind()
-                && let Some(other) = bases.get(suffixed.as_str())
-                && *other != *path
-            {
-                errors.push(SpecError::new(
-                    path,
-                    SpecErrorKind::InvalidName,
-                    format!(
-                        "branch physical name `{suffixed}` collides with main resource {other}"
-                    ),
-                ));
-            }
+    let mut seen = BTreeMap::new();
+    for (kind, suffixed, path) in &candidates {
+        let key = (*kind, suffixed.as_str());
+        if let Some(other) = seen.insert(key, *path) {
+            errors.push(SpecError::new(
+                path,
+                SpecErrorKind::InvalidName,
+                format!("branch physical name `{suffixed}` collides with {other}"),
+            ));
+        }
+        if let Some(other) = main_names.get(&key)
+            && other != path
+        {
+            errors.push(SpecError::new(
+                path,
+                SpecErrorKind::InvalidName,
+                format!("branch physical name `{suffixed}` collides with main resource {other}"),
+            ));
         }
     }
     if errors.is_empty() {
