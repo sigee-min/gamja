@@ -119,6 +119,9 @@ impl Running {
             task,
         }
     }
+    pub async fn hold_upload(&self, id: &str) -> impl Drop + use<> {
+        self.gateway.state.lock_upload(id).await
+    }
     pub async fn stop(self) {
         let _ = self.stop.send(());
         let r = tokio::time::timeout(Duration::from_secs(12), self.task).await;

@@ -30,6 +30,8 @@ struct PoolTables {
     inner: MemTable,
     objects: Arc<dyn ObjectService>,
     flush_lock: Mutex<()>,
+    pause_refunds: AtomicBool,
+    batch_writes: AtomicBool,
 }
 
 impl PoolTables {
@@ -71,6 +73,8 @@ impl PoolTables {
             inner,
             objects,
             flush_lock: Mutex::new(()),
+            pause_refunds: AtomicBool::new(false),
+            batch_writes: AtomicBool::new(false),
         })
     }
 
@@ -161,8 +165,18 @@ impl contracts_test_support::TestTablePort for PoolTables {
     }
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         let _g = self.flush_lock.lock();
+        if self.pause_refunds.load(Ordering::Acquire)
+            && req
+                .items
+                .iter()
+                .any(|a| matches!(a.as_ref(), TransactWriteAction::Delete { .. }))
+        {
+            return Err(Error::Io(std::io::Error::other("paused refund")));
+        }
         let res = self.inner.transact_write(req)?;
-        self.flush();
+        if !self.batch_writes.load(Ordering::Acquire) {
+            self.flush();
+        }
         Ok(res)
     }
 }
@@ -362,66 +376,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
     let rep = srv.done_mpu("raw-multi", &id, &xml, &ck_h).await;
     assert!(rep.status == 200 && rep.tag("ETag") == done.tag("ETag"));
 
-    let mut uitem = get_upload_item(&recs, uploads_tid, &id).unwrap();
-    let old_val = match uitem.get("val").unwrap() {
-        AttributeValue::B(b) => b.clone(),
-        _ => unreachable!(),
-    };
-    let old_rev = match uitem.get("rev").unwrap() {
-        AttributeValue::B(b) => b.clone(),
-        _ => unreachable!(),
-    };
-    let mut up: serde_json::Value = serde_json::from_slice(&old_val).unwrap();
-    let touched = up["session"]["touched"].as_u64().unwrap();
-    up["session"]["touched"] = 0.into();
-    let new_val = serde_json::to_vec(&up).unwrap();
-    let new_rev = ChunkId::from_bytes(&new_val);
-    uitem.insert("val".into(), AttributeValue::B(new_val));
-    uitem.insert("rev".into(), AttributeValue::B(new_rev.0.to_vec()));
-    let ttl_item = BTreeMap::from([
-        ("pk".into(), AttributeValue::S("ttl".into())),
-        ("sk".into(), AttributeValue::S(format!("{:020}/{id}", 0))),
-        ("val".into(), AttributeValue::B(id.as_bytes().to_vec())),
-        (
-            "rev".into(),
-            AttributeValue::B(ChunkId::from_bytes(id.as_bytes()).0.to_vec()),
-        ),
-    ]);
-    recs.tables()
-        .transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items: vec![
-                TransactWriteAction::Put {
-                    table_id: uploads_tid,
-                    item: uitem,
-                    condition: Some(ConditionExpr {
-                        expression: "rev = :r".to_owned(),
-                        expr_attr_names: BTreeMap::new(),
-                        expr_attr_values: BTreeMap::from([(
-                            ":r".to_owned(),
-                            AttributeValue::B(old_rev),
-                        )]),
-                    }),
-                }
-                .into(),
-                TransactWriteAction::Delete {
-                    table_id: mp_tid,
-                    key: TableKey {
-                        pk: KeyScalar::String("ttl".to_owned()),
-                        sk: Some(KeyScalar::String(format!("{touched:020}/{id}"))),
-                    },
-                    condition: None,
-                }
-                .into(),
-                TransactWriteAction::Put {
-                    table_id: mp_tid,
-                    item: ttl_item,
-                    condition: None,
-                }
-                .into(),
-            ],
-        })
-        .unwrap();
+    expire_upload(&recs, mp_tid, uploads_tid, &id);
     srv.gateway.uploads().cleanup().await.unwrap();
     assert!(
         get_upload_item(&recs, uploads_tid, &id).is_none()
@@ -568,6 +523,147 @@ async fn whole_object_upload_part_copy_uses_zero_copy_clone_without_reading_payl
         pool.tenant_protocol_objects("s3-parts").unwrap(),
     )
     .await;
+}
+
+fn expire_upload(
+    recs: &PlatformTableClient,
+    mp_tid: contracts::table::TableId,
+    uploads_tid: contracts::table::TableId,
+    id: &str,
+) {
+    let mut uitem = get_upload_item(recs, uploads_tid, id).unwrap();
+    let AttributeValue::B(old_val) = &uitem["val"] else {
+        unreachable!()
+    };
+    let old_rev = uitem["rev"].clone();
+    let mut up: serde_json::Value = serde_json::from_slice(old_val).unwrap();
+    let touched = up["session"]["touched"].as_u64().unwrap();
+    up["session"]["touched"] = 0.into();
+    let new_val = serde_json::to_vec(&up).unwrap();
+    let new_rev = ChunkId::from_bytes(&new_val);
+    uitem.insert("val".into(), AttributeValue::B(new_val));
+    uitem.insert("rev".into(), AttributeValue::B(new_rev.0.to_vec()));
+    let ttl_item = BTreeMap::from([
+        ("pk".into(), AttributeValue::S("ttl".into())),
+        ("sk".into(), AttributeValue::S(format!("{:020}/{id}", 0))),
+        ("val".into(), AttributeValue::B(id.as_bytes().to_vec())),
+        (
+            "rev".into(),
+            AttributeValue::B(ChunkId::from_bytes(id.as_bytes()).0.to_vec()),
+        ),
+    ]);
+    recs.tables()
+        .transact_write(&TransactWriteReq {
+            client_request_token: None,
+            items: vec![
+                TransactWriteAction::Put {
+                    table_id: uploads_tid,
+                    item: uitem,
+                    condition: Some(ConditionExpr {
+                        expression: "rev = :r".to_owned(),
+                        expr_attr_names: BTreeMap::new(),
+                        expr_attr_values: BTreeMap::from([(":r".to_owned(), old_rev)]),
+                    }),
+                }
+                .into(),
+                TransactWriteAction::Delete {
+                    table_id: mp_tid,
+                    key: TableKey {
+                        pk: KeyScalar::String("ttl".to_owned()),
+                        sk: Some(KeyScalar::String(format!("{touched:020}/{id}"))),
+                    },
+                    condition: None,
+                }
+                .into(),
+                TransactWriteAction::Put {
+                    table_id: mp_tid,
+                    item: ttl_item,
+                    condition: None,
+                }
+                .into(),
+            ],
+        })
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_multipart_cleanup_resumes_after_part_budget() {
+    for (gc, count) in [(true, 2), (false, 2), (true, 33)] {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("pool.img");
+        let pool = pool::Pool::create_image(&img, 128 << 20, volume::Limits::default()).unwrap();
+        let tables = PoolTables::open(&pool);
+        tables.batch_writes.store(true, Ordering::Release);
+        let recs = PlatformTableClient::from_unified(tables.clone());
+        let srv = Running::start_cfg(pool.offline_user_objects(), dir.path(), |c| {
+            c.multipart.persistent_state.tables = recs.clone();
+        })
+        .await;
+        let mp = recs.ensure_table(&s3_multipart_spec()).unwrap();
+        let uploads = recs.ensure_table(&s3_uploads_spec()).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..=count {
+            ids.push(srv.init_mpu("cursor", &[]).await);
+        }
+        ids.sort();
+        let fresh = ids.remove(0);
+        for n in 1..=128 {
+            assert_eq!(srv.part("cursor", &ids[0], n, b"x", &[]).await.status, 200);
+        }
+        tables.pause_refunds.store(gc, Ordering::Release);
+        for id in &ids {
+            if gc {
+                let path = format!("/test-bucket/cursor?uploadId={id}");
+                assert_eq!(srv.del(&path).await, 204);
+            } else {
+                expire_upload(&recs, mp, uploads, id);
+            }
+        }
+        tables.pause_refunds.store(false, Ordering::Release);
+
+        let cleanup = srv.gateway.uploads();
+        let balance = |sessions: u64, parts: u64| {
+            let bytes = sessions * (64 * 1024) + parts * (4096 + 1);
+            assert_eq!(
+                sum_multipart_quota(&recs, mp),
+                (Some(bytes), Some(sessions))
+            );
+        };
+        balance(count + 1, 128);
+        assert_eq!(cleanup.cleanup().await.unwrap(), 0);
+        balance(count + 1, 1);
+        if !gc {
+            // An earlier key becomes eligible between passes. It must wait for wrap.
+            expire_upload(&recs, mp, uploads, &fresh);
+        }
+        assert_eq!(
+            cleanup.cleanup().await.unwrap(),
+            if gc { count as usize - 1 } else { 2 }
+        );
+        assert!(get_upload_item(&recs, uploads, &ids[1]).is_none());
+        assert!(get_upload_item(&recs, uploads, &fresh).is_some());
+        if gc {
+            balance(2, 1);
+            assert_eq!(cleanup.cleanup().await.unwrap(), 1);
+            expire_upload(&recs, mp, uploads, &fresh);
+        }
+        balance(1, 0);
+        let busy = srv.hold_upload(&fresh).await;
+        assert_eq!(cleanup.cleanup().await.unwrap(), 0);
+        balance(1, 0);
+        drop(busy);
+        assert_eq!(cleanup.cleanup().await.unwrap(), 1);
+        balance(0, 0);
+        srv.stop().await;
+        tables.flush();
+        drop((tables, recs, pool));
+        let pool = pool::Pool::open(&[img], volume::Limits::default()).unwrap();
+        let srv = start_native(&pool, dir.path()).await;
+        assert_eq!(srv.gateway.uploads().cleanup().await.unwrap(), 0);
+        let recs = &srv.gateway.config().multipart.persistent_state.tables;
+        assert_eq!(sum_multipart_quota(recs, mp), (Some(0), Some(0)));
+        srv.stop().await;
+    }
 }
 
 fn sum_multipart_quota(
