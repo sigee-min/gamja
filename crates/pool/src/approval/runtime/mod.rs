@@ -188,6 +188,8 @@ pub struct Runtime {
     checkpoint_sync: Mutex<CheckpointSync>,
     checkpoint_done: Condvar,
     quorum: OrderedRwLock<QUORUM_LOCK_LEVEL, QuorumMode>,
+    operator: std::sync::OnceLock<String>,
+    decisions: parking_lot::RwLock<()>,
     fenced: AtomicBool,
 }
 
@@ -226,6 +228,8 @@ impl Runtime {
             checkpoint_sync: Mutex::new(CheckpointSync::default()),
             checkpoint_done: Condvar::new(),
             quorum: OrderedRwLock::new(QuorumMode::Standalone),
+            operator: Default::default(),
+            decisions: Default::default(),
             fenced: AtomicBool::new(false),
         });
         // A node's lanes share one fabric, which opens knowing none of them.
@@ -371,6 +375,7 @@ impl Runtime {
 
     /// Durably append an uncommitted leadership barrier created in `term`, returning its order.
     pub fn append_leadership_barrier(&self, term: u64) -> Result<u64> {
+        let _permit = self.decision_permit()?;
         self.bound.shared.executor.append_control(term, None)
     }
 

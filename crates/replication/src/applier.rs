@@ -182,10 +182,6 @@ impl ReplicaApplier {
         Ok(())
     }
 
-    pub(crate) fn require_leadable(&self) -> Result<()> {
-        self.runtime.require_leadable()
-    }
-
     pub fn group(&self) -> ReplicaGroupId {
         self.group
     }
@@ -390,6 +386,7 @@ impl ReplicaApplier {
         config: QuorumConfig,
         peers: Vec<QuorumPeer>,
     ) -> Result<Arc<QuorumCoordinator>> {
+        self.runtime.require_leadable()?;
         let pending = self.establishing.lock().take();
         if let Some((coord, barrier)) = pending
             && !coord.is_stepped_down()
@@ -567,7 +564,7 @@ impl ReplicaApplier {
         coordinator.announce_control(barrier.clone(), &coordinator.configuration())?;
         coordinator.publish_configuration()?;
         coordinator.begin_batch()?;
-        Ok(())
+        self.runtime.require_leadable()
     }
 
     /// Pull only a peer's committed prefix. A probe term is not leader authority.

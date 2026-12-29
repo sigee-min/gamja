@@ -178,7 +178,17 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
     assert!(wait_for(3, || ns[1..]
         .iter()
         .all(|(n, _)| status(n).applied_order >= 2)));
-    drop(cli);
+    let node = &ns[0].0;
+    let router = node.microstore_router();
+    let active = router.shard_for_key(&acc1.volume.0);
+    let other = router.shard_by_id(1 - active.shard_id).unwrap();
+    let leader = other.runtime().quorum().unwrap();
+    node.fence_microstore_disk(&other.disk_id, "maintenance")?;
+    assert!(leader.is_stepped_down());
+    assert_eq!(status(node).role, ReplicaRole::Primary);
+    assert!(ready(node));
+    cli.write(acc1, 0, &p)?;
+    drop((router, active, other, leader, cli));
     let (mut old1, restart) = ns.remove(0);
     let named = |n: &AgentNode| {
         let group = n.agent_admin().status()?.group_id.unwrap();
@@ -194,8 +204,17 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
         let term = old1.agent_admin().status()?.last_term;
         old1.shutdown()?;
         old1 = AgentNode::start(restart.clone())?;
-        // It takes nothing over while the others hear a leader; they elect.
-        assert!(wait_for(20, || ready(&old1) && status(&old1).last_term > term));
+        // Barrier confirmation precedes the new primary's recovery writes.
+        let positions = |n: &AgentNode| {
+            let router = n.microstore_router();
+            [0, 1].map(|id| router.shard_by_id(id).unwrap().runtime().last_order())
+        };
+        let installed = |n: &AgentNode| {
+            status(n).role == ReplicaRole::Primary && positions(n) == positions(&old1)
+        };
+        assert!(wait_for(20, || ready(&old1)
+            && status(&old1).last_term > term
+            && [&old1, &ns[0].0, &ns[1].0].into_iter().any(installed)));
         named(&old1)?;
     }
     let cli = test_pki().block(old1.rpc_addr())?;
@@ -397,8 +416,13 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
     ));
     let auth = tables.ensure_table(&contracts::table::platform_specs::auth_policies_spec())?;
     let authority = router.shard_for_key(&auth.0.to_be_bytes()).shard_id;
+    let root = router.primary_shard();
     let isolated = (0..3)
-        .find(|id| *id != authority && *id != router.shard_for_dataset(bucket_ids[0]).shard_id)
+        .find(|id| *id != authority && *id != root.shard_id)
+        .unwrap();
+    let &healthy = bucket_ids
+        .iter()
+        .find(|&&id| router.shard_for_dataset(id).shard_id != isolated)
         .unwrap();
     let fenced = node.fence_microstore_disk(&format!("disk-{isolated}"), "simulated EIO")?;
     assert_eq!(fenced, vec![router.shards()[isolated as usize].replica_id]);
@@ -409,21 +433,19 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
         );
     }
     assert_eq!(router.healthy_shards().len(), 2);
-    node.s3_event_dispatcher()
-        .unwrap()
-        .registry()
-        .refresh_periodic(&router.primary_shard())?;
+    let registry = node.s3_event_dispatcher().unwrap().registry().clone();
+    registry.refresh_periodic(&root)?;
 
     obj_client
         .put_object_bytes(
-            bucket_ids[0],
+            healthy,
             "after-fence",
             b"healthy-disks-serving",
             ObjectCondition::Missing,
             &[],
         )
         .map_err(|e| Error::backend_message(format!("existing bucket write after fence: {e}")))?;
-    let info = obj_client.head_object(bucket_ids[0], "after-fence")?;
+    let info = obj_client.head_object(healthy, "after-fence")?;
     let mut after = Vec::new();
     obj_client.get_range(&info, 0, info.size, &mut after)?;
     assert_eq!(after, b"healthy-disks-serving");
@@ -465,6 +487,12 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
         );
     }
 
+    let request = super::outbox_fixture::create_bucket_req("catalog-offline");
+    let claimed = super::replicated_pair::reserved(&tables, request)?;
+    node.fence_microstore_disk(&root.disk_id, "catalog route lost")?;
+    registry.refresh_periodic(&root)?;
+    drop((root, registry));
+    assert!(matches!(catalog.create(claimed), Err(Error::Conflict(_))));
     node.fence_microstore_disk(&format!("disk-{authority}"), "policy route lost")?;
     let request = super::outbox_fixture::create_bucket_req("unknown-authority");
     assert!(super::replicated_pair::reserved(&tables, request).is_err());

@@ -257,6 +257,7 @@ impl Runtime {
         let shared = &self.bound.shared;
         let outcome = io::with_class(job.action.class(), || {
             trace::with_trace(job.trace, || {
+                let _permit = self.decision_permit()?;
                 self.require_writable()?;
                 match job.action {
                     Action::Flush(owner, access) => {
@@ -483,6 +484,13 @@ impl Runtime {
             fail_survivors(outcomes, survivors, &error);
             return;
         }
+        let _permit = match self.decision_permit() {
+            Ok(permit) => permit,
+            Err(error) => {
+                fail_survivors(outcomes, survivors, &error);
+                return;
+            }
+        };
         // A durable append can outlive the dispatch frame (including an unwind).
         // From here recovery owns the extents until publication is excluded.
         for (_, write) in survivors.iter() {

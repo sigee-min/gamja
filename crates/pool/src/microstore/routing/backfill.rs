@@ -4,8 +4,8 @@
 use super::{
     MAX_PINNED_ROUTES, MAX_ROUTE_KEY_BYTES, ROUTE_COMMIT_WAIT, RouterTopology, SHARD_SELF_KEY,
     SQS_ROUTE_KEY_PREFIX, dataset_route_kv_key, decode_route_entry, encode_route_entry,
-    ensure_route_store_writable, key_route_kv_key, load_persisted_routes, projection_route_key,
-    read_persisted_shard_id,
+    key_route_kv_key, load_persisted_routes, projection_route_key, read_persisted_shard_id,
+    route_permit,
 };
 use crate::microstore::MicroStoreShard;
 use contracts::storage::TABLE_KEY_PREFIX;
@@ -412,7 +412,7 @@ fn persist_discovered_routes(
         if shard.owner.runtime().is_follower() {
             continue;
         }
-        ensure_route_store_writable(&shard)?;
+        let _permit = route_permit(&shard)?;
         if read_persisted_shard_id(&shard.store)? != Some(shard.shard_id) {
             return Err(Error::Conflict(
                 format!(

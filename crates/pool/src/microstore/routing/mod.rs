@@ -221,21 +221,22 @@ fn commit_pin(current: &RouterTopology, target: &MicroStoreShard, kv_key: &[u8])
             "microstore route table capacity exceeded".into(),
         ));
     }
-    ensure_route_store_writable(target)?;
+    let _permit = route_permit(target)?;
     let encoded = encode_route_entry(target.shard_id)?;
     target
         .store
         .commit_kv_ops(&[KvOp::Put(kv_key, &encoded)], ROUTE_COMMIT_WAIT)
 }
 
-pub(super) fn ensure_route_store_writable(shard: &MicroStoreShard) -> Result<()> {
+pub(super) fn route_permit(shard: &MicroStoreShard) -> Result<impl Drop + '_> {
+    let permit = shard.runtime().decision_permit()?;
     shard.check_healthy()?;
     if shard.owner.runtime().is_follower() {
         return Err(Error::Conflict(
             "micro-store router cannot persist route assignments while in follower mode".into(),
         ));
     }
-    Ok(())
+    Ok(permit)
 }
 
 impl MicroStoreRouter {
@@ -395,7 +396,7 @@ impl MicroStoreRouter {
             return Ok(());
         };
         let owner = current.pinned_shard(shard_id)?;
-        ensure_route_store_writable(&owner)?;
+        let _permit = route_permit(&owner)?;
         let kv_key = dataset_route_kv_key(id);
         owner
             .store
@@ -434,7 +435,7 @@ impl MicroStoreRouter {
             return Err(Error::conflict("projection pin changed"));
         }
         let owner = current.pinned_shard(shard_id)?;
-        ensure_route_store_writable(&owner)?;
+        let _permit = route_permit(&owner)?;
         owner
             .store
             .commit_kv_ops(&[KvOp::Delete(&kv_key)], ROUTE_COMMIT_WAIT)?;

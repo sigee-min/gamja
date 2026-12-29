@@ -125,6 +125,7 @@ impl Runtime {
         credit: Option<Credit>,
         copied_bytes: usize,
     ) -> Result<Pending<'_>> {
+        self.require_open()?;
         self.require_healthy()?;
         if self.is_follower() {
             return Err(Error::Conflict(

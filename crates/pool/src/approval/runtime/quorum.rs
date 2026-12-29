@@ -8,6 +8,39 @@ use model::{Error, Result};
 use std::sync::{Arc, atomic::Ordering};
 
 impl Runtime {
+    pub fn operator_fenced(&self) -> bool {
+        self.operator.get().is_some()
+    }
+
+    pub(crate) fn fence_reason(&self) -> Option<String> {
+        self.operator.get().cloned()
+    }
+
+    pub(crate) fn fence_lane(&self, reason: &str) -> bool {
+        let _exclusive = self.decisions.write();
+        if self.operator.set(reason.to_owned()).is_err() {
+            return false;
+        }
+        if let Some(coord) = self.quorum() {
+            coord.step_down(coord.term());
+        }
+        true
+    }
+
+    // Hold through local publication or proposal. Follower replay does not propose.
+    pub(crate) fn decision_permit(&self) -> Result<impl Drop + '_> {
+        let permit = self.decisions.read();
+        self.require_open()?;
+        Ok(permit)
+    }
+
+    pub(super) fn require_open(&self) -> Result<()> {
+        if let Some(reason) = self.operator.get() {
+            return Err(Error::Conflict(reason.clone().into()));
+        }
+        Ok(())
+    }
+
     pub(super) fn quorum_mode(&self) -> Result<QuorumMode> {
         if self.fenced.load(Ordering::Acquire) {
             return Err(Error::OutcomeUnknown(
@@ -67,6 +100,7 @@ impl Runtime {
         // follower before it could submit under a new primary term.
         let pins = branch::pin_cache_for_store(self.bound.pool.store.id());
         let _frontier = pins.exclusive_frontier();
+        let _permit = self.decision_permit()?;
         let mut guard = self
             .quorum
             .write()
@@ -123,6 +157,7 @@ impl Runtime {
 
     /// Verify this runtime is healthy and holds write authority (Standalone or active Primary).
     pub fn require_writable(&self) -> Result<()> {
+        self.require_open()?;
         self.require_healthy()?;
         match self.quorum_mode()? {
             QuorumMode::Standalone => Ok(()),
@@ -186,6 +221,7 @@ impl Runtime {
             if cut_guard.is_some() {
                 return Err(Error::Conflict("stack cut lost quorum authority".into()));
             }
+            let _permit = self.decision_permit()?;
             return table_kv::apply_tkv1_with_generation(store, &encoded_ops);
         }
         let mut batch = table_kv::ValidatedTableKvBatch::new(store, encoded_ops)?;
@@ -547,6 +583,7 @@ impl replication::ApprovalApplyPort for Runtime {
     }
 
     fn require_leadable(&self) -> Result<()> {
+        self.require_open()?;
         self.require_healthy()?;
         self.bound.shared.executor.require_leadable()
     }
@@ -579,6 +616,7 @@ impl replication::ApprovalApplyPort for Runtime {
         term: u64,
         config: Option<&contracts::replication::Configuration>,
     ) -> Result<u64> {
+        let _permit = self.decision_permit()?;
         self.bound.shared.executor.append_control(term, config)
     }
 

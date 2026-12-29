@@ -4,57 +4,22 @@
 use super::{MicroStoreRouter, MicroStoreShard};
 use contracts::replication::ReplicaId;
 use model::{DatasetId, Error, Result};
-use parking_lot::Mutex;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-
-/// Fail-closed per-shard health & fence state tracked independently of sibling shards.
-pub(crate) struct ShardHealthState {
-    fenced: AtomicBool,
-    reason: Mutex<Option<String>>,
-}
-
-impl ShardHealthState {
-    pub(crate) fn new() -> Self {
-        Self {
-            fenced: AtomicBool::new(false),
-            reason: Mutex::new(None),
-        }
-    }
-
-    pub(crate) fn is_fenced(&self) -> bool {
-        self.fenced.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn fence(&self, reason: &str) -> bool {
-        if self.fenced.swap(true, Ordering::AcqRel) {
-            return false;
-        }
-        *self.reason.lock() = Some(reason.to_owned());
-        true
-    }
-
-    pub(crate) fn reason(&self) -> Option<String> {
-        self.reason.lock().clone()
-    }
-}
+use std::sync::Arc;
 
 impl MicroStoreShard {
     /// Return `true` when this shard or its backing `Store` has been fenced.
     pub fn is_fenced(&self) -> bool {
-        self.health.is_fenced() || self.store.is_fenced()
+        self.runtime().operator_fenced() || self.store.is_fenced()
     }
 
     /// Fence this shard independently of sibling shards; returns `true` on transition.
     pub fn fence(&self, reason: &str) -> bool {
-        self.health.fence(reason)
+        self.runtime().fence_lane(reason)
     }
 
     /// Recorded fencing reason if this shard has been fenced.
     pub fn fence_reason(&self) -> Option<String> {
-        self.health.reason()
+        self.runtime().fence_reason()
     }
 
     /// Fail closed with `Error::Conflict` if this shard (or its `Store`) is fenced.

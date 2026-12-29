@@ -233,6 +233,7 @@ pub(in crate::approval) fn commit_before(
         ));
     }
     if standalone {
+        let _permit = runtime.decision_permit()?;
         let applied =
             store.commit_kv_ops_before(scope, deadline, &guards, &ops, Duration::from_secs(10))?;
         if applied {
