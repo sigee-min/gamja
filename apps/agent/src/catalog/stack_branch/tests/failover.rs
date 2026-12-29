@@ -292,6 +292,11 @@ fn stack_publication_and_compensation_survive_promotion() -> Result<()> {
     let pending_ids = plan_extents(pair.primary())?;
     let pending = svc.get(&ctx, name).unwrap();
     assert_eq!(pending.state, StackState::Compensating);
+    let member = &pending.members[2];
+    assert_eq!(
+        pending.error,
+        Some(format!("{}:{}: interrupt", member.service, member.resource))
+    );
     assert_ne!(pending.stack_id, ready.stack_id);
     drop(svc);
     pair.restart(true)?;
@@ -301,6 +306,7 @@ fn stack_publication_and_compensation_survive_promotion() -> Result<()> {
     let failed = svc.get(&ctx, name).unwrap();
     assert_eq!(failed.stack_id, pending.stack_id);
     assert_eq!(failed.state, StackState::Failed);
+    assert_eq!(failed.error, pending.error);
     assert_eq!(plan_extents(pair.follower())?, pending_ids);
     ids.extend(pending_ids);
     settle(pair.primary(), id)?;
