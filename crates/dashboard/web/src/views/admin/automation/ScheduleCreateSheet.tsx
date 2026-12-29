@@ -2,7 +2,6 @@ import * as React from 'react';
 import { saveBackupSchedule } from '@/components/admin/adminApi';
 import { spanText } from '@/components/admin/shield/PlainValues';
 import { FormField } from '@/components/shared/FormField';
-import { useNotifications } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -14,6 +13,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { number } from '@/lib/format';
 import { t } from '@/lib/i18n';
 
@@ -33,13 +33,12 @@ export function ScheduleCreateSheet({
   csrfToken,
   onSaved,
 }: ScheduleCreateSheetProps) {
-  const { done, failed } = useNotifications();
+  const { loading: busy, run, done } = useNotifiedAction();
   const [schedId, setSchedId] = React.useState('');
   const [schedDataset, setSchedDataset] = React.useState('');
   const [schedIntervalSecs, setSchedIntervalSecs] = React.useState('3600');
   const [schedKeepLast, setSchedKeepLast] = React.useState('24');
   const [schedMaxAgeSecs, setSchedMaxAgeSecs] = React.useState('604800');
-  const [busy, setBusy] = React.useState(false);
   const intervalSecs = Math.max(60, Number(schedIntervalSecs) || 3600);
   const keepLast = Math.max(1, Number(schedKeepLast) || 24);
   const maxAgeSecs = Math.max(60, Number(schedMaxAgeSecs) || 604800);
@@ -48,8 +47,7 @@ export function ScheduleCreateSheet({
     e.preventDefault();
     if (!schedId.trim() || !schedDataset.trim()) return;
     const operation = { action: t('deliverySecurity.save_schedule'), target: schedId.trim() };
-    setBusy(true);
-    try {
+    await run(operation, async () => {
       await saveBackupSchedule(
         {
           schedule_id: schedId.trim(),
@@ -66,11 +64,7 @@ export function ScheduleCreateSheet({
       setSchedId('');
       setSchedDataset('');
       await onSaved();
-    } catch (err) {
-      failed(operation, err);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   return (

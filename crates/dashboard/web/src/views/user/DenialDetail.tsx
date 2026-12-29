@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { CommandBlock } from '@/components/shared/CommandBlock';
 import { Facts } from '@/components/user/Facts';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { replayDenial, type Denial, type Replay, type Trace, type Source } from '@/lib/api/denials';
 import { utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
@@ -188,20 +188,16 @@ function Statements({ trace }: { trace: Trace }) {
 }
 
 function Simulate({ id, csrf }: { id: string; csrf: string }) {
-  const latest = useLatestRequest();
-  const [busy, setBusy] = useState(false);
+  const { loading: busy, run: runSimulate } = useAsyncAction();
   const [result, setResult] = useState<Replay>();
   const { failed } = useNotifications();
   function run() {
-    setBusy(true);
     setResult(undefined);
     const operation = { action: t('userView.simulate'), target: id, reads: true };
-    void latest.run(
-      () => replayDenial(id, csrf),
-      setResult,
-      (e) => failed(operation, e),
-      () => setBusy(false),
-    );
+    void runSimulate(() => replayDenial(id, csrf), {
+      onSuccess: setResult,
+      onError: (e) => failed(operation, e),
+    });
   }
   return (
     <section className="space-y-3">

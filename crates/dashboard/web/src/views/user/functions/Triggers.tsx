@@ -18,8 +18,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Input } from '@/components/ui/input';
 import { EmptyState, ErrorState, ResourceView } from '@/components/shared/state';
 import { type Operation, useNotifications } from '@/components/shared/notifications';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { useResource } from '@/hooks/useResource';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
 import type { UserInventoryState } from '@/hooks/useUserInventory';
 import type { FunctionClient, FunctionRef } from '@/lib/api/functions';
 import { FunctionSelect, Pager } from './Controls';
@@ -102,25 +102,21 @@ function Notifications({ api, fn, buckets }: Props) {
 export function Triggers({ api, fn, buckets }: Props) {
   const [page, go] = useState<string>();
   const [schedule, setSchedule] = useState(true);
-  const [busy, setBusy] = useState(false);
   const [deleting, setDeleting] = useState<{ UUID: string; EventSourceArn: string }>();
   const { done, failed } = useNotifications();
-  const mutation = useLatestRequest();
+  const { loading: busy, run: runMutation } = useAsyncAction();
   const list = useResource(({ signal }) => api.mappings(fn.FunctionName, page, signal), [], {
     key: page,
   });
   function change(operation: Operation, work: () => Promise<unknown>) {
-    setBusy(true);
-    void mutation.run(
-      work,
-      () => {
+    void runMutation(work, {
+      onSuccess: () => {
         done(operation);
         if (page) go(undefined);
         else void list.reload();
       },
-      (error) => failed(operation, error),
-      () => setBusy(false),
-    );
+      onError: (error) => failed(operation, error),
+    });
   }
   return (
     <div className="space-y-3">

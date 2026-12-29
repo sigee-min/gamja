@@ -2,7 +2,6 @@ import * as React from 'react';
 import { saveQuota } from '@/components/admin/adminApi';
 import type { TenantQuota } from '@/components/admin/types';
 import { FormField } from '@/components/shared/FormField';
-import { useNotifications } from '@/components/shared/notifications';
 import { Name } from '@/components/shared/Name';
 import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { TableStateRow } from '@/components/shared/state';
@@ -26,6 +25,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { byteText, number } from '@/lib/format';
 import { t } from '@/lib/i18n';
 
@@ -58,10 +58,9 @@ export function TenantQuotaCard({
   csrfToken,
   onSaved,
 }: TenantQuotaCardProps) {
-  const { done, failed } = useNotifications();
+  const { loading: busy, run, done } = useNotifiedAction();
   const [open, setOpen] = React.useState(false);
   const [form, setForm] = React.useState(NEW_QUOTA);
-  const [busy, setBusy] = React.useState(false);
 
   const paged = useSlicePagination(quotas ?? [], 5);
   const tenant = form.tenant.trim();
@@ -87,8 +86,7 @@ export function TenantQuotaCard({
     if (!tenant) return;
     const limit = (raw: string, unit = 1) => Math.round(Math.max(0, Number(raw) || 0) * unit);
     const operation = { action: t('adminDataView.quota.save'), target: tenant };
-    setBusy(true);
-    try {
+    await run(operation, async () => {
       await saveQuota(
         {
           tenant_id: tenant,
@@ -103,11 +101,7 @@ export function TenantQuotaCard({
       done(operation);
       setOpen(false);
       await onSaved();
-    } catch (err) {
-      failed(operation, err);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   return (

@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useNotifications } from '@/components/shared/notifications';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { useResource } from '@/hooks/useResource';
 import { loadUserVolumesInventory } from '@/hooks/useUserInventory';
 import {
@@ -28,8 +28,7 @@ export function UserVolumesView({
   onSelectVolumeId,
   onVolumesLoaded,
 }: UserVolumesViewProps) {
-  const { done, failed } = useNotifications();
-  const [busy, setBusy] = React.useState(false);
+  const { loading: busy, run, done } = useNotifiedAction();
   const onVolumesLoadedRef = React.useRef(onVolumesLoaded);
   onVolumesLoadedRef.current = onVolumesLoaded;
 
@@ -59,44 +58,34 @@ export function UserVolumesView({
   }, [volumesResource.data]);
 
   async function handleCreateSnapshot(name: string): Promise<boolean> {
-    if (!selectedVolumeId || !name || busy) return false;
+    if (!selectedVolumeId || !name) return false;
     const operation = {
       action: t('volumes.create_snapshot', undefined, locale),
       target: `${selectedVolumeId} / ${name}`,
     };
-    setBusy(true);
-    try {
-      await createUserVolumeSnapshot(selectedVolumeId, name, csrfToken);
-      done(operation);
-      await snapshotsResource.scope.invalidate();
-      return true;
-    } catch (err) {
-      failed(operation, err);
-      return false;
-    } finally {
-      setBusy(false);
-    }
+    return (
+      await run(operation, async () => {
+        await createUserVolumeSnapshot(selectedVolumeId, name, csrfToken);
+        done(operation);
+        await snapshotsResource.scope.invalidate();
+      })
+    ).ok;
   }
 
   async function handleRestoreSnapshot(target: VolumeSnapshot): Promise<boolean> {
-    if (!selectedVolumeId || busy) return false;
+    if (!selectedVolumeId) return false;
     const operation = {
       action: t('volumes.restore_title', undefined, locale),
       target: `${selectedVolumeId} / ${target.snap_id}`,
     };
-    setBusy(true);
-    try {
-      await restoreUserVolumeSnapshot(selectedVolumeId, target.snap_id, csrfToken);
-      done(operation);
-      await snapshotsResource.scope.invalidate();
-      await volumesResource.reload();
-      return true;
-    } catch (err) {
-      failed(operation, err);
-      return false;
-    } finally {
-      setBusy(false);
-    }
+    return (
+      await run(operation, async () => {
+        await restoreUserVolumeSnapshot(selectedVolumeId, target.snap_id, csrfToken);
+        done(operation);
+        await snapshotsResource.scope.invalidate();
+        await volumesResource.reload();
+      })
+    ).ok;
   }
 
   if (selectedVolumeId) {
