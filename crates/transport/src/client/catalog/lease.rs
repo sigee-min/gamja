@@ -26,7 +26,7 @@ pub(super) struct SharedDatasetLease {
 impl Drop for SharedDatasetLease {
     fn drop(&mut self) {
         let now_ms = elapsed_ms(self.slot.epoch_start);
-        self.slot.last_idle_ms.store(now_ms, Ordering::Release);
+        self.slot.last_idle_ms.fetch_max(now_ms, Ordering::Release);
         let prev = self.slot.active_refs.fetch_sub(1, Ordering::SeqCst);
         if prev == 1 && self.slot.retired.load(Ordering::SeqCst) {
             offload_release_slot(Arc::clone(&self.slot));
@@ -108,6 +108,21 @@ impl SharedLeaseSlot {
         self.valid_until_ms.store(0, Ordering::Release);
     }
 
+    // Caller holds the shard write guard. An explicit flush also joins a
+    // pending release, while the maintainer claims only the idle period it saw.
+    fn retire_if_idle(&self, observed: Option<u64>) -> bool {
+        if self.active_refs.load(Ordering::SeqCst) != 0
+            || observed.is_some_and(|since| {
+                self.last_idle_ms.load(Ordering::Acquire) != since
+                    || self.retired.load(Ordering::SeqCst)
+            })
+        {
+            return false;
+        }
+        self.mark_retired();
+        true
+    }
+
     fn install_remote(
         &self,
         lease: RemoteCatalogLease,
@@ -157,10 +172,10 @@ impl SharedLeaseManager {
     }
 
     pub(super) fn try_fast_enter(&self, dataset: DatasetId) -> Option<SharedDatasetLease> {
-        let slot = self.shards[shard_index(dataset)]
-            .read()
-            .get(&dataset)
-            .cloned()?;
+        // Both admission paths hold the shard read guard until they own a
+        // reference. Idle retirement takes the write side.
+        let shard = self.shards[shard_index(dataset)].read();
+        let slot = shard.get(&dataset)?;
         let now_ms = elapsed_ms(slot.epoch_start);
         if slot.retired.load(Ordering::SeqCst)
             || now_ms >= slot.valid_until_ms.load(Ordering::Acquire)
@@ -168,17 +183,14 @@ impl SharedLeaseManager {
             return None;
         }
         slot.active_refs.fetch_add(1, Ordering::SeqCst);
-        let after_ms = elapsed_ms(slot.epoch_start);
-        if !slot.retired.load(Ordering::SeqCst)
-            && after_ms < slot.valid_until_ms.load(Ordering::Acquire)
-        {
-            return Some(SharedDatasetLease { slot });
-        }
-        let prev = slot.active_refs.fetch_sub(1, Ordering::SeqCst);
-        if prev == 1 && slot.retired.load(Ordering::SeqCst) {
-            offload_release_slot(slot);
-        }
-        None
+        let guard = SharedDatasetLease {
+            slot: Arc::clone(slot),
+        };
+        drop(shard);
+        (!guard.slot.retired.load(Ordering::SeqCst)
+            && elapsed_ms(guard.slot.epoch_start)
+                < guard.slot.valid_until_ms.load(Ordering::Acquire))
+        .then_some(guard)
     }
 
     fn get_or_insert_slot(
@@ -209,7 +221,8 @@ impl SharedLeaseManager {
         self: &Arc<Self>,
         connection: &Connection,
         dataset: DatasetId,
-        mut grant: Option<(RemoteCatalogLease, u32)>,
+        lease: RemoteCatalogLease,
+        granted_ttl_ms: u32,
     ) -> Result<SharedDatasetLease> {
         if let Some(lease) = self.try_fast_enter(dataset) {
             return Ok(lease);
@@ -217,10 +230,12 @@ impl SharedLeaseManager {
         self.ensure_maintainer();
         loop {
             let slot = self.get_or_insert_slot(connection, dataset);
-            let _op_guard = slot.lease_op_lock.lock();
+            let op = slot.lease_op_lock.lock();
+            let shard = self.shards[shard_index(dataset)].read();
             if slot.retired.load(Ordering::SeqCst) {
                 // Complete a queued eviction before installing a replacement.
-                drop(_op_guard);
+                drop(shard);
+                drop(op);
                 self.release_slot(&slot);
                 continue;
             }
@@ -230,39 +245,24 @@ impl SharedLeaseManager {
                 .lock()
                 .as_ref()
                 .is_some_and(|remote| now < remote.expires_at);
-            if has_valid {
-                slot.active_refs.fetch_add(1, Ordering::SeqCst);
-                if !slot.retired.load(Ordering::SeqCst) {
-                    return Ok(SharedDatasetLease {
-                        slot: Arc::clone(&slot),
-                    });
+            let old = if has_valid {
+                None
+            } else {
+                if lease.requested_at.elapsed() >= Duration::from_millis(u64::from(granted_ttl_ms))
+                {
+                    return Err(model::Error::Conflict(
+                        "catalog grant expired during admission".into(),
+                    ));
                 }
-                let prev = slot.active_refs.fetch_sub(1, Ordering::SeqCst);
-                if prev == 1 {
-                    offload_release_slot(Arc::clone(&slot));
-                }
-                continue;
-            }
-            let (lease, granted_ttl_ms) = match grant.take() {
-                Some(grant) => grant,
-                None => acquire_remote_lease(&slot.connection, dataset, slot.timings.lease_ttl_ms)?,
+                slot.install_remote(lease, granted_ttl_ms)
             };
-            if slot.retired.load(Ordering::SeqCst) {
-                let _ = lease.release();
-                continue;
-            }
-            if lease.requested_at.elapsed() >= Duration::from_millis(u64::from(granted_ttl_ms)) {
-                return Err(model::Error::Conflict(
-                    "catalog grant expired during admission".into(),
-                ));
-            }
-            let old = slot.install_remote(lease, granted_ttl_ms);
             slot.active_refs.fetch_add(1, Ordering::SeqCst);
-            slot.maintainer_notify.notify_one();
-            drop(_op_guard);
-            if let Some(old) = old {
-                drop(old.lease);
+            drop(shard);
+            drop(op);
+            if !has_valid {
+                slot.maintainer_notify.notify_one();
             }
+            drop(old);
             return Ok(SharedDatasetLease { slot });
         }
     }
@@ -287,15 +287,13 @@ impl SharedLeaseManager {
     pub(super) fn release_all_idle(&self) {
         for shard in &self.shards {
             let idle: Vec<_> = shard
-                .read()
+                .write()
                 .values()
-                .filter(|slot| slot.active_refs.load(Ordering::SeqCst) == 0)
+                .filter(|slot| slot.retire_if_idle(None))
                 .cloned()
                 .collect();
             for slot in idle {
-                if slot.active_refs.load(Ordering::SeqCst) == 0 {
-                    self.release_slot(&slot);
-                }
+                self.release_slot(&slot);
             }
         }
     }
@@ -378,7 +376,6 @@ async fn run_maintainer(
     timings: CatalogTimings,
 ) {
     let tick = maintainer_tick(&timings);
-    let grace_ms = timings.grace_period.as_millis().min(u64::MAX as u128) as u64;
     // Deadline-bounded jitter never exceeds `tick` (`<= ttl/4`), preserving the renewal
     // safety margin while desynchronizing maintainers across nodes.
     let mut schedule = model::JitterSchedule::new_default(tick);
@@ -391,49 +388,70 @@ async fn run_maintainer(
         let Some(mgr) = weak_mgr.upgrade() else {
             break;
         };
-        let snapshot: Vec<Arc<SharedLeaseSlot>> = mgr
-            .shards
-            .iter()
-            .flat_map(|shard| {
-                let guard = shard.read();
-                guard.values().cloned().collect::<Vec<_>>()
-            })
-            .collect();
         let now = Instant::now();
-        let now_ms = elapsed_ms(mgr.epoch_start);
-
-        for slot in snapshot {
-            if slot.active_refs.load(Ordering::SeqCst) == 0 {
-                let idle_since = slot.last_idle_ms.load(Ordering::Acquire);
-                if now_ms.saturating_sub(idle_since) >= grace_ms
-                    && let Ok(rt) = crate::rpc::rpc_runtime()
-                    && !slot.retired.swap(true, Ordering::SeqCst)
-                {
-                    let mgr = Arc::clone(&mgr);
-                    rt.spawn_blocking(move || mgr.release_slot(&slot));
-                }
-                continue;
-            }
-
-            let needs_renew = slot
-                .inner
-                .lock()
-                .as_ref()
-                .is_some_and(|remote| now >= remote.renew_at);
-            if needs_renew
-                && slot
-                    .renew_in_flight
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                && let Ok(rt) = crate::rpc::rpc_runtime()
-            {
-                let weak_for_renew = Arc::downgrade(&mgr);
-                let slot_c = Arc::clone(&slot);
-                rt.spawn_blocking(move || {
-                    renew_slot(weak_for_renew, &slot_c);
-                });
-            }
+        for slot in mgr.snapshot() {
+            mgr.maintain(
+                slot,
+                now,
+                #[cfg(test)]
+                |_| {},
+            );
         }
+    }
+}
+
+impl SharedLeaseManager {
+    fn snapshot(&self) -> Vec<Arc<SharedLeaseSlot>> {
+        self.shards
+            .iter()
+            .flat_map(|shard| shard.read().values().cloned().collect::<Vec<_>>())
+            .collect()
+    }
+
+    fn maintain(
+        self: &Arc<Self>,
+        slot: Arc<SharedLeaseSlot>,
+        now: Instant,
+        #[cfg(test)] mut on_retire: impl FnMut(bool),
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if slot.active_refs.load(Ordering::SeqCst) == 0 {
+            let idle_since = slot.last_idle_ms.load(Ordering::Acquire);
+            let idle = ms_since(self.epoch_start, now).saturating_sub(idle_since);
+            if Duration::from_millis(idle) < self.timings.grace_period {
+                return None;
+            }
+            #[cfg(test)]
+            on_retire(false);
+            // A reader may have both entered and left since the scan. Only
+            // claim the same idle period, without waiting on the runtime thread.
+            let rt = crate::rpc::rpc_runtime().ok()?;
+            let shard = self.shards[shard_index(slot.dataset)].try_write()?;
+            if !slot.retire_if_idle(Some(idle_since)) {
+                return None;
+            }
+            drop(shard);
+            #[cfg(test)]
+            on_retire(true);
+            let mgr = Arc::clone(self);
+            return Some(rt.spawn_blocking(move || mgr.release_slot(&slot)));
+        }
+
+        let needs_renew = slot
+            .inner
+            .lock()
+            .as_ref()
+            .is_some_and(|remote| now >= remote.renew_at);
+        if needs_renew
+            && slot
+                .renew_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let mgr = Arc::downgrade(self);
+            let rt = crate::rpc::rpc_runtime().ok()?;
+            return Some(rt.spawn_blocking(move || renew_slot(mgr, &slot)));
+        }
+        None
     }
 }
 
@@ -480,4 +498,95 @@ fn ms_since(epoch_start: Instant, instant: Instant) -> u64 {
         .saturating_duration_since(epoch_start)
         .as_millis()
         .min(u64::MAX as u128) as u64
+}
+
+#[test]
+fn bucket_admission_across_idle_eviction() -> Result<()> {
+    use crate::{
+        CatalogClient, CatalogServices, ClientConfig, MultiplexServices, ServerConfig,
+        start_multiplex,
+    };
+    use contracts::containers::{Container, Create, Directory, Kind};
+    use contracts_test_support::MemCatalog;
+
+    #[derive(Default)]
+    struct Agent(Arc<Mutex<Vec<i32>>>);
+    struct Grant(i32, Arc<Mutex<Vec<i32>>>);
+    impl Drop for Grant {
+        fn drop(&mut self) {
+            self.1.lock().push(-self.0);
+        }
+    }
+    impl Directory for Agent {
+        fn containers(&self, kind: Kind) -> Result<Vec<Container>> {
+            MemCatalog::buckets(&["bucket"]).containers(kind)
+        }
+        fn create(&self, _: Create) -> Result<Container> {
+            unreachable!()
+        }
+        fn delete(&self, _: Kind, _: &str, _: u64) -> Result<()> {
+            unreachable!()
+        }
+        fn enter(&self, _: DatasetId) -> Result<Box<dyn Send + Sync>> {
+            let mut events = self.0.lock();
+            let id = events.iter().filter(|e| **e > 0).count() as i32 + 1;
+            events.push(id);
+            Ok(Box::new(Grant(id, self.0.clone())))
+        }
+    }
+
+    let token = "loopback-catalog-admission-test-bearer";
+    for order in ["cached", "fresh", "finished", "evicted"] {
+        let agent = Arc::new(Agent::default());
+        let services = MultiplexServices::new().with_catalog(CatalogServices::new(agent.clone()));
+        let server = start_multiplex(ServerConfig::loopback(0, token), services)?;
+        let mut client = CatalogClient::with_config(ClientConfig::new(server.address(), token))?;
+        // Drive maintenance at explicit deadlines, with admission on either side of retirement.
+        let mgr = Arc::get_mut(&mut client.shared).unwrap();
+        let leases = Arc::get_mut(&mut mgr.leases).unwrap();
+        leases.epoch_start -= leases.timings.grace_period;
+        leases.maintainer_started.store(true, Ordering::Release);
+        let mgr = &client.shared.leases;
+        let admit = || client.admit_bucket("bucket").unwrap();
+        drop(admit());
+        let slot = mgr.snapshot().pop().unwrap();
+        slot.last_idle_ms.store(0, Ordering::Release);
+        if order == "fresh" {
+            slot.valid_until_ms.store(0, Ordering::Release);
+            slot.inner.lock().as_mut().unwrap().expires_at = Instant::now();
+        }
+        let rt = crate::rpc::rpc_runtime()?;
+        let mut read = None;
+        let pending = mgr.maintain(slot, Instant::now(), |retired| {
+            if order == "finished" && !retired {
+                drop(admit());
+            } else if (order == "evicted") == retired {
+                read = Some(admit());
+            }
+        });
+        if let Some(job) = pending {
+            rt.block_on(job).unwrap();
+        }
+        let read = read.unwrap_or_else(admit);
+        let advance = |delay| {
+            for slot in mgr.snapshot() {
+                if let Some(job) = mgr.maintain(slot, Instant::now() + delay, |_| {}) {
+                    rt.block_on(job).unwrap();
+                }
+            }
+        };
+        advance(Duration::from_millis(
+            u64::from(mgr.timings.lease_ttl_ms) / 2,
+        ));
+        let expected: &[i32] = match order {
+            "fresh" | "evicted" => &[1, 2, -1, 3, -2, -3],
+            _ => &[1, 2, -1, -2],
+        };
+        assert_eq!(*agent.0.lock(), expected[..expected.len() - 1], "{order}");
+        drop(read);
+        advance(mgr.timings.grace_period);
+        assert_eq!(*agent.0.lock(), expected, "{order}");
+        server.shutdown()?;
+    }
+    Ok(())
 }
