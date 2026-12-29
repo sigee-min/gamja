@@ -4,7 +4,7 @@
 //! event subscription (`After` polling) and all other controller operations
 //! remain unauthorized.
 
-use crate::cluster::free_port;
+use crate::cluster::prepare_controller;
 
 use autopilot::{
     AutopilotConfig, LeaseAcquireOutcome, PlatformTableAutopilotStore, Tier2ApprovalMode, now_ms,
@@ -12,14 +12,13 @@ use autopilot::{
 use contracts::{
     controller::{JoinTokenSpec, PeerRole},
     events::{CloudEvent, EventSeverity},
-    replication::{ReplicaGroupId, ReplicaId},
     table::{AttributeValue, PlatformTableClient, TransactWriteAction},
 };
 use contracts_test_support::MemTable;
 use gamja_autopilot::{AutopilotService, ControllerBackend, EventSubscriberHandle, SetModeRequest};
 use gamja_controller::{
     ControllerNode,
-    config::{ClusterInitOutput, ControllerConfig, init_cluster},
+    config::{ClusterInitOutput, ControllerConfig},
 };
 use model::{Error, Result};
 use pki::{JoinToken, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, now_secs};
@@ -81,18 +80,16 @@ fn start_real_controller(
     ClusterInitOutput,
     Vec<String>,
 )> {
-    let port = free_port();
-    let cfg: ControllerConfig = serde_json::from_str(&format!(
-        r#"{{"cluster_id":"{cluster_id}","group_id":"{}","replica_id":"{}","node_id":"ctrl-1","bind":"127.0.0.1:{port}","advertise_addr":"https://127.0.0.1:{port}","metrics_bind":"127.0.0.1:0","state_dir":{},"peers":[],"cert_dns_names":["localhost","ctrl-1.gamja.local"],"cert_ip_addrs":["127.0.0.1"]}}"#,
-        ReplicaGroupId([1; 16]).to_hex(),
-        ReplicaId([1; 16]).to_hex(),
-        serde_json::to_string(&root.join("ctrl-1")).unwrap(),
-    ))
-    .unwrap();
-    let init = init_cluster(std::slice::from_ref(&cfg))?;
-    let seeds = vec![cfg.advertise_addr.clone()];
+    let (cfg, init, _ca, seed) = prepare_controller(
+        root.join("ctrl-1"),
+        cluster_id,
+        "ctrl-1",
+        1,
+        Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        &["ctrl-1.gamja.local"],
+    )?;
     let node = ControllerNode::start(cfg.clone())?;
-    Ok((node, cfg, init, seeds))
+    Ok((node, cfg, init, vec![seed]))
 }
 
 fn enroll_autopilot(

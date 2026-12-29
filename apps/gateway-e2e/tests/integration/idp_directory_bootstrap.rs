@@ -5,17 +5,19 @@
 //! malformed/partial/nonempty-unindexed state or publishing the service on table errors.
 
 use crate::{
-    cluster::{free_port, sign_and_write_leaf},
+    cluster::{direct_agent_pool, sign_and_write_leaf, sign_leaf_bytes, write_cluster_leaf},
+    common::auth_helpers::{
+        bind_public_lease, parse_sts_xml_credentials, signed_stack_http_request,
+    },
     console_e2e::ConsoleCluster,
+    stack_support::{id_vault_cluster_cfg, id_vault_direct_cfg, wait_until},
 };
 use auth::{
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
-    sigv4::sign_request,
     test_support::MockOidcIdp,
 };
 use contracts::{
     controller::PeerRole,
-    headers::STACK_MUTATION,
     ops::{ExternalAuthRuntimeConfig, WorkloadOidcIssuerConfig, auth::OperatorBinding},
     stack_rpc::{
         LeaseIntent, StackTarget,
@@ -28,10 +30,7 @@ use contracts::{
     },
 };
 use contracts_test_support::MemTable;
-use gamja_id::{
-    IdVaultNode, NodePhase,
-    config::{BootstrapSettings, IdVaultAppConfig},
-};
+use gamja_id::{IdVaultNode, NodePhase};
 use gateway_kit::http::test_support::ClusterTestPki;
 use model::{Error, Result, time::now_secs};
 use serde_json::{Value, json};
@@ -40,112 +39,17 @@ use stack_client::StackRegistryClient;
 use std::{
     collections::BTreeMap,
     net::{Ipv4Addr, SocketAddr},
-    path::Path,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use transport::{
-    AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
-    bootstrap::write_pki_files_atomic, http_client::HttpRequest, probe_loopback,
-    public_client::credentials::Credentials, start_multiplex_tls,
+    MultiplexServices, ServerConfig, TableServices, http_client::HttpRequest, probe_loopback,
+    start_multiplex_tls,
 };
 
 const TEST_REGION: &str = "us-east-1";
+const TEST_ISSUER: &str = "https://id.gamja.test";
 const OPERATOR_SA: &str = "gamja-stack";
-
-fn id_vault_cluster_cfg(seed: &str, pki_dir: &Path, node_id: &str) -> IdVaultAppConfig {
-    let bind: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().expect("bind");
-    let metrics: SocketAddr = format!("127.0.0.1:{}", free_port())
-        .parse()
-        .expect("metrics");
-    IdVaultAppConfig {
-        base: gateway_kit::BaseConfig {
-            metrics_bind: Some(metrics),
-            bootstrap: Some(BootstrapSettings {
-                controller_seeds: vec![seed.to_owned()],
-                pki_dir: Some(pki_dir.to_path_buf()),
-                node_id: Some(node_id.to_owned()),
-                ..BootstrapSettings::default()
-            }),
-            ..gateway_kit::BaseConfig::with_bind(bind)
-        },
-        issuer: "https://id.gamja.test".to_owned(),
-        region: TEST_REGION.to_owned(),
-        auto_unseal_key: Some("22".repeat(32)),
-        allow_loopback_webhooks: true,
-        ..IdVaultAppConfig::default()
-    }
-}
-
-fn id_vault_direct_cfg(agent_addr: SocketAddr, tls_dir: &Path) -> IdVaultAppConfig {
-    IdVaultAppConfig {
-        base: gateway_kit::BaseConfig {
-            metrics_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-            bootstrap: Some(BootstrapSettings {
-                agent_addr: Some(agent_addr.to_string()),
-                tls_dir: Some(tls_dir.to_path_buf()),
-                ..BootstrapSettings::default()
-            }),
-            ..gateway_kit::BaseConfig::with_bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        },
-        issuer: "https://id.gamja.test".to_owned(),
-        region: TEST_REGION.to_owned(),
-        auto_unseal_key: Some("22".repeat(32)),
-        allow_loopback_webhooks: true,
-        ..IdVaultAppConfig::default()
-    }
-}
-
-async fn wait_phase(node: &IdVaultNode, expected: NodePhase, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline && node.phase() != expected {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(
-        node.phase(),
-        expected,
-        "gamja-id did not reach {expected:?} within {timeout:?}"
-    );
-}
-
-fn xml_child_text(root: &xmltree::Element, path: &[&str]) -> String {
-    let mut cur = root;
-    for tag in path {
-        cur = cur
-            .get_child(*tag)
-            .unwrap_or_else(|| panic!("missing XML element <{tag}>"));
-    }
-    cur.get_text().expect("XML element text").into_owned()
-}
-
-fn send_signed_observe_request(
-    addr: SocketAddr,
-    path: &str,
-    stack_header: &str,
-    creds: &Credentials,
-) -> Result<HttpRequest> {
-    let host = addr.to_string();
-    let mut signed = http::Request::builder()
-        .method(http::Method::GET)
-        .uri(path)
-        .header("host", &host)
-        .header(STACK_MUTATION, stack_header)
-        .body(bytes::Bytes::new())
-        .unwrap();
-    sign_request(&mut signed, creds, TEST_REGION, "iam", now_secs())?;
-
-    let mut req = HttpRequest::get(format!("https://{addr}{path}"));
-    for (name, value) in signed.headers() {
-        if name.as_str().eq_ignore_ascii_case("host") {
-            continue;
-        }
-        req = req
-            .header(name.as_str(), value.to_str().unwrap())
-            .map_err(Error::backend)?;
-    }
-    req.header("x-forwarded-proto", "https")
-        .map_err(Error::backend)
-}
 
 fn put_raw_item(table: &dyn TablePort, table_id: TableId, item: Item) -> Result<()> {
     table.put_item(&PutItemReq {
@@ -186,13 +90,24 @@ async fn fresh_boot_initializes_empty_idp_directory_for_bound_workload_policy_re
         PeerRole::IdVault,
         "id-vault-1",
     )?;
-    let id_node = IdVaultNode::start(id_vault_cluster_cfg(
-        &cluster.ctrl_seed,
-        &id_pki,
+    let (_, id_cfg) = id_vault_cluster_cfg(
+        cluster.ctrl_seed.clone(),
+        id_pki,
         "id-vault-1",
-    ))
-    .await?;
-    wait_phase(&id_node, NodePhase::Ready, Duration::from_secs(30)).await;
+        TEST_REGION,
+        Some(TEST_ISSUER.to_owned()),
+        Some("22".repeat(32)),
+        None,
+        None,
+    );
+    let id_node = IdVaultNode::start(id_cfg).await?;
+    wait_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        "gamja-id Ready",
+        async || id_node.phase() == NodePhase::Ready,
+    )
+    .await;
 
     let (admin, _origin) = cluster
         .start_admin(
@@ -352,29 +267,21 @@ async fn fresh_boot_initializes_empty_idp_directory_for_bound_workload_policy_re
         sts_resp.status,
         sts_resp.text()
     );
-    let xml = xmltree::Element::parse(&sts_resp.body[..]).expect("parse STS XML");
-    let creds_el = xml
-        .get_child("AssumeRoleWithWebIdentityResult")
-        .and_then(|r| r.get_child("Credentials"))
-        .expect("STS Credentials element");
-    let creds = Credentials {
-        access_key_id: xml_child_text(creds_el, &["AccessKeyId"]),
-        secret_access_key: xml_child_text(creds_el, &["SecretAccessKey"]).into(),
-        session_token: Some(xml_child_text(creds_el, &["SessionToken"]).into()),
-        expires_at: None,
-    };
+    let creds = parse_sts_xml_credentials(&sts_resp.body[..]);
     assert!(creds.access_key_id.starts_with("ASIA"));
 
     // 4. Acquire a stack lease and derive the principal-bound public lease token.
-    let (cli_cert, cli_key) = ConsoleCluster::sign_leaf_bytes(
+    let (cli_cert, cli_key) = sign_leaf_bytes(
         &cluster.ca,
         cluster.next_serial(),
         PeerRole::CliAdmin,
         "cli-admin-idp",
     )?;
-    let pool = AgentPool::direct(
-        AgentEndpoint::direct(cluster.agent.rpc_addr()),
-        AgentPoolConfig::mtls(cluster.ca.cert_pem().as_bytes(), &cli_cert, &cli_key)?,
+    let pool = direct_agent_pool(
+        cluster.agent.rpc_addr(),
+        cluster.ca.cert_pem().as_bytes(),
+        &cli_cert,
+        &cli_key,
     )?;
     let registry = StackRegistryClient::new(pool, vec![]);
     let target = StackTarget::new("acme", "preview", "main");
@@ -388,22 +295,7 @@ async fn fresh_boot_initializes_empty_idp_directory_for_bound_workload_policy_re
         .await
         .map_err(|e| Error::backend_message(format!("acquire_lease failed: {e:?}")))?;
 
-    let session = authority
-        .signing_session(&creds.access_key_id)
-        .await?
-        .expect("STS signing session");
-    let principal = session.authz_principal().expect("authz principal");
-    let mut public_lease = lease.clone();
-    public_lease.token = contracts::stack_rpc::publication::Publication {
-        session: contracts::stack_rpc::publication::SigningSession::verified(&creds.access_key_id)?,
-        account: principal.namespace(),
-        arn: principal.arn(),
-        userid: principal.userid(),
-        region: TEST_REGION,
-        target: &target,
-        destroy: false,
-    }
-    .issue(&lease, &lease.token)?;
+    let public_lease = bind_public_lease(&authority, &creds, TEST_REGION, &target, &lease).await?;
 
     // 5. Read the allowed existing IAM policy with the bound workload session BEFORE any
     //    directory mutation. Must return 200 OK with the policy document (not 401).
@@ -413,10 +305,14 @@ async fn fresh_boot_initializes_empty_idp_directory_for_bound_workload_policy_re
         kind: Kind::IamPolicy,
         name: "existing-policy".into(),
     };
-    let obs_req = send_signed_observe_request(
+    let obs_req = signed_stack_http_request(
+        http::Method::GET,
         admin.http_addr(),
         "/auth/v1/authz/policies/acme/existing-policy",
+        TEST_REGION,
+        None,
         &observe.encode()?,
+        bytes::Bytes::new(),
         &creds,
     )?;
     let obs_resp = cluster
@@ -441,10 +337,14 @@ async fn fresh_boot_initializes_empty_idp_directory_for_bound_workload_policy_re
     //    (a) Tampered workload lease evidence is rejected with 401.
     let mut bad_observe = observe.clone();
     bad_observe.lease.token = "tampered-lease-token".into();
-    let bad_lease_req = send_signed_observe_request(
+    let bad_lease_req = signed_stack_http_request(
+        http::Method::GET,
         admin.http_addr(),
         "/auth/v1/authz/policies/acme/existing-policy",
+        TEST_REGION,
+        None,
         &bad_observe.encode()?,
+        bytes::Bytes::new(),
         &creds,
     )?;
     let bad_lease_resp = cluster
@@ -477,10 +377,14 @@ async fn fresh_boot_initializes_empty_idp_directory_for_bound_workload_policy_re
     })
     .await
     .expect("corrupt directory ready")?;
-    let bad_evidence_req = send_signed_observe_request(
+    let bad_evidence_req = signed_stack_http_request(
+        http::Method::GET,
         admin.http_addr(),
         "/auth/v1/authz/policies/acme/existing-policy",
+        TEST_REGION,
+        None,
         &observe.encode()?,
+        bytes::Bytes::new(),
         &creds,
     )?;
     let bad_evidence_resp = cluster
@@ -575,20 +479,25 @@ async fn malformed_partial_and_nonempty_unindexed_directory_blocks_readiness_unt
         );
         let pki = ClusterTestPki::new();
         let dir = tempfile::tempdir().map_err(Error::backend)?;
-        let ca = pki.ca_pem().as_bytes();
-        let (srv_cert, srv_key) = pki.leaf(PeerRole::Agent, "agent-1");
-        let (id_cert, id_key) = pki.leaf(PeerRole::IdVault, "id-vault-1");
+        let (srv_cert, srv_key) = pki.leaf_bytes(PeerRole::Agent, "agent-1");
         let id_tls = dir.path().join("id-tls");
-        write_pki_files_atomic(&id_tls, ca, id_cert.as_bytes(), id_key.as_bytes())?;
+        write_cluster_leaf(&pki, &id_tls, PeerRole::IdVault, "id-vault-1")?;
 
         let agent = start_multiplex_tls(
             ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             svcs,
-            srv_cert.as_bytes(),
-            srv_key.as_bytes(),
-            ca,
+            &srv_cert,
+            &srv_key,
+            pki.ca_pem().as_bytes(),
         )?;
-        let node = IdVaultNode::start(id_vault_direct_cfg(agent.address(), &id_tls)).await?;
+        let node = IdVaultNode::start(id_vault_direct_cfg(
+            agent.address(),
+            &id_tls,
+            TEST_REGION,
+            TEST_ISSUER,
+            Some("22".repeat(32)),
+        ))
+        .await?;
 
         // Give the converge loop multiple retry cycles (initial backoff is 50ms -> 100ms -> 200ms).
         tokio::time::sleep(Duration::from_millis(600)).await;

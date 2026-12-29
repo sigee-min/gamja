@@ -1,3 +1,4 @@
+use crate::cluster::edge_http1_connector;
 use auth::{
     Authority,
     authz::{ActorAuthority, UpsertRoleInput},
@@ -12,7 +13,6 @@ use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinHandle,
 };
-use tokio_rustls::TlsConnector;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub struct Server {
@@ -43,10 +43,7 @@ pub async fn edge(
     addr: SocketAddr,
     paths: Arc<Mutex<Vec<String>>>,
 ) -> Result<Server> {
-    let material = pki::tls::ClusterPeerMaterial::from_pem(cert, key, ca)?;
-    let mut cfg = (*material.client_config()?).clone();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let connector = TlsConnector::from(Arc::new(cfg));
+    let connector = edge_http1_connector(cert, key, ca)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     let task = tokio::spawn(async move {

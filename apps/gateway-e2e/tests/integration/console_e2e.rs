@@ -1,7 +1,10 @@
 //! Real-service Console E2E suites executing against live `gamja-controller`,
 //! `gamja-agent`, `gamja-console-admin`, and `gamja-console-user`.
 
-use crate::cluster::{prepare, sign_and_write_leaf};
+use crate::cluster::{
+    AgentEnrollMeta, enroll_agent, fence_agent_shards, k4_cluster_agent_cfg, prepare,
+    sign_and_write_leaf, sign_leaf_bytes,
+};
 use auth::{
     authz::{ActorAuthority, UpsertRoleInput},
     test_support::MockOidcIdp,
@@ -14,7 +17,7 @@ use contracts::{
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     branch_stack::{CreateStackReq, MemberService, MemberSpec, Page, StackRef, stack_arn},
     containers::{Create, Directory, Kind as ContainerKind},
-    controller::{AgentRecord, AuditListReply, PeerRole, verify_audit_chain},
+    controller::{AuditListReply, PeerRole, verify_audit_chain},
     files::{
         FileKind, FileSetAttributes, FilesNamespaceReadPort, FilesNamespaceWritePort,
         FilesWriteIoPort,
@@ -34,14 +37,14 @@ use gamja_console::{
     ConsoleAdminNode, ConsoleConfig, ConsoleUserNode,
     config::{AuthSettings, BootstrapSettings},
 };
-use gamja_controller::{ControllerNode, store::ControllerCommand};
+use gamja_controller::ControllerNode;
 use gateway_kit::http::test_support::cluster_peer_http_client;
 use model::{DatasetId, Error, Result, time::now_secs};
-use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop};
+use pki::CaAuthority;
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpStream},
     path::PathBuf,
     sync::{
         Arc,
@@ -268,58 +271,22 @@ impl ConsoleCluster {
 
         let agent_pki = dir.path().join("agent-pki");
         sign_and_write_leaf(&ca, &agent_pki, 200, PeerRole::Agent, "agent-1")?;
-        let mut cfg = k4_agent_cfg(
+        let mut cfg = k4_cluster_agent_cfg(
             "agent-1",
             "rack-a",
             &dir.path().join("agent-data"),
             SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            false,
             32,
-        );
-        cfg.security.tls_dir = None;
-        cfg.cluster = Some(
-            toml::from_str(&format!(
-                "controller_seeds=[{ctrl_seed:?}]\npki_dir={agent_pki:?}"
-            ))
-            .unwrap(),
-        );
+            &ctrl_seed,
+            &agent_pki,
+        )?;
         configure_agent(&mut cfg);
-        let zone = cfg.storage.zone.clone();
-        let media_class = Some(cfg.storage.media_class_str().to_owned());
-        let tier_role = cfg.storage.tier_role_str().map(str::to_owned);
-        let labels = cfg.storage.labels.clone();
-        let primary_affinity = cfg.storage.primary_affinity;
+        let meta = AgentEnrollMeta::from_cfg(&cfg);
         let agent = AgentNode::start(cfg)?;
-        for shard in agent.microstore_router().shards().iter() {
-            shard.runtime().read_fence()?;
-        }
-        let status = AgentAdmin::status(&agent.agent_admin())?;
-        let record = AgentRecord {
-            replica_id: status.replica_id,
-            pool_id: status.pool_id.clone(),
-            node_id: status.node_id.clone(),
-            rack: status.rack.clone(),
-            rpc_addr: agent.rpc_addr().to_string(),
-            metrics_addr: None,
-            role: status.role,
-            node_state: status.node_state,
-            last_heartbeat_ms: model::time::now_ms(),
-            last_status: Some(status),
-            zone,
-            media_class,
-            tier_role,
-            labels,
-            primary_affinity,
-            disks: Vec::new(),
-        };
-        controller
-            .consensus()
-            .propose(ControllerCommand::UpsertAgent {
-                record: Box::new(record),
-            })?
-            .into_result()?;
+        fence_agent_shards(&agent)?;
+        enroll_agent(&controller, &agent, meta)?;
 
-        let (edge_cert, edge_key) = Self::sign_leaf_bytes(&ca, 201, PeerRole::Edge, "edge-e2e")?;
+        let (edge_cert, edge_key) = sign_leaf_bytes(&ca, 201, PeerRole::Edge, "edge-e2e")?;
         let edge_client = cluster_peer_http_client(&edge_cert, &edge_key, ca.cert_pem().as_bytes());
         Ok(Self {
             dir,
@@ -336,28 +303,6 @@ impl ConsoleCluster {
         self.serial.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub fn sign_leaf_bytes(
-        ca: &CaAuthority,
-        serial: u64,
-        role: PeerRole,
-        node_id: &str,
-    ) -> Result<(Vec<u8>, Vec<u8>)> {
-        let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
-        let dns = vec!["localhost".to_owned()];
-        let ips = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
-        let leaf = ca.sign_leaf(&LeafCertSpec {
-            serial,
-            role,
-            node_id,
-            dns_names: &dns,
-            ip_addrs: &ips,
-            pubkey_sec1: &kp.pubkey_sec1,
-            ttl_secs: LEAF_CERT_TTL_SECS,
-            now_unix_secs: now_secs(),
-        })?;
-        Ok((leaf.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
-    }
-
     pub fn issue_pki_dir(&self, role: PeerRole, node_id: &str) -> Result<PathBuf> {
         let serial = self.next_serial();
         let pki_dir = self.dir.path().join(format!("pki-{node_id}-{serial}"));
@@ -366,7 +311,7 @@ impl ConsoleCluster {
     }
 
     pub fn controller_client(&self, role: PeerRole, node_id: &str) -> Result<ControllerClient> {
-        let (cert, key) = Self::sign_leaf_bytes(&self.ca, self.next_serial(), role, node_id)?;
+        let (cert, key) = sign_leaf_bytes(&self.ca, self.next_serial(), role, node_id)?;
         ControllerClient::connect_mtls(
             vec![self.ctrl_seed.clone()],
             self.ca.cert_pem().as_bytes(),
@@ -376,7 +321,7 @@ impl ConsoleCluster {
     }
 
     pub fn direct_peer_pool(&self, role: PeerRole, node_id: &str) -> Result<DirectPeerPool> {
-        let (cert, key) = Self::sign_leaf_bytes(&self.ca, self.next_serial(), role, node_id)?;
+        let (cert, key) = sign_leaf_bytes(&self.ca, self.next_serial(), role, node_id)?;
         DirectPeerPool::new_mtls(self.ca.cert_pem().as_bytes(), &cert, &key)
     }
 
@@ -473,7 +418,7 @@ impl ConsoleCluster {
         name: &str,
         account: &str,
     ) -> Result<contracts::containers::Container> {
-        let (cert, key) = Self::sign_leaf_bytes(
+        let (cert, key) = sign_leaf_bytes(
             &self.ca,
             self.next_serial(),
             PeerRole::GatewayS3,
@@ -552,13 +497,13 @@ impl ConsoleCluster {
         &self,
         on_auth_upsert: AuthUpsertHook,
     ) -> Result<(ServerHandle, String)> {
-        let (srv_cert, srv_key) = Self::sign_leaf_bytes(
+        let (srv_cert, srv_key) = sign_leaf_bytes(
             &self.ca,
             self.next_serial(),
             PeerRole::Controller,
             "ctrl-proxy",
         )?;
-        let (cli_cert, cli_key) = Self::sign_leaf_bytes(
+        let (cli_cert, cli_key) = sign_leaf_bytes(
             &self.ca,
             self.next_serial(),
             PeerRole::Console,
@@ -918,7 +863,7 @@ async fn console_direct_health_guards_telemetry_and_audited_admin_ops() -> Resul
             let console_pki = dir.path().join("console-pki");
             sign_and_write_leaf(&ca, &console_pki, 11, PeerRole::Console, "console-direct")?;
             let (edge_cert, edge_key) =
-                ConsoleCluster::sign_leaf_bytes(&ca, 12, PeerRole::Edge, "edge-direct")?;
+                sign_leaf_bytes(&ca, 12, PeerRole::Edge, "edge-direct")?;
             let edge_client =
                 cluster_peer_http_client(&edge_cert, &edge_key, ca.cert_pem().as_bytes());
 
@@ -946,9 +891,7 @@ async fn console_direct_health_guards_telemetry_and_audited_admin_ops() -> Resul
                 .unwrap(),
             );
             let agent = AgentNode::start(cfg)?;
-            for shard in agent.microstore_router().shards().iter() {
-                shard.runtime().read_fence()?;
-            }
+            fence_agent_shards(&agent)?;
 
             let spec: TableSpec = serde_json::from_str(
                 r#"{"name":"docs-vec","ownership":{"User":{"namespace":"root"}},"key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"Number"}},"lsis":[],"gsis":[],"vector_indexes":[{"name":"emb_idx","vector_attr":"emb","dimension":4,"metric":"Cosine","quantization":"Int8Scalar","nlist":4}],"sparse_indexes":[{"name":"bm25_body","attribute":"body","metric":{"Bm25":{"k1_millis":1200,"b_millis":750}},"tokenizer":"UnicodeWordCjk2Gram"}],"payload_indexes":[{"name":"pl_tenant","attribute":"tenant","field_type":"Keyword"},{"name":"pl_tags","attribute":"tags","field_type":"TagSet"}],"multi_vector_indexes":[{"name":"mv_colbert","attribute":"tok_embs","dimensions":4,"metric":"Dot","compression":"RaBitQ4"}],"ttl":{"attr_name":"ttl","enabled":true},"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1700000000000}"#,
@@ -1256,8 +1199,7 @@ async fn console_tenant_isolation_branches_as_of_and_route_iam() -> Result<()> {
     });
     (tc.auth.public_origin, tc.auth.allow_insecure_loopback) = (origin.clone(), true);
     let tg = TableGatewayNode::start(tc).await?;
-    let (ec, ek) =
-        ConsoleCluster::sign_leaf_bytes(&cluster.ca, cluster.next_serial(), PeerRole::Edge, "e")?;
+    let (ec, ek) = sign_leaf_bytes(&cluster.ca, cluster.next_serial(), PeerRole::Edge, "e")?;
     let ca = cluster.ca.cert_pem().as_bytes();
     let etls = gateway_kit::http::ClusterTlsReloader::new().install_material(&ec, &ek, ca)?;
     let gw = s3_gw.s3_addr().to_string();
@@ -1341,7 +1283,7 @@ PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":0,
         serde_json::from_value(json!({"namespace":"tenant-b"})).unwrap(),
     )?;
     let bucket_b = cluster.create_owned_bucket(authority, "bucket-b", "tenant-b")?;
-    let (seed_c, seed_k) = ConsoleCluster::sign_leaf_bytes(
+    let (seed_c, seed_k) = sign_leaf_bytes(
         &cluster.ca,
         cluster.next_serial(),
         PeerRole::Console,

@@ -38,7 +38,6 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::watch,
-    task::JoinHandle,
 };
 
 const SQS_JSON_CONTENT_TYPE: &str = "application/x-amz-json-1.0";
@@ -439,8 +438,7 @@ struct AuthzHarness {
     authority: Arc<auth::Authority>,
     auth_table: Arc<FaultableAuthTable>,
     addr: SocketAddr,
-    stop: watch::Sender<bool>,
-    srv: JoinHandle<model::Result<()>>,
+    server: crate::stack_support::StopTask,
     all: Key,
     root_scoped: Key,
     other_scoped: Key,
@@ -474,14 +472,6 @@ impl AuthzHarness {
             .ensure_table(&contracts::table::platform_specs::auth_sessions_spec())
             .unwrap();
         *auth_table.sessions_table.lock() = Some(sessions_tid);
-        let sess = authority
-            .local_login(
-                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                "admin",
-                "GwSqs-Test-Admin-1234!".to_owned().into(),
-            )
-            .await
-            .unwrap();
         let mut keys = Vec::new();
         for (name, policy) in [
             ("root-scoped", sqs_policy("arn:aws:sqs:us-east-1:root:*")),
@@ -494,24 +484,11 @@ impl AuthzHarness {
                 r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:*","Resource":"*"},{"Effect":"Deny","Action":"sqs:GetQueueUrl","Resource":"*"}]}"#.to_owned(),
             ),
         ] {
-            let created = authority
-                .create_static_key(
-                    &sess.cookie,
-                    &sess.csrf_token,
-                    auth::static_key::CreateStaticKeyRequest {
-                        name: name.into(),
-                        description: "gw-sqs namespace authz test".into(),
-                        namespace: None,
-                        role_arn: None,
-                        policy_json: Some(policy),
-                        expires_at: None,
-                    },
-                )
-                .await
-                .unwrap();
+            let (ak, sk) =
+                crate::common::auth_helpers::mint_akia_key_root(&authority, name, &policy).await;
             keys.push(Key {
-                ak: created.access_key,
-                sk: created.secret_access_key.expose_secret().to_owned(),
+                ak,
+                sk,
                 token: None,
             });
         }
@@ -523,18 +500,7 @@ impl AuthzHarness {
             sk: all_sk,
             token: None,
         };
-        authority
-            .authz_store()
-            .upsert_namespace(
-                &auth::authz::ActorAuthority::root(),
-                auth::authz::UpsertNamespaceInput {
-                    namespace: "tenant-a".into(),
-                    display_name: None,
-                    description: None,
-                    boundary_policy_json: None,
-                },
-            )
-            .unwrap();
+        crate::common::auth_helpers::ensure_namespace(&authority, "tenant-a");
         let tenant_root_scoped =
             tenant_a_session(&authority, "root-scoped", "arn:aws:sqs:us-east-1:root:*").await;
         let tenant_scoped = tenant_a_session(
@@ -576,8 +542,7 @@ impl AuthzHarness {
             authority,
             auth_table,
             addr,
-            stop,
-            srv,
+            server: crate::stack_support::StopTask::new(stop, srv),
             all,
             root_scoped,
             other_scoped,
@@ -639,8 +604,7 @@ impl AuthzHarness {
     }
 
     async fn stop(self) {
-        let _ = self.stop.send(true);
-        self.srv.await.unwrap().unwrap();
+        self.server.shutdown().await.unwrap();
     }
 }
 
@@ -886,15 +850,11 @@ async fn sqs_namespace_sts_cross_namespace_and_queue_policy_authz() {
     let doc = xmltree::Element::parse(xml_body.as_bytes()).unwrap();
     assert_eq!(doc.name, "ReceiveMessageResponse");
     assert_eq!(
-        doc.get_child("ReceiveMessageResult")
-            .unwrap()
-            .get_child("Message")
-            .unwrap()
-            .get_child("Body")
-            .unwrap()
-            .get_text()
-            .as_deref(),
-        Some("hello")
+        crate::common::auth_helpers::xml_child_text(
+            &doc,
+            &["ReceiveMessageResult", "Message", "Body"]
+        ),
+        "hello"
     );
     let (st, head, err_json) = h
         .json_full(
@@ -920,17 +880,9 @@ async fn sqs_namespace_sts_cross_namespace_and_queue_policy_authz() {
     assert_eq!(
         (
             edoc.name.as_str(),
-            edoc.get_child("Error")
-                .unwrap()
-                .get_child("Code")
-                .unwrap()
-                .get_text()
-                .as_deref()
+            crate::common::auth_helpers::xml_child_text(&edoc, &["Error", "Code"]).as_str()
         ),
-        (
-            "ErrorResponse",
-            Some("AWS.SimpleQueueService.NonExistentQueue")
-        )
+        ("ErrorResponse", "AWS.SimpleQueueService.NonExistentQueue")
     );
 
     let orders = h
@@ -962,28 +914,19 @@ async fn sqs_namespace_sts_cross_namespace_and_queue_policy_authz() {
         .messages[0]
         .receipt_handle
         .clone();
-    let sess = h
-        .authority
-        .local_login(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            "admin",
-            "GwSqs-Test-Admin-1234!".to_owned().into(),
-        )
-        .await
-        .unwrap();
     let del_payload = serde_json::json!({"QueueUrl": orders.queue_url, "Entries": [{"Id": "0", "ReceiptHandle": rh}]});
     for (name, action, want) in [
         ("sqs-delete-only", "sqs:DeleteMessage", 200),
         ("sqs-receive-only", "sqs:ReceiveMessage", 403),
     ] {
-        let k = h.authority.create_static_key(&sess.cookie, &sess.csrf_token, auth::static_key::CreateStaticKeyRequest {
-            name: name.into(), description: name.into(), namespace: None, role_arn: None,
-            policy_json: Some(format!(r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"{action}","Resource":"arn:aws:sqs:us-east-1:root:orders"}}]}}"#)),
-            expires_at: None,
-        }).await.unwrap();
+        let policy = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"{action}","Resource":"arn:aws:sqs:us-east-1:root:orders"}}]}}"#
+        );
+        let (ak, sk) =
+            crate::common::auth_helpers::mint_akia_key_root(&h.authority, name, &policy).await;
         let key = Key {
-            ak: k.access_key,
-            sk: k.secret_access_key.expose_secret().to_owned(),
+            ak,
+            sk,
             token: None,
         };
         let (st, body) = h
@@ -1421,21 +1364,19 @@ async fn fifo_receive_request_attempt_id_json_and_query_through_gateway() {
     .await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
     let doc = xmltree::Element::parse(raw.as_slice()).unwrap();
-    let xmsg = doc
-        .get_child("ReceiveMessageResult")
-        .unwrap()
-        .get_child("Message")
-        .unwrap();
     assert_eq!(
-        xmsg.get_child("MessageId").unwrap().get_text().as_deref(),
-        Some(first_id.as_str())
+        crate::common::auth_helpers::xml_child_text(
+            &doc,
+            &["ReceiveMessageResult", "Message", "MessageId"]
+        ),
+        first_id
     );
     assert_eq!(
-        xmsg.get_child("ReceiptHandle")
-            .unwrap()
-            .get_text()
-            .as_deref(),
-        Some(first_rh.as_str())
+        crate::common::auth_helpers::xml_child_text(
+            &doc,
+            &["ReceiveMessageResult", "Message", "ReceiptHandle"]
+        ),
+        first_rh
     );
 
     // Standard queue rejects ReceiveRequestAttemptId on both JSON and Query wire protocols.
@@ -1456,13 +1397,8 @@ async fn fifo_receive_request_attempt_id_json_and_query_through_gateway() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
     let edoc = xmltree::Element::parse(raw.as_slice()).unwrap();
     assert_eq!(
-        edoc.get_child("Error")
-            .unwrap()
-            .get_child("Code")
-            .unwrap()
-            .get_text()
-            .as_deref(),
-        Some("InvalidParameterValue")
+        crate::common::auth_helpers::xml_child_text(&edoc, &["Error", "Code"]),
+        "InvalidParameterValue"
     );
 
     // Protocol-specific malformed values: empty string & non-string type on JSON; empty & URL-decoded space on Query.

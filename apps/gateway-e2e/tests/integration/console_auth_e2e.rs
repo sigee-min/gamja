@@ -239,7 +239,8 @@ async fn console_auth_workload_oidc_hot_reload_and_restart_persistence() -> Resu
         cluster
             .controller
             .store()
-            .external_auth_config()
+            .external_auth_runtime_config()
+            .config
             .workload_oidc_issuers
             .is_empty()
     );

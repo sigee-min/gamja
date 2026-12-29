@@ -1,15 +1,12 @@
-use crate::cluster::sign_and_write_leaf;
-use contracts::{
-    agent::AgentAdmin,
-    controller::{AgentRecord, PeerRole},
+use crate::cluster::{
+    AgentEnrollMeta, enroll_agent, fence_agent_shards, k4_cluster_agent_cfg, sign_and_write_leaf,
 };
-use gamja_agent::AgentNode;
-use gamja_controller::{ControllerNode, store::ControllerCommand};
+use contracts::controller::PeerRole;
+use gamja_agent::{AgentNode, test_support::replicated_pair};
+use gamja_controller::ControllerNode;
 use model::Result;
 use pki::CaAuthority;
 use std::path::Path;
-
-use gamja_agent::test_support::replicated_pair;
 
 pub fn enrolled_pair(
     root: &Path,
@@ -17,12 +14,12 @@ pub fn enrolled_pair(
     seed: &str,
     controller: &ControllerNode,
 ) -> Result<[AgentNode; 2]> {
-    use replicated_pair::{ReplSpec, attach_repl, bind_ephemeral_listeners, k4_agent_cfg};
+    use replicated_pair::{ReplSpec, attach_repl, bind_ephemeral_listeners};
     let mut listeners = bind_ephemeral_listeners(2).into_iter();
     let primary = listeners.next().unwrap();
     let follower = listeners.next().unwrap();
     let addresses = [primary.addr(), follower.addr()];
-    let start = |i: usize, listener| -> Result<(AgentNode, String)> {
+    let start = |i: usize, listener| -> Result<(AgentNode, AgentEnrollMeta)> {
         let peer = 1 - i;
         let names = ["agent-1", "agent-2"];
         let racks = ["rack-a", "rack-b"];
@@ -30,10 +27,15 @@ pub fn enrolled_pair(
         let dir = root.join(node);
         let pki = dir.join("pki");
         sign_and_write_leaf(ca, &pki, 204 + i as u64, PeerRole::Agent, node)?;
-        let mut cfg = k4_agent_cfg(node, racks[i], &dir.join("data"), addresses[i], false, 32);
-        cfg.security.tls_dir = None;
-        cfg.cluster =
-            Some(toml::from_str(&format!("controller_seeds=[{seed:?}]\npki_dir={pki:?}")).unwrap());
+        let mut cfg = k4_cluster_agent_cfg(
+            node,
+            racks[i],
+            &dir.join("data"),
+            addresses[i],
+            32,
+            seed,
+            &pki,
+        )?;
         attach_repl(
             &mut cfg,
             ReplSpec {
@@ -47,44 +49,17 @@ pub fn enrolled_pair(
                 root: &dir,
             },
         );
-        let media_class = cfg.storage.media_class_str().to_owned();
-        Ok((AgentNode::start_with_listener(cfg, listener)?, media_class))
+        let meta = AgentEnrollMeta::from_cfg(&cfg);
+        Ok((AgentNode::start_with_listener(cfg, listener)?, meta))
     };
-    let [(n0, mc0), (n1, mc1)] = [start(0, primary)?, start(1, follower)?];
+    let [(n0, m0), (n1, m1)] = [start(0, primary)?, start(1, follower)?];
     let nodes = [n0, n1];
-    let media_classes = [mc0, mc1];
     // Placement verifies the committed peer set and reachable quorum. Compact
     // heartbeats alone do not carry the peer statuses from the replication lanes.
-    for shard in nodes[0].microstore_router().shards().iter() {
-        shard.runtime().read_fence()?;
-    }
-    for (node, media_class) in nodes.iter().zip(media_classes) {
+    fence_agent_shards(&nodes[0])?;
+    for (node, meta) in nodes.iter().zip([m0, m1]) {
         assert_eq!(node.microstore_router().shards().len(), 4);
-        let status = node.agent_admin().status()?;
-        let record = AgentRecord {
-            replica_id: status.replica_id,
-            pool_id: status.pool_id.clone(),
-            node_id: status.node_id.clone(),
-            rack: status.rack.clone(),
-            rpc_addr: node.rpc_addr().to_string(),
-            metrics_addr: None,
-            role: status.role,
-            node_state: status.node_state,
-            last_heartbeat_ms: model::time::now_ms(),
-            last_status: Some(status),
-            zone: None,
-            media_class: Some(media_class),
-            tier_role: None,
-            labels: Default::default(),
-            primary_affinity: None,
-            disks: Vec::new(),
-        };
-        controller
-            .consensus()
-            .propose(ControllerCommand::UpsertAgent {
-                record: Box::new(record),
-            })?
-            .into_result()?;
+        enroll_agent(controller, node, meta)?;
     }
     Ok(nodes)
 }

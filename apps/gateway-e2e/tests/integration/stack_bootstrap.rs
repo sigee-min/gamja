@@ -4,11 +4,13 @@
 //! fresh store without pre-seeding `auth_policies`, `auth_resource_policies`, or
 //! `shield_quarantine`.
 
-use crate::console_e2e::ConsoleCluster;
-use auth::{sigv4::sign_request, static_key::CreateStaticKeyRequest};
+use crate::{
+    cluster::{direct_agent_pool, sign_leaf_bytes},
+    common::auth_helpers::{bind_public_lease, mint_akia_creds_root, signed_stack_http_request},
+    console_e2e::ConsoleCluster,
+};
 use contracts::{
     controller::PeerRole,
-    headers::STACK_MUTATION,
     stack_rpc::{
         LeaseIntent, StackTarget,
         iam::{Observation, Observe},
@@ -23,14 +25,11 @@ use contracts::{
     },
 };
 use model::{Error, Result};
-use serde_json::{Value, json};
+use serde_json::Value;
 use stack::engine::StackStatePort;
 use stack_client::StackRegistryClient;
 use std::time::Duration;
-use transport::{
-    AgentEndpoint, AgentPool, AgentPoolConfig, http_client::HttpRequest,
-    public_client::credentials::Credentials,
-};
+use transport::public_client::credentials::Credentials;
 
 fn table_present(agent: &gamja_agent::AgentNode, name: &str) -> Result<bool> {
     let router = agent
@@ -44,60 +43,8 @@ fn table_present(agent: &gamja_agent::AgentNode, name: &str) -> Result<bool> {
 }
 
 const TEST_REGION: &str = "us-east-1";
-
-fn send_signed_console_request(
-    method: http::Method,
-    addr: std::net::SocketAddr,
-    path: &str,
-    origin: Option<&str>,
-    stack_header: &str,
-    body: bytes::Bytes,
-    creds: &Credentials,
-) -> Result<HttpRequest> {
-    let host = addr.to_string();
-    let mut signed = http::Request::builder()
-        .method(method.clone())
-        .uri(path)
-        .header("host", &host)
-        .header(STACK_MUTATION, stack_header);
-    if let Some(origin) = origin {
-        signed = signed.header("origin", origin);
-    }
-    let mut signed = signed.body(body.clone()).unwrap();
-    sign_request(
-        &mut signed,
-        creds,
-        TEST_REGION,
-        "iam",
-        model::time::now_secs(),
-    )?;
-
-    let url = format!("https://{addr}{path}");
-    let mut req = match method {
-        http::Method::GET => HttpRequest::get(url),
-        http::Method::POST => HttpRequest::post(url),
-        other => panic!("unsupported method {other}"),
-    };
-    for (name, value) in signed.headers() {
-        let key = name.as_str();
-        if key.eq_ignore_ascii_case("host") {
-            continue;
-        }
-        req = req
-            .header(key, value.to_str().unwrap())
-            .map_err(Error::backend)?;
-    }
-    req = req
-        .header("x-forwarded-proto", "https")
-        .map_err(Error::backend)?;
-    if !body.is_empty() {
-        req = req
-            .header("content-type", "application/json")
-            .map_err(Error::backend)?
-            .body(body.to_vec());
-    }
-    Ok(req)
-}
+const ROOT_ALL_POLICY: &str =
+    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_store_stack_bootstrap_enables_first_bound_observe_and_apply() -> Result<()> {
@@ -134,27 +81,24 @@ async fn empty_store_stack_bootstrap_enables_first_bound_observe_and_apply() -> 
     assert!(!table_present(&cluster.agent, &stack_registry_spec().name)?);
 
     // Creating a root static key does not create shield_quarantine.
-    let creds = create_root_admin_creds(
-        &authority,
-        "stack-bootstrap-key",
-        "empty-store bootstrap test",
-    )
-    .await?;
+    let creds = mint_akia_creds_root(&authority, "stack-bootstrap-key", ROOT_ALL_POLICY).await;
     assert!(!table_present(
         &cluster.agent,
         &shield_quarantine_spec().name
     )?);
 
     // 2. Acquire the first stack lease through the production agent registry path.
-    let (cli_cert, cli_key) = ConsoleCluster::sign_leaf_bytes(
+    let (cli_cert, cli_key) = sign_leaf_bytes(
         &cluster.ca,
         cluster.next_serial(),
         PeerRole::CliAdmin,
         "cli-admin-1",
     )?;
-    let pool = AgentPool::direct(
-        AgentEndpoint::direct(cluster.agent.rpc_addr()),
-        AgentPoolConfig::mtls(cluster.ca.cert_pem().as_bytes(), &cli_cert, &cli_key)?,
+    let pool = direct_agent_pool(
+        cluster.agent.rpc_addr(),
+        cluster.ca.cert_pem().as_bytes(),
+        &cli_cert,
+        &cli_key,
     )?;
     let registry = StackRegistryClient::new(pool, vec![]);
     let target = StackTarget::new("root", "app", "main");
@@ -202,7 +146,7 @@ async fn empty_store_stack_bootstrap_enables_first_bound_observe_and_apply() -> 
     assert!(table_present(&cluster.agent, &stack_registry_spec().name)?);
 
     // Derive the principal-bound public lease token just like stack-client.
-    let public_lease = bind_public_lease(&authority, &creds, &target, &lease).await?;
+    let public_lease = bind_public_lease(&authority, &creds, TEST_REGION, &target, &lease).await?;
 
     // 3. First bound SigV4 observation of an absent policy must reach ordinary
     //    absence (HTTP 200 + null), never HTTP 429 / FeatureNotActive.
@@ -277,22 +221,19 @@ async fn established_store_missing_guard_table_denies_without_recreating() -> Re
         )
         .await?;
     let authority = admin.authority().expect("admin authority").clone();
-    let creds = create_root_admin_creds(
-        &authority,
-        "stack-recovery-key",
-        "recovery missing-table test",
-    )
-    .await?;
+    let creds = mint_akia_creds_root(&authority, "stack-recovery-key", ROOT_ALL_POLICY).await;
 
-    let (cli_cert, cli_key) = ConsoleCluster::sign_leaf_bytes(
+    let (cli_cert, cli_key) = sign_leaf_bytes(
         &cluster.ca,
         cluster.next_serial(),
         PeerRole::CliAdmin,
         "cli-admin-recovery",
     )?;
-    let pool = AgentPool::direct(
-        AgentEndpoint::direct(cluster.agent.rpc_addr()),
-        AgentPoolConfig::mtls(cluster.ca.cert_pem().as_bytes(), &cli_cert, &cli_key)?,
+    let pool = direct_agent_pool(
+        cluster.agent.rpc_addr(),
+        cluster.ca.cert_pem().as_bytes(),
+        &cli_cert,
+        &cli_key,
     )?;
     let registry = StackRegistryClient::new(pool, vec![]);
     let target = StackTarget::new("root", "app", "main");
@@ -306,7 +247,7 @@ async fn established_store_missing_guard_table_denies_without_recreating() -> Re
         .await
         .map_err(|e| Error::backend_message(format!("acquire_lease failed: {e:?}")))?;
 
-    let public_lease = bind_public_lease(&authority, &creds, &target, &lease).await?;
+    let public_lease = bind_public_lease(&authority, &creds, TEST_REGION, &target, &lease).await?;
 
     // Drop shield_quarantine on the established store to simulate an unavailable
     // authorization guard table during recovery.
@@ -372,60 +313,6 @@ async fn established_store_missing_guard_table_denies_without_recreating() -> Re
     Ok(())
 }
 
-async fn create_root_admin_creds(
-    authority: &auth::Authority,
-    name: &str,
-    description: &str,
-) -> model::Result<Credentials> {
-    let key = authority
-        .create_static_key_as_root(CreateStaticKeyRequest {
-            name: name.into(),
-            description: description.into(),
-            namespace: None,
-            role_arn: None,
-            policy_json: Some(
-                json!({
-                    "Version": "2012-10-17",
-                    "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]
-                })
-                .to_string(),
-            ),
-            expires_at: None,
-        })
-        .await?;
-    Ok(Credentials {
-        access_key_id: key.access_key,
-        secret_access_key: key.secret_access_key,
-        session_token: None,
-        expires_at: None,
-    })
-}
-
-async fn bind_public_lease(
-    authority: &auth::Authority,
-    creds: &Credentials,
-    target: &StackTarget,
-    lease: &contracts::stack_rpc::Lease,
-) -> model::Result<contracts::stack_rpc::Lease> {
-    let session = authority
-        .signing_session(&creds.access_key_id)
-        .await?
-        .expect("static key signing session");
-    let principal = session.authz_principal().expect("authz principal");
-    let mut public_lease = lease.clone();
-    public_lease.token = contracts::stack_rpc::publication::Publication {
-        session: contracts::stack_rpc::publication::SigningSession::verified(&creds.access_key_id)?,
-        account: principal.namespace(),
-        arn: principal.arn(),
-        userid: principal.userid(),
-        region: "us-east-1",
-        target,
-        destroy: false,
-    }
-    .issue(lease, &lease.token)?;
-    Ok(public_lease)
-}
-
 async fn send_observe_policy(
     cluster: &ConsoleCluster,
     admin_addr: std::net::SocketAddr,
@@ -440,10 +327,11 @@ async fn send_observe_policy(
         kind: Kind::IamPolicy,
         name: name.into(),
     };
-    let req = send_signed_console_request(
+    let req = signed_stack_http_request(
         http::Method::GET,
         admin_addr,
         &format!("/auth/v1/authz/policies/root/{name}"),
+        TEST_REGION,
         None,
         &observe.encode()?,
         bytes::Bytes::new(),
@@ -476,10 +364,11 @@ async fn send_create_app_read_policy(
         dependencies: Default::default(),
         payload: model::ChunkId::from_bytes(&body).0,
     };
-    let req = send_signed_console_request(
+    let req = signed_stack_http_request(
         http::Method::POST,
         admin_addr,
         "/auth/v1/authz/policies",
+        TEST_REGION,
         Some(origin),
         &mutation.encode(&body)?,
         body,

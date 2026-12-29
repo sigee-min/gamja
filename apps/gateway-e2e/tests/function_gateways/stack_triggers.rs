@@ -2,14 +2,14 @@
 //! with OnFailure routing, signed commit fencing, crash resume, S3 permission prerequisites,
 //! and branch target CoW isolation + destroy.
 
-use crate::common::{cluster, stack_support};
+use crate::common::{auth_helpers, cluster, stack_support};
 use crate::sandbox_worker;
 use crate::support::zip_bytes;
 
 use async_trait::async_trait;
-use auth::authz::{ActorAuthority, UpsertNamespaceInput};
+use auth_helpers::{ensure_namespace, mint_sts_creds_in_ns};
 use bytes::Bytes;
-use cluster::LeafIssuer;
+use cluster::{LeafIssuer, direct_agent_pool, k4_cluster_agent_cfg};
 use contracts::{
     branch_stack::{MemberService, MemberSpec},
     headers,
@@ -17,7 +17,6 @@ use contracts::{
         self,
         mutation::{Action, Kind, MutationContext, ServiceReply},
     },
-    table::PlatformTableClient,
 };
 use function::{
     dlq::DeadLetterQueue,
@@ -28,7 +27,7 @@ use function::{
     ports::AsyncInvocationQueue,
     store::{PlatformFunctionMetadataStore, SqsAsyncInvocationQueue},
 };
-use gamja_agent::{AgentNode, test_support::replicated_pair};
+use gamja_agent::AgentNode;
 use gamja_console::{ConsoleAdminNode, ConsoleConfig, ConsoleUserNode};
 use gamja_controller::ControllerNode;
 use gamja_edge::{config::UpstreamTarget, router::EdgeRole, test_support::EdgeUnderTest};
@@ -62,8 +61,8 @@ use stack::{
 };
 use stack_client::{DriverSet, StackDeployClient, StackRegistryClient};
 use stack_support::{
-    FixtureClock, StackRegistryServer, StaticCreds, ensure_auth_tables, lower_root_graph,
-    mint_operator_sts,
+    FixtureClock, StackRegistryServer, StaticCreds, StopTask, bootstrap_agent_authority,
+    configure_direct_gateway, lower_root_graph,
 };
 use std::{
     collections::BTreeMap,
@@ -74,10 +73,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use tokio::{net::TcpListener, sync::watch};
 use tokio_util::sync::CancellationToken;
 use transport::{
-    AgentEndpoint, AgentPool, AgentPoolConfig,
+    AgentPool,
     http_client::{HttpClient, HttpClientConfig, HttpRequest, HttpResponse},
     public_client::{
         AwsErrorCode, PublicApiError, PublicClient, RequestSigner, ServiceId,
@@ -159,29 +158,6 @@ async fn s3_call(
     api.call(ServiceId::S3, b.body(body).unwrap()).await
 }
 
-struct StopTask {
-    stop: watch::Sender<bool>,
-    task: Option<JoinHandle<model::Result<()>>>,
-}
-
-impl StopTask {
-    async fn shutdown(mut self) {
-        let _ = self.stop.send(true);
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
-    }
-}
-
-impl Drop for StopTask {
-    fn drop(&mut self) {
-        let _ = self.stop.send(true);
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
-    }
-}
-
 /// Ordered teardown: `workers` cancel before `agent` stops; `agent` stops its S3 event dispatcher
 /// before `fn_server` stops.
 struct StackHarness {
@@ -235,53 +211,38 @@ impl StackHarness {
         let origin = format!("http://{}", front_listener.local_addr()?);
 
         let agent_tls = pki.write_leaf(PeerRole::Agent, "agent-1")?;
-        let mut agent_cfg = replicated_pair::k4_agent_cfg(
+        let mut agent_cfg = k4_cluster_agent_cfg(
             "agent-1",
             "rack-a",
             &dir.path().join("data"),
             bind,
-            false,
             256,
-        );
-        agent_cfg.security.tls_dir = None;
+            &ctrl_seed,
+            &agent_tls,
+        )?;
         agent_cfg.network.max_blocking_workers = 16;
-        agent_cfg.cluster = Some(toml::from_str(&format!(
-            "controller_seeds = [{ctrl_seed:?}]\npki_dir = {agent_tls:?}"
-        ))?);
         let agent = AgentNode::start_with_clock(agent_cfg, clock.clone())?;
         let agent_addr = agent.rpc_addr();
 
-        let (ctrl_cert, ctrl_key) = pki.material(PeerRole::Controller, "ctrl-client")?;
-        let ctrl_pool = transport::DirectPeerPool::new_mtls(pki.ca_bytes(), &ctrl_cert, &ctrl_key)?;
-        let platform = PlatformTableClient::from_unified(Arc::new(
-            ctrl_pool
-                .table_client(agent_addr, Duration::from_secs(30))?
-                .with_platform(),
-        ));
-        ensure_auth_tables(&platform)?;
-
-        let mut auth_cfg = auth::Config::new(&origin)?;
-        auth_cfg.network.allow_insecure_loopback = true;
-        auth_cfg.providers.bootstrap_admin_password = Some(ADMIN_PASSWORD.to_owned().into());
-        let authority = auth::Authority::new(platform.clone(), auth_cfg).await?;
-        authority.authz_store().upsert_namespace(
-            &ActorAuthority::root(),
-            UpsertNamespaceInput {
-                namespace: "root".into(),
-                display_name: None,
-                description: None,
-                boundary_policy_json: None,
-            },
-        )?;
-        let admin = authority
-            .local_login(
-                Ipv4Addr::LOCALHOST.into(),
-                "admin",
-                ADMIN_PASSWORD.to_owned().into(),
-            )
-            .await?;
+        let (_controller, _platform, authority) = bootstrap_agent_authority(
+            agent_addr,
+            &pki,
+            "ctrl-client",
+            &origin,
+            ADMIN_PASSWORD,
+            &[],
+        )
+        .await?;
+        ensure_namespace(&authority, "root");
         let creds = Arc::new(StaticCreds(
-            mint_operator_sts(&authority, &admin, "stack-operator", "*").await?,
+            mint_sts_creds_in_ns(
+                &authority,
+                "root",
+                "stack-operator",
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#,
+                "stack-operator",
+            )
+            .await,
         ));
 
         let console_listener = TcpListener::bind(bind).await?;
@@ -338,15 +299,14 @@ impl StackHarness {
                 "gw-s3-1",
             ),
         ] {
-            base.bind = bind;
-            base.metrics_bind = None;
-            base.bootstrap = Some(transport::BootstrapSettings {
-                agent_addr: Some(agent_addr.to_string()),
-                tls_dir: Some(pki.write_leaf(role, name)?),
-                ..Default::default()
-            });
-            auth_s.public_origin = origin.clone();
-            auth_s.allow_insecure_loopback = true;
+            configure_direct_gateway(
+                base,
+                auth_s,
+                bind,
+                agent_addr,
+                pki.write_leaf(role, name)?,
+                &origin,
+            );
         }
         let table_node = TableGatewayNode::start_with_clock(table_cfg, clock.clone()).await?;
         let sqs_node = SqsGatewayNode::start_with_clock(sqs_cfg, clock.clone()).await?;
@@ -358,15 +318,8 @@ impl StackHarness {
         let s3_node = S3GatewayNode::start_with_clock(s3_cfg, clock.clone()).await?;
 
         let (fn_cert, fn_key) = pki.material(PeerRole::GatewayFunction, "gw-function-1")?;
-        let fn_pool = AgentPool::direct(
-            AgentEndpoint::direct(agent_addr),
-            AgentPoolConfig::mtls(pki.ca_bytes(), &fn_cert, &fn_key)?,
-        )?;
-        let (console_cert, console_key) = pki.material(PeerRole::Console, "console-probe-1")?;
-        let console_pool = AgentPool::direct(
-            AgentEndpoint::direct(agent_addr),
-            AgentPoolConfig::mtls(pki.ca_bytes(), &console_cert, &console_key)?,
-        )?;
+        let fn_pool = direct_agent_pool(agent_addr, pki.ca_bytes(), &fn_cert, &fn_key)?;
+        let console_pool = pki.direct_pool(agent_addr, PeerRole::Console, "console-probe-1")?;
         let fn_tls =
             ClusterTlsReloader::new().install_material(&fn_cert, &fn_key, pki.ca_bytes())?;
         let fn_tables = fn_pool.platform_tables();
@@ -546,10 +499,7 @@ impl StackHarness {
 
         Ok(Self {
             workers,
-            front: Some(StopTask {
-                stop: front_stop,
-                task: Some(front_task),
-            }),
+            front: Some(StopTask::new(front_stop, front_task)),
             registry: Some(registry),
             edge_data: Some(edge_data),
             edge_control: Some(edge_control),
@@ -569,10 +519,7 @@ impl StackHarness {
             _fn_pool: fn_pool,
             console_pool,
             agent: Some(agent),
-            fn_server: Some(StopTask {
-                stop: fn_stop,
-                task: Some(fn_task),
-            }),
+            fn_server: Some(StopTask::new(fn_stop, fn_task)),
             ctrl: Some(ctrl),
             _dir: dir,
             code_bucket,
@@ -594,7 +541,7 @@ impl StackHarness {
             w.shutdown(Duration::from_secs(5)).await;
         }
         if let Some(f) = self.front.take() {
-            f.shutdown().await;
+            let _ = f.shutdown().await;
         }
         if let Some(r) = self.registry.take() {
             let _ = r.shutdown().await;
@@ -627,7 +574,7 @@ impl StackHarness {
             let _ = tokio::task::spawn_blocking(move || agent.shutdown()).await;
         }
         if let Some(f) = self.fn_server.take() {
-            f.shutdown().await;
+            let _ = f.shutdown().await;
         }
         if let Some(c) = self.ctrl.take() {
             let _ = tokio::task::spawn_blocking(move || c.shutdown()).await;
