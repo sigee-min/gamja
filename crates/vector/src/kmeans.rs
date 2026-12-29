@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::{DistanceMetric, Error, Result, simd};
+use crate::{DistanceMetric, DistanceMetricExt, Error, Result, simd};
 
 /// Configuration for deterministic bounded K-means++ / Lloyd training.
 #[derive(Debug, Clone, Copy)]
@@ -52,7 +52,7 @@ impl KmeansModel {
         let mut best_idx = 0usize;
         let mut best_dist = f32::INFINITY;
         for list_idx in 0..self.nlist {
-            let d = centroid_distance(self.metric, vec, self.centroid(list_idx));
+            let d = self.metric.distance(vec, self.centroid(list_idx));
             if d < best_dist {
                 best_dist = d;
                 best_idx = list_idx;
@@ -64,7 +64,7 @@ impl KmeansModel {
     /// Populates `out` with the top `nprobe` nearest `(distance, list_idx)` centroids.
     pub fn top_nprobe(&self, query: &[f32], nprobe: usize, out: &mut Vec<(f32, usize)>) {
         select_nearest_candidates(
-            (0..self.nlist).map(|i| (centroid_distance(self.metric, query, self.centroid(i)), i)),
+            (0..self.nlist).map(|i| (self.metric.distance(query, self.centroid(i)), i)),
             nprobe,
             self.nlist,
             out,
@@ -184,7 +184,9 @@ pub(crate) fn train_kmeans_checked<E: From<Error>>(
             let mut best_c = 0usize;
             let mut best_d = f32::INFINITY;
             for c in 0..config.nlist {
-                let d = centroid_distance(config.metric, v, &centroids[c * dim..(c + 1) * dim]);
+                let d = config
+                    .metric
+                    .distance(v, &centroids[c * dim..(c + 1) * dim]);
                 if d < best_d {
                     best_d = d;
                     best_c = c;
@@ -244,15 +246,6 @@ pub(crate) fn train_kmeans_checked<E: From<Error>>(
         iters,
         inertia,
     })
-}
-
-#[inline]
-fn centroid_distance(metric: DistanceMetric, a: &[f32], b: &[f32]) -> f32 {
-    match metric {
-        DistanceMetric::L2 => simd::l2_squared_f32(a, b),
-        DistanceMetric::Cosine => simd::cosine_distance_f32(a, b),
-        DistanceMetric::Dot => -simd::dot_f32(a, b),
-    }
 }
 
 /// A stable sample order over resident vectors, or owned rows when cosine
