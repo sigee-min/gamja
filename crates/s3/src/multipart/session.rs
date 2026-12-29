@@ -81,34 +81,10 @@ pub(crate) async fn abort(
 
 /// Caller owns a storage-worker permit. The listener must never wait for this scan.
 pub(crate) fn cleanup_state(state: &crate::server::State) -> S3Result<usize> {
-    cleanup_at(state, 128, model::time::now_ms())
-}
-
-pub(super) fn reconcile_durable_quota(state: &crate::server::State) -> bool {
-    let Some(epoch) = state.quota.begin_reconcile() else {
-        return false;
-    };
-    let Ok((_, durable_bytes)) = read_quota(&state.s3_tables) else {
-        return false;
-    };
-    state.quota.finish_reconcile(epoch, durable_bytes)
-}
-
-fn cleanup_at(state: &crate::server::State, limit: usize, now_ms: u64) -> S3Result<usize> {
     let _cleanup_guard = state.lock_cleanup();
-    let mut remaining = limit.clamp(1, 128);
+    let mut remaining = 128;
     let mut removed = 0;
     let cursors = state.cleanup_cursors();
-    recover_pending_charges(
-        state,
-        cursors.pending_charges.as_deref(),
-        &mut remaining,
-        now_ms,
-    )?;
-    if remaining == 0 {
-        reconcile_durable_quota(state);
-        return Ok(removed);
-    }
     recover_pending_intents(state, cursors.pending_intents.as_deref(), &mut remaining)?;
     if remaining == 0 {
         reconcile_durable_quota(state);
@@ -122,6 +98,16 @@ fn cleanup_at(state: &crate::server::State, limit: usize, now_ms: u64) -> S3Resu
     removed += expire_stale_uploads(state, cursors.ttl_uploads.as_deref(), &mut remaining)?;
     reconcile_durable_quota(state);
     Ok(removed)
+}
+
+pub(super) fn reconcile_durable_quota(state: &crate::server::State) -> bool {
+    let Some(epoch) = state.quota.begin_reconcile() else {
+        return false;
+    };
+    let Ok((_, durable_bytes)) = read_quota(&state.s3_tables) else {
+        return false;
+    };
+    state.quota.finish_reconcile(epoch, durable_bytes)
 }
 
 fn mark_aborting(state: &crate::server::State, upload: &mut Loaded<Upload>) -> S3Result<()> {
@@ -138,33 +124,6 @@ fn mark_aborting(state: &crate::server::State, upload: &mut Loaded<Upload>) -> S
         condition: None,
     };
     save_upload(state, upload, &old_ttl, vec![work])
-}
-
-fn recover_pending_charges(
-    state: &crate::server::State,
-    after: Option<&str>,
-    remaining: &mut usize,
-    now_ms: u64,
-) -> S3Result<()> {
-    let (keys, next_cursor) =
-        query_multipart_keys(state, MP_PK_CHARGE, None, after, (*remaining).min(64))?;
-    for key in &keys {
-        if *remaining == 0 {
-            break;
-        }
-        *remaining -= 1;
-        if state.is_charge_reservation_active(key) {
-            continue;
-        }
-        quota::recover_charge_reservation_at(
-            state,
-            key,
-            now_ms,
-            contracts::table::MAX_TRANSACT_WRITE_ITEMS,
-        )?;
-    }
-    state.set_pending_charge_cursor(next_cursor);
-    Ok(())
 }
 
 fn recover_pending_intents(
