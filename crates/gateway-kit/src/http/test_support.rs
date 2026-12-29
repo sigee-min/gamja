@@ -146,22 +146,8 @@ where
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    h2_connect_at(client, addr, "localhost").await
-}
-
-/// Dial using the DNS name or IP SAN required by the scenario.
-pub async fn h2_connect_at<B>(
-    client: &ClusterTlsSlot,
-    addr: SocketAddr,
-    server_name: &str,
-) -> hyper::client::conn::http2::SendRequest<B>
-where
-    B: hyper::body::Body + Unpin + Send + 'static,
-    B::Data: Send,
-    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let name = pki::tls::parse_server_name(server_name).unwrap();
+    let name = pki::tls::parse_server_name("localhost").unwrap();
     let tls = client.load().connector.connect(name, tcp).await.unwrap();
     assert_eq!(tls.get_ref().1.alpn_protocol(), Some(pki::tls::ALPN_H2));
     let (sender, conn) =
@@ -263,7 +249,7 @@ pub fn signed_h2_request(
 
 impl SignedCall<'_> {
     /// Set the signed headers only. HTTP/1 sends Host while HTTP/2 uses :authority.
-    pub fn signed_builder(
+    fn signed_builder(
         &self,
         host: &str,
         access_key: &str,

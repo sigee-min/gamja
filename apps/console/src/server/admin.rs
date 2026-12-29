@@ -21,7 +21,6 @@ use model::{Error, Result};
 use serde::Serialize;
 use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
-use transport::DirectPeerPool;
 
 struct ConsoleApp {
     dashboard: Arc<Dashboard>,
@@ -124,33 +123,6 @@ impl ConsoleUi for ConsoleApp {
     }
 }
 
-/// Post-bootstrap admin wiring: mTLS telemetry peers and the autopilot proxy.
-struct AdminBootstrap {
-    telemetry_peers: Option<DirectPeerPool>,
-    autopilot: Arc<AutopilotProxy>,
-}
-
-fn admin_tls_reload() -> (
-    transport::bootstrap::TlsReloadCallback,
-    TelemetryPeerReloader,
-    Arc<parking_lot::RwLock<Option<Arc<AutopilotProxy>>>>,
-) {
-    let reloader = TelemetryPeerReloader::new();
-    let telemetry_cb = reloader.reload_callback();
-    let ap_slot: Arc<parking_lot::RwLock<Option<Arc<AutopilotProxy>>>> =
-        Arc::new(parking_lot::RwLock::new(None));
-    let ap_cb = Arc::clone(&ap_slot);
-    let on_tls_reload: transport::bootstrap::TlsReloadCallback =
-        Arc::new(move |cert_pem, key_pem, ca_pem| {
-            telemetry_cb(cert_pem, key_pem, ca_pem)?;
-            if let Some(proxy) = ap_cb.read().as_ref() {
-                proxy.reload_mtls(ca_pem, cert_pem, key_pem)?;
-            }
-            Ok(())
-        });
-    (on_tls_reload, reloader, ap_slot)
-}
-
 async fn build_console_ui(
     core: &ConsoleCore,
     provider: Arc<ClusterProvider>,
@@ -215,19 +187,16 @@ impl ConsoleAdminNode {
         auth_sync_gate: Option<crate::auth_ops::sync::AuthSyncWorkerGate>,
     ) -> Result<Self> {
         config.base.bind = listener.local_addr().map_err(Error::backend)?;
-        let (on_tls_reload, reloader, ap_slot) = admin_tls_reload();
-        let autopilot_url = config.autopilot_url.clone();
-        let (core, extra) = start_core(&config, Some(on_tls_reload), move |handle| {
-            let pki = handle.pki();
-            let telemetry_peers = reloader.bind_from_pki(pki.as_ref())?;
-            let autopilot = Arc::new(AutopilotProxy::new(autopilot_url.as_deref(), pki.as_ref())?);
-            *ap_slot.write() = Some(Arc::clone(&autopilot));
-            Ok(AdminBootstrap {
-                telemetry_peers,
-                autopilot,
-            })
+        let reloader = TelemetryPeerReloader::new();
+        let on_tls_reload = reloader.reload_callback();
+        let (core, telemetry_peers) = start_core(&config, Some(on_tls_reload), move |handle| {
+            reloader.bind_from_pki(handle.pki().as_ref())
         })
         .await?;
+        let autopilot = Arc::new(AutopilotProxy::new(
+            config.autopilot_url.as_deref(),
+            core.tls.clone(),
+        )?);
         // A deployment bootstrapped without a Controller commits its static providers here.
         if core.bootstrap.mode() == transport::ActiveBootstrapMode::DirectAgent {
             core.auth_sync.register_static().await;
@@ -235,7 +204,7 @@ impl ConsoleAdminNode {
 
         let mut provider = ClusterProvider::new(core.pool.clone(), core.controller.clone())
             .with_usage(Arc::clone(&core.backends.usage_provider) as _);
-        if let Some(peers) = extra.telemetry_peers.clone() {
+        if let Some(peers) = telemetry_peers {
             provider = provider.with_telemetry_peers(peers);
         }
         let provider = Arc::new(provider);
@@ -264,7 +233,7 @@ impl ConsoleAdminNode {
                 core.router_cfg.public_origin.clone(),
             )),
             console_ui: Arc::clone(&console_ui),
-            autopilot: Arc::clone(&extra.autopilot),
+            autopilot,
             ops,
             catalogs: Arc::new(ResourceCatalogs::new(&core.pool)),
             shield,

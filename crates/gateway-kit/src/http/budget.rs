@@ -38,11 +38,6 @@ impl BudgetedBody {
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
-
-    /// Number of bytes currently charged against the aggregate [`ByteBudget`].
-    pub const fn reserved_bytes(&self) -> usize {
-        self._guard.reserved()
-    }
 }
 
 impl Deref for BudgetedBody {

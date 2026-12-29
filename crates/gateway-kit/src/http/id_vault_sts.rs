@@ -21,7 +21,7 @@ use transport::{
 };
 
 /// TCP connect + TLS handshake deadline per new id-vault connection.
-pub const ID_VAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const ID_VAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Transport bound per id-vault peer RPC. Callers with an invocation deadline (execution-role
 /// credential fills) are bounded by that deadline first; this only caps a stalled peer otherwise.
 pub const ID_VAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);

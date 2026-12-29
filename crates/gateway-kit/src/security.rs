@@ -16,7 +16,7 @@ use contracts::{
         TableId, platform_specs::shield_quarantine_spec,
     },
 };
-use model::{Error, Result, time::now_secs};
+use model::{Error, Result};
 use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
@@ -34,11 +34,11 @@ mod authority;
 
 #[cfg(feature = "sigv4")]
 pub use auth::http::front_door::FrontDoorTransport;
+#[cfg(all(feature = "authority", feature = "http-mtls"))]
+pub(crate) use authority::open_readonly_gateway_authority_with_tables;
 #[cfg(feature = "authority")]
 pub use authority::{
-    GatewayAuthorizer, open_readonly_gateway_authority,
-    open_readonly_gateway_authority_with_tables, spawn_authority_security_sync,
-    sync_authority_security_state,
+    GatewayAuthorizer, spawn_authority_security_sync, sync_authority_security_state,
 };
 
 /// Default interval between stateless gateway security sync ticks (`1s`).
@@ -49,36 +49,16 @@ pub const DEFAULT_SECURITY_MAX_STALENESS_MS: u64 =
     model::DEFAULT_SECURITY_MAX_STALENESS_SECS * 1_000;
 
 /// Maximum number of active quarantine records accumulated during a single gateway sync pass.
-pub const MAX_QUARANTINE_RECORDS: usize = 16_384;
+const MAX_QUARANTINE_RECORDS: usize = 16_384;
 
 /// Maximum total encoded bytes accumulated across active quarantine records in a single sync pass (`16 MiB`).
-pub const MAX_QUARANTINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_QUARANTINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum total rows scanned (including expired/discarded rows) during a single quarantine sync pass.
-pub const MAX_QUARANTINE_SCANNED_ROWS: usize = 65_536;
+const MAX_QUARANTINE_SCANNED_ROWS: usize = 65_536;
 
 /// Maximum number of query pages fetched during a single quarantine sync pass.
-pub const MAX_QUARANTINE_SCAN_PAGES: usize = 64;
-
-/// Explicit memory and scan budgets enforced during quarantine snapshot synchronization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QuarantineSyncBudget {
-    pub max_records: usize,
-    pub max_bytes: usize,
-    pub max_scanned_rows: usize,
-    pub max_scan_pages: usize,
-}
-
-impl Default for QuarantineSyncBudget {
-    fn default() -> Self {
-        Self {
-            max_records: MAX_QUARANTINE_RECORDS,
-            max_bytes: MAX_QUARANTINE_BYTES,
-            max_scanned_rows: MAX_QUARANTINE_SCANNED_ROWS,
-            max_scan_pages: MAX_QUARANTINE_SCAN_PAGES,
-        }
-    }
-}
+const MAX_QUARANTINE_SCAN_PAGES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct QuarantineSyncState {
@@ -111,7 +91,6 @@ pub struct SecuritySyncTracker {
     synced: AtomicBool,
     last_sync_at_ms: AtomicU64,
     max_staleness_ms: u64,
-    quarantine_budget: QuarantineSyncBudget,
     quarantine_state: Mutex<Option<QuarantineSyncState>>,
 }
 
@@ -121,7 +100,6 @@ impl SecuritySyncTracker {
             synced: AtomicBool::new(now_ms > 0),
             last_sync_at_ms: AtomicU64::new(now_ms),
             max_staleness_ms,
-            quarantine_budget: QuarantineSyncBudget::default(),
             quarantine_state: Mutex::new(None),
         }
     }
@@ -132,23 +110,8 @@ impl SecuritySyncTracker {
             synced: AtomicBool::new(false),
             last_sync_at_ms: AtomicU64::new(0),
             max_staleness_ms,
-            quarantine_budget: QuarantineSyncBudget::default(),
             quarantine_state: Mutex::new(None),
         }
-    }
-
-    pub fn with_default_staleness(now_ms: u64) -> Self {
-        Self::new(now_ms, DEFAULT_SECURITY_MAX_STALENESS_MS)
-    }
-
-    /// Override the quarantine record/byte accumulation budgets enforced by tracked sync passes.
-    pub const fn with_quarantine_budget(mut self, budget: QuarantineSyncBudget) -> Self {
-        self.quarantine_budget = budget;
-        self
-    }
-
-    pub const fn quarantine_budget(&self) -> QuarantineSyncBudget {
-        self.quarantine_budget
     }
 
     pub fn has_synced(&self) -> bool {
@@ -168,23 +131,16 @@ impl SecuritySyncTracker {
         self.synced.store(true, Ordering::Release);
     }
 
-    /// True if never synced or `now_ms - last_sync_at_ms > max_staleness_ms`.
-    pub fn is_stale(&self, now_ms: u64, max_staleness_ms: u64) -> bool {
-        if !self.synced.load(Ordering::Acquire) {
-            return true;
-        }
-        now_ms.saturating_sub(self.last_sync_at_ms()) > max_staleness_ms
-    }
-
-    /// True if stale against this tracker's configured `max_staleness_ms`.
+    /// True if never synced or `now_ms - last_sync_at_ms > self.max_staleness_ms`.
     pub fn is_stale_configured(&self, now_ms: u64) -> bool {
-        self.is_stale(now_ms, self.max_staleness_ms)
+        !self.synced.load(Ordering::Acquire)
+            || now_ms.saturating_sub(self.last_sync_at_ms()) > self.max_staleness_ms
     }
 }
 
 impl Default for SecuritySyncTracker {
     fn default() -> Self {
-        Self::with_default_staleness(model::time::now_ms())
+        Self::new(model::time::now_ms(), DEFAULT_SECURITY_MAX_STALENESS_MS)
     }
 }
 
@@ -223,13 +179,13 @@ fn load_quarantine_revision(
         .transpose()
 }
 
-fn sync_quarantine_records_with(
+pub(crate) fn sync_quarantine_records_with(
     pool: &AgentPool,
-    cache: Option<&Mutex<Option<QuarantineSyncState>>>,
-    budget: QuarantineSyncBudget,
+    tracker: Option<&SecuritySyncTracker>,
     now: u64,
     apply_quarantine: impl FnOnce(Vec<QuarantinedPrincipal>) -> Result<()>,
 ) -> Result<()> {
+    let cache = tracker.map(|t| &t.quarantine_state);
     let tables = pool.platform_tables();
     let spec = shield_quarantine_spec();
     let Some(table_id) = tables.resolve_readonly(&spec.name)? else {
@@ -256,11 +212,10 @@ fn sync_quarantine_records_with(
         scanned_pages = scanned_pages.checked_add(1).ok_or_else(|| {
             Error::ResourceExhausted("quarantine snapshot scan page budget exceeded".into())
         })?;
-        if scanned_pages > budget.max_scan_pages {
+        if scanned_pages > MAX_QUARANTINE_SCAN_PAGES {
             return Err(Error::ResourceExhausted(
                 format!(
-                    "quarantine snapshot exceeded scan page budget ({})",
-                    budget.max_scan_pages
+                    "quarantine snapshot exceeded scan page budget ({MAX_QUARANTINE_SCAN_PAGES})"
                 )
                 .into(),
             ));
@@ -288,11 +243,10 @@ fn sync_quarantine_records_with(
             scanned_rows = scanned_rows.checked_add(1).ok_or_else(|| {
                 Error::ResourceExhausted("quarantine snapshot scanned row budget exceeded".into())
             })?;
-            if scanned_rows > budget.max_scanned_rows {
+            if scanned_rows > MAX_QUARANTINE_SCANNED_ROWS {
                 return Err(Error::ResourceExhausted(
                     format!(
-                        "quarantine snapshot exceeded scanned row budget ({})",
-                        budget.max_scanned_rows
+                        "quarantine snapshot exceeded scanned row budget ({MAX_QUARANTINE_SCANNED_ROWS})"
                     )
                     .into(),
                 ));
@@ -338,11 +292,10 @@ fn sync_quarantine_records_with(
             let next_count = raw_records.len().checked_add(1).ok_or_else(|| {
                 Error::ResourceExhausted("quarantine snapshot record budget exceeded".into())
             })?;
-            if next_count > budget.max_records {
+            if next_count > MAX_QUARANTINE_RECORDS {
                 return Err(Error::ResourceExhausted(
                     format!(
-                        "quarantine snapshot exceeded record budget ({})",
-                        budget.max_records
+                        "quarantine snapshot exceeded record budget ({MAX_QUARANTINE_RECORDS})"
                     )
                     .into(),
                 ));
@@ -350,11 +303,10 @@ fn sync_quarantine_records_with(
             let next_bytes = total_bytes.checked_add(raw.len()).ok_or_else(|| {
                 Error::ResourceExhausted("quarantine snapshot byte budget exceeded".into())
             })?;
-            if next_bytes > budget.max_bytes {
+            if next_bytes > MAX_QUARANTINE_BYTES {
                 return Err(Error::ResourceExhausted(
                     format!(
-                        "quarantine snapshot exceeded byte budget ({} bytes)",
-                        budget.max_bytes
+                        "quarantine snapshot exceeded byte budget ({MAX_QUARANTINE_BYTES} bytes)"
                     )
                     .into(),
                 ));
@@ -409,29 +361,11 @@ fn sync_quarantine_records_with(
     Ok(())
 }
 
-/// Resiliently synchronize quarantine state, revocation epoch, and authz policy epoch in one pass.
+/// Resiliently synchronize quarantine state, revocation epoch, and authz policy epoch in one
+/// pass, updating `tracker` only when all three hooks succeed.
 ///
 /// All three hooks execute unconditionally so a transient failure in one never masks or starves
-/// invalidation in the others. Returns the first error encountered, if any.
-pub fn sync_security_state(
-    pool: &AgentPool,
-    apply_quarantine: impl FnOnce(Vec<QuarantinedPrincipal>) -> Result<()>,
-    sync_revocation: impl FnOnce() -> Result<()>,
-    sync_authz_epoch: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let quarantine_res = sync_quarantine_records_with(
-        pool,
-        None,
-        QuarantineSyncBudget::default(),
-        now_secs(),
-        apply_quarantine,
-    );
-    let revocation_res = sync_revocation();
-    let authz_res = sync_authz_epoch();
-    quarantine_res.and(revocation_res).and(authz_res)
-}
-
-/// Run [`sync_security_state`] and update `tracker` only when all three hooks succeed.
+/// invalidation in the others.
 pub fn sync_security_state_tracked(
     tracker: &SecuritySyncTracker,
     pool: &AgentPool,
@@ -439,31 +373,9 @@ pub fn sync_security_state_tracked(
     sync_revocation: impl FnOnce() -> Result<()>,
     sync_authz_epoch: impl FnOnce() -> Result<()>,
 ) -> (SecuritySyncStatus, Result<()>) {
-    sync_security_state_tracked_at(
-        tracker,
-        pool,
-        model::time::now_ms(),
-        apply_quarantine,
-        sync_revocation,
-        sync_authz_epoch,
-    )
-}
-
-fn sync_security_state_tracked_at(
-    tracker: &SecuritySyncTracker,
-    pool: &AgentPool,
-    now_ms: u64,
-    apply_quarantine: impl FnOnce(Vec<QuarantinedPrincipal>) -> Result<()>,
-    sync_revocation: impl FnOnce() -> Result<()>,
-    sync_authz_epoch: impl FnOnce() -> Result<()>,
-) -> (SecuritySyncStatus, Result<()>) {
-    let quarantine_res = sync_quarantine_records_with(
-        pool,
-        Some(&tracker.quarantine_state),
-        tracker.quarantine_budget,
-        now_ms / 1_000,
-        apply_quarantine,
-    );
+    let now_ms = model::time::now_ms();
+    let quarantine_res =
+        sync_quarantine_records_with(pool, Some(tracker), now_ms / 1_000, apply_quarantine);
     let revocation_res = sync_revocation();
     let authz_res = sync_authz_epoch();
     let status = SecuritySyncStatus {

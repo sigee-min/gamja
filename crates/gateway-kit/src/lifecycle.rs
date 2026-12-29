@@ -162,6 +162,7 @@ pub struct GatewayProbes {
 
 #[cfg(feature = "authority")]
 impl GatewayProbes {
+    #[cfg(feature = "http-mtls")]
     pub(crate) fn bind(metrics_bind: Option<SocketAddr>, pool: AgentPool) -> Result<Self> {
         let ready = Arc::new(AtomicBool::new(false));
         let extra_metrics = Arc::new(OnceLock::<ExtraMetricsProvider>::new());
@@ -537,7 +538,12 @@ impl GatewayLifecycle {
         let Some(boot) = &self.drain.bootstrap else {
             return Ok(());
         };
-        crate::security::sync_security_state(boot.agent_pool(), apply, || Ok(()), || Ok(()))
+        crate::security::sync_quarantine_records_with(
+            boot.agent_pool(),
+            None,
+            model::time::now_secs(),
+            apply,
+        )
     }
 
     pub fn exit_future(

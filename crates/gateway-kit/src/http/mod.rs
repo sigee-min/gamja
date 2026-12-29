@@ -31,13 +31,13 @@ pub use client::{
 };
 #[cfg(feature = "http-mtls")]
 pub use cluster_tls::{
-    ClusterTlsReloader, ClusterTlsSlot, ListenerTlsAcceptor, MAX_TLS_PEM_BYTES, VerifiedPeer,
-    serve_api_http, verified_edge_peer, verified_peer,
+    ClusterTlsReloader, ClusterTlsSlot, ListenerTlsAcceptor, MAX_TLS_PEM_BYTES, serve_api_http,
+    verified_edge_peer, verified_peer,
 };
 pub use deadline::{DeadlineBody, DeadlineLease, PermitLease};
 pub use h2::Http2Tuning;
 #[cfg(feature = "http-mtls")]
-pub use id_vault_sts::{ID_VAULT_CONNECT_TIMEOUT, ID_VAULT_REQUEST_TIMEOUT, IdVaultStsClient};
+pub use id_vault_sts::{ID_VAULT_REQUEST_TIMEOUT, IdVaultStsClient};
 #[cfg(feature = "http-mtls")]
 pub use pki::{PeerPrincipal, PeerRole};
 pub use request_id::{
