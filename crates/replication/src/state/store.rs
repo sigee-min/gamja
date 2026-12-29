@@ -225,23 +225,23 @@ impl ReplState {
         })
     }
 
-    pub(crate) fn cast_vote(
+    pub(crate) fn persist_vote(
         &self,
-        request: &contracts::controller::VoteRequest,
-        last: contracts::replication::LogCursor,
-    ) -> Result<(ReplMeta, bool)> {
-        let mut granted = false;
-        let meta = self.update_authority(|meta| {
-            let decision =
-                crate::evaluate_vote_request(meta.current_term, meta.voted_for, last, request);
-            meta.observe_term(decision.term);
-            granted = decision.granted && meta.leader.is_none_or(|id| id == request.candidate);
-            if granted {
-                meta.voted_for = decision.voted_for;
+        previous: ReplMeta,
+        term: AuthorityTerm,
+        vote: Option<ReplicaId>,
+    ) -> Result<ReplMeta> {
+        self.update_authority(|meta| {
+            if meta.current_term != previous.current_term
+                || meta.voted_for != previous.voted_for
+                || meta.leader != previous.leader
+            {
+                return Err(Error::conflict("ballot superseded"));
             }
+            meta.observe_term(term);
+            meta.voted_for = vote;
             Ok(())
-        })?;
-        Ok((meta, granted))
+        })
     }
 
     /// Monotonically advance `current_term`, `committed_order`, and `committed_term`.

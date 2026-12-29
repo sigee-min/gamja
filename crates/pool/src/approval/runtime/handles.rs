@@ -125,16 +125,11 @@ impl Runtime {
         credit: Option<Credit>,
         copied_bytes: usize,
     ) -> Result<Pending<'_>> {
-        self.require_open()?;
-        self.require_healthy()?;
-        if self.is_follower() {
-            return Err(Error::Conflict(
-                "Tier 1 replica is a Follower; writes must route to the active Primary".into(),
-            ));
-        }
+        let ticket = self.ticket()?;
         let memory = self.bound.pool.store.reserve_memory(256 + copied_bytes)?;
         let receipt = self.bound.shared.executor.register(footprint)?;
         Ok(Pending {
+            ticket,
             runtime: self,
             receipt: Some(receipt),
             trace: trace::current(),
@@ -145,6 +140,7 @@ impl Runtime {
 }
 
 pub(in crate::approval) struct Pending<'a> {
+    ticket: replication::lane::Ticket,
     runtime: &'a Runtime,
     receipt: Option<Receipt>,
     trace: Option<Arc<Trace>>,
@@ -176,6 +172,7 @@ impl Pending<'_> {
         let trace = self.trace.take();
         let queued = trace.as_ref().map(|trace| trace.span(Stage::ApprovalQueue));
         let envelope = Job {
+            ticket: self.ticket,
             action,
             trace,
             queued,

@@ -14,10 +14,10 @@ impl ReplicationCluster {
     ) -> Result<Option<GroupPromotionResult>> {
         epoch.validate()?;
 
-        let _promote_guard = self.locks.promote_lock.lock();
+        let _promote_guard = self.promotion(true);
 
         let (current_role, existing_peers) = {
-            let guard = self.role.role_state.load();
+            let guard = self.role_snapshot();
             (guard.role, guard.peers.clone())
         };
         let quorum_peers: Vec<PeerEndpoint> = existing_peers
@@ -37,12 +37,7 @@ impl ReplicationCluster {
         );
         let own = epoch.agents.iter().find(|a| a.replica_id == me);
         let standing = Standing::of(own.map(|a| a.node_state), unavailable.contains(&me));
-        if standing == Standing::Out {
-            for coord in self.role.role_state.load().coordinators.values() {
-                coord.step_down(coord.term());
-            }
-            self.reconcile_deposed();
-        }
+        self.apply_standing(standing);
         if self
             .following()
             .is_some_and(|id| !unavailable.contains(&id))

@@ -345,3 +345,272 @@ impl History {
         matches
     }
 }
+
+#[cfg(test)]
+#[test]
+fn lane_protocol_orders() {
+    use crate::lane::{Event::*, Role, RoundKind::*, State as Lane};
+    use contracts::replication::AuthorityTerm as Term;
+    use std::collections::{HashSet, VecDeque};
+    let candidate = |n| ReplicaId([n; 16]);
+    let elect = |s: &mut Lane, t| {
+        s.transition(Observe(t, Some(candidate(1)))).unwrap();
+        s.transition(Establish(s.ticket)).unwrap();
+        assert!(s.writable().is_err());
+        s.transition(Barrier(s.ticket)).unwrap();
+        s.transition(Install(t)).unwrap();
+    };
+    let (mut states, mut transitions) = (0, 0);
+    let mut start = Lane::default();
+    elect(&mut start, Term(1));
+    let held = start.ticket;
+    for voters in 1..=3u8 {
+        for cause in [
+            Fence("disk".into()),
+            Fail,
+            Restrict(true, false),
+            StepDown(held),
+            Drain(held),
+        ] {
+            let mut queue = VecDeque::from([(
+                (start.clone(), [0u8; 3], 0u32, Vec::new(), 0u8),
+                Vec::<u8>::new(),
+            )]);
+            let mut seen = HashSet::new();
+            while let Some((state, path)) = queue.pop_front() {
+                if !seen.insert(state.clone()) {
+                    continue;
+                }
+                states += 1;
+                let before = &state.0;
+                let mut repaired = before.clone();
+                let recover = |s: &mut Lane| {
+                    let old = std::mem::take(s);
+                    s.ticket.generation = old.ticket.generation;
+                    s.transition(Observe(old.ticket.term, old.vote)).unwrap();
+                    s.transition(Recover(old.applied, old.committed, old.proposed))
+                        .unwrap();
+                };
+                recover(&mut repaired);
+                if repaired.committed > repaired.applied {
+                    repaired.transition(Applied(repaired.committed)).unwrap()
+                }
+                if repaired.proposed.is_some() {
+                    repaired.transition(Truncated(repaired.committed)).unwrap()
+                }
+                elect(&mut repaired, before.ticket.term.next().unwrap());
+                assert!(
+                    repaired.transition(Publish(repaired.ticket)).is_ok()
+                        && repaired.applied >= before.committed,
+                    "{path:?}"
+                );
+                if path.len() == 10 {
+                    continue;
+                }
+                for e in (1..16 + voters * 2).chain(22..27).chain([0]) {
+                    let (mut s, mut votes, mut used, mut job, mut leader) = state.clone();
+                    if used & (1 << e) != 0 {
+                        continue;
+                    }
+                    let mut trace = path.clone();
+                    trace.push(e);
+                    let check = |ok: bool| assert!(ok, "{voters} {cause:?} {trace:?}");
+                    match e {
+                        0 => {
+                            let mut lanes =
+                                [s.clone(), start.clone(), start.clone(), start.clone()];
+                            let width = if matches!(cause, Fence(_) | Fail) {
+                                2
+                            } else {
+                                1
+                            };
+                            for lane in &mut lanes[..width] {
+                                let _ = lane.transition(cause.clone());
+                            }
+                            for lane in &mut lanes[width..] {
+                                for event in [
+                                    Publish(held),
+                                    Append(held, 1),
+                                    Quorum(held, 1),
+                                    Applied(1),
+                                    Complete,
+                                ] {
+                                    check(lane.transition(event).is_ok())
+                                }
+                            }
+                            let l = &lanes[0];
+                            check(match cause {
+                                Fail => l.failed,
+                                Fence(_) => l.disk.is_some(),
+                                Restrict(..) => {
+                                    l.restricted
+                                        && l.role == before.role
+                                        && l.ticket == before.ticket
+                                }
+                                Drain(_) => l.writable().is_err() || before.ticket != held,
+                                _ => true,
+                            });
+                            if width == 2 || matches!(cause,StepDown(t) if before.ticket==t) {
+                                check(l.ticket != before.ticket)
+                            }
+                            if width == 2 {
+                                check(lanes[..2].iter().all(|l| l.writable().is_err()))
+                            }
+                            s = lanes[0].clone();
+                        }
+                        1 if used & 1 != 0 => {
+                            s.transition(Restrict(false, false)).unwrap();
+                            check(
+                                !s.restricted
+                                    && s.disk == before.disk
+                                    && s.failed == before.failed
+                                    && s.role == before.role,
+                            );
+                        }
+                        2 => s.transition(Follow).unwrap(),
+                        3 => {
+                            recover(&mut s);
+                            job.clear();
+                            check(
+                                s.writable().is_err()
+                                    && !s.failed
+                                    && s.disk.is_none()
+                                    && s.vote == before.vote,
+                            )
+                        }
+                        4 | 5 => {
+                            let t = if e == 4 { held } else { s.ticket };
+                            let ok = s.transition(Publish(t)).is_ok();
+                            check(
+                                ok == (before.role == Role::Leading
+                                    && before.disk.is_none()
+                                    && !before.failed
+                                    && t == before.ticket
+                                    && before.pending.is_none()),
+                            );
+                            if ok {
+                                job.push(t)
+                            }
+                        }
+                        6 | 22
+                            if !job.is_empty()
+                                && s.proposed.is_none()
+                                && (e == 6 || s.applied == 1) =>
+                        {
+                            check(s.transition(Append(job[0], s.committed + 1)).is_ok())
+                        }
+                        25 | 26
+                            if let Some((t, n)) = s.proposed
+                                && !job.is_empty()
+                                && n == u64::from(e - 24) =>
+                        {
+                            let admitted = s.transition(Round(t, Publication(n))).is_ok();
+                            check(
+                                admitted
+                                    == (s.ticket == t
+                                        && matches!(s.role, Role::Leading | Role::Draining)),
+                            );
+                            if !admitted {
+                                continue;
+                            }
+                            if s.role == Role::Draining {
+                                check(s.transition(Round(t, Admission)).is_err());
+                                check(s.transition(Round(t, Internal)).is_err());
+                            }
+                        }
+                        7 if voters > 1
+                            && let Some((t, n)) = s.proposed
+                            && n > s.committed
+                            && used & (1 << (24 + n)) != 0 =>
+                        {
+                            check(s.transition(Delay(t, n)).is_ok());
+                            check(s.writable().is_err());
+                        }
+                        8 if let Some((t, n)) = s.pending => {
+                            check(s.transition(Resend(t, n + 1)).is_err());
+                            check(
+                                s.transition(Resend(t, n)).is_ok()
+                                    == (s.role == Role::Leading && s.ticket == t),
+                            );
+                        }
+                        9 | 23
+                            if let Some((t, n)) = s.proposed
+                                && (e == 9) == (n == 1)
+                                && used & (1 << (24 + n)) != 0 =>
+                        {
+                            check(s.transition(Quorum(t, n + 1)).is_err());
+                            s.transition(Quorum(t, n)).unwrap();
+                            if !job.is_empty() {
+                                s.transition(Settled).unwrap();
+                            }
+                            check(s.committed == n);
+                        }
+                        10 | 24 if s.committed > s.applied && (e == 10) == (s.committed == 1) => {
+                            let n = s.committed;
+                            check(s.transition(Applied(n)).is_ok());
+                            check(s.transition(Applied(n)).is_err() && s.applied == n);
+                            if job.pop().is_some() {
+                                check(s.transition(Complete).is_ok())
+                            }
+                        }
+                        11 if leader == 1 && s.ticket.term < Term(2) && !s.failed => {
+                            s.transition(Observe(Term(2), Some(candidate(1)))).unwrap();
+                            let won = s.transition(Establish(s.ticket)).is_ok();
+                            check(
+                                won == (!s.restricted && s.disk.is_none() && job.is_empty())
+                                    && s.writable().is_err(),
+                            );
+                        }
+                        12 if s.role == Role::Establishing && s.proposed.is_none() => {
+                            check(s.transition(Barrier(s.ticket)).is_ok() == !s.restricted);
+                        }
+                        13 if s.role == Role::Elected => {
+                            check(s.transition(Install(Term(2))).is_ok() == !s.restricted);
+                        }
+                        14 if s.proposed.is_some() && leader == 2 => {
+                            check(s.transition(Truncated(0)).is_ok() == (s.committed == 0))
+                        }
+                        15 if s.pending.is_some() => check(s.writable().is_err()),
+                        16..22 => {
+                            let i = usize::from((e - 16) / 2);
+                            let id = 1 + e % 2;
+                            let mut ballot = Lane::default();
+                            let prior = (votes[i] > 0).then(|| candidate(votes[i]));
+                            ballot.transition(Observe(Term(2), prior)).unwrap();
+                            let vote = Observe(Term(2), Some(candidate(id)));
+                            if ballot.transition(vote).is_err() {
+                                continue;
+                            }
+                            check(votes[i] == 0);
+                            votes[i] = id;
+                            if votes.iter().filter(|&&v| v == id).count()
+                                >= contracts::replication::quorum_size(voters.into())
+                            {
+                                check(leader == 0 || leader == id);
+                                leader = id;
+                            }
+                        }
+                        _ => continue,
+                    }
+                    check(
+                        s.ticket.term >= before.ticket.term
+                            && s.committed >= before.committed
+                            && s.applied <= s.committed,
+                    );
+                    let mut stale = s.ticket;
+                    stale.generation += 1;
+                    check(s.transition(Publish(stale)).is_err());
+                    check(s.transition(Observe(Term::ZERO, None)).is_err());
+                    if s.role == Role::Establishing {
+                        check(s.transition(Install(s.ticket.term)).is_err())
+                    }
+
+                    used |= 1 << e;
+                    transitions += 1;
+                    queue.push_back(((s, votes, used, job, leader), trace))
+                }
+            }
+        }
+    }
+    eprintln!("lane states {states} transitions {transitions}");
+}

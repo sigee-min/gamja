@@ -1,4 +1,4 @@
-use super::{ActiveRoleState, PeerEndpoint, ReplicationCluster};
+use super::{PeerEndpoint, ReplicationCluster, RoleSnapshot};
 use crate::config::{MembershipChange, ReplicationRole};
 use contracts::{
     agent::NodeState,
@@ -12,14 +12,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-
-fn should_demote_primary(state: &ActiveRoleState, higher_term: AuthorityTerm) -> bool {
-    state.role == ReplicationRole::Primary
-        && state
-            .coordinators
-            .values()
-            .any(|c| c.is_stepped_down() || higher_term > c.term())
-}
 
 /// What the controller view lets this member do with leadership.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,48 +44,28 @@ fn non_quorum_peer_status(peer: &PeerEndpoint) -> PeerStatus {
 }
 
 impl ReplicationCluster {
-    pub(in crate::lifecycle) fn retire_coordinator(&self, coord: Arc<QuorumCoordinator>) {
-        coord.close_queues();
-        self.role.retired_coordinators.lock().push(coord);
-    }
-
-    pub(in crate::lifecycle) fn demote_to_follower_on_higher_term(
-        &self,
-        higher_term: AuthorityTerm,
-    ) {
-        if !should_demote_primary(&self.role.role_state.load(), higher_term) {
-            return;
-        }
-        let detached: Vec<Arc<QuorumCoordinator>> = {
-            let _write = self.role.role_state_lock.lock();
-            let current = self.role.role_state.load();
-            if !should_demote_primary(&current, higher_term) {
-                return;
-            }
-            let mut next = (**current).clone();
-            next.role = ReplicationRole::Follower;
-            let taken = std::mem::take(&mut next.coordinators)
-                .into_values()
-                .collect();
-            self.role.role_state.store(Arc::new(next));
-            taken
-        };
-        if let Some(presence) = self.role.presence.get() {
-            presence.forget();
-        }
-        let rt_old = self
+    pub(in crate::lifecycle) fn role_snapshot(&self) -> RoleSnapshot {
+        let coordinators: BTreeMap<_, _> = self
             .engines
-            .microstore_router
-            .demote_all_shards_to_follower();
-        for coord in detached {
-            coord.step_down(coord.term());
-            self.retire_coordinator(coord);
+            .lanes
+            .iter()
+            .filter_map(|l| Some((l.shard_id, l.runtime.quorum()?)))
+            .collect();
+        let role =
+            if coordinators.is_empty()
+                || self.engines.lanes.iter().any(|l| {
+                    !l.runtime.operator_fenced() && !coordinators.contains_key(&l.shard_id)
+                })
+            {
+                ReplicationRole::Follower
+            } else {
+                ReplicationRole::Primary
+            };
+        RoleSnapshot {
+            role,
+            coordinators,
+            peers: (**self.role.peers.load()).clone(),
         }
-        for (_, coord) in rt_old {
-            coord.step_down(coord.term());
-            self.retire_coordinator(coord);
-        }
-        self.wake_heartbeat();
     }
 
     /// Neither a fenced store nor any unhealthy lane.
@@ -107,46 +79,15 @@ impl ReplicationCluster {
     }
 
     pub(in crate::lifecycle) fn reconcile_deposed(&self) {
-        // An operator can withdraw individual disks. A journal fault still ends
-        // the member's authority across the whole fabric.
-        let state = self.role.role_state.load();
-        let withdrawn = |lane: &&super::ShardConsensusLane| lane.runtime.operator_fenced();
-        if self
-            .engines
-            .lanes
-            .iter()
-            .filter(withdrawn)
-            .any(|lane| state.coordinators.contains_key(&lane.shard_id))
+        let state = self.role_snapshot();
+        if !state.coordinators.is_empty()
+            && (state.role == ReplicationRole::Follower || !self.sound())
         {
-            let _write = self.role.role_state_lock.lock();
-            let mut next = (**self.role.role_state.load()).clone();
-            for lane in self.engines.lanes.iter().filter(withdrawn) {
-                // Keep the final coordinator for the full-member demotion below.
-                if next.coordinators.len() == 1 {
-                    break;
-                }
-                if let Some(coord) = next.coordinators.remove(&lane.shard_id) {
-                    self.retire_coordinator(coord);
-                }
+            if let Some(presence) = self.role.presence.get() {
+                presence.forget()
             }
-            self.role.role_state.store(Arc::new(next));
-        }
-        if !self.sound() {
-            for coord in self.role.role_state.load().coordinators.values() {
-                coord.step_down(coord.term());
-            }
-        }
-        let deposed_term = {
-            let guard = self.role.role_state.load();
-            guard
-                .coordinators
-                .values()
-                .filter(|c| c.is_stepped_down())
-                .map(|c| c.current_term())
-                .max()
-        };
-        if let Some(higher_term) = deposed_term {
-            self.demote_to_follower_on_higher_term(higher_term);
+            self.engines.microstore_router.set_all_follower_mode();
+            self.wake_heartbeat();
         }
     }
 
@@ -184,7 +125,7 @@ impl ReplicationCluster {
         if !self.sound() {
             return false;
         }
-        let state = self.role.role_state.load();
+        let state = self.role_snapshot();
         match state.role {
             ReplicationRole::Primary => self.engines.lanes.iter().all(|lane| {
                 lane.runtime.operator_fenced()
@@ -208,6 +149,17 @@ impl ReplicationCluster {
         .then_some(leader)
     }
 
+    pub(in crate::lifecycle) fn apply_standing(&self, standing: Standing) -> bool {
+        use replication::ApprovalApplyPort;
+        for lane in &self.engines.lanes {
+            let _ = lane.runtime.lane().send(replication::lane::Event::Restrict(
+                standing == Standing::Hold,
+                standing == Standing::Out,
+            ));
+        }
+        standing == Standing::Free
+    }
+
     /// Read the view each time: nothing about eligibility is remembered.
     pub(in crate::lifecycle) fn may_stand(&self) -> bool {
         if !self.sound() || self.engines.microstore_router.any_shard_fenced() {
@@ -221,7 +173,7 @@ impl ReplicationCluster {
                     .find(|a| a.replica_id == me)
                     .map(|a| a.node_state);
                 let unavailable = view.unavailable_replicas().any(|id| *id == me);
-                Standing::of(state, unavailable) == Standing::Free
+                self.apply_standing(Standing::of(state, unavailable))
             })
         })
     }
@@ -268,7 +220,7 @@ impl ReplicationCluster {
         for lane in &self.engines.lanes {
             lane.runtime.require_healthy()?;
         }
-        if self.role.role_state.load().role == ReplicationRole::Primary {
+        if self.role_snapshot().role == ReplicationRole::Primary {
             return Err(Error::conflict(
                 "primary stepped down; retry with the current leader",
             ));
@@ -282,12 +234,17 @@ impl ReplicationCluster {
         }
     }
 
+    pub(in crate::lifecycle) fn promotion(&self, wait: bool) -> Option<impl Drop + use<>> {
+        use replication::ApprovalApplyPort;
+        self.primary_lane().runtime.lane().campaign(wait)
+    }
+
     pub(crate) fn tick(&self) -> Result<()> {
-        let Some(_promotion) = self.locks.promote_lock.try_lock() else {
+        let Some(_promotion) = self.promotion(false) else {
             return Ok(());
         };
         self.reconcile_deposed();
-        let current = self.role.role_state.load_full();
+        let current = self.role_snapshot();
         if current.role == ReplicationRole::Primary {
             let mut result = Ok(());
             for coord in current.coordinators.values() {
@@ -411,7 +368,7 @@ impl ReplicationCluster {
 
     // The configured endpoints provide addresses. The ordered membership names
     // the retiring store, the replacement and the quorum for each step.
-    fn advance_membership(&self, state: &ActiveRoleState, change: MembershipChange) -> Result<()> {
+    fn advance_membership(&self, state: &RoleSnapshot, change: MembershipChange) -> Result<()> {
         let identity = |coord: &QuorumCoordinator, id| {
             let req = Ballot::Identify(coord.group(), coord.replica());
             let answer = if id == coord.replica() {
@@ -549,23 +506,13 @@ impl ReplicationCluster {
             ));
         }
         let primary = self.primary_lane();
-        let term = match primary.applier.current_term() {
-            // A fenced store cannot be read. The report still has to arrive.
-            Err(_) if any_unhealthy => self
-                .role
-                .retired_coordinators
-                .lock()
-                .last()
-                .map_or(AuthorityTerm::ZERO, |coord| coord.term()),
-            term => term?,
-        };
+        let term = primary.applier.current_term()?;
         let committed_order = primary.applier.committed_order();
         let peers = peers_snapshot.iter().map(non_quorum_peer_status).collect();
         Ok((term, committed_order, any_unhealthy, peers))
     }
 
     pub fn status(&self) -> Result<ReplicationStatus> {
-        self.reconcile_deposed();
         let local_entries = self.engines.local_shards.list_local_shards()?;
         let local_shards = u64::try_from(local_entries.len()).unwrap_or(u64::MAX);
         let local_shard_bytes = local_entries
@@ -576,8 +523,8 @@ impl ReplicationCluster {
         let last_reconcile = self.repair.healer.last_report();
         let applied_order = self.primary_lane().applier.applied_order();
         let (role, coordinators, peers_snapshot) = {
-            let guard = self.role.role_state.load();
-            (guard.role, guard.coordinators.clone(), guard.peers.clone())
+            let guard = self.role_snapshot();
+            (guard.role, guard.coordinators, guard.peers.clone())
         };
         let (term, committed_order, fenced, peers) =
             self.build_role_status_fields(&coordinators, &peers_snapshot)?;
@@ -600,37 +547,10 @@ impl ReplicationCluster {
     }
 
     pub fn shutdown_coordinator(&self) {
-        let active: Vec<Arc<QuorumCoordinator>> = {
-            let _write = self.role.role_state_lock.lock();
-            let current = self.role.role_state.load();
-            if !current.coordinators.is_empty() {
-                let mut next = (**current).clone();
-                let taken = std::mem::take(&mut next.coordinators)
-                    .into_values()
-                    .collect();
-                self.role.role_state.store(Arc::new(next));
-                taken
-            } else {
-                Vec::new()
-            }
-        };
-        for coord in active {
-            coord.shutdown();
+        for coord in self.role_snapshot().coordinators.values() {
+            coord.shutdown()
         }
-        for (_, coord) in self
-            .engines
-            .microstore_router
-            .demote_all_shards_to_follower()
-        {
-            coord.shutdown();
-        }
-        let retired = {
-            let mut guard = self.role.retired_coordinators.lock();
-            std::mem::take(&mut *guard)
-        };
-        for coord in retired {
-            coord.shutdown();
-        }
+        self.engines.microstore_router.set_all_follower_mode();
     }
 
     pub(crate) fn primary_term(&self) -> Result<AuthorityTerm> {
@@ -646,13 +566,13 @@ impl ReplicationCluster {
     ) -> Result<BTreeMap<u32, Arc<QuorumCoordinator>>> {
         self.reconcile_deposed();
         let coords = {
-            let guard = self.role.role_state.load();
+            let guard = self.role_snapshot();
             if guard.role != ReplicationRole::Primary || guard.coordinators.is_empty() {
                 return Err(Error::Conflict(
                     "operation requires an active primary replication role".into(),
                 ));
             }
-            guard.coordinators.clone()
+            guard.coordinators
         };
         if coords.len() != self.lane_count() || coords.values().any(|c| c.is_stepped_down()) {
             return Err(Error::Conflict(

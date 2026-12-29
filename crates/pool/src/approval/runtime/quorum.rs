@@ -1,181 +1,80 @@
-use super::{Action, QuorumMode, Runtime};
+use super::{Action, Runtime};
 use crate::{
     approval::{Footprint, Resource, table_kv},
     backup::worm::retention_change,
 };
 use bytes::Bytes;
 use model::{Error, Result};
-use std::sync::{Arc, atomic::Ordering};
+use replication::lane::{Event, Role, Ticket};
+use std::sync::Arc;
 
 impl Runtime {
     pub fn operator_fenced(&self) -> bool {
-        self.operator.get().is_some()
+        self.fence_reason().is_some()
     }
-
     pub(crate) fn fence_reason(&self) -> Option<String> {
-        self.operator.get().cloned()
+        self.lane.snapshot().disk
     }
-
     pub(crate) fn fence_lane(&self, reason: &str) -> bool {
-        let _exclusive = self.decisions.write();
-        if self.operator.set(reason.to_owned()).is_err() {
-            return false;
-        }
-        if let Some(coord) = self.quorum() {
-            coord.step_down(coord.term());
-        }
-        true
+        self.lane.send(Event::Fence(reason.to_owned())).is_ok()
     }
-
-    // Hold through local publication or proposal. Follower replay does not propose.
-    pub(crate) fn decision_permit(&self) -> Result<impl Drop + '_> {
-        let permit = self.decisions.read();
-        self.require_open()?;
-        Ok(permit)
+    pub(super) fn fail(&self) {
+        let _ = self.lane.send(Event::Fail);
     }
-
     pub(super) fn require_open(&self) -> Result<()> {
-        if let Some(reason) = self.operator.get() {
-            return Err(Error::Conflict(reason.clone().into()));
-        }
-        Ok(())
+        self.lane.snapshot().open()
     }
-
-    pub(super) fn quorum_mode(&self) -> Result<QuorumMode> {
-        if self.fenced.load(Ordering::Acquire) {
-            return Err(Error::OutcomeUnknown(
-                "approval runtime is fenced; reopen".into(),
-            ));
-        }
-        self.quorum
-            .read()
-            .map(|guard| guard.clone())
-            .map_err(|_| self.fence_poisoned("approval runtime quorum lock poisoned"))
+    pub(crate) fn decision_permit(&self) -> Result<impl Drop + '_> {
+        self.publish(self.ticket()?)
     }
-
-    /// Place this runtime in Tier 1 Follower mode so local client mutations fail closed
-    /// while replicated batches from the Primary are still appended and committed.
-    ///
-    /// Every role change is a WORM retention change (see `backup::worm::fence`): retention
-    /// records replicated while this runtime follows must invalidate lock views read before it.
+    pub(in crate::approval) fn publish(&self, t: Ticket) -> Result<impl Drop + '_> {
+        self.require_healthy()?;
+        self.lane.reserve(Event::Publish(t))
+    }
     pub fn set_follower_mode(&self) {
         let _retention = retention_change();
-        let Ok(mut guard) = self.quorum.write() else {
-            self.fenced.store(true, Ordering::Release);
-            return;
-        };
-        *guard = QuorumMode::Follower;
+        let _ = self.lane.send(Event::Follow);
     }
-
-    /// Atomically demote an active Primary runtime to Follower mode, returning the detached
-    /// [`replication::QuorumCoordinator`] if one was attached.
-    pub fn demote_to_follower(&self) -> Option<Arc<replication::QuorumCoordinator>> {
-        let _retention = retention_change();
-        let Ok(mut guard) = self.quorum.write() else {
-            self.fenced.store(true, Ordering::Release);
-            return None;
-        };
-        match std::mem::replace(&mut *guard, QuorumMode::Follower) {
-            QuorumMode::Primary(old) => Some(old),
-            QuorumMode::Standalone | QuorumMode::Follower => None,
-        }
-    }
-
-    fn install_quorum(
-        &self,
-        coordinator: Arc<replication::QuorumCoordinator>,
-        allow_replace: bool,
-    ) -> Result<Option<Arc<replication::QuorumCoordinator>>> {
+    pub fn attach_quorum(&self, coordinator: Arc<replication::QuorumCoordinator>) -> Result<()> {
         self.require_healthy()?;
         self.bound.shared.executor.require_leadable()?;
-        // The campaign has confirmed every lane. Reconcile the shared CAS once,
-        // before taking the frontier or the quorum lock used by live traffic.
         if self.shard_id() == 0
             && let Some(fabric) = self.pool().blob.fabric()
         {
             fabric.restore_body_counts()?;
         }
         let _retention = retention_change();
-        // A writer admitted before demotion must finish or fail as a
-        // follower before it could submit under a new primary term.
         let pins = branch::pin_cache_for_store(self.bound.pool.store.id());
         let _frontier = pins.exclusive_frontier();
-        let _permit = self.decision_permit()?;
-        let mut guard = self
-            .quorum
-            .write()
-            .map_err(|_| self.fence_poisoned("approval runtime quorum lock poisoned"))?;
-        if !allow_replace && matches!(*guard, QuorumMode::Primary(_)) {
-            return Err(Error::Conflict(
-                "Tier 1 quorum coordinator is already attached".into(),
-            ));
-        }
         self.bound.pool.metadata.reconcile_s3_event_sequence()?;
-        Ok(
-            match std::mem::replace(&mut *guard, QuorumMode::Primary(coordinator)) {
-                QuorumMode::Primary(old) => Some(old),
-                QuorumMode::Standalone | QuorumMode::Follower => None,
-            },
+        self.lane.install(coordinator, self.shard_id())
+    }
+    pub fn quorum(&self) -> Option<Arc<replication::QuorumCoordinator>> {
+        self.lane.coordinator()
+    }
+    pub fn is_follower(&self) -> bool {
+        !matches!(
+            self.lane.snapshot().role,
+            Role::Standalone | Role::Leading | Role::Withdrawn
         )
     }
-
-    /// Attach a Tier 1 Primary [`replication::QuorumCoordinator`] to this live runtime.
-    pub fn attach_quorum(&self, coordinator: Arc<replication::QuorumCoordinator>) -> Result<()> {
-        self.install_quorum(coordinator, false).map(|_| ())
-    }
-
-    /// Atomically install or hot-swap the active Tier 1 Primary [`replication::QuorumCoordinator`]
-    /// during live promotion/failover, returning any previously attached coordinator for cleanup.
-    pub fn replace_quorum(
-        &self,
-        coordinator: Arc<replication::QuorumCoordinator>,
-    ) -> Result<Option<Arc<replication::QuorumCoordinator>>> {
-        self.install_quorum(coordinator, true)
-    }
-
-    /// Builder-style variant of [`Self::attach_quorum`].
-    pub fn with_quorum(
-        self: Arc<Self>,
-        coordinator: Arc<replication::QuorumCoordinator>,
-    ) -> Result<Arc<Self>> {
-        self.attach_quorum(coordinator)?;
-        Ok(self)
-    }
-
-    /// Return the attached Tier 1 Primary coordinator, or `None` in standalone / follower mode.
-    pub fn quorum(&self) -> Option<Arc<replication::QuorumCoordinator>> {
-        match self.quorum_mode() {
-            Ok(QuorumMode::Primary(coord)) => Some(coord),
-            Ok(QuorumMode::Standalone | QuorumMode::Follower) | Err(_) => None,
-        }
-    }
-
-    /// Whether this runtime is currently fenced as a Tier 1 Follower.
-    pub fn is_follower(&self) -> bool {
-        matches!(self.quorum_mode(), Ok(QuorumMode::Follower))
-    }
-
-    /// Verify this runtime is healthy and holds write authority (Standalone or active Primary).
-    pub fn require_writable(&self) -> Result<()> {
-        self.require_open()?;
+    pub(super) fn ticket(&self) -> Result<Ticket> {
         self.require_healthy()?;
-        match self.quorum_mode()? {
-            QuorumMode::Standalone => Ok(()),
-            QuorumMode::Follower => Err(Error::Conflict(
-                "Tier 1 replica is a Follower; writes must route to the active Primary".into(),
-            )),
-            QuorumMode::Primary(coord) => {
-                let _ = coord.begin_batch()?;
-                Ok(())
-            }
+        let ticket = self.lane.snapshot().writable()?;
+        if let Some(c) = self.quorum() {
+            c.begin_batch()?;
         }
+        Ok(ticket)
+    }
+    pub fn require_writable(&self) -> Result<()> {
+        self.ticket().map(drop)
     }
 
     /// Confirm linearizable Primary authority with Tier 1 quorum at the current committed order.
     /// Zero overhead (`Ok(())`) when quorum replication is not attached.
     pub fn read_fence(&self) -> Result<()> {
         self.require_healthy()?;
-        if let QuorumMode::Primary(coord) = self.quorum_mode()? {
+        if let Some(coord) = self.quorum() {
             let dedicated_shard_quorum =
                 coord.repl_state().store().id() == self.bound.pool.store.id();
             let order = if self.shard_id() == 0 || dedicated_shard_quorum {
@@ -196,7 +95,7 @@ impl Runtime {
 
     /// Atomically commit a conditional `TKV1` raw-KV batch, evaluating any `AssertAbsent` /
     /// `AssertEq` preconditions at exact quorum commit order (or `Store` epoch order in
-    /// `QuorumMode::Standalone`).
+    /// standalone mode).
     ///
     /// Returns `Ok(true)` when all preconditions held and mutations were applied, or `Ok(false)`
     /// when a precondition failed at commit order (zero mutations applied on Primary and Followers).
@@ -215,13 +114,13 @@ impl Runtime {
         encoded_ops: Bytes,
         cut_guard: Option<contracts::branch_stack::StackCutProof>,
     ) -> Result<Option<u64>> {
-        self.require_writable()?;
+        let ticket = self.ticket()?;
         let store = &self.bound.pool.store;
-        if matches!(self.quorum_mode()?, QuorumMode::Standalone) {
+        if self.lane.snapshot().role == Role::Standalone {
             if cut_guard.is_some() {
                 return Err(Error::Conflict("stack cut lost quorum authority".into()));
             }
-            let _permit = self.decision_permit()?;
+            let _permit = self.publish(ticket)?;
             return table_kv::apply_tkv1_with_generation(store, &encoded_ops);
         }
         let mut batch = table_kv::ValidatedTableKvBatch::new(store, encoded_ops)?;
@@ -261,16 +160,11 @@ impl contracts::storage::KvDurabilityPort for Runtime {
     fn table_acquisitions(
         self: Arc<Self>,
     ) -> Result<Option<Box<dyn contracts::slab::acquisition::TableAcquisitions>>> {
-        self.require_writable()?;
-        match self.quorum_mode()? {
-            QuorumMode::Primary(coord) => self.begin_table_acquisitions(coord.term()).map(Some),
-            QuorumMode::Follower => {
-                Err(Error::Conflict("follower cannot stage table writes".into()))
-            }
-            QuorumMode::Standalone if self.pool().blob.fabric().is_some() => self
-                .begin_table_acquisitions(contracts::replication::AuthorityTerm(0))
-                .map(Some),
-            _ => Ok(None),
+        let t = self.ticket()?;
+        if t.term.0 != 0 || self.pool().blob.fabric().is_some() {
+            self.begin_table_acquisitions(t.term).map(Some)
+        } else {
+            Ok(None)
         }
     }
 
@@ -281,15 +175,8 @@ impl contracts::storage::KvDurabilityPort for Runtime {
     fn acquisition_epoch(&self) -> Result<contracts::slab::publication::Epoch> {
         self.require_writable()?;
         self.read_fence()?;
-        let term = match self.quorum_mode()? {
-            QuorumMode::Standalone => None,
-            QuorumMode::Primary(coord)
-                if !coord.is_stepped_down() && coord.term() == coord.current_term() =>
-            {
-                Some(coord.term().0)
-            }
-            _ => return Err(Error::Conflict("missing slab writer authority".into())),
-        };
+        let ticket = self.ticket()?;
+        let term = (ticket.term.0 != 0).then_some(ticket.term.0);
         Ok(contracts::slab::publication::Epoch {
             shard: self.shard_id(),
             term,
@@ -358,7 +245,7 @@ impl contracts::storage::KvDurabilityPort for Runtime {
         deadline: model::KvCommitDeadline,
     ) -> Result<contracts::storage::KvCommitStatus> {
         self.require_writable()?;
-        let standalone = matches!(self.quorum_mode()?, QuorumMode::Standalone);
+        let standalone = self.lane.snapshot().role == Role::Standalone;
         kv_commit_status(table_kv::commit_before(
             self,
             scope_id,
@@ -468,6 +355,9 @@ impl Runtime {
 }
 
 impl replication::ApprovalApplyPort for Runtime {
+    fn lane(&self) -> &Arc<replication::lane::Lane> {
+        &self.lane
+    }
     fn checkpoint_view(
         &self,
         cursor: contracts::replication::LogCursor,
@@ -493,8 +383,7 @@ impl replication::ApprovalApplyPort for Runtime {
     }
 
     fn restore_checkpoint(&self) -> Result<()> {
-        self.restore_receipts()
-            .inspect_err(|_| self.fenced.store(true, Ordering::Release))
+        self.restore_receipts().inspect_err(|_| self.fail())
     }
 
     fn verify_bodies(
@@ -616,7 +505,9 @@ impl replication::ApprovalApplyPort for Runtime {
         term: u64,
         config: Option<&contracts::replication::Configuration>,
     ) -> Result<u64> {
-        let _permit = self.decision_permit()?;
+        let _permit = self
+            .lane
+            .reserve(Event::Control(contracts::replication::AuthorityTerm(term)))?;
         self.bound.shared.executor.append_control(term, config)
     }
 

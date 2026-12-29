@@ -22,7 +22,7 @@ use contracts::{
     slab::forward::{CLOSED_KEY, MoveLedger},
 };
 use model::{
-    DatasetId, Error, OrderedMutex, OrderedRwLock, PutOutcome, Result,
+    DatasetId, Error, OrderedMutex, PutOutcome, Result,
     io::{
         Class,
         trace::{Span, Trace},
@@ -35,7 +35,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -107,6 +107,7 @@ struct Reply {
 }
 
 pub(crate) struct Job {
+    ticket: replication::lane::Ticket,
     action: Action,
     trace: Option<Arc<Trace>>,
     queued: Option<Span>,
@@ -138,20 +139,6 @@ impl Deref for DrainedShared {
     }
 }
 
-/// Active Tier 1 replication mode attached to a [`Runtime`].
-#[derive(Clone, Default)]
-enum QuorumMode {
-    /// Standalone single-node mode (zero replication overhead).
-    #[default]
-    Standalone,
-    /// Replicated Tier 1 Follower: rejects local client writes fail-closed (`Conflict`)
-    /// while permitting [`Runtime::append_replicated_batch`] and
-    /// [`Runtime::project_through`] driven by the Primary.
-    Follower,
-    /// Active Tier 1 Primary routing write batches through the attached [`replication::QuorumCoordinator`].
-    Primary(Arc<replication::QuorumCoordinator>),
-}
-
 /// Decoded payload and identity of a committed `GJS1` secondary-shard decision forwarded from Shard 0.
 pub struct RoutedShardEntry<'a> {
     pub epoch: u64,
@@ -168,7 +155,6 @@ pub type ShardProjectHook = Arc<dyn Fn(u32) -> Result<Arc<Runtime>> + Send + Syn
 /// Observes the committed KV operations of a replicated table mutation after they become visible.
 pub type TableKvProjectObserver = Arc<dyn Fn(&[volume::KvOp<'_>]) + Send + Sync>;
 
-const QUORUM_LOCK_LEVEL: u8 = 5;
 const CHECKPOINT_SIGNAL_LOCK_LEVEL: u8 = 6;
 
 /// The server supplies its bounded mutation workers and checkpoint worker.
@@ -187,10 +173,7 @@ pub struct Runtime {
     // Paired with std::sync::Condvar + fail-closed checkpoint poison fence.
     checkpoint_sync: Mutex<CheckpointSync>,
     checkpoint_done: Condvar,
-    quorum: OrderedRwLock<QUORUM_LOCK_LEVEL, QuorumMode>,
-    operator: std::sync::OnceLock<String>,
-    decisions: parking_lot::RwLock<()>,
-    fenced: AtomicBool,
+    lane: Arc<replication::lane::Lane>,
 }
 
 impl Runtime {
@@ -227,10 +210,7 @@ impl Runtime {
             #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar + fail-closed checkpoint poison fence.
             checkpoint_sync: Mutex::new(CheckpointSync::default()),
             checkpoint_done: Condvar::new(),
-            quorum: OrderedRwLock::new(QuorumMode::Standalone),
-            operator: Default::default(),
-            decisions: Default::default(),
-            fenced: AtomicBool::new(false),
+            lane: Default::default(),
         });
         // A node's lanes share one fabric, which opens knowing none of them.
         if let Some(fabric) = runtime.pool().blob.fabric()
@@ -278,7 +258,7 @@ impl Runtime {
     pub fn set_shard_project_hook(&self, hook: ShardProjectHook) {
         *self.bound.shared.shard_router.write() = Some(hook);
         if self.bound.shared.executor.rebuild_routed_pages().is_err() {
-            self.fenced.store(true, Ordering::Release);
+            self.fail();
             model::log::error("gamja-pool", "could not recover routed page claims", &[]);
         }
     }
@@ -350,7 +330,7 @@ impl Runtime {
     }
 
     pub(super) fn fence_poisoned(&self, message: &str) -> Error {
-        self.fenced.store(true, Ordering::Release);
+        self.fail();
         Error::outcome_unknown(message.to_owned())
     }
 
@@ -395,6 +375,7 @@ impl Runtime {
             .project_through(order, |payload, record, decision| {
                 shared.project_with_router(self, payload, record, decision, router.as_ref())
             })?;
+        let _ = self.lane.send(replication::lane::Event::Applied(projected));
         if projected > before {
             self.notify_checkpoint_progress();
             self.notify_checkpoint_if_needed();
@@ -405,7 +386,9 @@ impl Runtime {
 
     /// Remove the uncommitted replicated suffix after `order`.
     pub fn truncate_replicated_after(&self, order: u64) -> Result<()> {
-        self.bound.shared.executor.truncate_after(order)
+        self.bound.shared.executor.truncate_after(order)?;
+        let _ = self.lane.send(replication::lane::Event::Truncated(order));
+        Ok(())
     }
 
     /// Read held replicated log entries after `after_order`, resuming from `cursor` when valid.
@@ -441,12 +424,16 @@ impl Runtime {
     }
 
     pub fn require_healthy(&self) -> Result<()> {
-        if self.fenced.load(Ordering::Acquire) {
+        if self.lane.snapshot().failed {
             return Err(Error::OutcomeUnknown(
                 "approval runtime is fenced; reopen".into(),
             ));
         }
-        self.bound.shared.executor.require_healthy()
+        self.bound
+            .shared
+            .executor
+            .require_healthy()
+            .inspect_err(|_| self.fail())
     }
 
     pub fn pending_status(&self) -> Result<PendingStatus> {

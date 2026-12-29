@@ -39,14 +39,13 @@ impl ReplicationCluster {
                 "promote_term group_id mismatch".into(),
             ));
         }
-        let _promote_guard = self.locks.promote_lock.lock();
+        let _promote_guard = self.promotion(true);
 
         self.reconcile_deposed();
         let quorum_endpoints: Vec<_> = self
             .role
-            .role_state
-            .load()
             .peers
+            .load()
             .iter()
             .filter(|p| p.config.quorum)
             .cloned()

@@ -471,14 +471,12 @@ impl Lane<'_> {
         Ok(())
     }
 
-    /// Publish a primary batch in `term` and replicate it through `after_local_durable`,
-    /// returning the held replication gate and bounds for [`Self::project_tail`].
-    pub(in crate::journal::approval) fn publish_replicated_batch<'a>(
-        &'a self,
+    /// Append locally and return the bounds for [`Self::project_tail`].
+    pub(in crate::journal::approval) fn publish_replicated_batch(
+        &self,
         term: u64,
         records: &mut [BatchRecord<'_>],
-        after_local_durable: impl FnOnce(usize, &[PublishedRecord]) -> Result<()>,
-    ) -> Result<(Vec<PublishedRecord>, ReplicatedTail<'a>)> {
+    ) -> Result<(Vec<PublishedRecord>, ReplicatedTail)> {
         let count = records.len();
         if term == 0 {
             return Err(Error::InvalidArgument(
@@ -538,20 +536,10 @@ impl Lane<'_> {
                     r.descriptor,
                 )
             })?;
-        if let Err(error) = after_local_durable(self.index, &published) {
-            self.journal.fence_with("quorum", &error);
-            return Err(match error {
-                Error::OutcomeUnknown(message) => Error::OutcomeUnknown(message),
-                other => Error::OutcomeUnknown(
-                    format!("approval is locally durable but quorum replication failed: {other}")
-                        .into(),
-                ),
-            });
-        }
+        drop(gate);
         Ok((
             published,
             ReplicatedTail {
-                _gate: gate,
                 base_order,
                 base_sequence,
                 final_order,
@@ -561,7 +549,7 @@ impl Lane<'_> {
 
     pub(in crate::journal::approval) fn project_tail(
         &self,
-        tail: &ReplicatedTail<'_>,
+        tail: &ReplicatedTail,
         mut project_committed: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
     ) -> Result<()> {
         self.journal
@@ -588,9 +576,7 @@ impl Lane<'_> {
     }
 }
 
-pub(in crate::journal::approval) struct ReplicatedTail<'a> {
-    #[allow(clippy::disallowed_types)]
-    _gate: std::sync::MutexGuard<'a, ()>,
+pub(in crate::journal::approval) struct ReplicatedTail {
     pub(in crate::journal::approval) base_order: u64,
     pub(in crate::journal::approval) base_sequence: u64,
     pub(in crate::journal::approval) final_order: u64,

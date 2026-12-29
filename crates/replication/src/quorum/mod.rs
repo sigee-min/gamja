@@ -23,7 +23,6 @@ pub trait Network: Timer + std::fmt::Debug + Send + Sync {
 }
 
 pub use coordinator::QuorumCoordinator;
-pub use state::BatchGuard;
 
 use contracts::replication::{
     AuthorityTerm, MAX_REPLICAS_PER_GROUP, QuorumReplica, ReplicaGroupId, ReplicaId,

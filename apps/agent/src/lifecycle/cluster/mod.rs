@@ -42,7 +42,7 @@ pub(super) struct ShardConsensusLane {
 }
 
 #[derive(Clone)]
-pub(super) struct ActiveRoleState {
+pub(super) struct RoleSnapshot {
     pub(super) role: ReplicationRole,
     pub(super) coordinators: BTreeMap<u32, Arc<QuorumCoordinator>>,
     pub(super) peers: Vec<PeerEndpoint>,
@@ -71,7 +71,7 @@ pub(super) struct RepairEngines {
     pub(super) auto_seal_stats: Mutex<AutoSealStats>,
 }
 
-/// Active quorum role state, serialized transition lock, and retired coordinators.
+/// Campaign scheduling and diagnostics.
 #[derive(Default)]
 pub(super) struct ElectionTimer {
     immediate: bool,
@@ -82,9 +82,7 @@ pub(super) struct RoleCoordinatorState {
     pub(super) election: Mutex<ElectionTimer>,
     /// The member's one record of its leader, shared with every lane.
     pub(super) presence: OnceLock<Arc<replication::LeaderPresence>>,
-    pub(super) role_state: ArcSwap<ActiveRoleState>,
-    pub(super) role_state_lock: Mutex<()>,
-    pub(super) retired_coordinators: Mutex<Vec<Arc<QuorumCoordinator>>>,
+    pub(super) peers: ArcSwap<Vec<PeerEndpoint>>,
 }
 
 /// Peer pool, heartbeat wakeup, and maintenance tracker handles.
@@ -98,10 +96,9 @@ pub(super) struct ClusterControlState {
     cluster_map: OnceLock<SharedClusterMap>,
 }
 
-/// Serialization locks guarding promotion, reconciliation, sealing, and reclaim.
+/// Serialization locks guarding reconciliation, sealing, and reclaim.
 pub(super) struct ClusterOpLocks {
     placement: Mutex<std::collections::BTreeSet<contracts::replication::ReplicaId>>,
-    pub(super) promote_lock: Mutex<()>,
     pub(super) reconcile_lock: Mutex<()>,
     pub(super) auto_seal_lock: Mutex<()>,
     pub(super) reclaim_lock: Mutex<()>,
@@ -141,11 +138,10 @@ impl ReplicationCluster {
     /// reuse pre-parsed mTLS credentials and keep-alive connections across the agent.
     pub fn attach_peer_pool(&self, pool: Arc<DirectPeerPool>) -> model::Result<()> {
         self.control.peer_pool.store(Some(Arc::clone(&pool)));
-        let _write = self.role.role_state_lock.lock();
-        let current = self.role.role_state.load();
+        let current = self.role_snapshot();
         if current.coordinators.is_empty() && !current.peers.is_empty() {
             let timeout = self.meta.config.rpc_timeout();
-            let mut next = (**current).clone();
+
             let mut rebuilt = Vec::with_capacity(current.peers.len());
             for peer in &current.peers {
                 let client = Arc::new(pool.replication_client(
@@ -158,8 +154,7 @@ impl ReplicationCluster {
                     client,
                 });
             }
-            next.peers = rebuilt;
-            self.role.role_state.store(Arc::new(next));
+            self.role.peers.store(Arc::new(rebuilt));
         }
         Ok(())
     }
@@ -215,8 +210,7 @@ impl ReplicationCluster {
     }
 
     pub fn role(&self) -> ReplicationRole {
-        self.reconcile_deposed();
-        self.role.role_state.load().role
+        self.role_snapshot().role
     }
 
     pub fn sweep_interval(&self) -> Option<Duration> {

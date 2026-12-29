@@ -2,22 +2,19 @@
 
 use super::{
     QuorumConfig, QuorumPeer,
-    state::{
-        LifecycleState, PeerQueue, PeerTrack, QuorumIdentity, QuorumLifecycle, QuorumProgress,
-        QuorumStorage, SharedState,
-    },
+    state::{PeerQueue, PeerTrack, QuorumIdentity, QuorumStorage, SharedState},
     worker::peer_worker_loop,
 };
 use crate::{ReplState, ReplicatedLog};
 use contracts::replication::{
     AuthorityTerm, PeerStatus, ReplicaGroupId, ReplicaId, ReplicatedBatch, quorum_size,
 };
-use model::{Error, OrderedMutex, Result};
+use model::{Error, Result};
 #[allow(clippy::disallowed_types)]
 // Deliberate fail-closed panic fence + Condvar coordination.
 use std::{
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -29,10 +26,6 @@ pub struct QuorumCoordinator {
     pub(super) shared: Arc<SharedState>,
     pub(super) config: QuorumConfig,
     pub(super) peers: Vec<QuorumPeer>,
-    /// Serializes global Raft order assignment + quorum replication across all `MicroStoreShard`s.
-    batch_order: parking_lot::Mutex<()>,
-    pub(super) pending:
-        parking_lot::Mutex<Option<(ReplicatedBatch, contracts::replication::Configuration)>>,
     pub(super) last_quorum: AtomicU64,
     pub(crate) presence: Option<Arc<crate::LeaderPresence>>,
     started: Instant,
@@ -96,7 +89,9 @@ impl QuorumCoordinator {
             .collect();
 
         let shared = Arc::new(SharedState {
+            lane: Arc::downgrade(log.journal()?.lane()),
             identity: QuorumIdentity {
+                ticket: log.journal()?.lane().snapshot().ticket,
                 group: config.group,
                 replica: config.replica,
                 term: config.term,
@@ -106,21 +101,6 @@ impl QuorumCoordinator {
                 rpc_timeout: config.rpc_timeout,
             },
             storage: QuorumStorage { state, log },
-            progress: QuorumProgress {
-                current_term: AtomicU64::new(meta.current_term.get()),
-                committed_order: AtomicU64::new(committed),
-                stepped_down: AtomicBool::new(false),
-                fenced: AtomicBool::new(false),
-            },
-            lifecycle: QuorumLifecycle {
-                state: OrderedMutex::new(LifecycleState {
-                    draining: false,
-                    changing: false,
-                    in_flight: 0,
-                }),
-                changed: Condvar::new(),
-                last_cursor: OrderedMutex::new((initial_order, initial_term)),
-            },
             peers: peer_tracks,
         });
 
@@ -136,8 +116,8 @@ impl QuorumCoordinator {
             config,
             peers,
             shared,
-            batch_order: parking_lot::Mutex::new(()),
-            pending: parking_lot::Mutex::new(None),
+
+
             last_quorum: AtomicU64::new(0),
             presence,
             started: Instant::now(),
@@ -201,11 +181,14 @@ impl QuorumCoordinator {
     }
 
     pub fn current_term(&self) -> AuthorityTerm {
-        AuthorityTerm(self.shared.progress.current_term.load(Ordering::Acquire))
+        self.shared
+            .lane
+            .upgrade()
+            .map_or(self.term(), |lane| lane.snapshot().ticket.term)
     }
 
     pub fn committed_order(&self) -> u64 {
-        self.shared.progress.committed_order.load(Ordering::Acquire)
+        self.shared.storage.log.archive().last_order()
     }
 
     pub fn configuration(&self) -> Arc<contracts::replication::Configuration> {
@@ -219,14 +202,32 @@ impl QuorumCoordinator {
         quorum_size(self.configuration().voters.len())
     }
 
+    pub(crate) fn installed(&self) -> bool {
+        self.shared
+            .lane
+            .upgrade()
+            .and_then(|lane| lane.coordinator())
+            .is_some_and(|c| std::ptr::eq(c.as_ref(), self))
+    }
     pub fn is_stepped_down(&self) -> bool {
         self.shared.is_deposed()
     }
 
-    /// Acquire the node-wide Raft batch-order serialization lock so Shard 0 and secondary
-    /// shards `1..K-1` append and replicate contiguous global orders without races.
-    pub fn lock_batch_order(&self) -> parking_lot::MutexGuard<'_, ()> {
-        self.batch_order.lock()
+    pub(crate) fn owns(&self, lane: &crate::lane::Lane) -> bool {
+        std::ptr::eq(self.shared.lane.as_ptr(), lane)
+    }
+    pub(super) fn lane(&self) -> Result<Arc<crate::lane::Lane>> {
+        self.shared
+            .lane
+            .upgrade()
+            .ok_or_else(|| Error::conflict("lane closed"))
+    }
+    pub fn reserve_routed(&self) -> Result<impl Drop + use<>> {
+        self.lane()?
+            .reserve(crate::lane::Event::Publish(self.shared.identity.ticket))
+    }
+    pub fn order_batch(&self) -> Result<impl Drop + use<>> {
+        Ok(self.lane()?.order())
     }
 
     pub fn replicated_log(&self) -> &Arc<ReplicatedLog> {
@@ -282,7 +283,7 @@ impl QuorumCoordinator {
 
 impl Drop for QuorumCoordinator {
     fn drop(&mut self) {
-        self.shutdown();
+        self.close_queues();
     }
 }
 

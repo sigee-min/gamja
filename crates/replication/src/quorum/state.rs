@@ -6,7 +6,7 @@ use contracts::replication::{
     AuthorityTerm, Configuration, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, ReadFenceRequest,
     ReplicaGroupId, ReplicaId, ReplicatedBatch,
 };
-use model::{OrderedMutex, lock_order};
+
 #[allow(clippy::disallowed_types)]
 // Paired with std::sync::Condvar + fail-closed poison fences for quorum votes/queues.
 use std::{
@@ -17,9 +17,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-
-pub(super) const LIFECYCLE_LOCK_LEVEL: u8 = 7;
-pub(super) const CURSOR_LOCK_LEVEL: u8 = 8;
 
 pub(super) struct VoteState {
     pub(super) configuration: [u8; 32],
@@ -190,35 +187,6 @@ impl BarrierState {
                 break;
             };
             guard = next;
-        }
-    }
-}
-
-pub(super) struct LifecycleState {
-    pub(super) draining: bool,
-    pub(super) changing: bool,
-    pub(super) in_flight: usize,
-}
-
-/// RAII guard keeping [`super::QuorumCoordinator::planned_step_down`] waiting until an admitted batch settles.
-pub struct BatchGuard {
-    pub(super) change: bool,
-    pub(super) shared: Arc<SharedState>,
-}
-
-impl Drop for BatchGuard {
-    fn drop(&mut self) {
-        let Ok(mut guard) = self.shared.lifecycle.state.lock() else {
-            self.shared.fence_poisoned();
-            self.shared.lifecycle.changed.notify_all();
-            return;
-        };
-        guard.in_flight = guard.in_flight.saturating_sub(1);
-        if self.change {
-            guard.changing = false;
-        }
-        if guard.in_flight == 0 || guard.changing {
-            self.shared.lifecycle.changed.notify_all();
         }
     }
 }
@@ -429,6 +397,7 @@ pub(super) struct PeerTrack {
 }
 
 pub(super) struct QuorumIdentity {
+    pub(super) ticket: crate::lane::Ticket,
     pub(super) group: ReplicaGroupId,
     pub(super) replica: ReplicaId,
     pub(super) term: AuthorityTerm,
@@ -441,68 +410,44 @@ pub(super) struct QuorumStorage {
     pub(super) log: Arc<ReplicatedLog>,
 }
 
-pub(super) struct QuorumProgress {
-    pub(super) current_term: AtomicU64,
-    pub(super) committed_order: AtomicU64,
-    pub(super) stepped_down: AtomicBool,
-    pub(super) fenced: AtomicBool,
-}
-
-pub(super) struct QuorumLifecycle {
-    pub(super) state: OrderedMutex<LIFECYCLE_LOCK_LEVEL, LifecycleState>,
-    pub(super) changed: Condvar,
-    pub(super) last_cursor: OrderedMutex<CURSOR_LOCK_LEVEL, (u64, AuthorityTerm)>,
-}
-
 pub(super) struct SharedState {
+    pub(super) lane: std::sync::Weak<crate::lane::Lane>,
     pub(super) identity: QuorumIdentity,
     pub(super) storage: QuorumStorage,
-    pub(super) progress: QuorumProgress,
-    pub(super) lifecycle: QuorumLifecycle,
+
     pub(super) peers: Vec<Arc<PeerTrack>>,
 }
 
 impl SharedState {
-    pub(super) fn fence_poisoned(&self) {
-        self.progress.fenced.store(true, Ordering::Release);
-        self.progress.stepped_down.store(true, Ordering::Release);
+    pub(super) fn signal(&self, event: crate::lane::Event) {
+        if let Some(lane) = self.lane.upgrade() {
+            let _ = lane.send(event);
+        }
     }
-
-    pub(super) fn handle_stale_term(&self, higher_term: AuthorityTerm) {
-        if higher_term <= self.identity.term {
+    pub(super) fn fence_poisoned(&self) {
+        self.signal(crate::lane::Event::Fail)
+    }
+    pub(super) fn handle_stale_term(&self, higher: AuthorityTerm) {
+        if higher <= self.identity.term {
             return;
         }
-        self.progress.stepped_down.store(true, Ordering::Release);
-        self.progress
-            .current_term
-            .fetch_max(higher_term.get(), Ordering::AcqRel);
-        if self.storage.state.advance_term(higher_term).is_err() {
-            self.fence_poisoned();
+        self.signal(crate::lane::Event::Observe(higher, None));
+        if self.storage.state.advance_term(higher).is_err() {
+            self.fence_poisoned()
         }
     }
-
     pub(super) fn is_deposed(&self) -> bool {
-        self.progress.fenced.load(Ordering::Acquire)
-            || self.progress.stepped_down.load(Ordering::Acquire)
-            || self.progress.current_term.load(Ordering::Acquire) > self.identity.term.get()
+        self.lane.upgrade().is_none_or(|lane| {
+            let s = lane.snapshot();
+            s.ticket != self.identity.ticket
+                || s.role == crate::lane::Role::Follower
+                || s.failed
+                || s.disk.is_some()
+        })
     }
-
     pub(super) fn is_draining(&self) -> bool {
-        let Ok(guard) = self.lifecycle.state.lock() else {
-            self.fence_poisoned();
-            return true;
-        };
-        guard.draining
-    }
-
-    pub(super) fn wait_lifecycle_timeout<'a>(
-        &self,
-        guard: model::OrderedMutexGuard<'a, LIFECYCLE_LOCK_LEVEL, LifecycleState>,
-        timeout: Duration,
-    ) -> std::sync::LockResult<(
-        model::OrderedMutexGuard<'a, LIFECYCLE_LOCK_LEVEL, LifecycleState>,
-        std::sync::WaitTimeoutResult,
-    )> {
-        lock_order::wait_timeout(&self.lifecycle.changed, guard, timeout)
+        self.lane
+            .upgrade()
+            .is_none_or(|lane| lane.snapshot().role == crate::lane::Role::Draining)
     }
 }

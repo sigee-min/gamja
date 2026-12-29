@@ -25,11 +25,17 @@ pub struct BatchPublication<'a> {
     pub(super) lane: &'a Lane<'a>,
     pub(super) batch_len: usize,
     pub(super) published_mask: &'a Cell<u8>,
+    pub(super) undecided_mask: &'a Cell<u8>,
     pub(super) attempted_mask: &'a Cell<u8>,
     pub(super) journal: &'a ApprovalJournal,
 }
 
 impl<'a> BatchPublication<'a> {
+    pub fn undecided(&self, indices: impl Iterator<Item = usize>) -> Error {
+        self.undecided_mask
+            .set(indices.fold(0, |mask, i| mask | (1 << i)));
+        Error::outcome_unknown("replicated decision pending")
+    }
     pub fn belongs_to(&self, store: &crate::Store) -> bool {
         std::ptr::eq(self.journal.store(), store)
     }
@@ -88,13 +94,24 @@ impl<'a> BatchPublication<'a> {
         term: u64,
         items: &mut BatchItems<T>,
         view: impl FnMut(&mut T) -> BatchRecord<'_>,
-        after_local_durable: impl FnOnce(usize, &[PublishedRecord]) -> Result<()>,
+        after_local_durable: impl FnOnce(usize, &[PublishedRecord]) -> Result<bool>,
         project_committed: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
         mut project: impl FnMut(usize, &T, Payload<'_>, &Record) -> Result<()>,
     ) -> Result<(usize, Vec<PublishedRecord>)> {
         let (mask, (published, tail)) = self.publish_items(items, view, |lane, recs| {
-            lane.publish_replicated_batch(term, recs, after_local_durable)
+            lane.publish_replicated_batch(term, recs)
         })?;
+        match after_local_durable(self.lane.index, &published) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(self.undecided((0..self.batch_len).filter(|i| mask & (1 << i) != 0)));
+            }
+            Err(e) => {
+                self.journal.fence_with("quorum", &e);
+                return Err(Error::outcome_unknown(e.to_string()));
+            }
+        }
+        let _gate = self.journal.lock_replication_gate()?;
         self.lane.project_tail(&tail, project_committed)?;
         self.lane.project_and_advance(
             &published,
@@ -102,7 +119,7 @@ impl<'a> BatchPublication<'a> {
             tail.final_order,
             |i, p, r| project(i, &items[i], p, r),
         )?;
-        drop(tail);
+
         self.published_mask.set(mask);
         Ok((self.lane.index, published))
     }

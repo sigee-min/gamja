@@ -21,6 +21,7 @@ mod catchup;
 mod election;
 #[cfg(feature = "tier2-slab")]
 mod healer;
+pub mod lane;
 mod leader_match;
 mod log;
 mod multi_shard;
@@ -45,7 +46,7 @@ use std::time::Duration;
 /// Canonical writer admission timeout for synchronous metadata transactions inside `replication`.
 pub(crate) const WRITE_WAIT: Duration = Duration::from_secs(2);
 
-pub use applier::{CatchupReport, ReplicaApplier, StepDownHook};
+pub use applier::{CatchupReport, ReplicaApplier};
 pub use catchup::{CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, FetchSlice};
 pub use contracts::replication::AutoSealStats;
 pub use election::{
@@ -58,7 +59,7 @@ pub use log::{ApprovalApplyPort, BodyProof, BodyRefusal, ReplicatedLog, RoutedSh
 pub use multi_shard::{MultiShardQuorumReplica, derive_shard_group_id};
 #[cfg(feature = "tier2-slab")]
 pub use placement_policy::placement_policy_from_record;
-pub use quorum::{BatchGuard, QuorumConfig, QuorumCoordinator, QuorumPeer};
+pub use quorum::{QuorumConfig, QuorumCoordinator, QuorumPeer};
 #[cfg(feature = "tier2-slab")]
 pub use slab::{
     BlockDiskEntry, BlockTransport, DiskFencedHook, ErasureProfile, LocalSlabShard, MemberProof,
