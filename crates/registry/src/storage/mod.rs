@@ -32,10 +32,9 @@ pub(crate) use repos::{
     list_repo_records, list_repos, load_repo, repo_exists,
 };
 pub(crate) use uploads::{
-    AppendPartCommit, CleanupQueue, bind_reservation, claim_intent, cleanup_page, cleanup_part_tx,
-    clear_gc_marker, commit_append_part, create_upload_tx, load_upload_kv, pending_intents,
-    put_intent, put_upload_kv_rev, remove_settled_upload, repo_uploads, settle_intent,
-    terminal_upload_tx,
+    CleanupQueue, bind_reservation, claim_intent, cleanup_page, cleanup_part_tx, clear_gc_marker,
+    commit_append_part, create_upload_tx, load_upload_kv, pending_intents, put_intent,
+    put_upload_kv_rev, remove_settled_upload, repo_uploads, settle_intent, terminal_upload_tx,
 };
 
 #[cfg(test)]

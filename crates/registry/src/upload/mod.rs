@@ -129,7 +129,7 @@ pub(crate) fn key(id: &str) -> String {
 pub(crate) fn part_key(id: &str, part: u32) -> String {
     format!("part/{id}/{part:08}")
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Intent {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claimed: bool,
