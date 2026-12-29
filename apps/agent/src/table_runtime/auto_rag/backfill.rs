@@ -7,14 +7,13 @@ use super::{
         AutoRagListedObject, AutoRagObjectReader, PolicyObjectCursor, list_exact_object,
         within_object_limit,
     },
-    runtime::AutoRagRuntime,
+    runtime::{AutoRagRuntime, synthetic_event_id, synthetic_object_event},
 };
 use contracts::{
     MAX_OBJECT_BATCH,
     auto_rag::{
-        AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, BucketAutoIndexJobRecord,
-        DEFAULT_GENERATION_DRAIN_MS, GenerationRetirement, MAX_AUTO_RAG_OBJECT_BYTES,
-        PendingGeneration, RetiringGeneration,
+        AutoRagEventKind, AutoRagPolicy, BucketAutoIndexJobRecord, DEFAULT_GENERATION_DRAIN_MS,
+        GenerationRetirement, MAX_AUTO_RAG_OBJECT_BYTES, PendingGeneration, RetiringGeneration,
     },
     table::{MAX_BATCH_WRITE_ITEMS, TableId, TableName},
 };
@@ -168,7 +167,7 @@ impl AutoRagRuntime {
         let mut work = 0usize;
         let now = now_ms();
 
-        let expected_epoch = *self.policy_gate.read();
+        let expected_epoch = self.policy_gate.read().1;
         let Some(policy) = self.get_policy(&job.policy_id)? else {
             self.drop_reconcile_state(&job.bucket);
             if self.enrolled && job.owned {
@@ -227,7 +226,7 @@ impl AutoRagRuntime {
         if let Some(mut pending) = job.pending_generation.clone() {
             let page_sz = page_limit.clamp(1, MAX_OBJECT_BATCH);
             let mut cursor = PolicyObjectCursor::new(&policy, pending.cursor_after_key.as_deref());
-            let page = cursor.next_page(reader.as_ref(), page_sz)?;
+            let page = cursor.next_page(reader.as_ref(), &policy, page_sz)?;
             let worker = match self.worker_for_policy(&policy, expected_epoch) {
                 Ok(worker) => Arc::new(worker),
                 Err(Error::NotFound) if policy.provider_id.is_some() => {
@@ -281,8 +280,8 @@ impl AutoRagRuntime {
             }
             // Readers hold this gate through embedding. Publish the name and
             // job transition together with respect to those readers.
-            let epoch = self.policy_gate.write();
-            if *epoch != expected_epoch {
+            let _epoch_guard = self.policy_gate.write();
+            if self.policy_gate.epoch() != expected_epoch {
                 return Err(Error::conflict("policy changed during backfill"));
             }
             self.catalog_port().swap_table_generation(
@@ -308,7 +307,7 @@ impl AutoRagRuntime {
         if !job.backfill_done {
             let mut cursor =
                 PolicyObjectCursor::new(&policy, job.backfill_cursor_after_key.as_deref());
-            let page = cursor.next_page(reader.as_ref(), page_limit)?;
+            let page = cursor.next_page(reader.as_ref(), &policy, page_limit)?;
             let worker = Arc::new(self.worker_for_policy(&policy, expected_epoch)?);
             let has_objects = !page.objects.is_empty();
             let (ok_count, fail_count) = self.index_backfill_page(
@@ -557,26 +556,24 @@ impl AutoRagRuntime {
             if wave.is_empty() {
                 break;
             }
-            if wave.len() == 1 || concurrency == 1 {
-                for sub_batch in wave {
-                    let (staged, read_fail) = stage_backfill_sub_batch(
-                        policy,
-                        worker.as_ref(),
-                        reader.as_ref(),
-                        sub_batch,
-                        target_table_id,
-                        generation,
-                    )?;
-                    fail_total = fail_total
-                        .saturating_add(read_fail)
-                        .saturating_add(staged.failed);
-                    staged_all.push(staged);
-                }
+            let results = if wave.len() == 1 || concurrency == 1 {
+                wave.into_iter()
+                    .map(|sub_batch| {
+                        stage_backfill_sub_batch(
+                            policy,
+                            worker.as_ref(),
+                            reader.as_ref(),
+                            sub_batch,
+                            target_table_id,
+                            generation,
+                        )
+                    })
+                    .collect()
             } else {
                 let policy_arc = Arc::new(policy.clone());
                 let worker_arc = Arc::clone(worker);
                 let reader_arc = Arc::clone(reader);
-                let results = global_fanout_pool().map(wave, move |sub_batch| {
+                global_fanout_pool().map(wave, move |sub_batch| {
                     stage_backfill_sub_batch(
                         &policy_arc,
                         worker_arc.as_ref(),
@@ -585,14 +582,14 @@ impl AutoRagRuntime {
                         target_table_id,
                         generation,
                     )
-                })?;
-                for res in results {
-                    let (staged, read_fail) = res?;
-                    fail_total = fail_total
-                        .saturating_add(read_fail)
-                        .saturating_add(staged.failed);
-                    staged_all.push(staged);
-                }
+                })?
+            };
+            for res in results {
+                let (staged, read_fail) = res?;
+                fail_total = fail_total
+                    .saturating_add(read_fail)
+                    .saturating_add(staged.failed);
+                staged_all.push(staged);
             }
         }
 
@@ -603,7 +600,7 @@ impl AutoRagRuntime {
     }
 }
 
-pub(super) fn backfill_batch_limits(max_object_bytes: u64, concurrency: usize) -> (usize, usize) {
+fn backfill_batch_limits(max_object_bytes: u64, concurrency: usize) -> (usize, usize) {
     let slots = (MAX_AUTO_RAG_OBJECT_BYTES / max_object_bytes).max(1) as usize;
     let concurrency = concurrency.min(slots);
     (
@@ -623,21 +620,21 @@ fn stage_backfill_sub_batch(
     let mut events = Vec::with_capacity(sub_batch.len());
     let mut read_fail = 0u64;
     for (obj, has_prev) in sub_batch {
-        let mut evt = AutoRagObjectEvent {
-            event_id: super::runtime::synthetic_event_id()?,
-            kind: AutoRagEventKind::Put,
-            bucket: policy.source_bucket.clone(),
-            object_key: obj.key,
-            etag: Some(obj.etag),
-            content_type: obj.content_type,
-            timestamp_ms: now_ms(),
-            payload: None,
-            source_chunks: None,
-        };
+        let size = obj.size;
+        let key = obj.key.clone();
+        let mut evt = synthetic_object_event(
+            synthetic_event_id()?,
+            AutoRagEventKind::Put,
+            &policy.source_bucket,
+            key,
+            Some(obj),
+            now_ms(),
+            None,
+        );
         // Catalog workers fetch the authoritative snapshot after observing
         // the target. Offline readers supply the payload here.
         if !worker.has_source() {
-            let read = if !within_object_limit(obj.size, policy.max_object_bytes) {
+            let read = if !within_object_limit(size, policy.max_object_bytes) {
                 Ok(None)
             } else {
                 reader.read_object(&evt.bucket, &evt.object_key, None, policy.max_object_bytes)
@@ -706,21 +703,19 @@ fn catch_up_page(
             _ => None,
         };
         let timestamp_ms = now_ms();
-        let event = AutoRagObjectEvent {
-            event_id: format!("catch-up-{}-{timestamp_ms}", pending.generation),
-            kind: if payload.is_some() {
+        let event = synthetic_object_event(
+            format!("catch-up-{}-{timestamp_ms}", pending.generation),
+            if payload.is_some() {
                 AutoRagEventKind::Put
             } else {
                 AutoRagEventKind::Delete
             },
-            bucket: bucket.clone(),
-            object_key: key,
-            etag: object.as_ref().map(|obj| obj.etag.clone()),
-            content_type: object.and_then(|obj| obj.content_type),
+            bucket,
+            key,
+            object,
             timestamp_ms,
             payload,
-            source_chunks: None,
-        };
+        );
         worker.repair_pending_object(policy, pending, &event)?;
     }
     Ok(done)

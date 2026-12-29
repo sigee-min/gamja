@@ -10,8 +10,6 @@ use contracts::{
     table::TableId,
 };
 use model::{Error, Result, log};
-use parking_lot::{Mutex, RwLock};
-use std::sync::{Arc, LazyLock, Weak};
 use table::auto_rag::AutoRagWorker;
 
 const MAX_GENERATION_INSPECTIONS_PER_TURN: usize = 4;
@@ -22,51 +20,10 @@ pub(super) struct RetirementStep {
     pub(super) yielded: bool,
 }
 
-struct VolatileRetireEntry {
-    owner: Weak<RwLock<u64>>,
+pub(super) struct RetireCursor {
     bucket: String,
     next_generation_after: Option<u64>,
     cleanups: Vec<(u64, Vec<u8>)>,
-}
-
-static VOLATILE_RETIRE_CURSORS: LazyLock<Mutex<Vec<VolatileRetireEntry>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
-
-fn with_retire_cursor<R>(
-    owner: &Arc<RwLock<u64>>,
-    bucket: &str,
-    f: impl FnOnce(&mut VolatileRetireEntry) -> R,
-) -> R {
-    let weak = Arc::downgrade(owner);
-    let mut table = VOLATILE_RETIRE_CURSORS.lock();
-    table.retain(|e| e.owner.strong_count() > 0);
-    let pos = table
-        .iter()
-        .position(|e| Weak::ptr_eq(&e.owner, &weak) && e.bucket == bucket);
-    let idx = match pos {
-        Some(idx) => idx,
-        None => {
-            if table.len() >= MAX_VOLATILE_RETIRE_CURSORS {
-                table.remove(0);
-            }
-            table.push(VolatileRetireEntry {
-                owner: weak,
-                bucket: bucket.to_owned(),
-                next_generation_after: None,
-                cleanups: Vec::new(),
-            });
-            table.len() - 1
-        }
-    };
-    f(&mut table[idx])
-}
-
-fn clear_retire_cursor(owner: &Arc<RwLock<u64>>, bucket: &str) {
-    let weak = Arc::downgrade(owner);
-    let mut table = VOLATILE_RETIRE_CURSORS.lock();
-    table.retain(|e| {
-        e.owner.strong_count() > 0 && !(Weak::ptr_eq(&e.owner, &weak) && e.bucket == bucket)
-    });
 }
 
 /// The read-only branch operations needed by generation retirement.
@@ -82,6 +39,33 @@ enum RetirementDeferred {
 }
 
 impl AutoRagRuntime {
+    fn with_retire_cursor<R>(&self, bucket: &str, f: impl FnOnce(&mut RetireCursor) -> R) -> R {
+        let mut sched = self.repair_scheduler.lock();
+        let table = &mut sched.retire_cursors;
+        let idx = match table.iter().position(|e| e.bucket == bucket) {
+            Some(idx) => idx,
+            None => {
+                if table.len() >= MAX_VOLATILE_RETIRE_CURSORS {
+                    table.remove(0);
+                }
+                table.push(RetireCursor {
+                    bucket: bucket.to_owned(),
+                    next_generation_after: None,
+                    cleanups: Vec::new(),
+                });
+                table.len() - 1
+            }
+        };
+        f(&mut table[idx])
+    }
+
+    fn clear_retire_cursor(&self, bucket: &str) {
+        self.repair_scheduler
+            .lock()
+            .retire_cursors
+            .retain(|e| e.bucket != bucket);
+    }
+
     pub(super) fn drain_retired_generations(
         &self,
         job: &mut BucketAutoIndexJobRecord,
@@ -106,14 +90,14 @@ impl AutoRagRuntime {
     ) -> Result<RetirementStep> {
         let len = job.retiring_generations.len();
         if len == 0 {
-            clear_retire_cursor(&self.policy_gate, &job.bucket);
+            self.clear_retire_cursor(&job.bucket);
             return Ok(RetirementStep {
                 work: 0,
                 yielded: false,
             });
         }
         let start = if bounded {
-            with_retire_cursor(&self.policy_gate, &job.bucket, |entry| {
+            self.with_retire_cursor(&job.bucket, |entry| {
                 entry.next_generation_after.map_or(0, |after| {
                     job.retiring_generations
                         .iter()
@@ -176,10 +160,7 @@ impl AutoRagRuntime {
                         if self.enrolled {
                             catalog.drop_generation(&job.policy_id, generation.generation)?;
                         }
-                        match catalog.delete_hidden_generation_table(generation.table_id) {
-                            Ok(()) | Err(Error::NotFound) => {}
-                            Err(err) => return Err(err),
-                        }
+                        catalog.delete_hidden_generation_table_if_exists(generation.table_id)?;
                     }
                     Err(Error::NotFound) => {
                         if self.enrolled {
@@ -192,24 +173,16 @@ impl AutoRagRuntime {
             })();
 
             match drop_result {
-                Ok(false) => {
-                    if bounded {
-                        with_retire_cursor(&self.policy_gate, &job.bucket, |entry| {
-                            entry.cleanups.retain(|(g, _)| *g != generation.generation);
-                            entry.next_generation_after = Some(generation.generation);
-                        });
-                    }
-                    continue;
-                }
                 Ok(true) => {}
-                Err(err) => {
+                other => {
                     if bounded {
-                        with_retire_cursor(&self.policy_gate, &job.bucket, |entry| {
+                        self.with_retire_cursor(&job.bucket, |entry| {
                             entry.cleanups.retain(|(g, _)| *g != generation.generation);
                             entry.next_generation_after = Some(generation.generation);
                         });
                     }
-                    return Err(err);
+                    other?;
+                    continue;
                 }
             }
 
@@ -220,12 +193,12 @@ impl AutoRagRuntime {
                     generation.table_id,
                 )?;
                 checkpoint_retirement(&worker, job, i, GenerationRetirement::Dropped)?;
-                clear_retire_cursor(&self.policy_gate, &job.bucket);
+                self.clear_retire_cursor(&job.bucket);
                 work = work.saturating_add(1);
                 continue;
             }
 
-            let mut cursor = with_retire_cursor(&self.policy_gate, &job.bucket, |entry| {
+            let mut cursor = self.with_retire_cursor(&job.bucket, |entry| {
                 entry
                     .cleanups
                     .iter()
@@ -240,7 +213,7 @@ impl AutoRagRuntime {
             );
             match step_res {
                 Ok((complete, deleted)) => {
-                    with_retire_cursor(&self.policy_gate, &job.bucket, |entry| {
+                    self.with_retire_cursor(&job.bucket, |entry| {
                         entry.next_generation_after = Some(generation.generation);
                         if !complete && let Some(next_cursor) = cursor {
                             if entry.cleanups.len() >= MAX_GENERATION_INSPECTIONS_PER_TURN {
@@ -258,7 +231,7 @@ impl AutoRagRuntime {
                     });
                 }
                 Err(err) => {
-                    with_retire_cursor(&self.policy_gate, &job.bucket, |entry| {
+                    self.with_retire_cursor(&job.bucket, |entry| {
                         entry.next_generation_after = Some(generation.generation);
                     });
                     return Err(err);
@@ -266,7 +239,7 @@ impl AutoRagRuntime {
             }
         }
         if !has_eligible {
-            clear_retire_cursor(&self.policy_gate, &job.bucket);
+            self.clear_retire_cursor(&job.bucket);
         }
         Ok(RetirementStep {
             work,

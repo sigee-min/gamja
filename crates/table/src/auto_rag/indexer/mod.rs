@@ -65,7 +65,7 @@ impl AutoRagTableTarget for TableEngine {
 }
 
 /// Bounded batch size for P2 dense embedding requests.
-pub const DEFAULT_EMBED_BATCH_SIZE: usize = 32;
+const DEFAULT_EMBED_BATCH_SIZE: usize = 32;
 
 /// Embedding provider abstraction for Mode 2 dense+sparse hybrid indexing.
 ///

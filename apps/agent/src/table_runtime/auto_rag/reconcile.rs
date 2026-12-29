@@ -10,11 +10,8 @@
 
 use super::{
     backfill::BucketBinding,
-    reader::{
-        AutoRagListedObject, AutoRagObjectReader, PolicyObjectCursor, policy_ranges,
-        within_object_limit,
-    },
-    runtime::AutoRagRuntime,
+    reader::{AutoRagListedObject, AutoRagObjectReader, PolicyObjectCursor, within_object_limit},
+    runtime::{AutoRagRuntime, synthetic_event_id, synthetic_object_event},
 };
 use contracts::{
     auto_rag::{
@@ -100,8 +97,9 @@ fn retry_delay_ms(interval_ms: u64, consecutive_failures: u32) -> u64 {
 pub(super) struct RepairScheduler {
     pub(super) lanes: [DiscoveryLane; 2],
     pub(super) next_lane: DiscoveryLaneKind,
-    pub(super) last_pruned_bucket: Option<String>,
+    last_pruned_bucket: Option<String>,
     pub(super) reconciles: BTreeMap<String, ReconcileEntry>,
+    pub(super) retire_cursors: Vec<super::generation::RetireCursor>,
     pub(super) stats: super::runtime::DiscoveryStats,
 }
 
@@ -141,7 +139,7 @@ impl RepairScheduler {
 }
 
 pub(super) enum ReconcileEntry {
-    Active(ReconcileState),
+    Active(Box<ReconcileState>),
     Retry(ReconcileBackoff),
 }
 
@@ -193,12 +191,12 @@ impl RepairBudget {
         self.keys_left
     }
 
-    pub(super) fn charge_raw(&mut self, count: usize) {
+    fn charge_raw(&mut self, count: usize) {
         self.raw_scanned = self.raw_scanned.saturating_add(count);
         self.keys_left = self.keys_left.saturating_sub(count);
     }
 
-    pub(super) fn take_probe(&mut self) -> bool {
+    fn take_probe(&mut self) -> bool {
         if self.keys_left == 0 {
             return false;
         }
@@ -376,9 +374,7 @@ pub(super) struct ReconcileBackoff {
 
 pub(super) struct ReconcileState {
     authority: ReconcileAuthority,
-    source_range: usize,
-    source_after: Option<String>,
-    source_eof: bool,
+    source: PolicyObjectCursor,
     source_buf: VecDeque<AutoRagListedObject>,
     idx_cursor: Option<String>,
     idx_eof: bool,
@@ -394,17 +390,14 @@ struct ReconcileContext<'a> {
     policy: &'a AutoRagPolicy,
     worker: &'a AutoRagWorker,
     reader: &'a dyn AutoRagObjectReader,
-    ranges: &'a [&'a str],
     page_limit: usize,
 }
 
 impl ReconcileState {
-    fn new(authority: ReconcileAuthority, source_eof: bool, prior_failures: u32) -> Self {
+    fn new(authority: ReconcileAuthority, policy: &AutoRagPolicy, prior_failures: u32) -> Self {
         Self {
             authority,
-            source_range: 0,
-            source_after: None,
-            source_eof,
+            source: PolicyObjectCursor::new(policy, None),
             source_buf: VecDeque::new(),
             idx_cursor: None,
             idx_eof: false,
@@ -521,44 +514,24 @@ impl AutoRagRuntime {
             break page;
         };
         for (phys_key, entry) in page.entries {
-            if !probe_needed(&entry) {
-                if self
-                    .repair_scheduler
-                    .lock()
-                    .lane_mut(lane)
-                    .finish_item(phys_key)
-                {
-                    return Ok(0);
-                }
-                continue;
-            }
-            if !budget.take_probe() {
+            let outcome = if !probe_needed(&entry) {
+                Ok(0)
+            } else if !budget.take_probe() {
                 return Ok(0);
-            }
-            match handle(entry) {
+            } else {
+                handle(entry)
+            };
+            let mut sched = self.repair_scheduler.lock();
+            let state = sched.lane_mut(lane);
+            match outcome {
                 Ok(0) => {
-                    if self
-                        .repair_scheduler
-                        .lock()
-                        .lane_mut(lane)
-                        .finish_item(phys_key)
-                    {
+                    if state.finish_item(phys_key) {
                         return Ok(0);
                     }
                 }
-                Ok(work) => {
-                    self.repair_scheduler
-                        .lock()
-                        .lane_mut(lane)
-                        .mark_progress_at(phys_key);
-                    return Ok(work);
-                }
-                Err(err) => {
-                    self.repair_scheduler
-                        .lock()
-                        .lane_mut(lane)
-                        .mark_progress_at(phys_key);
-                    return Err(err);
+                result => {
+                    state.mark_progress_at(phys_key);
+                    return result;
                 }
             }
         }
@@ -627,7 +600,7 @@ impl AutoRagRuntime {
         io::with_class(io::Class::Background, || {
             let policy_id = bucket_auto_index_policy_id(bucket)?;
             let (policy, mut job, expected_epoch) = {
-                let epoch = self.policy_gate.read();
+                let (_gate, epoch) = self.policy_gate.read();
                 let policy = self.get_policy(&policy_id)?.ok_or(Error::NotFound)?;
                 self.check_binding(&policy)?;
                 if policy.source_bucket != bucket {
@@ -647,7 +620,7 @@ impl AutoRagRuntime {
                 let job = worker
                     .get_bucket_job(bucket)?
                     .ok_or_else(|| super::bucket_toggle::unowned_table(&policy.target_table))?;
-                (policy, job, *epoch)
+                (policy, job, epoch)
             };
             if let BucketBinding::Broken(err) = self.recover_bucket_binding(&policy, &mut job)? {
                 return Err(err);
@@ -746,7 +719,6 @@ impl AutoRagRuntime {
             self.drop_reconcile_state(bucket);
         })?;
         let reader_ptr = Arc::as_ptr(reader_arc) as usize;
-        let ranges = policy_ranges(policy);
         let authority =
             ReconcileAuthority::new(policy, job, expected_epoch, source_dataset, reader_ptr);
         let mut state = if background.is_some() {
@@ -762,7 +734,7 @@ impl AutoRagRuntime {
                         reader_ptr,
                     ) =>
                 {
-                    existing
+                    *existing
                 }
                 Some(ReconcileEntry::Retry(retry))
                     if retry.authority.matches_authority(
@@ -773,13 +745,13 @@ impl AutoRagRuntime {
                         reader_ptr,
                     ) =>
                 {
-                    ReconcileState::new(authority, ranges.is_empty(), retry.consecutive_failures)
+                    ReconcileState::new(authority, policy, retry.consecutive_failures)
                 }
                 _ if !sched.make_room() => return Ok((None, 0)),
-                _ => ReconcileState::new(authority, ranges.is_empty(), 0),
+                _ => ReconcileState::new(authority, policy, 0),
             }
         } else {
-            ReconcileState::new(authority, ranges.is_empty(), 0)
+            ReconcileState::new(authority, policy, 0)
         };
 
         let page_limit = background.map(|(n, _)| n);
@@ -788,7 +760,6 @@ impl AutoRagRuntime {
             policy,
             worker: &worker,
             reader: reader_arc.as_ref().as_ref(),
-            ranges: &ranges,
             page_limit: page_limit.map_or(RECONCILE_PAGE_SIZE, |n| {
                 n.clamp(1, DEFAULT_REPAIR_KEYS_PER_TURN)
             }),
@@ -814,7 +785,7 @@ impl AutoRagRuntime {
                     let mut sched = self.repair_scheduler.lock();
                     sched
                         .reconciles
-                        .insert(bucket.clone(), ReconcileEntry::Active(state));
+                        .insert(bucket.clone(), ReconcileEntry::Active(Box::new(state)));
                     sched.record_peak();
                     return Ok((None, done));
                 }
@@ -829,13 +800,24 @@ impl AutoRagRuntime {
         budget: &mut RepairBudget,
     ) -> Result<ReconcileTurn> {
         loop {
-            if state.source_buf.is_empty() && !state.source_eof {
+            if state.source_buf.is_empty() && !state.source.is_done() {
                 if budget.pages_left == 0 || budget.keys_left == 0 {
                     return Ok(ReconcileTurn::Paused);
                 }
                 budget.pages_left -= 1;
-                let filtered = fetch_source_range_page(state, ctx)?;
-                budget.keys_left = budget.keys_left.saturating_sub(filtered);
+                let page = state
+                    .source
+                    .next_range_page(ctx.reader, ctx.policy, ctx.page_limit)?;
+                let mut eligible = 0usize;
+                for obj in page.objects {
+                    if within_object_limit(obj.size, ctx.policy.max_object_bytes) {
+                        state.source_buf.push_back(obj);
+                        eligible += 1;
+                    }
+                }
+                budget.keys_left = budget
+                    .keys_left
+                    .saturating_sub(page.raw_count.saturating_sub(eligible));
             }
             if state.idx_buf.is_empty() && !state.idx_eof {
                 if budget.pages_left == 0 || budget.keys_left == 0 {
@@ -855,7 +837,7 @@ impl AutoRagRuntime {
                 state.idx_buf.extend(page);
             }
             // Never compare or delete on incomplete evidence from either stream.
-            if (state.source_buf.is_empty() && !state.source_eof)
+            if (state.source_buf.is_empty() && !state.source.is_done())
                 || (state.idx_buf.is_empty() && !state.idx_eof)
             {
                 if budget.pages_left == 0 || budget.keys_left == 0 {
@@ -947,9 +929,9 @@ impl AutoRagRuntime {
         }
         // Hold policy_gate.read() across epoch recheck and job commit so concurrent
         // policy mutations cannot interleave with publishing last_reconciled_ms.
-        let epoch_guard = self.policy_gate.read();
+        let (epoch_guard, epoch) = self.policy_gate.read();
         let (current_policy, mut current_job) = load()?;
-        if *epoch_guard != state.authority.policy_epoch
+        if epoch != state.authority.policy_epoch
             || current_policy.binding != state.authority.policy_binding
             || !current_policy.enabled
             || current_policy.source_bucket != policy.source_bucket
@@ -979,38 +961,6 @@ impl AutoRagRuntime {
     }
 }
 
-/// Fetch at most one prefix-range page through `PolicyObjectCursor`, returning the
-/// count of raw objects filtered out by suffix or size limit.
-fn fetch_source_range_page(
-    state: &mut ReconcileState,
-    ctx: &ReconcileContext<'_>,
-) -> Result<usize> {
-    let Some(&range) = ctx.ranges.get(state.source_range) else {
-        state.source_eof = true;
-        return Ok(0);
-    };
-    let mut single = ctx.policy.clone();
-    single.prefix_filter = range.to_owned();
-    single.include_prefixes.clear();
-    let page = PolicyObjectCursor::new(&single, state.source_after.as_deref())
-        .next_page(ctx.reader, ctx.page_limit)?;
-    let mut eligible = 0usize;
-    for obj in page.objects {
-        if within_object_limit(obj.size, ctx.policy.max_object_bytes) {
-            state.source_buf.push_back(obj);
-            eligible += 1;
-        }
-    }
-    if page.has_more {
-        state.source_after = page.cursor_after_key.or(state.source_after.take());
-    } else {
-        state.source_range += 1;
-        state.source_after = None;
-        state.source_eof = state.source_range >= ctx.ranges.len();
-    }
-    Ok(page.raw_count.saturating_sub(eligible))
-}
-
 fn reconcile_entry(
     ctx: &ReconcileContext<'_>,
     state: &ReconcileState,
@@ -1018,21 +968,19 @@ fn reconcile_entry(
     obj: Option<AutoRagListedObject>,
 ) -> Result<ReconcileDisposition> {
     let is_put = obj.is_some();
-    let mut evt = AutoRagObjectEvent {
-        event_id: super::runtime::synthetic_event_id()?,
-        kind: if is_put {
+    let mut evt = synthetic_object_event(
+        synthetic_event_id()?,
+        if is_put {
             AutoRagEventKind::Put
         } else {
             AutoRagEventKind::Delete
         },
-        bucket: ctx.policy.source_bucket.clone(),
+        &ctx.policy.source_bucket,
         object_key,
-        etag: obj.as_ref().map(|o| o.etag.clone()),
-        content_type: obj.and_then(|o| o.content_type),
-        timestamp_ms: now_ms(),
-        payload: None,
-        source_chunks: None,
-    };
+        obj,
+        now_ms(),
+        None,
+    );
     // For offline readers without SourceAuthority, verify delete candidates are still
     // absent or oversized so a live PUT arriving between slices is never deleted.
     if !ctx.worker.has_source()

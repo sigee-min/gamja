@@ -99,7 +99,7 @@ impl AutoRagRuntime {
         decode(account, item)
     }
 
-    pub(super) fn providers_for(&self, account: &str) -> Result<Vec<Spec>> {
+    fn providers_for(&self, account: &str) -> Result<Vec<Spec>> {
         contracts::authz::validate_namespace(account)?;
         let db = self.providers.load();
         let mut req = QueryReq {
@@ -290,7 +290,7 @@ impl AutoRagRuntime {
             }
         }
     }
-    pub(super) fn remove_provider(&self, account: &str, id: &str) -> Result<()> {
+    fn remove_provider(&self, account: &str, id: &str) -> Result<()> {
         let db = self.providers.load();
         db.tables().delete_item(&DeleteItemReq {
             table_id: db.ensure_table(&rag_providers_spec())?,

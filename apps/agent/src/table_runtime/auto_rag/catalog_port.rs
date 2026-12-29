@@ -11,7 +11,7 @@ use std::sync::Arc;
 use table::engine::TableEngine;
 
 /// Activation evidence for the pending generation named in a durable job.
-pub enum GenerationActivation {
+pub(super) enum GenerationActivation {
     NotActivated,
     Activated(u64),
     Unavailable(Error),
@@ -175,14 +175,20 @@ impl AutoRagCatalog<'_> {
         self.dispatch(|_| Ok(()), |r| r.finish_generation_swap(name, old, new))
     }
 
-    pub(super) fn delete_table(&self, table_id: TableId) -> Result<()> {
-        self.dispatch(|e| e.delete_table(table_id), |r| r.delete_table(table_id))
+    pub(super) fn delete_table_if_exists(&self, table_id: TableId) -> Result<()> {
+        match self.dispatch(|e| e.delete_table(table_id), |r| r.delete_table(table_id)) {
+            Ok(()) | Err(Error::NotFound) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
-    pub(super) fn delete_hidden_generation_table(&self, table_id: TableId) -> Result<()> {
-        self.dispatch(
+    pub(super) fn delete_hidden_generation_table_if_exists(&self, table_id: TableId) -> Result<()> {
+        match self.dispatch(
             |e| e.delete_hidden_generation_table(table_id),
             |r| r.delete_hidden_generation_table(table_id),
-        )
+        ) {
+            Ok(()) | Err(Error::NotFound) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 }

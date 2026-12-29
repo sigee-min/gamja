@@ -13,9 +13,9 @@ mod workers;
 
 pub(crate) use auto_rag::BranchGeneration;
 pub use auto_rag::{
-    AgentAutoRagRpc, AutoRagBranchReader, AutoRagListedObject, AutoRagObjectReader,
-    AutoRagQueueStats, AutoRagRuntime, CatalogAutoRagObjectReader, DEFAULT_AUTO_RAG_BATCH_LIMIT,
-    DEFAULT_AUTO_RAG_QUEUE_CAPACITY, DEFAULT_BACKFILL_PAGE_LIMIT, PolicyKeyFilter,
+    AgentAutoRagRpc, AutoRagBranchReader, AutoRagListedObject, AutoRagObjectReader, AutoRagRuntime,
+    CatalogAutoRagObjectReader, DEFAULT_AUTO_RAG_BATCH_LIMIT, DEFAULT_AUTO_RAG_QUEUE_CAPACITY,
+    DEFAULT_BACKFILL_PAGE_LIMIT, PolicyKeyFilter,
 };
 pub use bridge::PoolDurabilityBridge;
 pub(crate) use embedder::EmbeddingSecrets;

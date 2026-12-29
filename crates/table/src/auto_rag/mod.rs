@@ -27,17 +27,19 @@ pub use indexer::{
     object_partition_key,
 };
 pub use schema::validate_rag_target;
-pub use worker::{
-    AutoRagProcessOutcome, AutoRagWorker, PolicySnapshot, ReplayDlqReport, VisiblePage,
-};
+pub use worker::{AutoRagProcessOutcome, AutoRagWorker, PolicySnapshot, VisiblePage};
 pub use worker_gen::StagedBackfillChunk;
 
-/// Stable lowercase BLAKE3 digest of the UTF-8 source identity (bucket, NUL, object key).
+/// Stable BLAKE3 digest of the UTF-8 source identity (bucket, NUL, object key).
 /// Shared by metadata index keys and hashed chunk partition keys; preserve the input bytes.
-fn object_digest_hex(bucket: &str, object_key: &str) -> String {
+fn object_digest(bucket: &str, object_key: &str) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(bucket.as_bytes());
     hasher.update(b"\0");
     hasher.update(object_key.as_bytes());
-    model::hex::encode(hasher.finalize().as_bytes())
+    hasher.finalize()
+}
+
+fn object_digest_hex(bucket: &str, object_key: &str) -> String {
+    model::hex::encode(object_digest(bucket, object_key).as_bytes())
 }

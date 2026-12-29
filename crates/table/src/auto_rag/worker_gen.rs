@@ -19,7 +19,10 @@ use contracts::{
         AUTO_RAG_JOB_PREFIX, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
         BucketAutoIndexCreationIntent, BucketAutoIndexJobRecord, DocChunkIndexRecord,
         bucket_auto_index_policy_id,
-        codec::{decode_bucket_creation_intent, decode_bucket_job, encode_bucket_creation_intent},
+        codec::{
+            decode_bucket_creation_intent, decode_bucket_job, decode_doc_meta,
+            encode_bucket_creation_intent,
+        },
     },
     table::{TableId, TableName},
 };
@@ -331,8 +334,7 @@ impl AutoRagWorker {
             self.table_target.as_ref(),
             self.embedder.as_deref(),
             self.fastcdc,
-        )
-        .with_embed_batch_size(self.embed_batch_size);
+        );
         let timestamp = event.timestamp_ms.max(now_ms());
         let plan = match event.kind {
             AutoRagEventKind::Put => {
@@ -509,7 +511,7 @@ impl AutoRagWorker {
             let object_key = std::str::from_utf8(rest)
                 .map_err(|_| Error::corruption("corrupt auto_rag doc key UTF-8"))?
                 .to_owned();
-            let meta = store::decode_doc_meta_inline(v)?;
+            let meta = decode_doc_meta(v)?;
             out.push((object_key, meta.etag));
             Ok(true)
         })?;
@@ -628,10 +630,6 @@ impl AutoRagWorker {
 
     /// Delete a policy and its `\x82rag_stats/`, `\x82rag_idx/`, `\x82rag_doc/`, and `\x82rag_dlq/`
     /// metadata in bounded batches so large corpora release all KV keys and slab extents cleanly.
-    pub fn delete_policy(&self, policy_id: &str) -> Result<()> {
-        self.delete_observed(policy_id, self.get_policy(policy_id)?.as_ref())
-    }
-
     pub fn delete_observed(&self, policy_id: &str, observed: Option<&AutoRagPolicy>) -> Result<()> {
         self.delete_guarded(policy_id, observed, None)
     }

@@ -15,9 +15,9 @@ use contracts::{
         bucket::AUTO_RAG_DISABLED_RESERVATION_PREFIX,
         codec::{
             AutoRagDlqRecord, decode_bucket_job, decode_chunk_index, decode_dlq_record,
-            decode_doc_meta, decode_policy, decode_stats, encode_bucket_job,
-            encode_chunk_index_with_prefix, encode_dlq_record_with_prefix, encode_doc_meta,
-            encode_policy, encode_stats, project_dlq_record_entry,
+            decode_policy, decode_stats, encode_bucket_job, encode_chunk_index_with_prefix,
+            encode_dlq_record_with_prefix, encode_doc_meta, encode_policy, encode_stats,
+            project_dlq_record_entry,
         },
         validate_policy_id,
     },
@@ -51,11 +51,7 @@ fn generation_prefix(prefix: &[u8], policy_id: &str, generation: u64) -> Vec<u8>
 }
 
 fn append_object_digest_hex(out: &mut Vec<u8>, bucket: &str, object_key: &str) {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(bucket.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(object_key.as_bytes());
-    out.extend_from_slice(hasher.finalize().to_hex().as_bytes());
+    out.extend_from_slice(super::object_digest(bucket, object_key).to_hex().as_bytes());
 }
 
 pub(crate) fn policy_key(policy_id: &str) -> Vec<u8> {
@@ -292,10 +288,6 @@ pub(crate) fn load_job_snap(
     Ok(job)
 }
 
-pub(crate) fn decode_doc_meta_inline(raw: &[u8]) -> Result<AutoRagDocMeta> {
-    decode_doc_meta(raw)
-}
-
 pub(crate) fn encode_tagged_dlq(record: &AutoRagDlqRecord) -> Result<TaggedPayload> {
     TaggedPayload::encode(|prefix| encode_dlq_record_with_prefix(record, prefix))
 }
@@ -304,25 +296,12 @@ pub(crate) fn encode_tagged_index(record: &DocChunkIndexRecord) -> Result<Tagged
     TaggedPayload::encode(|prefix| encode_chunk_index_with_prefix(record, prefix))
 }
 
-pub(crate) fn read_tagged_index_snap(
-    slab: &dyn SlabPort,
-    raw: &[u8],
-) -> Result<DocChunkIndexRecord> {
+fn read_tagged_index_snap(slab: &dyn SlabPort, raw: &[u8]) -> Result<DocChunkIndexRecord> {
     decode_chunk_index(&decode_tagged_or_slab(slab, raw)?)
 }
 
 pub(crate) fn read_tagged_dlq_snap(slab: &dyn SlabPort, raw: &[u8]) -> Result<AutoRagDlqRecord> {
     decode_dlq_record(&decode_tagged_or_slab(slab, raw)?)
-}
-
-pub(crate) fn load_idx_snap(
-    snap: &Snapshot,
-    slab: &dyn SlabPort,
-    policy_id: &str,
-    bucket: &str,
-    object_key: &str,
-) -> Result<Option<DocChunkIndexRecord>> {
-    load_idx_snap_for_generation(snap, slab, policy_id, 0, bucket, object_key)
 }
 
 pub(crate) fn load_stats_snap(snap: &Snapshot, policy_id: &str) -> Result<AutoRagStats> {
@@ -420,7 +399,7 @@ pub(super) fn scan_visible_page<T>(
     })
 }
 
-pub(crate) const BOUNDED_SCAN_PAGE_LIMIT: usize = 16;
+const BOUNDED_SCAN_PAGE_LIMIT: usize = 16;
 pub(crate) const AUTO_RAG_ROOT_PREFIX: &[u8] = b"\x82rag_";
 
 pub(crate) fn before_slash_prefix(prefix: &[u8]) -> Vec<u8> {

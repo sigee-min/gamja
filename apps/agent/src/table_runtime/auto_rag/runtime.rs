@@ -1,5 +1,7 @@
 use super::{
-    catalog_port::AutoRagCatalog, generation::AutoRagBranchReader, reader::AutoRagObjectReader,
+    catalog_port::AutoRagCatalog,
+    generation::AutoRagBranchReader,
+    reader::{AutoRagListedObject, AutoRagObjectReader},
     rpc_handler::WeakRouterTableTarget,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -8,26 +10,25 @@ use contracts::{
         AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, AutoRagPolicyDlqPage,
         AutoRagStats, AutoRagStatusReply, BucketAutoIndexJobRecord, DEFAULT_BACKFILL_CONCURRENCY,
         DEFAULT_RECONCILE_INTERVAL_MS, PolicyBinding, PolicyOwner, bucket_auto_index_policy_id,
-        is_bucket_auto_index_policy_id,
+        is_bucket_auto_index_policy_id, rpc::AutoRagDlqReplayReport,
     },
     table::{TableId, TableSchema},
 };
 use gateway_kit::ShutdownSignal;
 use model::{DatasetId, Error, Result, io};
-use parking_lot::{Mutex, RwLock};
-use serde::{Deserialize, Serialize};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::{
     collections::VecDeque,
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use table::{
     auto_rag::{
-        AutoRagTableTarget, AutoRagWorker, Embedder, PolicyRevisionSuperseded, ReplayDlqReport,
-        ensure_rag_table,
+        AutoRagTableTarget, AutoRagWorker, Embedder, PolicyRevisionSuperseded, ensure_rag_table,
     },
     engine::TableEngine,
 };
@@ -40,8 +41,71 @@ pub(super) fn synthetic_event_id() -> Result<String> {
         .map_err(|err| Error::backend_message(err.to_string()))
 }
 
+pub(super) fn synthetic_object_event(
+    event_id: String,
+    kind: AutoRagEventKind,
+    bucket: &str,
+    object_key: String,
+    obj: Option<AutoRagListedObject>,
+    timestamp_ms: u64,
+    payload: Option<Vec<u8>>,
+) -> AutoRagObjectEvent {
+    let (etag, content_type) = match obj {
+        Some(o) => (Some(o.etag), o.content_type),
+        None => (None, None),
+    };
+    AutoRagObjectEvent {
+        event_id,
+        kind,
+        bucket: bucket.to_owned(),
+        object_key,
+        etag,
+        content_type,
+        timestamp_ms,
+        payload,
+        source_chunks: None,
+    }
+}
+
 /// Maximum retries when a concurrent policy mutation supersedes an in-flight dispatch revision.
 pub(super) const MAX_POLICY_REVISION_RETRIES: usize = 3;
+
+/// Single authority for policy mutation fencing and monotonic epoch tracking.
+pub(super) struct PolicyGate {
+    lock: RwLock<()>,
+    epoch: AtomicU64,
+}
+
+impl PolicyGate {
+    fn new() -> Self {
+        Self {
+            lock: RwLock::new(()),
+            epoch: AtomicU64::new(1),
+        }
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    pub(super) fn read(&self) -> (RwLockReadGuard<'_, ()>, u64) {
+        let guard = self.lock.read();
+        (guard, self.epoch())
+    }
+
+    pub(super) fn try_read_for(&self, timeout: Duration) -> Option<RwLockReadGuard<'_, ()>> {
+        self.lock.try_read_for(timeout)
+    }
+
+    pub(super) fn write(&self) -> RwLockWriteGuard<'_, ()> {
+        self.lock.write()
+    }
+
+    pub(super) fn bump(&self, _guard: &mut RwLockWriteGuard<'_, ()>) {
+        let next = self.epoch.load(Ordering::Relaxed).saturating_add(1);
+        self.epoch.store(next, Ordering::Release);
+    }
+}
 
 /// Revision-fenced [`Embedder`] wrapper that serializes outbound embedding dispatch
 /// with policy mutations via [`AutoRagRuntime::policy_gate`].
@@ -54,7 +118,7 @@ struct PolicyFencedEmbedder {
     inner: Arc<dyn Embedder>,
     #[cfg(test)]
     calls: Option<Arc<AtomicUsize>>,
-    policy_gate: Arc<RwLock<u64>>,
+    policy_gate: Arc<PolicyGate>,
     expected_epoch: u64,
 }
 
@@ -63,8 +127,8 @@ impl Embedder for PolicyFencedEmbedder {
         self.inner.spec()
     }
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        let epoch_guard = self.policy_gate.read();
-        if *epoch_guard != self.expected_epoch {
+        let (_guard, epoch) = self.policy_gate.read();
+        if epoch != self.expected_epoch {
             return Err(PolicyRevisionSuperseded.into_error());
         }
         let result = self.inner.embed(texts);
@@ -103,16 +167,6 @@ impl DiscoveryStats {
     }
 }
 
-/// Snapshot of the agent-local P2 Auto-RAG queue and execution counters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AutoRagQueueStats {
-    pub enqueued_total: u64,
-    pub dropped_full_total: u64,
-    pub processed_events_total: u64,
-    pub failed_events_total: u64,
-    pub queue_len: usize,
-}
-
 pub(super) struct QueuedAutoRagItem {
     pub(super) event: AutoRagObjectEvent,
     pub(super) dataset_hint: Option<DatasetId>,
@@ -141,8 +195,7 @@ pub struct AutoRagRuntime {
     pub(super) tokio_handle: ArcSwapOption<tokio::runtime::Handle>,
     pub(super) process_lock: Mutex<()>,
     pub(super) repair_scheduler: Mutex<super::reconcile::RepairScheduler>,
-    pub(super) policy_gate: Arc<RwLock<u64>>,
-    pub(super) policy_epoch: AtomicU64,
+    pub(super) policy_gate: Arc<PolicyGate>,
     backfill_concurrency: AtomicUsize,
     reconcile_interval_ms: AtomicU64,
     pub(super) enqueued_total: AtomicU64,
@@ -171,8 +224,7 @@ impl AutoRagRuntime {
             tokio_handle: ArcSwapOption::empty(),
             process_lock: Mutex::new(()),
             repair_scheduler: Mutex::new(super::reconcile::RepairScheduler::default()),
-            policy_gate: Arc::new(RwLock::new(1)),
-            policy_epoch: AtomicU64::new(1),
+            policy_gate: Arc::new(PolicyGate::new()),
             backfill_concurrency: AtomicUsize::new(DEFAULT_BACKFILL_CONCURRENCY),
             reconcile_interval_ms: AtomicU64::new(DEFAULT_RECONCILE_INTERVAL_MS),
             enqueued_total: AtomicU64::new(0),
@@ -244,7 +296,7 @@ impl AutoRagRuntime {
 
     /// Monotonic epoch bumped on every policy upsert or delete on this runtime.
     pub fn policy_epoch(&self) -> u64 {
-        self.policy_epoch.load(Ordering::Acquire)
+        self.policy_gate.epoch()
     }
 
     pub fn attach_tokio_handle(&self, handle: tokio::runtime::Handle) {
@@ -395,8 +447,7 @@ impl AutoRagRuntime {
         next.validate()?;
         self.zero_egress_worker()
             .replace_policy(&next, prev.as_ref())?;
-        *epoch_guard = epoch_guard.saturating_add(1);
-        self.policy_epoch.store(*epoch_guard, Ordering::Release);
+        self.policy_gate.bump(&mut epoch_guard);
         Ok(binding)
     }
 
@@ -442,8 +493,7 @@ impl AutoRagRuntime {
         }
         self.zero_egress_worker()
             .delete_observed(policy_id, Some(&current))?;
-        *epoch_guard = epoch_guard.saturating_add(1);
-        self.policy_epoch.store(*epoch_guard, Ordering::Release);
+        self.policy_gate.bump(&mut epoch_guard);
         Ok(())
     }
 
@@ -475,9 +525,13 @@ impl AutoRagRuntime {
     }
 
     /// Replay pending DLQ entries (using each policy's configured Mode 1 or Mode 2 embedder).
-    pub fn replay_dlq(&self, policy_id: Option<&str>, limit: usize) -> Result<ReplayDlqReport> {
+    pub fn replay_dlq(
+        &self,
+        policy_id: Option<&str>,
+        limit: usize,
+    ) -> Result<AutoRagDlqReplayReport> {
         match policy_id {
-            Some(pid) => self.replay_dlq_entry(pid, None, limit),
+            Some(pid) => self.replay_checked(pid, None, limit, None),
             None => {
                 if limit == 0 {
                     return Err(Error::InvalidArgument(
@@ -492,23 +546,13 @@ impl AutoRagRuntime {
         }
     }
 
-    /// Replay pending DLQ entries for `policy_id`, optionally targeting a single `entry_id`.
-    pub fn replay_dlq_entry(
-        &self,
-        policy_id: &str,
-        entry_id: Option<&str>,
-        limit: usize,
-    ) -> Result<ReplayDlqReport> {
-        self.replay_checked(policy_id, entry_id, limit, None)
-    }
-
     pub(super) fn replay_checked(
         &self,
         policy_id: &str,
         entry_id: Option<&str>,
         limit: usize,
         expected: Option<&PolicyBinding>,
-    ) -> Result<ReplayDlqReport> {
+    ) -> Result<AutoRagDlqReplayReport> {
         if limit == 0 {
             return Err(Error::InvalidArgument(
                 "replay_dlq limit must be >= 1".into(),
@@ -516,7 +560,7 @@ impl AutoRagRuntime {
         }
         let _guard = self.process_lock.lock();
         io::with_class(io::Class::Background, || {
-            let expected_epoch = *self.policy_gate.read();
+            let expected_epoch = self.policy_gate.read().1;
             let policy = self.get_policy(policy_id)?.ok_or(Error::NotFound)?;
             let worker = self.worker_for_policy(&policy, expected_epoch)?;
             if let Some(binding) = expected {
@@ -526,15 +570,15 @@ impl AutoRagRuntime {
         })
     }
 
-    fn replay_all_dlq_policies(&self, limit: usize) -> Result<ReplayDlqReport> {
+    fn replay_all_dlq_policies(&self, limit: usize) -> Result<AutoRagDlqReplayReport> {
         let selector = self.zero_egress_worker();
         let mut after_policy = None;
-        let mut total = ReplayDlqReport::default();
+        let mut total = AutoRagDlqReplayReport::default();
         while total.attempted < limit {
             let Some(policy_id) = selector.next_dlq_policy(after_policy.as_deref())? else {
                 break;
             };
-            let expected_epoch = *self.policy_gate.read();
+            let expected_epoch = self.policy_gate.read().1;
             let worker = match self.get_policy(&policy_id)? {
                 Some(policy) => self.worker_for_policy(&policy, expected_epoch)?,
                 None => self.zero_egress_worker(),
