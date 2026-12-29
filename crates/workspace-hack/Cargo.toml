@@ -12,7 +12,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-ahash = { version = "0.8.16", features = ["compile-time-rng", "const-random", "getrandom", "runtime-rng", "serde", "std"] }
+ahash = { version = "0.8.17", features = ["compile-time-rng", "const-random", "getrandom", "runtime-rng", "serde", "std"] }
 aho-corasick = { version = "1.1.5", default-features = false, features = ["perf-literal", "std"] }
 allocator-api2 = { version = "0.2.22", default-features = false, features = ["alloc"] }
 anstyle = { version = "1.0.15", features = ["std"] }
@@ -22,7 +22,7 @@ bitflags = { version = "2.13.2", default-features = false, features = ["std"] }
 block-buffer = { version = "0.12.1", default-features = false, features = ["zeroize"] }
 bstr = { version = "1.14.0", features = ["alloc", "serde", "std", "unicode"] }
 bytes = { version = "1.12.1", features = ["std"] }
-chrono = { version = "0.4.45", default-features = false, features = ["alloc", "clock", "iana-time-zone", "now", "std", "winapi", "windows-link"] }
+chrono = { version = "0.4.46", default-features = false, features = ["alloc", "clock", "iana-time-zone", "now", "std", "winapi", "windows-link"] }
 crc32fast = { version = "1.5.6", features = ["std"] }
 crypto-common-0-1 = { package = "crypto-common", version = "0.1.7", default-features = false, features = ["std"] }
 crypto-common-0-2 = { package = "crypto-common", version = "0.2.2", default-features = false, features = ["getrandom", "rand_core"] }
@@ -56,7 +56,7 @@ hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
 http = { version = "1.5.0", features = ["std"] }
 httparse = { version = "1.10.1", features = ["std"] }
 hybrid-array = { version = "0.4.15", default-features = false, features = ["alloc", "subtle", "zeroize"] }
-hyper = { version = "1.12.0", features = ["client", "http1", "http2", "server"] }
+hyper = { version = "1.13.1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1.21", features = ["client", "client-legacy", "http1", "http2", "server", "server-auto", "service", "tokio"] }
 iana-time-zone = { version = "0.1.65", default-features = false, features = ["fallback"] }
 icu_locale_core = { version = "2.4.0", default-features = false, features = ["alloc", "zerovec"] }
@@ -68,7 +68,7 @@ idna_adapter = { version = "1.2.2", default-features = false, features = ["compi
 indexmap = { version = "2.15.0", features = ["std"] }
 jiff = { version = "0.2.43", features = ["alloc", "perf-inline", "serde", "std", "tz-fat", "tz-system", "tzdb-bundle-always", "tzdb-bundle-platform", "tzdb-concatenated", "tzdb-zoneinfo"] }
 jiff-core = { version = "0.1.5", default-features = false, features = ["alloc", "std", "tz-fat"] }
-libc = { version = "0.2.191", features = ["extra_traits", "std"] }
+libc = { version = "0.2.192", features = ["extra_traits", "std"] }
 libzstd-rs-sys = { version = "0.0.1-prerelease.2", features = ["export-symbols", "rust-allocator"] }
 litemap = { version = "0.8.3", default-features = false, features = ["alloc"] }
 lock_api = { version = "0.4.14", features = ["arc_lock", "atomic_usize"] }
@@ -86,7 +86,7 @@ potential_utf = { version = "0.1.6", default-features = false, features = ["allo
 regex-automata = { version = "0.4.18", default-features = false, features = ["alloc", "dfa", "dfa-build", "dfa-onepass", "dfa-search", "hybrid", "meta", "nfa", "nfa-backtrack", "nfa-pikevm", "nfa-thompson", "perf", "perf-inline", "perf-literal", "perf-literal-multisubstring", "perf-literal-substring", "std", "syntax", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment", "unicode-word-boundary"] }
 regex-syntax = { version = "0.8.12", features = ["std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
 ring = { version = "0.17.14", features = ["alloc", "dev_urandom_fallback"] }
-rustix = { version = "1.1.6", features = ["alloc", "fs", "net", "std", "thread", "time"] }
+rustix = { version = "1.1.7", features = ["alloc", "fs", "net", "std", "thread", "time"] }
 rustls = { version = "0.23.46", default-features = false, features = ["log", "logging", "ring", "std", "tls12"] }
 rustls-pki-types = { version = "1.16.0", features = ["alloc", "std"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["alloc", "ring", "std"] }
@@ -125,7 +125,7 @@ zstd-sys = { version = "2.2.0", default-features = false, features = ["legacy", 
 
 [target.'cfg(target_os = "linux")'.dependencies]
 linux-raw-sys = { version = "0.12.1", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
-rustix = { version = "1.1.6", default-features = false, features = ["mount"] }
+rustix = { version = "1.1.7", default-features = false, features = ["mount"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation-sys = { version = "0.8.7", features = ["link"] }
@@ -136,7 +136,7 @@ cc = { version = "1.11.2", default-features = false, features = ["parallel"] }
 crc32fast = { version = "1.5.6", features = ["std"] }
 displaydoc = { version = "0.2.7", features = ["std"] }
 either = { version = "1.19.0", features = ["std", "use_std"] }
-libc = { version = "0.2.191", features = ["std"] }
+libc = { version = "0.2.192", features = ["std"] }
 memchr = { version = "2.8.4", features = ["alloc", "std"] }
 prettyplease = { version = "0.2.37", default-features = false, features = ["verbatim"] }
 proc-macro2 = { version = "1.0.107", features = ["proc-macro", "span-locations"] }
@@ -152,4 +152,4 @@ syn-2 = { package = "syn", version = "2.0.119", features = ["clone-impls", "deri
 syn-3 = { package = "syn", version = "3.0.10", features = ["clone-impls", "derive", "extra-traits", "fold", "full", "parsing", "printing", "proc-macro", "visit", "visit-mut"] }
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
-libc = { version = "0.2.191", default-features = false, features = ["extra_traits"] }
+libc = { version = "0.2.192", default-features = false, features = ["extra_traits"] }
