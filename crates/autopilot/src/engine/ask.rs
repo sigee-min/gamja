@@ -204,7 +204,7 @@ impl AutopilotEngine {
         scrub_report.merge(&c_out.report);
 
         let native_brief =
-            build_grounded_native_context(self.decision.prescriptions(), &self.cards, &self.audit);
+            build_grounded_native_context(self.prescriptions(), &self.cards, &self.audit);
         let brief_out = scrub_outbound(&native_brief);
         scrub_report.merge(&brief_out.report);
 
@@ -221,7 +221,7 @@ impl AutopilotEngine {
                     let pending = engine.pending_cards();
                     let answer = build_native_fallback_answer(
                         &q_out.sanitized,
-                        engine.decision.prescriptions(),
+                        engine.prescriptions(),
                         &pending,
                         &engine.audit,
                     );

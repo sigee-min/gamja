@@ -130,7 +130,7 @@ pub struct AutopilotEngine {
     pub(super) client: Arc<LlmClient>,
     coalescer: IncidentCoalescer,
     maintenance: MaintenanceConflictGuard,
-    pub(super) decision: DecisionEngine,
+    decision: DecisionEngine,
     pub(super) audit: AuditLog,
     pub(super) cards: Vec<Arc<HumanApprovalCard>>,
     pub(super) next_card_seq: u64,
@@ -266,11 +266,14 @@ impl AutopilotEngine {
     }
 
     pub fn prescriptions(&self) -> &VecDeque<Arc<DecisionPrescription>> {
-        self.decision.prescriptions()
+        self.decision.history.entries()
     }
 
     pub fn list_prescriptions(&self) -> Vec<DecisionPrescription> {
-        self.decision.list_prescriptions()
+        self.prescriptions()
+            .iter()
+            .map(|rx| rx.as_ref().clone())
+            .collect()
     }
 
     pub fn reload_rules(&mut self, rules: RuleSet) -> Result<usize, AutopilotError> {
