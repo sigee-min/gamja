@@ -17,6 +17,7 @@ use contracts::replication::{Ballot, BallotReply, Configuration, Disks};
 pub(crate) use learner::Transfer;
 pub use learner::{CheckpointRows, PROOF_KEY};
 use model::{Error, Result};
+use std::collections::BTreeMap;
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicU64, Ordering},
@@ -48,6 +49,21 @@ pub struct ReplicaApplier {
     contact: AtomicU64,
     presence: OnceLock<Arc<LeaderPresence>>,
     disks: Disks,
+}
+
+/// Own the winners until the complete round has been accepted by its caller.
+#[derive(Default)]
+struct ElectionRound {
+    elected: BTreeMap<u32, Arc<QuorumCoordinator>>,
+}
+
+impl Drop for ElectionRound {
+    fn drop(&mut self) {
+        for coord in self.elected.values() {
+            coord.step_down(coord.term());
+            coord.shutdown();
+        }
+    }
 }
 
 impl ReplicaApplier {
@@ -426,45 +442,90 @@ impl ReplicaApplier {
         }))
     }
 
-    pub fn campaign_lanes<'a>(
-        lanes: impl Iterator<Item = (u32, &'a Self)> + Clone,
-        peers: Vec<QuorumPeer>,
-        timeout: std::time::Duration,
-        transfer: bool,
-    ) -> Result<std::collections::BTreeMap<u32, Arc<QuorumCoordinator>>> {
-        let term = lanes
-            .clone()
-            .map(|(_, l)| l.runtime.lane().snapshot().ticket.term)
-            .max()
-            .unwrap_or_default()
-            .next()?;
-        lanes
-            .map(|(id, lane)| {
-                let mut config = QuorumConfig::new(lane.group, lane.replica);
-                config.term = term;
-                config.rpc_timeout = timeout;
-                config.transfer = transfer;
-                Ok((id, lane.campaign(config, peers.clone())?))
-            })
-            .collect()
-    }
-
     pub fn campaign(
         &self,
         config: QuorumConfig,
         peers: Vec<QuorumPeer>,
     ) -> Result<Arc<QuorumCoordinator>> {
-        self.runtime.require_leadable()?;
-        let state = self.runtime.lane().snapshot();
-        if state.restricted || state.replicating() {
-            return Err(Error::conflict("lane unavailable for election"));
+        Self::campaign_lanes(std::iter::once((0, self, config)), peers, |coords| {
+            Ok(coords[&0].clone())
+        })
+    }
+
+    pub fn campaign_lanes<'a, T>(
+        lanes: impl Iterator<Item = (u32, &'a Self, QuorumConfig)>,
+        peers: Vec<QuorumPeer>,
+        install: impl FnOnce(&BTreeMap<u32, Arc<QuorumCoordinator>>) -> Result<T>,
+    ) -> Result<T> {
+        use std::time::Instant;
+        let start = Instant::now();
+        // Pin every named lane before the first ballot, even those a partial
+        // campaign never reaches.
+        let lanes = lanes
+            .map(|(id, lane, config)| {
+                let voters = if config.transfer {
+                    lane.current_electors()?
+                } else {
+                    None
+                };
+                Ok((id, lane, config, voters))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut term = crate::election::campaign_term(
+            lanes
+                .iter()
+                .map(|(_, lane, ..)| lane.runtime.lane().snapshot().ticket.term),
+        )?;
+        let mut backoff = model::ExponentialBackoff::from_millis(2, 20);
+        'round: loop {
+            let mut round = ElectionRound::default();
+            for (id, lane, config, voters) in &lanes {
+                let std::collections::btree_map::Entry::Vacant(slot) = round.elected.entry(*id)
+                else {
+                    return Err(Error::conflict("duplicate election lane"));
+                };
+                lane.runtime.require_leadable()?;
+                let state = lane.runtime.lane().snapshot();
+                if state.restricted || state.replicating() {
+                    return Err(Error::conflict("lane unavailable for election"));
+                }
+                if lanes.len() == 1
+                    && backoff.attempt() == 0
+                    && let Some((coord, barrier, ticket)) = lane.runtime.lane().resume()
+                    && coord.term() >= config.term
+                {
+                    slot.insert(lane.establish(coord, barrier, ticket)?);
+                    continue;
+                }
+                let mut ballot = config.clone();
+                ballot.term = term;
+                if let Some(coord) =
+                    crate::election::campaign(lane, ballot, peers.clone(), voters.as_ref())?
+                {
+                    slot.insert(coord);
+                    continue;
+                }
+                drop(round);
+                let delay = backoff.next_delay();
+                let lost =
+                    || Error::conflict(format!("no voter majority for election at term {term}"));
+                if !config.transfer || start.elapsed() + delay >= config.rpc_timeout {
+                    return Err(lost());
+                }
+                lane.runtime
+                    .lane()
+                    .wait_campaign(term, Instant::now() + delay)?;
+                if start.elapsed() >= config.rpc_timeout {
+                    return Err(lost());
+                }
+                // A lost preview may leave every durable term unchanged.
+                term = term.next()?;
+                continue 'round;
+            }
+            let result = install(&round.elected)?;
+            round.elected.clear();
+            return Ok(result);
         }
-        if let Some((coord, barrier, ticket)) = self.runtime.lane().resume()
-            && coord.term() >= config.term
-        {
-            return self.establish(coord, barrier, ticket);
-        }
-        crate::election::campaign(self, config, peers)
     }
 
     // An interrupted switch can leave a membership entry behind the next

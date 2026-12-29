@@ -45,14 +45,22 @@ fn non_quorum_peer_status(peer: &PeerEndpoint) -> PeerStatus {
 
 impl ReplicationCluster {
     pub(in crate::lifecycle) fn role_snapshot(&self) -> RoleSnapshot {
+        // Cleanup needs all attached coordinators, even during recovery.
         let coordinators: BTreeMap<_, _> = self
             .engines
             .lanes
             .iter()
             .filter_map(|l| Some((l.shard_id, l.runtime.quorum()?)))
             .collect();
+        let installed = match self.role.election.lock().campaign {
+            Some(Ok(term)) => Some(term),
+            _ => None,
+        };
         let role =
             if coordinators.is_empty()
+                || coordinators
+                    .values()
+                    .any(|coord| Some(coord.term()) != installed)
                 || self.engines.lanes.iter().any(|l| {
                     !l.runtime.operator_fenced() && !coordinators.contains_key(&l.shard_id)
                 })
@@ -228,9 +236,9 @@ impl ReplicationCluster {
         if !self.may_stand() {
             return Err(Error::conflict("member is unavailable for election"));
         }
-        match &self.role.election.lock().campaign_error {
-            Some(reason) => Err(Error::conflict(format!("election failed; retry: {reason}"))),
-            None => Err(Error::conflict("no confirmed leader; retry after election")),
+        match &self.role.election.lock().campaign {
+            Some(Err(reason)) => Err(Error::conflict(format!("election failed; retry: {reason}"))),
+            _ => Err(Error::conflict("no confirmed leader; retry after election")),
         }
     }
 
@@ -564,7 +572,10 @@ impl ReplicationCluster {
     pub(in crate::lifecycle) fn require_active_primary(
         &self,
     ) -> Result<BTreeMap<u32, Arc<QuorumCoordinator>>> {
-        self.reconcile_deposed();
+        // A campaign owns its partially attached set until recovery finishes.
+        if let Some(_guard) = self.promotion(false) {
+            self.reconcile_deposed();
+        }
         let coords = {
             let guard = self.role_snapshot();
             if guard.role != ReplicationRole::Primary || guard.coordinators.is_empty() {
