@@ -161,20 +161,16 @@ pub(super) async fn review(
         }
         artifact(&mut prepared, &fence.target().stack)?;
         if prepared.desired["pin"] == INSPECT {
-            let code = Data {
-                kind: Kind::FunctionCode,
-                ..data.clone()
-            };
-            let (driver, action) = match &row {
+            let (kind, action) = match &row {
                 Some(r) => {
                     prepared.desired["revision"] = r.configuration["RevisionId"].clone();
-                    (&code, Action::Update(r.instance_id.clone()))
+                    (Kind::FunctionCode, Action::Update(r.instance_id.clone()))
                 }
-                None => (data, Action::Create),
+                None => (data.kind(), Action::Create),
             };
             let op = canonical_json_digest(&(&node.addr, &prepared.desired)).map_err(failed)?;
-            let ServiceReply::FunctionCodeDigest(pin) = driver
-                .publish(&prepared, &[], &op, action, None, fence)
+            let ServiceReply::FunctionCodeDigest(pin) = data
+                .publish(kind, &prepared, &[], &op, (action, None), fence)
                 .await?
             else {
                 return Err(invalid());
@@ -239,8 +235,15 @@ pub(super) async fn update(
         prepared.desired["revision"] = c["RevisionId"].clone();
         let op = canonical_json_digest(&(operation, "configuration")).map_err(failed)?;
         expect_published(
-            data.publish(&prepared, bindings, &op, action.clone(), None, fence)
-                .await?,
+            data.publish(
+                data.kind(),
+                &prepared,
+                bindings,
+                &op,
+                (action.clone(), None),
+                fence,
+            )
+            .await?,
             &id.0,
         )?;
         row = observe(data, node, Some(id), fence)
@@ -249,12 +252,16 @@ pub(super) async fn update(
     }
     if row.configuration["CodeSha256"] != node.desired["pin"] {
         prepared.desired["revision"] = row.configuration["RevisionId"].clone();
-        match (Data {
-            kind: Kind::FunctionCode,
-            ..data.clone()
-        })
-        .publish(&prepared, bindings, operation, action, None, fence)
-        .await?
+        match data
+            .publish(
+                Kind::FunctionCode,
+                &prepared,
+                bindings,
+                operation,
+                (action, None),
+                fence,
+            )
+            .await?
         {
             ServiceReply::PublishedFunction {
                 incarnation,
@@ -286,11 +293,11 @@ pub(super) async fn delete(
     .map_err(failed)?;
     expect_published(
         data.publish(
+            data.kind(),
             &prepared,
             &[],
             operation.unwrap_or(&op),
-            Action::Delete(id.0.clone()),
-            None,
+            (Action::Delete(id.0.clone()), None),
             fence,
         )
         .await?,
@@ -376,11 +383,7 @@ mod tests {
                 DRIVERS.iter().find(|s| s.0 == kind).unwrap(),
                 client.clone(),
             );
-            let d = Data {
-                client: c,
-                kind,
-                spec,
-            };
+            let d = Data { client: c, spec };
             let (addr, del) = (ResourceAddr::new(pk, "worker"), DeletionPolicy::Delete);
             let n = ResourceNode::new(addr, "worker", Value::Null, vec![], del, false).unwrap();
             let (want, before) = (id.map(PhysicalId::from), hits.load(Ordering::SeqCst));

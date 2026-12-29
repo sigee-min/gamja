@@ -52,9 +52,9 @@ pub(super) async fn describe(data: &Data, name: &str) -> Result<Option<Observati
     let attrs = &value["Attributes"];
     let queue = canonical_queue_arn(attrs["QueueArn"].as_str().ok_or_else(invalid)?)
         .map_err(|_| invalid())?;
-    let generation = value["GamjaGeneration"].as_u64().ok_or_else(invalid)?;
-    let revision = value["GamjaRevision"].as_u64().ok_or_else(invalid)?;
-    if queue != arn(&ns) || generation == 0 || revision == 0 {
+    let generation = positive_u64(&value["GamjaGeneration"])?;
+    let revision = positive_u64(&value["GamjaRevision"])?;
+    if queue != arn(&ns) {
         return Err(invalid());
     }
     let id = format!("{queue}/{generation}").into();

@@ -1,14 +1,13 @@
 //! Pure trigger identity, source/ARN parsing, routing classification, and field diffing.
 
-use super::super::{Result, change, invalid};
+use super::super::{Diff, Result, invalid};
 use contracts::{
     authz::{Arn, parse_arn},
     sqs::{canonical_queue_arn, parse_queue_arn},
 };
 use serde_json::{Value, json};
 use stack::engine::{
-    DependencyBinding, DriverError, FieldChange, MutationFence, PhysicalId, ResourceKind,
-    ResourceNode,
+    DependencyBinding, DriverError, MutationFence, PhysicalId, ResourceKind, ResourceNode,
 };
 
 pub(super) const DEFAULT_DLQ: &str = "default-dlq";
@@ -184,63 +183,58 @@ pub(super) fn fn_name_from_arn(fn_arn: &str) -> Result<String> {
         .ok_or_else(invalid)
 }
 
-pub(in crate::drivers) fn diff(node: &ResourceNode, live: &Value) -> Vec<FieldChange> {
-    let (d, src) = (&node.desired, &node.desired["source"]);
+pub(in crate::drivers) fn diff(diff: &mut Diff<'_>) {
+    let (d, live) = (&diff.1.desired, diff.2);
+    let src = &d["source"];
     let Some(kind) = SourceKind::from_source(src) else {
-        return Vec::new();
+        return;
     };
-    let (base, sk) = (format!("/triggers/{}", node.addr.logical), kind.as_str());
+    let sk = kind.as_str();
     let live_kind = live["kind"].as_str().unwrap_or("");
     if live_kind != sk {
-        let ch = change(
-            format!("{base}/source"),
-            &json!(live_kind),
-            &json!(sk),
-            true,
-        );
-        return ch.into_iter().collect();
+        diff.cmp("source", &json!(live_kind), &json!(sk), true);
+        return;
     }
-    let mut changes = Vec::new();
-    let mut cmp = |p: String, lk: &str, new: &Value, rep: bool| {
-        changes.extend(change(format!("{base}/{p}"), &live[lk], new, rep));
-    };
     let sc = |f: &str| format!("source/{sk}/{f}");
     let ks = &src[sk];
     if kind == SourceKind::S3 {
-        cmp(sc("bucket"), "bucket", &ks["bucket"], true);
-        cmp("function".into(), "functionArn", &d["functionArn"], false);
+        diff.cmp(&sc("bucket"), &live["bucket"], &ks["bucket"], true);
+        diff.cmp("function", &live["functionArn"], &d["functionArn"], false);
         for f in ["events", "prefix", "suffix"] {
-            cmp(sc(f), f, &ks[f], false);
+            diff.cmp(&sc(f), &live[f], &ks[f], false);
         }
-        cmp("enabled".into(), "enabled", &d["enabled"], false);
-        return changes;
+        diff.key("enabled", false);
+        return;
     }
-    cmp("function".into(), "function", &d["function"], true);
+    diff.key("function", true);
     match kind {
-        SourceKind::Sqs => cmp(sc("arn"), "sourceArn", &ks["arn"], true),
+        SourceKind::Sqs => diff.cmp(&sc("arn"), &live["sourceArn"], &ks["arn"], true),
         SourceKind::TableStream => {
-            cmp(sc("table"), "table", &ks["table"], true);
+            diff.cmp(&sc("table"), &live["table"], &ks["table"], true);
             if let Some(arn) = ks.get("arn") {
-                cmp(sc("arn"), "sourceArn", arn, true);
+                diff.cmp(&sc("arn"), &live["sourceArn"], arn, true);
             }
-            cmp(
-                sc("startingPosition"),
-                "startingPosition",
+            diff.cmp(
+                &sc("startingPosition"),
+                &live["startingPosition"],
                 &ks["startingPosition"],
                 true,
             );
         }
         SourceKind::Schedule => {
-            cmp(sc("arn"), "sourceArn", &ks["arn"], true);
-            cmp(sc("expression"), "expression", &ks["expression"], false);
+            diff.cmp(&sc("arn"), &live["sourceArn"], &ks["arn"], true);
+            diff.cmp(
+                &sc("expression"),
+                &live["expression"],
+                &ks["expression"],
+                false,
+            );
         }
         SourceKind::S3 => unreachable!(),
     }
     if let Some(def) = kind.default_batch_size() {
         let v = json!(d.get("batchSize").and_then(Value::as_u64).unwrap_or(def));
-        cmp("batchSize".into(), "batchSize", &v, false);
+        diff.cmp("batchSize", &live["batchSize"], &v, false);
     }
-    cmp("enabled".into(), "enabled", &d["enabled"], false);
-    cmp("onFailure".into(), "onFailure", &d["onFailure"], false);
-    changes
+    diff.fields(&["enabled", "onFailure"], false);
 }

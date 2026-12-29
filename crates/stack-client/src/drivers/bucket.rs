@@ -37,17 +37,8 @@ pub(super) async fn describe(data: &Data, name: &str, policy: bool) -> Result<Op
     else {
         return Ok(None);
     };
-    let header = |key: &'static str| {
-        r.headers
-            .get(key)
-            .and_then(|s| s.to_str().ok())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(invalid)
-    };
-    let id = PhysicalId::from(header(headers::RESOURCE_INCARNATION)?);
-    let revision = header(headers::RESOURCE_REVISION)?
-        .parse::<u64>()
-        .map_err(failed)?;
+    let id = PhysicalId::from(header_str(&r.headers, headers::RESOURCE_INCARNATION)?);
+    let revision = header_u64(&r.headers, headers::RESOURCE_REVISION)?;
     if revision == 0 {
         return Err(invalid());
     }
@@ -59,9 +50,7 @@ pub(super) async fn describe(data: &Data, name: &str, policy: bool) -> Result<Op
     let fields = if policy {
         r.json().map_err(failed)?
     } else {
-        let generation = header(headers::BUCKET_OWNER_GENERATION)?
-            .parse::<u64>()
-            .map_err(failed)?;
+        let generation = header_u64(&r.headers, headers::BUCKET_OWNER_GENERATION)?;
         if generation == 0 {
             return Err(invalid());
         }

@@ -59,12 +59,12 @@ fn role(d: &Value) -> Value {
     Value::Object(m)
 }
 pub(super) fn request(
-    data: &Data,
+    kind: Kind,
     node: &ResourceNode,
     action: &Action,
     account: &str,
 ) -> Result<Wire> {
-    let base = collection(data.kind)?;
+    let base = collection(kind)?;
     let name = node.physical.as_str();
     let item = format!("{base}/{account}/{name}");
     let builder = match action {
@@ -77,7 +77,7 @@ pub(super) fn request(
     let bytes = if matches!(action, Action::Delete(_)) {
         Bytes::new()
     } else {
-        let mut body = if data.kind == Kind::IamRole {
+        let mut body = if kind == Kind::IamRole {
             if !node.desired["trust"]["document"].is_object() {
                 return Err(DriverError::failed(
                     "IAM role requires a trust document or Kubernetes service account",
@@ -169,14 +169,14 @@ pub(super) async fn review(
     review: &Review<'_>,
 ) -> Result<Live> {
     let fence = review.fence.ok_or_else(invalid)?;
-    let Some(mut live) = observe(data, data.kind, node.physical.as_str(), fence).await? else {
+    let Some(mut live) = observe(data, data.kind(), node.physical.as_str(), fence).await? else {
         return Ok(Live::Absent);
     };
     if id.is_some_and(|v| v != &live.id) {
         return Err(DriverError::Conflict);
     }
     let d = &mut live.fields;
-    if data.kind == Kind::IamPolicy {
+    if data.kind() == Kind::IamPolicy {
         live.fields = document(&d["policy_json"])?;
         // Policy Resource references are ARNs, with no physical IDs in IAM.
         // Retain ordering edges only for the exact document that produced them.

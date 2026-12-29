@@ -46,11 +46,11 @@ macro_rules! drivers {
 }
 
 drivers! {
-    AutoIndex    => "",              LEASE | REPLAY,         |d| d.3 = auto_index::diff(d.1, d.2);
+    AutoIndex    => "/buckets",      LEASE | REPLAY, auto_index::diff;
     IamRole      => "/iam/roles",    LEASE,          iam::diff_role;
     IamPolicy    => "/iam/policies", LEASE,          |d| d.cmp("", d.2, &d.1.desired, false);
     Function     => "/functions",    LEASE,          function::diff;
-    Trigger      => "",              LEASE,          |d| d.3 = trigger::diff(d.1, d.2);
+    Trigger      => "/triggers",     LEASE,          trigger::diff;
     Bucket       => "/buckets",      0,              |d| d.name();
     BucketPolicy => "/buckets",      0,              |d| d.cmp("policy", d.2, &d.1.desired, false);
     Table        => "/tables",       0,              table::diff;
@@ -66,7 +66,6 @@ impl DriverSet {
         DRIVERS.iter().fold(DriverRegistry::new(), |r, spec| {
             r.with_driver(Arc::new(Data {
                 client: client.clone(),
-                kind: spec.0,
                 spec,
             }))
         })
@@ -75,7 +74,6 @@ impl DriverSet {
 #[derive(Clone)]
 struct Data {
     client: Arc<PublicClient>,
-    kind: Kind,
     spec: &'static Spec,
 }
 
@@ -204,13 +202,16 @@ fn json_request(service: ServiceId, op: &str, body: Value) -> Result<Wire> {
         .map_err(failed)
 }
 
-fn change(path: String, before: &Value, after: &Value, immutable: bool) -> Option<FieldChange> {
-    (before != after).then(|| FieldChange {
-        path,
-        before: before.clone(),
-        after: after.clone(),
-        immutable,
-    })
+fn header_str<'a>(headers: &'a http::HeaderMap, key: &'static str) -> Result<&'a str> {
+    headers
+        .get(key)
+        .and_then(|s| s.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(invalid)
+}
+
+fn header_u64(headers: &http::HeaderMap, key: &'static str) -> Result<u64> {
+    header_str(headers, key)?.parse().map_err(failed)
 }
 
 fn observation_request(path: String, encoded: String) -> Result<Wire> {
@@ -238,12 +239,15 @@ struct Mutation<'a> {
     operation: &'a Digest,
     revision: Option<u64>,
     dependencies: Dependencies,
-    payload_digest: [u8; 32],
+    payload: Option<&'a [u8]>,
     request: Wire,
 }
 
 type Dependencies = std::collections::BTreeMap<String, String>;
 impl Data {
+    fn kind(&self) -> Kind {
+        self.spec.0
+    }
     fn arn(&self, account: &str, kind: ResourceKind, physical: &str) -> Arn {
         resolve_arn(self.client.region(), account, kind, physical)
     }
@@ -255,7 +259,7 @@ impl Data {
         )
     }
     fn is_rdb(&self) -> bool {
-        matches!(self.kind, Kind::RdbRole | Kind::RdbDatabase)
+        matches!(self.kind(), Kind::RdbRole | Kind::RdbDatabase)
     }
     async fn call(
         &self,
@@ -319,7 +323,7 @@ impl Data {
         account: Option<&str>,
     ) -> Result<Option<Observation>> {
         let name = node.physical.as_str();
-        match self.kind {
+        match self.kind() {
             Kind::Bucket => bucket::describe(self, name, false).await,
             Kind::BucketPolicy => bucket_policy::describe(self, node).await,
             Kind::Table => Ok(table::describe(self, name, account)
@@ -330,11 +334,17 @@ impl Data {
             _ => Err(invalid()),
         }
     }
-    fn request(&self, node: &ResourceNode, action: &Action, account: &str) -> Result<Wire> {
-        match self.kind {
+    fn request(
+        &self,
+        kind: Kind,
+        node: &ResourceNode,
+        action: &Action,
+        account: &str,
+    ) -> Result<Wire> {
+        match kind {
             Kind::AutoIndex => auto_index::request(node, action),
-            Kind::IamRole | Kind::IamPolicy => iam::request(self, node, action, account),
-            Kind::Function | Kind::FunctionCode => function::request(self.kind, node, action),
+            Kind::IamRole | Kind::IamPolicy => iam::request(kind, node, action, account),
+            Kind::Function | Kind::FunctionCode => function::request(kind, node, action),
             Kind::Bucket => bucket::request(node, action),
             Kind::BucketPolicy => bucket_policy::request(node, action),
             Kind::Table => table::request(node, action, account),
@@ -351,6 +361,7 @@ impl Data {
         on_err: impl FnOnce(PublicApiError, &'static str) -> DriverError,
     ) -> Result<HttpResponse> {
         let _guard = fence.publication_guard().await;
+        let payload = model::ChunkId::from_bytes(m.payload.unwrap_or(m.request.body())).0;
         let context = MutationContext {
             target: fence.target().clone(),
             lease: fence.lease(),
@@ -361,7 +372,7 @@ impl Data {
             operation_id: m.operation.0.clone(),
             expected_revision: m.revision,
             dependencies: m.dependencies,
-            payload: m.payload_digest,
+            payload,
         };
         let permission = context.permission().map_err(failed)?;
         if matches!(m.kind, Kind::RdbRole | Kind::RdbDatabase) {
@@ -373,37 +384,44 @@ impl Data {
             .map_err(|e| on_err(e, permission))
     }
 
+    async fn send_reply(
+        &self,
+        m: Mutation<'_>,
+        fence: &dyn MutationFence,
+        on_err: impl FnOnce(PublicApiError, &'static str) -> DriverError,
+    ) -> Result<ServiceReply> {
+        let response = self.send_mutation(m, fence, on_err).await?;
+        stack_rpc::decode(&response.body).map_err(failed)
+    }
+
     async fn publish(
         &self,
+        kind: Kind,
         node: &ResourceNode,
         bindings: &[DependencyBinding],
         operation: &Digest,
-        action: Action,
-        revision: Option<u64>,
+        (action, revision): (Action, Option<u64>),
         fence: &dyn MutationFence,
     ) -> Result<ServiceReply> {
         let target = fence.target();
-        let is_rdb = self.is_rdb();
+        let is_rdb = matches!(kind, Kind::RdbRole | Kind::RdbDatabase);
         let request = if is_rdb {
             rdb::request(node, &action, bindings)?
         } else {
-            self.request(node, &action, &target.account)?
+            self.request(kind, node, &action, &target.account)?
         };
-        let payload_digest = if action == Action::Recover && !is_rdb {
-            model::ChunkId::from_bytes(self.request(node, &Action::Create, &target.account)?.body())
-        } else {
-            model::ChunkId::from_bytes(request.body())
-        }
-        .0;
-        let dependencies = if self.kind == Kind::AutoIndex {
+        let recover_wire = (action == Action::Recover && !is_rdb)
+            .then(|| self.request(kind, node, &Action::Create, &target.account))
+            .transpose()?;
+        let dependencies = if kind == Kind::AutoIndex {
             auto_index::dependencies(self, node, bindings, &action).await?
         } else if matches!(
-            self.kind,
+            kind,
             Kind::IamRole | Kind::IamPolicy | Kind::Function | Kind::FunctionCode
         ) {
-            let mut deps = iam::dependencies(self.kind, bindings, &action)?;
-            if matches!(self.kind, Kind::Function | Kind::FunctionCode) {
-                function::bind(self.kind, node, &action, &mut deps)?;
+            let mut deps = iam::dependencies(kind, bindings, &action)?;
+            if matches!(kind, Kind::Function | Kind::FunctionCode) {
+                function::bind(kind, node, &action, &mut deps)?;
             }
             deps
         } else if is_rdb {
@@ -412,7 +430,7 @@ impl Data {
             bindings
                 .iter()
                 .map(|b| {
-                    let key = if self.kind == Kind::BucketPolicy
+                    let key = if kind == Kind::BucketPolicy
                         && b.addr == ResourceAddr::new(ResourceKind::Bucket, &node.addr.logical)
                     {
                         "bucket".to_owned()
@@ -433,27 +451,25 @@ impl Data {
             )
             .to_gamja_arn();
         let recover = action == Action::Recover;
-        let response = self
-            .send_mutation(
-                Mutation {
-                    kind: self.kind,
-                    logical: &node.addr.logical,
-                    name: node.physical.0.clone(),
-                    action,
-                    operation,
-                    revision,
-                    dependencies,
-                    payload_digest,
-                    request,
-                },
-                fence,
-                |e, perm| api(e, perm, arn),
-            )
-            .await?;
+        let mutation = Mutation {
+            kind,
+            logical: &node.addr.logical,
+            name: node.physical.0.clone(),
+            action,
+            operation,
+            revision,
+            dependencies,
+            payload: recover_wire.as_ref().map(|w| w.body().as_ref()),
+            request,
+        };
         if is_rdb {
+            let response = self
+                .send_mutation(mutation, fence, |e, perm| api(e, perm, arn))
+                .await?;
             return rdb::reply(node, &response.body, recover);
         }
-        stack_rpc::decode(&response.body).map_err(failed)
+        self.send_reply(mutation, fence, |e, perm| api(e, perm, arn))
+            .await
     }
 
     async fn existing(
@@ -464,10 +480,19 @@ impl Data {
         operation: Option<&Digest>,
         fence: &dyn MutationFence,
     ) -> Result<()> {
+        let kind = self.kind();
+        let iam = matches!(kind, Kind::IamPolicy | Kind::IamRole);
         let live;
-        let (revision, bindings) = if matches!(self.kind, Kind::IamPolicy | Kind::IamRole) {
-            let Some(found) = iam::observe(self, self.kind, node.physical.as_str(), fence).await?
-            else {
+        let (revision, bindings) = if self.replay_pending_delete() {
+            let revision = positive_u64(&node.desired["publication"]["revision"])?;
+            (Some(revision), update.unwrap_or_default())
+        } else {
+            let found = if iam {
+                iam::observe(self, kind, node.physical.as_str(), fence).await?
+            } else {
+                self.observe(node, Some(&fence.target().account)).await?
+            };
+            let Some(found) = found.filter(|o| iam || &o.id == id) else {
                 return if update.is_none() {
                     Ok(())
                 } else {
@@ -477,32 +502,18 @@ impl Data {
             if &found.id != id {
                 return Err(DriverError::Conflict);
             }
-            (Some(found.revision), update.unwrap_or_default())
-        } else if self.replay_pending_delete() {
-            let revision = positive_u64(&node.desired["publication"]["revision"])?;
-            (Some(revision), update.unwrap_or_default())
-        } else {
-            let Some(found) = self
-                .observe(node, Some(&fence.target().account))
-                .await?
-                .filter(|o| &o.id == id)
-            else {
-                return if update.is_none() {
-                    Ok(())
-                } else {
-                    Err(DriverError::Conflict)
-                };
-            };
             live = found;
-            (
-                (self.kind != Kind::Bucket).then_some(live.revision),
-                update.unwrap_or(&live.bindings),
-            )
+            let bindings = if iam {
+                update.unwrap_or_default()
+            } else {
+                update.unwrap_or(&live.bindings)
+            };
+            ((kind != Kind::Bucket).then_some(live.revision), bindings)
         };
         let parent;
         let (action, bindings) = if update.is_some() {
             (Action::Update(id.0.clone()), bindings)
-        } else if self.kind == Kind::AutoIndex {
+        } else if kind == Kind::AutoIndex {
             let destroy = node.desired["publication"]["destroy"]
                 .as_bool()
                 .ok_or_else(invalid)?;
@@ -531,11 +542,11 @@ impl Data {
         .map_err(failed)?;
         expect_published(
             self.publish(
+                kind,
                 node,
                 bindings,
                 operation.unwrap_or(&op),
-                action,
-                revision,
+                (action, revision),
                 fence,
             )
             .await?,
@@ -550,7 +561,7 @@ impl Driver for Data {
         self.spec.1
     }
     fn validate_adoption(&self, node: &ResourceNode) -> std::result::Result<(), PlanError> {
-        if self.kind == Kind::Bucket && node.deletion == DeletionPolicy::Retain {
+        if self.kind() == Kind::Bucket && node.deletion == DeletionPolicy::Retain {
             Ok(())
         } else {
             Err(PlanError::AdoptionRequiresRetainedBucket {
@@ -566,7 +577,7 @@ impl Driver for Data {
         false
     }
     fn replace_strategy(&self) -> ReplaceStrategy {
-        if self.kind == Kind::Trigger {
+        if self.kind() == Kind::Trigger {
             ReplaceStrategy::CreateBeforeDelete
         } else {
             ReplaceStrategy::DeleteBeforeCreate
@@ -576,7 +587,7 @@ impl Driver for Data {
         self.spec.3 & LEASE != 0
     }
     fn commit_create_before_observation(&self) -> bool {
-        self.kind == Kind::Function
+        self.kind() == Kind::Function
     }
     fn replay_pending_delete(&self) -> bool {
         self.spec.3 & REPLAY != 0
@@ -588,7 +599,7 @@ impl Driver for Data {
         id: Option<&PhysicalId>,
         review: &mut Review<'_>,
     ) -> Result<Live> {
-        match self.kind {
+        match self.kind() {
             Kind::AutoIndex => return auto_index::review(self, node, id, review).await,
             Kind::Function => return function::review(self, node, id, review).await,
             Kind::Trigger => return trigger::review(self, node, id, review).await,
@@ -617,12 +628,20 @@ impl Driver for Data {
         bindings: &[DependencyBinding],
         fence: Option<&dyn MutationFence>,
     ) -> Result<Live> {
+        let kind = self.kind();
         let fence = fence.ok_or_else(|| DriverError::failed("receipt recovery requires apply"))?;
-        if self.kind == Kind::Trigger {
+        if kind == Kind::Trigger {
             return trigger::recover_create(self, node, operation, bindings, fence).await;
         }
         match self
-            .publish(node, bindings, operation, Action::Recover, None, fence)
+            .publish(
+                kind,
+                node,
+                bindings,
+                operation,
+                (Action::Recover, None),
+                fence,
+            )
             .await?
         {
             ServiceReply::Missing => Ok(Live::Absent),
@@ -631,7 +650,7 @@ impl Driver for Data {
                 arn,
                 revision_id,
                 code_sha256: Some(pin),
-            } if self.kind == Kind::Function
+            } if kind == Kind::Function
                 && !incarnation.is_empty()
                 && !revision_id.is_empty()
                 && arn == self.node_arn(node, fence).to_gamja_arn()
@@ -643,7 +662,7 @@ impl Driver for Data {
                 incarnation,
                 revision,
                 binding: LiveBinding::Iam { arn },
-            } if matches!(self.kind, Kind::IamPolicy | Kind::IamRole)
+            } if matches!(kind, Kind::IamPolicy | Kind::IamRole)
                 && revision > 0
                 && arn == self.node_arn(node, fence).to_gamja_arn()
                 && iam::owner(&incarnation)? == arn =>
@@ -654,7 +673,7 @@ impl Driver for Data {
                 incarnation,
                 revision: 1,
                 binding: LiveBinding::Bucket { generation },
-            } if self.kind == Kind::AutoIndex => {
+            } if kind == Kind::AutoIndex => {
                 auto_index::recover(self, node, bindings, incarnation, generation).await
             }
             ServiceReply::Published(id) if self.is_rdb() => Ok(recovered(id, bindings)),
@@ -670,7 +689,7 @@ impl Driver for Data {
                 if live.id.0 != incarnation || live.revision != revision {
                     return Err(DriverError::Conflict);
                 }
-                match (self.kind, binding) {
+                match (kind, binding) {
                     (Kind::Bucket, LiveBinding::Bucket { generation })
                         if live.fields["ownerGeneration"] == generation => {}
                     (Kind::BucketPolicy, LiveBinding::Bucket { generation }) if generation > 0 => {}
@@ -702,35 +721,43 @@ impl Driver for Data {
         operation: &Digest,
         fence: &dyn MutationFence,
     ) -> Result<PhysicalId> {
-        if self.kind == Kind::Trigger {
+        let kind = self.kind();
+        if kind == Kind::Trigger {
             return trigger::create(self, node, bindings, operation, fence).await;
         }
         match self
-            .publish(node, bindings, operation, Action::Create, None, fence)
+            .publish(
+                kind,
+                node,
+                bindings,
+                operation,
+                (Action::Create, None),
+                fence,
+            )
             .await?
         {
             ServiceReply::PublishedFunction {
                 incarnation,
                 code_sha256,
-            } if self.kind == Kind::Function
+            } if kind == Kind::Function
                 && !incarnation.is_empty()
                 && node.desired["pin"] == code_sha256 =>
             {
                 Ok(incarnation.into())
             }
-            ServiceReply::Published(id) if matches!(self.kind, Kind::IamRole | Kind::IamPolicy) => {
+            ServiceReply::Published(id) if matches!(kind, Kind::IamRole | Kind::IamPolicy) => {
                 if iam::owner(&id)? != self.node_arn(node, fence).to_gamja_arn() {
                     return Err(invalid());
                 }
                 Ok(id.into())
             }
-            ServiceReply::Published(id) if self.kind == Kind::AutoIndex => {
+            ServiceReply::Published(id) if kind == Kind::AutoIndex => {
                 if !matches!(bindings,[b] if b.id.0==id) {
                     return Err(invalid());
                 }
                 Ok(id.into())
             }
-            ServiceReply::Published(id) if self.kind != Kind::Function && !id.is_empty() => {
+            ServiceReply::Published(id) if kind != Kind::Function && !id.is_empty() => {
                 Ok(id.into())
             }
             _ => Err(invalid()),
@@ -745,14 +772,14 @@ impl Driver for Data {
         bindings: &[DependencyBinding],
         fence: &dyn MutationFence,
     ) -> Result<()> {
-        if self.kind == Kind::Function {
-            return function::update(self, node, id, operation, bindings, fence).await;
+        match self.kind() {
+            Kind::Function => function::update(self, node, id, operation, bindings, fence).await,
+            Kind::Trigger => trigger::update(self, node, id, operation, bindings, fence).await,
+            _ => {
+                self.existing(node, id, Some(bindings), Some(operation), fence)
+                    .await
+            }
         }
-        if self.kind == Kind::Trigger {
-            return trigger::update(self, node, id, operation, bindings, fence).await;
-        }
-        self.existing(node, id, Some(bindings), Some(operation), fence)
-            .await
     }
     async fn delete(
         &self,
@@ -761,13 +788,11 @@ impl Driver for Data {
         operation: Option<&Digest>,
         fence: &dyn MutationFence,
     ) -> Result<()> {
-        if self.kind == Kind::Function {
-            return function::delete(self, node, id, operation, fence).await;
+        match self.kind() {
+            Kind::Function => function::delete(self, node, id, operation, fence).await,
+            Kind::Trigger => trigger::delete(self, node, id, operation, fence).await,
+            _ => self.existing(node, id, None, operation, fence).await,
         }
-        if self.kind == Kind::Trigger {
-            return trigger::delete(self, node, id, operation, fence).await;
-        }
-        self.existing(node, id, None, operation, fence).await
     }
 }
 

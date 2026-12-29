@@ -377,15 +377,6 @@ pub(super) fn validate_pending_create<'a>(
 }
 
 impl DeploymentRecord {
-    /// Rebuild the same checked identity index as a serialized record reload.
-    pub fn from_rows(
-        inventory: BTreeMap<ResourceAddr, InventoryItem>,
-        pending: Vec<Pending>,
-        retiring: Vec<Retirement>,
-    ) -> Result<Self, StateError> {
-        Self::from_rows_with_branch(inventory, pending, retiring, None)
-    }
-
     /// Rebuild a checked deployment record including an optional stack-branch ownership binding.
     pub fn from_rows_with_branch(
         inventory: BTreeMap<ResourceAddr, InventoryItem>,

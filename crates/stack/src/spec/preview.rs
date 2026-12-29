@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, time::Duration};
 
 /// Default preview TTL (`168h` = 7 days).
-pub const DEFAULT_PREVIEW_TTL_SECS: u64 = 168 * 3600;
+const DEFAULT_PREVIEW_TTL_SECS: u64 = 168 * 3600;
 /// Maximum allowed preview TTL (`720h` = 30 days).
-pub const MAX_PREVIEW_TTL_SECS: u64 = 720 * 3600;
+const MAX_PREVIEW_TTL_SECS: u64 = 720 * 3600;
 pub const DEFAULT_PREVIEW_TTL: Duration = Duration::from_secs(DEFAULT_PREVIEW_TTL_SECS);
 pub const MAX_PREVIEW_TTL: Duration = Duration::from_secs(MAX_PREVIEW_TTL_SECS);
 
@@ -126,18 +126,6 @@ pub struct PreviewSpec {
     pub ttl: Option<PreviewDuration>,
 }
 
-impl PreviewSpec {
-    pub fn effective_base(&self) -> &str {
-        self.base.as_deref().unwrap_or(&self.stack.name)
-    }
-
-    pub fn effective_ttl(&self) -> Duration {
-        self.ttl
-            .as_ref()
-            .map_or(DEFAULT_PREVIEW_TTL, PreviewDuration::as_duration)
-    }
-}
-
 /// Validated `GamjaPreview` specification with resolved defaults.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ValidatedPreview {
@@ -163,7 +151,7 @@ pub fn validate_preview(
         ));
     }
 
-    let base = spec.effective_base().to_owned();
+    let base = spec.base.as_deref().unwrap_or(&spec.stack.name).to_owned();
     if validate_logical_name(&base).is_err() || validate_segment_id(&base).is_err() {
         errors.push(SpecError::new(
             "/base",
