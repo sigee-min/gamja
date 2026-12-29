@@ -5,6 +5,7 @@ use contracts::{
     branch_stack::*,
 };
 use model::{Error, Result};
+use stack_client::deploy::{BranchRpcError, branch_rpc};
 use std::ffi::OsString;
 use transport::public_client::PublicClient;
 
@@ -99,22 +100,24 @@ async fn call<T: serde::de::DeserializeOwned>(
     client: &PublicClient,
     req: &BranchRequest,
 ) -> Result<T> {
-    use stack_client::deploy::BranchRpcError;
+    decode(branch_rpc(client, req).await)
+}
 
-    let body = stack_client::deploy::branch_rpc(client, req)
-        .await
-        .map_err(|err| match err {
-            BranchRpcError::Conflict(conflict) => {
-                if let Some(StackBranchError::MergeConflict { keys, .. }) = conflict
-                    && let Ok(json) = serde_json::to_string(&keys)
-                {
-                    eprintln!("{json}");
-                }
-                Error::conflict("branch operation conflict")
+fn decode<T: serde::de::DeserializeOwned>(
+    response: std::result::Result<transport::http_client::Bytes, BranchRpcError>,
+) -> Result<T> {
+    let body = response.map_err(|err| match err {
+        BranchRpcError::Conflict(conflict) => {
+            if let Some(StackBranchError::MergeConflict { keys, .. }) = conflict
+                && let Ok(json) = serde_json::to_string(&keys)
+            {
+                eprintln!("{json}");
             }
-            BranchRpcError::Encode(err) => Error::backend(err),
-            BranchRpcError::Transport(err) => Error::backend(err),
-        })?;
+            Error::conflict("branch operation conflict")
+        }
+        BranchRpcError::Encode(err) => Error::backend(err),
+        BranchRpcError::Transport(err) => Error::backend(err),
+    })?;
     serde_json::from_slice(&body).map_err(Error::backend)
 }
 
@@ -410,12 +413,24 @@ async fn diff(
         request.cursor = Some(resume.cursor);
     }
     let mut entries = Vec::new();
+    // Only an unpaged diff owns all of its cursors and has emitted nothing.
+    let mut restart = limit.is_none().then(|| request.clone());
     let mut req = BranchRequest::DiffBranch(scope, request);
     loop {
-        let page: StackDiffPage = call(client, &req).await?;
+        let response = branch_rpc(client, &req).await;
         let BranchRequest::DiffBranch(_, current) = &mut req else {
             unreachable!()
         };
+        if matches!(
+            response,
+            Err(BranchRpcError::Conflict(Some(StackBranchError::StaleCut)))
+        ) && let Some(first) = restart.take()
+        {
+            entries.clear();
+            *current = first;
+            continue;
+        }
+        let page: StackDiffPage = decode(response)?;
         let index = current.member;
         if stack.members.get(index as usize) != Some(&page.member)
             || page.page.entries.len() > limit.unwrap_or(MAX_BRANCH_DIFF_LIMIT)
