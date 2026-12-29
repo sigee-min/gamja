@@ -5,7 +5,7 @@ use crate::{
     wire::{NfsError, Result},
 };
 use contracts::files::{
-    DirPage, FileAttributes, FileKind, FileSetAttributes, FilesExportInfo, FilesPort,
+    DirPage, FileAttributes, FileKind, FileSetAttributes, FilesExportInfo, FilesPort, FilesResult,
     MAX_DIR_PAGE_LIMIT,
 };
 use model::DatasetId;
@@ -19,7 +19,7 @@ pub struct RemoteExport {
 
 impl RemoteExport {
     /// Query `export_info()` once and wrap `port` as an [`FileSystem`].
-    pub fn new(port: Arc<dyn FilesPort>) -> Result<Self> {
+    pub fn new(port: Arc<dyn FilesPort>) -> FilesResult<Self> {
         let info = port.export_info()?;
         Ok(Self { port, info })
     }

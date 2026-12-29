@@ -1156,6 +1156,41 @@ POST /console/api/admin/ops | 401 | {{"op":{gc},"confirmation_token":"v1.9999999
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compose_nfs_root_opens_after_console_bootstrap() -> Result<()> {
+    use gamja_gateway::nfs::{NfsGatewayConfig, NfsGatewayNode};
+    use gateway_kit::GatewayConfigSpec;
+
+    let env = |key: &str| {
+        include_str!("../../../../tools/deploy/docker/.env.example")
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(name, _)| name.starts_with("GAMJA_NFS_") && *name == key)
+            .map(|(_, value)| value.to_owned())
+    };
+    let cluster = ConsoleCluster::start_with_agent_config("compose-nfs", 42, |cfg| {
+        cfg.apply_env_with(env).unwrap();
+    })?;
+    let (admin, _) = cluster
+        .start_admin("console-admin", "console-pw-w25-123", None, |_| {})
+        .await?;
+    let mut cfg = NfsGatewayConfig::default();
+    cfg.apply_env_with(env)?;
+    assert!(cfg.root_dataset.is_some());
+    cfg.base.bind.set_port(0);
+    cfg.base.metrics_bind = None;
+    cfg.base.bootstrap = Some(BootstrapSettings {
+        controller_seeds: vec![cluster.ctrl_seed.clone()],
+        pki_dir: Some(cluster.issue_pki_dir(PeerRole::GatewayNfs, "gw-nfs")?),
+        node_id: Some("gw-nfs".into()),
+        ..Default::default()
+    });
+    tokio::task::block_in_place(|| NfsGatewayNode::start(cfg, None)?.shutdown())?;
+    admin.shutdown().await?;
+    cluster.shutdown().await;
+    Ok(())
+}
+
 /// Shared multi-tenant real `ConsoleCluster` covering admin stateful lifecycles (branches,
 /// projections, ops, shield), stack-branch intake IAM, user-space object/file/registry/table/volume
 /// isolation, table branch + as_of routing, route IAM matrix, identity-derived tenant isolation,
