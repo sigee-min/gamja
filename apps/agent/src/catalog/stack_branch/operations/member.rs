@@ -181,7 +181,12 @@ impl StackBranchService {
         row: &StackRow,
         request: &MergeReq,
     ) -> StackBranchResult<()> {
-        let check = self.preflight(ctx, row, request)?;
+        // An unrelated shard write can invalidate the sample. Repeat only the
+        // read-only scan, with the same stack identity, etag and lease epoch.
+        let check = match self.preflight(ctx, row, request) {
+            Err(StackBranchError::StaleCut) => self.preflight(ctx, row, request)?,
+            result => result?,
+        };
         if !check.eligible {
             let Some(first) = check.conflicts.into_iter().next() else {
                 return Err(internal("missing conflict"));

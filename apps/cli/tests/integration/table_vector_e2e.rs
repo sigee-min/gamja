@@ -632,7 +632,10 @@ async fn signed_branch_preview_rechecks_concurrent_write_and_image_access() {
         let bytes = body.collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         if let Some(diff) = body.get("DiffBranch") {
-            calls.fetch_add(1, Ordering::Relaxed);
+            // Invalidate the internally followed cursor with an unrelated branch write.
+            if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                put(json!({"TableName":"orders","BranchName":private.members[0].branch_id,"Item":rows[0]})).await;
+            }
             assert_ne!(diff[1]["detail"], true);
         }
         let url = format!("https://{}{}", a[4], parts.uri);
