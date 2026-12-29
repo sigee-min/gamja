@@ -187,15 +187,11 @@ impl SharedLeaseManager {
         dataset: DatasetId,
     ) -> Arc<SharedLeaseSlot> {
         let shard = &self.shards[shard_index(dataset)];
-        if let Some(existing) = shard.read().get(&dataset)
-            && !existing.retired.load(Ordering::SeqCst)
-        {
+        if let Some(existing) = shard.read().get(&dataset) {
             return Arc::clone(existing);
         }
         let mut guard = shard.write();
-        if let Some(existing) = guard.get(&dataset)
-            && !existing.retired.load(Ordering::SeqCst)
-        {
+        if let Some(existing) = guard.get(&dataset) {
             return Arc::clone(existing);
         }
         let slot = Arc::new(SharedLeaseSlot::new(
@@ -223,6 +219,9 @@ impl SharedLeaseManager {
             let slot = self.get_or_insert_slot(connection, dataset);
             let _op_guard = slot.lease_op_lock.lock();
             if slot.retired.load(Ordering::SeqCst) {
+                // Complete a queued eviction before installing a replacement.
+                drop(_op_guard);
+                self.release_slot(&slot);
                 continue;
             }
             let now = Instant::now();
