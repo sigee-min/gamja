@@ -7,17 +7,19 @@
 mod members;
 mod names;
 
+pub(crate) use self::members::member_selector_hint;
 pub use self::members::{BranchMemberKind, SUPPORTED_BRANCH_MEMBER_KINDS};
-pub(crate) use self::members::{member_selector_hint, member_spec_for};
 pub use self::names::{
     BranchName, Target, TargetError, branch_physical_name, parse_stack_branch_name,
     stack_branch_name,
 };
 
-use self::members::kind_matches_service;
+use self::members::{kind_matches_service, member_service_for};
 use crate::{
     branch_policy::{MainDataResource, bind_branch_iam_policy},
-    engine::{DeploymentRecord, PlanError, ResourceAddr, ResourceKind as K},
+    engine::{
+        DeploymentRecord, PlanError, ResourceAddr, ResourceKind as K, state::canonicalize_members,
+    },
     lower::TargetResolver,
     spec::{OnBranch, Trust, ValidatedStack},
 };
@@ -55,6 +57,13 @@ pub struct BranchMemberEntry {
     pub branch_id: Option<String>,
 }
 
+fn main_data_physical<'a>(main: &'a DeploymentRecord, addr: &ResourceAddr) -> Option<&'a str> {
+    if !addr.kind.is_data_kind() {
+        return None;
+    }
+    Some(main.inventory().get(addr)?.physical.as_str())
+}
+
 /// Collects the canonical, sorted list of [`MemberSpec`]s to include in `StackBranchPort::create`
 /// from the non-skipped data resources in `stack` that exist in `main`'s inventory.
 pub fn collect_branch_members(
@@ -66,27 +75,17 @@ pub fn collect_branch_members(
     let mut errors = Vec::new();
     for res in stack.resources() {
         let addr = &res.addr;
-        if !addr.kind.is_data_kind()
-            || spec.resource_meta(addr.kind, &addr.logical).on_branch == OnBranch::Skip
+        if let Some(physical) = main_data_physical(main, addr)
+            && spec.resource_meta(addr.kind, &addr.logical).on_branch != OnBranch::Skip
+            && let Some(service) = member_service_for(spec, addr, &mut errors)
         {
-            continue;
-        }
-        let Some(main_item) = main.inventory().get(addr) else {
-            continue;
-        };
-        match member_spec_for(spec, addr, main_item.physical.as_str()) {
-            Some(member) => members.push(member),
-            None => errors.push(PlanError::BranchMemberUnsupported {
-                addr: addr.clone(),
-                kind: addr.kind,
-            }),
+            members.push(MemberSpec::new(service, physical));
         }
     }
     if !errors.is_empty() {
         return Err(errors);
     }
-    members.sort();
-    members.dedup();
+    canonicalize_members(&mut members);
     Ok(members)
 }
 
@@ -175,11 +174,8 @@ impl BranchTarget {
                 }
                 continue;
             }
-            if addr.kind.is_data_kind()
-                && let Some(main_item) = main.inventory().get(addr)
-            {
-                let main_physical = main_item.physical.as_str();
-                if let Some(member_spec) = member_spec_for(spec, addr, main_physical) {
+            if let Some(main_physical) = main_data_physical(main, addr) {
+                if let Some(service) = member_service_for(spec, addr, &mut errors) {
                     let branch_id = branch.and_then(|s| {
                         s.members
                             .iter()
@@ -192,13 +188,8 @@ impl BranchTarget {
                     members.push(BranchMemberEntry {
                         addr: addr.clone(),
                         physical: main_physical.to_owned(),
-                        service: member_spec.service,
+                        service,
                         branch_id,
-                    });
-                } else {
-                    errors.push(PlanError::BranchMemberUnsupported {
-                        addr: addr.clone(),
-                        kind: addr.kind,
                     });
                 }
                 dispositions.insert(addr.clone(), ResourceDisposition::BranchMember);
@@ -248,8 +239,7 @@ impl BranchTarget {
             .iter()
             .map(|m| MemberSpec::new(m.service, &m.physical))
             .collect();
-        specs.sort();
-        specs.dedup();
+        canonicalize_members(&mut specs);
         specs
     }
 }

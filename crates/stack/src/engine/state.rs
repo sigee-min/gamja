@@ -342,6 +342,11 @@ pub(super) fn binding_names(items: &BTreeMap<ResourceAddr, InventoryItem>) -> Bi
         .collect()
 }
 
+pub(crate) fn canonicalize_members(members: &mut Vec<contracts::branch_stack::MemberSpec>) {
+    members.sort();
+    members.dedup();
+}
+
 pub(super) fn validate_pending_create<'a>(
     name: &str,
     creation_token: &str,
@@ -369,9 +374,7 @@ pub(super) fn validate_pending_create<'a>(
             .map_err(|err| StateError::Storage(err.to_string()))?;
     }
     if !members.is_sorted_by(|a, b| a < b) {
-        let canonical = members.to_mut();
-        canonical.sort();
-        canonical.dedup();
+        canonicalize_members(members.to_mut());
     }
     Ok(members)
 }
