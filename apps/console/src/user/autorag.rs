@@ -7,9 +7,9 @@
 use crate::{
     autorag_ops::AutoRagReplayReply,
     router::user::UserHttpAuth,
+    user::sigv4_http::{SigV4HttpRequest, build_signed_request, response_leaks_secrets},
     user_ops::{ApiResult, UserApiError, UserOpsService},
 };
-use auth::sigv4::{sha256_hex, sign_v4};
 use contracts::{
     authz::Arn,
     auto_rag::{
@@ -25,7 +25,7 @@ use model::{Error, time::format_amz_date_utc};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use transport::http_client::{
-    HttpClient, HttpClientConfig, HttpRequest, HttpResponse, Method, TlsMode, parse_http_url,
+    HttpClient, HttpClientConfig, HttpResponse, Method, TlsMode, parse_http_url,
 };
 
 fn autorag_arn(policy_id: &str) -> String {
@@ -346,50 +346,32 @@ impl UserOpsService {
         let path = format!("/{bucket}");
         let query = s3::AUTO_INDEX_QUERY_KEY;
         let date = format_amz_date_utc(now);
-        let hash = sha256_hex(&body);
-        let mut headers = vec![
-            ("host", parsed.authority.as_str()),
-            (amz::DATE, date.as_str()),
-            (amz::CONTENT_SHA256, hash.as_str()),
-        ];
-        if let Some(token) = creds.session_token.as_deref() {
-            headers.push((amz::SECURITY_TOKEN, token));
-        }
-        let authorization = sign_v4(
-            creds.sigv4_credentials(region),
-            method.as_str(),
-            &path,
+        let req = build_signed_request(SigV4HttpRequest {
+            method,
+            url: format!("{}{path}?{query}", parsed.origin),
+            host: &parsed.authority,
+            path: &path,
             query,
-            &headers,
-            &date,
-            &hash,
-        );
-        let mut req =
-            HttpRequest::new(method, format!("{}{path}?{query}", parsed.origin)).body(body);
-        for (k, v) in headers {
-            req = req.header(k, v).map_err(|_| auto_index_gateway_failure())?;
-        }
-        let req = req
-            .header("content-type", "application/json")
-            .and_then(|r| r.header("authorization", &authorization))
-            .map_err(|_| auto_index_gateway_failure())?;
+            body,
+            content_type: "application/json",
+            credentials: creds.sigv4_credentials(region),
+            session_token: creds.session_token.as_deref(),
+            amz_date: &date,
+            extra_signed_headers: &[],
+        })
+        .map_err(|_| auto_index_gateway_failure())?;
         let response = client
             .send(req)
             .await
             .map_err(|_| auto_index_gateway_failure())?;
-        let secrets = [
-            Some(creds.access_key.as_str()),
-            Some(creds.secret_key.as_str()),
-            creds.session_token.as_deref(),
-        ];
-        if secrets.into_iter().flatten().any(|secret| {
-            !secret.is_empty()
-                && (response
-                    .headers
-                    .values()
-                    .any(|v| v.to_str().is_ok_and(|s| s.contains(secret)))
-                    || std::str::from_utf8(&response.body).is_ok_and(|b| b.contains(secret)))
-        }) {
+        if response_leaks_secrets(
+            &response,
+            &[
+                Some(creds.access_key.as_str()),
+                Some(creds.secret_key.as_str()),
+                creds.session_token.as_deref(),
+            ],
+        ) {
             return Err(auto_index_gateway_failure());
         }
         if !response.status.is_success() {

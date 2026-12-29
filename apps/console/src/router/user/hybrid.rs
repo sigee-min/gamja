@@ -4,11 +4,9 @@ use crate::{
     router::codec::{parse_json, run_blocking},
     shared::auth_gate::{require_authorized, resolve_caller_namespace},
     table_view::{HybridSearchReq, query::HybridSearchResp, resolve_table},
+    user::sigv4_http::{SigV4HttpRequest, build_signed_request},
 };
-use auth::{
-    VerificationFreshness,
-    sigv4::{SigV4Credentials, sha256_hex, sign_v4},
-};
+use auth::{VerificationFreshness, sigv4::SigV4Credentials};
 use contracts::{
     authz::Arn,
     headers::amz,
@@ -24,7 +22,7 @@ use model::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use transport::http_client::HttpRequest;
+use transport::http_client::Method;
 
 pub(super) fn denial(err: UserApiError, action: &str) -> UserApiError {
     match err {
@@ -190,39 +188,25 @@ impl UserRouterState {
                 )
             };
             let date = format_amz_date_utc(now_secs());
-            let hash = sha256_hex(&body);
-            let mut headers = vec![
-                ("host", url.authority.as_str()),
-                (amz::DATE, &date),
-                (amz::CONTENT_SHA256, &hash),
-                (amz::TARGET, "GamjaVector_20260101.HybridSearch"),
-            ];
-            if let Some(t) = token {
-                headers.push((amz::SECURITY_TOKEN, t));
-            }
-            let sig = sign_v4(
-                SigV4Credentials {
+            let req = build_signed_request(SigV4HttpRequest {
+                method: Method::POST,
+                url: format!("{}/", url.origin),
+                host: &url.authority,
+                path: "/",
+                query: "",
+                body,
+                content_type: "application/x-amz-json-1.0",
+                credentials: SigV4Credentials {
                     access_key: key,
                     secret_key: secret,
                     region,
                     service: "gamjavector",
                 },
-                "POST",
-                "/",
-                "",
-                &headers,
-                &date,
-                &hash,
-            );
-            headers.push(("authorization", &sig));
-            headers.push(("content-type", "application/x-amz-json-1.0"));
-            let req = headers
-                .into_iter()
-                .try_fold(
-                    HttpRequest::post(format!("{}/", url.origin)).body(body),
-                    |r, (k, v)| r.header(k, v),
-                )
-                .map_err(|_| failure())?;
+                session_token: token,
+                amz_date: &date,
+                extra_signed_headers: &[(amz::TARGET, "GamjaVector_20260101.HybridSearch")],
+            })
+            .map_err(|_| failure())?;
             let resp = client.send(req).await.map_err(|_| failure())?;
             let text = std::str::from_utf8(&resp.body).map_err(|_| failure())?;
             if !resp.status.is_success() {

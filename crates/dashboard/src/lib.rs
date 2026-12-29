@@ -10,7 +10,6 @@ pub mod management;
 pub mod model;
 #[cfg(feature = "admin-ui")]
 pub mod provider;
-pub mod rdb;
 #[cfg(feature = "admin-ui")]
 mod sampler;
 pub mod usage;

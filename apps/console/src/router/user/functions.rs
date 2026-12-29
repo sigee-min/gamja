@@ -7,12 +7,10 @@ use crate::{
         codec::{parse_json, parse_optional_json, to_val},
     },
     shared::auth_gate::{authorize_action, ensure_security_fresh, resolve_caller_namespace},
+    user::sigv4_http::{SigV4HttpRequest, build_signed_request, response_leaks_secrets},
     user_ops::{ApiResult, UserApiError, UserEndpointsResponse},
 };
-use auth::{
-    sigv4::{SigV4Credentials, sha256_hex, sign_v4},
-    sts::UserStsScope,
-};
+use auth::{sigv4::SigV4Credentials, sts::UserStsScope};
 use contracts::{
     authz::{Arn, parse_arn},
     headers::amz,
@@ -40,7 +38,7 @@ use model::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::fmt;
-use transport::http_client::{HttpRequest, HttpResponse, Method, parse_http_url};
+use transport::http_client::{HttpResponse, Method, parse_http_url};
 
 type Decoder = fn(&[u8]) -> ApiResult<Value>;
 
@@ -267,42 +265,31 @@ impl UserRouterState {
         let result = async {
             let creds = lease.credentials();
             let date = format_amz_date_utc(now_secs());
-            let hash = sha256_hex(&req.body);
             let target_hdr = req
                 .target
                 .map(|n| format!("{GAMJA_FUNCTION_TARGET_PREFIX}{n}"));
-            let mut headers = vec![
-                ("host", authority.as_str()),
-                (amz::DATE, date.as_str()),
-                (amz::CONTENT_SHA256, hash.as_str()),
-                (amz::SECURITY_TOKEN, creds.session_token.as_str()),
-            ];
-            if let Some(target) = target_hdr.as_deref() {
-                headers.push((amz::TARGET, target));
-            }
-            let authorization = sign_v4(
-                SigV4Credentials {
+            let extra = target_hdr.as_deref().map(|t| [(amz::TARGET, t)]);
+            let sep = if req.query.is_empty() { "" } else { "?" };
+            let url = format!("https://{authority}{}{sep}{}", req.path, req.query);
+            let http_req = build_signed_request(SigV4HttpRequest {
+                method: req.method,
+                url,
+                host: &authority,
+                path: &req.path,
+                query: &req.query,
+                body: req.body,
+                content_type: "application/json",
+                credentials: SigV4Credentials {
                     access_key: &creds.access_key_id,
                     secret_key: creds.secret_access_key.expose_secret(),
                     region: &self.function_region,
                     service,
                 },
-                req.method.as_str(),
-                &req.path,
-                &req.query,
-                &headers,
-                &date,
-                &hash,
-            );
-            let sep = if req.query.is_empty() { "" } else { "?" };
-            let url = format!("https://{authority}{}{sep}{}", req.path, req.query);
-            headers.push(("content-type", "application/json"));
-            headers.push(("authorization", &authorization));
-            let base = HttpRequest::new(req.method, url).body(req.body);
-            let http_req = headers
-                .into_iter()
-                .try_fold(base, |r, (k, v)| r.header(k, v))
-                .map_err(|_| gateway_failure())?;
+                session_token: Some(creds.session_token.as_str()),
+                amz_date: &date,
+                extra_signed_headers: extra.as_ref().map_or(&[][..], |a| &a[..]),
+            })
+            .map_err(|_| gateway_failure())?;
             let response = self
                 .user_ops
                 .function_http
@@ -310,15 +297,14 @@ impl UserRouterState {
                 .await
                 .map_err(|_| gateway_failure())?;
             // Never pass through reflected session material, even from an erroneous proxy.
-            for secret in [&creds.access_key_id, &creds.session_token] {
-                if response
-                    .headers
-                    .values()
-                    .any(|v| v.to_str().is_ok_and(|v| v.contains(secret)))
-                    || std::str::from_utf8(&response.body).is_ok_and(|b| b.contains(secret))
-                {
-                    return Err(gateway_failure());
-                }
+            if response_leaks_secrets(
+                &response,
+                &[
+                    Some(creds.access_key_id.as_str()),
+                    Some(creds.session_token.as_str()),
+                ],
+            ) {
+                return Err(gateway_failure());
             }
             if !response.status.is_success() {
                 return Err(gateway_error(&response));

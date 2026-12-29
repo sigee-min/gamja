@@ -1,6 +1,6 @@
 use crate::{model::Sample, provider::Provider};
 use ::model::{Error, Result};
-use auth::http::console::{ConsoleAsset, ConsoleUi};
+use contracts::console::{ConsoleAsset, ConsoleUi};
 use parking_lot::Mutex;
 use std::{
     future::Future,

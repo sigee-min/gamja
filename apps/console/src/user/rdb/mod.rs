@@ -1,21 +1,26 @@
 #![forbid(unsafe_code)]
-//! User Space RDB browser operations over the `gw-rdb` Data API via [`dashboard::rdb::RdbBrowser`].
+//! User Space RDB browser operations over the `gw-rdb` AWS RDS Data API.
 //!
 //! All requests are SigV4-signed with the authenticated session principal's credential. The
 //! console adds zero privileges; `gw-rdb` enforces `rds-data:*` and `secretsmanager:GetSecretValue`.
+
+mod browser;
+mod client;
+mod sql;
+
+pub(crate) use client::build_http_client;
 
 use crate::{
     router::user::UserHttpAuth,
     user_ops::{ApiResult, UserApiError, UserOpsService},
 };
-use dashboard::{
-    data_source::{Collection, DataSource, DataSourceError, ItemKey, MAX_PAGE_LIMIT, PageRequest},
-    rdb::{
-        HttpRdsDataApiClient, HttpRdsDataApiConfig, RdbBrowser, RdbSigningCredential, RdbTarget,
-    },
+use browser::{RdbBrowser, RdbTarget};
+use client::{RdbClient, RdbCredentials};
+use dashboard::data_source::{
+    Collection, DataSource, DataSourceError, ItemKey, MAX_PAGE_LIMIT, PageRequest,
 };
 use serde::Deserialize;
-use std::sync::Arc;
+use zeroize::Zeroizing;
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct RdbConfigResponse {
@@ -71,19 +76,19 @@ fn finish<T: serde::Serialize>(
 }
 
 /// Mint once per browser so all calls, including rollback, share a principal.
-pub(crate) async fn resolve_rdb_signing_credential(
+async fn resolve_rdb_signing_credential(
     authority: &auth::Authority,
     auth: &UserHttpAuth,
-) -> Result<RdbSigningCredential, DataSourceError> {
+) -> Result<RdbCredentials, DataSourceError> {
     match (
         auth.signing_access_key.as_deref(),
         auth.signing_credential.as_ref(),
     ) {
-        (Some(access_key), Some(cred)) if !access_key.is_empty() => Ok(RdbSigningCredential::new(
-            access_key,
-            cred.secret_key.expose_secret(),
-            cred.session_token.clone(),
-        )),
+        (Some(access_key), Some(cred)) if !access_key.is_empty() => Ok(RdbCredentials {
+            access_key: access_key.to_owned(),
+            secret_key: Zeroizing::new(cred.secret_key.expose_secret().to_owned()),
+            session_token: cred.session_token.clone().map(Zeroizing::new),
+        }),
         _ => {
             let issued = authority
                 .issue_user_sts(auth::sts::IssueUserStsRequest {
@@ -105,11 +110,11 @@ pub(crate) async fn resolve_rdb_signing_credential(
                     },
                 })?
                 .credentials;
-            Ok(RdbSigningCredential::new(
-                issued.access_key_id,
-                issued.secret_access_key.expose_secret(),
-                Some(issued.session_token),
-            ))
+            Ok(RdbCredentials {
+                access_key: issued.access_key_id,
+                secret_key: Zeroizing::new(issued.secret_access_key.expose_secret().to_owned()),
+                session_token: Some(Zeroizing::new(issued.session_token)),
+            })
         }
     }
 }
@@ -118,18 +123,8 @@ pub(crate) fn map_data_source_error(err: DataSourceError) -> UserApiError {
     let status = err.http_status();
     let code = err.code();
     let request_id = err.request_id().map(str::to_owned);
-    let message = match &err {
-        DataSourceError::AccessDenied { message, .. }
-        | DataSourceError::UnsupportedAuthMethod { message }
-        | DataSourceError::ReadOnlyViolation { message, .. }
-        | DataSourceError::Timeout { message, .. }
-        | DataSourceError::PagingUnavailable { message }
-        | DataSourceError::InvalidArgument(message)
-        | DataSourceError::NotFound(message)
-        | DataSourceError::Backend { message, .. } => message.clone(),
-    };
     let mut body = serde_json::json!({
-        "error": message,
+        "error": err.message(),
         "code": code,
     });
     if let Some(req_id) = &request_id {
@@ -176,9 +171,12 @@ impl UserOpsService {
                 ));
             }
             let creds = resolve_rdb_signing_credential(&self.authority, auth).await?;
-            let mut cfg = HttpRdsDataApiConfig::new(endpoint, &self.rdb_region);
-            cfg.allow_insecure_http = self.rdb_allow_insecure_http;
-            let client = HttpRdsDataApiClient::new(cfg, creds)?;
+            let client = RdbClient::new(
+                self.rdb_http.clone(),
+                endpoint,
+                self.rdb_region.clone(),
+                creds,
+            )?;
             let target = RdbTarget {
                 resource_arn,
                 secret_arn,
@@ -189,7 +187,7 @@ impl UserOpsService {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "public".to_owned()),
             };
-            Ok(RdbBrowser::new(Arc::new(client), target))
+            Ok(RdbBrowser::new(client, target))
         };
         open.await.map_err(map_data_source_error)
     }
@@ -324,76 +322,146 @@ impl UserOpsService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dashboard::rdb::{DataApiExecuteRequest, RdsDataApiTransport};
-    use std::{io::Read, net::TcpListener, sync::mpsc, time::Duration};
+    use client::build_http_client_with_timeout;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+        time::Duration,
+    };
+
+    fn read_http_req(sock: &mut std::net::TcpStream) -> String {
+        let (mut buf, mut tmp) = (Vec::new(), [0u8; 2048]);
+        let end = loop {
+            let n = sock.read(&mut tmp).expect("read");
+            assert!(n > 0, "eof");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+        };
+        String::from_utf8_lossy(&buf[..end]).into_owned()
+    }
 
     #[tokio::test]
-    async fn console_maps_real_timeout_to_408_and_transport_error_to_502() {
+    async fn rdb_loopback_timeout_rollback_retry_and_eof_mapping() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
         let srv = std::thread::spawn(move || {
-            // Request 1: hold open past client timeout.
-            let (mut sock, _) = listener.accept().expect("accept 1");
-            let mut buf = [0u8; 1024];
-            let _ = sock.read(&mut buf);
+            let (mut paths, mut held, mut rb_attempts) = (Vec::new(), Vec::new(), 0usize);
+            for step in 0..7 {
+                let (mut sock, _) = listener.accept().expect("accept");
+                if step == 6 {
+                    // Drop immediately before headers -> 502 transport error (not timeout).
+                    drop(sock);
+                    continue;
+                }
+                let head = read_http_req(&mut sock);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .expect("path")
+                    .to_owned();
+                paths.push(path.clone());
+                let body = match (step, path.as_str()) {
+                    (3, "/Execute") => {
+                        let hl = head.to_ascii_lowercase();
+                        assert!(hl.contains("x-gamja-result-max-rows: 1000"));
+                        assert!(hl.contains("x-gamja-result-max-bytes: 1048576"));
+                        None
+                    }
+                    (_, "/BeginTransaction") => Some(r#"{"transactionId":"tx-1"}"#),
+                    (_, "/Execute") => Some(r#"{"numberOfRecordsUpdated":0}"#),
+                    (_, "/RollbackTransaction") => {
+                        rb_attempts += 1;
+                        (rb_attempts > 1).then_some(r#"{"transactionStatus":"Rollback Complete"}"#)
+                    }
+                    other => panic!("unexpected step: {other:?}"),
+                };
+                if let Some(body) = body {
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(raw.as_bytes());
+                } else {
+                    held.push(sock);
+                }
+            }
+            let _ = done_tx.send(());
             let _ = release_rx.recv_timeout(Duration::from_secs(5));
-            drop(sock);
-            // Request 2: drop immediately before sending headers (transport error, not timeout).
-            let (sock, _) = listener.accept().expect("accept 2");
-            drop(sock);
+            drop(held);
+            paths
         });
 
-        let mut cfg = HttpRdsDataApiConfig::new(format!("http://{addr}"), "us-east-1");
-        cfg.allow_insecure_http = true;
-        cfg.request_timeout = Duration::from_millis(150);
-        let cli = HttpRdsDataApiClient::new(cfg, RdbSigningCredential::new("AK", "SK", None))
-            .expect("client");
-        let req = DataApiExecuteRequest {
-            request: serde_json::from_value(serde_json::json!({
-                "resourceArn": "arn:gamja:rdb:us-east-1:ns:cluster:c1",
-                "secretArn": "arn:s",
-                "sql": "SELECT 1"
-            }))
-            .expect("exec req"),
-            result_cap: None,
-        };
+        let http = build_http_client_with_timeout(true, Duration::from_millis(150)).expect("http");
+        let client = RdbClient::new(
+            http,
+            &format!("http://{addr}"),
+            "us-east-1".into(),
+            RdbCredentials {
+                access_key: "AK".into(),
+                secret_key: Zeroizing::new("SK".into()),
+                session_token: None,
+            },
+        )
+        .expect("client");
+        let browser = RdbBrowser::new(
+            client,
+            RdbTarget {
+                resource_arn: "arn:gamja:rdb:us-east-1:ns:cluster:c1".into(),
+                secret_arn: "arn:s".into(),
+                database: "db".into(),
+                schema: "public".into(),
+            },
+        );
 
-        let timeout_err = tokio::time::timeout(Duration::from_secs(5), cli.execute_statement(&req))
-            .await
-            .expect("outer test guard expired before client timeout")
-            .expect_err("delayed execute should time out");
-        let _ = release_tx.send(());
+        let timeout_err = tokio::time::timeout(
+            Duration::from_secs(5),
+            browser.run_sql_readonly(None, None, "SELECT 1"),
+        )
+        .await
+        .expect("guard")
+        .expect_err("stalled SELECT should time out");
         match map_data_source_error(timeout_err) {
-            UserApiError::Json {
-                status,
-                body,
-                request_id,
-            } => {
-                assert_eq!(status, 408);
-                assert_eq!(body["code"], "StatementTimeout");
-                assert_eq!(request_id, None);
+            UserApiError::Json { status, body, .. } => {
+                assert_eq!(
+                    (status, body["code"].as_str()),
+                    (408, Some("StatementTimeout"))
+                );
             }
-            other => panic!("unexpected error mapping: {other:?}"),
+            other => panic!("unexpected timeout mapping: {other:?}"),
         }
 
-        let eof_err = tokio::time::timeout(Duration::from_secs(5), cli.execute_statement(&req))
+        let eof_err = tokio::time::timeout(Duration::from_secs(5), browser.list_containers())
             .await
-            .expect("outer test guard expired")
+            .expect("guard")
             .expect_err("dropped connection should fail");
         match map_data_source_error(eof_err) {
-            UserApiError::Json {
-                status,
-                body,
-                request_id,
-            } => {
-                assert_eq!(status, 502);
-                assert_eq!(body["code"], "DatabaseError");
-                assert_eq!(request_id, None);
+            UserApiError::Json { status, body, .. } => {
+                assert_eq!(
+                    (status, body["code"].as_str()),
+                    (502, Some("DatabaseError"))
+                );
             }
-            other => panic!("unexpected error mapping: {other:?}"),
+            other => panic!("unexpected eof mapping: {other:?}"),
         }
 
-        srv.join().expect("server");
+        done_rx.recv_timeout(Duration::from_secs(5)).expect("done");
+        let _ = release_tx.send(());
+        assert_eq!(
+            srv.join().expect("server"),
+            vec![
+                "/BeginTransaction",
+                "/Execute",
+                "/Execute",
+                "/Execute",
+                "/RollbackTransaction",
+                "/RollbackTransaction",
+            ]
+        );
     }
 }
