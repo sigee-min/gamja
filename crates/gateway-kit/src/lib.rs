@@ -86,13 +86,9 @@ pub use runtime::{
 };
 #[cfg(feature = "sigv4")]
 pub use security::FrontDoorTransport;
-#[cfg(feature = "authority")]
-pub use security::open_readonly_gateway_authority;
 pub use security::{
-    DEFAULT_SECURITY_SYNC_INTERVAL, MAX_QUARANTINE_BYTES, MAX_QUARANTINE_RECORDS,
-    MAX_QUARANTINE_SCAN_PAGES, MAX_QUARANTINE_SCANNED_ROWS, QuarantineSyncBudget,
-    SecuritySyncStatus, SecuritySyncTracker, open_gateway_authority, sync_security_state,
-    sync_security_state_tracked,
+    DEFAULT_SECURITY_SYNC_INTERVAL, SecuritySyncStatus, SecuritySyncTracker,
+    open_gateway_authority, sync_security_state_tracked,
 };
 pub use supervisor::{
     BackgroundWorker, ShutdownSignal, SupervisedWorker, TaskSupervisor, WaitOutcome,

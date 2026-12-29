@@ -174,7 +174,7 @@ impl Default for OriginSecurity {
 
 impl OriginSecurity {
     /// Borrow these origin/proxy fields as a read-only [`OriginSecurityView`].
-    pub fn as_view(&self) -> OriginSecurityView<'_> {
+    fn as_view(&self) -> OriginSecurityView<'_> {
         OriginSecurityView {
             public_origin: &self.public_origin,
             allow_insecure_loopback: self.allow_insecure_loopback,
@@ -184,7 +184,7 @@ impl OriginSecurity {
     }
 
     /// Borrow these origin/proxy fields mutably as an [`OriginSecurityViewMut`].
-    pub fn as_view_mut(&mut self) -> OriginSecurityViewMut<'_> {
+    fn as_view_mut(&mut self) -> OriginSecurityViewMut<'_> {
         OriginSecurityViewMut {
             public_origin: &mut self.public_origin,
             allow_insecure_loopback: &mut self.allow_insecure_loopback,
@@ -223,16 +223,6 @@ pub struct OriginSecurityView<'a> {
 }
 
 impl OriginSecurityView<'_> {
-    /// Materialize an owned [`OriginSecurity`] snapshot.
-    pub fn to_owned_config(&self) -> OriginSecurity {
-        OriginSecurity {
-            public_origin: self.public_origin.to_owned(),
-            allow_insecure_loopback: self.allow_insecure_loopback,
-            trusted_proxy_ips: self.trusted_proxy_ips.to_vec(),
-            trusted_proxy_cidrs: self.trusted_proxy_cidrs.to_vec(),
-        }
-    }
-
     /// Parse and validate `public_origin`, restricting HTTP to explicit loopback fixtures.
     pub fn parse_origin(&self, bind: SocketAddr) -> Result<url::Url> {
         let origin = url::Url::parse(self.public_origin)

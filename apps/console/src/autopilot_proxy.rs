@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Stateless HTTP/1.1-over-mTLS proxy to standalone Decision AI (`gamja-autopilot`, `:8082`).
+//! Stateless HTTP/2 + HTTP/1.1-over-mTLS proxy to standalone Decision AI (`gamja-autopilot`, `:8082`).
 //!
 //! `gamja-console` holds zero embedded AI engines, zero LLM API keys (`GAMJA_AI_API_KEY`),
 //! and zero external internet/LLM egress. When `GAMJA_AUTOPILOT_URL` is unconfigured (`None`),
@@ -9,14 +9,11 @@
 use crate::config::autopilot_target::parse_autopilot_url;
 use bytes::Bytes;
 use contracts::validation::validate_segment_id;
-use http::{HeaderValue, Method, StatusCode};
+use gateway_kit::http::{ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsSlot};
+use http::{HeaderValue, Method, Request, StatusCode, Uri};
+use http_body_util::Full;
 use model::{Error, Result};
-use parking_lot::RwLock;
-use std::{sync::Arc, time::Duration};
-use transport::{
-    bootstrap::PkiMaterial,
-    http_client::{HttpClient, HttpClientConfig, HttpRequest, TlsMode},
-};
+use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -46,22 +43,33 @@ fn parse_autopilot_target(raw: &str) -> Result<AutopilotTarget> {
 #[derive(Clone)]
 pub struct AutopilotProxy {
     target: Option<AutopilotTarget>,
-    http: Arc<RwLock<Option<HttpClient>>>,
+    http: Option<ClusterHttpClient>,
 }
 
 impl AutopilotProxy {
-    /// Construct a stateless mTLS proxy from optional `autopilot_url` and live cluster PKI material.
-    pub fn new(autopilot_url: Option<&str>, pki: Option<&PkiMaterial>) -> Result<Self> {
+    /// Construct a stateless mTLS proxy from optional `autopilot_url` and the shared cluster TLS slot.
+    pub fn new(autopilot_url: Option<&str>, tls: Option<ClusterTlsSlot>) -> Result<Self> {
         let target = match autopilot_url.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => Some(parse_autopilot_target(raw)?),
             None => None,
         };
-        let http = match (&target, pki) {
-            (Some(_), Some(mat)) => Some(build_mtls_http_client(
-                &mat.ca_pem,
-                &mat.cert_pem,
-                &mat.key_pem,
-            )?),
+        let http = match (&target, tls) {
+            (Some(t), Some(slot)) => {
+                let client = ClusterHttpClient::new(
+                    Some(slot),
+                    ClusterHttpClientConfig {
+                        connect_timeout: CONNECT_TIMEOUT,
+                        request_timeout: REQUEST_TIMEOUT,
+                        max_response_bytes: MAX_PROXY_RESPONSE_BYTES,
+                        ..ClusterHttpClientConfig::default()
+                    },
+                );
+                let probe: Uri = format!("{}/", t.origin)
+                    .parse()
+                    .map_err(|_| Error::InvalidArgument("invalid GAMJA_AUTOPILOT_URL".into()))?;
+                client.check_endpoint(&probe)?;
+                Some(client)
+            }
             (Some(_), None) => {
                 return Err(Error::InvalidArgument(
                     "GAMJA_AUTOPILOT_URL requires cluster mTLS PKI credentials".into(),
@@ -69,20 +77,7 @@ impl AutopilotProxy {
             }
             (None, _) => None,
         };
-        Ok(Self {
-            target,
-            http: Arc::new(RwLock::new(http)),
-        })
-    }
-
-    /// Hot-reload the mTLS client credentials after background certificate renewal.
-    pub fn reload_mtls(&self, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8]) -> Result<()> {
-        if self.target.is_none() {
-            return Ok(());
-        }
-        let next = build_mtls_http_client(ca_pem, cert_pem, key_pem)?;
-        *self.http.write() = Some(next);
-        Ok(())
+        Ok(Self { target, http })
     }
 
     /// Dispatch a validated `/console/api/autopilot/*` request to standalone `gamja-autopilot`,
@@ -98,22 +93,11 @@ impl AutopilotProxy {
         let Some(target) = &self.target else {
             return Ok(unconfigured_reply(&method));
         };
-        let Some(http) = self.http.read().clone() else {
+        let Some(http) = &self.http else {
             return Ok(unreachable_reply());
         };
-        send_upstream(&http, target, method, &upstream_path, body_bytes).await
+        send_upstream(http, target, method, &upstream_path, body_bytes).await
     }
-}
-
-fn build_mtls_http_client(ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8]) -> Result<HttpClient> {
-    let tls_cfg = pki::tls::client(ca_pem, cert_pem, key_pem)?;
-    HttpClient::new(HttpClientConfig {
-        tls: TlsMode::Custom(tls_cfg.http_config),
-        connect_timeout: CONNECT_TIMEOUT,
-        request_timeout: REQUEST_TIMEOUT,
-        max_response_bytes: MAX_PROXY_RESPONSE_BYTES,
-        ..HttpClientConfig::default()
-    })
 }
 
 fn map_autopilot_route(is_get: bool, is_post: bool, path: &str) -> Result<(Method, String)> {
@@ -204,29 +188,30 @@ fn unconfigured_reply(method: &Method) -> AutopilotProxyReply {
 }
 
 async fn send_upstream(
-    http: &HttpClient,
+    http: &ClusterHttpClient,
     target: &AutopilotTarget,
     method: Method,
     upstream_path: &str,
     body_bytes: Bytes,
 ) -> Result<AutopilotProxyReply> {
     let url = format!("{}{}{}", target.origin, target.base_path, upstream_path);
-    let mut req = HttpRequest::new(method.clone(), url).body(body_bytes);
+    let mut builder = Request::builder().method(method.clone()).uri(url);
     if method == Method::POST {
-        req = req.header_value(
+        builder = builder.header(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
     }
+    let req = builder
+        .body(Full::new(body_bytes))
+        .map_err(|_| Error::InvalidArgument("invalid autopilot upstream request".into()))?;
 
     let resp = match http.send(req).await {
         Ok(reply) => reply,
         Err(_) => return Ok(unreachable_reply()),
     };
-    if matches!(
-        resp.status,
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-    ) {
+    let status = resp.status();
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         return Ok(json_reply(
             StatusCode::SERVICE_UNAVAILABLE,
             serde_json::json!({
@@ -238,14 +223,14 @@ async fn send_upstream(
         ));
     }
     let content_type = resp
-        .headers
+        .headers()
         .get(http::header::CONTENT_TYPE)
         .cloned()
         .unwrap_or_else(|| HeaderValue::from_static("application/json; charset=utf-8"));
     Ok(AutopilotProxyReply {
-        status: resp.status,
+        status,
         content_type,
-        body: resp.body,
+        body: resp.into_body(),
     })
 }
 

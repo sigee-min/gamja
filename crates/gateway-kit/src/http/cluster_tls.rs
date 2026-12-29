@@ -72,7 +72,7 @@ impl ClusterTlsReloader {
 /// Verified mTLS client identity attached to every request served by [`serve_api_http`] over
 /// cluster mTLS (absent on loopback plaintext test listeners). Only the listener inserts it.
 #[derive(Clone, Debug)]
-pub struct VerifiedPeer(pub pki::PeerPrincipal);
+pub(crate) struct VerifiedPeer(pub pki::PeerPrincipal);
 
 /// The verified mTLS peer principal of a request served by [`serve_api_http`], if any.
 pub fn verified_peer(extensions: &http::Extensions) -> Option<&pki::PeerPrincipal> {
@@ -169,7 +169,8 @@ where
             .await
         }
         None => {
-            let config = config.with_require_tls_on_non_loopback(true);
+            let mut config = config;
+            config.require_tls_on_non_loopback = true;
             serve_http(listener, config, stopping, handler).await
         }
     }

@@ -92,12 +92,6 @@ impl HttpServerConfig {
         self.http1_reuse_reserve = Some(reserve);
         self
     }
-
-    /// Override whether plaintext [`serve_http`] rejects non-loopback listeners.
-    pub fn with_require_tls_on_non_loopback(mut self, require: bool) -> Self {
-        self.require_tls_on_non_loopback = require;
-        self
-    }
 }
 
 fn reject_response<B>(status: StatusCode, msg: &'static [u8]) -> Response<Either<B, Full<Bytes>>> {

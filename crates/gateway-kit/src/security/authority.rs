@@ -4,45 +4,26 @@
 //! `Authorizer::last_security_sync_ms`, recording sync freshness only when the composite
 //! quarantine + revocation-epoch + authz-epoch pass succeeds (`SecuritySyncStatus::all_ok`).
 
+#[cfg(feature = "http-mtls")]
+use super::open_gateway_authority;
 use super::{
     DEFAULT_SECURITY_SYNC_INTERVAL, SecuritySyncStatus, SecuritySyncTracker,
-    open_gateway_authority, sync_security_state_tracked,
+    sync_security_state_tracked,
 };
+#[cfg(feature = "http-mtls")]
 use crate::lifecycle::GatewayProbes;
-use auth::{Authority, ReadonlyAuthorityOpen};
+use auth::Authority;
+#[cfg(feature = "http-mtls")]
+use auth::ReadonlyAuthorityOpen;
 use contracts::{security_shield::QuarantinedPrincipal, table::PlatformTableClient};
-use model::{ExponentialBackoff, JitterSchedule, Result};
-use std::{future::Future, net::SocketAddr, sync::Arc};
+use model::Result;
+#[cfg(feature = "http-mtls")]
+use model::{ExponentialBackoff, JitterSchedule};
+use std::sync::Arc;
+#[cfg(feature = "http-mtls")]
+use std::{future::Future, net::SocketAddr};
 use tokio::{sync::watch, task::JoinHandle};
 use transport::AgentPool;
-
-type OpenedAuthority = (Arc<Authority>, Arc<SecuritySyncTracker>);
-
-/// Bind probes and return the shared startup future for a stateless gateway.
-///
-/// The caller must await authority startup before opening its protocol listeners and publish
-/// readiness once those listeners and the remaining dependencies have started.
-pub fn open_readonly_gateway_authority(
-    pool: &AgentPool,
-    metrics_bind: Option<SocketAddr>,
-    security_max_staleness_secs: u64,
-    auth_cfg: auth::Config,
-) -> Result<(
-    GatewayProbes,
-    impl Future<Output = Result<OpenedAuthority>> + Send,
-)> {
-    let (probes, start) = open_readonly_gateway_authority_with_tables(
-        pool,
-        metrics_bind,
-        security_max_staleness_secs,
-        auth_cfg,
-        Arc::new(model::time::SystemClock),
-    )?;
-    Ok((probes, async move {
-        let (authority, _, tracker) = start.await?;
-        Ok((authority, tracker))
-    }))
-}
 
 /// Keep conditional table operations bound to the client used to open the
 /// authorizer. Protocol storage may use an entirely separate backend.
@@ -70,10 +51,12 @@ impl std::ops::Deref for GatewayAuthorizer {
     }
 }
 
+#[cfg(feature = "http-mtls")]
 type BoundAuthority = (Arc<Authority>, GatewayAuthorizer, Arc<SecuritySyncTracker>);
 
 /// Open the shared gateway authority and retain its exact table client.
-pub fn open_readonly_gateway_authority_with_tables(
+#[cfg(feature = "http-mtls")]
+pub(crate) fn open_readonly_gateway_authority_with_tables(
     pool: &AgentPool,
     metrics_bind: Option<SocketAddr>,
     security_max_staleness_secs: u64,

@@ -36,7 +36,7 @@ use transport::{
 
 /// Remaining lifetime reported when [`IdVaultLog::near_expiry`] is set: inside the
 /// execution credential cache refresh margin, but past any invocation deadline.
-pub const NEAR_EXPIRY_SECONDS: u64 = 200;
+const NEAR_EXPIRY_SECONDS: u64 = 200;
 
 /// Recorded calls and fault toggles for [`MockIdVault`].
 #[derive(Default)]
