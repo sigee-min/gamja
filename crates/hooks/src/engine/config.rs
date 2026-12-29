@@ -1,7 +1,7 @@
 //! Hook engine configuration, dispatch report types, and clock helpers.
 
 use crate::circuit::CircuitBreakerConfig;
-use contracts::events::{CloudEvent, HookDeliveryRecord, HookDlqEntry};
+use contracts::events::{HookDeliveryRecord, HookDlqEntry};
 use std::time::Duration;
 
 /// Default hard cap for the in-memory deduplication cache.
@@ -68,32 +68,6 @@ impl HookDispatchReport {
             skipped_circuit_open: false,
             record: None,
             dlq_entry: None,
-        }
-    }
-
-    pub(super) fn deferred_circuit_open(
-        hook_id: &str,
-        event: &CloudEvent,
-        now_ms: u64,
-        id_suffix: String,
-        incarnation: u64,
-    ) -> Self {
-        Self {
-            hook_id: hook_id.to_owned(),
-            suppressed_dedup: false,
-            skipped_filter: false,
-            skipped_circuit_open: true,
-            record: None,
-            dlq_entry: Some(HookDlqEntry {
-                incarnation,
-                entry_id: format!("dlq-{id_suffix}"),
-                hook_id: hook_id.into(),
-                event: event.clone(),
-                attempts: 0,
-                last_error: format!("circuit open: hook {hook_id}"),
-                last_http_status: None,
-                failed_at_ms: now_ms,
-            }),
         }
     }
 }

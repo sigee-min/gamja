@@ -338,8 +338,11 @@ async fn dispatch_hmac_presets_filter_dedup_and_parallel_fanout() {
 
 #[tokio::test]
 async fn circuit_breaker_retries_dlq_replay_and_dedup_cache_bounds() {
-    let (url, _, hits, srv) =
-        mock_http(vec![503, 503, 503, 503, 503, 503, 200, 200], Duration::ZERO).await;
+    let (url, _, hits, srv) = mock_http(
+        vec![503, 503, 503, 503, 503, 503, 503, 200, 200],
+        Duration::ZERO,
+    )
+    .await;
     let eng = mk_engine(
         2,
         CircuitBreakerConfig {
@@ -370,6 +373,19 @@ async fn circuit_breaker_retries_dlq_replay_and_dedup_cache_bounds() {
         .await
         .unwrap();
     let rec1 = r1[0].record.as_ref().unwrap();
+    let failed = r1[0].dlq_entry.as_ref().unwrap();
+    assert_eq!(
+        (rec1.http_status, rec1.error.as_deref()),
+        (Some(503), Some("HTTP 503"))
+    );
+    assert_eq!(failed.last_http_status, rec1.http_status);
+    assert_eq!(Some(&failed.last_error), rec1.error.as_ref());
+    assert_eq!(failed.attempts, rec1.attempt);
+    assert_eq!(failed.failed_at_ms, rec1.updated_at_ms);
+    assert_eq!(
+        failed.entry_id.strip_prefix("dlq-"),
+        rec1.delivery_id.strip_prefix("del-")
+    );
     assert_eq!(
         (rec1.status, rec1.attempt, eng.circuit_state("pager")),
         (
@@ -407,6 +423,7 @@ async fn circuit_breaker_retries_dlq_replay_and_dedup_cache_bounds() {
         .unwrap();
     assert!(r3[0].skipped_circuit_open && hits.load(Ordering::SeqCst) == 6);
     let deferred = r3[0].dlq_entry.as_ref().unwrap();
+    assert!(r3[0].record.is_none());
     assert_eq!(deferred.attempts, 0);
     assert!(deferred.last_http_status.is_none());
     assert!(deferred.last_error.contains("circuit open"));
@@ -423,6 +440,8 @@ async fn circuit_breaker_retries_dlq_replay_and_dedup_cache_bounds() {
         HookDeliveryStatus::Delivered
     );
     assert!(rep0.dlq_entry.is_none());
+    assert!(rep0.record.as_ref().unwrap().error.is_none());
+    assert_eq!(rep0.record.as_ref().unwrap().attempt, 2);
     assert_eq!(eng.circuit_state("pager"), Some(CircuitState::Closed));
     let rep1 = eng.replay_dlq_entry_at(&dlq1, 8_000).await.unwrap();
     assert_eq!(

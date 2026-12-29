@@ -1,13 +1,16 @@
 //! Webhook payload formatting, HMAC signing, exponential-backoff HTTP delivery, and dispatch.
 
-use super::{HookDispatchReport, HookEngine, filter::matches_hook_filter, state::DeliveryOutcome};
+use super::{HookDispatchReport, HookEngine, filter::matches_hook_filter};
 use crate::{
     format::{format_hook_payload_with_secret, resolve_pagerduty_routing_key},
     secret::{GAMJA_SIGNATURE_HEADER, sign_hmac_sha256},
 };
 use contracts::{
     SecretString,
-    events::{CloudEvent, HookConfig, HookTargetPreset},
+    events::{
+        CloudEvent, HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry,
+        HookTargetPreset,
+    },
 };
 use model::{Error, ExponentialBackoff, Result};
 use std::sync::atomic::Ordering;
@@ -25,6 +28,60 @@ enum HookGateOutcome {
     SkippedFilter,
     SuppressedDedup,
     SkippedCircuitOpen(u64),
+}
+
+struct DeliveryOutcome {
+    attempts: u32,
+    http_status: Option<u16>,
+    error: Option<String>,
+}
+
+impl DeliveryOutcome {
+    fn into_report(
+        self,
+        hook_id: &str,
+        event: &CloudEvent,
+        now_ms: u64,
+        id_suffix: String,
+        incarnation: u64,
+    ) -> HookDispatchReport {
+        let Self {
+            attempts,
+            http_status,
+            error,
+        } = self;
+        HookDispatchReport {
+            hook_id: hook_id.to_owned(),
+            suppressed_dedup: false,
+            skipped_filter: false,
+            skipped_circuit_open: attempts == 0,
+            record: (attempts > 0).then(|| HookDeliveryRecord {
+                delivery_id: format!("del-{id_suffix}"),
+                hook_id: hook_id.to_owned(),
+                event_id: event.id.clone(),
+                event_type: event.event_type.clone(),
+                status: if error.is_some() {
+                    HookDeliveryStatus::DeadLetter
+                } else {
+                    HookDeliveryStatus::Delivered
+                },
+                attempt: attempts,
+                http_status,
+                error: error.clone(),
+                updated_at_ms: now_ms,
+            }),
+            dlq_entry: error.map(|last_error| HookDlqEntry {
+                incarnation,
+                entry_id: format!("dlq-{id_suffix}"),
+                hook_id: hook_id.to_owned(),
+                event: event.clone(),
+                attempts,
+                last_error,
+                last_http_status: http_status,
+                failed_at_ms: now_ms,
+            }),
+        }
+    }
 }
 
 struct ProbeLeaseGuard<'a> {
@@ -79,7 +136,12 @@ impl HookEngine {
                 return Ok(HookDispatchReport::suppressed_dedup(hook_id));
             }
             HookGateOutcome::SkippedCircuitOpen(incarnation) => {
-                return Ok(HookDispatchReport::deferred_circuit_open(
+                return Ok(DeliveryOutcome {
+                    attempts: 0,
+                    http_status: None,
+                    error: Some(format!("circuit open: hook {hook_id}")),
+                }
+                .into_report(
                     hook_id,
                     event,
                     now_ms,
@@ -119,9 +181,14 @@ impl HookEngine {
         // probe without mutating the successor's circuit or dedup state.
         progress.check_active()?;
         let id_suffix = self.next_id_suffix();
-        let mut state = self.lock_state();
+        self.lock_state().record_circuit_result(
+            incarnation,
+            hook_id,
+            now_ms,
+            outcome.error.is_none(),
+        );
         probe_guard.armed = false;
-        Ok(state.record_delivery_outcome(incarnation, hook_id, event, &id_suffix, now_ms, outcome))
+        Ok(outcome.into_report(hook_id, event, now_ms, id_suffix, incarnation))
     }
 
     fn next_id_suffix(&self) -> String {
@@ -185,53 +252,38 @@ impl HookEngine {
             self.config.base_backoff_ms,
             self.config.max_backoff_ms,
         );
-        let mut last_http_status = None;
-        let mut last_error = String::new();
-        let mut delivered = false;
-        let mut attempts_run = 0u32;
-
-        for attempt in 1..=total_attempts {
-            attempts_run = attempt;
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
             let req = build_delivery_request(params);
-
             progress.check_active()?;
-            match req {
-                Ok(req) => match self.http.send(req).await {
-                    Ok(resp) => {
-                        let code = resp.status.as_u16();
-                        last_http_status = Some(code);
-                        if resp.status.is_success() {
-                            delivered = true;
-                            break;
-                        }
-                        last_error = format!("HTTP {code}");
-                    }
-                    Err(err) => {
-                        last_http_status = None;
-                        last_error = format!("transport error: {err}");
-                    }
-                },
-                Err(err) => {
-                    last_http_status = None;
-                    last_error = format!("transport error: {err}");
+            let response = match req {
+                Ok(req) => self.http.send(req).await.map_err(|err| err.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let (http_status, error) = match response {
+                Ok(resp) => {
+                    let code = resp.status.as_u16();
+                    (
+                        Some(code),
+                        (!resp.status.is_success()).then(|| format!("HTTP {code}")),
+                    )
                 }
+                Err(err) => (None, Some(format!("transport error: {err}"))),
+            };
+            if error.is_none() || attempts == total_attempts {
+                return Ok(DeliveryOutcome {
+                    attempts,
+                    http_status,
+                    error,
+                });
             }
-
-            if attempt < total_attempts {
-                progress.check_active()?;
-                let delay = backoff.next_delay();
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
+            progress.check_active()?;
+            let delay = backoff.next_delay();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
         }
-
-        Ok(DeliveryOutcome {
-            delivered,
-            attempts_run,
-            last_http_status,
-            last_error,
-        })
     }
 }
 
