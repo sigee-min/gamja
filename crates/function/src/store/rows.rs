@@ -252,6 +252,14 @@ impl RowTable {
         }
     }
 
+    pub fn put(&self, item: Item, condition: Option<ConditionExpr>) -> TransactWriteAction {
+        TransactWriteAction::Put {
+            table_id: self.id,
+            item,
+            condition,
+        }
+    }
+
     pub fn delete(&self, key: TableKey, condition: Option<ConditionExpr>) -> TransactWriteAction {
         TransactWriteAction::Delete {
             table_id: self.id,
@@ -260,12 +268,12 @@ impl RowTable {
         }
     }
 
-    pub fn read<T: StoredRecord>(
+    pub fn get_item(
         &self,
         client: &PlatformTableClient,
         key: TableKey,
-    ) -> FunctionResult<Option<Row<T>>> {
-        client
+    ) -> FunctionResult<Option<Item>> {
+        Ok(client
             .tables()
             .get_item(&GetItemReq {
                 table_id: self.id,
@@ -275,25 +283,50 @@ impl RowTable {
                 expr_attr_names: Default::default(),
             })
             .map_err(service_error)?
-            .item
-            .map(decode)
-            .transpose()
+            .item)
+    }
+
+    pub fn read<T: StoredRecord>(
+        &self,
+        client: &PlatformTableClient,
+        key: TableKey,
+    ) -> FunctionResult<Option<Row<T>>> {
+        self.get_item(client, key)?.map(decode).transpose()
+    }
+
+    fn partition_key_condition(&self, pk: &str) -> KeyCondition {
+        KeyCondition {
+            expression: "#pk = :pk".into(),
+            expr_attr_names: [("#pk".into(), self.pk())].into(),
+            expr_attr_values: [(":pk".into(), AttributeValue::S(pk.into()))].into(),
+        }
+    }
+
+    pub fn partition_query(&self, pk: &str, limit: usize) -> QueryReq {
+        QueryReq {
+            table_id: self.id,
+            key_condition: self.partition_key_condition(pk),
+            index_name: None,
+            filter: None,
+            selection: Default::default(),
+            expr_attr_names: Default::default(),
+            consistent_read: true,
+            scan_index_forward: true,
+            limit,
+            exclusive_start_key: None,
+        }
     }
 
     // Use a range predicate so a marker still works after its row has been deleted.
-    pub fn page<T: StoredRecord>(
+    pub fn page_items<T>(
         &self,
         client: &PlatformTableClient,
         pk: &str,
         marker: Option<&str>,
         max_items: usize,
-        matches: impl Fn(&T) -> bool,
+        map: impl Fn(Item) -> FunctionResult<Option<T>>,
     ) -> FunctionResult<Page<T>> {
-        let mut key_condition = KeyCondition {
-            expression: "#pk = :pk".into(),
-            expr_attr_names: [("#pk".into(), self.pk())].into(),
-            expr_attr_values: [(":pk".into(), AttributeValue::S(pk.into()))].into(),
-        };
+        let mut key_condition = self.partition_key_condition(pk);
         if let Some(marker) = marker {
             key_condition.expression.push_str(" AND #sk > :marker");
             key_condition
@@ -304,7 +337,21 @@ impl RowTable {
                 .insert(":marker".into(), AttributeValue::S(marker.into()));
         }
 
-        self.collect(client, None, key_condition, max_items, 1, matches)
+        self.collect_items(client, None, key_condition, max_items, 1, map)
+    }
+
+    pub fn page<T: StoredRecord>(
+        &self,
+        client: &PlatformTableClient,
+        pk: &str,
+        marker: Option<&str>,
+        max_items: usize,
+        matches: impl Fn(&T) -> bool,
+    ) -> FunctionResult<Page<T>> {
+        self.page_items(client, pk, marker, max_items, |item| {
+            let record = decode::<T>(item)?.record;
+            Ok(matches(&record).then_some(record))
+        })
     }
 
     /// Pages one partition of the local secondary index `index` over the inclusive sort-key
@@ -329,19 +376,20 @@ impl RowTable {
             ]
             .into(),
         };
-        self.collect(client, Some(index), key_condition, max_items, 2, |r| {
-            !skip(r)
+        self.collect_items(client, Some(index), key_condition, max_items, 2, |item| {
+            let record = decode::<T>(item)?.record;
+            Ok((!skip(&record)).then_some(record))
         })
     }
 
-    fn collect<T: StoredRecord>(
+    fn collect_items<T>(
         &self,
         client: &PlatformTableClient,
         index: Option<&str>,
         key_condition: KeyCondition,
         max_items: usize,
         extra: usize,
-        matches: impl Fn(&T) -> bool,
+        map: impl Fn(Item) -> FunctionResult<Option<T>>,
     ) -> FunctionResult<Page<T>> {
         let mut query = QueryReq {
             table_id: self.id,
@@ -359,15 +407,14 @@ impl RowTable {
         loop {
             let page = client.tables().query(&query).map_err(service_error)?;
             for item in page.items {
-                let record = decode::<T>(item)?.record;
-                if matches(&record) {
+                if let Some(mapped) = map(item)? {
                     if items.len() == max_items {
                         return Ok(Page {
                             items,
                             has_more: true,
                         });
                     }
-                    items.push(record);
+                    items.push(mapped);
                 }
             }
             let Some(cursor) = page.last_evaluated_key else {

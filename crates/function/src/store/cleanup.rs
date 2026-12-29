@@ -35,6 +35,21 @@ impl FunctionKey {
             deleted_invocation_partition,
         })
     }
+    pub(super) fn code_cleanup_intent(
+        &self,
+        id: String,
+        deleted_blob_key: String,
+    ) -> CleanupIntent {
+        CleanupIntent {
+            id,
+            namespace: self.namespace.clone(),
+            function_name: self.name.clone(),
+            deleted_blob_keys: vec![deleted_blob_key],
+            versions: Vec::new(),
+            deleted_instance_id: None,
+            deleted_invocation_partition: None,
+        }
+    }
 }
 
 impl PlatformFunctionMetadataStore {
@@ -43,11 +58,10 @@ impl PlatformFunctionMetadataStore {
         intent: &CleanupIntent,
     ) -> FunctionResult<TransactWriteAction> {
         let key = self.versions.key(CLEANUP_PARTITION, &intent.id);
-        Ok(TransactWriteAction::Put {
-            table_id: self.versions.id,
-            item: self.versions.item(key, intent, &intent.id)?,
-            condition: Some(self.versions.existence(false)),
-        })
+        Ok(self.versions.put(
+            self.versions.item(key, intent, &intent.id)?,
+            Some(self.versions.existence(false)),
+        ))
     }
 
     pub(crate) async fn cleanup_page(

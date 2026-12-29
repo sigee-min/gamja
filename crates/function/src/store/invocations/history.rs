@@ -6,7 +6,7 @@ use super::{
 };
 use crate::FunctionError;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use contracts::table::{AttributeValue, GetItemReq, KeyCondition, KeyScalar, QueryReq, TableKey};
+use contracts::table::{AttributeValue, KeyCondition, KeyScalar, QueryReq};
 use serde::{Deserialize, Serialize};
 
 const ROW_BUDGET: usize = 1000;
@@ -23,13 +23,6 @@ struct Cursor {
 
 fn invalid_page() -> FunctionError {
     FunctionError::invalid("Invalid invocation page")
-}
-
-fn key(pk: &str, sk: String) -> TableKey {
-    TableKey {
-        pk: KeyScalar::String(pk.into()),
-        sk: Some(KeyScalar::String(sk)),
-    }
 }
 
 impl Cursor {
@@ -62,18 +55,11 @@ impl PlatformFunctionMetadataStore {
     ) -> FunctionResult<InvocationSummary> {
         let parent = self.require_function(&FunctionKey::new(ns, &req.function))?;
         let pk = invocation_pk(ns, &req.function, &parent.record.instance_id);
-        let item = self
-            .client
-            .tables()
-            .get_item(&GetItemReq {
-                table_id: self.invocations.id,
-                key: key(&pk, invocation_sk(req.started_ms, &req.request_id)),
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: Default::default(),
-            })
-            .map_err(service_error)?
-            .item;
+        let item = self.invocations.get_item(
+            &self.client,
+            self.invocations
+                .key(&pk, &invocation_sk(req.started_ms, &req.request_id)),
+        )?;
         item.as_ref()
             .map(decode_record)
             .transpose()?
@@ -151,7 +137,7 @@ impl PlatformFunctionMetadataStore {
             scan_index_forward: false,
             consistent_read: true,
             limit: size,
-            exclusive_start_key: start.map(|sk| key(&pk, sk)),
+            exclusive_start_key: start.map(|sk| self.invocations.key(&pk, &sk)),
         };
         let mut out = ListInvocationsResponse::default();
         let mut remaining = ROW_BUDGET;
