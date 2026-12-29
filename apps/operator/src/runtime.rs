@@ -75,10 +75,6 @@ impl OperatorRuntime {
         self.metrics.clone()
     }
 
-    pub fn credentials(&self) -> Arc<NamespaceCredentials> {
-        self.credentials.clone()
-    }
-
     /// Run the operator until `SIGTERM` or `SIGINT` is received.
     pub async fn run(self, controllers: Vec<Box<dyn ControllerSpec>>) -> Result<()> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

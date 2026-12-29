@@ -11,15 +11,14 @@ use std::{
 };
 use transport::public_client::endpoint_origin;
 
-pub const DEFAULT_CONFIG_PATH: &str = "/etc/gamja/operator.toml";
-pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
-pub const DEFAULT_REGION: &str = "us-east-1";
-pub const DEFAULT_STS_AUDIENCE: &str = "gamja-sts";
-pub const DEFAULT_RESYNC_INTERVAL_S: u64 = 300;
-pub const DEFAULT_MAX_CONCURRENT_RECONCILES: usize = 8;
-pub const DEFAULT_LEASE_NAME: &str = "gamja-operator-leader";
-pub const DEFAULT_LEASE_DURATION_S: u64 = 15;
-pub const DEFAULT_RENEW_PERIOD_S: u64 = 5;
+const DEFAULT_CONFIG_PATH: &str = "/etc/gamja/operator.toml";
+const DEFAULT_REGION: &str = "us-east-1";
+const DEFAULT_STS_AUDIENCE: &str = "gamja-sts";
+const DEFAULT_RESYNC_INTERVAL_S: u64 = 300;
+const DEFAULT_MAX_CONCURRENT_RECONCILES: usize = 8;
+const DEFAULT_LEASE_NAME: &str = "gamja-operator-leader";
+const DEFAULT_LEASE_DURATION_S: u64 = 15;
+const DEFAULT_RENEW_PERIOD_S: u64 = 5;
 
 const MIN_RESYNC_INTERVAL_S: u64 = 10;
 const MAX_CONCURRENT_RECONCILES_LIMIT: usize = 1024;
@@ -88,10 +87,6 @@ const fn default_renew_period_s() -> u64 {
 impl OperatorConfig {
     /// Parse and validate an `operator.toml` document.
     pub fn from_toml_str(raw: &str) -> Result<Self> {
-        Self::parse_with_env(raw, env_non_empty)
-    }
-
-    fn parse_with_env(raw: &str, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let mut cfg: Self = toml::from_str(raw).map_err(|err| {
             Error::InvalidArgument(format!("invalid operator.toml: {err}").into())
         })?;
@@ -100,13 +95,13 @@ impl OperatorConfig {
         cfg.sts_audience = cfg.sts_audience.trim().to_owned();
         cfg.lease_name = cfg.lease_name.trim().to_owned();
         if cfg.lease_namespace.trim().is_empty() {
-            cfg.lease_namespace = env("POD_NAMESPACE")
-                .or_else(|| env("GAMJA_OPERATOR_NAMESPACE"))
+            cfg.lease_namespace = env_non_empty("POD_NAMESPACE")
+                .or_else(|| env_non_empty("GAMJA_OPERATOR_NAMESPACE"))
                 .unwrap_or_else(|| "default".to_owned());
         }
         if cfg.holder_identity.trim().is_empty() {
-            cfg.holder_identity = env("POD_NAME")
-                .or_else(|| env("HOSTNAME"))
+            cfg.holder_identity = env_non_empty("POD_NAME")
+                .or_else(|| env_non_empty("HOSTNAME"))
                 .unwrap_or_else(|| format!("gamja-operator-{}", std::process::id()));
         }
         cfg.validate()?;

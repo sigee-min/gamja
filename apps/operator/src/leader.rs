@@ -306,7 +306,8 @@ impl LeaseElector {
         }
 
         if has_active_term && let Some(cached) = self.current_lease.take() {
-            match self.replace_lease(cached, timing).await {
+            let now_ts = MicroTime(timestamp_from_ms(self.clock.now_ms()));
+            match self.replace_lease_with_time(cached, now_ts, timing).await {
                 Ok(outcome) => return Ok(outcome),
                 Err(err) if is_conflict(&err) && Instant::now() < api_deadline => {}
                 Err(err) => return Err(err),
@@ -400,15 +401,6 @@ impl LeaseElector {
             }),
         };
         self.write_lease(lease, timing).await
-    }
-
-    async fn replace_lease(
-        &mut self,
-        lease: Lease,
-        timing: LeaseTiming,
-    ) -> kube::Result<ClaimOutcome> {
-        let now_ts = MicroTime(timestamp_from_ms(self.clock.now_ms()));
-        self.replace_lease_with_time(lease, now_ts, timing).await
     }
 
     async fn replace_lease_with_time(

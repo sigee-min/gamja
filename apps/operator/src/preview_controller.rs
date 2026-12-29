@@ -4,19 +4,16 @@
 
 mod sweep;
 
-pub use sweep::{
-    DEFAULT_ORPHAN_GRACE_PERIOD, DEFAULT_ORPHAN_SWEEP_INTERVAL, OrphanCandidate, SweepLimits,
-    SweepScope, orphan_candidate,
-};
+pub use sweep::{SweepLimits, SweepScope};
 
 use crate::{
     ControllerContext,
     reconcile::{
-        API, APPLYING, CrRun, EXPIRED, FOREIGN, INVALID, OutputIntent, PLAN, READY, ReconcileError,
-        SECRET, SecretOutput, WatchedController, build_public_client, deploy_error,
-        engine_error_reason, fetch_exported_secrets, manager_id, plan_resource_counts,
-        validate_role_arn, verify_post_apply,
+        API, APPLYING, CrRun, EXPIRED, INVALID, PLAN, READY, ReconcileError, SecretOutput,
+        WatchedController, build_public_client, deploy_error, engine_error_reason,
+        plan_resource_counts, registry_get_owned, validate_role_arn,
     },
+    secret_resolver::fetch_exported_secrets,
 };
 use k8s_openapi::jiff::Timestamp;
 use model::time::{Clock, SystemClock};
@@ -28,16 +25,18 @@ use stack::{
     spec::{self, PreviewSpec, Trust},
     target::{BranchName, ResolverOptions},
 };
-use stack_client::{StackDeployClient, StackRegistryClient};
+use stack_client::StackDeployClient;
 use std::{sync::Arc, time::Duration};
+use sweep::{DEFAULT_ORPHAN_GRACE_PERIOD, DEFAULT_ORPHAN_SWEEP_INTERVAL};
+use transport::public_client::PublicClient;
 
-pub const KIND: &str = "GamjaPreview";
+const KIND: &str = "GamjaPreview";
 
 #[derive(Clone)]
 pub struct PreviewController {
-    pub cluster_uid: String,
-    pub clock: Arc<dyn Clock>,
-    pub sweep_interval: Duration,
+    cluster_uid: String,
+    clock: Arc<dyn Clock>,
+    sweep_interval: Duration,
     pub orphan_grace: Duration,
     sweep_limits: SweepLimits,
     sweep: Arc<Mutex<sweep::SweepState>>,
@@ -167,21 +166,51 @@ impl PreviewController {
         let branch_str = prior["branch"].as_str().ok_or(INVALID)?;
         let branch = BranchName::parse(branch_str).map_err(|_| INVALID)?;
         let client = build_public_client(cr.ctx, &cr.ns, &role).await?;
-        let manager = manager_id(cr.cluster, &cr.ns, &cr.name);
-        let deploy_client =
-            StackDeployClient::public(client.clone()).with_apply_options(ApplyOptions {
-                holder: cr.uid.clone(),
-                ..Default::default()
-            });
-        cr.ensure_unchanged().await?;
-        destroy_branch(&deploy_client, &account, &base, &branch, &manager)
-            .await
-            .map_err(deploy_error)?;
-        let journal = cr.load_secret_journal()?;
-        cr.retire_outputs(&client, journal, true).await?;
-        cr.ensure_unchanged().await?;
+        let manager = cr.manager_id();
+        destroy_and_retire(cr, &client, &account, &base, &branch, &manager).await?;
         cr.emit_event("Destroyed", "Preview destroyed", false).await;
         cr.set_finalizer(false).await?;
+        Ok(None)
+    }
+
+    async fn execute_expire(
+        cr: &mut CrRun<'_>,
+        client: &Arc<PublicClient>,
+        account: &str,
+        validated: &spec::ValidatedPreview,
+        manager: &str,
+        expires_at_str: &str,
+    ) -> Result<Option<Duration>, ReconcileError> {
+        let generation = cr.obj.metadata.generation;
+        let already_expired = cr.obj.data["status"]["expired"].as_bool() == Some(true)
+            && cr.obj.data["status"]["observedGeneration"].as_i64() == generation;
+        if already_expired {
+            cr.retire_output_objects(true).await?;
+            return Ok(None);
+        }
+        destroy_and_retire(
+            cr,
+            client,
+            account,
+            &validated.base,
+            &validated.branch,
+            manager,
+        )
+        .await?;
+        cr.save_status_with_outcome(
+            json!({
+                "branch": validated.branch.as_str(),
+                "expiresAt": expires_at_str,
+                "expired": true,
+                "outputs": Value::Null,
+                "secretVersions": [],
+                "resources": {"total": 0, "create": 0, "update": 0, "delete": 0, "orphan": 0},
+            }),
+            EXPIRED,
+            "Preview TTL expired",
+        )
+        .await?;
+        cr.emit_event(EXPIRED, "Preview TTL expired", false).await;
         Ok(None)
     }
 
@@ -227,7 +256,7 @@ impl PreviewController {
             }
         }
 
-        let manager = manager_id(cr.cluster, &cr.ns, &cr.name);
+        let manager = cr.manager_id();
         self.register_sweep_scope(
             manager.clone(),
             SweepScope {
@@ -243,15 +272,7 @@ impl PreviewController {
             &validated.base,
             validated.branch.registry_target(),
         );
-        let registry = StackRegistryClient::public(client.clone(), vec![]);
-        let (summary, _, _) = registry.get(&branch_target).await.map_err(|_| PLAN)?;
-        if summary
-            .manager
-            .as_ref()
-            .is_some_and(|owner| owner != &manager)
-        {
-            return Err(FOREIGN.into());
-        }
+        let (registry, summary, _) = registry_get_owned(&client, &branch_target, &manager).await?;
         if prior.is_null() {
             cr.save_status(json!({
                 "deployment": deployment,
@@ -261,61 +282,22 @@ impl PreviewController {
             .await?;
         }
 
-        let deploy_client =
-            StackDeployClient::public(client.clone()).with_apply_options(ApplyOptions {
-                holder: cr.uid.clone(),
-                ..Default::default()
-            });
-        let now_ms = self.clock.now_ms();
-
         // TTL expiry: destroy branch resources and mark Ready=False/Expired without deleting CR.
-        if now_ms >= expires_at_ms {
-            let generation = cr.obj.metadata.generation;
-            let already_expired = cr.obj.data["status"]["expired"].as_bool() == Some(true)
-                && cr.obj.data["status"]["observedGeneration"].as_i64() == generation;
-            if already_expired {
-                cr.apply_outputs(OutputIntent::Retire {
-                    include_secret: true,
-                })
-                .await?;
-                return Ok(None);
-            }
-            cr.ensure_unchanged().await?;
-            destroy_branch(
-                &deploy_client,
+        if self.clock.now_ms() >= expires_at_ms {
+            return Self::execute_expire(
+                cr,
+                &client,
                 &account,
-                &validated.base,
-                &validated.branch,
+                &validated,
                 &manager,
+                &expires_at_str,
             )
-            .await
-            .map_err(deploy_error)?;
-            let journal = cr.load_secret_journal()?;
-            cr.retire_outputs(&client, journal, true).await?;
-            cr.ensure_unchanged().await?;
-            cr.save_status_with_outcome(
-                json!({
-                    "branch": validated.branch.as_str(),
-                    "expiresAt": expires_at_str,
-                    "expired": true,
-                    "outputs": Value::Null,
-                    "secretVersions": [],
-                    "resources": {"total": 0, "create": 0, "update": 0, "delete": 0, "orphan": 0},
-                }),
-                EXPIRED,
-                "Preview TTL expired",
-            )
-            .await?;
-            cr.emit_event(EXPIRED, "Preview TTL expired", false).await;
-            return Ok(None);
+            .await;
         }
+        let deploy_client = deploy_client_for(&client, &cr.uid);
 
         // Resolve any KubernetesSecret references before invoking shared deploy_branch.
-        let mut journal = cr.load_secret_journal()?;
-        let resolved = cr
-            .resolve_secrets(&client, validated.stack, &mut journal)
-            .await?;
-        spec::ResolvedStackSpec::try_from(resolved.clone()).map_err(|_| SECRET)?;
+        let resolved = cr.resolve_secrets(&client, validated.stack).await?;
 
         let spec_digest = format!("sha256:{}", spec::digest(&resolved));
         let was_expired = cr.obj.data["status"]["expired"].as_bool() == Some(true);
@@ -373,41 +355,17 @@ impl PreviewController {
             )
             .await
             .map_err(plan_deploy_error)?;
-            if post_drift.has_drift && !post_drift.plan.has_errors() {
-                cr.ensure_unchanged().await?;
-                let (_, branch_record, _) = registry.get(&branch_target).await.map_err(|_| PLAN)?;
-                cr.save_status(json!({
-                    "resources": plan_resource_counts(
-                        &post_drift.plan,
-                        branch_record.inventory().len(),
-                    )
-                }))
+            let inventory_len = cr
+                .verify_post_apply(&registry, &branch_target, &post_drift, APPLYING, None)
                 .await?;
-                return Err(APPLYING.into());
-            }
-            let inventory_len = verify_post_apply(
-                &registry,
-                &branch_target,
-                &manager,
-                &post_drift.plan.spec_digest.0,
-                &post_drift,
-                APPLYING,
-            )
-            .await?;
             (
                 report.outputs,
                 plan_resource_counts(&post_drift.plan, inventory_len),
             )
         } else {
-            let inventory_len = verify_post_apply(
-                &registry,
-                &branch_target,
-                &manager,
-                &pre_drift.plan.spec_digest.0,
-                &pre_drift,
-                APPLYING,
-            )
-            .await?;
+            let inventory_len = cr
+                .verify_post_apply(&registry, &branch_target, &pre_drift, APPLYING, None)
+                .await?;
             let outputs =
                 branch_outputs(&deploy_client, &resolved, &validated.branch, &resolver_opts)
                     .await
@@ -426,13 +384,7 @@ impl PreviewController {
                 fetch_exported_secrets(&client, &resolved.as_spec().outputs.export_secrets).await?,
             )
         };
-        let outputs_status = cr
-            .apply_outputs(OutputIntent::Publish {
-                config_map: outputs,
-                secret,
-            })
-            .await?
-            .ok_or(API)?;
+        let outputs_status = cr.publish_outputs(outputs, secret).await?;
         cr.ensure_unchanged().await?;
         let sync_time = format_timestamp_ms(self.clock.now_ms())?;
         cr.save_status_with_outcome(
@@ -453,6 +405,32 @@ impl PreviewController {
         let remaining_ms = expires_at_ms.saturating_sub(self.clock.now_ms());
         Ok(Some(Duration::from_millis(remaining_ms.max(1))))
     }
+}
+
+fn deploy_client_for(client: &Arc<PublicClient>, holder: impl Into<String>) -> StackDeployClient {
+    StackDeployClient::public(client.clone()).with_apply_options(ApplyOptions {
+        holder: holder.into(),
+        ..Default::default()
+    })
+}
+
+async fn destroy_and_retire(
+    cr: &mut CrRun<'_>,
+    client: &Arc<PublicClient>,
+    account: &str,
+    base: &str,
+    branch: &BranchName,
+    manager: &str,
+) -> Result<(), ReconcileError> {
+    let deploy_client = deploy_client_for(client, cr.uid.as_str());
+    cr.ensure_unchanged().await?;
+    destroy_branch(&deploy_client, account, base, branch, manager)
+        .await
+        .map_err(deploy_error)?;
+    let journal = cr.load_secret_journal()?;
+    cr.retire_outputs(client, journal, true).await?;
+    cr.ensure_unchanged().await?;
+    Ok(())
 }
 
 fn plan_deploy_error(err: DeployError) -> ReconcileError {

@@ -45,11 +45,10 @@ impl RelatedKind {
     }
 }
 
-/// Canonical identity key for a watched custom resource.
+/// Canonical identity key for a watched custom resource within one controller kind.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct CrKey {
     pub(super) namespace: String,
-    pub(super) kind: &'static str,
     pub(super) name: String,
 }
 
@@ -184,7 +183,6 @@ pub(super) struct StagedRelist {
 fn namespace_empty(committed: &BTreeMap<CrKey, CrEntry>, ns: &str) -> bool {
     let probe = CrKey {
         namespace: ns.to_owned(),
-        kind: "",
         name: String::new(),
     };
     committed
@@ -648,7 +646,6 @@ impl WatchInventory {
         ns: &str,
         epoch: u64,
         rel: RelatedKind,
-        kind: &'static str,
         batch: &mut RefBatch<'_>,
     ) -> Option<bool> {
         let mut inner = self.inner.write();
@@ -672,7 +669,6 @@ impl WatchInventory {
             batch.budget.units -= 1;
             let key = CrKey {
                 namespace: ns.to_owned(),
-                kind,
                 name,
             };
             if committed.get(&key).is_some_and(|c| c.uid == uid) {
