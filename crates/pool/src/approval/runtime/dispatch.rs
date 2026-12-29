@@ -483,6 +483,18 @@ impl Runtime {
             fail_survivors(outcomes, survivors, &error);
             return;
         }
+        // Keep the order slot through Applied, including the handoff between
+        // physical journal workers sharing this replication lane.
+        let _order = match &active_quorum {
+            BatchQuorum::Standalone => None,
+            BatchQuorum::Primary { coord, .. } => match coord.order_batch() {
+                Ok(order) => Some(order),
+                Err(error) => {
+                    fail_survivors(outcomes, survivors, &error);
+                    return;
+                }
+            },
+        };
         // A durable append can outlive the dispatch frame (including an unwind).
         // From here recovery owns the extents until publication is excluded.
         for (_, write) in survivors.iter() {
@@ -638,7 +650,6 @@ impl Runtime {
         }
         let shard_id = self.shard_id();
         let dedicated_shard_quorum = coord.repl_state().store().id() == self.bound.pool.store.id();
-        let _order_guard = coord.order_batch()?;
         if let Some(guard) = cut_guard
             && (guard.leadership_term != term.get()
                 || self.last_order() != guard.approval_order
