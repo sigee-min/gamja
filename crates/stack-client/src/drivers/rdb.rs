@@ -11,10 +11,10 @@ fn wire(node: &ResourceNode, plan: Plan) -> Result<Wire> {
         admin_secret_arn: text(&node.desired["publication"]["adminSecretArn"])?.into(),
         plan,
     };
-    Request::post("/Execute")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(serde_json::to_vec(&request).map_err(failed)?.into())
-        .map_err(failed)
+    json_wire(
+        Request::post("/Execute"),
+        serde_json::to_vec(&request).map_err(failed)?,
+    )
 }
 
 pub(super) fn request(
@@ -98,10 +98,7 @@ pub(super) fn snapshot(node: &ResourceNode, v: &Value) -> Result<Option<Observat
         }
         return Ok(None);
     }
-    let revision = v["revision"]
-        .as_u64()
-        .filter(|n| *n > 0)
-        .ok_or_else(invalid)?;
+    let revision = positive_u64(&v["revision"])?;
     let catalog: Catalog = serde_json::from_value(v["catalog"].clone()).map_err(|_| invalid())?;
     let mut fields = match (node.addr.kind, catalog) {
         (ResourceKind::RdbDatabase, Catalog::Database { mut extensions }) => {
@@ -183,17 +180,26 @@ pub(super) async fn describe(
         &prepared.desired_digest,
     ))
     .map_err(failed)?;
+    let cluster_name = cluster(&prepared)?.to_owned();
+    let cluster_arn = data
+        .arn(&fence.target().account, node.addr.kind, &cluster_name)
+        .to_gamja_arn();
+    let payload_digest = model::ChunkId::from_bytes(request.body()).0;
     let response = data
-        .dispatch(
-            DispatchReq {
-                node: &prepared,
-                bindings: &[],
-                operation: &operation,
+        .send_mutation(
+            Mutation {
+                kind: data.kind,
+                logical: &prepared.addr.logical,
+                name: prepared.physical.0.clone(),
                 action: Action::Recover,
+                operation: &operation,
                 revision: None,
+                dependencies: [("cluster".into(), cluster_name)].into(),
+                payload_digest,
                 request,
             },
             fence,
+            |e, perm| api(e, perm, cluster_arn),
         )
         .await?;
     let v: Value = serde_json::from_slice(&response.body).map_err(|_| invalid())?;

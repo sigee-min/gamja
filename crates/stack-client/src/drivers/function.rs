@@ -39,10 +39,7 @@ pub(super) fn request(kind: Kind, node: &ResourceNode, action: &Action) -> Resul
             (Request::put(format!("{item}/{suffix}")), body)
         }
     };
-    builder
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(canonical_json_bytes(&body).map_err(failed)?.into())
-        .map_err(failed)
+    json_wire(builder, canonical_json_bytes(&body).map_err(failed)?)
 }
 pub(super) fn bind(
     kind: Kind,
@@ -87,16 +84,13 @@ pub(super) async fn observe(
     )?;
     let expected = data.node_arn(node, fence);
     let response = data
-        .client
-        .call(ServiceId::Lambda, req)
-        .await
-        .map_err(|e| {
-            api(
-                e,
-                iam_actions::lambda::GET_FUNCTION,
-                expected.to_gamja_arn(),
-            )
-        })?;
+        .call(
+            ServiceId::Lambda,
+            req,
+            iam_actions::lambda::GET_FUNCTION,
+            expected.to_gamja_arn(),
+        )
+        .await?;
     let mut row: Option<Function<Value>> = stack_rpc::decode(&response.body).map_err(failed)?;
     if let Some(r) = &mut row {
         if r.target != read.target
@@ -121,13 +115,6 @@ pub(super) async fn observe(
         r.configuration["Role"] = json!(data.arn(&ns, ResourceKind::IamRole, &name).to_gamja_arn());
     }
     Ok(row)
-}
-fn code_driver(data: &Data) -> Data {
-    Data {
-        kind: Kind::FunctionCode,
-        client: data.client.clone(),
-        spec: data.spec,
-    }
 }
 fn artifact(node: &mut ResourceNode, stack: &str) -> Result<()> {
     use stack::spec::CodeSource;
@@ -174,7 +161,10 @@ pub(super) async fn review(
         }
         artifact(&mut prepared, &fence.target().stack)?;
         if prepared.desired["pin"] == INSPECT {
-            let code = code_driver(data);
+            let code = Data {
+                kind: Kind::FunctionCode,
+                ..data.clone()
+            };
             let (driver, action) = match &row {
                 Some(r) => {
                     prepared.desired["revision"] = r.configuration["RevisionId"].clone();
@@ -248,22 +238,23 @@ pub(super) async fn update(
     {
         prepared.desired["revision"] = c["RevisionId"].clone();
         let op = canonical_json_digest(&(operation, "configuration")).map_err(failed)?;
-        match data
-            .publish(&prepared, bindings, &op, action.clone(), None, fence)
-            .await?
-        {
-            ServiceReply::Published(actual) if actual == id.0 => {}
-            _ => return Err(invalid()),
-        }
+        expect_published(
+            data.publish(&prepared, bindings, &op, action.clone(), None, fence)
+                .await?,
+            &id.0,
+        )?;
         row = observe(data, node, Some(id), fence)
             .await?
             .ok_or(DriverError::Conflict)?;
     }
     if row.configuration["CodeSha256"] != node.desired["pin"] {
         prepared.desired["revision"] = row.configuration["RevisionId"].clone();
-        match code_driver(data)
-            .publish(&prepared, bindings, operation, action, None, fence)
-            .await?
+        match (Data {
+            kind: Kind::FunctionCode,
+            ..data.clone()
+        })
+        .publish(&prepared, bindings, operation, action, None, fence)
+        .await?
         {
             ServiceReply::PublishedFunction {
                 incarnation,
@@ -293,8 +284,8 @@ pub(super) async fn delete(
         &prepared.desired["revision"],
     ))
     .map_err(failed)?;
-    match data
-        .publish(
+    expect_published(
+        data.publish(
             &prepared,
             &[],
             operation.unwrap_or(&op),
@@ -302,11 +293,9 @@ pub(super) async fn delete(
             None,
             fence,
         )
-        .await?
-    {
-        ServiceReply::Published(actual) if actual == id.0 => Ok(()),
-        _ => Err(invalid()),
-    }
+        .await?,
+        &id.0,
+    )
 }
 
 #[cfg(test)]

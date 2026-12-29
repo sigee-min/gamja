@@ -10,9 +10,11 @@ pub(super) fn request(node: &ResourceNode, action: &Action) -> Result<Wire> {
     req.body(Bytes::new()).map_err(failed)
 }
 
-pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<Observation>> {
-    let name = node.physical.as_str();
-    let policy = node.addr.kind == ResourceKind::BucketPolicy;
+pub(super) fn owner_generation(head: &Observation) -> Result<u64> {
+    positive_u64(&head.fields["ownerGeneration"])
+}
+
+pub(super) async fn describe(data: &Data, name: &str, policy: bool) -> Result<Option<Observation>> {
     let (req, action) = if policy {
         (
             Request::get(format!("/{name}?policy")),

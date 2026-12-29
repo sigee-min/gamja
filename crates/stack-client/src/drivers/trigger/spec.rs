@@ -1,14 +1,14 @@
 //! Pure trigger identity, source/ARN parsing, routing classification, and field diffing.
 
-use super::super::{Result, change, failed, invalid};
+use super::super::{Result, change, invalid};
 use contracts::{
     authz::{Arn, parse_arn},
     sqs::{canonical_queue_arn, parse_queue_arn},
 };
 use serde_json::{Value, json};
 use stack::engine::{
-    DeletionPolicy, DependencyBinding, DriverError, FieldChange, MutationFence, PhysicalId,
-    ResourceAddr, ResourceKind, ResourceNode,
+    DependencyBinding, DriverError, FieldChange, MutationFence, PhysicalId, ResourceKind,
+    ResourceNode,
 };
 
 pub(super) const DEFAULT_DLQ: &str = "default-dlq";
@@ -78,6 +78,10 @@ pub(super) fn owned_rule_id(stack: &str, logical: &str) -> String {
     format!("stack:{stack}:{logical}")
 }
 
+pub(super) fn s3_physical_id(bucket_id: &str, owned_id: &str) -> String {
+    format!("{bucket_id}/{owned_id}")
+}
+
 pub(super) fn verify_s3_id<'a>(
     id: &'a PhysicalId,
     node: &ResourceNode,
@@ -128,18 +132,6 @@ pub(super) fn queue_binding_id(bindings: &[DependencyBinding], queue_name: &str)
         .iter()
         .find(|b| b.addr.kind == ResourceKind::Queue && b.id.0.contains(&needle))
         .map(|b| b.id.0.clone())
-}
-
-pub(super) fn probe_node(kind: ResourceKind, physical: &str) -> Result<ResourceNode> {
-    ResourceNode::new(
-        ResourceAddr::new(kind, physical),
-        physical,
-        Value::Null,
-        vec![],
-        DeletionPolicy::Retain,
-        false,
-    )
-    .map_err(failed)
 }
 
 fn parsed_arn(raw: &str) -> Result<Arn> {

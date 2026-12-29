@@ -18,10 +18,7 @@ pub(super) fn request(node: &ResourceNode, action: &Action) -> Result<Wire> {
         Action::DisableRetain(_) => return Err(invalid()),
         Action::Recover => return Request::get(path).body(Bytes::new()).map_err(failed),
     };
-    builder
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(canonical_json_bytes(&body).map_err(failed)?.into())
-        .map_err(failed)
+    json_wire(builder, canonical_json_bytes(&body).map_err(failed)?)
 }
 
 pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<Observation>> {
@@ -67,10 +64,7 @@ pub(super) fn snapshot(node: &ResourceNode, region: &str, v: &Value) -> Result<O
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(invalid)?;
-    let revision = v["revision"]
-        .as_u64()
-        .filter(|r| *r > 0)
-        .ok_or_else(invalid)?;
+    let revision = positive_u64(&v["revision"])?;
     Ok(Observation {
         id: id.into(),
         revision,

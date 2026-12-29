@@ -88,7 +88,7 @@ pub(super) fn resources(
 }
 
 pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<Observation>> {
-    let Some(mut doc) = bucket::describe(data, node).await? else {
+    let Some(mut doc) = bucket::describe(data, node.physical.as_str(), true).await? else {
         return Ok(None);
     };
     doc.bindings.push(DependencyBinding {
@@ -96,19 +96,12 @@ pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<
         id: doc.id.clone(),
     });
     for (addr, namespace) in resources(&doc.fields, node.physical.as_str(), data.client.region())? {
-        let probe = ResourceNode::new(
-            addr.clone(),
-            addr.logical.clone(),
-            Value::Null,
-            vec![],
-            DeletionPolicy::Retain,
-            false,
-        )
-        .map_err(failed)?;
         let dependency = match addr.kind {
-            ResourceKind::Bucket => bucket::describe(data, &probe).await?,
-            ResourceKind::Table => table::describe(data, &probe, Some(&namespace)).await?,
-            ResourceKind::Queue => queue::describe(data, &probe).await?,
+            ResourceKind::Bucket => bucket::describe(data, &addr.logical, false).await?,
+            ResourceKind::Table => table::describe(data, &addr.logical, Some(&namespace))
+                .await?
+                .map(|(obs, _)| obs),
+            ResourceKind::Queue => queue::describe(data, &addr.logical).await?,
             _ => return Err(invalid()),
         }
         .ok_or(DriverError::Conflict)?;

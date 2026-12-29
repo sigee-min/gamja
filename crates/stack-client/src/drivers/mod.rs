@@ -72,6 +72,7 @@ impl DriverSet {
         })
     }
 }
+#[derive(Clone)]
 struct Data {
     client: Arc<PublicClient>,
     kind: Kind,
@@ -174,6 +175,24 @@ fn api(e: PublicApiError, action: &str, arn: String) -> DriverError {
     }
 }
 
+fn positive_u64(v: &Value) -> Result<u64> {
+    v.as_u64().filter(|n| *n > 0).ok_or_else(invalid)
+}
+
+fn json_wire(builder: http::request::Builder, body: impl Into<Bytes>) -> Result<Wire> {
+    builder
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(body.into())
+        .map_err(failed)
+}
+
+fn expect_published(reply: ServiceReply, expected: &str) -> Result<()> {
+    match reply {
+        ServiceReply::Published(actual) if actual == expected => Ok(()),
+        _ => Err(invalid()),
+    }
+}
+
 fn json_request(service: ServiceId, op: &str, body: Value) -> Result<Wire> {
     Request::post("/")
         .header(
@@ -211,12 +230,15 @@ fn resolve_arn(region: &str, account: &str, kind: ResourceKind, physical: &str) 
     MainTarget { account, region }.arn(kind, physical)
 }
 
-struct DispatchReq<'a> {
-    node: &'a ResourceNode,
-    bindings: &'a [DependencyBinding],
-    operation: &'a Digest,
+struct Mutation<'a> {
+    kind: Kind,
+    logical: &'a str,
+    name: String,
     action: Action,
+    operation: &'a Digest,
     revision: Option<u64>,
+    dependencies: Dependencies,
+    payload_digest: [u8; 32],
     request: Wire,
 }
 
@@ -234,6 +256,18 @@ impl Data {
     }
     fn is_rdb(&self) -> bool {
         matches!(self.kind, Kind::RdbRole | Kind::RdbDatabase)
+    }
+    async fn call(
+        &self,
+        service: ServiceId,
+        req: Wire,
+        action: &str,
+        arn: String,
+    ) -> Result<HttpResponse> {
+        self.client
+            .call(service, req)
+            .await
+            .map_err(|e| api(e, action, arn))
     }
     async fn read(
         &self,
@@ -284,12 +318,15 @@ impl Data {
         node: &ResourceNode,
         account: Option<&str>,
     ) -> Result<Option<Observation>> {
+        let name = node.physical.as_str();
         match self.kind {
-            Kind::Bucket => bucket::describe(self, node).await,
+            Kind::Bucket => bucket::describe(self, name, false).await,
             Kind::BucketPolicy => bucket_policy::describe(self, node).await,
-            Kind::Table => table::describe(self, node, account).await,
+            Kind::Table => Ok(table::describe(self, name, account)
+                .await?
+                .map(|(obs, _)| obs)),
             Kind::KvCluster => kv::describe(self, node).await,
-            Kind::Queue => queue::describe(self, node).await,
+            Kind::Queue => queue::describe(self, name).await,
             _ => Err(invalid()),
         }
     }
@@ -307,6 +344,35 @@ impl Data {
         }
     }
 
+    async fn send_mutation(
+        &self,
+        m: Mutation<'_>,
+        fence: &dyn MutationFence,
+        on_err: impl FnOnce(PublicApiError, &'static str) -> DriverError,
+    ) -> Result<HttpResponse> {
+        let _guard = fence.publication_guard().await;
+        let context = MutationContext {
+            target: fence.target().clone(),
+            lease: fence.lease(),
+            kind: m.kind,
+            logical: m.logical.to_owned(),
+            name: m.name,
+            action: m.action,
+            operation_id: m.operation.0.clone(),
+            expected_revision: m.revision,
+            dependencies: m.dependencies,
+            payload: m.payload_digest,
+        };
+        let permission = context.permission().map_err(failed)?;
+        if matches!(m.kind, Kind::RdbRole | Kind::RdbDatabase) {
+            stack_rpc::rdb::Request::parse(&context, m.request.body()).map_err(|_| invalid())?;
+        }
+        self.client
+            .stack_resource(&context, m.request)
+            .await
+            .map_err(|e| on_err(e, permission))
+    }
+
     async fn publish(
         &self,
         node: &ResourceNode,
@@ -316,63 +382,38 @@ impl Data {
         revision: Option<u64>,
         fence: &dyn MutationFence,
     ) -> Result<ServiceReply> {
-        let request = if self.is_rdb() {
+        let target = fence.target();
+        let is_rdb = self.is_rdb();
+        let request = if is_rdb {
             rdb::request(node, &action, bindings)?
         } else {
-            self.request(node, &action, &fence.target().account)?
+            self.request(node, &action, &target.account)?
         };
-        let recover = action == Action::Recover;
-        let response = self
-            .dispatch(
-                DispatchReq {
-                    node,
-                    bindings,
-                    operation,
-                    action,
-                    revision,
-                    request,
-                },
-                fence,
-            )
-            .await?;
-        if self.is_rdb() {
-            return rdb::reply(node, &response.body, recover);
-        }
-        stack_rpc::decode(&response.body).map_err(failed)
-    }
-
-    async fn dispatch(
-        &self,
-        req: DispatchReq<'_>,
-        fence: &dyn MutationFence,
-    ) -> Result<HttpResponse> {
-        let target = fence.target();
-        let create;
-        let payload = if req.action == Action::Recover && !self.is_rdb() {
-            create = self.request(req.node, &Action::Create, &target.account)?;
-            create.body()
+        let payload_digest = if action == Action::Recover && !is_rdb {
+            model::ChunkId::from_bytes(self.request(node, &Action::Create, &target.account)?.body())
         } else {
-            req.request.body()
-        };
+            model::ChunkId::from_bytes(request.body())
+        }
+        .0;
         let dependencies = if self.kind == Kind::AutoIndex {
-            auto_index::dependencies(self, req.node, req.bindings, &req.action).await?
+            auto_index::dependencies(self, node, bindings, &action).await?
         } else if matches!(
             self.kind,
             Kind::IamRole | Kind::IamPolicy | Kind::Function | Kind::FunctionCode
         ) {
-            let mut deps = iam::dependencies(self.kind, req.bindings, &req.action)?;
+            let mut deps = iam::dependencies(self.kind, bindings, &action)?;
             if matches!(self.kind, Kind::Function | Kind::FunctionCode) {
-                function::bind(self.kind, req.node, &req.action, &mut deps)?;
+                function::bind(self.kind, node, &action, &mut deps)?;
             }
             deps
-        } else if self.is_rdb() {
-            [("cluster".into(), rdb::cluster(req.node)?.into())].into()
+        } else if is_rdb {
+            [("cluster".into(), rdb::cluster(node)?.into())].into()
         } else {
-            req.bindings
+            bindings
                 .iter()
                 .map(|b| {
                     let key = if self.kind == Kind::BucketPolicy
-                        && b.addr == ResourceAddr::new(ResourceKind::Bucket, &req.node.addr.logical)
+                        && b.addr == ResourceAddr::new(ResourceKind::Bucket, &node.addr.logical)
                     {
                         "bucket".to_owned()
                     } else {
@@ -382,41 +423,37 @@ impl Data {
                 })
                 .collect()
         };
-        let _guard = fence.publication_guard().await;
-        let context = MutationContext {
-            target: target.clone(),
-            lease: fence.lease(),
-            kind: self.kind,
-            logical: req.node.addr.logical.clone(),
-            name: req.node.physical.0.clone(),
-            action: req.action,
-            operation_id: req.operation.0.clone(),
-            expected_revision: req.revision,
-            dependencies,
-            payload: model::ChunkId::from_bytes(payload).0,
-        };
-        let permission = context.permission().map_err(failed)?;
-        if self.is_rdb() {
-            stack_rpc::rdb::Request::parse(&context, req.request.body()).map_err(|_| invalid())?;
+        let arn = self
+            .arn(
+                &target.account,
+                node.addr.kind,
+                dependencies
+                    .get("cluster")
+                    .map_or(node.physical.as_str(), String::as_str),
+            )
+            .to_gamja_arn();
+        let recover = action == Action::Recover;
+        let response = self
+            .send_mutation(
+                Mutation {
+                    kind: self.kind,
+                    logical: &node.addr.logical,
+                    name: node.physical.0.clone(),
+                    action,
+                    operation,
+                    revision,
+                    dependencies,
+                    payload_digest,
+                    request,
+                },
+                fence,
+                |e, perm| api(e, perm, arn),
+            )
+            .await?;
+        if is_rdb {
+            return rdb::reply(node, &response.body, recover);
         }
-        self.client
-            .stack_resource(&context, req.request)
-            .await
-            .map_err(|e| {
-                api(
-                    e,
-                    permission,
-                    self.arn(
-                        &target.account,
-                        req.node.addr.kind,
-                        context
-                            .dependencies
-                            .get("cluster")
-                            .map_or(req.node.physical.as_str(), String::as_str),
-                    )
-                    .to_gamja_arn(),
-                )
-            })
+        stack_rpc::decode(&response.body).map_err(failed)
     }
 
     async fn existing(
@@ -442,10 +479,7 @@ impl Data {
             }
             (Some(found.revision), update.unwrap_or_default())
         } else if self.replay_pending_delete() {
-            let revision = node.desired["publication"]["revision"]
-                .as_u64()
-                .filter(|v| *v > 0)
-                .ok_or_else(invalid)?;
+            let revision = positive_u64(&node.desired["publication"]["revision"])?;
             (Some(revision), update.unwrap_or_default())
         } else {
             let Some(found) = self
@@ -495,8 +529,8 @@ impl Data {
             revision,
         ))
         .map_err(failed)?;
-        match self
-            .publish(
+        expect_published(
+            self.publish(
                 node,
                 bindings,
                 operation.unwrap_or(&op),
@@ -504,11 +538,9 @@ impl Data {
                 revision,
                 fence,
             )
-            .await?
-        {
-            ServiceReply::Published(actual) if actual == id.0 => Ok(()),
-            _ => Err(invalid()),
-        }
+            .await?,
+            &id.0,
+        )
     }
 }
 
@@ -625,12 +657,7 @@ impl Driver for Data {
             } if self.kind == Kind::AutoIndex => {
                 auto_index::recover(self, node, bindings, incarnation, generation).await
             }
-            ServiceReply::Published(id) if self.is_rdb() => Ok(Live::Present {
-                id: id.into(),
-                bindings: bindings.to_vec(),
-                observed: Value::Null,
-                owned_marker: None,
-            }),
+            ServiceReply::Published(id) if self.is_rdb() => Ok(recovered(id, bindings)),
             ServiceReply::Recovered {
                 incarnation,
                 revision,
