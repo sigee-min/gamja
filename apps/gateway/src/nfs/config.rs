@@ -6,16 +6,9 @@ use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
-/// Parsed allowed peer lists: exact IP addresses and `(network, prefix_len)` CIDRs.
-pub type AllowedPeers = (Vec<IpAddr>, Vec<(IpAddr, u8)>);
+type AllowedPeers = (Vec<IpAddr>, Vec<(IpAddr, u8)>);
 
 const DEFAULT_PORT: u16 = 2049;
-
-/// Unified authorization settings (`[authz]` TOML / `GAMJA_AUTHZ_*` + `GAMJA_SECURITY_MAX_STALENESS_SECS`).
-pub type AuthzSettings = gateway_kit::AuthzSettings;
-
-/// Optional TOML bootstrap settings (`GAMJA_CONTROLLER` / `GAMJA_AGENT` env takes precedence).
-pub type BootstrapSettings = transport::BootstrapSettings;
 
 /// Top-level configuration for `gamja-gw-nfs`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -39,7 +32,7 @@ pub struct NfsGatewayConfig {
     pub max_io_bytes: u32,
     pub max_replay_bytes: usize,
     pub lease_seconds: u64,
-    pub authz: AuthzSettings,
+    pub authz: gateway_kit::AuthzSettings,
     #[serde(
         flatten,
         deserialize_with = "BaseConfigWire::deserialize_without_planes::<DEFAULT_PORT, _>"
@@ -63,13 +56,13 @@ impl Default for NfsGatewayConfig {
             max_io_bytes: 64 * 1024,
             max_replay_bytes: 4 * 1024 * 1024,
             lease_seconds: 90,
-            authz: AuthzSettings::default(),
+            authz: gateway_kit::AuthzSettings::default(),
         }
     }
 }
 
 impl NfsGatewayConfig {
-    pub fn parse_allowed_peers(&self) -> Result<AllowedPeers> {
+    pub(super) fn parse_allowed_peers(&self) -> Result<AllowedPeers> {
         if self.allowed_peers.is_empty() || self.allowed_peers.len() > 256 {
             return Err(Error::InvalidArgument(
                 "gamja-gw-nfs requires 1..=256 allowed_peers entries".into(),

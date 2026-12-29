@@ -65,14 +65,8 @@ impl NotificationConfigStore for TableNotificationStore {
 }
 
 /// Direct `:7000` `/v1/sqs/*` event dispatcher for S3 object events.
-pub struct RpcSqsEventDispatcher {
+struct RpcSqsEventDispatcher {
     sqs: Arc<dyn SqsPort>,
-}
-
-impl RpcSqsEventDispatcher {
-    pub fn new(sqs: Arc<dyn SqsPort>) -> Self {
-        Self { sqs }
-    }
 }
 
 impl SqsEventDispatcher for RpcSqsEventDispatcher {
@@ -113,7 +107,7 @@ impl SqsEventDispatcher for RpcSqsEventDispatcher {
 }
 
 /// Build production notification store + SQS dispatcher adapters from an [`AgentPool`].
-pub fn build_notification_adapters(
+pub(super) fn build_notification_adapters(
     pool: &AgentPool,
 ) -> Result<(
     Arc<dyn NotificationConfigStore>,
@@ -121,6 +115,6 @@ pub fn build_notification_adapters(
 )> {
     let store = Arc::new(TableNotificationStore(pool.platform_tables()));
     let sqs: Arc<SqsRpcClient> = Arc::new(pool.sqs_client()?);
-    let sink: Arc<dyn SqsEventDispatcher> = Arc::new(RpcSqsEventDispatcher::new(sqs));
+    let sink: Arc<dyn SqsEventDispatcher> = Arc::new(RpcSqsEventDispatcher { sqs });
     Ok((store, sink))
 }

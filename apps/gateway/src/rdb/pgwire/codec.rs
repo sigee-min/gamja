@@ -368,9 +368,7 @@ fn read_i32(buf: &[u8], pos: &mut usize) -> RdbResult<i32> {
     Ok(val)
 }
 
-pub use super::backend_buf::{
-    BackendBuf, DEFAULT_MAX_PENDING_OUTPUT_BYTES, FLUSH_HIGH_WATER_BYTES,
-};
+pub(super) use super::backend_buf::BackendBuf;
 
 /// Canonical PostgreSQL Bind format arity rule: `0` (default text), `1` (broadcast),
 /// or exactly `expected` codes.

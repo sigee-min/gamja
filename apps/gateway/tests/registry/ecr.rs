@@ -22,9 +22,7 @@ use contracts::{
     table::{PlatformTableClient, TablePort, platform_specs::shield_quarantine_spec},
 };
 use contracts_test_support::MemTable;
-use gamja_gateway::registry::{
-    RegistryGatewayConfig, RegistryGatewayNode, config::BootstrapSettings,
-};
+use gamja_gateway::registry::{RegistryGatewayConfig, RegistryGatewayNode};
 use model::Result;
 use serde_json::{Value, json};
 use std::{
@@ -32,7 +30,7 @@ use std::{
     sync::Arc,
 };
 use transport::{
-    MultiplexServices, ObjectServices, ServerConfig,
+    BootstrapSettings, MultiplexServices, ObjectServices, ServerConfig,
     http_client::{HttpClient, HttpRequest, HttpResponse},
     start_multiplex_tls,
 };

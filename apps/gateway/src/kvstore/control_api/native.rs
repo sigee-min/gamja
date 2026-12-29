@@ -288,7 +288,7 @@ fn parse_request(
 }
 
 /// Encode a native list page directly from the store records, moving each tag map.
-pub fn list_response(region: &str, page: ClusterPage, req_id: &str) -> Response<Full<Bytes>> {
+fn list_response(region: &str, page: ClusterPage, req_id: &str) -> Response<Full<Bytes>> {
     #[derive(Serialize)]
     struct NativeClusterPage {
         clusters: Vec<NativeClusterView>,

@@ -8,7 +8,9 @@ use contracts::{
     authz::parse_arn,
     rdb::{RdbError, RdbErrorCode, RdbPort},
 };
-use gateway_kit::http::{ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsSlot};
+use gateway_kit::http::{
+    ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsSlot, parse_and_validate_cluster_endpoint,
+};
 use http::{Method, Request, Uri};
 use http_body_util::Full;
 use model::{
@@ -258,10 +260,8 @@ pub struct HttpSecretsManagerResolver {
 
 impl HttpSecretsManagerResolver {
     pub fn new(endpoint_url: &str, region: &str, tls: Option<ClusterTlsSlot>) -> Result<Self> {
-        let parsed = transport::http_client::parse_http_url(endpoint_url)?;
-        let endpoint: Uri = format!("{}/", parsed.origin)
-            .parse()
-            .map_err(|_| model::Error::InvalidArgument("invalid id-vault URL".into()))?;
+        let (parsed, endpoint) =
+            parse_and_validate_cluster_endpoint(endpoint_url, Some(tls.is_some()))?;
         let client = ClusterHttpClient::new(
             tls,
             ClusterHttpClientConfig {
@@ -270,7 +270,6 @@ impl HttpSecretsManagerResolver {
                 ..ClusterHttpClientConfig::default()
             },
         );
-        client.check_endpoint(&endpoint)?;
         Ok(Self {
             client,
             endpoint,

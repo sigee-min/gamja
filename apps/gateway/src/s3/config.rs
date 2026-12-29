@@ -74,15 +74,8 @@ impl KmsSettings {
     }
 }
 
-/// Optional declarative authz bootstrap & staleness settings for `gamja-gw-s3`.
-pub type AuthzSettings = gateway_kit::AuthzSettings;
-
 /// Optional TOML bootstrap block (env `GAMJA_CONTROLLER` / `GAMJA_AGENT` takes precedence).
 pub type BootstrapSettings = transport::BootstrapSettings;
-
-/// Minimal authority settings so `gamja-gw-s3` can verify STS/OIDC/local-admin credentials
-/// stored in `gamja-agent`'s shared `identity` namespace.
-pub type AuthSettings = auth::OriginAuthFileSettings;
 
 /// Worker, object-size, and multipart limits for `gamja-gw-s3`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -128,8 +121,8 @@ pub struct S3GatewayConfig {
     pub region: String,
     #[serde(flatten)]
     pub runtime: RuntimeLimits,
-    pub auth: AuthSettings,
-    pub authz: AuthzSettings,
+    pub auth: auth::OriginAuthFileSettings,
+    pub authz: gateway_kit::AuthzSettings,
     #[serde(skip_serializing_if = "KmsSettings::is_empty")]
     pub kms: KmsSettings,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -152,8 +145,8 @@ impl Default for S3GatewayConfig {
             base: BaseConfig::with_bind(loopback_addr(DEFAULT_PORT)),
             stream: TransferLimits::default(),
             runtime: RuntimeLimits::default(),
-            auth: AuthSettings::default(),
-            authz: AuthzSettings::default(),
+            auth: auth::OriginAuthFileSettings::default(),
+            authz: gateway_kit::AuthzSettings::default(),
             kms: KmsSettings::default(),
             function_endpoint: None,
             limits: S3TransferLimits::default(),

@@ -39,16 +39,9 @@ impl BackendBuf {
         }
     }
 
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
         self.buf.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
-    pub fn max_pending_bytes(&self) -> usize {
-        self.max_pending_bytes
     }
 
     pub fn should_flush(&self) -> bool {

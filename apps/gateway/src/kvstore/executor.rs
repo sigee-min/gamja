@@ -17,7 +17,7 @@ use tokio::{
 
 /// Failure returned when a plane blocking worker panics or the pool is closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecutorError {
+pub(crate) enum ExecutorError {
     Closed,
     Panicked,
 }
@@ -34,7 +34,6 @@ impl fmt::Display for ExecutorError {
 impl std::error::Error for ExecutorError {}
 
 struct BlockingPool {
-    workers: usize,
     runtime: Option<Runtime>,
 }
 
@@ -45,7 +44,6 @@ impl BlockingPool {
             .thread_name(format!("kv-{label}"))
             .build()?;
         Ok(Arc::new(Self {
-            workers,
             runtime: Some(runtime),
         }))
     }
@@ -90,7 +88,7 @@ impl Drop for BlockingPool {
 }
 
 /// Separate bounded blocking worker pools for `Control` and `Data` planes.
-pub struct PlaneExecutors {
+pub(crate) struct PlaneExecutors {
     control: Arc<BlockingPool>,
     data: Arc<BlockingPool>,
     data_slots: Arc<Semaphore>,
@@ -122,7 +120,7 @@ impl PlaneExecutors {
     ///
     /// Guarantees at least one dedicated worker thread for each plane even when
     /// `max_blocking_workers` is minimal.
-    pub fn new(max_blocking_workers: usize) -> Result<Arc<Self>> {
+    pub(crate) fn new(max_blocking_workers: usize) -> Result<Arc<Self>> {
         let control_workers = (max_blocking_workers / 4).max(1);
         let data_workers = max_blocking_workers.saturating_sub(control_workers).max(1);
         let control = BlockingPool::new("cp", control_workers)?;
@@ -132,16 +130,6 @@ impl PlaneExecutors {
             data,
             data_slots: Arc::new(Semaphore::new(data_workers)),
         }))
-    }
-
-    #[must_use]
-    pub fn control_workers(&self) -> usize {
-        self.control.workers
-    }
-
-    #[must_use]
-    pub fn data_workers(&self) -> usize {
-        self.data.workers
     }
 
     /// Reserve immediate Data worker capacity before starting time-sensitive work.

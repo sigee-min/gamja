@@ -26,13 +26,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Optional TOML bootstrap block (`GAMJA_CONTROLLER` / `GAMJA_AGENT` overrides).
-pub type BootstrapSettings = transport::BootstrapSettings;
-/// Minimal identity authority settings for SigV4/STS/OIDC/IAM verification.
-pub type AuthSettings = auth::OriginAuthFileSettings;
-/// Declarative authz bootstrap, staleness, and OIDC role-claim settings.
-pub type AuthzSettings = RoleClaimAuthzSettings;
-
 const DEFAULT_API_PORT: u16 = 8088;
 const DEFAULT_MAX_CONNECTIONS: usize = 256;
 const DEFAULT_BLOCKING_WORKERS: usize = 32;
@@ -111,8 +104,8 @@ pub struct KvGatewayConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pod_id: Option<String>,
     pub tls: KvTlsSettings,
-    pub auth: AuthSettings,
-    pub authz: AuthzSettings,
+    pub auth: auth::OriginAuthFileSettings,
+    pub authz: RoleClaimAuthzSettings,
     pub max_connections: usize,
     pub max_blocking_workers: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -142,8 +135,8 @@ impl Default for KvGatewayConfig {
             cluster: DEFAULT_CLUSTER.to_owned(),
             pod_id: None,
             tls: KvTlsSettings::default(),
-            auth: AuthSettings::default(),
-            authz: AuthzSettings::default(),
+            auth: auth::OriginAuthFileSettings::default(),
+            authz: RoleClaimAuthzSettings::default(),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_blocking_workers: DEFAULT_BLOCKING_WORKERS,
             io_worker_threads: None,

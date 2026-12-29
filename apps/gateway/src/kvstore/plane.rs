@@ -19,7 +19,7 @@ use kvstore::RespValue;
 /// Unknown or malformed commands fail closed into [`PlaneClass::default_unclassified`] (`Data`)
 /// and never consume Control-Plane capacity.
 #[must_use]
-pub fn classify_resp_plane(cmd: &[Bytes]) -> PlaneClass {
+pub(crate) fn classify_resp_plane(cmd: &[Bytes]) -> PlaneClass {
     let Some(name) = cmd.first().and_then(|b| std::str::from_utf8(b).ok()) else {
         return PlaneClass::default_unclassified();
     };
@@ -44,7 +44,7 @@ pub fn classify_resp_plane(cmd: &[Bytes]) -> PlaneClass {
 
 /// Format a RESP simple-error frame (`-ERR too many requests; retry after <N>s\r\n`).
 #[must_use]
-pub fn resp_rejection_value(rej: PlaneRejection) -> RespValue {
+pub(crate) fn resp_rejection_value(rej: PlaneRejection) -> RespValue {
     RespValue::error(format!(
         "ERR too many requests; retry after {}s",
         rej.retry_after_secs.max(1)

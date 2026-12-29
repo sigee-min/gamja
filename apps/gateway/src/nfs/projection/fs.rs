@@ -18,14 +18,14 @@ use std::sync::Arc;
 
 /// Unified NFSv4 [`FileSystem`] routing standard shares via [`RemoteExports`] and
 /// mounted zero-copy projections under `/proj/<projection_id>`.
-pub struct UnifiedExports {
+pub(crate) struct UnifiedExports {
     base: RemoteExports,
     projections: Option<ProjectionExportsState>,
     proj_dir_inode: u64,
 }
 
 impl UnifiedExports {
-    pub fn new_with_quarantine(
+    pub(crate) fn new_with_quarantine(
         base: RemoteExports,
         projections: Option<ProjectionMountContext>,
         read_only: bool,

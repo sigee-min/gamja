@@ -10,7 +10,9 @@ use auth::{
     authz::{ServiceInvocationClaims, sign_service_invocation_headers},
 };
 use bytes::Bytes;
-use gateway_kit::http::{ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsSlot};
+use gateway_kit::http::{
+    ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsSlot, parse_and_validate_cluster_endpoint,
+};
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
     header::{CONTENT_TYPE, HOST},
@@ -18,7 +20,7 @@ use http::{
 use model::{Error, Result, encoding::uri_encode, time::now_secs};
 use s3::notification::FunctionEventDispatcher;
 use std::{sync::Arc, time::Duration};
-use transport::http_client::{HttpRequest, ParsedUrl, parse_http_url};
+use transport::http_client::{HttpRequest, ParsedUrl};
 
 const S3_SERVICE_PRINCIPAL: &str = "s3.amazonaws.com";
 const X_AMZ_INVOCATION_TYPE: &str = "x-amz-invocation-type";
@@ -35,25 +37,19 @@ struct ValidateClient {
 /// Validation-only HTTP adapter calling `gw-function` with `X-Amz-Invocation-Type: DryRun`
 /// signed as service principal `s3.amazonaws.com` on `PutBucketNotificationConfiguration`.
 #[derive(Clone)]
-pub struct HttpFunctionEventDispatcher {
+pub(crate) struct HttpFunctionEventDispatcher {
     inner: Arc<ValidateClient>,
 }
 
 impl HttpFunctionEventDispatcher {
-    pub fn new(
+    pub(crate) fn new(
         endpoint_url: &str,
         authority: Arc<Authority>,
         tls: Option<ClusterTlsSlot>,
     ) -> Result<Self> {
         let trimmed = endpoint_url.trim().trim_end_matches('/');
-        let endpoint = parse_http_url(trimmed).map_err(|e| {
-            Error::InvalidArgument(format!("invalid function_endpoint: {e}").into())
-        })?;
+        let (endpoint, _probe) = parse_and_validate_cluster_endpoint(trimmed, Some(tls.is_some()))?;
         let client = ClusterHttpClient::new(tls, ClusterHttpClientConfig::default());
-        let probe: http::Uri = format!("{}/", endpoint.origin)
-            .parse()
-            .map_err(|_| Error::InvalidArgument("invalid function_endpoint".into()))?;
-        client.check_endpoint(&probe)?;
         Ok(Self {
             inner: Arc::new(ValidateClient {
                 endpoint,

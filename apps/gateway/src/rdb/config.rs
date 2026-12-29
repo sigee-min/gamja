@@ -14,16 +14,8 @@ use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
-/// Optional TOML bootstrap block (`GAMJA_CONTROLLER` / `GAMJA_AGENT` overrides).
-pub type BootstrapSettings = transport::BootstrapSettings;
-/// Minimal identity authority settings for SigV4/STS/IAM verification.
-pub type AuthSettings = auth::OriginAuthFileSettings;
-
 const DEFAULT_PORT: u16 = 5432;
 const DEFAULT_DATA_API_PORT: u16 = 8086;
-
-/// Optional declarative authz bootstrap & staleness settings for `gamja-gw-rdb`.
-pub type AuthzSettings = gateway_kit::AuthzSettings;
 
 /// Client authentication mode for `:5432` PostgreSQL TLS upgrades.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -74,8 +66,8 @@ pub struct RdbGatewayConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id_vault_url: Option<String>,
     pub pg_tls: PgTlsSettings,
-    pub auth: AuthSettings,
-    pub authz: AuthzSettings,
+    pub auth: auth::OriginAuthFileSettings,
+    pub authz: gateway_kit::AuthzSettings,
     pub max_connections: usize,
     pub max_active_requests: usize,
     pub max_blocking_workers: usize,
@@ -99,8 +91,8 @@ impl Default for RdbGatewayConfig {
             cluster: DEFAULT_CLUSTER.to_owned(),
             id_vault_url: None,
             pg_tls: PgTlsSettings::default(),
-            auth: AuthSettings::default(),
-            authz: AuthzSettings::default(),
+            auth: auth::OriginAuthFileSettings::default(),
+            authz: gateway_kit::AuthzSettings::default(),
             max_connections: default_connections(),
             max_active_requests: 64,
             max_blocking_workers: 32,

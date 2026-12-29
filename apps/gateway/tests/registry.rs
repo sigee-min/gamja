@@ -11,9 +11,7 @@ use contracts::{
     },
 };
 use contracts_test_support::MemTable;
-use gamja_gateway::registry::{
-    RegistryGatewayConfig, RegistryGatewayNode, config::BootstrapSettings,
-};
+use gamja_gateway::registry::{RegistryGatewayConfig, RegistryGatewayNode};
 use http::HeaderMap;
 use model::{Error, Result};
 use registry::{Action, Authorizer};
@@ -30,7 +28,7 @@ mod ecr;
 mod h2_multiplex;
 
 use transport::{
-    MultiplexServices, ObjectServices, ServerConfig, TableServices,
+    BootstrapSettings, MultiplexServices, ObjectServices, ServerConfig, TableServices,
     bootstrap::write_pki_files_atomic, start_multiplex_tls,
 };
 
@@ -392,7 +390,7 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
     let quarantine_tid = platform.ensure_table(&shield_quarantine_spec())?;
     let (_mtls_dir, mtls, client_tls_dir, agent) = spawn_registry_agent(&mem_tables, objs)?;
     let mut cfg = registry_cfg(agent.address(), &client_tls_dir, false);
-    cfg.auth.oidc = Some(gamja_gateway::registry::config::OidcSettings {
+    cfg.auth.oidc = Some(auth::OidcVerifierSettings {
         issuer: issuer.clone(),
         client_id: "gamja-registry".into(),
         allowed_algorithms: vec!["RS256".into()],

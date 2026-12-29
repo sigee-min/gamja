@@ -199,15 +199,6 @@ pub(super) fn validate_json_labels(columns: &[RdbColumnMeta]) -> Result<(), Data
     Ok(())
 }
 
-/// Format query rows as an AWS `formatRecordsAs: "JSON"` string (`[{"col": val}, ...]`).
-pub fn format_records_as_json(
-    columns: &[RdbColumnMeta],
-    rows: &[RdbRow],
-) -> Result<String, DataApiError> {
-    validate_json_labels(columns)?;
-    serialize_json_records(columns, rows)
-}
-
 pub(super) fn serialize_json_records(
     columns: &[RdbColumnMeta],
     rows: &[RdbRow],

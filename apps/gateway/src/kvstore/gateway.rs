@@ -3,14 +3,15 @@
 use crate::kvstore::{
     auth::{KvAuthVerifier, KvAuthVerifierConfig},
     config::{KvGatewayConfig, KvTlsMode},
-    control_api::{ControlApiApp, ControlApiConfig, serve_control_api},
+    control_api::{ControlApiApp, ControlApiConfig},
     executor::PlaneExecutors,
-    resp_server::{RespServer, RespServerConfig, RespServerLimits, serve_resp},
+    resp_server::{RespServer, RespServerLimits, serve_resp},
 };
-use contracts::table::platform_specs::kvstore_platform_table_specs;
+use contracts::{controller::PeerRole, table::platform_specs::kvstore_platform_table_specs};
 use gateway_kit::{
     AsyncGateway, BootstrappedGateway, ByteBudget, ExtraMetricsProvider, GatewayLifecycle,
-    LifecycleOptions, PlaneIsolation, http::ListenerTlsAcceptor,
+    LifecycleOptions, PlaneIsolation,
+    http::{HttpServerConfig, ListenerTlsAcceptor, serve_api_http},
 };
 use kvstore::pubsub::PubSubOrigin;
 use kvstore::{KvEngine, KvstoreControlStore, PubSubBroker, PubSubConfig};
@@ -24,7 +25,6 @@ pub struct KvGatewayNode {
     api_addr: SocketAddr,
     pubsub: Arc<PubSubBroker>,
     preauth_budget: Arc<ByteBudget>,
-    executors: Arc<PlaneExecutors>,
     pub(crate) lifecycle: GatewayLifecycle,
 }
 
@@ -122,10 +122,8 @@ impl KvGatewayNode {
             engine,
             Arc::clone(&pubsub),
             auth_verifier,
-            RespServerConfig {
-                tls: tls_acceptor,
-                limits,
-            },
+            tls_acceptor,
+            limits,
             Arc::clone(&plane),
             Arc::clone(&executors),
         );
@@ -184,14 +182,16 @@ impl KvGatewayNode {
                     },
                     move |stop| serve_resp(listener, resp_server, max_conns, drain, stop),
                     move |stop| {
-                        serve_control_api(
+                        serve_api_http(
                             api_listener,
                             boot.tls,
-                            control_app,
-                            max_conns,
-                            header_timeout,
-                            drain,
+                            HttpServerConfig::api(max_conns, header_timeout, drain)
+                                .with_allowed_roles([PeerRole::Edge]),
                             stop,
+                            move |req, peer| {
+                                let app = Arc::clone(&control_app);
+                                async move { app.handle_http(req, peer).await }
+                            },
                         )
                     },
                 )
@@ -203,7 +203,6 @@ impl KvGatewayNode {
             api_addr,
             pubsub,
             preauth_budget,
-            executors,
             lifecycle,
         })
     }
@@ -232,11 +231,6 @@ impl KvGatewayNode {
     /// Shared two-phase Pre-Auth / Control-Plane / Data-Plane isolation controller.
     pub fn plane(&self) -> &Arc<PlaneIsolation> {
         self.lifecycle.plane()
-    }
-
-    /// Dedicated per-plane bounded blocking executors (`Control` and `Data`).
-    pub fn executors(&self) -> &Arc<PlaneExecutors> {
-        &self.executors
     }
 
     pub fn authority(&self) -> Option<&Arc<auth::Authority>> {

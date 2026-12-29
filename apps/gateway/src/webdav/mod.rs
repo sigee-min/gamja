@@ -1,14 +1,12 @@
 //! Stateless WebDAV HTTP gateway (`:8081` HTTP + `:9090` probes/metrics).
 
-pub mod config;
+mod config;
 mod gateway;
 mod plane;
 mod role_auth;
-mod storage;
 
 pub use config::WebdavGatewayConfig;
 pub use gateway::WebdavGatewayNode;
-pub use storage::RemoteFilesStorage;
 
 use gateway_kit::GatewayRuntime;
 

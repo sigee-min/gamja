@@ -5,9 +5,8 @@
 //! `gamja-edge` routes those public paths on the WebDAV host to id-vault. The gateway
 //! [`auth::Authority`] is opened read-only and is used only for credential verification.
 
-use crate::webdav::{
-    config::WebdavGatewayConfig, role_auth::WebdavRoleGateway, storage::RemoteFilesStorage,
-};
+use crate::webdav::{config::WebdavGatewayConfig, role_auth::WebdavRoleGateway};
+use auth::user::remote_files::RemoteFilesStorage;
 use contracts::files::FilesPort;
 use gateway_kit::{
     AsyncGateway, BootstrappedGateway, GatewayConfigSpec, GatewayLifecycle,

@@ -103,10 +103,6 @@ impl RegistryGatewayNode {
         self.lifecycle.metrics_addr
     }
 
-    pub fn gateway(&self) -> Option<&registry::Gateway> {
-        self.gateway.as_ref()
-    }
-
     pub fn authority(&self) -> Option<&Arc<auth::Authority>> {
         Some(self.lifecycle.authority())
     }

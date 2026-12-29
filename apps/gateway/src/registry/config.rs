@@ -12,15 +12,6 @@ use std::time::Duration;
 
 const DEFAULT_PORT: u16 = 5000;
 
-/// Declarative authz bootstrap, staleness, and Role-First JWT claim settings for `gamja-gw-registry`.
-pub type AuthzSettings = gateway_kit::RoleClaimAuthzSettings;
-
-pub type BootstrapSettings = transport::BootstrapSettings;
-
-pub type OidcSettings = auth::OidcVerifierSettings;
-
-pub type AuthSettings = auth::VerifierAuthFileSettings;
-
 /// Manifest, blob, and upload limits for `gamja-gw-registry`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -85,9 +76,9 @@ pub struct RegistryGatewayConfig {
     pub runtime: RuntimeLimits,
     #[serde(flatten)]
     pub limits: RegistryStorageLimits,
-    pub auth: AuthSettings,
+    pub auth: auth::VerifierAuthFileSettings,
     pub id_vault_url: String,
-    pub authz: AuthzSettings,
+    pub authz: gateway_kit::RoleClaimAuthzSettings,
     /// AWS region for ECR SigV4 scope and canonical `arn:gamja:registry:{region}:...` ARNs.
     pub region: String,
     #[serde(flatten)]
@@ -107,9 +98,9 @@ impl Default for RegistryGatewayConfig {
             origin: OriginSecurity::default(),
             runtime: RuntimeLimits::default(),
             limits: RegistryStorageLimits::default(),
-            auth: AuthSettings::default(),
+            auth: auth::VerifierAuthFileSettings::default(),
             id_vault_url: "https://gamja-id:8084".to_owned(),
-            authz: AuthzSettings::default(),
+            authz: gateway_kit::RoleClaimAuthzSettings::default(),
             region: DEFAULT_REGION.to_owned(),
         }
     }

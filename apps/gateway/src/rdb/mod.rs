@@ -1,9 +1,9 @@
 //! Stateless PostgreSQL v3 `pgwire` (`:5432`) + AWS `RDSDataService` Data API (`:8086`) gateway.
 
 pub mod auth;
-pub mod config;
+mod config;
 pub mod data_api;
-pub mod gateway;
+mod gateway;
 pub mod pgwire;
 mod sql_scan;
 #[cfg(any(test, feature = "test-support"))]

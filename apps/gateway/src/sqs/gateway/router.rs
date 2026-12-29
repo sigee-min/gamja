@@ -31,7 +31,6 @@ use gateway_kit::{
 };
 use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
-use hyper::body::Incoming;
 use model::Result;
 use parking_lot::Mutex;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -77,10 +76,6 @@ impl SqsGatewayApp {
             body_read_timeout: limits.body_read_timeout,
             request_timeout: limits.request_timeout,
         })
-    }
-
-    pub async fn handle_http(self: Arc<Self>, req: Request<Incoming>) -> Response<Full<Bytes>> {
-        self.handle_http_body(req).await
     }
 
     pub async fn handle_http_body<B>(self: Arc<Self>, req: Request<B>) -> Response<Full<Bytes>>
@@ -353,7 +348,7 @@ pub async fn serve_http(
         stopping,
         move |req, _peer| {
             let app = Arc::clone(&app);
-            async move { app.handle_http(req).await }
+            async move { app.handle_http_body(req).await }
         },
     )
     .await
