@@ -1,10 +1,20 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { type Connect, defineConfig, type Plugin, type ResolvedConfig } from 'vite';
 
-const ROOT_DIR = new URL('.', import.meta.url).pathname;
+const ROOT_DIR = fileURLToPath(new URL('.', import.meta.url));
+
+export function resolveWebPath(...segments: string[]): string {
+  return resolve(ROOT_DIR, ...segments);
+}
+
+export const WEB_ALIASES = {
+  '@': resolveWebPath('src'),
+  'react-style-singleton': resolveWebPath('src/lib/csp-style-singleton.ts'),
+};
 
 type ConsoleAppTarget = 'user' | 'admin';
 
@@ -41,7 +51,7 @@ function serveUiStaticAssets(entryHtml: string): Plugin {
         const file = UI_STATIC_ASSETS[cleanUrl.replace(server.config.base, '/console/')];
         if (!file) return next();
         res.setHeader('content-type', 'image/svg+xml');
-        res.end(readFileSync(resolve(ROOT_DIR, '../ui', file), 'utf8'));
+        res.end(readFileSync(resolveWebPath('../ui', file), 'utf8'));
       };
       server.middlewares.use(handler as unknown as Connect.NextHandleFunction);
     },
@@ -81,7 +91,7 @@ function themeInitScript(): Plugin {
     },
     buildStart() {
       if (config.command === 'build') {
-        this.emitFile({ type: 'chunk', id: resolve(ROOT_DIR, 'src/theme-init.ts'), fileName });
+        this.emitFile({ type: 'chunk', id: resolveWebPath('src/theme-init.ts'), fileName });
       }
     },
     transformIndexHtml: () => [
@@ -97,41 +107,40 @@ function themeInitScript(): Plugin {
   };
 }
 
-const target = resolveAppTarget();
-const entryHtml = target === 'user' ? 'user.html' : 'admin.html';
-const outDir = target === 'user' ? '../ui/dist-user' : '../ui/dist-admin';
+export default defineConfig(() => {
+  const target = resolveAppTarget();
+  const entryHtml = target === 'user' ? 'user.html' : 'admin.html';
+  const outDir = target === 'user' ? '../ui/dist-user' : '../ui/dist-admin';
 
-export default defineConfig({
-  // User bundle uses relative asset paths so the same artifact serves cleanly
-  // both at `/console/user/` (Phase 1 combined console) and `/console/` (Phase 2 standalone).
-  base: target === 'user' ? './' : '/console/',
-  plugins: [
-    react(),
-    tailwindcss(),
-    themeInitScript(),
-    serveUiStaticAssets(entryHtml),
-    renameHtmlToIndex(entryHtml),
-  ],
-  resolve: {
-    alias: {
-      '@': new URL('./src', import.meta.url).pathname,
-      'react-style-singleton': resolve(ROOT_DIR, 'src/lib/csp-style-singleton.ts'),
+  return {
+    // User bundle uses relative asset paths so the same artifact serves cleanly
+    // both at `/console/user/` (Phase 1 combined console) and `/console/` (Phase 2 standalone).
+    base: target === 'user' ? './' : '/console/',
+    plugins: [
+      react(),
+      tailwindcss(),
+      themeInitScript(),
+      serveUiStaticAssets(entryHtml),
+      renameHtmlToIndex(entryHtml),
+    ],
+    resolve: {
+      alias: WEB_ALIASES,
     },
-  },
-  build: {
-    outDir,
-    emptyOutDir: true,
-    cssCodeSplit: false,
-    rollupOptions: {
-      input: resolve(ROOT_DIR, entryHtml),
-      output: {
-        entryFileNames: 'assets/console.js',
-        chunkFileNames: 'assets/console-[name].js',
-        assetFileNames: (assetInfo) => {
-          const isCss = assetInfo.names?.some((n) => n.endsWith('.css'));
-          return isCss ? 'assets/console.css' : 'assets/[name][extname]';
+    build: {
+      outDir,
+      emptyOutDir: true,
+      cssCodeSplit: false,
+      rollupOptions: {
+        input: resolveWebPath(entryHtml),
+        output: {
+          entryFileNames: 'assets/console.js',
+          chunkFileNames: 'assets/console-[name].js',
+          assetFileNames: (assetInfo) => {
+            const isCss = assetInfo.names?.some((n) => n.endsWith('.css'));
+            return isCss ? 'assets/console.css' : 'assets/[name][extname]';
+          },
         },
       },
     },
-  },
+  };
 });

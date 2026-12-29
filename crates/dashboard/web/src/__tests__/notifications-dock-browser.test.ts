@@ -1,17 +1,18 @@
 // @vitest-environment node
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, watch } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { createServer, type Plugin, type ViteDevServer } from 'vite';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { resolveWebPath, WEB_ALIASES } from '../../vite.config.ts';
 import { SAMPLE_PRESCRIPTIONS } from './fixtures';
 
-const WEB_ROOT = resolve(__dirname, '../..');
+const WEB_ROOT = resolveWebPath();
 const HARNESS_HTML_PATH = '/__dock_layout_harness.html';
 const HARNESS_MODULE_ID = '/@dock-layout-harness.tsx';
 const HARNESS_VIRTUAL_ID = resolve(__dirname, '__dock-layout-harness.virtual.tsx');
@@ -401,34 +402,28 @@ class HeadlessChromeSession {
   }
 
   private async waitForEndpoint(): Promise<string> {
-    let watcher: ReturnType<typeof watch> | undefined;
     const signal = this.stopped.signal;
-    try {
-      return await new Promise<string>((resolveUrl, rejectUrl) => {
-        signal.addEventListener('abort', () => rejectUrl(signal.reason), { once: true });
-        // With port 0 Chrome publishes the port and browser path in its profile
-        // even when the launcher suppresses the stderr banner. Watch before
-        // reading to cover both an early publication and creation before write.
-        const filename = 'DevToolsActivePort';
-        const path = join(this.userDataDir, filename);
-        const readEndpoint = () => {
-          try {
-            const [port, route] = readFileSync(path, 'utf8').trim().split(/\r?\n/);
-            if (/^\d+$/.test(port) && /^\/devtools\/browser\/[\da-f-]{36}$/i.test(route)) {
-              resolveUrl(`ws://127.0.0.1:${port}${route}`);
-            }
-          } catch (err) {
-            if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) rejectUrl(err);
-          }
-        };
-        watcher = watch(this.userDataDir, (_, name) => {
-          if (name === filename || name === null) readEndpoint();
-        });
-        watcher.once('error', rejectUrl);
-        readEndpoint();
-      });
-    } finally {
-      watcher?.close();
+    const path = join(this.userDataDir, 'DevToolsActivePort');
+    // With port 0 Chrome publishes the port and browser path in its profile
+    // even when the launcher suppresses the stderr banner. Poll with an
+    // abortable backoff so omitted or coalesced fs.watch events cannot stall
+    // startup while exit, cancellation and the launch deadline still stop immediately.
+    for (let waitMs = 10; ; waitMs = Math.min(waitMs * 2, 50)) {
+      signal.throwIfAborted();
+      try {
+        const [port, route] = readFileSync(path, 'utf8').trim().split(/\r?\n/);
+        if (/^\d+$/.test(port) && /^\/devtools\/browser\/[\da-f-]{36}$/i.test(route)) {
+          return `ws://127.0.0.1:${port}${route}`;
+        }
+      } catch (err) {
+        if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) throw err;
+      }
+      try {
+        await delay(waitMs, undefined, { signal });
+      } catch (err) {
+        signal.throwIfAborted();
+        throw err;
+      }
     }
   }
 
@@ -741,19 +736,32 @@ describe('Chrome browser harness startup cleanup', () => {
     });
   });
 
-  it('discovers the profile endpoint without a DevTools stderr banner', async () => {
+  it.each([
+    ['without a DevTools stderr banner', `
+      console.error('dbus unavailable');
+      fs.writeFileSync(p, endpoint);
+    `],
+    ['after delayed publication', `
+      setTimeout(() => fs.writeFileSync(p, endpoint), 60);
+    `],
+    ['after partial then complete content', `
+      fs.writeFileSync(p, '9\\n/devtools/browser/partial');
+      setTimeout(() => fs.writeFileSync(p, endpoint), 40);
+    `],
+  ] as const)('discovers the profile endpoint %s', async (_, publish) => {
     await expectFailedLaunch({
       startChrome: (profile) => spawn(process.execPath, ['-e', `
-        console.error('dbus unavailable');
-        require('node:fs').writeFileSync(process.argv[1], '0\\n/devtools/browser/12345678-1234-1234-1234-123456789abc');
+        const fs = require('node:fs');
+        const [p, endpoint] = process.argv.slice(1);
+        ${publish}
         setTimeout(() => {}, 10_000);
-      `, join(profile, 'DevToolsActivePort')], {
+      `, join(profile, 'DevToolsActivePort'), '0\n/devtools/browser/12345678-1234-1234-1234-123456789abc'], {
         detached: true,
         stdio: ['ignore', 'ignore', 'pipe'],
       }),
       timeout: 5_000,
       expectGroupGone: true,
-      error: /Failed to open Chrome DevTools WebSocket at ws:\/\/127\.0\.0\.1:0/,
+      error: /Failed to open Chrome DevTools WebSocket at ws:\/\/127\.0\.0\.1:0\/devtools\/browser\/12345678-1234-1234-1234-123456789abc/,
     });
   }, 10_000);
 
@@ -800,10 +808,7 @@ describe('Notification dock & Pilot rendered browser layout (#1327)', () => {
       logLevel: 'silent',
       plugins: [react(), tailwindcss(), createHarnessPlugin()],
       resolve: {
-        alias: {
-          '@': resolve(WEB_ROOT, 'src'),
-          'react-style-singleton': resolve(WEB_ROOT, 'src/lib/csp-style-singleton.ts'),
-        },
+        alias: WEB_ALIASES,
       },
       server: {
         host: '127.0.0.1',

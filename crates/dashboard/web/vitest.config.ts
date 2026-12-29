@@ -1,13 +1,11 @@
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vitest/config';
+import { WEB_ALIASES } from './vite.config.ts';
 
 export default defineConfig({
   plugins: [react()],
   resolve: {
-    alias: {
-      '@': new URL('./src', import.meta.url).pathname,
-      'react-style-singleton': new URL('./src/lib/csp-style-singleton.ts', import.meta.url).pathname,
-    },
+    alias: WEB_ALIASES,
   },
   test: {
     environment: 'jsdom',

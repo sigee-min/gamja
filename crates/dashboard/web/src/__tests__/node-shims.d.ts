@@ -1,8 +1,4 @@
 declare module 'node:fs' {
-  export function watch(
-    path: string,
-    listener: (event: string, filename: string | null) => void,
-  ): { close(): void; once(event: 'error', listener: (error: Error) => void): void };
   export function existsSync(path: string): boolean;
   export function mkdtempSync(prefix: string): string;
   export function readFileSync(path: string, encoding: 'utf8'): string;
@@ -44,6 +40,15 @@ declare module 'node:child_process' {
 
 declare module 'node:timers/promises' {
   export function setImmediate(): Promise<void>;
+  export function setTimeout(
+    delay?: number,
+    value?: undefined,
+    options?: { signal?: AbortSignal },
+  ): Promise<void>;
+}
+
+declare module 'node:url' {
+  export function fileURLToPath(url: string | URL): string;
 }
 
 declare module 'node:events' {
