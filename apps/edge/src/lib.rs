@@ -4,15 +4,15 @@
 pub mod config;
 mod listener;
 pub mod probes;
-pub mod proxy;
+mod proxy;
 pub mod router;
-pub mod security;
+mod security;
 pub mod tcp_config;
 pub mod tcp_frontdoor;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod tls;
-pub mod upstream_tls;
+mod upstream_tls;
 
 use std::ffi::OsString;
 use std::net::SocketAddr;
@@ -37,8 +37,8 @@ use crate::router::EdgeRole;
 use crate::tcp_config::TcpProtocol;
 use crate::tcp_frontdoor::{PerIpTracker, TcpFrontdoorService, TcpFrontdoorShared};
 use crate::tls::{
-    build_downstream_pg_direct_rustls_server_config, build_downstream_rustls_server_config,
-    ensure_downstream_tls_files, install_rustls_ring_provider,
+    PG_DIRECT_TLS_ALPN, build_downstream_rustls_server_config, ensure_downstream_tls_files,
+    install_rustls_ring_provider,
 };
 use gateway_kit::http::{ClusterTlsReloader, ClusterTlsSlot};
 
@@ -329,10 +329,12 @@ fn build_bound_proxy_server(
                 )
             })?,
         };
-        let server_tls = build_downstream_rustls_server_config(&tcp_cert, &tcp_key)?;
+        let server_tls = build_downstream_rustls_server_config(&tcp_cert, &tcp_key, &[])?;
         let pg_direct_server_tls = if cfg.tcp.pgwire.is_some() {
-            Some(build_downstream_pg_direct_rustls_server_config(
-                &tcp_cert, &tcp_key,
+            Some(build_downstream_rustls_server_config(
+                &tcp_cert,
+                &tcp_key,
+                &[PG_DIRECT_TLS_ALPN],
             )?)
         } else {
             None

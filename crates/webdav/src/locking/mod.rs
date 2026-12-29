@@ -19,7 +19,7 @@ impl std::fmt::Debug for Locks {
 
 impl Locks {
     pub(crate) fn new(scope: Arc<Scope>) -> Self {
-        let scope_key: Arc<str> = model::encoding::uri_encode(scope.binding().id.as_bytes()).into();
+        let scope_key: Arc<str> = model::encoding::uri_encode(scope.binding.id.as_bytes()).into();
         Self { scope, scope_key }
     }
 }

@@ -5,6 +5,29 @@ use std::borrow::Cow;
 
 use super::{RequestMeta, RouteTarget, RouterConfig, UpstreamService};
 
+fn match_data_host(cfg: &RouterConfig, host: &str) -> Option<UpstreamService> {
+    if host_matches(Some(host), cfg.console_host.as_deref()) {
+        return Some(UpstreamService::ConsoleUser);
+    }
+    if is_s3_host(cfg, Some(host)) {
+        return Some(UpstreamService::GwS3);
+    }
+    for (configured, service) in [
+        (cfg.registry_host.as_deref(), UpstreamService::GwRegistry),
+        (cfg.webdav_host.as_deref(), UpstreamService::GwWebdav),
+        (cfg.table_host.as_deref(), UpstreamService::GwTable),
+        (cfg.sqs_host.as_deref(), UpstreamService::GwSqs),
+        (cfg.function_host.as_deref(), UpstreamService::GwFunction),
+        (cfg.rdb_data_host.as_deref(), UpstreamService::GwRdb),
+        (cfg.id_vault_host.as_deref(), UpstreamService::IdVault),
+    ] {
+        if host_matches(Some(host), configured) {
+            return Some(service);
+        }
+    }
+    None
+}
+
 pub(super) fn route_data_by_host(
     cfg: &RouterConfig,
     host: Option<&str>,
@@ -12,42 +35,20 @@ pub(super) fn route_data_by_host(
     signals: &RoutingSignals<'_>,
 ) -> Option<RouteTarget> {
     let h = host?;
-    if host_matches(Some(h), cfg.console_host.as_deref()) {
-        if req.path == "/" && signals.unsigned {
-            return Some(RouteTarget::Redirect {
-                status: 302,
-                location: "/console/",
-            });
-        }
-        return Some(RouteTarget::Proxy(UpstreamService::ConsoleUser));
-    }
-    if is_s3_host(cfg, Some(h)) {
-        return Some(RouteTarget::Proxy(UpstreamService::GwS3));
-    }
-    if host_matches(Some(h), cfg.registry_host.as_deref()) {
-        return Some(RouteTarget::Proxy(UpstreamService::GwRegistry));
-    }
-    if host_matches(Some(h), cfg.webdav_host.as_deref()) {
-        // gw-webdav serves only `/dav`; gamja-id owns the auth front door at the same public URLs.
-        if is_user_auth_front_door_path(req.path) {
-            return Some(RouteTarget::Proxy(UpstreamService::IdVault));
-        }
-        return Some(RouteTarget::Proxy(UpstreamService::GwWebdav));
-    }
-    if host_matches(Some(h), cfg.table_host.as_deref()) {
-        return Some(RouteTarget::Proxy(UpstreamService::GwTable));
-    }
-    if host_matches(Some(h), cfg.sqs_host.as_deref()) {
-        return Some(RouteTarget::Proxy(UpstreamService::GwSqs));
-    }
-    if host_matches(Some(h), cfg.function_host.as_deref()) {
-        return Some(RouteTarget::Proxy(UpstreamService::GwFunction));
-    }
-    if host_matches(Some(h), cfg.rdb_data_host.as_deref()) {
-        return Some(RouteTarget::Proxy(UpstreamService::GwRdb));
-    }
-    if host_matches(Some(h), cfg.id_vault_host.as_deref()) {
-        return Some(RouteTarget::Proxy(UpstreamService::IdVault));
+    if let Some(service) = match_data_host(cfg, h) {
+        return Some(match service {
+            UpstreamService::ConsoleUser if req.path == "/" && signals.unsigned => {
+                RouteTarget::Redirect {
+                    status: 302,
+                    location: "/console/",
+                }
+            }
+            // gw-webdav serves only `/dav`; gamja-id owns the auth front door at the same public URLs.
+            UpstreamService::GwWebdav if is_user_auth_front_door_path(req.path) => {
+                RouteTarget::Proxy(UpstreamService::IdVault)
+            }
+            _ => RouteTarget::Proxy(service),
+        });
     }
 
     // On the unified origin, denial API paths can also be path-style S3 objects.
@@ -233,14 +234,17 @@ pub(super) fn is_user_console_path(path: &str) -> bool {
     is_user_auth_front_door_path(path)
 }
 
-/// User-facing `auth::Authority` HTTP routes: sessions/SSO, DAV credentials, static keys,
-/// revocation, and the session capability probe.
-pub(super) fn is_user_auth_front_door_path(path: &str) -> bool {
-    is_shared_auth_session_path(path)
-        || path.starts_with("/auth/v1/static-keys")
+fn is_user_auth_data_path(path: &str) -> bool {
+    path.starts_with("/auth/v1/static-keys")
         || path == "/auth/dav/credentials"
         || path == "/auth/revoke"
         || path == "/auth/v1/authz/capabilities"
+}
+
+/// User-facing `auth::Authority` HTTP routes: sessions/SSO, DAV credentials, static keys,
+/// revocation, and the session capability probe.
+pub(super) fn is_user_auth_front_door_path(path: &str) -> bool {
+    is_shared_auth_session_path(path) || is_user_auth_data_path(path)
 }
 
 fn is_access_denial_path(path: &str) -> bool {
@@ -273,25 +277,11 @@ pub(super) fn is_data_only_path(method: &str, path: &str) -> bool {
         || path_is_or_under(path, "/dav")
         || is_rdb_data_path(method, path)
         || path_is_or_under(path, "/console/api/user")
-        || path.starts_with("/auth/v1/static-keys")
-        || path == "/auth/dav/credentials"
-        || path == "/auth/revoke"
-        || path == "/auth/v1/authz/capabilities"
+        || is_user_auth_data_path(path)
 }
 
 pub(super) fn is_data_only_host(cfg: &RouterConfig, host: Option<&str>) -> bool {
-    let Some(h) = host else { return false };
-    if is_s3_host(cfg, Some(h)) {
-        return true;
-    }
-    host_matches(Some(h), cfg.console_host.as_deref())
-        || host_matches(Some(h), cfg.registry_host.as_deref())
-        || host_matches(Some(h), cfg.webdav_host.as_deref())
-        || host_matches(Some(h), cfg.table_host.as_deref())
-        || host_matches(Some(h), cfg.sqs_host.as_deref())
-        || host_matches(Some(h), cfg.function_host.as_deref())
-        || host_matches(Some(h), cfg.rdb_data_host.as_deref())
-        || host_matches(Some(h), cfg.id_vault_host.as_deref())
+    host.is_some_and(|h| match_data_host(cfg, h).is_some())
 }
 
 pub(super) fn is_console_static_asset(path: &str) -> bool {
@@ -338,18 +328,6 @@ impl<'a> RoutingSignals<'a> {
             presign_marker: signature || credential.is_some(),
         }
     }
-}
-
-/// Extract AWS SigV4 service scope from either `Authorization: AWS4-HMAC-SHA256 ...`
-/// or presigned query parameters (`X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=...`).
-///
-/// Presign query keys and values are URL-decoded via `model::encoding::parse_urlencoded_pairs`
-/// to stay consistent with `auth::sigv4::presign`.
-pub fn extract_sigv4_service<'a>(
-    authorization: Option<&'a str>,
-    query: Option<&'a str>,
-) -> Option<Cow<'a, str>> {
-    RoutingSignals::new(authorization, query).service
 }
 
 pub(super) fn query_has_cache_cluster_action(query: Option<&str>) -> bool {

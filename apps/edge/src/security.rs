@@ -20,10 +20,6 @@ impl CidrSet {
         Self { nets }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.nets.is_empty()
-    }
-
     pub fn contains(&self, ip: IpAddr) -> bool {
         let normalized = normalize_ip(ip);
         self.nets.iter().any(|net| net.contains(&normalized))
@@ -146,16 +142,8 @@ impl IpRateLimiter {
         self.cfg.requests_per_sec > 0.0 && self.cfg.burst > 0.0
     }
 
-    /// Current number of tracked client IPs across all shards.
-    pub fn tracked_ip_count(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|(m, _)| m.lock().buckets.len())
-            .sum()
-    }
-
-    /// Consume 1 token for `ip` at `now`. Returns `true` if allowed, `false` if rate-limited.
-    pub fn check_at(&self, ip: IpAddr, now: Instant) -> bool {
+    /// Consume 1 token for `ip`. Returns `true` if allowed, `false` if rate-limited.
+    pub fn check(&self, ip: IpAddr) -> bool {
         if !self.is_enabled() {
             return true;
         }
@@ -165,11 +153,7 @@ impl IpRateLimiter {
         if *cap == 0 {
             return false;
         }
-        mutex.lock().check_at(ip, now, *cap, self.cfg)
-    }
-
-    pub fn check(&self, ip: IpAddr) -> bool {
-        self.check_at(ip, Instant::now())
+        mutex.lock().check_at(ip, Instant::now(), *cap, self.cfg)
     }
 }
 

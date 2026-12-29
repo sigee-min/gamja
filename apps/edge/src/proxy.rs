@@ -30,19 +30,19 @@ use crate::router::{
     EdgeRole, RequestMeta, RouteTarget, RouterConfig, UpstreamService, is_sse_request, route,
 };
 use crate::security::{
-    CidrSet, IpRateLimiter, compute_forwarded_headers, resolve_effective_client_ip,
+    CidrSet, IpRateLimiter, RateLimitConfig, compute_forwarded_headers, resolve_effective_client_ip,
 };
 use crate::upstream_tls::UpstreamTls;
 use gateway_kit::http::ClusterTlsSlot;
 
 /// Maximum byte length preserved when moving an inbound client `x-gamja-request-id`
 /// to `x-gamja-client-request-id`.
-pub const MAX_CLIENT_REQUEST_ID_BYTES: usize = 128;
+const MAX_CLIENT_REQUEST_ID_BYTES: usize = 128;
 
 /// Sanitize an inbound client `x-gamja-request-id` value for forwarding as
 /// `x-gamja-client-request-id`: non-empty, at most 128 printable ASCII bytes (`0x20..=0x7E`),
 /// otherwise dropped.
-pub fn sanitize_client_request_id(raw: Option<&[u8]>) -> Option<String> {
+fn sanitize_client_request_id(raw: Option<&[u8]>) -> Option<String> {
     let bytes = raw?;
     if bytes.is_empty() || bytes.len() > MAX_CLIENT_REQUEST_ID_BYTES {
         return None;
@@ -98,7 +98,11 @@ impl EdgeProxy {
             control_allowed_cidrs: CidrSet::new(cfg.control_allowed_cidrs.clone()),
             id_vault_admin_cidrs: CidrSet::new(cfg.id_vault_admin_cidrs.clone()),
             trusted_outer_cidrs: CidrSet::new(cfg.trusted_outer_cidrs.clone()),
-            control_rate_limiter: IpRateLimiter::new(cfg.rate_limit_config()),
+            control_rate_limiter: IpRateLimiter::new(RateLimitConfig {
+                requests_per_sec: cfg.control_rate_limit_rps,
+                burst: cfg.control_rate_limit_burst,
+                max_tracked_ips: cfg.control_rate_limit_max_ips,
+            }),
             upstream_identity: upstream_tls_slot.map(UpstreamTls::new),
             metrics,
         }
@@ -168,7 +172,7 @@ impl EdgeProxy {
     }
 
     /// Build the upstream [`HttpPeer`] for a resolved service and SSE flag.
-    pub async fn build_upstream_peer(
+    async fn build_upstream_peer(
         &self,
         service: UpstreamService,
         is_sse: bool,

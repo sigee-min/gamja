@@ -18,12 +18,12 @@ use serde::{Deserialize, Serialize};
 use crate::config::{DownstreamTlsMode, UpstreamTarget, reject_nfs_port, validate_upstream_target};
 use crate::router::EdgeRole;
 
-pub const FORBIDDEN_NFS_PORT: u16 = 2049;
-pub const DEFAULT_MAX_TCP_CONNECTIONS: usize = 1_024;
-pub const DEFAULT_MAX_CONNS_PER_IP: usize = 64;
-pub const DEFAULT_PREAUTH_TIMEOUT_MS: u64 = 5_000;
-pub const DEFAULT_TCP_CONNECT_TIMEOUT_MS: u64 = 3_000;
-pub const TCP_COPY_BUFFER_BYTES: usize = 16 * 1024;
+pub(crate) const FORBIDDEN_NFS_PORT: u16 = 2049;
+const DEFAULT_MAX_TCP_CONNECTIONS: usize = 1_024;
+const DEFAULT_MAX_CONNS_PER_IP: usize = 64;
+const DEFAULT_PREAUTH_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_TCP_CONNECT_TIMEOUT_MS: u64 = 3_000;
+pub(crate) const TCP_COPY_BUFFER_BYTES: usize = 16 * 1024;
 
 /// Wire protocol handled by a TCP TLS front-door listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,7 +102,7 @@ impl TcpListenerConfig {
     ///
     /// Returns `None` (fail-closed) when strict multi-tenant `sni_routes` is configured and
     /// the client provided no SNI or an unrecognized SNI.
-    pub fn resolve_upstream(&self, sni: Option<&str>) -> Option<&UpstreamTarget> {
+    pub(crate) fn resolve_upstream(&self, sni: Option<&str>) -> Option<&UpstreamTarget> {
         if self.sni_routes.0.is_empty() {
             return Some(&self.default_upstream);
         }
@@ -158,7 +158,7 @@ impl TcpFrontdoorConfig {
         Duration::from_millis(self.connect_timeout_ms)
     }
 
-    pub fn configured_sni_hosts(&self) -> Vec<String> {
+    pub(crate) fn configured_sni_hosts(&self) -> Vec<String> {
         let mut hosts = Vec::new();
         for listener in [&self.pgwire, &self.kvstore].into_iter().flatten() {
             hosts.extend(listener.sni_routes.0.keys().cloned());

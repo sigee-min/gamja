@@ -108,7 +108,7 @@ pub(super) async fn validated(
     max: u64,
 ) -> Result<Request<UnsyncBoxBody<Bytes, io::Error>>> {
     let (parts, body) = request.into_parts();
-    if scope.operation().is_put() {
+    if scope.operation.is_put() {
         if parts.headers.contains_key("content-range") {
             return Err(Error::InvalidArgument(
                 "partial DAV PUT is unsupported".into(),

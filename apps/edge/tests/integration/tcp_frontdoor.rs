@@ -17,8 +17,7 @@ use gamja_edge::tcp_frontdoor::{
     PG_SSL_REQUEST, PerIpTracker, TcpFrontdoorService, TcpFrontdoorShared, serve_tcp_listener,
 };
 use gamja_edge::tls::{
-    PG_DIRECT_TLS_ALPN, build_downstream_pg_direct_rustls_server_config,
-    build_downstream_rustls_server_config, install_rustls_ring_provider,
+    PG_DIRECT_TLS_ALPN, build_downstream_rustls_server_config, install_rustls_ring_provider,
 };
 use gamja_edge::{build_proxy_server, run as run_cli, serve_with_shutdown};
 use gateway_kit::http::{ClusterTlsReloader, ClusterTlsSlot};
@@ -123,7 +122,7 @@ impl TestPki {
         let key_path = dir.path().join("ext.key");
         model::fs::atomic_write(&cert_path, &self.ext_cert_pem, None).expect("write ext cert");
         model::fs::atomic_write(&key_path, &self.ext_key_pem, None).expect("write ext key");
-        build_downstream_rustls_server_config(&cert_path, &key_path).expect("ext server tls")
+        build_downstream_rustls_server_config(&cert_path, &key_path, &[]).expect("ext server tls")
     }
 
     fn ext_pg_direct_server_tls(&self, dir: &tempfile::TempDir) -> Arc<rustls::ServerConfig> {
@@ -131,7 +130,7 @@ impl TestPki {
         let key_path = dir.path().join("ext.key");
         model::fs::atomic_write(&cert_path, &self.ext_cert_pem, None).expect("write ext cert");
         model::fs::atomic_write(&key_path, &self.ext_key_pem, None).expect("write ext key");
-        build_downstream_pg_direct_rustls_server_config(&cert_path, &key_path)
+        build_downstream_rustls_server_config(&cert_path, &key_path, &[PG_DIRECT_TLS_ALPN])
             .expect("ext pg direct server tls")
     }
 

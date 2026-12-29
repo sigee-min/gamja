@@ -144,7 +144,7 @@ impl Gateway {
             files,
             tables,
             config,
-            requests: Arc::new(Semaphore::new(State::REQUEST_LANE_CAPACITY as usize)),
+            requests: Arc::new(Semaphore::new(Gateway::REQUEST_CAPACITY)),
             workers: Arc::new(Semaphore::new(State::WORKER_LANE_CAPACITY as usize)),
             transfers: Arc::new(Semaphore::new(State::TRANSFER_LANE_CAPACITY as usize)),
             closing: AtomicBool::new(false),
@@ -155,7 +155,6 @@ impl Gateway {
     }
 }
 impl State {
-    const REQUEST_LANE_CAPACITY: u32 = Gateway::REQUEST_CAPACITY as u32;
     const WORKER_LANE_CAPACITY: u32 = 2;
     const TRANSFER_LANE_CAPACITY: u32 = 2;
 
@@ -200,7 +199,7 @@ impl Service for Gateway {
                     .0
                     .requests
                     .clone()
-                    .acquire_many_owned(State::REQUEST_LANE_CAPACITY)
+                    .acquire_many_owned(Gateway::REQUEST_CAPACITY as u32)
                     .await
                     .map_err(|_| Error::ResourceExhausted("DAV request lane closed".into()))?;
                 let _transfers = self

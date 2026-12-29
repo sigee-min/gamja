@@ -65,7 +65,7 @@ impl Drop for File {
         if let Some(reader) = self.reader.take() {
             let permit = self.permit.take();
             let memory = self.memory.clone();
-            let binding = self.scope.binding().clone();
+            let binding = self.scope.binding.clone();
             // Tuple fields drop in declaration order: reader -> binding -> memory -> permit.
             let cleanup = (reader, binding, memory, permit);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -82,7 +82,7 @@ const TRANSFER_RESERVE_BYTES: usize = READ_PREFETCH_BYTES + 8192;
 pub(super) async fn open(fs: &Files, path: String, o: OpenOptions) -> FsResult<Box<dyn DavFile>> {
     let (previous, node) = validate_open_and_load_node(fs, &path, &o).await?;
     // LOCK can create an empty lock-null resource; no content stream follows it.
-    if o.write && !fs.0.operation().is_put() {
+    if o.write && !fs.0.operation.is_put() {
         return open_lock_null(fs, path, previous, node).await;
     }
     let (permit, memory) = acquire_transfer_resources(fs)?;
@@ -116,9 +116,7 @@ async fn validate_open_and_load_node(
     if !o.create && previous.is_none() {
         return Err(FsError::NotFound);
     }
-    if o.size
-        .is_some_and(|s| s > fs.0.state().config.max_file_bytes)
-    {
+    if o.size.is_some_and(|s| s > fs.0.state.config.max_file_bytes) {
         return Err(FsError::TooLarge);
     }
     let node = previous.clone().unwrap_or_else(|| Node {
@@ -161,13 +159,13 @@ async fn open_lock_null(
 
 fn acquire_transfer_resources(fs: &Files) -> FsResult<(OwnedSemaphorePermit, Memory)> {
     let permit =
-        fs.0.state()
+        fs.0.state
             .transfers
             .clone()
             .try_acquire_owned()
             .map_err(|_| FsError::InsufficientStorage)?;
     let memory = Arc::new(Mutex::new(
-        fs.0.state()
+        fs.0.state
             .config
             .memory_reserve
             .as_ref()
@@ -204,17 +202,17 @@ fn open_write_stream(
             current: Bytes::new(),
             done: false,
         };
-        let content_type = scope.operation().content_type();
+        let content_type = scope.operation.content_type();
         let outcome = if let Some(old) = previous {
             scope
-                .state()
+                .state
                 .files
-                .replace(scope.share(), &p, &old.version, &mut input, content_type)
+                .replace(&scope.share, &p, &old.version, &mut input, content_type)
         } else {
             scope
-                .state()
+                .state
                 .files
-                .upload_typed(scope.share(), &p, &mut input, content_type)
+                .upload_typed(&scope.share, &p, &mut input, content_type)
         };
         let _ = tx.send(outcome);
     });
@@ -275,7 +273,7 @@ impl DavFile for File {
     fn metadata(&mut self) -> FsFuture<'_, Box<dyn DavMetaData>> {
         Box::pin(async move {
             Ok(
-                Box::new(Metadata(self.node.clone(), self.scope.binding().id.clone()))
+                Box::new(Metadata(self.node.clone(), self.scope.binding.id.clone()))
                     as Box<dyn DavMetaData>,
             )
         })
@@ -286,7 +284,7 @@ impl DavFile for File {
                 .written
                 .checked_add(bytes.len() as u64)
                 .ok_or(FsError::TooLarge)?;
-            if self.written > self.scope.state().config.max_file_bytes
+            if self.written > self.scope.state.config.max_file_bytes
                 || self.expected.is_some_and(|n| self.written > n)
             {
                 return Err(FsError::TooLarge);
@@ -337,12 +335,12 @@ impl DavFile for File {
             let reader = self.reader.as_ref().ok_or(FsError::Forbidden)?.clone();
             let offset = self.offset;
             let fetch_len = count.max(READ_PREFETCH_BYTES).min(remaining);
-            let binding = self.scope.binding().clone();
+            let binding = self.scope.binding.clone();
             let memory = self.memory.clone();
             let permit = self.permit.clone();
             let fetched = self
                 .scope
-                .state()
+                .state
                 .work(move || {
                     let _binding = binding;
                     let _memory = memory;

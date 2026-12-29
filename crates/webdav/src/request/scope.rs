@@ -97,18 +97,6 @@ impl WebdavOperation {
         matches!(self, Self::Put { .. })
     }
 
-    pub(crate) fn is_read_attachment(&self) -> bool {
-        matches!(self, Self::Read)
-    }
-
-    pub(crate) fn is_delete(&self) -> bool {
-        matches!(self, Self::Delete)
-    }
-
-    pub(crate) fn is_copy(&self) -> bool {
-        matches!(self, Self::Copy { .. })
-    }
-
     pub(crate) fn content_type(&self) -> &str {
         match self {
             Self::Put { content_type } => content_type,
@@ -133,16 +121,6 @@ impl WebdavOperation {
             } => *collection_epoch,
             _ => None,
         }
-    }
-
-    pub(crate) fn is_recursive_copy(&self) -> bool {
-        matches!(
-            self,
-            Self::Copy {
-                recursive: true,
-                ..
-            }
-        )
     }
 
     pub(crate) fn target_version_for(&self, target_path: &str) -> Option<String> {
@@ -192,87 +170,9 @@ enum LifecyclePhase {
     Cancelled,
 }
 
-struct RequestLifecycle {
-    phase: Mutex<LifecyclePhase>,
-    cancel_signal: AtomicBool,
-}
-
-impl RequestLifecycle {
-    fn receiving_body() -> Self {
-        Self {
-            phase: Mutex::new(LifecyclePhase::ReceivingBody),
-            cancel_signal: AtomicBool::new(false),
-        }
-    }
-
-    fn complete_body(&self) -> bool {
-        let mut phase = self.phase.lock();
-        if matches!(&*phase, LifecyclePhase::ReceivingBody) {
-            *phase = LifecyclePhase::Ready;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn publish(&self, node: Node) -> bool {
-        let mut phase = self.phase.lock();
-        if matches!(&*phase, LifecyclePhase::Ready) {
-            *phase = LifecyclePhase::Published(node);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn complete_collection(&self) -> bool {
-        let mut phase = self.phase.lock();
-        if matches!(&*phase, LifecyclePhase::Ready) {
-            *phase = LifecyclePhase::CollectionCompleted;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn mark_conflict(&self) {
-        let mut phase = self.phase.lock();
-        if matches!(
-            &*phase,
-            LifecyclePhase::ReceivingBody | LifecyclePhase::Ready | LifecyclePhase::Conflicted
-        ) {
-            *phase = LifecyclePhase::Conflicted;
-        }
-    }
-
-    fn cancel(&self) {
-        self.cancel_signal.store(true, Ordering::Release);
-        *self.phase.lock() = LifecyclePhase::Cancelled;
-    }
-
-    fn cancel_signal(&self) -> &AtomicBool {
-        &self.cancel_signal
-    }
-
-    fn is_body_complete(&self) -> bool {
-        matches!(
-            &*self.phase.lock(),
-            LifecyclePhase::Ready
-                | LifecyclePhase::Published(_)
-                | LifecyclePhase::CollectionCompleted
-        )
-    }
-
-    fn is_collection_done(&self) -> bool {
-        matches!(&*self.phase.lock(), LifecyclePhase::CollectionCompleted)
-    }
-
-    fn published_node(&self) -> Option<Node> {
-        match &*self.phase.lock() {
-            LifecyclePhase::Published(node) => Some(node.clone()),
-            _ => None,
-        }
-    }
+struct LifecycleState {
+    phase: LifecyclePhase,
+    conflict: Option<ConflictKind>,
 }
 
 /// Which [`model::Error::Conflict`] the filesystem port reported, decoded through the shared
@@ -303,7 +203,7 @@ impl ConflictKind {
     }
 }
 
-pub(crate) struct ScopeParams {
+pub(crate) struct Scope {
     pub(crate) state: Arc<State>,
     pub(crate) auth: Arc<auth::webdav::Context>,
     pub(crate) share: String,
@@ -311,116 +211,116 @@ pub(crate) struct ScopeParams {
     pub(crate) source: String,
     pub(crate) source_node: Option<Node>,
     pub(crate) operation: WebdavOperation,
-    pub(crate) mutation: Arc<body::Mutation>,
-}
-
-pub(crate) struct Scope {
-    state: Arc<State>,
-    auth: Arc<auth::webdav::Context>,
-    share: String,
-    binding: Arc<Binding>,
-    source: String,
-    source_node: Option<Node>,
-    operation: WebdavOperation,
-    lifecycle: RequestLifecycle,
-    conflict: Mutex<Option<ConflictKind>>,
+    pub(crate) cancel_signal: AtomicBool,
+    lifecycle: Mutex<LifecycleState>,
     _mutation: Arc<body::Mutation>,
 }
 
 impl Scope {
-    pub(crate) fn new(params: ScopeParams) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        state: Arc<State>,
+        auth: Arc<auth::webdav::Context>,
+        share: String,
+        binding: Arc<Binding>,
+        source: String,
+        source_node: Option<Node>,
+        operation: WebdavOperation,
+        mutation: Arc<body::Mutation>,
+    ) -> Self {
         Self {
-            state: params.state,
-            auth: params.auth,
-            share: params.share,
-            binding: params.binding,
-            source: params.source,
-            source_node: params.source_node,
-            operation: params.operation,
-            lifecycle: RequestLifecycle::receiving_body(),
-            conflict: Mutex::new(None),
-            _mutation: params.mutation,
+            state,
+            auth,
+            share,
+            binding,
+            source,
+            source_node,
+            operation,
+            cancel_signal: AtomicBool::new(false),
+            lifecycle: Mutex::new(LifecycleState {
+                phase: LifecyclePhase::ReceivingBody,
+                conflict: None,
+            }),
+            _mutation: mutation,
         }
     }
 
-    pub(crate) fn state(&self) -> &Arc<State> {
-        &self.state
-    }
-
-    pub(crate) fn auth(&self) -> &Arc<auth::webdav::Context> {
-        &self.auth
-    }
-
-    pub(crate) fn share(&self) -> &str {
-        &self.share
-    }
-
-    pub(crate) fn binding(&self) -> &Arc<Binding> {
-        &self.binding
-    }
-
-    pub(crate) fn source(&self) -> &str {
-        &self.source
-    }
-
-    pub(crate) fn source_node(&self) -> Option<&Node> {
-        self.source_node.as_ref()
-    }
-
-    pub(crate) fn operation(&self) -> &WebdavOperation {
-        &self.operation
-    }
-
     pub(crate) fn cancel(&self) {
-        self.lifecycle.cancel();
-    }
-
-    pub(crate) fn cancel_signal(&self) -> &AtomicBool {
-        self.lifecycle.cancel_signal()
+        self.cancel_signal.store(true, Ordering::Release);
+        self.lifecycle.lock().phase = LifecyclePhase::Cancelled;
     }
 
     pub(crate) fn complete_body(&self) -> bool {
-        self.lifecycle.complete_body()
+        let mut lc = self.lifecycle.lock();
+        if matches!(lc.phase, LifecyclePhase::ReceivingBody) {
+            lc.phase = LifecyclePhase::Ready;
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn is_body_complete(&self) -> bool {
-        self.lifecycle.is_body_complete()
+        matches!(
+            self.lifecycle.lock().phase,
+            LifecyclePhase::Ready
+                | LifecyclePhase::Published(_)
+                | LifecyclePhase::CollectionCompleted
+        )
     }
 
     /// Record a filesystem conflict: blocks further commits of this request and keeps the
     /// latest conflict cause for the response status.
     pub(crate) fn mark_conflict(&self, kind: ConflictKind) {
-        self.lifecycle.mark_conflict();
-        *self.conflict.lock() = Some(kind);
+        let mut lc = self.lifecycle.lock();
+        if matches!(
+            lc.phase,
+            LifecyclePhase::ReceivingBody | LifecyclePhase::Ready | LifecyclePhase::Conflicted
+        ) {
+            lc.phase = LifecyclePhase::Conflicted;
+        }
+        lc.conflict = Some(kind);
     }
 
     /// The latest conflict cause, if the filesystem reported one.
     pub(crate) fn conflict(&self) -> Option<ConflictKind> {
-        *self.conflict.lock()
+        self.lifecycle.lock().conflict
     }
 
     pub(crate) fn complete_collection(&self) -> bool {
-        self.lifecycle.complete_collection()
+        let mut lc = self.lifecycle.lock();
+        if matches!(lc.phase, LifecyclePhase::Ready) {
+            lc.phase = LifecyclePhase::CollectionCompleted;
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn is_collection_copy_done(&self, path: &str) -> bool {
-        self.operation.is_copy() && self.lifecycle.is_collection_done() && path == self.source
+        matches!(self.operation, WebdavOperation::Copy { .. })
+            && matches!(
+                self.lifecycle.lock().phase,
+                LifecyclePhase::CollectionCompleted
+            )
+            && path == self.source
     }
 
     pub(crate) fn published_node(&self) -> Option<Node> {
-        self.lifecycle.published_node()
+        match &self.lifecycle.lock().phase {
+            LifecyclePhase::Published(node) => Some(node.clone()),
+            _ => None,
+        }
     }
 
     pub(crate) fn publish_node(&self, node: Node) -> bool {
-        self.lifecycle.publish(node)
-    }
-
-    pub(crate) fn deferred_destination(&self, path: &str) -> bool {
-        self.operation.is_deferred_destination(path)
-    }
-
-    pub(crate) fn is_deferred_lock_destination(&self, path: &str) -> bool {
-        self.operation.is_deferred_lock_destination(path)
+        let mut lc = self.lifecycle.lock();
+        if matches!(lc.phase, LifecyclePhase::Ready) {
+            lc.phase = LifecyclePhase::Published(node);
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn allowed(&self, path: &str, action: &str) -> bool {

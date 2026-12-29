@@ -18,7 +18,7 @@ use matchers::{
     is_s3_host, is_user_console_path, path_is_or_under, query_has_cache_cluster_action,
     route_amz_target, route_data_by_host, service_upstream,
 };
-pub use matchers::{PathRule, extract_sigv4_service, strip_host_port};
+pub use matchers::{PathRule, strip_host_port};
 
 /// Mandatory fail-closed deployment role. There is intentionally no `Both` variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -85,11 +85,6 @@ impl UpstreamService {
     /// True for streaming object/blob/DAV gateways that use 300s idle-per-chunk timeouts.
     pub const fn is_streaming_gateway(self) -> bool {
         matches!(self, Self::GwS3 | Self::GwRegistry | Self::GwWebdav)
-    }
-
-    /// True for services where response compression must be disabled.
-    pub const fn disable_compression(self) -> bool {
-        matches!(self, Self::GwS3 | Self::GwRegistry)
     }
 }
 
@@ -439,40 +434,39 @@ fn route_data(
         };
     }
 
-    if path_is_or_under(req.path, contracts::public_api::BRANCH_PATH) {
-        return if req.method == "POST"
-            && contracts::public_api::is_branch_path(req.path)
-            && sigv4_svc == Some(ServiceId::Branch.sigv4_name())
-            && req.authorization.is_some()
-            && req.amz_target.is_none()
-            && req.query.is_none_or(str::is_empty)
-            && host_svc.is_none_or(|s| s == UpstreamService::ConsoleUser)
-        {
-            RouteTarget::Proxy(UpstreamService::ConsoleUser)
-        } else {
-            RouteTarget::Deny {
-                status: 404,
-                reason: "invalid branch routing signals",
-            }
-        };
-    }
-
-    if path_is_or_under(req.path, contracts::public_api::STACK_PATH) {
-        return if req.method == "POST"
-            && contracts::public_api::is_stack_path(req.path)
-            && sigv4_svc == Some(ServiceId::Stack.sigv4_name())
-            && req.authorization.is_some()
-            && req.amz_target.is_none()
-            && req.query.is_none_or(str::is_empty)
-            && host_svc.is_none_or(|s| s == UpstreamService::IdVault)
-        {
-            RouteTarget::Proxy(UpstreamService::IdVault)
-        } else {
-            RouteTarget::Deny {
-                status: 404,
-                reason: "invalid stack routing signals",
-            }
-        };
+    for (prefix, valid_path, service, upstream, deny_reason) in [
+        (
+            contracts::public_api::BRANCH_PATH,
+            contracts::public_api::is_branch_path as fn(&str) -> bool,
+            ServiceId::Branch,
+            UpstreamService::ConsoleUser,
+            "invalid branch routing signals",
+        ),
+        (
+            contracts::public_api::STACK_PATH,
+            contracts::public_api::is_stack_path as fn(&str) -> bool,
+            ServiceId::Stack,
+            UpstreamService::IdVault,
+            "invalid stack routing signals",
+        ),
+    ] {
+        if path_is_or_under(req.path, prefix) {
+            return if req.method == "POST"
+                && valid_path(req.path)
+                && sigv4_svc == Some(service.sigv4_name())
+                && req.authorization.is_some()
+                && req.amz_target.is_none()
+                && req.query.is_none_or(str::is_empty)
+                && host_svc.is_none_or(|s| s == upstream)
+            {
+                RouteTarget::Proxy(upstream)
+            } else {
+                RouteTarget::Deny {
+                    status: 404,
+                    reason: deny_reason,
+                }
+            };
+        }
     }
 
     // 2. Native IdVault data endpoints paired with their accepted SigV4 scopes
