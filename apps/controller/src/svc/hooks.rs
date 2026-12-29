@@ -126,7 +126,7 @@ impl ControllerHooks {
                 }),
             ),
         };
-        let report = self.engine.send_test_event(hook_id, &event).await?;
+        let report = self.engine.send_targeted(hook_id, &event, &()).await?;
         if report.skipped_circuit_open {
             return Err(Error::ResourceExhausted(
                 format!("hook {hook_id} circuit breaker is open").into(),

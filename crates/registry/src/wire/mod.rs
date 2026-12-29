@@ -343,7 +343,7 @@ pub(crate) fn hold(mut response: Reply, guard: impl Send + 'static) -> Reply {
 pub(crate) fn throttled(ecr: bool, retry: u64) -> Reply {
     let message = "request capacity exceeded";
     let mut reply = if ecr {
-        crate::ecr::errors::EcrError::limit_exceeded(message).response()
+        crate::ecr::EcrError::limit_exceeded(message).response()
     } else {
         Error::new(429, "TOOMANYREQUESTS", message).response()
     };

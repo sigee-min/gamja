@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub(super) struct ReviewContext {
-    pub(super) attempt: Option<crate::CommitFence>,
+    pub(super) attempt: Option<crate::persistence::CommitFence>,
     mode: Tier2ApprovalMode,
     model: String,
     actor: String,
@@ -45,7 +45,7 @@ struct Tier2ReviewJob {
 /// Owned Phase 2 plan for unlocked Tier-2 Decision AI LLM review calls.
 pub(super) struct Tier2ReviewPlan {
     client: Arc<LlmClient>,
-    store: Option<Arc<dyn crate::AutopilotDurabilityPort>>,
+    store: Option<Arc<crate::PlatformTableAutopilotStore>>,
     pub(super) ctx: ReviewContext,
     jobs: Vec<Tier2ReviewJob>,
 }

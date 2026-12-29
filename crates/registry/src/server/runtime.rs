@@ -109,8 +109,9 @@ impl Gateway {
             return Error::busy().response();
         }
         let ecr = crate::ecr::extract_target_action(&request);
-        let throttle =
-            |err: crate::PlaneThrottleError| wire::throttled(ecr.is_some(), err.retry_after_secs);
+        let throttle = |err: contracts::stream_admission::PlaneThrottleError| {
+            wire::throttled(ecr.is_some(), err.retry_after_secs)
+        };
         let permit = if let Some(hook) = &self.state.config.plane {
             match Admission::begin(hook.as_ref()) {
                 Ok(permit) => permit,

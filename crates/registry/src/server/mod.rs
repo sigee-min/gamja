@@ -8,7 +8,7 @@ use crate::{
     wire::{self, Error, Reply, Result},
 };
 use bytes::Bytes;
-use contracts::{ObjectService, table::PlatformTableClient};
+use contracts::ObjectService;
 use http_body_util::BodyExt;
 use hyper::{
     Request,
@@ -159,15 +159,6 @@ impl Gateway {
         })
     }
 
-    pub fn new(
-        objects: Arc<dyn ObjectService>,
-        tables: PlatformTableClient,
-        config: Config,
-        auth: Arc<dyn Authorizer>,
-    ) -> DomainResult<Self> {
-        Self::with_persistent_state(PersistentState::new(objects, tables), config, auth)
-    }
-
     pub(crate) async fn acquire_worker(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
         if self.state.is_closed() {
             return Err(Error::busy());
@@ -256,19 +247,7 @@ impl Gateway {
 
     #[doc(hidden)]
     pub fn durable_spool_counters(&self) -> DomainResult<(u64, u64)> {
-        Self::durable_spool_counters_across(&[self])
-    }
-
-    #[doc(hidden)]
-    pub fn durable_spool_counters_across(gateways: &[&Self]) -> DomainResult<(u64, u64)> {
-        let Some(first) = gateways.first() else {
-            return Err(model::Error::invalid_input(
-                "durable_spool_counters_across",
-                "requires at least one gateway",
-            ));
-        };
-        first
-            .state
+        self.state
             .durable_spool_counters()
             .map_err(|err| model::Error::corruption(err.message))
     }
@@ -280,6 +259,7 @@ pub(crate) use tests::test_state;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use contracts::table::PlatformTableClient;
 
     pub(crate) fn test_state() -> State {
         let config = Config::stateless(DatasetId(1));

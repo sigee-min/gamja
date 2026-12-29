@@ -35,7 +35,7 @@ enum CircuitEvent {
 
 /// Deterministic per-hook circuit breaker state machine.
 #[derive(Clone, Debug)]
-pub struct CircuitBreaker {
+pub(crate) struct CircuitBreaker {
     config: CircuitBreakerConfig,
     state: CircuitState,
     consecutive_failures: u32,
@@ -43,7 +43,7 @@ pub struct CircuitBreaker {
 }
 
 impl CircuitBreaker {
-    pub fn new(config: CircuitBreakerConfig) -> Self {
+    pub(crate) fn new(config: CircuitBreakerConfig) -> Self {
         Self {
             config: CircuitBreakerConfig {
                 failure_threshold: config.failure_threshold.max(1),
@@ -55,28 +55,28 @@ impl CircuitBreaker {
         }
     }
 
-    pub fn state(&self) -> CircuitState {
+    pub(crate) fn state(&self) -> CircuitState {
         self.state
     }
 
     /// Evaluate whether a delivery attempt is admitted at `now_ms`, advancing the state machine.
-    pub fn allow_request(&mut self, now_ms: u64) -> bool {
+    pub(crate) fn allow_request(&mut self, now_ms: u64) -> bool {
         self.step(CircuitEvent::Request { now_ms })
     }
 
     /// Record a successful delivery, transitioning the state machine back to [`CircuitState::Closed`].
-    pub fn record_success(&mut self) {
+    pub(crate) fn record_success(&mut self) {
         self.step(CircuitEvent::Success);
     }
 
     /// Record a failed delivery at `now_ms`, tripping or re-opening the circuit as needed.
-    pub fn record_failure(&mut self, now_ms: u64) {
+    pub(crate) fn record_failure(&mut self, now_ms: u64) {
         self.step(CircuitEvent::Failure { now_ms });
     }
 
     /// Release an in-flight `HalfOpen` probe lease (e.g., on cancelled task or pre-send error)
     /// so the circuit cannot wedge permanently in `HalfOpen { probe_in_flight: true }`.
-    pub fn release_probe(&mut self) {
+    pub(crate) fn release_probe(&mut self) {
         if matches!(
             self.state,
             CircuitState::HalfOpen {

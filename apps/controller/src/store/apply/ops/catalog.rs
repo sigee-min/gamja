@@ -63,7 +63,7 @@ pub(in crate::store) fn apply_upsert_hook(
         .map_err(ApplyRejection::invalid)?;
     // A delete can remove the source of a patch, and rotation can make a
     // previously returned preview stale. Neither value is a replacement key.
-    hooks::engine::validate_resolved_secret(&hook).map_err(ApplyRejection::invalid)?;
+    hooks::validate_resolved_secret(&hook).map_err(ApplyRejection::invalid)?;
     let config = Box::new(hook.to_masked_config());
     let id = hook.id.clone();
     let registration = HookRegistration { incarnation, hook };

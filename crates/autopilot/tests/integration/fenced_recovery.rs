@@ -1,10 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 pub use gamja_agent::test_support::replicated_pair;
 
-use autopilot::{
-    engine::{AskOperation, outbox::Outcome},
-    *,
-};
+use autopilot::{OutboxOutcome as Outcome, *};
 use contracts::{events::EventSeverity, table::PlatformTableClient};
 use replicated_pair::{K4ReplicatedAgentPair as Pair, test_pki};
 use serde_json::{Value, json};
@@ -255,67 +252,33 @@ fn whole_save_allocation_does_not_scale_with_retained_payload() {
 
 #[test]
 fn capacity_rejection_reloads_while_matching_error_text_invalidates_fence() {
-    struct MatchingErrorStore(AtomicUsize);
-    impl AutopilotDurabilityPort for MatchingErrorStore {
-        fn held_epoch(&self) -> Option<u64> {
-            Some(1)
-        }
-        fn load_mode(&self) -> Result<Option<Tier2ApprovalMode>, String> {
-            Ok(None)
-        }
-        fn save_mode(&self, _: Tier2ApprovalMode) -> Result<(), String> {
-            Ok(())
-        }
-        fn load_engine_state(&self) -> Result<Option<(u64, PersistedEngineState)>, String> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(None)
-        }
-        fn capture(&self, revision: u64) -> Result<CommitFence, String> {
-            Ok(CommitFence {
-                holder_id: "stub".into(),
-                epoch: std::num::NonZeroU64::new(1).unwrap(),
-                expires_at_ms: u64::MAX,
-                revision,
-            })
-        }
-        fn commit(&self, _: &CommitFence, _: StateWrite<'_>) -> Result<u64, String> {
-            Err("autopilot card capacity exhausted".into())
-        }
-        fn verify_replica_fence(&self) -> Result<u64, String> {
-            Ok(1)
+    use contracts::table::{TablePort, TransactWriteReq};
+    use std::sync::atomic::AtomicBool;
+    struct FailTransact {
+        inner: Arc<dyn TablePort>,
+        fail: Arc<AtomicBool>,
+    }
+    impl FailTransact {
+        fn inner(&self) -> model::Result<&dyn TablePort> {
+            Ok(self.inner.as_ref())
         }
     }
-    struct TypedCapacityStore(MatchingErrorStore);
-    impl AutopilotDurabilityPort for TypedCapacityStore {
-        fn held_epoch(&self) -> Option<u64> {
-            self.0.held_epoch()
-        }
-        fn load_mode(&self) -> Result<Option<Tier2ApprovalMode>, String> {
-            self.0.load_mode()
-        }
-        fn save_mode(&self, mode: Tier2ApprovalMode) -> Result<(), String> {
-            self.0.save_mode(mode)
-        }
-        fn load_engine_state(&self) -> Result<Option<(u64, PersistedEngineState)>, String> {
-            self.0.load_engine_state()
-        }
-        fn capture(&self, revision: u64) -> Result<CommitFence, String> {
-            self.0.capture(revision)
-        }
-        fn commit(&self, fence: &CommitFence, write: StateWrite<'_>) -> Result<u64, String> {
-            self.0.commit(fence, write)
-        }
-        fn commit_engine_outcome(
+    impl TablePort for FailTransact {
+        contracts::for_each_table_port_op!(fwd, table, FailTransact::inner);
+        fn transact_write_before(
             &self,
-            _: &CommitFence,
-            _: &AutopilotEngine,
-        ) -> Result<persistence::CommitOutcome, String> {
-            Ok(persistence::CommitOutcome::CapacityExhausted)
-        }
-        fn verify_replica_fence(&self) -> Result<u64, String> {
-            self.0.verify_replica_fence()
+            req: &TransactWriteReq,
+            before_ms: u64,
+        ) -> model::Result<()> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(model::Error::backend_message(
+                    "autopilot card capacity exhausted",
+                ));
+            }
+            self.inner.transact_write_before(req, before_ms)
         }
     }
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -325,33 +288,62 @@ fn capacity_rejection_reloads_while_matching_error_text_invalidates_fence() {
     alert.event_type = "io.gamja.cluster.node_degraded".into();
     alert.details = json!({"offline_nodes":1});
 
-    let matching = Arc::new(MatchingErrorStore(AtomicUsize::new(0)));
-    let typed = Arc::new(TypedCapacityStore(MatchingErrorStore(AtomicUsize::new(0))));
-    let cases: [(Arc<dyn AutopilotDurabilityPort>, Option<u64>, usize); 2] =
-        [(matching.clone(), None, 1), (typed.clone(), Some(1), 2)];
-    let counters = [&matching.0, &typed.0.0];
-    for ((store, expected_epoch, expected_loads), counter) in cases.into_iter().zip(counters) {
-        let mut engine =
-            AutopilotEngine::with_durability(AutopilotConfig::default(), backend.clone(), store)
-                .unwrap();
-        let err = runtime
-            .block_on(engine.decide_now(alert.clone()))
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            AutopilotError::Unavailable(ref msg) if msg == "autopilot card capacity exhausted"
-        ));
-        assert_eq!(engine.policy_epoch(), expected_epoch);
-        assert_eq!(counter.load(Ordering::SeqCst), expected_loads);
-    }
-
     let pair = Pair::start("capacity-outcome", 82).unwrap();
-    let store = leader(&pair, "writer");
-    let mut engine =
-        AutopilotEngine::with_durability(AutopilotConfig::default(), backend, store.clone())
-            .unwrap();
-    runtime.block_on(engine.decide_now(alert)).unwrap();
+    let fail = Arc::new(AtomicBool::new(false));
+    let raw = Arc::new(
+        test_pki()
+            .platform_table(pair.primary().rpc_addr())
+            .unwrap(),
+    );
+    let client = PlatformTableClient::new(
+        Arc::new(FailTransact {
+            inner: raw.clone(),
+            fail: fail.clone(),
+        }),
+        raw,
+    );
+    let store = Arc::new(PlatformTableAutopilotStore::open(client, "writer", 60_000).unwrap());
+    assert!(matches!(
+        store.try_become_leader(now_ms()).unwrap(),
+        LeaseAcquireOutcome::Leader { .. }
+    ));
+    let mut engine = AutopilotEngine::with_durability(
+        AutopilotConfig::default(),
+        backend.clone(),
+        store.clone(),
+    )
+    .unwrap();
+    let epoch = engine.policy_epoch();
+    assert!(epoch.is_some());
+
+    // Untyped storage error matching the capacity text must invalidate the write fence.
+    fail.store(true, Ordering::SeqCst);
+    let err = runtime
+        .block_on(engine.decide_now(alert.clone()))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        AutopilotError::Unavailable(ref msg) if msg.contains("autopilot card capacity exhausted")
+    ));
+    assert_eq!(engine.policy_epoch(), None);
+
+    // Pre-publication card capacity rejection must preserve the fence and reload committed state.
+    fail.store(false, Ordering::SeqCst);
+    engine.reload_from_durability().unwrap();
+    runtime.block_on(engine.decide_now(alert.clone())).unwrap();
     let before = store.load_engine_state().unwrap().unwrap();
+    assert_eq!(engine.approval_cards().len(), 1);
+    let mut oversized = alert;
+    oversized.event_id = "x".repeat(15 * 1024 * 1024 + 1);
+    let err = runtime.block_on(engine.decide_now(oversized)).unwrap_err();
+    assert!(matches!(
+        err,
+        AutopilotError::Unavailable(ref msg) if msg == "autopilot card capacity exhausted"
+    ));
+    assert_eq!(engine.policy_epoch(), epoch);
+    assert_eq!(engine.approval_cards().len(), 1);
+    assert_eq!(store.load_engine_state().unwrap().unwrap(), before);
+
     let mut overflow = before.1.clone();
     let mut template = overflow.cards[0].clone();
     template.dossier = None;

@@ -116,7 +116,7 @@ impl AutopilotEngine {
 
     pub(super) fn validate_attempt(
         &self,
-        attempt: &Option<crate::CommitFence>,
+        attempt: &Option<crate::persistence::CommitFence>,
     ) -> Result<(), AutopilotError> {
         self.require_loaded_policy()?;
         if let Some(store) = &self.durability {
@@ -144,7 +144,7 @@ impl AutopilotEngine {
         match store.commit_engine_outcome(fence, self) {
             Ok(crate::persistence::CommitOutcome::Committed(revision, retained)) => {
                 self.revision = revision;
-                self.attempt = Some(crate::CommitFence {
+                self.attempt = Some(crate::persistence::CommitFence {
                     revision,
                     ..fence.clone()
                 });

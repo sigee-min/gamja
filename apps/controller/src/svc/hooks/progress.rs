@@ -3,7 +3,7 @@ use super::{
     OutboxEventRecord, ProposeError,
 };
 use crate::store::{HookTarget, PinnedEvent};
-use hooks::engine::DeliveryProgress;
+use hooks::DeliveryProgress;
 use model::{Error, Result as ModelResult};
 
 type Propose = dyn Fn(ControllerCommand) -> Result<(), ProposeError> + Send + Sync;

@@ -8,65 +8,43 @@
 //! - Plane 2 (`engine::AutopilotEngine::ask_operator`): On-demand generative LLM Admin Pilot
 //!   grounded with active `DecisionPrescription`s and BLAKE3 audit context.
 
-pub mod audit;
-pub mod coalescer;
-pub mod config;
-pub mod decision;
-pub mod engine;
-pub mod persistence;
-pub mod playbooks;
-pub mod policy;
-pub mod provider;
-pub mod scrubber;
+mod audit;
+mod coalescer;
+mod config;
+mod decision;
+mod engine;
+mod persistence;
+mod playbooks;
+mod policy;
+mod provider;
+mod scrubber;
 
-pub use audit::{
-    AuditChainSummary, AuditCheckpoint, AuditEntry, AuditIntegrityError, AuditLog,
-    DEFAULT_MAX_AUDIT_ENTRIES, GENESIS_PREV_HASH,
-};
+pub use audit::{AuditChainSummary, AuditEntry, AuditIntegrityError, AuditLog};
 pub use coalescer::{
-    AlertEvent, CoalesceDecision, CoalescedIncident, ControllerMaintenance, IncidentCoalescer,
-    MAX_ACTIVE_INCIDENTS, MAX_CORRELATED_EVENT_IDS, MAX_EVENT_TYPES, MaintenanceConflictGuard,
-    MaintenanceKind, MaintenanceMarker,
+    AlertEvent, CoalescedIncident, ControllerMaintenance, MaintenanceKind, MaintenanceMarker,
 };
 pub use config::{
-    AutopilotConfig, DEFAULT_COALESCE_WINDOW_SECS, DEFAULT_DEEP_MODEL, DEFAULT_FAST_MODEL,
-    DEFAULT_OPENAI_COMPAT_BASE_URL, DEFAULT_OPENROUTER_BASE_URL,
-    DEFAULT_TIER2_MAX_AUTO_APPROVALS_PER_HOUR, DEFAULT_TIER2_MIN_CONFIDENCE,
-    ENV_DECISION_AI_HOURLY_CAP, ENV_DECISION_AI_MIN_CONFIDENCE, ENV_DECISION_AI_TIER2_MODE,
-    LlmProvider, MAX_AGENT_STEPS, SecretString, Tier2ApprovalMode, is_explicit_local_url,
+    AutopilotConfig, DEFAULT_DEEP_MODEL, DEFAULT_FAST_MODEL, DEFAULT_OPENAI_COMPAT_BASE_URL,
+    DEFAULT_OPENROUTER_BASE_URL, LlmProvider, MAX_AGENT_STEPS, SecretString, Tier2ApprovalMode,
+    is_explicit_local_url,
 };
 pub use decision::{
-    AssembleInput, CIRCUIT_BREAKER_WINDOW_MS, CircuitBreakerStatus, ClusterFeatureVector,
-    ClusterSummary, CoalescedDecisionContext, CoalescedDecisionOutcome, CompareOp, DecisionEngine,
-    DecisionEvalResult, DecisionPrescription, DecisionRule, EvaluateAlertContext, FeatureMetric,
-    HourlyCircuitBreaker, MaintenanceStatus, PrescriptionStatus, ReviewVerdict, RuleActionSpec,
-    RuleCondition, RuleSet, TargetMetrics, Tier2AiReview, Tier2EvidenceDossier, Tier2Template,
-    TimelineEvent, VerificationCheck, VerificationOutcome, build_tier2_review_messages,
-    parse_tier2_review_response, verify_post_action_snapshot,
+    CircuitBreakerStatus, ClusterFeatureVector, DecisionEvalResult, DecisionPrescription,
+    HourlyCircuitBreaker, PrescriptionStatus, ReviewVerdict, RuleSet, VerificationCheck,
+    VerificationOutcome, features::stripe_degradation_pct,
 };
 pub use engine::{
-    ApprovedCardExecution, AskExecutionPlan, AutopilotEngine, AutopilotError,
-    CompletedAskExecution, CompletedTier2Review, MAX_RETAINED_CARDS, OperatorAnswer,
-    PendingTier2Review, PreparedAsk, PreparedReview, TicketOutcome, TicketReviewContext, now_ms,
+    AskOperation, AutopilotEngine, AutopilotError, CompletedTier2Review, MAX_RETAINED_CARDS,
+    OperatorAnswer, PreparedAsk, PreparedReview, TicketOutcome, now_ms,
+    outbox::Outcome as OutboxOutcome,
 };
 pub use persistence::{
-    AutopilotDurabilityPort, CommitFence, DEFAULT_REPLICA_LEASE_TTL_MS, LeaseAcquireOutcome,
-    PersistedEngineState, PlatformTableAutopilotStore, StateWrite,
+    DEFAULT_REPLICA_LEASE_TTL_MS, LeaseAcquireOutcome, PlatformTableAutopilotStore, StateWrite,
 };
-pub use playbooks::{
-    BoxFuture, ClusterBackend, EvidenceBundle, EvidenceItem, EvidencePlaybook, ExecutionContext,
-    MAX_EVIDENCE_VALUE_BYTES, MAX_PREFLIGHT_ITEMS, PlaybookKind, PlaybookStep,
-    collect_preflight_evidence,
-};
+pub use playbooks::{BoxFuture, ClusterBackend, EvidenceBundle, ExecutionContext, PlaybookKind};
 pub use policy::{
-    ACTION_DESCRIPTORS, ActionDescriptor, ActionId, ActionTier, ApprovalCardStatus,
-    BackendDispatchKind, FunctionSchema, HumanApprovalCard, MAX_REBALANCE_MBPS, MAX_SCRUB_IOPS,
-    MIN_REBALANCE_MBPS, MIN_SCRUB_IOPS, MaintenanceScopeKind, PolicyDecision, PolicyGate,
-    Tier0Tool, Tier1Action, Tier2Action, ToolDefinition, ToolRegistry, check_maintenance_gate,
-    descriptor, lookup_descriptor_by_normalized,
+    ActionDescriptor, ActionId, ActionTier, ApprovalCardStatus, HumanApprovalCard, MIN_SCRUB_IOPS,
+    MaintenanceScopeKind, Tier0Tool, Tier1Action, Tier2Action, ToolRegistry,
+    check_maintenance_gate, descriptor,
 };
-pub use provider::{
-    ChatChoice, ChatCompletionResponse, ChatMessage, LlmClient, ModelTier, ProviderError,
-    ProviderStrategy, ResponseFormat, ToolCall, ToolCallFunction,
-};
-pub use scrubber::{RedactionKind, ScrubOutcome, ScrubReport, scrub_json_value, scrub_outbound};
+pub use scrubber::{ScrubReport, scrub_outbound};

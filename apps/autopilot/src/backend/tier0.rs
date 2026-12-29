@@ -1,7 +1,7 @@
 //! Read-only Tier-0 diagnostic tool executors for `ControllerBackend`.
 
 use super::snapshot::collect_in_flight_maintenance;
-use autopilot::{Tier0Tool, decision::features::stripe_degradation_pct};
+use autopilot::{Tier0Tool, stripe_degradation_pct};
 use contracts::{
     agent::NodeState,
     controller::AgentRecord,

@@ -3,11 +3,11 @@
 mod ask;
 mod cards;
 mod error;
-pub mod outbox;
+pub(crate) mod outbox;
 mod runner;
 mod tier2_review;
 
-pub use ask::{AskExecutionPlan, AskOperation, AskReceipt, CompletedAskExecution, PreparedAsk};
+pub use ask::{AskOperation, AskReceipt, PreparedAsk};
 pub use error::AutopilotError;
 
 use crate::{
@@ -18,7 +18,7 @@ use crate::{
         CircuitBreakerStatus, CoalescedDecisionOutcome, DecisionEngine, DecisionEvalResult,
         DecisionPrescription, HourlyCircuitBreaker, RuleSet, VerificationOutcome,
     },
-    persistence::AutopilotDurabilityPort,
+    persistence::PlatformTableAutopilotStore,
     playbooks::{ClusterBackend, EvidenceBundle},
     policy::{ApprovalCardStatus, HumanApprovalCard},
     provider::LlmClient,
@@ -57,7 +57,7 @@ pub enum TicketOutcome {
     },
 }
 
-/// Result of Phase 1 (`AutopilotEngine::prepare_ticket`, `prepare_event`, or `prepare_decide`).
+/// Result of Phase 1 (`AutopilotEngine::prepare_event` or `prepare_decide`).
 pub enum PreparedReview<Done, Context = ()> {
     /// Completed without external LLM review.
     Done(Box<Done>),
@@ -135,12 +135,12 @@ pub struct AutopilotEngine {
     pub(super) cards: Vec<Arc<HumanApprovalCard>>,
     pub(super) next_card_seq: u64,
     pub(super) backend: Arc<dyn ClusterBackend>,
-    pub(super) durability: Option<Arc<dyn AutopilotDurabilityPort>>,
+    pub(super) durability: Option<Arc<PlatformTableAutopilotStore>>,
     policy_epoch: Option<u64>,
     revision: u64,
     pub(crate) asks: std::collections::VecDeque<AskReceipt>,
     pub(crate) outbox: Option<outbox::Event>,
-    attempt: Option<crate::CommitFence>,
+    attempt: Option<crate::persistence::CommitFence>,
     pub(super) tier2_approval_mode: Tier2ApprovalMode,
     pub(super) circuit_breaker: HourlyCircuitBreaker,
 }
@@ -153,12 +153,12 @@ impl AutopilotEngine {
         Self::create_internal(config, backend, None)
     }
 
-    /// Construct an [`AutopilotEngine`] backed by a durable [`AutopilotDurabilityPort`],
+    /// Construct an [`AutopilotEngine`] backed by a durable [`PlatformTableAutopilotStore`],
     /// recovering persisted approval cards, prescriptions, and BLAKE3 audit chain on startup.
     pub fn with_durability(
         config: AutopilotConfig,
         backend: Arc<dyn ClusterBackend>,
-        durability: Arc<dyn AutopilotDurabilityPort>,
+        durability: Arc<PlatformTableAutopilotStore>,
     ) -> Result<Self, AutopilotError> {
         Self::create_internal(config, backend, Some(durability))
     }
@@ -166,7 +166,7 @@ impl AutopilotEngine {
     fn create_internal(
         config: AutopilotConfig,
         backend: Arc<dyn ClusterBackend>,
-        durability: Option<Arc<dyn AutopilotDurabilityPort>>,
+        durability: Option<Arc<PlatformTableAutopilotStore>>,
     ) -> Result<Self, AutopilotError> {
         let coalesce_secs = config.coalesce_window_secs;
         let tier2_approval_mode = config.tier2_approval_mode;
@@ -261,10 +261,6 @@ impl AutopilotEngine {
         &self.coalescer
     }
 
-    pub fn maintenance_guard(&self) -> &MaintenanceConflictGuard {
-        &self.maintenance
-    }
-
     pub fn maintenance_guard_mut(&mut self) -> &mut MaintenanceConflictGuard {
         &mut self.maintenance
     }
@@ -300,7 +296,7 @@ impl AutopilotEngine {
     }
 
     /// Evict the oldest non-`Pending`/non-`InFlight` approval cards while `self.cards.len() > max_retained`.
-    pub fn prune_cards_with_limit(&mut self, max_retained: usize) {
+    pub(super) fn prune_cards_with_limit(&mut self, max_retained: usize) {
         if self.cards.len() <= max_retained {
             return;
         }
@@ -352,15 +348,6 @@ impl AutopilotEngine {
             .await?;
         self.persist_engine_state()?;
         Ok(into_done(context, eval))
-    }
-
-    /// Phase 1 (Short Lock) for `handle_ticket`: coalesce, evaluate Plane 1 rules, and either
-    /// finish immediately or return a [`PendingTier2Review`] for unlocked Phase 2 LLM I/O.
-    pub async fn prepare_ticket(
-        &mut self,
-        alert: AlertEvent,
-    ) -> Result<PreparedReview<TicketOutcome, TicketReviewContext>, AutopilotError> {
-        self.prepare_event(alert, None).await
     }
 
     pub async fn prepare_event(
@@ -482,7 +469,7 @@ impl AutopilotEngine {
         &mut self,
         alert: AlertEvent,
     ) -> Result<TicketOutcome, AutopilotError> {
-        match self.prepare_ticket(alert).await? {
+        match self.prepare_event(alert, None).await? {
             PreparedReview::Done(outcome) => Ok(*outcome),
             PreparedReview::NeedsTier2Review(pending) => {
                 let completed = (*pending).execute_review().await;

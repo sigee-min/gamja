@@ -283,15 +283,6 @@ impl HookEngine {
         Ok(())
     }
 
-    /// Deliver a test or targeted event to a specific hook, bypassing filter & dedup checks.
-    pub async fn send_test_event(
-        &self,
-        hook_id: &str,
-        event: &CloudEvent,
-    ) -> Result<HookDispatchReport> {
-        self.send_targeted(hook_id, event, &()).await
-    }
-
     /// Manual targeting bypasses filters but still requires a live dispatch authority.
     pub async fn send_targeted(
         &self,

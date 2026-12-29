@@ -1,31 +1,25 @@
 //! Plane 1: Event-Driven Pure-Rust Native Decision AI (`0` steady-state LLM overhead).
 
 mod builtin;
-pub mod dossier;
-pub mod engine;
-pub mod features;
+pub(crate) mod dossier;
+mod engine;
+pub(crate) mod features;
 mod history;
 mod pipeline;
-pub mod review;
-pub mod rules;
-pub mod types;
+pub(crate) mod review;
+mod rules;
+mod types;
 mod verify;
 
-pub use dossier::{
-    AssembleInput, ClusterSummary, MaintenanceStatus, TargetMetrics, Tier2EvidenceDossier,
-    TimelineEvent,
-};
-pub use engine::DecisionEngine;
+pub(crate) use dossier::Tier2EvidenceDossier;
+pub(crate) use engine::DecisionEngine;
 pub use features::ClusterFeatureVector;
-pub use review::{
-    CIRCUIT_BREAKER_WINDOW_MS, CircuitBreakerStatus, HourlyCircuitBreaker, ReviewVerdict,
-    Tier2AiReview, build_tier2_review_messages, parse_tier2_review_response,
-};
-pub use rules::{
-    CompareOp, DecisionRule, FeatureMetric, RuleActionSpec, RuleCondition, RuleSet, Tier2Template,
-};
+pub use review::{CircuitBreakerStatus, HourlyCircuitBreaker, ReviewVerdict};
+pub(crate) use review::{Tier2AiReview, build_tier2_review_messages, parse_tier2_review_response};
+pub use rules::RuleSet;
+pub(crate) use types::{CoalescedDecisionContext, CoalescedDecisionOutcome, EvaluateAlertContext};
 pub use types::{
-    CoalescedDecisionContext, CoalescedDecisionOutcome, DecisionEvalResult, DecisionPrescription,
-    EvaluateAlertContext, PrescriptionStatus, VerificationCheck, VerificationOutcome,
+    DecisionEvalResult, DecisionPrescription, PrescriptionStatus, VerificationCheck,
+    VerificationOutcome,
 };
-pub use verify::verify_post_action_snapshot;
+pub(crate) use verify::verify_post_action_snapshot;

@@ -6,9 +6,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fmt;
 
-/// Canonical zero genesis `prev_hash` (64 hex zeros).
-pub const GENESIS_PREV_HASH: &str = GENESIS_HASH_HEX;
-
 /// Default maximum number of [`AuditEntry`] records retained in memory by [`AuditLog`].
 pub const DEFAULT_MAX_AUDIT_ENTRIES: usize = 4_096;
 
@@ -123,7 +120,7 @@ impl Default for AuditCheckpoint {
 }
 
 impl AuditCheckpoint {
-    /// Hex-encoded 32-byte anchor digest (`GENESIS_PREV_HASH` when no entries were evicted).
+    /// Hex-encoded 32-byte anchor digest (`GENESIS_HASH_HEX` when no entries were evicted).
     pub fn anchor_hash_hex(&self) -> String {
         model::hex::encode(&self.anchor_hash)
     }
@@ -315,7 +312,7 @@ impl AuditLog {
     }
 
     pub fn head_hash(&self) -> &str {
-        self.head_hash.as_deref().unwrap_or(GENESIS_PREV_HASH)
+        self.head_hash.as_deref().unwrap_or(GENESIS_HASH_HEX)
     }
 
     /// O(1) incrementally maintained hash-chain validity status.

@@ -7,16 +7,12 @@
 //! every retry. Keep `force` and the optional UUID `operationId` unchanged.
 //! A busy force deletion leaves a durable fence. Maintenance resumes that
 //! attempt and only removes the marker after upload retirement succeeds.
-pub mod errors;
+mod errors;
 pub(crate) mod ops;
-pub mod types;
+mod types;
 
-pub use crate::storage::{ImageTagMutability, RepoRecord};
-pub use errors::{ECR_CONTENT_TYPE, EcrError, EcrErrorCode};
-pub use types::{
-    AuthorizationData, EcrImage, EcrRepository, ImageDetail, ImageFailure, ImageIdentifier, Layer,
-    LayerFailure,
-};
+pub use errors::{ECR_CONTENT_TYPE, EcrError};
+pub use types::AuthorizationData;
 
 use crate::ClientPeer;
 use crate::{Action, EcrAuthzRequest, server::Gateway, wire::Reply};
@@ -65,7 +61,7 @@ impl EcrOperation {
     }
 
     /// Single source of truth: `(iam_action, is_control_plane, is_write)`.
-    pub const fn classify(self) -> (&'static str, bool, bool) {
+    const fn classify(self) -> (&'static str, bool, bool) {
         use contracts::iam_actions::ecr;
         match self {
             Self::GetAuthorizationToken => (ecr::GET_AUTHORIZATION_TOKEN, true, false),
@@ -87,7 +83,7 @@ impl EcrOperation {
         self.classify().0
     }
 
-    pub const fn is_control_plane(self) -> bool {
+    pub(crate) const fn is_control_plane(self) -> bool {
         self.classify().1
     }
 

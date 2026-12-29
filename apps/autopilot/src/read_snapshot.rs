@@ -1,7 +1,9 @@
 //! Wait-free `ArcSwap` read snapshot for `/v1/autopilot/status` and `/v1/autopilot/prescriptions`.
 
 use crate::dto::{AutopilotStatusReply, PrescriptionsReply};
-use autopilot::{ApprovalCardStatus, AuditEntry, AutopilotEngine, HourlyCircuitBreaker, now_ms};
+use autopilot::{
+    ApprovalCardStatus, AuditEntry, AutopilotEngine, HourlyCircuitBreaker, OutboxOutcome, now_ms,
+};
 use std::sync::Arc;
 
 /// Maximum number of most-recent audit entries included in `/v1/autopilot/status` snapshots.
@@ -40,7 +42,7 @@ impl AutopilotReadSnapshot {
 
         let status = AutopilotStatusReply {
             outbox_block: engine.outbox_event().and_then(|event| {
-                let autopilot::engine::outbox::Outcome::InFlight(effects) = &event.outcome else {
+                let OutboxOutcome::InFlight(effects) = &event.outcome else {
                     return None;
                 };
                 Some(crate::dto::OutboxBlock {
