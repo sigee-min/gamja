@@ -5,7 +5,6 @@ pub mod codec;
 pub mod detector;
 pub mod types;
 
-pub(crate) use codec::SHIELD_QUARANTINE_REVISION_ATTR;
 pub use codec::*;
 pub use detector::*;
 pub use types::*;
