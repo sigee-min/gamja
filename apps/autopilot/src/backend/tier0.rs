@@ -2,11 +2,7 @@
 
 use super::snapshot::collect_in_flight_maintenance;
 use autopilot::{Tier0Tool, stripe_degradation_pct};
-use contracts::{
-    agent::NodeState,
-    controller::AgentRecord,
-    events::{MAX_EVENT_FIELD_BYTES, OutboxEventRecord},
-};
+use contracts::{agent::NodeState, controller::AgentRecord, events::MAX_EVENT_FIELD_BYTES};
 use model::text::truncate_utf8;
 use transport::ControllerClient;
 
@@ -19,11 +15,9 @@ pub(super) fn execute_tier0_blocking(
         Tier0Tool::GetNodeMetrics { node_id } => get_node_metrics(ctrl, node_id.as_deref()),
         Tier0Tool::GetScrubStatus { target } => get_scrub_status(ctrl, target.as_deref()),
         Tier0Tool::ExplainPlacement { key_or_group } => explain_placement(ctrl, key_or_group),
-        Tier0Tool::ListLogMetadata { node_id, limit } => list_log_metadata(
-            |cap| ctrl.list_newest_outbox_events(cap),
-            node_id.as_deref(),
-            *limit,
-        ),
+        Tier0Tool::ListLogMetadata { node_id, limit } => {
+            list_log_metadata(ctrl, node_id.as_deref(), *limit)
+        }
     }
 }
 
@@ -180,7 +174,7 @@ fn explain_placement(
 }
 
 fn list_log_metadata(
-    fetch: impl FnOnce(usize) -> model::Result<Vec<OutboxEventRecord>>,
+    ctrl: &ControllerClient,
     node_id: Option<&str>,
     limit: Option<usize>,
 ) -> Result<serde_json::Value, String> {
@@ -190,7 +184,8 @@ fn list_log_metadata(
     if cap == 0 {
         return Ok(serde_json::json!({"events":[]}));
     }
-    let events = fetch(cap)
+    let events = ctrl
+        .list_newest_outbox_events(cap)
         .map_err(|err| format!("read recent outbox events: {err}"))?
         .into_iter()
         .filter(|ev| node_id.is_none_or(|id| ev.event.subject == id))

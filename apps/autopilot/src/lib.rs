@@ -12,13 +12,14 @@ mod subscriber;
 
 pub use backend::ControllerBackend;
 pub use config::AutopilotAppConfig;
-pub use service::{AskRequest, AutopilotService, SetModeRequest};
+pub use dto::{AskRequest, SetModeRequest};
+pub use service::AutopilotService;
 pub use subscriber::EventSubscriberHandle;
 
 use autopilot::PlatformTableAutopilotStore;
 use gateway_kit::{CliSpec, GatewayRuntime, http::ClusterTlsReloader};
 use model::{Error, Result};
-use server::{AutopilotHttpServer, start_api_server, start_ops_server};
+use server::{AutopilotHttpServer, start_api_server};
 use std::{
     ffi::OsString,
     net::SocketAddr,
@@ -138,12 +139,7 @@ impl AutopilotNode {
         .await
         .map_err(|_| Error::ResourceExhausted("autopilot store init failed".into()))??;
 
-        let role = subscriber::wait_for_policy(
-            &state_store,
-            poll_interval,
-            Arc::new(model::time::SystemClock),
-        )
-        .await?;
+        let role = subscriber::wait_for_policy(&state_store, poll_interval).await?;
 
         let backend = Arc::new(ControllerBackend::new(controller.clone()));
         let ai_cfg = config.ai;
@@ -169,7 +165,7 @@ impl AutopilotNode {
         let http_addr = api_server.local_addr();
 
         let (ops_server, metrics_addr) = if let Some(bind) = config.base.metrics_bind {
-            let srv = start_ops_server(bind, Arc::clone(service.metrics()))?;
+            let srv = transport::start_metrics_server(bind, service.metrics().clone())?;
             let addr = srv.address();
             (Some(srv), Some(addr))
         } else {

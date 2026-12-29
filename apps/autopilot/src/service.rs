@@ -6,6 +6,10 @@ use crate::{
         parse_conversational_directive,
     },
     backend::ControllerBackend,
+    dto::{
+        AskRequest, AutopilotMetrics, AutopilotStatusReply, DecideRequest, PrescriptionsReply,
+        SetModeReply, SetModeRequest,
+    },
     read_snapshot::AutopilotReadSnapshot,
 };
 use arc_swap::ArcSwap;
@@ -18,11 +22,6 @@ use contracts::events::EventSeverity;
 use model::{Error, Result};
 use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::Mutex;
-
-pub use crate::dto::{
-    ApproveRequest, AskRequest, AutopilotMetrics, AutopilotStatusReply, DecideRequest,
-    PrescriptionsReply, RejectRequest, SetModeReply, SetModeRequest, alert_from_cloud_event,
-};
 
 pub(crate) fn validate_alert_record(alert: &AlertEvent) -> std::result::Result<(), &'static str> {
     if alert.subject.trim().is_empty() || alert.event_type.trim().is_empty() {
@@ -92,7 +91,7 @@ impl AutopilotService {
             .map(drop)
     }
 
-    pub fn metrics(&self) -> &Arc<AutopilotMetrics> {
+    pub(crate) fn metrics(&self) -> &Arc<AutopilotMetrics> {
         &self.metrics
     }
 
@@ -122,7 +121,7 @@ impl AutopilotService {
         })
     }
 
-    pub async fn ingest_ticket(&self, mut alert: AlertEvent) -> Result<serde_json::Value> {
+    pub(crate) async fn ingest_ticket(&self, mut alert: AlertEvent) -> Result<serde_json::Value> {
         if alert.timestamp_ms == 0 {
             alert.timestamp_ms = now_ms();
         }
@@ -386,7 +385,7 @@ impl AutopilotService {
         self.ask_with_actor(req, None).await
     }
 
-    pub async fn ask_with_actor(
+    pub(crate) async fn ask_with_actor(
         &self,
         req: AskRequest,
         actor: Option<&str>,

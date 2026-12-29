@@ -634,13 +634,10 @@ async fn decision_snapshot_and_log_metadata_use_newest_outbox_events() {
             json!({}),
         );
     }
-    let backend = ControllerBackend::new(client);
+    let backend = ControllerBackend::new(client.clone());
     let snapshot_backend = backend.clone();
     let (oldest, (_, snapshot)) = tokio::task::spawn_blocking(move || {
-        let oldest = snapshot_backend
-            .controller()
-            .list_outbox_events(2, 2)
-            .unwrap();
+        let oldest = client.list_outbox_events(2, 2).unwrap();
         (oldest, snapshot_backend.live_decision_snapshot().unwrap())
     })
     .await

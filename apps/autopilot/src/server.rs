@@ -1,8 +1,8 @@
 //! Hyper HTTP/2 + HTTP/1.1-over-mTLS API (`:8082`) and `:9090` OpenMetrics/probes server.
 
-use crate::service::{
-    ApproveRequest, AskRequest, AutopilotMetrics, AutopilotService, DecideRequest, RejectRequest,
-    SetModeRequest,
+use crate::{
+    dto::{ApproveRequest, AskRequest, DecideRequest, RejectRequest, SetModeRequest},
+    service::AutopilotService,
 };
 use autopilot::AlertEvent;
 use bytes::Bytes;
@@ -15,7 +15,7 @@ use pki::PeerPrincipal;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use transport::{
-    BoxHttpBody, MetricsServerHandle,
+    BoxHttpBody,
     http_json::{gateway_error_response, text_response},
     json_response, parse_json_body, parse_optional_json_body, read_bounded_body,
 };
@@ -29,18 +29,18 @@ const ALLOWED_PEER_ROLES: &[PeerRole] =
     &[PeerRole::Console, PeerRole::Controller, PeerRole::CliAdmin];
 
 /// Running HTTP/1.1-over-mTLS server handle for the `:8082` API.
-pub struct AutopilotHttpServer {
+pub(crate) struct AutopilotHttpServer {
     address: SocketAddr,
     stop: watch::Sender<bool>,
     task: JoinHandle<Result<()>>,
 }
 
 impl AutopilotHttpServer {
-    pub fn local_addr(&self) -> SocketAddr {
+    pub(crate) fn local_addr(&self) -> SocketAddr {
         self.address
     }
 
-    pub async fn shutdown(self) -> Result<()> {
+    pub(crate) async fn shutdown(self) -> Result<()> {
         let _ = self.stop.send(true);
         self.task
             .await
@@ -50,7 +50,7 @@ impl AutopilotHttpServer {
 
 /// Start the `:8082` Autopilot HTTP/2 + HTTP/1.1-over-mTLS JSON API server using shared
 /// `gateway_kit::http::serve_http_mtls` with the bounded `Http2Tuning::api()` preset.
-pub async fn start_api_server(
+pub(crate) async fn start_api_server(
     bind: SocketAddr,
     service: Arc<AutopilotService>,
     tls_slot: gateway_kit::http::ClusterTlsSlot,
@@ -75,14 +75,6 @@ pub async fn start_api_server(
         stop,
         task,
     })
-}
-
-/// Start the `:9090` probes (`/livez`, `/readyz`) and OpenMetrics (`/metrics`) server.
-pub fn start_ops_server(
-    bind: SocketAddr,
-    metrics: Arc<AutopilotMetrics>,
-) -> Result<MetricsServerHandle> {
-    transport::start_metrics_server(bind, metrics)
 }
 
 struct ApiState {
