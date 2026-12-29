@@ -240,10 +240,6 @@ impl ColdTierRuntime {
         }
     }
 
-    pub(super) fn set_slab_port(&mut self, slab_port: Arc<dyn SlabPort>) {
-        self.slab_port = slab_port;
-    }
-
     #[inline]
     pub(super) fn slab_port(&self) -> &Arc<dyn SlabPort> {
         &self.slab_port

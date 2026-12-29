@@ -8,28 +8,28 @@ pub use embedding::DeterministicV1;
 pub(crate) mod publication;
 pub use publication::IndexImage;
 pub use publication::{TargetChange, TargetRevision, source::SourceAuthority};
-pub mod chunker;
-pub mod diff;
-pub mod indexer;
+pub(crate) mod chunker;
+pub(crate) mod diff;
+pub(crate) mod indexer;
 mod schema;
 mod store;
-pub mod worker;
+pub(crate) mod worker;
 mod worker_gen;
 
-pub use chunker::{
-    ContentFormat, TextChunk, approx_token_count, chunk_bytes, chunk_text, is_likely_binary,
-};
+pub use chunker::{ContentFormat, TextChunk, approx_token_count, chunk_bytes, chunk_text};
 pub use diff::{
     SourceChunk, SourceChunkDiff, blake3_hex, diff_source_chunks, from_exact_source_chunks,
     split_fastcdc_source_chunks,
 };
 pub use indexer::{
-    AutoRagIndexer, AutoRagTableTarget, DEFAULT_EMBED_BATCH_SIZE, Embedder, IndexObjectRequest,
-    IndexedObjectOutcome, PolicyRevisionSuperseded, chunk_sort_key, default_rag_table_schema,
-    ensure_rag_table, object_partition_key,
+    AutoRagIndexer, AutoRagTableTarget, Embedder, IndexObjectRequest, IndexedObjectOutcome,
+    PolicyRevisionSuperseded, chunk_sort_key, default_rag_table_schema, ensure_rag_table,
+    object_partition_key,
 };
 pub use schema::validate_rag_target;
-pub use worker::{AutoRagProcessOutcome, AutoRagWorker, ReplayDlqReport};
+pub use worker::{
+    AutoRagProcessOutcome, AutoRagWorker, PolicySnapshot, ReplayDlqReport, VisiblePage,
+};
 pub use worker_gen::StagedBackfillChunk;
 
 /// Stable lowercase BLAKE3 digest of the UTF-8 source identity (bucket, NUL, object key).

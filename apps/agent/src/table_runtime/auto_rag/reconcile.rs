@@ -485,7 +485,7 @@ impl AutoRagRuntime {
         lane: DiscoveryLaneKind,
         budget: &mut RepairBudget,
         share: usize,
-        list_page: impl Fn(Option<&[u8]>, usize) -> Result<table::auto_rag::worker::VisiblePage<T>>,
+        list_page: impl Fn(Option<&[u8]>, usize) -> Result<table::auto_rag::VisiblePage<T>>,
         probe_needed: impl Fn(&T) -> bool,
         mut handle: impl FnMut(T) -> Result<usize>,
     ) -> Result<usize> {

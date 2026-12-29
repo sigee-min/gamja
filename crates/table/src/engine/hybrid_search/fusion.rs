@@ -5,7 +5,7 @@ use crate::{
     engine::{
         TableEngine,
         branch_search::delta::BranchDelta,
-        codec::{decode_row_from_snapshot, row_is_expired},
+        codec::{decode_row_with_limit, row_is_expired},
         hybrid::cache::{CachedPayloadIndex, resolve_doc_key_from_snap},
         vector_search::cmp_table_key,
     },
@@ -454,7 +454,13 @@ fn hydrate_row_if_requested(
                 return Ok(HydratedRow::Missing);
             }
             let item = include_item
-                .then(|| decode_row_from_snapshot(snap, engine.slab_port().as_ref(), raw))
+                .then(|| {
+                    decode_row_with_limit(
+                        engine.slab_port().as_ref(),
+                        raw,
+                        contracts::table::MAX_ITEM_BYTES,
+                    )
+                })
                 .transpose()?;
             Ok(HydratedRow::Present(item))
         })?

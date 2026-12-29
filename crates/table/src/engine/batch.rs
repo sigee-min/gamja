@@ -264,7 +264,6 @@ impl TableEngine {
                     return Ok(());
                 }
                 let item = decode_and_project_row(
-                    snap,
                     slab.as_ref(),
                     raw,
                     proj.as_ref(),

@@ -6,7 +6,7 @@ use crate::{
     engine::{
         TableEngine,
         branch_view::ReadView,
-        codec::decode_row_from_snapshot_with_limit,
+        codec::decode_row_with_limit,
         pipeline::decode_and_project_row,
         projection::{
             GsiOwner, GsiPage, check_split_range, current_gsi_projection, index_projection_names,
@@ -125,7 +125,7 @@ pub(super) fn execute_lsi_query(
                         lsi,
                         v,
                         expand,
-                        || decode_row_from_snapshot_with_limit(snap, slab, raw, max_item_bytes),
+                        || decode_row_with_limit(slab, raw, max_item_bytes),
                         |image| page.evaluate_secondary(base_key.pk, image, |_| Ok(k.to_vec())),
                     )? {
                         page.push(item);
@@ -162,7 +162,6 @@ pub(super) fn execute_gsi_query(
         check_split_range(&split, schema.id, &key.pk)?;
         snap.get_with(&keys::row_key(schema.id, key)?, |raw| {
             decode_and_project_row(
-                snap,
                 engine.slab_port().as_ref(),
                 raw,
                 None,

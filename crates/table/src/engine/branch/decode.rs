@@ -2,10 +2,10 @@
 
 use crate::{
     engine::{
-        TableEngine, codec::decode_row_from_snapshot_with_limit,
-        projection::validate_key_against_schema, schema_cache::bound_table_id,
+        TableEngine, codec::decode_row_with_limit, projection::validate_key_against_schema,
+        schema_cache::bound_table_id,
     },
-    expr::update::seed_item_from_key,
+    expr::seed_item_from_key,
     keys,
 };
 use contracts::{
@@ -34,8 +34,7 @@ impl TableEngine {
         validate_key_against_schema(&key, &schema.key_schema)?;
         let pk = seed_item_from_key(&key, &schema.key_schema);
         let item = match raw_value {
-            Some(bytes) => Some(decode_row_from_snapshot_with_limit(
-                snap,
+            Some(bytes) => Some(decode_row_with_limit(
                 self.slab_port().as_ref(),
                 bytes,
                 contracts::table::MAX_ITEM_BYTES,

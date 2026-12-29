@@ -7,9 +7,8 @@ mod split_fence;
 pub(super) use gsi::GsiPage;
 pub(super) use gsi::project_gsi_entries;
 pub use gsi::{GsiOwner, GsiResolver};
-pub(crate) use preimage::{RowPreimage, load_row_preimage_tx};
-pub use preimage::{load_row_tx, load_row_tx_with_limit};
-pub use split_fence::{
+pub(crate) use preimage::{RowPreimage, load_row_preimage_tx, load_row_tx};
+pub(crate) use split_fence::{
     check_split_range, enforce_split_range_snapshot, enforce_split_range_tx,
     load_split_state_snapshot, load_split_state_tx,
 };
@@ -34,25 +33,25 @@ use model::{Error, Result};
 use std::{borrow::Cow, collections::BTreeSet};
 
 /// Reads a `TableSchema` from an active `TableWriteTx`.
-pub fn load_schema_tx(tx: &TableWriteTx, table_id: TableId) -> Result<TableSchema> {
+pub(crate) fn load_schema_tx(tx: &TableWriteTx, table_id: TableId) -> Result<TableSchema> {
     let key = keys::meta_key(table_id, b"schema")?;
     tx.with_value(&key, contracts::table::decode_table_schema)?
         .ok_or(Error::NotFound)
 }
 
 /// Input parameters for [`apply_item_transition`].
-pub struct ItemTransition<'a> {
-    pub schema: &'a TableSchema,
-    pub partition_id: PartitionId,
-    pub key: &'a TableKey,
+pub(crate) struct ItemTransition<'a> {
+    pub(crate) schema: &'a TableSchema,
+    pub(crate) partition_id: PartitionId,
+    pub(crate) key: &'a TableKey,
     pub(crate) old: &'a RowPreimage,
-    pub new_item: Option<&'a Item>,
+    pub(crate) new_item: Option<&'a Item>,
     /// Optional pre-encoded zero-copy Slab row (`ROW_TAG_SLAB*`) from partition split import.
     /// When `Some`, persists these exact bytes without re-uploading or re-pinning Slab chunks
     /// while projecting secondary indexes from `new_item`.
-    pub preencoded_raw: Option<&'a [u8]>,
-    pub timestamp_ms: u64,
-    pub cdc: CdcEmission,
+    pub(crate) preencoded_raw: Option<&'a [u8]>,
+    pub(crate) timestamp_ms: u64,
+    pub(crate) cdc: CdcEmission,
 }
 
 /// Synchronous projections only. User GSIs are maintained asynchronously via CDC.
@@ -86,7 +85,10 @@ impl<'a> SecondaryProjections<'a> {
 
 /// Atomically applies an item transition (`old -> new`) across Primary row, LSIs, TTL,
 /// `vec_delta`, table counters, and demand-gated `/cdc/` outbox inside `tx`.
-pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'_>) -> Result<()> {
+pub(crate) fn apply_item_transition(
+    tx: &mut TableWriteTx,
+    transition: ItemTransition<'_>,
+) -> Result<()> {
     project_transition(tx, transition, TransitionKind::Logical, None)
 }
 
@@ -408,7 +410,7 @@ fn project_ttl(
 }
 
 /// Parses a numeric TTL epoch-seconds attribute from an item, ignoring non-numeric values on old items.
-pub fn parse_ttl_secs(item: &Item, attr_name: &str) -> Result<Option<u64>> {
+pub(crate) fn parse_ttl_secs(item: &Item, attr_name: &str) -> Result<Option<u64>> {
     let Some(val) = item.get(attr_name) else {
         return Ok(None);
     };
@@ -488,13 +490,13 @@ fn project_vec_deltas(
     Ok(())
 }
 
-pub fn load_counters_tx(tx: &TableWriteTx, table_id: TableId) -> Result<TableCounters> {
+pub(crate) fn load_counters_tx(tx: &TableWriteTx, table_id: TableId) -> Result<TableCounters> {
     let key = keys::meta_key(table_id, b"counters")?;
     tx.with_value(&key, TableCounters::decode)?
         .ok_or_else(|| Error::corruption("missing table counters"))
 }
 
-pub fn save_counters_tx(
+pub(crate) fn save_counters_tx(
     tx: &mut TableWriteTx,
     table_id: TableId,
     counters: &TableCounters,
@@ -504,11 +506,14 @@ pub fn save_counters_tx(
 }
 
 /// Reserved key prefix rejected on platform-managed table writes to prevent key smuggling.
-pub const PLATFORM_RESERVED_KEY_PREFIX: &str = "__";
+const PLATFORM_RESERVED_KEY_PREFIX: &str = "__";
 
 /// Fail-closed rejector for `"__*"` reserved-sentinel partition or sort keys on platform-managed
 /// tables (`schema.is_platform_managed()`).
-pub fn validate_platform_key_not_reserved(schema: &TableSchema, key: &TableKey) -> Result<()> {
+pub(crate) fn validate_platform_key_not_reserved(
+    schema: &TableSchema,
+    key: &TableKey,
+) -> Result<()> {
     if !schema.is_platform_managed() {
         return Ok(());
     }
@@ -527,7 +532,7 @@ pub fn validate_platform_key_not_reserved(schema: &TableSchema, key: &TableKey) 
 }
 
 /// Validates a `TableKey` against `KeySchema` attribute types and presence of sort key.
-pub fn validate_key_against_schema(
+pub(crate) fn validate_key_against_schema(
     key: &TableKey,
     schema: &contracts::table::KeySchema,
 ) -> Result<()> {
@@ -601,7 +606,7 @@ pub(super) fn current_gsi_projection(
 }
 
 /// Checks if a `TableKey`'s PK matches an optional `AttributeValue` partition key filter.
-pub fn key_matches_partition(
+pub(crate) fn key_matches_partition(
     pk: &KeyScalar,
     filter_pk: &AttributeValue,
     pk_type: AttributeType,

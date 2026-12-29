@@ -1,18 +1,15 @@
 //! DynamoDB-compatible expression compiler and zero-copy evaluator.
 
-pub mod ast;
+pub(crate) mod ast;
 mod decimal;
-pub mod eval;
+mod eval;
 mod key_condition;
-pub mod lexer;
-pub mod parser;
+mod lexer;
+mod parser;
 mod projection;
-pub mod update;
+mod update;
 
-pub use ast::{
-    AddAction, AttrPath, Comparator, ConditionNode, DeleteAction, Operand, ParsedKeyCondition,
-    PathSegment, SetAction, SortKeyCondition, UpdatePlan, UpdateValueExpr,
-};
+pub use ast::{ConditionNode, ParsedKeyCondition, SortKeyCondition, UpdatePlan};
 use contracts::table::{
     AttributeValue, ConditionExpr, FilterExpr, Item, KeyCondition, KeySchema, ReturnValues,
     TableKey, UpdateExpr, expr::ValidatedExpr,
@@ -66,11 +63,6 @@ impl<'a> CompiledCondition<'a> {
                 self.eval(&empty)
             }
         }
-    }
-
-    /// Borrows the underlying AST node.
-    pub fn ast(&self) -> &ConditionNode {
-        &self.node
     }
 }
 
@@ -127,11 +119,6 @@ pub struct CompiledUpdate<'a> {
 }
 
 impl<'a> CompiledUpdate<'a> {
-    /// Compiles and validates an `UpdateExpr` enforcing the standard 400 KiB attribute limit.
-    pub fn compile(expr: &'a UpdateExpr) -> Result<Self> {
-        Self::compile_with_limit(expr, contracts::table::MAX_ITEM_BYTES)
-    }
-
     /// Compiles and validates an `UpdateExpr` enforcing `max_attr_bytes`.
     pub fn compile_with_limit(expr: &'a UpdateExpr, max_attr_bytes: usize) -> Result<Self> {
         Self::compile_validated(expr.validated_with_limit(max_attr_bytes)?)
@@ -186,11 +173,6 @@ impl<'a> CompiledUpdate<'a> {
             max_item_bytes,
         )
     }
-
-    /// Borrows the underlying update plan.
-    pub fn plan(&self) -> &UpdatePlan {
-        &self.plan
-    }
 }
 
-pub use update::compute_put_delete_return;
+pub(crate) use update::{compute_put_delete_return, seed_item_from_key};

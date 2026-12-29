@@ -12,7 +12,6 @@ use crate::{
             HybridSearchScratch, fusion::FilterStage, legs::prepare_sparse_query_terms,
             snapshot_rank_key, with_visible_doc_candidates,
         },
-        sparse::ops::{SparseScoreMode, wand_search_lists_with_df_and_scratch},
     },
     keys,
 };
@@ -22,7 +21,9 @@ use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
-use vector::sparse::{PostingList, bm25_idf, bm25_tf};
+use vector::sparse::{
+    PostingList, SparseScoreMode, bm25_idf, bm25_tf, wand_search_lists_with_df_and_scratch,
+};
 use volume::Snapshot;
 
 /// Single branch-adjusted BM25 corpus statistics record shared by main Block-Max WAND

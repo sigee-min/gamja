@@ -45,10 +45,6 @@ impl<V: Clone> ColdTierCache<V> {
     pub fn invalidate_table(&self, table_id: TableId) {
         self.inner.retain(|&(tid, _, _, _), _| tid != table_id);
     }
-
-    pub fn cached_bytes(&self) -> usize {
-        self.inner.used_bytes()
-    }
 }
 
 /// Bounded 16-shard byte-budgeted CLOCK cache for Cold Tier 2 posting lists.

@@ -2,7 +2,7 @@
 //! - Set 1: main ANN / Block-Max WAND / MultiVector index excluding shadowed keys.
 //! - Set 2: branch overlay rows (scored exactly; tombstones mask base/ancestors).
 //! - Set 3: main drift since base via generation-ordered `\x82branch_hgen/` + `\x82branch_hist/` pre-images.
-//! - Fails closed with [`BranchSearchTooLarge`] when `overlay + drift` exceeds [`BranchSearchBudget`].
+//! - Fails closed with [`BranchSearchTooLarge`] when `overlay + drift` exceeds [`MAX_EXACT_ROWS`].
 
 pub(in crate::engine) mod delta;
 pub(in crate::engine) mod dense;
@@ -10,7 +10,6 @@ mod predicate;
 pub(in crate::engine) mod sparse;
 
 pub(crate) use delta::BranchDeltaCache;
-pub use sparse::BranchBm25Stats;
 
 use self::delta::{BranchDelta, DeltaCollectReq, DeltaScanPrefix};
 use crate::{
@@ -20,7 +19,7 @@ use crate::{
     },
     keys,
 };
-use branch::{View, is_main_latest_selector};
+use branch::View;
 use contracts::{
     branch::BranchSelector,
     table::{
@@ -33,32 +32,18 @@ use model::{Error, Result};
 use std::{cmp::Ordering, collections::BinaryHeap, fmt, sync::Arc};
 use volume::Snapshot;
 
-/// Default maximum number of changed rows (`overlay + drift`) scored exactly in branch vector search.
-pub const DEFAULT_MAX_EXACT_ROWS: usize = 100_000;
+/// Maximum number of changed rows (`overlay + drift`) scored exactly in branch vector search.
+pub(super) const MAX_EXACT_ROWS: usize = 100_000;
 
 /// Maximum number of bounded candidate-expansion re-queries against main's dense ANN index.
-pub const MAX_MAIN_REQUERIES: usize = 4;
-
-/// Exact-scoring budget controlling the maximum `overlay + drift` size for branch vector search.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BranchSearchBudget {
-    pub max_exact_rows: usize,
-}
-
-impl Default for BranchSearchBudget {
-    fn default() -> Self {
-        Self {
-            max_exact_rows: DEFAULT_MAX_EXACT_ROWS,
-        }
-    }
-}
+pub(super) const MAX_MAIN_REQUERIES: usize = 4;
 
 /// Fail-closed error returned when a branch's exact-scoring set (`overlay + drift`)
-/// exceeds [`BranchSearchBudget::max_exact_rows`].
+/// exceeds [`MAX_EXACT_ROWS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BranchSearchTooLarge {
-    pub exact_rows: usize,
-    pub max_exact_rows: usize,
+pub(super) struct BranchSearchTooLarge {
+    pub(super) exact_rows: usize,
+    pub(super) max_exact_rows: usize,
 }
 
 impl fmt::Display for BranchSearchTooLarge {
@@ -86,28 +71,10 @@ impl TableEngine {
         req: &VectorQueryReq,
         ctx: Option<&TableBranchContext>,
     ) -> Result<VectorQueryResp> {
-        self.vector_query_selector(req, non_main_selector(ctx).as_ref())
-    }
-
-    pub fn vector_query_selector(
-        &self,
-        req: &VectorQueryReq,
-        selector: Option<&BranchSelector>,
-    ) -> Result<VectorQueryResp> {
-        self.vector_query_selector_with_budget(req, selector, BranchSearchBudget::default())
-    }
-
-    pub fn vector_query_selector_with_budget(
-        &self,
-        req: &VectorQueryReq,
-        selector: Option<&BranchSelector>,
-        budget: BranchSearchBudget,
-    ) -> Result<VectorQueryResp> {
-        if is_main_latest_selector(selector) {
-            return self.vector_query_impl(req);
+        match non_main_selector(ctx) {
+            None => self.vector_query_impl(req),
+            Some(sel) => dense::execute_dense_branch_query(self, req, &sel),
         }
-        let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
-        dense::execute_dense_branch_query(self, req, sel, budget)
     }
 
     pub fn hybrid_query_branch(
@@ -115,28 +82,8 @@ impl TableEngine {
         req: &HybridQueryReq,
         ctx: Option<&TableBranchContext>,
     ) -> Result<HybridQueryResp> {
-        self.hybrid_query_selector(req, non_main_selector(ctx).as_ref())
-    }
-
-    pub fn hybrid_query_selector(
-        &self,
-        req: &HybridQueryReq,
-        selector: Option<&BranchSelector>,
-    ) -> Result<HybridQueryResp> {
-        self.hybrid_query_selector_with_budget(req, selector, BranchSearchBudget::default())
-    }
-
-    pub fn hybrid_query_selector_with_budget(
-        &self,
-        req: &HybridQueryReq,
-        selector: Option<&BranchSelector>,
-        budget: BranchSearchBudget,
-    ) -> Result<HybridQueryResp> {
-        if is_main_latest_selector(selector) {
-            return self.hybrid_query_impl(req);
-        }
-        let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
-        self.execute_hybrid_query(req, Some((sel, budget)))
+        let sel = non_main_selector(ctx);
+        self.execute_hybrid_query(req, sel.as_ref())
     }
 
     pub fn multi_vector_query_branch(
@@ -144,28 +91,8 @@ impl TableEngine {
         req: &MultiVectorQueryReq,
         ctx: Option<&TableBranchContext>,
     ) -> Result<MultiVectorQueryResp> {
-        self.multi_vector_query_selector(req, non_main_selector(ctx).as_ref())
-    }
-
-    pub fn multi_vector_query_selector(
-        &self,
-        req: &MultiVectorQueryReq,
-        selector: Option<&BranchSelector>,
-    ) -> Result<MultiVectorQueryResp> {
-        self.multi_vector_query_selector_with_budget(req, selector, BranchSearchBudget::default())
-    }
-
-    pub fn multi_vector_query_selector_with_budget(
-        &self,
-        req: &MultiVectorQueryReq,
-        selector: Option<&BranchSelector>,
-        budget: BranchSearchBudget,
-    ) -> Result<MultiVectorQueryResp> {
-        if is_main_latest_selector(selector) {
-            return self.multi_vector_query_impl(req);
-        }
-        let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
-        self.execute_multi_vector_query(req, Some((sel, budget)))
+        let sel = non_main_selector(ctx);
+        self.execute_multi_vector_query(req, sel.as_ref())
     }
 }
 
@@ -175,7 +102,6 @@ pub(in crate::engine) fn collect_branch_delta(
     sel: &BranchSelector,
     table_id: TableId,
     target_pk: Option<&KeyScalar>,
-    budget: BranchSearchBudget,
 ) -> Result<Arc<BranchDelta>> {
     let scan_start = match target_pk {
         Some(pk) => keys::row_pk_prefix(table_id, pk)?,
@@ -195,7 +121,6 @@ pub(in crate::engine) fn collect_branch_delta(
                 start: &scan_start,
                 end: scan_end.as_deref(),
             },
-            budget,
             store: &engine.store,
         })
 }

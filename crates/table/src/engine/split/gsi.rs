@@ -3,7 +3,7 @@
 //! including batches applied remotely but not yet acknowledged by their source.
 use super::*;
 use crate::engine::{
-    cdc_gate::{GSI_CURSOR_META, has_async_gsi, read_u64_meta_snap, read_u64_meta_tx},
+    cdc_gate::{GSI_CURSOR_META, read_u64_meta_snap, read_u64_meta_tx},
     codec::decode_lsi_value_with_limit,
     write_tx::TableWriteTx,
 };
@@ -141,7 +141,7 @@ impl TableEngine {
             return Err(stale());
         }
         let schema = self.get_table_schema(id)?;
-        if !has_async_gsi(&schema) {
+        if !schema.has_async_gsi() {
             return Err(stale());
         }
         if matches!(req.action, Action::Backfill { .. } | Action::Replay { .. }) {
@@ -201,7 +201,7 @@ impl TableEngine {
         self.bridge.before_write(&ctx)?;
         let reply = self.execute_write_tx(id, &ctx, |tx| {
             let schema = self.get_table_schema_for_write(tx, id)?;
-            if !has_async_gsi(&schema) {
+            if !schema.has_async_gsi() {
                 return Err(stale());
             }
             let snap = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;

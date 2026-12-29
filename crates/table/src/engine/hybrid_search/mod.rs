@@ -19,8 +19,8 @@ use crate::{
     engine::{
         TableEngine,
         branch_search::{
-            BranchSearchBudget, TopKEntry, build_delta_payload_mask, collect_branch_delta,
-            push_top_k, sparse::run_branch_sparse_leg,
+            TopKEntry, build_delta_payload_mask, collect_branch_delta, push_top_k,
+            sparse::run_branch_sparse_leg,
         },
         codec::snapshot_row_is_visible,
         hybrid::cache::resolve_doc_key_from_snap,
@@ -152,7 +152,7 @@ impl TableEngine {
     pub(in crate::engine) fn execute_hybrid_query(
         &self,
         req: &HybridQueryReq,
-        branch: Option<(&BranchSelector, BranchSearchBudget)>,
+        branch: Option<&BranchSelector>,
     ) -> Result<HybridQueryResp> {
         req.validate()?;
         let _generation = self.read_posting_generation(req.table_id)?;
@@ -178,7 +178,7 @@ impl TableEngine {
             .map(|name| find_sparse_spec(&schema, name))
             .transpose()?;
         let delta = branch
-            .map(|(sel, budget)| collect_branch_delta(self, &snap, sel, req.table_id, None, budget))
+            .map(|sel| collect_branch_delta(self, &snap, sel, req.table_id, None))
             .transpose()?;
         let dense_vec = req.dense_vector.as_deref();
         let dense_active = dense_spec.is_some() && dense_vec.is_some();
@@ -313,7 +313,7 @@ impl TableEngine {
     pub(in crate::engine) fn execute_multi_vector_query(
         &self,
         req: &MultiVectorQueryReq,
-        branch: Option<(&BranchSelector, BranchSearchBudget)>,
+        branch: Option<&BranchSelector>,
     ) -> Result<MultiVectorQueryResp> {
         req.validate()?;
         let (schema, snap) =
@@ -335,7 +335,7 @@ impl TableEngine {
             ));
         }
         let delta = branch
-            .map(|(sel, budget)| collect_branch_delta(self, &snap, sel, req.table_id, None, budget))
+            .map(|sel| collect_branch_delta(self, &snap, sel, req.table_id, None))
             .transpose()?;
 
         with_hybrid_scratch(|scratch| {

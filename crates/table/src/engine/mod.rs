@@ -2,7 +2,7 @@
 
 mod batch;
 pub mod branch;
-pub mod branch_search;
+pub(crate) mod branch_search;
 pub(crate) mod branch_view;
 pub mod bridge;
 pub mod cdc_gate;
@@ -10,29 +10,29 @@ pub mod codec;
 mod cold_runtime;
 mod ddl;
 mod ddl_generation;
-pub mod gc_roots;
+mod gc_roots;
 mod hot_cache;
-pub mod hybrid;
-pub mod hybrid_search;
+pub(crate) mod hybrid;
+pub(crate) mod hybrid_search;
 pub(crate) mod kv_retirement;
 mod lire;
 mod metrics;
-pub mod pipeline;
+pub(crate) mod pipeline;
 mod platform;
 pub mod projection;
 mod registry;
-pub mod scanner;
+pub(crate) mod scanner;
 mod schema_cache;
 pub(crate) use schema_cache::{global_table_generation_key, global_table_name_key};
-pub mod sparse;
+pub(crate) mod sparse;
 pub mod split;
 mod split_codec;
 pub(crate) mod split_reconcile;
-pub mod store_io;
+pub(crate) mod store_io;
 pub(crate) mod stream_gen;
-pub mod tx_2pc;
-pub mod vector_search;
-pub mod vector_tiering;
+pub(crate) mod tx_2pc;
+pub(crate) mod vector_search;
+pub(crate) mod vector_tiering;
 pub mod write_tx;
 
 use crate::{
@@ -171,12 +171,6 @@ impl TableEngine {
         let mut cloned = self.clone();
         cloned.schema_fences = Arc::from(fences);
         cloned
-    }
-
-    /// Attaches the canonical [`SlabPort`] backend for table large extents (`>= 4 KiB`) and cold vector segments.
-    pub fn with_slab_port(mut self, slab_port: Arc<dyn SlabPort>) -> Self {
-        self.cold_runtime.set_slab_port(slab_port);
-        self
     }
 
     /// Returns the attached [`SlabPort`] backend.

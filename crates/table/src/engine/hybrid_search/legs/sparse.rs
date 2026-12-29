@@ -6,7 +6,6 @@ use crate::{
             fusion::{FilterConstraint, FilterStage},
             snapshot_rank_key, with_visible_doc_candidates,
         },
-        sparse::ops::{SparseScoreMode, wand_search_lists_with_scratch},
     },
     keys,
 };
@@ -15,7 +14,9 @@ use contracts::table::{
 };
 use model::Result;
 use std::{collections::HashSet, sync::Arc};
-use vector::sparse::{PostingList, coalesce_sparse_terms_in_place};
+use vector::sparse::{
+    PostingList, SparseScoreMode, coalesce_sparse_terms_in_place, wand_search_lists_with_scratch,
+};
 use volume::Snapshot;
 
 pub(in crate::engine) fn prepare_sparse_query_terms(

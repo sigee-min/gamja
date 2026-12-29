@@ -11,14 +11,14 @@ use contracts::slab::SlabPort;
 use contracts::table::decision::{DecisionId, Participant};
 use contracts::table::{
     CdcEventKind, Item, MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES, PartitionId, TableId, TableKey,
-    TableStreamRecord, TransactId, TransactWriteAction, decode_transact_action_with_limit,
-    encode_item_into_with_limit, encode_transact_action_into_with_limit,
+    TableStreamRecord, TransactId, TransactWriteAction, codec::decode_item_with_limit,
+    decode_transact_action_with_limit, encode_item_into_with_limit,
+    encode_transact_action_into_with_limit,
 };
 use model::{
     Error, Result,
     binary::{ByteCursor, Magic, seal_blake3_frame_with, verify_blake3_frame},
 };
-use volume::Snapshot;
 
 const LOCK_REC_MAGIC: &[u8; 6] = &Magic::TableLockRecord.as_6();
 const CDC_REC_MAGIC: &[u8; 6] = &Magic::TableCdcRecord.as_6();
@@ -342,18 +342,8 @@ impl CdcRecordRef<'_> {
     }
 }
 
-/// Serializes a `TableStreamRecord` for `/cdc/<seq>` B+Tree storage enforcing `max_item_bytes`.
-pub fn encode_cdc_for_write_tx_with_limit(
-    tx: &mut TableWriteTx,
-    rec: &TableStreamRecord,
-    max_item_bytes: usize,
-) -> Result<Vec<u8>> {
-    CdcRecordRef::from(rec).encode_for_write_tx(tx, max_item_bytes)
-}
-
 /// Reads and decodes a stored `/cdc/<seq>` record enforcing `max_item_bytes`.
-pub fn decode_cdc_from_snapshot_with_limit(
-    _snap: &Snapshot,
+pub(crate) fn decode_cdc_with_limit(
     slab: &dyn SlabPort,
     raw: &[u8],
     max_item_bytes: usize,
@@ -398,10 +388,7 @@ fn encode_cdc_record_into_with_limit(
 }
 
 /// Decodes a binary `TableStreamRecord` enforcing `max_item_bytes`.
-pub fn decode_cdc_record_with_limit(
-    bytes: &[u8],
-    max_item_bytes: usize,
-) -> Result<TableStreamRecord> {
+fn decode_cdc_record_with_limit(bytes: &[u8], max_item_bytes: usize) -> Result<TableStreamRecord> {
     if bytes.len() < 41 || &bytes[..6] != CDC_REC_MAGIC {
         return Err(Error::corruption("invalid CDC record magic"));
     }
@@ -473,10 +460,7 @@ fn read_opt_item(cur: &mut ByteCursor<'_>, max_item_bytes: usize) -> Result<Opti
         1 => {
             let len = cur.read_u32_be()? as usize;
             let slice = cur.read_slice(len)?;
-            Ok(Some(super::decode_item_bytes_with_limit(
-                slice,
-                max_item_bytes,
-            )?))
+            Ok(Some(decode_item_with_limit(slice, max_item_bytes)?))
         }
         _ => Err(Error::corruption("invalid item image tag")),
     }

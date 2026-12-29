@@ -129,20 +129,11 @@ fn pop_same_table_batch(queue: &mut VecDeque<PendingCombinableOp>) -> Vec<Pendin
     let Some(first) = queue.front() else {
         return Vec::new();
     };
-    // Clones share a store and durability bridge through the coordinator, but
-    // with_slab_port can change the allocator owned by a transaction. Never
-    // let a later compatible write overtake an incompatible one on this table.
     let target_tid = first.table_id;
-    let slab = Arc::clone(first.submitter.slab_port());
     let mut batch = Vec::with_capacity(queue.len().min(MAX_COMBINED_BATCH));
     let mut remaining = VecDeque::with_capacity(queue.len());
     while let Some(op) = queue.pop_front() {
         if op.table_id == target_tid && batch.len() < MAX_COMBINED_BATCH {
-            if !Arc::ptr_eq(&slab, op.submitter.slab_port()) {
-                remaining.push_back(op);
-                remaining.append(queue);
-                break;
-            }
             batch.push(op);
         } else {
             remaining.push_back(op);

@@ -18,7 +18,7 @@ use std::{
     collections::VecDeque,
     sync::{Arc, atomic::Ordering},
 };
-use table::auto_rag::{AutoRagProcessOutcome, PolicyRevisionSuperseded, worker::PolicySnapshot};
+use table::auto_rag::{AutoRagProcessOutcome, PolicyRevisionSuperseded, PolicySnapshot};
 
 /// Fixed physical-row budget per `process_lock` slice during event policy selection.
 pub(super) const POLICY_SELECTION_PAGE_LIMIT: usize = 16;
