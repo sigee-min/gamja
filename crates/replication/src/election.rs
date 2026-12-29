@@ -233,6 +233,7 @@ pub(crate) fn campaign(
     // A campaign out of silence yields to newer contact. A named transfer expects
     // the leader it replaces to keep talking.
     let contact = (!config.transfer).then(|| applier.election_contact());
+    let mut local = applier.last_log();
     let voters = applier.electors(&config, &peers)?;
     let next = applier.current_term()?.next()?;
     if config.term != AuthorityTerm::ZERO && next > config.term {
@@ -240,16 +241,6 @@ pub(crate) fn campaign(
     }
     let term = next.max(config.term);
     config.term = term;
-    let local = applier.last_log();
-    let request = VoteRequest {
-        group: config.group,
-        term,
-        candidate: config.replica,
-        last_order: local.order,
-        last_term: local.term,
-    };
-    request.validate()?;
-
     let electors: Vec<_> = peers
         .iter()
         .filter(|peer| voters.is_voter(peer.replica))
@@ -257,18 +248,36 @@ pub(crate) fn campaign(
         .collect();
     let mut ticket = applier.replicated_log().journal()?.lane().snapshot().ticket;
     for preview in [true, false] {
-        let ballot = if preview {
-            Ballot::PreVote(request, voters.clone(), config.transfer)
-        } else {
-            Ballot::Elect(request, voters.clone())
+        // A named transfer can receive a final append during pre-vote.
+        // Take each cursor with its own vote, then release before peer RPCs.
+        let guard = applier.replicated_log().apply_lock.lock();
+        if contact.is_some_and(|at_start| applier.election_contact() != at_start) {
+            return Err(Error::conflict("election interrupted by newer contact"));
+        }
+        let last = applier.last_log();
+        if last != local && applier.current_electors()?.as_ref() != Some(&voters) {
+            return Err(Error::conflict("election membership changed; retry"));
+        }
+        local = last;
+        let request = VoteRequest {
+            group: config.group,
+            term,
+            candidate: config.replica,
+            last_order: local.order,
+            last_term: local.term,
         };
-        if !matches!(applier.cast_ballot(ballot.clone(), contact)?, BallotReply::Vote(reply) if reply.granted)
+        request.validate()?;
+        if !matches!(applier.vote_locked(request, &voters, preview, config.transfer)?, BallotReply::Vote(reply) if reply.granted)
         {
             return Err(Error::conflict("candidate lost its local vote"));
         }
-        if !preview {
+        let ballot = if preview {
+            Ballot::PreVote(request, voters.clone(), config.transfer)
+        } else {
             ticket = applier.replicated_log().journal()?.lane().snapshot().ticket;
-        }
+            Ballot::Elect(request, voters.clone())
+        };
+        drop(guard);
         let replies = ballots(&config, &electors, ballot)?;
         let mut granted = std::collections::BTreeSet::from([config.replica]);
         for (id, reply) in replies {
