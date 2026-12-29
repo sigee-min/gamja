@@ -222,11 +222,6 @@ pub(in crate::server) fn verify_handle(
     Ok((inode, generation))
 }
 
-#[cfg(test)]
-pub(in crate::server) fn handle(current: Handle, state: &State, export: [u8; 16]) -> Vec<u8> {
-    sign_handle(current, &state.secret, export).to_vec()
-}
-
 pub(in crate::server) fn decode_handle(
     bytes: &[u8],
     state: &State,

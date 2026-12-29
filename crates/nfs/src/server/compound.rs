@@ -262,22 +262,6 @@ pub(super) fn run_with_expiry(
     CompoundExecutor::read_write(principal, state, fs, config, None).execute_with_expiry(bytes)
 }
 
-pub fn run(
-    bytes: &[u8],
-    principal: &Principal,
-    state: &mut State,
-    fs: &dyn FileSystem,
-    config: &Config,
-) -> Vec<u8> {
-    let (reply, pending) = run_with_expiry(bytes, principal, state, fs, config);
-    if let Some(pending) = pending
-        && pending.persist().is_err()
-    {
-        state.mark_fenced();
-    }
-    reply
-}
-
 pub(super) fn paused(bytes: &[u8]) -> Vec<u8> {
     let mut input = Decoder::new(bytes);
     let tag = match input.opaque(1024) {

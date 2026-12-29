@@ -7,11 +7,8 @@
 use super::RemoteExport;
 use crate::{
     filesystem::{
-        FileSystem, PreparedWriteBatch, WriteGroupResult,
-        routing::{
-            DIRECTORY_PAGE_MAX, EXPORT_ROOT, InodeAddress, group_error, local_write_group,
-            qualify_dir_page,
-        },
+        FileSystem,
+        routing::{DIRECTORY_PAGE_MAX, EXPORT_ROOT, InodeAddress, qualify_dir_page},
     },
     wire::{DELAY, INVAL, NOENT, NfsError, ROFS, Result, SERVERFAULT, STALE, XDEV},
 };
@@ -39,53 +36,6 @@ pub struct RemoteExports {
     open_files: Arc<RemoteFilesFactory>,
     exports: ArcSwap<BTreeMap<u64, Arc<RemoteExport>>>,
     exports_write: Mutex<()>,
-}
-
-struct RemotePreparedWrite<'a> {
-    prepared: Box<dyn PreparedWriteBatch + 'a>,
-    address: InodeAddress,
-    _lease: Box<dyn Send + Sync>,
-    multiple: bool,
-}
-
-impl PreparedWriteBatch for RemotePreparedWrite<'_> {
-    fn publish(
-        self: Box<Self>,
-        check: &dyn Fn(&FileAttributes) -> Result<()>,
-    ) -> Result<Vec<usize>> {
-        let Self {
-            prepared,
-            address,
-            _lease,
-            ..
-        } = *self;
-        prepared.publish(&|attributes| check(&address.attributes(attributes.clone())?))
-    }
-
-    fn publish_group(
-        self: Box<Self>,
-        check: &dyn Fn(&FileAttributes) -> Result<()>,
-    ) -> WriteGroupResult {
-        let Self {
-            prepared,
-            address,
-            _lease,
-            multiple,
-        } = *self;
-        prepared
-            .publish_group(&|attrs| {
-                let route = if multiple {
-                    InodeAddress {
-                        local: attrs.inode,
-                        ..address
-                    }
-                } else {
-                    address
-                };
-                check(&route.attributes(attrs.clone())?)
-            })
-            .map_err(|failure| group_error(address.shard, failure))
-    }
 }
 
 impl RemoteExports {
@@ -179,29 +129,29 @@ impl RemoteExports {
         &self,
         shard: ShardId,
         modify: bool,
-        run: impl FnOnce(&RemoteExport, Box<dyn Send + Sync>) -> Result<T>,
+        run: impl FnOnce(&RemoteExport) -> Result<T>,
     ) -> Result<T> {
         if shard.0 == 0 {
             let Some(root) = &self.root_export else {
                 return Err(NfsError(if modify { ROFS } else { NOENT }));
             };
-            let lease: Box<dyn Send + Sync> = match self.directory.enter(root.dataset()) {
-                Ok(lease) => lease,
-                Err(model::Error::NotFound) => Box::new(()),
+            let _lease = match self.directory.enter(root.dataset()) {
+                Ok(lease) => Some(lease),
+                Err(model::Error::NotFound) => None,
                 Err(err) => return Err(NfsError::for_handle(err)),
             };
-            return run(root.as_ref(), lease);
+            return run(root.as_ref());
         }
         let share = self.share_by_slot(shard.0)?;
         if modify && share.read_only {
             return Err(NfsError(ROFS));
         }
-        let lease = self
+        let _lease = self
             .directory
             .enter(DatasetId(share.dataset))
             .map_err(NfsError::for_handle)?;
         let export = self.export_for_dataset(DatasetId(share.dataset))?;
-        run(export.as_ref(), lease)
+        run(export.as_ref())
     }
 
     fn run<T>(
@@ -211,7 +161,7 @@ impl RemoteExports {
         run: impl FnOnce(&RemoteExport, InodeAddress) -> Result<T>,
     ) -> Result<T> {
         let address = InodeAddress::decode(inode)?;
-        self.with_owner(address.shard, modify, |owner, _lease| run(owner, address))
+        self.with_owner(address.shard, modify, |owner| run(owner, address))
     }
 
     fn check_create_name(&self, directory: u64, name: &str) -> Result<()> {
@@ -283,7 +233,7 @@ impl RemoteExports {
         };
         if after < VIRTUAL_COOKIE && self.root_export.is_some() {
             let mut root_after = after;
-            page = self.with_owner(ShardId(0), false, |owner, _lease| {
+            page = self.with_owner(ShardId(0), false, |owner| {
                 loop {
                     let mut page = if plus {
                         owner.readdir_plus(EXPORT_ROOT, root_after, limit)?
@@ -479,71 +429,6 @@ impl FileSystem for RemoteExports {
         self.run(inode, true, |owner, address| {
             owner.write_checked(address.local, generation, change, offset, input)
         })
-    }
-
-    fn write_batch_limit(&self, inode: u64) -> Option<Result<usize>> {
-        self.run(inode, true, |owner, address| {
-            owner.write_batch_limit(address.local).transpose()
-        })
-        .transpose()
-    }
-
-    fn prepare_write_batch<'a>(
-        &self,
-        inode: u64,
-        writes: &[(u64, &'a [u8])],
-    ) -> Option<Result<Box<dyn PreparedWriteBatch + 'a>>> {
-        (|| {
-            let address = InodeAddress::decode(inode)?;
-            self.with_owner(address.shard, true, |owner, lease| {
-                Ok(owner
-                    .prepare_write_batch(address.local, writes)
-                    .transpose()?
-                    .map(|prepared| {
-                        Box::new(RemotePreparedWrite {
-                            prepared,
-                            address,
-                            _lease: lease,
-                            multiple: false,
-                        }) as Box<dyn PreparedWriteBatch + 'a>
-                    }))
-            })
-        })()
-        .transpose()
-    }
-
-    fn can_group_writes(&self, first: u64, second: u64) -> bool {
-        matches!((InodeAddress::decode(first), InodeAddress::decode(second)),
-            (Ok(a), Ok(b)) if a.shard == b.shard)
-    }
-
-    fn prepare_write_group<'a>(
-        &self,
-        writes: &[(u64, u64, &'a [u8])],
-    ) -> Option<Result<Box<dyn PreparedWriteBatch + 'a>>> {
-        (|| {
-            let mut entries = [(0, 0, &[][..]); 4];
-            let Some(entries) = entries.get_mut(..writes.len()) else {
-                return Ok(None);
-            };
-            let Some(address) = local_write_group(writes, entries)? else {
-                return Ok(None);
-            };
-            self.with_owner(address.shard, true, |owner, lease| {
-                Ok(owner
-                    .prepare_write_group(entries)
-                    .transpose()?
-                    .map(|prepared| {
-                        Box::new(RemotePreparedWrite {
-                            prepared,
-                            address,
-                            _lease: lease,
-                            multiple: true,
-                        }) as Box<dyn PreparedWriteBatch + 'a>
-                    }))
-            })
-        })()
-        .transpose()
     }
 
     fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> Result<()> {

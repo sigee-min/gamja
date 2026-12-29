@@ -1,15 +1,15 @@
 //! Single-export [`FileSystem`] implementation over `Arc<dyn FilesPort>`.
 
 use crate::{
-    filesystem::{FileSystem, PreparedWriteBatch, WriteGroupResult},
+    filesystem::FileSystem,
     wire::{NfsError, Result},
 };
 use contracts::files::{
     DirPage, FileAttributes, FileKind, FileSetAttributes, FilesExportInfo, FilesPort,
-    MAX_DIR_PAGE_LIMIT, MAX_WRITE_GROUP_OPS, WriteGroupError, WritePrecondition, WriteSlice,
+    MAX_DIR_PAGE_LIMIT,
 };
 use model::DatasetId;
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 /// Single-export `nfs::FileSystem` backed by `Arc<dyn contracts::files::FilesPort>`.
 pub struct RemoteExport {
@@ -26,72 +26,6 @@ impl RemoteExport {
 
     pub fn dataset(&self) -> DatasetId {
         self.info.dataset_id()
-    }
-}
-
-struct RemotePreparedWriteGroup<'a> {
-    port: Arc<dyn FilesPort>,
-    ops: [(u64, u64, &'a [u8]); MAX_WRITE_GROUP_OPS],
-    len: usize,
-}
-
-impl PreparedWriteBatch for RemotePreparedWriteGroup<'_> {
-    fn publish(
-        self: Box<Self>,
-        check: &dyn Fn(&FileAttributes) -> Result<()>,
-    ) -> Result<Vec<usize>> {
-        self.publish_group(check)
-            .map_err(WriteGroupError::into_error)
-    }
-
-    fn publish_group(
-        self: Box<Self>,
-        check: &dyn Fn(&FileAttributes) -> Result<()>,
-    ) -> WriteGroupResult {
-        // Verify caller-supplied attribute checks per unique inode before dispatching the
-        // remote write_group_slices, and bind each WriteSlice's expected_generation so the owner
-        // re-checks freshness atomically under its publication guard.
-        let ops = &self.ops[..self.len];
-        let mut preconditions: BTreeMap<u64, WritePrecondition> = BTreeMap::new();
-        for &(inode, _, _) in ops {
-            if preconditions.contains_key(&inode) {
-                continue;
-            }
-            let attrs = self
-                .port
-                .getattr(inode)
-                .map_err(|e| WriteGroupError::Rejected {
-                    inode,
-                    error: e.into(),
-                })?;
-            check(&attrs).map_err(|error| WriteGroupError::Rejected { inode, error })?;
-            preconditions.insert(
-                inode,
-                WritePrecondition {
-                    expected_generation: Some(attrs.generation),
-                    require_regular_file: true,
-                    caller_uid: None,
-                    caller_gids: Vec::new(),
-                },
-            );
-        }
-        let mut wire_ops = [WriteSlice {
-            inode: 0,
-            offset: 0,
-            data: &[],
-            precondition: None,
-        }; MAX_WRITE_GROUP_OPS];
-        for (dst, &(inode, offset, data)) in wire_ops.iter_mut().zip(ops) {
-            *dst = WriteSlice {
-                inode,
-                offset,
-                data,
-                precondition: preconditions.get(&inode),
-            };
-        }
-        self.port
-            .write_group_slices(&wire_ops[..self.len])
-            .map_err(|failure| failure.map_error(NfsError::from))
     }
 }
 
@@ -182,51 +116,6 @@ impl FileSystem for RemoteExport {
         self.port
             .write_checked(inode, generation, change, offset, input)
             .map_err(NfsError::from)
-    }
-
-    fn write_batch_limit(&self, _inode: u64) -> Option<Result<usize>> {
-        self.info
-            .write_batch_limit
-            .map(|limit| Ok(limit.min(MAX_WRITE_GROUP_OPS)))
-    }
-
-    fn prepare_write_batch<'a>(
-        &self,
-        inode: u64,
-        writes: &[(u64, &'a [u8])],
-    ) -> Option<Result<Box<dyn PreparedWriteBatch + 'a>>> {
-        if writes.is_empty() || writes.len() > MAX_WRITE_GROUP_OPS {
-            return None;
-        }
-        let mut ops = [(0, 0, &[][..]); MAX_WRITE_GROUP_OPS];
-        for (dst, &(offset, data)) in ops.iter_mut().zip(writes) {
-            *dst = (inode, offset, data);
-        }
-        Some(Ok(Box::new(RemotePreparedWriteGroup {
-            port: self.port.clone(),
-            ops,
-            len: writes.len(),
-        }) as Box<dyn PreparedWriteBatch + 'a>))
-    }
-
-    fn can_group_writes(&self, _first: u64, _second: u64) -> bool {
-        self.info.write_batch_limit.is_some()
-    }
-
-    fn prepare_write_group<'a>(
-        &self,
-        writes: &[(u64, u64, &'a [u8])],
-    ) -> Option<Result<Box<dyn PreparedWriteBatch + 'a>>> {
-        if writes.is_empty() || writes.len() > MAX_WRITE_GROUP_OPS {
-            return None;
-        }
-        let mut ops = [(0, 0, &[][..]); MAX_WRITE_GROUP_OPS];
-        ops[..writes.len()].copy_from_slice(writes);
-        Some(Ok(Box::new(RemotePreparedWriteGroup {
-            port: self.port.clone(),
-            ops,
-            len: writes.len(),
-        }) as Box<dyn PreparedWriteBatch + 'a>))
     }
 
     fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> Result<()> {

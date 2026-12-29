@@ -9,7 +9,7 @@ use contracts::{QuarantineSet, routing::ShardId};
 use gateway_kit::security::SecuritySyncTracker;
 use model::{Error, Result as ModelResult};
 use nfs::{
-    FileSystem, PreparedWriteBatch,
+    FileSystem,
     filesystem::routing::{DIRECTORY_PAGE_MAX, EXPORT_ROOT, InodeAddress},
     remote::RemoteExports,
     wire::{EXIST, INVAL, NOENT, NfsError, ROFS, Result as NfsResult, SERVERFAULT, STALE, XDEV},
@@ -175,25 +175,6 @@ impl UnifiedExports {
         } else {
             self.base.readdir(directory, after_cookie, limit)
         }
-    }
-}
-
-struct ProjPreparedBatch<'a> {
-    inner: Box<dyn PreparedWriteBatch + 'a>,
-    shard: ShardId,
-}
-
-impl PreparedWriteBatch for ProjPreparedBatch<'_> {
-    fn publish(
-        self: Box<Self>,
-        check: &dyn Fn(&FileAttributes) -> NfsResult<()>,
-    ) -> NfsResult<Vec<usize>> {
-        let shard = self.shard;
-        self.inner.publish(&|attrs| {
-            let mut qualified = attrs.clone();
-            qualified.inode = InodeAddress::encode(shard, attrs.inode)?;
-            check(&qualified)
-        })
     }
 }
 
@@ -419,53 +400,6 @@ impl FileSystem for UnifiedExports {
         }
         self.base
             .write_checked(inode, generation, change, offset, input)
-    }
-
-    fn write_batch_limit(&self, inode: u64) -> Option<NfsResult<usize>> {
-        match InodeAddress::decode(inode) {
-            Ok(addr) if addr.shard.0 >= PROJ_FIRST_SHARD => self
-                .with_projection(inode, true, |_, local, e| {
-                    e.write_batch_limit(local).transpose()
-                })
-                .transpose()
-                .and_then(|res| res.transpose()),
-            _ => self.base.write_batch_limit(inode),
-        }
-    }
-
-    fn prepare_write_batch<'a>(
-        &self,
-        inode: u64,
-        writes: &[(u64, &'a [u8])],
-    ) -> Option<NfsResult<Box<dyn PreparedWriteBatch + 'a>>> {
-        let Ok(addr) = InodeAddress::decode(inode) else {
-            return self.base.prepare_write_batch(inode, writes);
-        };
-        if addr.shard.0 < PROJ_FIRST_SHARD {
-            return self.base.prepare_write_batch(inode, writes);
-        }
-        let Ok(state) = self.proj_state() else {
-            return Some(Err(NfsError(STALE)));
-        };
-        if state.read_only {
-            return Some(Err(NfsError(ROFS)));
-        }
-        let export = match state.export_for_shard(addr.shard) {
-            Ok(e) => e,
-            Err(err) => return Some(Err(err)),
-        };
-        export.prepare_write_batch(addr.local, writes).map(|res| {
-            res.map(|inner| {
-                Box::new(ProjPreparedBatch {
-                    inner,
-                    shard: addr.shard,
-                }) as Box<dyn PreparedWriteBatch + 'a>
-            })
-            .map_err(|err| match err {
-                NfsError(NOENT) => state.classify_missing_handle_error(addr.shard),
-                other => other,
-            })
-        })
     }
 
     fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> NfsResult<()> {

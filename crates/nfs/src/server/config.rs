@@ -15,7 +15,6 @@ pub struct Config {
     pub allowed_peer_cidrs: Vec<(IpAddr, u8)>,
     pub root_squash: bool,
     pub read_only: bool,
-    pub cross_inode_write_groups: bool,
     pub max_connections: usize,
     pub max_record_bytes: usize,
     pub max_reply_bytes: usize,
@@ -34,7 +33,6 @@ impl std::fmt::Debug for Config {
             .field("allowed_peer_cidrs", &self.allowed_peer_cidrs)
             .field("root_squash", &self.root_squash)
             .field("read_only", &self.read_only)
-            .field("cross_inode_write_groups", &self.cross_inode_write_groups)
             .field("max_connections", &self.max_connections)
             .field("max_record_bytes", &self.max_record_bytes)
             .field("max_reply_bytes", &self.max_reply_bytes)
@@ -59,7 +57,6 @@ impl Config {
             allowed_peer_cidrs: Vec::new(),
             root_squash: true,
             read_only: false,
-            cross_inode_write_groups: false,
             max_connections: 16,
             max_record_bytes: 1024 * 1024,
             max_reply_bytes: 1024 * 1024,

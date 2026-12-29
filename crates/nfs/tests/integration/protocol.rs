@@ -35,10 +35,9 @@ fn open_op(cid: u64, owner: &[u8], seqid: u32, openhow: OpenFlag4, claim: OpenCl
 #[test]
 fn independent_client_opens_confirms_writes_renames_reads_and_closes() {
     let fs = Arc::new(RealNfsFs::new());
-    let srv = start_srv(
-        fs.clone(),
-        Config::with_tables(Arc::new(MemoryTableStore::default()).client()),
-    );
+    let mut cfg = Config::with_tables(Arc::new(MemoryTableStore::default()).client());
+    (cfg.max_io_bytes, cfg.max_record_bytes, cfg.max_replay_bytes) = (4096, 5120, 16 * 1024);
+    let srv = start_srv(fs.clone(), cfg);
     let mut c = Client::connect(srv.local_addr());
     let (root, id) = (c.root(), c.identity(b"client-a"));
     let mut empty = Encoder::default();
@@ -96,6 +95,31 @@ fn independent_client_opens_confirms_writes_renames_reads_and_closes() {
         list.status == 0
             && matches!(&list.results[1].data, ResOpData::Readdir { entries, eof: true, .. } if entries.len() == 1 && entries[0].name == "renamed")
     );
+    let (b0, b1, mut raw_w0) = (vec![b'a'; 4096], vec![b'b'; 4096], Vec::new());
+    CompoundArgs {
+        tag: "w0".into(),
+        minorversion: 0,
+        ops: vec![ArgOp::Putfh(file.clone()), op_write(sid, 0, 0, &b0)],
+    }
+    .pack(&mut raw_w0)
+    .unwrap();
+    let r0 = c.raw(&raw_w0, Some(901));
+    for r in [
+        CompoundRes::unpack(&mut &r0[24..]).unwrap().0,
+        c.fh(&file, op_write(sid, 4096, 0, &b1)),
+        c.fh(&file, op_write(sid, 4096, 0, b"tail-override!!!")),
+    ] {
+        assert!(
+            r.status == 0 && matches!(r.results[1].data, ResOpData::WriteRes { committed: 2, .. })
+        );
+    }
+    assert!(c.raw(&raw_w0, Some(901)) == r0 && fs.write_checked_calls() == 4);
+    assert!(c.fh(&file, op_write(sid, u64::MAX, 2, b"x")).status == wire::FBIG);
+    let d = fs.read_bytes(2);
+    assert!(d[..4096] == b0 && &d[4096..4112] == b"tail-override!!!" && d[4112..] == b1[16..]);
+    let mut big = TcpStream::connect(srv.local_addr()).unwrap();
+    let _ = big.write_all(&(0x8000_0000u32 | 5200u32).to_be_bytes());
+    assert!(matches!(big.read(&mut [0; 1]), Ok(0) | Err(_)));
     for _ in 0..2 {
         assert_eq!(c.fh(&file, op_close(2, sid)).status, 0);
     }

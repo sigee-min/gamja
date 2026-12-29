@@ -1,5 +1,4 @@
 //! Bounded TCP workers and export policy. AUTH_SYS is for explicitly trusted peers.
-mod batch;
 mod compound;
 mod config;
 mod expiry_persist;
@@ -7,8 +6,6 @@ mod stable_write;
 mod state_io;
 mod worker;
 pub use config::Config;
-#[cfg(test)]
-use worker::process;
 use worker::{send_pair, send_record};
 mod operations;
 mod reads;

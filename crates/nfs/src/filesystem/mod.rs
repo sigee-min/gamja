@@ -1,32 +1,14 @@
 //! Persistent inode contract. Names are directory entries, never file handles.
 pub mod routing;
 
-use crate::wire::{NfsError, Result};
-use contracts::files::{DirPage, FileAttributes, FileKind, FileSetAttributes, WriteGroupError};
+use crate::wire::Result;
+use contracts::files::{DirPage, FileAttributes, FileKind, FileSetAttributes};
 
+/// Full persistent inode filesystem contract served by the NFSv4 server.
+///
 /// All modifying operations must be persistent before returning success.
 /// Implementations must confine inode resolution to this export and preserve opened
 /// inode data after unlink until its final open reference is released.
-/// Memory-only one-shot preparation. Drop publishes nothing; publish errors are never retried.
-pub trait PreparedWriteBatch: Send {
-    /// Authoritative attributes must be checked before append; check is pure and takes no state/I/O locks.
-    fn publish(
-        self: Box<Self>,
-        check: &dyn Fn(&FileAttributes) -> Result<()>,
-    ) -> Result<Vec<usize>>;
-
-    fn publish_group(
-        self: Box<Self>,
-        check: &dyn Fn(&FileAttributes) -> Result<()>,
-    ) -> WriteGroupResult {
-        self.publish(check).map_err(WriteGroupError::failed)
-    }
-}
-
-/// NFS-status instantiation of the single [`WriteGroupError`] contract.
-pub type WriteGroupResult = std::result::Result<Vec<usize>, WriteGroupError<NfsError>>;
-
-/// Full persistent inode filesystem contract served by the NFSv4 server.
 pub trait FileSystem: Send + Sync + 'static {
     fn export_id(&self) -> [u8; 16];
     fn fsid(&self, _inode: u64) -> Result<[u8; 16]> {
@@ -72,35 +54,6 @@ pub trait FileSystem: Send + Sync + 'static {
         input: &[u8],
     ) -> Result<usize> {
         self.write(inode, offset, input)
-    }
-    /// Optional native batch capacity. This read-only query must not publish filesystem changes.
-    /// None or a limit < 2 keeps the single-write path.
-    fn write_batch_limit(&self, _inode: u64) -> Option<Result<usize>> {
-        None
-    }
-    /// Reserve receive-buffer capacity before allocation/consumption. None has no effects.
-    /// The owned lease must remain alive until the corresponding allocation is dropped.
-    fn reserve_write_buffer(&self, _inode: u64, _bytes: usize) -> Option<Result<Box<dyn Send>>> {
-        None
-    }
-    fn prepare_write_batch<'a>(
-        &self,
-        _inode: u64,
-        _writes: &[(u64, &'a [u8])],
-    ) -> Option<Result<Box<dyn PreparedWriteBatch + 'a>>> {
-        None
-    }
-    /// Pure owner check before consuming a peeked record, charged to the first owner's budget.
-    fn can_group_writes(&self, _first: u64, _second: u64) -> bool {
-        false
-    }
-    /// Memory-only preparation. A refusal or error may be re-dispatched independently.
-    /// No data or metadata may be published before `publish_group`.
-    fn prepare_write_group<'a>(
-        &self,
-        _writes: &[(u64, u64, &'a [u8])],
-    ) -> Option<Result<Box<dyn PreparedWriteBatch + 'a>>> {
-        None
     }
 
     fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> Result<()>;

@@ -1,4 +1,4 @@
-use super::{Operation, Shared, Stage, Trace, batch, compound, reads, request_trace, stable_write};
+use super::{Operation, Shared, Stage, Trace, compound, reads, request_trace, stable_write};
 use crate::{rpc, wire::*};
 use bytes::Bytes;
 use std::{
@@ -90,27 +90,15 @@ pub(super) fn serve_record(
     let digest = *blake3::hash(&bytes).as_bytes();
     if let Some(response) = shared.replays.lookup(peer, digest)? {
         if let Some(trace) = trace
-            && batch::shape::parse(&bytes, &shared.config).is_some()
+            && stable_write::parse(&bytes, &shared.config).is_some()
         {
             trace.set_operation(Operation::Write);
         }
         drop(request);
         return send_record(stream, &response, trace);
     }
-    if let Some(completed) =
-        batch::dispatch(stream, &bytes, digest, bytes.capacity(), peer, shared)?
-    {
-        if let Some(trace) = trace {
-            trace.set_operation(Operation::Write);
-        }
-        mark_reply(trace);
-        let _send = trace.map(|trace| trace.span(Stage::Send));
-        completed.send(bytes, request, stream)?;
-        mark_sent(trace);
-        return Ok(());
-    }
     if let Some(trace) = trace
-        && batch::shape::parse(&bytes, &shared.config).is_some()
+        && stable_write::parse(&bytes, &shared.config).is_some()
     {
         trace.set_operation(Operation::Write);
     }
@@ -166,23 +154,6 @@ pub(super) fn send_pair(
     rpc::write_pair(stream, first, second)?;
     mark_sent(trace);
     Ok(())
-}
-
-#[cfg(test)]
-pub(super) fn process(
-    bytes: &[u8],
-    peer: IpAddr,
-    shared: &Shared,
-    trace: Option<&Trace>,
-) -> io::Result<Bytes> {
-    if let Some(response) = compound::CompoundExecutor::try_serve_readonly(bytes, shared, trace)? {
-        return Ok(Bytes::from(response));
-    }
-    let digest = *blake3::hash(bytes).as_bytes();
-    if let Some(response) = shared.replays.lookup(peer, digest)? {
-        return Ok(response);
-    }
-    process_miss(bytes, peer, digest, shared, trace)
 }
 
 fn process_miss(
