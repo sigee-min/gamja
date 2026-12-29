@@ -8,21 +8,13 @@ use tokio::{
     task::JoinHandle,
 };
 
-pub(crate) const DEFAULT_IO_WORKER_MIN: usize = 2;
-pub(crate) const DEFAULT_IO_WORKER_MAX: usize = 16;
-pub(crate) const ENV_IO_WORKER_MAX: usize = 64;
+const DEFAULT_IO_WORKER_MIN: usize = 2;
+const DEFAULT_IO_WORKER_MAX: usize = 16;
+const ENV_IO_WORKER_MAX: usize = 64;
 
-/// Compute the CPU-aware default Tokio multi-thread I/O worker count.
-///
-/// Defaults to `std::thread::available_parallelism().clamp(2, 16)` (falling back to `2` when
-/// unavailable) and honors a valid `GAMJA_IO_WORKER_THREADS` override (`>= 1`, clamped to `1..=64`).
-pub fn default_io_worker_threads() -> usize {
-    resolve_io_worker_threads(std::env::var(env::IO_WORKER_THREADS).ok().as_deref())
-}
-
-pub(crate) fn resolve_io_worker_threads(env_override: Option<&str>) -> usize {
-    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(parsed) = raw.parse::<usize>()
+fn default_io_worker_threads() -> usize {
+    if let Ok(raw) = std::env::var(env::IO_WORKER_THREADS)
+        && let Ok(parsed) = raw.trim().parse::<usize>()
         && parsed >= 1
     {
         return parsed.clamp(1, ENV_IO_WORKER_MAX);
@@ -34,24 +26,17 @@ pub(crate) fn resolve_io_worker_threads(env_override: Option<&str>) -> usize {
 
 /// Multi-thread Tokio runtime configuration for async stateless gateways.
 #[derive(Clone, Copy, Debug)]
-pub enum GatewayRuntime {
-    MultiThread {
-        worker_threads: usize,
-        max_blocking_workers: Option<usize>,
-        thread_keep_alive: Option<Duration>,
-        shutdown_timeout: Duration,
-    },
+pub struct GatewayRuntime {
+    worker_threads: usize,
+    max_blocking_workers: Option<usize>,
+    thread_keep_alive: Option<Duration>,
+    shutdown_timeout: Duration,
 }
 
 impl GatewayRuntime {
     /// Multi-thread Tokio runtime matching `gamja-console`.
     pub const fn multi_thread(worker_threads: usize) -> Self {
-        Self::MultiThread {
-            worker_threads,
-            max_blocking_workers: None,
-            thread_keep_alive: None,
-            shutdown_timeout: Duration::from_secs(10),
-        }
+        Self::multi_thread_with_blocking(worker_threads, None)
     }
 
     /// Multi-thread Tokio runtime with explicit I/O worker and blocking-pool limits.
@@ -59,7 +44,7 @@ impl GatewayRuntime {
         worker_threads: usize,
         max_blocking_workers: Option<usize>,
     ) -> Self {
-        Self::MultiThread {
+        Self {
             worker_threads,
             max_blocking_workers,
             thread_keep_alive: None,
@@ -68,77 +53,39 @@ impl GatewayRuntime {
     }
 
     /// Configure the idle keep-alive duration for blocking pool threads.
-    pub const fn with_thread_keep_alive(self, keep_alive: Duration) -> Self {
-        let Self::MultiThread {
-            worker_threads,
-            max_blocking_workers,
-            shutdown_timeout,
-            ..
-        } = self;
-        Self::MultiThread {
-            worker_threads,
-            max_blocking_workers,
-            thread_keep_alive: Some(keep_alive),
-            shutdown_timeout,
-        }
-    }
-
-    /// CPU-aware multi-thread Tokio runtime using [`default_io_worker_threads`].
-    pub fn auto_multi_thread(max_blocking_workers: Option<usize>) -> Self {
-        Self::multi_thread_with_blocking(default_io_worker_threads(), max_blocking_workers)
+    pub const fn with_thread_keep_alive(mut self, keep_alive: Duration) -> Self {
+        self.thread_keep_alive = Some(keep_alive);
+        self
     }
 
     /// Build a multi-thread runtime from optional explicit I/O worker count and blocking pool cap.
     pub fn from_io_limits(io_worker_threads: Option<usize>, max_blocking_workers: usize) -> Self {
-        match io_worker_threads {
-            Some(workers) => Self::multi_thread_with_blocking(workers, Some(max_blocking_workers)),
-            None => Self::auto_multi_thread(Some(max_blocking_workers)),
-        }
+        let workers = io_worker_threads.unwrap_or_else(default_io_worker_threads);
+        Self::multi_thread_with_blocking(workers, Some(max_blocking_workers))
     }
 
     /// Configured Tokio I/O worker thread count.
     pub const fn worker_threads(&self) -> usize {
-        let Self::MultiThread { worker_threads, .. } = *self;
-        worker_threads
+        self.worker_threads
     }
 
     /// Optional Tokio blocking worker cap.
     pub const fn max_blocking_workers(&self) -> Option<usize> {
-        let Self::MultiThread {
-            max_blocking_workers,
-            ..
-        } = *self;
-        max_blocking_workers
+        self.max_blocking_workers
     }
 
     /// Optional idle keep-alive duration for Tokio blocking pool threads.
     pub const fn thread_keep_alive(&self) -> Option<Duration> {
-        let Self::MultiThread {
-            thread_keep_alive, ..
-        } = *self;
-        thread_keep_alive
+        self.thread_keep_alive
     }
 
-    pub(crate) fn shutdown_timeout(self) -> Duration {
-        let Self::MultiThread {
-            shutdown_timeout, ..
-        } = self;
-        shutdown_timeout
-    }
-
-    pub(crate) fn build(self) -> Result<tokio::runtime::Runtime> {
-        let Self::MultiThread {
-            worker_threads,
-            max_blocking_workers,
-            thread_keep_alive,
-            ..
-        } = self;
+    fn build(self) -> Result<tokio::runtime::Runtime> {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
-        builder.worker_threads(worker_threads.max(1));
-        if let Some(workers) = max_blocking_workers {
+        builder.worker_threads(self.worker_threads.max(1));
+        if let Some(workers) = self.max_blocking_workers {
             builder.max_blocking_threads(workers.max(1));
         }
-        if let Some(keep_alive) = thread_keep_alive {
+        if let Some(keep_alive) = self.thread_keep_alive {
             builder.thread_keep_alive(keep_alive);
         }
         builder.enable_all();
@@ -175,19 +122,10 @@ where
     Shutdown: FnOnce(N) -> ShutFut,
     ShutFut: Future<Output = Result<()>>,
 {
-    let runtime = runtime_spec.build()?;
-    let result = runtime.block_on(async move {
-        let node = start().await?;
-        let signal_result = wait_shutdown_signal().await;
-        let drain_result = shutdown(node).await;
-        signal_result.and(drain_result)
-    });
-    runtime.shutdown_timeout(runtime_spec.shutdown_timeout());
-    result
+    run_async(runtime_spec, start, |_| std::future::pending(), shutdown)
 }
 
-/// Run an async gateway lifecycle that also monitors an unexpected listener/node exit future.
-pub fn run_async<N, Start, StartFut, WaitExit, ExitFut, Shutdown, ShutFut>(
+fn run_async<N, Start, StartFut, WaitExit, ExitFut, Shutdown, ShutFut>(
     runtime_spec: GatewayRuntime,
     start: Start,
     wait_exit: WaitExit,
@@ -218,13 +156,11 @@ where
         let drain_result = shutdown(node).await;
         signal_result.and(drain_result)
     });
-    runtime.shutdown_timeout(runtime_spec.shutdown_timeout());
+    runtime.shutdown_timeout(runtime_spec.shutdown_timeout);
     result
 }
 
-/// Run a synchronous/blocking-node gateway lifecycle (e.g. `gamja-gw-nfs`), awaiting
-/// OS shutdown signals on a lightweight single-threaded runtime before draining the node.
-pub fn run_sync_gateway<N, Start, Shutdown>(start: Start, shutdown: Shutdown) -> Result<()>
+fn run_sync_gateway<N, Start, Shutdown>(start: Start, shutdown: Shutdown) -> Result<()>
 where
     Start: FnOnce() -> Result<N>,
     Shutdown: FnOnce(N) -> Result<()>,
@@ -246,8 +182,7 @@ where
     signal_result.and(shutdown_result)
 }
 
-/// Emit the canonical structured `"ready"` startup log line for a gateway daemon.
-pub fn log_gateway_ready(
+fn log_gateway_ready(
     service: &str,
     endpoint_label: &str,
     endpoint_addr: &SocketAddr,
@@ -409,31 +344,13 @@ pub fn spawn_periodic_blocking_task<F>(
     component: &'static str,
     task_name: &'static str,
     interval: Duration,
-    stopping: watch::Receiver<bool>,
-    tick: F,
-) -> JoinHandle<()>
-where
-    F: Fn() -> Result<()> + Send + Sync + 'static,
-{
-    spawn_periodic_blocking_task_with_schedule(
-        component,
-        task_name,
-        JitterSchedule::new_default(interval),
-        stopping,
-        tick,
-    )
-}
-
-fn spawn_periodic_blocking_task_with_schedule<F>(
-    component: &'static str,
-    task_name: &'static str,
-    mut schedule: JitterSchedule,
     mut stopping: watch::Receiver<bool>,
     tick: F,
 ) -> JoinHandle<()>
 where
     F: Fn() -> Result<()> + Send + Sync + 'static,
 {
+    let mut schedule = JitterSchedule::new_default(interval);
     let tick = Arc::new(tick);
     tokio::spawn(async move {
         let mut first_wait = true;
@@ -457,7 +374,12 @@ where
             if *stopping.borrow() {
                 break;
             }
-            let wait_dur = next_periodic_wait(&mut schedule, &mut first_wait);
+            let wait_dur = if first_wait {
+                first_wait = false;
+                schedule.initial_phase()
+            } else {
+                schedule.next_bounded_interval()
+            };
             tokio::select! {
                 biased;
                 changed = stopping.changed() => {
@@ -469,13 +391,4 @@ where
             }
         }
     })
-}
-
-fn next_periodic_wait(schedule: &mut JitterSchedule, first_wait: &mut bool) -> Duration {
-    if *first_wait {
-        *first_wait = false;
-        schedule.initial_phase()
-    } else {
-        schedule.next_bounded_interval()
-    }
 }

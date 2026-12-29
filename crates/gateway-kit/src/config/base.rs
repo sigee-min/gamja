@@ -7,10 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use transport::{BootstrapConfig, BootstrapSettings};
 
-/// Minimum graceful drain timeout (seconds) shared by stateless gateways.
-pub const MIN_DRAIN_TIMEOUT_SECS: u64 = 5;
-/// Maximum graceful drain timeout (seconds) shared by stateless gateways.
-pub const MAX_DRAIN_TIMEOUT_SECS: u64 = 600;
+const MIN_DRAIN_TIMEOUT_SECS: u64 = 5;
+const MAX_DRAIN_TIMEOUT_SECS: u64 = 600;
 
 /// Static descriptor capturing a gateway's shared config metadata, env keys, and error strings.
 #[derive(Clone, Copy, Debug)]
@@ -118,7 +116,7 @@ impl BaseConfigWire {
     }
 
     /// Materialize [`BaseConfig`], falling back to `default_bind` when `bind` was omitted.
-    pub fn into_base(self, default_bind: SocketAddr) -> BaseConfig {
+    pub(crate) fn into_base(self, default_bind: SocketAddr) -> BaseConfig {
         self.into_base_with_drain(default_bind, default_drain_secs())
     }
 
@@ -195,18 +193,12 @@ impl BaseConfig {
         BootstrapSettings::resolve(self.bootstrap.as_ref(), service_name)
     }
 
-    /// Validate shared drain timeout bounds (`5..=600` seconds).
-    pub fn validate_drain_timeout(&self, err_msg: &'static str) -> Result<()> {
-        if !(MIN_DRAIN_TIMEOUT_SECS..=MAX_DRAIN_TIMEOUT_SECS).contains(&self.drain_timeout_seconds)
-        {
-            return Err(Error::InvalidArgument(err_msg.into()));
-        }
-        Ok(())
-    }
-
     /// Validate shared drain timeout, distinct listener/metrics ports, and optional bootstrap config.
     fn validate_common(&self, spec: &BaseSpec) -> Result<()> {
-        self.validate_drain_timeout(spec.invalid_limits_err)?;
+        if !(MIN_DRAIN_TIMEOUT_SECS..=MAX_DRAIN_TIMEOUT_SECS).contains(&self.drain_timeout_seconds)
+        {
+            return Err(Error::InvalidArgument(spec.invalid_limits_err.into()));
+        }
         check_distinct_port(self.bind, self.metrics_bind, spec.port_collision_err)?;
         if self.bootstrap.is_some() {
             let _ = self.build_bootstrap_config(spec.service_name)?;
@@ -233,7 +225,48 @@ impl BaseConfig {
         F: Fn(&str) -> Option<String>,
     {
         self.apply_env_without_planes(env, spec)?;
-        env.apply_plane_isolation(&mut self.plane_isolation)
+        let mut wire = self.plane_isolation.unwrap_or_default();
+        let mut changed = false;
+        for (slot, max_conc, rps, burst) in [
+            (
+                &mut wire.preauth,
+                env::PREAUTH_MAX_CONCURRENT,
+                env::PREAUTH_RATE_LIMIT_RPS,
+                env::PREAUTH_BURST,
+            ),
+            (
+                &mut wire.control,
+                env::CP_MAX_CONCURRENT,
+                env::CP_RATE_LIMIT_RPS,
+                env::CP_BURST,
+            ),
+            (
+                &mut wire.data,
+                env::DP_MAX_CONCURRENT,
+                env::DP_RATE_LIMIT_RPS,
+                env::DP_BURST,
+            ),
+        ] {
+            let mut b = slot.unwrap_or_default();
+            let prev = b;
+            if let Some(v) = crate::config::parse_env(env, max_conc, None)? {
+                b.max_concurrent = Some(v);
+            }
+            if let Some(v) = crate::config::parse_env(env, rps, None)? {
+                b.rate_limit_rps = Some(v);
+            }
+            if let Some(v) = crate::config::parse_env(env, burst, None)? {
+                b.burst = Some(v);
+            }
+            if b != prev {
+                *slot = Some(b);
+                changed = true;
+            }
+        }
+        if changed {
+            self.plane_isolation = Some(wire);
+        }
+        Ok(())
     }
 
     /// Apply listener, timeout and bootstrap settings for services without plane admission.
@@ -243,10 +276,28 @@ impl BaseConfig {
     {
         env.set_parsed(spec.bind_env_key, &mut self.bind, spec.invalid_bind_err)?;
         env.set_metrics_bind(&mut self.metrics_bind)?;
-        env.apply_drain_and_agent_wait(
+        env.set_parsed(
+            env::DRAIN_TIMEOUT_SECS,
             &mut self.drain_timeout_seconds,
-            &mut self.agent_wait_seconds,
+            "invalid GAMJA_DRAIN_TIMEOUT_SECS",
         )?;
-        env.apply_bootstrap_settings(&mut self.bootstrap)
+        env.set_parsed(
+            env::AGENT_WAIT_SECS,
+            &mut self.agent_wait_seconds,
+            "invalid GAMJA_AGENT_WAIT_SECS",
+        )?;
+        if env.has(env::CONTROLLER) || env.has(env::AGENT) {
+            let boot = BootstrapConfig::from_env_with(env.getter())?;
+            self.bootstrap = Some(BootstrapSettings::from(boot));
+        }
+        if let Some(boot) = self.bootstrap.as_mut() {
+            if let Some(raw) = (env.getter())(env::CERT_DNS) {
+                boot.cert_dns = model::text::split_csv(&raw);
+            }
+            if let Some(raw) = (env.getter())(env::CERT_IPS) {
+                boot.cert_ips = model::text::split_csv(&raw);
+            }
+        }
+        Ok(())
     }
 }

@@ -1,11 +1,9 @@
 //! Unified HTTP/2 + HTTP/1.1 connection server, hot-reloadable mTLS listener loop,
 //! fail-closed `PeerRole` allowlist enforcement, and graceful drain.
 
-#[cfg(feature = "http-mtls")]
-use super::h2::read_h2_startup_bounded;
 use super::h2::{
     DetectedProtocol, Http2Tuning, PrefixedIo, build_http1_builder, build_http2_builder,
-    detect_protocol_bounded, normalize_h2_authority_host,
+    normalize_h2_authority_host, read_startup_bounded,
 };
 use bytes::Bytes;
 use contracts::controller::PeerRole;
@@ -77,13 +75,8 @@ impl HttpServerConfig {
         drain_timeout: Duration,
     ) -> Self {
         Self {
-            max_connections,
-            header_timeout,
-            drain_timeout,
             http2: Http2Tuning::streaming(),
-            require_tls_on_non_loopback: true,
-            allowed_roles: None,
-            http1_reuse_reserve: None,
+            ..Self::api(max_connections, header_timeout, drain_timeout)
         }
     }
 
@@ -227,8 +220,9 @@ async fn serve_http_connection<I, F, Fut, B>(
         }
         #[cfg(feature = "http-mtls")]
         ConnectionProtocol::Http2Only => {
-            let Some(prefix) =
-                read_h2_startup_bounded(&mut stream, config.header_timeout, &mut conn_stop).await
+            let Some((_, prefix)) =
+                read_startup_bounded(&mut stream, config.header_timeout, &mut conn_stop, false)
+                    .await
             else {
                 return;
             };
@@ -238,7 +232,8 @@ async fn serve_http_connection<I, F, Fut, B>(
         ConnectionProtocol::Auto => {
             let started = tokio::time::Instant::now();
             let Some((detected, prefix)) =
-                detect_protocol_bounded(&mut stream, config.header_timeout, &mut conn_stop).await
+                read_startup_bounded(&mut stream, config.header_timeout, &mut conn_stop, true)
+                    .await
             else {
                 return;
             };

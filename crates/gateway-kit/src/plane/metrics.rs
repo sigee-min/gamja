@@ -84,16 +84,6 @@ pub struct PlaneMetricsSnapshot {
 }
 
 impl PlaneMetricsSnapshot {
-    /// Return the counter snapshot for a specific admission plane.
-    #[must_use]
-    pub const fn for_plane(&self, plane: AdmissionPlane) -> PlaneCounterSnapshot {
-        match plane {
-            AdmissionPlane::PreAuth => self.preauth,
-            AdmissionPlane::Control => self.control,
-            AdmissionPlane::Data => self.data,
-        }
-    }
-
     /// Render Prometheus OpenMetrics text for all three planes without dynamic
     /// metric-name allocation.
     #[must_use]
@@ -105,28 +95,24 @@ impl PlaneMetricsSnapshot {
             (AdmissionPlane::Data.as_str(), self.data),
         ];
 
-        out.push_str(
-            "# HELP gamja_gateway_plane_inflight Current in-flight requests per gateway isolation plane.\n\
-             # TYPE gamja_gateway_plane_inflight gauge\n",
-        );
-        for (label, snap) in planes {
-            let _ = writeln!(
-                out,
-                "gamja_gateway_plane_inflight{{plane=\"{label}\"}} {}",
-                snap.inflight
-            );
-        }
-
-        out.push_str(
-            "# HELP gamja_gateway_plane_admitted_total Total admitted requests per gateway isolation plane.\n\
-             # TYPE gamja_gateway_plane_admitted_total counter\n",
-        );
-        for (label, snap) in planes {
-            let _ = writeln!(
-                out,
-                "gamja_gateway_plane_admitted_total{{plane=\"{label}\"}} {}",
-                snap.admitted_total
-            );
+        for (name, help, kind, field) in [
+            (
+                "gamja_gateway_plane_inflight",
+                "Current in-flight requests per gateway isolation plane.",
+                "gauge",
+                (|s: PlaneCounterSnapshot| s.inflight) as fn(PlaneCounterSnapshot) -> u64,
+            ),
+            (
+                "gamja_gateway_plane_admitted_total",
+                "Total admitted requests per gateway isolation plane.",
+                "counter",
+                |s| s.admitted_total,
+            ),
+        ] {
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+            for (label, snap) in planes {
+                let _ = writeln!(out, "{name}{{plane=\"{label}\"}} {}", field(snap));
+            }
         }
 
         out.push_str(
@@ -136,13 +122,9 @@ impl PlaneMetricsSnapshot {
         for (label, snap) in planes {
             let _ = writeln!(
                 out,
-                "gamja_gateway_plane_rejected_total{{plane=\"{label}\",reason=\"concurrency\"}} {}",
-                snap.rejected_concurrency_total
-            );
-            let _ = writeln!(
-                out,
-                "gamja_gateway_plane_rejected_total{{plane=\"{label}\",reason=\"rate_limit\"}} {}",
-                snap.rejected_rate_limit_total
+                "gamja_gateway_plane_rejected_total{{plane=\"{label}\",reason=\"concurrency\"}} {}\n\
+                 gamja_gateway_plane_rejected_total{{plane=\"{label}\",reason=\"rate_limit\"}} {}",
+                snap.rejected_concurrency_total, snap.rejected_rate_limit_total
             );
         }
 

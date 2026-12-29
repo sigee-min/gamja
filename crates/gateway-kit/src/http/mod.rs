@@ -35,8 +35,8 @@ pub use cluster_tls::{
     ClusterTlsReloader, ClusterTlsSlot, ListenerTlsAcceptor, MAX_TLS_PEM_BYTES, VerifiedPeer,
     serve_api_http, verified_edge_peer, verified_peer,
 };
-pub use deadline::{DeadlineBody, DeadlineLease, GENERATED_ERROR_WRITE_BUDGET, PermitLease};
-pub use h2::{Http2Tuning, build_http1_builder, build_http2_builder, normalize_h2_authority_host};
+pub use deadline::{DeadlineBody, DeadlineLease, PermitLease};
+pub use h2::Http2Tuning;
 #[cfg(feature = "http-mtls")]
 pub use id_vault_sts::{ID_VAULT_CONNECT_TIMEOUT, ID_VAULT_REQUEST_TIMEOUT, IdVaultStsClient};
 #[cfg(feature = "http-mtls")]
