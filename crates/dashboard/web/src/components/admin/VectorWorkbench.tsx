@@ -12,8 +12,7 @@ export function VectorWorkbench({
   tables: TableOverviewView[];
   csrfToken: string;
 }) {
-  const searchable = tables.find((x) => x.vector_indexes.length || x.multi_vector_indexes.length);
-  const state = useWorkbenchState({ tables, selectedTableName: searchable?.name, csrfToken });
+  const state = useWorkbenchState(tables, csrfToken);
 
   return (
     <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[24rem_minmax(0,1fr)]">

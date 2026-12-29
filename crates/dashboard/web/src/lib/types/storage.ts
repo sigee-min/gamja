@@ -221,11 +221,6 @@ export interface BranchScope {
   target: string;
 }
 
-export interface BranchRequestOptions {
-  branchName?: string | null;
-  asOfMs?: number | null;
-}
-
 export type AsOfPoint =
   | { kind: 'latest' }
   | { kind: 'generation'; value: number }
