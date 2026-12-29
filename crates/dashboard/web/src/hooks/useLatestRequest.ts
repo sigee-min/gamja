@@ -79,22 +79,15 @@ export function useLatestRequest(): LatestRequestGuard {
       onFinally?: () => void,
     ): Promise<void> => {
       const token = begin();
-      let outcome: { ok: true; value: T } | { ok: false; error: unknown };
       try {
-        outcome = { ok: true, value: await fn() };
+        const value = await fn();
+        if (!isCurrent(token)) {
+          return;
+        }
+        onSuccess(value);
       } catch (error) {
-        outcome = { ok: false, error };
-      }
-
-      if (!isCurrent(token)) {
-        return;
-      }
-
-      try {
-        if (outcome.ok) {
-          onSuccess(outcome.value);
-        } else {
-          onError?.(outcome.error);
+        if (isCurrent(token)) {
+          onError?.(error);
         }
       } finally {
         if (isCurrent(token)) {

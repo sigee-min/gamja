@@ -721,4 +721,24 @@ describe('Branch as-of validation and creation', () => {
       as_of: { kind: 'timestamp_ms', value: 1_700_000_000_500 },
     });
   });
+
+  it.each([
+    ['server error', new api.ApiError(500, 'catalog failed'), 'Create branch: failed'],
+    ['timeout', new api.RequestTimeoutError(5000), 'Create branch: no answer'],
+  ])('reports an in-flight branch creation %s after unmount', async (_, err, label) => {
+    let rejectCreate!: (reason: unknown) => void;
+    vi.mocked(api.listAdminBranches).mockResolvedValue([]);
+    vi.mocked(api.createAdminBranch).mockReturnValueOnce(new Promise((_, rej) => { rejectCreate = rej; }));
+    const { rerender } = wrap(<BranchPanel csrfToken="csrf-admin" />);
+    await screen.findByText(EMPTY);
+    await userEvent.click(screen.getByRole('button', { name: 'New branch' }));
+    const dlg = await screen.findByRole('dialog');
+    await userEvent.type(within(dlg).getByPlaceholderText('exp/rag-v2'), 'exp/unmount');
+    await userEvent.type(within(dlg).getByPlaceholderText('docs_rag'), 'docs_rag');
+    await userEvent.click(within(dlg).getByRole('button', { name: 'Create branch' }));
+    await waitFor(() => expect(api.createAdminBranch).toHaveBeenCalledTimes(1));
+    rerender(null);
+    await act(async () => rejectCreate(err));
+    expect(await screen.findByRole('group', { name: label })).toHaveTextContent('exp/unmount');
+  });
 });

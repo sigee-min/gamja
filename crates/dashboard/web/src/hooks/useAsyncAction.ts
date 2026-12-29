@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { type Operation, useNotifications } from '@/components/shared/notifications';
 import { RequestTimeoutError } from '@/lib/api/client';
 import { isAbortError } from '@/lib/polling';
 
@@ -161,4 +162,50 @@ export function useAsyncAction(options?: UseAsyncActionOptions): AsyncActionStat
     }),
     [state.status, state.error, state.timedOut, run, reset, setError],
   );
+}
+
+/**
+ * Single-flight async action that reports errors through the notification dock
+ * even after the component unmounts, keeps state updates guarded, and ignores
+ * overlapping calls while in flight.
+ */
+export function useNotifiedAction() {
+  const { done, failed } = useNotifications();
+  const [loading, setLoading] = React.useState(false);
+  const mountedRef = React.useRef(true);
+  const inFlightRef = React.useRef(false);
+
+  React.useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const run = React.useCallback(
+    async <T,>(
+      operation: Operation,
+      task: () => Promise<T>,
+    ): Promise<AsyncActionResult<T>> => {
+      if (inFlightRef.current) return { ok: false, error: null, aborted: true };
+      inFlightRef.current = true;
+      if (mountedRef.current) setLoading(true);
+      try {
+        const value = await task();
+        return { ok: true, value };
+      } catch (err) {
+        if (isAbortError(err)) {
+          return { ok: false, error: null, aborted: true };
+        }
+        failed(operation, err);
+        return { ok: false, error: defaultErrorMessage(err), aborted: false };
+      } finally {
+        inFlightRef.current = false;
+        if (mountedRef.current) setLoading(false);
+      }
+    },
+    [failed],
+  );
+
+  return { loading, run, done, failed };
 }

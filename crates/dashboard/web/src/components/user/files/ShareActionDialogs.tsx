@@ -1,12 +1,12 @@
 import * as React from 'react';
 import { FormField } from '@/components/shared/FormField';
-import { useNotifications } from '@/components/shared/notifications';
+import type { Operation } from '@/components/shared/notifications';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
-import { useAsyncAction } from '@/hooks/useAsyncAction';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { containerCommand } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { ContainerRecord, Locale } from '@/lib/types';
@@ -43,14 +43,18 @@ export interface ShareActionDialogsProps {
 }
 
 export function ShareActionDialogs({ createOpen, onCreateOpenChange, deleteTarget, onDeleteTargetChange, csrfToken, locale, onRefresh }: ShareActionDialogsProps) {
-  const { done, failed } = useNotifications();
+  const { loading: busy, run, done } = useNotifiedAction();
   const [form, setForm] = React.useState({ name: '', uid: '1000', gid: '1000', mode: '0775', readOnly: false });
   const invalidId = React.useId();
   const patch = (p: Partial<typeof form>) => setForm((prev) => ({ ...prev, ...p }));
   const [invalid, setInvalid] = React.useState<'uid' | 'gid' | 'mode' | null>(null);
-  const createShare = useAsyncAction();
-  const deleteShare = useAsyncAction();
-  const busy = createShare.loading || deleteShare.loading;
+
+  const runAction = (operation: Operation, fn: () => Promise<void>) =>
+    run(operation, async () => {
+      await fn();
+      done(operation);
+      await onRefresh();
+    });
 
   async function handleCreateShare(event: React.FormEvent) {
     event.preventDefault();
@@ -59,29 +63,20 @@ export function ShareActionDialogs({ createOpen, onCreateOpenChange, deleteTarge
     const posix = parseSharePosix(form.uid, form.gid, form.mode);
     setInvalid(posix.ok ? null : posix.field);
     if (!posix.ok) return;
-    const operation = { action: t('user.new_share', undefined, locale), target: name };
-    await createShare.run(async () => {
+    await runAction({ action: t('user.new_share', undefined, locale), target: name }, async () => {
       await containerCommand({ operation: 'create', kind: 'share', name, ...posix.values, read_only: form.readOnly }, csrfToken);
       onCreateOpenChange(false);
       patch({ name: '' });
-      done(operation);
-      await onRefresh();
-    }, { onError: (err) => failed(operation, err) });
+    });
   }
 
   async function handleDeleteShare() {
     if (!deleteTarget || busy) return;
     const target = deleteTarget;
-    const operation = { action: t('files.delete_share_title', undefined, locale), target: target.name };
-    await deleteShare.run(
-      async () => {
-        await containerCommand({ operation: 'delete', kind: 'share', name: target.name, revision: target.revision }, csrfToken);
-        done(operation);
-        onDeleteTargetChange(null);
-        await onRefresh();
-      },
-      { onError: (err) => failed(operation, err) },
-    );
+    await runAction({ action: t('files.delete_share_title', undefined, locale), target: target.name }, async () => {
+      await containerCommand({ operation: 'delete', kind: 'share', name: target.name, revision: target.revision }, csrfToken);
+      onDeleteTargetChange(null);
+    });
   }
 
   const posixFields: Array<['uid' | 'gid' | 'mode', string, string?]> = [

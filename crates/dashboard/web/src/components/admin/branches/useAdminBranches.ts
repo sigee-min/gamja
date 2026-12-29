@@ -1,7 +1,7 @@
 import { t } from '@/lib/i18n';
 import * as React from 'react';
 import { parseAsOfMs } from '@/lib/asOf';
-import { useNotifications } from '@/components/shared/notifications';
+import { useNotifiedAction } from '@/hooks/useAsyncAction';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { useResource } from '@/hooks/useResource';
 import {
@@ -43,49 +43,43 @@ type MergeOutcome =
   | { kind: 'failed' };
 
 export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
-  const { done, failed } = useNotifications();
   const branchResource = useResource((options) => listAdminBranches(undefined, options), [], {
     pollKey: refreshSignal,
   });
   const { reload: loadBranches } = branchResource;
   const metadataReady = branchResource.status === 'ready' && !branchResource.refreshing;
-  const [busy, setBusy] = React.useState(false);
+  const { loading: busy, run, done, failed } = useNotifiedAction();
   const [diff, setDiff] = React.useState<DiffState>({ entries: null, loading: false });
   const diffReq = useLatestRequest();
 
   const createBranch = React.useCallback(
     async (input: CreateBranchInput): Promise<boolean> => {
-      if (!input.branchId.trim() || !input.scopeTarget.trim() || busy || !metadataReady) return false;
+      if (!metadataReady || !input.branchId.trim() || !input.scopeTarget.trim()) return false;
       const parsedAsOf = parseAsOfMs(input.asOfRaw);
       if (parsedAsOf.kind === 'invalid') return false;
       const operation = {
         action: t('adminDataView.branches.create'),
         target: input.branchId.trim(),
       };
-      setBusy(true);
-      try {
-        await createAdminBranch(
-          {
-            branch_id: input.branchId.trim(),
-            ...(input.parentBranch !== 'main' ? { parent_branch: input.parentBranch } : {}),
-            scope: { kind: input.scopeKind, target: input.scopeTarget.trim() },
-            ...(parsedAsOf.kind === 'valid'
-              ? { as_of: { kind: 'timestamp_ms', value: parsedAsOf.value } }
-              : {}),
-          },
-          csrfToken,
-        );
-        done(operation);
-        await loadBranches();
-        return true;
-      } catch (err) {
-        failed(operation, err);
-        return false;
-      } finally {
-        setBusy(false);
-      }
+      return (
+        await run(operation, async () => {
+          await createAdminBranch(
+            {
+              branch_id: input.branchId.trim(),
+              ...(input.parentBranch !== 'main' ? { parent_branch: input.parentBranch } : {}),
+              scope: { kind: input.scopeKind, target: input.scopeTarget.trim() },
+              ...(parsedAsOf.kind === 'valid'
+                ? { as_of: { kind: 'timestamp_ms', value: parsedAsOf.value } }
+                : {}),
+            },
+            csrfToken,
+          );
+          done(operation);
+          await loadBranches();
+        })
+      ).ok;
     },
-    [busy, csrfToken, loadBranches, metadataReady, done, failed],
+    [csrfToken, done, loadBranches, metadataReady, run],
   );
 
   const runDiff = React.useCallback(
@@ -106,24 +100,16 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
   );
 
   const mergeBranch = React.useCallback(
-    async (
-      sourceBranch: string,
-      strategy: MergeStrategy,
-    ): Promise<MergeOutcome> => {
-      if (busy || !metadataReady) return { kind: 'failed' };
+    async (sourceBranch: string, strategy: MergeStrategy): Promise<MergeOutcome> => {
+      if (!metadataReady) return { kind: 'failed' };
       const operation = {
         action: t('adminDataView.branches.merge'),
         target: `${sourceBranch} → main`,
         mode: t(`adminDataView.branches.strategy_${strategy}`),
       };
-      setBusy(true);
-      try {
+      const result = await run<MergeOutcome>(operation, async () => {
         const report = await mergeAdminBranch(
-          {
-            source_branch: sourceBranch,
-            target_branch: 'main',
-            strategy,
-          },
+          { source_branch: sourceBranch, target_branch: 'main', strategy },
           csrfToken,
         );
         // A successful HTTP response can report conflicts without committing the merge.
@@ -134,34 +120,25 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
         done(operation);
         await loadBranches();
         return { kind: 'committed' };
-      } catch (err) {
-        failed(operation, err);
-        return { kind: 'failed' };
-      } finally {
-        setBusy(false);
-      }
+      });
+      return result.ok ? result.value : { kind: 'failed' };
     },
-    [busy, csrfToken, loadBranches, metadataReady, done, failed],
+    [csrfToken, done, failed, loadBranches, metadataReady, run],
   );
 
   const deleteBranch = React.useCallback(
     async (branchId: string): Promise<boolean> => {
-      if (busy || !metadataReady) return false;
+      if (!metadataReady) return false;
       const operation = { action: t('adminDataView.branches.delete'), target: branchId };
-      setBusy(true);
-      try {
-        await deleteAdminBranch(branchId, csrfToken);
-        done(operation);
-        await loadBranches();
-        return true;
-      } catch (err) {
-        failed(operation, err);
-        return false;
-      } finally {
-        setBusy(false);
-      }
+      return (
+        await run(operation, async () => {
+          await deleteAdminBranch(branchId, csrfToken);
+          done(operation);
+          await loadBranches();
+        })
+      ).ok;
     },
-    [busy, csrfToken, loadBranches, metadataReady, done, failed],
+    [csrfToken, done, loadBranches, metadataReady, run],
   );
 
   return {

@@ -290,6 +290,16 @@ describe('Admin-only pure conversational PilotWidget', () => {
     await waitFor(() => expect(api.askAutopilot).toHaveBeenCalledWith(prompt, 'csrf-admin', null));
   });
 
+  it('handles a malformed Pilot reply without an unhandled rejection and clears busy', async () => {
+    vi.mocked(api.askAutopilot).mockResolvedValueOnce(null as unknown as Awaited<ReturnType<typeof api.askAutopilot>>);
+    renderPilot(CONFIGURED_AUTOPILOT_STATUS, vi.fn());
+    const panel = await screen.findByRole('region', { name: 'Pilot' });
+    await userEvent.type(within(panel).getByRole('textbox'), 'check quorum{enter}');
+    expect(await screen.findByRole('group', { name: 'Ask Pilot: no answer' })).toBeInTheDocument();
+    expect(within(panel).getByText('No answer')).toBeInTheDocument();
+    expect(within(panel).getByRole('textbox')).toBeEnabled();
+  });
+
   it('switches Tier2ApprovalMode via Decision AI selector, shows Hourly Breaker, and inspects Tier2EvidenceDossier + OpenRouter verdict', async () => {
     const user = userEvent.setup();
     const onAfterAction = vi.fn();

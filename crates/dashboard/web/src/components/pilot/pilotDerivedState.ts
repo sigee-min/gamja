@@ -122,17 +122,21 @@ export function resolveDecisionPresentation(
   };
 }
 
-function mergeTransientById<T>(
+export function mergeTransientById<T>(
   base: readonly T[] | undefined,
   overrides: readonly T[] | undefined,
   getId: (item: T) => string,
+  maxItems?: number,
 ): T[] {
   const baseList = base ?? [];
+  let merged: T[];
   if (!overrides || overrides.length === 0) {
-    return [...baseList];
+    merged = [...baseList];
+  } else {
+    const overrideIds = new Set(overrides.map(getId));
+    merged = [...overrides, ...baseList.filter((item) => !overrideIds.has(getId(item)))];
   }
-  const overrideIds = new Set(overrides.map(getId));
-  return [...overrides, ...baseList.filter((item) => !overrideIds.has(getId(item)))];
+  return maxItems === undefined ? merged : merged.slice(0, maxItems);
 }
 
 export interface PilotPrescriptionSnapshot {
