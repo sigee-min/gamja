@@ -1509,6 +1509,7 @@ mod scale {
 
     #[test]
     fn c4r_backfill_page_selection_contract() -> Result<()> {
+        use contracts::slab::acquisition::row;
         let (dir, r) = (tempfile::tempdir()?, Arc::new(InMemBucketReader::new()));
         let emb = Arc::new(AtomicUsize::new(0));
         let fx = SingleNodeFixture::create(&dir.path().join("c4r.img"), 1 << 30)?;
@@ -1535,7 +1536,7 @@ mod scale {
         w.replace_policy(&p1, Some(&p0))?;
         assert!(rt.step_bucket_jobs(16)? > 0);
         assert_eq!(st.snapshot()?.get(&ik("a.txt"))?.unwrap()[0], 0x00);
-        assert_eq!(st.snapshot()?.get(&ik("b.txt"))?.unwrap()[0], 0x03);
+        assert_eq!(st.snapshot()?.get(&ik("b.txt"))?.unwrap()[0], row::TAG);
         let (mut saw, mut gens, mut saved) = (Vec::new(), Vec::new(), None);
         let (dups, empty) = (["a.txt", "b.txt", "a.txt"], [&""[..0]; 0]);
         w.visit_index_records_for_generation(pid, 0, bk, empty, |k| k, |_, _| Ok(()))?;
@@ -1652,21 +1653,24 @@ mod scale {
         // C4w: inline/4095/4096/multi-slab bytes, standalone+worker, delete, recovery.
         use contracts::auto_rag::{self as ar, codec::encode_chunk_index as enc};
         let (sl, tid) = (fx.tr.engine().slab_port(), j.active_table_id);
-        let chk = |p: &str, k: &str, tag, rec: &ar::DocChunkIndexRecord| -> Result<()> {
+        let chk = |p: &str, k: &str, extents, rec: &ar::DocChunkIndexRecord| -> Result<()> {
             let h = blake3::hash(format!("{bk}\0{k}").as_bytes()).to_hex();
             let key = [ar::AUTO_RAG_IDX_PREFIX, p.as_bytes(), b"/g0/", h.as_bytes()].concat();
             let raw = st.snapshot()?.get(&key)?.unwrap();
-            let b = (tag != 0)
+            if extents > 0 {
+                assert_eq!(row::references(&raw)?.len() > 1, extents > 1);
+            }
+            let b = (extents != 0)
                 .then(|| table::engine::codec::decode_raw_or_slab(sl.as_ref(), &raw))
                 .transpose()?;
             assert_eq!(
                 (raw[0], b.as_deref().unwrap_or(&raw[1..])),
-                (tag, &*enc(rec)?)
+                (if extents == 0 { 0 } else { row::TAG }, &*enc(rec)?)
             );
             Ok(())
         };
         chk(pid, "a.txt", 0x00, &base_rec)?;
-        chk(pid, "b.txt", 0x03, &g("b.txt")?.unwrap())?;
+        chk(pid, "b.txt", 1, &g("b.txt")?.unwrap())?;
         let mut p3 = p2.clone();
         (p3.policy_id, p3.target_table, p3.max_object_bytes) =
             ("s.c4w".into(), "t_c4w".into(), 1 << 20);
@@ -1695,15 +1699,15 @@ mod scale {
                 enc(&put("th0.txt", "e", &th)?.record)?.len(),
                 table::engine::codec::SLAB_SPILL_THRESHOLD_BYTES,
             );
-            for (k, n, tag) in [("th1.txt", thr - 1, 0), ("th2.txt", thr, 3)] {
+            for (k, n, extents) in [("th1.txt", thr - 1, 0), ("th2.txt", thr, 1)] {
                 let rec = put(k, &"e".repeat(1 + n - prb), &th)?.record;
                 assert_eq!(enc(&rec)?.len(), n);
-                chk("s.c4w", k, tag, &rec)?;
+                chk("s.c4w", k, extents, &rec)?;
             }
             let (mk, mb) = ("m".repeat(1000), "m ".repeat(4_200).into_bytes());
             let mr = put(&mk, "em", &mb)?.record;
             assert!(enc(&mr)?.len() > 256 * 1024);
-            chk("s.c4w", &mk, 4, &mr)?;
+            chk("s.c4w", &mk, 2, &mr)?;
         }
         let oid = *blake3::hash(object_partition_key(bk, "a.txt").as_bytes()).as_bytes();
         let rk = table::keys::meta_key(tid, &[b"rag/revision/".as_slice(), &oid].concat())?;

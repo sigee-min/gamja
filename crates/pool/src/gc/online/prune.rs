@@ -70,7 +70,7 @@ pub(super) fn prune_dead_metadata(
             if runtime.pending_status()?.total == 0 {
                 break;
             }
-            match runtime.checkpoint(batch_limit) {
+            match runtime.try_checkpoint(batch_limit) {
                 Ok(0) => break,
                 Ok(_) => continue,
                 Err(Error::ResourceExhausted(_)) => break,

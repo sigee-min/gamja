@@ -202,7 +202,7 @@ impl Runtime {
     pub fn background_checkpoint(&self, maximum: usize) -> Result<usize> {
         #[cfg(feature = "test-raw-store")]
         let _gate = self.pause_background_checkpoint();
-        self.checkpoint(maximum)
+        self.try_checkpoint(maximum)
     }
 
     pub fn open(paths: &[PathBuf], limits: Limits) -> Result<Arc<Self>> {

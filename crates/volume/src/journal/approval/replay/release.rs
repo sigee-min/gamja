@@ -117,12 +117,26 @@ impl ApprovalJournal {
 
     /// Raise the lane floors as far as is safe now. Cheap when there is nothing to do.
     pub fn release_payload(&self) -> Result<()> {
+        self.release_checkpointed(false)
+    }
+
+    /// Finish the later root before sampling a stable generation. Readers can
+    /// still hold back reuse, but closing them must not require another root.
+    pub fn settle_payload_release(&self) -> Result<()> {
+        self.release_checkpointed(true)
+    }
+
+    fn release_checkpointed(&self, settle: bool) -> Result<()> {
         self.healthy()?;
         if !self.reference_free() {
             return Ok(());
         }
         let Some(mut armed) = self.release.try_lock() else {
-            return Ok(());
+            return if settle {
+                Err(Error::ResourceExhausted(Self::CHECKPOINT_BUSY.into()))
+            } else {
+                Ok(())
+            };
         };
         let store = self.store();
         let mut checkpointed = [0; 2];
@@ -133,8 +147,8 @@ impl ApprovalJournal {
             idle &= state.checkpointed.sequence >= visible.load(Ordering::Acquire);
         }
         let (floors, after) = match *armed {
-            Some(waiting) => waiting,
-            None => {
+            Some(waiting) if !settle || waiting.0 == checkpointed => waiting,
+            _ => {
                 if self
                     .lanes
                     .iter()
@@ -159,6 +173,9 @@ impl ApprovalJournal {
                 store.transaction(|tx| tx.put(&release_key(&self.lanes), &after.to_be_bytes()));
             if let Err(error) = committed {
                 if Store::is_raw_writer_contention(&error) {
+                    if settle {
+                        return Err(error);
+                    }
                     // Another writer's turn; its commit or the next round serves.
                     return Ok(());
                 }

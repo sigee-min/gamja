@@ -140,6 +140,11 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         Ok(())
     }
 
+    /// Includes receipts registered before their dispatch worker takes the lane.
+    pub fn is_idle(&self) -> Result<bool> {
+        Ok(self.lock()?.active == 0)
+    }
+
     pub fn is_closed_and_idle(&self) -> Result<bool> {
         let schedule = self.lock()?;
         Ok(schedule.closed && schedule.active == 0)
@@ -304,7 +309,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
     }
 
     fn require_checkpointed_idle(&self) -> Result<()> {
-        if self.lock()?.active != 0 {
+        if !self.is_idle()? {
             return Err(Error::Conflict(
                 "shared GC requires an idle approval executor".into(),
             ));
