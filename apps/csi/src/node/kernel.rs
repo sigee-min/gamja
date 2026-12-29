@@ -15,11 +15,6 @@ use std::{
 const HELPER: &str = "/usr/local/bin/gamja-kernel-attach";
 const MAX_IO_BYTES: u32 = 128 * 1024;
 
-pub(super) struct Device {
-    path: PathBuf,
-    rdev: u64,
-}
-
 pub(super) fn configure() -> io::Result<()> {
     let control = OpenOptions::new()
         .read(true)
@@ -121,29 +116,6 @@ fn sleep_device_ready(delay: Duration) {
     }
 }
 
-fn wait_for_device_ready_with<F>(deadline: Instant, mut probe: F) -> io::Result<()>
-where
-    F: FnMut() -> io::Result<bool>,
-{
-    let mut backoff = DEVICE_READY_BACKOFF;
-    loop {
-        match probe() {
-            Ok(true) => return Ok(()),
-            Ok(false) => {
-                return Err(io::Error::other("kernel Block path is not a block device"));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(error);
-                }
-                sleep_device_ready(backoff.next_delay().min(remaining));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
 fn device_path_from_output(operation: &str, output: Output) -> io::Result<PathBuf> {
     if !output.status.success() {
         return Err(helper_error(operation, &output));
@@ -156,70 +128,64 @@ fn device_path_from_output(operation: &str, output: Output) -> io::Result<PathBu
     Ok(PathBuf::from(format!("/dev/gamja{minor}")))
 }
 
-impl Device {
-    pub(super) fn open(
-        root: &Path,
-        volume: VolumeId,
-        grant: &PublishGrant,
-        writer: [u8; 16],
-        credentials: &Credentials,
-    ) -> io::Result<Self> {
-        let map = map_file(root, volume, grant, writer)?;
-        let token_guard = token_file(root)?;
-        let output = Command::new(HELPER)
-            .arg("open")
-            .arg(map.path())
-            .args([
-                token_guard.path(),
-                &credentials.ca,
-                &credentials.certificate,
-                &credentials.key,
-            ])
-            .output()?;
-        let path = device_path_from_output("open", output)?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut rdev = 0;
-        wait_for_device_ready_with(deadline, || {
-            let metadata = fs::metadata(&path)?;
-            if metadata.file_type().is_block_device() {
-                rdev = metadata.rdev();
-                Ok(true)
-            } else {
-                Ok(false)
+pub(super) fn open(
+    root: &Path,
+    volume: VolumeId,
+    grant: &PublishGrant,
+    writer: [u8; 16],
+    credentials: &Credentials,
+) -> io::Result<u64> {
+    let map = map_file(root, volume, grant, writer)?;
+    let token_guard = token_file(root)?;
+    let output = Command::new(HELPER)
+        .arg("open")
+        .arg(map.path())
+        .args([
+            token_guard.path(),
+            &credentials.ca,
+            &credentials.certificate,
+            &credentials.key,
+        ])
+        .output()?;
+    let path = device_path_from_output("open", output)?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut backoff = DEVICE_READY_BACKOFF;
+    loop {
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_block_device() => return Ok(metadata.rdev()),
+            Ok(_) => return Err(io::Error::other("kernel Block path is not a block device")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                sleep_device_ready(backoff.next_delay().min(remaining));
             }
-        })?;
-        Ok(Self { path, rdev })
-    }
-
-    pub(super) fn adopt(
-        root: &Path,
-        volume: VolumeId,
-        grant: &PublishGrant,
-        writer: [u8; 16],
-        rdev: u64,
-    ) -> io::Result<Option<Self>> {
-        let map = map_file(root, volume, grant, writer)?;
-        let output = Command::new(HELPER).arg("find").arg(map.path()).output()?;
-        if output.status.code() == Some(3) {
-            return Ok(None);
+            Err(error) => return Err(error),
         }
-        let path = device_path_from_output("find", output)?;
-        let metadata = fs::metadata(&path)?;
-        if !metadata.file_type().is_block_device() || metadata.rdev() != rdev {
-            return Err(io::Error::other(
-                "kernel Block grant does not own the staged block device",
-            ));
-        }
-        Ok(Some(Self { path, rdev }))
     }
+}
 
-    pub(super) fn path(&self) -> &Path {
-        &self.path
+pub(super) fn adopt(
+    root: &Path,
+    volume: VolumeId,
+    grant: &PublishGrant,
+    writer: [u8; 16],
+    rdev: u64,
+) -> io::Result<Option<PathBuf>> {
+    let map = map_file(root, volume, grant, writer)?;
+    let output = Command::new(HELPER).arg("find").arg(map.path()).output()?;
+    if output.status.code() == Some(3) {
+        return Ok(None);
     }
-
-    pub(super) fn rdev(&self) -> u64 {
-        self.rdev
+    let path = device_path_from_output("find", output)?;
+    let metadata = fs::metadata(&path)?;
+    if !metadata.file_type().is_block_device() || metadata.rdev() != rdev {
+        return Err(io::Error::other(
+            "kernel Block grant does not own the staged block device",
+        ));
     }
+    Ok(Some(path))
 }
 
 pub(super) fn detach(
