@@ -254,11 +254,6 @@ impl<A: TestAuthority> FakeDriver<A> {
         }
     }
 
-    pub fn with_replace_strategy(mut self, strategy: ReplaceStrategy) -> Self {
-        self.replace_strategy = strategy;
-        self
-    }
-
     async fn remote_mutation<T, F>(
         &self,
         op: FakeOp,

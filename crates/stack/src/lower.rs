@@ -35,13 +35,6 @@ pub trait TargetResolver {
             K::Trigger => Arn::function_event_source_mapping(r, a, physical),
         }
     }
-    fn schedule_arn(&self, physical: &str) -> String {
-        format!(
-            "arn:gamja:scheduler:{}:{}:schedule/{physical}",
-            self.region(),
-            self.account()
-        )
-    }
     fn disposition(&self, _addr: &ResourceAddr) -> ResourceDisposition {
         ResourceDisposition::Deploy
     }
@@ -50,9 +43,6 @@ pub trait TargetResolver {
     }
     fn plan_errors(&self) -> &[PlanError] {
         &[]
-    }
-    fn force_delete_policy(&self) -> bool {
-        false
     }
     fn trust_override(&self) -> Option<&Trust> {
         None
@@ -86,37 +76,6 @@ impl TargetResolver for MainTarget<'_> {
     }
     fn physical(&self, addr: &ResourceAddr, name: Option<&str>) -> String {
         name.unwrap_or(&addr.logical).to_owned()
-    }
-}
-
-impl ResourceAddr {
-    // Neither logical database names nor role identifiers permit a colon.
-    const ROLE_SEPARATOR: char = ':';
-
-    /// Build a database-scoped role address using the journal's component rules.
-    pub fn rdb_role(database: &str, role: &str) -> model::Result<Self> {
-        let addr = Self::new(
-            K::RdbRole,
-            format!("{database}{}{role}", Self::ROLE_SEPARATOR),
-        );
-        addr.validate_logical()?;
-        Ok(addr)
-    }
-
-    /// Validate journal addresses with the same component limits as the spec.
-    pub fn validate_logical(&self) -> model::Result<()> {
-        if self.kind == K::RdbRole {
-            let (database, role) =
-                self.logical
-                    .split_once(Self::ROLE_SEPARATOR)
-                    .ok_or_else(|| {
-                        model::Error::InvalidArgument("invalid database role address".into())
-                    })?;
-            crate::spec::validate_logical_name(database)?;
-            contracts::validation::validate_segment_id(role)
-        } else {
-            crate::spec::validate_logical_name(&self.logical)
-        }
     }
 }
 
@@ -242,17 +201,12 @@ pub fn lower(
         if target.disposition(addr) != ResourceDisposition::Deploy {
             continue;
         }
-        if addr.kind == K::Trigger {
-            let source_addr = match &spec.triggers[&addr.logical].source {
-                TriggerSource::TableStream { table, .. } => {
-                    Some(ResourceAddr::new(K::Table, table))
-                }
-                TriggerSource::S3 { bucket, .. } => Some(ResourceAddr::new(K::Bucket, bucket)),
-                TriggerSource::Sqs { .. } | TriggerSource::Schedule { .. } => None,
-            };
-            if let Some(source) = source_addr
-                && target.disposition(&source) == ResourceDisposition::BranchMember
-            {
+        if addr.kind == K::Trigger
+            && let Some((kind, _, _, logical)) =
+                spec.triggers[&addr.logical].source.source_binding()
+        {
+            let source = ResourceAddr::new(kind, logical);
+            if target.disposition(&source) == ResourceDisposition::BranchMember {
                 plan_errors.push(PlanError::BranchEventSourceUnsupported {
                     addr: addr.clone(),
                     source,
@@ -303,12 +257,7 @@ pub fn lower(
         }
     }
     if !plan_errors.is_empty() {
-        plan_errors.sort_by(|a, b| {
-            a.addr()
-                .cmp(b.addr())
-                .then_with(|| a.to_string().cmp(&b.to_string()))
-        });
-        plan_errors.dedup();
+        PlanError::sort_and_dedup(&mut plan_errors);
         return Err(EngineError::PlanErrors(plan_errors));
     }
 
@@ -334,7 +283,8 @@ pub fn lower(
                 }
             }
             K::RdbRole => {
-                let (db, _) = addr.logical.split_once(':').ok_or_else(|| invalid(path))?;
+                let (db, _) =
+                    ResourceAddr::split_rdb_role(&addr.logical).ok_or_else(|| invalid(path))?;
                 let parent = &root["rdb"][db];
                 desired["adminSecret"] = parent["adminSecret"].clone();
                 desired["cluster"] = parent["cluster"].clone();
@@ -392,41 +342,33 @@ pub fn lower(
                 } else if !matches!(trigger.source, TriggerSource::S3 { .. }) {
                     desired["onFailure"] = json!("default-dlq");
                 }
-                let (ptr, key, val) = match &trigger.source {
-                    TriggerSource::Sqs { queue } => {
-                        if let Some(sqs) = desired
-                            .pointer_mut("/source/sqs")
-                            .and_then(Value::as_object_mut)
-                        {
-                            sqs.insert("arn".into(), json!(arns[&format!("queue.{queue}")]));
+                if let Some((kind, section, field, logical)) = trigger.source.source_binding() {
+                    if let Some(obj) = desired
+                        .pointer_mut(&format!("/source/{section}"))
+                        .and_then(Value::as_object_mut)
+                    {
+                        if kind == K::Queue {
+                            obj.insert("arn".into(), json!(arns[&format!("queue.{logical}")]));
                         }
-                        (
-                            "/source/sqs",
-                            "queue",
-                            physicals[&(K::Queue, queue.as_str())].clone(),
-                        )
+                        obj.insert(field.into(), json!(physicals[&(kind, logical)]));
                     }
-                    TriggerSource::S3 { bucket, .. } => (
-                        "/source/s3",
-                        "bucket",
-                        physicals[&(K::Bucket, bucket.as_str())].clone(),
-                    ),
-                    TriggerSource::TableStream { table, .. } => (
-                        "/source/tableStream",
-                        "table",
-                        physicals[&(K::Table, table.as_str())].clone(),
-                    ),
-                    TriggerSource::Schedule { .. } => {
-                        ("/source/schedule", "arn", target.schedule_arn(physical))
-                    }
-                };
-                if let Some(obj) = desired.pointer_mut(ptr).and_then(Value::as_object_mut) {
-                    obj.insert(key.into(), json!(val));
+                } else if let Some(obj) = desired
+                    .pointer_mut("/source/schedule")
+                    .and_then(Value::as_object_mut)
+                {
+                    obj.insert(
+                        "arn".into(),
+                        json!(format!(
+                            "arn:gamja:scheduler:{}:{}:schedule/{physical}",
+                            target.region(),
+                            target.account()
+                        )),
+                    );
                 }
             }
             _ => {}
         }
-        let deletion = if target.force_delete_policy() {
+        let deletion = if target.target().branch().is_some() {
             DeletionPolicy::Delete
         } else {
             spec.resource_meta(addr.kind, &addr.logical).deletion_policy

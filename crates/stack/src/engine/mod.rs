@@ -27,10 +27,9 @@ pub use state::{
 };
 pub use types::{
     AppliedChange, ApplyOptions, ApplyReport, Change, ChangeAction, ChangeReason,
-    DEFAULT_CONCURRENCY, DEFAULT_LEASE_RENEW_INTERVAL, DEFAULT_LEASE_TTL, DeletionPolicy,
-    DependencyBinding, Digest, DriftReport, FailedChange, FieldChange, FieldDiff, Live,
-    PLAN_FORMAT_V1, PhysicalId, PhysicalName, Plan, PlanOptions, ReplaceStrategy, ResourceAddr,
-    ResourceKind, ResourceNode, RetainedIndex,
+    DEFAULT_LEASE_TTL, DeletionPolicy, DependencyBinding, Digest, DriftReport, FailedChange,
+    FieldChange, FieldDiff, Live, PLAN_FORMAT_V1, PhysicalId, PhysicalName, Plan, PlanOptions,
+    ReplaceStrategy, ResourceAddr, ResourceKind, ResourceNode, RetainedIndex,
 };
 
 // Integration tests link the library without cfg(test). Count work on the

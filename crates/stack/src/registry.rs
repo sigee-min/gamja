@@ -216,7 +216,7 @@ impl JournalEntry {
     }
 
     /// Only a named identity can be newly claimed or retired.
-    pub fn identities(&self) -> Vec<&PhysicalId> {
+    fn identities(&self) -> Vec<&PhysicalId> {
         match self {
             Self::Committed { id, .. } | Self::Retired { id, .. } => vec![id],
             Self::ReplacementCreated { item, old, .. } => vec![&item.id, &old.id],

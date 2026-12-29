@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Maximum length of a branch target name (`[a-z0-9-]{1,20}`, no leading/trailing `-`, no `--`).
-pub const MAX_BRANCH_NAME_LEN: usize = 20;
+const MAX_BRANCH_NAME_LEN: usize = 20;
 
 /// Error returned when parsing a [`BranchName`] or [`Target`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,7 +95,7 @@ impl Target {
         )))
     }
 
-    pub fn as_registry_target(&self) -> String {
+    pub(crate) fn as_registry_target(&self) -> String {
         match self {
             Self::Main => "main".to_owned(),
             Self::Branch(branch) => branch.registry_target(),

@@ -34,14 +34,14 @@ fn base_key(addr: &ResourceAddr) -> String {
 }
 
 /// The ARN suffix also occupies a key in this same namespace.
-pub(crate) fn keys(addr: &ResourceAddr) -> [String; 2] {
+fn keys(addr: &ResourceAddr) -> [String; 2] {
     let key = base_key(addr);
     let arn = format!("{key}_ARN");
     [key, arn]
 }
 
 /// Output key carrying the authoritative CoW stack-branch selector (`BranchId`) for a member.
-pub(crate) fn branch_id_key(addr: &ResourceAddr) -> String {
+fn branch_id_key(addr: &ResourceAddr) -> String {
     format!("{}_BRANCH_ID", base_key(addr))
 }
 

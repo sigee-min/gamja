@@ -11,16 +11,16 @@ use std::time::Duration;
 pub const PLAN_FORMAT_V1: &str = "gamja.stack.plan/v1";
 
 /// Default bounded concurrency for parallel describe and level execution.
-pub const DEFAULT_CONCURRENCY: usize = 16;
+const DEFAULT_CONCURRENCY: usize = 16;
 
 /// Default deployment lease time-to-live (30 seconds).
 pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
 
 /// Default deployment lease background renewal period (10 seconds).
-pub const DEFAULT_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+const DEFAULT_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 
 macro_rules! resource_kinds {
-    ($($kind:ident => ($wire:literal, $ref_prefix:literal, $collection:expr)),+ $(,)?) => {
+    ($($kind:ident => ($wire:literal, $ref_prefix:literal, $collection:expr, $is_data:literal)),+ $(,)?) => {
         /// Closed taxonomy of declarative stack resource kinds.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         pub enum ResourceKind {
@@ -37,6 +37,12 @@ macro_rules! resource_kinds {
 
             pub fn parse(raw: &str) -> Option<Self> {
                 match raw { $($wire => Some(Self::$kind),)+ _ => None }
+            }
+
+            /// Returns `true` for stateful data kinds whose immutable field changes fail planning
+            /// rather than silently replacing stored data.
+            pub const fn is_data_kind(self) -> bool {
+                match self { $(Self::$kind => $is_data),+ }
             }
 
             /// Logical `ref:<prefix>.<name>` prefix used in IAM and bucket policy documents.
@@ -61,30 +67,21 @@ macro_rules! resource_kinds {
 }
 
 resource_kinds! {
-    Bucket => ("bucket", "bucket", Some("/buckets")),
-    BucketPolicy => ("bucketPolicy", "bucketPolicy", None),
-    Table => ("table", "table", Some("/tables")),
-    RdbDatabase => ("rdbDatabase", "rdb", Some("/rdb")),
-    RdbRole => ("rdbRole", "rdbRole", None),
-    KvCluster => ("kvCluster", "kv", Some("/kv")),
-    Queue => ("queue", "queue", Some("/queues")),
-    Function => ("function", "function", Some("/functions")),
-    IamPolicy => ("iamPolicy", "policy", Some("/iam/policies")),
-    IamRole => ("iamRole", "role", Some("/iam/roles")),
-    Trigger => ("trigger", "trigger", Some("/triggers")),
-    AutoIndex => ("autoIndex", "autoIndex", None),
+    Bucket => ("bucket", "bucket", Some("/buckets"), true),
+    BucketPolicy => ("bucketPolicy", "bucketPolicy", None, false),
+    Table => ("table", "table", Some("/tables"), true),
+    RdbDatabase => ("rdbDatabase", "rdb", Some("/rdb"), true),
+    RdbRole => ("rdbRole", "rdbRole", None, false),
+    KvCluster => ("kvCluster", "kv", Some("/kv"), true),
+    Queue => ("queue", "queue", Some("/queues"), false),
+    Function => ("function", "function", Some("/functions"), false),
+    IamPolicy => ("iamPolicy", "policy", Some("/iam/policies"), false),
+    IamRole => ("iamRole", "role", Some("/iam/roles"), false),
+    Trigger => ("trigger", "trigger", Some("/triggers"), false),
+    AutoIndex => ("autoIndex", "autoIndex", None, false),
 }
 
 impl ResourceKind {
-    /// Returns `true` for stateful data kinds whose immutable field changes fail planning
-    /// rather than silently replacing stored data.
-    pub const fn is_data_kind(self) -> bool {
-        matches!(
-            self,
-            Self::Bucket | Self::Table | Self::RdbDatabase | Self::KvCluster
-        )
-    }
-
     /// Safety default deletion policy: data kinds default to `Retain`, others to `Delete`.
     pub const fn default_deletion_policy(self) -> DeletionPolicy {
         if self.is_data_kind() {
@@ -110,11 +107,74 @@ pub struct ResourceAddr {
 }
 
 impl ResourceAddr {
+    // Neither logical database names nor role identifiers permit a colon.
+    const ROLE_SEPARATOR: char = ':';
+
     /// Creates a new logical resource address.
     pub fn new(kind: ResourceKind, logical: impl Into<String>) -> Self {
         Self {
             kind,
             logical: logical.into(),
+        }
+    }
+
+    /// Build a database-scoped role address using the journal's component rules.
+    pub fn rdb_role(database: &str, role: &str) -> model::Result<Self> {
+        let addr = Self::new(
+            ResourceKind::RdbRole,
+            format!("{database}{}{role}", Self::ROLE_SEPARATOR),
+        );
+        addr.validate_logical()?;
+        Ok(addr)
+    }
+
+    pub(crate) fn split_rdb_role(logical: &str) -> Option<(&str, &str)> {
+        logical.split_once(Self::ROLE_SEPARATOR)
+    }
+
+    /// Parent address for nested sub-resources (`BucketPolicy`, `AutoIndex`, `RdbRole`).
+    pub(crate) fn parent(&self) -> Option<Self> {
+        match self.kind {
+            ResourceKind::BucketPolicy | ResourceKind::AutoIndex => {
+                Some(Self::new(ResourceKind::Bucket, &self.logical))
+            }
+            ResourceKind::RdbRole => {
+                let db = Self::split_rdb_role(&self.logical).map_or("", |(db, _)| db);
+                Some(Self::new(ResourceKind::RdbDatabase, db))
+            }
+            _ => None,
+        }
+    }
+
+    /// Parses a canonical spec JSON pointer into its [`ResourceAddr`].
+    pub(crate) fn from_spec_path(path: &str) -> Option<Self> {
+        for kind in ResourceKind::ALL {
+            if let Some(col) = kind.collection_path()
+                && let Some(name) = path.strip_prefix(col).and_then(|s| s.strip_prefix('/'))
+                && !name.contains('/')
+            {
+                return Some(Self::new(kind, name));
+            }
+        }
+        let parts = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
+        match parts.as_slice() {
+            ["buckets", n, "policy"] => Some(Self::new(ResourceKind::BucketPolicy, *n)),
+            ["buckets", n, "autoIndex"] => Some(Self::new(ResourceKind::AutoIndex, *n)),
+            ["rdb", db, "roles", n] => Self::rdb_role(db, n).ok(),
+            _ => None,
+        }
+    }
+
+    /// Validate journal addresses with the same component limits as the spec.
+    pub(crate) fn validate_logical(&self) -> model::Result<()> {
+        if self.kind == ResourceKind::RdbRole {
+            let (database, role) = Self::split_rdb_role(&self.logical).ok_or_else(|| {
+                model::Error::InvalidArgument("invalid database role address".into())
+            })?;
+            crate::spec::validate_logical_name(database)?;
+            contracts::validation::validate_segment_id(role)
+        } else {
+            crate::spec::validate_logical_name(&self.logical)
         }
     }
 
@@ -124,7 +184,7 @@ impl ResourceAddr {
     }
 
     /// Decodes a map-key string produced by [`Self::to_key`].
-    pub fn parse_key(raw: &str) -> Option<Self> {
+    pub(crate) fn parse_key(raw: &str) -> Option<Self> {
         let (kind_str, logical) = raw.split_once(':')?;
         let kind = ResourceKind::parse(kind_str)?;
         Some(Self {
@@ -359,11 +419,11 @@ impl FieldDiff {
         self.changes.is_empty()
     }
 
-    pub fn has_immutable(&self) -> bool {
+    pub(crate) fn has_immutable(&self) -> bool {
         self.changes.iter().any(|c| c.immutable)
     }
 
-    pub fn immutable_paths(&self) -> Vec<String> {
+    pub(crate) fn immutable_paths(&self) -> Vec<String> {
         self.changes
             .iter()
             .filter(|c| c.immutable)
