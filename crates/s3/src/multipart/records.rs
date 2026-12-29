@@ -15,7 +15,6 @@ use super::*;
 pub(crate) const QUOTA_STRIPES: usize = 64;
 pub(crate) const QUOTA_SK: &str = "counters";
 pub(crate) const MP_PK_INTENT: &str = "intent";
-pub(crate) const MP_PK_CHARGE: &str = "charge";
 pub(crate) const MP_PK_GC: &str = "gc";
 pub(crate) const MP_PK_WEB: &str = "web";
 pub(crate) const MP_PK_TTL: &str = "ttl";
@@ -124,15 +123,18 @@ pub(super) fn read_quota_stripes(tables: &S3Tables) -> model::Result<[(u64, u64)
     Ok(stripes)
 }
 
-pub(super) fn read_quota(tables: &S3Tables) -> model::Result<(u64, u64)> {
-    let stripes = read_quota_stripes(tables)?;
+pub(super) fn sum_stripes(stripes: &[(u64, u64); QUOTA_STRIPES]) -> (u64, u64) {
     let mut slots = 0u64;
     let mut bytes = 0u64;
-    for (s, b) in stripes {
+    for &(s, b) in stripes {
         slots = slots.saturating_add(s);
         bytes = bytes.saturating_add(b);
     }
-    Ok((slots, bytes))
+    (slots, bytes)
+}
+
+pub(super) fn read_quota(tables: &S3Tables) -> model::Result<(u64, u64)> {
+    Ok(sum_stripes(&read_quota_stripes(tables)?))
 }
 
 pub(super) fn encode(value: &impl Serialize) -> S3Result<Vec<u8>> {
@@ -333,17 +335,6 @@ pub(super) fn load_intent(
         state,
         state.s3_tables.multipart,
         multipart_key(MP_PK_INTENT, record_key),
-    )
-}
-
-pub(super) fn load_charge_reservation(
-    state: &crate::server::State,
-    id: &str,
-) -> S3Result<Option<Loaded<ChargeReservation>>> {
-    load_item(
-        state,
-        state.s3_tables.multipart,
-        multipart_key(MP_PK_CHARGE, id),
     )
 }
 

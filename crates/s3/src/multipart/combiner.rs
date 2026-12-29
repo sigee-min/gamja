@@ -24,7 +24,7 @@ use s3s::{S3ErrorCode, S3Result, dto::ChecksumAlgorithm};
 use tokio::sync::{Semaphore, oneshot};
 
 use super::{
-    Phase, RETRIES, RefundProgress, SESSION_CHARGE, Upload,
+    Phase, RETRIES, SESSION_CHARGE, Upload,
     common::{NewSessionParams, new_session},
     quota,
     records::{MP_PK_TTL, build_multipart_item, build_upload_item, missing_cond, upload_ttl_secs},
@@ -39,6 +39,7 @@ use crate::{
 const MAX_QUEUED_CREATES: usize = 16;
 const MUTATIONS_PER_CREATE: usize = 2;
 const MAX_BATCH_CREATES: usize = 7;
+pub(super) const MAX_BATCH_MUTATIONS: usize = MAX_BATCH_CREATES * MUTATIONS_PER_CREATE;
 
 type CreateResult = (String, String, String);
 
@@ -341,7 +342,6 @@ fn prepare_create(
         session,
         phase: Phase::Open,
         inflight: None,
-        refunded: RefundProgress::default(),
     };
     let ttl = upload_ttl_secs(&upload, state);
     let (upload_item, _) = build_upload_item(&upload, ttl)?;
