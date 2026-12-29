@@ -1,8 +1,9 @@
 use super::filter::SubtreeMeta;
 use crate::policy::{MediaClass, TierRole, compute_label_bloom, tier_bit};
-use crate::rank::{build_ring, hash64_bytes, splitmix64};
+use crate::rank::{build_ring, hash64_bytes};
 use crate::replication::ReplicaTarget;
 use contracts::replication::ReplicaId;
+use model::splitmix64;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -48,7 +49,7 @@ pub(super) struct DomainNode {
 
 /// Precomputed `O(log N)` hierarchical placement tree built once per [`super::ClusterMap`] epoch.
 #[derive(Clone, Debug)]
-pub struct HierarchicalTree {
+pub(super) struct HierarchicalTree {
     pub(super) zones: Vec<DomainNode>,
     pub(super) racks: Vec<DomainNode>,
     pub(super) buckets: Vec<DomainNode>,

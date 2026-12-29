@@ -48,7 +48,6 @@ zeroize = { workspace = true, features = ["derive"] }
 stack-client = { path = "../stack-client", features = ["conformance"] }
 gamja-agent = { path = "../../apps/agent", features = ["stack-test-support"] }
 flate2.workspace = true
-placement = { path = "../placement" }
 replication = { path = "../replication" }
 tokio = { workspace = true, features = ["test-util"] }
 auth = { path = "../auth", features = ["scim-admin", "test-support"] }

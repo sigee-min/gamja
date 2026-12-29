@@ -8,17 +8,14 @@ mod agent;
 mod assign;
 mod rebalance;
 
-pub use crate::policy::{
-    FailureDomain, MediaClass, PlacementPolicy, TierRole, default_primary_affinity,
-};
+pub use crate::policy::{MediaClass, PlacementPolicy, TierRole, default_primary_affinity};
 pub use agent::{
     AgentTargetOptions, TargetAvailability, UNKNOWN_AGENT_CAPACITY_BYTES,
     assign_unique_target_pools, canonical_agent_pool_id, classify_node_state,
     replica_target_from_agent, replica_targets_from_agent,
 };
 pub use assign::{
-    plan_erasure_stripe, plan_quorum_bytes, plan_quorum_file, plan_quorum_group, plan_quorum_json,
-    plan_stripe_bytes, plan_stripe_file, plan_stripe_json, plan_stripe_with_policy,
+    plan_quorum_file, plan_quorum_group, plan_quorum_json, plan_stripe_file, plan_stripe_json,
 };
 pub use rebalance::{plan_shard_replacement, plan_shard_replacement_with_policy};
 
@@ -30,9 +27,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Upper bound on candidate storage targets accepted by one replication placement call.
 pub const MAX_REPLICATION_TARGETS: usize = 65_536;
-
-/// Maximum JSON inventory size accepted by CLI replication planners (2 MiB).
-pub const MAX_REPLICATION_INPUT_BYTES: usize = 2 * 1024 * 1024;
 
 const MAX_BACKING_DEVICES_PER_TARGET: usize = 64;
 
@@ -111,7 +105,7 @@ impl ReplicaTarget {
         }
     }
 
-    pub fn free_bytes(&self) -> u64 {
+    pub(crate) fn free_bytes(&self) -> u64 {
         self.capacity_bytes.saturating_sub(self.unavailable_bytes)
     }
 
@@ -173,32 +167,6 @@ pub struct StripePlan {
     pub scheme: ErasureScheme,
     pub shard_bytes: u64,
     pub placements: Vec<PlannedShard>,
-}
-
-/// JSON request payload for `plan_quorum_bytes` / `control-plane plan-quorum`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct QuorumPlanRequest {
-    pub group: ReplicaGroupId,
-    pub replica_count: usize,
-    pub required_bytes: u64,
-    pub targets: Vec<ReplicaTarget>,
-    #[serde(default)]
-    pub policy: PlacementPolicy,
-}
-
-/// JSON request payload for `plan_stripe_bytes` / `control-plane plan-stripe`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct StripePlanRequest {
-    pub segment: SegmentId,
-    pub scheme: ErasureScheme,
-    pub segment_bytes: u64,
-    pub targets: Vec<ReplicaTarget>,
-    #[serde(default)]
-    pub exclude_replicas: BTreeSet<ReplicaId>,
-    #[serde(default)]
-    pub policy: PlacementPolicy,
 }
 
 pub(crate) fn validate_targets(targets: &[ReplicaTarget]) -> Result<()> {

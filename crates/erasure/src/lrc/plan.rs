@@ -37,7 +37,7 @@ pub struct LrcDecodePlan {
 
 impl LrcDecodePlan {
     /// Returns the sorted surviving shard indices read by this plan.
-    pub fn shards_read(&self) -> &[usize] {
+    pub(crate) fn shards_read(&self) -> &[usize] {
         &self.shards_read
     }
 

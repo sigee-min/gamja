@@ -11,8 +11,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use erasure::{LocalReconstructionCode, ReedSolomon, Result};
-use model::STRIPE_CHUNK_BYTES;
+use erasure::{LocalReconstructionCode, ReedSolomon};
+use model::{Result, STRIPE_CHUNK_BYTES};
 
 const FORCED_WORKERS: usize = 4;
 const REMOTE_WORKERS: usize = FORCED_WORKERS - 1;

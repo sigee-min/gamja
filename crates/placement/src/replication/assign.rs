@@ -1,8 +1,8 @@
 //! Tier 1 Quorum and Tier 2 Erasure stripe assignment planning & CLI inventory loaders.
 
 use super::{
-    MAX_REPLICATION_INPUT_BYTES, PlacementPolicy, PlannedShard, QuorumPlan, QuorumPlanRequest,
-    ReplicaTarget, StripePlan, StripePlanRequest, quorum_key, select_primary, stripe_key,
+    PlacementPolicy, PlannedShard, QuorumPlan, ReplicaTarget, StripePlan, quorum_key,
+    select_primary, stripe_key,
 };
 use crate::{Inventory, decode, hierarchy::ClusterMap, read_inventory};
 use contracts::replication::{
@@ -10,15 +10,42 @@ use contracts::replication::{
     quorum_size,
 };
 use model::{Error, Result};
+use serde::Deserialize;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
 
+const MAX_REPLICATION_INPUT_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuorumPlanRequest {
+    group: ReplicaGroupId,
+    replica_count: usize,
+    required_bytes: u64,
+    targets: Vec<ReplicaTarget>,
+    #[serde(default)]
+    policy: PlacementPolicy,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StripePlanRequest {
+    segment: SegmentId,
+    scheme: ErasureScheme,
+    segment_bytes: u64,
+    targets: Vec<ReplicaTarget>,
+    #[serde(default)]
+    exclude_replicas: BTreeSet<ReplicaId>,
+    #[serde(default)]
+    policy: PlacementPolicy,
+}
+
 impl ClusterMap {
     /// Plan a Tier 1 Quorum group (`r >= 1`, `q = r / 2 + 1`) against this cached [`ClusterMap`].
-    pub fn plan_quorum(
+    fn plan_quorum(
         &self,
         group: ReplicaGroupId,
         replica_count: usize,
@@ -60,7 +87,7 @@ impl ClusterMap {
     }
 
     /// Plan a Tier 2 erasure stripe (`RS(k, m)` or `LRC(k, l, r)`) against this cached [`ClusterMap`].
-    pub fn plan_stripe(
+    fn plan_stripe(
         &self,
         segment: SegmentId,
         scheme: ErasureScheme,
@@ -111,59 +138,13 @@ pub fn plan_quorum_group<'a>(
     required_bytes: u64,
     targets: impl Into<Cow<'a, [ReplicaTarget]>>,
 ) -> Result<QuorumPlan> {
-    plan_quorum_group_with_policy(
+    let cluster = ClusterMap::build(1, targets.into().into_owned(), BTreeMap::new())?;
+    cluster.plan_quorum(
         group,
         replica_count,
         required_bytes,
-        targets,
         &PlacementPolicy::default(),
     )
-}
-
-/// Deterministically plan a Tier 1 Quorum group under an explicit [`PlacementPolicy`].
-/// Owned inventories are moved into the map; borrowed inventories are copied once.
-pub(crate) fn plan_quorum_group_with_policy<'a>(
-    group: ReplicaGroupId,
-    replica_count: usize,
-    required_bytes: u64,
-    targets: impl Into<Cow<'a, [ReplicaTarget]>>,
-    policy: &PlacementPolicy,
-) -> Result<QuorumPlan> {
-    let cluster = ClusterMap::build(1, targets.into().into_owned(), BTreeMap::new())?;
-    cluster.plan_quorum(group, replica_count, required_bytes, policy)
-}
-
-/// Deterministically plan a Tier 2 erasure stripe (`RS(k, m)` or `LRC(k, l, r)`) using default policy.
-/// Owned inventories are moved into the map; borrowed inventories are copied once.
-pub fn plan_erasure_stripe<'a>(
-    segment: SegmentId,
-    scheme: ErasureScheme,
-    shard_bytes: u64,
-    targets: impl Into<Cow<'a, [ReplicaTarget]>>,
-    exclude_replicas: &BTreeSet<ReplicaId>,
-) -> Result<StripePlan> {
-    plan_stripe_with_policy(
-        segment,
-        scheme,
-        shard_bytes,
-        targets,
-        exclude_replicas,
-        &PlacementPolicy::default(),
-    )
-}
-
-/// Deterministically plan a Tier 2 erasure stripe under an explicit [`PlacementPolicy`].
-/// Owned inventories are moved into the map; borrowed inventories are copied once.
-pub fn plan_stripe_with_policy<'a>(
-    segment: SegmentId,
-    scheme: ErasureScheme,
-    shard_bytes: u64,
-    targets: impl Into<Cow<'a, [ReplicaTarget]>>,
-    exclude_replicas: &BTreeSet<ReplicaId>,
-    policy: &PlacementPolicy,
-) -> Result<StripePlan> {
-    let cluster = ClusterMap::build(1, targets.into().into_owned(), BTreeMap::new())?;
-    cluster.plan_stripe(segment, scheme, shard_bytes, policy, exclude_replicas)
 }
 
 const QUORUM: Inventory = Inventory {
@@ -177,40 +158,32 @@ const STRIPE: Inventory = Inventory {
     invalid_json: "invalid stripe placement inventory JSON",
 };
 
-pub fn plan_quorum_bytes(bytes: &[u8]) -> Result<QuorumPlan> {
-    let request: QuorumPlanRequest = decode(bytes, QUORUM)?;
-    plan_quorum_group_with_policy(
+pub fn plan_quorum_file(path: &Path) -> Result<QuorumPlan> {
+    let request: QuorumPlanRequest = decode(&read_inventory(path, QUORUM)?, QUORUM)?;
+    let cluster = ClusterMap::build(1, request.targets, BTreeMap::new())?;
+    cluster.plan_quorum(
         request.group,
         request.replica_count,
         request.required_bytes,
-        request.targets,
         &request.policy,
     )
-}
-
-pub fn plan_quorum_file(path: &Path) -> Result<QuorumPlan> {
-    plan_quorum_bytes(&read_inventory(path, QUORUM)?)
 }
 
 pub fn plan_quorum_json(path: &Path) -> Result<String> {
     serde_json::to_string_pretty(&plan_quorum_file(path)?).map_err(Error::backend)
 }
 
-pub fn plan_stripe_bytes(bytes: &[u8]) -> Result<StripePlan> {
-    let request: StripePlanRequest = decode(bytes, STRIPE)?;
+pub fn plan_stripe_file(path: &Path) -> Result<StripePlan> {
+    let request: StripePlanRequest = decode(&read_inventory(path, STRIPE)?, STRIPE)?;
     let shard_bytes = request.scheme.shard_bytes_for(request.segment_bytes)?;
-    plan_stripe_with_policy(
+    let cluster = ClusterMap::build(1, request.targets, BTreeMap::new())?;
+    cluster.plan_stripe(
         request.segment,
         request.scheme,
         shard_bytes,
-        request.targets,
-        &request.exclude_replicas,
         &request.policy,
+        &request.exclude_replicas,
     )
-}
-
-pub fn plan_stripe_file(path: &Path) -> Result<StripePlan> {
-    plan_stripe_bytes(&read_inventory(path, STRIPE)?)
 }
 
 pub fn plan_stripe_json(path: &Path) -> Result<String> {

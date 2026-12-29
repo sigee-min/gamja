@@ -4,17 +4,17 @@
 #![forbid(unsafe_code)]
 
 /// Primitive polynomial `x^8 + x^4 + x^3 + x^2 + 1` (`0x11D`) defining `GF(2^8)`.
-pub const PRIMITIVE_POLY: u16 = 0x11D;
+const PRIMITIVE_POLY: u16 = 0x11D;
 
 /// Exponent table `GF_EXP[i] = 2^i` in `GF(2^8)`, duplicated to 512 entries so
 /// `GF_EXP[log(a) + log(b)]` needs no modulo reduction.
-pub const GF_EXP: [u8; 512] = build_exp_table();
+pub(crate) const GF_EXP: [u8; 512] = build_exp_table();
 
 /// Discrete logarithm table `GF_LOG[a] = i` where `2^i = a` (`GF_LOG[0] = 0` is unused).
-pub const GF_LOG: [u8; 256] = build_log_table();
+const GF_LOG: [u8; 256] = build_log_table();
 
 /// Multiplicative inverse table `GF_INV[a] = a^(-1)` in `GF(2^8)` (`GF_INV[0] = 0` is invalid).
-pub const GF_INV: [u8; 256] = build_inv_table();
+pub(crate) const GF_INV: [u8; 256] = build_inv_table();
 
 const fn build_exp_table() -> [u8; 512] {
     let mut exp = [0u8; 512];
@@ -54,15 +54,9 @@ const fn build_inv_table() -> [u8; 256] {
     inv
 }
 
-/// Addition in `GF(2^8)` (bitwise XOR).
-#[inline]
-pub const fn gf_add(a: u8, b: u8) -> u8 {
-    a ^ b
-}
-
 /// Multiplication in `GF(2^8)`.
 #[inline]
-pub const fn gf_mul(a: u8, b: u8) -> u8 {
+pub(crate) const fn gf_mul(a: u8, b: u8) -> u8 {
     if a == 0 || b == 0 {
         0
     } else {
@@ -72,7 +66,7 @@ pub const fn gf_mul(a: u8, b: u8) -> u8 {
 
 /// Exponentiation `base^exp` in `GF(2^8)`. `gf_pow(_, 0) == 1`.
 #[inline]
-pub const fn gf_pow(base: u8, exp: usize) -> u8 {
+pub(crate) const fn gf_pow(base: u8, exp: usize) -> u8 {
     if exp == 0 {
         return 1;
     }
@@ -86,7 +80,7 @@ pub const fn gf_pow(base: u8, exp: usize) -> u8 {
 /// Builds split-nibble lookup tables `(lo, hi)` for multiplying any byte `x` by `coeff`:
 /// `gf_mul(coeff, x) == lo[(x & 0x0F) as usize] ^ hi[(x >> 4) as usize]`.
 #[inline]
-pub const fn gf_mul_table(coeff: u8) -> ([u8; 16], [u8; 16]) {
+pub(crate) const fn gf_mul_table(coeff: u8) -> ([u8; 16], [u8; 16]) {
     let mut lo = [0u8; 16];
     let mut hi = [0u8; 16];
     let mut i = 0;
@@ -100,7 +94,7 @@ pub const fn gf_mul_table(coeff: u8) -> ([u8; 16], [u8; 16]) {
 
 /// Inverts an `n x n` row-major matrix over `GF(2^8)` using Gauss-Jordan elimination.
 /// Returns `None` if the matrix is singular or if `matrix.len() != n * n`.
-pub fn invert_square(matrix: &[u8], n: usize) -> Option<Vec<u8>> {
+pub(crate) fn invert_square(matrix: &[u8], n: usize) -> Option<Vec<u8>> {
     let expected_len = n.checked_mul(n)?;
     if matrix.len() != expected_len {
         return None;
@@ -163,7 +157,10 @@ pub fn invert_square(matrix: &[u8], n: usize) -> Option<Vec<u8>> {
 /// `cols` linearly independent rows, and returns `(selected_row_indices, inverse_matrix)`
 /// where `inverse_matrix` is the `cols x cols` inverse of the selected rows.
 /// Returns `None` if the rows do not span rank `cols`.
-pub fn select_and_invert_rows(rows: &[Vec<u8>], cols: usize) -> Option<(Vec<usize>, Vec<u8>)> {
+pub(crate) fn select_and_invert_rows(
+    rows: &[Vec<u8>],
+    cols: usize,
+) -> Option<(Vec<usize>, Vec<u8>)> {
     if cols == 0 {
         return Some((Vec::new(), Vec::new()));
     }

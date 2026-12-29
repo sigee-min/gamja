@@ -33,12 +33,11 @@ pub fn block_key(volume: [u8; 16], lane: u32) -> ChunkId {
     ChunkId::from_bytes(&input)
 }
 
-/// Deterministic SplitMix64 avalanche mixer for hierarchical consistent hashing.
-pub use model::splitmix64;
+use model::splitmix64;
 
 /// Deterministic endian-independent 64-bit hash over an arbitrary byte slice.
 #[inline]
-pub fn hash64_bytes(domain: u64, bytes: &[u8]) -> u64 {
+pub(crate) fn hash64_bytes(domain: u64, bytes: &[u8]) -> u64 {
     let mut acc = domain ^ (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let (chunks, rem) = bytes.as_chunks::<8>();
     for chunk in chunks {
@@ -117,7 +116,7 @@ pub(crate) fn pick_child(
 
 /// Fold a 256-bit `ChunkId` into a 64-bit deterministic seed.
 #[inline]
-pub fn seed_from_chunk(key: ChunkId) -> u64 {
+pub(crate) fn seed_from_chunk(key: ChunkId) -> u64 {
     let (chunks, _) = key.0.as_chunks::<8>();
     if let [c0, c1, c2, c3] = chunks {
         let w0 = u64::from_le_bytes(*c0);

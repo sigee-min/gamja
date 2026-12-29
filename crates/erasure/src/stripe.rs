@@ -397,8 +397,8 @@ pub(crate) fn borrow_dst_src<S: AsMut<[u8]>>(
 
 #[cfg(test)]
 mod tests {
-    use crate::{Error, LocalReconstructionCode, ReedSolomon};
-    use model::STRIPE_CHUNK_BYTES;
+    use crate::{LocalReconstructionCode, ReedSolomon};
+    use model::{Error, STRIPE_CHUNK_BYTES};
 
     fn det_bytes(seed: u64, len: usize) -> Vec<u8> {
         let mut s = (seed ^ 0x9E37_79B9_7F4A_7C15).max(1);

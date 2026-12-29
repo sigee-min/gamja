@@ -1707,7 +1707,6 @@ dependencies = [
 name = "erasure"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "model",
 ]
 
@@ -3051,7 +3050,6 @@ dependencies = [
  "parking_lot 0.13.0",
  "pem-rfc7468",
  "pki",
- "placement",
  "replication",
  "ring",
  "rustls",
@@ -6133,7 +6131,6 @@ dependencies = [
  "contracts",
  "model",
  "parking_lot 0.13.0",
- "placement",
  "replication",
  "serde",
  "serde_json",

@@ -6,7 +6,8 @@ use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub use contracts::controller::{FailureDomain, MediaClass};
+pub(crate) use contracts::controller::FailureDomain;
+pub use contracts::controller::MediaClass;
 
 fn is_auto_erasure_policy(policy: &ErasurePolicy) -> bool {
     matches!(policy, ErasurePolicy::Auto)
@@ -38,7 +39,7 @@ impl TierRole {
     /// Parse a storage tier role case-insensitively (`"hot"`, `"hybrid"`, `"cold"`).
     ///
     /// Fails closed on unknown or empty values.
-    pub fn parse_str(value: &str) -> Result<Self> {
+    pub(crate) fn parse_str(value: &str) -> Result<Self> {
         if value.eq_ignore_ascii_case("hot") {
             Ok(Self::Hot)
         } else if value.eq_ignore_ascii_case("hybrid") {
@@ -98,7 +99,7 @@ impl PlacementPolicy {
     /// spilling into Cold tiers.
     #[must_use]
     #[inline]
-    pub fn allows_tier(&self, role: TierRole) -> bool {
+    pub(crate) fn allows_tier(&self, role: TierRole) -> bool {
         if self.strict_tier {
             role == self.target_tier
         } else {
