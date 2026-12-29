@@ -3,20 +3,20 @@
 //! envelope encryption, fail-closed BLAKE3 audit chain, OIDC 1.0/OAuth 2.1 + verified email,
 //! AWS STS, AWS Secrets Manager, AWS KMS, and Dynamic PKI/SSH CA.
 
-pub mod audit;
+mod audit;
 pub mod authz_bridge;
 pub mod crypto;
 pub mod http;
 pub mod idp;
 mod json_fields;
-pub mod kms;
-pub mod kms_crypto;
+mod kms;
+mod kms_crypto;
 mod kms_ops;
-pub mod pki_ssh;
-pub mod secrets;
+mod pki_ssh;
+mod secrets;
 mod secrets_ops;
-pub mod shamir;
-pub mod sts;
+mod shamir;
+mod sts;
 mod sts_peer;
 mod sts_xml;
 pub mod tables;
@@ -34,21 +34,14 @@ use kms::KmsService;
 use model::Result;
 use pki_ssh::PkiSshService;
 use secrets::SecretsManager;
-use std::{
-    net::IpAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use sts::StsService;
 use tables::VaultStore;
 use zeroize::Zeroizing;
 
-pub const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
-pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
-pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct IdVaultConfig {
@@ -109,25 +102,24 @@ pub struct ServiceReadiness {
 /// Complete `id-vault` service wired uniformly over `VaultStore` (`Arc<dyn TablePort>`).
 #[derive(Clone)]
 pub struct IdVaultService {
-    stack_pool: Option<transport::AgentPool>,
-    pub store: VaultStore,
+    pub(crate) stack_pool: Option<transport::AgentPool>,
+    pub(crate) store: VaultStore,
     pub authority: Arc<Authority>,
-    pub keys: Arc<KeyHierarchy>,
-    pub audit: Arc<AuditLog>,
-    pub dir: DirectoryService,
-    pub iam: Arc<IamBridge>,
-    pub email_verifier: Arc<EmailVerifier>,
-    pub idp: Arc<OidcIdp>,
-    pub sts: Arc<StsService>,
-    pub secrets: Arc<SecretsManager>,
-    pub kms: Arc<KmsService>,
-    pub pki_ssh: Arc<PkiSshService>,
-    pub password_guard: Arc<idp::password_guard::PasswordGuard>,
-    pub http_body_budget: Arc<ByteBudget>,
-    pub max_http_body_bytes: usize,
-    pub body_read_timeout: Duration,
-    pub admin_token: Option<Zeroizing<String>>,
-    pub ready_flag: Arc<AtomicBool>,
+    pub(crate) keys: Arc<KeyHierarchy>,
+    pub(crate) audit: Arc<AuditLog>,
+    pub(crate) dir: DirectoryService,
+    pub(crate) iam: Arc<IamBridge>,
+    pub(crate) email_verifier: Arc<EmailVerifier>,
+    pub(crate) idp: Arc<OidcIdp>,
+    pub(crate) sts: Arc<StsService>,
+    pub(crate) secrets: Arc<SecretsManager>,
+    pub(crate) kms: Arc<KmsService>,
+    pub(crate) pki_ssh: Arc<PkiSshService>,
+    pub(crate) password_guard: Arc<idp::password_guard::PasswordGuard>,
+    pub(crate) http_body_budget: Arc<ByteBudget>,
+    pub(crate) max_http_body_bytes: usize,
+    pub(crate) body_read_timeout: Duration,
+    pub(crate) admin_token: Option<Zeroizing<String>>,
     readiness_policy: ReadinessPolicy,
 }
 
@@ -154,12 +146,7 @@ impl IdVaultService {
         let readiness_policy = ReadinessPolicy::for_provider(unseal.as_ref());
         let keys = Arc::new(KeyHierarchy::new(store.clone(), unseal));
         let audit = Arc::new(AuditLog::new(store.clone()));
-        let dir = DirectoryService::new(
-            store.clone(),
-            Arc::clone(&keys),
-            Arc::clone(&authority),
-            cfg.issuer.clone(),
-        );
+        let dir = DirectoryService::new(store.clone(), Arc::clone(&keys), Arc::clone(&authority));
         let mut iam_inner = IamBridge::new(Arc::clone(&authority), &cfg.region);
         if let Some(tracker) = sync_tracker {
             iam_inner = iam_inner.with_sync_tracker(tracker);
@@ -233,7 +220,6 @@ impl IdVaultService {
             max_http_body_bytes,
             body_read_timeout,
             admin_token: cfg.admin_token,
-            ready_flag: Arc::new(AtomicBool::new(true)),
             readiness_policy,
         })
     }
@@ -249,45 +235,25 @@ impl IdVaultService {
     pub fn readiness(&self) -> ServiceReadiness {
         let sealed = self.keys.is_sealed();
         ServiceReadiness {
-            ready: self.ready_flag.load(Ordering::Acquire)
-                && self.readiness_policy.is_ready(sealed),
+            ready: self.readiness_policy.is_ready(sealed),
             sealed,
         }
-    }
-
-    pub fn set_ready(&self, ready: bool) {
-        self.ready_flag.store(ready, Ordering::Release);
     }
 
     pub fn bootstrap_auto_unseal(&self) -> Result<crypto::SealStatus> {
         self.keys.try_bootstrap_auto_unseal()
     }
 
-    pub async fn handle_raw(
+    #[cfg(test)]
+    pub(crate) async fn handle_raw(
         &self,
         method: &Method,
         path_and_query: &str,
         headers: &HeaderMap,
         body: Bytes,
-        remote_ip: Option<IpAddr>,
+        remote_ip: Option<std::net::IpAddr>,
     ) -> Response<Full<Bytes>> {
-        self.handle_raw_from_peer(method, path_and_query, headers, body, remote_ip, None)
-            .await
-    }
-
-    /// [`Self::handle_raw`] for a request whose direct peer presented the verified cluster mTLS
-    /// identity `principal`; forwarded headers are trusted only from `PeerRole::Edge`.
-    pub async fn handle_raw_from_peer(
-        &self,
-        method: &Method,
-        path_and_query: &str,
-        headers: &HeaderMap,
-        body: Bytes,
-        remote_ip: Option<IpAddr>,
-        principal: Option<&pki::PeerPrincipal>,
-    ) -> Response<Full<Bytes>> {
-        let remote =
-            gateway_kit::http::forwarded::resolve_edge_transport(remote_ip, principal, headers);
+        let remote = gateway_kit::http::forwarded::resolve_edge_transport(remote_ip, None, headers);
         self.handle_resolved(method, path_and_query, headers, body, remote)
             .await
     }

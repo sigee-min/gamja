@@ -43,8 +43,6 @@ pub struct IssueCertRequest {
     #[serde(default)]
     pub san_dns: Vec<String>,
     #[serde(default)]
-    pub san_uris: Vec<String>,
-    #[serde(default)]
     pub ttl_secs: Option<u64>,
 }
 
@@ -181,8 +179,7 @@ impl PkiSshService {
         }
         let user_pub = parse_ssh_ed25519_pubkey(&req.public_key)?;
         let (ca_sk, ca_pub_blob) = self.load_or_init_ssh_ca(tenant)?;
-        let mut nonce = [0u8; 32];
-        getrandom::fill(&mut nonce).map_err(|_| Error::backend_message("CSPRNG failure"))?;
+        let nonce = csprng_bytes::<32>()?;
         let serial = now_ms();
         let now = now_secs();
         let ttl = req
@@ -195,7 +192,7 @@ impl PkiSshService {
 
         let mut buf = Vec::with_capacity(512);
         write_ssh_str(&mut buf, b"ssh-ed25519-cert-v01@openssh.com");
-        write_ssh_str(&mut buf, &nonce);
+        write_ssh_str(&mut buf, &*nonce);
         write_ssh_str(&mut buf, &user_pub);
         buf.extend_from_slice(&serial.to_be_bytes());
         buf.extend_from_slice(&cert_type.to_be_bytes());

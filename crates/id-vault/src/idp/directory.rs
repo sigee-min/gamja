@@ -6,14 +6,14 @@ mod groups;
 use crate::{
     crypto::{KeyHierarchy, open_aead},
     idp::{
-        crypto_auth::{hash_password, verify_totp_code},
+        crypto_auth::verify_totp_code,
         domain::{canonicalize_email, is_email_allowed},
         types::{
             EmailDomainPolicy, OAuthClientRecord, TenantRecord, UserRecord, UserStatus,
             validate_principal_tags,
         },
     },
-    tables::{VaultStore, encode_json_item, set_ttl},
+    tables::{VaultStore, conflict_as_unauthorized, encode_json_item, set_ttl},
 };
 use auth::Authority;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -59,22 +59,15 @@ pub struct DirectoryService {
     pub store: VaultStore,
     pub keys: Arc<KeyHierarchy>,
     pub authority: Arc<Authority>,
-    pub issuer: String,
     lookup_index_ready: Arc<AtomicBool>,
 }
 
 impl DirectoryService {
-    pub fn new(
-        store: VaultStore,
-        keys: Arc<KeyHierarchy>,
-        authority: Arc<Authority>,
-        issuer: String,
-    ) -> Self {
+    pub fn new(store: VaultStore, keys: Arc<KeyHierarchy>, authority: Arc<Authority>) -> Self {
         Self {
             store,
             keys,
             authority,
-            issuer: issuer.trim_end_matches('/').to_owned(),
             lookup_index_ready: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -123,11 +116,6 @@ impl DirectoryService {
             email_policy: EmailDomainPolicy::default(),
             created_at_ms: 0,
         })
-    }
-
-    pub fn create_user(&self, req: &CreateUserReq) -> Result<UserRecord> {
-        let password_hash = req.password.as_deref().map(hash_password).transpose()?;
-        self.create_user_with_hash(req, password_hash)
     }
 
     pub fn create_user_with_hash(
@@ -330,10 +318,7 @@ impl DirectoryService {
                     set_ttl(item, Some(expires));
                 },
             )
-            .map_err(|e| match e {
-                Error::Conflict(_) => Error::Unauthorized,
-                other => other,
-            })
+            .map_err(conflict_as_unauthorized)
     }
 
     /// Atomically read-modify-write a user against the exact previous payload shared with SCIM.
@@ -430,31 +415,7 @@ impl DirectoryService {
             Ok(())
         })
         .map(|_| ())
-        .map_err(|e| match e {
-            Error::Conflict(_) => Error::Unauthorized,
-            other => other,
-        })
-    }
-
-    pub fn set_user_status(
-        &self,
-        tenant: &str,
-        user_id: &str,
-        status: UserStatus,
-    ) -> Result<UserRecord> {
-        let updated = self.update_user_cas(tenant, user_id, |user| {
-            user.status = status;
-            Ok(())
-        })?;
-        if status == UserStatus::Suspended || updated.revocation_gen > 0 {
-            self.authority.revoke_stale_sts_sessions_for_user(
-                &self.issuer,
-                tenant,
-                user_id,
-                updated.revocation_gen,
-            )?;
-        }
-        Ok(updated)
+        .map_err(conflict_as_unauthorized)
     }
 }
 
@@ -505,12 +466,13 @@ mod tests {
         let vault = crate::tests::test_vault_on_engine(Some(dir), engine, unseal, None, |_| {});
         let users = vault.await?.svc.dir.clone();
         let user = |id| serde_json::json!({"tenant": "root", "user_id": id, "email": "a@x.test"});
-        users.create_user(&serde_json::from_value(user("u1")).unwrap())?;
+        users.create_user_with_hash(&serde_json::from_value(user("u1")).unwrap(), None)?;
         users.update_user_cas("root", "u1", |row| {
             row.email = "b@x.test".into();
             Ok(())
         })?;
-        let next = users.create_user(&serde_json::from_value(user("u2")).unwrap())?;
+        let next =
+            users.create_user_with_hash(&serde_json::from_value(user("u2")).unwrap(), None)?;
         assert_eq!(next.revocation_gen, 1, "starts above the released id");
         Ok(())
     }

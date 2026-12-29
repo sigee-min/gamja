@@ -41,8 +41,7 @@ impl DirectoryService {
                 "confidential client requires a secret".into(),
             ));
         }
-        let mut revision = [0; 16];
-        getrandom::fill(&mut revision).map_err(|_| Error::backend_message("CSPRNG failure"))?;
+        let revision = *crate::crypto::csprng_bytes::<16>()?;
         self.ensure_lookup_index_ready()?;
         self.store.put_json_if(
             self.store.ids.idp_directory,

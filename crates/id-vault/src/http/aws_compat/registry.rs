@@ -4,10 +4,9 @@ use super::{HttpReqCtx, amz_error_resp, verify_sigv4};
 use crate::{
     IdVaultService,
     authz_bridge::VerifiedCaller,
-    crypto::{open_aead, seal_aead},
-    tables::set_ttl,
+    crypto::{open_json_token, seal_json_token},
+    tables::{conflict_as_unauthorized, set_ttl},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use contracts::{
     authz::{Arn, normalize_account_to_namespace},
@@ -171,8 +170,7 @@ impl Boundary<'_> {
             .svc
             .keys
             .tenant_dek(self.caller.principal.namespace())?;
-        let data = serde_json::to_vec(value).map_err(Error::backend)?;
-        Ok(URL_SAFE_NO_PAD.encode(seal_aead(&key, scope, &data, 1)?))
+        seal_json_token(&key, scope, value)
     }
 
     fn open<T: DeserializeOwned>(&self, scope: &[u8], token: &str) -> Result<T> {
@@ -180,11 +178,7 @@ impl Boundary<'_> {
             .svc
             .keys
             .tenant_dek(self.caller.principal.namespace())?;
-        let sealed = URL_SAFE_NO_PAD
-            .decode(token)
-            .map_err(|_| Error::Unauthorized)?;
-        let data = open_aead(&key, scope, &sealed).map_err(|_| Error::Unauthorized)?;
-        serde_json::from_slice(&data).map_err(|_| Error::Unauthorized)
+        open_json_token(&key, scope, token)
     }
 
     /// Conditional token consumption is shared across replicas. Retain the
@@ -214,10 +208,7 @@ impl Boundary<'_> {
             .put_json_if_absent(store.ids.idp_tokens, &pk, "sigv4", &expiry, |item| {
                 set_ttl(item, Some(expiry))
             })
-            .map_err(|e| match e {
-                Error::Conflict(_) => Error::Unauthorized,
-                other => other,
-            })
+            .map_err(conflict_as_unauthorized)
     }
 
     fn execute(

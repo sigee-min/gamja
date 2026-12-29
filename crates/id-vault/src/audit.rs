@@ -143,70 +143,41 @@ impl AuditLog {
         Ok(HashChain::from_head(tail.seq, entry_hash))
     }
 
-    pub fn list(&self, after_seq: u64, limit: usize) -> Result<Vec<AuditEvent>> {
-        let mut out = Vec::new();
-        if limit == 0 || after_seq == u64::MAX {
-            return Ok(out);
-        }
-        self.visit(Some(after_seq), Some(limit), |ev| {
-            out.push(ev);
-            Ok(())
-        })?;
-        Ok(out)
-    }
-
-    fn visit(
-        &self,
-        after: Option<u64>,
-        limit: Option<usize>,
-        mut visit: impl FnMut(AuditEvent) -> Result<()>,
-    ) -> Result<()> {
-        let after_key = after.map(sequence_key);
-        self.store.visit_pk_after(
-            self.store.ids.vault_kms_audit,
-            PK_AUDIT_LOG,
-            after_key.as_deref(),
-            limit,
-            |item| {
-                let event: AuditEvent = crate::tables::decode_payload(item)?;
-                let key = sequence_key(event.seq);
-                if !matches!(item.get("sk"), Some(AttributeValue::S(sk)) if sk == &key) {
-                    return Err(Error::corruption("audit log sort key mismatch"));
-                }
-                visit(event)
-            },
-        )
-    }
-
     /// Re-compute and verify the contiguous BLAKE3 hash chain from sequence 1.
     pub fn verify_chain(&self) -> Result<u64> {
         let mut chain = HashChain::new();
-        self.visit(None, None, |ev| {
-            let (expected_seq, expected_prev) = chain.checked_next()?;
-            if ev.seq != expected_seq {
-                return Err(Error::corruption("audit log sequence gap detected"));
-            }
-            if ev.prev_hash_hex != hex_encode(&expected_prev) {
-                return Err(Error::corruption("audit log prev_hash mismatch"));
-            }
-            let recomputed = compute_entry_hash(
-                &expected_prev,
-                ev.seq,
-                ev.timestamp_ms,
-                &AuditInput {
-                    tenant: &ev.tenant,
-                    actor: &ev.actor,
-                    action: &ev.action,
-                    target: &ev.target,
-                    outcome: &ev.outcome,
-                },
-            );
-            if ev.entry_hash_hex != hex_encode(&recomputed) {
-                return Err(Error::corruption("audit log entry_hash mismatch"));
-            }
-            chain.commit(ev.seq, recomputed);
-            Ok(())
-        })?;
+        self.store
+            .visit_pk(self.store.ids.vault_kms_audit, PK_AUDIT_LOG, None, |item| {
+                let ev: AuditEvent = crate::tables::decode_payload(item)?;
+                let key = sequence_key(ev.seq);
+                if !matches!(item.get("sk"), Some(AttributeValue::S(sk)) if sk == &key) {
+                    return Err(Error::corruption("audit log sort key mismatch"));
+                }
+                let (expected_seq, expected_prev) = chain.checked_next()?;
+                if ev.seq != expected_seq {
+                    return Err(Error::corruption("audit log sequence gap detected"));
+                }
+                if ev.prev_hash_hex != hex_encode(&expected_prev) {
+                    return Err(Error::corruption("audit log prev_hash mismatch"));
+                }
+                let recomputed = compute_entry_hash(
+                    &expected_prev,
+                    ev.seq,
+                    ev.timestamp_ms,
+                    &AuditInput {
+                        tenant: &ev.tenant,
+                        actor: &ev.actor,
+                        action: &ev.action,
+                        target: &ev.target,
+                        outcome: &ev.outcome,
+                    },
+                );
+                if ev.entry_hash_hex != hex_encode(&recomputed) {
+                    return Err(Error::corruption("audit log entry_hash mismatch"));
+                }
+                chain.commit(ev.seq, recomputed);
+                Ok(())
+            })?;
         Ok(chain.seq())
     }
 }

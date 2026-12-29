@@ -36,12 +36,11 @@ impl SecretsManager {
             {
                 return Err(Error::Unauthorized);
             }
-            let mut random = [0; 16];
-            getrandom::fill(&mut random).map_err(|_| Error::backend_message("CSPRNG failure"))?;
+            let random = crate::crypto::csprng_bytes::<16>()?;
             meta.stack_binding = Some(StackBinding {
                 controller,
                 version: StackVersion {
-                    incarnation: model::hex::encode(&random),
+                    incarnation: model::hex::encode(&*random),
                     revision: 1,
                 },
             });
@@ -93,7 +92,7 @@ impl SecretsManager {
         validate_secret_name(name)?;
         let tenant = caller.principal.namespace();
         let mut meta = self.new_meta(tenant, &caller.account_id, branch, name);
-        meta.tags = parse_tags_array(body.get("Tags"))?;
+        meta.tags = crate::json_fields::parse_tags_kv(body.get("Tags"), "Key", "Value")?;
         self.authz
             .authorize_caller(caller, sm_act::CREATE_SECRET, &meta.arn, &meta.tags)?;
         Ok(meta)

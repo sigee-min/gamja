@@ -6,11 +6,9 @@
 use crate::{
     audit::AuditLog,
     authz_bridge::{IamBridge, VerifiedCaller},
-    crypto::{KeyHierarchy, csprng_bytes, open_aead, seal_aead},
-    json_fields::req_str,
-    kms_crypto::{
-        generate_key_material, kms_decode_header, kms_decrypt, kms_encrypt, sign_with_key,
-    },
+    crypto::{KeyHierarchy, csprng_bytes, decode_kms_ciphertext, open_aead, seal_aead},
+    json_fields::{parse_tags_kv, req_str},
+    kms_crypto::{generate_key_material, kms_decrypt, kms_encrypt, sign_with_key},
     tables::VaultStore,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -112,7 +110,7 @@ impl KmsService {
 
     fn create_key(&self, body: &Value, caller: &VerifiedCaller) -> Result<Value> {
         let tenant = caller.principal.namespace();
-        let tags = parse_kms_tags(body.get("Tags"))?;
+        let tags = parse_tags_kv(body.get("Tags"), "TagKey", "TagValue")?;
         self.authz
             .authorize_caller(caller, kms_act::CREATE_KEY, "*", &tags)?;
         let key_spec = body
@@ -248,7 +246,7 @@ impl KmsService {
 
     fn decrypt(&self, body: &Value, caller: &VerifiedCaller) -> Result<Value> {
         let blob = decode_b64_arg(body, "CiphertextBlob")?;
-        let parsed = kms_decode_header(&blob)?;
+        let parsed = decode_kms_ciphertext(&blob)?;
         let tenant = caller.principal.namespace();
         let meta = self.resolve_key(tenant, &parsed.key_id)?;
         if let Some(hint) = body.get("KeyId").and_then(Value::as_str) {
@@ -263,7 +261,7 @@ impl KmsService {
         self.authz
             .authorize_caller(caller, kms_act::DECRYPT, &meta.arn, &meta.tags)?;
         let enc_ctx = parse_enc_ctx(body.get("EncryptionContext"))?;
-        let mat = self.load_symmetric_key(&meta, parsed.key_version)?;
+        let mat = self.load_symmetric_key(&meta, parsed.envelope.key_version)?;
         let plain = kms_decrypt(parsed, &mat, &enc_ctx)?;
         self.audit.ok(
             &meta.tenant,
@@ -326,7 +324,7 @@ impl KmsService {
 
     fn re_encrypt(&self, body: &Value, caller: &VerifiedCaller) -> Result<Value> {
         let blob = decode_b64_arg(body, "CiphertextBlob")?;
-        let parsed = kms_decode_header(&blob)?;
+        let parsed = decode_kms_ciphertext(&blob)?;
         let tenant = caller.principal.namespace();
         let src_meta = self.resolve_key(tenant, &parsed.key_id)?;
         let dst_meta = self.resolve_key(tenant, req_str(body, "DestinationKeyId")?)?;
@@ -346,7 +344,7 @@ impl KmsService {
         )?;
         let src_ctx = parse_enc_ctx(body.get("SourceEncryptionContext"))?;
         let dst_ctx = parse_enc_ctx(body.get("DestinationEncryptionContext"))?;
-        let src_mat = self.load_symmetric_key(&src_meta, parsed.key_version)?;
+        let src_mat = self.load_symmetric_key(&src_meta, parsed.envelope.key_version)?;
         let plain = kms_decrypt(parsed, &src_mat, &src_ctx)?;
         let dst_mat = self.load_symmetric_key(&dst_meta, dst_meta.active_version)?;
         let new_blob = kms_encrypt(
@@ -529,10 +527,6 @@ pub(crate) fn decode_b64_arg(body: &Value, field: &str) -> Result<Vec<u8>> {
     STANDARD
         .decode(req_str(body, field)?)
         .map_err(|_| Error::InvalidArgument(format!("invalid {field} base64").into()))
-}
-
-pub(crate) fn parse_kms_tags(val: Option<&Value>) -> Result<BTreeMap<String, String>> {
-    crate::json_fields::parse_tags_kv(val, "TagKey", "TagValue")
 }
 
 fn parse_enc_ctx(val: Option<&Value>) -> Result<BTreeMap<String, String>> {

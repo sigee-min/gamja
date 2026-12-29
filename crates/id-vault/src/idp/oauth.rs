@@ -159,10 +159,6 @@ impl OidcIdp {
         })
     }
 
-    pub fn ensure_signing_key(&self) -> Result<(String, Zeroizing<Vec<u8>>)> {
-        jwks::ensure_signing_key(&self.store, &self.keys)
-    }
-
     pub fn rotate_signing_key(&self) -> Result<(String, Zeroizing<Vec<u8>>)> {
         jwks::rotate_signing_key(&self.store, &self.keys)
     }
@@ -182,9 +178,7 @@ impl OidcIdp {
         if !client.redirect_uris.iter().any(|u| u == &req.redirect_uri) {
             return Err(Error::InvalidArgument("redirect_uri not registered".into()));
         }
-        let mut raw = [0u8; 24];
-        getrandom::fill(&mut raw).map_err(|_| Error::backend_message("CSPRNG failure"))?;
-        let code = URL_SAFE_NO_PAD.encode(raw);
+        let code = URL_SAFE_NO_PAD.encode(*crate::crypto::csprng_bytes::<24>()?);
         let exp = now_secs().saturating_add(300);
         let rec = StoredAuthCode {
             tenant: req.tenant.clone(),
@@ -553,8 +547,7 @@ impl OidcIdp {
         let access_token = sign(&access_claims)?;
         let id_token = id_claims.as_ref().map(sign).transpose()?;
 
-        let mut raw = [0u8; 32];
-        getrandom::fill(&mut raw).map_err(|_| Error::backend_message("CSPRNG failure"))?;
+        let raw = crate::crypto::csprng_bytes::<32>()?;
         let refresh = URL_SAFE_NO_PAD.encode(&raw[..24]);
         let family_id = req
             .existing_family

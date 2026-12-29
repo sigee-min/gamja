@@ -9,7 +9,6 @@ use http_body_util::Full;
 use hyper::body::Body;
 use model::Error;
 use pki::{PeerPrincipal, PeerRole};
-use std::sync::atomic::Ordering;
 use transport::{
     JSON_CONTENT_TYPE,
     http_json::encode_domain_error,
@@ -18,7 +17,7 @@ use transport::{
 
 /// Cluster peers that may use the public `:8084` front door: `gamja-edge-data` (public
 /// ingress), `gw-rdb` (Data API `secretArn` lookups), and `gw-s3` (SSE-KMS).
-pub const FRONT_DOOR_PEER_ROLES: [PeerRole; 3] =
+const FRONT_DOOR_PEER_ROLES: [PeerRole; 3] =
     [PeerRole::Edge, PeerRole::GatewayRdb, PeerRole::GatewayS3];
 
 /// Listener admission set: front-door roles plus every role an id-vault peer RPC admits.
@@ -53,7 +52,7 @@ where
         Ok(authorized) => authorized,
         Err(err) => return error(&err),
     };
-    if !svc.ready_flag.load(Ordering::Acquire) || svc.keys.is_sealed() {
+    if svc.keys.is_sealed() {
         return error(&unavailable());
     }
     let collected = match collect_budgeted_body(

@@ -58,7 +58,5 @@ pub(crate) fn parse_sts_tags(
 }
 
 pub(crate) fn new_request_id() -> Result<String> {
-    let mut raw = [0u8; 16];
-    getrandom::fill(&mut raw).map_err(|_| Error::backend_message("CSPRNG failure"))?;
-    Ok(model::hex::encode(&raw))
+    Ok(model::hex::encode(&*crate::crypto::csprng_bytes::<16>()?))
 }

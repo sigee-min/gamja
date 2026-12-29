@@ -1,14 +1,14 @@
 //! RFC 8628 Device Authorization Grant helpers backed by `_gamja.idp.tokens`.
 
 use crate::{
+    crypto::csprng_bytes,
     idp::types::{DeviceAuthReply, OAuthClientRecord},
-    tables::{VaultStore, set_ttl},
+    tables::{VaultStore, conflict_as_unauthorized, payload_cas_condition, set_ttl},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use contracts::table::{AttributeValue, ConditionExpr, TransactWriteAction};
+use contracts::table::TransactWriteAction;
 use model::{Error, Result, crypto::ct_eq, time::now_secs};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 const PK_DEVICE_PREFIX: &str = "OIDC#DEVICE#";
 const SK_META: &str = "META";
@@ -17,9 +17,8 @@ const LIFETIME: u64 = 600;
 const MAX_ATTEMPTS: usize = 8;
 
 fn new_user_code() -> Result<String> {
-    let mut raw = [0; 4];
-    getrandom::fill(&mut raw).map_err(|_| Error::backend_message("CSPRNG failure"))?;
-    let n = u32::from_be_bytes(raw) % 100_000_000;
+    let raw = csprng_bytes::<4>()?;
+    let n = u32::from_be_bytes(*raw) % 100_000_000;
     Ok(format!("{:04}-{:04}", n / 10_000, n % 10_000))
 }
 
@@ -64,8 +63,7 @@ pub(crate) fn start_device_authorization(
     client: &OAuthClientRecord,
     scope: Option<&str>,
 ) -> Result<DeviceAuthReply> {
-    let mut raw = [0u8; 52];
-    getrandom::fill(&mut raw).map_err(|_| Error::backend_message("CSPRNG failure"))?;
+    let raw = csprng_bytes::<52>()?;
     let secret = URL_SAFE_NO_PAD.encode(&raw[..20]);
     let mut confirmation_key = [0; 32];
     confirmation_key.copy_from_slice(&raw[20..]);
@@ -164,23 +162,6 @@ pub(crate) fn preview(
     })
 }
 
-// Compare the exact generation as well as its state. A stale decision or
-// redemption cannot affect a new grant that reuses a short user code.
-fn unchanged(raw: String) -> ConditionExpr {
-    ConditionExpr {
-        expression: "attribute_exists(pk) AND payload = :prev".into(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: BTreeMap::from([(":prev".into(), AttributeValue::S(raw))]),
-    }
-}
-
-fn reject_race(err: Error) -> Error {
-    match err {
-        Error::Conflict(_) => Error::Unauthorized,
-        other => other,
-    }
-}
-
 pub(crate) fn approve_device_code(
     store: &VaultStore,
     confirmation: &str,
@@ -209,12 +190,12 @@ pub(crate) fn approve_device_code(
             &device_key(code)?,
             SK_META,
             &decision,
-            unchanged(raw),
+            payload_cas_condition(raw),
             |item| {
                 set_ttl(item, Some(decision.code.expires_at_sec));
             },
         )
-        .map_err(reject_race)
+        .map_err(conflict_as_unauthorized)
 }
 
 pub(super) struct DeviceGrant {
@@ -253,7 +234,7 @@ pub(super) fn device_grant(
         consume: TransactWriteAction::Delete {
             table_id: store.ids.idp_tokens,
             key: super::directory::meta_key(pk),
-            condition: Some(unchanged(raw)),
+            condition: Some(payload_cas_condition(raw)),
         },
         expires_at_sec: rec.expires_at_sec,
         tenant: rec.tenant,

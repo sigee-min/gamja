@@ -2,12 +2,11 @@
 //! (`GJIVK01`), P-256 / Ed25519 keygen, SPKI encoding, Sign, and Verify.
 
 use crate::crypto::{
-    KmsCiphertext, csprng_bytes, decode_kms_ciphertext, encode_kms_ciphertext, seal_payload,
+    KmsCiphertext, SealedEnvelope, csprng_bytes, encode_kms_ciphertext, open_payload, seal_payload,
 };
 use ed25519_dalek::{Signature as EdSig, Signer as _, SigningKey, Verifier as _, VerifyingKey};
 use model::{Error, Result};
 use ring::{
-    aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     rand::SystemRandom,
     signature::{
         ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair,
@@ -61,14 +60,12 @@ pub fn kms_encrypt(
     )?;
     encode_kms_ciphertext(&KmsCiphertext {
         key_id: key_id.to_owned(),
-        key_version: key_ver,
-        nonce,
-        ciphertext,
+        envelope: SealedEnvelope {
+            key_version: key_ver,
+            nonce,
+            ciphertext,
+        },
     })
-}
-
-pub fn kms_decode_header(blob: &[u8]) -> Result<KmsCiphertext> {
-    decode_kms_ciphertext(blob)
 }
 
 pub fn kms_decrypt(
@@ -76,18 +73,14 @@ pub fn kms_decrypt(
     key_material: &[u8; 32],
     enc_ctx: &BTreeMap<String, String>,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let unbound = UnboundKey::new(&AES_256_GCM, key_material)
-        .map_err(|_| Error::backend_message("KMS AEAD key"))?;
-    let aead = LessSafeKey::new(unbound);
-    let nonce = Nonce::assume_unique_for_key(parsed.nonce);
-    let aad = build_enc_context_aad(&parsed.key_id, parsed.key_version, enc_ctx);
-    let mut buf = Zeroizing::new(parsed.ciphertext);
-    let plain = aead
-        .open_in_place(nonce, Aad::from(&aad), buf.as_mut_slice())
-        .map_err(|_| Error::Unauthorized)?;
-    let len = plain.len();
-    buf.truncate(len);
-    Ok(buf)
+    let aad = build_enc_context_aad(&parsed.key_id, parsed.envelope.key_version, enc_ctx);
+    open_payload(
+        key_material,
+        &aad,
+        parsed.envelope.nonce,
+        parsed.envelope.ciphertext,
+        "KMS AEAD key",
+    )
 }
 
 pub fn generate_key_material(key_spec: &str) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {

@@ -84,10 +84,10 @@ pub(crate) fn evaluate_vault_role_trust(
     iam: &IamBridge,
     claims: &OidcClaims,
     role_name: &str,
-) -> Result<String> {
+) -> Result<()> {
     let role_arn = format!("arn:gamja:iam::{}:role/{role_name}", claims.tenant);
     evaluate_role_trust_by_arn(iam, claims, &role_arn)?;
-    Ok(role_arn)
+    Ok(())
 }
 
 /// Evaluate the exact target without signing a token or recording issuance.
@@ -162,7 +162,7 @@ impl OidcIdp {
         if user.status != UserStatus::Active {
             return Err(Error::Unauthorized);
         }
-        let _role_arn = evaluate_vault_role_trust(iam, &claims, role_name)?;
+        evaluate_vault_role_trust(iam, &claims, role_name)?;
 
         let (groups, tags) =
             self.dir
@@ -255,20 +255,6 @@ impl OidcIdp {
             return Err(Error::Unauthorized);
         }
         Ok(claims)
-    }
-
-    pub fn client_credentials(
-        &self,
-        tenant: &str,
-        client_id: &str,
-        client_secret: &str,
-        scope: &str,
-    ) -> Result<TokenResponse> {
-        let hash = self.machine_secret_hash(tenant, client_id)?;
-        if !crate::idp::crypto_auth::verify_password(&hash, client_secret) {
-            return Err(Error::Unauthorized);
-        }
-        self.mint_client_credentials_token(tenant, client_id, &hash, scope)
     }
 
     fn machine_secret_hash(&self, tenant: &str, client_id: &str) -> Result<String> {

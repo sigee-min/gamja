@@ -101,8 +101,7 @@ pub(crate) struct ClaimsInput<'a> {
 
 pub(crate) fn build_claims_struct(input: &ClaimsInput<'_>) -> Result<OidcClaims> {
     let now = now_secs();
-    let mut jti_raw = [0u8; 16];
-    getrandom::fill(&mut jti_raw).map_err(|_| Error::backend_message("CSPRNG failure"))?;
+    let jti_raw = crate::crypto::csprng_bytes::<16>()?;
     let aws_tags = (!input.tags.is_empty()).then(|| AwsTagsClaim {
         principal_tags: input
             .tags
@@ -117,7 +116,7 @@ pub(crate) fn build_claims_struct(input: &ClaimsInput<'_>) -> Result<OidcClaims>
         aud: input.aud.to_owned(),
         exp: now.saturating_add(DEFAULT_TOKEN_TTL_SECS),
         iat: now,
-        jti: model::hex::encode(&jti_raw),
+        jti: model::hex::encode(&*jti_raw),
         tenant: input.tenant.to_owned(),
         email: input.email.clone(),
         email_verified: input.email_verified,
@@ -214,7 +213,7 @@ fn pointed_key(
 }
 
 fn visit_keys(store: &VaultStore, mut visit: impl FnMut(StoredJwkKey) -> Result<()>) -> Result<()> {
-    store.visit_pk_after(store.ids.idp_tokens, PK_JWKS_PREFIX, None, None, |item| {
+    store.visit_pk(store.ids.idp_tokens, PK_JWKS_PREFIX, None, |item| {
         let Some(AttributeValue::S(sk)) = item.get("sk") else {
             return Err(Error::corruption("missing JWKS sort key"));
         };
@@ -279,9 +278,8 @@ fn generate(keys: &KeyHierarchy) -> Result<(StoredJwkKey, Zeroizing<Vec<u8>>)> {
     if pub_sec1.len() != 65 || pub_sec1[0] != 0x04 {
         return Err(Error::backend_message("unexpected P-256 public key"));
     }
-    let mut kid_raw = [0u8; 8];
-    getrandom::fill(&mut kid_raw).map_err(|_| Error::backend_message("CSPRNG failure"))?;
-    let kid = format!("es256-{}", model::hex::encode(&kid_raw));
+    let kid_raw = crate::crypto::csprng_bytes::<8>()?;
+    let kid = format!("es256-{}", model::hex::encode(&*kid_raw));
     let sealed = seal_aead(&dek, format!("oidc-jwk\0{kid}").as_bytes(), &der, 1)?;
     let rec = StoredJwkKey {
         kid,
