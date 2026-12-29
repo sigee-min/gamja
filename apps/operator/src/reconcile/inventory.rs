@@ -4,7 +4,7 @@
 use kube::{api::DynamicObject, core::ApiResource};
 use kube_runtime::reflector::ObjectRef;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
     ops::Bound,
     sync::{
         Arc,
@@ -72,6 +72,16 @@ impl CrEntry {
 pub(super) struct LiveNs {
     pub(super) epoch: u64,
     pub(super) init: Arc<AtomicU8>,
+}
+
+impl LiveNs {
+    fn new(next_epoch: &mut u64) -> Self {
+        *next_epoch = next_epoch.wrapping_add(1);
+        Self {
+            epoch: *next_epoch,
+            init: Arc::new(AtomicU8::new(0)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -154,41 +164,76 @@ pub(super) struct NamespaceSyncState {
     pub(super) scratch: Vec<(String, Option<u64>)>,
 }
 
+#[derive(Default)]
+struct CrIndex {
+    entries: BTreeMap<CrKey, CrEntry>,
+    secret_refs: SecretRefs,
+}
+
+impl CrIndex {
+    fn insert(&mut self, key: CrKey, entry: CrEntry) {
+        let slot = self.entries.entry(key);
+        let empty = BTreeSet::new();
+        let old = match &slot {
+            Entry::Occupied(cur) => &cur.get().secrets,
+            Entry::Vacant(_) => &empty,
+        };
+        update_secret_edges(&mut self.secret_refs, slot.key(), old, &entry.secrets);
+        slot.insert_entry(entry);
+    }
+
+    fn current(&self, key: &CrKey, uid: &str) -> Option<&CrEntry> {
+        self.entries.get(key).filter(|cur| cur.uid == uid)
+    }
+
+    fn remove(&mut self, key: &CrKey, uid: &str) -> Option<CrEntry> {
+        self.current(key, uid)?;
+        let old = self.entries.remove(key)?;
+        update_secret_edges(&mut self.secret_refs, key, &old.secrets, &BTreeSet::new());
+        Some(old)
+    }
+
+    fn namespace_empty(&self, ns: &str) -> bool {
+        let probe = CrKey {
+            namespace: ns.to_owned(),
+            name: String::new(),
+        };
+        self.entries
+            .range(&probe..)
+            .next()
+            .is_none_or(|(k, _)| k.namespace != ns)
+    }
+}
+
 fn update_secret_edges(
     secret_refs: &mut SecretRefs,
-    ns: &str,
-    name: &str,
+    key: &CrKey,
     old: &BTreeSet<String>,
     new: &BTreeSet<String>,
 ) {
     if old == new {
         return;
     }
-    for secret in old.difference(new) {
-        if let Some(by_secret) = secret_refs.get_mut(ns) {
+    if let Some(by_secret) = secret_refs.get_mut(&key.namespace) {
+        for secret in old.difference(new) {
             if let Some(crs) = by_secret.get_mut(secret) {
-                crs.remove(name);
+                crs.remove(&key.name);
                 if crs.is_empty() {
                     by_secret.remove(secret);
                 }
             }
-            if by_secret.is_empty() {
-                secret_refs.remove(ns);
-            }
+        }
+        if by_secret.is_empty() {
+            secret_refs.remove(&key.namespace);
         }
     }
     for secret in new.difference(old) {
-        if !secret_refs.contains_key(ns) {
-            secret_refs.insert(ns.to_owned(), BTreeMap::new());
-        }
-        if let Some(by_secret) = secret_refs.get_mut(ns) {
-            if !by_secret.contains_key(secret) {
-                by_secret.insert(secret.to_owned(), BTreeSet::new());
-            }
-            if let Some(crs) = by_secret.get_mut(secret) {
-                crs.insert(name.to_owned());
-            }
-        }
+        secret_refs
+            .entry(key.namespace.clone())
+            .or_default()
+            .entry(secret.clone())
+            .or_default()
+            .insert(key.name.clone());
     }
 }
 
@@ -196,23 +241,10 @@ pub(super) struct StagedRelist {
     base_gen: u64,
     next_ns_epoch: u64,
     next_birth_gen: u64,
-    committed: BTreeMap<CrKey, CrEntry>,
-    secret_refs: SecretRefs,
+    committed: CrIndex,
     changed: BTreeMap<CrKey, DynamicObject>,
     live_namespaces: BTreeMap<String, LiveNs>,
     matched_existing_ns: usize,
-    ns_added: bool,
-}
-
-fn namespace_empty(committed: &BTreeMap<CrKey, CrEntry>, ns: &str) -> bool {
-    let probe = CrKey {
-        namespace: ns.to_owned(),
-        name: String::new(),
-    };
-    committed
-        .range(&probe..)
-        .next()
-        .is_none_or(|(k, _)| k.namespace != ns)
 }
 
 struct NamespaceInitState {
@@ -271,8 +303,7 @@ pub(super) struct InventoryInner {
     generation: u64,
     next_ns_epoch: u64,
     next_birth_gen: u64,
-    committed: BTreeMap<CrKey, CrEntry>,
-    secret_refs: SecretRefs,
+    committed: CrIndex,
     pub(super) live_namespaces: BTreeMap<String, LiveNs>,
     ns_init: BTreeMap<String, NamespaceInitState>,
     dirty_namespaces: BTreeSet<String>,
@@ -304,15 +335,8 @@ impl InventoryInner {
         if self.live_namespaces.contains_key(ns) {
             return false;
         }
-        self.next_ns_epoch = self.next_ns_epoch.wrapping_add(1);
-        let epoch = self.next_ns_epoch;
-        self.live_namespaces.insert(
-            ns.to_owned(),
-            LiveNs {
-                epoch,
-                init: Arc::new(AtomicU8::new(0)),
-            },
-        );
+        self.live_namespaces
+            .insert(ns.to_owned(), LiveNs::new(&mut self.next_ns_epoch));
         self.mark_dirty(ns);
         true
     }
@@ -328,72 +352,37 @@ impl InventoryInner {
     }
 
     fn apply_live(&mut self, key: CrKey, mut entry: CrEntry) -> (bool, bool) {
-        let next_gen = self.next_birth_gen.wrapping_add(1);
-        if let Some(cur) = self.committed.get_mut(&key) {
-            if cur.same_snapshot(&entry) {
-                return (false, false);
-            }
-            let replaced_gen = (cur.uid != entry.uid).then_some(cur.birth_gen);
-            if replaced_gen.is_some() {
-                entry.birth_gen = next_gen;
-                self.next_birth_gen = next_gen;
-            } else {
-                entry.birth_gen = cur.birth_gen;
-            }
-            update_secret_edges(
-                &mut self.secret_refs,
-                &key.namespace,
-                &key.name,
-                &cur.secrets,
-                &entry.secrets,
-            );
-            *cur = entry;
-            if let Some(old_gen) = replaced_gen {
-                self.clear_delay(&key, old_gen);
-            }
-            self.generation = self.generation.wrapping_add(1);
-            return (true, false);
+        let cur = self.committed.entries.get(&key);
+        if cur.is_some_and(|cur| cur.same_snapshot(&entry)) {
+            return (false, false);
         }
-        entry.birth_gen = next_gen;
-        self.next_birth_gen = next_gen;
-        if !entry.secrets.is_empty() {
-            update_secret_edges(
-                &mut self.secret_refs,
-                &key.namespace,
-                &key.name,
-                &BTreeSet::new(),
-                &entry.secrets,
-            );
+        let new_key = cur.is_none();
+        if let Some(cur) = cur.filter(|cur| cur.uid == entry.uid) {
+            entry.birth_gen = cur.birth_gen;
+        } else {
+            if let Some(cur) = cur {
+                self.clear_delay(&key, cur.birth_gen);
+            }
+            self.next_birth_gen = self.next_birth_gen.wrapping_add(1);
+            entry.birth_gen = self.next_birth_gen;
         }
-        let ns_changed = self.activate_namespace(&key.namespace);
+        let ns_changed = new_key && self.activate_namespace(&key.namespace);
         self.committed.insert(key, entry);
         self.generation = self.generation.wrapping_add(1);
         (true, ns_changed)
     }
 
     fn delete_live(&mut self, key: &CrKey, uid: &str) -> bool {
-        if self.committed.get(key).is_none_or(|cur| cur.uid != uid) {
-            return false;
-        }
-        let Some((owned_key, old)) = self.committed.remove_entry(key) else {
+        let Some(old) = self.committed.remove(key, uid) else {
             return false;
         };
-        if !old.secrets.is_empty() {
-            update_secret_edges(
-                &mut self.secret_refs,
-                &owned_key.namespace,
-                &owned_key.name,
-                &old.secrets,
-                &BTreeSet::new(),
-            );
-        }
-        self.clear_delay(&owned_key, old.birth_gen);
+        self.clear_delay(key, old.birth_gen);
         self.generation = self.generation.wrapping_add(1);
-        let removed = namespace_empty(&self.committed, &owned_key.namespace)
-            && self.live_namespaces.remove(&owned_key.namespace).is_some();
+        let removed = self.committed.namespace_empty(&key.namespace)
+            && self.live_namespaces.remove(&key.namespace).is_some();
         if removed {
-            self.ns_init.remove(&owned_key.namespace);
-            self.mark_dirty(&owned_key.namespace);
+            self.ns_init.remove(&key.namespace);
+            self.mark_dirty(&key.namespace);
         }
         removed
     }
@@ -429,12 +418,10 @@ impl WatchInventory {
             base_gen: inner.generation,
             next_ns_epoch: inner.next_ns_epoch,
             next_birth_gen: inner.next_birth_gen,
-            committed: BTreeMap::new(),
-            secret_refs: SecretRefs::new(),
+            committed: CrIndex::default(),
             changed: BTreeMap::new(),
             live_namespaces: BTreeMap::new(),
             matched_existing_ns: 0,
-            ns_added: false,
         }
     }
 
@@ -445,45 +432,28 @@ impl WatchInventory {
         mut entry: CrEntry,
         obj: DynamicObject,
     ) -> bool {
-        let had_staged = staged.committed.contains_key(&key);
-        let had_staged_ns = staged.live_namespaces.contains_key(&key.namespace);
-        let (stale, changed, is_new_ns_match, prev_live_ns, prev_birth_gen) = {
-            let inner = self.inner.read();
-            if inner.generation != staged.base_gen {
-                (true, false, false, None, None)
-            } else {
-                let prev_committed = inner.committed.get(&key);
-                let changed = prev_committed.is_none_or(|prev| !prev.same_snapshot(&entry));
-                let prev_live_ns = (!had_staged_ns)
-                    .then(|| inner.live_namespaces.get(&key.namespace).cloned())
-                    .flatten();
-                let is_new_ns_match = !had_staged_ns && prev_live_ns.is_some();
-                let prev_birth_gen = prev_committed
-                    .filter(|prev| prev.uid == entry.uid)
-                    .map(|prev| prev.birth_gen);
-                (
-                    false,
-                    changed,
-                    is_new_ns_match,
-                    prev_live_ns,
-                    prev_birth_gen,
-                )
-            }
-        };
-        if stale {
+        let first_in_ns = !staged.live_namespaces.contains_key(&key.namespace);
+        let inner = self.inner.read();
+        if inner.generation != staged.base_gen {
             return false;
         }
-        if !had_staged_ns {
-            let live = prev_live_ns.unwrap_or_else(|| {
-                staged.next_ns_epoch = staged.next_ns_epoch.wrapping_add(1);
-                staged.ns_added = true;
-                LiveNs {
-                    epoch: staged.next_ns_epoch,
-                    init: Arc::new(AtomicU8::new(0)),
-                }
-            });
-            staged.live_namespaces.insert(key.namespace.clone(), live);
-            staged.matched_existing_ns += usize::from(is_new_ns_match);
+        let prev = inner.committed.entries.get(&key);
+        let changed = prev.is_none_or(|prev| !prev.same_snapshot(&entry));
+        let prev_birth_gen = prev
+            .filter(|prev| prev.uid == entry.uid)
+            .map(|prev| prev.birth_gen);
+        let prev_live = if first_in_ns {
+            inner.live_namespaces.get(&key.namespace).cloned()
+        } else {
+            None
+        };
+        drop(inner);
+        if first_in_ns {
+            staged.matched_existing_ns += usize::from(prev_live.is_some());
+            staged.live_namespaces.insert(
+                key.namespace.clone(),
+                prev_live.unwrap_or_else(|| LiveNs::new(&mut staged.next_ns_epoch)),
+            );
         }
         entry.birth_gen = prev_birth_gen.unwrap_or_else(|| {
             staged.next_birth_gen = staged.next_birth_gen.wrapping_add(1);
@@ -491,19 +461,8 @@ impl WatchInventory {
         });
         if changed {
             staged.changed.insert(key.clone(), obj);
-        } else if had_staged {
+        } else {
             staged.changed.remove(&key);
-        }
-        let empty = BTreeSet::new();
-        let prev_secrets = staged.committed.get(&key).map(|prev| &prev.secrets);
-        if prev_secrets.map_or(!entry.secrets.is_empty(), |prev| prev != &entry.secrets) {
-            update_secret_edges(
-                &mut staged.secret_refs,
-                &key.namespace,
-                &key.name,
-                prev_secrets.unwrap_or(&empty),
-                &entry.secrets,
-            );
         }
         staged.committed.insert(key, entry);
         true
@@ -520,12 +479,11 @@ impl WatchInventory {
             return None;
         }
         let ns_dropped = staged.matched_existing_ns != inner.live_namespaces.len();
-        let ns_changed = staged.ns_added || ns_dropped;
+        let ns_changed = staged.matched_existing_ns != staged.live_namespaces.len() || ns_dropped;
         inner.generation = staged.base_gen.wrapping_add(1);
         inner.next_ns_epoch = inner.next_ns_epoch.max(staged.next_ns_epoch);
         inner.next_birth_gen = inner.next_birth_gen.max(staged.next_birth_gen);
         let old_committed = std::mem::replace(&mut inner.committed, staged.committed);
-        let old_secret_refs = std::mem::replace(&mut inner.secret_refs, staged.secret_refs);
         let old_live_ns = std::mem::replace(&mut inner.live_namespaces, staged.live_namespaces);
         let old_dirty = ns_changed.then(|| {
             inner.dirty_overflow = true;
@@ -542,7 +500,7 @@ impl WatchInventory {
         if ns_changed {
             self.notify_membership();
         }
-        defer_drop((old_committed, old_secret_refs, old_live_ns, old_dirty));
+        defer_drop((old_committed, old_live_ns, old_dirty));
         Some((staged.changed, needs_prune))
     }
 
@@ -559,6 +517,7 @@ impl WatchInventory {
         } = &mut *inner;
         prune_map_step(delays, prune_delays, &mut budget, |k, d| {
             committed
+                .entries
                 .get(k)
                 .is_some_and(|cur| cur.birth_gen == d.birth_gen)
         });
@@ -585,18 +544,12 @@ impl WatchInventory {
     }
 
     pub(super) fn should_apply_delete(&self, key: &CrKey, uid: &str) -> bool {
-        self.inner
-            .read()
-            .committed
-            .get(key)
-            .is_some_and(|cur| cur.uid == uid)
+        self.inner.read().committed.current(key, uid).is_some()
     }
 
     pub(super) fn begin_reconcile(&self, key: &CrKey, uid: &str) -> Option<(u64, u8)> {
         let inner = self.inner.read();
-        if inner.committed.get(key).is_none_or(|cur| cur.uid != uid) {
-            return None;
-        }
+        inner.committed.current(key, uid)?;
         let live = inner.live_namespaces.get(&key.namespace)?;
         Some((live.epoch, live.init.load(Ordering::Relaxed)))
     }
@@ -609,7 +562,7 @@ impl WatchInventory {
         watch_owned_secrets: bool,
     ) -> Option<bool> {
         let mut inner = self.inner.write();
-        let cur = inner.committed.get(key).filter(|cur| cur.uid == uid)?;
+        let cur = inner.committed.current(key, uid)?;
         let birth_gen = cur.birth_gen;
         let has_secret_refs = !cur.secrets.is_empty();
         inner.clear_delay(key, birth_gen);
@@ -695,7 +648,7 @@ impl WatchInventory {
                 namespace: ns.to_owned(),
                 name,
             };
-            if committed.get(&key).is_some_and(|c| c.uid == uid) {
+            if committed.current(&key, &uid).is_some() {
                 batch.push(ns, &key.name);
             }
         }
@@ -722,7 +675,12 @@ impl WatchInventory {
         {
             return None;
         }
-        let Some(crs) = inner.secret_refs.get(ns).and_then(|m| m.get(secret)) else {
+        let Some(crs) = inner
+            .committed
+            .secret_refs
+            .get(ns)
+            .and_then(|m| m.get(secret))
+        else {
             return Some((None, false));
         };
         let max_count = batch.budget.units.min(batch.budget.refs);
@@ -815,11 +773,7 @@ impl WatchInventory {
 
     pub(super) fn record_failure(&self, key: &CrKey, uid: &str) -> Option<Duration> {
         let mut inner = self.inner.write();
-        let cur = inner.committed.get(key)?;
-        if cur.uid != uid {
-            return None;
-        }
-        let birth_gen = cur.birth_gen;
+        let birth_gen = inner.committed.current(key, uid)?.birth_gen;
         let d = inner
             .delays
             .entry(key.clone())
