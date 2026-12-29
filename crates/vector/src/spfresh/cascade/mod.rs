@@ -119,64 +119,6 @@ pub struct CascadeStats {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ApproxCandidate {
-    pub(crate) distance: f32,
-    pub(crate) list_id: PostingListId,
-    pub(crate) slot: usize,
-    pub(crate) id: VectorRecordId,
-}
-
-impl PartialEq for ApproxCandidate {
-    fn eq(&self, other: &Self) -> bool {
-        self.distance.to_bits() == other.distance.to_bits() && self.id == other.id
-    }
-}
-
-impl Eq for ApproxCandidate {}
-
-impl Ord for ApproxCandidate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.distance
-            .total_cmp(&other.distance)
-            .then_with(|| self.id.cmp(&other.id))
-    }
-}
-
-impl PartialOrd for ApproxCandidate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RerankCandidate {
-    pub(crate) distance: f32,
-    pub(crate) id: VectorRecordId,
-}
-
-impl PartialEq for RerankCandidate {
-    fn eq(&self, other: &Self) -> bool {
-        self.distance.to_bits() == other.distance.to_bits() && self.id == other.id
-    }
-}
-
-impl Eq for RerankCandidate {}
-
-impl Ord for RerankCandidate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.distance
-            .total_cmp(&other.distance)
-            .then_with(|| self.id.cmp(&other.id))
-    }
-}
-
-impl PartialOrd for RerankCandidate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
 pub(crate) struct OrderedF32(pub(crate) f32);
 
 impl PartialEq for OrderedF32 {
