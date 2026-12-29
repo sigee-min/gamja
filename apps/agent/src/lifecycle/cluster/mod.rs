@@ -9,7 +9,7 @@ use crate::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     agent::MaintenanceKind,
-    replication::{AutoSealStats, QuorumReplica, ReplicaGroupId},
+    replication::{AuthorityTerm, AutoSealStats, QuorumReplica, ReplicaGroupId},
 };
 use gateway_kit::ShutdownSignal;
 use parking_lot::Mutex;
@@ -75,7 +75,7 @@ pub(super) struct RepairEngines {
 #[derive(Default)]
 pub(super) struct ElectionTimer {
     immediate: bool,
-    pub(super) campaign_error: Option<String>,
+    pub(super) campaign: Option<Result<AuthorityTerm, String>>,
     clock: replication::ElectionTimer,
 }
 pub(super) struct RoleCoordinatorState {

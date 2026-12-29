@@ -426,45 +426,88 @@ impl ReplicaApplier {
         }))
     }
 
-    pub fn campaign_lanes<'a>(
-        lanes: impl Iterator<Item = (u32, &'a Self)> + Clone,
-        peers: Vec<QuorumPeer>,
-        timeout: std::time::Duration,
-        transfer: bool,
-    ) -> Result<std::collections::BTreeMap<u32, Arc<QuorumCoordinator>>> {
-        let term = lanes
-            .clone()
-            .map(|(_, l)| l.runtime.lane().snapshot().ticket.term)
-            .max()
-            .unwrap_or_default()
-            .next()?;
-        lanes
-            .map(|(id, lane)| {
-                let mut config = QuorumConfig::new(lane.group, lane.replica);
-                config.term = term;
-                config.rpc_timeout = timeout;
-                config.transfer = transfer;
-                Ok((id, lane.campaign(config, peers.clone())?))
-            })
-            .collect()
-    }
-
     pub fn campaign(
         &self,
         config: QuorumConfig,
         peers: Vec<QuorumPeer>,
     ) -> Result<Arc<QuorumCoordinator>> {
-        self.runtime.require_leadable()?;
-        let state = self.runtime.lane().snapshot();
-        if state.restricted || state.replicating() {
-            return Err(Error::conflict("lane unavailable for election"));
+        Self::campaign_lanes(std::iter::once((0, self, config)), peers)?
+            .remove(&0)
+            .ok_or_else(|| Error::conflict("missing election result"))
+    }
+
+    pub fn campaign_lanes<'a>(
+        lanes: impl Iterator<Item = (u32, &'a Self, QuorumConfig)>,
+        peers: Vec<QuorumPeer>,
+    ) -> Result<std::collections::BTreeMap<u32, Arc<QuorumCoordinator>>> {
+        use std::time::Instant;
+        let start = Instant::now();
+        // Pin every named lane before the first ballot, even those a partial
+        // campaign never reaches.
+        let lanes = lanes
+            .map(|(id, lane, config)| {
+                let voters = if config.transfer {
+                    lane.current_electors()?
+                } else {
+                    None
+                };
+                Ok((id, lane, config, voters))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut term = crate::election::campaign_term(
+            lanes
+                .iter()
+                .map(|(_, lane, ..)| lane.runtime.lane().snapshot().ticket.term),
+        )?;
+        let mut backoff = model::ExponentialBackoff::from_millis(2, 20);
+        'round: loop {
+            let mut elected = std::collections::BTreeMap::new();
+            for (id, lane, config, voters) in &lanes {
+                lane.runtime.require_leadable()?;
+                let state = lane.runtime.lane().snapshot();
+                if state.restricted || state.replicating() {
+                    return Err(Error::conflict("lane unavailable for election"));
+                }
+                if lanes.len() == 1
+                    && backoff.attempt() == 0
+                    && let Some((coord, barrier, ticket)) = lane.runtime.lane().resume()
+                    && coord.term() >= config.term
+                {
+                    elected.insert(*id, lane.establish(coord, barrier, ticket)?);
+                    continue;
+                }
+                let mut ballot = config.clone();
+                ballot.term = term;
+                if let Some(coord) =
+                    crate::election::campaign(lane, ballot, peers.clone(), voters.as_ref())?
+                {
+                    elected.insert(*id, coord);
+                    continue;
+                }
+                // A partial set was never installed. Revoke it before joining
+                // its senders so shutdown cannot flush a superseded leader.
+                for coord in elected.values() {
+                    coord.step_down(term);
+                    coord.shutdown();
+                }
+                let delay = backoff.next_delay();
+                let lost =
+                    || Error::conflict(format!("no voter majority for election at term {term}"));
+                if !config.transfer || start.elapsed() + delay >= config.rpc_timeout {
+                    return Err(lost());
+                }
+                lane.runtime
+                    .lane()
+                    .wait_campaign(term, Instant::now() + delay)?;
+                if start.elapsed() >= config.rpc_timeout {
+                    return Err(lost());
+                }
+                // A lost preview may leave every durable term unchanged.
+                term = term.next()?;
+                continue 'round;
+            }
+            return Ok(elected);
         }
-        if let Some((coord, barrier, ticket)) = self.runtime.lane().resume()
-            && coord.term() >= config.term
-        {
-            return self.establish(coord, barrier, ticket);
-        }
-        crate::election::campaign(self, config, peers)
     }
 
     // An interrupted switch can leave a membership entry behind the next

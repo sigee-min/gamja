@@ -225,22 +225,30 @@ pub(crate) fn election_timeout(min_ms: u64, max_ms: u64, draw: impl FnOnce() -> 
     Duration::from_millis(min_ms + offset)
 }
 
+pub(crate) fn campaign_term(
+    terms: impl IntoIterator<Item = AuthorityTerm>,
+) -> Result<AuthorityTerm> {
+    terms.into_iter().max().unwrap_or_default().next()
+}
+
 pub(crate) fn campaign(
     applier: &ReplicaApplier,
-    mut config: QuorumConfig,
+    config: QuorumConfig,
     peers: Vec<QuorumPeer>,
-) -> Result<Arc<QuorumCoordinator>> {
+    initial: Option<&contracts::replication::Configuration>,
+) -> Result<Option<Arc<QuorumCoordinator>>> {
     // A campaign out of silence yields to newer contact. A named transfer expects
     // the leader it replaces to keep talking.
     let contact = (!config.transfer).then(|| applier.election_contact());
     let mut local = applier.last_log();
     let voters = applier.electors(&config, &peers)?;
-    let next = applier.current_term()?.next()?;
-    if config.term != AuthorityTerm::ZERO && next > config.term {
+    if initial.is_some_and(|before| before != &voters) {
+        return Err(Error::conflict("election membership changed; retry"));
+    }
+    let term = config.term;
+    if applier.current_term()? >= term {
         return Err(Error::conflict("campaign term advanced"));
     }
-    let term = next.max(config.term);
-    config.term = term;
     let electors: Vec<_> = peers
         .iter()
         .filter(|peer| voters.is_voter(peer.replica))
@@ -292,16 +300,14 @@ pub(crate) fn campaign(
             }
         }
         if !voters.has_quorum(&granted) {
-            return Err(Error::conflict(format!(
-                "no voter majority for election at term {term}"
-            )));
+            return Ok(None);
         }
     }
     #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
     if let Some(network) = &config.network {
         network.elected(&config, applier.replicated_log());
     }
-    applier.lead(config, peers, local, voters, ticket)
+    applier.lead(config, peers, local, voters, ticket).map(Some)
 }
 
 pub(crate) fn ballots(

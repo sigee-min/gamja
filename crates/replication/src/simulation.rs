@@ -398,7 +398,22 @@ fn lane_protocol_orders() {
                 if repaired.proposed.is_some() {
                     repaired.transition(Truncated(repaired.committed)).unwrap()
                 }
-                elect(&mut repaired, before.ticket.term.next().unwrap());
+                // A lost campaign persisted a vote on just one lane.
+                let mut sibling = start.clone();
+                let partial = before.ticket.term.next().unwrap();
+                sibling
+                    .transition(Observe(partial, Some(candidate(2))))
+                    .unwrap();
+                recover(&mut sibling);
+                let term =
+                    crate::election::campaign_term([repaired.ticket.term, sibling.ticket.term])
+                        .unwrap();
+                elect(&mut repaired, term);
+                elect(&mut sibling, term);
+                assert!(
+                    sibling.transition(Publish(sibling.ticket)).is_ok(),
+                    "{path:?}"
+                );
                 assert!(
                     repaired.transition(Publish(repaired.ticket)).is_ok()
                         && repaired.applied >= before.committed,

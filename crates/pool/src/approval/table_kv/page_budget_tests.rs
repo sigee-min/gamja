@@ -77,7 +77,7 @@ fn open_replica(
     }
     let archive = dir.join(format!("archive-{index}"));
     ReplicaApplier::new(
-        grp_id(123),
+        replication::derive_shard_group_id(grp_id(123), runtime.shard_id()),
         rep_id(index as u8 + 1),
         runtime.clone(),
         Arc::new(ReplState::new(store.clone())),
@@ -834,7 +834,70 @@ mod exclusive_deadline {
                     held.replicate_batch(&batch).unwrap();
                 }),
             );
-            assert_eq!(campaign(1, true)?.term(), term.next()?);
+            let promoted = campaign(1, true)?;
+            assert_eq!(promoted.term(), term.next()?);
+            // The first lane wins before both preview messages on the second
+            // are lost. The replacement set must contain two fresh barriers.
+            let other = tempfile::tempdir()?;
+            let second = Simulation::new(4716, "partial promotion");
+            let (prior, siblings) = attach_with(
+                other.path(),
+                &cluster.writers,
+                0,
+                3,
+                budget,
+                Some(second.clone()),
+            )?;
+            prior.step_down(prior.term());
+            let mut peers = Vec::new();
+            for i in 0..2 {
+                let replica = members[i].replica_id();
+                let lanes = [&members[i], &siblings[i]].map(|m| (m.group(), m.clone()));
+                peers.push(QuorumPeer {
+                    replica,
+                    node: String::new(),
+                    client: Arc::new(replication::MultiShardQuorumReplica::new(
+                        replica,
+                        [],
+                        lanes,
+                    )?),
+                });
+            }
+            let (held, clock) = (cluster.roots[0].lane().clone(), sim.clone());
+            second.send(
+                two,
+                one,
+                Arc::new(move |_| {
+                    use replication::lane::Role;
+                    assert_eq!(held.snapshot().role, Role::Elected);
+                    let lane = held.clone();
+                    clock.send(
+                        two,
+                        one,
+                        Arc::new(move |_| {
+                            assert_eq!(lane.snapshot().role, Role::Follower);
+                        }),
+                    );
+                }),
+            );
+            second.link(one, two, Link::LoseNext);
+            second.link(one, three, Link::LoseNext);
+            let first = &members[2];
+            let order = first.last_log().order;
+            let lanes = [(0, first, sim), (3, &siblings[2], second)];
+            let set = ReplicaApplier::campaign_lanes(
+                lanes.into_iter().map(|(id, m, net)| {
+                    let mut config = QuorumConfig::new(m.group(), one);
+                    config.transfer = true;
+                    config.network = Some(net);
+                    (id, m.as_ref(), config)
+                }),
+                peers,
+            )?;
+            assert_eq!(first.last_log().order, order + 2);
+            assert_eq!(set[&0].term(), promoted.term().next()?.next()?);
+            assert_eq!(set[&3].term(), set[&0].term());
+            assert!(promoted.is_stepped_down());
         }
         {
             let dir = tempfile::tempdir()?;

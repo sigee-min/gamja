@@ -340,6 +340,16 @@ impl Lane {
         Ok(())
     }
 
+    pub(crate) fn wait_campaign(&self, term: Term, until: std::time::Instant) -> Result<()> {
+        let mut lane = self.0.lock();
+        while lane.state.ticket.term <= term {
+            if self.1.wait_until(&mut lane, until).timed_out() {
+                return Ok(());
+            }
+        }
+        Err(Error::conflict("campaign term advanced"))
+    }
+
     pub fn campaign(self: &Arc<Self>, wait: bool) -> Option<impl Drop + use<>> {
         let mut lane = self.0.lock();
         while lane.state.transition(Event::Campaign).is_err() {
