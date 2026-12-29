@@ -20,19 +20,9 @@ pub(crate) fn append(
     match staged.take_payload() {
         StagedPayload::Empty => Ok(value),
         StagedPayload::Inline(bytes) => append_inline(state, id, value, rev, &bytes, finalizing),
-        StagedPayload::Object(obj) => append_staged_object(
-            state,
-            &AppendStageReq {
-                repo: &value.binding.repo,
-                id,
-                owner: &value.owner,
-                range,
-                finalizing,
-                expires: value.expires,
-            },
-            staged,
-            obj,
-        ),
+        StagedPayload::Object(obj) => {
+            append_staged_object(state, id, &value, range, finalizing, staged, obj)
+        }
         StagedPayload::Committed => Err(Error::new(
             500,
             "UNKNOWN",
@@ -59,37 +49,23 @@ pub(crate) fn append_inline(
         binding: value.binding.clone(),
     };
     let intent_key = format!("intent/{:020}/{id}/{nonce}", value.expires);
-    let mut next = value.clone();
-    next.bytes += byte_len;
-    next.parts += 1;
-    next.sha256_state = value
+    let checkpoint = value
         .sha256_state
         .as_ref()
         .filter(|cp| cp.total_bytes == value.bytes)
         .and_then(|cp| cp.advance(bytes));
-    next.phase = value.phase.append(finalizing)?;
+    let slot = part_key(id, value.parts);
+    let next = value.with_part(byte_len, checkpoint, finalizing)?;
 
-    let intent_rev = match storage::put_intent(state, &intent_key, &intent, value.expires) {
+    let intent_rev = match storage::put_intent(state, &intent_key, &intent, next.expires) {
         Ok(r) => r,
         Err(error) if matches!(error.status, 503 | 500) => {
-            if let Some((existing, existing_rev)) =
-                storage::load_upload_kv::<Intent>(state, &intent_key)?
-            {
-                if existing.claimed
-                    || existing.binding != intent.binding
-                    || existing.key != intent.key
-                    || existing.bytes != intent.bytes
-                {
-                    return Err(error);
-                }
-                existing_rev
-            } else {
-                return Err(error);
-            }
+            storage::load_upload_kv::<Intent>(state, &intent_key)?
+                .filter(|(existing, _)| *existing == intent)
+                .map(|(_, rev)| rev)
+                .ok_or(error)?
         }
-        Err(error) => {
-            return Err(error);
-        }
+        Err(error) => return Err(error),
     };
     let uploaded = match state.objects.put_object_bytes(
         state.config.dataset,
@@ -111,8 +87,8 @@ pub(crate) fn append_inline(
         return Err(Error::new(500, "UNKNOWN", "uploaded part size mismatch"));
     }
     let part = Part {
-        binding: value.binding.clone(),
-        key: object_key.clone(),
+        binding: next.binding.clone(),
+        key: object_key,
         bytes: byte_len,
         sha256: format!(
             "sha256:{}",
@@ -120,41 +96,45 @@ pub(crate) fn append_inline(
         ),
         object_version: model::hex::encode(&uploaded.version.0),
     };
-    match storage::commit_append_part(
+    if let Err(error) = storage::commit_append_part(
         state,
-        &storage::AppendPartCommit {
-            upload_k: &key(id),
-            upload_rev: rev,
-            next: &next,
-            part_k: &part_key(id, value.parts),
-            part: &part,
-            intent_k: &intent_key,
-            intent_rev,
-        },
-    ) {
-        Ok(()) => Ok(next),
-        Err(error) => {
-            if storage::load_upload_kv::<Part>(state, &part_key(id, value.parts))?.is_some_and(
-                |(stored, _)| stored.binding == value.binding && stored.key == object_key,
-            ) {
-                Ok(next)
-            } else {
-                if error.status < 500 {
-                    let _ = cleanup_intent(state, &intent_key, &intent, intent_rev);
-                }
-                Err(error)
-            }
+        id,
+        rev,
+        &next,
+        (&slot, &part),
+        (&intent_key, intent_rev),
+    ) && !part.is_stored(state, &slot)?
+    {
+        if error.status < 500 {
+            let _ = cleanup_intent(state, &intent_key, &intent, intent_rev);
         }
+        return Err(error);
+    }
+    Ok(next)
+}
+
+impl Upload {
+    fn with_part(
+        self,
+        bytes: u64,
+        checkpoint: Option<Sha256Checkpoint>,
+        finalizing: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            bytes: self.bytes + bytes,
+            parts: self.parts + 1,
+            sha256_state: checkpoint,
+            phase: self.phase.append(finalizing)?,
+            ..self
+        })
     }
 }
 
-struct AppendStageReq<'a> {
-    repo: &'a str,
-    id: &'a str,
-    owner: &'a str,
-    range: Option<&'a str>,
-    finalizing: bool,
-    expires: u64,
+impl Part {
+    fn is_stored(&self, state: &State, slot: &str) -> Result<bool> {
+        Ok(storage::load_upload_kv::<Self>(state, slot)?
+            .is_some_and(|(stored, _)| stored.binding == self.binding && stored.key == self.key))
+    }
 }
 
 fn advance_staged_object_checkpoint(
@@ -198,7 +178,10 @@ fn advance_staged_object_checkpoint(
 
 fn append_staged_object(
     state: &Arc<State>,
-    req: &AppendStageReq<'_>,
+    id: &str,
+    admitted: &Upload,
+    range: Option<&str>,
+    finalizing: bool,
     staged: &mut StagedBody,
     mut obj: Box<StagedObject>,
 ) -> Result<Upload> {
@@ -212,7 +195,7 @@ fn append_staged_object(
         state,
         &obj.intent_key,
         &obj.intent,
-        req.expires,
+        admitted.expires,
         obj.intent_rev,
     ) {
         Ok(rev) => obj.intent_rev = rev,
@@ -225,7 +208,7 @@ fn append_staged_object(
         }
     }
     for _ in 0..8 {
-        let (value, rev) = match get(state, req.repo, req.id, req.owner) {
+        let (value, rev) = match get(state, &admitted.binding.repo, id, &admitted.owner) {
             Ok(loaded) => loaded,
             Err(err) => {
                 staged.restore_object(obj);
@@ -241,7 +224,7 @@ fn append_staged_object(
             return Err(Error::unknown());
         }
         if let Err(err) =
-            value.validate_append(req.range, Some(staged_bytes), state.config.max_blob_bytes)
+            value.validate_append(range, Some(staged_bytes), state.config.max_blob_bytes)
         {
             staged.restore_object(obj);
             return Err(err);
@@ -254,38 +237,26 @@ fn append_staged_object(
             sha256: obj.sha256.clone(),
             object_version: obj.object_version.clone(),
         };
-        let mut next = value.clone();
-        next.bytes += staged_bytes;
-        next.parts += 1;
-        next.sha256_state = obj
+        let checkpoint = obj
             .cumulative_sha256
             .as_ref()
             .filter(|(before, _)| *before == value.bytes)
             .map(|(_, cp)| cp.clone())
             .or_else(|| advance_staged_object_checkpoint(state, &value, &obj));
-        next.phase = value.phase.append(req.finalizing)?;
+        let slot = part_key(id, value.parts);
+        let next = value.with_part(staged_bytes, checkpoint, finalizing)?;
         match storage::commit_append_part(
             state,
-            &storage::AppendPartCommit {
-                upload_k: &key(req.id),
-                upload_rev: rev,
-                next: &next,
-                part_k: &part_key(req.id, value.parts),
-                part: &part,
-                intent_k: &obj.intent_key,
-                intent_rev: obj.intent_rev,
-            },
+            id,
+            rev,
+            &next,
+            (&slot, &part),
+            (&obj.intent_key, obj.intent_rev),
         ) {
             Ok(()) => return Ok(next),
-            Err(error) if matches!(error.status, 409) => continue,
+            Err(error) if error.status == 409 => continue,
+            Err(_) if part.is_stored(state, &slot)? => return Ok(next),
             Err(error) => {
-                if storage::load_upload_kv::<Part>(state, &part_key(req.id, value.parts))?
-                    .is_some_and(|(stored, _)| {
-                        stored.binding == value.binding && stored.key == obj.object_key
-                    })
-                {
-                    return Ok(next);
-                }
                 if error.status < 500 {
                     staged.restore_object(obj);
                 }

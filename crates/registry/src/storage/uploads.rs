@@ -287,20 +287,17 @@ pub(crate) fn put_upload_kv_rev(
     Ok(rev)
 }
 
-pub(crate) struct AppendPartCommit<'a> {
-    pub upload_k: &'a str,
-    pub upload_rev: ChunkId,
-    pub next: &'a Upload,
-    pub part_k: &'a str,
-    pub part: &'a Part,
-    pub intent_k: &'a str,
-    pub intent_rev: ChunkId,
-}
-
-pub(crate) fn commit_append_part(state: &State, commit: &AppendPartCommit<'_>) -> Result<()> {
+pub(crate) fn commit_append_part(
+    state: &State,
+    id: &str,
+    upload_rev: ChunkId,
+    next: &Upload,
+    (part_k, part): (&str, &Part),
+    (intent_k, intent_rev): (&str, ChunkId),
+) -> Result<()> {
     let tid = state.tables.uploads().map_err(map_table_err)?;
-    let part = commit.part;
-    commit.next.binding.owns(&part.binding, &part.key)?;
+    let upload_k = upload::key(id);
+    next.binding.owns(&part.binding, &part.key)?;
     let intent = Intent {
         claimed: false,
         key: part.key.clone(),
@@ -308,35 +305,31 @@ pub(crate) fn commit_append_part(state: &State, commit: &AppendPartCommit<'_>) -
         binding: part.binding.clone(),
     };
     // The transactional delete must consume the exact reservation for this part.
-    intent.verify_location(commit.intent_k, commit.next.expires)?;
-    let index = commit
-        .next
-        .parts
-        .checked_sub(1)
-        .ok_or_else(Error::unknown)?;
-    if commit.part_k != upload::part_key(&part.binding.id, index)
-        || ChunkId::from_bytes(&encoded(&intent)?) != commit.intent_rev
+    intent.verify_location(intent_k, next.expires)?;
+    let index = next.parts.checked_sub(1).ok_or_else(Error::unknown)?;
+    if part_k != upload::part_key(&part.binding.id, index)
+        || ChunkId::from_bytes(&encoded(&intent)?) != intent_rev
     {
         return Err(Error::unknown());
     }
     let part_bytes = encoded(part)?;
-    let next_bytes = encoded(commit.next)?;
+    let next_bytes = encoded(next)?;
     let actions = vec![
-        upload_guard(state, commit.upload_k, commit.next)?,
+        upload_guard(state, &upload_k, next)?,
         TransactWriteAction::Put {
             table_id: tid,
-            item: upload_item(commit.upload_k, &next_bytes)?,
-            condition: Some(rev_cond(commit.upload_rev)),
+            item: upload_item(&upload_k, &next_bytes)?,
+            condition: Some(rev_cond(upload_rev)),
         },
         TransactWriteAction::Put {
             table_id: tid,
-            item: upload_item(commit.part_k, &part_bytes)?,
+            item: upload_item(part_k, &part_bytes)?,
             condition: Some(absent_cond()),
         },
         TransactWriteAction::Delete {
             table_id: tid,
-            key: upload_key(commit.intent_k),
-            condition: Some(rev_cond(commit.intent_rev)),
+            key: upload_key(intent_k),
+            condition: Some(rev_cond(intent_rev)),
         },
     ];
     state
