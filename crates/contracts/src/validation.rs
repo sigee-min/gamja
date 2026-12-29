@@ -130,24 +130,6 @@ pub fn reject_trusted_proxies(
     Ok(())
 }
 
-/// Trim surrounding whitespace and return `Some(trimmed)` when non-empty and within `max_bytes`.
-pub fn trim_non_empty_max_len(raw: &str, max_bytes: usize) -> Option<&str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > max_bytes {
-        None
-    } else {
-        Some(trimmed)
-    }
-}
-
-/// Validate that `value` is non-empty and has byte length `<= max_bytes`.
-pub fn validate_non_empty_len(value: &str, max_bytes: usize, err: &'static str) -> Result<()> {
-    if value.is_empty() || value.len() > max_bytes {
-        return Err(Error::InvalidArgument(err.into()));
-    }
-    Ok(())
-}
-
 /// Validate that `value` has byte length `<= max_bytes` and contains no Unicode control characters.
 pub fn validate_no_control_chars(value: &str, max_bytes: usize, err: &'static str) -> Result<()> {
     if value.len() > max_bytes || value.chars().any(char::is_control) {
@@ -237,26 +219,12 @@ pub fn validate_posix_object_key(key: &str) -> Result<()> {
                 || component.contains('\0')
         })
     {
-        return Err(invalid_posix_object_key());
-    }
-    Ok(())
-}
-
-fn invalid_posix_object_key() -> Error {
-    Error::InvalidArgument(
-        format!(
-            "shared keys require nonempty POSIX components, each <={MAX_POSIX_COMPONENT_BYTES} bytes, total <={MAX_OBJECT_KEY_BYTES}"
-        )
-        .into(),
-    )
-}
-
-/// Validate a relative POSIX path (bounded total byte length, each `/`-separated component non-empty,
-/// `<= 255` bytes, free of control characters, and neither `"."` nor `".."`).
-pub fn validate_posix_rel_path(path: &str) -> Result<()> {
-    validate_posix_object_key(path)?;
-    if path.chars().any(char::is_control) {
-        return Err(invalid_posix_object_key());
+        return Err(Error::InvalidArgument(
+            format!(
+                "shared keys require nonempty POSIX components, each <={MAX_POSIX_COMPONENT_BYTES} bytes, total <={MAX_OBJECT_KEY_BYTES}"
+            )
+            .into(),
+        ));
     }
     Ok(())
 }
