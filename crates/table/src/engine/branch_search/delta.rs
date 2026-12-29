@@ -328,7 +328,7 @@ impl MultiVecDeltaView {
 
 /// Absent keys belong to main. A shadowed key either masks main entirely
 /// or points directly into the append-only live rows of this snapshot.
-pub(super) type ShadowedRows = HashMap<TableKey, Option<usize>>;
+pub(in crate::engine) type ShadowedRows = HashMap<TableKey, Option<usize>>;
 
 /// Record a previously unseen overlay or drift key, including tombstones.
 pub(super) fn record_shadowed_row(

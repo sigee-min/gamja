@@ -11,7 +11,7 @@ pub(crate) use cache::{CachedSpfreshIndex, LoadedSearchList, SpfreshIndexGenerat
 pub(crate) use delta::VecDeltaTracker;
 pub(in crate::engine) use delta::cmp_table_key;
 pub(crate) use hybrid::{DenseCandidateQuery, MainDenseCandidates};
-pub(in crate::engine) use query::format_dense_item;
+pub(in crate::engine) use query::{run_bounded_dense_expansion, score_dense_delta};
 
 use self::rerank::{AllowIdFn, build_allow_id, resolve_shadowed_ids, resolve_spfresh_key};
 use crate::{

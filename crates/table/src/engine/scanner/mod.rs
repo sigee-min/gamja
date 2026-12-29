@@ -8,7 +8,6 @@ mod primary;
 pub(crate) use filter::{
     PageCollector, gsi_sk_bounds, lsi_sk_bounds, pk_segment, primary_sk_bounds,
 };
-pub(crate) use gsi::{GsiCandidate, gsi_batch_size, secondary_start_after};
 
 use crate::{
     engine::{
@@ -27,7 +26,7 @@ use contracts::{
     },
 };
 use filter::compile_filter_and_projection;
-use gsi::{execute_gsi_query, execute_lsi_query};
+use gsi::{execute_branch_gsi_query, execute_gsi_query, execute_lsi_query};
 use model::{Error, Result};
 use primary::{execute_base_scan, execute_primary_query};
 use std::{borrow::Cow, sync::Arc};
@@ -185,10 +184,10 @@ impl TableEngine {
         // Pin routing before taking the MVCC snapshot. A flip before
         // revalidation forces a retry, even for an empty page.
         let route = match prepared.index() {
-            ResolvedIndex::Gsi(index) if selector.is_none() => Some(self.gsi_route(
+            ResolvedIndex::Gsi(index) => Some(self.gsi_route(
                 &prepared.schema,
                 super::projection::GsiOwner::Index(&index.name, &prepared.parsed.pk),
-                false,
+                selector.is_some(),
             )?),
             _ => None,
         };
@@ -218,26 +217,21 @@ impl TableEngine {
                     execute_lsi_query(&snap, &view, slab, req, &prepared, lsi)?
                 }
                 ResolvedIndex::Gsi(gsi) => {
+                    let route = route
+                        .as_ref()
+                        .ok_or_else(|| Error::corruption("missing GSI route"))?;
                     let mut page = PageCollector::new(
                         req.limit,
                         prepared.filter.as_ref(),
                         prepared.proj.as_ref(),
                     );
                     match selector {
-                        Some(sel) => {
-                            super::branch::gsi::scan(self, sel, req, &prepared, gsi, &mut page)?
-                        }
-                        None => execute_gsi_query(
-                            &snap,
-                            self,
-                            req,
-                            &prepared,
-                            gsi,
-                            route
-                                .as_ref()
-                                .ok_or_else(|| Error::corruption("missing GSI route"))?,
-                            &mut page,
+                        Some(sel) => execute_branch_gsi_query(
+                            self, sel, req, &prepared, gsi, route, &mut page,
                         )?,
+                        None => {
+                            execute_gsi_query(&snap, self, req, &prepared, gsi, route, &mut page)?
+                        }
                     }
                     page.into_query_resp()
                 }

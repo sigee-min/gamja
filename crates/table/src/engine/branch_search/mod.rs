@@ -5,18 +5,13 @@
 //! - Fails closed with [`BranchSearchTooLarge`] when `overlay + drift` exceeds [`MAX_EXACT_ROWS`].
 
 pub(in crate::engine) mod delta;
-pub(in crate::engine) mod dense;
 mod predicate;
-pub(in crate::engine) mod sparse;
 
 pub(crate) use delta::BranchDeltaCache;
 
 use self::delta::{BranchDelta, DeltaCollectReq, DeltaScanPrefix};
 use crate::{
-    engine::{
-        TableEngine, branch_view::non_main_selector,
-        hybrid_search::fusion::hydrate_main_row_optional, vector_search::cmp_table_key,
-    },
+    engine::{TableEngine, branch_view::non_main_selector, vector_search::cmp_table_key},
     keys,
 };
 use branch::View;
@@ -34,9 +29,6 @@ use volume::Snapshot;
 
 /// Maximum number of changed rows (`overlay + drift`) scored exactly in branch vector search.
 pub(super) const MAX_EXACT_ROWS: usize = 100_000;
-
-/// Maximum number of bounded candidate-expansion re-queries against main's dense ANN index.
-pub(super) const MAX_MAIN_REQUERIES: usize = 4;
 
 /// Fail-closed error returned when a branch's exact-scoring set (`overlay + drift`)
 /// exceeds [`MAX_EXACT_ROWS`].
@@ -71,10 +63,8 @@ impl TableEngine {
         req: &VectorQueryReq,
         ctx: Option<&TableBranchContext>,
     ) -> Result<VectorQueryResp> {
-        match non_main_selector(ctx) {
-            None => self.vector_query_impl(req),
-            Some(sel) => dense::execute_dense_branch_query(self, req, &sel),
-        }
+        let sel = non_main_selector(ctx);
+        self.execute_vector_query(req, sel.as_ref())
     }
 
     pub fn hybrid_query_branch(
