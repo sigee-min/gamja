@@ -10,9 +10,9 @@ use crate::{
 };
 
 /// Default page size for `ListDeadLetters`.
-pub const DEFAULT_DLQ_PAGE_SIZE: usize = 50;
+pub(crate) const DEFAULT_DLQ_PAGE_SIZE: usize = 50;
 /// Hard upper bound on dead letters returned by a single `ListDeadLetters` call.
-pub const MAX_DLQ_PAGE_SIZE: usize = 100;
+pub(crate) const MAX_DLQ_PAGE_SIZE: usize = 100;
 
 /// Request body for `GamjaFunction_20260101.ListDeadLetters`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

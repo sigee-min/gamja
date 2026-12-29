@@ -6,7 +6,7 @@ use super::{
     record::EventSourceMappingRecord,
     supervisor::EsmSupervisorConfig,
 };
-use crate::{FunctionResult, ports::EventSourceMappingStore};
+use crate::{FunctionResult, store::PlatformFunctionMetadataStore};
 use model::time::{Clock, now_ms};
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinSet, time::Instant};
@@ -45,8 +45,8 @@ enum WorkerPhase {
     Flushing,
 }
 
-pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
-    store: Arc<S>,
+pub(super) async fn run_esm_worker(
+    store: Arc<PlatformFunctionMetadataStore>,
     poller: Arc<dyn EventSourcePoller>,
     mut config_rx: watch::Receiver<WorkerState>,
     supervisor_cfg: EsmSupervisorConfig,
@@ -261,9 +261,9 @@ impl WorkerOutcomeState {
         }
     }
 
-    fn maybe_start_status_write<'a, S: EventSourceMappingStore>(
+    fn maybe_start_status_write<'a>(
         &mut self,
-        store: &'a Arc<S>,
+        store: &'a Arc<PlatformFunctionMetadataStore>,
         in_flight_write: &mut Option<InFlightStatusWrite<'a>>,
     ) {
         if in_flight_write.is_some() {
@@ -293,9 +293,9 @@ impl WorkerOutcomeState {
         });
     }
 
-    fn complete_status_write<'a, S: EventSourceMappingStore>(
+    fn complete_status_write<'a>(
         &mut self,
-        store: &'a Arc<S>,
+        store: &'a Arc<PlatformFunctionMetadataStore>,
         write: InFlightStatusWrite<'_>,
         outcome: FunctionResult<()>,
         retry_delay: Duration,

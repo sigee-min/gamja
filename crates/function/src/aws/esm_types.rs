@@ -137,7 +137,7 @@ impl EventSourceMappingConfiguration {
         };
         let state = if record.enabled
             && stream.as_ref().is_some_and(|s| !s.positions_initialized)
-            && record.state == crate::esm::EventSourceMappingState::Enabled
+            && record.state == crate::esm::record::EventSourceMappingState::Enabled
         {
             "Creating"
         } else {

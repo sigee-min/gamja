@@ -12,7 +12,7 @@ pub(super) fn schedule_request() -> Value {
 pub(super) async fn fire_slot(fixture: &Fixture, uuid: &str) -> String {
     use function::{
         esm::{EventSource, EventSourcePoller, PollOutcome, schedule::ScheduleEventSourcePoller},
-        ports::{EsmLeaseRequest, EventSourceMappingStore},
+        ports::EsmLeaseRequest,
     };
     use std::sync::Arc;
 

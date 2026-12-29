@@ -26,24 +26,24 @@ impl FunctionMetrics {
         self.esm_records_trimmed_total
             .fetch_add(count, Ordering::Relaxed);
     }
-    pub fn esm_records_trimmed(&self) -> u64 {
+    pub(crate) fn esm_records_trimmed(&self) -> u64 {
         self.esm_records_trimmed_total.load(Ordering::Relaxed)
     }
 
-    pub fn inc_events_lost(&self) {
+    pub(crate) fn inc_events_lost(&self) {
         self.events_lost_total.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn events_lost(&self) -> u64 {
+    pub(crate) fn events_lost(&self) -> u64 {
         self.events_lost_total.load(Ordering::Relaxed)
     }
 
-    pub fn inc_invocation_records_dropped(&self) {
+    pub(crate) fn inc_invocation_records_dropped(&self) {
         self.invocation_records_dropped_total
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn invocation_records_dropped(&self) -> u64 {
+    pub(crate) fn invocation_records_dropped(&self) -> u64 {
         self.invocation_records_dropped_total
             .load(Ordering::Relaxed)
     }
@@ -53,7 +53,7 @@ impl FunctionMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn schedule_dispatches_expired(&self) -> u64 {
+    pub(crate) fn schedule_dispatches_expired(&self) -> u64 {
         self.schedule_dispatches_expired_total
             .load(Ordering::Relaxed)
     }

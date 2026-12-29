@@ -3,10 +3,7 @@
 use bytes::BufMut;
 use contracts::sqs::EXTENDED_MAX_MESSAGE_SIZE;
 use function::{
-    FunctionService,
-    ports::{CodeBundleStore, FunctionMetadataStore},
-    record::AsyncInvocationEnvelope,
-    runtime::V8FunctionRuntime,
+    FunctionService, record::AsyncInvocationEnvelope, runtime::V8FunctionRuntime,
     service::ResolvedAsyncTarget,
 };
 use model::time::{format_rfc3339_utc, now_ms};
@@ -82,17 +79,13 @@ pub(super) fn build_destination_record(
     String::from_utf8(buf).ok()
 }
 
-pub(super) async fn dispatch_sqs_destination<M, C>(
-    service: &FunctionService<M, C, V8FunctionRuntime>,
+pub(super) async fn dispatch_sqs_destination(
+    service: &FunctionService<V8FunctionRuntime>,
     envelope: &AsyncInvocationEnvelope,
     target: &ResolvedAsyncTarget,
     destination_arn: &str,
     record: Option<String>,
-) -> bool
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-{
+) -> bool {
     let Some(record) = record else {
         model::log::warn(
             "function",

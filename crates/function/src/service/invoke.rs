@@ -10,10 +10,7 @@ use crate::{
         types::{InvocationType, LogType},
         validation::{FunctionTarget, MAX_LOG_TAIL_BYTES, Qualifier, function_arn},
     },
-    ports::{
-        CodeBundleStore, FunctionErrorKind, FunctionMetadataStore, FunctionRuntime,
-        InvocationOutcome, InvocationRequest,
-    },
+    ports::{FunctionErrorKind, FunctionRuntime, InvocationOutcome, InvocationRequest},
     record::{AsyncInvocationEnvelope, InvocationSource, InvocationStatus},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -63,12 +60,7 @@ pub struct AsyncExecutionResult {
     pub outcome: InvocationOutcome,
 }
 
-impl<M, C, R> FunctionService<M, C, R>
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-    R: FunctionRuntime,
-{
+impl<R: FunctionRuntime> FunctionService<R> {
     pub(crate) fn async_payload_limit(&self) -> usize {
         InvocationType::Event.payload_limit(self.policy.max_payload_bytes)
     }

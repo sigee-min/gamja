@@ -8,17 +8,12 @@ use crate::{
         types::{FunctionConfiguration, ListVersionsByFunctionResponse, PublishVersionRequest},
         validation::validate_description,
     },
-    ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime},
+    ports::FunctionRuntime,
     record::{FunctionVersionRecord, VersionPublish, VersionRef, code_blob_key},
 };
 use model::time::now_ms;
 
-impl<M, C, R> FunctionService<M, C, R>
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-    R: FunctionRuntime,
-{
+impl<R: FunctionRuntime> FunctionService<R> {
     pub(super) async fn publish_committed(
         &self,
         committed: &crate::record::FunctionRecord,

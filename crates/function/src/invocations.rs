@@ -1,9 +1,6 @@
-//! Durable invocation record store trait and bounded non-blocking async writer.
+//! Bounded non-blocking async invocation record writer.
 #![forbid(unsafe_code)]
 
-use crate::history::{
-    GetInvocationRequest, InvocationSummary, ListInvocationsRequest, ListInvocationsResponse,
-};
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
@@ -12,92 +9,54 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use parking_lot::Mutex;
 use tokio::{sync::Notify, task::JoinHandle};
 
-use crate::{FunctionError, FunctionResult, metrics::FunctionMetrics, record::InvocationRecord};
+use crate::{
+    FunctionError, FunctionResult, metrics::FunctionMetrics, record::InvocationRecord,
+    store::PlatformFunctionMetadataStore,
+};
 
 /// Default TTL for `_gamja.function.invocations` rows (7 days in seconds).
 pub const DEFAULT_INVOCATION_RECORD_TTL_SECS: u64 = 7 * 86_400;
 /// Default bounded channel capacity for the non-blocking invocation record writer.
-pub const DEFAULT_INVOCATION_WRITER_CAPACITY: usize = 4_096;
+pub(crate) const DEFAULT_INVOCATION_WRITER_CAPACITY: usize = 4_096;
 
 /// Grace period for the single in-flight write after `shutdown` drain timeout expires.
 const SHUTDOWN_IN_FLIGHT_GRACE: Duration = Duration::from_secs(1);
 
 /// Compute the canonical lowercase hex SHA-256 digest of a raw invocation payload.
-pub fn payload_digest(payload: &[u8]) -> String {
+pub(crate) fn payload_digest(payload: &[u8]) -> String {
     model::hex::encode(&model::crypto::sha256(payload))
 }
 
 /// Owned `'static` future for a single invocation-record persistence write.
-pub type InvocationWriteFuture = Pin<Box<dyn Future<Output = FunctionResult<()>> + Send + 'static>>;
+pub(crate) type InvocationWriteFuture =
+    Pin<Box<dyn Future<Output = FunctionResult<()>> + Send + 'static>>;
 /// Synchronous cancellation hook for queued off-reactor invocation persistence.
-pub type QueuedWriteCancel = Box<dyn FnOnce() + Send>;
+pub(crate) type QueuedWriteCancel = Box<dyn FnOnce() + Send>;
 
-/// Owned persistence future returned by [`InvocationRecordStore::begin_put_invocation_record`],
+/// Owned persistence future returned by [`PlatformFunctionMetadataStore::begin_put_invocation_record`],
 /// optionally paired with a synchronous cancel hook for queued off-reactor work.
-pub struct PendingInvocationWrite {
+pub(crate) struct PendingInvocationWrite {
     future: InvocationWriteFuture,
     cancel_queued: Option<QueuedWriteCancel>,
 }
 
 impl PendingInvocationWrite {
-    pub fn new(future: InvocationWriteFuture, cancel_queued: Option<QueuedWriteCancel>) -> Self {
+    pub(crate) fn new(
+        future: InvocationWriteFuture,
+        cancel_queued: Option<QueuedWriteCancel>,
+    ) -> Self {
         Self {
             future,
             cancel_queued,
         }
     }
 
-    pub fn into_parts(self) -> (InvocationWriteFuture, Option<QueuedWriteCancel>) {
+    pub(crate) fn into_parts(self) -> (InvocationWriteFuture, Option<QueuedWriteCancel>) {
         (self.future, self.cancel_queued)
     }
-}
-
-/// Durable persistence port for `_gamja.function.invocations`.
-#[async_trait]
-pub trait InvocationRecordStore: Send + Sync + 'static {
-    async fn put_invocation_record(&self, record: InvocationRecord) -> FunctionResult<()>;
-
-    /// Insert a recovered outcome only if the instance is live and the attempt has no row.
-    async fn insert_missing_invocation(&self, record: InvocationRecord) -> FunctionResult<bool>;
-
-    async fn list_invocations(
-        &self,
-        namespace: &str,
-        request: ListInvocationsRequest,
-    ) -> FunctionResult<ListInvocationsResponse>;
-    async fn get_invocation(
-        &self,
-        namespace: &str,
-        request: GetInvocationRequest,
-    ) -> FunctionResult<InvocationSummary>;
-    /// Begin persisting one invocation record and return an owned `'static` future so the
-    /// caller does not hold an `Arc<dyn InvocationRecordStore>` across `.await`.
-    /// Durable implementations register blocking ownership synchronously here and provide a
-    /// `cancel_queued` hook that drops queued (not yet started) work synchronously so `Drop`
-    /// never deadlocks a saturated blocking pool waiting on queued tasks.
-    fn begin_put_invocation_record(
-        self: Arc<Self>,
-        record: InvocationRecord,
-    ) -> PendingInvocationWrite {
-        PendingInvocationWrite::new(
-            Box::pin(async move { self.put_invocation_record(record).await }),
-            None,
-        )
-    }
-
-    /// Wait asynchronously for any already-running background blocking work spawned by
-    /// [`Self::put_invocation_record`] to finish and release its store handles.
-    async fn wait_in_flight(&self) {}
-
-    /// Wait synchronously for any already-running background blocking work spawned by
-    /// [`Self::put_invocation_record`] to finish and release its store handles. Queued work must
-    /// be cancelled beforehand via [`PendingInvocationWrite`]'s cancel hook so `Drop` never
-    /// deadlocks when called from the runtime's blocking pool.
-    fn wait_in_flight_blocking(&self) {}
 }
 
 #[derive(PartialEq, Eq)]
@@ -134,7 +93,7 @@ impl InFlightKey {
 struct WriterState {
     /// Backing store owned by the writer while open; cleared synchronously on drop/shutdown.
     /// The background consumer never holds a strong reference while idle.
-    store: Option<Arc<dyn InvocationRecordStore>>,
+    store: Option<Arc<PlatformFunctionMetadataStore>>,
     /// Strictly bounded FIFO queue of pending invocation records (`len <= capacity`).
     queue: VecDeque<InvocationRecord>,
     /// Set once the writer is closing or dropped; rejects new records.
@@ -169,7 +128,7 @@ struct WriterShared {
 
 /// RAII fence held across a full-function delete so the writer cannot persist queued or newly
 /// enqueued records for that function while or after its rows are deleted.
-pub struct FunctionDeleteGuard {
+pub(crate) struct FunctionDeleteGuard {
     shared: Arc<WriterShared>,
     key: (String, String),
 }
@@ -201,7 +160,7 @@ impl Drop for FunctionDeleteGuard {
 ///   never while idle.
 /// - On [`BoundedInvocationWriter::shutdown`] or [`Drop`], bounded work is flushed or dropped and
 ///   the backing store handle is released before returning.
-pub struct BoundedInvocationWriter {
+pub(crate) struct BoundedInvocationWriter {
     shared: Arc<WriterShared>,
     ttl_secs: u64,
     // Lock ordering: `task` -> `shared.state`. Never acquire `task` while holding `shared.state`.
@@ -211,33 +170,15 @@ pub struct BoundedInvocationWriter {
 impl BoundedInvocationWriter {
     /// Create a bounded writer backed by `store`. The consumer task starts lazily on the first
     /// accepted record inside a Tokio runtime so idle services never retain background tasks.
-    pub fn new(
-        store: Arc<dyn InvocationRecordStore>,
-        capacity: usize,
-        ttl_secs: u64,
-        metrics: Arc<FunctionMetrics>,
-    ) -> Self {
-        Self::with_store(Some(store), capacity, ttl_secs, metrics)
-    }
-
-    /// Create a writer with no consumer (for deterministic saturation tests).
-    pub fn detached_for_test(
-        capacity: usize,
-        ttl_secs: u64,
-        metrics: Arc<FunctionMetrics>,
-    ) -> Self {
-        Self::with_store(None, capacity, ttl_secs, metrics)
-    }
-
-    fn with_store(
-        store: Option<Arc<dyn InvocationRecordStore>>,
+    pub(crate) fn new(
+        store: Arc<PlatformFunctionMetadataStore>,
         capacity: usize,
         ttl_secs: u64,
         metrics: Arc<FunctionMetrics>,
     ) -> Self {
         let shared = Arc::new(WriterShared {
             state: Mutex::new(WriterState {
-                store,
+                store: Some(store),
                 queue: VecDeque::new(),
                 closed: false,
                 drain_on_close: false,
@@ -258,7 +199,7 @@ impl BoundedInvocationWriter {
         }
     }
 
-    pub const fn ttl_secs(&self) -> u64 {
+    pub(crate) const fn ttl_secs(&self) -> u64 {
         self.ttl_secs
     }
 
@@ -284,7 +225,7 @@ impl BoundedInvocationWriter {
 
     /// Enqueue one invocation record without blocking. Returns `false` if dropped due to saturation,
     /// writer shutdown, or an active delete fence for the record's function.
-    pub fn try_record(&self, record: InvocationRecord) -> bool {
+    pub(crate) fn try_record(&self, record: InvocationRecord) -> bool {
         let should_spawn = {
             let mut state = self.shared.state.lock();
             if state.is_deleting(&record.namespace, &record.function_name) {
@@ -315,7 +256,11 @@ impl BoundedInvocationWriter {
     /// Fence a function before deleting its metadata rows: purges any queued invocation records
     /// for `(namespace, function_name)`, rejects newly arriving records while the returned guard
     /// is held, and waits for any already in-flight write for that function to finish.
-    pub async fn begin_delete(&self, namespace: &str, function_name: &str) -> FunctionDeleteGuard {
+    pub(crate) async fn begin_delete(
+        &self,
+        namespace: &str,
+        function_name: &str,
+    ) -> FunctionDeleteGuard {
         let key = (namespace.to_owned(), function_name.to_owned());
         {
             let mut state = self.shared.state.lock();
@@ -349,7 +294,7 @@ impl BoundedInvocationWriter {
 
     /// Flush bounded queued invocation records up to `timeout`, then drop any remaining queued
     /// work and release the backing store handle before returning.
-    pub async fn shutdown(&self, timeout: Duration) {
+    pub(crate) async fn shutdown(&self, timeout: Duration) {
         let needs_spawn = {
             let state = self.shared.state.lock();
             !state.closed

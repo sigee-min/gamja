@@ -1,15 +1,15 @@
 use super::{
-    AsyncInvocationDelivery, AsyncWorkerConfig, COMPONENT, CodeBundleStore, DeadLetterFailure,
-    EffectiveEventInvokeConfig, FailureSource, FunctionMetadataStore, FunctionService,
-    TerminalAttempt, TerminalFailure, TraceFailure, V8FunctionRuntime, build_destination_record,
-    dispatch_sqs_destination, route_terminal_failure,
+    AsyncInvocationDelivery, AsyncWorkerConfig, COMPONENT, DeadLetterFailure,
+    EffectiveEventInvokeConfig, FailureSource, FunctionService, TerminalAttempt, TerminalFailure,
+    TraceFailure, V8FunctionRuntime, build_destination_record, dispatch_sqs_destination,
+    route_terminal_failure,
 };
 use contracts::sqs::ExecutionAdmission;
 use model::time::now_ms;
 use std::time::{Duration, Instant};
 
-pub(super) async fn admit<M: FunctionMetadataStore, C: CodeBundleStore>(
-    service: &FunctionService<M, C, V8FunctionRuntime>,
+pub(super) async fn admit(
+    service: &FunctionService<V8FunctionRuntime>,
     cfg: &AsyncWorkerConfig,
     delivery: &mut AsyncInvocationDelivery,
 ) -> Option<(EffectiveEventInvokeConfig, ExecutionAdmission, bool)> {

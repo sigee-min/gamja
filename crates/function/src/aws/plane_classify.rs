@@ -22,8 +22,8 @@ pub enum RoutePlaneKind {
     Unknown,
 }
 
-/// Canonical `(method, path, X-Amz-Target)` route match shared by `classify_request`,
-/// `MatchedRequest::body_limit`, and `classify_route_plane`.
+/// Canonical `(method, path, X-Amz-Target)` route match shared by `classify_request` and
+/// `MatchedRequest::body_limit`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RouteMatch {
     ListInvocations,
@@ -353,11 +353,4 @@ fn match_route(method: &Method, path: &str, headers: &HeaderMap) -> FunctionResu
     }
 
     Err(unknown_operation())
-}
-
-/// Classify a Lambda HTTP request into its plane/freshness family using the router's canonical
-/// method+segment route table.
-#[must_use]
-pub fn classify_route_plane(method: &Method, path: &str, headers: &HeaderMap) -> RoutePlaneKind {
-    plane_kind(&match_route(method, path, headers))
 }

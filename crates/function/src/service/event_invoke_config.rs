@@ -13,7 +13,7 @@ use crate::{
             FunctionTarget, function_arn, validate_destination_config, validate_event_invoke_bounds,
         },
     },
-    ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime},
+    ports::FunctionRuntime,
     record::{
         DEFAULT_MAX_EVENT_AGE_SECS, DEFAULT_MAX_RETRY_ATTEMPTS, DestinationConfig,
         EventInvokeConfigRecord, LATEST,
@@ -39,12 +39,7 @@ impl Default for EffectiveEventInvokeConfig {
     }
 }
 
-impl<M, C, R> FunctionService<M, C, R>
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-    R: FunctionRuntime,
-{
+impl<R: FunctionRuntime> FunctionService<R> {
     pub(crate) async fn put_event_invoke_config(
         &self,
         ns: &str,

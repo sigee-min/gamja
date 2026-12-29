@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 /// One SQS message decoded from `gw-sqs` `awsJson1_0` `ReceiveMessage`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-pub struct SqsWireMessage {
+pub(super) struct SqsWireMessage {
     pub message_id: String,
     pub receipt_handle: String,
     #[serde(default)]
@@ -25,7 +25,7 @@ pub struct SqsWireMessage {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all(serialize = "camelCase", deserialize = "PascalCase"))]
-pub struct SqsWireMessageAttribute {
+pub(super) struct SqsWireMessageAttribute {
     #[serde(default)]
     pub binary_list_values: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,7 +66,7 @@ impl Serialize for EventRecord<'_> {
 }
 
 /// Format the official AWS Lambda `aws:sqs` event payload JSON.
-pub fn build_sqs_event_payload(
+pub(super) fn build_sqs_event_payload(
     messages: &[SqsWireMessage],
     event_source_arn: &str,
     aws_region: &str,
@@ -110,7 +110,7 @@ pub fn build_sqs_event_payload(
 ///   and for `.fifo` queues also withholds any subsequent message sharing a `MessageGroupId` with
 ///   a failed message.
 /// - Invalid JSON or malformed `batchItemFailures` treats the ENTIRE batch as failed (`Err`).
-pub fn compute_deletable_messages<'a>(
+pub(super) fn compute_deletable_messages<'a>(
     messages: &'a [SqsWireMessage],
     response_payload: &[u8],
     report_batch_item_failures: bool,

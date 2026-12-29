@@ -15,9 +15,9 @@ use crate::{
         DEFAULT_DLQ_PAGE_SIZE, ListDeadLettersRequest, ListDeadLettersResponse,
         RedriveDeadLettersRequest, RedriveDeadLettersResponse,
     },
-    invocations::{BoundedInvocationWriter, payload_digest},
+    invocations::payload_digest,
     metrics::FunctionMetrics,
-    ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime},
+    ports::FunctionRuntime,
     record::{
         AsyncInvocationEnvelope, DeadLetterFailure, InvocationRecord, InvocationSource,
         InvocationStatus, MAX_FAILURE_ERROR_MESSAGE_BYTES,
@@ -47,26 +47,15 @@ pub struct RecordInvocationInput<'a> {
     pub payload: &'a [u8],
 }
 
-impl<M, C, R> FunctionService<M, C, R>
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-    R: FunctionRuntime,
-{
+impl<R: FunctionRuntime> FunctionService<R> {
     pub fn metrics(&self) -> &Arc<FunctionMetrics> {
         &self.metrics
     }
 
-    /// Replace the bounded invocation writer (e.g. for custom TTL, capacity, or saturation tests).
-    pub fn with_invocation_writer(mut self, writer: BoundedInvocationWriter) -> Self {
-        self.invocation_writer = writer;
-        self
-    }
-
     /// Configure the invocation record TTL in seconds (rebuilds the bounded writer on the same store).
     pub fn with_invocation_record_ttl_secs(mut self, ttl_secs: u64) -> Self {
-        self.invocation_writer = BoundedInvocationWriter::new(
-            Arc::clone(&self.metadata) as Arc<dyn crate::invocations::InvocationRecordStore>,
+        self.invocation_writer = crate::invocations::BoundedInvocationWriter::new(
+            Arc::clone(&self.metadata),
             crate::invocations::DEFAULT_INVOCATION_WRITER_CAPACITY,
             ttl_secs.max(1),
             Arc::clone(&self.metrics),

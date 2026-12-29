@@ -9,7 +9,7 @@ mod service;
 pub use async_worker::{AsyncWorkerConfig, AsyncWorkerPool};
 pub use handler::{FunctionGatewayApp, serve_http};
 pub use id_vault::IdVaultRoleAssumer;
-pub use service::{GatewayService, GatewayServiceExtras, build_service, build_service_with_events};
+pub use service::{GatewayService, GatewayServiceExtras, build_service};
 
 use crate::function::config::FunctionGatewayConfig;
 use contracts::sqs::SqsPort;
@@ -87,7 +87,7 @@ impl FunctionGatewayNode {
             .pool
             .live_events_client()?
             .into_async_publisher(tokio::runtime::Handle::current());
-        let service = build_service_with_events(
+        let service = build_service(
             &config,
             metadata,
             objects,

@@ -15,10 +15,7 @@ use crate::service::TraceFailure;
 use crate::{
     FunctionError, FunctionResult, FunctionService,
     aws::types::{InvocationType, LogType},
-    ports::{
-        CodeBundleStore, FunctionMetadataStore, FunctionRuntime, InternalCallResponse,
-        InternalPlatformBridge, InternalService,
-    },
+    ports::{FunctionRuntime, InternalCallResponse, InternalPlatformBridge, InternalService},
     runtime::V8FunctionRuntime,
     service::{InvokeInput, InvokeOutput},
 };
@@ -103,13 +100,13 @@ impl Default for SqsPollerConfig {
 }
 
 /// SQS pull poller implementing [`EventSourcePoller`].
-pub struct SqsEventSourcePoller<M, C, R> {
-    service: Arc<FunctionService<M, C, R>>,
+pub struct SqsEventSourcePoller<R> {
+    service: Arc<FunctionService<R>>,
     config: SqsPollerConfig,
 }
 
-impl<M, C, R> SqsEventSourcePoller<M, C, R> {
-    pub fn new(service: Arc<FunctionService<M, C, R>>, config: SqsPollerConfig) -> Self {
+impl<R> SqsEventSourcePoller<R> {
+    pub fn new(service: Arc<FunctionService<R>>, config: SqsPollerConfig) -> Self {
         Self { service, config }
     }
 }
@@ -137,12 +134,7 @@ struct DeleteBatchFailure {
 }
 
 #[async_trait]
-impl<M, C, R> EventSourcePoller for SqsEventSourcePoller<M, C, R>
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-    R: SqsPollerRuntime,
-{
+impl<R: SqsPollerRuntime> EventSourcePoller for SqsEventSourcePoller<R> {
     fn supports(&self, event_source_arn: &str) -> bool {
         parse_queue_arn(event_source_arn).is_ok()
     }
@@ -349,12 +341,7 @@ struct SqsCall<'a> {
     timeout: Duration,
 }
 
-impl<M, C, R> SqsEventSourcePoller<M, C, R>
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-    R: SqsPollerRuntime,
-{
+impl<R: SqsPollerRuntime> SqsEventSourcePoller<R> {
     fn required_visibility_secs(&self, batching_window_secs: u32, invoke_timeout_secs: u32) -> u32 {
         let settle_buffer = self.config.delete_timeout.as_secs().max(5);
         (u64::from(batching_window_secs) + u64::from(invoke_timeout_secs) + settle_buffer)

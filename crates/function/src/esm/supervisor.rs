@@ -5,7 +5,7 @@ use super::{
     poller::EventSourcePoller,
     worker::{WorkerState, run_esm_worker},
 };
-use crate::ports::{EsmLeaseRequest, EventSourceMappingStore};
+use crate::{ports::EsmLeaseRequest, store::PlatformFunctionMetadataStore};
 use model::time::{Clock, SystemClock};
 use std::{
     collections::{HashMap, HashSet},
@@ -145,19 +145,16 @@ pub struct EsmSupervisor {
 }
 
 impl EsmSupervisor {
-    pub fn spawn<S>(
-        store: Arc<S>,
+    pub fn spawn(
+        store: Arc<PlatformFunctionMetadataStore>,
         pollers: Vec<Arc<dyn EventSourcePoller>>,
         config: EsmSupervisorConfig,
-    ) -> Self
-    where
-        S: EventSourceMappingStore,
-    {
+    ) -> Self {
         Self::spawn_with_clock(store, pollers, config, Arc::new(SystemClock))
     }
 
-    pub fn spawn_with_clock<S: EventSourceMappingStore>(
-        store: Arc<S>,
+    pub fn spawn_with_clock(
+        store: Arc<PlatformFunctionMetadataStore>,
         pollers: Vec<Arc<dyn EventSourcePoller>>,
         config: EsmSupervisorConfig,
         clock: Arc<dyn Clock>,
@@ -193,8 +190,8 @@ impl Drop for EsmSupervisor {
     }
 }
 
-struct Supervisor<S> {
-    store: Arc<S>,
+struct Supervisor {
+    store: Arc<PlatformFunctionMetadataStore>,
     pollers: Vec<Arc<dyn EventSourcePoller>>,
     config: EsmSupervisorConfig,
     clock: Arc<dyn Clock>,
@@ -204,9 +201,9 @@ struct Supervisor<S> {
     force_abort: CancellationToken,
 }
 
-impl<S: EventSourceMappingStore> Supervisor<S> {
+impl Supervisor {
     fn new(
-        store: Arc<S>,
+        store: Arc<PlatformFunctionMetadataStore>,
         pollers: Vec<Arc<dyn EventSourcePoller>>,
         config: EsmSupervisorConfig,
         clock: Arc<dyn Clock>,
@@ -572,8 +569,8 @@ fn start_draining(
     );
 }
 
-async fn list_all_enabled<S: EventSourceMappingStore>(
-    store: &Arc<S>,
+async fn list_all_enabled(
+    store: &Arc<PlatformFunctionMetadataStore>,
 ) -> crate::FunctionResult<Vec<super::record::LeasedEventSourceMapping>> {
     let mut all = Vec::new();
     let mut marker: Option<String> = None;

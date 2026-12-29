@@ -25,9 +25,9 @@ use function::{
         SqsPollerConfig, SqsPollerRuntime, record::ESM_RESULT_OK,
     },
     ports::{
-        AsyncInvocationDelivery, AsyncInvocationQueue, EsmLeaseRequest, EventSourceMappingStore,
-        FunctionMetadataStore, FunctionRuntime, InternalCallRequest, InternalCallResponse,
-        InternalPlatformBridge, InvocationOutcome, InvocationRequest, RuntimePolicyConfig,
+        AsyncInvocationDelivery, AsyncInvocationQueue, EsmLeaseRequest, FunctionRuntime,
+        InternalCallRequest, InternalCallResponse, InternalPlatformBridge, InvocationOutcome,
+        InvocationRequest, RuntimePolicyConfig,
     },
     record::{AsyncInvocationEnvelope, CodeArtifact, FunctionRecord, FunctionSettings},
     store::{ObjectCodeBundleStore, PlatformFunctionMetadataStore},
@@ -430,8 +430,7 @@ async fn seed_function(store: &PlatformFunctionMetadataStore, name: &str) {
         .unwrap();
 }
 
-type TestService =
-    FunctionService<PlatformFunctionMetadataStore, ObjectCodeBundleStore, MockRuntime>;
+type TestService = FunctionService<MockRuntime>;
 
 #[allow(clippy::type_complexity)]
 async fn setup() -> (

@@ -7,7 +7,7 @@ use crate::{
         policy_router::{AddPermissionRequest, AddPermissionResponse, GetPolicyResponse},
         validation::{FunctionTarget, Qualifier, function_arn},
     },
-    ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime},
+    ports::FunctionRuntime,
     record::{FunctionPolicyRecord, VersionRef},
 };
 use contracts::authz::{Arn, POLICY_VERSION, PolicyKind, compile_policy, parse_arn};
@@ -36,12 +36,7 @@ impl Default for PolicyDocument {
     }
 }
 
-impl<M, C, R> FunctionService<M, C, R>
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-    R: FunctionRuntime,
-{
+impl<R: FunctionRuntime> FunctionService<R> {
     pub(crate) async fn add_permission(
         &self,
         ns: &str,

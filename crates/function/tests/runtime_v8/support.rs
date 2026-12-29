@@ -151,6 +151,7 @@ pub fn runtime_with_assumer(assumer: Arc<dyn RoleAssumer>) -> (V8FunctionRuntime
         assumer,
         bridge.clone(),
         sandbox_worker(),
+        None,
     )
     .unwrap();
     (rt, bridge)
@@ -178,6 +179,7 @@ pub fn runtime_with_worker(
         Arc::new(TestAssumer),
         bridge,
         worker,
+        None,
     )
     .unwrap()
 }

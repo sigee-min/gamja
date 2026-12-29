@@ -48,26 +48,17 @@ impl V8FunctionRuntime {
         assumer: Arc<dyn RoleAssumer>,
         bridge: Arc<dyn InternalPlatformBridge>,
         sandbox_worker: SandboxWorkerSpec,
-    ) -> FunctionResult<Self> {
-        let egress = EgressPolicy {
-            max_response_bytes: policy.max_payload_bytes,
-            ..EgressPolicy::default()
-        };
-        Self::with_egress_policy(region, policy, assumer, bridge, sandbox_worker, egress)
-    }
-
-    pub fn with_egress_policy(
-        region: String,
-        policy: RuntimePolicyConfig,
-        assumer: Arc<dyn RoleAssumer>,
-        bridge: Arc<dyn InternalPlatformBridge>,
-        sandbox_worker: SandboxWorkerSpec,
-        egress: EgressPolicy,
+        egress: Option<EgressPolicy>,
     ) -> FunctionResult<Self> {
         policy.validate().map_err(FunctionError::from)?;
         let egress = policy
             .egress_enabled
-            .then(|| SafeEgressClient::new(egress))
+            .then(|| {
+                SafeEgressClient::new(egress.unwrap_or_else(|| EgressPolicy {
+                    max_response_bytes: policy.max_payload_bytes,
+                    ..EgressPolicy::default()
+                }))
+            })
             .transpose()
             .map_err(FunctionError::from)?;
         Ok(Self {

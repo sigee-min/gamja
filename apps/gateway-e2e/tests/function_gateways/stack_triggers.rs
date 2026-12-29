@@ -25,7 +25,7 @@ use function::{
         EventSourcePoller, PollOutcome, schedule::ScheduleEventSourcePoller,
         table_stream::TableStreamPoller,
     },
-    ports::{AsyncInvocationQueue, EventSourceMappingStore},
+    ports::AsyncInvocationQueue,
     store::{PlatformFunctionMetadataStore, SqsAsyncInvocationQueue},
 };
 use gamja_agent::{AgentNode, test_support::replicated_pair};
@@ -35,8 +35,8 @@ use gamja_edge::{config::UpstreamTarget, router::EdgeRole, test_support::EdgeUnd
 use gamja_gateway::function::{
     FunctionGatewayConfig,
     gateway::{
-        AsyncWorkerConfig, AsyncWorkerPool, FunctionGatewayApp, GatewayService, IdVaultRoleAssumer,
-        build_service, serve_http,
+        AsyncWorkerConfig, AsyncWorkerPool, FunctionGatewayApp, GatewayService,
+        GatewayServiceExtras, IdVaultRoleAssumer, build_service, serve_http,
     },
 };
 use gamja_gateway::s3::{S3GatewayConfig, S3GatewayNode};
@@ -474,7 +474,10 @@ impl StackHarness {
             )?),
             sandbox_worker(),
             async_queue,
-            Some(fn_tls.clone()),
+            GatewayServiceExtras {
+                cluster_tls: Some(fn_tls.clone()),
+                ..GatewayServiceExtras::default()
+            },
         )?;
         let mut verifier =
             GatewaySigV4Authorizer::new(REGION, &["lambda"], 300, Some(authority.clone()));

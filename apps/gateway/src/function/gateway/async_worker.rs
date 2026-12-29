@@ -5,7 +5,7 @@ use super::async_destination::{build_destination_record, dispatch_sqs_destinatio
 use contracts::sqs::MAX_VISIBILITY_TIMEOUT_SECS;
 use function::{
     FunctionError, FunctionService,
-    ports::{AsyncInvocationDelivery, CodeBundleStore, FunctionMetadataStore},
+    ports::AsyncInvocationDelivery,
     record::{
         AsyncInvocationEnvelope, DeadLetterFailure, FailureSource, InvocationSource,
         InvocationStatus,
@@ -64,14 +64,7 @@ pub struct AsyncWorkerPool {
 }
 
 impl AsyncWorkerPool {
-    pub fn spawn<M, C>(
-        service: Arc<FunctionService<M, C, V8FunctionRuntime>>,
-        cfg: AsyncWorkerConfig,
-    ) -> Self
-    where
-        M: FunctionMetadataStore,
-        C: CodeBundleStore,
-    {
+    pub fn spawn(service: Arc<FunctionService<V8FunctionRuntime>>, cfg: AsyncWorkerConfig) -> Self {
         let cancel = CancellationToken::new();
         let count = cfg.worker_count.max(1);
         let mut handles = Vec::with_capacity(count + 1);
@@ -114,13 +107,10 @@ impl Drop for AsyncWorkerPool {
     }
 }
 
-async fn safety_net_dlq_drain_loop<M, C>(
-    service: Arc<FunctionService<M, C, V8FunctionRuntime>>,
+async fn safety_net_dlq_drain_loop(
+    service: Arc<FunctionService<V8FunctionRuntime>>,
     cancel: CancellationToken,
-) where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-{
+) {
     while !cancel.is_cancelled() {
         tokio::select! {
             biased;
@@ -140,14 +130,11 @@ async fn safety_net_dlq_drain_loop<M, C>(
     }
 }
 
-async fn worker_loop<M, C>(
-    service: Arc<FunctionService<M, C, V8FunctionRuntime>>,
+async fn worker_loop(
+    service: Arc<FunctionService<V8FunctionRuntime>>,
     cfg: AsyncWorkerConfig,
     cancel: CancellationToken,
-) where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-{
+) {
     while !cancel.is_cancelled() {
         let deliveries = tokio::select! {
             biased;
@@ -176,14 +163,11 @@ async fn worker_loop<M, C>(
     }
 }
 
-async fn process_delivery<M, C>(
-    service: &FunctionService<M, C, V8FunctionRuntime>,
+async fn process_delivery(
+    service: &FunctionService<V8FunctionRuntime>,
     cfg: &AsyncWorkerConfig,
     mut delivery: AsyncInvocationDelivery,
-) where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-{
+) {
     let Some((effective, admission, missing)) = admission::admit(service, cfg, &mut delivery).await
     else {
         return;
@@ -366,16 +350,14 @@ fn error_type_and_message(payload: &[u8], fallback_type: &str) -> (String, Strin
     (error_type, error_message)
 }
 
-async fn route_terminal_failure<M, C, F, Fut>(
-    service: &FunctionService<M, C, V8FunctionRuntime>,
+async fn route_terminal_failure<F, Fut>(
+    service: &FunctionService<V8FunctionRuntime>,
     receipt_handle: &str,
     envelope: &AsyncInvocationEnvelope,
     function_instance_id: Option<&str>,
     terminal: TerminalFailure,
     on_failure: Option<F>,
 ) where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
     F: FnOnce() -> Fut,
     Fut: Future<Output = bool>,
 {
@@ -415,8 +397,8 @@ struct TerminalOutcome {
     error_type: String,
 }
 
-async fn record_terminal_outcome<M: FunctionMetadataStore, C: CodeBundleStore>(
-    service: &FunctionService<M, C, V8FunctionRuntime>,
+async fn record_terminal_outcome(
+    service: &FunctionService<V8FunctionRuntime>,
     envelope: &AsyncInvocationEnvelope,
     function_instance_id: Option<&str>,
     outcome: TerminalOutcome,
@@ -482,17 +464,14 @@ async fn record_terminal_outcome<M: FunctionMetadataStore, C: CodeBundleStore>(
     );
 }
 
-async fn handle_failure<M, C>(
-    service: &FunctionService<M, C, V8FunctionRuntime>,
+async fn handle_failure(
+    service: &FunctionService<V8FunctionRuntime>,
     cfg: &AsyncWorkerConfig,
     receipt_handle: &str,
     envelope: &AsyncInvocationEnvelope,
     effective: &EffectiveEventInvokeConfig,
     failure: FailureContext<'_>,
-) where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-{
+) {
     let queue = service.async_queue();
     let (error_type, error_message) =
         error_type_and_message(&failure.response_payload, failure.function_error);

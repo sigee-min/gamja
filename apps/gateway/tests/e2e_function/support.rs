@@ -29,7 +29,7 @@ use gamja_gateway::function::{
     FunctionGatewayConfig,
     gateway::{
         AsyncWorkerConfig, AsyncWorkerPool, FunctionGatewayApp, GatewayService,
-        GatewayServiceExtras, IdVaultRoleAssumer, build_service_with_events, serve_http,
+        GatewayServiceExtras, IdVaultRoleAssumer, build_service, serve_http,
     },
 };
 use gateway_kit::{
@@ -427,7 +427,7 @@ impl Fixture {
         let async_queue: Arc<dyn AsyncInvocationQueue> =
             custom_queue.unwrap_or_else(|| Arc::new(LocalAsyncQueue::default()));
         let (traces, _) = tokio::sync::broadcast::channel(16);
-        let service = build_service_with_events(
+        let service = build_service(
             &config,
             metadata,
             objects.clone(),

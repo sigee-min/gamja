@@ -19,11 +19,8 @@ use super::{
     record::ESM_RESULT_OK,
 };
 use crate::{
-    FunctionError, FunctionResult, FunctionService,
-    aws::validation::parse_function_target,
-    metrics::FunctionMetrics,
-    ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime},
-    record::AsyncInvocationEnvelope,
+    FunctionError, FunctionResult, FunctionService, aws::validation::parse_function_target,
+    ports::FunctionRuntime, record::AsyncInvocationEnvelope,
 };
 
 const MAX_FLEXIBLE_MINUTES: u32 = 15;
@@ -115,117 +112,24 @@ pub struct PendingScheduleDispatch {
     pub envelope: AsyncInvocationEnvelope,
 }
 
-/// Schedule dispatch persistence under the current ESM lease.
-#[async_trait]
-pub trait ScheduleSlotStore: Send + Sync {
-    /// Advance the checkpoint and persist the pending dispatch in one conditional row write.
-    async fn claim_schedule_slot(
-        &self,
-        mapping: &EventSourceMappingRecord,
-        owner: &str,
-        pending: &PendingScheduleDispatch,
-    ) -> FunctionResult<bool>;
-
-    async fn pending_schedule_dispatch(
-        &self,
-        mapping: &EventSourceMappingRecord,
-        owner: &str,
-        now_ms: u64,
-    ) -> FunctionResult<Option<PendingScheduleDispatch>>;
-
-    /// Clear this exact dispatch. Another owner may already have completed it.
-    async fn complete_schedule_dispatch(
-        &self,
-        mapping: &EventSourceMappingRecord,
-        slot_ms: u64,
-    ) -> FunctionResult<bool>;
-}
-
-#[async_trait]
-trait ScheduleRuntime: Send + Sync + 'static {
-    fn slots(&self) -> &dyn ScheduleSlotStore;
-    fn metrics(&self) -> &FunctionMetrics;
-    fn fired(&self, mapping: &EventSourceMappingRecord, function_name: &str, request_id: String);
-
-    async fn prepare(
-        &self,
-        mapping: &EventSourceMappingRecord,
-        id: String,
-        payload: String,
-    ) -> FunctionResult<AsyncInvocationEnvelope>;
-
-    async fn dispatch(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()>;
-}
-
-#[async_trait]
-impl<M, C, R> ScheduleRuntime for FunctionService<M, C, R>
-where
-    M: FunctionMetadataStore + ScheduleSlotStore,
-    C: CodeBundleStore,
-    R: FunctionRuntime,
-{
-    fn slots(&self) -> &dyn ScheduleSlotStore {
-        self.metadata()
-    }
-
-    fn metrics(&self) -> &FunctionMetrics {
-        self.metrics()
-    }
-
-    fn fired(&self, mapping: &EventSourceMappingRecord, function_name: &str, request_id: String) {
-        self.publish_schedule_fired(
-            &mapping.namespace,
-            function_name,
-            &mapping.uuid,
-            Some(request_id),
-        );
-    }
-
-    async fn prepare(
-        &self,
-        mapping: &EventSourceMappingRecord,
-        id: String,
-        payload: String,
-    ) -> FunctionResult<AsyncInvocationEnvelope> {
-        let (_, arn) = mapping.parsed_arns()?;
-        let target = parse_function_target(&mapping.function_arn, &arn.region, &mapping.namespace)?;
-        self.prepare_async_event(&mapping.namespace, &target, id, payload)
-            .await
-    }
-
-    async fn dispatch(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()> {
-        self.dispatch_schedule_event(envelope).await
-    }
-}
-
-pub struct ScheduleEventSourcePoller {
-    runtime: Arc<dyn ScheduleRuntime>,
+pub struct ScheduleEventSourcePoller<R> {
+    service: Arc<FunctionService<R>>,
     owner: String,
     clock: Arc<dyn Clock>,
 }
 
-impl ScheduleEventSourcePoller {
-    pub fn new<M, C, R>(service: Arc<FunctionService<M, C, R>>, owner: String) -> Self
-    where
-        M: FunctionMetadataStore + ScheduleSlotStore,
-        C: CodeBundleStore,
-        R: FunctionRuntime,
-    {
+impl<R: FunctionRuntime> ScheduleEventSourcePoller<R> {
+    pub fn new(service: Arc<FunctionService<R>>, owner: String) -> Self {
         Self::with_clock(service, owner, Arc::new(SystemClock))
     }
 
-    pub fn with_clock<M, C, R>(
-        service: Arc<FunctionService<M, C, R>>,
+    pub fn with_clock(
+        service: Arc<FunctionService<R>>,
         owner: String,
         clock: Arc<dyn Clock>,
-    ) -> Self
-    where
-        M: FunctionMetadataStore + ScheduleSlotStore,
-        C: CodeBundleStore,
-        R: FunctionRuntime,
-    {
+    ) -> Self {
         Self {
-            runtime: service,
+            service,
             owner,
             clock,
         }
@@ -240,7 +144,7 @@ impl ScheduleEventSourcePoller {
         if cancel.is_cancelled() {
             return Ok(false);
         }
-        let slots = self.runtime.slots();
+        let slots = self.service.metadata();
         let now = self.clock.now_ms();
         if let Some(pending) = slots
             .pending_schedule_dispatch(mapping, &self.owner, now)
@@ -266,7 +170,12 @@ impl ScheduleEventSourcePoller {
         };
         let id = format!("{}-{slot_ms}", mapping.uuid);
         let payload = schedule.wrapped_event(&mapping.event_source_arn, &id, slot_ms)?;
-        let mut envelope = self.runtime.prepare(mapping, id, payload).await?;
+        let (_, arn) = mapping.parsed_arns()?;
+        let target = parse_function_target(&mapping.function_arn, &arn.region, &mapping.namespace)?;
+        let mut envelope = self
+            .service
+            .prepare_async_event(&mapping.namespace, &target, id, payload)
+            .await?;
         envelope.schedule_destination =
             Some(mapping.destination_config.clone().unwrap_or_default());
         let pending = PendingScheduleDispatch {
@@ -301,22 +210,29 @@ impl ScheduleEventSourcePoller {
             // A recovered dispatch may predate a change to the mapping's target.
             let function_name = pending.envelope.function_name.clone();
             let request_id = pending.envelope.request_id.clone();
-            self.runtime.dispatch(pending.envelope).await?;
+            self.service
+                .dispatch_schedule_event(pending.envelope)
+                .await?;
             Some((function_name, request_id))
         };
         // Only the owner that clears this slot reports the deduplicated send.
         let removed = self
-            .runtime
-            .slots()
+            .service
+            .metadata()
             .complete_schedule_dispatch(mapping, pending.slot_ms)
             .await?;
         if !removed {
             return Ok(!expired);
         }
         if let Some((function_name, request_id)) = dispatched {
-            self.runtime.fired(mapping, &function_name, request_id);
+            self.service.publish_schedule_fired(
+                &mapping.namespace,
+                &function_name,
+                &mapping.uuid,
+                Some(request_id),
+            );
         } else {
-            self.runtime.metrics().inc_schedule_dispatches_expired();
+            self.service.metrics().inc_schedule_dispatches_expired();
             model::log::warn(
                 "function",
                 "pending schedule dispatch expired",
@@ -344,7 +260,7 @@ struct ScheduledEvent<'a> {
 }
 
 #[async_trait]
-impl EventSourcePoller for ScheduleEventSourcePoller {
+impl<R: FunctionRuntime> EventSourcePoller for ScheduleEventSourcePoller<R> {
     fn supports(&self, event_source_arn: &str) -> bool {
         parse_arn(event_source_arn).is_ok_and(|arn| {
             arn.partition == contracts::authz::Partition::Gamja && arn.service == "scheduler"

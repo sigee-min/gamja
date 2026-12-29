@@ -11,16 +11,11 @@ use crate::{
         },
         validation::{function_arn, validate_alias_name, validate_description},
     },
-    ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime},
+    ports::FunctionRuntime,
     record::{AliasRecord, VersionRef},
 };
 
-impl<M, C, R> FunctionService<M, C, R>
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-    R: FunctionRuntime,
-{
+impl<R: FunctionRuntime> FunctionService<R> {
     pub(crate) async fn create_alias(
         &self,
         ns: &str,

@@ -18,7 +18,8 @@ mod version;
 
 pub use dlq::{FailureRouteOutcome, RecordInvocationInput};
 pub use event_invoke_config::EffectiveEventInvokeConfig;
-pub use events::{EsmBatchTracer, EsmEventInput, InvocationEventInput, TraceFailure};
+pub(crate) use events::InvocationEventInput;
+pub use events::TraceFailure;
 pub use invoke::{AsyncExecutionResult, InvokeInput, InvokeOutput, ResolvedAsyncTarget};
 
 use crate::{
@@ -39,13 +40,13 @@ use crate::{
         },
     },
     ports::{
-        AsyncInvocationQueue, CleanupIntent, CodeBundleStore, FunctionMetadataStore,
-        FunctionRuntime, RuntimePolicyConfig, S3CodeFetcher,
+        AsyncInvocationQueue, CleanupIntent, FunctionRuntime, RuntimePolicyConfig, S3CodeFetcher,
     },
     record::{
         CodeArtifact, CodeUpdate, ConfigurationUpdate, FunctionRecord, FunctionSettings,
         FunctionVersionRecord, VersionRef, code_blob_key,
     },
+    store::{ObjectCodeBundleStore, PlatformFunctionMetadataStore},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -59,9 +60,9 @@ const COMMIT_ATTEMPTS: usize = 8;
 const RECLAIM_ATTEMPTS: usize = 3;
 
 /// AWS Lambda operations for functions in one region.
-pub struct FunctionService<M, C, R> {
-    metadata: Arc<M>,
-    bundles: C,
+pub struct FunctionService<R> {
+    metadata: Arc<PlatformFunctionMetadataStore>,
+    bundles: ObjectCodeBundleStore,
     runtime: R,
     async_queue: Arc<dyn AsyncInvocationQueue>,
     invocation_writer: crate::invocations::BoundedInvocationWriter,
@@ -109,17 +110,12 @@ impl From<FunctionVersionRecord> for FunctionSnapshot {
     }
 }
 
-impl<M, C, R> FunctionService<M, C, R>
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-    R: FunctionRuntime,
-{
+impl<R: FunctionRuntime> FunctionService<R> {
     pub fn new(
         region: impl Into<String>,
         policy: RuntimePolicyConfig,
-        metadata: M,
-        bundles: C,
+        metadata: PlatformFunctionMetadataStore,
+        bundles: ObjectCodeBundleStore,
         runtime: R,
         async_queue: Arc<dyn AsyncInvocationQueue>,
     ) -> model::Result<Self> {
@@ -127,7 +123,7 @@ where
         let metadata = Arc::new(metadata);
         let metrics = Arc::new(crate::metrics::FunctionMetrics::new());
         let invocation_writer = crate::invocations::BoundedInvocationWriter::new(
-            Arc::clone(&metadata) as Arc<dyn crate::invocations::InvocationRecordStore>,
+            Arc::clone(&metadata),
             crate::invocations::DEFAULT_INVOCATION_WRITER_CAPACITY,
             crate::invocations::DEFAULT_INVOCATION_RECORD_TTL_SECS,
             Arc::clone(&metrics),
@@ -715,9 +711,7 @@ async fn fetch_s3_code(
     Ok(bytes)
 }
 
-impl<C: CodeBundleStore, R: FunctionRuntime>
-    FunctionService<crate::store::PlatformFunctionMetadataStore, C, R>
-{
+impl<R: FunctionRuntime> FunctionService<R> {
     /// Planning never stages code or invokes the publication owner.
     pub async fn inspect_stack_code(
         &self,
@@ -849,7 +843,7 @@ impl<C: CodeBundleStore, R: FunctionRuntime>
         // Mapping creation replaces the parent etag. Check after planning so a
         // concurrent addition also invalidates the publication CAS.
         if delete_guard.is_some() {
-            use crate::ports::{EsmListQuery, EventSourceMappingStore};
+            use crate::ports::EsmListQuery;
             let mappings = self
                 .metadata
                 .list_event_source_mappings(EsmListQuery {

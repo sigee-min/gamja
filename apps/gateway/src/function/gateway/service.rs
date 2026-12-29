@@ -19,8 +19,7 @@ use transport::http_client::{HttpClient, HttpClientConfig, HttpRequest};
 
 use crate::function::FunctionGatewayConfig;
 
-pub type GatewayService =
-    FunctionService<PlatformFunctionMetadataStore, ObjectCodeBundleStore, V8FunctionRuntime>;
+pub type GatewayService = FunctionService<V8FunctionRuntime>;
 
 /// Optional runtime extensions attached when constructing [`GatewayService`].
 pub struct GatewayServiceExtras {
@@ -28,30 +27,16 @@ pub struct GatewayServiceExtras {
     pub event_publisher: Arc<dyn TraceEventPublisher>,
 }
 
-pub fn build_service(
-    config: &FunctionGatewayConfig,
-    metadata: PlatformFunctionMetadataStore,
-    objects: Arc<dyn ObjectService>,
-    assumer: Arc<dyn RoleAssumer>,
-    worker: SandboxWorkerSpec,
-    async_queue: Arc<dyn AsyncInvocationQueue>,
-    cluster_tls: Option<ClusterTlsSlot>,
-) -> Result<Arc<GatewayService>> {
-    build_service_with_events(
-        config,
-        metadata,
-        objects,
-        assumer,
-        worker,
-        async_queue,
-        GatewayServiceExtras {
-            cluster_tls,
+impl Default for GatewayServiceExtras {
+    fn default() -> Self {
+        Self {
+            cluster_tls: None,
             event_publisher: Arc::new(NoopTraceEventPublisher),
-        },
-    )
+        }
+    }
 }
 
-pub fn build_service_with_events(
+pub fn build_service(
     config: &FunctionGatewayConfig,
     metadata: PlatformFunctionMetadataStore,
     objects: Arc<dyn ObjectService>,
@@ -96,13 +81,13 @@ pub fn build_service_with_events(
         config.max_payload_bytes,
     )
     .map_err(startup_error)?;
-    let runtime = V8FunctionRuntime::with_egress_policy(
+    let runtime = V8FunctionRuntime::new(
         config.region.clone(),
         policy.clone(),
         assumer,
         Arc::new(bridge),
         worker,
-        config.egress.policy(),
+        Some(config.egress.policy()),
     )
     .map_err(startup_error)?;
     let service = FunctionService::new(

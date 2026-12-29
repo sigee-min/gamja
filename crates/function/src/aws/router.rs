@@ -1,8 +1,6 @@
 //! Side-effect-free Lambda REST route and IAM classification.
 
-pub use super::plane_classify::{
-    MatchedRequest, RoutePlaneKind, body_too_large, classify_route_plane,
-};
+pub use super::plane_classify::{MatchedRequest, RoutePlaneKind, body_too_large};
 use super::{
     dlq_router::{parse_list_dead_letters, parse_redrive_dead_letters},
     error::{FunctionError, FunctionResult},

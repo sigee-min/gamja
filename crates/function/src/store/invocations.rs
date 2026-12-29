@@ -10,7 +10,6 @@ use std::{
     sync::Arc,
 };
 
-use async_trait::async_trait;
 use contracts::table::{
     AttributeValue, Item, KeyCondition, KeyScalar, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS,
     QueryReq, TableKey, TransactWriteAction, TransactWriteReq,
@@ -29,7 +28,7 @@ use super::{
 };
 use crate::{
     FunctionResult,
-    invocations::{InvocationRecordStore, PendingInvocationWrite},
+    invocations::PendingInvocationWrite,
     ports::Page,
     record::{InvocationRecord, InvocationSource, InvocationStatus},
 };
@@ -371,23 +370,17 @@ impl PlatformFunctionMetadataStore {
         };
         PendingInvocationWrite::new(Box::pin(fut), Some(cancel))
     }
-}
-
-#[async_trait]
-impl InvocationRecordStore for PlatformFunctionMetadataStore {
-    async fn insert_missing_invocation(&self, record: InvocationRecord) -> FunctionResult<bool> {
+    pub(crate) async fn insert_missing_invocation(
+        &self,
+        record: InvocationRecord,
+    ) -> FunctionResult<bool> {
         self.blocking(move |store| {
             store.write_invocation(&record, Some(store.invocations.existence(false)))
         })
         .await
     }
 
-    async fn put_invocation_record(&self, record: InvocationRecord) -> FunctionResult<()> {
-        let (fut, _cancel) = self.spawn_put_invocation_record(record).into_parts();
-        fut.await
-    }
-
-    fn begin_put_invocation_record(
+    pub(crate) fn begin_put_invocation_record(
         self: Arc<Self>,
         record: InvocationRecord,
     ) -> PendingInvocationWrite {
@@ -396,7 +389,7 @@ impl InvocationRecordStore for PlatformFunctionMetadataStore {
         pending
     }
 
-    async fn list_invocations(
+    pub(crate) async fn list_invocations(
         &self,
         namespace: &str,
         request: ListInvocationsRequest,
@@ -405,7 +398,8 @@ impl InvocationRecordStore for PlatformFunctionMetadataStore {
         self.blocking(move |store| store.list_invocations_blocking(&ns, request))
             .await
     }
-    async fn get_invocation(
+
+    pub(crate) async fn get_invocation(
         &self,
         namespace: &str,
         request: GetInvocationRequest,
@@ -414,11 +408,12 @@ impl InvocationRecordStore for PlatformFunctionMetadataStore {
         self.blocking(move |store| store.get_invocation_blocking(&ns, request))
             .await
     }
-    async fn wait_in_flight(&self) {
+
+    pub(crate) async fn wait_in_flight(&self) {
         self.invocation_write_gate.wait_async().await;
     }
 
-    fn wait_in_flight_blocking(&self) {
+    pub(crate) fn wait_in_flight_blocking(&self) {
         self.invocation_write_gate.wait_blocking();
     }
 }

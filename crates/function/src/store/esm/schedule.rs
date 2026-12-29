@@ -3,16 +3,11 @@
 use super::PlatformFunctionMetadataStore;
 use crate::{
     FunctionResult,
-    esm::{
-        EventSource, EventSourceMappingRecord,
-        schedule::{PendingScheduleDispatch, ScheduleSlotStore},
-    },
+    esm::{EventSource, EventSourceMappingRecord, schedule::PendingScheduleDispatch},
 };
-use async_trait::async_trait;
 
-#[async_trait]
-impl ScheduleSlotStore for PlatformFunctionMetadataStore {
-    async fn claim_schedule_slot(
+impl PlatformFunctionMetadataStore {
+    pub async fn claim_schedule_slot(
         &self,
         mapping: &EventSourceMappingRecord,
         owner: &str,
@@ -56,7 +51,7 @@ impl ScheduleSlotStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn pending_schedule_dispatch(
+    pub(crate) async fn pending_schedule_dispatch(
         &self,
         mapping: &EventSourceMappingRecord,
         owner: &str,
@@ -80,7 +75,7 @@ impl ScheduleSlotStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn complete_schedule_dispatch(
+    pub(crate) async fn complete_schedule_dispatch(
         &self,
         mapping: &EventSourceMappingRecord,
         slot_ms: u64,
