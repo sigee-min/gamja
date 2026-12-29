@@ -90,12 +90,31 @@ pub(crate) fn cleanup_state(state: &crate::server::State) -> S3Result<usize> {
         reconcile_durable_quota(state);
         return Ok(removed);
     }
-    removed += reap_gc_jobs(state, cursors.gc_jobs.as_deref(), &mut remaining)?;
+    let gc = query_multipart_keys(
+        state,
+        MP_PK_GC,
+        None,
+        cursors.gc_jobs.as_deref(),
+        remaining.min(32),
+    )?;
+    let (count, next) = reap_page(state, gc, None, &mut remaining)?;
+    state.set_gc_job_cursor(next);
+    removed += count;
     if remaining == 0 {
         reconcile_durable_quota(state);
         return Ok(removed);
     }
-    removed += expire_stale_uploads(state, cursors.ttl_uploads.as_deref(), &mut remaining)?;
+    let ttl = query_multipart_keys(
+        state,
+        MP_PK_TTL,
+        None,
+        cursors.ttl_uploads.as_deref(),
+        remaining.min(64),
+    )?;
+    let cutoff = now().saturating_sub(state.config.multipart.multipart_ttl.as_secs());
+    let (count, next) = reap_page(state, ttl, Some(cutoff), &mut remaining)?;
+    state.set_ttl_upload_cursor(next);
+    removed += count;
     reconcile_durable_quota(state);
     Ok(removed)
 }
@@ -150,82 +169,57 @@ fn recover_pending_intents(
     Ok(())
 }
 
-fn reap_gc_jobs(
+fn reap_page(
     state: &crate::server::State,
-    after: Option<&str>,
+    (keys, next): (Vec<String>, Option<String>),
+    cutoff: Option<u64>,
     remaining: &mut usize,
-) -> S3Result<usize> {
-    let (keys, next_cursor) =
-        query_multipart_keys(state, MP_PK_GC, None, after, (*remaining).min(32))?;
+) -> S3Result<(usize, Option<String>)> {
     let mut removed = 0;
-    for id in &keys {
-        if *remaining == 0 {
-            break;
-        }
-        *remaining -= 1;
-        crate::server::safe_id(id)?;
-        let Some(_lock) = state.try_lock_upload(id) else {
-            continue;
-        };
-        if quota::reap_upload(state, id, remaining)? {
-            removed += 1;
-        }
-    }
-    state.set_gc_job_cursor(next_cursor);
-    Ok(removed)
-}
-
-fn expire_stale_uploads(
-    state: &crate::server::State,
-    after: Option<&str>,
-    remaining: &mut usize,
-) -> S3Result<usize> {
-    let (keys, next_cursor) =
-        query_multipart_keys(state, MP_PK_TTL, None, after, (*remaining).min(64))?;
-    let cutoff = now().saturating_sub(state.config.multipart.multipart_ttl.as_secs());
-    let mut removed = 0;
-    let mut last = None;
-    let mut future = false;
+    let mut last: Option<&String> = None;
     for key in &keys {
+        // Part work can interrupt even a terminal page before its last key.
         if *remaining == 0 {
-            break;
+            return Ok((removed, last.cloned()));
         }
         *remaining -= 1;
-        last = Some(key.clone());
-        let (touched, id) = parse_ttl_sk(key)?;
-        if touched > cutoff {
-            future = true;
-            break;
-        }
+        last = Some(key);
+        let id = if let Some(cutoff) = cutoff {
+            let (touched, id) = parse_ttl_sk(key)?;
+            if touched > cutoff {
+                return Ok((removed, None));
+            }
+            id
+        } else {
+            crate::server::safe_id(key)?;
+            key.as_str()
+        };
         let Some(_lock) = state.try_lock_upload(id) else {
             continue;
         };
-        let Some(mut upload) = load_upload_raw(state, id)? else {
-            continue;
-        };
-        if upload
-            .value
-            .web
-            .as_ref()
-            .is_some_and(|w| w.completion.is_some())
-            && !matches!(upload.value.phase, Phase::Done | Phase::Aborting)
-        {
-            continue;
+        if cutoff.is_some() {
+            let Some(mut upload) = load_upload_raw(state, id)? else {
+                continue;
+            };
+            if upload
+                .value
+                .web
+                .as_ref()
+                .is_some_and(|w| w.completion.is_some())
+                && !matches!(upload.value.phase, Phase::Done | Phase::Aborting)
+            {
+                continue;
+            }
+            if ttl_sk(&upload.value) != *key {
+                continue;
+            }
+            mark_aborting(state, &mut upload)?;
         }
-        if ttl_sk(&upload.value) != *key {
-            continue;
-        }
-        mark_aborting(state, &mut upload)?;
         if quota::reap_upload(state, id, remaining)? {
             removed += 1;
         }
     }
-    state.set_ttl_upload_cursor(if future || next_cursor.is_none() {
-        None
-    } else {
-        last
-    });
-    Ok(removed)
+    Ok((removed, next))
 }
 
 fn parse_ttl_sk(key: &str) -> S3Result<(u64, &str)> {
