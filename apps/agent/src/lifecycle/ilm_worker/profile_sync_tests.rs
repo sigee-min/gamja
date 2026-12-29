@@ -122,6 +122,13 @@ fn mk_stub(p: &StorageProfile, b: &BucketProfileBinding, pol: &IlmPolicy, case: 
                 ..pol.clone()
             }])
         }
+        "no_prof" => s.profiles = ok_json(&Vec::<StorageProfile>::new()),
+        "new_bind" => {
+            s.bindings = ok_json(&[BucketProfileBinding {
+                profile_revision: b.profile_revision + 1,
+                ..b.clone()
+            }])
+        }
         _ => {}
     }
     s
@@ -276,7 +283,7 @@ fn enrolled_profile_sync_gates_startup_and_keeps_complete_snapshots() -> Result<
     let (_srv, ctrl) = spawn_ctrl(Arc::clone(&state));
     let (before_ext, mut errs) = (emitted_extents(&fabric), 0u64);
     let cases = [
-        "prof_500", "bind_500", "bad_prof", "bad_bind", "bad_pol", "pol_500",
+        "prof_500", "bind_500", "bad_prof", "bad_bind", "bad_pol", "pol_500", "no_prof", "new_bind",
     ];
 
     // 1. Pre-sync failures gate writes & transitions with zero default-slab extents or publication.
@@ -362,6 +369,12 @@ fn enrolled_profile_sync_gates_startup_and_keeps_complete_snapshots() -> Result<
     ));
     assert!(matches!(
         reg.get("hot-rf3", Some(9)),
+        Err(Error::Conflict(_))
+    ));
+    let s = StorageProfileRegistry::new();
+    s.replace(std::slice::from_ref(&p2), std::slice::from_ref(&bind1))?;
+    assert!(matches!(
+        s.resolve_for_bucket(inst1),
         Err(Error::Conflict(_))
     ));
 
@@ -481,8 +494,10 @@ fn enrolled_zero_ilm_interval_retries_and_refreshes_bindings() -> Result<()> {
         Stub {
             profiles: empty.clone(),
             bindings: err_500(),
-            policies: empty,
+            policies: empty.clone(),
         },
+        None::<Reply>,
+        0u64,
     );
     let (state, fetches) = (
         Arc::new(Mutex::new(init)),
@@ -526,19 +541,21 @@ fn enrolled_zero_ilm_interval_retries_and_refreshes_bindings() -> Result<()> {
                     quarantined_principals: vec![],
                     suspected_alerts_total: 0,
                 })),
-                "/v1/ctrl/ops/storage-profiles/list" => reply(st.lock().1.profiles.clone()),
+                "/v1/ctrl/ops/storage-profiles/list" => {
+                    let mut s = st.lock();
+                    reply(s.2.take().unwrap_or_else(|| {
+                        s.3 = s.0;
+                        s.1.profiles.clone()
+                    }))
+                }
                 "/v1/ctrl/ops/storage-profiles/bindings/list" => {
-                    let (epoch, r) = {
-                        let s = st.lock();
-                        (s.0, s.1.bindings.clone())
-                    };
-                    let mut g = fc.0.lock();
-                    if g.0 != epoch {
-                        *g = (epoch, 0);
+                    let s = st.lock().clone();
+                    if s.3 == s.0 {
+                        let mut g = fc.0.lock();
+                        *g = if g.0 == s.0 { (s.0, g.1 + 1) } else { (s.0, 1) };
+                        fc.1.notify_all();
                     }
-                    g.1 += 1;
-                    fc.1.notify_all();
-                    reply(r)
+                    reply(s.1.bindings)
                 }
                 "/v1/ctrl/ops/ilm/list" => reply(st.lock().1.policies.clone()),
                 _ => reply((404, br#"{"error":"not_found"}"#.into())),
@@ -632,29 +649,37 @@ fn enrolled_zero_ilm_interval_retries_and_refreshes_bindings() -> Result<()> {
             .is_err()
             && matches!(obj.head_object(ds, "pre.bin"), Err(Error::NotFound))
     );
-    for (epoch, key, case, next, want, secs) in [
-        (1, "v1.bin", "ok", &p1, &p1, 3),
-        (2, "v2.bin", "ok", &p2, &p2, 10),
-        (3, "ret.bin", "bad_bind", &p1, &p2, 10),
+    for (epoch, key, case, next, want, secs, torn) in [
+        (1, "v1.bin", "ok", &p1, &p1, 3, Some(empty)),
+        (2, "v2.bin", "ok", &p2, &p2, 10, Some(ok_json(&[&p1]))),
+        (3, "ret.bin", "bad_bind", &p1, &p2, 10, None),
     ] {
-        *state.lock() = (epoch, mk_stub(next, &bind(next), &pol, case));
-        let need = if case == "ok" { 1 } else { 2 };
+        *state.lock() = (epoch, mk_stub(next, &bind(next), &pol, case), torn, 0);
+        let ok = case == "ok";
         let dl = Instant::now() + Duration::from_secs(secs);
-        let mut g = fetches.0.lock();
-        while g.0 < epoch || g.1 < need {
+        let (mu, cv) = (&fetches.0, &fetches.1);
+        let mut g = mu.lock();
+        while g.0 < epoch || g.1 < if ok { 1 } else { 2 } {
             let left = dl.saturating_duration_since(Instant::now());
             assert!(!left.is_zero(), "timed out waiting for scheduled refresh");
-            assert!(!fetches.1.wait_for(&mut g, left).timed_out());
+            assert!(!cv.wait_for(&mut g, left).timed_out());
         }
-        if case == "ok" {
-            let _ = fetches.1.wait_for(&mut g, Duration::from_millis(100));
-        } else {
-            drop(g);
-        }
-        let info = obj.put_object_bytes(ds, key, b"ok", ObjectCondition::Missing, &[])?;
-        let sp = object_meta::decode_object(info.info())?
-            .storage_profile
-            .unwrap();
+        drop(g);
+        let sp = loop {
+            match obj.put_object_bytes(ds, key, b"ok", ObjectCondition::Any, &[]) {
+                Ok(i) => {
+                    let sp = object_meta::decode_object(i.info())?
+                        .storage_profile
+                        .unwrap();
+                    if !ok || sp.profile_revision == want.revision || Instant::now() >= dl {
+                        break sp;
+                    }
+                }
+                Err(_) if ok && Instant::now() < dl => {}
+                Err(err) => return Err(err),
+            }
+            let _ = cv.wait_for(&mut mu.lock(), Duration::from_millis(50));
+        };
         assert_eq!(
             (
                 sp.profile_id.as_str(),
