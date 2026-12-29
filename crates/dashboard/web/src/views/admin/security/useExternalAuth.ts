@@ -25,9 +25,9 @@ export function useExternalAuth(csrfToken: string) {
   const [oidcSecretInput, setOidcSecretInput] = React.useState('');
   const { loading: discoveryBusy, run: runDiscovery, reset: resetDiscovery } = useAsyncAction();
   const [issuerMissing, setIssuerMissing] = React.useState(false);
-  const [saving, setSaving] = React.useState(false);
+  const { loading: saving, run: runSave } = useAsyncAction();
   const [rotatedToken, setRotatedToken] = React.useState<string | null>(null);
-  const [rotateBusy, setRotateBusy] = React.useState(false);
+  const { loading: rotateBusy, run: runRotate } = useAsyncAction();
   const { copiedKey, copy } = useCopyToClipboard();
   const busy = saving || rotateBusy;
   const ready = resource.status === 'ready' && !resource.refreshing && !busy;
@@ -114,42 +114,40 @@ export function useExternalAuth(csrfToken: string) {
     if (!editable || !draft || !resource.scope.isCurrent()) return;
     const { section, settings } = draft;
     const operation = { action: t('deliverySecurity.save_provider'), target: section.toUpperCase() };
-    setSaving(true);
-    try {
-      const updated = await saveExternalAuthState(section, settings, oidcSecretInput, csrfToken);
-      if (!resource.scope.isCurrent()) return;
-      resource.mutate(() => updated);
-      close();
-      done(operation);
-    } catch (err) {
-      if (!resource.scope.isCurrent()) return;
-      if (err instanceof ApiError && (err.status === 409 || err.status === 412)) {
-        setDraft({ ...draft, conflict: true });
+    await runSave(async () => {
+      try {
+        const updated = await saveExternalAuthState(section, settings, oidcSecretInput, csrfToken);
+        if (!resource.scope.isCurrent()) return;
+        resource.mutate(() => updated);
+        close();
+        done(operation);
+      } catch (err) {
+        if (!resource.scope.isCurrent()) return;
+        if (err instanceof ApiError && (err.status === 409 || err.status === 412)) {
+          setDraft({ ...draft, conflict: true });
+        }
+        failed(operation, err);
+        // A failed response can follow a committed write. Read before any retry.
+        await resource.reload();
       }
-      failed(operation, err);
-      // A failed response can follow a committed write. Read before any retry.
-      await resource.reload();
-    } finally {
-      if (resource.scope.isCurrent()) setSaving(false);
-    }
+    });
   }
 
   async function handleRotateScim() {
     if (!editable || draft?.section !== 'scim' || !resource.scope.isCurrent()) return;
     const operation = { action: t('confirm.scim_action'), target: 'SCIM' };
-    setRotateBusy(true);
-    try {
-      const resp = await rotateAdminScimToken(csrfToken);
-      if (!resource.scope.isCurrent()) return;
-      setRotatedToken(resp.token);
-      done(operation);
-      await resource.reload();
-    } catch (err) {
-      if (!resource.scope.isCurrent()) return;
-      failed(operation, err);
-    } finally {
-      if (resource.scope.isCurrent()) setRotateBusy(false);
-    }
+    await runRotate(async () => {
+      try {
+        const resp = await rotateAdminScimToken(csrfToken);
+        if (!resource.scope.isCurrent()) return;
+        setRotatedToken(resp.token);
+        done(operation);
+        await resource.reload();
+      } catch (err) {
+        if (!resource.scope.isCurrent()) return;
+        failed(operation, err);
+      }
+    });
   }
 
   return {

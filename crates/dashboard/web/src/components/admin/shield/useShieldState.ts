@@ -1,7 +1,7 @@
 import { t } from '@/lib/i18n';
 import * as React from 'react';
 import { useNotifications } from '@/components/shared/notifications';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import {
   ApiError,
   getShieldStatus,
@@ -30,13 +30,11 @@ export function useShieldState(csrfToken: string, signal: AbortSignal) {
   const [policyDraft, setPolicyDraft] = React.useState<ShieldPolicy | null>(null);
   const [exemptPrincipalsText, setExemptPrincipalsText] = React.useState('');
   const [exemptBucketsText, setExemptBucketsText] = React.useState('');
-  const [savingPolicy, setSavingPolicy] = React.useState(false);
   const [unreconciledTargets, setUnreconciledTargets] = React.useState<UnreconciledShieldTarget[]>([]);
   const [statusError, setStatusError] = React.useState<Error | null>(null);
   const [statusUpdatedAt, setStatusUpdatedAt] = React.useState<number | null>(null);
-  const [refreshingStatus, setRefreshingStatus] = React.useState(false);
-  const statusReq = useLatestRequest();
-  const saveReq = useLatestRequest();
+  const { loading: refreshingStatus, run: runStatus } = useAsyncAction();
+  const { loading: savingPolicy, run: runSave } = useAsyncAction();
   const draftRevision = React.useRef({ version: 0, dirty: false });
 
   const syncPolicyDraft = React.useCallback((nextPolicy: ShieldPolicy) => {
@@ -49,8 +47,7 @@ export function useShieldState(csrfToken: string, signal: AbortSignal) {
   const refreshStatus = React.useCallback(async (discard = false) => {
     if (signal.aborted) return;
     const requestedDraftVersion = draftRevision.current.version;
-    setRefreshingStatus(true);
-    await statusReq.run(
+    await runStatus(
       async () => {
         const next = await getShieldStatus({ signal });
         if (!hasConfirmedPolicy(next) || !Array.isArray(next.active_worm_locks)
@@ -59,29 +56,30 @@ export function useShieldState(csrfToken: string, signal: AbortSignal) {
         }
         return next;
       },
-      (next) => {
-        if (signal.aborted) return;
-        const normalizedPolicy = normalizeShieldPolicy(next.policy);
-        // A refresh started before a commit may still reconcile guarded targets.
-        setStatus((prev) => prev && prev.policy_revision > next.policy_revision
-          ? { ...next, policy: prev.policy, policy_revision: prev.policy_revision }
-          : { ...next, policy: normalizedPolicy });
-        // A status read observes the server, not the operator's unsaved draft.
-        if ((discard || !draftRevision.current.dirty) && draftRevision.current.version === requestedDraftVersion) {
-          draftRevision.current.dirty = false;
-          setDraftBase(next.policy_revision);
-          setRejected(false);
-          syncPolicyDraft(normalizedPolicy);
-        }
-        setStatusUpdatedAt(Date.now());
-        setStatusError(null);
-        // Only a successful, current read can reconcile guarded targets.
-        setUnreconciledTargets([]);
+      {
+        onSuccess: (next) => {
+          if (signal.aborted) return;
+          const normalizedPolicy = normalizeShieldPolicy(next.policy);
+          // A refresh started before a commit may still reconcile guarded targets.
+          setStatus((prev) => prev && prev.policy_revision > next.policy_revision
+            ? { ...next, policy: prev.policy, policy_revision: prev.policy_revision }
+            : { ...next, policy: normalizedPolicy });
+          // A status read observes the server, not the operator's unsaved draft.
+          if ((discard || !draftRevision.current.dirty) && draftRevision.current.version === requestedDraftVersion) {
+            draftRevision.current.dirty = false;
+            setDraftBase(next.policy_revision);
+            setRejected(false);
+            syncPolicyDraft(normalizedPolicy);
+          }
+          setStatusUpdatedAt(Date.now());
+          setStatusError(null);
+          // Only a successful, current read can reconcile guarded targets.
+          setUnreconciledTargets([]);
+        },
+        onError: (err) => { if (!signal.aborted) setStatusError(toError(err)); },
       },
-      (err) => { if (!signal.aborted) setStatusError(toError(err)); },
-      () => { if (!signal.aborted) setRefreshingStatus(false); },
     );
-  }, [signal, statusReq, syncPolicyDraft]);
+  }, [signal, runStatus, syncPolicyDraft]);
 
   React.useEffect(() => {
     void refreshStatus();
@@ -125,47 +123,47 @@ export function useShieldState(csrfToken: string, signal: AbortSignal) {
     if (signal.aborted || !canEditPolicy || !policyDraft || draftBase === null || savingPolicy) return;
     const submittedDraftVersion = draftRevision.current.version;
     const operation = { action: t('deliverySecurity.save_rules') };
-    setSavingPolicy(true);
     const nextPolicy: ShieldPolicy = {
       ...policyDraft,
       exempt_principals: parseExemptList(exemptPrincipalsText),
       exempt_buckets: parseExemptList(exemptBucketsText),
     };
-    await saveReq.run(
+    await runSave(
       () =>
         updateShieldPolicy(
           { expected_policy_revision: draftBase, policy: nextPolicy },
           csrfToken,
           { signal },
         ),
-      (reply) => {
-        if (signal.aborted) return;
-        if (!hasConfirmedPolicy(reply) || reply.policy_revision <= draftBase) {
-          setRejected(true);
-          failed(operation, new Error(t('deliverySecurity.save_unconfirmed')));
-          return;
-        }
-        const saved = normalizeShieldPolicy(reply.policy);
-        setDraftBase(reply.policy_revision);
-        if (draftRevision.current.version === submittedDraftVersion) {
-          syncPolicyDraft(saved);
-          draftRevision.current.dirty = false;
-        }
-        // A read started before this write must not overwrite the saved draft.
-        draftRevision.current.version += 1;
-        setStatus((prev) => prev && prev.policy_revision <= reply.policy_revision
-          ? { ...prev, policy: saved, policy_revision: reply.policy_revision }
-          : prev);
-        done(operation);
+      {
+        onSuccess: (reply) => {
+          if (signal.aborted) return;
+          if (!hasConfirmedPolicy(reply) || reply.policy_revision <= draftBase) {
+            setRejected(true);
+            failed(operation, new Error(t('deliverySecurity.save_unconfirmed')));
+            return;
+          }
+          const saved = normalizeShieldPolicy(reply.policy);
+          setDraftBase(reply.policy_revision);
+          if (draftRevision.current.version === submittedDraftVersion) {
+            syncPolicyDraft(saved);
+            draftRevision.current.dirty = false;
+          }
+          // A read started before this write must not overwrite the saved draft.
+          draftRevision.current.version += 1;
+          setStatus((prev) => prev && prev.policy_revision <= reply.policy_revision
+            ? { ...prev, policy: saved, policy_revision: reply.policy_revision }
+            : prev);
+          done(operation);
+        },
+        onError: (err) => {
+          if (signal.aborted) return;
+          if (err instanceof ApiError && err.status === 409) setRejected(true);
+          failed(operation, err);
+        },
       },
-      (err) => {
-        if (signal.aborted) return;
-        if (err instanceof ApiError && err.status === 409) setRejected(true);
-        failed(operation, err);
-      },
-      () => { if (!signal.aborted) setSavingPolicy(false); },
     );
-  }, [signal, saveReq, canEditPolicy, savingPolicy, draftBase, policyDraft, exemptPrincipalsText, exemptBucketsText, csrfToken, syncPolicyDraft, done, failed]);
+  }, [signal, runSave, canEditPolicy, savingPolicy, draftBase, policyDraft, exemptPrincipalsText, exemptBucketsText, csrfToken, syncPolicyDraft, done, failed]);
 
   const executeGuardedAction = React.useCallback(
     async (action: GuardedShieldAction, signal?: AbortSignal) => {

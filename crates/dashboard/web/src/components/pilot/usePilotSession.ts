@@ -1,7 +1,6 @@
 import * as React from 'react';
 import { useNotifications } from '@/components/shared/notifications';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {
   askAutopilot,
   RequestTimeoutError,
@@ -54,8 +53,6 @@ export function usePilotSession({
   const [messages, setMessages] = React.useState<PilotMessage[]>([]);
   const [prescriptionsOpen, setPrescriptionsOpen] = React.useState(true);
   const [suggestedFromServer, setSuggestedFromServer] = React.useState<string[]>([]);
-  const [busy, setBusy] = React.useState(false);
-  const [analyzing, setAnalyzing] = React.useState(false);
   const [tier2Mode, setTier2Mode] = React.useState<Tier2ApprovalMode>(() =>
     normalizeTier2Mode(autopilotStatus?.tier2_approval_mode),
   );
@@ -80,8 +77,8 @@ export function usePilotSession({
   }
   const currentStatusGeneration = statusSnapshotRef.current.generation;
   const scrollEndRef = React.useRef<HTMLDivElement>(null);
-  const promptReq = useLatestRequest();
-  const analyzeReq = useLatestRequest();
+  const { loading: busy, run: runPrompt } = useAsyncAction();
+  const { loading: analyzing, run: runAnalyze } = useAsyncAction();
 
   React.useLayoutEffect(() => {
     // A new authoritative snapshot supersedes local mode state, even if the mode
@@ -209,11 +206,9 @@ export function usePilotSession({
         text: trimmed,
       }),
     );
-    setBusy(true);
 
-    await promptReq.run(
-      () => askAutopilot(trimmed, csrfToken, attachedTarget),
-      (reply) => {
+    await runPrompt(() => askAutopilot(trimmed, csrfToken, attachedTarget), {
+      onSuccess: (reply) => {
         const isSameGeneration = statusSnapshotRef.current.generation === requestGeneration;
         if (isSameGeneration && Array.isArray(reply.suggested_prompts)) {
           setSuggestedFromServer(
@@ -240,7 +235,7 @@ export function usePilotSession({
         setMessages((prev) => appendBoundedPilotMessage(prev, assistantMsg));
         void onAfterAction();
       },
-      (err) => {
+      onError: (err) => {
         failed(operation, err);
         setMessages((prev) =>
           appendBoundedPilotMessage(prev, {
@@ -250,8 +245,7 @@ export function usePilotSession({
           }),
         );
       },
-      () => setBusy(false),
-    );
+    });
   }
 
   async function handleRunAnalyze() {
@@ -261,43 +255,43 @@ export function usePilotSession({
       target: attachedTarget?.id ?? activeViewLabel,
     };
     const requestGeneration = statusSnapshotRef.current.generation;
-    setAnalyzing(true);
 
-    await analyzeReq.run(
+    await runAnalyze(
       () => runAutopilotDecide(buildAnalyzePayload(attachedTarget, activeViewLabel), csrfToken),
-      (evalResult) => {
-        const isSameGeneration = statusSnapshotRef.current.generation === requestGeneration;
-        recordTransientDecisions(
-          {
-            prescriptions: evalResult?.prescription ? [evalResult.prescription] : [],
-            cards: Array.isArray(evalResult?.blocked_cards) ? evalResult.blocked_cards : [],
-          },
-          requestGeneration,
-        );
-        if (isSameGeneration && evalResult?.tier2_approval_mode) {
-          setTier2Mode(normalizeTier2Mode(evalResult.tier2_approval_mode));
-        }
-        if (isSameGeneration && evalResult?.circuit_breaker) {
-          setBreakerStatus(evalResult.circuit_breaker);
-        }
-        if (evalResult?.prescription) {
-          const rx = evalResult.prescription;
-          setMessages((prev) =>
-            appendBoundedPilotMessage(prev, {
-              id: makePilotMessageId('d'),
-              role: 'assistant',
-              text: formatAnalyzePrescriptionText(rx),
-              model: 'native-decision-engine',
-              auditSeq: rx.audit_seq,
-              decisionStatus: rx.status,
-            }),
+      {
+        onSuccess: (evalResult) => {
+          const isSameGeneration = statusSnapshotRef.current.generation === requestGeneration;
+          recordTransientDecisions(
+            {
+              prescriptions: evalResult?.prescription ? [evalResult.prescription] : [],
+              cards: Array.isArray(evalResult?.blocked_cards) ? evalResult.blocked_cards : [],
+            },
+            requestGeneration,
           );
-        }
-        setPrescriptionsOpen(true);
-        void onAfterAction();
+          if (isSameGeneration && evalResult?.tier2_approval_mode) {
+            setTier2Mode(normalizeTier2Mode(evalResult.tier2_approval_mode));
+          }
+          if (isSameGeneration && evalResult?.circuit_breaker) {
+            setBreakerStatus(evalResult.circuit_breaker);
+          }
+          if (evalResult?.prescription) {
+            const rx = evalResult.prescription;
+            setMessages((prev) =>
+              appendBoundedPilotMessage(prev, {
+                id: makePilotMessageId('d'),
+                role: 'assistant',
+                text: formatAnalyzePrescriptionText(rx),
+                model: 'native-decision-engine',
+                auditSeq: rx.audit_seq,
+                decisionStatus: rx.status,
+              }),
+            );
+          }
+          setPrescriptionsOpen(true);
+          void onAfterAction();
+        },
+        onError: (err) => failed(operation, err),
       },
-      (err) => failed(operation, err),
-      () => setAnalyzing(false),
     );
   }
 

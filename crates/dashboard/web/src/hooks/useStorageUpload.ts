@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { useNotifications } from '@/components/shared/notifications';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { uploadCommand, uploadFile, type UploadContext } from '@/lib/api';
 import { byteText } from '@/lib/format';
 import { t } from '@/lib/i18n';
@@ -41,7 +41,7 @@ export function useStorageUpload({ canDispatch, onReload, locale }: StorageUploa
   // The same owner holds the slot through transfer/discard and reload settlement.
   const activeRef = React.useRef<UploadOperation | null>(null);
   const [display, setDisplay] = React.useState<UploadDisplay | null>(null);
-  const request = useLatestRequest();
+  const { run: runUpload } = useAsyncAction();
 
   async function runExclusive(
     operation: UploadOperation,
@@ -50,20 +50,22 @@ export function useStorageUpload({ canDispatch, onReload, locale }: StorageUploa
   ) {
     if (activeRef.current || !canDispatch()) return;
     activeRef.current = operation;
-    const token = request.begin();
     setDisplay(initialDisplay);
-    try {
-      await action((ratio, statusText) => {
-        if (request.isCurrent(token)) {
-          setDisplay({ progress: Math.round(ratio * 100), statusText });
-        }
-      });
-    } finally {
-      activeRef.current = null;
-      if (request.isCurrent(token)) setDisplay(null);
-      // Ignore any delayed progress callbacks after settlement.
-      request.invalidate();
-    }
+    await runUpload(async (signal) => {
+      let settled = false;
+      try {
+        await action((ratio, statusText) => {
+          if (!settled && !signal.aborted) {
+            setDisplay({ progress: Math.round(ratio * 100), statusText });
+          }
+        });
+      } finally {
+        // Ignore any delayed progress callbacks after settlement.
+        settled = true;
+        activeRef.current = null;
+        if (!signal.aborted) setDisplay(null);
+      }
+    });
   }
 
   async function performUpload(
