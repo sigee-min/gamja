@@ -13,7 +13,7 @@ use std::sync::{Arc, Once};
 
 use model::{Error, Result};
 use pki::{
-    CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, cert_not_after_unix_secs,
+    CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, cert_expiry_secs,
     generate_keypair_and_pop,
 };
 use rustls::ServerConfig;
@@ -54,53 +54,20 @@ fn validate_cert_key_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<()> {
     })
 }
 
-/// Verify that the leaf certificate in `cert_pem` is not expired at `now_unix_secs`.
-fn validate_leaf_not_expired(cert_pem: &[u8], now_unix_secs: u64) -> Result<()> {
-    let leaf = CertificateDer::pem_slice_iter(cert_pem)
-        .next()
-        .ok_or_else(|| Error::InvalidArgument("certificate PEM contains no certificates".into()))?
-        .map_err(|e| Error::InvalidArgument(format!("invalid certificate PEM: {e}").into()))?;
-    let not_after = cert_not_after_unix_secs(leaf.as_ref())?;
-    if now_unix_secs >= not_after {
-        return Err(Error::InvalidArgument(
-            format!("certificate expired (notAfter={not_after}, now={now_unix_secs})").into(),
-        ));
-    }
-    Ok(())
-}
-
 /// ALPN protocol identifier required by PostgreSQL 17 `sslnegotiation=direct` clients.
 pub const PG_DIRECT_TLS_ALPN: &[u8] = b"postgresql";
 
-/// Build a `rustls::ServerConfig` for external TCP TLS termination (`:5432` STARTTLS / `:6379`).
+/// Build a `rustls::ServerConfig` for external TCP TLS termination (`:5432` / `:6379`) with
+/// optional ALPN protocols (e.g. `&[PG_DIRECT_TLS_ALPN]` for PostgreSQL 17 direct TLS).
 pub fn build_downstream_rustls_server_config(
     cert_path: &Path,
     key_path: &Path,
-) -> Result<Arc<ServerConfig>> {
-    build_downstream_rustls_server_config_with_alpn(cert_path, key_path, Vec::new())
-}
-
-/// Build a `rustls::ServerConfig` for PostgreSQL 17 direct TLS (`:5432`) that negotiates
-/// ALPN `postgresql`.
-pub fn build_downstream_pg_direct_rustls_server_config(
-    cert_path: &Path,
-    key_path: &Path,
-) -> Result<Arc<ServerConfig>> {
-    build_downstream_rustls_server_config_with_alpn(
-        cert_path,
-        key_path,
-        vec![PG_DIRECT_TLS_ALPN.to_vec()],
-    )
-}
-
-fn build_downstream_rustls_server_config_with_alpn(
-    cert_path: &Path,
-    key_path: &Path,
-    alpn_protocols: Vec<Vec<u8>>,
+    alpn_protocols: &[&[u8]],
 ) -> Result<Arc<ServerConfig>> {
     let cert_pem = model::fs::read_bounded(cert_path, MAX_PEM_BYTES)?;
     let key_pem = model::fs::read_bounded(key_path, MAX_PEM_BYTES)?;
-    pki::tls::server_tls_config(&cert_pem, &key_pem, alpn_protocols)
+    let alpn = alpn_protocols.iter().map(|p| p.to_vec()).collect();
+    pki::tls::server_tls_config(&cert_pem, &key_pem, alpn)
 }
 
 /// Resolve downstream TLS `(cert_path, key_path)`, auto-generating and persisting a
@@ -133,7 +100,7 @@ pub fn ensure_downstream_tls_files(
                     model::fs::read_bounded(&key_file, MAX_PEM_BYTES),
                 )
                 && validate_cert_key_pem(&cb, &kb).is_ok()
-                && validate_leaf_not_expired(&cb, model::time::now_secs()).is_ok()
+                && cert_expiry_secs(&cb).is_ok_and(|not_after| model::time::now_secs() < not_after)
                 && cert_covers_names(&cb, &required_names)
             {
                 return Ok((cert_file, key_file));

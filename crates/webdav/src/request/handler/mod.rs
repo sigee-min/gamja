@@ -1,7 +1,7 @@
 mod lock;
 mod propfind;
 
-use super::{Scope, ScopeParams, WebdavOperation, body, path, scope::OperationKind};
+use super::{Scope, WebdavOperation, body, path, scope::OperationKind};
 use crate::{Context, FileKind, State, filesystem, locking, response};
 use auth::user::storage::{Binding, Node};
 use bytes::Bytes;
@@ -189,16 +189,16 @@ pub(crate) async fn handle(
         method
             .operation
             .resolve(request.headers(), destination, collection_epoch)?;
-    let scope = Arc::new(Scope::new(ScopeParams {
-        state: state.clone(),
-        auth: auth.clone(),
-        share: share.into(),
-        binding: Arc::new(binding),
-        source: path.into(),
-        source_node: node,
+    let scope = Arc::new(Scope::new(
+        state.clone(),
+        auth.clone(),
+        share.into(),
+        Arc::new(binding),
+        path.into(),
+        node,
         operation,
-        mutation: Arc::new(mutation),
-    }));
+        Arc::new(mutation),
+    ));
     let hold = body::Hold {
         scope: scope.clone(),
         _request: permit,
@@ -265,7 +265,7 @@ async fn dispatch_dav_request(
         *r.status_mut() = conflict_status(kind, &method, conditional, r.status());
     }
     crate::apply_security_headers(r.headers_mut());
-    if scope.operation().is_read_attachment() {
+    if matches!(scope.operation, WebdavOperation::Read) {
         r.headers_mut().insert(
             "content-disposition",
             http::HeaderValue::from_static("attachment"),

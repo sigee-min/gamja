@@ -5,4 +5,4 @@ mod scope;
 
 use super::*;
 pub(crate) use handler::handle;
-pub(crate) use scope::{ConflictKind, Destination, Scope, ScopeParams, WebdavOperation};
+pub(crate) use scope::{ConflictKind, Destination, Scope, WebdavOperation};

@@ -18,16 +18,16 @@ use crate::router::{EdgeRole, RouterConfig, UpstreamService};
 use crate::security::RateLimitConfig;
 use crate::tcp_config::{FORBIDDEN_NFS_PORT, TcpFrontdoorConfig};
 
-pub const DEFAULT_EDGE_PORT: u16 = 8443;
-pub const DEFAULT_AUTO_TLS_DIR: &str = "/run/gamja/edge-tls";
-pub const DEFAULT_API_TIMEOUT_SECS: u64 = 60;
-pub const DEFAULT_STREAMING_TIMEOUT_SECS: u64 = 300;
-pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 3;
-pub const DEFAULT_TOTAL_CONNECT_TIMEOUT_SECS: u64 = 5;
-pub const DEFAULT_H2_PING_INTERVAL_SECS: u64 = 20;
-pub const DEFAULT_MAX_H2_STREAMS: usize = 64;
-pub const DEFAULT_API_MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
-pub const DEFAULT_STREAMING_MAX_BODY_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+const DEFAULT_EDGE_PORT: u16 = 8443;
+const DEFAULT_AUTO_TLS_DIR: &str = "/run/gamja/edge-tls";
+const DEFAULT_API_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_STREAMING_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 3;
+const DEFAULT_TOTAL_CONNECT_TIMEOUT_SECS: u64 = 5;
+const DEFAULT_H2_PING_INTERVAL_SECS: u64 = 20;
+const DEFAULT_MAX_H2_STREAMS: usize = 64;
+const DEFAULT_API_MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_STREAMING_MAX_BODY_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const MAX_CONFIG_BYTES: usize = contracts::validation::MAX_CONFIG_BYTES;
 
 /// Downstream listener TLS mode.
@@ -130,7 +130,7 @@ impl UpstreamEndpoints {
         }
     }
 
-    pub fn iter_configured(&self) -> impl Iterator<Item = (&'static str, &UpstreamTarget)> {
+    fn iter_configured(&self) -> impl Iterator<Item = (&'static str, &UpstreamTarget)> {
         [
             ("admin_console", Some(&self.admin_console)),
             ("user_console", Some(&self.user_console)),
@@ -151,7 +151,7 @@ impl UpstreamEndpoints {
 }
 
 /// Validate and split an upstream `host:port` (or `[ipv6]:port`) endpoint string.
-pub fn parse_host_port(addr: &str) -> Result<(&str, u16)> {
+pub(crate) fn parse_host_port(addr: &str) -> Result<(&str, u16)> {
     let trimmed = addr.trim();
     if trimmed.is_empty() || trimmed != addr || trimmed.chars().any(char::is_whitespace) {
         return Err(Error::InvalidArgument(
@@ -206,7 +206,7 @@ pub fn parse_host_port(addr: &str) -> Result<(&str, u16)> {
 }
 
 /// Returns true iff `host` (without brackets/port) is a loopback IP or `localhost`.
-pub fn is_loopback_host(host: &str) -> bool {
+fn is_loopback_host(host: &str) -> bool {
     let bare = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -247,7 +247,7 @@ impl Default for RouteLimits {
 }
 
 impl RouteLimits {
-    pub fn max_body_bytes_for(&self, svc: UpstreamService) -> u64 {
+    pub(crate) fn max_body_bytes_for(&self, svc: UpstreamService) -> u64 {
         if svc.is_streaming_gateway() {
             self.streaming_max_body_bytes
         } else {
@@ -255,7 +255,7 @@ impl RouteLimits {
         }
     }
 
-    pub fn read_timeout_for(&self, svc: UpstreamService, is_sse: bool) -> Option<Duration> {
+    pub(crate) fn read_timeout_for(&self, svc: UpstreamService, is_sse: bool) -> Option<Duration> {
         if is_sse {
             None
         } else if svc.is_streaming_gateway() {
@@ -265,7 +265,7 @@ impl RouteLimits {
         }
     }
 
-    pub fn write_timeout_for(&self, svc: UpstreamService) -> Duration {
+    pub(crate) fn write_timeout_for(&self, svc: UpstreamService) -> Duration {
         if svc.is_streaming_gateway() {
             Duration::from_secs(self.streaming_idle_timeout_secs)
         } else {
@@ -338,14 +338,6 @@ impl EdgeConfig {
             limits: RouteLimits::default(),
             drain_timeout_seconds: default_drain_secs(),
             tcp: TcpFrontdoorConfig::default(),
-        }
-    }
-
-    pub fn rate_limit_config(&self) -> RateLimitConfig {
-        RateLimitConfig {
-            requests_per_sec: self.control_rate_limit_rps,
-            burst: self.control_rate_limit_burst,
-            max_tracked_ips: self.control_rate_limit_max_ips,
         }
     }
 
@@ -514,7 +506,7 @@ impl EdgeConfig {
     }
 
     /// Collect all configured DNS hostnames for downstream self-signed cert SANs.
-    pub fn configured_dns_sans(&self) -> Vec<String> {
+    pub(crate) fn configured_dns_sans(&self) -> Vec<String> {
         let r = &self.router;
         let mut sans: Vec<String> = [
             &r.admin_console_host,

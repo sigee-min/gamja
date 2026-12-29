@@ -1,4 +1,3 @@
-mod collection;
 mod file;
 mod metadata;
 mod properties;
@@ -8,7 +7,7 @@ use auth::user::storage::{Node, validate_path};
 use dav_server::{davpath::DavPath, fs::*};
 use futures_util::stream;
 use metadata::{Entry, Metadata};
-use request::Scope;
+use request::{Scope, WebdavOperation};
 
 #[derive(Clone)]
 pub(crate) struct Files(
@@ -88,7 +87,7 @@ impl DirStreamState {
                 .0
                 .allowed(&kind.resource_path(&child), kind.read_action())
             {
-                return Some(Box::new(Entry(node, self.fs.0.binding().id.clone())));
+                return Some(Box::new(Entry(node, self.fs.0.binding.id.clone())));
             }
         }
         None
@@ -105,7 +104,7 @@ impl DirStreamState {
             .work(move |files, share| files.list(share, &directory, cursor.as_deref(), 64))
             .await?;
 
-        let changed = !self.fs.0.operation().is_delete()
+        let changed = !matches!(self.fs.0.operation, WebdavOperation::Delete)
             && self.version.as_ref().is_some_and(|v| v != &page.version);
         if changed {
             return Err(FsError::GeneralFailure);
@@ -139,16 +138,21 @@ struct RelocateJob {
     moving: bool,
 }
 
+fn collection_port(
+    files: &Arc<dyn Storage>,
+) -> Result<&dyn auth::user::storage::CollectionStorage> {
+    files.as_collection().ok_or(Error::InvalidArgument(
+        "collection transactions unsupported".into(),
+    ))
+}
+
 fn execute_relocate(job: RelocateJob) -> Result<()> {
-    let files = &job.scope.state().files;
-    let share = job.scope.share();
-    let cancel = job.scope.cancel_signal();
+    let files = &job.scope.state.files;
+    let share = &job.scope.share;
+    let cancel = &job.scope.cancel_signal;
 
     if let Some(epoch) = job.collection_epoch {
-        let collections = files.as_collection().ok_or(model::Error::InvalidArgument(
-            "collection transactions unsupported".into(),
-        ))?;
-        return collections
+        return collection_port(files)?
             .move_collection(
                 auth::user::storage::Collection {
                     share,
@@ -194,14 +198,35 @@ impl Files {
     ) -> FsResult<T> {
         let scope = self.0.clone();
         self.0
-            .state()
+            .state
             .work(move || {
-                let result = job(&scope.state().files, scope.share());
+                let result = job(&scope.state.files, &scope.share);
                 drop(scope);
                 result
             })
             .await
             .map_err(|e| error(&self.0, e))
+    }
+
+    async fn transfer<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(Arc<Scope>) -> Result<T> + Send + 'static,
+    ) -> FsResult<T> {
+        let permit = self
+            .0
+            .state
+            .transfers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| FsError::InsufficientStorage)?;
+        let scope = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            job(scope)
+        })
+        .await
+        .map_err(|_| FsError::GeneralFailure)?
+        .map_err(|e| error(&self.0, e))
     }
 
     async fn stat_fresh(&self, path: String) -> FsResult<Node> {
@@ -210,11 +235,11 @@ impl Files {
     }
 
     async fn node(&self, path: &str) -> FsResult<Node> {
-        if path == self.0.source() {
+        if path == self.0.source {
             if let Some(n) = self.0.published_node() {
                 return Ok(n);
             }
-            if let Some(n) = self.0.source_node() {
+            if let Some(n) = &self.0.source_node {
                 return Ok(n.clone());
             }
         }
@@ -235,11 +260,11 @@ impl Files {
         if !permitted {
             return Err(FsError::Forbidden);
         }
-        Ok(Box::new(Metadata(node, self.0.binding().id.clone())))
+        Ok(Box::new(Metadata(node, self.0.binding.id.clone())))
     }
 
     async fn open_dir_stream(&self, p: String) -> FsResult<FsStream<Box<dyn DavDirEntry>>> {
-        if self.deferred_destination(&p) || self.0.is_collection_copy_done(&p) {
+        if self.0.operation.is_deferred_destination(&p) || self.0.is_collection_copy_done(&p) {
             return Ok(Box::pin(stream::empty()));
         }
         self.require(&FileKind::Directory.resource_path(&p), "list")?;
@@ -257,18 +282,57 @@ impl Files {
         self.require(&p, "mkdir")?;
         if self
             .0
-            .operation()
-            .should_copy_collection(&p, self.0.source_node())
+            .operation
+            .should_copy_collection(&p, self.0.source_node.as_ref())
         {
             return self.copy_collection(p).await;
         }
         self.work(move |files, share| files.mkdir(share, &p)).await
     }
 
+    async fn copy_collection(&self, to: String) -> FsResult<()> {
+        let source = self.0.source.clone();
+        let node = self.0.source_node.clone().ok_or(FsError::NotFound)?;
+        self.require(&source, "get")?;
+        self.require(&to, "put")?;
+        let epoch = self
+            .0
+            .operation
+            .collection_epoch()
+            .ok_or(FsError::GeneralFailure)?;
+        let target = self.0.operation.target_version_for(&to);
+        self.transfer(move |scope| {
+            let recursive = matches!(
+                scope.operation,
+                WebdavOperation::Copy {
+                    recursive: true,
+                    ..
+                }
+            );
+            let result = collection_port(&scope.state.files)?.copy_collection(
+                auth::user::storage::Collection {
+                    share: &scope.share,
+                    source: &source,
+                    source_version: &node.version,
+                    target: &to,
+                    target_version: target.as_deref(),
+                    epoch,
+                    recursive,
+                },
+                &scope.cancel_signal,
+            );
+            if result.is_ok() {
+                scope.complete_collection();
+            }
+            result.map(|_| ())
+        })
+        .await
+    }
+
     async fn remove(&self, dav_path: &DavPath) -> FsResult<()> {
         let p = path(dav_path)?;
         self.require(&p, "delete")?;
-        if self.deferred_destination(&p) {
+        if self.0.operation.is_deferred_destination(&p) {
             return Ok(());
         }
         if p.is_empty() {
@@ -286,40 +350,29 @@ impl Files {
         self.require(&from, if moving { "delete" } else { "get" })?;
         self.require(&to, "put")?;
         let node = self.node(&from).await?;
-        let target_version = self.0.operation().target_version_for(&to);
+        let target_version = self.0.operation.target_version_for(&to);
         let collection_epoch = if moving && FileKind::of(&node).is_dir() {
             Some(
                 self.0
-                    .operation()
+                    .operation
                     .collection_epoch()
                     .ok_or(FsError::GeneralFailure)?,
             )
         } else {
             None
         };
-        let permit = self
-            .0
-            .state()
-            .transfers
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| FsError::InsufficientStorage)?;
-        let job = RelocateJob {
-            scope: self.0.clone(),
-            from,
-            source_version: node.version,
-            to,
-            target_version,
-            collection_epoch,
-            moving,
-        };
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            execute_relocate(job)
+        self.transfer(move |scope| {
+            execute_relocate(RelocateJob {
+                scope,
+                from,
+                source_version: node.version,
+                to,
+                target_version,
+                collection_epoch,
+                moving,
+            })
         })
         .await
-        .map_err(|_| FsError::GeneralFailure)?
-        .map_err(|e| error(&self.0, e))
     }
 }
 

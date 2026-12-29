@@ -97,14 +97,14 @@ impl Locks {
         let scope_key = self.scope_key.to_string();
         let serial = self
             .scope
-            .state()
+            .state
             .lock_stripe(&scope_key, path)
             .lock_owned()
             .await;
-        let state = self.scope.state().clone();
+        let state = self.scope.state.clone();
         let held = self.scope.clone();
         self.scope
-            .state()
+            .state
             .work(move || {
                 let _serial = serial;
                 let _held = held;
@@ -130,7 +130,7 @@ impl Locks {
         + 'static,
     ) -> std::result::Result<Record, ()> {
         let token_id = token_id.map_err(|_| ())?;
-        let owner = self.scope.auth().owner.clone();
+        let owner = self.scope.auth.owner.clone();
         let stripe_path = path.clone();
         self.with_striped_table(&stripe_path, move |state, tid, scope_key| {
             for _ in 0..MAX_CAS_RETRIES {
@@ -160,10 +160,10 @@ impl Locks {
     }
 
     async fn query_active_chain(&self, path: String, deep: bool) -> Result<Vec<Record>> {
-        let state = self.scope.state().clone();
+        let state = self.scope.state.clone();
         let scope_key = self.scope_key.to_string();
         self.scope
-            .state()
+            .state
             .work(move || {
                 let tid = table_id(&state.tables)?;
                 let ancestors = ancestor_paths(&path)?;
@@ -201,7 +201,7 @@ impl DavLockSystem for Locks {
         Box::pin(async move {
             let sentinel = sentinel_lock(
                 &dav_path,
-                locks.scope.auth().owner.clone(),
+                locks.scope.auth.owner.clone(),
                 now() + timeout,
                 shared,
                 deep,
@@ -209,7 +209,7 @@ impl DavLockSystem for Locks {
             if owner.as_ref().is_some_and(|s| s.len() > 2048) {
                 return Err(sentinel);
             }
-            let owner_id = locks.scope.auth().owner.clone();
+            let owner_id = locks.scope.auth.owner.clone();
             let err_sentinel = sentinel.clone();
             let stripe_path = path.clone();
             locks
@@ -396,7 +396,7 @@ impl DavLockSystem for Locks {
                 .collect::<Vec<_>>();
             for lock in &applicable {
                 let valid = |r: &Record| {
-                    r.principal == locks.scope.auth().owner && tokens.iter().any(|t| t == &r.token)
+                    r.principal == locks.scope.auth.owner && tokens.iter().any(|t| t == &r.token)
                 };
                 if !lock.shared && !valid(lock) {
                     return Err(lock.dav().unwrap_or_else(|_| sentinel.clone()));
@@ -432,7 +432,7 @@ impl DavLockSystem for Locks {
         let locks = self.clone();
         let path = relative(path);
         Box::pin(async move {
-            if locks.scope.is_deferred_lock_destination(&path) {
+            if locks.scope.operation.is_deferred_lock_destination(&path) {
                 return Ok(());
             }
             let stripe_path = path.clone();

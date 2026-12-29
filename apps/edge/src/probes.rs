@@ -37,11 +37,11 @@ impl EdgeMetrics {
         self.ready.store(ready, Ordering::Release);
     }
 
-    pub fn register_pending_listener(&self) {
+    pub(crate) fn register_pending_listener(&self) {
         self.pending_tcp_listeners.fetch_add(1, Ordering::AcqRel);
     }
 
-    pub fn mark_pending_listener_ready(&self) {
+    pub(crate) fn mark_pending_listener_ready(&self) {
         let _ = self
             .pending_tcp_listeners
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -54,31 +54,31 @@ impl EdgeMetrics {
             && self.pending_tcp_listeners.load(Ordering::Acquire) == 0
     }
 
-    pub fn inc_tcp_connections(&self) {
+    pub(crate) fn inc_tcp_connections(&self) {
         self.tcp_connections_total.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn inc_tcp_rejected(&self) {
+    pub(crate) fn inc_tcp_rejected(&self) {
         self.tcp_rejected_total.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn inc_requests(&self) {
+    pub(crate) fn inc_requests(&self) {
         self.requests_total.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn inc_denied(&self) {
+    pub(crate) fn inc_denied(&self) {
         self.denied_total.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn inc_rate_limited(&self) {
+    pub(crate) fn inc_rate_limited(&self) {
         self.rate_limited_total.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn inc_upstream_errors(&self) {
+    pub(crate) fn inc_upstream_errors(&self) {
         self.upstream_errors_total.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn inc_upstream_mtls_handshakes(&self) {
+    pub(crate) fn inc_upstream_mtls_handshakes(&self) {
         self.upstream_mtls_handshakes_total
             .fetch_add(1, Ordering::Relaxed);
     }
