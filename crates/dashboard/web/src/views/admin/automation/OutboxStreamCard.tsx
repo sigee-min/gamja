@@ -1,8 +1,7 @@
-import * as React from 'react';
 import { Pause, Play } from 'lucide-react';
 import { StatusLabel } from '@/components/shared/StatusLabel';
 import { Name } from '@/components/shared/Name';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -25,9 +24,7 @@ export interface OutboxStreamCardProps {
 }
 
 export function OutboxStreamCard({ events, streaming, onToggleStreaming }: OutboxStreamCardProps) {
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(5);
-  const paged = paginateSlice(events, page, pageSize);
+  const paged = useSlicePagination(events, 5);
 
   return (
     <Card className="overflow-hidden">
@@ -77,14 +74,7 @@ export function OutboxStreamCard({ events, streaming, onToggleStreaming }: Outbo
           )}
         </TableBody>
       </Table>
-      <PaginationBar
-        total={events.length}
-        page={paged.window.page}
-        pageSize={pageSize}
-        onPageChange={setPage}
-        onPageSizeChange={setPageSize}
-        ariaLabel={t('deliverySecurity.events_pagination')}
-      />
+      <PaginationBar {...paged.barProps} ariaLabel={t('deliverySecurity.events_pagination')} />
     </Card>
   );
 }

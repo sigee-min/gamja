@@ -2,7 +2,7 @@ import * as React from 'react';
 import { CopyHash } from '@/components/admin/shield/PlainValues';
 import { StatusLabel } from '@/components/shared/StatusLabel';
 import { Name } from '@/components/shared/Name';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { ErrorState, StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -83,8 +83,9 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
     { key: String(until), pollKey: snapshot.captured_at_ms },
   );
   const [filter, setFilter] = React.useState(readFilter);
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(25);
+  const entries = React.useMemo(() => [...(audit.data?.entries ?? [])].reverse(), [audit.data]);
+  const filtered = entries.filter((entry) => matches(entry, filter));
+  const paged = useSlicePagination(filtered, 25);
 
   React.useEffect(() => {
     const follow = () => setFilter(readFilter());
@@ -95,17 +96,14 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
   function changeFilter(next: AuditFilter) {
     setFilter(next);
     writeFilter(next);
-    setPage(1);
+    paged.resetPage();
   }
 
   function showUntil(next: number | null) {
     setUntil(next);
-    setPage(1);
+    paged.resetPage();
   }
 
-  const entries = React.useMemo(() => [...(audit.data?.entries ?? [])].reverse(), [audit.data]);
-  const filtered = entries.filter((entry) => matches(entry, filter));
-  const paged = paginateSlice(filtered, page, pageSize);
   const filtering = !!filter.q.trim() || filter.result !== 'all';
   // Fall back to the cluster snapshot's head while the audit log is unavailable.
   const headSeq = audit.data?.head_seq ?? snapshot.audit_head_seq;
@@ -249,14 +247,7 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
               )}
             </TableBody>
           </Table>
-          <PaginationBar
-            total={filtered.length}
-            page={paged.window.page}
-            pageSize={pageSize}
-            onPageChange={setPage}
-            onPageSizeChange={setPageSize}
-            ariaLabel={t('audit.pagination')}
-          />
+          <PaginationBar {...paged.barProps} ariaLabel={t('audit.pagination')} />
         </>
       )}
       <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t border-line px-4 py-3 text-sm">

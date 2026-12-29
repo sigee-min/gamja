@@ -1,7 +1,6 @@
-import * as React from 'react';
 import { StatusLabel } from '@/components/shared/StatusLabel';
 import { Name } from '@/components/shared/Name';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { Facts } from '@/components/user/Facts';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -14,11 +13,9 @@ const spaceWord = (space?: ViewerSpace) =>
 
 /** Who is signed in and what that person may do. A temporary key never gets more than this. */
 export function AccessCard({ session }: { session: Session }) {
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(5);
   const vr = session.viewer_range;
   const rules = vr?.rules ?? [];
-  const paged = paginateSlice(rules, page, pageSize);
+  const paged = useSlicePagination(rules, 5);
   const level = vr?.access_level || (session.is_admin ? 'full_admin' : 'user');
   const registry = vr?.spaces?.registry;
 
@@ -80,14 +77,7 @@ export function AccessCard({ session }: { session: Session }) {
               ))}
             </TableBody>
           </Table>
-          <PaginationBar
-            total={rules.length}
-            page={paged.window.page}
-            pageSize={pageSize}
-            onPageChange={setPage}
-            onPageSizeChange={setPageSize}
-            ariaLabel={t('credentials.rules_pagination')}
-          />
+          <PaginationBar {...paged.barProps} ariaLabel={t('credentials.rules_pagination')} />
         </>
       )}
     </Card>

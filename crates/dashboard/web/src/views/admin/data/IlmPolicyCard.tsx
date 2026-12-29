@@ -4,7 +4,7 @@ import { StatusLabel } from '@/components/shared/StatusLabel';
 import { saveIlmPolicy } from '@/components/admin/adminApi';
 import type { IlmPolicy, IlmRule } from '@/components/admin/types';
 import { Name } from '@/components/shared/Name';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { FormField } from '@/components/shared/FormField';
 import { useNotifications } from '@/components/shared/notifications';
 import { TableStateRow } from '@/components/shared/state';
@@ -71,8 +71,6 @@ export function IlmPolicyCard({
   onSaved,
 }: IlmPolicyCardProps) {
   const { done, failed } = useNotifications();
-  const [ilmPage, setIlmPage] = React.useState(1);
-  const [ilmPageSize, setIlmPageSize] = React.useState(5);
   const [ilmSheetOpen, setIlmSheetOpen] = React.useState(false);
   const [ilmPolicyId, setIlmPolicyId] = React.useState('');
   const [ilmDataset, setIlmDataset] = React.useState('');
@@ -82,7 +80,7 @@ export function IlmPolicyCard({
   const [ilmBusy, setIlmBusy] = React.useState(false);
 
   const rows = React.useMemo(() => ruleRows(ilmPolicies ?? []), [ilmPolicies]);
-  const pagedIlm = paginateSlice(rows, ilmPage, ilmPageSize);
+  const pagedIlm = useSlicePagination(rows, 5);
 
   async function handleSaveIlm(e: React.FormEvent) {
     e.preventDefault();
@@ -186,14 +184,7 @@ export function IlmPolicyCard({
             )}
           </TableBody>
         </Table>
-        <PaginationBar
-          total={pagedIlm.window.total}
-          page={pagedIlm.window.page}
-          pageSize={ilmPageSize}
-          onPageChange={setIlmPage}
-          onPageSizeChange={setIlmPageSize}
-          ariaLabel={t('adminDataView.ilm.pages')}
-        />
+        <PaginationBar {...pagedIlm.barProps} ariaLabel={t('adminDataView.ilm.pages')} />
       </Card>
 
       <Sheet open={ilmSheetOpen} onOpenChange={setIlmSheetOpen}>

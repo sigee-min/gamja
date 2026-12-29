@@ -1,7 +1,6 @@
-import * as React from 'react';
 import { ArrowRight } from 'lucide-react';
 import { Name } from '@/components/shared/Name';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { ErrorState } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import {
@@ -137,9 +136,7 @@ export function BranchDiffDialog({
 }
 
 function BranchDiffResults({ entries, target }: { entries: BranchDiffEntry[]; target: string }) {
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(25);
-  const paged = paginateSlice(entries, page, pageSize);
+  const paged = useSlicePagination(entries, 25);
   const count = (change: BranchDiffKind) => entries.filter((e) => e.change === change).length;
 
   return (
@@ -195,13 +192,7 @@ function BranchDiffResults({ entries, target }: { entries: BranchDiffEntry[]; ta
             </TableBody>
           </Table>
         </div>
-        <PaginationBar
-          total={entries.length}
-          page={paged.window.page}
-          pageSize={pageSize}
-          onPageChange={setPage}
-          onPageSizeChange={setPageSize}
-        />
+        <PaginationBar {...paged.barProps} />
       </div>
     </div>
   );

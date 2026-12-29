@@ -2,7 +2,7 @@ import * as React from 'react';
 import { Search, Shrink, Split } from 'lucide-react';
 import type { DetailTarget } from '@/components/shared/DetailSheet';
 import { Name } from '@/components/shared/Name';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { RowActions } from '@/components/shared/RowActions';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Button } from '@/components/ui/button';
@@ -44,8 +44,6 @@ function indexText(table: TableOverviewView): string {
 
 export function TablesPage({ snapshot, onOpenDetail, onTriggerAdminOp }: TablesPageProps) {
   const [query, setQuery] = React.useState('');
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(10);
 
   const { tables, table_telemetry: telemetry } = snapshot;
   const needle = query.trim().toLowerCase();
@@ -53,11 +51,11 @@ export function TablesPage({ snapshot, onOpenDetail, onTriggerAdminOp }: TablesP
     () => tables.filter((table) => table.name.toLowerCase().includes(needle)),
     [tables, needle],
   );
-  const paged = paginateSlice(matches, page, pageSize);
+  const paged = useSlicePagination(matches, 10);
 
   const search = (value: string) => {
     setQuery(value);
-    setPage(1);
+    paged.resetPage();
   };
   const facts = [
     ['fact_tables', number(tables.length)],
@@ -199,14 +197,7 @@ export function TablesPage({ snapshot, onOpenDetail, onTriggerAdminOp }: TablesP
           )}
         </TableBody>
       </Table>
-      <PaginationBar
-        total={matches.length}
-        page={paged.window.page}
-        pageSize={pageSize}
-        onPageChange={setPage}
-        onPageSizeChange={setPageSize}
-        ariaLabel={t('adminDataView.tables.pages')}
-      />
+      <PaginationBar {...paged.barProps} ariaLabel={t('adminDataView.tables.pages')} />
     </Card>
   );
 }

@@ -2,7 +2,7 @@ import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Copy, FolderTree, Layers, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/shared/StatusLabel';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -25,11 +25,7 @@ export interface ProjectionStatusCardProps {
   locale: Locale;
   resource: Resource<ProjectionRef[]>;
   endpointHints: Resource<UserEndpointsResponse>;
-  page: number;
-  pageSize: number;
   busy: boolean;
-  onPageChange: (page: number) => void;
-  onPageSizeChange: (size: number) => void;
   onUnmount: (projectionId: string) => void;
   /** Shown when the host page mounts its own target from this card. */
   onMount?: () => void;
@@ -39,11 +35,7 @@ export function ProjectionStatusCard({
   locale,
   resource,
   endpointHints,
-  page,
-  pageSize,
   busy,
-  onPageChange,
-  onPageSizeChange,
   onUnmount,
   onMount,
 }: ProjectionStatusCardProps) {
@@ -51,7 +43,7 @@ export function ProjectionStatusCard({
   const projections = data ?? [];
   const endpoints = endpointHints.data;
   const { copy } = useCopyToClipboard();
-  const paged = paginateSlice(projections, page, pageSize);
+  const paged = useSlicePagination(projections, 5);
   const subject = t('projections.title', undefined, locale);
 
   return (
@@ -179,14 +171,7 @@ export function ProjectionStatusCard({
         </TableBody>
       </Table>
 
-      <PaginationBar
-        total={projections.length}
-        page={paged.window.page}
-        pageSize={pageSize}
-        onPageChange={onPageChange}
-        onPageSizeChange={onPageSizeChange}
-        ariaLabel={t('projections.pagination', undefined, locale)}
-      />
+      <PaginationBar {...paged.barProps} ariaLabel={t('projections.pagination', undefined, locale)} />
     </Card>
   );
 }

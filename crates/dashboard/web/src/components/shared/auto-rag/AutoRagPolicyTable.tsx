@@ -2,7 +2,7 @@ import { RotateCcw } from 'lucide-react';
 import { StatusLabel } from '@/components/shared/StatusLabel';
 import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { Name } from '@/components/shared/Name';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, type SlicePagination } from '@/components/shared/PaginationBar';
 import { ageText, StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import {
@@ -21,13 +21,9 @@ import { getAutoRagPolicyMode } from './autoRagForm';
 
 export interface AutoRagPolicyTableProps {
   resource: Resource<AutoRagStatusReply[]>;
-  items: readonly AutoRagStatusReply[];
+  pagination: SlicePagination<AutoRagStatusReply>;
   locale: Locale;
   busy: boolean;
-  page: number;
-  pageSize: number;
-  onPageChange: (page: number) => void;
-  onPageSizeChange: (size: number) => void;
   onEdit: (policy: AutoRagPolicy) => void;
   onReplay: (policyId: string) => void;
   onDelete: (policyId: string) => void;
@@ -35,18 +31,13 @@ export interface AutoRagPolicyTableProps {
 
 export function AutoRagPolicyTable({
   resource,
-  items,
+  pagination: paged,
   locale,
   busy,
-  page,
-  pageSize,
-  onPageChange,
-  onPageSizeChange,
   onEdit,
   onReplay,
   onDelete,
 }: AutoRagPolicyTableProps) {
-  const paged = paginateSlice(items, page, pageSize);
   const { data, error, updatedAt, refreshing, reload } = resource;
   const subject = t('autorag.title', undefined, locale);
 
@@ -220,11 +211,7 @@ export function AutoRagPolicyTable({
       </Table>
 
       <PaginationBar
-        total={items.length}
-        page={paged.window.page}
-        pageSize={pageSize}
-        onPageChange={onPageChange}
-        onPageSizeChange={onPageSizeChange}
+        {...paged.barProps}
         ariaLabel={t('autorag.pagination', undefined, locale)}
       />
     </>

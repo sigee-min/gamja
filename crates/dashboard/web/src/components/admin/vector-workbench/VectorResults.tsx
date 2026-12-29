@@ -1,4 +1,4 @@
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar } from '@/components/shared/PaginationBar';
 import { QueryPlanBanner } from '@/components/shared/QueryPlanBanner';
 import { SkeletonLines } from '@/components/shared/state';
 import { formatItemPreview, readStringAttr } from '@/components/shared/vectorQuery';
@@ -92,13 +92,12 @@ function Note({ children }: { children: string }) {
 }
 
 export function VectorResults({ state }: { state: VectorWorkbenchState }) {
-  const { activeTable, result, page, pageSize } = state;
+  const { activeTable, result, pagination: paged } = state;
 
   if (!activeTable) return <Note>{t('adminDataView.vector.no_table')}</Note>;
   if (state.busy) return <SkeletonLines lines={5} className="p-4" />;
   if (!result) return <Note>{t('adminDataView.vector.not_run')}</Note>;
 
-  const paged = paginateSlice<Hit>(result.items, page, pageSize);
   const words =
     state.mode === 'bm25_rrf' ? state.textQuery.toLowerCase().split(/\s+/).filter(Boolean) : [];
 
@@ -132,14 +131,7 @@ export function VectorResults({ state }: { state: VectorWorkbenchState }) {
               />
             ))}
           </ol>
-          <PaginationBar
-            total={result.items.length}
-            page={paged.window.page}
-            pageSize={pageSize}
-            onPageChange={state.setPage}
-            onPageSizeChange={state.setPageSize}
-            ariaLabel={t('adminDataView.vector.pages')}
-          />
+          <PaginationBar {...paged.barProps} ariaLabel={t('adminDataView.vector.pages')} />
         </>
       )}
       {result.plan && (

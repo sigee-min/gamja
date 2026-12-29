@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Name } from '@/components/shared/Name';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { TableStateRow } from '@/components/shared/state';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -27,8 +27,6 @@ const KINDS: readonly StorageSpaceKind[] = ['bucket', 'share', 'registry'];
 
 export function SpacesCard({ usage }: { usage: Resource<Snapshot> }) {
   const [kind, setKind] = React.useState<'all' | StorageSpaceKind>('all');
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(5);
 
   const { data, error, refreshing, reload } = usage;
   const spaces = React.useMemo(
@@ -38,7 +36,7 @@ export function SpacesCard({ usage }: { usage: Resource<Snapshot> }) {
         .sort((a, b) => (b.logical_bytes ?? -1) - (a.logical_bytes ?? -1)),
     [data, kind],
   );
-  const paged = paginateSlice(spaces, page, pageSize);
+  const paged = useSlicePagination(spaces, 5);
 
   return (
     <Card className="overflow-hidden">
@@ -48,7 +46,7 @@ export function SpacesCard({ usage }: { usage: Resource<Snapshot> }) {
           value={kind}
           onValueChange={(value) => {
             setKind(value as 'all' | StorageSpaceKind);
-            setPage(1);
+            paged.resetPage();
           }}
         >
           <SelectTrigger className="w-44" aria-label={t('adminDataView.spaces.filter')}>
@@ -110,14 +108,7 @@ export function SpacesCard({ usage }: { usage: Resource<Snapshot> }) {
           )}
         </TableBody>
       </Table>
-      <PaginationBar
-        total={spaces.length}
-        page={paged.window.page}
-        pageSize={pageSize}
-        onPageChange={setPage}
-        onPageSizeChange={setPageSize}
-        ariaLabel={t('adminDataView.spaces.pages')}
-      />
+      <PaginationBar {...paged.barProps} ariaLabel={t('adminDataView.spaces.pages')} />
     </Card>
   );
 }

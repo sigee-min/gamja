@@ -2,7 +2,7 @@ import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { ArrowLeft, RefreshCw, Trash2 } from 'lucide-react';
 import { Name } from '@/components/shared/Name';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { EmptyState, ResourceView, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { CommandBlock } from '@/components/shared/CommandBlock';
@@ -46,15 +46,14 @@ export function ManifestDetailView({
   onSetDeleteTarget,
   onDeleteImage,
 }: ManifestDetailViewProps) {
-  const [layerPage, setLayerPage] = React.useState(1);
-  const [layerPageSize, setLayerPageSize] = React.useState(10);
-
-  React.useEffect(() => {
-    setLayerPage(1);
-  }, [selectedRepo, selectedRef]);
-
   const data = manifestResource.data;
   const m = data?.manifest ?? null;
+  const pagedLayers = useSlicePagination(m?.layers ?? [], 10);
+  const { resetPage: resetLayerPage } = pagedLayers;
+
+  React.useEffect(() => {
+    resetLayerPage();
+  }, [selectedRepo, selectedRef, resetLayerPage]);
   const canDelete = Boolean(data?.can_delete);
   const subject = t('registry.image_manifest', undefined, locale);
   const retry = () => void manifestResource.reload();
@@ -107,7 +106,6 @@ export function ManifestDetailView({
     }
 
     const partial = m.manifest_truncated || m.descriptors_truncated === true;
-    const pagedLayers = paginateSlice(m.layers, layerPage, layerPageSize);
     return (
       <>
         {partial && (
@@ -188,14 +186,7 @@ export function ManifestDetailView({
               )}
             </TableBody>
           </Table>
-          <PaginationBar
-            total={m.layers.length}
-            page={pagedLayers.window.page}
-            pageSize={layerPageSize}
-            onPageChange={setLayerPage}
-            onPageSizeChange={setLayerPageSize}
-            ariaLabel={t('registry.layers_pagination', undefined, locale)}
-          />
+          <PaginationBar {...pagedLayers.barProps} ariaLabel={t('registry.layers_pagination', undefined, locale)} />
         </Card>
 
         <DeleteReferenceDialog

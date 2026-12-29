@@ -1,3 +1,4 @@
+import * as React from 'react';
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from 'lucide-react';
 import { IconButton } from '@/components/ui/icon-button';
 import {
@@ -32,7 +33,7 @@ export function computePageWindow(total: number, requested = 1, pageSize = 10): 
   return { page, pages, start, end, total, pageSize: safeSize };
 }
 
-export function paginateSlice<T>(items: readonly T[], page: number, pageSize: number): {
+function paginateSlice<T>(items: readonly T[], page: number, pageSize: number): {
   rows: T[];
   window: PageWindow;
 } {
@@ -52,6 +53,39 @@ export interface PaginationBarProps {
   pageSizeOptions?: readonly number[];
   ariaLabel?: string;
   className?: string;
+}
+
+export interface SlicePagination<T> {
+  rows: T[];
+  window: PageWindow;
+  setPage: React.Dispatch<React.SetStateAction<number>>;
+  setPageSize: React.Dispatch<React.SetStateAction<number>>;
+  resetPage: () => void;
+  barProps: PaginationBarProps;
+}
+
+export function useSlicePagination<T>(
+  items: readonly T[],
+  defaultPageSize = 10,
+): SlicePagination<T> {
+  const [page, setPage] = React.useState(1);
+  const [pageSize, setPageSize] = React.useState(defaultPageSize);
+  const { rows, window } = paginateSlice(items, page, pageSize);
+  const resetPage = React.useCallback(() => setPage(1), []);
+  return {
+    rows,
+    window,
+    setPage,
+    setPageSize,
+    resetPage,
+    barProps: {
+      total: window.total,
+      page: window.page,
+      pageSize,
+      onPageChange: setPage,
+      onPageSizeChange: setPageSize,
+    },
+  };
 }
 
 export function PaginationBar({

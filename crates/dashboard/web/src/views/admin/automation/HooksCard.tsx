@@ -6,7 +6,7 @@ import { agoText } from '@/components/admin/shield/PlainValues';
 import { StatusLabel } from '@/components/shared/StatusLabel';
 import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { hookFailureReason } from '@/components/shared/HookDlqTable';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { RowActions } from '@/components/shared/RowActions';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { StaleNotice } from '@/components/shared/state';
@@ -130,8 +130,6 @@ function eventsText(filter: HookConfig['filter'] | undefined): string {
 export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }: HooksCardProps) {
   const [hookSheetOpen, setHookSheetOpen] = React.useState(false);
   const [tests, setTests] = React.useState<Record<string, TestResult>>({});
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(5);
 
   const { busyHookId, saving, saveHook, toggleHook, testHook: runTestHook, deleteHook: runDeleteHook } = useHookActions({
     api: ADMIN_HOOK_API,
@@ -150,10 +148,9 @@ export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }:
   const failing = (hook: HookConfig) => failures.has(hook.id) || !!tests[hook.id]?.failure;
   const failingCount = hooks.filter(failing).length;
   const known = failed.data !== undefined && !failed.error && !failed.data.next_cursor;
-  const paged = paginateSlice(
+  const paged = useSlicePagination(
     [...hooks].sort((a, b) => Number(failing(b)) - Number(failing(a))),
-    page,
-    pageSize,
+    5,
   );
 
   let title = t(`deliverySecurity.${known ? 'hooks_quiet' : 'hooks_count'}`, {
@@ -264,14 +261,7 @@ export function HooksCard({ hooks, failed, csrfToken, onHooksChange, onReload }:
             )}
           </TableBody>
         </Table>
-        <PaginationBar
-          total={hooks.length}
-          page={paged.window.page}
-          pageSize={pageSize}
-          onPageChange={setPage}
-          onPageSizeChange={setPageSize}
-          ariaLabel={t('deliverySecurity.hooks_pagination')}
-        />
+        <PaginationBar {...paged.barProps} ariaLabel={t('deliverySecurity.hooks_pagination')} />
         {failures.size > 0 && (
           <p className="border-t border-line px-4 py-3 text-sm">
             <a className="inline-block py-1 text-accent underline phone:py-3" href="#/admin/automation/dlq">

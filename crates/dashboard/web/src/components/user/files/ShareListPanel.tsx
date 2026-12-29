@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { Name } from '@/components/shared/Name';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
@@ -51,8 +51,6 @@ export function ShareListPanel({
   onRefresh,
 }: ShareListPanelProps) {
   const [shareFilter, setShareFilter] = React.useState('');
-  const [sharePage, setSharePage] = React.useState(1);
-  const [sharePageSize, setSharePageSize] = React.useState(10);
   const [createShareOpen, setCreateShareOpen] = React.useState(false);
   const [deleteShareTarget, setDeleteShareTarget] = React.useState<ContainerRecord | null>(null);
 
@@ -64,7 +62,7 @@ export function ShareListPanel({
       ? shares.filter((s) => `${s.name ?? ''} ${s.host ?? ''}`.toLowerCase().includes(query))
       : shares;
   }, [shares, shareFilter]);
-  const paged = paginateSlice(filtered, sharePage, sharePageSize);
+  const paged = useSlicePagination(filtered, 10);
 
   return (
     <>
@@ -91,7 +89,7 @@ export function ShareListPanel({
           value={shareFilter}
           onChange={(e) => {
             setShareFilter(e.target.value);
-            setSharePage(1);
+            paged.resetPage();
           }}
           placeholder={t('files.filter_aria', undefined, locale)}
           aria-label={t('files.filter_aria', undefined, locale)}
@@ -169,14 +167,7 @@ export function ShareListPanel({
           </TableBody>
         </Table>
 
-        <PaginationBar
-          total={filtered.length}
-          page={paged.window.page}
-          pageSize={sharePageSize}
-          onPageChange={setSharePage}
-          onPageSizeChange={setSharePageSize}
-          ariaLabel={t('files.shares_pagination', undefined, locale)}
-        />
+        <PaginationBar {...paged.barProps} ariaLabel={t('files.shares_pagination', undefined, locale)} />
       </Card>
 
       <ShareActionDialogs

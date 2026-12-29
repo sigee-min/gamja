@@ -3,7 +3,7 @@ import { Plus } from 'lucide-react';
 import { agoText, remainingText, spanText } from '@/components/admin/shield/PlainValues';
 import { StatusLabel } from '@/components/shared/StatusLabel';
 import type { SnapshotSchedule } from '@/components/admin/types';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { ErrorState, StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -46,8 +46,6 @@ function scheduleState(schedule: SnapshotSchedule, now: number): ScheduleState {
 
 export function SnapshotsDrTab({ schedules, csrfToken, onReload }: SnapshotsDrTabProps) {
   const [sheetOpen, setSheetOpen] = React.useState(false);
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(10);
   const { data, error, updatedAt, refreshing, reload } = schedules;
   const subject = t('nav.snapshots');
   const now = Date.now();
@@ -55,7 +53,7 @@ export function SnapshotsDrTab({ schedules, csrfToken, onReload }: SnapshotsDrTa
     .map((schedule) => ({ schedule, state: scheduleState(schedule, now) }))
     .sort((a, b) => STATE_ORDER[a.state] - STATE_ORDER[b.state]);
   const count = (state: ScheduleState) => rows.filter((row) => row.state === state).length;
-  const paged = paginateSlice(rows, page, pageSize);
+  const paged = useSlicePagination(rows, 10);
 
   let title = subject;
   if (data) {
@@ -182,14 +180,7 @@ export function SnapshotsDrTab({ schedules, csrfToken, onReload }: SnapshotsDrTa
               )}
             </TableBody>
           </Table>
-          <PaginationBar
-            total={paged.window.total}
-            page={paged.window.page}
-            pageSize={pageSize}
-            onPageChange={setPage}
-            onPageSizeChange={setPageSize}
-            ariaLabel={t('deliverySecurity.schedules_pagination')}
-          />
+          <PaginationBar {...paged.barProps} ariaLabel={t('deliverySecurity.schedules_pagination')} />
         </Card>
       )}
 

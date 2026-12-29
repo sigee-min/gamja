@@ -3,7 +3,7 @@ import { Search } from 'lucide-react';
 import { StatusLabel } from '@/components/shared/StatusLabel';
 import { UsageBar } from '@/components/admin/telemetry/UsageBar';
 import type { DetailTarget } from '@/components/shared/DetailSheet';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -98,8 +98,6 @@ export function NodesTableCard({
 }: NodesTableCardProps) {
   const [query, setQuery] = React.useState('');
   const [stateFilter, setStateFilter] = React.useState('all');
-  const [page, setPage] = React.useState(1);
-  const [pageSize, setPageSize] = React.useState(25);
 
   const { rows, zones } = React.useMemo(
     () => describeNodes(agents, capturedAtMs),
@@ -113,7 +111,7 @@ export function NodesTableCard({
         value.toLowerCase().includes(q),
       ),
   );
-  const paged = paginateSlice(matching, page, pageSize);
+  const paged = useSlicePagination(matching, 25);
   const shownZones = [...new Set(paged.rows.map(({ agent }) => agent.rack))];
 
   return (
@@ -130,7 +128,7 @@ export function NodesTableCard({
               value={query}
               onChange={(e) => {
                 setQuery(e.target.value);
-                setPage(1);
+                paged.resetPage();
               }}
               placeholder={t('opsView.nodes.search')}
               className="pl-8"
@@ -141,7 +139,7 @@ export function NodesTableCard({
             value={stateFilter}
             onValueChange={(v) => {
               setStateFilter(v);
-              setPage(1);
+              paged.resetPage();
             }}
           >
             <SelectTrigger className="w-40" aria-label={t('topology.state_filter')}>
@@ -194,14 +192,7 @@ export function NodesTableCard({
           </TableBody>
         ))}
       </Table>
-      <PaginationBar
-        total={matching.length}
-        page={paged.window.page}
-        pageSize={pageSize}
-        onPageChange={setPage}
-        onPageSizeChange={setPageSize}
-        ariaLabel={t('topology.nodes_pagination')}
-      />
+      <PaginationBar {...paged.barProps} ariaLabel={t('topology.nodes_pagination')} />
     </Card>
   );
 }

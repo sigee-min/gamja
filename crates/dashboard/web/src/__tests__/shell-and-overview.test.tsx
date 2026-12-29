@@ -13,7 +13,7 @@ import { DiagnosticsModals } from '@/components/modals/DiagnosticsModals';
 import { DetailSheet, type DetailTarget } from '@/components/shared/DetailSheet';
 import { DetailActionsSection } from '@/components/shared/detail-sheet/DetailActionsSection';
 import { buildPilotContext } from '@/components/shared/detail-sheet/detailTypes';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { setLocale } from '@/lib/i18n';
@@ -602,9 +602,7 @@ describe('PaginationBar', () => {
     const items = Array.from({ length: 23 }, (_, i) => `item-${i + 1}`);
 
     function PagedHarness() {
-      const [page, setPage] = React.useState(2);
-      const [pageSize, setPageSize] = React.useState(10);
-      const paged = paginateSlice(items, page, pageSize);
+      const paged = useSlicePagination(items, 10);
 
       return (
         <div>
@@ -613,19 +611,14 @@ describe('PaginationBar', () => {
               <li key={r}>{r}</li>
             ))}
           </ul>
-          <PaginationBar
-            total={items.length}
-            page={paged.window.page}
-            pageSize={pageSize}
-            onPageChange={setPage}
-            onPageSizeChange={setPageSize}
-          />
+          <PaginationBar {...paged.barProps} />
         </div>
       );
     }
 
     const { container } = render(<PagedHarness />);
     expect(container.querySelectorAll('select')).toHaveLength(0);
+    await user.click(screen.getByRole('button', { name: 'Next page' }));
     expect(screen.getByText('Page 2 of 3')).toBeInTheDocument();
     expect(screen.getByText('item-11')).toBeInTheDocument();
     expect(screen.getByText('item-20')).toBeInTheDocument();

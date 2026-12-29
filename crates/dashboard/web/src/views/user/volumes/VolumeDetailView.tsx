@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { ArrowLeft, Plus, RefreshCw, RotateCcw } from 'lucide-react';
 import { Name } from '@/components/shared/Name';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { PaginationBar, useSlicePagination } from '@/components/shared/PaginationBar';
 import { EmptyState, ResourceView, StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Facts } from '@/components/user/Facts';
@@ -43,8 +43,6 @@ export function VolumeDetailView({
   onCreateSnapshot,
   onRestoreSnapshot,
 }: VolumeDetailViewProps) {
-  const [snapPage, setSnapPage] = React.useState(1);
-  const [snapPageSize, setSnapPageSize] = React.useState(10);
   const [createSnapOpen, setCreateSnapOpen] = React.useState(false);
   const [snapName, setSnapName] = React.useState('');
   const [restoreTarget, setRestoreTarget] = React.useState<VolumeSnapshot | null>(null);
@@ -55,12 +53,13 @@ export function VolumeDetailView({
   );
   const hasSnapshots = Array.isArray(snapshots.data);
   const snapshotList: VolumeSnapshot[] = Array.isArray(snapshots.data) ? snapshots.data : [];
+  const pagedSnaps = useSlicePagination(snapshotList, 10);
+  const { resetPage: resetSnapPage } = pagedSnaps;
 
   React.useEffect(() => {
-    setSnapPage(1);
-  }, [volumeId, snapshots.data]);
+    resetSnapPage();
+  }, [volumeId, snapshots.data, resetSnapPage]);
 
-  const pagedSnaps = paginateSlice(snapshotList, snapPage, snapPageSize);
   const pvcName = volume?.pvc_name || volumeId;
   const snapshotsSubject = t('user.snapshots', undefined, locale);
 
@@ -207,14 +206,7 @@ export function VolumeDetailView({
             )}
           </TableBody>
         </Table>
-        <PaginationBar
-          total={snapshotList.length}
-          page={pagedSnaps.window.page}
-          pageSize={snapPageSize}
-          onPageChange={setSnapPage}
-          onPageSizeChange={setSnapPageSize}
-          ariaLabel={t('volumes.snapshots_pagination', undefined, locale)}
-        />
+        <PaginationBar {...pagedSnaps.barProps} ariaLabel={t('volumes.snapshots_pagination', undefined, locale)} />
       </Card>
 
       {volume && <VolumeK8sYamlCards volume={volume} />}
