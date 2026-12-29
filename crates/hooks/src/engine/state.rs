@@ -1,10 +1,9 @@
 //! In-memory hook registry, circuit breakers, and bounded deduplication cache.
 
-use super::config::HookDispatchReport;
 use crate::circuit::CircuitBreaker;
 use contracts::{
     SecretString,
-    events::{CloudEvent, HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry},
+    events::{CloudEvent, HookConfig},
     secret::REDACTED,
 };
 use std::{
@@ -49,13 +48,6 @@ pub(super) struct EngineState {
     pub(super) pending: super::pending::Reservations,
     dedup: BTreeMap<Arc<DedupKey>, DedupEntry>,
     by_expiry: BTreeSet<(DedupEntry, Arc<DedupKey>)>,
-}
-
-pub(super) struct DeliveryOutcome {
-    pub(super) delivered: bool,
-    pub(super) attempts_run: u32,
-    pub(super) last_http_status: Option<u16>,
-    pub(super) last_error: String,
 }
 
 impl EngineState {
@@ -179,21 +171,13 @@ impl EngineState {
         self.dedup.insert(key, entry);
     }
 
-    pub(super) fn record_delivery_outcome(
+    pub(super) fn record_circuit_result(
         &mut self,
         incarnation: u64,
         hook_id: &str,
-        event: &CloudEvent,
-        id_suffix: &str,
         now_ms: u64,
-        outcome: DeliveryOutcome,
-    ) -> HookDispatchReport {
-        let DeliveryOutcome {
-            delivered,
-            attempts_run,
-            last_http_status,
-            last_error,
-        } = outcome;
+        delivered: bool,
+    ) {
         if let Some(hook) = self
             .hooks
             .get_mut(hook_id)
@@ -204,50 +188,6 @@ impl EngineState {
             } else {
                 hook.circuit.record_failure(now_ms);
             }
-        }
-
-        let record = HookDeliveryRecord {
-            delivery_id: format!("del-{id_suffix}"),
-            hook_id: hook_id.to_owned(),
-            event_id: event.id.clone(),
-            event_type: event.event_type.clone(),
-            status: if delivered {
-                HookDeliveryStatus::Delivered
-            } else {
-                HookDeliveryStatus::DeadLetter
-            },
-            attempt: attempts_run,
-            http_status: last_http_status,
-            error: if delivered {
-                None
-            } else {
-                Some(last_error.clone())
-            },
-            updated_at_ms: now_ms,
-        };
-
-        let dlq_entry = if delivered {
-            None
-        } else {
-            Some(HookDlqEntry {
-                incarnation,
-                entry_id: format!("dlq-{id_suffix}"),
-                hook_id: hook_id.to_owned(),
-                event: event.clone(),
-                attempts: attempts_run,
-                last_error,
-                last_http_status,
-                failed_at_ms: now_ms,
-            })
-        };
-
-        HookDispatchReport {
-            hook_id: hook_id.to_owned(),
-            suppressed_dedup: false,
-            skipped_filter: false,
-            skipped_circuit_open: false,
-            record: Some(record),
-            dlq_entry,
         }
     }
 }
