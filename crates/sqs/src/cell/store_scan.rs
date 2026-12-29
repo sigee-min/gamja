@@ -1,13 +1,10 @@
 //! Streaming & demand-paged KV scan and purge operations for [`CellDurableStore`].
 
 use super::{
-    codec::{CellKvRecord, StoredDedupRecord, StoredMessageRecord, decode_cell_record},
+    codec::{CellKvRecord, StoredMessageRecord, decode_cell_record},
     store::{CellDurableStore, MessageDelete, cell_prefix, dedup_prefix, msg_key, msg_prefix},
 };
 use contracts::sqs::{SqsError, SqsResult};
-
-/// One page of scanned durable messages in ascending `(cell, seq)` order plus a `has_more` flag.
-pub type MessageScanPage = (Vec<((u16, u64), StoredMessageRecord)>, bool);
 
 impl CellDurableStore {
     fn visit_records(
@@ -29,6 +26,30 @@ impl CellDurableStore {
         error.map_or(Ok(()), Err)
     }
 
+    fn scan_messages_page(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> SqsResult<(Vec<StoredMessageRecord>, bool)> {
+        if limit == 0 {
+            return Ok((Vec::new(), true));
+        }
+        let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
+        let page = snap
+            .scan_prefix(prefix, after, limit)
+            .map_err(SqsError::from_model_error)?;
+        let mut out = Vec::with_capacity(page.entries.len());
+        for (_, value) in &page.entries {
+            if let CellKvRecord::Message(m) =
+                decode_cell_record(value).map_err(SqsError::from_model_error)?
+            {
+                out.push(*m);
+            }
+        }
+        Ok((out, page.next_cursor.is_some()))
+    }
+
     /// Stream durable messages without materializing the queue.
     pub fn visit_queue_messages<F>(&self, qhash: &[u8; 8], mut f: F) -> SqsResult<()>
     where
@@ -40,23 +61,14 @@ impl CellDurableStore {
         })
     }
 
-    /// Stream durable dedup records without materializing the queue.
-    pub fn visit_queue_dedups<F>(&self, qhash: &[u8; 8], mut f: F) -> SqsResult<()>
-    where
-        F: FnMut(&[u8], StoredDedupRecord) -> SqsResult<()>,
-    {
-        self.visit_records(&dedup_prefix(qhash), |key, record| match record {
-            CellKvRecord::Dedup(d) => f(key, d),
-            _ => Ok(()),
-        })
-    }
-
     /// Sweep expired dedup records for `qhash` in bounded scan windows.
-    pub fn sweep_expired_dedups(&self, qhash: &[u8; 8], now_ms: u64) -> SqsResult<usize> {
+    pub(crate) fn sweep_expired_dedups(&self, qhash: &[u8; 8], now_ms: u64) -> SqsResult<usize> {
         let mut batch: Vec<Vec<u8>> = Vec::with_capacity(super::DELETE_SCAN_WINDOW);
         let mut deleted = 0usize;
-        self.visit_queue_dedups(qhash, |key, d| {
-            if d.expires_at_ms <= now_ms {
+        self.visit_records(&dedup_prefix(qhash), |key, record| {
+            if let CellKvRecord::Dedup(d) = record
+                && d.expires_at_ms <= now_ms
+            {
                 batch.push(key.to_vec());
                 if batch.len() >= super::DELETE_SCAN_WINDOW {
                     self.delete_keys_batch(&batch)?;
@@ -71,62 +83,30 @@ impl CellDurableStore {
     }
 
     /// Demand-paged bounded scan of messages in a single `cell` starting at `start_seq`.
-    pub fn scan_cell_messages_from(
+    pub(crate) fn scan_cell_messages_from(
         &self,
         qhash: &[u8; 8],
         cell: u16,
         start_seq: u64,
         limit: usize,
     ) -> SqsResult<(Vec<StoredMessageRecord>, bool)> {
-        if limit == 0 {
-            return Ok((Vec::new(), true));
-        }
-        let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
-        let cpref = cell_prefix(qhash, cell);
         let after = start_seq.checked_sub(1).map(|s| msg_key(qhash, cell, s));
-        let page = snap
-            .scan_prefix(&cpref, after.as_deref(), limit)
-            .map_err(SqsError::from_model_error)?;
-        let mut out = Vec::with_capacity(page.entries.len());
-        for (_, value) in &page.entries {
-            if let CellKvRecord::Message(m) =
-                decode_cell_record(value).map_err(SqsError::from_model_error)?
-            {
-                out.push(*m);
-            }
-        }
-        Ok((out, page.next_cursor.is_some()))
+        self.scan_messages_page(&cell_prefix(qhash, cell), after.as_deref(), limit)
     }
 
     /// Non-destructive cursor-paginated scan of durable messages across all cells of `qhash`
     /// in strict ascending `(cell, seq)` order.
-    pub fn scan_queue_messages_page(
+    pub(crate) fn scan_queue_messages_page(
         &self,
         qhash: &[u8; 8],
         after: Option<(u16, u64)>,
         limit: usize,
-    ) -> SqsResult<MessageScanPage> {
-        if limit == 0 {
-            return Ok((Vec::new(), true));
-        }
-        let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
-        let mpref = msg_prefix(qhash);
+    ) -> SqsResult<(Vec<StoredMessageRecord>, bool)> {
         let after_key = after.map(|(cell, seq)| msg_key(qhash, cell, seq));
-        let page = snap
-            .scan_prefix(&mpref, after_key.as_deref(), limit)
-            .map_err(SqsError::from_model_error)?;
-        let mut out = Vec::with_capacity(page.entries.len());
-        for (_, value) in &page.entries {
-            if let CellKvRecord::Message(m) =
-                decode_cell_record(value).map_err(SqsError::from_model_error)?
-            {
-                out.push(((m.cell, m.seq), *m));
-            }
-        }
-        Ok((out, page.next_cursor.is_some()))
+        self.scan_messages_page(&msg_prefix(qhash), after_key.as_deref(), limit)
     }
 
-    pub fn purge_queue_records(&self, qhash: &[u8; 8]) -> SqsResult<()> {
+    pub(crate) fn purge_queue_records(&self, qhash: &[u8; 8]) -> SqsResult<()> {
         self.purge_records(qhash, 0, |_| {})
     }
 

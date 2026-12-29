@@ -9,14 +9,14 @@ use std::{
     },
 };
 
-pub const WHEEL_SLOTS: usize = 1024;
-pub const TICK_MS: u64 = 50;
-pub const TIMER_RETRY_INITIAL_BACKOFF_MS: u64 = TICK_MS;
-pub const TIMER_RETRY_MAX_BACKOFF_MS: u64 = 5_000;
-pub const DEFAULT_MAX_PENDING_TIMER_RETRIES: usize = 4_096;
+const WHEEL_SLOTS: usize = 1024;
+const TICK_MS: u64 = 50;
+const TIMER_RETRY_INITIAL_BACKOFF_MS: u64 = TICK_MS;
+const TIMER_RETRY_MAX_BACKOFF_MS: u64 = 5_000;
+pub(crate) const DEFAULT_MAX_PENDING_TIMER_RETRIES: usize = 4_096;
 
 /// Bounded exponential backoff for transient timer dispatch failures (`50ms..=5_000ms`).
-pub const fn timer_retry_backoff_ms(attempt: u32) -> u64 {
+const fn timer_retry_backoff_ms(attempt: u32) -> u64 {
     let shift = if attempt <= 1 {
         0
     } else if attempt - 1 > 16 {
@@ -75,7 +75,7 @@ pub struct TimerMetricsSnapshot {
 
 /// Lock-free atomic timer retry counters exported on `gamja-agent`'s `/metrics` endpoint.
 #[derive(Debug)]
-pub struct TimerMetrics {
+pub(crate) struct TimerMetrics {
     pending_retries: AtomicUsize,
     max_pending_retries: usize,
     retries_scheduled_total: AtomicU64,
@@ -158,7 +158,7 @@ impl TimingWheel {
         Self::with_max_pending_retries(now_ms, DEFAULT_MAX_PENDING_TIMER_RETRIES)
     }
 
-    pub fn with_max_pending_retries(now_ms: u64, max_pending_retries: usize) -> Self {
+    pub(crate) fn with_max_pending_retries(now_ms: u64, max_pending_retries: usize) -> Self {
         Self {
             base_tick: now_ms / TICK_MS,
             slots: (0..WHEEL_SLOTS).map(|_| VecDeque::new()).collect(),
@@ -172,12 +172,8 @@ impl TimingWheel {
         }
     }
 
-    pub fn metrics(&self) -> Arc<TimerMetrics> {
+    pub(crate) fn metrics(&self) -> Arc<TimerMetrics> {
         Arc::clone(&self.metrics)
-    }
-
-    pub fn metrics_snapshot(&self) -> TimerMetricsSnapshot {
-        self.metrics.snapshot()
     }
 
     /// Schedule a timer firing at `deadline_ms`, returning a `timer_id` token for O(1) cancellation.
@@ -240,6 +236,25 @@ impl TimingWheel {
         self.active_tokens.values().copied().min()
     }
 
+    fn take_if_due(
+        &mut self,
+        entry: TimerEntry,
+        now_ms: u64,
+        due: &mut Vec<TimerEntry>,
+    ) -> Option<TimerEntry> {
+        if !self.active_tokens.contains_key(&entry.timer_id) {
+            return None;
+        }
+        if entry.deadline_ms <= now_ms {
+            self.active_tokens.remove(&entry.timer_id);
+            self.retry_tokens.remove(&entry.timer_id);
+            due.push(entry);
+            None
+        } else {
+            Some(entry)
+        }
+    }
+
     /// Advance the wheel up to `now_ms`, returning all non-cancelled due entries.
     pub fn advance(&mut self, now_ms: u64) -> Vec<TimerEntry> {
         let mut due = Vec::new();
@@ -253,15 +268,8 @@ impl TimingWheel {
             let mut slot = std::mem::take(&mut self.slots[slot_idx]);
             let mut keep = VecDeque::new();
             while let Some(entry) = slot.pop_front() {
-                if !self.active_tokens.contains_key(&entry.timer_id) {
-                    continue;
-                }
-                if entry.deadline_ms <= now_ms {
-                    self.active_tokens.remove(&entry.timer_id);
-                    self.retry_tokens.remove(&entry.timer_id);
-                    due.push(entry);
-                } else {
-                    keep.push_back(entry);
+                if let Some(future) = self.take_if_due(entry, now_ms, &mut due) {
+                    keep.push_back(future);
                 }
             }
             self.slots[slot_idx] = keep;
@@ -279,17 +287,10 @@ impl TimingWheel {
         for k in keys {
             if let Some(entries) = self.overflow.remove(&k) {
                 for entry in entries {
-                    if !self.active_tokens.contains_key(&entry.timer_id) {
-                        continue;
-                    }
-                    if entry.deadline_ms <= now_ms {
-                        self.active_tokens.remove(&entry.timer_id);
-                        self.retry_tokens.remove(&entry.timer_id);
-                        due.push(entry);
-                    } else {
-                        let slot_tick = (entry.deadline_ms / TICK_MS).max(self.base_tick);
+                    if let Some(future) = self.take_if_due(entry, now_ms, &mut due) {
+                        let slot_tick = (future.deadline_ms / TICK_MS).max(self.base_tick);
                         let slot_idx = (slot_tick as usize) % WHEEL_SLOTS;
-                        self.slots[slot_idx].push_back(entry);
+                        self.slots[slot_idx].push_back(future);
                     }
                 }
             }

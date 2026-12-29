@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Canonical class marker emitted by `amazon-sqs-java-extended-client-lib` / `boto3` extended client.
-pub const PAYLOAD_S3_POINTER_CLASS: &str = "software.amazon.payloadoffloading.PayloadS3Pointer";
+const PAYLOAD_S3_POINTER_CLASS: &str = "software.amazon.payloadoffloading.PayloadS3Pointer";
 
 /// Default inline-to-SlabFabric spill threshold (`4 KiB`).
 pub const SLAB_SPILL_THRESHOLD_BYTES: usize = 4096;

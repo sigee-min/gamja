@@ -163,6 +163,18 @@ impl SqsEngine {
         Ok(lc_guard)
     }
 
+    fn open_durable_store(&self, storage_key: &str) -> SqsResult<CellDurableStore> {
+        let (store, durability) = self
+            .store_router
+            .open_queue_handles(storage_key.as_bytes())
+            .map_err(SqsError::from_model_error)?;
+        Ok(CellDurableStore::with_durability(
+            store,
+            Arc::clone(&self.slab),
+            durability,
+        ))
+    }
+
     pub(crate) fn get_or_open_runtime(&self, queue: &QueueRecord) -> SqsResult<Arc<QueueRuntime>> {
         if let Some(rt) = self.resident_runtime(queue) {
             return Ok(rt);
@@ -184,11 +196,7 @@ impl SqsEngine {
             if self.catalog.get_queue_by_pk(&active.pk)?.generation != active.generation {
                 return Err(SqsError::non_existent_queue());
             }
-            let (store, durability) = self
-                .store_router
-                .open_queue_handles(active.storage_key.as_bytes())
-                .map_err(SqsError::from_model_error)?;
-            CellDurableStore::with_durability(store, Arc::clone(&self.slab), durability)
+            self.open_durable_store(&active.storage_key)?
         };
         drop(lc_guard);
         let validate = || {
@@ -342,11 +350,7 @@ impl SqsEngine {
             if let Some(rt) = &resident {
                 rt.durable.clone()
             } else {
-                let (store, durability) = self
-                    .store_router
-                    .open_queue_handles(queue.storage_key.as_bytes())
-                    .map_err(SqsError::from_model_error)?;
-                CellDurableStore::with_durability(store, Arc::clone(&self.slab), durability)
+                self.open_durable_store(&queue.storage_key)?
             }
         };
         durable.retire_generation(&qhash)?;

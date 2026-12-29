@@ -68,15 +68,26 @@ impl SqsEngine {
     }
 }
 
+fn collect_batch<E, R>(
+    entries: &[E],
+    id_of: impl Fn(&E) -> &str,
+    mut op: impl FnMut(&E) -> SqsResult<R>,
+) -> (Vec<R>, Vec<BatchResultErrorEntry>) {
+    let (mut successful, mut failed) = (Vec::with_capacity(entries.len()), Vec::new());
+    for entry in entries {
+        match op(entry) {
+            Ok(ok) => successful.push(ok),
+            Err(err) => failed.push(batch_err(id_of(entry), err)),
+        }
+    }
+    (successful, failed)
+}
+
 impl SqsPort for SqsEngine {
     fn create_queue<'a>(&'a self, req: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
         self.storage_operation(req.clone(), |engine, req| {
             engine.validate_redrive_target(&req.attributes)?;
-            let ns = if req.namespace.is_empty() {
-                "root"
-            } else {
-                req.namespace.as_str()
-            };
+            let ns = crate::catalog::effective_namespace(&req.namespace);
             let pk = crate::catalog::SqsCatalog::queue_pk(ns, &req.queue_name);
             let lifecycle = engine.queue_lifecycle_lock(&pk);
             let lc_guard = lifecycle.state.read();
@@ -134,11 +145,7 @@ impl SqsPort for SqsEngine {
 
     fn list_queues<'a>(&'a self, req: &'a ListQueuesReq) -> SqsFuture<'a, ListQueuesResp> {
         self.storage_operation(req.clone(), |engine, req| {
-            let ns = if req.namespace.is_empty() {
-                "root"
-            } else {
-                req.namespace.as_str()
-            };
+            let ns = crate::catalog::effective_namespace(&req.namespace);
             let (queue_urls, next_token) = engine.catalog.list_queues(
                 ns,
                 req.queue_name_prefix.as_deref(),
@@ -169,7 +176,7 @@ impl SqsPort for SqsEngine {
     fn send_message<'a>(&'a self, req: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
         self.storage_operation(req.clone(), |engine, req| {
             let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
-            rt.send_message(&queue, crate::cell::SendMessageInput::from_req(&req))
+            rt.send_message(&queue, &req)
         })
     }
 
@@ -207,24 +214,22 @@ impl SqsPort for SqsEngine {
                     "Batch requests cannot be longer than maximum allowed bytes.",
                 ));
             }
-            let mut resp = SendMessageBatchResp::default();
-            for entry in &req.entries {
-                match rt.send_message(
-                    &queue,
-                    crate::cell::SendMessageInput::from_batch_entry(entry),
-                ) {
-                    Ok(ok) => resp.successful.push(SendMessageBatchResultEntry {
+            let (successful, failed) = collect_batch(
+                &req.entries,
+                |e| e.id.as_str(),
+                |entry| {
+                    let ok = rt.send_message(&queue, entry)?;
+                    Ok(SendMessageBatchResultEntry {
                         id: entry.id.clone(),
                         message_id: ok.message_id,
                         md5_of_message_body: ok.md5_of_message_body,
                         md5_of_message_attributes: ok.md5_of_message_attributes,
                         md5_of_message_system_attributes: ok.md5_of_message_system_attributes,
                         sequence_number: ok.sequence_number,
-                    }),
-                    Err(err) => resp.failed.push(batch_err(&entry.id, err)),
-                }
-            }
-            Ok(resp)
+                    })
+                },
+            );
+            Ok(SendMessageBatchResp { successful, failed })
         })
     }
 
@@ -252,16 +257,17 @@ impl SqsPort for SqsEngine {
         self.storage_operation(req.clone(), |engine, req| {
             validate_batch_structure(req.entries.iter().map(|e| e.id.as_str()), req.entries.len())?;
             let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
-            let mut resp = DeleteMessageBatchResp::default();
-            for entry in &req.entries {
-                match rt.delete_message(&queue, &entry.receipt_handle) {
-                    Ok(()) => resp.successful.push(DeleteMessageBatchResultEntry {
+            let (successful, failed) = collect_batch(
+                &req.entries,
+                |e| e.id.as_str(),
+                |entry| {
+                    rt.delete_message(&queue, &entry.receipt_handle)?;
+                    Ok(DeleteMessageBatchResultEntry {
                         id: entry.id.clone(),
-                    }),
-                    Err(err) => resp.failed.push(batch_err(&entry.id, err)),
-                }
-            }
-            Ok(resp)
+                    })
+                },
+            );
+            Ok(DeleteMessageBatchResp { successful, failed })
         })
     }
 
@@ -299,19 +305,17 @@ impl SqsPort for SqsEngine {
         self.storage_operation(req.clone(), |engine, req| {
             validate_batch_structure(req.entries.iter().map(|e| e.id.as_str()), req.entries.len())?;
             let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
-            let mut resp = ChangeMessageVisibilityBatchResp::default();
-            for entry in &req.entries {
-                match rt.change_visibility(&queue, &entry.receipt_handle, entry.visibility_timeout)
-                {
-                    Ok(()) => resp
-                        .successful
-                        .push(ChangeMessageVisibilityBatchResultEntry {
-                            id: entry.id.clone(),
-                        }),
-                    Err(err) => resp.failed.push(batch_err(&entry.id, err)),
-                }
-            }
-            Ok(resp)
+            let (successful, failed) = collect_batch(
+                &req.entries,
+                |e| e.id.as_str(),
+                |entry| {
+                    rt.change_visibility(&queue, &entry.receipt_handle, entry.visibility_timeout)?;
+                    Ok(ChangeMessageVisibilityBatchResultEntry {
+                        id: entry.id.clone(),
+                    })
+                },
+            );
+            Ok(ChangeMessageVisibilityBatchResp { successful, failed })
         })
     }
 

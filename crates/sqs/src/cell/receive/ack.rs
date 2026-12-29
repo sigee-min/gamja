@@ -3,15 +3,17 @@
 //! A failed durable write leaves the index, counters and visibility timer exactly as before, so
 //! a retry with the same receipt re-attempts the durable operation.
 
-mod execution;
 use super::super::{
     CellShard, MsgState, NUM_CELLS, QueueRuntime,
     codec::{MoveClaim, StoredMessageRecord},
-    enqueue_ready_in_shard,
     wheel::TimerKind,
 };
+use super::{install_visibility_timer, publish_ready, release_inflight_to_ready};
 use crate::catalog::QueueRecord;
-use contracts::sqs::{SqsError, SqsErrorCode, SqsResult};
+use contracts::sqs::{
+    ChangeMessageVisibilityReq, ExecutionAdmission, MAX_VISIBILITY_TIMEOUT_SECS, SqsError,
+    SqsErrorCode, SqsResult,
+};
 use std::{collections::HashSet, sync::atomic::Ordering};
 
 /// Guarded-commit attempts before a receipt operation gives up under concurrent record rewrites.
@@ -97,14 +99,14 @@ impl QueueRuntime {
             }
             let Some((_, raw)) = self.durable.get_message_raw(&self.qhash, cell, seq)? else {
                 // Durable record already gone: reconcile the stale index, nothing to release.
-                self.forget_deleted(queue, cell_idx, seq, receipt_gen);
+                self.forget_index(cell_idx, seq, Some(receipt_gen), queue.fifo);
                 return Ok(false);
             };
             if self
                 .durable
                 .delete_message_if_eq(&self.qhash, cell, seq, &raw)?
             {
-                self.forget_deleted(queue, cell_idx, seq, receipt_gen);
+                self.forget_index(cell_idx, seq, Some(receipt_gen), queue.fifo);
                 return Ok(true);
             }
         }
@@ -175,7 +177,7 @@ impl QueueRuntime {
         exact: bool,
     ) -> SqsResult<()> {
         let _write_guard = self.acquire_write_guard()?;
-        if visibility_timeout > contracts::sqs::MAX_VISIBILITY_TIMEOUT_SECS {
+        if visibility_timeout > MAX_VISIBILITY_TIMEOUT_SECS {
             return Err(SqsError::invalid_param(
                 "VisibilityTimeout must be 0..=43200",
             ));
@@ -188,15 +190,8 @@ impl QueueRuntime {
             .now_ms()
             .saturating_add(u64::from(visibility_timeout) * 1000);
         for _ in 0..MAX_GUARDED_ATTEMPTS {
-            if let ReceiptCheck::Absent =
-                self.check_receipt(cell_idx, seq, receipt_gen, Some(!move_claim))?
-            {
-                return Err(not_inflight());
-            }
-            let Some((mut stored, raw)) = self.durable.get_message_raw(&self.qhash, cell, seq)?
-            else {
-                return Err(not_inflight());
-            };
+            let (mut stored, raw) =
+                self.load_inflight_record(cell, cell_idx, seq, receipt_gen, !move_claim)?;
             stored.visible_at_ms = new_deadline;
             if visibility_timeout == 0 {
                 stored.move_claim = MoveClaim::None;
@@ -208,10 +203,9 @@ impl QueueRuntime {
                 .durable
                 .update_message_if_eq(&self.qhash, &stored, &raw)?
             {
-                let receipt = (cell, seq, receipt_gen);
                 return self.publish_visibility(
                     queue,
-                    receipt,
+                    (cell, seq, receipt_gen),
                     visibility_timeout > 0,
                     new_deadline,
                     move_claim,
@@ -222,6 +216,72 @@ impl QueueRuntime {
         Err(SqsError::internal(
             "ChangeMessageVisibility lost every guarded commit to concurrent record rewrites",
         ))
+    }
+
+    /// One record CAS consumes this live receipt and renews its visibility. A lost
+    /// commit reply or timer publication failure leaves recovery to redelivery.
+    pub(crate) fn claim_execution(
+        &self,
+        queue: &QueueRecord,
+        req: &ChangeMessageVisibilityReq,
+    ) -> SqsResult<ExecutionAdmission> {
+        let condition = req
+            .execution
+            .as_ref()
+            .ok_or_else(|| SqsError::invalid_param("Missing execution condition"))?;
+        if !(1..=MAX_VISIBILITY_TIMEOUT_SECS).contains(&req.visibility_timeout) {
+            return Err(SqsError::invalid_param("Invalid execution visibility"));
+        }
+        let _write_guard = self.acquire_write_guard()?;
+        let (cell, seq, generation) = self.decode_own_receipt(&req.receipt_handle)?;
+        let index = usize::from(cell);
+        if index >= NUM_CELLS {
+            return Err(not_inflight());
+        }
+        let _op_guard = self.msg_ops.lock(index, seq);
+        let (mut stored, raw) = self.load_inflight_record(cell, index, seq, generation, true)?;
+        let now = self.clock.now_ms();
+        if stored.message_id != condition.message_id
+            || stored.receipt_gen != generation
+            || stored.visible_at_ms <= now
+            || stored.move_claim != MoveClaim::None
+        {
+            return Err(not_inflight());
+        }
+        let admission = condition
+            .admit(stored.execution, generation, now)
+            .ok_or_else(not_inflight)?;
+        stored.execution = Some(admission);
+        let deadline = stored
+            .visible_at_ms
+            .max(now.saturating_add(u64::from(req.visibility_timeout) * 1000));
+        stored.visible_at_ms = deadline;
+        if !self
+            .durable
+            .update_message_if_eq(&self.qhash, &stored, &raw)?
+        {
+            return Err(not_inflight());
+        }
+        self.publish_visibility(queue, (cell, seq, generation), true, deadline, false, false)?;
+        Ok(admission)
+    }
+
+    fn load_inflight_record(
+        &self,
+        cell: u16,
+        cell_idx: usize,
+        seq: u64,
+        receipt_gen: u64,
+        require_timer: bool,
+    ) -> SqsResult<(StoredMessageRecord, Vec<u8>)> {
+        if let ReceiptCheck::Absent =
+            self.check_receipt(cell_idx, seq, receipt_gen, Some(require_timer))?
+        {
+            return Err(not_inflight());
+        }
+        self.durable
+            .get_message_raw(&self.qhash, cell, seq)?
+            .ok_or_else(not_inflight)
     }
 
     fn decode_own_receipt(&self, receipt_handle: &str) -> SqsResult<(u16, u64, u64)> {
@@ -264,18 +324,7 @@ impl QueueRuntime {
         Ok(ReceiptCheck::Current)
     }
 
-    /// Publish a committed durable delete: drop the index and its timer. When the index moved
-    /// to a newer receipt generation meanwhile, its owner reconciles on the durable miss.
-    pub(in crate::cell) fn forget_deleted(
-        &self,
-        queue: &QueueRecord,
-        cell_idx: usize,
-        seq: u64,
-        receipt_gen: u64,
-    ) {
-        self.forget_index(cell_idx, seq, Some(receipt_gen), queue.fifo);
-    }
-
+    /// Drop a runtime index entry and its timer (reconciling a committed delete or purge).
     pub(in crate::cell) fn forget_index(
         &self,
         cell_idx: usize,
@@ -362,46 +411,29 @@ impl QueueRuntime {
             // The prior visibility timeout already expired while the update was committing.
             return Err(not_inflight());
         }
-        let old_timer = idx.visibility_timer_id.take();
-        idx.visible_at_ms = new_deadline;
         if extend {
-            let mut wheel = self.wheel.lock();
-            idx.visibility_timer_id = Some(wheel.schedule(
-                new_deadline,
-                self.timer_spec(cell, seq, receipt_gen, TimerKind::VisibilityExpire),
-            ));
-            if let Some(tid) = old_timer {
-                wheel.cancel(tid);
-            }
-            drop(wheel);
+            install_visibility_timer(self, idx, (cell, seq), new_deadline);
             self.receive_attempts.invalidate_message(cell, seq);
             self.wheel_wake.notify_one();
             return Ok(());
         }
-        let prev_claim = std::mem::replace(&mut idx.move_claim, MoveClaim::None);
-        let spill = (exact || prev_claim == MoveClaim::ExternalExact)
+        let spill = (exact || idx.move_claim == MoveClaim::ExternalExact)
             && non_inflight >= self.max_resident_per_cell;
-        idx.state = MsgState::Ready;
-        idx.receipt_gen = idx.receipt_gen.saturating_add(1);
-        let group_id = idx.group_id.clone();
-        shard.release_fifo_inflight(queue.fifo, group_id.as_deref());
-        if spill {
-            shard.msgs.remove(&seq);
-            shard.record_spill(seq);
-        } else {
-            enqueue_ready_in_shard(&mut shard, queue.fifo, seq, group_id.as_deref());
-        }
-        if let Some(tid) = old_timer {
-            self.wheel.lock().cancel(tid);
-        }
+        let Some((_, was_claim)) = release_inflight_to_ready(
+            self,
+            &mut shard,
+            queue.fifo,
+            seq,
+            Some(new_deadline),
+            None,
+            true,
+            spill,
+        ) else {
+            return Err(not_inflight());
+        };
         self.receive_attempts.invalidate_message(cell, seq);
         drop(shard);
-        self.inflight_count.fetch_sub(1, Ordering::Relaxed);
-        self.ready_count.fetch_add(1, Ordering::Relaxed);
-        if prev_claim != MoveClaim::None {
-            self.finish_move_claims(1);
-        }
-        self.waiters.notify_waiters();
+        publish_ready(self, 1, usize::from(was_claim));
         Ok(())
     }
 }

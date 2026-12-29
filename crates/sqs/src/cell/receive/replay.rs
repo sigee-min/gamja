@@ -128,8 +128,10 @@ pub(super) fn try_replay_attempt(
                 &mut shard,
                 queue.fifo,
                 item.seq,
-                new_deadline,
+                Some(new_deadline),
                 Some(stored.receipt_gen),
+                true,
+                false,
             )
             .is_some()
             {

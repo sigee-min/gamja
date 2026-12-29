@@ -14,11 +14,11 @@ use std::{
 };
 
 /// AWS SQS `ReceiveRequestAttemptId` deduplication window: 5 minutes from the original receive.
-pub const RECEIVE_ATTEMPT_WINDOW_MS: u64 = 300_000;
+const RECEIVE_ATTEMPT_WINDOW_MS: u64 = 300_000;
 /// Hard per-queue upper bound on concurrently retained receive attempts.
-pub const DEFAULT_MAX_RECEIVE_ATTEMPTS_PER_QUEUE: usize = 1024;
+pub(crate) const DEFAULT_MAX_RECEIVE_ATTEMPTS_PER_QUEUE: usize = 1024;
 /// AWS SQS maximum length for `ReceiveRequestAttemptId`.
-pub const MAX_RECEIVE_REQUEST_ATTEMPT_ID_LEN: usize = 128;
+const MAX_RECEIVE_REQUEST_ATTEMPT_ID_LEN: usize = 128;
 
 /// Validate `ReceiveRequestAttemptId` consistently across JSON, Query, and internal callers:
 /// only allowed on FIFO queues, 1..=128 printable ASCII graphic characters (`0x21..=0x7E`).
@@ -161,38 +161,43 @@ impl ReceiveAttemptTable {
         }
     }
 
-    /// Look up an active attempt, evicting it if the 5-minute window has elapsed.
-    pub(crate) fn get(&self, attempt_id: &str, now_ms: u64) -> Option<AttemptRecord> {
+    fn remove_and_sync(&self, map: &mut ReceiveAttemptMap, attempt_id: &str) {
+        map.remove_by_id(attempt_id);
+        map.maybe_compact_order();
+        self.len.store(map.by_id.len(), Ordering::Release);
+    }
+
+    fn with_live<T>(
+        &self,
+        id: &str,
+        token: Option<u64>,
+        now_ms: u64,
+        f: impl FnOnce(&AttemptRecord) -> T,
+    ) -> Option<T> {
         if self.len.load(Ordering::Acquire) == 0 {
             return None;
         }
         let mut map = self.inner.lock();
-        let entry = map.by_id.get(attempt_id)?;
-        if entry.expires_at_ms <= now_ms {
-            map.remove_by_id(attempt_id);
-            map.maybe_compact_order();
-            self.len.store(map.by_id.len(), Ordering::Release);
+        let entry = map.by_id.get(id)?;
+        if token.is_some_and(|t| entry.token != t) {
             return None;
         }
-        Some(entry.clone())
+        if entry.expires_at_ms <= now_ms {
+            self.remove_and_sync(&mut map, id);
+            return None;
+        }
+        Some(f(entry))
+    }
+
+    /// Look up an active attempt, evicting it if the 5-minute window has elapsed.
+    pub(crate) fn get(&self, attempt_id: &str, now_ms: u64) -> Option<AttemptRecord> {
+        self.with_live(attempt_id, None, now_ms, Clone::clone)
     }
 
     /// Re-verify under `msg_ops` that the attempt is still present, unchanged, and within window.
     pub(crate) fn is_live(&self, attempt_id: &str, token: u64, now_ms: u64) -> bool {
-        if self.len.load(Ordering::Acquire) == 0 {
-            return false;
-        }
-        let mut map = self.inner.lock();
-        match map.by_id.get(attempt_id) {
-            Some(entry) if entry.token == token && entry.expires_at_ms > now_ms => true,
-            Some(entry) if entry.token == token => {
-                map.remove_by_id(attempt_id);
-                map.maybe_compact_order();
-                self.len.store(map.by_id.len(), Ordering::Release);
-                false
-            }
-            _ => false,
-        }
+        self.with_live(attempt_id, Some(token), now_ms, |_| ())
+            .is_some()
     }
 
     /// Record a freshly delivered non-empty FIFO batch, enforcing the hard entry bound.
@@ -251,9 +256,7 @@ impl ReceiveAttemptTable {
         }
         let mut map = self.inner.lock();
         if map.by_id.get(attempt_id).is_some_and(|e| e.token == token) {
-            map.remove_by_id(attempt_id);
-            map.maybe_compact_order();
-            self.len.store(map.by_id.len(), Ordering::Release);
+            self.remove_and_sync(&mut map, attempt_id);
         }
     }
 
@@ -265,9 +268,7 @@ impl ReceiveAttemptTable {
         }
         let mut map = self.inner.lock();
         if let Some(owner) = map.by_msg.remove(&(cell, seq)) {
-            map.remove_by_id(&owner);
-            map.maybe_compact_order();
-            self.len.store(map.by_id.len(), Ordering::Release);
+            self.remove_and_sync(&mut map, &owner);
         }
     }
 
