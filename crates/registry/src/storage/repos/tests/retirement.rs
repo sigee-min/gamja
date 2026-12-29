@@ -391,17 +391,21 @@ fn promotion(case: CrashCase) -> model::Result<()> {
     let mut objects = Vec::new();
     let promoted = open(2)?;
     assert_eq!(promoted.applier.last_log().order, order);
-    let peer = open(1)?;
-    peer.router.set_all_follower_mode();
-    let coord = promoted.applier.campaign(
-        QuorumConfig::new(GROUP, ReplicaId([2; 16])),
-        vec![QuorumPeer {
-            replica: ReplicaId([1; 16]),
-            node: "old-primary".into(),
-            client: peer.applier.clone(),
-        }],
-    )?;
-    promoted.router.attach_quorum_all(&coord)?;
+    let elect = |promoted: &Node| -> model::Result<_> {
+        let peer = open(1)?;
+        peer.router.set_all_follower_mode();
+        let coord = promoted.applier.campaign(
+            QuorumConfig::new(GROUP, ReplicaId([2; 16])),
+            vec![QuorumPeer {
+                replica: ReplicaId([1; 16]),
+                node: "old-primary".into(),
+                client: peer.applier.clone(),
+            }],
+        )?;
+        promoted.router.attach_quorum_all(&coord)?;
+        Ok((peer, coord))
+    };
+    let (peer, coord) = elect(&promoted)?;
     let workers = promoted.start();
     for (i, shard) in promoted.router.shards().iter().enumerate() {
         let state = Arc::new(registry(shard)?);
@@ -510,8 +514,14 @@ fn promotion(case: CrashCase) -> model::Result<()> {
     coord.planned_step_down(AuthorityTerm(2), Duration::from_secs(5))?;
     promoted.stop(workers)?;
     coord.shutdown();
-    drop((coord, peer));
-    for shard in promoted.router.shards().iter() {
+    drop(coord);
+    // Both replicas share the fabric. Pending bodies on either one remain owners.
+    for shard in promoted
+        .router
+        .shards()
+        .iter()
+        .chain(peer.router.shards().iter())
+    {
         let rt = shard.runtime();
         while !rt.pending_status()?.is_empty() {
             rt.checkpoint(rt.checkpoint_batch_limit())?;
@@ -521,8 +531,10 @@ fn promotion(case: CrashCase) -> model::Result<()> {
     }
     fabric.seal_active_slab()?;
     fabric.compact()?;
-    drop(promoted);
+    drop((promoted, peer));
     let restarted = open(2)?;
+    // Reopening a replica makes it a follower until it wins a new term.
+    let (_peer, coord) = elect(&restarted)?;
     for (i, shard) in restarted.router.shards().iter().enumerate() {
         let snap = shard.snapshot()?;
         let state = registry(shard)?;
@@ -558,6 +570,7 @@ fn promotion(case: CrashCase) -> model::Result<()> {
             );
         }
     }
+    coord.shutdown();
     let cas = fabric.cas_index();
     assert_eq!(cas.live_bytes(), 0);
     for id in initial_slabs
@@ -666,7 +679,10 @@ fn publication_loses_to_cancel_or_delete_on_each_of_four_shards() -> model::Resu
         64 << 20,
         volume::Limits::default(),
     )?;
-    let node = Node::with_fabric(dir.path(), 1, backing.blob().fabric().cloned())?;
+    let open = |n| Node::with_fabric(dir.path(), n, backing.blob().fabric().cloned());
+    let node = open(1)?;
+    let follower = open(2)?;
+    let coord = node.attach_quorum(&follower)?;
     let workers = node.start();
     for (i, shard) in node.router.shards().iter().enumerate() {
         let state = Arc::new(registry(shard)?);
@@ -716,6 +732,7 @@ fn publication_loses_to_cancel_or_delete_on_each_of_four_shards() -> model::Resu
         }
     }
     node.stop(workers)?;
+    coord.shutdown();
     Ok(())
 }
 
