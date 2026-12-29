@@ -18,9 +18,7 @@ impl QuorumCoordinator {
             self.shared.handle_stale_term(higher_term);
         } else {
             self.shared
-                .progress
-                .stepped_down
-                .store(true, Ordering::Release);
+                .signal(crate::lane::Event::StepDown(self.shared.identity.ticket));
         }
     }
 
@@ -38,10 +36,15 @@ impl QuorumCoordinator {
         self.validate_step_down_term(expected_term)?;
 
         let deadline = Instant::now() + timeout;
-        if let Some(already_settled) = self.drain_in_flight_batches(deadline)? {
-            return Ok(already_settled);
+        let lane = self.lane()?;
+        if !self.shared.is_deposed() {
+            lane.send(crate::lane::Event::Drain(self.shared.identity.ticket))?;
         }
-
+        lane.drain(deadline, false)?;
+        if self.shared.is_deposed() {
+            self.validate_step_down_term(expected_term)?;
+            return Ok((self.term(), self.committed_order()));
+        }
         self.flush_peers(deadline);
         self.persist_step_down_cursor()
     }
@@ -65,44 +68,6 @@ impl QuorumCoordinator {
             ));
         }
         Ok(())
-    }
-
-    fn drain_in_flight_batches(&self, deadline: Instant) -> Result<Option<(AuthorityTerm, u64)>> {
-        let mut lifecycle = self.shared.lifecycle.state.lock().map_err(|_| {
-            self.shared.fence_poisoned();
-            Error::OutcomeUnknown("quorum lifecycle lock poisoned".into())
-        })?;
-        if self.shared.is_deposed() && lifecycle.in_flight == 0 {
-            let current = self.current_term();
-            if current > self.shared.identity.term {
-                return Err(Error::Conflict(
-                    format!(
-                        "Tier 1 primary (term {}) was already deposed by higher term {current}",
-                        self.shared.identity.term
-                    )
-                    .into(),
-                ));
-            }
-            return Ok(Some((self.shared.identity.term, self.committed_order())));
-        }
-        lifecycle.draining = true;
-        while lifecycle.in_flight > 0 {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(Error::ResourceExhausted(
-                    "planned step-down timed out waiting for in-flight batches".into(),
-                ));
-            }
-            let (next, _) = self
-                .shared
-                .wait_lifecycle_timeout(lifecycle, deadline.saturating_duration_since(now))
-                .map_err(|_| {
-                    self.shared.fence_poisoned();
-                    Error::OutcomeUnknown("quorum lifecycle lock poisoned".into())
-                })?;
-            lifecycle = next;
-        }
-        Ok(None)
     }
 
     /// Best-effort handoff flush before fencing local workers: every reachable peer finishes its
@@ -158,9 +123,7 @@ impl QuorumCoordinator {
         let current = self.current_term();
         if current > self.shared.identity.term {
             self.shared
-                .progress
-                .stepped_down
-                .store(true, Ordering::Release);
+                .signal(crate::lane::Event::StepDown(self.shared.identity.ticket));
             return Err(Error::Conflict(format!(
                 "Tier 1 primary (term {}) was deposed by higher term {current} during step-down",
                 self.shared.identity.term
@@ -186,9 +149,7 @@ impl QuorumCoordinator {
             )?;
         }
         self.shared
-            .progress
-            .stepped_down
-            .store(true, Ordering::Release);
+            .signal(crate::lane::Event::StepDown(self.shared.identity.ticket));
         Ok((self.shared.identity.term, final_order))
     }
 }

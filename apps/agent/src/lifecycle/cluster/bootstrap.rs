@@ -1,5 +1,5 @@
 use super::{
-    ActiveRoleState, ClusterControlState, ClusterMeta, ClusterOpLocks, PeerEndpoint, RepairEngines,
+    ClusterControlState, ClusterMeta, ClusterOpLocks, PeerEndpoint, RepairEngines,
     ReplicationCluster, ReplicationEngines, ReplicationOpenParams, RoleCoordinatorState,
     ShardConsensusLane,
 };
@@ -13,10 +13,7 @@ use replication::{
     CatchupLog, Clock, MultiShardQuorumReplica, ReplState, ReplicaApplier, SelfHealer, SlabFabric,
     SystemClock, derive_shard_group_id,
 };
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, atomic::AtomicU32},
-};
+use std::sync::{Arc, atomic::AtomicU32};
 
 struct RepairComponents {
     clock: Arc<dyn Clock>,
@@ -95,21 +92,13 @@ fn build_repair_components(
     Ok(RepairComponents { clock, healer })
 }
 
-fn install_step_down_hooks(cluster: &Arc<ReplicationCluster>) {
+fn share_presence(cluster: &Arc<ReplicationCluster>) {
     let clock = Arc::clone(&cluster.engines.clock);
     let presence =
         replication::LeaderPresence::new(cluster.election_timeout(), move || clock.now_ms());
     let _ = cluster.role.presence.set(Arc::clone(&presence));
-    // Permanently demote ALL shards to Follower whenever an incoming higher-term ReadFence or
-    // ReplicateBatch arrives on ANY shard consensus lane from a newly promoted Primary.
     for lane in &cluster.engines.lanes {
         lane.applier.set_leader_presence(Arc::clone(&presence));
-        let weak = Arc::downgrade(cluster);
-        lane.applier.set_step_down_hook(Arc::new(move |higher| {
-            if let Some(c) = weak.upgrade() {
-                c.demote_to_follower_on_higher_term(higher);
-            }
-        }));
     }
 }
 
@@ -199,19 +188,12 @@ impl ReplicationCluster {
                 auto_seal_stats: Mutex::new(AutoSealStats::default()),
             },
             role: RoleCoordinatorState {
-                role_state: ArcSwap::from_pointee(ActiveRoleState {
-                    role: ReplicationRole::Follower,
-
-                    coordinators: BTreeMap::new(),
-                    peers,
-                }),
-                role_state_lock: Mutex::new(()),
+                peers: ArcSwap::from_pointee(peers),
                 presence: Default::default(),
                 election: Mutex::new(super::ElectionTimer {
                     immediate: config.role == ReplicationRole::Primary,
                     ..Default::default()
                 }),
-                retired_coordinators: Mutex::new(Vec::new()),
             },
             control: ClusterControlState {
                 peer_pool: ArcSwapOption::empty(),
@@ -224,14 +206,13 @@ impl ReplicationCluster {
             },
             locks: ClusterOpLocks {
                 placement: Mutex::default(),
-                promote_lock: Mutex::new(()),
                 reconcile_lock: Mutex::new(()),
                 auto_seal_lock: Mutex::new(()),
                 reclaim_lock: Mutex::new(()),
             },
         });
 
-        install_step_down_hooks(&cluster);
+        share_presence(&cluster);
         for lane in &cluster.engines.lanes {
             let weak = Arc::downgrade(&cluster);
             lane.runtime.on_membership(Arc::new(move || {

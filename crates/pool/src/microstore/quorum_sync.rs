@@ -65,24 +65,4 @@ impl MicroStoreRouter {
         }
         Ok(())
     }
-
-    /// Demote all shards (`0..K-1`) to Tier-1 Follower mode, returning every previously attached
-    /// shard coordinator (`shard_id`, `QuorumCoordinator`) for retirement.
-    pub fn demote_all_shards_to_follower(&self) -> Vec<(u32, Arc<replication::QuorumCoordinator>)> {
-        let mut retired = Vec::new();
-        for shard in &self.topology.load().shards {
-            if let Some(old) = shard.owner.runtime().demote_to_follower() {
-                retired.push((shard.shard_id, old));
-            }
-        }
-        retired
-    }
-
-    /// Demote all shards (`0..K-1`) to Tier-1 Follower mode, returning Shard `0`'s previous
-    /// coordinator if any.
-    pub fn demote_all_to_follower(&self) -> Option<Arc<replication::QuorumCoordinator>> {
-        self.demote_all_shards_to_follower()
-            .into_iter()
-            .find_map(|(sid, coord)| (sid == 0).then_some(coord))
-    }
 }

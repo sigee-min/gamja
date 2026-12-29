@@ -2,8 +2,9 @@
 
 use super::{
     QuorumCoordinator,
-    state::{BatchGuard, PeerCommand, VoteOutcome, VoteState},
+    state::{PeerCommand, VoteOutcome, VoteState},
 };
+use crate::lane::RoundKind;
 use contracts::replication::{
     AuthorityTerm, Configuration, Disks, Member, ReadFenceRequest, ReplicaId, ReplicatedBatch,
     ReplicatedEntry,
@@ -33,49 +34,19 @@ impl QuorumCoordinator {
 
     /// Pre-write authority check returning an RAII guard that keeps `planned_step_down`
     /// waiting until the admitted batch settles.
-    pub fn begin_batch_guard(&self) -> Result<(AuthorityTerm, BatchGuard)> {
-        let mut lifecycle = self.shared.lifecycle.state.lock().map_err(|_| {
-            self.shared.fence_poisoned();
-            Error::OutcomeUnknown("quorum lifecycle lock poisoned".into())
-        })?;
-        if lifecycle.changing || self.pending.lock().is_some() {
-            return Err(Error::conflict("membership change in progress; retry"));
-        }
-        if lifecycle.draining {
-            return Err(Error::conflict("primary is draining; retry after handoff"));
-        }
-        if self.shared.is_deposed() {
-            return Err(Error::Conflict(
-                format!(
-                    "Tier 1 primary (term {}) stepped down; current term is {}",
-                    self.shared.identity.term,
-                    self.current_term()
-                )
-                .into(),
-            ));
-        }
-        lifecycle.in_flight += 1;
-        Ok((
-            self.shared.identity.term,
-            BatchGuard {
-                change: false,
-                shared: self.shared.clone(),
-            },
-        ))
+    pub fn begin_batch_guard(&self) -> Result<(AuthorityTerm, impl Drop + use<>)> {
+        let guard = self.lane()?.reserve(crate::lane::Event::Round(
+            self.shared.identity.ticket,
+            RoundKind::Admission,
+        ))?;
+        Ok((self.term(), guard))
     }
 
     /// Construct a contiguous [`ReplicatedBatch`] from locally durable primary entries and
     /// replicate it across the Tier 1 quorum.
-    pub fn replicate_entries(&self, entries: Vec<ReplicatedEntry>) -> Result<()> {
-        let (prev_order, prev_term) = {
-            let guard = self
-                .shared
-                .lifecycle
-                .last_cursor
-                .lock()
-                .map_err(|_| Error::OutcomeUnknown("quorum cursor lock poisoned".into()))?;
-            *guard
-        };
+    pub fn replicate_entries(&self, entries: Vec<ReplicatedEntry>) -> Result<bool> {
+        let prev_order = self.committed_order();
+        let prev_term = self.term();
         let batch = ReplicatedBatch {
             group: self.shared.identity.group,
             term: self.shared.identity.term,
@@ -83,10 +54,35 @@ impl QuorumCoordinator {
             prev_order,
             prev_term,
             entry_term: self.shared.identity.term,
-            leader_commit: self.shared.progress.committed_order.load(Ordering::Acquire),
+            leader_commit: self.committed_order(),
             entries,
         };
-        self.replicate_batch(batch)
+        let lane = self
+            .shared
+            .lane
+            .upgrade()
+            .ok_or_else(|| Error::outcome_unknown("lane closed"))?;
+        let ticket = self.shared.identity.ticket;
+        let batch = Arc::new(batch);
+        let n = batch.last_order();
+        lane.send(crate::lane::Event::Append(ticket, n))?;
+        let result = self.round(
+            batch.clone(),
+            &self.configuration(),
+            RoundKind::Publication(n),
+        );
+        if let Err(Error::Conflict(_)) = result {
+            if lane.snapshot().failed {
+                return Err(Error::outcome_unknown("replication storage unavailable"));
+            }
+            if lane.snapshot().pending.is_none() {
+                lane.delay(ticket, batch)?;
+            }
+            return Ok(false);
+        }
+        result?;
+        lane.send(crate::lane::Event::Quorum(ticket, n))?;
+        Ok(true)
     }
 
     /// Replicate `batch` (already durable in the local approval journal) in parallel to
@@ -94,21 +90,32 @@ impl QuorumCoordinator {
     /// entries are archived.
     ///
     /// Nothing is archived before quorum: the archive holds committed entries only, derived
-    /// from the journal by [`crate::ReplicatedLog::archive_through`].
+    /// from the held journal prefix.
     pub fn replicate_batch(&self, batch: ReplicatedBatch) -> Result<()> {
         self.commit_batch(batch, &self.configuration())
     }
     fn commit_batch(&self, batch: ReplicatedBatch, voters: &Configuration) -> Result<()> {
+        self.round(Arc::new(batch), voters, RoundKind::Internal)
+            .map_err(|e| match e {
+                Error::Conflict(m) => Error::OutcomeUnknown(m),
+                other => other,
+            })
+    }
+    fn round(
+        &self,
+        batch: Arc<ReplicatedBatch>,
+        voters: &Configuration,
+        kind: RoundKind,
+    ) -> Result<()> {
         self.validate_batch_identity(&batch)?;
-        let _in_flight = self.enter_replication_in_flight()?;
+        let _in_flight = self
+            .lane()?
+            .reserve(crate::lane::Event::Round(self.shared.identity.ticket, kind))?;
 
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _round = self.trace_round(batch.last_order(), false);
-        let last_order = batch.last_order();
-        let batch_term = batch.term;
-
         if !self.shared.peers.is_empty() {
-            let shared_batch = Arc::new(batch);
+            let shared_batch = batch.clone();
             // Retransmit the same durable entries once inside the two-RPC
             // election timeout. A higher term always ends the round.
             let replicate = || {
@@ -118,13 +125,45 @@ impl QuorumCoordinator {
                 });
                 self.settle_votes(&votes, QuorumRound::Replicate, voters)
             };
-            replicate().or_else(|error| {
-                if self.shared.is_deposed() {
-                    Err(error)
-                } else {
-                    replicate()
+            let start = std::time::Instant::now();
+            let ticket = self.shared.identity.ticket;
+            for attempt in 1..=2 {
+                match replicate() {
+                    Err(error @ Error::Conflict(_))
+                        if !self.shared.is_deposed() && !self.shared.is_draining() =>
+                    {
+                        let lane = self
+                            .shared
+                            .lane
+                            .upgrade()
+                            .ok_or_else(|| Error::outcome_unknown("lane closed"))?;
+                        let n = batch.last_order();
+                        if lane.snapshot().proposed == Some((ticket, n)) {
+                            if lane.snapshot().pending.is_none() {
+                                lane.delay(ticket, batch.clone())?;
+                            }
+                            #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
+                            let simulated = self.config.network.is_some();
+                            #[cfg(not(all(debug_assertions, feature = "test-diagnostics")))]
+                            let simulated = false;
+                            if !simulated {
+                                lane.wait_retry(
+                                    ticket,
+                                    n,
+                                    start + self.config.rpc_timeout * attempt,
+                                )?;
+                            }
+                        }
+                        if attempt == 2 {
+                            return Err(error);
+                        }
+                    }
+                    result => {
+                        result?;
+                        break;
+                    }
                 }
-            })?;
+            }
             #[cfg(all(debug_assertions, feature = "test-diagnostics"))]
             if let Some(network) = &self.config.network {
                 network.committed(&shared_batch);
@@ -133,13 +172,13 @@ impl QuorumCoordinator {
         self.shared
             .storage
             .log
-            .archive_through(last_order)
+            .archive_proposal(&batch)
             .map_err(|error| {
                 Error::OutcomeUnknown(
                     format!("Tier 1 batch committed but archiving it failed: {error}").into(),
                 )
             })?;
-        self.advance_committed(last_order, batch_term);
+
         Ok(())
     }
 
@@ -196,35 +235,10 @@ impl QuorumCoordinator {
     }
 
     pub(super) fn order_configuration(&self, mut next: Configuration) -> Result<()> {
-        let (_, mut change) = self.begin_batch_guard()?;
-        {
-            let mut state = self
-                .shared
-                .lifecycle
-                .state
-                .lock()
-                .map_err(|_| Error::outcome_unknown("quorum lifecycle lock poisoned"))?;
-            if state.changing || state.draining {
-                return Err(Error::conflict(
-                    "membership change or drain in progress; retry",
-                ));
-            }
-            state.changing = true;
-            change.change = true;
-            let deadline = std::time::Instant::now() + self.config.rpc_timeout;
-            while state.in_flight > 1 {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err(Error::conflict("membership drain timed out; retry"));
-                }
-                state = self
-                    .shared
-                    .wait_lifecycle_timeout(state, remaining)
-                    .map_err(|_| Error::outcome_unknown("membership drain lock poisoned"))?
-                    .0;
-            }
-        }
-        let _order = self.lock_batch_order();
+        let lane = self.lane()?;
+        let _change = lane.reserve(crate::lane::Event::Change(self.shared.identity.ticket))?;
+        lane.drain(std::time::Instant::now() + self.config.rpc_timeout, true)?;
+        let _order = self.order_batch()?;
         let current = self.configuration();
         let log = self.replicated_log();
         let last = log.last_log()?.order;
@@ -298,12 +312,13 @@ impl QuorumCoordinator {
         } else {
             next
         };
-        *self.pending.lock() = Some((batch, voters));
+        lane.member(self.shared.identity.ticket, batch, voters)?;
         self.settle_membership()
     }
 
     fn settle_membership(&self) -> Result<()> {
-        let Some((batch, voters)) = self.pending.lock().clone() else {
+        let lane = self.lane()?;
+        let Some((batch, voters)) = lane.membership(self.shared.identity.ticket) else {
             return Ok(());
         };
         let order = batch.last_order();
@@ -318,14 +333,42 @@ impl QuorumCoordinator {
         }
         self.announce_control(batch, &voters)?;
         self.publish_configuration()?;
-        self.pending.lock().take();
-        Ok(())
+        lane.send(crate::lane::Event::Changed(
+            self.shared.identity.ticket,
+            order,
+        ))
     }
 
     pub fn heartbeat(&self, timeout: std::time::Duration) -> Result<()> {
         self.expire_checkpoint();
-        let result = if self.pending.lock().is_some() {
-            let _order = self.lock_batch_order();
+        let result = if let Some(batch) = self.shared.lane.upgrade().and_then(|lane| lane.resend())
+        {
+            let _order = self.order_batch()?;
+            self.begin_batch()?;
+            if !self
+                .shared
+                .lane
+                .upgrade()
+                .and_then(|l| l.resend())
+                .is_some_and(|now| Arc::ptr_eq(&now, &batch))
+            {
+                return Ok(());
+            }
+            let order = batch.last_order();
+            self.round(batch, &self.configuration(), RoundKind::Internal)
+                .and_then(|()| {
+                    self.shared.signal(crate::lane::Event::Quorum(
+                        self.shared.identity.ticket,
+                        order,
+                    ));
+                    self.replicated_log().commit_through(order).map(drop)
+                })
+        } else if self
+            .lane()?
+            .membership(self.shared.identity.ticket)
+            .is_some()
+        {
+            let _order = self.order_batch()?;
             self.settle_membership()
         } else {
             self.begin_batch()?;
@@ -395,9 +438,9 @@ impl QuorumCoordinator {
     /// Execute a linearizable quorum read fence (no disk sync on peers).
     /// Returns `Ok(())` once `1 + confirmed >= q`; steps down and returns `Conflict` on `StaleTerm`.
     ///
-    /// The fence is admitted under the lifecycle lock exactly like a write batch: a fence
+    /// The fence is admitted by the lane exactly like a write batch: a fence
     /// admitted after `planned_step_down` started draining fails with `Conflict`, and an
-    /// admitted fence stays counted in `in_flight` until its quorum round settles, so
+    /// admitted fence stays counted by the lane until its quorum round settles, so
     /// step-down can neither queue its handoff barrier ahead of the fence's RPCs nor
     /// finalize while the fence may still confirm this primary's lease.
     pub fn read_fence(&self, read_order: u64) -> Result<()> {
@@ -410,8 +453,7 @@ impl QuorumCoordinator {
             term: self.shared.identity.term,
             leader: self.shared.identity.replica,
             // The read index is never above the commit index: followers adopt it as committed.
-            read_order: read_order
-                .min(self.shared.progress.committed_order.load(Ordering::Acquire)),
+            read_order: read_order.min(self.committed_order()),
         };
         request.validate()?;
         #[cfg(any(test, feature = "test-diagnostics"))]
@@ -432,28 +474,11 @@ impl QuorumCoordinator {
             ));
         }
         if self.shared.is_deposed() {
-            return Err(Error::OutcomeUnknown(
+            return Err(Error::Conflict(
                 "Tier 1 primary stepped down before quorum replication".into(),
             ));
         }
         Ok(())
-    }
-
-    fn enter_replication_in_flight(&self) -> Result<BatchGuard> {
-        let mut lifecycle = self.shared.lifecycle.state.lock().map_err(|_| {
-            self.shared.fence_poisoned();
-            Error::OutcomeUnknown("quorum lifecycle lock poisoned".into())
-        })?;
-        if self.shared.is_deposed() {
-            return Err(Error::OutcomeUnknown(
-                "Tier 1 primary stepped down before quorum replication".into(),
-            ));
-        }
-        lifecycle.in_flight += 1;
-        Ok(BatchGuard {
-            change: false,
-            shared: self.shared.clone(),
-        })
     }
 
     pub(super) fn fan_out_votes(
@@ -573,24 +598,6 @@ impl QuorumCoordinator {
             None => Ok(()),
         }
     }
-
-    fn advance_committed(&self, last_order: u64, term: AuthorityTerm) {
-        match self.shared.lifecycle.last_cursor.lock() {
-            Ok(mut cursor) => {
-                if last_order > cursor.0 {
-                    *cursor = (last_order, term);
-                }
-            }
-            Err(_) => {
-                self.shared.fence_poisoned();
-                return;
-            }
-        }
-        self.shared
-            .progress
-            .committed_order
-            .fetch_max(last_order, Ordering::AcqRel);
-    }
 }
 
 /// What a quorum round asked the followers to establish.
@@ -603,18 +610,6 @@ enum QuorumRound {
 }
 
 impl QuorumRound {
-    /// The single vote-outcome -> [`Error`] mapping; `None` when quorum was reached.
-    ///
-    /// The vote outcome names what went wrong; the round decides the kind:
-    /// * `Replicate`: the entries are already durable on this primary and may
-    ///   have reached some followers, so a failed round leaves the write's
-    ///   outcome unknown ([`Error::OutcomeUnknown`]).
-    /// * `ReadFence`: the round has no side effect. Leadership was not confirmed,
-    ///   so the read is refused (fail closed) with a definite [`Error::Conflict`]
-    ///   the caller may retry against the current primary.
-    ///
-    /// A poisoned vote fences the coordinator, so both rounds report it as
-    /// [`Error::OutcomeUnknown`].
     fn failure(
         self,
         outcome: &VoteOutcome,
@@ -659,9 +654,6 @@ impl QuorumRound {
             VoteOutcome::TimedOut if read => "Tier 1 read fence timed out".into(),
             VoteOutcome::TimedOut => "Tier 1 quorum replication timed out".into(),
         };
-        Some(match self {
-            Self::Replicate => Error::OutcomeUnknown(message),
-            Self::ReadFence => Error::Conflict(message),
-        })
+        Some(Error::Conflict(message))
     }
 }

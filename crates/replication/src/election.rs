@@ -234,7 +234,11 @@ pub(crate) fn campaign(
     // the leader it replaces to keep talking.
     let contact = (!config.transfer).then(|| applier.election_contact());
     let voters = applier.electors(&config, &peers)?;
-    let term = applier.current_term()?.next()?;
+    let next = applier.current_term()?.next()?;
+    if config.term != AuthorityTerm::ZERO && next > config.term {
+        return Err(Error::conflict("campaign term advanced"));
+    }
+    let term = next.max(config.term);
     config.term = term;
     let local = applier.last_log();
     let request = VoteRequest {
@@ -251,6 +255,7 @@ pub(crate) fn campaign(
         .filter(|peer| voters.is_voter(peer.replica))
         .cloned()
         .collect();
+    let mut ticket = applier.replicated_log().journal()?.lane().snapshot().ticket;
     for preview in [true, false] {
         let ballot = if preview {
             Ballot::PreVote(request, voters.clone(), config.transfer)
@@ -260,6 +265,9 @@ pub(crate) fn campaign(
         if !matches!(applier.cast_ballot(ballot.clone(), contact)?, BallotReply::Vote(reply) if reply.granted)
         {
             return Err(Error::conflict("candidate lost its local vote"));
+        }
+        if !preview {
+            ticket = applier.replicated_log().journal()?.lane().snapshot().ticket;
         }
         let replies = ballots(&config, &electors, ballot)?;
         let mut granted = std::collections::BTreeSet::from([config.replica]);
@@ -284,7 +292,7 @@ pub(crate) fn campaign(
     if let Some(network) = &config.network {
         network.elected(&config, applier.replicated_log());
     }
-    applier.lead(config, peers, local, voters)
+    applier.lead(config, peers, local, voters, ticket)
 }
 
 pub(crate) fn ballots(

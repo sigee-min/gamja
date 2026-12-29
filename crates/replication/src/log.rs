@@ -2,7 +2,7 @@
 //!
 //! The approval journal (behind [`ApprovalApplyPort`]) is the single durable authority of every
 //! replicated entry: its order, creation term, origin and payload. [`CatchupLog`] is only an
-//! archive derived from it, written by [`ReplicatedLog::archive_through`] from journal reads and
+//! archive derived from it, written by the elected member from journal reads and
 //! holding nothing but committed entries. Because the archive never holds an entry the journal
 //! could still remove, and the journal never checkpoints an entry the archive does not yet hold,
 //! the two cannot disagree after a crash at any point:
@@ -84,6 +84,7 @@ impl std::error::Error for BodyRefusal {}
 
 /// Narrow hexagonal port onto the local approval journal (`pool::approval::Runtime`).
 pub trait ApprovalApplyPort: Send + Sync {
+    fn lane(&self) -> &Arc<crate::lane::Lane>;
     fn checkpoint_view(&self, cursor: LogCursor) -> Result<volume::Snapshot>;
     fn install_checkpoint(&self, cursor: LogCursor, rows: &mut crate::CheckpointRows)
     -> Result<()>;
@@ -236,7 +237,7 @@ impl ReplicatedLog {
         &self.archive
     }
 
-    fn journal(&self) -> Result<Arc<dyn ApprovalApplyPort>> {
+    pub(crate) fn journal(&self) -> Result<Arc<dyn ApprovalApplyPort>> {
         self.journal.upgrade().ok_or_else(|| {
             Error::OutcomeUnknown("approval runtime of replicated log closed".into())
         })
@@ -271,14 +272,16 @@ impl ReplicatedLog {
         Ok(journal.term_at(order)?.map(AuthorityTerm))
     }
 
-    /// Archive committed journal entries through `order`, which this log must hold.
-    ///
-    /// The leader calls this once quorum is reached, before its entries become visible.
-    pub fn archive_through(&self, order: u64) -> Result<u64> {
+    pub(crate) fn archive_proposal(&self, batch: &ReplicatedBatch) -> Result<u64> {
         let _commit = self.commit.lock();
+        let order = batch.last_order();
+        if self.term_at(order)? != Some(batch.entry_term) {
+            return Err(Error::outcome_unknown(
+                "proposal no longer matches the durable log",
+            ));
+        }
         self.archive_locked(order)
     }
-
     /// Append a leadership barrier created in `term` after the held log end.
     ///
     /// Returns the cursor the barrier follows and the barrier as a shippable entry. Like every

@@ -1,6 +1,6 @@
 //! Unified prepared-batch dispatch, protocol preparation, Tier 1 quorum fan-out, and projection.
 
-use super::{Action, Control, Job, Outcome, QuorumMode, Reply, Runtime};
+use super::{Action, Control, Job, Outcome, Reply, Runtime};
 use crate::{approval::table_kv, block, files_approval as files};
 use bytes::Bytes;
 use contracts::{
@@ -257,7 +257,7 @@ impl Runtime {
         let shared = &self.bound.shared;
         let outcome = io::with_class(job.action.class(), || {
             trace::with_trace(job.trace, || {
-                let _permit = self.decision_permit()?;
+                let _permit = self.publish(job.ticket)?;
                 self.require_writable()?;
                 match job.action {
                     Action::Flush(owner, access) => {
@@ -299,8 +299,18 @@ impl Runtime {
         publication: BatchPublication<'_>,
         replies: &mut [Option<Reply>; MAX_BATCH],
     ) -> BatchOutcomes<Outcome> {
-        let active_quorum = match self.quorum_mode() {
-            Ok(QuorumMode::Primary(coord)) => match coord.begin_batch_guard() {
+        let ticket = items[0].1.ticket;
+        if items.iter().any(|(_, job)| job.ticket != ticket)
+            || self.lane.snapshot().writable().ok() != Some(ticket)
+        {
+            return fail_all_items(
+                items,
+                replies,
+                Error::conflict("lane authority changed; retry"),
+            );
+        }
+        let active_quorum = match self.quorum() {
+            Some(coord) => match coord.begin_batch_guard() {
                 Ok((term, guard)) => BatchQuorum::Primary {
                     coord,
                     term,
@@ -308,22 +318,9 @@ impl Runtime {
                 },
                 Err(error) => return fail_all_items(items, replies, error),
             },
-            Ok(QuorumMode::Follower) => {
-                return fail_all_items(
-                    items,
-                    replies,
-                    Error::Conflict(
-                        "Tier 1 replica is a Follower; writes must route to the active Primary"
-                            .into(),
-                    ),
-                );
-            }
-            Ok(QuorumMode::Standalone) => BatchQuorum::Standalone,
-            Err(error) => {
-                if must_fence(&error, WritePhase::Admission) {
-                    publication.fence_admission(&error);
-                }
-                return fail_all_items(items, replies, error);
+            None if ticket.term.0 == 0 => BatchQuorum::Standalone,
+            None => {
+                return fail_all_items(items, replies, Error::conflict("replica is a follower"));
             }
         };
         let pool = &self.bound.pool;
@@ -423,6 +420,7 @@ impl Runtime {
             batch_class,
             publication,
             active_quorum,
+            ticket,
         );
         outcomes
     }
@@ -434,6 +432,7 @@ impl Runtime {
         batch_class: Class,
         publication: BatchPublication<'_>,
         active_quorum: BatchQuorum<G>,
+        ticket: replication::lane::Ticket,
     ) {
         if survivors.is_empty() {
             return;
@@ -484,13 +483,6 @@ impl Runtime {
             fail_survivors(outcomes, survivors, &error);
             return;
         }
-        let _permit = match self.decision_permit() {
-            Ok(permit) => permit,
-            Err(error) => {
-                fail_survivors(outcomes, survivors, &error);
-                return;
-            }
-        };
         // A durable append can outlive the dispatch frame (including an unwind).
         // From here recovery owns the extents until publication is excluded.
         for (_, write) in survivors.iter() {
@@ -507,7 +499,14 @@ impl Runtime {
                 coord,
                 term,
                 _guard: _quorum_guard,
-            } => self.commit_replicated_batch(publication, &coord, term, survivors, cut_guard),
+            } => self.commit_replicated_batch(
+                publication,
+                &coord,
+                term,
+                survivors,
+                cut_guard,
+                ticket,
+            ),
             BatchQuorum::Standalone => {
                 if survivors
                     .iter()
@@ -519,6 +518,7 @@ impl Runtime {
                     return Err(Error::Conflict("stack cut lost quorum authority".into()));
                 }
                 table_kv::decide_batch(self, None, survivors)?;
+                let _permit = self.publish(ticket)?;
                 publication.commit_batch(
                     survivors,
                     PreparedWrite::as_record,
@@ -529,6 +529,9 @@ impl Runtime {
 
         match commit_result {
             Ok(_) => {
+                let _ = self
+                    .lane
+                    .send(replication::lane::Event::Applied(self.projected_order()));
                 for (batch_index, mut write) in std::mem::take(survivors) {
                     if let PreparedPayload::Storage {
                         admission: Some(hold),
@@ -623,6 +626,7 @@ impl Runtime {
         term: AuthorityTerm,
         survivors: &mut BatchItems<(usize, PreparedWrite)>,
         cut_guard: Option<StackCutProof>,
+        ticket: replication::lane::Ticket,
     ) -> Result<(usize, Vec<PublishedRecord>)> {
         let payload_bytes = survivors.iter().fold(0usize, |acc, (_, write)| {
             acc.saturating_add(write.payload.wire_payload().len())
@@ -634,7 +638,7 @@ impl Runtime {
         }
         let shard_id = self.shard_id();
         let dedicated_shard_quorum = coord.repl_state().store().id() == self.bound.pool.store.id();
-        let _order_guard = coord.lock_batch_order();
+        let _order_guard = coord.order_batch()?;
         if let Some(guard) = cut_guard
             && (guard.leadership_term != term.get()
                 || self.last_order() != guard.approval_order
@@ -649,6 +653,7 @@ impl Runtime {
             ));
         }
         table_kv::decide_batch(self, Some(coord), survivors)?;
+        let _permit = self.publish(ticket)?;
         let shared = &self.bound.shared;
         let router = self.shard_project_hook();
         let replay = |payload: Payload<'_>, record: &Record, decision: Decision<'_>| {
@@ -672,18 +677,21 @@ impl Runtime {
                     payload: std::mem::take(payload),
                 })
                 .collect();
+            let _root = coord.reserve_routed()?;
             let global_entries =
                 coord
                     .replicated_log()
                     .append_routed_entries(shard_id, term, &routed_items)?;
             let last_global_order = global_entries.last().map_or(0, |entry| entry.order);
             return (|| {
-                coord.replicate_entries(global_entries)?;
+                if !coord.replicate_entries(global_entries)? {
+                    return Err(publication.undecided(survivors.iter().map(|(i, _)| *i)));
+                }
                 let committed = publication.commit_batch_replicated(
                     term.get(),
                     survivors,
                     PreparedWrite::as_record,
-                    |_, _| Ok(()),
+                    |_, _| Ok(true),
                     replay,
                     project_fn,
                 )?;
@@ -737,7 +745,7 @@ impl Runtime {
                         let _ = reply.sender.send(outcome);
                     }
                 }
-                if uncertain {
+                if uncertain && self.require_healthy().is_err() {
                     self.reject_fenced();
                 } else {
                     self.notify_checkpoint_if_needed();

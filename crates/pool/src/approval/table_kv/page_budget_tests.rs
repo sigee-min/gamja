@@ -208,7 +208,8 @@ impl RoutedCluster {
         followers: &[Arc<ReplicaApplier>],
         committed_order: u64,
     ) -> Result<()> {
-        self.routers[0].demote_all_to_follower().unwrap().shutdown();
+        self.roots[0].quorum().unwrap().shutdown();
+        self.routers[0].set_all_follower_mode();
         for f in followers {
             assert_eq!(f.last_log().order, committed_order);
             assert_eq!(f.replicated_log().committed_floor()?, committed_order);
@@ -266,7 +267,12 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
     let rejected_frame = over_budget_frame();
     let cluster = RoutedCluster::open(dir.path())?;
     let sim = Simulation::new(4717, "3 replicas x 4 shards");
+    let (previous, peers) = cluster.attach_with(dir.path(), 0, Some(sim.clone()))?;
+    previous.step_down(previous.term());
+    drop(peers);
     let (coord, followers) = cluster.attach_with(dir.path(), 0, Some(sim.clone()))?;
+    assert!(coord.term() > previous.term());
+    assert!(cluster.writers[0].attach_quorum(previous).is_err());
     sim.link(rep_id(1), rep_id(2), Link::Delay(20_000));
     coord.read_fence(coord.committed_order())?;
     let start_order = cluster.roots[0].last_order();
@@ -311,10 +317,8 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
     assert_eq!(cluster.writers[1].dispatch_batch(Duration::ZERO)?, 1);
     assert_over_budget(job);
     assert_eq!(cluster.roots[1].last_order(), promoted_order);
-    cluster.routers[1]
-        .demote_all_to_follower()
-        .unwrap()
-        .shutdown();
+    cluster.roots[1].quorum().unwrap().shutdown();
+    cluster.routers[1].set_all_follower_mode();
 
     let before_replay: [u64; 3] = std::array::from_fn(|i| cluster.writers[i].last_order());
     drop((coord, followers, cluster));
@@ -1153,6 +1157,7 @@ mod exclusive_deadline {
             Cut::BeforeSync,
             Cut::LostCompletion { after: 1 },
             Cut::Delay(2),
+            Cut::Delay(3),
         ] {
             let dir = tempfile::tempdir()?;
             let sim = Simulation::new(4713, "3 replicas x 4 shards");
@@ -1182,6 +1187,15 @@ mod exclusive_deadline {
                 followers[0].last_log().order > floor,
                 matches!(cut, Cut::Delay(_))
             );
+            if matches!(cut, Cut::Delay(3)) {
+                rt.require_healthy()?;
+                assert!(matches!(rt.require_writable(), Err(Error::Conflict(_))));
+                sim.link(rep_id(1), rep_id(2), Link::Open);
+                coord.heartbeat(Duration::from_secs(30))?;
+                assert_eq!(rt.projected_order(), floor + 1);
+                rt.require_writable()?;
+                continue;
+            }
             coord.step_down(coord.term());
             drop((coord, followers, cluster));
             assert_eq!(sim.crash() > 0, cut == Cut::BeforeSync);
@@ -1382,10 +1396,8 @@ mod exclusive_deadline {
                 })?;
                 assert_eq!(retry, c);
                 history.complete(3, LEFT, Some(b"original"), retry == c);
-                cluster.routers[1]
-                    .demote_all_to_follower()
-                    .unwrap()
-                    .shutdown();
+                cluster.roots[1].quorum().unwrap().shutdown();
+                cluster.routers[1].set_all_follower_mode();
             }
             sim.crash();
             sim.action("recover");

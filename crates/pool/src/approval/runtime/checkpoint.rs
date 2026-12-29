@@ -4,10 +4,7 @@ use model::{
     io::{self, Class},
     lock_order,
 };
-use std::{
-    sync::atomic::Ordering,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use volume::journal::approval::ApprovalJournal;
 
 const MAX_BUSY_WAIT: Duration = Duration::from_secs(2);
@@ -29,7 +26,7 @@ pub(super) struct CheckpointInFlight<'a> {
 impl<'a> CheckpointInFlight<'a> {
     pub(super) fn enter(runtime: &'a Runtime) -> Self {
         let Ok(mut state) = runtime.checkpoint_sync.lock() else {
-            runtime.fenced.store(true, Ordering::Release);
+            runtime.fail();
             runtime.checkpoint_done.notify_all();
             return Self {
                 runtime,
@@ -56,7 +53,7 @@ impl Drop for CheckpointInFlight<'_> {
             return;
         }
         let Ok(mut state) = self.runtime.checkpoint_sync.lock() else {
-            self.runtime.fenced.store(true, Ordering::Release);
+            self.runtime.fail();
             self.runtime.checkpoint_done.notify_all();
             return;
         };
@@ -76,7 +73,7 @@ impl Runtime {
     pub fn notify_checkpoint(&self) {
         self.notify_checkpoint_progress();
         let Ok(mut wake) = self.checkpoint_signal.lock() else {
-            self.fenced.store(true, Ordering::Release);
+            self.fail();
             self.checkpoint_wakeup.notify_all();
             return;
         };
@@ -86,7 +83,7 @@ impl Runtime {
 
     pub(super) fn notify_checkpoint_progress(&self) {
         let Ok(mut state) = self.checkpoint_sync.lock() else {
-            self.fenced.store(true, Ordering::Release);
+            self.fail();
             self.checkpoint_done.notify_all();
             return;
         };
@@ -116,7 +113,7 @@ impl Runtime {
         // Payload a reader held back becomes reusable here, with no further append.
         let _ = self.bound.shared.executor.release_payload();
         let Ok(mut wake) = self.checkpoint_signal.lock() else {
-            self.fenced.store(true, Ordering::Release);
+            self.fail();
             return false;
         };
         if std::mem::take(&mut *wake) {
@@ -134,7 +131,7 @@ impl Runtime {
         }
         let Ok((mut wake, _)) = lock_order::wait_timeout(&self.checkpoint_wakeup, wake, timeout)
         else {
-            self.fenced.store(true, Ordering::Release);
+            self.fail();
             return false;
         };
         std::mem::take(&mut *wake)
@@ -177,7 +174,7 @@ impl Runtime {
         // Drop the permit before waiting so that submission can finish.
         let executor = &self.bound.shared.executor;
         let _permit = self.wait_on_contention(|| {
-            if let Some(permit) = self.decisions.try_write()
+            if let Ok(permit) = self.lane.reserve(replication::lane::Event::Cut)
                 && executor.is_idle()?
             {
                 return Ok(permit);

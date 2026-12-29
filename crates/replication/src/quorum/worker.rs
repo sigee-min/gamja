@@ -179,13 +179,20 @@ fn ship_log(
     target: u64,
 ) -> ShipResult {
     for _ in 0..MAX_LOG_GAP_BACKFILL_ROUNDS {
-        let Ok(slice) = shared.storage.log.read_through(
+        let slice = match shared.storage.log.read_through(
             cursor,
             target,
             MAX_FETCH_LOG_ENTRIES,
             MAX_FETCH_LOG_BYTES,
-        ) else {
-            return ShipResult::Failed;
+        ) {
+            Ok(slice) => slice,
+            Err(Error::Conflict(message)) if message.contains(crate::CatchupLog::CURSOR_PRUNED) => {
+                return ShipResult::Failed;
+            }
+            Err(_) => {
+                shared.fence_poisoned();
+                return ShipResult::Failed;
+            }
         };
         if slice.batches.is_empty() {
             break;
@@ -195,7 +202,7 @@ fn ship_log(
                 return ShipResult::Failed;
             }
             let mut held = held.with_authority(shared.identity.term, shared.identity.replica);
-            held.leader_commit = shared.progress.committed_order.load(Ordering::Acquire);
+            held.leader_commit = shared.storage.log.archive().last_order();
             match send_records(track, client, &held) {
                 ShipResult::Shipped => {
                     cursor = held.last_order();

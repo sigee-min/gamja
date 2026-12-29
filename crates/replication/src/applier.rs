@@ -6,6 +6,7 @@ use super::{
     ApprovalApplyPort, CatchupLog, LeaderPresence, QuorumConfig, QuorumCoordinator, QuorumPeer,
     ReplState, ReplicatedLog,
 };
+use crate::lane::{Event, Ticket};
 use contracts::controller::VoteReply;
 use contracts::replication::{
     AuthorityTerm, FetchLogReply, FetchLogRequest, LogCursor, MAX_FETCH_LOG_BYTES,
@@ -16,9 +17,8 @@ use contracts::replication::{Ballot, BallotReply, Configuration, Disks};
 pub(crate) use learner::Transfer;
 pub use learner::{CheckpointRows, PROOF_KEY};
 use model::{Error, Result};
-use parking_lot::Mutex;
 use std::sync::{
-    Arc, OnceLock, Weak,
+    Arc, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
 use volume::journal::approval::ReplicatedRecord;
@@ -31,9 +31,6 @@ pub struct CatchupReport {
     pub durable_order: u64,
     pub term: AuthorityTerm,
 }
-
-/// Callback invoked when a strictly higher authority term forces step-down.
-pub type StepDownHook = Arc<dyn Fn(AuthorityTerm) + Send + Sync>;
 
 /// Deterministic Tier 1 follower applier and `QuorumReplica` RPC handler.
 ///
@@ -48,11 +45,6 @@ pub struct ReplicaApplier {
     runtime: Arc<dyn ApprovalApplyPort>,
     state: Arc<ReplState>,
     log: Arc<ReplicatedLog>,
-    coordinator: Mutex<Option<Weak<QuorumCoordinator>>>,
-    // A quorum elected us, but the current-term barrier still needs settlement.
-    establishing: Mutex<Option<(Arc<QuorumCoordinator>, ReplicatedBatch)>>,
-    on_step_down: Mutex<Option<StepDownHook>>,
-    confirmed: AtomicU64,
     contact: AtomicU64,
     presence: OnceLock<Arc<LeaderPresence>>,
     disks: Disks,
@@ -74,7 +66,11 @@ impl ReplicaApplier {
         disks: Disks,
     ) -> Result<Self> {
         let log = ReplicatedLog::new(group, replica, &runtime, catchup)?;
-        state.ensure_meta(group, replica, AuthorityTerm::ZERO)?;
+        let meta = state.ensure_meta(group, replica, AuthorityTerm::ZERO)?;
+        runtime.lane().send(Event::Follow)?;
+        runtime
+            .lane()
+            .send(Event::Observe(meta.current_term, meta.voted_for))?;
         if runtime.projected_order() > 0
             && (runtime.projected_order() > log.archive().last_order()
                 || state.configuration()?.is_some_and(|c| {
@@ -95,14 +91,27 @@ impl ReplicaApplier {
             runtime,
             state,
             log,
-            coordinator: Mutex::new(None),
-            establishing: Mutex::new(None),
-            on_step_down: Mutex::new(None),
-            confirmed: AtomicU64::new(0),
             contact: AtomicU64::new(0),
             presence: OnceLock::new(),
         };
         applier.reopen_committed()?;
+        let lane = applier.runtime.lane();
+        let last = applier.last_log();
+        let applied = applier.applied_order();
+        let committed = applier.log.committed_floor()?.min(last.order).max(applied);
+        if lane.snapshot().proposed.is_none() {
+            lane.send(Event::Recover(
+                applied,
+                committed,
+                (last.order > committed).then_some((
+                    Ticket {
+                        term: last.term,
+                        generation: 0,
+                    },
+                    last.order,
+                )),
+            ))?;
+        }
         if let Some(active) = applier.state.installed()?
             && let Some(held) = active.disks.get(&replica)
             && held
@@ -151,17 +160,6 @@ impl ReplicaApplier {
         Ok(())
     }
 
-    /// Optionally link a local Primary [`QuorumCoordinator`] via a `Weak` handle so
-    /// incoming higher-term RPCs step down leadership immediately.
-    fn attach_coordinator(&self, coordinator: &Arc<QuorumCoordinator>) {
-        *self.coordinator.lock() = Some(Arc::downgrade(coordinator));
-    }
-
-    /// Register a callback invoked whenever a strictly higher authority term deposes leadership.
-    pub fn set_step_down_hook(&self, hook: StepDownHook) {
-        *self.on_step_down.lock() = Some(hook);
-    }
-
     /// Share the member's record of its leader with this lane.
     pub fn set_leader_presence(&self, presence: Arc<LeaderPresence>) {
         let _ = self.presence.set(presence);
@@ -174,9 +172,24 @@ impl ReplicaApplier {
         }
     }
 
+    fn follow_leader(&self, term: AuthorityTerm, leader: ReplicaId) -> Result<crate::ReplMeta> {
+        let lane = self.runtime.lane();
+        lane.send(Event::Observe(term, None))?;
+        let meta = self.state.bind_leader(term, leader).inspect_err(|e| {
+            if !matches!(e, Error::Conflict(_)) {
+                let _ = lane.send(Event::Fail);
+            }
+        })?;
+        lane.send(Event::Observe(meta.current_term, meta.voted_for))?;
+        Ok(meta)
+    }
+
     fn require_projected(&self) -> Result<()> {
         let committed = self.log.committed_floor()?;
-        if self.applied_order() < committed && self.log.commit_through(committed)? < committed {
+        if self.applied_order() < committed
+            && (self.runtime.lane().snapshot().replicating()
+                || self.log.commit_through(committed)? < committed)
+        {
             return Err(Error::conflict("certified prefix awaits projection"));
         }
         Ok(())
@@ -187,10 +200,7 @@ impl ReplicaApplier {
     }
 
     pub fn current_term(&self) -> Result<AuthorityTerm> {
-        Ok(self
-            .state
-            .load_meta()?
-            .map_or(AuthorityTerm::ZERO, |m| m.current_term))
+        Ok(self.runtime.lane().snapshot().ticket.term)
     }
 
     /// The visible record prefix. A durable tail remains invisible until certification.
@@ -224,8 +234,16 @@ impl ReplicaApplier {
         let _guard = self.log.apply_lock.lock();
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _hold = probe.acquired();
-        let meta = self.state.advance_term(term)?;
-        self.notify_step_down(meta.current_term);
+        let lane = self.runtime.lane();
+        if term > lane.snapshot().ticket.term {
+            lane.send(Event::Observe(term, None))?;
+        }
+        let meta = self.state.advance_term(term).inspect_err(|_| {
+            let _ = lane.send(Event::Fail);
+        })?;
+        self.runtime
+            .lane()
+            .send(Event::Observe(meta.current_term, meta.voted_for))?;
         Ok(meta.current_term)
     }
 
@@ -370,15 +388,58 @@ impl ReplicaApplier {
                     .granted,
             }));
         }
-        let (meta, granted) = self.state.cast_vote(&request, last)?;
+        let lane = self.runtime.lane();
+        let decision =
+            crate::evaluate_vote_request(meta.current_term, meta.voted_for, last, &request);
+        let granted = decision.granted
+            && (decision.stepped_down || meta.leader.is_none_or(|id| id == request.candidate));
+        let vote = if granted {
+            decision.voted_for
+        } else if decision.stepped_down {
+            None
+        } else {
+            meta.voted_for
+        };
+        lane.send(Event::Observe(decision.term, vote))?;
+        let meta = self
+            .state
+            .persist_vote(meta, decision.term, vote)
+            .inspect_err(|_| {
+                let _ = lane.send(Event::Fail);
+            })?;
         if granted && request.candidate != self.replica {
             self.contact.fetch_add(1, Ordering::Release);
         }
-        self.notify_step_down(meta.current_term);
+        self.runtime
+            .lane()
+            .send(Event::Observe(meta.current_term, meta.voted_for))?;
         Ok(BallotReply::Vote(VoteReply {
             term: meta.current_term,
             granted,
         }))
+    }
+
+    pub fn campaign_lanes<'a>(
+        lanes: impl Iterator<Item = (u32, &'a Self)> + Clone,
+        peers: Vec<QuorumPeer>,
+        timeout: std::time::Duration,
+        transfer: bool,
+    ) -> Result<std::collections::BTreeMap<u32, Arc<QuorumCoordinator>>> {
+        let term = lanes
+            .clone()
+            .map(|(_, l)| l.runtime.lane().snapshot().ticket.term)
+            .max()
+            .unwrap_or_default()
+            .next()?;
+        lanes
+            .map(|(id, lane)| {
+                let mut config = QuorumConfig::new(lane.group, lane.replica);
+                config.term = term;
+                config.rpc_timeout = timeout;
+                config.transfer = transfer;
+                Ok((id, lane.campaign(config, peers.clone())?))
+            })
+            .collect()
     }
 
     pub fn campaign(
@@ -387,12 +448,14 @@ impl ReplicaApplier {
         peers: Vec<QuorumPeer>,
     ) -> Result<Arc<QuorumCoordinator>> {
         self.runtime.require_leadable()?;
-        let pending = self.establishing.lock().take();
-        if let Some((coord, barrier)) = pending
-            && !coord.is_stepped_down()
-            && self.current_term()? == coord.term()
+        let state = self.runtime.lane().snapshot();
+        if state.restricted || state.replicating() {
+            return Err(Error::conflict("lane unavailable for election"));
+        }
+        if let Some((coord, barrier, ticket)) = self.runtime.lane().resume()
+            && coord.term() >= config.term
         {
-            return self.establish(coord, barrier);
+            return self.establish(coord, barrier, ticket);
         }
         crate::election::campaign(self, config, peers)
     }
@@ -508,9 +571,11 @@ impl ReplicaApplier {
         config: QuorumConfig,
         peers: Vec<QuorumPeer>,
         elected: LogCursor,
+
         voters: Configuration,
+        ticket: Ticket,
     ) -> Result<Arc<QuorumCoordinator>> {
-        let (coordinator, barrier) = {
+        let (coordinator, barrier, ticket) = {
             let _guard = self.log.apply_lock.lock();
             if self.last_log() != elected {
                 return Err(Error::conflict("candidate log changed during election"));
@@ -524,25 +589,25 @@ impl ReplicaApplier {
                 voters,
                 self.presence.get().cloned(),
             )?;
-            self.attach_coordinator(&coordinator);
+            let ticket = self.runtime.lane().establish(coordinator.clone(), ticket)?;
             let barrier = coordinator.append_control(None)?;
-            (coordinator, barrier)
+            (coordinator, barrier, ticket)
         };
-        self.establish(coordinator, barrier)
+        self.establish(coordinator, barrier, ticket)
     }
 
     fn establish(
         &self,
         coordinator: Arc<QuorumCoordinator>,
         barrier: ReplicatedBatch,
+        ticket: Ticket,
     ) -> Result<Arc<QuorumCoordinator>> {
         let result = self.confirm_barrier(&coordinator, &barrier);
         if let Err(error) = result {
-            if !coordinator.is_stepped_down() && self.current_term()? == coordinator.term() {
-                *self.establishing.lock() = Some((coordinator, barrier));
-            }
+            self.runtime.lane().retain(ticket, barrier);
             return Err(error);
         }
+        self.runtime.lane().send(Event::Barrier(ticket))?;
         Ok(coordinator)
     }
 
@@ -727,12 +792,15 @@ impl ReplicaApplier {
     }
 
     fn coordinator_ref(&self) -> Option<Arc<QuorumCoordinator>> {
-        self.coordinator.lock().as_ref().and_then(Weak::upgrade)
+        self.runtime.lane().elected()
     }
 
     /// A follower needs live evidence that it has projected a decision from this term.
     pub fn expire_confirmation(&self) {
-        self.confirmed.store(0, Ordering::Release);
+        let _ = self
+            .runtime
+            .lane()
+            .send(Event::Confirm(AuthorityTerm::ZERO));
     }
     pub fn election_contact(&self) -> u64 {
         self.contact.load(Ordering::Acquire)
@@ -744,7 +812,7 @@ impl ReplicaApplier {
             .flatten()
     }
     pub fn confirmed_term(&self) -> AuthorityTerm {
-        AuthorityTerm(self.confirmed.load(Ordering::Acquire))
+        self.runtime.lane().snapshot().confirmed
     }
 
     fn confirm_projection(&self, term: AuthorityTerm, through: u64) -> Result<()> {
@@ -752,7 +820,10 @@ impl ReplicaApplier {
             cfg.is_voter(self.replica)
                 && cfg.store(self.replica) == Some(self.state.member(self.replica).store)
         }) {
-            self.confirmed.store(0, Ordering::Release);
+            let _ = self
+                .runtime
+                .lane()
+                .send(Event::Confirm(AuthorityTerm::ZERO));
             return Ok(());
         }
         if through > 0
@@ -760,25 +831,9 @@ impl ReplicaApplier {
             && self.applied_order() >= through
             && self.log.term_at(through)? == Some(term)
         {
-            self.confirmed.store(term.get(), Ordering::Release);
+            self.runtime.lane().send(Event::Confirm(term))?;
         }
         Ok(())
-    }
-
-    fn notify_step_down(&self, higher_term: AuthorityTerm) {
-        if higher_term > self.confirmed_term() {
-            self.confirmed.store(0, Ordering::Release);
-        }
-        let mut deposed = false;
-        if let Some(coord) = self.coordinator_ref()
-            && higher_term > coord.term()
-        {
-            coord.step_down(higher_term);
-            deposed = true;
-        }
-        if deposed && let Some(hook) = self.on_step_down.lock().clone() {
-            hook(higher_term);
-        }
     }
 
     /// Raft `AppendEntries`: accept `batch` only where this log matches the leader at
@@ -846,11 +901,13 @@ impl ReplicaApplier {
         if authority_term.is_none()
             && (rpc_term != meta.current_term || meta.leader != Some(batch.leader))
         {
-            meta = self.state.bind_leader(rpc_term, batch.leader)?;
-            self.notify_step_down(rpc_term);
+            meta = self.follow_leader(rpc_term, batch.leader)?;
         }
         if authority_term.is_none() {
             self.leader_heard(meta.current_term, batch.leader);
+        }
+        if self.runtime.lane().snapshot().replicating() {
+            return Err(Error::conflict("local publication in progress; retry"));
         }
         let gap = |cursor: LogCursor| ReplicateReply::LogGap {
             term: meta.current_term,
@@ -1054,15 +1111,15 @@ impl QuorumReplica for ReplicaApplier {
             return Err(Error::conflict("read fence sender is not a voter"));
         }
         if request.term > meta.current_term || meta.leader.is_none() {
-            meta = self.state.bind_leader(request.term, request.leader)?;
-            self.notify_step_down(request.term);
+            meta = self.follow_leader(request.term, request.leader)?;
         }
         if meta.leader.is_some_and(|leader| leader != request.leader) {
             return Err(Error::conflict("fence sender does not lead this term"));
         }
         self.leader_heard(meta.current_term, request.leader);
-        if let Some(through) =
-            leader_match.through(meta.current_term, request.leader, request.read_order)
+        if !self.runtime.lane().snapshot().replicating()
+            && let Some(through) =
+                leader_match.through(meta.current_term, request.leader, request.read_order)
         {
             self.log.commit_through(through)?;
         }

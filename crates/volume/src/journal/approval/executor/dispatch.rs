@@ -80,6 +80,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         };
         let is_mutation = lane.is_some();
         let published_mask = Cell::new(0u8);
+        let undecided_mask = Cell::new(0u8);
         let attempted_mask = Cell::new(0u8);
         let work = match (plan, lane.as_ref()) {
             (DispatchPlan::Mutations(batch), Some(lane)) => Work::Mutations(
@@ -88,6 +89,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
                     lane,
                     batch_len: count,
                     published_mask: &published_mask,
+                    undecided_mask: &undecided_mask,
                     attempted_mask: &attempted_mask,
                     journal: &self.journal,
                 },
@@ -133,7 +135,10 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    if must_fence(error, phase) {
+                    if must_fence(error, phase)
+                        && !(undecided_mask.get() & bit != 0
+                            && matches!(error, Error::OutcomeUnknown(_)))
+                    {
                         self.journal.fence_with("reconcile", error);
                     }
                     if phase == WritePhase::Published {

@@ -1,10 +1,12 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::super::{BatchItems, tests::open_pair};
 use super::*;
+use crate::fault::WritePhase::{self, *};
 use crate::journal::{
     approval::Decision,
     tests::{create_pool, reopen_pool},
 };
+use model::ErrorKind::OutcomeUnknown;
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Resource {
@@ -75,12 +77,6 @@ fn approve_batch_bytes(
         }
     }
     outcomes
-}
-
-fn single_outcome<T>(batch: Option<BatchOutcomes<T>>) -> Option<(Receipt, Result<T>)> {
-    let batch = batch?;
-    assert_eq!(batch.len(), 1);
-    batch.into_iter().next()
 }
 
 type TestExecutor = Executor<[Access<Resource>; 1], u8, 8>;
@@ -167,148 +163,136 @@ fn batch_dispatch_rejects_stale_item_without_failing_survivors() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn replicated_headers_and_post_durable_failures_fail_closed() -> Result<()> {
-    for fail_projection in [false, true] {
-        let dir = tempfile::tempdir()?;
-        let (_store, executor) = open_executor(dir.path())?;
-        let r = executor.register(range(Resource::Volume(1), 0, 1))?;
-        executor.prepared(r, b'r')?;
-
-        let outcome = single_outcome(executor.dispatch_batch(Duration::ZERO, |work| {
+fn check_worker(
+    run: impl FnOnce(BatchPublication<'_>, &mut BatchItems<Vec<u8>>) -> Result<()>,
+    phase: WritePhase,
+    expected: model::ErrorKind,
+    fenced: bool,
+) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (store, executor) = open_executor(dir.path())?;
+    let r = executor.register(range(Resource::Volume(1), 0, 1))?;
+    executor.prepared(r, b'r')?;
+    let outcomes = executor
+        .dispatch_batch(Duration::ZERO, |work| {
             let Work::Mutations(items, publication) = work else {
-                panic!("expected mutations")
+                unreachable!()
             };
-            let (receipt, byte) = items.into_iter().next().unwrap();
-            let enc = [vec![0; Decision::HEADER_BYTES], bound(&[byte], 3)].concat();
-            let mut batch = BatchItems::single((byte, enc));
-            let res = publication.commit_batch_replicated(
-                3,
-                &mut batch,
-                |(b, e): &mut (u8, Vec<u8>)| BatchRecord {
-                    batch_index: 0,
-                    epoch: 7,
-                    encoded: e.as_mut_slice(),
-                    descriptor: &[],
-                    payload: std::slice::from_ref(b),
-                },
-                |_, published| {
-                    let raw = published[0].mutation();
-                    assert_eq!(&raw[..4], b"GJA1");
-                    assert_eq!(&raw[4..12], &1u64.to_be_bytes());
-                    assert_eq!(&raw[12..20], &7u64.to_be_bytes());
-                    assert_eq!(&raw[20..28], &3u64.to_be_bytes());
-                    assert_eq!(&raw[44..52], &1u64.to_be_bytes());
-                    assert_eq!(&raw[Decision::HEADER_BYTES..], bound(b"r", 3));
-                    assert_eq!(Decision::decode(&published[0])?.descriptor()?, b"r");
-                    if fail_projection {
-                        Ok(())
-                    } else {
-                        Err(Error::Conflict("quorum lost".into()))
-                    }
-                },
-                |_, _, _| Ok(()),
-                |_, _, _, _| Err(Error::Io(std::io::Error::other("proj failed"))),
-            );
-            BatchOutcomes::single((receipt, res.map(|_| ())))
-        })?)
+            let term = if phase == Published { 1 } else { 3 };
+            let enc = [vec![0; Decision::HEADER_BYTES], bound(&[items[0].1], term)].concat();
+            BatchOutcomes::single((items[0].0, run(publication, &mut BatchItems::single(enc))))
+        })?
         .unwrap();
-        assert!(matches!(outcome.1, Err(Error::OutcomeUnknown(_))));
-        assert!(matches!(
-            executor.pending_status(),
-            Err(Error::OutcomeUnknown(_))
-        ));
+    let kind = outcomes[0].1.as_ref().unwrap_err().kind();
+    assert_eq!(
+        kind,
+        if fenced { OutcomeUnknown } else { expected },
+        "{phase:?} {expected:?}"
+    );
+    assert_eq!(
+        matches!(executor.pending_status(), Err(Error::OutcomeUnknown(_))),
+        fenced
+    );
+    if phase != Published {
         assert_eq!(executor.visible_sequences(), [0, 0]);
+    }
+    if !fenced {
+        assert!(!store.is_fenced());
+        executor.pending_status()?;
+        if expected == OutcomeUnknown {
+            let log = executor.read_log(0, None, 1, usize::MAX, true)?;
+            assert_eq!(log.entries[0].payload.as_deref(), Some(b"r".as_slice()));
+        }
     }
     Ok(())
 }
 
-/// Dispatch one mutation whose worker optionally attempts a publication that the lane
-/// rejects before any byte is written, then reports `reported` as the item outcome.
-fn dispatch_failed_item(
-    executor: &TestExecutor,
-    attempt_publication: bool,
-    reported: Error,
-) -> Result<Result<u64>> {
-    let receipt = executor.register(range(Resource::Volume(1), 0, 1))?;
-    executor.prepared(receipt, b'x')?;
-    let mut reported = Some(reported);
-    let outcome = single_outcome(executor.dispatch_batch(Duration::ZERO, |work| {
-        let Work::Mutations(items, publication) = work else {
-            panic!("expected mutations")
-        };
-        let (receipt, _) = items.into_iter().next().expect("one item");
-        if attempt_publication {
-            let mut batch = BatchItems::single([0u8; 1]);
-            let rejected = publication.commit_batch(
-                &mut batch,
-                |enc: &mut [u8; 1]| BatchRecord {
-                    batch_index: 0,
-                    epoch: 1,
-                    encoded: enc.as_mut_slice(),
-                    descriptor: &[],
-                    payload: &[],
-                },
-                |_, _, _, _| Ok(()),
-            );
-            assert!(matches!(rejected, Err(Error::InvalidArgument(_))));
-        }
-        BatchOutcomes::single((receipt, Err(reported.take().expect("reported once"))))
-    })?)
-    .expect("one item dispatched");
-    Ok(outcome.1)
+fn record(encoded: &mut Vec<u8>) -> BatchRecord<'_> {
+    BatchRecord {
+        batch_index: 0,
+        epoch: 7,
+        encoded,
+        descriptor: &[],
+        payload: b"r",
+    }
+}
+
+#[test]
+fn replicated_headers_and_post_durable_failures_fail_closed() -> Result<()> {
+    for reply in [Ok(true), Ok(false), Err(Error::conflict("quorum lost"))] {
+        let delayed = matches!(reply, Ok(false));
+        let mut projected = false;
+        let accepted = matches!(reply, Ok(true));
+        check_worker(
+            |publication, batch| {
+                publication
+                    .commit_batch_replicated(
+                        3,
+                        batch,
+                        record,
+                        |_, published| {
+                            let raw = published[0].mutation();
+                            assert_eq!(&raw[..4], b"GJA1");
+                            for (offset, value) in [(4, 1u64), (12, 7), (20, 3), (44, 1)] {
+                                assert_eq!(&raw[offset..offset + 8], &value.to_be_bytes());
+                            }
+                            assert_eq!(&raw[Decision::HEADER_BYTES..], bound(b"r", 3));
+                            assert_eq!(Decision::decode(&published[0])?.descriptor()?, b"r");
+                            reply
+                        },
+                        |_, _, _| Ok(()),
+                        |_, _, _, _| {
+                            projected = true;
+                            Err(Error::Io(std::io::Error::other("projection")))
+                        },
+                    )
+                    .map(drop)
+            },
+            Staged,
+            OutcomeUnknown,
+            !delayed,
+        )?;
+        assert_eq!(projected, accepted);
+    }
+    Ok(())
 }
 
 #[test]
 fn worker_outcomes_fence_by_the_phase_their_publication_reached() -> Result<()> {
-    for definite in [
-        Error::Conflict("stale epoch".into()),
-        Error::Corruption("bad request state".into()),
-        Error::Io(std::io::Error::other("read failed")),
-        Error::backend_message("opaque"),
+    let definite = [false, false, true];
+    let uncertain = [false, true, true];
+    for (error, fences) in [
+        (Error::Unauthorized, definite),
+        (Error::NotFound, definite),
+        (Error::InvalidArgument("invalid".into()), definite),
+        (Error::conflict("stale"), definite),
+        (Error::ResourceExhausted("full".into()), definite),
+        (Error::corruption("partial"), uncertain),
+        (Error::Io(std::io::Error::other("write")), uncertain),
+        (Error::backend_message("opaque"), uncertain),
+        (Error::outcome_unknown("lost"), [true; 3]),
     ] {
-        let dir = tempfile::tempdir()?;
-        let (_store, executor) = open_executor(dir.path())?;
-        let kind = definite.kind();
-        let outcome = dispatch_failed_item(&executor, false, definite)?;
-        assert_eq!(outcome.map_err(|e| e.kind()), Err(kind));
-        assert!(executor.pending_status().is_ok(), "{kind:?} fenced");
-    }
-    {
-        let dir = tempfile::tempdir()?;
-        let (_store, executor) = open_executor(dir.path())?;
-        let outcome = dispatch_failed_item(&executor, false, Error::OutcomeUnknown("lost".into()))?;
-        assert!(matches!(outcome, Err(Error::OutcomeUnknown(_))));
-        assert!(matches!(
-            executor.pending_status(),
-            Err(Error::OutcomeUnknown(_))
-        ));
-    }
-    {
-        let dir = tempfile::tempdir()?;
-        let (_store, executor) = open_executor(dir.path())?;
-        let outcome = dispatch_failed_item(
-            &executor,
-            true,
-            Error::InvalidArgument("approval decision outside proof size bound".into()),
-        )?;
-        assert!(matches!(outcome, Err(Error::InvalidArgument(_))));
-        assert!(executor.pending_status().is_ok());
-    }
-    for uncertain in [
-        Error::Corruption("partial payload".into()),
-        Error::Io(std::io::Error::other("payload write failed")),
-        Error::backend_message("opaque"),
-    ] {
-        let dir = tempfile::tempdir()?;
-        let (_store, executor) = open_executor(dir.path())?;
-        let kind = uncertain.kind();
-        let outcome = dispatch_failed_item(&executor, true, uncertain)?;
-        assert!(matches!(outcome, Err(Error::OutcomeUnknown(_))), "{kind:?}");
-        assert!(
-            matches!(executor.pending_status(), Err(Error::OutcomeUnknown(_))),
-            "{kind:?} did not fence"
-        );
+        for (phase, fenced) in [Admission, Staged, Published].into_iter().zip(fences) {
+            check_worker(
+                |publication, batch| {
+                    if phase == Staged {
+                        batch[0].clear();
+                    }
+                    if phase != Admission {
+                        let result = publication.commit_batch(batch, record, |_, _, _, _| Ok(()));
+                        if phase == Staged {
+                            assert!(matches!(result, Err(Error::InvalidArgument(_))));
+                        } else {
+                            result.unwrap();
+                        }
+                    }
+                    Err(error.duplicate())
+                },
+                phase,
+                error.kind(),
+                fenced,
+            )?;
+        }
     }
     Ok(())
 }

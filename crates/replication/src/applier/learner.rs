@@ -64,7 +64,7 @@ impl ReplicaApplier {
         if term != req.term || cfg.store(req.learner.replica) != Some(req.learner.store) {
             return Err(Error::conflict("unknown checkpoint requester"));
         }
-        let order = (req.page == 0).then(|| leader.lock_batch_order());
+        let order = (req.page == 0).then(|| leader.order_batch()).transpose()?;
         let mut active = leader
             .transfer
             .try_lock()
@@ -252,7 +252,10 @@ impl ReplicaApplier {
         {
             return Err(Error::conflict("member advanced during transfer"));
         }
-        self.state.bind_leader(term, peer.replica_id())?;
+        let meta = self.state.bind_leader(term, peer.replica_id())?;
+        self.runtime
+            .lane()
+            .send(crate::lane::Event::Observe(term, meta.voted_for))?;
         self.runtime.install_checkpoint(cursor, &mut rows)?;
         *matched = Default::default();
         self.runtime.restore_checkpoint()?;
