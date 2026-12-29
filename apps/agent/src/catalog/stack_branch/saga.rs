@@ -4,7 +4,10 @@
 
 use super::{Recovery, StackBranchService, cut::PlanIndex, lease_expired, registry::StackRow};
 use contracts::{
-    branch::{AsOfPoint, BranchOwner, BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq},
+    branch::{
+        AsOfPoint, BranchOwner, BranchPort, BranchRef, BranchScope, CreateBranchReq,
+        DeleteBranchReq,
+    },
     branch_stack::{
         CreateStackReq, DeleteStackReq, MemberService, MemberSpec, StackAuthContext,
         StackBranchError, StackBranchResult, StackMember, StackRef, StackState,
@@ -304,66 +307,15 @@ impl StackBranchService {
         for idx in start..total {
             self.heartbeat(&mut row)?;
 
-            #[cfg(test)]
-            if let Some(hook) = &self.fault_hook {
-                match hook(super::SagaFaultPoint::CreateMember(
-                    idx,
-                    &row.stack.members[idx],
-                )) {
-                    super::SagaFaultAction::Continue => {}
-                    super::SagaFaultAction::Fail(msg) => {
-                        let label = member_label(&row.stack.members[idx]);
-                        return self.enter_compensation(row, &label, msg);
-                    }
-                    super::SagaFaultAction::SimulateCrash => {
-                        return Err(StackBranchError::Internal(
-                            "simulated process crash during stack create saga".into(),
-                        ));
-                    }
+            let created = match self.create_member_branch_fenced(&row, idx, &owner) {
+                Err(StackBranchError::MemberCreateFailed { member, message }) => {
+                    return self.enter_compensation(row, member, message);
                 }
-            }
-
-            let member = row.stack.members[idx].clone();
-            let label = member_label(&member);
-            if let Err(msg) = self.verify_member_identity(&row.stack.account, &member) {
-                return self.enter_compensation(row, &label, msg);
-            }
-            let cut = &row.shard_cuts[row.index.member_cuts[idx]];
-            if !cut.anchored {
-                return self.enter_compensation(
-                    row,
-                    &label,
-                    format!("missing anchored cut for shard {}", member.shard_id),
-                );
+                result => result?,
             };
-            let point = match (member.service, cut.latest) {
-                (MemberService::Rdb, true) => AsOfPoint::Generation(member.base_generation),
-                (MemberService::Rdb, false) => AsOfPoint::TimestampMs(member.base_timestamp_ms),
-                _ => AsOfPoint::Generation(cut.base_generation),
-            };
-
-            match self.create_member_branch_fenced(
-                &member,
-                row.index.identities[idx].dataset(),
-                &row.stack.stack_id,
-                row.lease_epoch,
-                point,
-                &owner,
-            ) {
-                Ok((base_generation, base_timestamp_ms)) => {
-                    row.stack.members[idx].base_generation = base_generation;
-                    row.stack.members[idx].base_timestamp_ms = base_timestamp_ms;
-                    self.advance(&mut row, idx)?;
-                }
-                Err(MemberMutationErr::Fenced) => {
-                    return Err(StackBranchError::StackBusy {
-                        state: row.stack.state,
-                    });
-                }
-                Err(MemberMutationErr::Failed(msg)) => {
-                    return self.enter_compensation(row, &label, msg);
-                }
-            }
+            row.stack.members[idx].base_generation = created.base_generation;
+            row.stack.members[idx].base_timestamp_ms = created.base_timestamp_ms;
+            self.advance(&mut row, idx)?;
         }
 
         // Phase 3: All member branches now hold their own `\x82branch_pin/` entries.
@@ -379,19 +331,17 @@ impl StackBranchService {
     fn enter_compensation(
         &self,
         mut row: StackRow,
-        member: &str,
+        member: impl Into<String>,
         message: String,
     ) -> StackBranchResult<StackRef> {
+        let member = member.into();
         row.stack.state = StackState::Compensating;
         row.stack.error = Some(format!("{member}: {message}"));
         let now = self.ensure_lease_active(&row)?;
         self.registry.takeover(&mut row, now)?;
 
         self.drive_compensate_saga(row)?;
-        Err(StackBranchError::MemberCreateFailed {
-            member: member.to_owned(),
-            message,
-        })
+        Err(StackBranchError::MemberCreateFailed { member, message })
     }
 
     fn drive_compensate_saga(&self, mut row: StackRow) -> StackBranchResult<StackRef> {
@@ -552,16 +502,46 @@ impl StackBranchService {
 
     fn create_member_branch_fenced(
         &self,
-        member: &StackMember,
-        dataset: Option<model::DatasetId>,
-        stack_id: &str,
-        lease_epoch: u64,
-        point: AsOfPoint,
+        row: &StackRow,
+        idx: usize,
         owner: &BranchOwner,
-    ) -> Result<(u64, u64), MemberMutationErr> {
-        let shard = self
-            .healthy_shard_by_id(member.shard_id)
-            .map_err(MemberMutationErr::Failed)?;
+    ) -> StackBranchResult<BranchRef> {
+        let member = &row.stack.members[idx];
+        let failed = |message| StackBranchError::MemberCreateFailed {
+            member: format!("{}:{}", member.service, member.resource),
+            message,
+        };
+        let busy = || StackBranchError::StackBusy {
+            state: row.stack.state,
+        };
+        #[cfg(test)]
+        if let Some(hook) = &self.fault_hook {
+            match hook(super::SagaFaultPoint::CreateMember(idx, member)) {
+                super::SagaFaultAction::Continue => {}
+                super::SagaFaultAction::Fail(msg) => return Err(failed(msg)),
+                super::SagaFaultAction::SimulateCrash => {
+                    return Err(StackBranchError::Internal(
+                        "simulated process crash during stack create saga".into(),
+                    ));
+                }
+            }
+        }
+        self.verify_member_identity(&row.stack.account, member)
+            .map_err(failed)?;
+        let cut = &row.shard_cuts[row.index.member_cuts[idx]];
+        if !cut.anchored {
+            return Err(failed(format!(
+                "missing anchored cut for shard {}",
+                member.shard_id
+            )));
+        }
+        let point = match (member.service, cut.latest) {
+            (MemberService::Rdb, true) => AsOfPoint::Generation(member.base_generation),
+            (MemberService::Rdb, false) => AsOfPoint::TimestampMs(member.base_timestamp_ms),
+            _ => AsOfPoint::Generation(cut.base_generation),
+        };
+        let stack_id = &row.stack.stack_id;
+        let shard = self.healthy_shard_by_id(member.shard_id).map_err(failed)?;
         let req = CreateBranchReq {
             branch_id: member.branch_id.clone(),
             parent_branch: None,
@@ -574,9 +554,9 @@ impl StackBranchService {
             let db = self
                 .branch_router
                 .database_port(&session)
-                .map_err(|e| MemberMutationErr::Failed(e.to_string()))?
+                .map_err(|e| failed(e.to_string()))?
                 .for_stack(stack_id);
-            let created = match db.get_branch(&member.branch_id) {
+            return match db.get_branch(&member.branch_id) {
                 Err(Error::NotFound) => db.create_branch(&req),
                 Ok(existing)
                     if existing.scope != req.scope
@@ -587,31 +567,28 @@ impl StackBranchService {
                             AsOfPoint::Latest => true,
                         } =>
                 {
-                    return Err(MemberMutationErr::Fenced);
+                    return Err(busy());
                 }
                 result => result,
             }
-            .map_err(|e| MemberMutationErr::Failed(e.to_string()))?;
-            return Ok((created.base_generation, created.base_timestamp_ms));
+            .map_err(|e| failed(e.to_string()));
         }
-        match self
-            .branch_router
+        let dataset = row.index.identities[idx].dataset();
+        self.branch_router
             .install_local(&req, &shard, Some(stack_id), |store, hold| {
                 let _admission = dataset.map(|id| self.catalog.enter(id)).transpose()?;
-                store.install_member(&req, stack_id, lease_epoch, dataset, hold, || {
+                store.install_member(&req, stack_id, row.lease_epoch, dataset, hold, || {
                     crate::runtime::rdb::branch_inventory(
                         self.branch_router.router(),
                         store.store(),
                         &req.branch_id,
                     )
                 })
-            }) {
-            Ok(created) => Ok((created.base_generation, created.base_timestamp_ms)),
-            Err(Error::Conflict(_) | Error::FeatureNotActive) => Err(MemberMutationErr::Fenced),
-            Err(err) => Err(MemberMutationErr::Failed(format!(
-                "create member branch: {err}"
-            ))),
-        }
+            })
+            .map_err(|err| match err {
+                Error::Conflict(_) | Error::FeatureNotActive => busy(),
+                err => failed(format!("create member branch: {err}")),
+            })
     }
 
     pub(super) fn delete_member_branch_fenced(
@@ -700,11 +677,6 @@ impl StackBranchService {
     }
 }
 
-enum MemberMutationErr {
-    Fenced,
-    Failed(String),
-}
-
 pub(super) fn member_scope(service: MemberService, resource: &str) -> BranchScope {
     match service {
         MemberService::S3 => BranchScope::Bucket(resource.to_owned()),
@@ -714,10 +686,6 @@ pub(super) fn member_scope(service: MemberService, resource: &str) -> BranchScop
             BranchScope::Table(contracts::table::platform_specs::KVSTORE_DATA_TABLE.into())
         }
     }
-}
-
-fn member_label(member: &StackMember) -> String {
-    format!("{}:{}", member.service, member.resource)
 }
 
 fn matches_create_replay(
