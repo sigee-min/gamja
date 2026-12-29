@@ -165,22 +165,46 @@ export function useAsyncAction(options?: UseAsyncActionOptions): AsyncActionStat
 }
 
 /**
- * Single-flight async action that reports unhandled errors through the
- * notification dock and ignores overlapping calls while in flight.
+ * Single-flight async action that reports errors through the notification dock
+ * even after the component unmounts, keeps state updates guarded, and ignores
+ * overlapping calls while in flight.
  */
 export function useNotifiedAction() {
   const { done, failed } = useNotifications();
-  const { loading, run: runAction } = useAsyncAction();
+  const [loading, setLoading] = React.useState(false);
+  const mountedRef = React.useRef(true);
+  const inFlightRef = React.useRef(false);
+
+  React.useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const run = React.useCallback(
     async <T,>(
       operation: Operation,
-      task: (signal: AbortSignal) => Promise<T>,
+      task: () => Promise<T>,
     ): Promise<AsyncActionResult<T>> => {
-      if (loading) return { ok: false, error: null, aborted: true };
-      return runAction(task, { onError: (err) => failed(operation, err) });
+      if (inFlightRef.current) return { ok: false, error: null, aborted: true };
+      inFlightRef.current = true;
+      if (mountedRef.current) setLoading(true);
+      try {
+        const value = await task();
+        return { ok: true, value };
+      } catch (err) {
+        if (isAbortError(err)) {
+          return { ok: false, error: null, aborted: true };
+        }
+        failed(operation, err);
+        return { ok: false, error: defaultErrorMessage(err), aborted: false };
+      } finally {
+        inFlightRef.current = false;
+        if (mountedRef.current) setLoading(false);
+      }
     },
-    [loading, runAction, failed],
+    [failed],
   );
 
   return { loading, run, done, failed };
