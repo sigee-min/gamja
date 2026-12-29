@@ -11,7 +11,7 @@ pub const ECR_CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 
 /// Standard AWS ECR JSON 1.1 error codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EcrErrorCode {
+pub(crate) enum EcrErrorCode {
     RepositoryNotFoundException,
     RepositoryAlreadyExistsException,
     RepositoryNotEmptyException,
@@ -27,7 +27,7 @@ pub enum EcrErrorCode {
 }
 
 impl EcrErrorCode {
-    pub const fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Self::RepositoryNotFoundException => "RepositoryNotFoundException",
             Self::RepositoryAlreadyExistsException => "RepositoryAlreadyExistsException",
@@ -44,7 +44,7 @@ impl EcrErrorCode {
         }
     }
 
-    pub const fn status(self) -> u16 {
+    const fn status(self) -> u16 {
         match self {
             Self::ServerException => 500,
             _ => 400,
@@ -55,33 +55,33 @@ impl EcrErrorCode {
 /// Wire-ready AWS ECR JSON 1.1 error.
 #[derive(Clone, Debug)]
 pub struct EcrError {
-    pub code: EcrErrorCode,
-    pub message: String,
+    pub(crate) code: EcrErrorCode,
+    pub(crate) message: String,
 }
 
 impl EcrError {
-    pub fn new(code: EcrErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: EcrErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
         }
     }
 
-    pub fn repository_not_found(repo: &str) -> Self {
+    pub(crate) fn repository_not_found(repo: &str) -> Self {
         Self::new(
             EcrErrorCode::RepositoryNotFoundException,
             format!("The repository with name '{repo}' does not exist in the registry"),
         )
     }
 
-    pub fn repository_already_exists(repo: &str) -> Self {
+    pub(crate) fn repository_already_exists(repo: &str) -> Self {
         Self::new(
             EcrErrorCode::RepositoryAlreadyExistsException,
             format!("The repository with name '{repo}' already exists in the registry"),
         )
     }
 
-    pub fn repository_not_empty(repo: &str) -> Self {
+    pub(crate) fn repository_not_empty(repo: &str) -> Self {
         Self::new(
             EcrErrorCode::RepositoryNotEmptyException,
             format!(
@@ -90,11 +90,11 @@ impl EcrError {
         )
     }
 
-    pub fn image_not_found(detail: impl Into<String>) -> Self {
+    pub(crate) fn image_not_found(detail: impl Into<String>) -> Self {
         Self::new(EcrErrorCode::ImageNotFoundException, detail)
     }
 
-    pub fn image_tag_already_exists(tag: &str, repo: &str) -> Self {
+    pub(crate) fn image_tag_already_exists(tag: &str, repo: &str) -> Self {
         Self::new(
             EcrErrorCode::ImageTagAlreadyExistsException,
             format!(
@@ -103,11 +103,11 @@ impl EcrError {
         )
     }
 
-    pub fn invalid_parameter(detail: impl Into<String>) -> Self {
+    pub(crate) fn invalid_parameter(detail: impl Into<String>) -> Self {
         Self::new(EcrErrorCode::InvalidParameterException, detail)
     }
 
-    pub fn layers_not_found(detail: impl Into<String>) -> Self {
+    pub(crate) fn layers_not_found(detail: impl Into<String>) -> Self {
         Self::new(EcrErrorCode::LayersNotFoundException, detail)
     }
 
@@ -119,11 +119,11 @@ impl EcrError {
         Self::new(EcrErrorCode::UnrecognizedClientException, detail)
     }
 
-    pub fn limit_exceeded(detail: impl Into<String>) -> Self {
+    pub(crate) fn limit_exceeded(detail: impl Into<String>) -> Self {
         Self::new(EcrErrorCode::LimitExceededException, detail)
     }
 
-    pub fn unsupported_operation(detail: impl Into<String>) -> Self {
+    pub(crate) fn unsupported_operation(detail: impl Into<String>) -> Self {
         Self::new(EcrErrorCode::UnsupportedOperation, detail)
     }
 

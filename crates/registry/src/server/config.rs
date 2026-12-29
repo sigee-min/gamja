@@ -18,7 +18,7 @@ impl PersistentState {
 }
 
 pub struct Config {
-    pub plane: Option<Arc<dyn crate::PlaneAdmissionHook>>,
+    pub plane: Option<Arc<dyn contracts::stream_admission::PlaneAdmissionHook>>,
     pub dataset: DatasetId,
     pub public_origin: Option<String>,
     pub max_connections: usize,

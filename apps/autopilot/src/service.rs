@@ -10,7 +10,7 @@ use crate::{
 };
 use arc_swap::ArcSwap;
 use autopilot::{
-    AlertEvent, AutopilotConfig, AutopilotDurabilityPort, AutopilotEngine, CompletedTier2Review,
+    AlertEvent, AskOperation, AutopilotConfig, AutopilotEngine, CompletedTier2Review,
     HumanApprovalCard, OperatorAnswer, PlatformTableAutopilotStore, PreparedAsk, PreparedReview,
     TicketOutcome, Tier2ApprovalMode, now_ms, scrub_outbound,
 };
@@ -50,12 +50,8 @@ impl AutopilotService {
         store: Arc<PlatformTableAutopilotStore>,
     ) -> Result<Self> {
         let llm_enabled = config.is_llm_enabled();
-        let mut engine = AutopilotEngine::with_durability(
-            config,
-            backend.clone(),
-            store as Arc<dyn AutopilotDurabilityPort>,
-        )
-        .map_err(Error::backend)?;
+        let mut engine = AutopilotEngine::with_durability(config, backend.clone(), store)
+            .map_err(Error::backend)?;
         engine.suspend_writes();
         let initial_snapshot = Arc::new(AutopilotReadSnapshot::from_engine(&engine));
         Ok(Self {
@@ -403,7 +399,7 @@ impl AutopilotService {
             ));
         }
 
-        let op = autopilot::engine::AskOperation::new(
+        let op = AskOperation::new(
             actor,
             req.request_id.as_deref(),
             &req.question,

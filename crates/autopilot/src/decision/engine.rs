@@ -50,11 +50,6 @@ impl Default for DecisionEngine {
 }
 
 impl DecisionEngine {
-    /// Reject invalid input before exposing an engine capable of matching rules.
-    pub fn new(rules: RuleSet) -> Result<Self, String> {
-        ValidatedRules::new(rules).map(Self::from_validated)
-    }
-
     pub fn with_builtin_rules() -> Self {
         Self::from_validated(ValidatedRules(RuleSet::default_builtin()))
     }

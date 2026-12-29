@@ -114,10 +114,6 @@ impl IncidentCoalescer {
         }
     }
 
-    pub fn window_ms(&self) -> u64 {
-        self.window_ms
-    }
-
     pub fn active_incidents(&self) -> Vec<Arc<CoalescedIncident>> {
         self.expiry_order
             .values()
@@ -127,12 +123,6 @@ impl IncidentCoalescer {
                     .map(|entry| Arc::clone(&entry.incident))
             })
             .collect()
-    }
-
-    pub fn get(&self, incident_id: &str) -> Option<&CoalescedIncident> {
-        self.incidents
-            .get(incident_id)
-            .map(|entry| entry.incident.as_ref())
     }
 
     /// Ingest an alert, opening a root ticket or suppressing a duplicate within the window.

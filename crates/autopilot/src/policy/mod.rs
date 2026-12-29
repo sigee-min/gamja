@@ -12,7 +12,7 @@ pub use descriptor::{
 };
 pub(crate) use gate::normalize_name;
 pub use gate::{PolicyDecision, PolicyGate, check_maintenance_gate};
-pub use registry::{FunctionSchema, ToolDefinition, ToolRegistry};
+pub use registry::{ToolDefinition, ToolRegistry};
 pub use tier1::{
     ActionTier, DEFAULT_WORM_RETAIN_SECS, MAX_REBALANCE_MBPS, MAX_SCRUB_IOPS, MIN_REBALANCE_MBPS,
     MIN_SCRUB_IOPS, Tier0Tool, Tier1Action,

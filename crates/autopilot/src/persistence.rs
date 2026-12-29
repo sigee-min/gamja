@@ -79,9 +79,8 @@ struct ReplicaLeaseRecord {
 
 /// Result of committing engine state. Only pre-publication admission returns
 /// [`Self::CapacityExhausted`]; every `Err` is treated as uncertain.
-#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CommitOutcome {
+pub(crate) enum CommitOutcome {
     Committed(u64, usize),
     CapacityExhausted,
 }
@@ -97,56 +96,6 @@ impl CommitOutcome {
             Self::CapacityExhausted => Err(Self::capacity_message()),
         }
     }
-}
-
-/// Hexagonal durability and fencing port consumed by [`crate::AutopilotEngine`].
-pub trait AutopilotDurabilityPort: Send + Sync {
-    fn held_epoch(&self) -> Option<u64>;
-    fn load_mode(&self) -> std::result::Result<Option<Tier2ApprovalMode>, String>;
-    fn save_mode(&self, mode: Tier2ApprovalMode) -> std::result::Result<(), String>;
-    fn load_engine_state(&self)
-    -> std::result::Result<Option<(u64, PersistedEngineState)>, String>;
-    fn capture(&self, revision: u64) -> std::result::Result<CommitFence, String>;
-    fn commit(
-        &self,
-        fence: &CommitFence,
-        write: StateWrite<'_>,
-    ) -> std::result::Result<u64, String>;
-    /// Ports without incremental storage can still consume an owned snapshot.
-    fn commit_engine(
-        &self,
-        fence: &CommitFence,
-        engine: &crate::AutopilotEngine,
-    ) -> std::result::Result<u64, String> {
-        let state = PersistedEngineState {
-            approval_window: Some(engine.circuit_breaker().window.clone()),
-            asks: engine.asks.clone(),
-            outbox: engine.outbox.clone(),
-            cards: engine.cards.iter().map(|c| c.as_ref().clone()).collect(),
-            next_card_seq: engine.next_card_seq,
-            prescriptions: engine.decision.list_prescriptions(),
-            audit_entries: engine.audit.entries().iter().cloned().collect(),
-            audit_checkpoint: engine.audit.checkpoint(),
-        };
-        self.commit(fence, StateWrite::Snapshot(&state))
-    }
-    #[doc(hidden)]
-    fn commit_engine_outcome(
-        &self,
-        fence: &CommitFence,
-        engine: &crate::AutopilotEngine,
-    ) -> std::result::Result<CommitOutcome, String> {
-        self.commit_engine(fence, engine)
-            .map(|revision| CommitOutcome::Committed(revision, engine.cards.len()))
-    }
-    fn reserve_effect(
-        &self,
-        _fence: &CommitFence,
-        _event: &crate::engine::outbox::Event,
-    ) -> std::result::Result<u64, String> {
-        Err("durable effect reservations unavailable".into())
-    }
-    fn verify_replica_fence(&self) -> std::result::Result<u64, String>;
 }
 
 /// Distributed `_gamja.autopilot.{leases,state,audit}` store with conditional `ConditionExpression`
@@ -216,10 +165,6 @@ impl PlatformTableAutopilotStore {
         self
     }
 
-    pub fn holder_id(&self) -> &str {
-        &self.holder_id
-    }
-
     pub fn held_epoch(&self) -> Option<u64> {
         self.held_epoch.lock().map(std::num::NonZeroU64::get)
     }
@@ -278,11 +223,6 @@ impl PlatformTableAutopilotStore {
                 "failed to CAS-write _gamja.autopilot.leases: {err}"
             )),
         }
-    }
-
-    /// Verification never renews an expired lease or extends a pending attempt.
-    pub fn verify_lease_at(&self, at_ms: u64) -> std::result::Result<u64, String> {
-        self.active_lease(at_ms).map(|lease| lease.fence_epoch)
     }
 
     fn active_lease(&self, at_ms: u64) -> std::result::Result<ReplicaLeaseRecord, String> {
@@ -397,20 +337,16 @@ impl PlatformTableAutopilotStore {
     }
 }
 
-impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
-    fn held_epoch(&self) -> Option<u64> {
-        self.held_epoch()
-    }
-
-    fn load_mode(&self) -> std::result::Result<Option<Tier2ApprovalMode>, String> {
+impl PlatformTableAutopilotStore {
+    pub(crate) fn load_mode(&self) -> std::result::Result<Option<Tier2ApprovalMode>, String> {
         self.read_policy().map_err(|err| err.to_string())
     }
 
-    fn save_mode(&self, mode: Tier2ApprovalMode) -> std::result::Result<(), String> {
+    pub(crate) fn save_mode(&self, mode: Tier2ApprovalMode) -> std::result::Result<(), String> {
         self.save_policy(mode)
     }
 
-    fn load_engine_state(
+    pub fn load_engine_state(
         &self,
     ) -> std::result::Result<Option<(u64, PersistedEngineState)>, String> {
         let Some(item) = self.read_state(ENGINE_STATE_KEY)? else {
@@ -421,7 +357,7 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
             .map(|state| Some((revision, state)))
     }
 
-    fn commit_engine(
+    pub fn commit_engine(
         &self,
         fence: &CommitFence,
         engine: &crate::AutopilotEngine,
@@ -431,7 +367,7 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
             .map(|(revision, _)| revision)
     }
 
-    fn commit_engine_outcome(
+    pub(crate) fn commit_engine_outcome(
         &self,
         fence: &CommitFence,
         engine: &crate::AutopilotEngine,
@@ -455,7 +391,7 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
         )
     }
 
-    fn reserve_effect(
+    pub(crate) fn reserve_effect(
         &self,
         fence: &CommitFence,
         event: &crate::engine::outbox::Event,
@@ -463,7 +399,7 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
         self.write_reservation(fence, event)
     }
 
-    fn capture(&self, revision: u64) -> std::result::Result<CommitFence, String> {
+    pub fn capture(&self, revision: u64) -> std::result::Result<CommitFence, String> {
         let lease = self.active_lease(now_ms())?;
         let current = self
             .get_item(self.state_table, ENGINE_STATE_KEY, Some("revision"))
@@ -478,7 +414,7 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
         CommitFence::new(lease, revision)
     }
 
-    fn commit(
+    pub fn commit(
         &self,
         fence: &CommitFence,
         write: StateWrite<'_>,
@@ -486,8 +422,8 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
         self.commit_state(fence, write)
     }
 
-    fn verify_replica_fence(&self) -> std::result::Result<u64, String> {
-        self.verify_lease_at(now_ms())
+    pub(crate) fn verify_replica_fence(&self) -> std::result::Result<u64, String> {
+        self.active_lease(now_ms()).map(|lease| lease.fence_epoch)
     }
 }
 

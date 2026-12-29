@@ -2,7 +2,7 @@
 //! the last outcome until its cursor is durable. A reservation survives even
 //! when the process dies before the first backend call.
 use super::{AutopilotEngine, AutopilotError};
-use crate::{ActionTier, AutopilotDurabilityPort, CommitFence, Tier1Action};
+use crate::{ActionTier, PlatformTableAutopilotStore, Tier1Action, persistence::CommitFence};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -28,14 +28,8 @@ pub struct Event {
     pub outcome: Outcome,
 }
 
-/// Implementations must authorize the operator and verify authoritative
-/// receipts covering every effect in the original order. No default authority.
-pub trait ReceiptAuthority {
-    fn confirmed(&self, actor: &str, event: &Event) -> Option<Vec<Effect>>;
-}
-
 pub(crate) struct Dispatch {
-    pub store: Arc<dyn AutopilotDurabilityPort>,
+    pub store: Arc<PlatformTableAutopilotStore>,
     pub fence: CommitFence,
     pub event: Event,
     pub blocked: bool,
@@ -86,42 +80,6 @@ impl AutopilotEngine {
             ));
         }
         Ok(event.seq >= seq)
-    }
-
-    pub fn reconcile_outbox(
-        &mut self,
-        actor: &str,
-        authority: &dyn ReceiptAuthority,
-    ) -> Result<(), AutopilotError> {
-        self.begin_mutation()?;
-        let Some(event) = &mut self.outbox else {
-            return Err(AutopilotError::Backend("missing event".into()));
-        };
-        let Outcome::InFlight(effects) = &event.outcome else {
-            return Err(AutopilotError::Backend("event already resolved".into()));
-        };
-        if actor.is_empty()
-            || effects.is_empty()
-            || authority.confirmed(actor, event).as_ref() != Some(effects)
-        {
-            return Err(AutopilotError::Unavailable("outcome_unknown".into()));
-        }
-        for effect in effects {
-            self.audit.append_with_detail(
-                super::now_ms(),
-                actor,
-                ActionTier::Tier1SafeAutonomous,
-                &effect.id,
-                "reconciled",
-                effect.intent_digest.clone(),
-            );
-        }
-        event.outcome = Outcome::Completed;
-        if let Err(err) = self.persist_engine_state() {
-            self.suspend_writes();
-            return Err(err);
-        }
-        Ok(())
     }
 
     pub fn skip_outbox(

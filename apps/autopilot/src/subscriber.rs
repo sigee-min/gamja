@@ -7,9 +7,7 @@
 //! unauthorized on real controllers.
 
 use crate::service::{AutopilotService, alert_from_cloud_event};
-use autopilot::{
-    AutopilotDurabilityPort, LeaseAcquireOutcome, PlatformTableAutopilotStore, StateWrite, now_ms,
-};
+use autopilot::{LeaseAcquireOutcome, PlatformTableAutopilotStore, StateWrite, now_ms};
 use contracts::events::{CloudEvent, EventSeverity, OutboxEventRecord};
 use std::{
     sync::{Arc, atomic::Ordering},

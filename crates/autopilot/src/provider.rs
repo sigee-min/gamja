@@ -28,38 +28,13 @@ impl ModelTier {
     }
 }
 
-/// Strategy trait encapsulating provider-specific endpoint and HTTP header decoration.
-pub trait ProviderStrategy: Send + Sync {
-    fn endpoint(&self, cfg: &AutopilotConfig) -> String {
+impl LlmProvider {
+    fn endpoint(self, cfg: &AutopilotConfig) -> String {
         format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'))
     }
 
     fn decorate_request(
-        &self,
-        req: HttpRequest,
-        cfg: &AutopilotConfig,
-    ) -> Result<HttpRequest, ProviderError> {
-        if let Some(api_key) = &cfg.api_key
-            && !api_key.is_empty()
-        {
-            return Ok(req.bearer_auth(api_key.expose_secret())?);
-        }
-        Ok(req)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct OpenRouterStrategy;
-
-#[derive(Clone, Copy, Debug, Default)]
-struct OpenAiCompatStrategy;
-
-static OPENROUTER_STRATEGY: OpenRouterStrategy = OpenRouterStrategy;
-static OPENAI_COMPAT_STRATEGY: OpenAiCompatStrategy = OpenAiCompatStrategy;
-
-impl ProviderStrategy for OpenRouterStrategy {
-    fn decorate_request(
-        &self,
+        self,
         mut req: HttpRequest,
         cfg: &AutopilotConfig,
     ) -> Result<HttpRequest, ProviderError> {
@@ -68,25 +43,15 @@ impl ProviderStrategy for OpenRouterStrategy {
         {
             req = req.bearer_auth(api_key.expose_secret())?;
         }
-        if let Some(referer) = &cfg.http_referer {
-            req = req.header("HTTP-Referer", referer)?;
-        }
-        if let Some(title) = &cfg.x_title {
-            req = req.header("X-Title", title)?;
+        if matches!(self, Self::OpenRouter) {
+            if let Some(referer) = &cfg.http_referer {
+                req = req.header("HTTP-Referer", referer)?;
+            }
+            if let Some(title) = &cfg.x_title {
+                req = req.header("X-Title", title)?;
+            }
         }
         Ok(req)
-    }
-}
-
-impl ProviderStrategy for OpenAiCompatStrategy {}
-
-impl LlmProvider {
-    /// Resolve the [`ProviderStrategy`] implementation for this configured provider.
-    pub fn strategy(self) -> &'static dyn ProviderStrategy {
-        match self {
-            Self::OpenRouter => &OPENROUTER_STRATEGY,
-            Self::OpenAiCompat => &OPENAI_COMPAT_STRATEGY,
-        }
     }
 }
 
@@ -309,13 +274,12 @@ impl LlmClient {
             tools,
             response_format,
         )?;
-        let strategy = self.config.provider.strategy();
-        let endpoint = strategy.endpoint(&self.config);
+        let endpoint = self.config.provider.endpoint(&self.config);
         let req = HttpRequest::post(&endpoint)
             .json(&final_json)
             .map_err(|e| ProviderError::Decode(e.to_string()))?;
         drop(final_json);
-        let req = strategy.decorate_request(req, &self.config)?;
+        let req = self.config.provider.decorate_request(req, &self.config)?;
 
         let resp = http.send(req).await?;
         let status = resp.status;

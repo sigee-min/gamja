@@ -26,7 +26,7 @@ pub struct AskExecutionPlan {
     op: AskOperation,
     loop_plan: Box<LlmLoopPlan>,
     phase1_scrub: ScrubReport,
-    attempt: Option<crate::CommitFence>,
+    attempt: Option<crate::persistence::CommitFence>,
 }
 
 impl AskExecutionPlan {
@@ -47,7 +47,7 @@ pub struct CompletedAskExecution {
     op: AskOperation,
     outcome: UnlockedLoopOutcome,
     phase1_scrub: ScrubReport,
-    attempt: Option<crate::CommitFence>,
+    attempt: Option<crate::persistence::CommitFence>,
 }
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};

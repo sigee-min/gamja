@@ -99,7 +99,7 @@ impl HooksClient {
             ..Default::default()
         })?;
         engine.upsert_hook(&hook)?;
-        let report = engine.send_test_event(&hook.id, &evt).await?;
+        let report = engine.send_targeted(&hook.id, &evt, &()).await?;
         let ok = report
             .record
             .as_ref()
