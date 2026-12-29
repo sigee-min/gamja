@@ -161,73 +161,81 @@ pub(crate) fn delete_repository(
     })
 }
 
-fn validate_image_id(
+fn image_reference(
     id: &ImageIdentifier,
-) -> Result<(), (&'static str, &'static str, &'static str)> {
-    if id
-        .image_digest
-        .as_deref()
-        .is_some_and(|d| wire::digest(d).is_err())
-    {
-        return Err((
+) -> Result<&str, (&'static str, &'static str, &'static str)> {
+    match (id.image_digest.as_deref(), id.image_tag.as_deref()) {
+        (Some(digest), _) if wire::digest(digest).is_err() => Err((
             "InvalidImageDigest",
             "Invalid image digest format",
             "invalid imageDigest",
-        ));
-    }
-    if id.image_tag.as_deref().is_some_and(|t| !wire::tag(t)) {
-        return Err((
+        )),
+        (_, Some(tag)) if !wire::tag(tag) => Err((
             "InvalidImageTag",
             "Invalid image tag format",
             "invalid imageTag",
-        ));
-    }
-    if id.image_digest.is_none() && id.image_tag.is_none() {
-        return Err((
+        )),
+        (_, Some(tag)) => Ok(tag),
+        (Some(digest), None) => Ok(digest),
+        (None, None) => Err((
             "MissingDigestAndTag",
             "Image identifier must contain imageDigest or imageTag",
             "imageId must specify imageDigest or imageTag",
-        ));
+        )),
     }
-    Ok(())
 }
 
-fn resolve_requested_id(
+fn resolve_image(
     state: &State,
     repo: &str,
+    reference: &str,
     id: &ImageIdentifier,
 ) -> Result<Record, EcrError> {
-    validate_image_id(id).map_err(|(_, _, msg)| EcrError::invalid_parameter(msg))?;
-    match (id.image_digest.as_deref(), id.image_tag.as_deref()) {
-        (Some(digest), Some(tag)) => {
-            let rec = manifest::resolve(state, repo, tag)?;
-            if rec.digest != digest {
-                return Err(EcrError::image_not_found(format!(
-                    "image '{tag}' does not match digest '{digest}'"
-                )));
-            }
-            Ok(rec)
+    let rec = manifest::resolve(state, repo, reference)?;
+    if let (Some(tag), Some(digest)) = (&id.image_tag, &id.image_digest)
+        && rec.digest != *digest
+    {
+        return Err(EcrError::image_not_found(format!(
+            "image '{tag}' does not match digest '{digest}'"
+        )));
+    }
+    Ok(rec)
+}
+
+fn missing_image(id: ImageIdentifier) -> ImageFailure {
+    image_failure(id, "ImageNotFound", "Requested image not found")
+}
+
+fn batch_reference<'a>(
+    id: &'a ImageIdentifier,
+    failures: &mut Vec<ImageFailure>,
+) -> Option<&'a str> {
+    match image_reference(id) {
+        Ok(reference) => Some(reference),
+        Err((code, reason, _)) => {
+            failures.push(image_failure(id.clone(), code, reason));
+            None
         }
-        (None, Some(tag)) => Ok(manifest::resolve(state, repo, tag)?),
-        (Some(digest), None) => Ok(manifest::by_digest(state, repo, digest)?),
-        (None, None) => unreachable!("validated above"),
     }
 }
 
-fn resolve_batch_id(
+fn batch_record(
     state: &State,
     repo: &str,
     id: &ImageIdentifier,
+    failures: &mut Vec<ImageFailure>,
 ) -> Result<Option<Record>, EcrError> {
-    match resolve_requested_id(state, repo, id) {
+    let Some(reference) = batch_reference(id, failures) else {
+        return Ok(None);
+    };
+    match resolve_image(state, repo, reference, id) {
         Ok(rec) => Ok(Some(rec)),
-        Err(err) if err.code == EcrErrorCode::ImageNotFoundException => Ok(None),
+        Err(err) if err.code == EcrErrorCode::ImageNotFoundException => {
+            failures.push(missing_image(id.clone()));
+            Ok(None)
+        }
         Err(err) => Err(err),
     }
-}
-
-fn validate_batch_image_id(id: &ImageIdentifier) -> Result<(), ImageFailure> {
-    validate_image_id(id).map_err(|(code, reason, _)| image_failure(id.clone(), code, reason))
 }
 
 pub(crate) fn batch_get_image(
@@ -240,16 +248,7 @@ pub(crate) fn batch_get_image(
     let mut images = Vec::new();
     let mut failures = Vec::new();
     for id in req.image_ids {
-        if let Err(failure) = validate_batch_image_id(&id) {
-            failures.push(failure);
-            continue;
-        }
-        let Some(rec) = resolve_batch_id(state, &req.repository_name, &id)? else {
-            failures.push(image_failure(
-                id,
-                "ImageNotFound",
-                "Requested image not found",
-            ));
+        let Some(rec) = batch_record(state, &req.repository_name, &id, &mut failures)? else {
             continue;
         };
         if let Some(accepted) = req.accepted_media_types.as_ref()
@@ -289,17 +288,8 @@ pub(crate) fn batch_delete_image(
     let mut deleted = Vec::new();
     let mut failures = Vec::new();
     for id in req.image_ids {
-        if let Err(failure) = validate_batch_image_id(&id) {
-            failures.push(failure);
-            continue;
-        }
         if let Some(tag) = id.image_tag.as_deref() {
-            let Some(rec) = resolve_batch_id(state, &req.repository_name, &id)? else {
-                failures.push(image_failure(
-                    id,
-                    "ImageNotFound",
-                    "Requested image not found",
-                ));
+            let Some(rec) = batch_record(state, &req.repository_name, &id, &mut failures)? else {
                 continue;
             };
             manifest::remove(state, &req.repository_name, tag, None)?;
@@ -307,14 +297,10 @@ pub(crate) fn batch_delete_image(
                 image_digest: Some(rec.digest),
                 image_tag: Some(tag.to_owned()),
             });
-        } else if let Some(digest) = id.image_digest.as_deref() {
+        } else if let Some(digest) = batch_reference(&id, &mut failures) {
             let marker_rev = storage::active_repo(state, &repo.name, &repo.incarnation)?;
             let Some((rec, rev)) = storage::load_manifest(state, &repo.name, digest)? else {
-                failures.push(image_failure(
-                    id,
-                    "ImageNotFound",
-                    "Requested image not found",
-                ));
+                failures.push(missing_image(id));
                 continue;
             };
             let mut after = None;
