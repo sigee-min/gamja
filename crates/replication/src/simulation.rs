@@ -407,7 +407,7 @@ fn lane_protocol_orders() {
                 if path.len() == 10 {
                     continue;
                 }
-                for e in (1..16 + voters * 2).chain(22..27).chain([0]) {
+                for e in (1..16 + voters * 2).chain(22..28).chain([0]) {
                     let (mut s, mut votes, mut used, mut job, mut leader) = state.clone();
                     if used & (1 << e) != 0 {
                         continue;
@@ -527,6 +527,8 @@ fn lane_protocol_orders() {
                             check(s.writable().is_err());
                         }
                         8 if let Some((t, n)) = s.pending => {
+                            check(s.transition(Order).is_ok());
+                            s.transition(Ordered).unwrap();
                             check(s.transition(Resend(t, n + 1)).is_err());
                             check(
                                 s.transition(Resend(t, n)).is_ok()
@@ -545,10 +547,18 @@ fn lane_protocol_orders() {
                             }
                             check(s.committed == n);
                         }
+                        // A second journal worker takes the order slot before the
+                        // first projection is reported to the lane.
+                        27 if s.committed == 1 && s.applied == 0 && s.writable().is_ok() => {
+                            check(s.transition(Order).is_err());
+                            check(s.writable().is_ok());
+                        }
                         10 | 24 if s.committed > s.applied && (e == 10) == (s.committed == 1) => {
                             let n = s.committed;
                             check(s.transition(Applied(n)).is_ok());
                             check(s.transition(Applied(n)).is_err() && s.applied == n);
+                            check(s.transition(Order).is_ok());
+                            s.transition(Ordered).unwrap();
                             if job.pop().is_some() {
                                 check(s.transition(Complete).is_ok())
                             }

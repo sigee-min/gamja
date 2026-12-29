@@ -155,7 +155,11 @@ impl State {
             Changed(t, n) if self.ticket == t && self.changing == Some(n) => self.changing = None,
             Campaign if !self.campaigning => self.campaigning = true,
             EndCampaign => self.campaigning = false,
-            Order if !self.ordered => self.ordered = true,
+            // An outstanding proposal owns the slot through projection. Only
+            // a delayed batch needs to reacquire it, with new grants blocked.
+            Order if !self.ordered && (self.proposed.is_none() || self.pending.is_some()) => {
+                self.ordered = true
+            }
             Ordered => self.ordered = false,
             Recover(applied, committed, tail)
                 if self.role == Role::Follower
@@ -346,13 +350,14 @@ impl Lane {
         }
         Some(Reservation(self.clone(), Event::EndCampaign))
     }
-    pub(crate) fn order(self: Arc<Self>) -> impl Drop {
+    pub(crate) fn order(self: Arc<Self>) -> Result<impl Drop> {
         let mut lane = self.0.lock();
-        while lane.state.transition(Event::Order).is_err() {
+        while lane.state.ordered {
             self.1.wait(&mut lane)
         }
+        lane.state.transition(Event::Order)?;
         drop(lane);
-        Reservation(self, Event::Ordered)
+        Ok(Reservation(self, Event::Ordered))
     }
     pub fn snapshot(&self) -> State {
         self.0.lock().state.clone()

@@ -227,7 +227,7 @@ impl QuorumCoordinator {
             .reserve(crate::lane::Event::Publish(self.shared.identity.ticket))
     }
     pub fn order_batch(&self) -> Result<impl Drop + use<>> {
-        Ok(self.lane()?.order())
+        self.lane()?.order()
     }
 
     pub fn replicated_log(&self) -> &Arc<ReplicatedLog> {
