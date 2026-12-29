@@ -18,12 +18,9 @@ pub trait FileSystem: Send + Sync + 'static {
     fn getattr(&self, inode: u64) -> Result<FileAttributes>;
     fn lookup(&self, directory: u64, name: &str) -> Result<u64>;
     fn parent(&self, inode: u64) -> Result<u64>;
-    /// Cookies must be nonzero and stable for an unchanged directory; at most limit entries.
+    /// Cookies must be nonzero and stable for an unchanged directory; at most limit entries,
+    /// populating `DirEntry::attrs` from a single snapshot when available.
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage>;
-    /// Single-snapshot directory listing that populates `DirEntry::attrs` when available.
-    fn readdir_plus(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage> {
-        self.readdir(directory, after_cookie, limit)
-    }
     fn create(
         &self,
         directory: u64,
@@ -42,19 +39,16 @@ pub trait FileSystem: Send + Sync + 'static {
     ) -> Result<()>;
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> Result<usize>;
     /// FILE_SYNC4 semantics: data and all modified filesystem metadata are stable on success.
-    fn write(&self, inode: u64, offset: u64, input: &[u8]) -> Result<usize>;
     /// Supply the inode version authorized by the WRITE operation. A backend that approves a
     /// write must verify this version under its publication guard before any effects.
     fn write_checked(
         &self,
         inode: u64,
-        _generation: u64,
-        _change: u64,
+        generation: u64,
+        change: u64,
         offset: u64,
         input: &[u8],
-    ) -> Result<usize> {
-        self.write(inode, offset, input)
-    }
+    ) -> Result<usize>;
 
     fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> Result<()>;
     fn commit(&self, inode: u64, offset: u64, count: u32) -> Result<()>;

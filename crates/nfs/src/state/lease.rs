@@ -1,7 +1,7 @@
 //! Lease expiration, recovery grace-window retirement, and in-flight WRITE client pinning.
 
 use super::{
-    ServingLifecycle, State, WritePins,
+    ServingLifecycle, State,
     persistence::{ExpiredClient, Persistence},
 };
 use crate::{filesystem::FileSystem, wire::*};
@@ -197,63 +197,41 @@ impl State {
         self.next_expiry.is_none_or(|deadline| now >= deadline)
     }
 
-    pub(crate) fn pin_write_clients(
-        &mut self,
-        ids: impl Iterator<Item = StateId>,
-    ) -> Option<WritePins> {
-        let mut pins = WritePins::new();
-        for id in ids {
-            if id.anonymous() {
-                return None;
-            }
-            let token = self.state_token(id).ok()?;
-            let token = self.locks.get(&token).map_or(token, |lock| lock.open_token);
-            let open = self.opens.get(&token)?;
-            let client = open.owner.client;
-            if client == 0
-                || !open.confirmed
-                || !self.clients.get(&client).is_some_and(|c| c.confirmed)
-            {
-                return None;
-            }
-            if pins.push_unique(client)
-                && self
-                    .io_clients
-                    .get(&client)
-                    .is_some_and(|&count| count == u32::MAX)
-            {
-                return None;
-            }
-        }
-        if pins.is_empty() {
+    pub(crate) fn pin_write_client(&mut self, id: StateId) -> Option<u64> {
+        if id.anonymous() {
             return None;
         }
-        for client in pins.iter() {
-            *self.io_clients.entry(client).or_insert(0) += 1;
+        let token = self.state_token(id).ok()?;
+        let token = self.locks.get(&token).map_or(token, |lock| lock.open_token);
+        let open = self.opens.get(&token)?;
+        let client = open.owner.client;
+        if client == 0 || !open.confirmed || !self.clients.get(&client).is_some_and(|c| c.confirmed)
+        {
+            return None;
         }
-        Some(pins)
+        let count = self.io_clients.entry(client).or_insert(0);
+        *count = count.checked_add(1)?;
+        Some(client)
     }
 
-    pub(crate) fn unpin_write_clients(&mut self, pins: WritePins, failed: bool) {
-        for id in pins.iter() {
-            let removed = match self.io_clients.entry(id) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    if *entry.get() <= 1 {
-                        entry.remove();
-                        true
-                    } else {
-                        *entry.get_mut() -= 1;
-                        false
-                    }
+    pub(crate) fn unpin_write_client(&mut self, id: u64, failed: bool) {
+        let removed = match self.io_clients.entry(id) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if *entry.get() <= 1 {
+                    entry.remove();
+                    true
+                } else {
+                    *entry.get_mut() -= 1;
+                    false
                 }
-                std::collections::hash_map::Entry::Vacant(_) => false,
-            };
-            if removed && let Some(client) = self.clients.get(&id) {
-                self.next_expiry = self
-                    .next_expiry
-                    .zip(client.touched.checked_add(self.lease))
-                    .map(|(hint, deadline)| hint.min(deadline));
             }
+            std::collections::hash_map::Entry::Vacant(_) => false,
+        };
+        if removed && let Some(client) = self.clients.get(&id) {
+            self.next_expiry = self
+                .next_expiry
+                .zip(client.touched.checked_add(self.lease))
+                .map(|(hint, deadline)| hint.min(deadline));
         }
         if failed {
             self.lifecycle = ServingLifecycle::Fenced;

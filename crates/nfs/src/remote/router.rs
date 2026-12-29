@@ -80,17 +80,11 @@ impl RemoteExports {
     }
 
     /// List the backing root for an overlay that owns `name`.
-    pub fn readdir_root_excluding(
-        &self,
-        after: u64,
-        limit: usize,
-        plus: bool,
-        name: &str,
-    ) -> Result<DirPage> {
+    pub fn readdir_root_excluding(&self, after: u64, limit: usize, name: &str) -> Result<DirPage> {
         if limit == 0 || limit > DIRECTORY_PAGE_MAX {
             return Err(NfsError(INVAL));
         }
-        self.root_readdir_inner(after, limit, plus, Some(name))
+        self.root_readdir_inner(after, limit, Some(name))
     }
 
     fn share_by_slot(&self, slot: u32) -> Result<Container> {
@@ -222,7 +216,6 @@ impl RemoteExports {
         &self,
         after: u64,
         limit: usize,
-        plus: bool,
         excluded: Option<&str>,
     ) -> Result<DirPage> {
         let mut page = DirPage {
@@ -233,11 +226,7 @@ impl RemoteExports {
             let mut root_after = after;
             page = self.with_owner(ShardId(0), false, |owner| {
                 loop {
-                    let mut page = if plus {
-                        owner.readdir_plus(EXPORT_ROOT, root_after, limit)?
-                    } else {
-                        owner.readdir(EXPORT_ROOT, root_after, limit)?
-                    };
+                    let mut page = owner.readdir(EXPORT_ROOT, root_after, limit)?;
                     if let Some(name) = excluded {
                         let last_cookie = page.entries.last().map(|entry| entry.cookie);
                         page.entries.retain(|entry| entry.name != name);
@@ -280,29 +269,6 @@ impl RemoteExports {
             });
         }
         Ok(page)
-    }
-
-    fn readdir_inner(
-        &self,
-        directory: u64,
-        after: u64,
-        limit: usize,
-        plus: bool,
-    ) -> Result<DirPage> {
-        if limit == 0 || limit > DIRECTORY_PAGE_MAX {
-            return Err(NfsError(INVAL));
-        }
-        if directory == EXPORT_ROOT {
-            return self.root_readdir_inner(after, limit, plus, None);
-        }
-        self.run(directory, false, |owner, address| {
-            let page = if plus {
-                owner.readdir_plus(address.local, after, limit)?
-            } else {
-                owner.readdir(address.local, after, limit)?
-            };
-            qualify_dir_page(address.shard, page, limit)
-        })
     }
 }
 
@@ -361,11 +327,19 @@ impl FileSystem for RemoteExports {
     }
 
     fn readdir(&self, directory: u64, after: u64, limit: usize) -> Result<DirPage> {
-        self.readdir_inner(directory, after, limit, false)
-    }
-
-    fn readdir_plus(&self, directory: u64, after: u64, limit: usize) -> Result<DirPage> {
-        self.readdir_inner(directory, after, limit, true)
+        if limit == 0 || limit > DIRECTORY_PAGE_MAX {
+            return Err(NfsError(INVAL));
+        }
+        if directory == EXPORT_ROOT {
+            return self.root_readdir_inner(after, limit, None);
+        }
+        self.run(directory, false, |owner, address| {
+            qualify_dir_page(
+                address.shard,
+                owner.readdir(address.local, after, limit)?,
+                limit,
+            )
+        })
     }
 
     fn create(
@@ -407,12 +381,6 @@ impl FileSystem for RemoteExports {
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> Result<usize> {
         self.run(inode, false, |owner, address| {
             owner.read(address.local, offset, output)
-        })
-    }
-
-    fn write(&self, inode: u64, offset: u64, input: &[u8]) -> Result<usize> {
-        self.run(inode, true, |owner, address| {
-            owner.write(address.local, offset, input)
         })
     }
 

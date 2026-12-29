@@ -99,18 +99,7 @@ impl Persistence {
         Ok(Some((Bytes::from(val.clone()), rev)))
     }
 
-    fn put_bytes_raw(
-        &self,
-        partition_key: &str,
-        record_key: &str,
-        bytes: &[u8],
-        ttl_secs: Option<u64>,
-        condition: Option<ConditionExpr>,
-    ) -> model::Result<ChunkId> {
-        self.put_bytes_with_incarnation(partition_key, record_key, bytes, ttl_secs, None, condition)
-    }
-
-    fn put_bytes_with_incarnation(
+    fn put_row_raw(
         &self,
         partition_key: &str,
         record_key: &str,
@@ -151,16 +140,25 @@ impl Persistence {
         Ok(rev)
     }
 
-    fn put_bytes(
+    fn put_row(
         &self,
         partition_key: &str,
         record_key: &str,
         bytes: &[u8],
         ttl_secs: Option<u64>,
-        condition: Option<ConditionExpr>,
-    ) -> Result<ChunkId> {
-        self.put_bytes_raw(partition_key, record_key, bytes, ttl_secs, condition)
-            .map_err(|e| error("write lease row", e))
+        incarnation: Option<u64>,
+        op: &'static str,
+    ) -> Result<()> {
+        self.put_row_raw(
+            partition_key,
+            record_key,
+            bytes,
+            ttl_secs,
+            incarnation,
+            None,
+        )
+        .map(|_| ())
+        .map_err(|e| error(op, e))
     }
 
     fn delete_row(&self, partition_key: &str, record_key: &str) -> Result<()> {
@@ -344,10 +342,11 @@ impl Persistence {
                     }
                 }
             };
-            match self.put_bytes_raw(
+            match self.put_row_raw(
                 &self.export_hex,
                 META_EPOCH_KEY,
                 &framed_meta,
+                None,
                 None,
                 Some(condition),
             ) {
@@ -361,17 +360,14 @@ impl Persistence {
 
     pub(crate) fn put_client_record(&self, identity: [u8; 32], incarnation: u64) -> Result<()> {
         let framed = seal_framed(&identity);
-        let _ = self
-            .put_bytes_with_incarnation(
-                &self.export_hex,
-                &client_record_key(&identity),
-                &framed,
-                None,
-                Some(incarnation),
-                None,
-            )
-            .map_err(|e| error("write client record", e))?;
-        Ok(())
+        self.put_row(
+            &self.export_hex,
+            &client_record_key(&identity),
+            &framed,
+            None,
+            Some(incarnation),
+            "write client record",
+        )
     }
 
     pub fn put_client_lease(
@@ -381,17 +377,14 @@ impl Persistence {
         ttl_secs: u64,
     ) -> Result<()> {
         let pk = format!("{}:{}", self.export_hex, model::hex::encode(&identity));
-        let _ = self
-            .put_bytes_with_incarnation(
-                &pk,
-                "lease",
-                &identity,
-                Some(ttl_secs),
-                Some(incarnation),
-                None,
-            )
-            .map_err(|e| error("write client lease", e))?;
-        Ok(())
+        self.put_row(
+            &pk,
+            "lease",
+            &identity,
+            Some(ttl_secs),
+            Some(incarnation),
+            "write client lease",
+        )
     }
 
     pub fn remove_client_lease(&self, identity: [u8; 32], incarnation: u64) -> Result<()> {
@@ -431,32 +424,35 @@ impl Persistence {
         let id_hex = model::hex::encode(&id);
         let ttl = model::time::now_secs().saturating_add(HANDOFF_TTL_SECS);
         if bytes.len() <= MAX_ATOMIC_STATE_BYTES {
-            self.put_bytes(
+            self.put_row(
                 &self.export_hex,
                 &format!("handoff/{id_hex}"),
                 bytes,
                 Some(ttl),
                 None,
+                "write lease row",
             )?;
             return Ok(());
         }
         for (idx, chunk) in bytes.chunks(MAX_ATOMIC_STATE_BYTES).enumerate() {
-            self.put_bytes(
+            self.put_row(
                 &self.export_hex,
                 &format!("handoff/{id_hex}/part/{idx:06}"),
                 chunk,
                 Some(ttl),
                 None,
+                "write lease row",
             )?;
         }
         let digest = *blake3::hash(bytes).as_bytes();
         let manifest = pointer_bytes(bytes.len(), &digest)?;
-        self.put_bytes(
+        self.put_row(
             &self.export_hex,
             &format!("handoff/{id_hex}"),
             &manifest,
             Some(ttl),
             None,
+            "write lease row",
         )?;
         Ok(())
     }

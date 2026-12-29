@@ -168,7 +168,7 @@ pub(super) fn try_execute(
             shared.enqueue_expiry_persist(pending);
             return Ok(None);
         }
-        let Some(pin) = Pin::begin(shared, &mut state, std::iter::once(write.stateid)) else {
+        let Some(pin) = Pin::begin(shared, &mut state, write.stateid) else {
             drop(state);
             shared.enqueue_expiry_persist(pending);
             return Ok(None);
@@ -188,7 +188,7 @@ pub(super) fn try_execute(
         let result = result.and_then(|written| state.ensure_serving().map(|_| written));
         Bytes::from(encode_reply(&write, handle, result, shared, &state))
     };
-    execute.remember(peer, [(digest, response.clone())])?;
+    execute.remember(peer, digest, response.clone())?;
     Ok(Some(response))
 }
 

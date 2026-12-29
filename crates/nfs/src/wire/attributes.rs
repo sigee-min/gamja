@@ -40,9 +40,6 @@ pub const SUPPORTED: u64 = (1 << 0)
     | (1 << 55);
 pub const WRITABLE: u64 = (1 << 4) | (1 << 33) | (1 << 36) | (1 << 37) | (1 << 48) | (1 << 54);
 
-pub fn now() -> FileTime {
-    FileTime::now()
-}
 fn time(out: &mut Encoder, t: FileTime) {
     out.u64(t.seconds as u64);
     out.u32(t.nanos);

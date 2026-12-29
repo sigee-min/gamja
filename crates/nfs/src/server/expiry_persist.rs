@@ -44,13 +44,7 @@ impl ExpiryPersister {
     pub(super) fn run_worker(shared: Arc<Shared>, rx: mpsc::Receiver<ExpiryMsg>) {
         while let Ok(msg) = rx.recv() {
             match msg {
-                ExpiryMsg::Persist(pending) => {
-                    if pending.persist().is_err() {
-                        let mut state = shared.state.lock();
-                        state.mark_fenced();
-                        shared.sync_state_flags(&state);
-                    }
-                }
+                ExpiryMsg::Persist(pending) => persist_or_fence(pending, &shared),
                 ExpiryMsg::Flush(ack) => {
                     let _ = ack.send(());
                 }
@@ -67,25 +61,16 @@ impl ExpiryPersister {
         };
         let tx = self.tx.lock().clone();
         if let Some(tx) = tx {
-            match tx.try_send(ExpiryMsg::Persist(pending)) {
-                Ok(()) => return,
-                Err(mpsc::TrySendError::Full(ExpiryMsg::Persist(p)))
-                | Err(mpsc::TrySendError::Disconnected(ExpiryMsg::Persist(p))) => {
-                    if p.persist().is_err() {
-                        let mut state = shared.state.lock();
-                        state.mark_fenced();
-                        shared.sync_state_flags(&state);
-                    }
-                    return;
-                }
-                Err(_) => return,
+            if let Err(
+                mpsc::TrySendError::Full(ExpiryMsg::Persist(p))
+                | mpsc::TrySendError::Disconnected(ExpiryMsg::Persist(p)),
+            ) = tx.try_send(ExpiryMsg::Persist(pending))
+            {
+                persist_or_fence(p, shared);
             }
+            return;
         }
-        if pending.persist().is_err() {
-            let mut state = shared.state.lock();
-            state.mark_fenced();
-            shared.sync_state_flags(&state);
-        }
+        persist_or_fence(pending, shared);
     }
 
     pub(super) fn flush(&self) {
@@ -105,5 +90,13 @@ impl ExpiryPersister {
         if let Some(handle) = self.worker.lock().take() {
             let _ = handle.join();
         }
+    }
+}
+
+fn persist_or_fence(pending: PendingExpiryPersist, shared: &Shared) {
+    if pending.persist().is_err() {
+        let mut state = shared.state.lock();
+        state.mark_fenced();
+        shared.sync_state_flags(&state);
     }
 }

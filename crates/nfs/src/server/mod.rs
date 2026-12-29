@@ -153,21 +153,17 @@ impl Shared {
         self.expiry_persister.enqueue(pending, self);
     }
 
-    fn extra_record_credits(&self, count: usize) -> Option<Option<contracts::admission::Credit>> {
-        let (available, credit) = self.reserve_record_window(count);
-        (available == count).then_some(credit)
-    }
-
-    fn reserve_record_window(&self, count: usize) -> (usize, Option<contracts::admission::Credit>) {
+    fn extra_record_credit(&self) -> Option<Option<contracts::admission::Credit>> {
         match &self.config.node_credits {
             Some(node) => node
                 .reserve_available(
                     model::io::Class::Nfs,
-                    count,
+                    1,
                     self.config.max_record_bytes + self.config.max_reply_bytes + 4,
                 )
-                .map_or((0, None), |(count, credit)| (count, Some(credit))),
-            None => (count, None),
+                .filter(|(count, _)| *count == 1)
+                .map(|(_, credit)| Some(credit)),
+            None => Some(None),
         }
     }
 }

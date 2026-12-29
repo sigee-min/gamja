@@ -71,50 +71,6 @@ pub struct Denied {
     pub owner: Vec<u8>,
 }
 
-const INLINE_PIN_CLIENTS: usize = 4;
-
-pub(crate) struct WritePins {
-    inline: [u64; INLINE_PIN_CLIENTS],
-    len: u8,
-    extra: Vec<u64>,
-}
-
-impl WritePins {
-    pub(super) fn new() -> Self {
-        Self {
-            inline: [0; INLINE_PIN_CLIENTS],
-            len: 0,
-            extra: Vec::new(),
-        }
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub(super) fn push_unique(&mut self, client: u64) -> bool {
-        let inline_len = usize::from(self.len).min(INLINE_PIN_CLIENTS);
-        if self.inline[..inline_len].contains(&client) || self.extra.contains(&client) {
-            return false;
-        }
-        if (self.len as usize) < INLINE_PIN_CLIENTS {
-            self.inline[self.len as usize] = client;
-            self.len += 1;
-        } else {
-            self.extra.push(client);
-        }
-        true
-    }
-
-    pub(super) fn iter(&self) -> impl Iterator<Item = u64> + '_ {
-        let inline_len = usize::from(self.len).min(INLINE_PIN_CLIENTS);
-        self.inline[..inline_len]
-            .iter()
-            .copied()
-            .chain(self.extra.iter().copied())
-    }
-}
-
 pub fn write_lock(kind: u32) -> bool {
     kind == 2 || kind == 4
 }

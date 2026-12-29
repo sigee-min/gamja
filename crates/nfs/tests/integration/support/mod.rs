@@ -133,6 +133,11 @@ impl RealNfsFs {
     pub fn write_checked_calls(&self) -> usize {
         self.write_checked_calls.load(Ordering::Relaxed)
     }
+    pub fn write(&self, inode: u64, off: u64, input: &[u8]) -> Result<usize> {
+        let attrs = self.inner.getattr(inode)?;
+        self.inner
+            .write_checked(inode, attrs.generation, attrs.change, off, input)
+    }
     pub fn read_bytes(&self, inode: u64) -> Vec<u8> {
         let size = self.inner.getattr(inode).unwrap().size as usize;
         let mut buf = vec![0u8; size];
@@ -202,9 +207,6 @@ impl FileSystem for RealNfsFs {
     fn read(&self, inode: u64, off: u64, out: &mut [u8]) -> Result<usize> {
         wait_gate(&self.read_gate);
         self.inner.read(inode, off, out)
-    }
-    fn write(&self, inode: u64, off: u64, input: &[u8]) -> Result<usize> {
-        self.inner.write(inode, off, input)
     }
     fn write_checked(
         &self,

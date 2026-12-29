@@ -5,7 +5,7 @@ mod namespace;
 mod opens;
 mod support;
 
-use super::{Config, compound::AccessStrategy};
+use super::Config;
 use crate::{filesystem::FileSystem, rpc::Principal, state::State, wire::*};
 pub(super) use support::*;
 
@@ -38,11 +38,8 @@ pub(in crate::server) enum StateAccess<'a> {
 }
 
 impl StateAccess<'_> {
-    pub(super) fn strategy(&self) -> AccessStrategy {
-        match self {
-            Self::ReadWrite(_) => AccessStrategy::ReadWrite,
-            Self::ReadOnlyFast { .. } => AccessStrategy::ReadOnlyFast,
-        }
+    pub(in crate::server) fn is_read_only(&self) -> bool {
+        matches!(self, Self::ReadOnlyFast { .. })
     }
 
     pub(super) fn authority(&self) -> HandleAuthority<'_> {
@@ -89,7 +86,7 @@ pub(super) fn execute(
     saved: &mut Option<Handle>,
     context: &mut Context<'_>,
 ) -> OpResult {
-    if context.state.strategy() == AccessStrategy::ReadOnlyFast && !is_read_only_metadata_op(op) {
+    if context.state.is_read_only() && !is_read_only_metadata_op(op) {
         return Err(if matches!(op, 4..=39) {
             ROFS.into()
         } else {
@@ -283,7 +280,7 @@ fn op_readdir(input: &mut Decoder<'_>, current: Option<Handle>, context: &Contex
     if maxcount < 32 {
         return Err(TOOSMALL.into());
     }
-    let page = context.fs.readdir_plus(parent.inode, cookie, 128)?;
+    let page = context.fs.readdir(parent.inode, cookie, 128)?;
     if page.entries.len() > 128 {
         return Err(SERVERFAULT.into());
     }

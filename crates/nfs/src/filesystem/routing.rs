@@ -46,7 +46,7 @@ impl InodeAddress {
     }
 }
 
-pub(crate) fn qualify_dir_page(shard: ShardId, mut page: DirPage, limit: usize) -> Result<DirPage> {
+pub fn qualify_dir_page(shard: ShardId, mut page: DirPage, limit: usize) -> Result<DirPage> {
     if page.entries.len() > limit {
         return Err(NfsError(SERVERFAULT));
     }

@@ -10,9 +10,9 @@ use gateway_kit::security::SecuritySyncTracker;
 use model::{Error, Result as ModelResult};
 use nfs::{
     FileSystem,
-    filesystem::routing::{DIRECTORY_PAGE_MAX, EXPORT_ROOT, InodeAddress},
+    filesystem::routing::{DIRECTORY_PAGE_MAX, EXPORT_ROOT, InodeAddress, qualify_dir_page},
     remote::RemoteExports,
-    wire::{EXIST, INVAL, NOENT, NfsError, ROFS, Result as NfsResult, SERVERFAULT, STALE, XDEV},
+    wire::{EXIST, INVAL, NOENT, NfsError, ROFS, Result as NfsResult, STALE, XDEV},
 };
 use std::sync::Arc;
 
@@ -78,21 +78,16 @@ impl UnifiedExports {
         }
     }
 
-    fn readdir_projection_root(
-        &self,
-        after_cookie: u64,
-        limit: usize,
-        plus: bool,
-    ) -> NfsResult<DirPage> {
+    fn readdir_projection_root(&self, after_cookie: u64, limit: usize) -> NfsResult<DirPage> {
         if after_cookie >= PROJ_ROOT_COOKIE {
             return Ok(DirPage {
                 entries: Vec::new(),
                 eof: true,
             });
         }
-        let mut page =
-            self.base
-                .readdir_root_excluding(after_cookie, limit, plus, PROJ_ROOT_NAME)?;
+        let mut page = self
+            .base
+            .readdir_root_excluding(after_cookie, limit, PROJ_ROOT_NAME)?;
         if page.eof {
             if page.entries.len() < limit {
                 page.entries.push(DirEntry {
@@ -106,75 +101,6 @@ impl UnifiedExports {
             }
         }
         Ok(page)
-    }
-
-    fn readdir_inner(
-        &self,
-        directory: u64,
-        after_cookie: u64,
-        limit: usize,
-        plus: bool,
-    ) -> NfsResult<DirPage> {
-        if limit == 0 || limit > DIRECTORY_PAGE_MAX {
-            return Err(NfsError(INVAL));
-        }
-        if directory == EXPORT_ROOT && self.projections.is_some() {
-            return self.readdir_projection_root(after_cookie, limit, plus);
-        }
-        if directory == self.proj_dir_inode {
-            let state = self.proj_state()?;
-            let accessible = state.list_accessible()?;
-            let mut entries = Vec::new();
-            for (id, shard, export) in accessible {
-                let cookie = u64::from(shard.0);
-                if cookie <= after_cookie {
-                    continue;
-                }
-                if entries.len() == limit {
-                    return Ok(DirPage {
-                        entries,
-                        eof: false,
-                    });
-                }
-                entries.push(DirEntry {
-                    cookie,
-                    name: id.as_str().to_owned(),
-                    inode: InodeAddress::encode(shard, export.root())?,
-                    attrs: None,
-                });
-            }
-            return Ok(DirPage { entries, eof: true });
-        }
-        if let Some(mut page) = self.with_projection(directory, false, |shard, local, e| {
-            let mut page = if plus {
-                e.readdir_plus(local, after_cookie, limit)?
-            } else {
-                e.readdir(local, after_cookie, limit)?
-            };
-            for entry in &mut page.entries {
-                let local_inode = entry.inode;
-                let qualified = InodeAddress::encode(shard, local_inode)?;
-                entry.inode = qualified;
-                if let Some(attrs) = entry.attrs.as_mut() {
-                    if attrs.inode != local_inode {
-                        return Err(NfsError(SERVERFAULT));
-                    }
-                    attrs.inode = qualified;
-                }
-            }
-            Ok(page)
-        })? {
-            if page.entries.len() > limit {
-                page.entries.truncate(limit);
-                page.eof = false;
-            }
-            return Ok(page);
-        }
-        if plus {
-            self.base.readdir_plus(directory, after_cookie, limit)
-        } else {
-            self.base.readdir(directory, after_cookie, limit)
-        }
     }
 }
 
@@ -294,11 +220,47 @@ impl FileSystem for UnifiedExports {
     }
 
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> NfsResult<DirPage> {
-        self.readdir_inner(directory, after_cookie, limit, false)
-    }
-
-    fn readdir_plus(&self, directory: u64, after_cookie: u64, limit: usize) -> NfsResult<DirPage> {
-        self.readdir_inner(directory, after_cookie, limit, true)
+        if limit == 0 || limit > DIRECTORY_PAGE_MAX {
+            return Err(NfsError(INVAL));
+        }
+        if directory == EXPORT_ROOT && self.projections.is_some() {
+            return self.readdir_projection_root(after_cookie, limit);
+        }
+        if directory == self.proj_dir_inode {
+            let state = self.proj_state()?;
+            let accessible = state.list_accessible()?;
+            let mut entries = Vec::new();
+            for (id, shard, export) in accessible {
+                let cookie = u64::from(shard.0);
+                if cookie <= after_cookie {
+                    continue;
+                }
+                if entries.len() == limit {
+                    return Ok(DirPage {
+                        entries,
+                        eof: false,
+                    });
+                }
+                entries.push(DirEntry {
+                    cookie,
+                    name: id.as_str().to_owned(),
+                    inode: InodeAddress::encode(shard, export.root())?,
+                    attrs: None,
+                });
+            }
+            return Ok(DirPage { entries, eof: true });
+        }
+        if let Some(page) = self.with_projection(directory, false, |shard, local, e| {
+            let mut page = e.readdir(local, after_cookie, limit)?;
+            if page.entries.len() > limit {
+                page.entries.truncate(limit);
+                page.eof = false;
+            }
+            qualify_dir_page(shard, page, limit)
+        })? {
+            return Ok(page);
+        }
+        self.base.readdir(directory, after_cookie, limit)
     }
 
     fn create(
@@ -374,15 +336,6 @@ impl FileSystem for UnifiedExports {
             return Ok(n);
         }
         self.base.read(inode, offset, output)
-    }
-
-    fn write(&self, inode: u64, offset: u64, input: &[u8]) -> NfsResult<usize> {
-        if let Some(n) =
-            self.with_projection(inode, true, |_, local, e| e.write(local, offset, input))?
-        {
-            return Ok(n);
-        }
-        self.base.write(inode, offset, input)
     }
 
     fn write_checked(
