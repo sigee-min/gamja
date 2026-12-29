@@ -38,14 +38,6 @@ impl Cache {
             .map(|r| r.response.clone()))
     }
 
-    pub fn contains(&self, peer: IpAddr, digests: &[[u8; 32]]) -> io::Result<bool> {
-        Ok(self
-            .completed()?
-            .entries()
-            .iter()
-            .any(|r| r.peer == peer && digests.contains(&r.digest)))
-    }
-
     pub fn exclusive(&self) -> io::Result<Execution<'_, RwLockWriteGuard<'_, ()>>> {
         Ok(Execution {
             cache: self,
@@ -79,10 +71,6 @@ impl Cache {
 impl<Guard> Execution<'_, Guard> {
     pub fn lookup(&self, peer: IpAddr, digest: [u8; 32]) -> io::Result<Option<Bytes>> {
         self.cache.lookup(peer, digest)
-    }
-
-    pub fn contains(&self, peer: IpAddr, digests: &[[u8; 32]]) -> io::Result<bool> {
-        self.cache.contains(peer, digests)
     }
 
     pub fn remember(

@@ -1,7 +1,7 @@
 //! Independent NFSWolf v4 client codecs exercise the TCP server, not its own request parser.
 #![allow(clippy::disallowed_types, clippy::expect_used, clippy::unwrap_used)]
 use contracts::{
-    files::{DirPage, FileAttributes, FileKind, FileSetAttributes, FilesPort, WriteGroupError},
+    files::{DirPage, FileAttributes, FileKind, FileSetAttributes, FilesPort},
     table::{
         PlatformTableClient, PutItemReq, PutItemResp, TablePort, TransactWriteReq,
         TransactWriteResp,
@@ -12,7 +12,7 @@ use nfs::{
     Config, RunningServer, Server,
     filesystem::*,
     remote::RemoteExport,
-    wire::{self, Encoder, NfsError, Result},
+    wire::{self, Encoder, Result},
 };
 use nfs_v4::{
     ArgOp, CompoundArgs, CompoundRes, LockOwner4, LockType4, Locker4, OpenClaim4, OpenFlag4,
@@ -104,127 +104,20 @@ impl WriteGate {
     }
 }
 
-pub type GetattrHook = Arc<dyn Fn(u64) + Send + Sync>;
-
 /// Thin fault-injection and observation wrapper over the real `pool::Files` engine via `RemoteExport`.
 pub struct RealNfsFs {
     _dir: tempfile::TempDir,
     _pool: pool::Pool,
     inner: Arc<RemoteExport>,
     open_counts: Mutex<BTreeMap<u64, usize>>,
-    generation_overrides: Mutex<BTreeMap<u64, u64>>,
-    pub prepare_enabled: AtomicBool,
-    pub prepare_failure: AtomicBool,
-    pub late_group_denial: AtomicUsize,
-    pub prepare_calls: AtomicUsize,
-    pub prepared_publications: Arc<AtomicUsize>,
-    pub write_gate: Mutex<Option<Arc<WriteGate>>>,
     pub read_gate: Mutex<Option<Arc<WriteGate>>>,
-    pub getattr_hook: Mutex<Option<GetattrHook>>,
-    pub read_calls: AtomicUsize,
-    pub read_pressure_at: AtomicUsize,
-    pub open_calls: AtomicUsize,
-    pub fail_open_at: AtomicUsize,
-    pub write_calls: AtomicUsize,
-    pub batch_limit: AtomicUsize,
-    pub batch_lost_result: AtomicBool,
-    pub batch_invalid_counts: AtomicBool,
-    pub buffers: Arc<BufferBudget>,
-    pub getattr_calls: AtomicUsize,
-    pub fsid_calls: AtomicUsize,
-    pub export_calls: AtomicUsize,
-    pub getattr_failures: Arc<AtomicUsize>,
-    pub fsid_failures: AtomicUsize,
-    pub post_getattr_failures: AtomicUsize,
+    write_checked_calls: AtomicUsize,
 }
 
-pub struct BufferBudget {
-    pub used: AtomicUsize,
-    pub peak: AtomicUsize,
-    pub limit: AtomicUsize,
-}
-impl Default for BufferBudget {
-    fn default() -> Self {
-        Self {
-            used: 0.into(),
-            peak: 0.into(),
-            limit: usize::MAX.into(),
-        }
-    }
-}
-struct BufferLease(Arc<BufferBudget>, usize);
-impl Drop for BufferLease {
-    fn drop(&mut self) {
-        self.0.used.fetch_sub(self.1, Ordering::AcqRel);
-    }
-}
-struct ReadyWrites {
-    inner: Arc<RemoteExport>,
-    writes: Vec<(u64, u64, Vec<u8>)>,
-    denied: usize,
-    lost: bool,
-    invalid_counts: bool,
-    post_getattr_failures: usize,
-    getattr_failures: Arc<AtomicUsize>,
-    publications: Arc<AtomicUsize>,
-    _lease: Box<dyn Send>,
-}
 fn wait_gate(gate: &Mutex<Option<Arc<WriteGate>>>) {
     let g = gate.lock().unwrap().clone();
     if let Some(g) = g {
         g.wait();
-    }
-}
-fn dec_fail(cnt: &AtomicUsize) -> Result<()> {
-    if cnt
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-        .is_ok()
-    {
-        return Err(NfsError(wire::IO));
-    }
-    Ok(())
-}
-impl nfs::PreparedWriteBatch for ReadyWrites {
-    fn publish(
-        self: Box<Self>,
-        check: &dyn Fn(&FileAttributes) -> Result<()>,
-    ) -> Result<Vec<usize>> {
-        self.publish_group(check)
-            .map_err(WriteGroupError::into_error)
-    }
-    fn publish_group(
-        self: Box<Self>,
-        check: &dyn Fn(&FileAttributes) -> Result<()>,
-    ) -> WriteGroupResult {
-        for &(inode, _, _) in &self.writes {
-            let rej = |error| WriteGroupError::Rejected { inode, error };
-            let mut a = self
-                .inner
-                .getattr(inode)
-                .map_err(|_| rej(NfsError(wire::STALE)))?;
-            if inode == self.denied as u64 {
-                a.mode = 0;
-            }
-            check(&a).map_err(rej)?;
-        }
-        self.publications.fetch_add(1, Ordering::Relaxed);
-        let mut counts = Vec::with_capacity(self.writes.len());
-        for (inode, off, bytes) in &self.writes {
-            let written = self
-                .inner
-                .write(*inode, *off, bytes)
-                .map_err(WriteGroupError::failed)?;
-            counts.push(written);
-        }
-        self.getattr_failures
-            .store(self.post_getattr_failures, Ordering::Release);
-        if self.lost {
-            Err(WriteGroupError::failed(NfsError(wire::IO)))
-        } else if self.invalid_counts {
-            Ok(vec![1])
-        } else {
-            Ok(counts)
-        }
     }
 }
 
@@ -263,30 +156,8 @@ impl RealNfsFs {
             _pool: pool,
             inner,
             open_counts: Mutex::new(BTreeMap::new()),
-            generation_overrides: Mutex::new(BTreeMap::new()),
-            prepare_enabled: AtomicBool::new(false),
-            prepare_failure: AtomicBool::new(false),
-            late_group_denial: AtomicUsize::new(0),
-            prepare_calls: AtomicUsize::new(0),
-            prepared_publications: Arc::new(AtomicUsize::new(0)),
-            write_gate: Mutex::new(None),
             read_gate: Mutex::new(None),
-            getattr_hook: Mutex::new(None),
-            read_calls: AtomicUsize::new(0),
-            read_pressure_at: AtomicUsize::new(0),
-            open_calls: AtomicUsize::new(0),
-            fail_open_at: AtomicUsize::new(0),
-            write_calls: AtomicUsize::new(0),
-            batch_limit: AtomicUsize::new(0),
-            batch_lost_result: AtomicBool::new(false),
-            batch_invalid_counts: AtomicBool::new(false),
-            buffers: Arc::new(BufferBudget::default()),
-            getattr_calls: AtomicUsize::new(0),
-            fsid_calls: AtomicUsize::new(0),
-            export_calls: AtomicUsize::new(0),
-            getattr_failures: Arc::new(AtomicUsize::new(0)),
-            fsid_failures: AtomicUsize::new(0),
-            post_getattr_failures: AtomicUsize::new(0),
+            write_checked_calls: AtomicUsize::new(0),
         }
     }
     pub fn opens(&self, inode: u64) -> usize {
@@ -297,20 +168,8 @@ impl RealNfsFs {
             .copied()
             .unwrap_or(0)
     }
-    #[allow(dead_code)]
-    pub fn export_id_raw(&self) -> [u8; 16] {
-        self.inner.export_id()
-    }
-    #[allow(dead_code)]
-    pub fn getattr_raw(&self, inode: u64) -> FileAttributes {
-        self.inner.getattr(inode).unwrap()
-    }
-    #[allow(dead_code)]
-    pub fn set_generation(&self, inode: u64, generation: u64) {
-        self.generation_overrides
-            .lock()
-            .unwrap()
-            .insert(inode, generation);
+    pub fn write_checked_calls(&self) -> usize {
+        self.write_checked_calls.load(Ordering::Relaxed)
     }
     pub fn read_bytes(&self, inode: u64) -> Vec<u8> {
         let size = self.inner.getattr(inode).unwrap().size as usize;
@@ -326,51 +185,16 @@ impl RealNfsFs {
         buf.truncate(pos);
         buf
     }
-    fn ready<'a>(
-        &self,
-        writes: Vec<(u64, u64, Vec<u8>)>,
-        denied: usize,
-        lost: bool,
-        lease: Box<dyn Send>,
-    ) -> Box<dyn nfs::PreparedWriteBatch + 'a> {
-        Box::new(ReadyWrites {
-            inner: self.inner.clone(),
-            writes,
-            denied,
-            lost,
-            invalid_counts: self.batch_invalid_counts.load(Ordering::Relaxed),
-            post_getattr_failures: self.post_getattr_failures.load(Ordering::Relaxed),
-            getattr_failures: self.getattr_failures.clone(),
-            publications: self.prepared_publications.clone(),
-            _lease: lease,
-        })
-    }
 }
 impl FileSystem for RealNfsFs {
     fn export_id(&self) -> [u8; 16] {
-        self.export_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.export_id()
-    }
-    fn fsid(&self, _: u64) -> Result<[u8; 16]> {
-        self.fsid_calls.fetch_add(1, Ordering::Relaxed);
-        dec_fail(&self.fsid_failures)?;
-        Ok(self.inner.export_id())
     }
     fn root(&self) -> u64 {
         self.inner.root()
     }
     fn getattr(&self, inode: u64) -> Result<FileAttributes> {
-        self.getattr_calls.fetch_add(1, Ordering::Relaxed);
-        let hook = self.getattr_hook.lock().unwrap().clone();
-        if let Some(h) = hook {
-            h(inode);
-        }
-        dec_fail(&self.getattr_failures)?;
-        let mut attrs = self.inner.getattr(inode)?;
-        if let Some(&generation) = self.generation_overrides.lock().unwrap().get(&inode) {
-            attrs.generation = generation;
-        }
-        Ok(attrs)
+        self.inner.getattr(inode)
     }
     fn lookup(&self, dir: u64, name: &str) -> Result<u64> {
         self.inner.lookup(dir, name)
@@ -414,84 +238,23 @@ impl FileSystem for RealNfsFs {
         self.inner.rename(from, src, to, dst)
     }
     fn read(&self, inode: u64, off: u64, out: &mut [u8]) -> Result<usize> {
-        let call = 1 + self.read_calls.fetch_add(1, Ordering::AcqRel);
         wait_gate(&self.read_gate);
-        if call == self.read_pressure_at.load(Ordering::Acquire) {
-            return Err(NfsError(wire::DELAY));
-        }
         self.inner.read(inode, off, out)
     }
     fn write(&self, inode: u64, off: u64, input: &[u8]) -> Result<usize> {
-        self.write_calls.fetch_add(1, Ordering::Relaxed);
-        wait_gate(&self.write_gate);
         self.inner.write(inode, off, input)
     }
-    fn write_batch_limit(&self, _: u64) -> Option<Result<usize>> {
-        let l = self.batch_limit.load(Ordering::Relaxed);
-        (l != 0).then_some(Ok(l))
-    }
-    fn reserve_write_buffer(&self, _: u64, bytes: usize) -> Option<Result<Box<dyn Send>>> {
-        if self.batch_limit.load(Ordering::Relaxed) < 2 {
-            return None;
-        }
-        let mut used = self.buffers.used.load(Ordering::Acquire);
-        loop {
-            let next = used.checked_add(bytes)?;
-            if next > self.buffers.limit.load(Ordering::Acquire) {
-                return None;
-            }
-            match self.buffers.used.compare_exchange_weak(
-                used,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    self.buffers.peak.fetch_max(next, Ordering::Relaxed);
-                    return Some(Ok(Box::new(BufferLease(self.buffers.clone(), bytes))));
-                }
-                Err(now) => used = now,
-            }
-        }
-    }
-    fn prepare_write_batch<'a>(
+    fn write_checked(
         &self,
         inode: u64,
-        writes: &[(u64, &'a [u8])],
-    ) -> Option<Result<Box<dyn nfs::PreparedWriteBatch + 'a>>> {
-        if !self.prepare_enabled.load(Ordering::Relaxed) {
-            return None;
-        }
-        self.prepare_calls.fetch_add(1, Ordering::Relaxed);
-        if self.prepare_failure.load(Ordering::Relaxed) {
-            return Some(Err(NfsError(wire::IO)));
-        }
-        let lease =
-            self.reserve_write_buffer(inode, writes.iter().map(|(_, b)| b.len() + 1024).sum())?;
-        let ws = writes
-            .iter()
-            .map(|(o, b)| (inode, *o, b.to_vec()))
-            .collect();
-        Some(lease.map(|l| self.ready(ws, 0, false, l)))
-    }
-    fn can_group_writes(&self, _: u64, _: u64) -> bool {
-        self.prepare_enabled.load(Ordering::Relaxed)
-    }
-    fn prepare_write_group<'a>(
-        &self,
-        writes: &[(u64, u64, &'a [u8])],
-    ) -> Option<Result<Box<dyn nfs::PreparedWriteBatch + 'a>>> {
-        let lease = self.reserve_write_buffer(
-            writes.first()?.0,
-            writes.iter().map(|(_, _, d)| d.len() + 1024).sum(),
-        )?;
-        let ws = writes
-            .iter()
-            .map(|(i, o, b)| (*i, *o, b.to_vec()))
-            .collect();
-        let denied = self.late_group_denial.load(Ordering::Relaxed);
-        let lost = self.batch_lost_result.load(Ordering::Relaxed);
-        Some(lease.map(|l| self.ready(ws, denied, lost, l)))
+        generation: u64,
+        change: u64,
+        offset: u64,
+        input: &[u8],
+    ) -> Result<usize> {
+        self.write_checked_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .write_checked(inode, generation, change, offset, input)
     }
     fn setattr(&self, inode: u64, set: &FileSetAttributes) -> Result<()> {
         self.inner.setattr(inode, set)
@@ -506,11 +269,6 @@ impl FileSystem for RealNfsFs {
         self.inner.link(inode, dir, name)
     }
     fn open(&self, inode: u64) -> Result<()> {
-        if self.open_calls.fetch_add(1, Ordering::SeqCst) + 1
-            == self.fail_open_at.load(Ordering::SeqCst)
-        {
-            return Err(NfsError(wire::RESOURCE));
-        }
         self.inner.open(inode)?;
         *self.open_counts.lock().unwrap().entry(inode).or_default() += 1;
         Ok(())

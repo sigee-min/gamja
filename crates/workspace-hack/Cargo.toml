@@ -86,7 +86,7 @@ potential_utf = { version = "0.1.6", default-features = false, features = ["allo
 regex-automata = { version = "0.4.18", default-features = false, features = ["alloc", "dfa", "dfa-build", "dfa-onepass", "dfa-search", "hybrid", "meta", "nfa", "nfa-backtrack", "nfa-pikevm", "nfa-thompson", "perf", "perf-inline", "perf-literal", "perf-literal-multisubstring", "perf-literal-substring", "std", "syntax", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment", "unicode-word-boundary"] }
 regex-syntax = { version = "0.8.12", features = ["std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
 ring = { version = "0.17.14", features = ["alloc", "dev_urandom_fallback"] }
-rustix = { version = "1.1.7", features = ["alloc", "fs", "net", "std", "thread", "time"] }
+rustix = { version = "1.1.7", features = ["alloc", "fs", "std", "thread", "time"] }
 rustls = { version = "0.23.46", default-features = false, features = ["log", "logging", "ring", "std", "tls12"] }
 rustls-pki-types = { version = "1.16.0", features = ["alloc", "std"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["alloc", "ring", "std"] }
@@ -124,7 +124,7 @@ zstd-safe = { version = "8.4.0", features = ["alloc", "arrays", "legacy", "rust-
 zstd-sys = { version = "2.2.0", default-features = false, features = ["legacy", "rust-backend", "std", "zdict_builder"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-linux-raw-sys = { version = "0.12.1", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
+linux-raw-sys = { version = "0.12.1", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std", "prctl"] }
 rustix = { version = "1.1.7", default-features = false, features = ["mount"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

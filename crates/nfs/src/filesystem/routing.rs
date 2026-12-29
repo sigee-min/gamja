@@ -1,8 +1,8 @@
-//! Qualified shard-inode addressing and directory/write-group translation helpers.
+//! Qualified shard-inode addressing and directory translation helpers.
 
 use crate::wire::{NfsError, RESOURCE, Result, SERVERFAULT, STALE};
 use contracts::{
-    files::{DirPage, FileAttributes, WriteGroupError},
+    files::{DirPage, FileAttributes},
     routing::ShardId,
 };
 
@@ -46,24 +46,6 @@ impl InodeAddress {
     }
 }
 
-pub(crate) fn local_write_group<'a>(
-    writes: &[(u64, u64, &'a [u8])],
-    entries: &mut [(u64, u64, &'a [u8])],
-) -> Result<Option<InodeAddress>> {
-    let Some(&(first, _, _)) = writes.first() else {
-        return Ok(None);
-    };
-    let address = InodeAddress::decode(first)?;
-    for (entry, &(inode, offset, data)) in entries.iter_mut().zip(writes) {
-        let local = InodeAddress::decode(inode)?;
-        if local.shard != address.shard {
-            return Ok(None);
-        }
-        *entry = (local.local, offset, data);
-    }
-    Ok(Some(address))
-}
-
 pub(crate) fn qualify_dir_page(shard: ShardId, mut page: DirPage, limit: usize) -> Result<DirPage> {
     if page.entries.len() > limit {
         return Err(NfsError(SERVERFAULT));
@@ -76,17 +58,4 @@ pub(crate) fn qualify_dir_page(shard: ShardId, mut page: DirPage, limit: usize) 
         }
     }
     Ok(page)
-}
-
-pub(crate) fn group_error(
-    shard: ShardId,
-    failure: WriteGroupError<NfsError>,
-) -> WriteGroupError<NfsError> {
-    match failure {
-        WriteGroupError::Rejected { inode, error } => match InodeAddress::encode(shard, inode) {
-            Ok(inode) => WriteGroupError::Rejected { inode, error },
-            Err(error) => WriteGroupError::Failed { error },
-        },
-        failure => failure,
-    }
 }

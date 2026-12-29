@@ -125,7 +125,6 @@ pub(super) fn execute(
                 context.fs,
                 context.state.authority(),
                 context.config,
-                None,
             )?)
         }
         10 => op_getfh(*current, context),
@@ -238,7 +237,6 @@ fn op_verify(
         context.fs,
         context.state.authority(),
         context.config,
-        None,
     )?;
     let mut d = Decoder::new(&encoded.bytes);
     let actual_bitmap = d.bitmap()?;

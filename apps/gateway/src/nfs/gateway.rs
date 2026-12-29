@@ -139,7 +139,6 @@ impl NfsGatewayNode {
         nfs_cfg.allowed_peer_cidrs = peer_cidrs;
         nfs_cfg.root_squash = config.root_squash;
         nfs_cfg.read_only = config.read_only;
-        nfs_cfg.cross_inode_write_groups = config.cross_inode_write_groups;
         nfs_cfg.max_connections = config.max_connections;
         nfs_cfg.max_clients = config.max_clients;
         nfs_cfg.max_states = config.max_states;

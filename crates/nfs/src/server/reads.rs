@@ -1,5 +1,5 @@
 //! A single spare reader per listener overlaps ready READs without growing a queue.
-use super::{Request, Shared, batch::receive::nonblocking, operations, replay::Read};
+use super::{Request, Shared, operations, replay::Read};
 use crate::{filesystem::FileSystem, state::State, wire::*};
 use std::{
     io::{self, Read as _},
@@ -177,6 +177,13 @@ fn serve(
     };
     drop(second_credit);
     sent
+}
+
+fn nonblocking<T>(socket: &TcpStream, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    socket.set_nonblocking(true)?;
+    let result = operation();
+    socket.set_nonblocking(false)?;
+    result
 }
 
 fn ready(stream: &TcpStream, frame: &mut [u8]) -> io::Result<Option<usize>> {
