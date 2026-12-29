@@ -33,17 +33,9 @@ fn invalid() -> Error {
     Error::InvalidArgument("Invalid KV key, database, pattern or cursor".into())
 }
 
-#[async_trait]
-trait Session: Send {
-    async fn command(&mut self, args: &[&[u8]]) -> Result<Resp>;
-}
-#[async_trait]
-trait Connect: Send + Sync {
-    async fn open(&self, cluster: &str) -> Result<Box<dyn Session>>;
-}
 struct KvBrowser<'a> {
     clusters: &'a [String],
-    principal: &'a dyn Connect,
+    principal: &'a transport::Principal<'a>,
     pattern: &'a str,
     item_cursor: Option<&'a str>,
 }
@@ -101,13 +93,13 @@ fn scan(reply: Resp, max: usize) -> Result<(Vec<Resp>, Option<String>)> {
     Ok((values, (n != 0).then(|| token.to_owned())))
 }
 impl KvBrowser<'_> {
-    async fn connect(&self, cluster: &str) -> Result<Box<dyn Session>> {
+    async fn connect(&self, cluster: &str) -> Result<transport::Conn> {
         if !self.clusters.iter().any(|c| c == cluster) {
             return Err(denied());
         }
         self.principal.open(cluster).await
     }
-    async fn select(&self, c: &Collection) -> Result<Box<dyn Session>> {
+    async fn select(&self, c: &Collection) -> Result<transport::Conn> {
         let db = c.id.parse::<u8>().map_err(|_| invalid())?;
         if db > MAX_DB_INDEX || *c != collection(&c.container_id, db) {
             return Err(invalid());

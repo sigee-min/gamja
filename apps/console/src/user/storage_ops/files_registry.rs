@@ -138,19 +138,10 @@ impl UserOpsService {
                 .map_err(map_unauth)?;
             self.authority
                 .check_principal_write_allowed(&policy.principal, Some(&policy.upload_owner))?;
-            if let Some(identity) = self
-                .authority
+            self.authority
                 .resolve_session_identity(&auth.cookie)
                 .await
-                .map_err(map_unauth)?
-            {
-                let grants = port.grants(&identity, Some(&req.repository));
-                if !grants.push {
-                    return Err(crate::shared::error_mapper::UserApiError::Forbidden(
-                        "registry push denied",
-                    ));
-                }
-            }
+                .map_err(map_unauth)?;
         } else {
             self.authority
                 .check_principal_write_allowed("sts-caller", None)?;
@@ -159,7 +150,7 @@ impl UserOpsService {
         let repo = req.repository;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            port.create_repository(&repo)
+            contracts::registry::Registry::create_repository(port.as_ref(), &repo)
         })
         .await
         .map_err(|_| Error::ResourceExhausted("registry metadata worker failed".into()))?

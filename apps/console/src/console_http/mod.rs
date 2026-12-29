@@ -2,7 +2,7 @@
 //! serving (`assets`) plus the User Portal (`user` feature) shell and `/console/api/user/*`
 //! storage, containers, uploads, registry, usage, and catalog routes.
 
-pub mod assets;
+pub(crate) mod assets;
 #[cfg(feature = "user")]
 mod catalog;
 #[cfg(feature = "user")]
@@ -14,14 +14,15 @@ mod storage;
 #[cfg(feature = "user")]
 mod usage;
 
-pub use assets::{ConsoleAsset, ConsoleUi};
+#[cfg(feature = "user")]
+pub use crate::{registry_view::RemoteRegistryView, uploads::RemoteUploads};
 
 /// User Portal shell mount point served by `gamja-console-user`.
 #[cfg(feature = "user")]
 pub(crate) const USER_PORTAL_ROOT: &str = "/console/user/";
 
 #[cfg(feature = "user")]
-use crate::user_storage::{Catalog, registry::Registry, uploads::Uploads};
+use crate::user_storage::Catalog;
 #[cfg(feature = "user")]
 use auth::{
     Authority,
@@ -57,8 +58,8 @@ pub struct ConsoleHttpHandler {
     pub user_objects: Option<Arc<dyn Storage>>,
     pub user_files: Option<Arc<dyn Storage>>,
     pub user_usage: Option<Arc<dyn dashboard::usage::StorageUsageProvider>>,
-    pub uploads: Option<Arc<dyn Uploads>>,
-    pub user_registry: Option<Arc<dyn Registry>>,
+    pub uploads: Option<Arc<RemoteUploads>>,
+    pub user_registry: Option<Arc<RemoteRegistryView>>,
     pub registry_region: String,
 }
 
@@ -172,7 +173,7 @@ impl ConsoleHttpHandler {
             (
                 http::Method::POST,
                 "/console/api/user/uploads/command" | "/console/api/user/uploads/part",
-            ) => self.upload_response(request, &cookie, &csrf).await,
+            ) => Box::pin(self.upload_response(request, &cookie, &csrf)).await,
             (_, p)
                 if p.starts_with("/console/api/user/files/")
                     || p.starts_with("/console/api/user/objects/") =>

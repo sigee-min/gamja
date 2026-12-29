@@ -45,9 +45,10 @@ pub(super) struct Principal<'a> {
     pub token: Option<&'a str>,
 }
 
-#[async_trait]
-impl Connect for Principal<'_> {
-    async fn open(&self, cluster: &str) -> Result<Box<dyn Session>> {
+pub(super) struct Conn(TlsStream<TcpStream>);
+
+impl Principal<'_> {
+    pub(super) async fn open(&self, cluster: &str) -> Result<Conn> {
         let gateway = self.gateway;
         let host = &gateway.config.host;
         let token = presign_v4(SigV4PresignRequest {
@@ -69,11 +70,13 @@ impl Connect for Principal<'_> {
             .await
             .map_err(|_| backend())?;
         let name = ServerName::try_from(host.clone()).map_err(|_| backend())?;
-        let mut session = gateway
-            .tls
-            .connect(name, tcp)
-            .await
-            .map_err(|_| backend())?;
+        let mut session = Conn(
+            gateway
+                .tls
+                .connect(name, tcp)
+                .await
+                .map_err(|_| backend())?,
+        );
         if session
             .command(&[b"AUTH", b"console", token.as_bytes()])
             .await?
@@ -81,7 +84,7 @@ impl Connect for Principal<'_> {
         {
             return Err(denied());
         }
-        Ok(Box::new(session))
+        Ok(session)
     }
 }
 
@@ -101,20 +104,19 @@ fn check(reply: Resp) -> Result<Resp> {
     }
 }
 
-#[async_trait]
-impl Session for TlsStream<TcpStream> {
-    async fn command(&mut self, args: &[&[u8]]) -> Result<Resp> {
+impl Conn {
+    pub(super) async fn command(&mut self, args: &[&[u8]]) -> Result<Resp> {
         let mut buf = BytesMut::new();
         encode_frame(
             &Resp::Array(args.iter().map(|a| Resp::bulk(a.to_vec())).collect()),
             RespVersion::Resp2,
             &mut buf,
         );
-        self.write_all(&buf).await.map_err(|_| backend())?;
+        self.0.write_all(&buf).await.map_err(|_| backend())?;
         buf.clear();
         let mut decoder = RespDecoder::new();
         loop {
-            if self.read_buf(&mut buf).await.map_err(|_| backend())? == 0
+            if self.0.read_buf(&mut buf).await.map_err(|_| backend())? == 0
                 || buf.len() > kvstore::resp::MAX_FRAME_BYTES
             {
                 return Err(backend());

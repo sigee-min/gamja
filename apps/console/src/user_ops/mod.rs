@@ -12,6 +12,7 @@ pub use crate::user::storage_ops::{
 pub use sts::StsCredentialsRequest;
 
 use crate::{
+    registry_view::RemoteRegistryView,
     shared::{hooks_client::HooksClient, resource_catalogs::ResourceCatalogs},
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
     user_volumes_hooks::block_client::BlockVolumeCatalog,
@@ -43,7 +44,7 @@ pub struct UserOpsService {
     pub(crate) hooks: Arc<HooksClient>,
     pub(crate) bucket_storage: Arc<RemoteBucketStorage>,
     pub(crate) file_share_storage: Arc<RemoteFileShareStorage>,
-    pub(crate) user_registry: Option<Arc<dyn crate::user_storage::registry::Registry>>,
+    pub(crate) user_registry: Option<Arc<RemoteRegistryView>>,
     pub(crate) catalogs: ResourceCatalogs,
     pub(crate) block_volumes: BlockVolumeCatalog,
     pub(crate) endpoints: UserEndpointsResponse,
@@ -135,7 +136,7 @@ impl UserOpsService {
 
     pub fn with_registry(
         mut self,
-        registry: Option<Arc<dyn crate::user_storage::registry::Registry>>,
+        registry: Option<Arc<RemoteRegistryView>>,
         region: impl Into<String>,
     ) -> Self {
         self.user_registry = registry;

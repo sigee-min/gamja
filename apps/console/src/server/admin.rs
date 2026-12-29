@@ -9,12 +9,12 @@ use crate::{
     auth_ops::ConsoleAuthService,
     autopilot_proxy::AutopilotProxy,
     config::ConsoleConfig,
-    console_http::{ConsoleAsset, ConsoleUi},
     ops_proxy::OpsProxyService,
     provider::{ClusterProvider, TelemetryPeerReloader},
     router::{AdminRouterParams, start_admin_router},
     shared::{hooks_client::HooksClient, resource_catalogs::ResourceCatalogs},
 };
+use contracts::console::{ConsoleAsset, ConsoleUi};
 use dashboard::{Dashboard, Settings as DashboardSettings};
 use gateway_kit::remaining_drain;
 use model::{Error, Result};

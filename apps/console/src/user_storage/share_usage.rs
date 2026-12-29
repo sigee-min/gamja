@@ -12,7 +12,7 @@ use std::{
 
 /// Collect bounded logical usage telemetry across POSIX/NFS/WebDAV file shares.
 /// Hardlinked inodes within the same share are deduplicated; unmeasurable shares remain `None`.
-pub fn collect_share_usage(
+pub(crate) fn collect_share_usage(
     storage: &RemoteFileShareStorage,
     filter: Option<&[String]>,
     max_items_per_share: usize,

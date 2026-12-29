@@ -2,14 +2,33 @@
 //! `ObjectClient("user")`, `ObjectClient("tenant:web-multipart-parts")`,
 //! `PlatformTableClient` (`_gamja.s3.*`), and `CatalogClient`.
 
-use crate::user_storage::uploads::{Body, Command, Uploads, Work};
 use contracts::{
     ObjectService,
-    containers::{Container, Directory},
+    containers::{Container, Directory, Kind},
+    uploads::Source,
 };
 use model::{DatasetId, Error, Result};
 use s3::multipart::web::{StreamingBlob, Target};
-use std::sync::Arc;
+use serde::Deserialize;
+use std::{pin::Pin, sync::Arc};
+
+pub(crate) type Body =
+    Pin<Box<dyn futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + Sync>>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Command {
+    pub operation: String,
+    pub kind: Kind,
+    pub share: String,
+    pub path: String,
+    pub id: Option<String>,
+    pub source: Option<Source>,
+    pub expected_version: Option<String>,
+    pub after: Option<String>,
+    pub after_part: Option<i32>,
+    pub sha256: Option<String>,
+}
 
 pub struct RemoteUploads {
     catalog: Arc<dyn Directory>,
@@ -19,7 +38,7 @@ pub struct RemoteUploads {
 }
 
 impl RemoteUploads {
-    pub fn new(
+    pub(crate) fn new(
         catalog: Arc<dyn Directory>,
         objects: Arc<dyn ObjectService>,
         engine: s3::multipart::web::Uploads,
@@ -78,103 +97,99 @@ fn map_err(e: s3::multipart::web::UploadError) -> Error {
     }
 }
 
-impl Uploads for RemoteUploads {
-    fn max_bytes(&self) -> u64 {
+impl RemoteUploads {
+    pub(crate) fn max_bytes(&self) -> u64 {
         self.max
     }
 
-    fn command(&self, owner: String, q: Command) -> Work<serde_json::Value> {
-        let target = self.target(owner, &q);
-        let engine = self.engine.clone();
-        let objects = self.objects.clone();
-        let max = self.max;
-        Box::pin(async move {
-            let target = target?;
-            let id = || {
-                q.id.as_deref()
-                    .ok_or(Error::InvalidArgument("upload ID required".into()))
-            };
-            match q.operation.as_str() {
-                "begin" => {
-                    let source = q
-                        .source
-                        .ok_or(Error::InvalidArgument("source metadata required".into()))?;
-                    if source.size > max {
-                        return Err(Error::InvalidArgument("file exceeds upload limit".into()));
-                    }
-                    s3::object::console_upload_metadata(&source.content_type)?;
-                    let ds = DatasetId(target.dataset);
-                    let key = target.key.clone();
-                    let expected = q.expected_version;
-                    let held = target.lease.clone();
-                    let expected = tokio::task::spawn_blocking(move || {
-                        let _lease = held;
-                        match (objects.head_object(ds, &key), expected) {
-                            (Err(Error::NotFound), None) => Ok(None),
-                            (Ok(o), Some(expected)) => {
-                                let version = if let model::ObjectReference::File(f) = &o.reference
-                                {
-                                    format!("{}:{}:{}", f.inode, f.generation, f.change)
-                                } else {
-                                    o.version.to_string()
-                                };
-                                if version != expected {
-                                    return Err(Error::Conflict(
-                                        "target changed before upload".into(),
-                                    ));
-                                }
-                                Ok(Some(o.version))
+    pub(crate) async fn command(&self, owner: String, q: Command) -> Result<serde_json::Value> {
+        let target = self.target(owner, &q)?;
+        let id = || {
+            q.id.as_deref()
+                .ok_or(Error::InvalidArgument("upload ID required".into()))
+        };
+        match q.operation.as_str() {
+            "begin" => {
+                let source = q
+                    .source
+                    .ok_or(Error::InvalidArgument("source metadata required".into()))?;
+                if source.size > self.max {
+                    return Err(Error::InvalidArgument("file exceeds upload limit".into()));
+                }
+                s3::object::console_upload_metadata(&source.content_type)?;
+                let ds = DatasetId(target.dataset);
+                let key = target.key.clone();
+                let expected = q.expected_version;
+                let held = target.lease.clone();
+                let objects = self.objects.clone();
+                let expected = tokio::task::spawn_blocking(move || {
+                    let _lease = held;
+                    match (objects.head_object(ds, &key), expected) {
+                        (Err(Error::NotFound), None) => Ok(None),
+                        (Ok(o), Some(expected)) => {
+                            let version = if let model::ObjectReference::File(f) = &o.reference {
+                                format!("{}:{}:{}", f.inode, f.generation, f.change)
+                            } else {
+                                o.version.to_string()
+                            };
+                            if version != expected {
+                                return Err(Error::Conflict("target changed before upload".into()));
                             }
-                            (Ok(_), None) | (Err(Error::NotFound), Some(_)) => Err(
-                                Error::Conflict("target already exists or was removed".into()),
-                            ),
-                            (Err(e), _) => Err(e),
+                            Ok(Some(o.version))
                         }
-                    })
+                        (Ok(_), None) | (Err(Error::NotFound), Some(_)) => Err(Error::Conflict(
+                            "target already exists or was removed".into(),
+                        )),
+                        (Err(e), _) => Err(e),
+                    }
+                })
+                .await
+                .map_err(|_| Error::ResourceExhausted("upload metadata worker failed".into()))??;
+                let session = self
+                    .engine
+                    .begin(target, source, expected)
                     .await
-                    .map_err(|_| {
-                        Error::ResourceExhausted("upload metadata worker failed".into())
-                    })??;
-                    let session = engine
-                        .begin(target, source, expected)
-                        .await
-                        .map_err(map_err)?;
-                    Ok(serde_json::json!({ "session": session }))
-                }
-                "list" => {
-                    let page = engine.sessions(target, q.after).await.map_err(map_err)?;
-                    serde_json::to_value(page).map_err(Error::backend)
-                }
-                "status" => {
-                    let page = engine
-                        .status(target, id()?, q.after_part.unwrap_or(0))
-                        .await
-                        .map_err(map_err)?;
-                    serde_json::to_value(page).map_err(Error::backend)
-                }
-                "complete" => {
-                    engine
-                        .complete(
-                            target,
-                            id()?,
-                            q.sha256
-                                .clone()
-                                .ok_or(Error::InvalidArgument("file SHA-256 required".into()))?,
-                        )
-                        .await
-                        .map_err(map_err)?;
-                    Ok(serde_json::json!({ "accepted": true }))
-                }
-                "abort" => {
-                    engine.abort(target, id()?).await.map_err(map_err)?;
-                    Ok(serde_json::json!({ "ok": true }))
-                }
-                _ => Err(Error::InvalidArgument("invalid upload operation".into())),
+                    .map_err(map_err)?;
+                Ok(serde_json::json!({ "session": session }))
             }
-        })
+            "list" => {
+                let page = self
+                    .engine
+                    .sessions(target, q.after)
+                    .await
+                    .map_err(map_err)?;
+                serde_json::to_value(page).map_err(Error::backend)
+            }
+            "status" => {
+                let page = self
+                    .engine
+                    .status(target, id()?, q.after_part.unwrap_or(0))
+                    .await
+                    .map_err(map_err)?;
+                serde_json::to_value(page).map_err(Error::backend)
+            }
+            "complete" => {
+                self.engine
+                    .complete(
+                        target,
+                        id()?,
+                        q.sha256
+                            .clone()
+                            .ok_or(Error::InvalidArgument("file SHA-256 required".into()))?,
+                    )
+                    .await
+                    .map_err(map_err)?;
+                Ok(serde_json::json!({ "accepted": true }))
+            }
+            "abort" => {
+                self.engine.abort(target, id()?).await.map_err(map_err)?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            _ => Err(Error::InvalidArgument("invalid upload operation".into())),
+        }
     }
 
-    fn part(
+    pub(crate) async fn part(
         &self,
         owner: String,
         q: Command,
@@ -182,23 +197,19 @@ impl Uploads for RemoteUploads {
         length: u64,
         checksum: String,
         body: Body,
-    ) -> Work<contracts::uploads::Part> {
-        let target = self.target(owner, &q);
-        let engine = self.engine.clone();
-        Box::pin(async move {
-            let target = target?;
-            engine
-                .part(
-                    target,
-                    q.id.as_deref()
-                        .ok_or(Error::InvalidArgument("upload ID required".into()))?,
-                    number,
-                    length,
-                    checksum,
-                    StreamingBlob::wrap(body),
-                )
-                .await
-                .map_err(map_err)
-        })
+    ) -> Result<contracts::uploads::Part> {
+        let target = self.target(owner, &q)?;
+        self.engine
+            .part(
+                target,
+                q.id.as_deref()
+                    .ok_or(Error::InvalidArgument("upload ID required".into()))?,
+                number,
+                length,
+                checksum,
+                StreamingBlob::wrap(body),
+            )
+            .await
+            .map_err(map_err)
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::user_storage::uploads::{Body, Command};
+use crate::uploads::{Body, Command};
 use contracts::authz::Arn;
 use futures_util::StreamExt;
 impl ConsoleHttpHandler {

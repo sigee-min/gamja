@@ -19,7 +19,7 @@ use crate::{
     admin::shield::ConsoleShieldService,
     auth_ops::ConsoleAuthService,
     autopilot_proxy::AutopilotProxy,
-    console_http::{ConsoleUi, assets},
+    console_http::assets,
     ops_proxy::OpsProxyService,
     projection_ops::parse_create_projection_payload,
     shared::{
@@ -36,6 +36,7 @@ use auth::{
     },
 };
 use bytes::Bytes;
+use contracts::console::ConsoleUi;
 use contracts::unified_view::{DeleteProjectionReq, ProjectionId};
 use gateway_kit::http::ClusterTlsSlot;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
