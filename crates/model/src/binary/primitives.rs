@@ -142,11 +142,6 @@ pub fn read_u128_be(bytes: &[u8]) -> Result<u128> {
     read_bytes::<16>(bytes).map(u128::from_be_bytes)
 }
 
-/// Read a little-endian `u128` from an exact 16-byte slice.
-pub fn read_u128_le(bytes: &[u8]) -> Result<u128> {
-    read_bytes::<16>(bytes).map(u128::from_le_bytes)
-}
-
 /// Sequential zero-panic cursor over an immutable byte slice.
 #[derive(Clone, Copy, Debug)]
 pub struct ByteCursor<'a> {
@@ -214,10 +209,6 @@ impl<'a> ByteCursor<'a> {
 
     pub fn read_u128_be(&mut self) -> Result<u128> {
         self.read_bytes::<16>().map(u128::from_be_bytes)
-    }
-
-    pub fn read_u128_le(&mut self) -> Result<u128> {
-        self.read_bytes::<16>().map(u128::from_le_bytes)
     }
 
     pub fn read_str(&mut self, len: usize) -> Result<&'a str> {

@@ -163,13 +163,6 @@ impl<'a> BinaryReader<'a> {
             .map_err(|_| self.corrupt("truncated u128"))
     }
 
-    /// Read a little-endian `u128`.
-    pub fn read_u128_le(&mut self) -> Result<u128> {
-        self.cursor
-            .read_u128_le()
-            .map_err(|_| self.corrupt("truncated u128"))
-    }
-
     fn check_len(&self, len: usize, max_len: usize, field: &'static str) -> Result<usize> {
         if len > max_len {
             return Err(Error::Corruption(
@@ -187,12 +180,6 @@ impl<'a> BinaryReader<'a> {
         std::str::from_utf8(bytes).map_err(|_| {
             Error::Corruption(format!("corrupt {}: invalid UTF-8 in {field}", self.label).into())
         })
-    }
-
-    /// Read a `u8` length and verify it does not exceed `max_len`.
-    pub fn read_len_u8(&mut self, max_len: usize, field: &'static str) -> Result<usize> {
-        let len = usize::from(self.read_u8()?);
-        self.check_len(len, max_len, field)
     }
 
     /// Read a `u16` length and verify it does not exceed `max_len`.
@@ -224,12 +211,6 @@ impl<'a> BinaryReader<'a> {
             )
         })?;
         self.check_len(len, max_len, field)
-    }
-
-    /// Read a `u8`-length-prefixed byte slice bounded by `max_len`.
-    pub fn read_bytes_u8(&mut self, max_len: usize, field: &'static str) -> Result<&'a [u8]> {
-        let len = self.read_len_u8(max_len, field)?;
-        self.read_slice(len)
     }
 
     /// Read a `u16`-length-prefixed byte slice bounded by `max_len`.

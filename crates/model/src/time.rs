@@ -271,14 +271,6 @@ fn parse_mmdd_hhmmss(year: i64, mmdd: &[u8], hhmmss: &[u8], err: &'static str) -
     dt.to_unix_secs().ok_or(Error::InvalidArgument(err.into()))
 }
 
-/// Parse a strict proleptic Gregorian calendar date (`YYYY-MM-DD`) into `(year, month, day)`.
-///
-/// Rejects out-of-range months/days including invalid leap days (e.g. `2025-02-29`),
-/// `2025-02-31`, `2025-04-31`, month `0`/`13`, and day `0`/`32`.
-pub fn parse_civil_date(raw: &str) -> Result<(i64, u8, u8)> {
-    parse_civil_date_bytes(raw.as_bytes(), "invalid civil calendar date")
-}
-
 fn parse_civil_date_bytes(b: &[u8], err: &'static str) -> Result<(i64, u8, u8)> {
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return Err(Error::InvalidArgument(err.into()));
