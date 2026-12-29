@@ -51,7 +51,7 @@ pub(super) async fn run_esm_worker(
     mut config_rx: watch::Receiver<WorkerState>,
     supervisor_cfg: EsmSupervisorConfig,
     cancel: CancellationToken,
-    force_abort: CancellationToken,
+    mut shutdown: watch::Receiver<Option<Instant>>,
     clock: Arc<dyn Clock>,
 ) {
     let mut in_flight: JoinSet<PollOutcome> = JoinSet::new();
@@ -78,11 +78,12 @@ pub(super) async fn run_esm_worker(
     let mut flush_started = false;
 
     loop {
-        if force_abort.is_cancelled() {
+        let deadline = *shutdown.borrow_and_update();
+        if deadline.is_some_and(|at| Instant::now() >= at) {
             abort_worker(&mut in_flight_write, &poll_cancel, &mut in_flight).await;
             return;
         }
-        if phase == WorkerPhase::Active && cancel.is_cancelled() {
+        if phase == WorkerPhase::Active && (deadline.is_some() || cancel.is_cancelled()) {
             phase = WorkerPhase::Draining;
         }
         if phase == WorkerPhase::Draining && in_flight.is_empty() {
@@ -143,7 +144,8 @@ pub(super) async fn run_esm_worker(
 
         tokio::select! {
             biased;
-            () = force_abort.cancelled() => {
+            Ok(()) = shutdown.changed(), if deadline.is_none() => continue,
+            () = sleep_until_some(deadline), if deadline.is_some() => {
                 abort_worker(&mut in_flight_write, &poll_cancel, &mut in_flight).await;
                 return;
             }
