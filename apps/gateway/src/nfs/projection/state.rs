@@ -219,8 +219,7 @@ impl ProjectionExportsState {
             id.clone(),
             principal.to_owned(),
             roles.to_vec(),
-        )
-        .with_cursor_paging(true);
+        );
         let port = Arc::new(QuarantineFilesDecorator::new(
             adapter,
             principal.to_owned(),

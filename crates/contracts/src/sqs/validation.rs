@@ -9,9 +9,9 @@ use crate::{
 /// Reserved SQS namespace for internal Gamja system queues.
 pub const SYSTEM_QUEUE_NAMESPACE: &str = "_gamja";
 /// Prefix reserved for internal Gamja system queues (never accessible to external SQS tenants).
-pub const SYSTEM_QUEUE_PREFIX: &str = "_gamja.";
+const SYSTEM_QUEUE_PREFIX: &str = "_gamja.";
 /// Prefix reserved for Function gateway internal queues over `:7000` SQS RPC.
-pub const FUNCTION_SYSTEM_QUEUE_PREFIX: &str = "_gamja.function.";
+const FUNCTION_SYSTEM_QUEUE_PREFIX: &str = "_gamja.function.";
 /// Internal SQS queue backing Function asynchronous (`InvocationType=Event`) invocations.
 pub const FUNCTION_ASYNC_QUEUE_NAME: &str = "_gamja.function.async";
 /// Internal SQS dead-letter queue prefix/name for Function failed events.
@@ -53,7 +53,7 @@ pub fn is_system_queue_name(name: &str) -> bool {
     name.starts_with(SYSTEM_QUEUE_PREFIX)
 }
 
-pub fn is_function_system_queue_name(name: &str) -> bool {
+fn is_function_system_queue_name(name: &str) -> bool {
     name.starts_with(FUNCTION_SYSTEM_QUEUE_PREFIX)
 }
 
@@ -67,7 +67,7 @@ pub fn is_function_system_queue(namespace: &str, queue_name: &str) -> bool {
     namespace == SYSTEM_QUEUE_NAMESPACE && is_function_system_queue_name(queue_name)
 }
 
-pub const MAX_QUEUE_NAME_LEN: usize = 80;
+const MAX_QUEUE_NAME_LEN: usize = 80;
 pub const MAX_DELAY_SECS: u32 = 900;
 pub const MAX_VISIBILITY_TIMEOUT_SECS: u32 = 43_200;
 pub const DEFAULT_VISIBILITY_TIMEOUT_SECS: u32 = 30;
@@ -81,10 +81,9 @@ pub const DURABLE_SEND_DEDUP_LIFETIME_MS: u64 = MAX_RETENTION_SECS as u64 * 1000
 pub const DEFAULT_MESSAGE_RETENTION_SECS: u32 = 345_600;
 pub const MAX_WAIT_TIME_SECS: u32 = 20;
 pub const MAX_BATCH_ENTRIES: usize = 10;
-pub const MAX_RECEIVE_COUNT: u32 = 1000;
+pub(super) const MAX_RECEIVE_COUNT: u32 = 1000;
 pub const MAX_TAGS_PER_QUEUE: usize = 50;
-pub const MAX_MESSAGE_ATTRIBUTES: usize = 10;
-pub const MAX_BATCH_ENTRY_ID_LEN: usize = 80;
+const MAX_BATCH_ENTRY_ID_LEN: usize = 80;
 
 /// Validate AWS SQS queue name (`1..=80` `[A-Za-z0-9_-]`, plus `.fifo` suffix if FIFO),
 /// or internal Gamja system queue name (`_gamja.<segment>[.<segment>]+`, non-FIFO).

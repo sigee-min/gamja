@@ -4,8 +4,8 @@
 //! Exposes mounted zero-copy S3/OCI projections as a standard POSIX [`FilesPort`](crate::files::FilesPort)
 //! scoped to a caller `(principal, roles)` identity, streaming byte ranges directly without
 //! full-object buffering, rejecting mutations on `ReadOnly` mounts, isolating
-//! `CowBranchOverlay` mutations to the branch overlay, and supporting both
-//! O(N + K log K) `select_nth_unstable_by` paging and bounded `ShardedCache` cursor paging.
+//! `CowBranchOverlay` mutations to the branch overlay, and paging directories with a bounded
+//! `ShardedCache` cursor cache.
 
 mod dir;
 mod ext_ports;
@@ -15,7 +15,7 @@ mod meta_port;
 
 use crate::{
     files::{EntryCondition, FilesError, FilesResult},
-    unified_view::{ProjectedInode, ProjectionId, ProjectionPort, ProjectionRef},
+    unified_view::{ProjectedInode, ProjectionActor, ProjectionId, ProjectionPort, ProjectionRef},
 };
 use dir::MAX_COOKIE_CACHE_ENTRIES;
 use helpers::{derive_export_id, to_file_attributes};
@@ -33,7 +33,7 @@ pub struct ProjectedFilesAdapter {
     roles: Vec<String>,
     export_id: [u8; 16],
     dataset: u64,
-    cursor_cache: Option<Arc<ShardedCache<(u64, u64), String>>>,
+    cursor_cache: Arc<ShardedCache<(u64, u64), String>>,
 }
 
 impl ProjectedFilesAdapter {
@@ -62,45 +62,12 @@ impl ProjectedFilesAdapter {
             roles,
             export_id,
             dataset,
-            cursor_cache: None,
+            cursor_cache: Arc::new(ShardedCache::new(MAX_COOKIE_CACHE_ENTRIES)),
         }
     }
 
-    /// Enable or disable bounded `ShardedCache` + `ProjectionPort::readdir_page` cursor paging for `readdir`.
-    pub fn with_cursor_paging(mut self, enabled: bool) -> Self {
-        self.cursor_cache = enabled.then(|| Arc::new(ShardedCache::new(MAX_COOKIE_CACHE_ENTRIES)));
-        self
-    }
-
-    /// Override the reported NFS/Files export UUID.
-    pub fn with_export_id(mut self, export_id: [u8; 16]) -> Self {
-        self.export_id = if export_id == [0; 16] {
-            derive_export_id(&self.projection_id)
-        } else {
-            export_id
-        };
-        self
-    }
-
-    /// Override the reported dataset identifier in [`FilesExportInfo`](crate::files::FilesExportInfo).
-    pub fn with_dataset(mut self, dataset: u64) -> Self {
-        self.dataset = dataset;
-        self
-    }
-
-    /// Borrow the underlying projection identifier.
-    pub fn projection_id(&self) -> &ProjectionId {
-        &self.projection_id
-    }
-
-    /// Borrow the bound caller principal.
-    pub fn principal(&self) -> &str {
-        &self.principal
-    }
-
-    /// Borrow the bound caller roles.
-    pub fn roles(&self) -> &[String] {
-        &self.roles
+    pub(super) fn actor(&self) -> ProjectionActor<'_> {
+        ProjectionActor::new(&self.principal, &self.roles)
     }
 
     pub(super) fn ensure_writable(&self) -> FilesResult<ProjectionRef> {

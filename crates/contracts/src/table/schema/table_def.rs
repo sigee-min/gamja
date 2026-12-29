@@ -221,18 +221,12 @@ impl TableSchema {
         self.ownership.history_class()
     }
 
-    /// Returns `true` when this table may be forked or read via `as_of` historical views.
-    #[inline]
-    pub const fn is_branchable(&self) -> bool {
-        matches!(
-            self.history_class(),
-            super::platform::TableHistoryClass::Branchable
-        )
-    }
-
     /// Rejects branch/fork creation and historical reads for non-branchable tables.
     pub fn require_branchable(&self) -> Result<()> {
-        if !self.is_branchable() {
+        if !matches!(
+            self.history_class(),
+            super::platform::TableHistoryClass::Branchable
+        ) {
             return Err(Error::InvalidArgument(
                 format!(
                     "table '{}' does not support branching or historical views",

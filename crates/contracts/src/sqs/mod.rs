@@ -22,10 +22,9 @@ pub use types::*;
 pub use validation::{
     DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MESSAGE_RETENTION_SECS, DEFAULT_VISIBILITY_TIMEOUT_SECS,
     DURABLE_SEND_DEDUP_LIFETIME_MS, EXTENDED_MAX_MESSAGE_SIZE, FUNCTION_ASYNC_QUEUE_NAME,
-    FUNCTION_DLQ_QUEUE_NAME, FUNCTION_SYSTEM_QUEUE_PREFIX, MAX_BATCH_ENTRIES, MAX_DELAY_SECS,
-    MAX_RECEIVE_COUNT, MAX_VISIBILITY_TIMEOUT_SECS, MAX_WAIT_TIME_SECS, MIN_MESSAGE_SIZE,
-    MIN_RETENTION_SECS, SYSTEM_QUEUE_NAMESPACE, SYSTEM_QUEUE_PREFIX, canonical_queue_arn,
-    function_account_dlq_queue_name, is_function_system_queue, is_function_system_queue_name,
+    FUNCTION_DLQ_QUEUE_NAME, MAX_BATCH_ENTRIES, MAX_DELAY_SECS, MAX_VISIBILITY_TIMEOUT_SECS,
+    MAX_WAIT_TIME_SECS, MIN_MESSAGE_SIZE, MIN_RETENTION_SECS, SYSTEM_QUEUE_NAMESPACE,
+    canonical_queue_arn, function_account_dlq_queue_name, is_function_system_queue,
     is_system_queue, is_system_queue_name, parse_queue_arn, parse_queue_url_parts,
     platform_table_specs, queue_aws_arn, queue_gamja_arn, redrive_transfer_dedup_id,
     validate_queue_name, wire_queue_arn,

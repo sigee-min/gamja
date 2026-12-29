@@ -69,11 +69,6 @@ impl<'a> BatchEncoding<'a> {
     }
 }
 
-/// Encode one validated [`ReplicatedBatch`] into its deterministic big-endian binary representation.
-pub fn encode_batch(batch: &ReplicatedBatch) -> Result<Vec<u8>> {
-    Ok(BatchEncoding::new(batch)?.encode())
-}
-
 /// Decode and validate one [`ReplicatedBatch`] from its deterministic big-endian binary encoding.
 ///
 /// Payloads are zero-copy slices of `bytes`: every decoded entry shares the caller's backing

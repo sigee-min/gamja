@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 /// ClientRequestToken replay protection begins when the last participant settles.
 pub const TX_TOKEN_TTL_MS: u64 = 600_000;
 /// Bound orphaned reservations even when no participant installed a lock.
-pub const RESERVATION_TTL_MS: u64 = 300_000;
+const RESERVATION_TTL_MS: u64 = 300_000;
 
 pub const MAX_DECISION_PAGE: usize = 64;
 
@@ -244,13 +244,6 @@ pub fn guarded_transaction(token: &str) -> TransactId {
 
 /// Guarded tokens address a single row even when the caller changes the
 /// payload or bound. The complete binding is compared inside that row.
-pub fn guarded_identity(
-    req: &super::TransactWriteReq,
-    before_ms: u64,
-) -> Result<(TransactId, [u8; 32])> {
-    guarded_identity_with_limit(req, before_ms, super::MAX_ITEM_BYTES)
-}
-
 pub fn guarded_identity_with_limit(
     req: &super::TransactWriteReq,
     before_ms: u64,
@@ -709,16 +702,6 @@ impl DecisionPort for TestDecisions {
 
 #[cfg(feature = "test-support")]
 impl TestDecisions {
-    pub fn reserve(&self, action: TransactId, table: TableId, partition: PartitionId) {
-        self.reserve_group(
-            action,
-            vec![Participant {
-                action,
-                table,
-                partition,
-            }],
-        );
-    }
     pub fn reserve_group(&self, transaction: TransactId, mut participants: Vec<Participant>) {
         participants.sort_unstable();
         let reservation = Reservation {

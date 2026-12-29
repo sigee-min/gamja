@@ -157,8 +157,8 @@ pub enum AutoRagEventKind {
 }
 
 impl AutoRagEventKind {
-    /// Parse canonical S3/CloudEvent `type` strings (`object.put`, `object.delete`, etc.).
-    pub fn from_event_type(event_type: &str) -> Result<Self> {
+    #[cfg(feature = "control")]
+    fn from_event_type(event_type: &str) -> Result<Self> {
         let norm = event_type.trim().to_ascii_lowercase();
         if norm == "object.put"
             || norm == "object.created"

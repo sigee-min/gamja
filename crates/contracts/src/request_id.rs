@@ -95,23 +95,13 @@ impl Ulid {
         Self((ts << 80) | hi | lo)
     }
 
-    /// Construct from raw 128-bit representation.
-    pub const fn from_u128(value: u128) -> Self {
-        Self(value)
-    }
-
     /// Return the raw 128-bit representation.
     pub const fn to_u128(self) -> u128 {
         self.0
     }
 
-    /// Return the embedded 48-bit Unix millisecond timestamp.
-    pub const fn timestamp_ms(self) -> u64 {
-        (self.0 >> 80) as u64
-    }
-
     /// Encode into a stack-allocated 26-byte canonical uppercase Crockford Base32 ASCII array.
-    pub const fn to_ascii_bytes(self) -> [u8; ULID_STR_LEN] {
+    const fn to_ascii_bytes(self) -> [u8; ULID_STR_LEN] {
         let mut buf = [0u8; ULID_STR_LEN];
         let mut i = 0usize;
         while i < ULID_STR_LEN {
@@ -192,21 +182,6 @@ impl RequestId {
     /// Mint a fresh [`RequestId`].
     pub fn try_new() -> Result<Self, RequestIdError> {
         Ulid::try_new().map(Self)
-    }
-
-    /// Wrap an existing [`Ulid`].
-    pub const fn from_ulid(ulid: Ulid) -> Self {
-        Self(ulid)
-    }
-
-    /// Return the underlying [`Ulid`].
-    pub const fn ulid(self) -> Ulid {
-        self.0
-    }
-
-    /// Encode into a stack-allocated 26-byte canonical uppercase Crockford Base32 ASCII array.
-    pub const fn to_ascii_bytes(self) -> [u8; ULID_STR_LEN] {
-        self.0.to_ascii_bytes()
     }
 
     /// Strictly parse a 26-character uppercase Crockford Base32 [`RequestId`].

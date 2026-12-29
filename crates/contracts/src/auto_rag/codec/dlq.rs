@@ -2,7 +2,7 @@
 
 use super::{
     AUTO_RAG_WIRE_CONFIG, CODEC_VERSION, ENDIAN, MAX_BUCKET_BYTES, MAX_ERROR_BYTES, MAX_ETAG_BYTES,
-    MAX_MODEL_OR_TYPE_BYTES, check_len, check_lens, decode_sealed, encode_sealed,
+    MAX_MODEL_OR_TYPE_BYTES, check_len, check_lens,
 };
 use crate::{
     auto_rag::{
@@ -17,7 +17,6 @@ use model::{
     binary::{BinaryReader, Magic, open_sealed_frame, seal_versioned_frame_with_prefix},
 };
 
-pub const AUTO_RAG_DLQ_ENTRY_MAGIC: &[u8; 8] = &Magic::AutoRagDlqEntry.as_8();
 pub const AUTO_RAG_DLQ_RECORD_MAGIC: &[u8; 8] = &Magic::AutoRagDlqRecord.as_8();
 const RECORD_LABEL: &str = "auto_rag dlq record";
 
@@ -121,26 +120,6 @@ fn check_event(e: &AutoRagObjectEvent, decode: bool) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub fn encode_dlq_entry(entry: &AutoRagDlqEntry) -> Result<Vec<u8>> {
-    check_entry(entry, false)?;
-    encode_sealed(AUTO_RAG_DLQ_ENTRY_MAGIC, CODEC_VERSION, 256, entry)
-}
-
-pub fn decode_dlq_entry(bytes: &[u8]) -> Result<AutoRagDlqEntry> {
-    let entry: AutoRagDlqEntry = decode_sealed(
-        bytes,
-        AUTO_RAG_DLQ_ENTRY_MAGIC,
-        CODEC_VERSION,
-        "auto_rag dlq entry",
-    )?;
-    check_entry(&entry, true)?;
-    Ok(entry)
-}
-
-pub fn encode_dlq_record(record: &AutoRagDlqRecord) -> Result<Vec<u8>> {
-    encode_dlq_record_with_prefix(record, &[])
 }
 
 pub fn encode_dlq_record_with_prefix(record: &AutoRagDlqRecord, prefix: &[u8]) -> Result<Vec<u8>> {

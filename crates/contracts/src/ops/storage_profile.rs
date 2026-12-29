@@ -121,19 +121,8 @@ impl StorageProtectionPolicy {
 
     /// True if and only if this policy is explicit single-copy RF1.
     #[must_use]
-    pub const fn is_rf1(self) -> bool {
+    const fn is_rf1(self) -> bool {
         matches!(self, Self::Replicated { factor: 1, .. })
-    }
-
-    /// Effective write quorum for durable admission.
-    #[must_use]
-    pub const fn effective_write_quorum(self) -> u8 {
-        match self {
-            Self::Adaptive => 0,
-            Self::Replicated { write_quorum, .. } | Self::Erasure { write_quorum, .. } => {
-                write_quorum
-            }
-        }
     }
 }
 

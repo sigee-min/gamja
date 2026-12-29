@@ -12,7 +12,7 @@ use super::types::{RansomwareAlertPayload, ShieldPolicy};
 use arc_swap::ArcSwap;
 use model::Result;
 use signatures::{PPM_SCALE, ratio_to_ppm};
-use slots::{BUCKET_COUNT, ClaimOutcome, SlotBucket, SlotState, hash_principal_bucket};
+use slots::{BUCKET_COUNT, SlotBucket, SlotState, hash_principal_bucket};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -42,9 +42,7 @@ impl CompiledShieldPolicy {
 pub struct ShieldDetector {
     buckets: Box<[SlotBucket; BUCKET_COUNT]>,
     policy: ArcSwap<CompiledShieldPolicy>,
-    pre_infection_generation: AtomicU64,
     suspected_alerts_total: AtomicU64,
-    unavailable_slot_observations_total: AtomicU64,
 }
 
 impl Default for ShieldDetector {
@@ -81,33 +79,13 @@ impl EvaluatedShieldAlert {
 }
 
 impl ShieldDetector {
-    /// Create a detector initialized with validated [`ShieldPolicy`].
-    pub fn new(policy: ShieldPolicy) -> Result<Self> {
-        policy.validate()?;
-        let buckets = slots::try_alloc_slot_table()?;
-        Ok(Self::from_parts(buckets, policy))
-    }
-
     /// Create a detector using [`ShieldPolicy::default()`].
     pub fn with_defaults() -> Self {
-        let policy = ShieldPolicy::default();
-        let buckets = slots::alloc_slot_table_infallible();
-        Self::from_parts(buckets, policy)
-    }
-
-    fn from_parts(buckets: Box<[SlotBucket; BUCKET_COUNT]>, policy: ShieldPolicy) -> Self {
         Self {
-            buckets,
-            policy: ArcSwap::from_pointee(CompiledShieldPolicy::new(policy)),
-            pre_infection_generation: AtomicU64::new(0),
+            buckets: slots::alloc_slot_table_infallible(),
+            policy: ArcSwap::from_pointee(CompiledShieldPolicy::new(ShieldPolicy::default())),
             suspected_alerts_total: AtomicU64::new(0),
-            unavailable_slot_observations_total: AtomicU64::new(0),
         }
-    }
-
-    /// Returns `true` when shield burst detection is currently enabled.
-    pub fn is_enabled(&self) -> bool {
-        self.policy.load().policy.enabled
     }
 
     /// Snapshot the current [`ShieldPolicy`].
@@ -123,52 +101,9 @@ impl ShieldDetector {
         Ok(())
     }
 
-    /// Returns `true` when `principal` or `bucket` matches an explicit policy exemption.
-    pub fn is_exempt(&self, principal: &str, bucket: &str) -> bool {
-        self.policy.load().policy.is_exempt(principal, bucket)
-    }
-
-    /// Update the latest known clean pre-infection store generation.
-    pub fn set_pre_infection_generation(&self, generation: u64) {
-        self.pre_infection_generation
-            .store(generation, Ordering::Release);
-    }
-
-    /// Current tracked pre-infection generation.
-    pub fn pre_infection_generation(&self) -> u64 {
-        self.pre_infection_generation.load(Ordering::Acquire)
-    }
-
     /// Total number of ransomware-suspected alerts emitted by this detector.
     pub fn suspected_alerts_total(&self) -> u64 {
         self.suspected_alerts_total.load(Ordering::Relaxed)
-    }
-
-    /// Total number of observations dropped because all probe slots for their
-    /// `(principal, bucket)` were actively occupied by other identities.
-    pub fn unavailable_slot_observations_total(&self) -> u64 {
-        self.unavailable_slot_observations_total
-            .load(Ordering::Relaxed)
-    }
-
-    /// Number of active `(principal, bucket)` sliding-window slots currently claimed.
-    pub fn active_slot_count(&self) -> usize {
-        self.buckets.iter().map(SlotBucket::occupied_count).sum()
-    }
-
-    /// Snapshot the active sliding-window `(burst_ops, raw_bytes, compressed_bytes)` for
-    /// `(principal, bucket)` at `now_ms`.
-    pub fn observed_window_totals(
-        &self,
-        principal: &str,
-        bucket: &str,
-        now_ms: u64,
-    ) -> Option<(u64, u64, u64)> {
-        let tag = hash_principal_bucket(principal, bucket);
-        let policy = self.policy.load();
-        slots::with_active_slot(&self.buckets, tag, now_ms, policy.window_ms, |slot| {
-            Some((slot.burst_ops, slot.raw_bytes, slot.compressed_bytes))
-        })
     }
 
     /// Record an object deletion in the `(principal, bucket)` sliding window.
@@ -190,15 +125,9 @@ impl ShieldDetector {
         }
         let window_ms = policy.window_ms;
         let tag = hash_principal_bucket(principal, bucket);
-        if matches!(
-            slots::with_claimed_slot(&self.buckets, tag, now_ms, window_ms, |slot| {
-                slot.delete_ops = slot.delete_ops.saturating_add(1);
-            }),
-            ClaimOutcome::TableSaturated
-        ) {
-            self.unavailable_slot_observations_total
-                .fetch_add(1, Ordering::Relaxed);
-        }
+        let _ = slots::with_claimed_slot(&self.buckets, tag, now_ms, window_ms, |slot| {
+            slot.delete_ops = slot.delete_ops.saturating_add(1);
+        });
     }
 
     /// Record a write's pre-computed `(raw_bytes, compressed_bytes)` on the hot path.
@@ -281,21 +210,10 @@ impl ShieldDetector {
                 })
             }
             SlotLookupMode::LocateOrClaim => {
-                match slots::with_claimed_slot(
-                    &self.buckets,
-                    tag,
-                    eval.now_ms,
-                    eval.window_ms,
-                    |slot| evaluate_slot_write(slot, eval),
-                ) {
-                    ClaimOutcome::Applied(result) => result,
-                    ClaimOutcome::StaleObservation => None,
-                    ClaimOutcome::TableSaturated => {
-                        self.unavailable_slot_observations_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        None
-                    }
-                }
+                slots::with_claimed_slot(&self.buckets, tag, eval.now_ms, eval.window_ms, |slot| {
+                    evaluate_slot_write(slot, eval)
+                })
+                .flatten()
             }
         }
     }
@@ -326,7 +244,7 @@ impl ShieldDetector {
             burst_bytes: totals.total_raw_bytes,
             observed_ratio_pct,
             window_secs,
-            pre_infection_generation: self.pre_infection_generation.load(Ordering::Acquire),
+            pre_infection_generation: 0,
             sample_keys,
             detected_at_ms: obs.now_ms,
             overwrite_ops: signals.overwrite_ops,

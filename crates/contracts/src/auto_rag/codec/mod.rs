@@ -12,8 +12,7 @@ mod policy;
 mod stats;
 
 pub use dlq::{
-    AUTO_RAG_DLQ_ENTRY_MAGIC, AUTO_RAG_DLQ_RECORD_MAGIC, AutoRagDlqRecord, DlqSource,
-    decode_dlq_entry, decode_dlq_record, encode_dlq_entry, encode_dlq_record,
+    AUTO_RAG_DLQ_RECORD_MAGIC, AutoRagDlqRecord, DlqSource, decode_dlq_record,
     encode_dlq_record_with_prefix, project_dlq_record_entry,
 };
 pub use index::{

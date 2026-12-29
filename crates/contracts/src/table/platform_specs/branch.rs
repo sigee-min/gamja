@@ -23,8 +23,8 @@ pub mod attrs {
     pub const LEASE_EPOCH: &str = "lease_epoch";
     pub const OWNER_PRINCIPAL: &str = "owner_principal";
     pub const REGION: &str = "region";
-    pub const MEMBERS_JSON: &str = "members_json";
-    pub const SHARD_CUTS_JSON: &str = "shard_cuts_json";
+    pub(super) const MEMBERS_JSON: &str = "members_json";
+    pub(super) const SHARD_CUTS_JSON: &str = "shard_cuts_json";
     pub const CREATION_TOKEN: &str = "creation_token";
     pub const ERROR: &str = "error";
 }

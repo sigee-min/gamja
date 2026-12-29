@@ -5,6 +5,7 @@ pub mod codec;
 pub mod detector;
 pub mod types;
 
+pub(crate) use codec::SHIELD_QUARANTINE_REVISION_ATTR;
 pub use codec::*;
 pub use detector::*;
 pub use types::*;
@@ -13,7 +14,7 @@ use model::{Error, Result};
 use std::cell::RefCell;
 
 /// Maximum byte length of a verified caller principal propagated via `x-gamja-principal`.
-pub const MAX_CALLER_PRINCIPAL_BYTES: usize = 256;
+pub(crate) const MAX_CALLER_PRINCIPAL_BYTES: usize = 256;
 
 std::thread_local! {
     static CALLER_PRINCIPAL: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -30,11 +31,6 @@ pub fn validate_caller_principal(principal: &str) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Bind `principal_id` on the current thread for synchronous RPC/storage operations (RAII panic-safe).
-pub fn with_caller_principal<T>(principal_id: &str, f: impl FnOnce() -> T) -> T {
-    with_optional_caller_principal(Some(principal_id), f)
 }
 
 /// Bind an optional `principal_id` on the current thread (no-op when `None` and no prior slot).

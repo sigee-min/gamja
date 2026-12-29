@@ -240,7 +240,7 @@ pub fn merge_hybrid_responses(
 
 /// Recompute global dense and sparse modality ranks and RRF scores (`1 / (k + rank)`)
 /// across partition-merged [`HybridScoredItem`] entries paired with their canonical key bytes.
-pub fn apply_global_rrf(entries: &mut [(HybridScoredItem, Vec<u8>)], k: u32) {
+fn apply_global_rrf(entries: &mut [(HybridScoredItem, Vec<u8>)], k: u32) {
     rerank_modality(entries, |h| h.dense_rank, |h, r| h.dense_rank = Some(r));
     rerank_modality(entries, |h| h.sparse_rank, |h, r| h.sparse_rank = Some(r));
 
@@ -282,7 +282,7 @@ pub fn merge_multivec_responses(
 /// the candidate-weighted average `selectivity_bps` (falling back to arithmetic mean when
 /// total candidates is zero, clamped to `10_000`), and selects the `execution_path` of the
 /// partition with the largest `estimated_candidates`.
-pub fn aggregate_query_plans(plans: &[QueryPlanInfo]) -> Option<QueryPlanInfo> {
+fn aggregate_query_plans(plans: &[QueryPlanInfo]) -> Option<QueryPlanInfo> {
     let first = plans.first()?;
     let mut total_candidates = 0u64;
     let mut weighted_sel = 0u128;

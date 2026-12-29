@@ -23,16 +23,16 @@ use std::{cmp::Ordering, collections::BTreeSet};
 pub use crate::projection_id::{MAX_PROJECTION_ID_BYTES, ProjectionId};
 
 /// Maximum entries accepted in a single [`MountProjectionSpec`].
-pub const MAX_MOUNTS: usize = 16_384;
+const MAX_MOUNTS: usize = 16_384;
 
 /// Maximum principals or role names in a single [`ProjectionRbacScope`] list.
 pub const MAX_PROJECTION_RBAC_ENTRIES: usize = 256;
 
 /// Encoded byte length of a canonical [`PreparedReceipt`] (`8 + 16 + 32 + 8`).
-pub const ENCODED_RECEIPT_BYTES: usize = 64;
+const ENCODED_RECEIPT_BYTES: usize = 64;
 
 /// Encoded byte length of a canonical [`PreparedReceipt`] plus an `8`-byte sub-receipt offset.
-pub const ENCODED_RECEIPT_SPAN_BYTES: usize = 72;
+const ENCODED_RECEIPT_SPAN_BYTES: usize = 72;
 
 /// Source data domain projected into the unified POSIX namespace.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -216,7 +216,7 @@ fn validate_principal_token(token: &str, msg: &'static str) -> Result<()> {
 }
 
 /// Encode a [`PreparedReceipt`] into canonical 64-byte wire format.
-pub fn encode_receipt_bytes(receipt: &PreparedReceipt) -> Vec<u8> {
+fn encode_receipt_bytes(receipt: &PreparedReceipt) -> Vec<u8> {
     let mut out = Vec::with_capacity(ENCODED_RECEIPT_BYTES);
     out.extend_from_slice(&receipt.dataset_id.0.to_be_bytes());
     out.extend_from_slice(&receipt.operation_id.0.to_be_bytes());
@@ -235,7 +235,7 @@ pub fn encode_receipt_span_bytes(receipt: &PreparedReceipt, receipt_offset: u64)
 }
 
 /// Decode canonical `receipt_bytes` (`64` or `72` bytes) into `(PreparedReceipt, receipt_offset)`.
-pub fn decode_receipt_bytes(bytes: &[u8]) -> Result<(PreparedReceipt, u64)> {
+fn decode_receipt_bytes(bytes: &[u8]) -> Result<(PreparedReceipt, u64)> {
     if bytes.len() != ENCODED_RECEIPT_BYTES && bytes.len() != ENCODED_RECEIPT_SPAN_BYTES {
         return Err(Error::InvalidArgument(
             "receipt_bytes must be 64 or 72 bytes".into(),

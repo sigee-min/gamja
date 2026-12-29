@@ -1,6 +1,8 @@
 //! Typed redrive configuration for SQS persistence.
 
-use super::{MAX_RECEIVE_COUNT, SqsError, SqsResult, canonical_queue_arn, wire_queue_arn};
+use super::{
+    SqsError, SqsResult, canonical_queue_arn, validation::MAX_RECEIVE_COUNT, wire_queue_arn,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

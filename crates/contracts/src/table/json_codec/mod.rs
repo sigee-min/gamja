@@ -89,8 +89,8 @@ pub fn parse_key_scalar_str(raw: &str, kind: AttributeType) -> Result<KeyScalar>
 
 pub use dynamo::{
     decode_attr_names, decode_attr_value, decode_attr_values, decode_f32_vector, decode_item,
-    decode_key, decode_multi_vector, decode_return_values, decode_sparse_vector, encode_attr_value,
-    encode_item, encode_key, estimate_item_bytes,
+    decode_key, decode_multi_vector, decode_return_values, decode_sparse_vector, encode_item,
+    encode_key, estimate_item_bytes,
 };
 pub use schema::{
     decode_create_table, decode_stream_specification, decode_table_description,

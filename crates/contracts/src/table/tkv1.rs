@@ -6,11 +6,7 @@ use crate::auto_rag::{
     AUTO_RAG_STATS_PREFIX, bucket::AUTO_RAG_DISABLED_RESERVATION_PREFIX,
 };
 
-pub use crate::storage::{
-    KvBatchOp as TableKvOp, OwnedKvBatchOp as OwnedTableKvOp, TKV1_OP_DELETE, TKV1_OP_PUT,
-    Tkv1Limits, decode_tkv1_ops, decode_tkv1_owned, decode_tkv1_with, encode_tkv1_ops,
-    encode_tkv1_owned,
-};
+pub use crate::storage::{KvBatchOp as TableKvOp, Tkv1Limits, decode_tkv1_ops, encode_tkv1_ops};
 
 /// Returns `true` when `key` belongs to one of the Auto-RAG metadata/index/DLQ/job keyspaces.
 pub fn is_auto_rag_kv_key(key: &[u8]) -> bool {

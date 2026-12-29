@@ -8,7 +8,7 @@ use crate::{
         EntryCondition, FileAttributes, FileKind, FilesError, FilesNamespaceReadPort,
         FilesReadIoPort, FilesResult, FilesWriteIoPort, WriteGroupError, WriteOp, WriteSlice,
     },
-    unified_view::{ProjectedInodeKind, ProjectionActor},
+    unified_view::ProjectedInodeKind,
 };
 use std::io::{Cursor, Read, Write};
 
@@ -40,7 +40,7 @@ impl FilesReadIoPort for ProjectedFilesAdapter {
                 inode,
                 offset,
                 len,
-                ProjectionActor::new(&self.principal, &self.roles),
+                self.actor(),
                 &mut cursor,
             )
             .map_err(FilesError::from)?;
@@ -76,7 +76,7 @@ impl FilesReadIoPort for ProjectedFilesAdapter {
                 inode,
                 offset,
                 length,
-                ProjectionActor::new(&self.principal, &self.roles),
+                self.actor(),
                 output,
             )
             .map_err(FilesError::from)
@@ -97,13 +97,7 @@ impl FilesWriteIoPort for ProjectedFilesAdapter {
         self.ensure_writable()?;
         let written = self
             .port
-            .write_overlay(
-                &self.projection_id,
-                inode,
-                offset,
-                input,
-                ProjectionActor::new(&self.principal, &self.roles),
-            )
+            .write_overlay(&self.projection_id, inode, offset, input, self.actor())
             .map_err(FilesError::from)?;
         Ok(written as usize)
     }
@@ -178,7 +172,7 @@ impl FilesWriteIoPort for ProjectedFilesAdapter {
                     created.inode,
                     offset,
                     &buf[..n],
-                    ProjectionActor::new(&self.principal, &self.roles),
+                    self.actor(),
                 )
                 .map_err(FilesError::from)?;
             offset = offset
@@ -231,7 +225,7 @@ impl FilesWriteIoPort for ProjectedFilesAdapter {
                     op.inode,
                     op.offset,
                     op.data,
-                    ProjectionActor::new(&self.principal, &self.roles),
+                    self.actor(),
                 )
                 .map_err(|err| WriteGroupError::Failed {
                     error: FilesError::from(err),

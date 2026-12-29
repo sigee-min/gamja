@@ -8,7 +8,6 @@ pub use batch::BatchGetBudget;
 mod decision;
 pub use decision::DecisionEvidence;
 mod frame;
-pub use frame::decode_attribute_chunks_with_limit;
 use frame::{
     FrameInput, decode_framed, decode_framed_with_limits, encode_framed,
     encode_framed_into_with_limits,
@@ -58,14 +57,12 @@ const fn rpc_limits(platform: bool) -> (usize, usize) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FrameKind {
     AttributeValue = 1,
-    PartitionRange = 3,
-    PartitionDirectory = 4,
+    // Retired tags 2, 3, 4 and 10 are reserved.
     RpcRequest = 5,
     RpcResponse = 6,
     TransactAction = 7,
     EnsurePlatformReq = 8,
     EnsurePlatformReply = 9,
-    // Retired schema tags 2 and 10 are reserved.
     TableSchema = 11,
     // Earlier tags lacked the authority deadline or durable replica routes.
     Decision = 14,
@@ -528,11 +525,6 @@ pub fn encode_attribute_value(val: &AttributeValue) -> Result<Vec<u8>> {
     encode_framed(FrameKind::AttributeValue, |w| w.write_serde(val))
 }
 
-/// Encodes an `Item` directly into `out` in `GJTB01` `AttributeValue::M` format without cloning.
-pub fn encode_item_into(item: &Item, out: &mut Vec<u8>) -> Result<()> {
-    encode_item_into_with_limit(item, MAX_ITEM_BYTES, out)
-}
-
 /// Encodes an `Item` directly into `out` in `GJTB01` `AttributeValue::M` format enforcing `max_bytes`.
 pub fn encode_item_into_with_limit(item: &Item, max_bytes: usize, out: &mut Vec<u8>) -> Result<()> {
     validate_item_with_limit(item, max_bytes)?;
@@ -577,31 +569,17 @@ fn decode_item_input(bytes: FrameInput<'_>, limit: usize) -> Result<Item> {
 }
 
 pub fn decode_attribute_value(bytes: &[u8]) -> Result<AttributeValue> {
-    decode_attribute_value_with_limit(bytes, MAX_ITEM_BYTES)
-}
-
-/// Decodes a `GJTB01`-framed `AttributeValue` enforcing an explicit byte cap (`400 KiB` or `16 MiB`).
-pub fn decode_attribute_value_with_limit(bytes: &[u8], max_bytes: usize) -> Result<AttributeValue> {
-    decode_attribute_input(bytes.into(), max_bytes)
-}
-
-fn decode_attribute_input(bytes: FrameInput<'_>, max_bytes: usize) -> Result<AttributeValue> {
     decode_framed_with_limits(
         bytes,
         FrameKind::AttributeValue,
-        frame_cap_for_item_limit(max_bytes),
-        max_bytes,
+        frame_cap_for_item_limit(MAX_ITEM_BYTES),
+        MAX_ITEM_BYTES,
         |r| {
             let val: AttributeValue = r.read_serde()?;
-            val.validate_with_limit(max_bytes)?;
+            val.validate_with_limit(MAX_ITEM_BYTES)?;
             Ok(val)
         },
     )
-}
-
-/// Encodes a `TransactWriteAction` directly into `out` in `GJTB01` format without `serde_json`.
-pub fn encode_transact_action_into(action: &TransactWriteAction, out: &mut Vec<u8>) -> Result<()> {
-    encode_transact_action_into_with_limit(action, MAX_ITEM_BYTES, out)
 }
 
 /// Encode an action using the same item and frame limits as its RPC class.
@@ -618,11 +596,6 @@ pub fn encode_transact_action_into_with_limit(
         limit,
         |w| action.wire_encode(w),
     )
-}
-
-/// Decodes a `GJTB01`-framed `TransactWriteAction`.
-pub fn decode_transact_action(bytes: &[u8]) -> Result<TransactWriteAction> {
-    decode_transact_action_with_limit(bytes, MAX_ITEM_BYTES)
 }
 
 /// Decode a prepared action using the class persisted with its lock.
@@ -707,8 +680,6 @@ macro_rules! framed_codec_pairs {
 
 framed_codec_pairs! {
     encode_table_schema, decode_table_schema, TableSchema, FrameKind::TableSchema, false;
-    encode_partition_range, decode_partition_range, PartitionRange, FrameKind::PartitionRange, false;
-    encode_partition_directory, decode_partition_directory, PartitionDirectorySnapshot, FrameKind::PartitionDirectory, false;
     encode_rpc_request, decode_rpc_request, TableRpcRequest, FrameKind::RpcRequest, false;
     encode_rpc_response, decode_rpc_response, TableRpcResponse, FrameKind::RpcResponse, false;
     encode_platform_rpc_request, decode_platform_rpc_request, TableRpcRequest, FrameKind::RpcRequest, true;

@@ -55,7 +55,7 @@ pub fn table_id_exists_message(id: TableId) -> String {
 
 /// Prefix of the fail-closed `TableIdConflict` rejection: the single `TableId` catalog refuses to
 /// bind `id` to `requested` because `holder` already owns it (no renumbering, no data rewrite).
-pub const TABLE_ID_CONFLICT: &str = "TableIdConflict: ";
+const TABLE_ID_CONFLICT: &str = "TableIdConflict: ";
 
 /// Table-id catalog rejection naming both owners of the contested `id`.
 pub fn table_id_conflict(id: TableId, requested: &str, holder: &str) -> Error {
@@ -131,7 +131,7 @@ macro_rules! table_conflicts {
                 }
             }
 
-            pub fn from_message(message: &str) -> Option<Self> {
+            fn from_message(message: &str) -> Option<Self> {
                 Self::ALL.into_iter().find(|c| c.message() == message)
             }
 
@@ -255,7 +255,7 @@ pub enum TableConflictReason {
 impl TableConflictReason {
     /// Exact recognition of a table conflict text; `None` when no producer of this vocabulary
     /// emits it.
-    pub fn recognize(message: &str) -> Option<Self> {
+    fn recognize(message: &str) -> Option<Self> {
         TableConflict::from_message(message)
             .map(TableConflict::reason)
             .or_else(|| NamedConflict::recognize(message).map(NamedConflict::reason))

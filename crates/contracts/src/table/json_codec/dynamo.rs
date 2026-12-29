@@ -1,10 +1,12 @@
 //! DynamoDB JSON 1.0 codec for `AttributeValue`, `Item`, and `TableKey`.
 
 use crate::table::{
-    AttributeValue, Item, KeySchema, MAX_ATTRIBUTE_DEPTH, MAX_ITEM_BYTES, MAX_MULTI_VECTOR_DIM,
-    MAX_MULTI_VECTOR_TOKENS, MAX_SPARSE_TERMS, MAX_VECTOR_DIMENSION, ReturnValues, TableKey,
-    ensure, invalid,
-    item::{add_bytes, check_collection_len, check_item_len, validate_item_attr_name},
+    AttributeValue, Item, KeySchema, MAX_ATTRIBUTE_DEPTH, MAX_ITEM_BYTES, MAX_VECTOR_DIMENSION,
+    ReturnValues, TableKey, ensure, invalid,
+    item::{
+        MAX_MULTI_VECTOR_DIM, MAX_MULTI_VECTOR_TOKENS, MAX_SPARSE_TERMS, add_bytes,
+        check_collection_len, check_item_len, validate_item_attr_name,
+    },
     validate_item,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -304,12 +306,6 @@ fn decode_multi_vector_bounded(val: &Value, budget: &mut ByteBudget) -> Result<V
 fn encode_f32_slice(vec: &[f32]) -> Value {
     let nums = vec.iter().map(|&f| Value::from(f64::from(f))).collect();
     Value::Array(nums)
-}
-
-/// Validate an `AttributeValue` and encode it to DynamoDB JSON 1.0.
-pub fn encode_attr_value(val: &AttributeValue) -> Result<Value> {
-    val.validate()?;
-    Ok(encode_validated_attr(val))
 }
 
 // The public encoders validate the entire tree before building JSON, so

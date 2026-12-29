@@ -12,16 +12,16 @@ use model::{
 pub const SHIELD_QUARANTINE_SCOPE: &str = "active";
 
 /// Metadata partition key value in `_gamja.shield.quarantine` storing monotonic revision state.
-pub const SHIELD_QUARANTINE_META_SCOPE: &str = "meta";
+const SHIELD_QUARANTINE_META_SCOPE: &str = "meta";
 
 /// Sort key value in `_gamja.shield.quarantine` (`scope = "meta"`) for the quarantine revision row.
-pub const SHIELD_QUARANTINE_REVISION_KEY: &str = "revision";
+const SHIELD_QUARANTINE_REVISION_KEY: &str = "revision";
 
 /// Numeric attribute storing the monotonic quarantine partition revision counter.
-pub const SHIELD_QUARANTINE_REVISION_ATTR: &str = "revision";
+pub(crate) const SHIELD_QUARANTINE_REVISION_ATTR: &str = "revision";
 
 /// Sealed frame magic for [`QuarantinedPrincipal`] rows in `_gamja.shield.quarantine`.
-pub const SHIELD_QUARANTINE_MAGIC: &[u8; 6] = &Magic::ShieldQuarantineRecord.as_6();
+const SHIELD_QUARANTINE_MAGIC: &[u8; 6] = &Magic::ShieldQuarantineRecord.as_6();
 
 const CODEC_VERSION: u16 = 1;
 const QUARANTINE_WIRE: WireConfig = WireConfig {
@@ -37,7 +37,7 @@ const QUARANTINE_WIRE: WireConfig = WireConfig {
 };
 
 /// Encode a validated [`QuarantinedPrincipal`] into a BLAKE3-sealed binary frame (`GJSHQ1`).
-pub fn encode_quarantined_principal(record: &QuarantinedPrincipal) -> Result<Vec<u8>> {
+fn encode_quarantined_principal(record: &QuarantinedPrincipal) -> Result<Vec<u8>> {
     record.validate()?;
     let t = &record.target;
     encode_sealed(
@@ -139,7 +139,7 @@ pub fn parse_quarantine_revision(item: &crate::table::Item) -> Result<u64> {
 
 /// Canonical `TransactWriteAction` atomically incrementing the `_gamja.shield.quarantine` revision counter.
 #[cfg(feature = "table")]
-pub fn quarantine_revision_bump_action(
+fn quarantine_revision_bump_action(
     table_id: crate::table::TableId,
 ) -> crate::table::TransactWriteAction {
     use crate::table::{AttributeValue, TransactWriteAction, UpdateExpr};

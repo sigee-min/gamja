@@ -75,7 +75,7 @@ macro_rules! services {
                 }
             }
 
-            pub fn from_platform_table_name(name: &str) -> Option<Self> {
+            fn from_platform_table_name(name: &str) -> Option<Self> {
                 let rest = name.strip_prefix(PLATFORM_TABLE_PREFIX)?;
                 let (service, suffix) = rest.split_once('.')?;
                 if suffix.is_empty() {

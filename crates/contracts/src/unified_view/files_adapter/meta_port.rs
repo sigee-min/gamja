@@ -2,13 +2,10 @@
 //! Namespace and handle implementation for [`ProjectedFilesAdapter`].
 
 use super::{ProjectedFilesAdapter, STREAM_CHUNK_BYTES, helpers::to_file_attributes};
-use crate::{
-    files::{
-        DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
-        FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort,
-        FilesResult, MAX_WRITE_GROUP_OPS, NameDirPage, ROOT_INODE,
-    },
-    unified_view::ProjectionActor,
+use crate::files::{
+    DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
+    FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort, FilesResult,
+    MAX_WRITE_GROUP_OPS, NameDirPage, ROOT_INODE,
 };
 
 impl ProjectedFilesAdapter {
@@ -30,7 +27,7 @@ impl ProjectedFilesAdapter {
                     inode,
                     pos,
                     &zeros[..take],
-                    ProjectionActor::new(&self.principal, &self.roles),
+                    self.actor(),
                 )
                 .map_err(FilesError::from)?;
             pos = pos
@@ -79,16 +76,7 @@ impl FilesNamespaceReadPort for ProjectedFilesAdapter {
     }
 
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage> {
-        if let Some(cache) = &self.cursor_cache {
-            return self.readdir_with_cursor_cache(cache, directory, after_cookie, limit);
-        }
-        self.readdir_select_nth_page(
-            directory,
-            limit,
-            "readdir limit must be positive",
-            |node| node.inode > after_cookie,
-            |a, b| a.inode.cmp(&b.inode),
-        )
+        self.readdir_with_cursor_cache(directory, after_cookie, limit)
     }
 
     fn readdir_names(
@@ -172,15 +160,7 @@ impl FilesNamespaceWritePort for ProjectedFilesAdapter {
             return Err(FilesError::NotFound);
         }
         self.verify_entry_condition(directory, name, condition)?;
-        self.port
-            .unlink_overlay(
-                &self.projection_id,
-                directory,
-                name,
-                &self.principal,
-                &self.roles,
-            )
-            .map_err(FilesError::from)
+        self.remove(directory, name)
     }
 
     fn rename(
@@ -198,7 +178,7 @@ impl FilesNamespaceWritePort for ProjectedFilesAdapter {
                 source,
                 target_directory,
                 target,
-                ProjectionActor::new(&self.principal, &self.roles),
+                self.actor(),
             )
             .map_err(FilesError::from)
     }
@@ -218,16 +198,7 @@ impl FilesNamespaceWritePort for ProjectedFilesAdapter {
         }
         self.verify_entry_condition(source_directory, source, source_condition)?;
         self.verify_entry_condition(target_directory, target, target_condition)?;
-        self.port
-            .rename_overlay(
-                &self.projection_id,
-                source_directory,
-                source,
-                target_directory,
-                target,
-                ProjectionActor::new(&self.principal, &self.roles),
-            )
-            .map_err(FilesError::from)
+        self.rename(source_directory, source, target_directory, target)
     }
 
     fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> FilesResult<()> {

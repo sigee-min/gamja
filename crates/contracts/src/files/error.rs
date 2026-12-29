@@ -23,19 +23,19 @@ pub enum FilesError {
 
 impl FilesError {
     /// [`Error::Conflict`] detail carried by [`FilesError::Exists`].
-    pub const EXISTS_MESSAGE: &'static str = "file or directory already exists";
+    const EXISTS_MESSAGE: &'static str = "file or directory already exists";
     /// [`Error::Conflict`] detail carried by [`FilesError::NotEmpty`].
-    pub const NOT_EMPTY_MESSAGE: &'static str = "directory is not empty";
+    const NOT_EMPTY_MESSAGE: &'static str = "directory is not empty";
     /// [`Error::InvalidArgument`] detail carried by [`FilesError::NotDirectory`].
-    pub const NOT_DIRECTORY_MESSAGE: &'static str = "not a directory";
+    const NOT_DIRECTORY_MESSAGE: &'static str = "not a directory";
     /// [`Error::InvalidArgument`] detail carried by [`FilesError::IsDirectory`].
-    pub const IS_DIRECTORY_MESSAGE: &'static str = "is a directory";
+    const IS_DIRECTORY_MESSAGE: &'static str = "is a directory";
     /// [`Error::Conflict`] detail carried by [`FilesError::Stale`]: a stale handle
     /// is an optimistic-concurrency failure (the object the caller bound to was
     /// replaced or removed), so it is a conflict that round-trips exactly.
     pub const STALE_MESSAGE: &'static str = "stale file handle";
     /// [`Error::ResourceExhausted`] detail carried by [`FilesError::NoSpace`].
-    pub const NO_SPACE_MESSAGE: &'static str = "no space left";
+    const NO_SPACE_MESSAGE: &'static str = "no space left";
 
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::Invalid {

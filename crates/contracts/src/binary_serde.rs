@@ -13,10 +13,8 @@ pub use adapters::{
     RawBytesOwned, RawBytesRef, canonical_map_u16, opt_raw_bytes, opt_str_u32, opt_usize_u32,
     raw_bytes, str_63, str_u32, usize_u32, vec_raw_bytes, vec_u8_len,
 };
-pub use decode::{BinaryDeserializer, decode_exact, decode_prefix};
-pub use encode::{
-    BinarySerializer, StructSerializer, encode_into, encoded_len, skip_none_in_human_readable,
-};
+pub use decode::{decode_exact, decode_prefix};
+pub use encode::{encode_into, encoded_len, skip_none_in_human_readable};
 pub use wire::{LenWidth, WireConfig, WireError, WireInput, WireSink};
 
 use model::{

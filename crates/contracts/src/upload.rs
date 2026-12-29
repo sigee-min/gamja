@@ -5,7 +5,7 @@ use tokio::{sync::watch, time::Instant};
 
 /// Direct synchronous callers have no protocol deadline, but must not wait indefinitely
 /// for rate-budget progress.
-pub const DEFAULT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 struct State {

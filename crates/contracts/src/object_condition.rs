@@ -68,7 +68,7 @@ impl ObjectCondition {
             && self.if_unmodified_since.is_none()
     }
 
-    pub fn etag_matches(condition: &ETagCondition, strong_etag: &str) -> bool {
+    fn etag_matches(condition: &ETagCondition, strong_etag: &str) -> bool {
         match condition {
             ETagCondition::Any => true,
             ETagCondition::Strong(expected) => expected == strong_etag,
