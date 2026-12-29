@@ -9,7 +9,7 @@ use contracts::{
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     controller::ReplicaGroupRecord,
     events::{CloudEvent, EventSeverity},
-    files::{FilesNamespaceReadPort, FilesReadIoPort, FilesWriteIoPort, WriteSlice},
+    files::{FilesNamespaceReadPort, FilesReadIoPort, FilesWriteIoPort},
     projection::DeleteProjectionReq,
     projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
     rdb::{
@@ -112,19 +112,7 @@ pub(super) fn verify_files(
     );
     assert_eq!(out, b"versioned");
     assert_eq!(files.write_checked(7, 2, 3, 4, b"checked").unwrap(), 7);
-    let slice = |inode, offset, data| WriteSlice {
-        inode,
-        offset,
-        data,
-        precondition: None,
-    };
-    assert_eq!(
-        files
-            .write_group_slices(&[slice(7, 4, b"abc"), slice(8, 5, b"de")])
-            .unwrap(),
-        [3, 2]
-    );
-    assert_eq!(hits() - before, 4);
+    assert_eq!(hits() - before, 3);
     Ok(())
 }
 

@@ -6,7 +6,7 @@ use contracts::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
         FilesError, FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort,
         FilesNamespaceWritePort, FilesPropertyPort, FilesReadIoPort, FilesResult, FilesTreePort,
-        FilesWriteIoPort, NameDirPage, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
+        FilesWriteIoPort, NameDirPage, PropertyChange, TreeEditRequest,
     },
     rdb::{
         RdbBatchExecuteResp, RdbBeginTxResp, RdbCommandTag, RdbCopyOutResp, RdbDescribeResp,
@@ -160,7 +160,6 @@ impl FilesNamespaceReadPort for RecordingFiles {
             export_id: [self.export_id as u8; 16],
             root: self.export_id,
             dataset: self.export_id,
-            write_batch_limit: None,
         })
     }
     fn readdir_plus(&self, dir: u64, after: u64, limit: usize) -> FilesResult<DirPage> {
@@ -242,15 +241,6 @@ impl FilesWriteIoPort for RecordingFiles {
         assert_eq!(input, b"checked");
         self.hits.fetch_add(1, Ordering::Relaxed);
         Ok(input.len())
-    }
-    fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        let got: Vec<_> = ops
-            .iter()
-            .map(|op| (op.inode, op.offset, op.data.as_slice()))
-            .collect();
-        assert_eq!(got, [(7, 4, b"abc".as_slice()), (8, 5, b"de".as_slice())]);
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Ok(vec![3, 2])
     }
 }
 

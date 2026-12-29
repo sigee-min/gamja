@@ -287,11 +287,7 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
         read_only: false,
         creation_token: None,
     };
-    let files = Arc::new(
-        MemFiles::new(32)
-            .with_export_id([0x55; 16])
-            .with_write_batch_limit(None),
-    );
+    let files = Arc::new(MemFiles::new(32).with_export_id([0x55; 16]));
     let mem_tables = Arc::new(MemTable::new());
     let mut seed_cfg = auth::Config::new(ORIGIN)?;
     seed_cfg.providers.bootstrap_admin_password = Some(ADMIN_PW.to_owned().into());

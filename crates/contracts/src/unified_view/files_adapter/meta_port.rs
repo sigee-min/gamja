@@ -5,7 +5,7 @@ use super::{ProjectedFilesAdapter, STREAM_CHUNK_BYTES, helpers::to_file_attribut
 use crate::files::{
     DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
     FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort, FilesResult,
-    MAX_WRITE_GROUP_OPS, NameDirPage, ROOT_INODE,
+    NameDirPage, ROOT_INODE,
 };
 
 impl ProjectedFilesAdapter {
@@ -45,7 +45,6 @@ impl FilesNamespaceReadPort for ProjectedFilesAdapter {
             export_id: self.export_id,
             root: ROOT_INODE,
             dataset: self.dataset,
-            write_batch_limit: Some(MAX_WRITE_GROUP_OPS),
         })
     }
 

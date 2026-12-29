@@ -6,7 +6,6 @@ use contracts::{
     files::{
         EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
         FilesNamespaceReadPort, FilesReadIoPort, FilesResult, FilesWriteIoPort,
-        MAX_WRITE_GROUP_OPS, WriteGroupError, WriteOp, WriteSlice,
     },
 };
 use std::io::Read;
@@ -124,62 +123,5 @@ impl FilesWriteIoPort for MemFiles {
             .ok_or(FilesError::NotFound)?
             .attrs
             .clone())
-    }
-
-    fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        let slices: Vec<WriteSlice<'_>> = ops
-            .iter()
-            .map(|op| WriteSlice {
-                inode: op.inode,
-                offset: op.offset,
-                data: &op.data,
-                precondition: op.precondition.as_ref(),
-            })
-            .collect();
-        self.write_group_slices(&slices)
-    }
-
-    fn write_group_slices(
-        &self,
-        ops: &[WriteSlice<'_>],
-    ) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        if ops.is_empty() {
-            return Ok(Vec::new());
-        }
-        if ops.len() > MAX_WRITE_GROUP_OPS {
-            return Err(WriteGroupError::Failed {
-                error: FilesError::invalid("write group exceeds MAX_WRITE_GROUP_OPS"),
-            });
-        }
-        let mut state = self.lock();
-        for op in ops {
-            let entry = state
-                .inodes
-                .get(&op.inode)
-                .ok_or(WriteGroupError::Rejected {
-                    inode: op.inode,
-                    error: FilesError::NotFound,
-                })?;
-            if let Some(pre) = op.precondition {
-                pre.check(&entry.attrs)
-                    .map_err(|error| WriteGroupError::Rejected {
-                        inode: op.inode,
-                        error,
-                    })?;
-            } else if entry.attrs.kind == FileKind::Directory {
-                return Err(WriteGroupError::Rejected {
-                    inode: op.inode,
-                    error: FilesError::IsDirectory,
-                });
-            }
-        }
-        let mut written = Vec::with_capacity(ops.len());
-        for op in ops {
-            let count = state
-                .write_inode(op.inode, op.offset, op.data)
-                .map_err(|error| WriteGroupError::Failed { error })?;
-            written.push(count);
-        }
-        Ok(written)
     }
 }

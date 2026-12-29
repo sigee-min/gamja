@@ -1,11 +1,8 @@
-use super::{
-    FilesClient,
-    stream::{WriteGroupPayloadReader, read_files_stream},
-};
+use super::{FilesClient, stream::read_files_stream};
 use crate::wire::files as files_wire;
 use contracts::files::{
     EntryCondition, FileAttributes, FileProperty, FilesError, FilesReadIoPort, FilesResult,
-    FilesWriteIoPort, WriteGroupError, WriteOp, WriteSlice,
+    FilesWriteIoPort,
 };
 use std::io::{Cursor, Read, Write};
 
@@ -15,8 +12,7 @@ impl FilesClient {
         header: &files_wire::WriteHeader,
         input: &[u8],
     ) -> FilesResult<usize> {
-        let prefix = files_wire::write_upload_prefix(files_wire::CMD_WRITE, header)
-            .map_err(FilesError::from)?;
+        let prefix = files_wire::write_upload_prefix(header).map_err(FilesError::from)?;
         let conn = self.connection()?;
         let (response, _, _) = conn
             .upload_bytes(files_wire::PATH_WRITE, prefix, input)
@@ -128,16 +124,13 @@ impl FilesWriteIoPort for FilesClient {
     ) -> FilesResult<FileAttributes> {
         files_wire::validate_replace_header(application_metadata, properties)
             .map_err(FilesError::from)?;
-        let prefix = files_wire::write_upload_prefix(
-            files_wire::CMD_WRITE,
-            &files_wire::WriteHeader::ReplaceFile {
-                parent,
-                name: name.to_owned(),
-                condition,
-                application_metadata: application_metadata.to_vec(),
-                properties: properties.map(|p| p.to_vec()),
-            },
-        )
+        let prefix = files_wire::write_upload_prefix(&files_wire::WriteHeader::ReplaceFile {
+            parent,
+            name: name.to_owned(),
+            condition,
+            application_metadata: application_metadata.to_vec(),
+            properties: properties.map(|p| p.to_vec()),
+        })
         .map_err(FilesError::from)?;
         let conn = self.connection()?;
         let (response, _, _) = conn
@@ -147,71 +140,5 @@ impl FilesWriteIoPort for FilesClient {
             d.json_response::<FilesResult<FileAttributes>>()
         })
         .map_err(FilesError::from)?
-    }
-
-    fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        WriteSlice::with_ops(ops, |slices| self.write_group_slices(slices))
-    }
-
-    fn write_group_slices(
-        &self,
-        ops: &[WriteSlice<'_>],
-    ) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        if ops.is_empty() {
-            return Ok(Vec::new());
-        }
-        WriteSlice::check_len(ops.len())?;
-        let mut headers = Vec::with_capacity(ops.len());
-        let mut total_payload = 0usize;
-        for op in ops {
-            total_payload = total_payload.checked_add(op.data.len()).ok_or_else(|| {
-                WriteGroupError::Failed {
-                    error: FilesError::invalid("write_group payload overflow"),
-                }
-            })?;
-            headers.push(files_wire::WriteGroupItemHeader {
-                inode: op.inode,
-                offset: op.offset,
-                length: op.data.len(),
-                precondition: op.precondition.cloned(),
-            });
-        }
-        let conn = self
-            .connection()
-            .map_err(|error| WriteGroupError::Failed { error })?;
-        if total_payload > files_wire::MAX_WRITE_GROUP_BYTES
-            || total_payload as u64 > conn.max_stream_bytes()
-        {
-            return Err(WriteGroupError::Failed {
-                error: FilesError::resource("write_group exceeds client byte bound"),
-            });
-        }
-        let prefix = files_wire::write_upload_prefix(files_wire::CMD_WRITE_GROUP, &headers)
-            .map_err(|e| WriteGroupError::Failed {
-                error: FilesError::from(e),
-            })?;
-        let total_len =
-            prefix
-                .len()
-                .checked_add(total_payload)
-                .ok_or_else(|| WriteGroupError::Failed {
-                    error: FilesError::invalid("write_group content-length overflow"),
-                })?;
-        let mut body = Cursor::new(prefix).chain(WriteGroupPayloadReader {
-            ops,
-            index: 0,
-            offset: 0,
-        });
-        let response = conn
-            .post_reader(files_wire::PATH_WRITE, &mut body, Some(total_len))
-            .map_err(|e| WriteGroupError::Failed {
-                error: FilesError::from(e),
-            })?;
-        conn.decode(response, |d| {
-            d.json_response::<std::result::Result<Vec<usize>, WriteGroupError>>()
-        })
-        .map_err(|e| WriteGroupError::Failed {
-            error: FilesError::from(e),
-        })?
     }
 }

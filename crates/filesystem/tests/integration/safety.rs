@@ -1,9 +1,6 @@
 use crate::support::{self, *};
 use contracts::BlobPort;
-use contracts::files::{
-    FileKind, FileSetAttributes, FilesError, FilesHandlePort, FilesNamespaceReadPort,
-    FilesWriteIoPort, WriteGroupError, WriteSlice,
-};
+use contracts::files::{FileKind, FileSetAttributes, FilesHandlePort};
 use filesystem::metadata::MetadataStore;
 use filesystem::{AtomicBlockPlan, AtomicBlockWriter, FileSystem, model::Error};
 use model::{DatasetId, OperationDecision, OperationId, PreparedReceipt, Result};
@@ -404,7 +401,6 @@ fn concurrent_disjoint_writes_and_atomic_batch_rollback() {
     files.write(inode, 0, &orig).unwrap();
     store.flush_delta_overlay().unwrap();
     let before = store.generation().unwrap();
-    assert_eq!(files.export_info().unwrap().write_batch_limit, None);
     let enc = Arc::new(Encoder {
         blob: blob.clone(),
         store: store.clone(),
@@ -417,22 +413,7 @@ fn concurrent_disjoint_writes_and_atomic_batch_rollback() {
     let files = files.with_atomic_writer(enc.clone()).unwrap();
     let base = store.budget_stats().used_bytes;
     let input = vec![9; 2 * BLOCK];
-    let slice = |offset, data| WriteSlice {
-        inode,
-        offset,
-        data,
-        precondition: None,
-    };
-    let pair = [
-        slice(0, &input[..BLOCK]),
-        slice(BLOCK as u64, &input[BLOCK..]),
-    ];
-    assert!(matches!(
-        files.write_group_slices(&pair),
-        Err(WriteGroupError::Failed {
-            error: FilesError::Invalid { .. }
-        })
-    ));
+    assert!(matches!(files.write(inode, 0, &input), Err(Error::Invalid)));
     {
         let s = enc.obs.lock().unwrap();
         assert_eq!(
@@ -465,23 +446,19 @@ fn concurrent_disjoint_writes_and_atomic_batch_rollback() {
         (inode, (2 * BLOCK) as u64, &orig[..BLOCK]),
         (inode, (3 * BLOCK) as u64, &orig[..BLOCK]),
     ];
-    assert_eq!(files.export_info().unwrap().write_batch_limit, Some(2));
     assert!(files.prepare_write_group(&four).unwrap().is_none());
 
     enc.max_blocks.store(4, Ordering::Relaxed);
     assert!(
-        files.export_info().unwrap().write_batch_limit == Some(4)
-            && files.prepare_write_group(&four[..1]).unwrap().is_none()
+        files.prepare_write_group(&four[..1]).unwrap().is_none()
             && files.prepare_write_group(&[four[0]; 5]).unwrap().is_none()
     );
-    let four_slices: Vec<_> = four.iter().map(|&(_, off, d)| slice(off, d)).collect();
     for mode in 1..=5 {
         enc.corrupt.store(mode, Ordering::Relaxed);
+        let prepared = files.prepare_write_group(&four).unwrap().unwrap();
         assert!(matches!(
-            files.write_group_slices(&four_slices),
-            Err(WriteGroupError::Failed {
-                error: FilesError::Io { .. }
-            })
+            files.publish_prepared(prepared),
+            Err(Error::Storage(model::Error::Corruption(_)))
         ));
         assert_eq!(
             (
@@ -558,7 +535,6 @@ fn concurrent_disjoint_writes_and_atomic_batch_rollback() {
         obs: Mutex::default(),
     });
     let sf = sf.with_atomic_writer(se.clone()).unwrap();
-    assert!(sf.export_info().unwrap().write_batch_limit.is_none());
     assert!(
         sf.prepare_write_group(&[(1, 0, &orig[..BLOCK]), (1, BLOCK as u64, &orig[..BLOCK])])
             .unwrap()

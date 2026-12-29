@@ -10,9 +10,8 @@ use contracts::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
         FilesError, FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort,
         FilesNamespaceWritePort, FilesPropertyPort, FilesReadIoPort, FilesResult, FilesTreePort,
-        FilesWriteIoPort, MAX_DIR_PAGE_LIMIT, MAX_PROPERTY_CHANGES, MAX_WRITE_GROUP_OPS,
-        NameDirPage, PropertyChange, TreeEditKind, TreeEditRequest, WriteGroupError, WriteOp,
-        WriteSlice,
+        FilesWriteIoPort, MAX_DIR_PAGE_LIMIT, MAX_PROPERTY_CHANGES, NameDirPage, PropertyChange,
+        TreeEditKind, TreeEditRequest,
     },
 };
 use std::{
@@ -28,7 +27,6 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesNamespaceRe
             export_id: self.export_id()?,
             root: self.root(),
             dataset: self.dataset_id().0,
-            write_batch_limit: self.max_atomic_write_blocks(),
         })
     }
 
@@ -225,105 +223,6 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesWriteIoPort
             }
         };
         Ok(attrs)
-    }
-
-    fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        WriteSlice::with_ops(ops, |slices| self.write_group_slices(slices))
-    }
-
-    fn write_group_slices(
-        &self,
-        ops: &[WriteSlice<'_>],
-    ) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        if ops.is_empty() {
-            return Ok(Vec::new());
-        }
-        WriteSlice::check_len(ops.len())?;
-
-        // Fast atomic FILE_SYNC4 path for aligned multi-block groups when supported.
-        let mut entries = [(0u64, 0u64, &[][..]); MAX_WRITE_GROUP_OPS];
-        for (dst, op) in entries.iter_mut().zip(ops) {
-            *dst = (op.inode, op.offset, op.data);
-        }
-        match self.prepare_write_group(&entries[..ops.len()]) {
-            Ok(Some(prepared)) => {
-                let mut denied: Option<FilesError> = None;
-                return self
-                    .publish_prepared_group_checked(prepared, |inode, attrs| {
-                        for op in ops {
-                            if op.inode == inode
-                                && let Some(pre) = op.precondition
-                                && let Err(err) = pre.check(attrs)
-                            {
-                                denied = Some(err);
-                                return Err(fs::Error::Permission);
-                            }
-                        }
-                        Ok(())
-                    })
-                    .map_err(|failure| match failure {
-                        WriteGroupError::Rejected { inode, error } => WriteGroupError::Rejected {
-                            inode,
-                            error: denied.unwrap_or_else(|| FilesError::from(error)),
-                        },
-                        failure => failure.map_error(FilesError::from),
-                    });
-            }
-            Ok(None) => {}
-            Err(error) => {
-                // Read-only preparation failed before publication; check preconditions to
-                // surface exact `Rejected { inode, error }` when applicable.
-                for op in ops {
-                    let attrs = self
-                        .getattr(op.inode)
-                        .map_err(|e| WriteGroupError::Rejected {
-                            inode: op.inode,
-                            error: FilesError::from(e),
-                        })?;
-                    if let Some(pre) = op.precondition {
-                        pre.check(&attrs).map_err(|e| WriteGroupError::Rejected {
-                            inode: op.inode,
-                            error: e,
-                        })?;
-                    }
-                }
-                return Err(WriteGroupError::Failed {
-                    error: FilesError::from(error),
-                });
-            }
-        }
-
-        // Fallback path for single writes or unaligned/non-block-sized groups:
-        // verify all preconditions upfront before publishing any bytes.
-        for op in ops {
-            let attrs = self
-                .getattr(op.inode)
-                .map_err(|e| WriteGroupError::Rejected {
-                    inode: op.inode,
-                    error: FilesError::from(e),
-                })?;
-            if let Some(pre) = op.precondition {
-                pre.check(&attrs).map_err(|e| WriteGroupError::Rejected {
-                    inode: op.inode,
-                    error: e,
-                })?;
-            }
-        }
-
-        let mut written = Vec::with_capacity(ops.len());
-        for op in ops {
-            let res = if let Some(generation) = op.precondition.and_then(|p| p.expected_generation)
-            {
-                self.write_checked(op.inode, generation, op.offset, op.data)
-            } else {
-                self.write(op.inode, op.offset, op.data)
-            };
-            let count = res.map_err(|e| WriteGroupError::Failed {
-                error: FilesError::from(e),
-            })?;
-            written.push(count);
-        }
-        Ok(written)
     }
 }
 

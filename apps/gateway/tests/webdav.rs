@@ -117,11 +117,7 @@ fn spawn_agent(
     for (ds, name, exp_id) in shares {
         files = files.with_dataset(
             DatasetId(ds),
-            Arc::new(
-                MemFiles::new(ds)
-                    .with_export_id(exp_id)
-                    .with_write_batch_limit(None),
-            ),
+            Arc::new(MemFiles::new(ds).with_export_id(exp_id)),
         );
         cats.push(share_container(name, ds));
     }

@@ -814,11 +814,7 @@ impl TlsClusterHarness {
         objects.put_bytes(DatasetId(11), "hello.txt", b"s3-obj")?;
         objects.put_bytes(DatasetId(21), "notes/v1.txt", b"file")?;
 
-        let files = Arc::new(
-            MemFiles::new(21)
-                .with_export_id([2; 16])
-                .with_write_batch_limit(None),
-        );
+        let files = Arc::new(MemFiles::new(21).with_export_id([2; 16]));
         let notes = files.seed_dir(1, "notes").unwrap();
         files.seed_file(notes, "v1.txt", &[0u8; 16]).unwrap();
         let (group1, rep1) = (MemTable::GROUP_ID, ReplicaId([1; 16]));

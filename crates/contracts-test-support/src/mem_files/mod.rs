@@ -10,7 +10,6 @@ use contracts::{
     files::{
         EntryCondition, FileAttributes, FileKind, FileSetAttributes, FileTime, FilesError,
         FilesExportInfo, FilesNamespaceWritePort, FilesResult, FilesWriteIoPort,
-        MAX_WRITE_GROUP_OPS,
     },
 };
 use std::{
@@ -334,7 +333,6 @@ impl MemFiles {
                 export_id: [0x11; 16],
                 root: ROOT_INODE,
                 dataset,
-                write_batch_limit: Some(MAX_WRITE_GROUP_OPS),
             },
             state: Mutex::new(State::new(0o755)),
         }
@@ -342,11 +340,6 @@ impl MemFiles {
 
     pub fn with_export_id(mut self, export_id: [u8; 16]) -> Self {
         self.info.export_id = export_id;
-        self
-    }
-
-    pub fn with_write_batch_limit(mut self, limit: Option<usize>) -> Self {
-        self.info.write_batch_limit = limit;
         self
     }
 
