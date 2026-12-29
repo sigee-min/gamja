@@ -150,13 +150,16 @@ impl RoutedCluster {
         let open_replica = |replica| -> Result<_> {
             let path = dir.join(format!("replica-{replica}"));
             std::fs::create_dir_all(&path)?;
-            let disks = vec![crate::DiskSpec {
-                disk_id: format!("disk-{replica}"),
-                control_path: path.join("disk.img"),
-                devices: Vec::new(),
-                media_class: placement::MediaClass::Nvme,
-                shards_override: Some(4),
-            }];
+            let disks: Vec<_> = ["a", "b"]
+                .into_iter()
+                .map(|id| crate::DiskSpec {
+                    disk_id: format!("disk-{replica}-{id}"),
+                    control_path: path.join(id),
+                    devices: Vec::new(),
+                    media_class: placement::MediaClass::Nvme,
+                    shards_override: Some(2),
+                })
+                .collect();
             let config = crate::MicroStoreConfig::default();
             crate::microstore::create_missing_images(&config, &disks, 32 << 20)?;
             let router = Arc::new(crate::MicroStoreRouter::open(config, disks)?);
@@ -223,6 +226,42 @@ fn assert_over_budget(job: Completion) {
 
 #[test]
 fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() -> Result<()> {
+    for voters in 1..=3 {
+        let dir = tempfile::tempdir()?;
+        let c = RoutedCluster::open(dir.path())?;
+        let elect = |roots: &[Arc<Runtime>], path: &Path| {
+            attach_with(
+                path,
+                &roots[..voters],
+                0,
+                voters,
+                DEFAULT_MAX_CATCHUP_BYTES,
+                Some(Simulation::new(4717, "four lanes")),
+            )
+        };
+        let (leader, peers) = elect(&c.roots, dir.path())?;
+        let (sibling, _others) = elect(&c.writers, &dir.path().join("sibling"))?;
+        let rt = &c.roots[0];
+        let batch = encode(&[Put(LEFT, b"ok")]);
+        let approved = submit(rt, 1, batch.clone())?;
+        rt.dispatch_batch(Duration::ZERO)?;
+        let router = &c.routers[0];
+        assert_eq!(
+            router
+                .fence_disk(&router.primary_shard().disk_id, "maintenance")
+                .len(),
+            2
+        );
+        approved.blocking_wait()?;
+        assert!(leader.is_stepped_down());
+        assert!(elect(&c.roots, dir.path()).is_err());
+        assert_eq!(peers.last().unwrap().current_term()?, leader.term());
+        let live = &c.writers[0];
+        let job = submit(live, 1, batch)?;
+        live.dispatch_batch(Duration::ZERO)?;
+        job.blocking_wait()?;
+        assert_eq!(live.projected_order(), sibling.committed_order());
+    }
     let dir = tempfile::tempdir()?;
     let rejected_frame = over_budget_frame();
     let cluster = RoutedCluster::open(dir.path())?;

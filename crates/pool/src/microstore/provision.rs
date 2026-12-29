@@ -1,7 +1,7 @@
 //! Configured storage targets of [`super::MicroStoreRouter`]. A start opens existing
 //! storage only: it creates no file or directory and formats nothing.
 
-use super::{MicroStoreConfig, MicroStoreShard, disks::validate_disks, health};
+use super::{MicroStoreConfig, MicroStoreShard, disks::validate_disks};
 use crate::{Pool, approval::Owner};
 use contracts::replication::ReplicaId;
 use model::{Error, Result};
@@ -260,7 +260,6 @@ pub(super) fn open_disk_shards(
             slab_region,
             store,
             owner,
-            health: health::ShardHealthState::new(),
         });
     }
 

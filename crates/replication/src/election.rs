@@ -234,7 +234,6 @@ pub(crate) fn campaign(
     // the leader it replaces to keep talking.
     let contact = (!config.transfer).then(|| applier.election_contact());
     let voters = applier.electors(&config, &peers)?;
-    applier.require_leadable()?;
     let term = applier.current_term()?.next()?;
     config.term = term;
     let local = applier.last_log();

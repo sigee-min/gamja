@@ -114,7 +114,6 @@ pub struct MicroStoreShard {
     /// First-class shared-approval serving [`Owner`] backed by this shard's embedded
     /// `BlockContainer` approval lanes (`ApprovalLane0` / `ApprovalLane1`).
     pub owner: Arc<Owner>,
-    pub(crate) health: health::ShardHealthState,
 }
 
 impl MicroStoreShard {
@@ -338,7 +337,6 @@ impl MicroStoreRouter {
                 slab_region,
                 store,
                 owner: primary_owner,
-                health: health::ShardHealthState::new(),
             });
             next_id = 1;
             initial_shards.extend(open_disk_shards(
@@ -558,8 +556,31 @@ mod tests {
             let s = r.shards();
             let ids: Vec<_> = s.iter().map(|x| (x.shard_id, x.disk_id.as_str())).collect();
             assert_eq!(ids, [(0, p), (1, p), (2, e)]);
+            use model::{DatasetId, ObjectCondition::Missing};
+            let held = s[0].user_objects();
+            let put = |objects: &dyn contracts::ObjectService| {
+                objects.put_object_bytes(DatasetId(1), "lane", b"sample", Missing, b"")
+            };
+            let queued = s[1].clone();
+            let race = volume::journal::approval::with_dispatch(
+                move || {
+                    queued.fence("maintenance");
+                    queued
+                        .runtime()
+                        .dispatch_batch(std::time::Duration::ZERO)
+                        .unwrap();
+                },
+                || put(s[1].user_objects().as_ref()),
+            );
+            assert!(matches!(race, Err(model::Error::Conflict(_))));
             assert_eq!(r.fence_disk(p, "test").len(), 2);
             assert!(s[0].is_fenced() && s[1].is_fenced() && !s[2].is_fenced());
+            for service in [held, s[0].user_objects()] {
+                assert!(matches!(
+                    put(service.as_ref()),
+                    Err(model::Error::Conflict(_))
+                ));
+            }
         };
         let dup = |r: Result<MicroStoreRouter>| {
             let want = format!("invalid argument: {}", disks::DUPLICATE_DISK_ID);

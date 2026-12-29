@@ -644,6 +644,10 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
         ob
     );
 
+    let disk = primary.microstore_router().primary_shard().disk_id.clone();
+    primary.fence_microstore_disk(&disk, "maintenance").unwrap();
+    assert!(cli.write(access, 0, &pb).is_err());
+    assert!(adm1.replication_status().unwrap().unwrap().fenced);
     drop(cli);
     primary.shutdown().unwrap();
     p2.terminate_and_wait();

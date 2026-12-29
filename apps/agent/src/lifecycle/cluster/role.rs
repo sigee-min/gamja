@@ -107,7 +107,30 @@ impl ReplicationCluster {
     }
 
     pub(in crate::lifecycle) fn reconcile_deposed(&self) {
-        // Leadership is the member's: one unsound lane ends it on all of them.
+        // An operator can withdraw individual disks. A journal fault still ends
+        // the member's authority across the whole fabric.
+        let state = self.role.role_state.load();
+        let withdrawn = |lane: &&super::ShardConsensusLane| lane.runtime.operator_fenced();
+        if self
+            .engines
+            .lanes
+            .iter()
+            .filter(withdrawn)
+            .any(|lane| state.coordinators.contains_key(&lane.shard_id))
+        {
+            let _write = self.role.role_state_lock.lock();
+            let mut next = (**self.role.role_state.load()).clone();
+            for lane in self.engines.lanes.iter().filter(withdrawn) {
+                // Keep the final coordinator for the full-member demotion below.
+                if next.coordinators.len() == 1 {
+                    break;
+                }
+                if let Some(coord) = next.coordinators.remove(&lane.shard_id) {
+                    self.retire_coordinator(coord);
+                }
+            }
+            self.role.role_state.store(Arc::new(next));
+        }
         if !self.sound() {
             for coord in self.role.role_state.load().coordinators.values() {
                 coord.step_down(coord.term());
@@ -163,13 +186,13 @@ impl ReplicationCluster {
         }
         let state = self.role.role_state.load();
         match state.role {
-            ReplicationRole::Primary => {
-                state.coordinators.len() == self.lane_count()
-                    && state
+            ReplicationRole::Primary => self.engines.lanes.iter().all(|lane| {
+                lane.runtime.operator_fenced()
+                    || state
                         .coordinators
-                        .values()
-                        .all(|coord| !coord.is_stepped_down())
-            }
+                        .get(&lane.shard_id)
+                        .is_some_and(|c| !c.is_stepped_down())
+            }),
             ReplicationRole::Follower => self.following().is_some(),
         }
     }
@@ -187,7 +210,7 @@ impl ReplicationCluster {
 
     /// Read the view each time: nothing about eligibility is remembered.
     pub(in crate::lifecycle) fn may_stand(&self) -> bool {
-        if !self.sound() {
+        if !self.sound() || self.engines.microstore_router.any_shard_fenced() {
             return false;
         }
         let me = self.meta.config.replica_id;
@@ -274,7 +297,9 @@ impl ReplicationCluster {
             }
             self.reconcile_deposed();
             result?;
-            if let Some(change) = self.meta.config.membership {
+            if current.coordinators.len() == self.lane_count()
+                && let Some(change) = self.meta.config.membership
+            {
                 self.advance_membership(&current, change)?;
             }
             return Ok(());
@@ -629,7 +654,7 @@ impl ReplicationCluster {
             }
             guard.coordinators.clone()
         };
-        if coords.values().any(|c| c.is_stepped_down()) {
+        if coords.len() != self.lane_count() || coords.values().any(|c| c.is_stepped_down()) {
             return Err(Error::Conflict(
                 "primary replica stepped down; retry with the current leader".into(),
             ));
