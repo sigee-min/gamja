@@ -19,9 +19,9 @@ macro_rules! for_each_pool_service {
             table_client        => crate::client::TableClient   : primary, at(table_client_at), direct;
             slab_client         => crate::client::SlabClient    : direct;
             #[cfg(feature = "sqs")]
-            sqs_client          => crate::client::SqsRpcClient  : pooled_checked, at(sqs_client_at), direct;
+            sqs_client          => crate::client::SqsRpcClient  : pooled_checked, direct;
             #[cfg(feature = "rdb")]
-            rdb_client          => crate::client::RdbPeerClient : pooled_checked, at(rdb_client_at), direct;
+            rdb_client          => crate::client::RdbPeerClient : pooled_checked, direct;
             #[cfg(all(feature = "object", feature = "block"))]
             branch_client       => crate::BranchClient          : pooled_checked, direct;
             #[cfg(feature = "object")]
@@ -30,7 +30,7 @@ macro_rules! for_each_pool_service {
             projection_client   => crate::ProjectionClient      : pooled_checked, direct;
             #[cfg(feature = "table")]
             autorag_client      => crate::AutoRagClient         : pooled_checked, direct;
-            shield_client       => crate::ShieldClient          : pooled_checked, direct;
+            shield_client       => crate::ShieldClient          : direct;
             live_events_client  => crate::LiveEventsClient      : pooled_checked;
         }
     };

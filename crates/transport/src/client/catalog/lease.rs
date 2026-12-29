@@ -19,7 +19,7 @@ fn shard_index(dataset: DatasetId) -> usize {
 }
 
 /// Reference-counted handle to a coalesced gateway-side dataset lease.
-pub struct SharedDatasetLease {
+pub(super) struct SharedDatasetLease {
     slot: Arc<SharedLeaseSlot>,
 }
 
@@ -212,14 +212,6 @@ impl SharedLeaseManager {
         ));
         guard.insert(dataset, Arc::clone(&slot));
         slot
-    }
-
-    pub(super) fn enter(
-        self: &Arc<Self>,
-        connection: &Connection,
-        dataset: DatasetId,
-    ) -> Result<SharedDatasetLease> {
-        self.enter_with_grant(connection, dataset, None)
     }
 
     pub(super) fn enter_with_grant(

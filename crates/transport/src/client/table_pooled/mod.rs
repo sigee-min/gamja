@@ -97,18 +97,6 @@ impl PooledTableClient {
         self
     }
 
-    pub fn cache_capacity(&self) -> usize {
-        self.cache.directories.capacity()
-    }
-
-    pub fn directory_cache_len(&self) -> usize {
-        self.cache.directories.len()
-    }
-
-    pub fn schema_cache_len(&self) -> usize {
-        self.cache.schemas.len()
-    }
-
     pub fn cached_directory(&self, table_id: TableId) -> Option<Arc<PartitionDirectorySnapshot>> {
         self.cache.directories.get(&table_id)
     }
@@ -137,10 +125,6 @@ impl PooledTableClient {
         schema.validate()?;
         self.cache.put_schema(schema);
         Ok(())
-    }
-
-    pub fn invalidate_directory(&self, table_id: TableId) {
-        self.cache.directories.remove(&table_id);
     }
 
     pub fn invalidate_schema(&self, table_id: TableId) {
@@ -196,7 +180,7 @@ impl PooledTableClient {
 
     /// Resolve the leader endpoint for `group_id`, refreshing `AgentPool` topology from the
     /// controller on demand when `group_id` is missing or its leader is not yet ready.
-    pub fn resolve_group_endpoint(&self, group_id: ReplicaGroupId) -> Result<AgentEndpoint> {
+    fn resolve_group_endpoint(&self, group_id: ReplicaGroupId) -> Result<AgentEndpoint> {
         if self.is_platform {
             if self.controller.is_some() {
                 self.refresh_topology()?;
@@ -231,7 +215,7 @@ impl PooledTableClient {
         let preferred = self
             .cached_directory(table_id)
             .and_then(|dir| dir.partitions.first().map(|p| p.group_id));
-        self.invalidate_directory(table_id);
+        self.cache.directories.remove(&table_id);
         let fresh = if self.is_platform {
             // The agent authorizes the service before resolving the internal controller view.
             self.platform_lookup(preferred, |client| client.get_directory(table_id))?
@@ -418,11 +402,6 @@ impl PooledTableClient {
             .1)
     }
 
-    pub fn refresh_schema_by_id(&self, table_id: TableId) -> Result<Arc<TableSchema>> {
-        self.invalidate_table(table_id);
-        self.schema_by_id(table_id)
-    }
-
     pub fn refresh_schema_by_name(&self, name: &TableName) -> Result<Arc<TableSchema>> {
         self.invalidate_schema_by_name(name.as_str());
         self.schema_by_name(name)
@@ -450,7 +429,7 @@ impl PooledTableClient {
     }
 
     /// Maximum 1-hop directory-refresh retries on stale-partition redirects.
-    pub const MAX_MOVED_RETRIES: usize = 1;
+    const MAX_MOVED_RETRIES: usize = 1;
 
     /// Execute `op` against `initial` state and, if it fails with a stale-partition redirect
     /// (`is_partition_moved_error`), refresh routing state via `refresh` and retry up to
@@ -458,7 +437,7 @@ impl PooledTableClient {
     ///
     /// Strictly preserves write safety: [`Error::OutcomeUnknown`] (and any non-redirect error)
     /// is returned immediately without refreshing or retrying.
-    pub fn with_partition_moved_retry<S, T>(
+    fn with_partition_moved_retry<S, T>(
         max_retries: usize,
         initial: S,
         mut refresh: impl FnMut() -> Result<S>,

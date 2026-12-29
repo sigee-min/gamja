@@ -147,11 +147,6 @@ impl ExtensionRoute {
         self.blocking_polls
     }
 
-    /// Canonical `:7000` path handled by this route.
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
     /// Declared [`QosTier`] for this route.
     pub fn qos(&self) -> QosTier {
         self.qos
@@ -213,29 +208,9 @@ pub struct MultiplexRouter {
 }
 
 impl MultiplexRouter {
-    /// Create an empty dynamic route registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Returns `true` if no dynamic routes have been registered.
     pub fn is_empty(&self) -> bool {
         self.routes.is_empty()
-    }
-
-    /// Number of dynamically registered routes.
-    pub fn len(&self) -> usize {
-        self.routes.len()
-    }
-
-    /// Iterate over registered dynamic route paths in canonical sorted order.
-    pub fn route_paths(&self) -> impl Iterator<Item = &str> {
-        self.routes.keys().map(String::as_str)
-    }
-
-    /// Names of [`RpcServiceExtension`] plugins registered into this router.
-    pub fn extension_names(&self) -> &[String] {
-        &self.extensions
     }
 
     /// Look up a dynamically registered route by canonical path.
@@ -245,12 +220,6 @@ impl MultiplexRouter {
             return None;
         }
         self.routes.get(path)
-    }
-
-    /// Resolve the declared [`QosTier`] for a dynamically registered route path.
-    #[inline]
-    pub fn qos_for_path(&self, path: &str) -> Option<QosTier> {
-        self.get(path).map(ExtensionRoute::qos)
     }
 
     /// Register a single [`ExtensionRoute`], rejecting invalid, reserved, or duplicate paths.
@@ -290,24 +259,6 @@ impl MultiplexRouter {
             ));
         }
         staged.extensions.push(name.to_owned());
-        *self = staged;
-        Ok(self)
-    }
-
-    /// Merge all extensions and routes from `other` atomically, rejecting duplicates or conflicts.
-    pub fn merge(&mut self, other: Self) -> Result<&mut Self> {
-        let mut staged = self.clone();
-        for name in other.extensions {
-            if staged.extensions.iter().any(|existing| existing == &name) {
-                return Err(Error::Conflict(
-                    format!("duplicate RPC service extension: {name}").into(),
-                ));
-            }
-            staged.extensions.push(name);
-        }
-        for (_, route) in other.routes {
-            staged.register(route)?;
-        }
         *self = staged;
         Ok(self)
     }
