@@ -712,11 +712,12 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             put_u(&c.rt_p, 21, "k3", b"gamma"),
             Err(Error::OutcomeUnknown(_))
         ));
-        // The failed approval stays a durable, invisible log entry of the fenced journal.
+        // A delayed decision blocks proposals but leaves the journal available for replay.
         assert!(
             c.rt_p.visible_sequences() == vis
                 && c.rt_p.last_order() == ord + 1
-                && c.rt_p.require_healthy().is_err()
+                && c.rt_p.require_healthy().is_ok()
+                && matches!(c.rt_p.require_writable(), Err(Error::Conflict(_)))
         );
         c.shutdown()?;
     }

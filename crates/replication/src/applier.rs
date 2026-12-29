@@ -7,7 +7,7 @@ use super::{
     ReplState, ReplicatedLog,
 };
 use crate::lane::{Event, Ticket};
-use contracts::controller::VoteReply;
+use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
     AuthorityTerm, FetchLogReply, FetchLogRequest, LogCursor, MAX_FETCH_LOG_BYTES,
     MAX_FETCH_LOG_ENTRIES, QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaGroupId,
@@ -258,7 +258,7 @@ impl ReplicaApplier {
         &self.state
     }
 
-    pub(crate) fn cast_ballot(&self, ballot: Ballot, contact: Option<u64>) -> Result<BallotReply> {
+    fn cast_ballot(&self, ballot: Ballot) -> Result<BallotReply> {
         if ballot.group() != self.group {
             return Err(Error::conflict("ballot group mismatch"));
         }
@@ -320,9 +320,16 @@ impl ReplicaApplier {
         let _guard = self.log.apply_lock.lock();
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _hold = probe.acquired();
-        if contact.is_some_and(|at_start| self.election_contact() != at_start) {
-            return Err(Error::conflict("election interrupted by newer contact"));
-        }
+        self.vote_locked(request, &config, preview, transfer)
+    }
+
+    pub(crate) fn vote_locked(
+        &self,
+        request: VoteRequest,
+        config: &Configuration,
+        preview: bool,
+        transfer: bool,
+    ) -> Result<BallotReply> {
         let meta = self
             .state
             .load_meta()?
@@ -349,9 +356,9 @@ impl ReplicaApplier {
         }
         match self.state.configuration()? {
             None => {
-                self.check_initial(&config)?;
+                self.check_initial(config)?;
                 if !preview {
-                    self.state.bootstrap(&config)?;
+                    self.state.bootstrap(config)?;
                 }
             }
             Some(current) => {
@@ -364,7 +371,7 @@ impl ReplicaApplier {
                     return Err(Error::conflict("retired or replaced voter"));
                 }
                 if current.learners.contains_key(&self.replica) {
-                    current.require_successor(&config)?;
+                    current.require_successor(config)?;
                     self.require_proof(&current)?;
                 }
             }
@@ -491,6 +498,17 @@ impl ReplicaApplier {
         Ok(None)
     }
 
+    pub(crate) fn current_electors(&self) -> Result<Option<Configuration>> {
+        let Some(active) = self.state.configuration()? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.next_configuration(&active)?
+                .filter(|next| !next.joint.is_empty())
+                .unwrap_or(active),
+        ))
+    }
+
     pub(crate) fn electors(
         &self,
         config: &QuorumConfig,
@@ -500,10 +518,8 @@ impl ReplicaApplier {
         if config.group != self.group || config.replica != self.replica {
             return Err(Error::conflict("lane identity mismatch"));
         }
-        let elector = if let Some(active) = self.state.configuration()? {
-            self.next_configuration(&active)?
-                .filter(|next| !next.joint.is_empty())
-                .unwrap_or(active)
+        let elector = if let Some(active) = self.current_electors()? {
+            active
         } else {
             let mut voters = std::collections::BTreeMap::from([(
                 self.replica,
@@ -1133,7 +1149,7 @@ impl QuorumReplica for ReplicaApplier {
     }
 
     fn ballot(&self, ballot: Ballot) -> Result<BallotReply> {
-        self.cast_ballot(ballot, None)
+        self.cast_ballot(ballot)
     }
 
     fn checkpoint_page(

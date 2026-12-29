@@ -819,14 +819,21 @@ mod exclusive_deadline {
             records[0].forget();
             assert!(campaign(0, false).is_err());
             // The leader that is replaced keeps talking during the transfer.
-            let (group, term, held) = (next.group(), next.term(), members[1].clone());
-            let fence = contracts::replication::ReadFenceRequest {
-                group,
-                term,
-                leader: two,
-                read_order: 0,
-            };
-            sim.send(two, three, Arc::new(move |_| drop(held.read_fence(fence))));
+            cluster.roots[1].attach_quorum(next.clone())?;
+            let (term, held) = (next.term(), members[1].clone());
+            let log = next.replicated_log();
+            let (prev, _) = log.append_control(term, None)?;
+            let batch = log
+                .read(prev.order, 1, contracts::replication::MAX_FETCH_LOG_BYTES)?
+                .batches
+                .remove(0);
+            sim.send(
+                two,
+                three,
+                Arc::new(move |_| {
+                    held.replicate_batch(&batch).unwrap();
+                }),
+            );
             assert_eq!(campaign(1, true)?.term(), term.next()?);
         }
         {
