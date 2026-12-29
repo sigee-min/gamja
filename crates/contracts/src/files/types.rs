@@ -1,4 +1,3 @@
-use super::{FilesError, FilesResult, WriteGroupError};
 use crate::FileProperty;
 use model::DatasetId;
 use serde::{Deserialize, Serialize};
@@ -14,9 +13,6 @@ pub const LOCAL_INODE_MAX: u64 = (1u64 << INODE_BITS) - 1;
 
 /// Maximum entries requested or returned in one bounded directory listing page.
 pub const MAX_DIR_PAGE_LIMIT: usize = 128;
-
-/// Maximum atomic writes submitted in one `write_group` request.
-pub const MAX_WRITE_GROUP_OPS: usize = 16;
 
 /// Maximum properties stored on an inode or mutations in one `properties_patch` request.
 pub const MAX_PROPERTY_CHANGES: usize = 64;
@@ -147,8 +143,6 @@ pub struct FilesExportInfo {
     pub export_id: [u8; 16],
     pub root: u64,
     pub dataset: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub write_batch_limit: Option<usize>,
 }
 
 impl FilesExportInfo {
@@ -167,116 +161,6 @@ pub enum EntryCondition {
         generation: u64,
         change: u64,
     },
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WritePrecondition {
-    /// Expected inode generation (`FilesError::Stale` on mismatch).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_generation: Option<u64>,
-    /// Require target inode to be a regular file (`IsDirectory` / `Invalid`).
-    #[serde(default)]
-    pub require_regular_file: bool,
-    /// Optional POSIX caller identity verified for write permission (`mode` write bit).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caller_uid: Option<u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub caller_gids: Vec<u32>,
-}
-
-impl WritePrecondition {
-    /// Pure check against authoritative `FileAttributes` under the owner's publication guard.
-    pub fn check(&self, attrs: &FileAttributes) -> FilesResult<()> {
-        if let Some(expected) = self.expected_generation
-            && attrs.generation != expected
-        {
-            return Err(FilesError::Stale);
-        }
-        if self.require_regular_file {
-            match attrs.kind {
-                FileKind::File => {}
-                FileKind::Directory => return Err(FilesError::IsDirectory),
-                FileKind::Symlink => {
-                    return Err(FilesError::Invalid {
-                        message: "target is not a regular file".into(),
-                    });
-                }
-            }
-        }
-        if let Some(uid) = self.caller_uid
-            && uid != 0
-        {
-            let shift = if uid == attrs.uid {
-                6
-            } else if self.caller_gids.contains(&attrs.gid) {
-                3
-            } else {
-                0
-            };
-            if ((attrs.mode >> shift) & 2) != 2 {
-                return Err(FilesError::Access);
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WriteOp {
-    pub inode: u64,
-    pub offset: u64,
-    pub data: Vec<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub precondition: Option<WritePrecondition>,
-}
-
-/// Borrowed zero-copy write item for [`super::FilesWriteIoPort::write_group_slices`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WriteSlice<'a> {
-    pub inode: u64,
-    pub offset: u64,
-    pub data: &'a [u8],
-    pub precondition: Option<&'a WritePrecondition>,
-}
-
-impl<'a> WriteSlice<'a> {
-    /// Rejects batches larger than [`MAX_WRITE_GROUP_OPS`] before allocation or I/O.
-    pub fn check_len(len: usize) -> Result<(), WriteGroupError> {
-        if len > MAX_WRITE_GROUP_OPS {
-            return Err(WriteGroupError::failed(FilesError::invalid(
-                "write group exceeds MAX_WRITE_GROUP_OPS",
-            )));
-        }
-        Ok(())
-    }
-
-    /// Borrows up to [`MAX_WRITE_GROUP_OPS`] owned writes as stack slices without copying payloads.
-    pub fn with_ops<R>(
-        ops: &'a [WriteOp],
-        f: impl FnOnce(&[Self]) -> Result<R, WriteGroupError>,
-    ) -> Result<R, WriteGroupError> {
-        Self::check_len(ops.len())?;
-        if ops.is_empty() {
-            return f(&[]);
-        }
-        let mut slices = [Self {
-            inode: 0,
-            offset: 0,
-            data: &[],
-            precondition: None,
-        }; MAX_WRITE_GROUP_OPS];
-        for (dst, op) in slices.iter_mut().zip(ops) {
-            *dst = Self {
-                inode: op.inode,
-                offset: op.offset,
-                data: &op.data,
-                precondition: op.precondition.as_ref(),
-            };
-        }
-        f(&slices[..ops.len()])
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

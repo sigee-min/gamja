@@ -1,12 +1,12 @@
-//! Streaming helpers for `FilesClient::read_stream` and `FilesClient::write_group_slices`.
+//! Streaming helper for `FilesClient::read_stream`.
 
 use crate::{
     client::Connection,
     wire::{self, files as files_wire},
 };
-use contracts::files::{FilesError, FilesResult, WriteSlice};
+use contracts::files::{FilesError, FilesResult};
 use model::{Error, binary::read_u32_le};
-use std::io::{self, Read, Write};
+use std::io::Write;
 
 pub(super) fn read_files_stream(
     connection: &Connection,
@@ -96,37 +96,5 @@ pub(super) fn read_files_stream(
             Err(err)
         }
         _ => Err(FilesError::io("empty files read stream")),
-    }
-}
-
-pub(super) struct WriteGroupPayloadReader<'a, 'b> {
-    pub(super) ops: &'a [WriteSlice<'b>],
-    pub(super) index: usize,
-    pub(super) offset: usize,
-}
-
-impl Read for WriteGroupPayloadReader<'_, '_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let mut written = 0;
-        while written < buf.len() && self.index < self.ops.len() {
-            let data = &self.ops[self.index].data[self.offset..];
-            if data.is_empty() {
-                self.index += 1;
-                self.offset = 0;
-                continue;
-            }
-            let n = data.len().min(buf.len() - written);
-            buf[written..written + n].copy_from_slice(&data[..n]);
-            self.offset += n;
-            written += n;
-            if self.offset == self.ops[self.index].data.len() {
-                self.index += 1;
-                self.offset = 0;
-            }
-        }
-        Ok(written)
     }
 }

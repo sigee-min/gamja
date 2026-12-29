@@ -6,7 +6,7 @@ use crate::{
     FileProperty,
     files::{
         EntryCondition, FileAttributes, FileKind, FilesError, FilesNamespaceReadPort,
-        FilesReadIoPort, FilesResult, FilesWriteIoPort, WriteGroupError, WriteOp, WriteSlice,
+        FilesReadIoPort, FilesResult, FilesWriteIoPort,
     },
     unified_view::ProjectedInodeKind,
 };
@@ -180,58 +180,5 @@ impl FilesWriteIoPort for ProjectedFilesAdapter {
                 .ok_or_else(|| FilesError::invalid("projected file size overflow"))?;
         }
         self.getattr(created.inode)
-    }
-
-    fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        WriteSlice::with_ops(ops, |slices| self.write_group_slices(slices))
-    }
-
-    fn write_group_slices(
-        &self,
-        ops: &[WriteSlice<'_>],
-    ) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        if ops.is_empty() {
-            return Ok(Vec::new());
-        }
-        WriteSlice::check_len(ops.len())?;
-        self.ensure_writable()
-            .map_err(|error| WriteGroupError::Failed { error })?;
-        for op in ops {
-            let attrs = self
-                .getattr(op.inode)
-                .map_err(|error| WriteGroupError::Rejected {
-                    inode: op.inode,
-                    error,
-                })?;
-            if let Some(pre) = op.precondition {
-                pre.check(&attrs)
-                    .map_err(|error| WriteGroupError::Rejected {
-                        inode: op.inode,
-                        error,
-                    })?;
-            } else if attrs.kind == FileKind::Directory {
-                return Err(WriteGroupError::Rejected {
-                    inode: op.inode,
-                    error: FilesError::IsDirectory,
-                });
-            }
-        }
-        let mut written = Vec::with_capacity(ops.len());
-        for op in ops {
-            let count = self
-                .port
-                .write_overlay(
-                    &self.projection_id,
-                    op.inode,
-                    op.offset,
-                    op.data,
-                    self.actor(),
-                )
-                .map_err(|err| WriteGroupError::Failed {
-                    error: FilesError::from(err),
-                })?;
-            written.push(count as usize);
-        }
-        Ok(written)
     }
 }

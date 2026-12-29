@@ -54,7 +54,6 @@ fn mem_files(dataset: u64) -> Arc<MemFiles> {
     Arc::new(
         MemFiles::new(dataset)
             .with_export_id([0x22; 16])
-            .with_write_batch_limit(Some(8))
             .with_root_mode(0o777),
     )
 }

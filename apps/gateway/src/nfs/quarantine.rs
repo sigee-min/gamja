@@ -105,23 +105,4 @@ contracts::forward_files! {
          commit, write, write_checked, replace_file, properties_patch, tree_edit]
             => { self.ensure_not_quarantined(true)?; }
     }
-
-    fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        if ops.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.ensure_not_quarantined(true)?;
-        self.inner.write_group(ops)
-    }
-
-    fn write_group_slices(
-        &self,
-        ops: &[WriteSlice<'_>],
-    ) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        if ops.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.ensure_not_quarantined(true)?;
-        self.inner.write_group_slices(ops)
-    }
 }

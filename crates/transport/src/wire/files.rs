@@ -2,14 +2,12 @@
 //! (`contracts::files::FilesPort`, commands `60..=79`).
 //!
 //! Metadata operations bind `(cmd, payload, response, handler)` once inside
-//! `GJRPCREQ`/`GJRPCRSP` envelopes while preserving exact [`FilesError`] and
-//! [`WriteGroupError`] variants. Data transfers stream over `/v1/files/read`
-//! (`GJRPCSTM`) and `/v1/files/write` with O(64 KiB) server memory.
+//! `GJRPCREQ`/`GJRPCRSP` envelopes while preserving exact [`FilesError`]
+//! variants. Data transfers stream over `/v1/files/read` (`GJRPCSTM`) and
+//! `/v1/files/write` with O(64 KiB) server memory.
 
 use super::{Encoder, MAX_ERROR, MAX_METADATA};
-use contracts::files::{
-    EntryCondition, FileProperty, FilesError, TreeEditRequest, WritePrecondition,
-};
+use contracts::files::{EntryCondition, FileProperty, FilesError, TreeEditRequest};
 use model::{
     Error, Result,
     binary::{
@@ -29,15 +27,12 @@ pub(crate) const CMD_RENAME: u8 = 67;
 pub(crate) const CMD_COMMIT: u8 = 69;
 pub(crate) const CMD_READ: u8 = 74;
 pub(crate) const CMD_WRITE: u8 = 75;
-pub(crate) const CMD_WRITE_GROUP: u8 = 76;
 pub(crate) const CMD_TREE_COPY_MOVE: u8 = 79;
 
 /// Maximum serialized header bytes preceding a `/v1/files/write` streaming payload.
 pub(crate) const MAX_WRITE_HEADER_BYTES: usize = 64 * 1024;
 /// Maximum single in-memory write slice accepted for `write`/`write_checked` (4 MiB).
 pub(crate) const MAX_SINGLE_WRITE_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum aggregate payload bytes accepted across a `write_group` batch (8 MiB).
-pub(crate) const MAX_WRITE_GROUP_BYTES: usize = 8 * 1024 * 1024;
 
 /// Single authority for simple `/v1/files` metadata operations (empty and single-inode `u64` ops).
 macro_rules! for_each_files_simple_op {
@@ -140,15 +135,6 @@ pub(crate) enum WriteHeader {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct WriteGroupItemHeader {
-    pub inode: u64,
-    pub offset: u64,
-    pub length: usize,
-    pub precondition: Option<WritePrecondition>,
-}
-
-#[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum TreeOpReq {
     TreeEpoch,
@@ -179,8 +165,8 @@ pub(crate) fn validate_replace_header(
     Ok(())
 }
 
-pub(crate) fn write_upload_prefix<T: Serialize>(cmd: u8, header_dto: &T) -> Result<Vec<u8>> {
-    let header_bytes = Encoder::json_request(cmd, header_dto)?.finish()?;
+pub(crate) fn write_upload_prefix(header_dto: &WriteHeader) -> Result<Vec<u8>> {
+    let header_bytes = Encoder::json_request(CMD_WRITE, header_dto)?.finish()?;
     if header_bytes.len() > MAX_WRITE_HEADER_BYTES {
         return Err(Error::InvalidArgument(
             "files write header exceeds limit".into(),

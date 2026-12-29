@@ -4,7 +4,7 @@ use crate::{
     server::{MemoryReserve, ResponseBody, ServerState, dispatch::RpcRequest, limits, work},
     wire::{self, Decoder, Encoder, files as files_wire},
 };
-use contracts::files::{FilesError, FilesPort, MAX_WRITE_GROUP_OPS, WriteOp};
+use contracts::files::{FilesError, FilesPort};
 use hyper::Response;
 use model::{Error, Result, io::Class};
 use std::{
@@ -155,21 +155,14 @@ fn handle_files_write(
     let mut hdr_bytes = vec![0u8; hdr_len];
     input.read_exact(&mut hdr_bytes)?;
     let (cmd, mut d) = Decoder::request(&hdr_bytes)?;
-    match cmd {
-        files_wire::CMD_WRITE => {
-            let hdr: files_wire::WriteHeader = d.json_request()?;
-            d.finish()?;
-            handle_write_command(port, hdr, input, max_stream, memory_reserve)
-        }
-        files_wire::CMD_WRITE_GROUP => {
-            let headers: Vec<files_wire::WriteGroupItemHeader> = d.json_request()?;
-            d.finish()?;
-            handle_write_group_command(port, headers, input, max_stream, memory_reserve)
-        }
-        _ => Err(Error::InvalidArgument(
+    if cmd != files_wire::CMD_WRITE {
+        return Err(Error::InvalidArgument(
             "unknown files write RPC command".into(),
-        )),
+        ));
     }
+    let hdr: files_wire::WriteHeader = d.json_request()?;
+    d.finish()?;
+    handle_write_command(port, hdr, input, max_stream, memory_reserve)
 }
 
 type ReservedWritePayload = (Vec<u8>, Option<Box<dyn Send + Sync>>);
@@ -259,57 +252,6 @@ fn handle_write_command(
             Encoder::json_response(&res)
         }
     }
-}
-
-fn handle_write_group_command(
-    port: &dyn FilesPort,
-    headers: Vec<files_wire::WriteGroupItemHeader>,
-    input: &mut dyn Read,
-    max_stream: u64,
-    memory_reserve: Option<&MemoryReserve>,
-) -> Result<Vec<u8>> {
-    if headers.len() > MAX_WRITE_GROUP_OPS {
-        return Err(Error::InvalidArgument(
-            "write_group exceeds MAX_WRITE_GROUP_OPS".into(),
-        ));
-    }
-    let mut total = 0usize;
-    for item in &headers {
-        total = total
-            .checked_add(item.length)
-            .ok_or(Error::InvalidArgument(
-                "write_group byte length overflow".into(),
-            ))?;
-    }
-    if total > files_wire::MAX_WRITE_GROUP_BYTES || total as u64 > max_stream {
-        return Err(Error::ResourceExhausted(
-            "write_group payload exceeds RPC server limit".into(),
-        ));
-    }
-    let mut mem_leases = Vec::with_capacity(headers.len());
-    let mut ops = Vec::with_capacity(headers.len());
-    for item in headers {
-        if item.length > 0
-            && let Some(reserve) = memory_reserve
-        {
-            mem_leases.push(reserve(item.length)?);
-        }
-        let mut data = vec![0u8; item.length];
-        if item.length > 0 {
-            input.read_exact(&mut data)?;
-        }
-        ops.push(WriteOp {
-            inode: item.inode,
-            offset: item.offset,
-            data,
-            precondition: item.precondition,
-        });
-    }
-    ensure_eof(input)?;
-    let reply = port.write_group(&ops);
-    drop(ops);
-    drop(mem_leases);
-    Encoder::json_response(&reply)
 }
 
 fn ensure_eof(input: &mut dyn Read) -> Result<()> {

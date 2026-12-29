@@ -26,7 +26,7 @@ use tokio::{
     sync::{mpsc, watch},
 };
 
-/// Per-stream server ingress buffer capacity (`128 * 64 KiB = 8 MiB`, matching `MAX_WRITE_GROUP_BYTES`),
+/// Per-stream server ingress buffer capacity (`128 * 64 KiB = 8 MiB`),
 /// large enough to absorb disk `fsync` bursts while bounding per-stream buffering.
 /// A full queue uses the admitted upload's progress deadline, not a fixed send timeout.
 const SERVER_STREAM_CHANNEL_CAPACITY: usize = 128;
