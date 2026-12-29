@@ -7,7 +7,6 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
 };
-use transport::{BootstrapConfig, BootstrapSettings};
 
 #[path = "defaults/edge_origin.rs"]
 mod edge_origin;
@@ -31,7 +30,7 @@ pub const fn default_drain_secs() -> u64 {
 }
 
 /// Default initial agent readiness wait timeout in seconds (`30`).
-pub const fn default_agent_wait_secs() -> u64 {
+pub(crate) const fn default_agent_wait_secs() -> u64 {
     30
 }
 
@@ -44,7 +43,7 @@ pub const fn default_timeout_secs() -> u64 {
 pub use model::DEFAULT_SECURITY_MAX_STALENESS_SECS;
 
 /// Default authorization security-sync staleness threshold in seconds (`120`).
-pub const fn default_security_max_staleness_secs() -> u64 {
+pub(crate) const fn default_security_max_staleness_secs() -> u64 {
     DEFAULT_SECURITY_MAX_STALENESS_SECS
 }
 
@@ -71,17 +70,17 @@ pub const fn default_nfs_port() -> u16 {
 }
 
 /// Default streaming body chunk buffer size in bytes (`64 KiB`).
-pub const fn default_stream_bytes() -> usize {
+pub(crate) const fn default_stream_bytes() -> usize {
     64 * 1024
 }
 
 /// Default streaming body buffer count (`2`).
-pub const fn default_stream_count() -> usize {
+pub(crate) const fn default_stream_count() -> usize {
     2
 }
 
 /// Default upload/staging spool ceiling in bytes (`16 GiB`).
-pub const fn default_spool_bytes() -> u64 {
+pub(crate) const fn default_spool_bytes() -> u64 {
     16 * 1024 * 1024 * 1024
 }
 
@@ -152,11 +151,6 @@ where
     /// Return `true` if `key` has a trimmed non-empty value.
     pub fn has(&self, key: &str) -> bool {
         self.get(key).is_some()
-    }
-
-    /// Return `true` if any key in `keys` has a trimmed non-empty value.
-    pub fn has_any(&self, keys: &[&str]) -> bool {
-        keys.iter().any(|key| self.has(key))
     }
 
     /// Overwrite `*target` when `key` is non-empty.
@@ -245,114 +239,18 @@ where
         Ok(())
     }
 
-    /// Apply `GAMJA_DRAIN_TIMEOUT_SECS` and `GAMJA_AGENT_WAIT_SECS` overrides.
-    pub fn apply_drain_and_agent_wait(
-        &self,
-        drain_timeout_seconds: &mut u64,
-        agent_wait_seconds: &mut u64,
-    ) -> Result<()> {
-        self.set_parsed(
-            env::DRAIN_TIMEOUT_SECS,
-            drain_timeout_seconds,
-            "invalid GAMJA_DRAIN_TIMEOUT_SECS",
-        )?;
-        self.set_parsed(
-            env::AGENT_WAIT_SECS,
-            agent_wait_seconds,
-            "invalid GAMJA_AGENT_WAIT_SECS",
-        )
-    }
-
-    /// Apply `GAMJA_CONTROLLER` / `GAMJA_AGENT` bootstrap override into `bootstrap` when present,
-    /// then `GAMJA_CERT_DNS` / `GAMJA_CERT_IPS` leaf SAN overrides onto file-based settings.
-    pub fn apply_bootstrap_settings(
-        &self,
-        bootstrap: &mut Option<BootstrapSettings>,
-    ) -> Result<()> {
-        if self.has_any(&[env::CONTROLLER, env::AGENT]) {
-            let boot = BootstrapConfig::from_env_with(&self.get)?;
-            *bootstrap = Some(BootstrapSettings::from(boot));
-        }
-        if let Some(boot) = bootstrap.as_mut() {
-            if let Some(raw) = (self.get)(env::CERT_DNS) {
-                boot.cert_dns = model::text::split_csv(&raw);
-            }
-            if let Some(raw) = (self.get)(env::CERT_IPS) {
-                boot.cert_ips = model::text::split_csv(&raw);
-            }
-        }
-        Ok(())
-    }
-
-    /// Apply `GAMJA_SECURITY_MAX_STALENESS_SECS` override into `max_staleness_secs`.
-    pub fn apply_security_staleness(&self, max_staleness_secs: &mut u64) -> Result<()> {
-        self.set_parsed(
-            env::SECURITY_MAX_STALENESS_SECS,
-            max_staleness_secs,
-            "invalid GAMJA_SECURITY_MAX_STALENESS_SECS",
-        )
-    }
-
     /// Apply `GAMJA_AUTHZ_BOOTSTRAP_FILE` and `GAMJA_SECURITY_MAX_STALENESS_SECS` overrides.
-    pub fn apply_authz_env(
+    pub(crate) fn apply_authz_env(
         &self,
         bootstrap_file: &mut Option<PathBuf>,
         max_staleness_secs: &mut u64,
     ) -> Result<()> {
         self.set_opt_path(env::AUTHZ_BOOTSTRAP_FILE, bootstrap_file);
-        self.apply_security_staleness(max_staleness_secs)
-    }
-
-    /// Apply canonical `GAMJA_PREAUTH_*`, `GAMJA_CP_*`, and `GAMJA_DP_*` plane-isolation overrides.
-    pub fn apply_plane_isolation(
-        &self,
-        target: &mut Option<crate::config::PlaneIsolationLimitsWire>,
-    ) -> Result<()> {
-        let mut wire = target.unwrap_or_default();
-        let mut changed = false;
-        for (slot, max_conc, rps, burst) in [
-            (
-                &mut wire.preauth,
-                env::PREAUTH_MAX_CONCURRENT,
-                env::PREAUTH_RATE_LIMIT_RPS,
-                env::PREAUTH_BURST,
-            ),
-            (
-                &mut wire.control,
-                env::CP_MAX_CONCURRENT,
-                env::CP_RATE_LIMIT_RPS,
-                env::CP_BURST,
-            ),
-            (
-                &mut wire.data,
-                env::DP_MAX_CONCURRENT,
-                env::DP_RATE_LIMIT_RPS,
-                env::DP_BURST,
-            ),
-        ] {
-            let mut b = slot.unwrap_or_default();
-            let mut c = false;
-            if let Some(v) = crate::config::parse_env(self, max_conc, None)? {
-                b.max_concurrent = Some(v);
-                c = true;
-            }
-            if let Some(v) = crate::config::parse_env(self, rps, None)? {
-                b.rate_limit_rps = Some(v);
-                c = true;
-            }
-            if let Some(v) = crate::config::parse_env(self, burst, None)? {
-                b.burst = Some(v);
-                c = true;
-            }
-            if c {
-                *slot = Some(b);
-                changed = true;
-            }
-        }
-        if changed {
-            *target = Some(wire);
-        }
-        Ok(())
+        self.set_parsed(
+            env::SECURITY_MAX_STALENESS_SECS,
+            max_staleness_secs,
+            "invalid GAMJA_SECURITY_MAX_STALENESS_SECS",
+        )
     }
 }
 

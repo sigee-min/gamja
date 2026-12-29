@@ -10,22 +10,18 @@ pub const DEFAULT_REGION: &str = "us-east-1";
 pub const DEFAULT_CLUSTER: &str = "default";
 pub const DEFAULT_CLOCK_SKEW_SECS: u64 = 300;
 pub const MIN_BODY_BYTES: usize = 4096;
-pub const MAX_BODY_BYTES_CEILING: usize = 64 * 1024 * 1024;
+const MAX_BODY_BYTES_CEILING: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_INFLIGHT_BODY_BYTES_CEILING: usize = 256 * 1024 * 1024;
+const MAX_INFLIGHT_BODY_BYTES_CEILING: usize = 256 * 1024 * 1024;
 pub const DEFAULT_BODY_READ_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_MAX_CONNECTIONS_CAP: usize = 512;
 pub const DEFAULT_MAX_BLOCKING_WORKERS_CAP: usize = 128;
 /// Maximum explicit Tokio I/O worker threads allowed by gateway configuration.
 pub const MAX_IO_WORKER_THREADS: usize = 64;
-/// Minimum streaming body chunk buffer size in bytes (`4 KiB`).
-pub const MIN_STREAM_BUFFER_BYTES: usize = 4096;
-/// Maximum streaming body chunk buffer size in bytes (`256 KiB`).
-pub const MAX_STREAM_BUFFER_BYTES: usize = 256 * 1024;
-/// Minimum streaming body buffer count (`1`).
-pub const MIN_STREAM_BUFFER_COUNT: usize = 1;
-/// Maximum streaming body buffer count (`8`).
-pub const MAX_STREAM_BUFFER_COUNT: usize = 8;
+const MIN_STREAM_BUFFER_BYTES: usize = 4096;
+const MAX_STREAM_BUFFER_BYTES: usize = 256 * 1024;
+const MIN_STREAM_BUFFER_COUNT: usize = 1;
+const MAX_STREAM_BUFFER_COUNT: usize = 8;
 
 const fn invalid_arg(err_msg: &'static str) -> Error {
     Error::InvalidArgument(Cow::Borrowed(err_msg))
@@ -241,22 +237,14 @@ impl<const ACTIVE: usize, const TIMEOUT: u64> TransferLimits<ACTIVE, TIMEOUT> {
     }
 }
 
-/// Maximum concurrent requests permitted in the pre-auth admission gate.
-pub const MAX_PREAUTH_CONCURRENT: usize = 4_096;
-/// Maximum concurrent requests permitted in the control plane.
-pub const MAX_CONTROL_PLANE_CONCURRENT: usize = 4_096;
-/// Maximum concurrent requests permitted in the data plane.
-pub const MAX_DATA_PLANE_CONCURRENT: usize = 16_384;
-/// Upper bound on per-plane token-bucket refill rate (requests per second).
-pub const MAX_PLANE_RATE_LIMIT_RPS: u64 = 1_000_000;
-/// Upper bound on per-plane token-bucket burst size.
-pub const MAX_PLANE_BURST: u64 = 1_000_000;
-/// Minimum `Retry-After` seconds reported on concurrency exhaustion.
-pub const MIN_PLANE_CONCURRENCY_RETRY_AFTER_SECS: u64 = 1;
-/// Maximum `Retry-After` seconds reported on concurrency exhaustion.
-pub const MAX_PLANE_CONCURRENCY_RETRY_AFTER_SECS: u64 = 60;
-/// Default `Retry-After` seconds reported on concurrency exhaustion.
-pub const DEFAULT_PLANE_CONCURRENCY_RETRY_AFTER_SECS: u64 = 1;
+const MAX_PREAUTH_CONCURRENT: usize = 4_096;
+const MAX_CONTROL_PLANE_CONCURRENT: usize = 4_096;
+const MAX_DATA_PLANE_CONCURRENT: usize = 16_384;
+const MAX_PLANE_RATE_LIMIT_RPS: u64 = 1_000_000;
+const MAX_PLANE_BURST: u64 = 1_000_000;
+const MIN_PLANE_CONCURRENCY_RETRY_AFTER_SECS: u64 = 1;
+const MAX_PLANE_CONCURRENCY_RETRY_AFTER_SECS: u64 = 60;
+const DEFAULT_PLANE_CONCURRENCY_RETRY_AFTER_SECS: u64 = 1;
 
 const fn default_plane_concurrency_retry_after_secs() -> u64 {
     DEFAULT_PLANE_CONCURRENCY_RETRY_AFTER_SECS
@@ -307,9 +295,7 @@ pub struct PlaneBudgetLimitsWire {
 }
 
 impl PlaneBudgetLimitsWire {
-    /// Materialize [`PlaneBudgetLimits`] using `defaults` for omitted fields.
-    #[must_use]
-    pub const fn into_budget(self, defaults: PlaneBudgetLimits) -> PlaneBudgetLimits {
+    const fn into_budget(self, defaults: PlaneBudgetLimits) -> PlaneBudgetLimits {
         PlaneBudgetLimits {
             max_concurrent: match self.max_concurrent {
                 Some(v) => v,
@@ -342,9 +328,7 @@ pub struct PlaneIsolationLimitsWire {
 }
 
 impl PlaneIsolationLimitsWire {
-    /// Materialize [`PlaneIsolationLimits`] relative to a gateway's `max_active_requests`.
-    #[must_use]
-    pub fn into_limits(self, max_active_requests: usize) -> PlaneIsolationLimits {
+    pub(crate) fn into_limits(self, max_active_requests: usize) -> PlaneIsolationLimits {
         let defaults = PlaneIsolationLimits::default_for_max_active(max_active_requests);
         PlaneIsolationLimits {
             preauth: self

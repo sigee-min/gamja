@@ -27,13 +27,6 @@ pub enum WaitOutcome {
     Shutdown,
 }
 
-impl WaitOutcome {
-    /// Returns `true` when cooperative shutdown has been requested.
-    pub const fn is_shutdown(self) -> bool {
-        matches!(self, Self::Shutdown)
-    }
-}
-
 #[derive(Debug, Default)]
 struct SignalState {
     stopped: bool,
@@ -136,7 +129,7 @@ impl ShutdownSignal {
 
     /// Wait up to `interval`, returning `true` to run another cycle or `false` on shutdown.
     pub fn wait_interval(&self, interval: Duration) -> bool {
-        !self.wait_timeout(interval).is_shutdown()
+        !matches!(self.wait_timeout(interval), WaitOutcome::Shutdown)
     }
 
     /// Asynchronously wait until [`Self::notify_shutdown`] is triggered.
@@ -165,23 +158,7 @@ pub trait BackgroundWorker: Send + 'static {
 struct WorkerPanicGuard<'a> {
     name: &'a str,
     failed: &'a AtomicBool,
-    finished: &'a AtomicBool,
     armed: bool,
-}
-
-impl<'a> WorkerPanicGuard<'a> {
-    fn new(name: &'a str, failed: &'a AtomicBool, finished: &'a AtomicBool) -> Self {
-        Self {
-            name,
-            failed,
-            finished,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
 }
 
 impl Drop for WorkerPanicGuard<'_> {
@@ -194,7 +171,6 @@ impl Drop for WorkerPanicGuard<'_> {
                 &[model::log::Field::str("worker", self.name)],
             );
         }
-        self.finished.store(true, Ordering::Release);
     }
 }
 
@@ -205,7 +181,6 @@ pub struct SupervisedWorker {
     name: String,
     signal: ShutdownSignal,
     failed: Arc<AtomicBool>,
-    finished: Arc<AtomicBool>,
     on_shutdown: Option<ShutdownHook>,
     hook_once: Once,
     handle: Mutex<Option<JoinHandle<Result<()>>>>,
@@ -231,17 +206,18 @@ impl SupervisedWorker {
     {
         let name = name.into();
         let failed = Arc::new(AtomicBool::new(false));
-        let finished = Arc::new(AtomicBool::new(false));
         let thread_name = name.clone();
         let thread_signal = signal.clone();
         let thread_failed = failed.clone();
-        let thread_finished = finished.clone();
 
         let handle = thread::Builder::new().name(name.clone()).spawn(move || {
-            let mut panic_guard =
-                WorkerPanicGuard::new(&thread_name, &thread_failed, &thread_finished);
+            let mut panic_guard = WorkerPanicGuard {
+                name: &thread_name,
+                failed: &thread_failed,
+                armed: true,
+            };
             let result = f(thread_signal);
-            panic_guard.disarm();
+            panic_guard.armed = false;
             if let Err(err) = &result {
                 thread_failed.store(true, Ordering::Release);
                 model::log::error(
@@ -260,7 +236,6 @@ impl SupervisedWorker {
             name,
             signal,
             failed,
-            finished,
             on_shutdown: None,
             hook_once: Once::new(),
             handle: Mutex::new(Some(handle)),
@@ -276,21 +251,15 @@ impl SupervisedWorker {
 
     /// Spawn a periodic tick worker that sleeps up to `interval` on [`ShutdownSignal`]
     /// and logs transient tick errors without aborting the loop until shutdown.
-    pub fn spawn_periodic<F>(name: impl Into<String>, interval: Duration, tick: F) -> Result<Self>
-    where
-        F: FnMut() -> Result<()> + Send + 'static,
-    {
-        Self::spawn_periodic_with_schedule(name, JitterSchedule::new_default(interval), tick)
-    }
-
-    fn spawn_periodic_with_schedule<F>(
+    pub fn spawn_periodic<F>(
         name: impl Into<String>,
-        mut schedule: JitterSchedule,
+        interval: Duration,
         mut tick: F,
     ) -> Result<Self>
     where
         F: FnMut() -> Result<()> + Send + 'static,
     {
+        let mut schedule = JitterSchedule::new_default(interval);
         let name = name.into();
         let log_name = name.clone();
         Self::spawn(name, move |signal| {
@@ -321,19 +290,9 @@ impl SupervisedWorker {
         self
     }
 
-    /// Worker thread name.
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
     /// Cooperative shutdown/wake signal shared with the worker thread.
     pub fn signal(&self) -> &ShutdownSignal {
         &self.signal
-    }
-
-    /// Wake the worker early without requesting shutdown.
-    pub fn wake(&self) {
-        self.signal.wake();
     }
 
     /// Invoke any shutdown hook once and signal cooperative shutdown without joining.
@@ -342,11 +301,6 @@ impl SupervisedWorker {
             self.hook_once.call_once(|| hook());
         }
         self.signal.notify_shutdown();
-    }
-
-    /// Returns `true` once the worker thread body has exited (cleanly, with error, or via panic).
-    pub fn is_finished(&self) -> bool {
-        self.finished.load(Ordering::Acquire)
     }
 
     /// Returns `true` if the worker returned an `Err` or panicked.
@@ -429,14 +383,6 @@ impl TaskSupervisor {
         Ok(signal)
     }
 
-    /// Spawn and register a [`BackgroundWorker`], returning its [`ShutdownSignal`].
-    pub fn spawn_worker<W: BackgroundWorker>(&self, worker: W) -> Result<ShutdownSignal> {
-        let supervised = SupervisedWorker::spawn_worker(worker)?;
-        let signal = supervised.signal().clone();
-        self.register(supervised);
-        Ok(signal)
-    }
-
     /// Spawn and register a periodic worker, returning its [`ShutdownSignal`].
     pub fn spawn_periodic<F>(
         &self,
@@ -453,27 +399,14 @@ impl TaskSupervisor {
         Ok(signal)
     }
 
-    /// Number of currently registered workers not yet drained by [`Self::shutdown`].
-    pub fn len(&self) -> usize {
-        self.workers.lock().len()
-    }
-
     /// Returns `true` when no workers are awaiting shutdown.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.workers.lock().is_empty()
     }
 
     /// Returns `true` if any registered worker has returned an error or panicked.
     pub fn has_failed(&self) -> bool {
         self.workers.lock().iter().any(SupervisedWorker::has_failed)
-    }
-
-    /// Signal cooperative shutdown to all registered workers without joining yet.
-    pub fn notify_shutdown(&self) {
-        let workers = self.workers.lock();
-        for worker in workers.iter().rev() {
-            worker.notify_shutdown();
-        }
     }
 
     /// Shut down and join all registered workers in deterministic reverse-registration (LIFO) order.

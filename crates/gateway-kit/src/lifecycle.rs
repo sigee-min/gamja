@@ -39,8 +39,8 @@ fn bootstrap_ready(
 
 /// Bootstrap `transport` on a blocking thread and build the hot-reloadable `h2` + `http/1.1`
 /// cluster mTLS listener slot (`None` when the active mode carries no cluster PKI).
-#[cfg(feature = "http-mtls")]
-pub async fn bootstrap_gateway_mtls_async(
+#[cfg(all(feature = "authority", feature = "http-mtls"))]
+async fn bootstrap_gateway_mtls_async(
     boot_cfg: BootstrapConfig,
     wait_timeout: Duration,
 ) -> Result<(BootstrapHandle, Option<crate::http::ClusterTlsSlot>)> {
@@ -181,8 +181,7 @@ impl GatewayProbes {
         })
     }
 
-    /// Install optional gateway-specific metrics and take ownership of the probe handles.
-    pub fn into_handles(
+    fn into_handles(
         self,
         extra_metrics: Option<ExtraMetricsProvider>,
     ) -> (
@@ -240,9 +239,7 @@ pub fn start_gateway_metrics(
     start_gateway_metrics_with_extra(metrics_bind, ready, pool, None)
 }
 
-/// Start the optional `:9090` probes/metrics server backed by `ready`, optional `pool.endpoints()`,
-/// and an optional `extra_metrics` OpenMetrics callback appended to `/metrics`.
-pub fn start_gateway_metrics_with_extra(
+fn start_gateway_metrics_with_extra(
     metrics_bind: Option<SocketAddr>,
     ready: Arc<AtomicBool>,
     pool: impl Into<Option<AgentPool>>,

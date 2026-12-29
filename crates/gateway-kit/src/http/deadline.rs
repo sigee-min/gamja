@@ -30,7 +30,7 @@ use tokio::{
 
 /// Write budget for a bounded, gateway-generated error response, measured from when it is
 /// built (never from the request deadline that produced it).
-pub const GENERATED_ERROR_WRITE_BUDGET: Duration = Duration::from_secs(5);
+const GENERATED_ERROR_WRITE_BUDGET: Duration = Duration::from_secs(5);
 
 /// Request-scoped resources a [`DeadlineBody`] holds until its body ends, fails, is dropped
 /// (stream reset), or expires.

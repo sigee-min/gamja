@@ -116,13 +116,14 @@ async fn read_h2_initial_settings_frame<I: AsyncRead + Unpin>(stream: &mut I) ->
     Some(prefix)
 }
 
-/// Read under `deadline` to classify plaintext connections as HTTP/2 (`h2c`) or HTTP/1.1 before
-/// handing off to Hyper. For HTTP/2, the same startup deadline covers both the 24-byte preface
-/// magic and the complete initial SETTINGS frame to prevent post-magic permit starvation.
-pub(super) async fn detect_protocol_bounded<I: AsyncRead + Unpin>(
+/// Read under `deadline` to validate the 24-byte HTTP/2 client preface and complete initial
+/// SETTINGS frame. When `allow_http1` is `true`, a non-matching prefix is returned as
+/// [`DetectedProtocol::Http1`] instead of closing the connection.
+pub(super) async fn read_startup_bounded<I: AsyncRead + Unpin>(
     stream: &mut I,
     deadline: Duration,
     conn_stop: &mut watch::Receiver<bool>,
+    allow_http1: bool,
 ) -> Option<(DetectedProtocol, Vec<u8>)> {
     tokio::select! {
         biased;
@@ -137,40 +138,12 @@ pub(super) async fn detect_protocol_bounded<I: AsyncRead + Unpin>(
                 }
                 filled += n;
                 if buf[..filled] != H2_CLIENT_PREFACE[..filled] {
-                    return Some((DetectedProtocol::Http1, buf[..filled].to_vec()));
+                    return allow_http1
+                        .then(|| (DetectedProtocol::Http1, buf[..filled].to_vec()));
                 }
             }
             let prefix = read_h2_initial_settings_frame(stream).await?;
             Some((DetectedProtocol::Http2, prefix))
-        }) => res.ok().flatten(),
-    }
-}
-
-/// Read and validate the 24-byte HTTP/2 client connection preface and complete initial SETTINGS
-/// frame under `deadline`, rejecting stalled or protocol-mismatched peers before entering Hyper.
-#[cfg(feature = "http-mtls")]
-pub(super) async fn read_h2_startup_bounded<I: AsyncRead + Unpin>(
-    stream: &mut I,
-    deadline: Duration,
-    conn_stop: &mut watch::Receiver<bool>,
-) -> Option<Vec<u8>> {
-    tokio::select! {
-        biased;
-        _ = transport::wait_for_shutdown_signal(conn_stop) => None,
-        res = tokio::time::timeout(deadline, async {
-            let mut buf = [0u8; H2_CLIENT_PREFACE.len()];
-            let mut filled = 0usize;
-            while filled < H2_CLIENT_PREFACE.len() {
-                let n = stream.read(&mut buf[filled..]).await.ok()?;
-                if n == 0 {
-                    return None;
-                }
-                filled += n;
-                if buf[..filled] != H2_CLIENT_PREFACE[..filled] {
-                    return None;
-                }
-            }
-            read_h2_initial_settings_frame(stream).await
         }) => res.ok().flatten(),
     }
 }
@@ -229,19 +202,13 @@ impl Default for Http2Tuning {
     }
 }
 
-/// Construct a hardened Hyper HTTP/1.1 server builder inheriting all
-/// [`transport::hardened_http1_builder`] limits (`max_buf_size(64 KiB)`,
-/// `max_header_size(64 KiB)` for request headers and chunked trailers, `max_headers(64)`)
-/// with keep-alive enabled and the configured `header_timeout`.
-pub fn build_http1_builder(header_timeout: Duration) -> http1::Builder {
+pub(super) fn build_http1_builder(header_timeout: Duration) -> http1::Builder {
     let mut builder = transport::hardened_http1_builder();
     builder.keep_alive(true).header_read_timeout(header_timeout);
     builder
 }
 
-/// Construct a hardened Hyper HTTP/2 server builder using the exact bounded [`Http2Tuning`]
-/// preset (with `adaptive_window` disabled by default on canonical presets).
-pub fn build_http2_builder(tuning: &Http2Tuning) -> http2::Builder<TokioExecutor> {
+pub(super) fn build_http2_builder(tuning: &Http2Tuning) -> http2::Builder<TokioExecutor> {
     let mut builder = http2::Builder::new(TokioExecutor::new());
     builder
         .timer(TokioTimer::new())
@@ -266,7 +233,9 @@ pub fn build_http2_builder(tuning: &Http2Tuning) -> http2::Builder<TokioExecutor
 /// - If `Host` is absent and `:authority` is present, injects `Host: <authority>`.
 /// - If both `Host` and `:authority` are present and differ case-insensitively,
 ///   rejects with `400 Bad Request`.
-pub fn normalize_h2_authority_host<B>(req: &mut Request<B>) -> std::result::Result<(), StatusCode> {
+pub(super) fn normalize_h2_authority_host<B>(
+    req: &mut Request<B>,
+) -> std::result::Result<(), StatusCode> {
     if req.version() != Version::HTTP_2 {
         return Ok(());
     }
