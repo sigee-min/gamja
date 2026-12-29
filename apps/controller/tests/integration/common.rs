@@ -23,7 +23,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpStream},
     path::Path,
     sync::Arc,
     thread,
@@ -64,13 +64,6 @@ pub fn audit_verified(admin: &ControllerClient) -> Result<AuditListReply> {
     Ok(a)
 }
 
-pub fn free_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 pub fn replica_id(n: u8) -> ReplicaId {
     let mut b = [0u8; 16];
     b[15] = n;
@@ -120,23 +113,6 @@ pub fn base_cfg(
         r#"{{"cluster_id":"{cid}","group_id":"{}","replica_id":"{}","node_id":"{name}","bind":"127.0.0.1:{port}","advertise_addr":"https://127.0.0.1:{port}","metrics_bind":"127.0.0.1:0","state_dir":{},"peers":{},"cert_dns_names":["localhost","{name}.gamja.local"],"cert_ip_addrs":["127.0.0.1"]}}"#,
         gid.to_hex(), rid.to_hex(), serde_json::to_string(&root.join(name)).unwrap(), serde_json::to_string(&peers).unwrap()
     )).unwrap()
-}
-
-pub fn build_single_node_cluster(
-    root: &Path,
-    cid: &str,
-) -> Result<(ControllerConfig, ClusterInitOutput)> {
-    let cfg = base_cfg(
-        root,
-        cid,
-        group_id(1),
-        replica_id(1),
-        "ctrl-1",
-        free_port(),
-        vec![],
-    );
-    let init = init_cluster(std::slice::from_ref(&cfg))?;
-    Ok((cfg, init))
 }
 
 pub fn build_three_node_cluster(
@@ -704,10 +680,20 @@ impl SingleNode {
 
     pub fn start_with(cid: &str, f: impl FnOnce(&mut ControllerConfig)) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let (mut cfg, init) = build_single_node_cluster(dir.path(), cid)?;
+        let listener = PreboundListener::bind_loopback_ephemeral()?;
+        let mut cfg = base_cfg(
+            dir.path(),
+            cid,
+            group_id(1),
+            replica_id(1),
+            "ctrl-1",
+            listener.addr().port(),
+            vec![],
+        );
+        let init = init_cluster(std::slice::from_ref(&cfg))?;
         f(&mut cfg);
         let seeds = vec![cfg.advertise_addr.clone()];
-        let node = ControllerNode::start(cfg.clone())?;
+        let node = ControllerNode::start_with_listener(cfg.clone(), Some(listener))?;
         let admin = mk_admin(seeds.clone(), &init)?;
         Ok(Self {
             _dir: dir,
@@ -762,7 +748,8 @@ impl SingleNode {
         name: &str,
         rep: ReplicaId,
     ) -> Result<(Arc<TestTableAgent>, ServerHandle)> {
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
+        let listener = PreboundListener::bind_loopback_ephemeral()?;
+        let addr = listener.addr();
         let (cert, kp, cli) = self.enroll(PeerRole::Agent, name)?;
         let mut st =
             sample_agent_status(rep, name, addr, ReplicaRole::Standalone, NodeState::Active);
@@ -770,6 +757,7 @@ impl SingleNode {
         cli.heartbeat(&sample_heartbeat(st))?;
         let agent = Arc::new(TestTableAgent(Mutex::new(TableAgentState::default()), cli));
         let mut scfg = ServerConfig::mtls(addr);
+        scfg.prebound_listener = Some(listener);
         (scfg.max_connections, scfg.max_workers) = (64, 4);
         let svcs = MultiplexServices::default().with_table(
             TableServices::new(agent.clone())

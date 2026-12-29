@@ -1,6 +1,6 @@
 use super::common::{
-    EnrolledMockAgent, MockAgentAdmin, SingleNode, ThreeNode, de, free_port, replica_id,
-    sample_agent_status, sample_heartbeat, wait_for_leader,
+    EnrolledMockAgent, MockAgentAdmin, SingleNode, ThreeNode, de, replica_id, sample_agent_status,
+    sample_heartbeat, wait_for_leader,
 };
 use contracts::{
     agent::{AgentAdmin, NodeState},
@@ -22,7 +22,6 @@ use model::{Error, Result};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
-    net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicU16, Ordering},
@@ -245,7 +244,7 @@ fn admin_ops_audit_hooks_quotas_ilm_upgrade_and_tamper_e2e() -> Result<()> {
         let mut st = sample_agent_status(
             replica_id((30 + idx) as u8),
             name,
-            SocketAddr::from((Ipv4Addr::LOCALHOST, free_port())),
+            transport::PreboundListener::bind_loopback_ephemeral()?.addr(),
             if idx == 0 {
                 ReplicaRole::Primary
             } else {
