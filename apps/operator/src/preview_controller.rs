@@ -81,16 +81,19 @@ impl WatchedController for PreviewController {
             .map(|s| s.stack)
     }
 
-    async fn reconcile_watched(
+    fn cluster_uid(&self) -> &str {
+        &self.cluster_uid
+    }
+
+    async fn reconcile_resource(
         &self,
-        ctx: ControllerContext,
-        ns: String,
-        name: String,
-        expected_uid: Option<&str>,
-    ) -> Result<Option<Duration>, ()> {
-        self.reconcile_for_uid(&ctx, &ns, &name, expected_uid)
-            .await
-            .map_err(|_| ())
+        cr: &mut CrRun<'_>,
+        prior: &Value,
+    ) -> Result<Option<Duration>, ReconcileError> {
+        if cr.deleting {
+            return self.execute_delete(cr, prior).await;
+        }
+        self.execute_apply_or_expire(cr, prior).await
     }
 
     fn sweep_interval(&self) -> Option<Duration> {
@@ -115,39 +118,7 @@ impl PreviewController {
         ns: &str,
         name: &str,
     ) -> Result<Option<Duration>, ReconcileError> {
-        self.reconcile_for_uid(ctx, ns, name, None).await
-    }
-
-    async fn reconcile_for_uid(
-        &self,
-        ctx: &ControllerContext,
-        ns: &str,
-        name: &str,
-        expected_uid: Option<&str>,
-    ) -> Result<Option<Duration>, ReconcileError> {
-        let Some(mut cr) =
-            CrRun::load(ctx, ns, name, &self.cluster_uid, KIND, expected_uid).await?
-        else {
-            return Ok(None);
-        };
-        let started = std::time::Instant::now();
-        let result = self.execute(&mut cr).await;
-        let err = result
-            .as_ref()
-            .err()
-            .map(|e| (e.reason, e.message.as_str()));
-        cr.finish_outcome(started, err).await?;
-        result
-    }
-
-    async fn execute(&self, cr: &mut CrRun<'_>) -> Result<Option<Duration>, ReconcileError> {
-        let Some(prior) = cr.prepare_lifecycle().await? else {
-            return Ok(None);
-        };
-        if cr.deleting {
-            return self.execute_delete(cr, &prior).await;
-        }
-        self.execute_apply_or_expire(cr, &prior).await
+        CrRun::reconcile(self, ctx, ns, name, None).await
     }
 
     async fn execute_delete(
