@@ -21,8 +21,8 @@ use function::{
 use gateway_kit::{
     ByteBudget,
     http::{
-        BodyCollectError, BodyReadError, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body,
-        request_id, serve_api_http, with_request_id_span,
+        BodyCollectError, BodyLimit, BodyReadError, ClusterTlsSlot, HttpServerConfig,
+        collect_budgeted_body, request_id, serve_api_http, with_request_id_span,
     },
     plane::{PlaneClass, PlaneIsolation, PreAuthPermit},
     sigv4::{GatewaySigV4Authorizer, QuarantineMode},
@@ -193,9 +193,15 @@ impl FunctionGatewayApp {
         let exact_size = body.size_hint().exact();
         let limit = matched.body_limit(self.service.policy(), exact_size)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let budgeted = collect_budgeted_body(body, exact_size, limit, &self.body_budget, remaining)
-            .await
-            .map_err(|err| map_body_collect_err(err, limit))?;
+        let budgeted = collect_budgeted_body(
+            body,
+            exact_size,
+            BodyLimit::Upfront(limit),
+            &self.body_budget,
+            remaining,
+        )
+        .await
+        .map_err(|err| map_body_collect_err(err, limit))?;
         let req = matched.with_body(budgeted.clone_bytes());
         // Keep tracking invocations and writes if the connection drops or the response times out.
         let task = tokio::spawn(with_request_id_span(req_id, async move {

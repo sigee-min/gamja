@@ -76,11 +76,25 @@ pub fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
-/// Collect an HTTP request body bounded by `max_bytes`, an aggregate `budget`, and `timeout`.
+/// Per-request cap and admission policy for bodies of unknown length.
+pub enum BodyLimit {
+    /// Charge capacity as frames arrive (the default for a byte count).
+    Incremental(usize),
+    /// Reserve the entire cap before polling the body.
+    Upfront(usize),
+}
+
+impl From<usize> for BodyLimit {
+    fn from(max_bytes: usize) -> Self {
+        Self::Incremental(max_bytes)
+    }
+}
+
+/// Collect an HTTP request body bounded by `limit`, an aggregate `budget`, and `timeout`.
 ///
 /// Enforces:
 /// 1. Pre-read rejection of oversized `Content-Length` / `size_hint()` without reserving budget.
-/// 2. Upfront reservation when exact length is known (`size_hint().exact()` or `Content-Length`),
+/// 2. Upfront reservation of the exact length when known, otherwise per [`BodyLimit`],
 ///    plus capacity-accurate reservation before accumulator growth so retained backing allocations
 ///    never exceed `budget` and stay charged until [`BudgetedBody`] is dropped.
 /// 3. Absolute read deadline via `tokio::time::timeout_at` plus explicit deadline checks at each
@@ -89,7 +103,7 @@ pub fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
 pub async fn collect_budgeted_body<B>(
     mut body: B,
     declared_content_length: Option<u64>,
-    max_bytes: usize,
+    limit: impl Into<BodyLimit>,
     budget: &Arc<ByteBudget>,
     timeout: Duration,
 ) -> std::result::Result<BudgetedBody, BodyCollectError>
@@ -97,6 +111,10 @@ where
     B: Body + Unpin,
     B::Data: Buf,
 {
+    let (max_bytes, unknown_reservation) = match limit.into() {
+        BodyLimit::Incremental(max) => (max, 0),
+        BodyLimit::Upfront(max) => (max, max),
+    };
     let hint = body.size_hint();
     if [declared_content_length, hint.upper(), hint.exact()]
         .into_iter()
@@ -111,16 +129,11 @@ where
         .or(declared_content_length)
         .and_then(|n| usize::try_from(n).ok());
 
-    let mut guard = match exact_len {
-        Some(len) => budget
-            .try_reserve(len)
-            .ok_or(BodyCollectError::BudgetExhausted)?,
-        None => budget
-            .try_reserve(0)
-            .ok_or(BodyCollectError::BudgetExhausted)?,
-    };
-
-    let effective_limit = exact_len.map_or(max_bytes, |len| len.min(max_bytes));
+    let reservation = exact_len.unwrap_or(unknown_reservation);
+    let mut guard = budget
+        .try_reserve(reservation)
+        .ok_or(BodyCollectError::BudgetExhausted)?;
+    let effective_limit = exact_len.unwrap_or(max_bytes);
     let deadline = tokio::time::Instant::now() + timeout;
     ensure_before_deadline(deadline)?;
 
