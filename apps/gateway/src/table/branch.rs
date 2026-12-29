@@ -97,48 +97,8 @@ pub fn parse_table_branch_context(
     }))
 }
 
-/// Extension port for executing branch-qualified table & vector operations.
-pub trait TableBranchPort: Send + Sync {
-    /// Look up live branch catalog metadata (`GetBranch`) for exact resource-scope binding.
-    fn get_branch(&self, _branch_id: &BranchId) -> Result<Option<BranchRef>, DynamoError> {
-        Ok(None)
-    }
-
-    fn describe_table_branch(
-        &self,
-        table_name: &str,
-        ctx: &TableBranchContext,
-    ) -> Result<Arc<TableSchema>, DynamoError>;
-
-    fn call_branch_rpc(
-        &self,
-        req: BranchTableRpcReqRef<'_>,
-        ctx: &TableBranchContext,
-    ) -> Result<BranchTableRpcResp, DynamoError>;
-}
-
-impl dyn TableBranchPort + '_ {
-    pub(crate) fn execute<R: contracts::table::branch_rpc::BranchTableOp>(
-        &self,
-        req: &R,
-        ctx: &TableBranchContext,
-    ) -> Result<R::Response, DynamoError> {
-        self.call_branch_rpc(req.as_branch_rpc(ctx), ctx)?
-            .try_into()
-            .map_err(DynamoErrorMapper::from_model_error)
-    }
-}
-
 fn internal_err(msg: &'static str) -> DynamoError {
     DynamoErrorMapper::from_model_error(model::Error::backend_message(msg))
-}
-
-pub(crate) fn ensure_branch_port(
-    port: Option<&dyn TableBranchPort>,
-) -> Result<&dyn TableBranchPort, DynamoError> {
-    port.ok_or_else(|| {
-        DynamoError::validation("branch selector requested, but backend does not support branching")
-    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -167,7 +127,11 @@ impl BranchSchemaCache {
 }
 
 impl LiveTableBackend {
-    fn lookup_branch(&self, branch_id: &BranchId) -> Result<Option<BranchRef>, DynamoError> {
+    /// Look up live branch catalog metadata (`GetBranch`) for exact resource-scope binding.
+    pub(crate) fn get_branch(
+        &self,
+        branch_id: &BranchId,
+    ) -> Result<Option<BranchRef>, DynamoError> {
         let reply = self
             .pool
             .branch_client()
@@ -189,7 +153,7 @@ impl LiveTableBackend {
         branch_id: &BranchId,
         table_name: &TableName,
     ) -> Result<BranchFork, DynamoError> {
-        match self.lookup_branch(branch_id)? {
+        match self.get_branch(branch_id)? {
             Some(branch)
                 if branch.status != BranchStatus::Deleted
                     && matches!(&branch.scope, BranchScope::Table(name) if name == table_name.as_str()) =>
@@ -230,14 +194,7 @@ impl LiveTableBackend {
             _ => Err(internal_err("unexpected branch DescribeTable response")),
         }
     }
-}
-
-impl TableBranchPort for LiveTableBackend {
-    fn get_branch(&self, branch_id: &BranchId) -> Result<Option<BranchRef>, DynamoError> {
-        self.lookup_branch(branch_id)
-    }
-
-    fn describe_table_branch(
+    pub(crate) fn describe_table_branch(
         &self,
         table_name: &str,
         ctx: &TableBranchContext,
@@ -280,7 +237,7 @@ impl TableBranchPort for LiveTableBackend {
         Ok(schema)
     }
 
-    fn call_branch_rpc(
+    pub(crate) fn call_branch_rpc(
         &self,
         req: BranchTableRpcReqRef<'_>,
         ctx: &TableBranchContext,
@@ -296,5 +253,15 @@ impl TableBranchPort for LiveTableBackend {
             self.branch_schemas.invalidate_branch(&branch_id);
         }
         reply
+    }
+
+    pub(crate) fn execute_branch<R: contracts::table::branch_rpc::BranchTableOp>(
+        &self,
+        req: &R,
+        ctx: &TableBranchContext,
+    ) -> Result<R::Response, DynamoError> {
+        self.call_branch_rpc(req.as_branch_rpc(ctx), ctx)?
+            .try_into()
+            .map_err(DynamoErrorMapper::from_model_error)
     }
 }

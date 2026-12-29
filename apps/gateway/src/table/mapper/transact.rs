@@ -3,7 +3,7 @@
 use super::{as_obj, opt_str};
 use crate::table::{
     admission::{TableAdmissionController, transact_cost_wcu},
-    coordinator_2pc::{PartitionExecutor, TransactCoordinator},
+    coordinator_2pc::{PartitionExecutor, execute_transact_write},
     dynamo::{decode_attr_names, decode_attr_values, decode_item, decode_key, estimate_item_bytes},
     error::DynamoError,
 };
@@ -16,7 +16,6 @@ use std::{collections::BTreeMap, sync::Arc};
 pub(super) fn handle_transact_write(
     body: &Value,
     executor: &dyn PartitionExecutor,
-    coordinator: &TransactCoordinator,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
     let obj = as_obj(body, "TransactWriteItems")?;
@@ -48,7 +47,7 @@ pub(super) fn handle_transact_write(
         client_request_token,
         items: actions,
     };
-    let _ = coordinator.execute_with_executor(executor, &req)?;
+    let _ = execute_transact_write(executor, &req)?;
     Ok(serde_json::json!({}))
 }
 

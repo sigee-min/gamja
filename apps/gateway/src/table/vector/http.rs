@@ -1,35 +1,19 @@
-//! Vector gateway backend port and compaction HTTP adapter (`GamjaVector_20260101.CompactVectors`).
+//! Vector compaction HTTP adapter (`GamjaVector_20260101.CompactVectors`).
 
 use crate::table::{
     coordinator_2pc::PartitionExecutor,
     error::DynamoError,
+    gateway::gateway_backend::LiveTableBackend,
     mapper::{opt_str, opt_uint, require_table_name},
 };
-use contracts::table::{
-    CompactVectorsReq, CompactVectorsResp, PartitionId, TableId, VectorSearchPort,
-};
+use contracts::table::{CompactVectorsReq, PartitionId};
 use serde_json::Value;
-use std::sync::Arc;
-
-/// Port exposing vector search + optional controller-backed compaction.
-pub trait VectorGatewayBackend: Send + Sync {
-    fn vector_port_for_partition(
-        &self,
-        table_id: TableId,
-        partition_id: PartitionId,
-    ) -> Result<Arc<dyn VectorSearchPort>, DynamoError>;
-    fn primary_vector_port(&self) -> Result<Arc<dyn VectorSearchPort>, DynamoError>;
-    fn compact_vectors_cluster(
-        &self,
-        req: &CompactVectorsReq,
-    ) -> Result<CompactVectorsResp, DynamoError>;
-}
 
 /// Handle `X-Amz-Target: GamjaVector_20260101.CompactVectors`.
-pub fn handle_target_compact_vectors(
+pub(crate) fn handle_target_compact_vectors(
     body: &Value,
     executor: &dyn PartitionExecutor,
-    vector_backend: &dyn VectorGatewayBackend,
+    backend: &LiveTableBackend,
 ) -> Result<Value, DynamoError> {
     let obj = body
         .as_object()
@@ -46,7 +30,7 @@ pub fn handle_target_compact_vectors(
     };
     req.validate()
         .map_err(|e| DynamoError::validation(e.to_string()))?;
-    let resp = vector_backend.compact_vectors_cluster(&req)?;
+    let resp = backend.compact_vectors_cluster(&req)?;
     Ok(serde_json::json!({
         "CompactedVectors": resp.compacted_vectors,
         "SegmentBytes": resp.segment_bytes,

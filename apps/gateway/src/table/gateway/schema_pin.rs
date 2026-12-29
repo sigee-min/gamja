@@ -5,8 +5,8 @@
 //! `GatewayTx2pcResolver` all observe the exact same pinned `Arc<TableSchema>` by both
 //! `table_name` and `TableId`.
 
+use super::gateway_backend::LiveTableBackend;
 use crate::table::{
-    branch::TableBranchPort,
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorCode},
 };
@@ -31,14 +31,14 @@ fn resolve_target(
 
 /// Request-scoped [`PartitionExecutor`] that pins resolved table schemas per request.
 pub(crate) struct PinnedSchemaExecutor {
-    inner: Arc<dyn PartitionExecutor>,
+    inner: Arc<LiveTableBackend>,
     pinned: Mutex<BTreeMap<String, PinnedEntry>>,
     pinned_branch: Mutex<BTreeMap<BranchSchemaKey, Arc<TableSchema>>>,
     max_entries: usize,
 }
 
 impl PinnedSchemaExecutor {
-    pub(crate) fn new(inner: Arc<dyn PartitionExecutor>, max_entries: usize) -> Self {
+    pub(crate) fn new(inner: Arc<LiveTableBackend>, max_entries: usize) -> Self {
         Self {
             inner,
             pinned: Mutex::new(BTreeMap::new()),
@@ -175,8 +175,8 @@ impl PartitionExecutor for PinnedSchemaExecutor {
         self.inner.stream_port_for_partition(table_id, partition_id)
     }
 
-    fn branch_port(&self) -> Option<&dyn TableBranchPort> {
-        self.inner.branch_port()
+    fn branch_port(&self) -> Option<&LiveTableBackend> {
+        Some(&self.inner)
     }
 
     fn resolve_branch_schema(
@@ -196,7 +196,7 @@ impl PartitionExecutor for PinnedSchemaExecutor {
         if let Some(schema) = self.pinned_branch.lock().get(&key).cloned() {
             return Ok(schema);
         }
-        let schema = self.inner.resolve_branch_schema(table_name, ctx)?;
+        let schema = self.inner.describe_table_branch(table_name, ctx)?;
         if let Some(Some(locked)) = locked_target
             && schema.ownership != locked.ownership
         {

@@ -6,5 +6,5 @@ pub(crate) mod http;
 pub(crate) mod pipeline;
 pub(crate) mod pushdown;
 
-pub use http::{VectorGatewayBackend, handle_target_compact_vectors};
+pub(crate) use http::handle_target_compact_vectors;
 pub(crate) use pipeline::SearchMode;

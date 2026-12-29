@@ -9,7 +9,7 @@ mod records;
 pub(crate) mod token;
 
 pub use projection::MAX_GET_RECORDS_BYTES;
-pub use records::{handle_get_records, handle_get_shard_iterator};
+pub(crate) use records::{handle_get_records, handle_get_shard_iterator};
 pub use token::{
     STREAM_ITERATOR_DOMAIN, StreamIteratorToken, encode_iterator_token, resolve_iterator_token,
 };
@@ -18,7 +18,7 @@ use self::projection::format_sequence_number;
 use crate::table::{
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
-    mapper::TableControlPlane,
+    gateway::gateway_backend::LiveTableBackend,
 };
 use contracts::{
     authz::{Arn, parse_arn},
@@ -232,9 +232,9 @@ fn retained_stream_shards(
 }
 
 /// Handle `DynamoDBStreams_20120810.ListStreams`.
-pub fn handle_list_streams(
+pub(crate) fn handle_list_streams(
     body: &Value,
-    control: &dyn TableControlPlane,
+    backend: &LiveTableBackend,
     executor: &dyn PartitionExecutor,
     streams_ctx: &StreamDispatchContext<'_>,
 ) -> Result<Value, DynamoError> {
@@ -269,7 +269,7 @@ pub fn handle_list_streams(
 
     let mut schemas = Vec::new();
     if let Some(table_name) = table_filter {
-        match control.describe_table(table_name) {
+        match backend.describe_table(table_name) {
             Ok(reply) if !reply.schema.is_platform_managed() => schemas.push(reply.schema),
             Ok(_) => {}
             Err(err) if err.code == DynamoErrorCode::ResourceNotFoundException => {}
@@ -278,7 +278,7 @@ pub fn handle_list_streams(
     } else {
         let mut cursor: Option<String> = None;
         loop {
-            let reply = control.list_tables(&ListTablesRequest {
+            let reply = backend.list_tables(&ListTablesRequest {
                 exclusive_start_table_name: cursor.clone(),
                 limit: TABLE_LIST_PAGE_SIZE,
                 scope: transport::ListTablesScope::UserOnly,
@@ -295,7 +295,7 @@ pub fn handle_list_streams(
         }
     }
 
-    let region = control.region();
+    let region = backend.region();
     let mut entries: Vec<(String, String, String)> = Vec::new();
     for schema in schemas {
         if schema.stream_specification.is_none() {
@@ -307,7 +307,7 @@ pub fn handle_list_streams(
         if table_ns != streams_ctx.caller_namespace {
             continue;
         }
-        let directory = match control.describe_table(&schema.name) {
+        let directory = match backend.describe_table(&schema.name) {
             Ok(reply) => reply.directory,
             Err(err) if err.code == DynamoErrorCode::ResourceNotFoundException => continue,
             Err(err) => return Err(err),
@@ -360,17 +360,17 @@ pub fn handle_list_streams(
 
 pub(super) fn resolve_authorized_stream_table(
     body: &Value,
-    control: &dyn TableControlPlane,
+    backend: &LiveTableBackend,
     streams_ctx: &StreamDispatchContext<'_>,
 ) -> Result<(ParsedStreamArn, transport::DescribeTableReply), DynamoError> {
     let stream_arn_raw = require_str_field(body, "StreamArn")?;
-    let parsed = resolve_stream_arn(stream_arn_raw, control.region())?;
+    let parsed = resolve_stream_arn(stream_arn_raw, backend.region())?;
     if parsed.namespace != streams_ctx.caller_namespace {
         return Err(DynamoError::access_denied(
             "cross-namespace stream access is forbidden",
         ));
     }
-    let reply = control.describe_table(&parsed.table_name)?;
+    let reply = backend.describe_table(&parsed.table_name)?;
     if reply.schema.user_namespace() != Some(parsed.namespace.as_str()) {
         return Err(DynamoError::access_denied(
             "cross-namespace stream access is forbidden",
@@ -405,9 +405,9 @@ pub(super) fn oldest_sequence_in_generation(
 }
 
 /// Handle `DynamoDBStreams_20120810.DescribeStream`.
-pub fn handle_describe_stream(
+pub(crate) fn handle_describe_stream(
     body: &Value,
-    control: &dyn TableControlPlane,
+    backend: &LiveTableBackend,
     executor: &dyn PartitionExecutor,
     streams_ctx: &StreamDispatchContext<'_>,
 ) -> Result<Value, DynamoError> {
@@ -423,7 +423,7 @@ pub fn handle_describe_stream(
         ),
         None => None,
     };
-    let (parsed, reply) = resolve_authorized_stream_table(body, control, streams_ctx)?;
+    let (parsed, reply) = resolve_authorized_stream_table(body, backend, streams_ctx)?;
     let schema = &reply.schema;
 
     let mut retained = Vec::new();
