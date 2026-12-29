@@ -80,7 +80,7 @@ impl AutopilotAppConfig {
     }
 
     /// Parse TOML config string without applying env overrides.
-    pub fn parse_str(text: &str) -> Result<Self> {
+    fn parse_str(text: &str) -> Result<Self> {
         toml::from_str(text)
             .map_err(|e| Error::invalid_input(BaseSpec::AUTOPILOT.invalid_toml_err, e))
     }
@@ -96,7 +96,7 @@ impl AutopilotAppConfig {
     }
 
     /// Apply environment variable overrides onto an existing configuration.
-    pub fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
+    fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
         self.base.apply_env(&env, &BaseSpec::AUTOPILOT)?;
         gateway_kit::bind_env!(self, &env;
@@ -192,7 +192,7 @@ impl AutopilotAppConfig {
     /// Fails closed if bootstrap is unconfigured or points to controller-free direct mode, because
     /// `gamja-autopilot` requires a live controller connection, cluster mTLS PKI, and durable
     /// `_gamja.autopilot.*` platform tables.
-    pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
+    pub(crate) fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
         let mut cfg = self
             .base
             .build_bootstrap_config(BaseSpec::AUTOPILOT.service_name)?;
@@ -248,7 +248,7 @@ impl AutopilotAppConfig {
     }
 
     /// Effective node identifier for lease ownership.
-    pub fn effective_node_id(&self) -> String {
+    pub(crate) fn effective_node_id(&self) -> String {
         self.base
             .bootstrap
             .as_ref()

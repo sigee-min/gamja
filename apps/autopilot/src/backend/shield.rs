@@ -4,7 +4,7 @@ use autopilot::{ExecutionContext, Tier1Action, Tier2Action};
 use contracts::security_shield::{QuarantineTarget, WormLockTarget};
 use transport::{ControllerClient, QuarantineRequest, RestoreWormRequest, SealWormRequest};
 
-pub(crate) fn seal_worm_snapshot_blocking(
+pub(super) fn seal_worm_snapshot_blocking(
     ctrl: &ControllerClient,
     action: &Tier1Action,
     exec_ctx: &ExecutionContext,
@@ -43,7 +43,7 @@ pub(crate) fn seal_worm_snapshot_blocking(
     }))
 }
 
-pub(crate) fn quarantine_principal_blocking(
+pub(super) fn quarantine_principal_blocking(
     ctrl: &ControllerClient,
     action: &Tier1Action,
     exec_ctx: &ExecutionContext,
@@ -74,7 +74,7 @@ pub(crate) fn quarantine_principal_blocking(
     }))
 }
 
-pub(crate) fn restore_worm_snapshot_blocking(
+pub(super) fn restore_worm_snapshot_blocking(
     ctrl: &ControllerClient,
     action: &Tier2Action,
     _exec_ctx: &ExecutionContext,

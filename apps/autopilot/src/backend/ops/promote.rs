@@ -59,7 +59,7 @@ fn find_replica_group<'a>(
 }
 
 /// Scan the snapshot once, keeping only group members in controller preference order.
-pub(super) fn group_agents<'a>(
+fn group_agents<'a>(
     group: &ReplicaGroupRecord,
     agents: impl Iterator<Item = &'a AgentRecord>,
 ) -> Vec<&'a AgentRecord> {
@@ -114,7 +114,7 @@ fn collect_promote_peers(members: &[&AgentRecord], target_agent: &AgentRecord) -
         .collect()
 }
 
-pub(crate) fn find_maintenance_conflict(
+pub(super) fn find_maintenance_conflict(
     snap: &ClusterSnapshot,
     target_node: Option<&str>,
 ) -> Option<String> {

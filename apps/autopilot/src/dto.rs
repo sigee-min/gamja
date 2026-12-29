@@ -14,19 +14,19 @@ use transport::PrometheusEncoder;
 
 /// Lock-free OpenMetrics counters and gauges exposed on `:9090/metrics`.
 #[derive(Debug)]
-pub struct AutopilotMetrics {
-    pub ready: AtomicBool,
-    pub llm_enabled: AtomicBool,
-    pub tickets_total: AtomicU64,
-    pub incidents_coalesced_total: AtomicU64,
-    pub approvals_pending: AtomicU64,
-    pub ask_total: AtomicU64,
-    pub subscriber_events_total: AtomicU64,
-    pub audit_chain_valid: AtomicBool,
+pub(crate) struct AutopilotMetrics {
+    pub(crate) ready: AtomicBool,
+    pub(crate) llm_enabled: AtomicBool,
+    pub(crate) tickets_total: AtomicU64,
+    pub(crate) incidents_coalesced_total: AtomicU64,
+    pub(crate) approvals_pending: AtomicU64,
+    pub(crate) ask_total: AtomicU64,
+    pub(crate) subscriber_events_total: AtomicU64,
+    pub(crate) audit_chain_valid: AtomicBool,
 }
 
 impl AutopilotMetrics {
-    pub fn new(llm_enabled: bool) -> Arc<Self> {
+    pub(crate) fn new(llm_enabled: bool) -> Arc<Self> {
         Arc::new(Self {
             ready: AtomicBool::new(false),
             llm_enabled: AtomicBool::new(llm_enabled),
@@ -39,11 +39,11 @@ impl AutopilotMetrics {
         })
     }
 
-    pub fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
 
-    pub fn set_ready(&self, ready: bool) {
+    pub(crate) fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::Release);
     }
 
@@ -115,7 +115,7 @@ impl transport::MetricsSource for AutopilotMetrics {
     }
 }
 
-pub fn alert_from_cloud_event(event: &CloudEvent) -> AlertEvent {
+pub(crate) fn alert_from_cloud_event(event: &CloudEvent) -> AlertEvent {
     let embedded = |key: &str| {
         event
             .data
@@ -142,13 +142,13 @@ pub struct AskRequest {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApproveRequest {}
+pub(crate) struct ApproveRequest {}
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RejectRequest {
+pub(crate) struct RejectRequest {
     #[serde(default)]
-    pub reason: Option<String>,
+    pub(crate) reason: Option<String>,
 }
 
 /// Optional payload accepted by `POST /v1/autopilot/decide` for on-demand Plane 1 evaluation.

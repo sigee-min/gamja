@@ -1,235 +1,238 @@
-//! Real Tier-1 and Tier-2 controller/agent RPC execution via Open/Closed Command handlers.
+//! Real Tier-1 and Tier-2 controller/agent RPC execution.
 
 mod promote;
-mod tier1_commands;
-mod tier2_commands;
 
+use self::promote::{find_maintenance_conflict, resolve_promote_term_request};
 use super::shield::{
     quarantine_principal_blocking, restore_worm_snapshot_blocking, seal_worm_snapshot_blocking,
 };
 use autopilot::{
-    ActionDescriptor, ExecutionContext, MaintenanceScopeKind, Tier1Action, Tier2Action,
-    check_maintenance_gate,
+    ActionDescriptor, ActionId, ExecutionContext, MaintenanceScopeKind, Tier1Action, Tier2Action,
+    check_maintenance_gate, descriptor,
 };
-use contracts::controller::{
-    AdminOpKind, AdminOpReply, AdminOpRequest, ClusterSnapshot, ErasurePolicyUpdate,
-    PlacementPolicyRecord,
+use contracts::{
+    agent::{NodeState, NodeStateRequest},
+    controller::{AdminOpKind, AdminOpReply, AdminOpRequest, ErasurePolicyUpdate},
+    replication::ErasurePolicy,
 };
 use transport::ControllerClient;
 
-pub(crate) use promote::find_maintenance_conflict;
-
-/// Execute a Tier-1 autonomous action via its registered [`ActionCommand`] handler.
+/// Execute a Tier-1 autonomous action against the controller with pre-flight maintenance guards.
 pub(crate) fn execute_tier1_blocking(
     controller: &ControllerClient,
     action: &Tier1Action,
     exec_ctx: &ExecutionContext,
 ) -> Result<serde_json::Value, String> {
-    let ctx = CommandContext::new(controller, exec_ctx);
-    tier1_commands::dispatch_tier1_action(action, &ctx)
+    match action {
+        Tier1Action::AdjustScrubIops {
+            node_id,
+            iops_limit,
+        } => {
+            let desc =
+                check_maintenance_conflict(controller, ActionId::AdjustScrubIops, Some(node_id))?;
+            let digest = format!("tier1:adjust_scrub_iops:{node_id}:{iops_limit}");
+            let op = AdminOpKind::AdjustScrubIops {
+                target_node_id: node_id.clone(),
+                iops_limit: *iops_limit,
+            };
+            let reply = execute_admin_op(controller, exec_ctx, desc.wire_name, digest, op)?;
+            Ok(admin_op_response(
+                desc.wire_name,
+                None,
+                serde_json::json!({ "node_id": node_id, "iops_limit": iops_limit }),
+                &reply,
+            ))
+        }
+        Tier1Action::SetRebalanceThrottle { target, mbps } => {
+            let desc = check_maintenance_conflict(
+                controller,
+                ActionId::SetRebalanceThrottle,
+                Some(target),
+            )?;
+            let digest = format!("tier1:set_rebalance_throttle:{target}:{mbps}");
+            let op = AdminOpKind::SetRebalanceThrottle {
+                target: target.clone(),
+                mbps: *mbps,
+            };
+            let reply = execute_admin_op(controller, exec_ctx, desc.wire_name, digest, op)?;
+            Ok(admin_op_response(
+                desc.wire_name,
+                None,
+                serde_json::json!({ "target": target, "mbps": mbps }),
+                &reply,
+            ))
+        }
+        Tier1Action::PromoteHealthyStandby {
+            group_id,
+            standby_replica_id,
+        } => {
+            let desc =
+                check_maintenance_conflict(controller, ActionId::PromoteHealthyStandby, None)?;
+            let (target_node_id, reply) = promote_replica_term(
+                controller,
+                exec_ctx,
+                desc.wire_name,
+                "tier1:promote_standby",
+                group_id,
+                standby_replica_id,
+            )?;
+            Ok(admin_op_response(
+                desc.wire_name,
+                None,
+                serde_json::json!({
+                    "group_id": group_id,
+                    "standby_replica_id": standby_replica_id,
+                    "target_node_id": target_node_id,
+                }),
+                &reply,
+            ))
+        }
+        Tier1Action::AcknowledgeResolvedAlert {
+            incident_id,
+            reason,
+        } => {
+            check_maintenance_conflict(controller, ActionId::AcknowledgeResolvedAlert, None)?;
+            Ok(serde_json::json!({
+                "acknowledged": true,
+                "incident_id": incident_id,
+                "reason": reason,
+            }))
+        }
+        Tier1Action::SealWormSnapshot { .. } => {
+            check_maintenance_conflict(controller, ActionId::SealWormSnapshot, None)?;
+            seal_worm_snapshot_blocking(controller, action, exec_ctx)
+        }
+        Tier1Action::QuarantinePrincipal { .. } => {
+            check_maintenance_conflict(controller, ActionId::QuarantinePrincipal, None)?;
+            quarantine_principal_blocking(controller, action, exec_ctx)
+        }
+    }
 }
 
-/// Execute an approved Tier-2 action via its registered [`ActionCommand`] handler.
+/// Execute an approved Tier-2 action against the controller with pre-flight maintenance guards.
 pub(crate) fn execute_tier2_blocking(
     controller: &ControllerClient,
     action: &Tier2Action,
     exec_ctx: &ExecutionContext,
 ) -> Result<serde_json::Value, String> {
-    let ctx = CommandContext::new(controller, exec_ctx);
-    tier2_commands::dispatch_tier2_action(action, &ctx)
-}
-
-/// Internal controller RPC port isolating command handlers from concrete transport clients.
-pub(super) trait ControllerOpsPort: Sync {
-    fn cluster_snapshot(&self) -> Result<ClusterSnapshot, String>;
-    fn admin_execute(&self, req: &AdminOpRequest) -> Result<AdminOpReply, String>;
-    fn update_erasure_policy(
-        &self,
-        record: &ErasurePolicyUpdate,
-    ) -> Result<PlacementPolicyRecord, String>;
-    fn seal_worm_snapshot(
-        &self,
-        action: &Tier1Action,
-        exec_ctx: &ExecutionContext,
-    ) -> Result<serde_json::Value, String>;
-    fn quarantine_principal(
-        &self,
-        action: &Tier1Action,
-        exec_ctx: &ExecutionContext,
-    ) -> Result<serde_json::Value, String>;
-    fn restore_worm_snapshot(
-        &self,
-        action: &Tier2Action,
-        exec_ctx: &ExecutionContext,
-    ) -> Result<serde_json::Value, String>;
-}
-
-impl ControllerOpsPort for ControllerClient {
-    fn cluster_snapshot(&self) -> Result<ClusterSnapshot, String> {
-        ControllerClient::cluster_snapshot(self).map_err(|e| e.to_string())
-    }
-
-    fn admin_execute(&self, req: &AdminOpRequest) -> Result<AdminOpReply, String> {
-        ControllerClient::admin_execute(self, req).map_err(|e| e.to_string())
-    }
-
-    fn update_erasure_policy(
-        &self,
-        record: &ErasurePolicyUpdate,
-    ) -> Result<PlacementPolicyRecord, String> {
-        ControllerClient::update_erasure_policy(self, record).map_err(|e| e.to_string())
-    }
-
-    fn seal_worm_snapshot(
-        &self,
-        action: &Tier1Action,
-        exec_ctx: &ExecutionContext,
-    ) -> Result<serde_json::Value, String> {
-        seal_worm_snapshot_blocking(self, action, exec_ctx)
-    }
-
-    fn quarantine_principal(
-        &self,
-        action: &Tier1Action,
-        exec_ctx: &ExecutionContext,
-    ) -> Result<serde_json::Value, String> {
-        quarantine_principal_blocking(self, action, exec_ctx)
-    }
-
-    fn restore_worm_snapshot(
-        &self,
-        action: &Tier2Action,
-        exec_ctx: &ExecutionContext,
-    ) -> Result<serde_json::Value, String> {
-        restore_worm_snapshot_blocking(self, action, exec_ctx)
-    }
-}
-
-/// Scope of `in_flight_maintenance` conflict validation performed before command execution.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MaintenanceCheck<'a> {
-    None,
-    ClusterWide,
-    Node(&'a str),
-}
-
-/// Shared execution context passed to every [`ActionCommand`] handler.
-pub(super) struct CommandContext<'a> {
-    controller: &'a dyn ControllerOpsPort,
-    exec_ctx: &'a ExecutionContext,
-}
-
-impl<'a> CommandContext<'a> {
-    pub(super) const fn new(
-        controller: &'a dyn ControllerOpsPort,
-        exec_ctx: &'a ExecutionContext,
-    ) -> Self {
-        Self {
-            controller,
-            exec_ctx,
+    action.ensure_automated_execution_supported()?;
+    let actor = exec_ctx.actor.as_str();
+    match action {
+        Tier2Action::DecommissionNode { node_id, reason } => {
+            let desc =
+                check_maintenance_conflict(controller, ActionId::DecommissionNode, Some(node_id))?;
+            let digest = format!("tier2:decommission:{node_id}");
+            let op = AdminOpKind::SetNodeState {
+                target_node_id: node_id.clone(),
+                request: NodeStateRequest {
+                    state: NodeState::Draining,
+                    reason: reason.clone(),
+                },
+            };
+            let reply = execute_admin_op(controller, exec_ctx, desc.wire_name, digest, op)?;
+            Ok(admin_op_response(
+                desc.wire_name,
+                Some(actor),
+                serde_json::json!({ "node_id": node_id }),
+                &reply,
+            ))
         }
-    }
-
-    pub(super) const fn controller(&self) -> &'a dyn ControllerOpsPort {
-        self.controller
-    }
-
-    pub(super) const fn exec_ctx(&self) -> &'a ExecutionContext {
-        self.exec_ctx
-    }
-
-    pub(super) fn actor(&self) -> &str {
-        self.exec_ctx.actor.as_str()
-    }
-
-    pub(super) fn on_behalf_of(&self) -> &str {
-        self.exec_ctx.on_behalf_of.as_str()
-    }
-
-    /// Submit a controller `AdminOpRequest` and fail explicitly when `reply.ok` is false.
-    pub(super) fn execute_admin_op(
-        &self,
-        ctrl: &dyn ControllerOpsPort,
-        action_name: &str,
-        confirmation_digest: String,
-        op: AdminOpKind,
-    ) -> Result<AdminOpReply, String> {
-        let req = AdminOpRequest {
-            on_behalf_of: self.exec_ctx.on_behalf_of.clone(),
-            confirmation_digest,
-            op,
-        };
-        let reply = ctrl.admin_execute(&req)?;
-        if !reply.ok {
-            return Err(format!("controller {action_name} failed: {}", reply.detail));
+        Tier2Action::ForceFailover {
+            group_id,
+            target_replica_id,
+            reason,
+        } => {
+            let desc = check_maintenance_conflict(controller, ActionId::ForceFailover, None)?;
+            let (target_node_id, reply) = promote_replica_term(
+                controller,
+                exec_ctx,
+                desc.wire_name,
+                "tier2:force_failover",
+                group_id,
+                target_replica_id,
+            )?;
+            Ok(admin_op_response(
+                desc.wire_name,
+                Some(actor),
+                serde_json::json!({
+                    "group_id": group_id,
+                    "target_replica_id": target_replica_id,
+                    "target_node_id": target_node_id,
+                    "reason": reason,
+                }),
+                &reply,
+            ))
         }
-        Ok(reply)
-    }
-}
-
-/// Open/Closed command interface for individual Tier-1 and Tier-2 operational actions.
-pub(super) trait ActionCommand {
-    fn descriptor(&self) -> &'static ActionDescriptor;
-
-    fn action_name(&self) -> &str {
-        self.descriptor().wire_name
-    }
-
-    fn target_node(&self) -> Option<&str> {
-        None
-    }
-
-    fn maintenance_scope(&self) -> MaintenanceCheck<'_> {
-        let desc = self.descriptor();
-        if !desc.requires_maintenance_guard {
-            return MaintenanceCheck::None;
+        Tier2Action::DrainRack { rack_id, reason } => {
+            let desc = check_maintenance_conflict(controller, ActionId::DrainRack, None)?;
+            let digest = format!("tier2:drain_rack:{rack_id}");
+            let op = AdminOpKind::DrainRack {
+                rack_id: rack_id.clone(),
+                reason: reason.clone(),
+            };
+            let reply = execute_admin_op(controller, exec_ctx, desc.wire_name, digest, op)?;
+            Ok(admin_op_response(
+                desc.wire_name,
+                Some(actor),
+                serde_json::json!({ "rack_id": rack_id, "reason": reason }),
+                &reply,
+            ))
         }
-        match desc.maintenance_scope {
-            MaintenanceScopeKind::None => MaintenanceCheck::None,
-            MaintenanceScopeKind::ClusterWide => MaintenanceCheck::ClusterWide,
-            MaintenanceScopeKind::TargetNode => self
-                .target_node()
-                .map_or(MaintenanceCheck::ClusterWide, MaintenanceCheck::Node),
+        Tier2Action::ChangeErasurePolicy {
+            target,
+            policy,
+            reason,
+        } => {
+            let policy = policy
+                .parse::<ErasurePolicy>()
+                .map_err(|err| err.to_string())?;
+            let desc = check_maintenance_conflict(controller, ActionId::ChangeErasurePolicy, None)?;
+            if actor.trim().is_empty() || exec_ctx.on_behalf_of.trim().is_empty() {
+                return Err("ChangeErasurePolicy requires non-empty audited actor".to_owned());
+            }
+            let committed_policy = controller
+                .update_erasure_policy(&ErasurePolicyUpdate {
+                    policy_id: target.clone(),
+                    erasure_policy: policy,
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({
+                "executed": true,
+                "action": desc.wire_name,
+                "actor": actor,
+                "on_behalf_of": exec_ctx.on_behalf_of,
+                "reason": reason,
+                "policy": committed_policy,
+            }))
         }
+        Tier2Action::RestoreWormSnapshot { .. } => {
+            check_maintenance_conflict(controller, ActionId::RestoreWormSnapshot, None)?;
+            restore_worm_snapshot_blocking(controller, action, exec_ctx)
+        }
+        Tier2Action::DeleteBucketOrVolume { .. }
+        | Tier2Action::UpgradeCommit { .. }
+        | Tier2Action::UnrecognizedAction { .. } => unreachable!(),
     }
-
-    fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String>;
-}
-
-/// Shared command dispatch pipeline: pre-flight maintenance conflict guard -> command execution.
-pub(super) fn dispatch_command<C: ActionCommand + ?Sized>(
-    cmd: &C,
-    ctx: &CommandContext<'_>,
-) -> Result<serde_json::Value, String> {
-    check_maintenance_conflict(
-        cmd.descriptor(),
-        cmd.action_name(),
-        cmd.maintenance_scope(),
-        ctx,
-    )?;
-    cmd.execute(ctx)
 }
 
 fn check_maintenance_conflict(
-    desc: &ActionDescriptor,
-    action_name: &str,
-    scope: MaintenanceCheck<'_>,
-    ctx: &CommandContext<'_>,
-) -> Result<(), String> {
-    if !desc.requires_maintenance_guard {
-        return Ok(());
+    controller: &ControllerClient,
+    action_id: ActionId,
+    target_node: Option<&str>,
+) -> Result<&'static ActionDescriptor, String> {
+    let desc = descriptor(action_id);
+    if !desc.requires_maintenance_guard || desc.maintenance_scope == MaintenanceScopeKind::None {
+        return Ok(desc);
     }
-    let target_node = match scope {
-        MaintenanceCheck::None => return Ok(()),
-        MaintenanceCheck::ClusterWide => None,
-        MaintenanceCheck::Node(node_id) => Some(node_id),
+    let scoped_node = match desc.maintenance_scope {
+        MaintenanceScopeKind::TargetNode => target_node,
+        MaintenanceScopeKind::ClusterWide | MaintenanceScopeKind::None => None,
     };
-    let snap = ctx
-        .controller()
+    let snap = controller
         .cluster_snapshot()
         .map_err(|e| format!("maintenance conflict check failed (fail-closed): {e}"))?;
-    if let Some(conflict) = find_maintenance_conflict(&snap, target_node) {
-        if let Err(reason) = check_maintenance_gate(desc, action_name, true) {
+    if let Some(conflict) = find_maintenance_conflict(&snap, scoped_node) {
+        if let Err(reason) = check_maintenance_gate(desc, desc.wire_name, true) {
             return Err(format!(
                 "suppressed by controller in_flight_maintenance: {conflict} ({reason})"
             ));
@@ -238,46 +241,72 @@ fn check_maintenance_conflict(
             "suppressed by controller in_flight_maintenance: {conflict}"
         ));
     }
-    Ok(())
+    Ok(desc)
 }
 
-pub(super) fn tier1_applied_response(
+fn execute_admin_op(
+    controller: &ControllerClient,
+    exec_ctx: &ExecutionContext,
+    action_name: &str,
+    confirmation_digest: String,
+    op: AdminOpKind,
+) -> Result<AdminOpReply, String> {
+    let req = AdminOpRequest {
+        on_behalf_of: exec_ctx.on_behalf_of.clone(),
+        confirmation_digest,
+        op,
+    };
+    let reply = controller.admin_execute(&req).map_err(|e| e.to_string())?;
+    if !reply.ok {
+        return Err(format!("controller {action_name} failed: {}", reply.detail));
+    }
+    Ok(reply)
+}
+
+fn promote_replica_term(
+    controller: &ControllerClient,
+    exec_ctx: &ExecutionContext,
+    action_name: &str,
+    digest_prefix: &str,
+    group_id: &str,
+    target_hint: &str,
+) -> Result<(String, AdminOpReply), String> {
+    let snap = controller.cluster_snapshot().map_err(|e| e.to_string())?;
+    let (target_node_id, request) = resolve_promote_term_request(&snap, group_id, target_hint)?;
+    let digest = format!("{digest_prefix}:{}:{target_node_id}", request.group);
+    let op = AdminOpKind::PromoteTerm {
+        target_node_id: target_node_id.clone(),
+        request,
+    };
+    let reply = execute_admin_op(controller, exec_ctx, action_name, digest, op)?;
+    Ok((target_node_id, reply))
+}
+
+fn admin_op_response(
     action: &str,
+    actor: Option<&str>,
     fields: serde_json::Value,
     reply: &AdminOpReply,
 ) -> serde_json::Value {
-    let base = serde_json::json!({
-        "applied": true,
-        "action": action,
-        "audit_seq": reply.audit_seq,
-        "audit_hash": model::hex::encode(&reply.audit_hash),
-        "detail": reply.detail,
-    });
-    merge_json_fields(base, fields)
-}
-
-pub(super) fn tier2_executed_response(
-    action: &str,
-    actor: &str,
-    fields: serde_json::Value,
-    reply: &AdminOpReply,
-) -> serde_json::Value {
-    let base = serde_json::json!({
-        "executed": true,
-        "action": action,
-        "actor": actor,
-        "audit_seq": reply.audit_seq,
-        "audit_hash": model::hex::encode(&reply.audit_hash),
-        "detail": reply.detail,
-    });
-    merge_json_fields(base, fields)
-}
-
-fn merge_json_fields(mut base: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
-    if let (serde_json::Value::Object(dst), serde_json::Value::Object(src)) = (&mut base, extra) {
-        for (k, v) in src {
-            dst.insert(k, v);
-        }
+    let mut base = match actor {
+        Some(actor) => serde_json::json!({
+            "executed": true,
+            "action": action,
+            "actor": actor,
+            "audit_seq": reply.audit_seq,
+            "audit_hash": model::hex::encode(&reply.audit_hash),
+            "detail": reply.detail,
+        }),
+        None => serde_json::json!({
+            "applied": true,
+            "action": action,
+            "audit_seq": reply.audit_seq,
+            "audit_hash": model::hex::encode(&reply.audit_hash),
+            "detail": reply.detail,
+        }),
+    };
+    if let (serde_json::Value::Object(dst), serde_json::Value::Object(src)) = (&mut base, fields) {
+        dst.extend(src);
     }
     base
 }

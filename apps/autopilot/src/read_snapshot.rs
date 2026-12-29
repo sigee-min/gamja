@@ -7,7 +7,7 @@ use autopilot::{
 use std::sync::Arc;
 
 /// Maximum number of most-recent audit entries included in `/v1/autopilot/status` snapshots.
-pub const MAX_STATUS_AUDIT_ENTRIES: usize = 64;
+const MAX_STATUS_AUDIT_ENTRIES: usize = 64;
 
 /// Immutable point-in-time read projection of [`AutopilotEngine`] published via `ArcSwap`
 /// after every short state mutation.

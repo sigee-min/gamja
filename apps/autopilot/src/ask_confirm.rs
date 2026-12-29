@@ -21,28 +21,28 @@ pub(crate) enum ConversationalDirective {
 
 /// Canonical JSON response returned by `POST /v1/autopilot/ask`.
 #[derive(Clone, Debug, Serialize)]
-pub struct AskResponse {
-    pub configured: bool,
-    pub native_decision_enabled: bool,
-    pub llm_enabled: bool,
-    pub mode: &'static str,
-    pub answer: String,
-    pub model_used: Option<String>,
-    pub escalated_to_deep: bool,
-    pub steps_taken: usize,
-    pub step_cap_reached: bool,
-    pub blocked_cards: Vec<HumanApprovalCard>,
-    pub rejected_forbidden_tools: Vec<String>,
-    pub scrub_report: ScrubReport,
-    pub suggested_prompts: Vec<String>,
-    pub prescriptions_referenced: Vec<String>,
-    pub audit_seq: Option<u64>,
+pub(crate) struct AskResponse {
+    configured: bool,
+    native_decision_enabled: bool,
+    llm_enabled: bool,
+    mode: &'static str,
+    answer: String,
+    model_used: Option<String>,
+    escalated_to_deep: bool,
+    steps_taken: usize,
+    step_cap_reached: bool,
+    blocked_cards: Vec<HumanApprovalCard>,
+    rejected_forbidden_tools: Vec<String>,
+    scrub_report: ScrubReport,
+    suggested_prompts: Vec<String>,
+    prescriptions_referenced: Vec<String>,
+    audit_seq: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub decision_status: Option<&'static str>,
+    decision_status: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub card: Option<HumanApprovalCard>,
+    card: Option<HumanApprovalCard>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub execution_result: Option<serde_json::Value>,
+    execution_result: Option<serde_json::Value>,
 }
 
 impl AskResponse {

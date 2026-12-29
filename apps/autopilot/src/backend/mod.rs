@@ -32,12 +32,8 @@ impl ControllerBackend {
         Self { controller }
     }
 
-    pub fn controller(&self) -> &ControllerClient {
-        &self.controller
-    }
-
     /// Capture scrubbed-ready cluster metadata snapshot (plus active `in_flight_maintenance` summary).
-    pub fn snapshot_metadata(&self) -> Result<serde_json::Value, String> {
+    pub(crate) fn snapshot_metadata(&self) -> Result<serde_json::Value, String> {
         snapshot::snapshot_metadata(&self.controller)
     }
 
@@ -49,7 +45,10 @@ impl ControllerBackend {
 
     /// Synchronize live `in_flight_maintenance` flags from controller snapshot into
     /// `ControllerMaintenance` so planned maintenance suppresses autonomous remediation.
-    pub fn sync_maintenance_markers(&self, cluster: &str) -> model::Result<ControllerMaintenance> {
+    pub(crate) fn sync_maintenance_markers(
+        &self,
+        cluster: &str,
+    ) -> model::Result<ControllerMaintenance> {
         snapshot::sync_maintenance_markers(&self.controller, cluster)
     }
 
