@@ -4,8 +4,8 @@ use super::{
     CrRun, ReconcileError, api_resource,
     inventory::{
         CrEntry, CrKey, MAX_CONCURRENT_INIT_PAIRS, MAX_DIRTY_NAMESPACES, MAX_STARTS_PER_TURN,
-        PollBudget, RefBatch, RelatedKind, StagedRelist, WatchInventory, after_cursor, defer_drop,
-        take_at,
+        NamespaceSyncState, PollBudget, RefBatch, RelatedKind, StagedRelist, WatchInventory,
+        after_cursor, defer_drop, scan_ordered,
     },
 };
 use crate::ControllerContext;
@@ -230,45 +230,26 @@ impl RelatedWatchTracker {
             return;
         };
         let bound = after_cursor(diff.cursor.as_deref());
-        let mut prev_it = diff.prev.range::<str, _>(bound).peekable();
-        let mut next_it = self.committed.range::<str, _>(bound).peekable();
-        let mut last_key = String::new();
-        let mut exhausted = false;
-        while budget.units > 0 && self.target.is_none() {
-            let Some(key) = [
-                prev_it.peek().map(|(k, _)| k.as_str()),
-                next_it.peek().map(|(k, _)| k.as_str()),
-            ]
-            .into_iter()
-            .flatten()
-            .min() else {
-                exhausted = true;
-                break;
-            };
-            last_key.clear();
-            last_key.push_str(key);
-            let prev = take_at(&mut prev_it, &last_key);
-            let cur = take_at(&mut next_it, &last_key);
+        let mut prev = diff.prev.range::<str, _>(bound);
+        let mut next = self.committed.range::<str, _>(bound);
+        let last = scan_ordered([&mut prev, &mut next], budget.units, |key, [prev, cur]| {
             budget.units -= 1;
             if prev != cur {
-                let (owner0, owner1) = if self.match_owner {
-                    match (cur, prev) {
-                        (Some(c), Some(p)) => (c.1.clone(), p.1.clone()),
-                        (Some(c), None) => (c.1.clone(), None),
-                        (None, Some(p)) => (p.1.clone(), None),
-                        (None, None) => (None, None),
-                    }
-                } else {
-                    (None, None)
-                };
-                self.target =
-                    DependentCursor::new(last_key.clone(), self.match_secret_refs, owner0, owner1);
+                let owner =
+                    |meta: &RelatedMeta| meta.1.as_ref().filter(|_| self.match_owner).cloned();
+                self.target = DependentCursor::new(
+                    key.clone(),
+                    self.match_secret_refs,
+                    cur.and_then(owner),
+                    prev.and_then(owner),
+                );
             }
-        }
-        if exhausted {
-            self.diff = None;
-        } else if !last_key.is_empty() {
-            diff.cursor = Some(last_key);
+            self.target.is_some()
+        });
+        match last {
+            None => self.diff = None,
+            Some(key) if !key.is_empty() => diff.cursor = Some(key.clone()),
+            _ => {}
         }
     }
 
@@ -485,8 +466,8 @@ impl Wake for PairWake {
     }
 }
 
-pub(super) struct NamespaceWatchPair {
-    pub(super) epoch: u64,
+struct NamespaceWatchPair {
+    epoch: u64,
     wake: Arc<PairWake>,
     watchers: [TrackedWatcher; 2],
     pending_refs: VecDeque<ObjectRef<DynamicObject>>,
@@ -529,14 +510,6 @@ impl NamespaceWatchPair {
                 .all(|w| matches!(w.phase, WatchPhase::Ended)),
         )
     }
-}
-
-#[derive(Default)]
-pub(super) struct NamespaceSyncState {
-    pub(super) active: bool,
-    pub(super) cursor: Option<String>,
-    pub(super) dirty_first: bool,
-    pub(super) scratch: Vec<(String, Option<u64>)>,
 }
 
 struct NamespaceWatchScheduler {
@@ -641,6 +614,7 @@ impl NamespaceWatchScheduler {
             &self.active,
             &self.starting,
             &self.pending,
+            |pair| pair.epoch,
         );
         let mut scratch = std::mem::take(&mut self.sync.scratch);
         for (ns, desired_epoch) in scratch.drain(..) {
