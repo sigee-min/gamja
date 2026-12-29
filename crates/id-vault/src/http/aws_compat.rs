@@ -5,7 +5,7 @@ mod registry;
 
 use super::{
     amz_json_resp, bearer_or_vault_token, json_error_response, json_resp, parse_form_urlencoded,
-    parse_json, status_for_error,
+    parse_json, parse_json_as, status_for_error,
 };
 use crate::{
     IdVaultService,
@@ -175,7 +175,7 @@ pub async fn handle_aws_and_vault_route(
             Ok(c) => c,
             Err(e) => return json_error_response(&e),
         };
-        return match serde_json::from_slice::<IssueCertRequest>(body) {
+        return match parse_json_as::<IssueCertRequest>(body, "invalid IssueCertRequest") {
             Ok(req) => {
                 let signer = Arc::clone(&svc.pki_ssh);
                 let role = role.to_owned();
@@ -184,9 +184,7 @@ pub async fn handle_aws_and_vault_route(
                 })
                 .await
             }
-            Err(_) => {
-                json_error_response(&Error::InvalidArgument("invalid IssueCertRequest".into()))
-            }
+            Err(e) => json_error_response(&e),
         };
     }
 
@@ -198,7 +196,7 @@ pub async fn handle_aws_and_vault_route(
             Ok(c) => c,
             Err(e) => return json_error_response(&e),
         };
-        return match serde_json::from_slice::<SignSshRequest>(body) {
+        return match parse_json_as::<SignSshRequest>(body, "invalid SignSshRequest") {
             Ok(req) => {
                 let signer = Arc::clone(&svc.pki_ssh);
                 let role = role.to_owned();
@@ -207,7 +205,7 @@ pub async fn handle_aws_and_vault_route(
                 })
                 .await
             }
-            Err(_) => json_error_response(&Error::InvalidArgument("invalid SignSshRequest".into())),
+            Err(e) => json_error_response(&e),
         };
     }
 
@@ -332,7 +330,7 @@ fn verify_bearer(
     if user.status != crate::idp::UserStatus::Active {
         return Err(Error::Unauthorized);
     }
-    let role_arn = crate::idp::vault_token::evaluate_vault_role_trust(iam, &claims, role_name)?;
+    crate::idp::vault_token::evaluate_vault_role_trust(iam, &claims, role_name)?;
     let (tags, trans) = crate::idp::vault_token::extract_effective_tags(&claims);
     let source_aud = claims.source_aud.clone().ok_or(Error::Unauthorized)?;
     let session_name = format!("vault-jwt-{}", claims.sub);
@@ -364,11 +362,9 @@ fn verify_bearer(
     Ok(VerifiedCaller {
         account_id: account_for_ns(&claims.tenant),
         principal,
-        role_arn: Some(role_arn),
         inline_policy_json: None,
         session_policy_json: None,
         email_verified: claims.email_verified,
-        chain_depth: 0,
         expires_at_sec: Some(claims.exp),
         access_key_id: None,
         signing_session: None,

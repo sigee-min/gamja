@@ -1,9 +1,12 @@
 //! Envelope encryption (`AES-256-GCM`), `UnsealProvider`, per-tenant DEK hierarchy
 //! (`ShardedTtlClockCache`), and verified binary envelope codecs.
 
-pub use crate::shamir::{ShamirShare, shamir_reconstruct, shamir_split};
+pub(crate) use crate::shamir::{ShamirShare, shamir_reconstruct, shamir_split};
 use crate::tables::VaultStore;
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use model::{
     Error, Result,
     binary::{
@@ -16,7 +19,7 @@ use model::{
 };
 use parking_lot::RwLock;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 
@@ -32,10 +35,10 @@ const PK_TENANT_DEK_PREFIX: &str = "DEK#";
 
 /// Sealed AEAD envelope stored in `_gamja.vault.*`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SealedEnvelope {
-    pub key_version: u32,
-    pub nonce: [u8; 12],
-    pub ciphertext: Vec<u8>,
+pub(crate) struct SealedEnvelope {
+    pub(crate) key_version: u32,
+    pub(crate) nonce: [u8; 12],
+    pub(crate) ciphertext: Vec<u8>,
 }
 
 impl Encode for SealedEnvelope {
@@ -66,7 +69,7 @@ impl Decode for SealedEnvelope {
     }
 }
 
-pub fn encode_sealed_envelope(env: &SealedEnvelope) -> Result<Vec<u8>> {
+fn encode_sealed_envelope(env: &SealedEnvelope) -> Result<Vec<u8>> {
     encode_sealed_frame(
         Magic::IdVaultSealedEnvelope.as_bytes(),
         ENVELOPE_CODEC_VERSION,
@@ -76,7 +79,7 @@ pub fn encode_sealed_envelope(env: &SealedEnvelope) -> Result<Vec<u8>> {
     )
 }
 
-pub fn decode_sealed_envelope(bytes: &[u8]) -> Result<SealedEnvelope> {
+fn decode_sealed_envelope(bytes: &[u8]) -> Result<SealedEnvelope> {
     decode_sealed_frame(
         bytes,
         Magic::IdVaultSealedEnvelope.as_bytes(),
@@ -88,24 +91,15 @@ pub fn decode_sealed_envelope(bytes: &[u8]) -> Result<SealedEnvelope> {
 
 /// Self-identifying AWS KMS ciphertext wire format embedding `key_id` + `key_version`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KmsCiphertext {
-    pub key_id: String,
-    pub key_version: u32,
-    pub nonce: [u8; 12],
-    pub ciphertext: Vec<u8>,
+pub(crate) struct KmsCiphertext {
+    pub(crate) key_id: String,
+    pub(crate) envelope: SealedEnvelope,
 }
 
 impl Encode for KmsCiphertext {
     fn encode(&self, w: &mut BinaryWriter) -> Result<()> {
         w.write_str_u16(&self.key_id, 256, "key_id", Endian::Big)?;
-        w.write_u32_be(self.key_version);
-        w.write_bytes(&self.nonce);
-        w.write_bytes_u32(
-            &self.ciphertext,
-            MAX_ENVELOPE_BYTES,
-            "ciphertext",
-            Endian::Big,
-        )
+        self.envelope.encode(w)
     }
 }
 
@@ -115,31 +109,22 @@ impl Decode for KmsCiphertext {
         if key_id.is_empty() {
             return Err(Error::corruption("empty KMS ciphertext key_id"));
         }
-        let key_version = r.read_u32_be()?;
-        let nonce = r.read_bytes::<12>()?;
-        let ciphertext = r
-            .read_bytes_u32(MAX_ENVELOPE_BYTES, "ciphertext", Endian::Big)?
-            .to_vec();
-        Ok(Self {
-            key_id,
-            key_version,
-            nonce,
-            ciphertext,
-        })
+        let envelope = SealedEnvelope::decode(r)?;
+        Ok(Self { key_id, envelope })
     }
 }
 
-pub fn encode_kms_ciphertext(blob: &KmsCiphertext) -> Result<Vec<u8>> {
+pub(crate) fn encode_kms_ciphertext(blob: &KmsCiphertext) -> Result<Vec<u8>> {
     encode_sealed_frame(
         Magic::IdVaultKmsCiphertext.as_bytes(),
         KMS_CODEC_VERSION,
         Endian::Big,
-        32 + blob.key_id.len() + blob.ciphertext.len(),
+        32 + blob.key_id.len() + blob.envelope.ciphertext.len(),
         blob,
     )
 }
 
-pub fn decode_kms_ciphertext(bytes: &[u8]) -> Result<KmsCiphertext> {
+pub(crate) fn decode_kms_ciphertext(bytes: &[u8]) -> Result<KmsCiphertext> {
     decode_sealed_frame(
         bytes,
         Magic::IdVaultKmsCiphertext.as_bytes(),
@@ -149,7 +134,7 @@ pub fn decode_kms_ciphertext(bytes: &[u8]) -> Result<KmsCiphertext> {
     )
 }
 
-pub fn csprng_bytes<const N: usize>() -> Result<Zeroizing<[u8; N]>> {
+pub(crate) fn csprng_bytes<const N: usize>() -> Result<Zeroizing<[u8; N]>> {
     let mut out = Zeroizing::new([0u8; N]);
     getrandom::fill(out.as_mut()).map_err(|_| Error::backend_message("CSPRNG failure"))?;
     Ok(out)
@@ -182,7 +167,27 @@ pub(crate) fn seal_payload(
     Ok((*nonce_bytes, std::mem::take(&mut *buf)))
 }
 
-pub fn seal_aead(
+pub(crate) fn open_payload(
+    key: &[u8; 32],
+    aad: &[u8],
+    nonce: [u8; 12],
+    ciphertext: Vec<u8>,
+    key_error: &'static str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let unbound =
+        UnboundKey::new(&AES_256_GCM, key).map_err(|_| Error::backend_message(key_error))?;
+    let aead = LessSafeKey::new(unbound);
+    let nonce = Nonce::assume_unique_for_key(nonce);
+    let mut buf = Zeroizing::new(ciphertext);
+    let plain = aead
+        .open_in_place(nonce, Aad::from(aad), buf.as_mut_slice())
+        .map_err(|_| Error::Unauthorized)?;
+    let plain_len = plain.len();
+    buf.truncate(plain_len);
+    Ok(buf)
+}
+
+pub(crate) fn seal_aead(
     key: &[u8; 32],
     aad: &[u8],
     plaintext: &[u8],
@@ -196,23 +201,38 @@ pub fn seal_aead(
     })
 }
 
-pub fn open_aead(key: &[u8; 32], aad: &[u8], envelope_bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn open_aead(
+    key: &[u8; 32],
+    aad: &[u8],
+    envelope_bytes: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
     let env = decode_sealed_envelope(envelope_bytes)?;
-    let unbound =
-        UnboundKey::new(&AES_256_GCM, key).map_err(|_| Error::backend_message("AEAD key"))?;
-    let aead = LessSafeKey::new(unbound);
-    let nonce = Nonce::assume_unique_for_key(env.nonce);
-    let mut buf = Zeroizing::new(env.ciphertext);
-    let plain = aead
-        .open_in_place(nonce, Aad::from(aad), buf.as_mut_slice())
+    open_payload(key, aad, env.nonce, env.ciphertext, "AEAD key")
+}
+
+pub(crate) fn seal_json_token<T: Serialize>(
+    key: &[u8; 32],
+    aad: &[u8],
+    value: &T,
+) -> Result<String> {
+    let data = serde_json::to_vec(value).map_err(Error::backend)?;
+    Ok(URL_SAFE_NO_PAD.encode(seal_aead(key, aad, &data, 1)?))
+}
+
+pub(crate) fn open_json_token<T: DeserializeOwned>(
+    key: &[u8; 32],
+    aad: &[u8],
+    token: &str,
+) -> Result<T> {
+    let sealed = URL_SAFE_NO_PAD
+        .decode(token)
         .map_err(|_| Error::Unauthorized)?;
-    let plain_len = plain.len();
-    buf.truncate(plain_len);
-    Ok(buf)
+    let data = open_aead(key, aad, &sealed).map_err(|_| Error::Unauthorized)?;
+    serde_json::from_slice(&data).map_err(|_| Error::Unauthorized)
 }
 
 /// Canonical secret AAD: `tenant || 0x00 || path || 0x00 || version_be`.
-pub fn secret_aad(tenant: &str, path: &str, version: u64) -> Vec<u8> {
+pub(crate) fn secret_aad(tenant: &str, path: &str, version: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(tenant.len() + path.len() + 10);
     out.extend_from_slice(tenant.as_bytes());
     out.push(0);
@@ -227,14 +247,14 @@ pub fn secret_aad(tenant: &str, path: &str, version: u64) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SealMetaRecord {
-    pub initialized: bool,
-    pub auto_unseal: bool,
-    pub threshold: u8,
-    pub total_shares: u8,
-    pub kek_check: [u8; 32],
-    pub wrapped_root_kek_b64: Option<String>,
-    pub created_at_ms: u64,
+pub(crate) struct SealMetaRecord {
+    pub(crate) initialized: bool,
+    pub(crate) auto_unseal: bool,
+    pub(crate) threshold: u8,
+    pub(crate) total_shares: u8,
+    pub(crate) kek_check: [u8; 32],
+    pub(crate) wrapped_root_kek_b64: Option<String>,
+    pub(crate) created_at_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,7 +370,7 @@ fn kek_check_digest(kek: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Root KEK + per-tenant DEK hierarchy (`ShardedTtlClockCache`).
-pub struct KeyHierarchy {
+pub(crate) struct KeyHierarchy {
     store: VaultStore,
     provider: Arc<dyn UnsealProvider>,
     root_kek: RwLock<Option<Zeroizing<[u8; 32]>>>,

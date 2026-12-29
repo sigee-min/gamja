@@ -65,10 +65,6 @@ impl PasswordGuard {
         }
     }
 
-    pub fn available_permits(&self) -> usize {
-        self.permits.available_permits()
-    }
-
     fn check_throttle(&self, account_key: &str, source_ip: Option<IpAddr>) -> Result<()> {
         let now = now_secs();
         let mut cache = self.buckets.lock();

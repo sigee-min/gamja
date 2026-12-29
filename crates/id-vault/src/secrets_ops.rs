@@ -2,11 +2,10 @@
 
 use crate::{
     authz_bridge::VerifiedCaller,
-    json_fields::req_str,
+    json_fields::{parse_tags_kv, req_str},
     secrets::{
         SK_META, SK_VER_PREFIX, SecretMeta, SecretRequestOpts, SecretVersionRecord, SecretsManager,
-        group_version_stages, meta_to_json, normalize_branch, parse_string_list, parse_tags_array,
-        secret_pk,
+        group_version_stages, meta_to_json, normalize_branch, parse_string_list, secret_pk,
     },
     tables::{ListRequest, decode_payload},
 };
@@ -263,7 +262,7 @@ impl SecretsManager {
         let secret_id = req_str(body, "SecretId")?;
         let (mut meta, previous) =
             self.resolve_for_write(caller.principal.namespace(), branch, secret_id)?;
-        let new_tags = parse_tags_array(body.get("Tags"))?;
+        let new_tags = parse_tags_kv(body.get("Tags"), "Key", "Value")?;
         self.authz
             .authorize_caller(caller, sm_act::TAG_RESOURCE, &meta.arn, &new_tags)?;
         for (k, v) in new_tags {

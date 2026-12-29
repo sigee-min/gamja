@@ -1,14 +1,12 @@
 //! HTTP router for `id-vault` (`IdVaultService`): health probes, sys/unseal/audit,
 //! OIDC 1.0 / OAuth 2.1 + Mail verification, AWS STS/SecretsManager/KMS, Vault/ESO & PKI/SSH.
 
-pub mod aws_compat;
-pub mod idp;
+mod aws_compat;
+mod idp;
 mod idp_oauth;
 mod peer_rpc;
 
-pub use peer_rpc::{
-    FRONT_DOOR_PEER_ROLES, listener_peer_roles, serve_unavailable as serve_peer_rpc_unavailable,
-};
+pub use peer_rpc::{listener_peer_roles, serve_unavailable as serve_peer_rpc_unavailable};
 
 use crate::{IdVaultService, json_fields::req_str};
 use auth::http::front_door::FrontDoorTransport;
@@ -23,11 +21,7 @@ use http_body_util::Full;
 use hyper::body::{Body, Incoming};
 use model::{Error, Result};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    net::IpAddr,
-    sync::{Arc, atomic::Ordering},
-};
+use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 
 /// Serve one HTTP request from the direct socket peer `remote_ip` whose verified cluster mTLS
 /// identity is `principal` (forwarded headers are trusted only from `PeerRole::Edge`).
@@ -89,7 +83,7 @@ where
     resp
 }
 
-pub async fn dispatch_raw(
+pub(crate) async fn dispatch_raw(
     svc: &IdVaultService,
     method: &Method,
     path_and_query: &str,
@@ -130,7 +124,7 @@ pub async fn dispatch_raw(
     }
 
     // Refuse crypto / token / secret operations until booted & unsealed.
-    if !svc.ready_flag.load(Ordering::Acquire) || svc.keys.is_sealed() {
+    if svc.keys.is_sealed() {
         return json_error_response(&Error::ResourceExhausted(
             "id-vault is bootstrapping or sealed".into(),
         ));
@@ -147,7 +141,7 @@ pub async fn dispatch_raw(
 
 /// Public auth front-door paths `gamja-id` owns (`/auth` and descendants). `gamja-edge` routes
 /// them here from the WebDAV host so clients keep their URLs.
-pub fn is_auth_front_door_path(path: &str) -> bool {
+fn is_auth_front_door_path(path: &str) -> bool {
     path == "/auth" || path.starts_with("/auth/")
 }
 
@@ -226,8 +220,7 @@ async fn handle_sys_route(
                 .map(|count| json!({ "valid": true, "entries": count })),
         ),
         (Method::POST, "/v1/sys/authz/manifest") => result_json(
-            serde_json::from_slice::<auth::authz::AuthzManifest>(body)
-                .map_err(|_| Error::InvalidArgument("invalid AuthzManifest".into()))
+            parse_json_as::<auth::authz::AuthzManifest>(body, "invalid AuthzManifest")
                 .and_then(|m| svc.iam.apply_manifest(m))
                 .map(|()| json!({ "applied": true })),
         ),
@@ -385,8 +378,15 @@ pub(crate) fn parse_form_urlencoded(bytes: &[u8]) -> BTreeMap<String, String> {
     model::encoding::parse_urlencoded_map(bytes, MAX_FORM_URLENCODED_PAIRS)
 }
 
+pub(crate) fn parse_json_as<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    invalid_msg: &'static str,
+) -> Result<T> {
+    serde_json::from_slice(bytes).map_err(|_| Error::InvalidArgument(invalid_msg.into()))
+}
+
 pub(crate) fn parse_json(bytes: &[u8]) -> Result<Value> {
-    serde_json::from_slice(bytes).map_err(|_| Error::InvalidArgument("invalid JSON body".into()))
+    parse_json_as(bytes, "invalid JSON body")
 }
 
 pub(crate) fn parse_json_or_empty(bytes: &[u8]) -> Result<Value> {

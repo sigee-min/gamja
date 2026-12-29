@@ -29,10 +29,7 @@ impl OidcIdp {
         self.store
             .table
             .transact_write(&TransactWriteReq::untokenized(items))
-            .map_err(|e| match e {
-                Error::Conflict(_) => Error::Unauthorized,
-                other => other,
-            })?;
+            .map_err(crate::tables::conflict_as_unauthorized)?;
         Ok(())
     }
 }

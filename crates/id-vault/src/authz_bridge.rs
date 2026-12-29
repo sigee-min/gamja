@@ -17,38 +17,36 @@ use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 
 /// Authenticated caller resolved via `Authority` (either SigV4 `ASIA...`/`AKIA...` or OIDC Bearer).
 #[derive(Clone)]
-pub struct VerifiedCaller {
-    pub principal: Principal,
-    pub account_id: String,
-    pub role_arn: Option<String>,
-    pub inline_policy_json: Option<String>,
-    pub session_policy_json: Option<String>,
-    pub email_verified: Option<bool>,
-    pub chain_depth: u8,
-    pub expires_at_sec: Option<u64>,
-    pub access_key_id: Option<String>,
-    pub signing_session: Option<Arc<SigningSession>>,
-    pub source_ip: Option<IpAddr>,
-    pub secure_transport: Option<bool>,
+pub(crate) struct VerifiedCaller {
+    pub(crate) principal: Principal,
+    pub(crate) account_id: String,
+    pub(crate) inline_policy_json: Option<String>,
+    pub(crate) session_policy_json: Option<String>,
+    pub(crate) email_verified: Option<bool>,
+    pub(crate) expires_at_sec: Option<u64>,
+    pub(crate) access_key_id: Option<String>,
+    pub(crate) signing_session: Option<Arc<SigningSession>>,
+    pub(crate) source_ip: Option<IpAddr>,
+    pub(crate) secure_transport: Option<bool>,
 }
 
-pub struct RoleTrustCheck<'a> {
-    pub role: &'a RoleRecord,
-    pub trust_principal: &'a Principal,
-    pub action: &'a str,
-    pub role_arn: &'a str,
-    pub req_tags: &'a BTreeMap<String, String>,
-    pub external_id: Option<&'a str>,
-    pub email_verified: Option<bool>,
-    pub require_tag_session: bool,
+pub(crate) struct RoleTrustCheck<'a> {
+    pub(crate) role: &'a RoleRecord,
+    pub(crate) trust_principal: &'a Principal,
+    pub(crate) action: &'a str,
+    pub(crate) role_arn: &'a str,
+    pub(crate) req_tags: &'a BTreeMap<String, String>,
+    pub(crate) external_id: Option<&'a str>,
+    pub(crate) email_verified: Option<bool>,
+    pub(crate) require_tag_session: bool,
 }
 
 /// Thin adapter delegating SigV4 verification, role trust, and 4-stage IAM evaluation to `Authority`.
 #[derive(Clone)]
 pub struct IamBridge {
-    pub authority: Arc<Authority>,
-    pub region: String,
-    pub sync_tracker: Option<Arc<SecuritySyncTracker>>,
+    pub(crate) authority: Arc<Authority>,
+    pub(crate) region: String,
+    sync_tracker: Option<Arc<SecuritySyncTracker>>,
 }
 
 impl IamBridge {
@@ -75,12 +73,12 @@ impl IamBridge {
         Ok(())
     }
 
-    pub fn get_role_by_arn(&self, role_arn: &str) -> Result<Option<RoleRecord>> {
+    pub(crate) fn get_role_by_arn(&self, role_arn: &str) -> Result<Option<RoleRecord>> {
         self.authority.authz_store().resolve_role_by_arn(role_arn)
     }
 
     /// Apply a declarative [`AuthzManifest`] directly into shared `_gamja.auth.policies`.
-    pub fn apply_manifest(&self, manifest: AuthzManifest) -> Result<()> {
+    pub(crate) fn apply_manifest(&self, manifest: AuthzManifest) -> Result<()> {
         let _ = apply_manifest(
             self.authority.authz_store(),
             &ActorAuthority::root(),
@@ -90,19 +88,8 @@ impl IamBridge {
         Ok(())
     }
 
-    /// Verify a SigV4 request (`ASIA...` STS session or `AKIA...` static IAM key) via `Authority`.
-    pub async fn verify_sigv4(
-        &self,
-        req: SigV4Request<'_>,
-        allowed_services: &[&str],
-    ) -> Result<VerifiedCaller> {
-        let direct = FrontDoorTransport::resolved(None, Some(false));
-        self.verify_sigv4_with_peer(req, allowed_services, direct)
-            .await
-    }
-
     /// Verify a SigV4 request and attach front-door `source_ip` + `aws:SecureTransport` metadata.
-    pub async fn verify_sigv4_with_peer(
+    pub(crate) async fn verify_sigv4_with_peer(
         &self,
         req: SigV4Request<'_>,
         allowed_services: &[&str],
@@ -117,21 +104,17 @@ impl IamBridge {
             .authz_principal()
             .cloned()
             .ok_or(Error::Unauthorized)?;
-        let role_arn = (!session.role_arn().is_empty()).then(|| session.role_arn().to_owned());
         let inline_policy_json = session.inline_policy_json().map(str::to_owned);
         let session_policy_json = session.session_policy_json().map(str::to_owned);
         let email_verified = session.email_verified();
-        let chain_depth = session.chain_depth();
         let expires_at_sec = session.credential.expires_at;
         let account_id = account_for_ns(principal.namespace());
         Ok(VerifiedCaller {
             principal,
             account_id,
-            role_arn,
             inline_policy_json,
             session_policy_json,
             email_verified,
-            chain_depth,
             expires_at_sec,
             access_key_id: Some(access_key),
             signing_session: Some(Arc::new(session)),
@@ -140,7 +123,7 @@ impl IamBridge {
         })
     }
 
-    pub fn check_role_trust(&self, input: RoleTrustCheck<'_>) -> Result<()> {
+    pub(crate) fn check_role_trust(&self, input: RoleTrustCheck<'_>) -> Result<()> {
         self.authority.check_role_trust(
             input.role,
             input.trust_principal,
@@ -157,7 +140,7 @@ impl IamBridge {
     }
 
     /// Authorize `caller` for `(action, resource)` via `Authority::authorizer()`'s 4-stage pipeline.
-    pub fn authorize_caller(
+    pub(crate) fn authorize_caller(
         &self,
         caller: &VerifiedCaller,
         action: &str,
@@ -168,7 +151,7 @@ impl IamBridge {
     }
 
     /// Authorize `caller` with an optional resource policy (e.g., KMS key policy).
-    pub fn authorize_caller_with_resource_policy(
+    pub(crate) fn authorize_caller_with_resource_policy(
         &self,
         caller: &VerifiedCaller,
         action: &str,
@@ -222,7 +205,7 @@ impl IamBridge {
     }
 }
 
-pub fn account_for_ns(ns: &str) -> String {
+pub(crate) fn account_for_ns(ns: &str) -> String {
     if ns == "root" {
         contracts::authz::AWS_ROOT_ACCOUNT_ALIAS.to_owned()
     } else {

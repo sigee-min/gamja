@@ -2,10 +2,8 @@
 
 use crate::{idp::oauth::OidcIdp, tables::set_ttl};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use contracts::table::ConditionExpr;
 use model::{Error, Result, time::now_secs};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 const PK_WEBAUTHN_CHALLENGE_PREFIX: &str = "WEBAUTHN#CHALLENGE#";
 const SK_META: &str = "META";
@@ -82,9 +80,7 @@ impl OidcIdp {
             return Err(Error::Unauthorized);
         }
         let (rp_id, origin) = self.webauthn_rp_id_and_origin()?;
-        let mut raw = [0u8; 32];
-        getrandom::fill(&mut raw).map_err(|_| Error::backend_message("CSPRNG failure"))?;
-        let challenge = URL_SAFE_NO_PAD.encode(raw);
+        let challenge = URL_SAFE_NO_PAD.encode(*crate::crypto::csprng_bytes::<32>()?);
         let exp = now_secs().saturating_add(WEBAUTHN_CHALLENGE_TTL_SECS);
         let rec = StoredWebAuthnChallenge {
             tenant: tenant.to_owned(),
@@ -118,23 +114,15 @@ impl OidcIdp {
             return Err(Error::Unauthorized);
         }
         let pk = format!("{PK_WEBAUTHN_CHALLENGE_PREFIX}{challenge}");
-        let cond = ConditionExpr {
-            expression: "attribute_exists(pk)".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::new(),
-        };
         let rec = self
             .store
             .delete_item_if_returning_old::<StoredWebAuthnChallenge>(
                 self.store.ids.idp_tokens,
                 &pk,
                 SK_META,
-                cond,
+                crate::tables::exists_condition(),
             )
-            .map_err(|e| match e {
-                Error::Conflict(_) => Error::Unauthorized,
-                other => other,
-            })?
+            .map_err(crate::tables::conflict_as_unauthorized)?
             .ok_or(Error::Unauthorized)?;
         if rec.expires_at_sec <= now_secs() || rec.tenant != tenant || rec.user_id != user_id {
             return Err(Error::Unauthorized);

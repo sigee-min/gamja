@@ -66,9 +66,7 @@ pub struct TenantRecord {
     pub created_at_ms: u64,
 }
 
-pub use contracts::directory::{
-    GroupRow as GroupRecord, PasskeyCredential, UserRow as UserRecord, UserStatus,
-};
+pub use contracts::directory::{GroupRow as GroupRecord, UserRow as UserRecord, UserStatus};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupMembership {

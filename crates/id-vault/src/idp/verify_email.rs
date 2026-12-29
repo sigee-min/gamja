@@ -172,8 +172,7 @@ impl EmailVerifier {
         self.check_rate_limit(&format!("addr:{}:{target_email}", req.tenant))?;
         self.check_rate_limit(&format!("ip:{source_ip}"))?;
 
-        let mut rand_bytes = [0u8; 32];
-        getrandom::fill(&mut rand_bytes).map_err(|_| Error::backend_message("CSPRNG failure"))?;
+        let rand_bytes = crate::crypto::csprng_bytes::<32>()?;
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&rand_bytes[..16]);
         let otp_num = u32::from_be_bytes([
@@ -336,10 +335,7 @@ impl EmailVerifier {
                     Some(exact_unconsumed_condition(&raw_prev)),
                 )?])
             })
-            .map_err(|e| match e {
-                Error::Conflict(_) => Error::Unauthorized,
-                other => other,
-            })?;
+            .map_err(crate::tables::conflict_as_unauthorized)?;
 
         self.audit
             .ok(&req.tenant, &req.user_id, "idp:VerifyEmail", &updated.email)?;

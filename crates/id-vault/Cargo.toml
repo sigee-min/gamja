@@ -24,14 +24,11 @@ blake3.workspace = true
 bytes.workspace = true
 ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
 getrandom.workspace = true
-hmac.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
-hyper-util = { workspace = true, features = ["tokio"] }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 parking_lot.workspace = true
-pem-rfc7468 = { workspace = true, features = ["alloc"] }
 ring.workspace = true
 rustls.workspace = true
 serde = { workspace = true, features = ["derive"] }
@@ -41,7 +38,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "syn
 tokio-rustls = { workspace = true, features = ["ring"] }
 url.workspace = true
 webpki-roots.workspace = true
-xmltree.workspace = true
 zeroize = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
@@ -52,7 +48,6 @@ replication = { path = "../replication" }
 tokio = { workspace = true, features = ["test-util"] }
 auth = { path = "../auth", features = ["scim-admin", "test-support"] }
 gateway-kit = { path = "../gateway-kit", features = ["test-support"] }
-streaming = { path = "../streaming" }
 table = { path = "../table" }
 tempfile.workspace = true
 volume = { path = "../volume", features = ["test-fast-sync"] }

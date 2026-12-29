@@ -3,11 +3,8 @@
 use crate::{
     authz_bridge::VerifiedCaller,
     crypto::csprng_bytes,
-    json_fields::req_str,
-    kms::{
-        KmsService, PK_ALIAS_PREFIX, SK_META, alias_pk, decode_b64_arg, key_meta_json,
-        parse_kms_tags,
-    },
+    json_fields::{parse_tags_kv, req_str},
+    kms::{KmsService, PK_ALIAS_PREFIX, SK_META, alias_pk, decode_b64_arg, key_meta_json},
     kms_crypto::verify_with_key,
     tables::{ListRequest, decode_payload},
 };
@@ -243,7 +240,7 @@ impl KmsService {
 
     pub(crate) fn tag_resource(&self, body: &Value, caller: &VerifiedCaller) -> Result<Value> {
         let mut meta = self.resolve_key(caller.principal.namespace(), req_str(body, "KeyId")?)?;
-        let tags = parse_kms_tags(body.get("Tags"))?;
+        let tags = parse_tags_kv(body.get("Tags"), "TagKey", "TagValue")?;
         self.authz
             .authorize_caller(caller, kms_act::TAG_RESOURCE, &meta.arn, &tags)?;
         for (k, v) in tags {

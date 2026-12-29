@@ -485,11 +485,7 @@ impl SecretsManager {
             .ok_or_else(|| Error::Conflict("secret version exhausted".into()))?;
         let ver_id = match requested_id {
             Some(id) if !id.is_empty() => id.to_owned(),
-            _ => {
-                let mut raw = [0u8; 16];
-                getrandom::fill(&mut raw).map_err(|_| Error::backend_message("CSPRNG failure"))?;
-                model::hex::encode(&raw)
-            }
+            _ => model::hex::encode(&*crate::crypto::csprng_bytes::<16>()?),
         };
         let dek = self.keys.tenant_dek(&meta.tenant)?;
         let aad = secret_aad(&meta.tenant, &meta.name, ver_num);
@@ -583,7 +579,7 @@ fn secret_name(secret_id: &str) -> Result<&str> {
 // Sort keys contain opaque version IDs, so every page can hold a better match.
 fn historical_version(store: &VaultStore, pk: &str, as_of: u64) -> Result<SecretVersionRecord> {
     let mut best: Option<SecretVersionRecord> = None;
-    store.visit_pk_prefix(store.ids.vault_secrets, pk, SK_VER_PREFIX, |item| {
+    store.visit_pk(store.ids.vault_secrets, pk, Some(SK_VER_PREFIX), |item| {
         let ver: SecretVersionRecord = decode_payload(item)?;
         if ver.created_at_ms <= as_of
             && best
@@ -662,10 +658,6 @@ fn extract_secret_bytes(body: &Value) -> Result<(SecretBytes<'_>, bool)> {
     Err(Error::InvalidArgument(
         "must specify SecretString or SecretBinary".into(),
     ))
-}
-
-pub(crate) fn parse_tags_array(val: Option<&Value>) -> Result<BTreeMap<String, String>> {
-    crate::json_fields::parse_tags_kv(val, "Key", "Value")
 }
 
 pub(crate) fn parse_string_list(val: Option<&Value>) -> Option<Vec<String>> {

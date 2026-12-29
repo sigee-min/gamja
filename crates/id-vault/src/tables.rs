@@ -4,8 +4,7 @@
 //! both standalone `TableEngine` and cluster `PooledTableClient::for_platform` implement
 //! `contracts::table::{TablePort, PlatformTableEnsurePort, PartitionDirectoryPort}`.
 
-use crate::crypto::{KeyHierarchy, open_aead, seal_aead};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use crate::crypto::{KeyHierarchy, open_json_token, seal_json_token};
 use contracts::table::{
     AttributeValue, ConditionExpr, DeleteItemReq, EnsurePlatformTablesRequest, GetItemReq, Item,
     KeyCondition, KeyScalar, MAX_PLATFORM_ITEM_BYTES, MAX_QUERY_LIMIT, PartitionDirectoryPort,
@@ -22,7 +21,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
-pub const TTL_ATTR: &str = "expires_at_sec";
+pub(crate) const TTL_ATTR: &str = "expires_at_sec";
 /// Canonical internal system tenant identifier for IdP/PKI/SSH/JWKS/mail envelope DEKs.
 pub(crate) const SYSTEM_TENANT: &str = "__system__";
 
@@ -37,7 +36,7 @@ pub struct VaultTables {
 }
 
 /// Canonical declarative [`EnsurePlatformTablesRequest`] for all 5 `gamja-id` tables.
-pub fn platform_table_specs() -> EnsurePlatformTablesRequest {
+pub(crate) fn platform_table_specs() -> EnsurePlatformTablesRequest {
     EnsurePlatformTablesRequest {
         tables: vec![
             idp_directory_spec(),
@@ -91,8 +90,8 @@ pub fn ensure_vault_tables(
 /// Thin typed CRUD/query helper wrapping an `Arc<dyn TablePort>` and [`VaultTables`].
 #[derive(Clone)]
 pub struct VaultStore {
-    pub table: Arc<dyn TablePort>,
-    pub ids: VaultTables,
+    pub(crate) table: Arc<dyn TablePort>,
+    pub(crate) ids: VaultTables,
 }
 
 impl VaultStore {
@@ -100,7 +99,7 @@ impl VaultStore {
         Self { table, ids }
     }
 
-    pub fn put_json<T: Serialize>(
+    pub(crate) fn put_json<T: Serialize>(
         &self,
         table_id: TableId,
         pk: &str,
@@ -111,7 +110,7 @@ impl VaultStore {
         self.put_json_with_condition(table_id, pk, sk, value, None, extra)
     }
 
-    pub fn put_json_if_absent<T: Serialize>(
+    pub(crate) fn put_json_if_absent<T: Serialize>(
         &self,
         table_id: TableId,
         pk: &str,
@@ -122,7 +121,7 @@ impl VaultStore {
         self.put_json_if(table_id, pk, sk, value, absent_condition(), extra)
     }
 
-    pub fn put_json_if<T: Serialize>(
+    pub(crate) fn put_json_if<T: Serialize>(
         &self,
         table_id: TableId,
         pk: &str,
@@ -154,7 +153,7 @@ impl VaultStore {
         Ok(())
     }
 
-    pub fn delete_item_if_returning_old<T: DeserializeOwned>(
+    pub(crate) fn delete_item_if_returning_old<T: DeserializeOwned>(
         &self,
         table_id: TableId,
         pk: &str,
@@ -170,7 +169,7 @@ impl VaultStore {
         resp.attributes.as_ref().map(decode_payload).transpose()
     }
 
-    pub fn get_item(&self, table_id: TableId, pk: &str, sk: &str) -> Result<Option<Item>> {
+    pub(crate) fn get_item(&self, table_id: TableId, pk: &str, sk: &str) -> Result<Option<Item>> {
         let resp = self.table.get_item(&GetItemReq {
             table_id,
             key: table_key(pk, sk),
@@ -181,7 +180,7 @@ impl VaultStore {
         Ok(resp.item)
     }
 
-    pub fn get_json<T: DeserializeOwned>(
+    pub(crate) fn get_json<T: DeserializeOwned>(
         &self,
         table_id: TableId,
         pk: &str,
@@ -193,7 +192,7 @@ impl VaultStore {
         decode_payload(&item).map(Some)
     }
 
-    pub fn get_json_with_raw<T: DeserializeOwned>(
+    pub(crate) fn get_json_with_raw<T: DeserializeOwned>(
         &self,
         table_id: TableId,
         pk: &str,
@@ -204,7 +203,7 @@ impl VaultStore {
             .transpose()
     }
 
-    pub fn delete_item(&self, table_id: TableId, pk: &str, sk: &str) -> Result<()> {
+    pub(crate) fn delete_item(&self, table_id: TableId, pk: &str, sk: &str) -> Result<()> {
         self.table.delete_item(&DeleteItemReq {
             table_id,
             key: table_key(pk, sk),
@@ -214,7 +213,7 @@ impl VaultStore {
         Ok(())
     }
 
-    pub fn query_pk(
+    pub(crate) fn query_pk(
         &self,
         table_id: TableId,
         pk: &str,
@@ -259,47 +258,17 @@ impl VaultStore {
         }
     }
 
-    /// Visit a forward range one consistent page at a time. The initial bound
-    /// need not exist. Only a storage continuation advances subsequent pages.
-    pub(crate) fn visit_pk_after(
+    /// Visit a forward partition range one consistent page at a time.
+    /// Only a storage continuation advances subsequent pages.
+    pub(crate) fn visit_pk(
         &self,
         table_id: TableId,
         pk: &str,
-        after: Option<&str>,
-        remaining: Option<usize>,
-        visit: impl FnMut(&Item) -> Result<()>,
-    ) -> Result<()> {
-        let mut req = Self::pk_query(table_id, pk, None, true, MAX_QUERY_LIMIT);
-        if let Some(sk) = after {
-            req.key_condition.expression.push_str(" AND sk > :after");
-            req.key_condition
-                .expr_attr_values
-                .insert(":after".into(), AttributeValue::S(sk.into()));
-        }
-        self.visit_pages(req, pk, after, remaining, visit)
-    }
-
-    pub(crate) fn visit_pk_prefix(
-        &self,
-        table_id: TableId,
-        pk: &str,
-        prefix: &str,
-        visit: impl FnMut(&Item) -> Result<()>,
-    ) -> Result<()> {
-        let req = Self::pk_query(table_id, pk, Some(prefix), true, MAX_QUERY_LIMIT);
-        self.visit_pages(req, pk, None, None, visit)
-    }
-
-    fn visit_pages(
-        &self,
-        mut req: QueryReq,
-        pk: &str,
-        after: Option<&str>,
-        mut remaining: Option<usize>,
+        prefix: Option<&str>,
         mut visit: impl FnMut(&Item) -> Result<()>,
     ) -> Result<()> {
-        while remaining != Some(0) {
-            req.limit = remaining.unwrap_or(MAX_QUERY_LIMIT).min(MAX_QUERY_LIMIT);
+        let mut req = Self::pk_query(table_id, pk, prefix, true, MAX_QUERY_LIMIT);
+        loop {
             let page = self.table.query(&req)?;
             if page.items.len() > req.limit {
                 return Err(Error::corruption("oversized vault query page"));
@@ -307,7 +276,6 @@ impl VaultStore {
             for item in &page.items {
                 visit(item)?;
             }
-            remaining = remaining.map(|n| n - page.items.len());
             let Some(next) = page.last_evaluated_key else {
                 break;
             };
@@ -324,7 +292,7 @@ impl VaultStore {
                     sk: Some(KeyScalar::String(old)),
                     ..
                 }) => Some(old.as_str()),
-                _ => after,
+                _ => None,
             };
             if previous.is_some_and(|old| old >= sk.as_str()) {
                 return Err(Error::corruption(
@@ -336,7 +304,7 @@ impl VaultStore {
         Ok(())
     }
 
-    pub fn query_gsi(
+    pub(crate) fn query_gsi(
         &self,
         table_id: TableId,
         index_name: &str,
@@ -458,14 +426,8 @@ impl VaultStore {
             if rows.len() == page.limit || budget == 0 || remaining == 0 {
                 // Preserve the contract's scalar tag. GSI positions are opaque
                 // binary keys, while version queries use string sort keys.
-                let position = serde_json::to_vec(sk).map_err(Error::backend)?;
-                let sealed = seal_aead(
-                    &*page.keys.tenant_dek(page.tenant)?,
-                    &page.aad,
-                    &position,
-                    1,
-                )?;
-                return Ok((rows, Some(URL_SAFE_NO_PAD.encode(sealed))));
+                let token = seal_json_token(&*page.keys.tenant_dek(page.tenant)?, &page.aad, sk)?;
+                return Ok((rows, Some(token)));
             }
             query.exclusive_start_key = Some(next);
         }
@@ -519,10 +481,8 @@ impl<'a> ListRequest<'a> {
                 .as_str()
                 .filter(|s| !s.is_empty() && s.len() <= MAX_TOKEN_BYTES)
                 .ok_or_else(invalid)?;
-            let sealed = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
-            let raw =
-                open_aead(&*keys.tenant_dek(tenant)?, &aad, &sealed).map_err(|_| invalid())?;
-            let sk: KeyScalar = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+            let sk: KeyScalar = open_json_token(&*keys.tenant_dek(tenant)?, &aad, encoded)
+                .map_err(|_| invalid())?;
             Some(TableKey {
                 pk: KeyScalar::String(partition.to_owned()),
                 sk: Some(sk),
@@ -558,7 +518,7 @@ pub(crate) fn encode_json_item<T: Serialize>(
 }
 
 /// Extract and deserialize the JSON `payload` string attribute from a table [`Item`].
-pub fn decode_payload<T: DeserializeOwned>(item: &Item) -> Result<T> {
+pub(crate) fn decode_payload<T: DeserializeOwned>(item: &Item) -> Result<T> {
     let Some(AttributeValue::S(raw)) = item.get("payload") else {
         return Err(Error::corruption("missing string payload in vault item"));
     };
@@ -576,7 +536,7 @@ pub(crate) fn decode_payload_with_raw<T: DeserializeOwned>(mut item: Item) -> Re
 }
 
 /// Set `expires_at_sec` TTL attribute on an [`Item`] when `expires_at_sec` is `Some`.
-pub fn set_ttl(item: &mut Item, expires_at_sec: Option<u64>) {
+pub(crate) fn set_ttl(item: &mut Item, expires_at_sec: Option<u64>) {
     if let Some(exp) = expires_at_sec {
         item.insert(TTL_ATTR.to_owned(), AttributeValue::N(exp.to_string()));
     }
@@ -594,5 +554,28 @@ pub(crate) fn absent_condition() -> ConditionExpr {
         expression: "attribute_not_exists(pk)".to_owned(),
         expr_attr_names: BTreeMap::new(),
         expr_attr_values: BTreeMap::new(),
+    }
+}
+
+pub(crate) fn exists_condition() -> ConditionExpr {
+    ConditionExpr {
+        expression: "attribute_exists(pk)".to_owned(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::new(),
+    }
+}
+
+pub(crate) fn payload_cas_condition(prev: String) -> ConditionExpr {
+    ConditionExpr {
+        expression: "attribute_exists(pk) AND payload = :prev".to_owned(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([(":prev".to_owned(), AttributeValue::S(prev))]),
+    }
+}
+
+pub(crate) fn conflict_as_unauthorized(err: Error) -> Error {
+    match err {
+        Error::Conflict(_) => Error::Unauthorized,
+        other => other,
     }
 }

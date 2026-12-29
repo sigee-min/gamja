@@ -2,25 +2,26 @@
 //! `auth/revocation_epoch` CAS bumps.
 //!
 //! Every revocation path in the workspace (static IAM key update/revoke, gateway STS session
-//! revoke, function-runtime `revoke_service_sts_credential`, SCIM user deletion, and `id-vault`
-//! user suspension) executes through this module. No other module may mark a credential row
-//! revoked/disabled or write `AUTH_REVOCATION_EPOCH_KEY`.
+//! revoke, function-runtime `revoke_service_sts_credential`, and SCIM user deletion) executes
+//! through this module. No other module may mark a credential row revoked/disabled or write
+//! `AUTH_REVOCATION_EPOCH_KEY`.
 
 use super::{
-    AUTH_REVOCATION_EPOCH_KEY, LocalInvalidation, append_epoch_bump, build_epoch_bump_mutation,
-    decode_epoch,
+    AUTH_REVOCATION_EPOCH_KEY, LocalInvalidation, build_epoch_bump_mutation, decode_epoch,
 };
 use crate::{
     Authority,
-    cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate, cas_mutate_authority},
+    cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate_authority},
     identity::IdentityProvider,
     records::{self, Kind, opaque},
     static_key::{StaticKeyRecord, StaticKeySummary},
-    sts::{CREDENTIAL_PREFIX, Issued, key as sts_key},
+    sts::{Issued, key as sts_key},
     table_store::{AuthRecordMutation, RecordCondition},
 };
 #[cfg(feature = "scim-admin")]
-use crate::{identity::Identity, session::Principal, static_key::STATIC_KEY_PREFIX};
+use crate::{
+    identity::Identity, session::Principal, static_key::STATIC_KEY_PREFIX, sts::CREDENTIAL_PREFIX,
+};
 use model::{ChunkId, Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::atomic::Ordering;
@@ -262,103 +263,6 @@ impl Authority {
             .await?;
         self.finish_epoch_bump(bumped, LocalInvalidation::Access(access));
         Ok(())
-    }
-
-    /// Synchronously revoke every active `ASIA...` STS session minted by `issuer` for
-    /// `(tenant, user_id)` whose `user_revocation_gen` is strictly below `min_valid_gen`, and
-    /// bump `auth/revocation_epoch` via CAS.
-    pub fn revoke_stale_sts_sessions_for_user(
-        &self,
-        issuer: &str,
-        tenant: &str,
-        user_id: &str,
-        min_valid_gen: u64,
-    ) -> Result<usize> {
-        let expected_issuer = issuer.trim_end_matches('/');
-        if expected_issuer.is_empty() || tenant.is_empty() || user_id.is_empty() {
-            return Err(Error::InvalidArgument(
-                "issuer, tenant, and user_id are required for user STS revocation".into(),
-            ));
-        }
-
-        // Establish the cross-instance invalidation boundary up front so any partial failure
-        // during the multi-row scan still forces peers to reload against the durable user
-        // record (status + `revocation_gen`) in `_gamja.idp.directory`.
-        self.bump_revocation_epoch()?;
-
-        let res = self.revoke_matching_sts_rows(
-            "user suspension STS revocation CAS contention",
-            |issued| {
-                let id = &issued.identity;
-                id.provider == IdentityProvider::Oidc
-                    && id.issuer.trim_end_matches('/') == expected_issuer
-                    && id.subject == user_id
-                    && !id.is_local_idp_client()
-                    && id.tenant.as_deref().is_none_or(|value| value == tenant)
-                    && issued.user_revocation_gen.unwrap_or(0) < min_valid_gen
-            },
-        );
-        self.apply_local_invalidation(LocalInvalidation::All);
-        res
-    }
-
-    /// Re-evaluate the policy on each CAS attempt, including after replacement.
-    pub(super) fn revoke_matching_sts_rows(
-        &self,
-        contention: &'static str,
-        eligible: impl Fn(&Issued) -> bool,
-    ) -> Result<usize> {
-        let mut remaining = self.config.limits.max_credentials as usize;
-        let mut cursor = None;
-        let mut revoked_count = 0;
-        let mut failed = None;
-        while remaining > 0 {
-            let page = self
-                .records
-                .list(CREDENTIAL_PREFIX, cursor.as_deref(), 128)?;
-            for key in page.keys.into_iter().take(remaining) {
-                remaining -= 1;
-                let done = cas_mutate(&self.records, DEFAULT_CAS_RETRIES, contention, || {
-                    let Some(raw) = self.records.load(&key)? else {
-                        return Ok(CasStep::Done(None));
-                    };
-                    let mut issued: Issued = records::decode(&raw)?;
-                    if issued.revoked || !eligible(&issued) {
-                        return Ok(CasStep::Done(None));
-                    }
-                    issued.revoked = true;
-                    let local = self.local_revocation_epoch.load(Ordering::Acquire);
-                    let mut changes = vec![AuthRecordMutation::put(
-                        key.clone(),
-                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-                        records::encode(&issued)?,
-                    )];
-                    let next = append_epoch_bump(&self.records, local, &mut changes)?;
-                    Ok(CasStep::Apply {
-                        changes,
-                        output: Some(next),
-                    })
-                });
-                let bumped = match done {
-                    Ok(bumped) => bumped,
-                    Err(error) => {
-                        failed.get_or_insert(error);
-                        continue;
-                    }
-                };
-                if let Some(next) = bumped {
-                    self.local_revocation_epoch
-                        .fetch_max(next, Ordering::AcqRel);
-                    revoked_count += 1;
-                }
-            }
-            if page.next_cursor.is_none() {
-                break;
-            }
-            cursor = page.next_cursor;
-        }
-
-        failed.map_or(Ok(revoked_count), Err)
     }
 
     /// Revoke every credential proven to belong to the removed directory user `id`, in all four

@@ -4,7 +4,7 @@ mod oauth_client;
 
 use super::{
     IdpAuthzReq, bearer_or_vault_token, idp_oauth, json_error_response, json_resp,
-    parse_form_urlencoded, parse_json, req_str, require_admin_or_sigv4,
+    parse_form_urlencoded, parse_json, parse_json_as, req_str, require_admin_or_sigv4,
     require_operator_or_tenant_iam, result_json,
 };
 use crate::{
@@ -84,8 +84,7 @@ pub async fn handle_idp_route(
         }
         (Method::POST, "/v1/idp/users") => {
             let res: Result<Value> = async {
-                let req: CreateUserReq = serde_json::from_slice(body)
-                    .map_err(|_| Error::InvalidArgument("invalid CreateUserReq".into()))?;
+                let req: CreateUserReq = parse_json_as(body, "invalid CreateUserReq")?;
                 tenant_authz(svc, &base, Some(&req.tenant), iam_act::CREATE_USER).await?;
                 let hash = match req.password.as_deref() {
                     Some(pw) => {
@@ -173,10 +172,7 @@ pub async fn handle_idp_route(
                             .map(|rec| json!({ "settings": rec.as_ref().map(redact_settings) })),
                     ),
                     (Method::PUT, _) => result_json(
-                        serde_json::from_slice::<PutEmailSettingsReq>(body)
-                            .map_err(|_| {
-                                Error::InvalidArgument("invalid PutEmailSettingsReq".into())
-                            })
+                        parse_json_as::<PutEmailSettingsReq>(body, "invalid PutEmailSettingsReq")
                             .and_then(|req| {
                                 save_email_settings(&svc.store, &svc.keys, &tenant, &req)
                             }),
@@ -195,8 +191,7 @@ pub async fn handle_idp_route(
         (Method::POST, "/v1/idp/email/send-verification") => result_json(
             async {
                 let claims = require_recent_session(svc, headers)?;
-                let req: SendVerificationReq = serde_json::from_slice(body)
-                    .map_err(|_| Error::InvalidArgument("invalid SendVerificationReq".into()))?;
+                let req: SendVerificationReq = parse_json_as(body, "invalid SendVerificationReq")?;
                 if req.tenant != claims.tenant || req.user_id != claims.sub {
                     return Err(Error::Unauthorized);
                 }
@@ -213,8 +208,7 @@ pub async fn handle_idp_route(
         ),
         (Method::POST, "/v1/idp/email/verify") => result_json((|| {
             let claims = require_recent_session(svc, headers)?;
-            let req: VerifyEmailReq = serde_json::from_slice(body)
-                .map_err(|_| Error::InvalidArgument("invalid VerifyEmailReq".into()))?;
+            let req: VerifyEmailReq = parse_json_as(body, "invalid VerifyEmailReq")?;
             if req.tenant != claims.tenant || req.user_id != claims.sub {
                 return Err(Error::Unauthorized);
             }
@@ -277,8 +271,7 @@ pub async fn handle_idp_route(
         ),
         (Method::POST, "/v1/idp/simulate-token") => result_json(
             async {
-                let req: SimulateTokenReq = serde_json::from_slice(body)
-                    .map_err(|_| Error::InvalidArgument("invalid SimulateTokenReq".into()))?;
+                let req: SimulateTokenReq = parse_json_as(body, "invalid SimulateTokenReq")?;
                 tenant_authz(
                     svc,
                     &base,

@@ -15,9 +15,7 @@ use std::collections::BTreeMap;
 const PK_MEMBER_PREFIX: &str = "MEMBER#";
 
 pub(super) fn new_membership_id() -> Result<[u8; 16]> {
-    let mut id = [0; 16];
-    getrandom::fill(&mut id).map_err(|_| Error::backend_message("CSPRNG failure"))?;
-    Ok(id)
+    Ok(*crate::crypto::csprng_bytes::<16>()?)
 }
 
 fn matches_incarnation(value: Option<&AttributeValue>, expected: Option<[u8; 16]>) -> bool {
@@ -194,7 +192,7 @@ impl DirectoryService {
         let now = now_secs();
         let mut groups = Vec::new();
         let mut tags = BTreeMap::new();
-        self.store.visit_pk_after(table, &pk, None, None, |item| {
+        self.store.visit_pk(table, &pk, None, |item| {
             let mem: GroupMembership = decode_payload(item)?;
             if mem.expires_at_sec.is_some_and(|exp| exp <= now) {
                 return Ok(());
