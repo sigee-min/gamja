@@ -19,10 +19,8 @@ pub use preview::{
 pub use resources::*;
 pub use secret::*;
 pub use table::*;
-pub(crate) use validate::validate_logical_name;
-pub use validate::{
-    MAX_RESOURCES, SpecError, SpecErrorKind, ValidatedStack, validate, validate_for_branch,
-};
+pub(crate) use validate::{MAX_RESOURCES, validate_logical_name};
+pub use validate::{SpecError, SpecErrorKind, ValidatedStack, validate, validate_for_branch};
 
 use crate::engine::ResourceKind;
 use schemars::JsonSchema;
@@ -137,7 +135,8 @@ impl StackSpec {
         use ResourceKind as K;
         let default_del = kind.default_deletion_policy();
         if kind == K::RdbRole {
-            let (db, role) = logical.split_once(':').unwrap_or(("", logical));
+            let (db, role) =
+                crate::engine::ResourceAddr::split_rdb_role(logical).unwrap_or(("", logical));
             return ResourceMeta {
                 physical: role,
                 has_override: false,

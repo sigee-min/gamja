@@ -7,12 +7,11 @@
 mod members;
 mod names;
 
-pub use self::members::{
-    BranchMemberKind, SUPPORTED_BRANCH_MEMBER_KINDS, member_selector_hint, member_spec_for,
-};
+pub use self::members::{BranchMemberKind, SUPPORTED_BRANCH_MEMBER_KINDS};
+pub(crate) use self::members::{member_selector_hint, member_spec_for};
 pub use self::names::{
-    BranchName, MAX_BRANCH_NAME_LEN, Target, TargetError, branch_physical_name,
-    parse_stack_branch_name, stack_branch_name,
+    BranchName, Target, TargetError, branch_physical_name, parse_stack_branch_name,
+    stack_branch_name,
 };
 
 use self::members::kind_matches_service;
@@ -150,7 +149,7 @@ impl BranchTarget {
         let mut members = Vec::new();
         let mut errors = Vec::new();
 
-        // First pass: resolve top-level data resources and non-nested resources.
+        // Canonical pointer order guarantees every parent precedes its nested sub-resources.
         for res in stack.resources() {
             let addr = &res.addr;
             let meta = spec.resource_meta(addr.kind, &addr.logical);
@@ -158,7 +157,22 @@ impl BranchTarget {
                 dispositions.insert(addr.clone(), ResourceDisposition::Skip);
                 continue;
             }
-            if matches!(addr.kind, K::BucketPolicy | K::AutoIndex | K::RdbRole) {
+            if let Some(parent) = addr.parent() {
+                let parent_disp = dispositions
+                    .get(&parent)
+                    .copied()
+                    .unwrap_or(ResourceDisposition::Deploy);
+                dispositions.insert(addr.clone(), parent_disp);
+                if addr.kind == K::RdbRole {
+                    if parent_disp == ResourceDisposition::Deploy {
+                        physicals.insert(
+                            addr.clone(),
+                            branch_physical_name(K::RdbRole, meta.physical, branch_name, false),
+                        );
+                    }
+                } else if let Some(parent_phys) = physicals.get(&parent).cloned() {
+                    physicals.insert(addr.clone(), parent_phys);
+                }
                 continue;
             }
             if addr.kind.is_data_kind()
@@ -190,49 +204,9 @@ impl BranchTarget {
                 dispositions.insert(addr.clone(), ResourceDisposition::BranchMember);
                 physicals.insert(addr.clone(), main_physical.to_owned());
             } else {
-                let phys = branch_physical_name(
-                    addr.kind,
-                    meta.physical,
-                    branch_name,
-                    !addr.kind.is_data_kind() && meta.fifo,
-                );
+                let phys = branch_physical_name(addr.kind, meta.physical, branch_name, meta.fifo);
                 dispositions.insert(addr.clone(), ResourceDisposition::Deploy);
                 physicals.insert(addr.clone(), phys);
-            }
-        }
-
-        // Second pass: nested sub-resources follow their parent's disposition.
-        for res in stack.resources() {
-            let addr = &res.addr;
-            if dispositions.contains_key(addr) {
-                continue;
-            }
-            match addr.kind {
-                K::BucketPolicy | K::AutoIndex => {
-                    let parent = ResourceAddr::new(K::Bucket, &addr.logical);
-                    let parent_disp = dispositions
-                        .get(&parent)
-                        .copied()
-                        .unwrap_or(ResourceDisposition::Deploy);
-                    dispositions.insert(addr.clone(), parent_disp);
-                    if let Some(parent_phys) = physicals.get(&parent).cloned() {
-                        physicals.insert(addr.clone(), parent_phys);
-                    }
-                }
-                K::RdbRole => {
-                    let (db, role) = addr.logical.split_once(':').unwrap_or(("", &addr.logical));
-                    let parent = ResourceAddr::new(K::RdbDatabase, db);
-                    let parent_disp = dispositions
-                        .get(&parent)
-                        .copied()
-                        .unwrap_or(ResourceDisposition::Deploy);
-                    dispositions.insert(addr.clone(), parent_disp);
-                    if parent_disp == ResourceDisposition::Deploy {
-                        let phys = branch_physical_name(K::RdbRole, role, branch_name, false);
-                        physicals.insert(addr.clone(), phys);
-                    }
-                }
-                _ => {}
             }
         }
 
@@ -268,8 +242,15 @@ impl BranchTarget {
         }
     }
 
-    pub fn branch(&self) -> &BranchName {
-        &self.branch
+    pub(crate) fn member_specs(&self) -> Vec<MemberSpec> {
+        let mut specs: Vec<MemberSpec> = self
+            .members
+            .iter()
+            .map(|m| MemberSpec::new(m.service, &m.physical))
+            .collect();
+        specs.sort();
+        specs.dedup();
+        specs
     }
 }
 
@@ -308,10 +289,6 @@ impl TargetResolver for BranchTarget {
 
     fn plan_errors(&self) -> &[PlanError] {
         &self.errors
-    }
-
-    fn force_delete_policy(&self) -> bool {
-        true
     }
 
     fn trust_override(&self) -> Option<&Trust> {

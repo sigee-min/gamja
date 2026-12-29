@@ -34,7 +34,7 @@ pub(crate) fn validate_logical_name(name: &str) -> model::Result<()> {
     )
 }
 
-pub const MAX_RESOURCES: usize = 500;
+pub(crate) const MAX_RESOURCES: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -108,26 +108,6 @@ impl ValidatedStack {
     }
 }
 
-fn parse_resource_path(path: &str) -> Result<ResourceAddr, ()> {
-    let parts = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
-    let (kind, name) = match parts.as_slice() {
-        ["buckets", n] => (K::Bucket, *n),
-        ["buckets", n, "policy"] => (K::BucketPolicy, *n),
-        ["buckets", n, "autoIndex"] => (K::AutoIndex, *n),
-        ["tables", n] => (K::Table, *n),
-        ["rdb", n] => (K::RdbDatabase, *n),
-        ["rdb", db, "roles", n] => return ResourceAddr::rdb_role(db, n).map_err(|_| ()),
-        ["kv", n] => (K::KvCluster, *n),
-        ["queues", n] => (K::Queue, *n),
-        ["functions", n] => (K::Function, *n),
-        ["triggers", n] => (K::Trigger, *n),
-        ["iam", "roles", n] => (K::IamRole, *n),
-        ["iam", "policies", n] => (K::IamPolicy, *n),
-        _ => return Err(()),
-    };
-    Ok(ResourceAddr::new(kind, name))
-}
-
 pub(super) fn pointer(parent: &str, field: &str) -> String {
     format!("{parent}/{}", field.replace('~', "~0").replace('/', "~1"))
 }
@@ -195,6 +175,12 @@ impl Validator<'_> {
 
     fn reference(&mut self, owner: Option<&str>, kind: &str, logical: &str, path: &str) {
         self.graph.reference(owner, kind, logical, path);
+    }
+
+    fn reference_kind(&mut self, owner: Option<&str>, kind: K, logical: &str, path: &str) {
+        if let Some(collection) = kind.collection_path() {
+            self.graph.reference(owner, collection, logical, path);
+        }
     }
 
     fn secret(&mut self, secret: &SecretRef, path: &str) {
@@ -321,7 +307,7 @@ impl Validator<'_> {
                 // The policy is applied to an existing bucket, not a prerequisite
                 // for creating that bucket. A self-referencing policy is valid.
                 let policy_path = self.resource(&path, "policy");
-                self.reference(Some(&policy_path), "/buckets", name, &policy_path);
+                self.reference_kind(Some(&policy_path), K::Bucket, name, &policy_path);
                 self.policy(policy, &policy_path, &policy_path);
             }
             if let Some(index) = &bucket.auto_index {
@@ -336,7 +322,7 @@ impl Validator<'_> {
                         err.to_string(),
                     );
                 }
-                self.reference(Some(&index_path), "/buckets", name, &index_path);
+                self.reference_kind(Some(&index_path), K::Bucket, name, &index_path);
             }
         }
         for (name, table) in &spec.tables {
@@ -360,7 +346,7 @@ impl Validator<'_> {
             let roles_path = pointer(&path, "roles");
             for (role_name, role) in &database.roles {
                 let role_path = self.resource(&roles_path, role_name);
-                self.reference(Some(&role_path), "/rdb", name, &role_path);
+                self.reference_kind(Some(&role_path), K::RdbDatabase, name, &role_path);
                 if validate_segment_id(role_name).is_err() {
                     self.error(
                         &role_path,
@@ -402,7 +388,7 @@ impl Validator<'_> {
                         );
                     }
                 } else {
-                    self.reference(Some(&path), "/iam/roles", role, &field);
+                    self.reference_kind(Some(&path), K::IamRole, role, &field);
                 }
             }
             self.function_secrets(function, &path);
@@ -410,36 +396,23 @@ impl Validator<'_> {
         let mut seen = BTreeSet::new();
         for (name, trigger) in &spec.triggers {
             let path = self.named_resource(K::Trigger, name, trigger.name.as_deref(), false);
-            self.reference(
+            self.reference_kind(
                 Some(&path),
-                "/functions",
+                K::Function,
                 &trigger.function,
                 &pointer(&path, "function"),
             );
             if let Some(queue) = &trigger.on_failure {
-                self.reference(Some(&path), "/queues", queue, &pointer(&path, "onFailure"));
+                self.reference_kind(Some(&path), K::Queue, queue, &pointer(&path, "onFailure"));
             }
             let source_path = pointer(&path, "source");
-            match &trigger.source {
-                TriggerSource::Sqs { queue } => self.reference(
+            if let Some((kind, section, field, logical)) = trigger.source.source_binding() {
+                self.reference_kind(
                     Some(&path),
-                    "/queues",
-                    queue,
-                    &pointer(&pointer(&source_path, "sqs"), "queue"),
-                ),
-                TriggerSource::S3 { bucket, .. } => self.reference(
-                    Some(&path),
-                    "/buckets",
-                    bucket,
-                    &pointer(&pointer(&source_path, "s3"), "bucket"),
-                ),
-                TriggerSource::TableStream { table, .. } => self.reference(
-                    Some(&path),
-                    "/tables",
-                    table,
-                    &pointer(&pointer(&source_path, "tableStream"), "table"),
-                ),
-                TriggerSource::Schedule { .. } => {}
+                    kind,
+                    logical,
+                    &pointer(&pointer(&source_path, section), field),
+                );
             }
             // Deduplicate by actual event-source mapping identity (physical
             // source/target names, excluding non-identifying source config such
@@ -508,16 +481,16 @@ impl Validator<'_> {
                 );
             }
             for (index, policy) in role.policies.iter().enumerate() {
-                self.reference(
+                self.reference_kind(
                     Some(&path),
-                    "/iam/policies",
+                    K::IamPolicy,
                     policy,
                     &pointer(&pointer(&path, "policies"), &index.to_string()),
                 );
             }
         }
         if let Some(role) = &spec.outputs.app_role {
-            self.reference(None, "/iam/roles", role, "/outputs/appRole");
+            self.reference_kind(None, K::IamRole, role, "/outputs/appRole");
         }
         for (name, secret) in &spec.outputs.export_secrets {
             self.secret(secret, &pointer("/outputs/exportSecrets", name));
@@ -656,7 +629,7 @@ pub fn validate(spec: &StackSpec) -> Result<ValidatedStack, Vec<SpecError>> {
     let mut output_keys = std::collections::BTreeSet::new();
     let mut by_path = BTreeMap::new();
     for path in dependencies.keys() {
-        if let Ok(addr) = parse_resource_path(path) {
+        if let Some(addr) = ResourceAddr::from_spec_path(path) {
             for key in crate::outputs::reserved_keys(&addr) {
                 if !output_keys.insert(key.clone()) {
                     validator.errors.push(SpecError::new(

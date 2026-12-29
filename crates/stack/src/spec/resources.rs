@@ -206,6 +206,26 @@ pub enum TriggerSource {
     },
 }
 
+impl TriggerSource {
+    /// Single authority for a trigger source's referenced resource kind, JSON section, field, and logical name.
+    pub(crate) fn source_binding(
+        &self,
+    ) -> Option<(
+        crate::engine::ResourceKind,
+        &'static str,
+        &'static str,
+        &str,
+    )> {
+        use crate::engine::ResourceKind as K;
+        match self {
+            Self::Sqs { queue } => Some((K::Queue, "sqs", "queue", queue)),
+            Self::S3 { bucket, .. } => Some((K::Bucket, "s3", "bucket", bucket)),
+            Self::TableStream { table, .. } => Some((K::Table, "tableStream", "table", table)),
+            Self::Schedule { .. } => None,
+        }
+    }
+}
+
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]

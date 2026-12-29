@@ -1,8 +1,5 @@
 //! Identical S2 convergence assertions for each state port fixture.
-use super::{
-    TestAuthority,
-    fake::{FakeCluster, FakeDriver},
-};
+use super::{TestAuthority, fake::FakeCluster};
 use crate::engine::*;
 use model::hash::splitmix64;
 use serde_json::json;
@@ -47,17 +44,7 @@ pub async fn run_range<A: TestAuthority>(
         };
         let cluster = Arc::new(FakeCluster::new());
         let state = factory();
-        let mut drivers = DriverRegistry::new();
-        for &kind in &cluster_template_kinds {
-            let strat = if kind == ResourceKind::Function || kind == ResourceKind::Trigger {
-                ReplaceStrategy::CreateBeforeDelete
-            } else {
-                ReplaceStrategy::DeleteBeforeCreate
-            };
-            drivers.register(Arc::new(
-                FakeDriver::new(Arc::clone(&cluster), kind, &state).with_replace_strategy(strat),
-            ));
-        }
+        let drivers = cluster.registry(&state);
 
         let tgt = StackTarget::new(format!("prop-{iter}"), format!("s-{iter}"), "main");
 

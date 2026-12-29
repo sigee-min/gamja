@@ -290,12 +290,12 @@ async fn load_required_main(
     Ok(main)
 }
 
+fn has_resources(record: &DeploymentRecord) -> bool {
+    !record.inventory().is_empty() || !record.pending().is_empty() || !record.retiring().is_empty()
+}
+
 fn has_deployment_record(record: &DeploymentRecord) -> bool {
-    record.generation > 0
-        || !record.inventory().is_empty()
-        || !record.pending().is_empty()
-        || !record.retiring().is_empty()
-        || record.stack_branch().is_some()
+    record.generation > 0 || has_resources(record) || record.stack_branch().is_some()
 }
 
 fn ownership_error(name: &str, reason: StackBranchOwnershipError) -> DeployError {
@@ -333,12 +333,12 @@ enum OwnershipMode {
     Destroy,
 }
 
-fn verify_owned_stack_id(
+fn verify_owned_stack_id<'a>(
     sb_name: &str,
     recorded_stack_id: &str,
-    live: Option<&StackRef>,
+    live: Option<&'a StackRef>,
     mode: OwnershipMode,
-) -> Result<Option<String>, DeployError> {
+) -> Result<Option<&'a StackRef>, DeployError> {
     match live {
         None if mode == OwnershipMode::Plan => Err(ownership_error(
             sb_name,
@@ -354,16 +354,16 @@ fn verify_owned_stack_id(
                 live_stack_id: existing.stack_id.clone(),
             },
         )),
-        Some(_) => Ok(Some(recorded_stack_id.to_owned())),
+        Some(existing) => Ok(Some(existing)),
     }
 }
 
-fn verify_branch_ownership(
+fn verify_branch_ownership<'a>(
     sb_name: &str,
     record: &DeploymentRecord,
-    live: Option<&StackRef>,
+    live: Option<&'a StackRef>,
     mode: OwnershipMode,
-) -> Result<Option<String>, DeployError> {
+) -> Result<Option<&'a StackRef>, DeployError> {
     if let Some(binding) = record.stack_branch()
         && binding.name() != sb_name
     {
@@ -487,18 +487,11 @@ async fn check_branch_record(
         return Ok(None);
     }
     let live = client.get_stack_branch(sb_name).await?;
-    let owned = verify_branch_ownership(sb_name, record, live.as_ref(), OwnershipMode::Plan)?;
-    if owned.is_some() {
-        let existing = live.ok_or_else(|| {
-            ownership_error(
-                sb_name,
-                StackBranchOwnershipError::LiveBranchMissing {
-                    recorded_stack_id: owned.unwrap_or_default(),
-                },
-            )
-        })?;
-        verify_stack_branch(&existing, members)?;
-        return Ok(Some(existing));
+    if let Some(existing) =
+        verify_branch_ownership(sb_name, record, live.as_ref(), OwnershipMode::Plan)?
+    {
+        verify_stack_branch(existing, members)?;
+        return Ok(live);
     }
     Ok(None)
 }
@@ -507,18 +500,6 @@ fn plan_stale(expected: &Digest, actual: Digest) -> DeployError {
     DeployError::Engine(EngineError::PlanStale {
         expected: expected.clone(),
         actual,
-    })
-}
-
-fn branch_plan_ctx(
-    spec: &ValidatedStack,
-    main: &DeploymentRecord,
-    target: &StackTarget,
-) -> Result<BranchPlanContext, DeployError> {
-    Ok(BranchPlanContext {
-        target: target.clone(),
-        main_generation: main.generation,
-        members: collect_branch_members(spec, main).map_err(EngineError::PlanErrors)?,
     })
 }
 
@@ -700,6 +681,16 @@ async fn prepare_branch(
     Ok((account, main, branch_target, sb_name))
 }
 
+fn lower_checked(
+    spec: &ValidatedStack,
+    resolver: &BranchTarget,
+    main: &DeploymentRecord,
+) -> Result<ResourceGraph, DeployError> {
+    let graph = lower(spec, resolver)?;
+    assert_no_main_graph_overlap(&graph, main)?;
+    Ok(graph)
+}
+
 async fn resolve_existing_branch(
     client: &(impl BranchDeployClient + ?Sized),
     spec: &ValidatedStack,
@@ -738,15 +729,18 @@ pub async fn plan_branch(
 ) -> Result<Plan, DeployError> {
     let (main, base_generation, branch_target, resolver) =
         resolve_existing_branch(client, spec, branch, resolver_opts).await?;
-    match lower(spec, &resolver) {
+    match lower_checked(spec, &resolver, &main) {
         Ok(graph) => {
-            assert_no_main_graph_overlap(&graph, &main)?;
-            let branch_ctx = branch_plan_ctx(spec, &main, &branch_target)?;
+            let branch_ctx = BranchPlanContext {
+                target: branch_target.clone(),
+                main_generation: main.generation,
+                members: resolver.member_specs(),
+            };
             Ok(client
                 .plan_target(&branch_target, &graph, manager, false, Some(&branch_ctx))
                 .await?)
         }
-        Err(EngineError::PlanErrors(errors)) => {
+        Err(DeployError::Engine(EngineError::PlanErrors(errors))) => {
             let spec_digest = Digest(spec::digest(spec).to_string());
             let plan_digest =
                 canonical_json_digest(&(&spec_digest, &errors)).map_err(DeployError::Engine)?;
@@ -763,7 +757,7 @@ pub async fn plan_branch(
                 recovery_entries: 0,
             })
         }
-        Err(err) => Err(DeployError::Engine(err)),
+        Err(err) => Err(err),
     }
 }
 
@@ -776,8 +770,7 @@ pub async fn branch_outputs(
 ) -> Result<BTreeMap<String, String>, DeployError> {
     let (main, _gen, _branch_target, resolver) =
         resolve_existing_branch(client, spec, branch, resolver_opts).await?;
-    let graph = lower(spec, &resolver)?;
-    assert_no_main_graph_overlap(&graph, &main)?;
+    let graph = lower_checked(spec, &resolver, &main)?;
     Ok(Outputs::for_target(
         spec,
         &graph,
@@ -828,23 +821,31 @@ pub async fn deploy_branch(
 
     // Pre-check branch resolution rules (1, 4, 5) before creating any stack branch.
     // Match `plan_branch` when validating a reviewed plan against the live branch state.
-    let preview = BranchTarget::resolve_with_options(
-        spec,
-        &main,
-        branch,
-        client.region(),
-        &account,
-        initial_live.as_ref(),
-        resolver_opts,
-    );
-    let preview_graph = lower(spec, &preview)?;
+    let lower_for =
+        |live: Option<&StackRef>| -> Result<(BranchTarget, ResourceGraph), DeployError> {
+            let resolver = BranchTarget::resolve_with_options(
+                spec,
+                &main,
+                branch,
+                client.region(),
+                &account,
+                live,
+                resolver_opts,
+            );
+            let graph = lower_checked(spec, &resolver, &main)?;
+            Ok((resolver, graph))
+        };
+    let (preview, preview_graph) = lower_for(initial_live.as_ref())?;
 
     // 2. Ensure the CoW stack branch over main's supported data members (create-if-absent)
     //    and prove/record ownership by stack_id in the branch deployment record.
-    let mut plan_ctx = branch_plan_ctx(spec, &main, &branch_target)?;
+    let mut plan_ctx = BranchPlanContext {
+        target: branch_target.clone(),
+        main_generation: main.generation,
+        members: preview.member_specs(),
+    };
     if let (Some(expected), Some(record)) = (expected_digest, &initial_record) {
         verify_branch_ownership(&sb_name, record, initial_live.as_ref(), OwnershipMode::Plan)?;
-        assert_no_main_graph_overlap(&preview_graph, &main)?;
         let preview_plan = client
             .plan_target(
                 &branch_target,
@@ -877,19 +878,8 @@ pub async fn deploy_branch(
     let (resolver, graph) = if stack_branch == initial_live {
         (preview, preview_graph)
     } else {
-        let resolver = BranchTarget::resolve_with_options(
-            spec,
-            &main,
-            branch,
-            client.region(),
-            &account,
-            stack_branch.as_ref(),
-            resolver_opts,
-        );
-        let graph = lower(spec, &resolver)?;
-        (resolver, graph)
+        lower_for(stack_branch.as_ref())?
     };
-    assert_no_main_graph_overlap(&graph, &main)?;
 
     let mut transition = None;
     if expected_digest.is_some() {
@@ -906,7 +896,11 @@ pub async fn deploy_branch(
             });
         }
         let main_after = load_required_main(client, &account, &branch_target.stack).await?;
-        plan_ctx = branch_plan_ctx(spec, &main_after, &branch_target)?;
+        plan_ctx = BranchPlanContext {
+            target: branch_target.clone(),
+            main_generation: main_after.generation,
+            members: collect_branch_members(spec, &main_after).map_err(EngineError::PlanErrors)?,
+        };
     }
     let apply_ctx = BranchApplyContext {
         plan: plan_ctx,
@@ -981,13 +975,11 @@ pub async fn destroy_branch(
         &branch_record,
         live_branch.as_ref(),
         OwnershipMode::Destroy,
-    )?;
+    )?
+    .map(|b| b.stack_id.clone());
 
     // 1. Delete every branch-local resource via the shared reconcile engine.
-    let has_resources = !branch_record.inventory().is_empty()
-        || !branch_record.pending().is_empty()
-        || !branch_record.retiring().is_empty();
-    let apply = if has_resources {
+    let apply = if has_resources(&branch_record) {
         let empty = ResourceGraph::new(vec![]).map_err(EngineError::from)?;
         let report = client
             .apply_target(&branch_target, &empty, None, manager, true, None)
@@ -1033,7 +1025,7 @@ pub async fn destroy_branch(
         let _ = client
             .release_deployment_lease(&branch_target, &lease)
             .await;
-        outcome.map_err(DeployError::State)?;
+        outcome?;
     }
 
     let deployment_deleted = has_deployment_record(&branch_record) || apply.is_some();

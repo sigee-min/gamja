@@ -250,21 +250,6 @@ pub enum TableOwnership {
     },
 }
 
-impl TableOwnership {
-    /// Convert stack ownership into a contract [`contract::TableOwnership`] bound to an explicit
-    /// `namespace` for user-owned tables.
-    pub fn into_contract(self, namespace: impl Into<String>) -> contract::TableOwnership {
-        match self {
-            TableOwnership::User => contract::TableOwnership::user(namespace),
-            TableOwnership::PlatformManaged { service } => {
-                contract::TableOwnership::PlatformManaged {
-                    service: service.into(),
-                }
-            }
-        }
-    }
-}
-
 impl From<contract::TableOwnership> for TableOwnership {
     fn from(value: contract::TableOwnership) -> Self {
         match value {
@@ -318,7 +303,14 @@ impl NamedTableSpec {
         let NamedTableSpec(logical, spec) = self;
         contract::TableSpec {
             name: spec.name.unwrap_or(logical),
-            ownership: spec.ownership.into_contract(namespace),
+            ownership: match spec.ownership {
+                TableOwnership::User => contract::TableOwnership::user(namespace),
+                TableOwnership::PlatformManaged { service } => {
+                    contract::TableOwnership::PlatformManaged {
+                        service: service.into(),
+                    }
+                }
+            },
             key_schema: contract::KeySchema {
                 partition_key: spec.partition_key.into(),
                 sort_key: spec.sort_key.map(Into::into),

@@ -97,6 +97,15 @@ impl PlanError {
             Self::BranchPolicyUnrepresentable { .. } => "BranchPolicyUnrepresentable",
         }
     }
+
+    /// Deterministically orders and deduplicates plan errors, formatting tied diagnostics once.
+    pub(crate) fn sort_and_dedup(errors: &mut Vec<Self>) {
+        errors.sort_by(|a, b| a.addr().cmp(b.addr()));
+        for tie in errors.chunk_by_mut(|a, b| a.addr() == b.addr()) {
+            tie.sort_by_cached_key(ToString::to_string);
+        }
+        errors.dedup();
+    }
 }
 
 impl fmt::Display for PlanError {

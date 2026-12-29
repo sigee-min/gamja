@@ -34,7 +34,7 @@ pub const SUPPORTED_BRANCH_MEMBER_KINDS: &[BranchMemberKind] = &[
 ];
 
 /// Returns the data-plane branch selector prefix for `service` from [`SUPPORTED_BRANCH_MEMBER_KINDS`].
-pub fn member_selector_hint(service: MemberService) -> &'static str {
+pub(crate) fn member_selector_hint(service: MemberService) -> &'static str {
     SUPPORTED_BRANCH_MEMBER_KINDS
         .iter()
         .find(|entry| entry.service == service)
@@ -51,7 +51,7 @@ fn table_has_vector_indexes(spec: &StackSpec, logical: &str) -> bool {
 
 /// Resolves the [`MemberSpec`] for a data resource in `main`'s inventory using
 /// [`SUPPORTED_BRANCH_MEMBER_KINDS`]. Returns `None` if the kind is not yet supported.
-pub fn member_spec_for(
+pub(crate) fn member_spec_for(
     spec: &StackSpec,
     addr: &ResourceAddr,
     physical: &str,
