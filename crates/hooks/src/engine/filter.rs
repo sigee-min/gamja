@@ -1,11 +1,9 @@
-//! Event filter matching and wildcard glob re-export for hook routing.
+//! Event filter matching for hook routing.
 
 use contracts::events::{
     CloudEvent, HookEventFilter, validate_hook_scope_binding, validate_tenant_scoped_filter,
 };
-
-/// Glob wildcard matching (`*` matches zero or more characters) with zero heap allocations.
-pub use model::pattern::glob_star_match as wildcard_match;
+use model::pattern::glob_star_match;
 
 /// Evaluate whether `event` matches `filter` (`min_severity`, `event_types`, `subjects`, `tenant_scope`).
 ///
@@ -32,7 +30,7 @@ pub(super) fn matches_event_filter(filter: &HookEventFilter, event: &CloudEvent)
         && !filter
             .event_types
             .iter()
-            .any(|pat| wildcard_match(pat, &event.event_type))
+            .any(|pat| glob_star_match(pat, &event.event_type))
     {
         return false;
     }
@@ -40,7 +38,7 @@ pub(super) fn matches_event_filter(filter: &HookEventFilter, event: &CloudEvent)
         && !filter
             .subjects
             .iter()
-            .any(|pat| wildcard_match(pat, &event.subject))
+            .any(|pat| glob_star_match(pat, &event.subject))
     {
         return false;
     }

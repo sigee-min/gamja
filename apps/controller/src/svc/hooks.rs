@@ -157,13 +157,7 @@ impl ControllerHooks {
         consensus.require_leader_term(authority)?;
         self.sync_from_store(consensus.store())?;
 
-        let report = match self.engine.replay_dlq_entry(&persisted).await {
-            Ok(report) => report,
-            Err(hooks::HookError::CircuitOpen(msg)) => {
-                return Err(Error::ResourceExhausted(msg.into()));
-            }
-            Err(err) => return Err(err.into()),
-        };
+        let report = self.engine.replay_dlq_entry(&persisted).await?;
         let record = report
             .record
             .ok_or_else(|| Error::OutcomeUnknown("missing DLQ replay delivery record".into()))?;

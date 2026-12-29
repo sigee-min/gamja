@@ -412,7 +412,7 @@ async fn circuit_breaker_retries_dlq_replay_and_dedup_cache_bounds() {
     assert!(deferred.last_error.contains("circuit open"));
     assert!(matches!(
         eng.replay_dlq_entry_at(deferred, 4_001).await,
-        Err(hooks::HookError::CircuitOpen(_))
+        Err(hooks::Error::ResourceExhausted(_))
     ));
     assert_eq!(hits.load(Ordering::SeqCst), 6);
     let dlq0 = r1[0].dlq_entry.as_ref().unwrap().clone();

@@ -1,8 +1,8 @@
 //! A reservation spans HTTP and the external commit. Dropping the owner
 //! closes the watch channel so cancellation cannot turn into a successful skip.
 use super::{HookDispatchReport, HookEngine};
-use crate::error::{HookError, Result};
 use contracts::events::{CloudEvent, HookDlqEntry};
+use model::{Error, Result};
 use std::{collections::BTreeMap, future::Future};
 use tokio::sync::watch;
 
@@ -59,12 +59,19 @@ struct Owner<'a> {
     armed: bool,
 }
 
+fn clone_result(result: &Result<HookDispatchReport>) -> Result<HookDispatchReport> {
+    match result {
+        Ok(report) => Ok(report.clone()),
+        Err(err) => Err(err.duplicate()),
+    }
+}
+
 impl Owner<'_> {
     fn finish(mut self, result: &Result<HookDispatchReport>) {
         self.engine.lock_state().pending.remove(self.key);
         self.armed = false;
         if self.sender.receiver_count() > 0 {
-            self.sender.send_replace(Some(result.clone()));
+            self.sender.send_replace(Some(clone_result(result)));
         }
     }
 }
@@ -94,8 +101,8 @@ impl HookEngine {
                 .max_dedup_entries
                 .max(super::MAX_CONCURRENT_FANOUT)
         {
-            return Err(HookError::Internal(
-                "hook pending delivery limit reached".into(),
+            return Err(Error::outcome_unknown(
+                "hook pending delivery limit reached",
             ));
         }
         let (sender, rx) = watch::channel(None);
@@ -120,7 +127,7 @@ impl HookEngine {
             .lock_state()
             .hooks
             .get(id)
-            .ok_or_else(|| HookError::NotFound(id.into()))?
+            .ok_or(Error::NotFound)?
             .config
             .dedup_window_secs;
         let identity = (event.source.clone(), event.id.clone(), progress.sequence());
@@ -136,14 +143,15 @@ impl HookEngine {
             match self.reserve(&key, &identity)? {
                 Slot::Owner(owner) => break owner,
                 Slot::Wait(mut rx, same) => {
-                    rx.changed().await.map_err(|_| {
-                        HookError::Internal("pending hook delivery cancelled".into())
-                    })?;
+                    rx.changed()
+                        .await
+                        .map_err(|_| Error::outcome_unknown("pending hook delivery cancelled"))?;
                     if same {
                         return rx
                             .borrow()
-                            .clone()
-                            .ok_or_else(|| HookError::Internal("missing hook result".into()))?;
+                            .as_ref()
+                            .map(clone_result)
+                            .ok_or_else(|| Error::outcome_unknown("missing hook result"))?;
                     }
                     // A distinct event in this window must pass its own filter
                     // and persist its own progress after the owner finishes.
@@ -167,13 +175,13 @@ impl HookEngine {
             // through the same durable commit as a failed HTTP attempt.
             if !report.skipped_filter {
                 if report.skipped_circuit_open && report.dlq_entry.is_none() {
-                    return Err(HookError::Internal("missing circuit deferral".into()));
+                    return Err(Error::outcome_unknown("missing circuit deferral"));
                 }
                 let confirmed = progress
                     .commit(id, incarnation, &mut report.dlq_entry)
                     .await?;
                 if !confirmed && progress.sequence().is_some() {
-                    return Err(HookError::Internal("hook progress not confirmed".into()));
+                    return Err(Error::outcome_unknown("hook progress not confirmed"));
                 }
                 if confirmed && report.record.is_some() {
                     let mut state = self.lock_state();
@@ -182,13 +190,7 @@ impl HookEngine {
                         .get(id)
                         .is_some_and(|h| h.incarnation == incarnation)
                     {
-                        state.check_and_record_dedup(
-                            id,
-                            event,
-                            window,
-                            now,
-                            self.config.max_dedup_entries,
-                        );
+                        state.record_dedup(id, event, window, now, self.config.max_dedup_entries);
                     }
                 }
             }

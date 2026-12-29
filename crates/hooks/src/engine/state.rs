@@ -110,19 +110,13 @@ impl EngineState {
             .iter()
             .any(|(id, h)| current.get(id.as_str()) != Some(&h.incarnation))
         {
-            self.retain_deliveries(|key| current.get(key.0.as_str()) == Some(&key.3));
+            self.dedup
+                .retain(|key, _| current.get(key.0.as_str()) == Some(&key.3));
+            self.by_expiry
+                .retain(|(_, key)| current.get(key.0.as_str()) == Some(&key.3));
         }
         self.enabled = None;
         self.hooks = next;
-    }
-
-    pub(super) fn forget_hook(&mut self, id: &str) {
-        self.retain_deliveries(|key| key.0 != id);
-    }
-
-    fn retain_deliveries(&mut self, keep: impl Fn(&DedupKey) -> bool) {
-        self.dedup.retain(|key, _| keep(key));
-        self.by_expiry.retain(|(_, key)| keep(key));
     }
 
     fn key(&self, hook_id: &str, event: &CloudEvent) -> DedupKey {
@@ -150,20 +144,20 @@ impl EngineState {
             .is_some_and(|entry| now.saturating_sub(entry.seen_ms) < window.saturating_mul(1000))
     }
 
-    /// Returns `true` when the event is suppressed as a duplicate within `dedup_window_secs`.
-    pub(super) fn check_and_record_dedup(
+    /// Record an event delivery in the bounded dedup cache when not already suppressed.
+    pub(super) fn record_dedup(
         &mut self,
         hook_id: &str,
         event: &CloudEvent,
         dedup_window_secs: u64,
         now_ms: u64,
         max_entries: usize,
-    ) -> bool {
-        if max_entries == 0 || dedup_window_secs == 0 {
-            return false;
-        }
-        if self.suppressed(hook_id, event, dedup_window_secs, now_ms) {
-            return true;
+    ) {
+        if max_entries == 0
+            || dedup_window_secs == 0
+            || self.suppressed(hook_id, event, dedup_window_secs, now_ms)
+        {
+            return;
         }
         let key = self.key(hook_id, event);
         let window_ms = dedup_window_secs.saturating_mul(1000);
@@ -183,7 +177,6 @@ impl EngineState {
         };
         self.by_expiry.insert((entry, Arc::clone(&key)));
         self.dedup.insert(key, entry);
-        false
     }
 
     pub(super) fn record_delivery_outcome(

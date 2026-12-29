@@ -3,7 +3,8 @@ use super::{
     OutboxEventRecord, ProposeError,
 };
 use crate::store::{HookTarget, PinnedEvent};
-use hooks::{HookError, engine::DeliveryProgress};
+use hooks::engine::DeliveryProgress;
+use model::{Error, Result as ModelResult};
 
 type Propose = dyn Fn(ControllerCommand) -> Result<(), ProposeError> + Send + Sync;
 
@@ -66,11 +67,9 @@ impl OutboxProgress {
 }
 
 impl DeliveryProgress for OutboxProgress {
-    fn check_active(&self) -> hooks::error::Result<()> {
+    fn check_active(&self) -> ModelResult<()> {
         if !(self.active)() {
-            return Err(HookError::Internal(
-                "outbox dispatch lost leadership".into(),
-            ));
+            return Err(Error::outcome_unknown("outbox dispatch lost leadership"));
         }
         Ok(())
     }
@@ -89,13 +88,13 @@ impl DeliveryProgress for OutboxProgress {
         id: &str,
         incarnation: u64,
         entry: &mut Option<HookDlqEntry>,
-    ) -> hooks::error::Result<bool> {
+    ) -> ModelResult<bool> {
         let target = Box::new(self.target(id, incarnation));
         let propose = self.propose.clone();
         self.check_active()?;
         let entry = if let Some(entry) = entry.take() {
             let pin =
-                PinnedEvent::of(&entry.event).map_err(|e| HookError::Internal(e.to_string()))?;
+                PinnedEvent::of(&entry.event).map_err(|e| Error::outcome_unknown(e.to_string()))?;
             Some(entry.map_event(|_| pin))
         } else {
             None
@@ -112,7 +111,7 @@ impl DeliveryProgress for OutboxProgress {
         if self.completed(id, incarnation) {
             return Ok(true);
         }
-        Err(HookError::Internal(format!(
+        Err(Error::outcome_unknown(format!(
             "unconfirmed outbox target {id} at {}: {result:?}",
             self.seq
         )))

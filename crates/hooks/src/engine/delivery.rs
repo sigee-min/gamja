@@ -2,7 +2,6 @@
 
 use super::{HookDispatchReport, HookEngine, filter::matches_hook_filter, state::DeliveryOutcome};
 use crate::{
-    error::{HookError, Result},
     format::{format_hook_payload_with_secret, resolve_pagerduty_routing_key},
     secret::{GAMJA_SIGNATURE_HEADER, sign_hmac_sha256},
 };
@@ -10,7 +9,7 @@ use contracts::{
     SecretString,
     events::{CloudEvent, HookConfig, HookTargetPreset},
 };
-use model::ExponentialBackoff;
+use model::{Error, ExponentialBackoff, Result};
 use std::sync::atomic::Ordering;
 use transport::http_client::{Bytes, HttpRequest};
 
@@ -98,8 +97,10 @@ impl HookEngine {
         };
         let payload_bytes = serialize_payload(&config, event, secret.as_ref())?;
         let signature = sign_payload(secret.as_ref(), &payload_bytes);
-        contracts::events::validate_hook_url_with_loopback(&config.url, self.config.allow_loopback)
-            .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
+        contracts::events::validate_hook_url_with_loopback(
+            &config.url,
+            self.config.allow_loopback,
+        )?;
         let outcome = self
             .send_with_retries(
                 &DeliverySendParams {
@@ -136,22 +137,19 @@ impl HookEngine {
         mode: Mode,
     ) -> Result<HookGateOutcome> {
         let mut state = self.lock_state();
-        let hook = state
-            .hooks
-            .get(hook_id)
-            .ok_or_else(|| HookError::NotFound(format!("hook {hook_id} not found")))?;
+        let hook = state.hooks.get(hook_id).ok_or(Error::NotFound)?;
         if let Mode::Replay(i) = mode
             && i != hook.incarnation
         {
-            return Err(HookError::InvalidArgument(
+            return Err(Error::InvalidArgument(
                 "dead letter belongs to another hook registration".into(),
             ));
         }
         if let Mode::Automatic(i) = mode
             && i != hook.incarnation
         {
-            return Err(HookError::Internal(
-                "hook registration changed during dispatch".into(),
+            return Err(Error::outcome_unknown(
+                "hook registration changed during dispatch",
             ));
         }
         if matches!(mode, Mode::Automatic(_))
@@ -166,10 +164,7 @@ impl HookEngine {
         {
             return Ok(HookGateOutcome::SuppressedDedup);
         }
-        let hook_mut = state
-            .hooks
-            .get_mut(hook_id)
-            .ok_or_else(|| HookError::NotFound(format!("hook {hook_id} not found")))?;
+        let hook_mut = state.hooks.get_mut(hook_id).ok_or(Error::NotFound)?;
         if !hook_mut.circuit.allow_request(now_ms) {
             return Ok(HookGateOutcome::SkippedCircuitOpen(hook_mut.incarnation));
         }
@@ -240,9 +235,7 @@ impl HookEngine {
     }
 }
 
-fn build_delivery_request(
-    params: &DeliverySendParams<'_>,
-) -> std::result::Result<HttpRequest, model::Error> {
+fn build_delivery_request(params: &DeliverySendParams<'_>) -> Result<HttpRequest> {
     let mut req = HttpRequest::post(params.url)
         .header("Content-Type", "application/json")?
         .header("X-Gamja-Event-Id", &params.event.id)?
@@ -292,7 +285,7 @@ fn serialize_payload(
     )?;
     serde_json::to_vec(&payload_value)
         .map(Bytes::from)
-        .map_err(|e| HookError::InvalidArgument(format!("failed to serialize hook payload: {e}")))
+        .map_err(|e| Error::invalid_input("failed to serialize hook payload", e))
 }
 
 fn sign_payload(secret: Option<&SecretString>, payload_bytes: &[u8]) -> Option<String> {

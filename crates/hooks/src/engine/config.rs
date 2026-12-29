@@ -5,7 +5,7 @@ use contracts::events::{CloudEvent, HookDeliveryRecord, HookDlqEntry};
 use std::time::Duration;
 
 /// Default hard cap for the in-memory deduplication cache.
-pub const DEFAULT_MAX_DEDUP_ENTRIES: usize = 10_000;
+const DEFAULT_MAX_DEDUP_ENTRIES: usize = 10_000;
 
 /// Configuration for [`super::HookEngine`].
 #[derive(Clone, Debug)]
@@ -90,7 +90,7 @@ impl HookDispatchReport {
                 hook_id: hook_id.into(),
                 event: event.clone(),
                 attempts: 0,
-                last_error: crate::HookError::CircuitOpen(format!("hook {hook_id}")).to_string(),
+                last_error: format!("circuit open: hook {hook_id}"),
                 last_http_status: None,
                 failed_at_ms: now_ms,
             }),
