@@ -184,18 +184,17 @@ pub(super) async fn describe(
     let cluster_arn = data
         .arn(&fence.target().account, node.addr.kind, &cluster_name)
         .to_gamja_arn();
-    let payload_digest = model::ChunkId::from_bytes(request.body()).0;
     let response = data
         .send_mutation(
             Mutation {
-                kind: data.kind,
+                kind: data.kind(),
                 logical: &prepared.addr.logical,
                 name: prepared.physical.0.clone(),
                 action: Action::Recover,
                 operation: &operation,
                 revision: None,
                 dependencies: [("cluster".into(), cluster_name)].into(),
-                payload_digest,
+                payload: None,
                 request,
             },
             fence,

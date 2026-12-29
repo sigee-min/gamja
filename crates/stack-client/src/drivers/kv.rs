@@ -60,10 +60,7 @@ pub(super) fn snapshot(node: &ResourceNode, region: &str, v: &Value) -> Result<O
     {
         return Err(invalid());
     }
-    let id = v["incarnation"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(invalid)?;
+    let id = text(&v["incarnation"])?;
     let revision = positive_u64(&v["revision"])?;
     Ok(Observation {
         id: id.into(),

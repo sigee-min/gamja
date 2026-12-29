@@ -13,8 +13,8 @@ pub use codec::{
     MAX_SPEC_BYTES, SpecDigest, digest, json_schema, parse_toml, preview_json_schema, to_toml,
 };
 pub use preview::{
-    DEFAULT_PREVIEW_TTL, DEFAULT_PREVIEW_TTL_SECS, MAX_PREVIEW_TTL, MAX_PREVIEW_TTL_SECS,
-    PreviewDuration, PreviewSpec, ValidatedPreview, validate_preview,
+    DEFAULT_PREVIEW_TTL, MAX_PREVIEW_TTL, PreviewDuration, PreviewSpec, ValidatedPreview,
+    validate_preview,
 };
 pub use resources::*;
 pub use secret::*;

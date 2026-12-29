@@ -67,22 +67,13 @@ fn observation(
     value: &Value,
     expected_account: Option<&str>,
 ) -> Result<Observation> {
-    let id = value["GamjaIncarnation"]
-        .as_str()
-        .filter(|v| !v.is_empty())
-        .ok_or_else(invalid)?
-        .to_owned();
+    let id = text(&value["GamjaIncarnation"])?.to_owned();
     let revision = value["GamjaRevision"].as_u64().ok_or_else(invalid)?;
     let table = &value["Table"];
     let (number, fingerprint) = id.split_once('/').ok_or_else(invalid)?;
     if table["TableName"] != name
         || table["TableStatus"] != "ACTIVE"
-        || number
-            != table["TableId"]
-                .as_u64()
-                .filter(|n| *n != 0)
-                .ok_or_else(invalid)?
-                .to_string()
+        || number != positive_u64(&table["TableId"])?.to_string()
         || !fingerprint
             .parse::<u64>()
             .is_ok_and(|v| v != 0 && v.to_string() == fingerprint)

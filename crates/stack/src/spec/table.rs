@@ -7,20 +7,36 @@ use contracts::table as contract;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+fn map_vec<A, B: From<A>>(items: Vec<A>) -> Vec<B> {
+    items.into_iter().map(Into::into).collect()
+}
+
 macro_rules! wire_enum {
-    ($name:ident { $($(#[$attr:meta])* $variant:ident),+ $(,)? }) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    (
+        $(#[$meta:meta])*
+        $name:ident {
+            $($(#[$attr:meta])* $v:ident $(($tv:ident : $tty:ty))? $({ $($sfield:ident : $sty:ty),+ $(,)? })?),+ $(,)?
+        }
+    ) => {
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        pub enum $name { $($(#[$attr])* $variant),+ }
+        $(#[$meta])*
+        pub enum $name {
+            $($(#[$attr])* $v $(($tty))? $({ $($sfield: $sty),+ })?,)+
+        }
 
         impl From<$name> for contract::$name {
             fn from(value: $name) -> Self {
-                match value { $($name::$variant => Self::$variant),+ }
+                match value {
+                    $($name::$v $(($tv))? $({ $($sfield),+ })? => Self::$v $(($tv))? $({ $($sfield),+ })?,)+
+                }
             }
         }
         impl From<contract::$name> for $name {
             fn from(value: contract::$name) -> Self {
-                match value { $(contract::$name::$variant => Self::$variant),+ }
+                match value {
+                    $(contract::$name::$v $(($tv))? $({ $($sfield),+ })? => Self::$v $(($tv))? $({ $($sfield),+ })?,)+
+                }
             }
         }
     };
@@ -28,72 +44,118 @@ macro_rules! wire_enum {
 
 // Every field converts through From, using the identical type for primitives.
 macro_rules! wire_struct {
-    ($name:ident { $($(#[$attr:meta])* $field:ident : $ty:ty),+ $(,)? } $(, $unbound:ident)?) => {
+    (
+        $(#[$meta:meta])*
+        $name:ident {
+            $($(#[$attr:meta])* $field:ident : $ty:ty),+
+            $(; opt $($(#[$oattr:meta])* $ofield:ident : $oty:ty),+)?
+            $(,)?
+        }
+        $(, $unbound:ident)?
+    ) => {
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        pub struct $name { $($(#[$attr])* pub $field: $ty),+ }
+        $(#[$meta])*
+        pub struct $name {
+            $($(#[$attr])* pub $field: $ty,)+
+            $($($(#[$oattr])* #[serde(skip_serializing_if = "Option::is_none")] pub $ofield: Option<$oty>,)+)?
+        }
 
         impl From<$name> for contract::$name {
             fn from(value: $name) -> Self {
-                Self { $($field: value.$field.into()),+ $(, $unbound: None)? }
+                Self {
+                    $($field: value.$field.into(),)+
+                    $($($ofield: value.$ofield.map(Into::into),)+)?
+                    $($unbound: None,)?
+                }
             }
         }
         impl From<contract::$name> for $name {
             fn from(value: contract::$name) -> Self {
-                Self { $($field: value.$field.into()),+ }
+                Self {
+                    $($field: value.$field.into(),)+
+                    $($($ofield: value.$ofield.map(Into::into),)+)?
+                }
             }
         }
     };
 }
 
-wire_enum!(AttributeType {
-    #[serde(rename = "S")]
-    String,
-    #[serde(rename = "N")]
-    Number,
-    #[serde(rename = "B")]
-    Binary,
-});
+wire_enum!(
+    #[derive(Copy)]
+    AttributeType {
+        #[serde(rename = "S")]
+        String,
+        #[serde(rename = "N")]
+        Number,
+        #[serde(rename = "B")]
+        Binary,
+    }
+);
 
-wire_enum!(DistanceMetric { L2, Cosine, Dot });
-wire_enum!(QuantizationKind {
-    Float32,
-    Float16,
-    Int8Scalar,
-    RaBitQ4
-});
-wire_enum!(SparseTokenizerMode {
-    UnicodeWordCjk2Gram,
-    PreTokenizedSparse
-});
-wire_enum!(PayloadFieldType {
-    Keyword,
-    Numeric,
-    Bool,
-    TagSet
-});
-wire_enum!(PlatformService {
-    Idp,
-    Vault,
-    Auth,
-    S3,
-    Nfs,
-    Registry,
-    Webdav,
-    Rag,
-    Shield,
-    Autopilot,
-    Sqs,
-    Rdb,
-    Csi,
-    Console,
-    Function,
-    Kvstore,
-    Table,
-    Branch,
-    Stack,
-    System,
-});
+wire_enum!(
+    #[derive(Copy)]
+    DistanceMetric { L2, Cosine, Dot }
+);
+wire_enum!(
+    #[derive(Copy)]
+    QuantizationKind {
+        Float32,
+        Float16,
+        Int8Scalar,
+        RaBitQ4
+    }
+);
+wire_enum!(
+    #[derive(Copy)]
+    SparseTokenizerMode {
+        UnicodeWordCjk2Gram,
+        PreTokenizedSparse
+    }
+);
+wire_enum!(
+    #[derive(Copy)]
+    PayloadFieldType {
+        Keyword,
+        Numeric,
+        Bool,
+        TagSet
+    }
+);
+wire_enum!(
+    #[derive(Copy)]
+    PlatformService {
+        Idp,
+        Vault,
+        Auth,
+        S3,
+        Nfs,
+        Registry,
+        Webdav,
+        Rag,
+        Shield,
+        Autopilot,
+        Sqs,
+        Rdb,
+        Csi,
+        Console,
+        Function,
+        Kvstore,
+        Table,
+        Branch,
+        Stack,
+        System,
+    }
+);
+wire_enum!(
+    #[derive(Copy)]
+    StreamViewType {
+        KeysOnly,
+        NewImage,
+        OldImage,
+        NewAndOldImages
+    }
+);
 
 wire_struct!(KeyAttribute {
     name: String,
@@ -101,59 +163,16 @@ wire_struct!(KeyAttribute {
     kind: AttributeType,
 });
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct KeySchema {
-    pub partition_key: KeyAttribute,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sort_key: Option<KeyAttribute>,
-}
+wire_struct!(KeySchema {
+    partition_key: KeyAttribute;
+    opt sort_key: KeyAttribute
+});
 
-impl From<KeySchema> for contract::KeySchema {
-    fn from(value: KeySchema) -> Self {
-        Self {
-            partition_key: value.partition_key.into(),
-            sort_key: value.sort_key.map(Into::into),
-        }
-    }
-}
-
-impl From<contract::KeySchema> for KeySchema {
-    fn from(value: contract::KeySchema) -> Self {
-        Self {
-            partition_key: value.partition_key.into(),
-            sort_key: value.sort_key.map(Into::into),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub enum Projection {
+wire_enum!(Projection {
     All,
     KeysOnly,
-    Include(Vec<String>),
-}
-
-impl From<Projection> for contract::Projection {
-    fn from(value: Projection) -> Self {
-        match value {
-            Projection::All => Self::All,
-            Projection::KeysOnly => Self::KeysOnly,
-            Projection::Include(attrs) => Self::Include(attrs),
-        }
-    }
-}
-
-impl From<contract::Projection> for Projection {
-    fn from(value: contract::Projection) -> Self {
-        match value {
-            contract::Projection::All => Self::All,
-            contract::Projection::KeysOnly => Self::KeysOnly,
-            contract::Projection::Include(attrs) => Self::Include(attrs),
-        }
-    }
-}
+    Include(attrs: Vec<String>),
+});
 
 wire_struct!(LocalSecondaryIndex {
     name: String,
@@ -201,72 +220,21 @@ wire_struct!(TtlSpec {
     attr_name: String,
     enabled: bool
 });
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ProvisionedThroughput {
-    pub read_capacity_units: u64,
-    pub write_capacity_units: u64,
-}
-
-impl From<ProvisionedThroughput> for contract::ProvisionedThroughput {
-    fn from(value: ProvisionedThroughput) -> Self {
-        Self {
-            read_capacity_units: value.read_capacity_units,
-            write_capacity_units: value.write_capacity_units,
-        }
+wire_struct!(
+    #[derive(Copy, Default)]
+    ProvisionedThroughput {
+        read_capacity_units: u64,
+        write_capacity_units: u64,
     }
-}
+);
 
-impl From<contract::ProvisionedThroughput> for ProvisionedThroughput {
-    fn from(value: contract::ProvisionedThroughput) -> Self {
-        Self {
-            read_capacity_units: value.read_capacity_units,
-            write_capacity_units: value.write_capacity_units,
-        }
+wire_enum!(
+    #[serde(rename_all_fields = "camelCase")]
+    SparseMetric {
+        Bm25 { k1_millis: u16, b_millis: u16 },
+        DotProduct,
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum SparseMetric {
-    Bm25 { k1_millis: u16, b_millis: u16 },
-    DotProduct,
-}
-
-impl From<SparseMetric> for contract::SparseMetric {
-    fn from(value: SparseMetric) -> Self {
-        match value {
-            SparseMetric::Bm25 {
-                k1_millis,
-                b_millis,
-            } => Self::Bm25 {
-                k1_millis,
-                b_millis,
-            },
-            SparseMetric::DotProduct => Self::DotProduct,
-        }
-    }
-}
-
-impl From<contract::SparseMetric> for SparseMetric {
-    fn from(value: contract::SparseMetric) -> Self {
-        match value {
-            contract::SparseMetric::Bm25 {
-                k1_millis,
-                b_millis,
-            } => Self::Bm25 {
-                k1_millis,
-                b_millis,
-            },
-            contract::SparseMetric::DotProduct => Self::DotProduct,
-        }
-    }
-}
+);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
@@ -307,13 +275,6 @@ impl From<contract::TableOwnership> for TableOwnership {
         }
     }
 }
-
-wire_enum!(StreamViewType {
-    KeysOnly,
-    NewImage,
-    OldImage,
-    NewAndOldImages
-});
 
 resource!(TableSpec, "DeletionPolicy::default", {
     #[serde(default)]
@@ -362,16 +323,12 @@ impl NamedTableSpec {
                 partition_key: spec.partition_key.into(),
                 sort_key: spec.sort_key.map(Into::into),
             },
-            gsis: spec.gsis.into_iter().map(Into::into).collect(),
-            lsis: spec.lsis.into_iter().map(Into::into).collect(),
-            vector_indexes: spec.vector_indexes.into_iter().map(Into::into).collect(),
-            sparse_indexes: spec.sparse_indexes.into_iter().map(Into::into).collect(),
-            payload_indexes: spec.payload_indexes.into_iter().map(Into::into).collect(),
-            multi_vector_indexes: spec
-                .multi_vector_indexes
-                .into_iter()
-                .map(Into::into)
-                .collect(),
+            gsis: map_vec(spec.gsis),
+            lsis: map_vec(spec.lsis),
+            vector_indexes: map_vec(spec.vector_indexes),
+            sparse_indexes: map_vec(spec.sparse_indexes),
+            payload_indexes: map_vec(spec.payload_indexes),
+            multi_vector_indexes: map_vec(spec.multi_vector_indexes),
             ttl: spec.ttl.map(Into::into),
             throughput: spec.throughput.into(),
             created_at_ms: spec.created_at_ms,
@@ -391,16 +348,12 @@ impl From<contract::TableSpec> for TableSpec {
             ownership: spec.ownership.into(),
             partition_key: spec.key_schema.partition_key.into(),
             sort_key: spec.key_schema.sort_key.map(Into::into),
-            gsis: spec.gsis.into_iter().map(Into::into).collect(),
-            lsis: spec.lsis.into_iter().map(Into::into).collect(),
-            vector_indexes: spec.vector_indexes.into_iter().map(Into::into).collect(),
-            sparse_indexes: spec.sparse_indexes.into_iter().map(Into::into).collect(),
-            payload_indexes: spec.payload_indexes.into_iter().map(Into::into).collect(),
-            multi_vector_indexes: spec
-                .multi_vector_indexes
-                .into_iter()
-                .map(Into::into)
-                .collect(),
+            gsis: map_vec(spec.gsis),
+            lsis: map_vec(spec.lsis),
+            vector_indexes: map_vec(spec.vector_indexes),
+            sparse_indexes: map_vec(spec.sparse_indexes),
+            payload_indexes: map_vec(spec.payload_indexes),
+            multi_vector_indexes: map_vec(spec.multi_vector_indexes),
             ttl: spec.ttl.map(Into::into),
             // StackSpec carries only enabled intent. Disabled generations and absent
             // metadata both have no requested view.

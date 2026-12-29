@@ -191,23 +191,16 @@ pub(super) async fn review(
     review.prepared = Some(prepared);
     Ok(live)
 }
-pub(super) fn diff(node: &ResourceNode, live: &Value) -> Vec<FieldChange> {
-    [
+pub(super) fn diff(d: &mut Diff<'_>) {
+    for key in [
         "enabled",
         "providerId",
         "includePrefixes",
         "includeSuffixes",
         "maxObjectBytes",
-    ]
-    .into_iter()
-    .filter_map(|key| {
-        let desired = node.desired.get(key)?;
-        change(
-            format!("/buckets/{}/autoIndex/{key}", node.addr.logical),
-            &live[key],
-            desired,
-            false,
-        )
-    })
-    .collect()
+    ] {
+        if let Some(desired) = d.1.desired.get(key) {
+            d.cmp(&format!("autoIndex/{key}"), &d.2[key], desired, false);
+        }
+    }
 }

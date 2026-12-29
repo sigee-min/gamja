@@ -8,10 +8,7 @@ use super::spec::{self, DEFAULT_DLQ, SourceKind};
 use contracts::{
     iam_actions::lambda as lam_iam,
     sqs::canonical_queue_arn,
-    stack_rpc::{
-        self,
-        mutation::{Action, Kind, LiveBinding, ServiceReply},
-    },
+    stack_rpc::mutation::{Action, Kind, LiveBinding, ServiceReply},
 };
 use http::Request;
 use serde_json::{Value, json};
@@ -266,24 +263,22 @@ async fn rpc(
     let arn = data
         .arn(&fence.target().account, arn_kind, &arn_name)
         .to_gamja_arn();
-    let resp = data
-        .send_mutation(
-            Mutation {
-                kind: Kind::EventSourceMapping,
-                logical: &node.addr.logical,
-                name: fn_name,
-                action,
-                operation,
-                revision: None,
-                dependencies,
-                payload_digest: model::ChunkId::from_bytes(&payload).0,
-                request,
-            },
-            fence,
-            |e, perm| api(e, perm, arn),
-        )
-        .await?;
-    stack_rpc::decode(&resp.body).map_err(failed)
+    data.send_reply(
+        Mutation {
+            kind: Kind::EventSourceMapping,
+            logical: &node.addr.logical,
+            name: fn_name,
+            action,
+            operation,
+            revision: None,
+            dependencies,
+            payload: Some(&payload),
+            request,
+        },
+        fence,
+        |e, perm| api(e, perm, arn),
+    )
+    .await
 }
 
 pub(super) async fn review(

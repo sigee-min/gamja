@@ -10,7 +10,7 @@ pub use deploy::StackDeployClient;
 pub use drivers::DriverSet;
 use stack::{
     engine::*,
-    registry::{Changes, MAX_JOURNAL_ACTIONS, MAX_JOURNAL_PROBES, Registry, Row, Rows},
+    registry::{Registry, Row, Rows},
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -246,57 +246,6 @@ impl StackRegistryClient {
             )
             .await?,
         )
-    }
-    /// Submit the longest ordered prefix that fits. Count the union of
-    /// touched keys, including transient claims and the shared header.
-    pub async fn journal_many(
-        &self,
-        t: &StackTarget,
-        l: &Lease,
-        entries: impl IntoIterator<Item = JournalEntry>,
-    ) -> Result<()> {
-        let _guard = self.writes.lock().await;
-        let mut record = self.load(t).await?;
-        let mut batch = Vec::new();
-        let mut keys = std::collections::BTreeSet::new();
-        let mut probes = std::collections::BTreeSet::new();
-        let overhead = contracts::stack_rpc::encode(&Request {
-            target: t.clone(),
-            op: Operation::Journal {
-                lease: l.clone(),
-                entries: Vec::<JournalEntry>::new(),
-            },
-        })
-        .map_err(storage)?
-        .len();
-        let mut bytes = overhead;
-        for entry in entries {
-            let mut delta = Changes::default();
-            delta.append(&mut record, entry.clone())?;
-            let additional = delta.rows.keys().filter(|k| !keys.contains(*k)).count();
-            probes.extend(entry.probes());
-            let size = serde_json::to_vec(&entry).map_err(storage)?.len();
-            if !batch.is_empty()
-                && (keys.len() + additional > MAX_JOURNAL_ACTIONS
-                    || probes.len() > MAX_JOURNAL_PROBES
-                    || bytes + size + 1 > REQUEST_LIMIT)
-            {
-                self.send_entries(t, l, std::mem::take(&mut batch)).await?;
-                keys.clear();
-                probes = entry.probes().collect();
-                bytes = overhead;
-            }
-            bytes += size + usize::from(!batch.is_empty());
-            if bytes > REQUEST_LIMIT {
-                return Err(storage("journal entry exceeds frame limit"));
-            }
-            keys.extend(delta.rows.into_keys());
-            batch.push(entry);
-        }
-        if !batch.is_empty() {
-            self.send_entries(t, l, batch).await?;
-        }
-        Ok(())
     }
 }
 

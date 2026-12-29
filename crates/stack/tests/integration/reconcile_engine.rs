@@ -2127,7 +2127,8 @@ async fn inventory_wire_order_streaming_decode_and_reload_contracts() {
                 (ResourceAddr::new(kind, format!("r-{i:04}")), item)
             })
             .collect();
-        let rec = DeploymentRecord::from_rows(inv.clone(), vec![], vec![]).unwrap();
+        let rec =
+            DeploymentRecord::from_rows_with_branch(inv.clone(), vec![], vec![], None).unwrap();
         let bytes = serde_json::to_vec(&rec).unwrap();
         let ref_inv: BTreeMap<String, _> = inv.iter().map(|(k, v)| (k.to_key(), v)).collect();
         let exp = format!(

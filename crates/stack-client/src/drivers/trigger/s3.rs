@@ -1,16 +1,14 @@
 //! S3 bucket notification trigger observation, rule construction, and CAS publication.
 
 use super::super::{
-    Data, Dependencies, Mutation, Result, api, bucket, expect_published, failed, invalid, text,
+    Data, Dependencies, Mutation, Result, api, bucket, expect_published, failed, header_u64,
+    invalid, text,
 };
 use super::{s3_xml, spec};
 use contracts::{
     headers, iam_actions,
     notification::{BucketNotificationConfig, FunctionNotificationRule},
-    stack_rpc::{
-        self,
-        mutation::{Action, Kind},
-    },
+    stack_rpc::mutation::{Action, Kind},
 };
 use http::Request;
 use serde_json::{Value, json};
@@ -38,13 +36,7 @@ async fn read_notifications(data: &Data, bucket: &str) -> Result<(u64, BucketNot
             arn,
         )
         .await?;
-    let rev = resp
-        .headers
-        .get(headers::RESOURCE_REVISION)
-        .and_then(|v| v.to_str().ok());
-    let revision = rev
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(invalid)?;
+    let revision = header_u64(&resp.headers, headers::RESOURCE_REVISION)?;
     Ok((revision, s3_xml::parse_notification_xml(&resp.body)?))
 }
 
@@ -115,15 +107,14 @@ pub(super) async fn write(
         return Ok(spec::s3_physical_id(&head.id.0, &owned_id).into());
     }
     let body = serde_json::to_vec(&cfg).map_err(failed)?;
-    let payload_digest = model::ChunkId::from_bytes(&body).0;
     let request = Request::put(format!("/{bucket_name}?notification"))
         .body(Bytes::from(body))
         .map_err(failed)?;
     let bucket_arn = data
         .arn("root", ResourceKind::Bucket, &bucket_name)
         .to_gamja_arn();
-    let response = data
-        .send_mutation(
+    let reply = data
+        .send_reply(
             Mutation {
                 kind: Kind::Trigger,
                 logical: &node.addr.logical,
@@ -139,7 +130,7 @@ pub(super) async fn write(
                     ("bucket".into(), head.id.0.clone()),
                     ("bucketGeneration".into(), generation.to_string()),
                 ]),
-                payload_digest,
+                payload: None,
                 request,
             },
             fence,
@@ -158,10 +149,7 @@ pub(super) async fn write(
             },
         )
         .await?;
-    expect_published(
-        stack_rpc::decode(&response.body).map_err(failed)?,
-        &head.id.0,
-    )?;
+    expect_published(reply, &head.id.0)?;
     Ok(spec::s3_physical_id(&head.id.0, &owned_id).into())
 }
 
