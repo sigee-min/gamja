@@ -13,7 +13,7 @@ use super::planes::{
 use crate::server::BlockAdminPeer;
 #[cfg(feature = "table")]
 use crate::server::TableServices;
-use crate::server::{ControllerHandler, ExtensionRoute, MultiplexRouter, RpcServiceExtension};
+use crate::server::{ControllerHandler, MultiplexRouter, RpcServiceExtension};
 use contracts::{agent::AgentAdmin, replication::QuorumReplica};
 use model::Result;
 use std::sync::Arc;
@@ -79,27 +79,6 @@ impl MultiplexServices {
     pub fn build(self) -> Self {
         self
     }
-    pub fn data_plane(self, data: DataPlaneServices) -> Self {
-        self.with_data_plane(data)
-    }
-    pub fn replication_plane(self, replication: ReplicationPlaneServices) -> Self {
-        self.with_replication_plane(replication)
-    }
-    pub fn control_plane(self, control: ControlPlaneServices) -> Self {
-        self.with_control_plane(control)
-    }
-    pub fn with_data_plane(mut self, data: DataPlaneServices) -> Self {
-        self.data = data;
-        self
-    }
-    pub fn with_replication_plane(mut self, replication: ReplicationPlaneServices) -> Self {
-        self.replication = replication;
-        self
-    }
-    pub fn with_control_plane(mut self, control: ControlPlaneServices) -> Self {
-        self.control = control;
-        self
-    }
 
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
@@ -120,16 +99,6 @@ impl MultiplexServices {
         with_controller_api(Arc<ControllerHandler>) => control.controller_api;
     }
 
-    /// Merge a pre-built [`MultiplexRouter`] into this listener's dynamic extension registry.
-    pub fn with_router(mut self, router: MultiplexRouter) -> Result<Self> {
-        self.extensions.merge(router)?;
-        Ok(self)
-    }
-    /// Register a single custom [`ExtensionRoute`] onto this `:7000` listener.
-    pub fn with_route(mut self, route: ExtensionRoute) -> Result<Self> {
-        self.extensions.register(route)?;
-        Ok(self)
-    }
     /// Register an [`RpcServiceExtension`] plugin onto this `:7000` listener.
     pub fn with_extension<E: RpcServiceExtension + ?Sized>(
         mut self,

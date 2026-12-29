@@ -17,15 +17,7 @@ use contracts::replication::{MAX_SEGMENT_BYTES, ReplicaId};
 use model::{Error, Result, cache::ShardedCache};
 use parking_lot::Mutex;
 use pki::tls::ClientTlsConfig;
-use std::{
-    collections::HashSet,
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 const DEFAULT_PEER_CACHE_CAPACITY: usize = 256;
 
@@ -71,19 +63,10 @@ struct PeerCacheKey {
     timeout_ms: u64,
 }
 
-#[derive(Default)]
-struct EndpointKeys {
-    evicted: bool,
-    keys: HashSet<PeerCacheKey>,
-}
-
 struct DirectPeerPoolInner {
-    capacity: usize,
     tls: ArcSwap<TlsGeneration>,
     reload_lock: Mutex<()>,
-    evict_seq: AtomicU64,
     caches: [ShardedCache<PeerCacheKey, Connection>; PeerClientKind::COUNT],
-    endpoint_keys: ShardedCache<SocketAddr, Arc<Mutex<EndpointKeys>>>,
 }
 
 /// Thread-safe, bounded direct-peer client cache reusing pre-parsed mTLS config
@@ -112,15 +95,12 @@ impl DirectPeerPool {
         let cap = capacity.max(1);
         Self {
             inner: Arc::new(DirectPeerPoolInner {
-                capacity: cap,
                 tls: ArcSwap::from_pointee(TlsGeneration {
                     generation: 1,
                     config,
                 }),
                 reload_lock: Mutex::new(()),
-                evict_seq: AtomicU64::new(0),
                 caches: std::array::from_fn(|_| ShardedCache::new(cap)),
-                endpoint_keys: ShardedCache::new(cap),
             }),
         }
     }
@@ -145,7 +125,6 @@ impl DirectPeerPool {
         for cache in &self.inner.caches {
             cache.clear();
         }
-        self.inner.endpoint_keys.clear();
         Ok(())
     }
 
@@ -158,21 +137,6 @@ impl DirectPeerPool {
         replica.validate()?;
         let conn = self.cached_connection(PeerClientKind::Replication, addr, timeout)?;
         ReplicationClient::from_connection(replica, conn)
-    }
-
-    #[cfg(feature = "block")]
-    pub fn block_admin_client(
-        &self,
-        addr: SocketAddr,
-        shard: contracts::routing::ShardId,
-        pool: [u8; 16],
-        timeout: Duration,
-    ) -> Result<crate::BlockAdminClient> {
-        Ok(crate::BlockAdminClient::from_connection(
-            self.cached_connection(PeerClientKind::Peer, addr, timeout)?,
-            shard,
-            pool,
-        ))
     }
 
     fn cached_connection(
@@ -193,7 +157,6 @@ impl DirectPeerPool {
         if let Some(conn) = cache.get(&key) {
             return Ok(conn);
         }
-        let evict_before = self.inner.evict_seq.load(Ordering::Acquire);
         let mut inserted = false;
         let conn = cache.get_or_try_insert_with(&key, || {
             let cfg = client_config_for(addr, timeout, tls_gen.config.is_some());
@@ -201,58 +164,10 @@ impl DirectPeerPool {
             inserted = true;
             Ok::<_, Error>(conn)
         })?;
-        if inserted {
-            let stale = self.inner.tls.load().generation != tls_gen.generation
-                || self.inner.evict_seq.load(Ordering::Acquire) != evict_before
-                || !self.record_peer_key(key)
-                || self.inner.tls.load().generation != tls_gen.generation
-                || self.inner.evict_seq.load(Ordering::Acquire) != evict_before;
-            if stale {
-                cache.remove(&key);
-            }
+        if inserted && self.inner.tls.load().generation != tls_gen.generation {
+            cache.remove(&key);
         }
         Ok(conn)
-    }
-
-    /// Evict all cached peer connections associated with `addr` across every client kind.
-    pub fn evict_endpoint(&self, addr: SocketAddr) {
-        self.inner.evict_seq.fetch_add(1, Ordering::AcqRel);
-        let Some(entry) = self.inner.endpoint_keys.remove(&addr) else {
-            return;
-        };
-        let keys = {
-            let mut guard = entry.lock();
-            guard.evicted = true;
-            std::mem::take(&mut guard.keys)
-        };
-        for key in keys {
-            self.inner.caches[key.kind as usize].remove(&key);
-        }
-    }
-
-    fn record_peer_key(&self, key: PeerCacheKey) -> bool {
-        let entry = self
-            .inner
-            .endpoint_keys
-            .get_or_insert_with(&key.addr, || Arc::new(Mutex::new(EndpointKeys::default())));
-        let max_keys = self.inner.capacity.saturating_mul(PeerClientKind::COUNT);
-        let overflow = {
-            let mut guard = entry.lock();
-            if guard.evicted {
-                return false;
-            }
-            let overflow = if guard.keys.len() >= max_keys {
-                std::mem::take(&mut guard.keys)
-            } else {
-                HashSet::new()
-            };
-            guard.keys.insert(key);
-            overflow
-        };
-        for old in overflow {
-            self.inner.caches[old.kind as usize].remove(&old);
-        }
-        true
     }
 }
 

@@ -3,8 +3,6 @@
 mod cache;
 mod lease;
 
-pub use lease::SharedDatasetLease;
-
 use super::{AgentPool, ClientConfig, Connection, Target, impl_peer_client};
 use crate::server::catalog as cat;
 use cache::ResolutionCache;
@@ -125,19 +123,6 @@ impl CatalogClient {
             Err(err) => Err(err),
         }
     }
-
-    /// Acquire a TTL-bounded server lease (`CMD 84`) with an explicit TTL in milliseconds.
-    pub fn enter_with_ttl(&self, dataset: DatasetId, ttl_ms: u32) -> Result<RemoteCatalogLease> {
-        let conn = self.connection()?;
-        acquire_remote_lease(&conn, dataset, ttl_ms).map(|(lease, _)| lease)
-    }
-
-    /// Acquire a coalesced gateway-side shared dataset lease (`AtomicUsize` refcounted,
-    /// renewed in background while active, and asynchronously released after short grace).
-    pub fn enter_shared(&self, dataset: DatasetId) -> Result<SharedDatasetLease> {
-        let conn = self.connection()?;
-        self.shared.leases.enter(&conn, dataset)
-    }
 }
 
 pub(super) fn acquire_remote_lease(
@@ -163,7 +148,7 @@ pub(super) fn acquire_remote_lease(
 ///
 /// When dropped on a Tokio reactor thread, release is offloaded asynchronously so
 /// reactor workers never block on synchronous network RPC.
-pub struct RemoteCatalogLease {
+pub(super) struct RemoteCatalogLease {
     connection: Connection,
     requested_at: std::time::Instant,
     lease_id: u64,
@@ -171,7 +156,7 @@ pub struct RemoteCatalogLease {
 }
 
 impl RemoteCatalogLease {
-    pub fn release(mut self) -> Result<()> {
+    pub(super) fn release(mut self) -> Result<()> {
         self.released = true;
         send_lease_release(&self.connection, self.lease_id)
     }
@@ -248,9 +233,9 @@ impl Directory for CatalogClient {
         // `release_cached_admission` contract, so retaining an idle shared lease pins
         // the server gate across processes for `DEFAULT_LEASE_GRACE` and breaks exclusive
         // bucket mutations (stack triggers, policies, Auto-Index, delete).
-        Ok(Box::new(
-            self.enter_with_ttl(dataset, cat::DEFAULT_LEASE_TTL_MS)?,
-        ))
+        let conn = self.connection()?;
+        let (lease, _) = acquire_remote_lease(&conn, dataset, cat::DEFAULT_LEASE_TTL_MS)?;
+        Ok(Box::new(lease))
     }
 
     fn admit_bucket(&self, name: &str) -> Result<BucketAdmission> {

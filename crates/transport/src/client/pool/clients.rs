@@ -124,16 +124,6 @@ crate::cfg_items! {
         use crate::client::ObjectClient;
         use std::num::NonZeroU64;
         impl AgentPool {
-            pub fn branch_table_client_for_group(
-                &self,
-                group_id: ReplicaGroupId,
-            ) -> Result<crate::BranchTableClient> {
-                let ep = self.group_endpoint(group_id)?;
-                Ok(crate::BranchTableClient::from_connection(
-                    self.peer_connection(ep.address)?,
-                ))
-            }
-
             /// Build a live hot-swapping [`ObjectClient`] bound to this pool.
             pub fn pooled_objects(
                 &self,
@@ -168,27 +158,6 @@ crate::cfg_items! {
             pub fn table_client_for_group(&self, group_id: ReplicaGroupId) -> Result<TableClient> {
                 let ep = self.group_endpoint(group_id)?;
                 self.table_client_at(ep.address)
-            }
-
-            /// Resolve a [`TableClient`] for an authoritative partition `group_id`.
-            ///
-            /// Uses the lock-free `try_group_endpoint` fast path first; on a miss, refreshes cluster
-            /// topology via `controller` when present (failing closed if still unavailable) or falls
-            /// back to [`Self::table_client_for_group`] in direct/controller-less mode.
-            pub fn resolve_group_table_client(
-                &self,
-                controller: Option<&crate::control::ControllerClient>,
-                group_id: ReplicaGroupId,
-            ) -> Result<TableClient> {
-                if let Some(ep) = self.try_group_endpoint(group_id) {
-                    return self.table_client_at(ep.address);
-                }
-                if let Some(ctrl) = controller {
-                    return self
-                        .pooled_table_with_controller(ctrl.clone())
-                        .table_client_for_group(group_id);
-                }
-                self.table_client_for_group(group_id)
             }
 
             pub fn platform_table_client(&self) -> Result<TableClient> {
