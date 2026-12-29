@@ -5,9 +5,9 @@ use super::common::*;
 use contracts::controller::PeerRole;
 use gamja_gateway::rdb::{
     PgTlsMode,
-    pgwire::{PgWireLimits, PgWireServer, PreAuthMemoryBudget},
+    pgwire::{PgWireLimits, PgWireServer},
 };
-use gateway_kit::http::ClusterTlsSlot;
+use gateway_kit::{ByteBudget, http::ClusterTlsSlot};
 use rustls::pki_types::ServerName;
 use std::{
     net::SocketAddr,
@@ -25,7 +25,7 @@ async fn admission(slot: Option<ClusterTlsSlot>) -> PgListener {
         8,
         Duration::from_secs(2),
         slot,
-        Arc::new(PreAuthMemoryBudget::new(64 * 1024)),
+        Arc::new(ByteBudget::new(64 * 1024)),
     )
     .await
 }

@@ -3,11 +3,11 @@
 mod extended_query;
 
 use super::preauth::{
-    MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES, PreAuthBytes, PreAuthLease,
-    PreAuthMemoryBudget, STARTUP_PARAM_MAP_BASE_OVERHEAD_BYTES, read_bounded_preauth_body,
-    startup_param_entry_bytes,
+    MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES, PreAuthBytes,
+    STARTUP_PARAM_MAP_BASE_OVERHEAD_BYTES, read_bounded_preauth_body, startup_param_entry_bytes,
 };
 use contracts::rdb::{RdbError, RdbErrorCode, RdbResult};
+use gateway_kit::{ByteBudget, ByteLease};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -49,7 +49,7 @@ pub enum StartupPacket {
     },
     Startup {
         params: BTreeMap<String, String>,
-        lease: PreAuthLease,
+        lease: ByteLease,
     },
 }
 
@@ -97,7 +97,7 @@ pub enum FrontendMessage {
 /// parameter lease attached to `StartupPacket::Startup`.
 pub async fn read_startup_packet<R: AsyncRead + Unpin>(
     reader: &mut R,
-    budget: &Arc<PreAuthMemoryBudget>,
+    budget: &Arc<ByteBudget>,
 ) -> RdbResult<StartupPacket> {
     let len = reader
         .read_i32()
@@ -181,10 +181,10 @@ pub async fn read_startup_packet<R: AsyncRead + Unpin>(
 }
 
 /// Read an unauthenticated password/SASL (`'p'`) message with strict frame and budget bounds,
-/// returning owned bytes paired with their live [`PreAuthLease`].
+/// returning owned bytes paired with their live [`ByteLease`].
 pub async fn read_auth_password_message<R: AsyncRead + Unpin>(
     reader: &mut R,
-    budget: &Arc<PreAuthMemoryBudget>,
+    budget: &Arc<ByteBudget>,
     expected_label: &str,
 ) -> RdbResult<PreAuthBytes> {
     let mut tag_buf = [0u8; 1];

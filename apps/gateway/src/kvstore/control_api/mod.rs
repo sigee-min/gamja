@@ -23,8 +23,9 @@ use auth::{
 use bytes::Bytes;
 use contracts::{authz::Principal, controller::PeerRole};
 use gateway_kit::{
+    ByteBudget,
     http::{
-        BodyByteBudget, BodyCollectError, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body,
+        BodyCollectError, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body,
         parse_content_length, request_id, serve_api_http, verified_peer, with_request_id_span,
     },
     plane::{PlaneClass, PlaneIsolation, PlanePermit, PreAuthPermit},
@@ -270,7 +271,7 @@ pub struct ControlApiApp {
     pub(crate) default_tls_enabled: bool,
     plane: Arc<PlaneIsolation>,
     executors: Arc<PlaneExecutors>,
-    body_budget: Arc<BodyByteBudget>,
+    body_budget: Arc<ByteBudget>,
 }
 
 impl ControlApiApp {
@@ -301,7 +302,7 @@ impl ControlApiApp {
             default_tls_enabled: cfg.default_tls_enabled,
             plane,
             executors,
-            body_budget: Arc::new(BodyByteBudget::new(MAX_INFLIGHT_BODY_BYTES)),
+            body_budget: Arc::new(ByteBudget::new(MAX_INFLIGHT_BODY_BYTES)),
         })
     }
 

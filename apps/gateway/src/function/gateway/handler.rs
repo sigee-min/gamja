@@ -19,9 +19,10 @@ use function::{
     },
 };
 use gateway_kit::{
+    ByteBudget,
     http::{
-        BodyByteBudget, BodyCollectError, BodyReadError, ClusterTlsSlot, HttpServerConfig,
-        collect_budgeted_body, request_id, serve_api_http, with_request_id_span,
+        BodyCollectError, BodyReadError, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body,
+        request_id, serve_api_http, with_request_id_span,
     },
     plane::{PlaneClass, PlaneIsolation, PreAuthPermit},
     sigv4::{GatewaySigV4Authorizer, QuarantineMode},
@@ -50,7 +51,7 @@ pub struct FunctionGatewayApp {
     s3_client: S3CodeClient,
     plane: Arc<PlaneIsolation>,
     request_timeout: Duration,
-    body_budget: Arc<BodyByteBudget>,
+    body_budget: Arc<ByteBudget>,
 }
 
 impl FunctionGatewayApp {
@@ -74,7 +75,7 @@ impl FunctionGatewayApp {
         plane: Arc<PlaneIsolation>,
     ) -> Result<Arc<Self>> {
         let request_timeout = Duration::from_secs(config.request_timeout_seconds);
-        let body_budget = Arc::new(BodyByteBudget::new(
+        let body_budget = Arc::new(ByteBudget::new(
             config.max_body_bytes.max(MIN_BODY_BUDGET_BYTES),
         ));
         let s3_client = S3CodeClient::new(

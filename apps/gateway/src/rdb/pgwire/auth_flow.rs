@@ -5,11 +5,11 @@ use super::{
         BackendBuf, parse_cleartext_password, parse_sasl_initial_response,
         read_auth_password_message,
     },
-    preauth::PreAuthMemoryBudget,
     session::PgConnContext,
 };
 use crate::rdb::auth::{ScramVerifier, rds_iam::looks_like_rds_auth_token};
 use contracts::rdb::{RdbError, RdbErrorCode, RdbResult, RdbSessionContext};
+use gateway_kit::ByteBudget;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -91,7 +91,7 @@ async fn authenticate_rds_iam<S: AsyncRead + AsyncWrite + Unpin>(
 async fn authenticate_scram<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     out: &mut BackendBuf,
-    budget: &Arc<PreAuthMemoryBudget>,
+    budget: &Arc<ByteBudget>,
     verifier_str: &str,
 ) -> RdbResult<()> {
     let verifier = ScramVerifier::parse(verifier_str)?;

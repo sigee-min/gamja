@@ -27,7 +27,7 @@ use auth::Authority;
 use authz_bridge::IamBridge;
 use bytes::Bytes;
 use crypto::{KeyHierarchy, UnsealProvider};
-use gateway_kit::{http::BodyByteBudget, security::SecuritySyncTracker};
+use gateway_kit::{ByteBudget, security::SecuritySyncTracker};
 use http_body_util::Full;
 use idp::{DirectoryService, OidcIdp, verify_email::EmailVerifier};
 use kms::KmsService;
@@ -123,7 +123,7 @@ pub struct IdVaultService {
     pub kms: Arc<KmsService>,
     pub pki_ssh: Arc<PkiSshService>,
     pub password_guard: Arc<idp::password_guard::PasswordGuard>,
-    pub http_body_budget: Arc<BodyByteBudget>,
+    pub http_body_budget: Arc<ByteBudget>,
     pub max_http_body_bytes: usize,
     pub body_read_timeout: Duration,
     pub admin_token: Option<Zeroizing<String>>,
@@ -229,7 +229,7 @@ impl IdVaultService {
             kms,
             pki_ssh,
             password_guard: Arc::new(idp::password_guard::PasswordGuard::default()),
-            http_body_budget: Arc::new(BodyByteBudget::new(budget_limit)),
+            http_body_budget: Arc::new(ByteBudget::new(budget_limit)),
             max_http_body_bytes,
             body_read_timeout,
             admin_token: cfg.admin_token,

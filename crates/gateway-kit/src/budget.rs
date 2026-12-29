@@ -1,20 +1,20 @@
 //! Lock-free process-wide byte budget and RAII lease shared by pre-auth buffers,
-//! HTTP body budgeting, and gateway staging memory reserves.
+//! HTTP body budgeting, frame readers, and gateway staging memory reserves.
 
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 
-/// Lock-free aggregate byte budget paired with RAII [`PreAuthLease`] reservations so
+/// Lock-free aggregate byte budget paired with RAII [`ByteLease`] reservations so
 /// cancellations, timeouts, errors, and disconnects always release every reserved byte.
 #[derive(Debug)]
-pub struct PreAuthMemoryBudget {
+pub struct ByteBudget {
     limit: usize,
     used: AtomicUsize,
 }
 
-impl PreAuthMemoryBudget {
+impl ByteBudget {
     /// Construct an aggregate byte budget capped at `limit` bytes.
     pub const fn new(limit: usize) -> Self {
         Self {
@@ -33,45 +33,35 @@ impl PreAuthMemoryBudget {
         self.used.load(Ordering::Acquire)
     }
 
-    /// Alias of [`Self::used`] for HTTP body budget callers.
-    pub fn in_use(&self) -> usize {
-        self.used()
-    }
-
     /// Remaining unreserved bytes currently available.
     pub fn available(&self) -> usize {
         self.limit.saturating_sub(self.used())
     }
 
     /// Create an empty RAII lease bound to this budget.
-    pub fn lease(self: &Arc<Self>) -> PreAuthLease {
-        PreAuthLease {
+    pub fn lease(self: &Arc<Self>) -> ByteLease {
+        ByteLease {
             budget: Arc::clone(self),
             reserved: 0,
         }
     }
 
-    /// Alias of [`Self::lease`] for HTTP body budget callers.
-    pub fn empty_guard(self: &Arc<Self>) -> PreAuthLease {
-        self.lease()
-    }
-
     /// Atomically reserve `bytes` from the aggregate budget, returning an RAII lease.
-    pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Option<PreAuthLease> {
+    pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Option<ByteLease> {
         let mut lease = self.lease();
         lease.try_reserve(bytes).then_some(lease)
     }
 }
 
-/// Owned RAII reservation against a [`PreAuthMemoryBudget`]; releases all remaining
+/// Owned RAII reservation against a [`ByteBudget`]; releases all remaining
 /// reserved bytes on drop.
 #[derive(Debug)]
-pub struct PreAuthLease {
-    budget: Arc<PreAuthMemoryBudget>,
+pub struct ByteLease {
+    budget: Arc<ByteBudget>,
     reserved: usize,
 }
 
-impl PreAuthLease {
+impl ByteLease {
     /// Bytes currently held by this lease.
     pub const fn reserved(&self) -> usize {
         self.reserved
@@ -97,11 +87,6 @@ impl PreAuthLease {
         } else {
             false
         }
-    }
-
-    /// Alias of [`Self::try_reserve`] for HTTP body budget guards.
-    pub fn try_grow(&mut self, additional: usize) -> bool {
-        self.try_reserve(additional)
     }
 
     /// Resize this lease's reservation to exactly `target` bytes. Growth fails closed
@@ -135,7 +120,7 @@ impl PreAuthLease {
     }
 }
 
-impl Drop for PreAuthLease {
+impl Drop for ByteLease {
     fn drop(&mut self) {
         self.shrink_to(0);
     }

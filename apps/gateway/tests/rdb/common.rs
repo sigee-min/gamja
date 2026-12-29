@@ -14,13 +14,16 @@ use gamja_gateway::rdb::{
     PgTlsMode,
     auth::RdsIamVerifier,
     pgwire::{
-        PgWireLimits, PgWireServer, PreAuthMemoryBudget,
+        PgWireLimits, PgWireServer,
         codec::{PG_PROTOCOL_V3, PG_SSL_REQUEST},
         serve_pgwire,
         session::PgConnContext,
     },
 };
-use gateway_kit::http::{ClusterTlsReloader, ClusterTlsSlot};
+use gateway_kit::{
+    ByteBudget,
+    http::{ClusterTlsReloader, ClusterTlsSlot},
+};
 use model::crypto::{hmac_sha256, pbkdf2_hmac_sha256, sha256};
 use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, now_secs};
 use rustls::{
@@ -67,7 +70,7 @@ pub fn pg_context(backend: Arc<dyn RdbPort>, limits: &PgWireLimits, is_tls: bool
 pub struct PgListener {
     pub addr: SocketAddr,
     pub backend: Arc<StubRdbPort>,
-    pub budget: Arc<PreAuthMemoryBudget>,
+    pub budget: Arc<ByteBudget>,
     stop: watch::Sender<bool>,
     handle: JoinHandle<model::Result<()>>,
 }
@@ -77,7 +80,7 @@ impl PgListener {
         max_connections: usize,
         timeout: Duration,
         slot: Option<ClusterTlsSlot>,
-        budget: Arc<PreAuthMemoryBudget>,
+        budget: Arc<ByteBudget>,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

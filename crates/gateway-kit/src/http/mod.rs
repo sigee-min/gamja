@@ -22,8 +22,7 @@ mod server;
 pub mod test_support;
 
 pub use budget::{
-    BodyBudgetGuard, BodyByteBudget, BodyCollectError, BodyReadError, BudgetedBody,
-    collect_budgeted_body, parse_content_length,
+    BodyCollectError, BodyReadError, BudgetedBody, collect_budgeted_body, parse_content_length,
 };
 #[cfg(feature = "http-mtls")]
 pub use client::{

@@ -5,14 +5,12 @@ use crate::kvstore::{
     config::{KvGatewayConfig, KvTlsMode},
     control_api::{ControlApiApp, ControlApiConfig, serve_control_api},
     executor::PlaneExecutors,
-    resp_server::{
-        PreAuthMemoryBudget, RespServer, RespServerConfig, RespServerLimits, serve_resp,
-    },
+    resp_server::{RespServer, RespServerConfig, RespServerLimits, serve_resp},
 };
 use contracts::table::platform_specs::kvstore_platform_table_specs;
 use gateway_kit::{
-    AsyncGateway, BootstrappedGateway, ExtraMetricsProvider, GatewayLifecycle, LifecycleOptions,
-    PlaneIsolation, http::ListenerTlsAcceptor,
+    AsyncGateway, BootstrappedGateway, ByteBudget, ExtraMetricsProvider, GatewayLifecycle,
+    LifecycleOptions, PlaneIsolation, http::ListenerTlsAcceptor,
 };
 use kvstore::pubsub::PubSubOrigin;
 use kvstore::{KvEngine, KvstoreControlStore, PubSubBroker, PubSubConfig};
@@ -25,7 +23,7 @@ pub struct KvGatewayNode {
     resp_addr: SocketAddr,
     api_addr: SocketAddr,
     pubsub: Arc<PubSubBroker>,
-    preauth_budget: Arc<PreAuthMemoryBudget>,
+    preauth_budget: Arc<ByteBudget>,
     executors: Arc<PlaneExecutors>,
     pub(crate) lifecycle: GatewayLifecycle,
 }
@@ -227,7 +225,7 @@ impl KvGatewayNode {
     }
 
     /// Process-wide pre-auth memory budget shared by every unauthenticated connection.
-    pub fn preauth_budget(&self) -> &Arc<PreAuthMemoryBudget> {
+    pub fn preauth_budget(&self) -> &Arc<ByteBudget> {
         &self.preauth_budget
     }
 

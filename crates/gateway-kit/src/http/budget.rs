@@ -7,15 +7,15 @@ use hyper::body::Body;
 use std::{ops::Deref, sync::Arc, time::Duration};
 pub use streaming::http::BodyReadError;
 
-pub use crate::{PreAuthLease as BodyBudgetGuard, PreAuthMemoryBudget as BodyByteBudget};
+use crate::{ByteBudget, ByteLease};
 
-/// Collected HTTP request body paired with its RAII [`BodyBudgetGuard`].
+/// Collected HTTP request body paired with its RAII [`ByteLease`].
 ///
 /// Dropping this value frees both the buffered [`Bytes`] and its aggregate budget reservation.
 #[derive(Debug)]
 pub struct BudgetedBody {
     bytes: Bytes,
-    _guard: BodyBudgetGuard,
+    _guard: ByteLease,
 }
 
 impl BudgetedBody {
@@ -39,7 +39,7 @@ impl BudgetedBody {
         self.bytes.is_empty()
     }
 
-    /// Number of bytes currently charged against the aggregate [`BodyByteBudget`].
+    /// Number of bytes currently charged against the aggregate [`ByteBudget`].
     pub const fn reserved_bytes(&self) -> usize {
         self._guard.reserved()
     }
@@ -90,12 +90,12 @@ pub fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
 ///    never exceed `budget` and stay charged until [`BudgetedBody`] is dropped.
 /// 3. Absolute read deadline via `tokio::time::timeout_at` plus explicit deadline checks at each
 ///    frame boundary and at stream completion; on timeout, stream error, oversize, or future
-///    cancellation, the RAII [`BodyBudgetGuard`] immediately releases all reserved bytes.
+///    cancellation, the RAII [`ByteLease`] immediately releases all reserved bytes.
 pub async fn collect_budgeted_body<B>(
     mut body: B,
     declared_content_length: Option<u64>,
     max_bytes: usize,
-    budget: &Arc<BodyByteBudget>,
+    budget: &Arc<ByteBudget>,
     timeout: Duration,
 ) -> std::result::Result<BudgetedBody, BodyCollectError>
 where
@@ -207,20 +207,20 @@ fn ensure_before_deadline(
 }
 
 fn reserve_budget_for_capacity(
-    guard: &mut BodyBudgetGuard,
+    guard: &mut ByteLease,
     desired_cap: usize,
     min_cap: usize,
 ) -> std::result::Result<usize, BodyCollectError> {
     if desired_cap <= guard.reserved() {
         return Ok(desired_cap);
     }
-    if guard.try_grow(desired_cap - guard.reserved()) {
+    if guard.try_reserve(desired_cap - guard.reserved()) {
         return Ok(desired_cap);
     }
     if min_cap <= guard.reserved() {
         return Ok(guard.reserved());
     }
-    if guard.try_grow(min_cap - guard.reserved()) {
+    if guard.try_reserve(min_cap - guard.reserved()) {
         return Ok(min_cap);
     }
     Err(BodyCollectError::BudgetExhausted)
@@ -228,10 +228,10 @@ fn reserve_budget_for_capacity(
 
 fn reconcile_vec_capacity(
     vec: &Vec<u8>,
-    guard: &mut BodyBudgetGuard,
+    guard: &mut ByteLease,
 ) -> std::result::Result<(), BodyCollectError> {
     let actual_cap = vec.capacity();
-    if actual_cap > guard.reserved() && !guard.try_grow(actual_cap - guard.reserved()) {
+    if actual_cap > guard.reserved() && !guard.try_reserve(actual_cap - guard.reserved()) {
         return Err(BodyCollectError::BudgetExhausted);
     }
     Ok(())
@@ -241,7 +241,7 @@ fn reserve_vec_capacity(
     vec: &mut Vec<u8>,
     next_total: usize,
     limit: usize,
-    guard: &mut BodyBudgetGuard,
+    guard: &mut ByteLease,
 ) -> std::result::Result<(), BodyCollectError> {
     if next_total > vec.capacity() {
         let desired_cap = vec.capacity().saturating_mul(2).clamp(next_total, limit);

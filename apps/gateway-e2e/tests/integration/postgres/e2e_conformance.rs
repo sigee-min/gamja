@@ -516,7 +516,7 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             FrontendMessage::{Bind, CopyFail, Execute, Query, Sync},
             PgFrameReader as R,
         };
-        use gateway_kit::http::BodyByteBudget as B;
+        use gateway_kit::ByteBudget as B;
         use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let fr = |t: u8, b: &[u8]| [&[t], &((4 + b.len()) as i32).to_be_bytes()[..], b].concat();
@@ -542,7 +542,7 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             let mut rd = fr(b'B', body);
             gr.push(r.read_message(&mut &rd[..]).await.unwrap_err().sqlstate());
             drop(r);
-            assert_eq!(bdg.in_use(), 0);
+            assert_eq!(bdg.used(), 0);
             let mut tcp = tokio::net::TcpStream::connect(pg_addr).await.unwrap();
             tcp.write_all(&[0, 0, 0, 8, 4, 210, 22, 47]).await.unwrap();
             assert_eq!(tcp.read_u8().await.unwrap(), b'S');
@@ -578,7 +578,7 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         );
         let mut r = R::new(65536, Duration::from_secs(1), tb.clone());
         let e = r.read_message(&mut &okf[..]).await.unwrap_err();
-        assert_eq!((e.sqlstate(), drop(r), tb.in_use()), ("53200", (), 0));
+        assert_eq!((e.sqlstate(), drop(r), tb.used()), ("53200", (), 0));
         let mut r = R::new(65536, Duration::from_secs(1), bdg.clone());
         let ok_sync = [okf.as_slice(), &fr(b'E', b"a\0\0\0\0\0"), &fr(b'S', &[])].concat();
         let mut cur = &ok_sync[..];
@@ -592,7 +592,7 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         assert!(matches!(&ex.message, Execute { portal, max_rows: 0 } if portal == "a"));
         assert!(matches!(s.message, Sync));
         drop((f, ex, s, r));
-        assert_eq!(bdg.in_use(), 0);
+        assert_eq!(bdg.used(), 0);
         let (big, mut tr) = (vec![b'a'; 65537], vec![]);
         let mut cs = vec![(b'P', &b"p\0s\0\0\0\0"[..], 1), (b'E', b"a\0\0\0\0\0\0", 1)];
         cs.extend((*b"DC").map(|t| (t, &b"Sa\0\0"[..], 1)));
@@ -606,7 +606,7 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             let (bg, rd) = (Arc::new(B::new(b.len() * m)), fr(t, &b));
             let mut r = R::new(131072, Duration::from_secs(1), bg.clone());
             let e = r.read_message(&mut &rd[..]).await;
-            tr.push((e.err().map_or("ok", |e| e.sqlstate()), drop(r), bg.in_use()));
+            tr.push((e.err().map_or("ok", |e| e.sqlstate()), drop(r), bg.used()));
             if qf {
                 let ok = [fr(t, &[raw, b"\0"].concat()), fr(b'S', &[])].concat();
                 let (bg, mut c) = (Arc::new(B::new(b.len() * m)), &ok[..]);
@@ -614,8 +614,8 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
                 let f = r.read_message(&mut c).await.unwrap().unwrap();
                 let s = r.read_message(&mut c).await.unwrap().unwrap();
                 let ok_m = matches!((t, &f.message, &s.message), (b'Q', Query(v), Sync) | (b'f', CopyFail(v), Sync) if v.as_bytes() == raw);
-                assert!(ok_m && f.leased_bytes() > 0 && bg.in_use() > 0);
-                assert_eq!((drop((f, s, r)), bg.in_use()), ((), 0));
+                assert!(ok_m && f.leased_bytes() > 0 && bg.used() > 0);
+                assert_eq!((drop((f, s, r)), bg.used()), ((), 0));
             }
         }
         assert_eq!(tr, [("42601", (), 0); 14]);

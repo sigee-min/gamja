@@ -3,6 +3,7 @@
 //! declarative env defaults, CLI dispatch, Tokio runtime & signal handling,
 //! bootstrap/metrics lifecycle helpers, and cooperative OS-thread worker supervision.
 
+pub mod budget;
 pub mod cli;
 pub mod config;
 pub mod defaults;
@@ -10,7 +11,6 @@ pub mod defaults;
 pub mod http;
 pub mod lifecycle;
 pub mod plane;
-pub mod preauth;
 pub mod runtime;
 pub mod security;
 #[cfg(feature = "sigv4")]
@@ -35,7 +35,7 @@ pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
 
 /// Construct a lock-free atomic CAS memory reservation limiter capped at `limit_bytes` (`#274`).
 pub fn bounded_memory_reserve(limit_bytes: usize) -> Arc<MemoryReserve> {
-    let budget = Arc::new(PreAuthMemoryBudget::new(limit_bytes));
+    let budget = Arc::new(ByteBudget::new(limit_bytes));
     Arc::new(move |bytes: usize| {
         let lease = budget.try_reserve(bytes).ok_or_else(|| {
             Error::ResourceExhausted("gateway staging memory reserve exhausted".into())
@@ -44,6 +44,7 @@ pub fn bounded_memory_reserve(limit_bytes: usize) -> Arc<MemoryReserve> {
     })
 }
 
+pub use budget::{ByteBudget, ByteLease};
 pub use cli::{CliSpec, run_cli, run_daemon};
 #[cfg(feature = "authority")]
 pub use config::apply_origin_auth_env;
@@ -79,7 +80,6 @@ pub use plane::{
     AdmissionPlane, PlaneClass, PlaneCounterSnapshot, PlaneIsolation, PlaneMetricsSnapshot,
     PlanePermit, PlaneRejection, PreAuthPermit, RejectionReason,
 };
-pub use preauth::{PreAuthLease, PreAuthMemoryBudget};
 pub use runtime::{
     AsyncGateway, GatewayRuntime, SyncGateway, listener_exit_future, run_async_gateway,
     serve_async_gateway, serve_sync_gateway, spawn_periodic_blocking_task, wait_shutdown_signal,

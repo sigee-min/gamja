@@ -2,8 +2,7 @@
 
 use super::codec::{DEFAULT_MAX_PG_FRAME_BYTES, DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES};
 use contracts::rdb::{RdbError, RdbResult};
-use gateway_kit::http::BodyByteBudget;
-pub use gateway_kit::{PreAuthLease, PreAuthMemoryBudget};
+use gateway_kit::{ByteBudget, ByteLease};
 use std::{future::Future, ops::Deref, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -64,38 +63,34 @@ where
 #[derive(Clone, Debug)]
 pub struct PgWireLimits {
     pub handshake_timeout: Duration,
-    pub preauth_memory_budget: Arc<PreAuthMemoryBudget>,
+    pub preauth_memory_budget: Arc<ByteBudget>,
     pub max_frame_bytes: usize,
     pub frame_read_timeout: Duration,
-    pub frame_memory_budget: Arc<BodyByteBudget>,
+    pub frame_memory_budget: Arc<ByteBudget>,
 }
 
 impl PgWireLimits {
     pub fn new(handshake_timeout: Duration) -> Self {
         Self {
             handshake_timeout,
-            preauth_memory_budget: Arc::new(PreAuthMemoryBudget::new(
-                DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES,
-            )),
+            preauth_memory_budget: Arc::new(ByteBudget::new(DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES)),
             max_frame_bytes: DEFAULT_MAX_PG_FRAME_BYTES,
             frame_read_timeout: handshake_timeout,
-            frame_memory_budget: Arc::new(BodyByteBudget::new(
-                DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES,
-            )),
+            frame_memory_budget: Arc::new(ByteBudget::new(DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES)),
         }
     }
 
-    pub fn with_preauth_memory_budget(mut self, budget: Arc<PreAuthMemoryBudget>) -> Self {
+    pub fn with_preauth_memory_budget(mut self, budget: Arc<ByteBudget>) -> Self {
         self.preauth_memory_budget = budget;
         self
     }
 }
 
-/// Owned pre-auth payload bytes paired with their live [`PreAuthLease`].
+/// Owned pre-auth payload bytes paired with their live [`ByteLease`].
 #[derive(Debug)]
 pub struct PreAuthBytes {
     bytes: Vec<u8>,
-    lease: PreAuthLease,
+    lease: ByteLease,
 }
 
 impl PreAuthBytes {
@@ -150,7 +145,7 @@ pub async fn run_before_deadline<F: Future>(deadline: Instant, fut: F) -> Option
 pub async fn read_bounded_preauth_body<R: AsyncRead + Unpin>(
     reader: &mut R,
     exact_len: usize,
-    budget: &Arc<PreAuthMemoryBudget>,
+    budget: &Arc<ByteBudget>,
     err_ctx: &str,
 ) -> RdbResult<PreAuthBytes> {
     let mut lease = budget.lease();

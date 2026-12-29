@@ -5,7 +5,7 @@ use bytes::Bytes;
 use contracts::sqs::{
     SqsError, SqsResult, SqsRpcResponse, estimate_receive_response_decoded_bytes,
 };
-use gateway_kit::http::{BodyBudgetGuard, BodyByteBudget};
+use gateway_kit::{ByteBudget, ByteLease};
 use std::io::{self, Write};
 
 pub(super) fn response_budget_exhausted() -> SqsError {
@@ -17,8 +17,8 @@ pub(super) fn encode_response(
     fmt: SqsWireFormat,
     op: &str,
     req_id: &str,
-    budget: &BodyByteBudget,
-    lease: Option<BodyBudgetGuard>,
+    budget: &ByteBudget,
+    lease: Option<ByteLease>,
 ) -> SqsResult<Bytes> {
     let Some(mut lease) = lease else {
         let mut bytes = Vec::new();
@@ -39,7 +39,7 @@ pub(super) fn encode_response(
     };
     write_response(&mut size, &payload, fmt, op, req_id).map_err(encoding_error)?;
     let extra_for_len = size.len.saturating_sub(reserved_output_headroom);
-    if extra_for_len > 0 && !lease.try_grow(extra_for_len) {
+    if extra_for_len > 0 && !lease.try_reserve(extra_for_len) {
         return Err(response_budget_exhausted());
     }
     let mut bytes = Vec::new();
@@ -47,7 +47,7 @@ pub(super) fn encode_response(
         .try_reserve_exact(size.len)
         .map_err(|_| response_budget_exhausted())?;
     let extra_for_cap = bytes.capacity().saturating_sub(reserved_output_headroom);
-    if extra_for_cap > extra_for_len && !lease.try_grow(extra_for_cap - extra_for_len) {
+    if extra_for_cap > extra_for_len && !lease.try_reserve(extra_for_cap - extra_for_len) {
         return Err(response_budget_exhausted());
     }
     write_response(&mut ReservedOutput(&mut bytes), &payload, fmt, op, req_id)
@@ -80,7 +80,7 @@ fn encoding_error(error: io::Error) -> SqsError {
 
 struct LeasedResponse {
     bytes: Vec<u8>,
-    _lease: BodyBudgetGuard,
+    _lease: ByteLease,
 }
 
 impl AsRef<[u8]> for LeasedResponse {

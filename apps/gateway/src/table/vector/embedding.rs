@@ -2,23 +2,23 @@
 //! a request-local channel. Dropping the HTTP future cancels the Agent RPC.
 use crate::table::error::DynamoError;
 use contracts::auto_rag::rpc::{EmbedQuery, IndexVersion, QueryInput};
-use gateway_kit::http::{BodyBudgetGuard, BodyByteBudget};
+use gateway_kit::{ByteBudget, ByteLease};
 use lru::LruCache;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 type Digest = [u8; 32];
-type Entry = (Box<[f32]>, BodyBudgetGuard);
+type Entry = (Box<[f32]>, ByteLease);
 
 pub(crate) struct EmbeddingCache {
     entries: Mutex<LruCache<Digest, Entry>>,
-    budget: Arc<BodyByteBudget>,
+    budget: Arc<ByteBudget>,
     headroom: usize,
 }
 
 impl EmbeddingCache {
-    pub(crate) fn new(budget: Arc<BodyByteBudget>, headroom: usize) -> Self {
+    pub(crate) fn new(budget: Arc<ByteBudget>, headroom: usize) -> Self {
         Self {
             entries: Mutex::new(LruCache::unbounded()),
             budget,

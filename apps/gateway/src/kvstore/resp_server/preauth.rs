@@ -1,8 +1,8 @@
-//! Strict pre-auth buffer accounting against the process-wide [`PreAuthMemoryBudget`].
+//! Strict pre-auth buffer accounting against the process-wide [`ByteBudget`].
 //!
 //! Until a connection authenticates, every allocation that can retain request or
 //! response bytes is sized exactly by this module and charged to the connection's
-//! [`PreAuthLease`] *before* it is allocated:
+//! [`ByteLease`] *before* it is allocated:
 //!
 //! - the request buffer (`read_alloc`), charged twice because decoded arguments keep
 //!   the backing allocation alive through authentication/dispatch and inline-quoted
@@ -15,8 +15,8 @@
 //! charged until it is dropped or authentication succeeds. On teardown
 //! [`PreAuthBuffers::release_after`] drops every retained buffer before the lease.
 
-use super::{PreAuthLease, PreAuthMemoryBudget};
 use bytes::{Bytes, BytesMut};
+use gateway_kit::{ByteBudget, ByteLease};
 use std::sync::Arc;
 
 /// Initial exact request buffer allocation for an unauthenticated connection.
@@ -53,7 +53,7 @@ impl PreAuthDenied {
 
 /// Lease-backed exact buffer sizes for one unauthenticated connection.
 pub(super) struct PreAuthBuffers {
-    lease: PreAuthLease,
+    lease: ByteLease,
     read_alloc: usize,
     write_alloc: usize,
 }
@@ -61,7 +61,7 @@ pub(super) struct PreAuthBuffers {
 impl PreAuthBuffers {
     /// Reserve the initial charge and allocate the exact initial buffers.
     pub(super) fn open(
-        budget: &Arc<PreAuthMemoryBudget>,
+        budget: &Arc<ByteBudget>,
     ) -> Result<(Self, BytesMut, BytesMut), PreAuthDenied> {
         let mut lease = budget.lease();
         if !lease.try_resize(PREAUTH_MIN_CONN_CHARGE) {

@@ -878,7 +878,7 @@ async fn data_api_tx_ownership_secret_order_bounded_slots_and_deferred_cancellat
         .expect("second owner queued");
         assert_eq!((backend.rollback_calls(), backend.active_len()), (1, 2));
         drop(waiting);
-        let reserved_after_cancel = app.body_budget().in_use();
+        let reserved_after_cancel = app.body_budget().used();
         backend.first_rollback_gate.as_ref().unwrap().notify_one();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -894,7 +894,7 @@ async fn data_api_tx_ownership_secret_order_bounded_slots_and_deferred_cancellat
         assert!(
             backend.rollback_calls() == 2
                 && reserved_after_cancel > 0
-                && app.body_budget().in_use() == 0
+                && app.body_budget().used() == 0
         );
         drop(permits);
     }
