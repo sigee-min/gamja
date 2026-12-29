@@ -168,7 +168,7 @@ fn encode_receipt_handle(pk: &str, cell: u16, seq: u64, receipt_gen: u64) -> Str
     )
 }
 
-fn install_visibility_timer(
+pub(in crate::cell) fn install_visibility_timer(
     rt: &QueueRuntime,
     idx: &mut MsgIndex,
     (cell, seq): (u16, u64),
@@ -186,30 +186,41 @@ fn install_visibility_timer(
     tid
 }
 
-fn release_inflight_to_ready(
+#[allow(clippy::too_many_arguments)]
+pub(in crate::cell) fn release_inflight_to_ready(
     rt: &QueueRuntime,
     shard: &mut CellShard,
     fifo: bool,
     seq: u64,
-    deadline: u64,
+    deadline: Option<u64>,
     new_gen: Option<u64>,
-) -> Option<u64> {
+    cancel_timer: bool,
+    spill: bool,
+) -> Option<(u64, bool)> {
     let idx = shard.msgs.get_mut(&seq)?;
     let old_timer = idx.visibility_timer_id.take();
-    idx.state = MsgState::Ready;
-    idx.visible_at_ms = deadline;
+    let was_claim = std::mem::replace(&mut idx.move_claim, MoveClaim::None) != MoveClaim::None;
+    if let Some(d) = deadline {
+        idx.visible_at_ms = d;
+    }
     let receipt_gen = new_gen.unwrap_or_else(|| idx.receipt_gen.saturating_add(1));
     idx.receipt_gen = receipt_gen;
+    idx.state = MsgState::Ready;
     let group_id = idx.group_id.clone();
     shard.release_fifo_inflight(fifo, group_id.as_deref());
-    enqueue_ready_in_shard(shard, fifo, seq, group_id.as_deref());
-    if let Some(tid) = old_timer {
+    if spill {
+        shard.msgs.remove(&seq);
+        shard.record_spill(seq);
+    } else {
+        enqueue_ready_in_shard(shard, fifo, seq, group_id.as_deref());
+    }
+    if cancel_timer && let Some(tid) = old_timer {
         rt.wheel.lock().cancel(tid);
     }
-    Some(receipt_gen)
+    Some((receipt_gen, was_claim))
 }
 
-fn publish_ready(rt: &QueueRuntime, count: usize, claims: usize) {
+pub(in crate::cell) fn publish_ready(rt: &QueueRuntime, count: usize, claims: usize) {
     if count > 0 {
         rt.inflight_count.fetch_sub(count, Ordering::Relaxed);
         rt.ready_count.fetch_add(count, Ordering::Relaxed);

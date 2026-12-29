@@ -151,7 +151,7 @@ pub(super) fn receive_fresh(
         // A gated group leaves the resident set, so one more pass can reach another of the cell.
         for _ in 0..2 {
             if refill {
-                if let Err(err) = rt.refill_cell_from_store(queue, cell_idx) {
+                if let Err(err) = rt.refill_cell_from_store(queue, cell_idx, None) {
                     abort_cell!(&popped, reservation, err);
                 }
                 let mut shard = rt.cells[cell_idx].lock();
@@ -304,9 +304,12 @@ pub(super) fn receive_fresh(
                         &mut shard,
                         queue.fifo,
                         seq,
-                        vis_deadline,
+                        Some(vis_deadline),
                         None,
-                    );
+                        true,
+                        false,
+                    )
+                    .map(|(g, _)| g);
                 } else if let Some(idx) = shard.msgs.get_mut(&seq) {
                     idx.receipt_gen = prospective_gen;
                     recorded_tid = Some(install_visibility_timer(

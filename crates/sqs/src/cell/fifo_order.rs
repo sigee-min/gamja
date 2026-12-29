@@ -36,7 +36,7 @@ pub fn group_head_prefix(qhash: &[u8; 8]) -> Vec<u8> {
     k
 }
 
-pub fn group_head_key(qhash: &[u8; 8], group: &str) -> Vec<u8> {
+fn group_head_key(qhash: &[u8; 8], group: &str) -> Vec<u8> {
     let mut k = group_head_prefix(qhash);
     k.extend_from_slice(&blake3::hash(group.as_bytes()).as_bytes()[..16]);
     k

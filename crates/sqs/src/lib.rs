@@ -18,4 +18,3 @@ pub use cell::{
 };
 pub use engine::{SqsConfig, SqsEngine};
 pub use rpc::SqsRpcExtension;
-pub use transport::SqsRpcClient;

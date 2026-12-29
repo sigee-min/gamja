@@ -12,8 +12,19 @@ use std::collections::BTreeMap;
 /// writers saturating one queue, 5 of 8000 release-probe calls of an edit reached it.
 const SAVE_ATTEMPTS: u32 = 128;
 
+fn parse_policy_doc(raw: &str) -> SqsResult<Value> {
+    serde_json::from_str(raw).map_err(|_| SqsError::invalid_attr_val("Corrupt queue policy JSON"))
+}
+
+fn policy_statements_mut(doc: &mut Value) -> SqsResult<&mut Vec<Value>> {
+    doc.as_object_mut()
+        .and_then(|o| o.get_mut("Statement"))
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| SqsError::invalid_attr_val("Policy Statement must be an array"))
+}
+
 impl SqsCatalog {
-    pub fn set_queue_attributes(
+    pub(crate) fn set_queue_attributes(
         &self,
         pk: &str,
         attrs: &BTreeMap<String, String>,
@@ -37,7 +48,11 @@ impl SqsCatalog {
         Ok(())
     }
 
-    pub fn add_permission(&self, pk: &str, req: &AddPermissionReq) -> SqsResult<QueueRecord> {
+    pub(crate) fn add_permission(
+        &self,
+        pk: &str,
+        req: &AddPermissionReq,
+    ) -> SqsResult<QueueRecord> {
         if req.label.is_empty() || req.label.len() > 80 {
             return Err(SqsError::invalid_param("Invalid permission Label"));
         }
@@ -49,9 +64,8 @@ impl SqsCatalog {
         self.mutate_active_queue(pk, |rec| {
             // The queue `Policy` attribute is an AWS-shaped document echoed on the SQS wire.
             let wire_arn = wire_queue_arn(&rec.queue_arn)?;
-            let mut doc: Value = match &rec.policy {
-                Some(p) => serde_json::from_str(p)
-                    .map_err(|_| SqsError::invalid_attr_val("Corrupt queue policy JSON"))?,
+            let mut doc = match &rec.policy {
+                Some(p) => parse_policy_doc(p)?,
                 None => json!({
                     "Version": "2012-10-17",
                     "Id": format!("{wire_arn}/SQSDefaultPolicy"),
@@ -81,11 +95,7 @@ impl SqsCatalog {
                 "Action": actions,
                 "Resource": wire_arn,
             });
-            let stmts = doc
-                .as_object_mut()
-                .and_then(|o| o.get_mut("Statement"))
-                .and_then(Value::as_array_mut)
-                .ok_or_else(|| SqsError::invalid_attr_val("Policy Statement must be an array"))?;
+            let stmts = policy_statements_mut(&mut doc)?;
             stmts.retain(|s| s.get("Sid").and_then(Value::as_str) != Some(req.label.as_str()));
             stmts.push(stmt);
             rec.policy =
@@ -94,18 +104,17 @@ impl SqsCatalog {
         })
     }
 
-    pub fn remove_permission(&self, pk: &str, req: &RemovePermissionReq) -> SqsResult<QueueRecord> {
+    pub(crate) fn remove_permission(
+        &self,
+        pk: &str,
+        req: &RemovePermissionReq,
+    ) -> SqsResult<QueueRecord> {
         self.mutate_active_queue(pk, |rec| {
             let Some(ref p) = rec.policy else {
                 return Err(SqsError::invalid_param("Queue policy does not exist"));
             };
-            let mut doc: Value = serde_json::from_str(p)
-                .map_err(|_| SqsError::invalid_attr_val("Corrupt queue policy JSON"))?;
-            let stmts = doc
-                .as_object_mut()
-                .and_then(|o| o.get_mut("Statement"))
-                .and_then(Value::as_array_mut)
-                .ok_or_else(|| SqsError::invalid_attr_val("Policy Statement must be an array"))?;
+            let mut doc = parse_policy_doc(p)?;
+            let stmts = policy_statements_mut(&mut doc)?;
             let before = stmts.len();
             stmts.retain(|s| s.get("Sid").and_then(Value::as_str) != Some(req.label.as_str()));
             if stmts.len() == before {
@@ -120,7 +129,7 @@ impl SqsCatalog {
         })
     }
 
-    pub fn tag_queue(&self, pk: &str, tags: &BTreeMap<String, String>) -> SqsResult<()> {
+    pub(crate) fn tag_queue(&self, pk: &str, tags: &BTreeMap<String, String>) -> SqsResult<()> {
         self.mutate_active_queue(pk, |rec| {
             for (k, v) in tags {
                 rec.tags.insert(k.clone(), v.clone());
@@ -133,7 +142,7 @@ impl SqsCatalog {
         Ok(())
     }
 
-    pub fn untag_queue(&self, pk: &str, keys: &[String]) -> SqsResult<()> {
+    pub(crate) fn untag_queue(&self, pk: &str, keys: &[String]) -> SqsResult<()> {
         self.mutate_active_queue(pk, |rec| {
             for k in keys {
                 rec.tags.remove(k);

@@ -61,7 +61,7 @@ impl QueueRecord {
         Ok(())
     }
 
-    pub fn allows_redrive_from(&self, source_arn: &str) -> bool {
+    pub(crate) fn allows_redrive_from(&self, source_arn: &str) -> bool {
         let Some(allow) = &self.redrive_allow_policy else {
             return true;
         };
@@ -297,36 +297,15 @@ pub(crate) fn apply_attributes(
 ) -> SqsResult<()> {
     for (k, v) in attrs {
         match k.as_str() {
-            "DelaySeconds" => {
-                let n: u32 = v
-                    .parse()
-                    .map_err(|_| SqsError::invalid_attr_val("Invalid DelaySeconds"))?;
-                rec.delay_seconds = n;
-            }
-            "MaximumMessageSize" => {
-                let n: usize = v
-                    .parse()
-                    .map_err(|_| SqsError::invalid_attr_val("Invalid MaximumMessageSize"))?;
-                rec.max_message_size = n;
-            }
+            "DelaySeconds" => rec.delay_seconds = parse_num_attr(v, "DelaySeconds")?,
+            "MaximumMessageSize" => rec.max_message_size = parse_num_attr(v, "MaximumMessageSize")?,
             "MessageRetentionPeriod" => {
-                let n: u32 = v
-                    .parse()
-                    .map_err(|_| SqsError::invalid_attr_val("Invalid MessageRetentionPeriod"))?;
-                rec.message_retention_period = n;
+                rec.message_retention_period = parse_num_attr(v, "MessageRetentionPeriod")?;
             }
             "ReceiveMessageWaitTimeSeconds" => {
-                let n: u32 = v.parse().map_err(|_| {
-                    SqsError::invalid_attr_val("Invalid ReceiveMessageWaitTimeSeconds")
-                })?;
-                rec.receive_wait_time_seconds = n;
+                rec.receive_wait_time_seconds = parse_num_attr(v, "ReceiveMessageWaitTimeSeconds")?;
             }
-            "VisibilityTimeout" => {
-                let n: u32 = v
-                    .parse()
-                    .map_err(|_| SqsError::invalid_attr_val("Invalid VisibilityTimeout"))?;
-                rec.visibility_timeout = n;
-            }
+            "VisibilityTimeout" => rec.visibility_timeout = parse_num_attr(v, "VisibilityTimeout")?,
             "Policy" => {
                 if v.trim().is_empty() {
                     rec.policy = None;
@@ -416,6 +395,11 @@ pub(crate) fn attributes_match_existing(
         && clone.policy == existing.policy
         && clone.redrive_policy == existing.redrive_policy
         && clone.redrive_allow_policy == existing.redrive_allow_policy
+}
+
+fn parse_num_attr<T: std::str::FromStr>(v: &str, name: &str) -> SqsResult<T> {
+    v.parse()
+        .map_err(|_| SqsError::invalid_attr_val(format!("Invalid {name}")))
 }
 
 fn parse_bool_attr(v: &str, name: &str) -> SqsResult<bool> {

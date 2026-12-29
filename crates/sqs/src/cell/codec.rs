@@ -11,7 +11,7 @@ use model::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const SQS_CELL_RECORD_MAGIC: &[u8; 6] = &Magic::SqsCellRecord.as_6();
+const SQS_CELL_RECORD_MAGIC: &[u8; 6] = &Magic::SqsCellRecord.as_6();
 const SQS_CELL_RECORD_VERSION: u16 = 1;
 const MAX_CELL_RECORD_BYTES: usize = 512 * 1024;
 
@@ -135,8 +135,8 @@ pub struct SendMessageInput<'a> {
     pub message_group_id: Option<&'a str>,
 }
 
-impl<'a> SendMessageInput<'a> {
-    pub fn from_req(req: &'a SendMessageReq) -> Self {
+impl<'a> From<&'a SendMessageReq> for SendMessageInput<'a> {
+    fn from(req: &'a SendMessageReq) -> Self {
         Self {
             message_body: &req.message_body,
             delay_seconds: req.delay_seconds,
@@ -146,8 +146,10 @@ impl<'a> SendMessageInput<'a> {
             message_group_id: req.message_group_id.as_deref(),
         }
     }
+}
 
-    pub fn from_batch_entry(entry: &'a SendMessageBatchEntry) -> Self {
+impl<'a> From<&'a SendMessageBatchEntry> for SendMessageInput<'a> {
+    fn from(entry: &'a SendMessageBatchEntry) -> Self {
         Self {
             message_body: &entry.message_body,
             delay_seconds: entry.delay_seconds,
@@ -156,18 +158,6 @@ impl<'a> SendMessageInput<'a> {
             message_deduplication_id: entry.message_deduplication_id.as_deref(),
             message_group_id: entry.message_group_id.as_deref(),
         }
-    }
-}
-
-impl<'a> From<&'a SendMessageReq> for SendMessageInput<'a> {
-    fn from(req: &'a SendMessageReq) -> Self {
-        Self::from_req(req)
-    }
-}
-
-impl<'a> From<&'a SendMessageBatchEntry> for SendMessageInput<'a> {
-    fn from(entry: &'a SendMessageBatchEntry) -> Self {
-        Self::from_batch_entry(entry)
     }
 }
 

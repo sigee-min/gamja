@@ -70,7 +70,8 @@ impl QueueRuntime {
                 });
             }
             let batch_len = entries.len();
-            for (idx, ((cell, seq), rec)) in entries.into_iter().enumerate() {
+            for (idx, rec) in entries.into_iter().enumerate() {
+                let (cell, seq) = (rec.cell, rec.seq);
                 scanned_raw += 1;
                 if rec.sent_ts_ms.saturating_add(retention_ms) <= now {
                     cursor = Some((cell, seq));
@@ -163,7 +164,7 @@ pub(super) fn filter_requested_attrs(
     attrs: &mut BTreeMap<String, String>,
     req: &ReceiveMessageReq,
 ) {
-    let mut wanted: Vec<&str> = req
+    let wanted: Vec<&str> = req
         .attribute_names
         .iter()
         .chain(req.message_system_attribute_names.iter())
@@ -176,7 +177,6 @@ pub(super) fn filter_requested_attrs(
     if wanted.contains(&"All") {
         return;
     }
-    wanted.sort_unstable();
     attrs.retain(|k, _| wanted.contains(&k.as_str()));
 }
 

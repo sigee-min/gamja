@@ -62,7 +62,7 @@ impl SqsCatalog {
         Ok(())
     }
 
-    pub fn get_move_task_by_handle(
+    pub(crate) fn get_move_task_by_handle(
         &self,
         task_handle: &str,
     ) -> SqsResult<Option<(String, MessageMoveTaskInfo)>> {
@@ -96,7 +96,7 @@ impl SqsCatalog {
         Ok(Some((task_id, move_task_from_item(&item)?)))
     }
 
-    pub fn list_move_tasks(
+    pub(crate) fn list_move_tasks(
         &self,
         source_arn: &str,
         max_results: Option<u32>,

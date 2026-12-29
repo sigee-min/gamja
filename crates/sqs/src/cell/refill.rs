@@ -22,8 +22,12 @@ use tokio::sync::Notify;
 
 const MAX_REFILL_SCAN_PAGES: usize = 16;
 
-pub(super) enum RefillTimerResult {
-    Applied(usize),
+fn min_opt(slot: &mut Option<u64>, val: u64) {
+    *slot = Some(slot.map_or(val, |cur| cur.min(val)));
+}
+
+pub(crate) enum RefillTimerResult {
+    Applied,
     Obsolete,
 }
 
@@ -230,22 +234,14 @@ impl QueueRuntime {
                     },
                 );
             } else {
-                shard.spill_cursor_seq = Some(
-                    shard
-                        .spill_cursor_seq
-                        .map_or(msg.seq, |cur| cur.min(msg.seq)),
-                );
+                min_opt(&mut shard.spill_cursor_seq, msg.seq);
                 if spill_is_delayed(&(&msg).into(), now) {
                     delayed_cnt += 1;
                 } else {
                     ready_cnt += 1;
                 }
                 if !is_due(queue.fifo, &(&msg).into(), now) {
-                    shard.earliest_spilled_delay_ms = Some(
-                        shard
-                            .earliest_spilled_delay_ms
-                            .map_or(msg.visible_at_ms, |cur| cur.min(msg.visible_at_ms)),
-                    );
+                    min_opt(&mut shard.earliest_spilled_delay_ms, msg.visible_at_ms);
                 }
             }
             Ok(())
@@ -309,26 +305,6 @@ impl QueueRuntime {
         &self,
         queue: &QueueRecord,
         cell_idx: usize,
-    ) -> SqsResult<usize> {
-        match self.refill_cell_from_store_inner(queue, cell_idx, None)? {
-            RefillTimerResult::Applied(n) => Ok(n),
-            RefillTimerResult::Obsolete => Ok(0),
-        }
-    }
-
-    pub(super) fn refill_cell_from_store_for_timer(
-        &self,
-        queue: &QueueRecord,
-        cell_idx: usize,
-        timer_id: u64,
-    ) -> SqsResult<RefillTimerResult> {
-        self.refill_cell_from_store_inner(queue, cell_idx, Some(timer_id))
-    }
-
-    fn refill_cell_from_store_inner(
-        &self,
-        queue: &QueueRecord,
-        cell_idx: usize,
         firing_refill_timer: Option<u64>,
     ) -> SqsResult<RefillTimerResult> {
         let _gate = self.refill_gates[cell_idx].lock();
@@ -349,13 +325,11 @@ impl QueueRuntime {
                 (a, b) => a.or(b),
             };
             let Some(start) = start else {
-                if let Some(tid) = firing_refill_timer
-                    && shard.refill_timer_id == Some(tid)
-                {
+                if firing_refill_timer.is_some() {
                     shard.refill_timer_id = None;
                     shard.earliest_spilled_delay_ms = None;
                 }
-                return Ok(RefillTimerResult::Applied(0));
+                return Ok(RefillTimerResult::Applied);
             };
             let free = self
                 .max_resident_per_cell
@@ -366,14 +340,12 @@ impl QueueRuntime {
                 .filter(|m| m.state == MsgState::Delayed)
                 .count();
             if free == 0 && evictable == 0 {
-                if let Some(tid) = firing_refill_timer
-                    && shard.refill_timer_id == Some(tid)
-                {
+                if firing_refill_timer.is_some() {
                     shard.refill_timer_id = None;
                     shard.earliest_spilled_delay_ms = None;
                     shard.promote_delayed_retry();
                 }
-                return Ok(RefillTimerResult::Applied(0));
+                return Ok(RefillTimerResult::Applied);
             }
             shard.pending_spill_seq = None;
             (start, free, evictable, due_delayed)
@@ -422,7 +394,7 @@ impl QueueRuntime {
                 } else if let Some(g) = group
                     && self.is_held(cell_idx, &mut holds, g, msg.seq)?
                 {
-                    next_cursor = Some(next_cursor.map_or(msg.seq, |cur| cur.min(msg.seq)));
+                    min_opt(&mut next_cursor, msg.seq);
                 } else {
                     eligible.push(msg);
                 }
@@ -437,7 +409,7 @@ impl QueueRuntime {
         }
 
         let mut expired_to_delete = Vec::new();
-        let mut loaded_ready = 0usize;
+        let mut loaded_ready = false;
         let mut delay_timers_to_schedule: Vec<(u64, u64, u64)> = Vec::new();
         let mut timers_to_cancel: Vec<u64> = Vec::new();
         let mut earliest_unloaded_delay: Option<u64> = None;
@@ -486,7 +458,7 @@ impl QueueRuntime {
                 }
                 if shard.non_inflight_count() >= self.max_resident_per_cell {
                     let Some((evict_seq, idx)) = shard.evict_delayed_for_ready() else {
-                        next_cursor = Some(next_cursor.map_or(msg.seq, |cur| cur.min(msg.seq)));
+                        min_opt(&mut next_cursor, msg.seq);
                         continue;
                     };
                     if let Some(tid) = idx.visibility_timer_id {
@@ -500,13 +472,10 @@ impl QueueRuntime {
                     evicted.push(evict_seq);
                     let evict_vis_ms = idx.visible_at_ms;
                     if evict_vis_ms <= now {
-                        next_cursor = Some(next_cursor.map_or(evict_seq, |cur| cur.min(evict_seq)));
+                        min_opt(&mut next_cursor, evict_seq);
                     } else {
                         shard.record_delayed_retry(evict_seq);
-                        earliest_unloaded_delay = Some(
-                            earliest_unloaded_delay
-                                .map_or(evict_vis_ms, |cur| cur.min(evict_vis_ms)),
-                        );
+                        min_opt(&mut earliest_unloaded_delay, evict_vis_ms);
                     }
                 }
                 if spill_is_delayed(&(&msg).into(), self.recovered_at_ms) {
@@ -525,7 +494,7 @@ impl QueueRuntime {
                         move_claim: MoveClaim::None,
                     },
                 );
-                loaded_ready += 1;
+                loaded_ready = true;
             }
 
             for msg in delayed {
@@ -541,10 +510,7 @@ impl QueueRuntime {
                     {
                         shard.raise_fifo_floor(g, msg.seq);
                     }
-                    earliest_unloaded_delay = Some(
-                        earliest_unloaded_delay
-                            .map_or(msg.visible_at_ms, |cur| cur.min(msg.visible_at_ms)),
-                    );
+                    min_opt(&mut earliest_unloaded_delay, msg.visible_at_ms);
                     continue;
                 }
                 // Resident state wins: after a clock rollback this spill was charged ready.
@@ -631,7 +597,7 @@ impl QueueRuntime {
         if wake_wheel {
             self.wheel_wake.notify_one();
         }
-        if loaded_ready > 0 {
+        if loaded_ready {
             self.waiters.notify_waiters();
         }
 
@@ -662,7 +628,7 @@ impl QueueRuntime {
             return Err(err);
         }
 
-        accounting.map(|()| RefillTimerResult::Applied(loaded_ready))
+        accounting.map(|()| RefillTimerResult::Applied)
     }
 
     /// A resident entry returned to spill, where its record decides the charge; `delayed` names

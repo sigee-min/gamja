@@ -5,7 +5,7 @@ mod move_tasks;
 mod mutations;
 mod publication;
 pub use publication::QueueChange;
-pub mod record;
+mod record;
 
 pub use record::{QueueRecord, RedriveAllowPolicy, RedrivePolicy};
 
@@ -40,6 +40,10 @@ pub(crate) struct EnsuredSqsTables {
 #[cfg(feature = "test-support")]
 pub type GenerationIdSource =
     fn() -> Result<contracts::request_id::Ulid, contracts::request_id::RequestIdError>;
+
+pub(crate) fn effective_namespace(ns: &str) -> &str {
+    if ns.is_empty() { "root" } else { ns }
+}
 
 pub(crate) fn resolve_list_limit(
     max_results: Option<u32>,
@@ -77,7 +81,7 @@ impl SqsCatalog {
         Self::with_clock(table, ensure, region, endpoint_base, Arc::new(SystemClock))
     }
 
-    pub fn with_clock(
+    pub(crate) fn with_clock(
         table: Arc<dyn TablePort>,
         ensure: Arc<dyn PlatformTableEnsurePort>,
         region: impl Into<String>,
@@ -127,7 +131,7 @@ impl SqsCatalog {
         Ok((namespace, queue_name))
     }
 
-    pub fn format_url(&self, namespace: &str, queue_name: &str) -> String {
+    pub(crate) fn format_url(&self, namespace: &str, queue_name: &str) -> String {
         let acct = if namespace == "root" {
             "000000000000"
         } else {
@@ -162,11 +166,7 @@ impl SqsCatalog {
     }
 
     fn queue_identity(req: &CreateQueueReq) -> SqsResult<(&str, bool)> {
-        let ns = if req.namespace.is_empty() {
-            "root"
-        } else {
-            req.namespace.as_str()
-        };
+        let ns = effective_namespace(&req.namespace);
         let wants_fifo = req
             .attributes
             .get("FifoQueue")
@@ -226,7 +226,7 @@ impl SqsCatalog {
         Ok(rec)
     }
 
-    pub fn create_queue(&self, req: &CreateQueueReq) -> SqsResult<(CreateQueueResp, bool)> {
+    pub(crate) fn create_queue(&self, req: &CreateQueueReq) -> SqsResult<(CreateQueueResp, bool)> {
         let (ns, fifo) = Self::queue_identity(req)?;
         let pk = Self::queue_pk(ns, &req.queue_name);
         let matching = |existing: QueueRecord| {
@@ -277,12 +277,15 @@ impl SqsCatalog {
         self.get_queue_by_pk(&pk)
     }
 
-    pub fn get_queue_by_pk(&self, pk: &str) -> SqsResult<QueueRecord> {
+    pub(crate) fn get_queue_by_pk(&self, pk: &str) -> SqsResult<QueueRecord> {
         self.get_queue_by_pk_uncached_active(pk)?
             .ok_or_else(SqsError::non_existent_queue)
     }
 
-    pub fn get_queue_by_pk_uncached_active(&self, pk: &str) -> SqsResult<Option<QueueRecord>> {
+    pub(crate) fn get_queue_by_pk_uncached_active(
+        &self,
+        pk: &str,
+    ) -> SqsResult<Option<QueueRecord>> {
         Ok(self
             .get_queue_by_pk_uncached_raw(pk)?
             .filter(|rec| !rec.deleting))
@@ -314,7 +317,7 @@ impl SqsCatalog {
     }
 
     /// Resolve a queue by an `arn:{aws,gamja}:sqs:...` ARN through its canonical `arn:gamja:` key.
-    pub fn get_queue_by_arn(&self, arn: &str) -> SqsResult<QueueRecord> {
+    pub(crate) fn get_queue_by_arn(&self, arn: &str) -> SqsResult<QueueRecord> {
         let (region, ns, name) = parse_queue_arn(arn)?;
         let arn = queue_gamja_arn(&region, &ns, &name);
         let rec = self.get_queue_by_pk(&Self::queue_pk(&ns, &name))?;
@@ -351,7 +354,7 @@ impl SqsCatalog {
         }
     }
 
-    pub fn list_queues(
+    pub(crate) fn list_queues(
         &self,
         namespace: &str,
         prefix: Option<&str>,
@@ -365,7 +368,7 @@ impl SqsCatalog {
         )
     }
 
-    pub fn list_dlq_source_queues(
+    pub(crate) fn list_dlq_source_queues(
         &self,
         dlq_arn: &str,
         next_token: Option<&str>,

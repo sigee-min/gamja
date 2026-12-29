@@ -1,10 +1,10 @@
 //! Core `SqsEngine` holding catalog, sharded queue cell runtimes, background timing-wheel driver,
 //! and DLQ automatic redrive + `StartMessageMoveTask` orchestration.
 
-pub mod dlq;
+mod dlq;
 mod lifecycle;
 use lifecycle::{QueueLifecycle, QueueLifecycleGate};
-pub mod ops;
+mod ops;
 
 use crate::{
     catalog::{QueueRecord, SqsCatalog},
@@ -68,7 +68,7 @@ impl Default for SqsConfig {
 }
 
 /// Maximum resident queue runtimes retained concurrently before evicting idle runtimes.
-pub const MAX_RESIDENT_QUEUES: usize = 256;
+pub(super) const MAX_RESIDENT_QUEUES: usize = 256;
 
 /// Complete Gamja SQS storage-side engine.
 pub struct SqsEngine {
@@ -390,7 +390,6 @@ impl SqsEngine {
                 "MaximumMessageSize exceeds configured extended limit",
             ));
         }
-        let _ = EXTENDED_MAX_MESSAGE_SIZE;
         Ok(())
     }
 
