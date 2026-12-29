@@ -2,7 +2,7 @@
 //! transactional `pgvector` ops, `SAVEPOINT` stack, and statement-level atomicity checkpoints.
 
 mod checkpoint;
-pub use checkpoint::StatementCheckpoint;
+pub(crate) use checkpoint::StatementCheckpoint;
 
 use crate::{storage::tuple, vector_idx::VectorIndexKey};
 use contracts::{
@@ -26,15 +26,15 @@ pub enum RowLockMode {
 /// Branch-scoped canonical key for exclusive transaction-scoped unique-key reservations.
 /// Scoping by `(branch, key)` isolates independent COW branches from false conflicts.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct UniqueReservationKey {
-    pub branch: Option<String>,
-    pub key: Vec<u8>,
+pub(crate) struct UniqueReservationKey {
+    pub(crate) branch: Option<String>,
+    pub(crate) key: Vec<u8>,
 }
 
 /// Error classification when a transaction attempts to reserve a unique key held by another
 /// active or committing transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UniqueConflictPolicy {
+pub(crate) enum UniqueConflictPolicy {
     /// Claiming a unique value (`INSERT` / `UPDATE`) fails closed with SQLSTATE `23505`.
     UniqueViolation,
     /// Deleting or modifying a row concurrently with an incompatible reservation fails closed
@@ -50,7 +50,7 @@ pub enum UniqueConflictPolicy {
 ///   compatible with other in-place `Shared` writers, but mutually exclusive with any `Exclusive`
 ///   PK-changing `UPDATE`, `DELETE`, or `INSERT` on the same row key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReservationMode {
+pub(crate) enum ReservationMode {
     Shared,
     Exclusive,
 }
@@ -58,7 +58,7 @@ pub enum ReservationMode {
 /// Staged `pgvector` index mutation buffered inside an active [`TxState`] and applied
 /// atomically only upon `COMMIT` (cleanly discarded on `ROLLBACK`, conflict, or statement error).
 #[derive(Clone, Debug)]
-pub enum StagedVectorOp {
+pub(crate) enum StagedVectorOp {
     Upsert {
         key: VectorIndexKey,
         pk: Vec<u8>,
@@ -102,33 +102,33 @@ pub(super) struct RollbackUndo {
 pub struct TxState {
     pub(crate) merge: Option<(u64, branch::codec::MergeProgress)>,
     pub(crate) database_identity: Option<(String, u32)>,
-    pub tx_id: RdbTxId,
-    pub database: String,
-    pub branch: Option<String>,
-    pub isolation: RdbIsolationLevel,
-    pub read_only: bool,
+    pub(crate) tx_id: RdbTxId,
+    pub(crate) database: String,
+    pub(crate) branch: Option<String>,
+    pub(crate) isolation: RdbIsolationLevel,
+    pub(crate) read_only: bool,
     pub(crate) statement_started: bool,
     /// Effective transaction `SET`/`SET LOCAL` overrides visible to subsequent statements.
     pub(crate) effective_settings: BTreeMap<String, Vec<String>>,
     /// Non-LOCAL `SET` assignments to publish to a stateful connection on successful COMMIT.
     pub(crate) pending_session_settings: BTreeMap<String, Vec<String>>,
-    pub start_seq: u64,
-    pub last_activity_ms: u64,
-    pub store: Arc<Store>,
-    pub durability: Arc<dyn KvDurabilityPort>,
+    pub(crate) start_seq: u64,
+    pub(crate) last_activity_ms: u64,
+    pub(crate) store: Arc<Store>,
+    pub(crate) durability: Arc<dyn KvDurabilityPort>,
     /// Buffered KV writes (`Some(v)` = Put, `None` = Delete).
-    pub writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    pub(crate) writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     /// Point keys read by this transaction (for SSI rw-antidependency detection).
-    pub read_keys: BTreeSet<Vec<u8>>,
+    pub(crate) read_keys: BTreeSet<Vec<u8>>,
     /// Table prefixes scanned by this transaction (predicate read set for SSI).
-    pub read_prefixes: BTreeSet<Vec<u8>>,
+    pub(crate) read_prefixes: BTreeSet<Vec<u8>>,
     /// RAII guard owning newly allocated TOAST pointers (released automatically on drop).
-    pub allocated_toast: StagedExtents,
+    pub(crate) allocated_toast: StagedExtents,
     pending: Arc<parking_lot::Mutex<tuple::toast::Pending>>,
     /// Staged `aws_sqs.send_message(...)` outbox entries (persisted atomically on commit, dropped on rollback).
-    pub outbox: Vec<RdbOutboxMessage>,
+    pub(crate) outbox: Vec<RdbOutboxMessage>,
     /// Staged `pgvector` index mutations (applied atomically on commit, discarded on rollback).
-    pub staged_vector_ops: Vec<StagedVectorOp>,
+    pub(crate) staged_vector_ops: Vec<StagedVectorOp>,
     /// Unique-key and row-identity reservations owned by this transaction until commit/rollback.
     pub(super) unique_reservations: BTreeMap<UniqueReservationKey, ReservationMode>,
     /// Chronological row-lock acquisitions and `Share -> Update` upgrades for savepoint rollback.
@@ -170,15 +170,15 @@ impl TxState {
         }
     }
 
-    pub fn record_read_key(&mut self, key: &[u8]) {
+    pub(crate) fn record_read_key(&mut self, key: &[u8]) {
         self.read_keys.insert(key.to_vec());
     }
 
-    pub fn record_read_prefix(&mut self, prefix: &[u8]) {
+    pub(crate) fn record_read_prefix(&mut self, prefix: &[u8]) {
         self.read_prefixes.insert(prefix.to_vec());
     }
 
-    pub fn stage_put(&mut self, key: Vec<u8>, value: Vec<u8>) {
+    pub(crate) fn stage_put(&mut self, key: Vec<u8>, value: Vec<u8>) {
         self.writes.insert(key, Some(value));
     }
 
@@ -193,16 +193,16 @@ impl TxState {
             .or_insert(ver);
     }
 
-    pub fn stage_outbox(&mut self, msg: RdbOutboxMessage) {
+    pub(crate) fn stage_outbox(&mut self, msg: RdbOutboxMessage) {
         self.outbox.push(msg);
     }
 
-    pub fn stage_vector_upsert(&mut self, key: VectorIndexKey, pk: Vec<u8>, vec: Vec<f32>) {
+    pub(crate) fn stage_vector_upsert(&mut self, key: VectorIndexKey, pk: Vec<u8>, vec: Vec<f32>) {
         self.staged_vector_ops
             .push(StagedVectorOp::Upsert { key, pk, vec });
     }
 
-    pub fn stage_vector_delete(&mut self, key: VectorIndexKey, pk: Vec<u8>) {
+    pub(crate) fn stage_vector_delete(&mut self, key: VectorIndexKey, pk: Vec<u8>) {
         self.staged_vector_ops
             .push(StagedVectorOp::Delete { key, pk });
     }

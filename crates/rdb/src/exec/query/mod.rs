@@ -15,8 +15,8 @@ pub(crate) use locking::validate_locking_stmt;
 use locking::{NO_LOCK_KEY, RelationRowLocks, acquire_selected_row_locks};
 use page::eval_scalar_expr;
 pub(crate) use page::{PageClause, eval_page_clause};
+use relation::{FilterState, PagePushdown, TableScanOpts, TableScanOutcome, resolve_as_of_clause};
 pub(crate) use relation::{ResolvedRelation, relation_schema};
-use relation::{TableScanOpts, resolve_as_of_clause};
 
 use super::{RdbEngine, transaction::StatementSession};
 use crate::{
@@ -168,17 +168,17 @@ impl RdbEngine {
         };
 
         // 1. Materialize FROM + JOINs using unified `RdbAccessPlan` pushdown & indexed joins.
-        let mut filter_applied = false;
-        let mut filter_bound = false;
-        let mut order_applied = false;
-        let mut offset_limit_applied = false;
-        let mut rel = if stmt.from.is_empty() {
-            MaterializedRelation {
-                columns: Vec::new(),
-                col_types: Vec::new(),
-                row_locks: None,
-                rows: vec![Vec::new()],
-            }
+        let (mut rel, filter_state, page_pushdown) = if stmt.from.is_empty() {
+            (
+                MaterializedRelation {
+                    columns: Vec::new(),
+                    col_types: Vec::new(),
+                    row_locks: None,
+                    rows: vec![Vec::new()],
+                },
+                FilterState::Unbound,
+                PagePushdown::None,
+            )
         } else {
             let base_ref = &stmt.from[0];
             let base_opts = TableScanOpts {
@@ -198,16 +198,16 @@ impl RdbEngine {
                 self.resolve_table_ref(session, &db, tref, is_cte(&tref.name), locking)
             };
             let base_rel = resolve(base_ref)?;
-            let outcome =
-                self.scan_table_ref(&sctx, base_ref, base_rel, &base_opts, outbox_collected)?;
-            filter_applied = outcome.filter_applied;
-            filter_bound = outcome.filter_bound;
-            order_applied = outcome.order_applied;
-            offset_limit_applied = outcome.offset_limit_applied;
-            if let Some(result) = outcome.streamed_result {
-                return Ok(result);
-            }
-            let mut cur = outcome.rel;
+            let (mut cur, filter_state, page_pushdown) = match self.scan_table_ref(
+                &sctx,
+                base_ref,
+                base_rel,
+                &base_opts,
+                outbox_collected,
+            )? {
+                TableScanOutcome::Streamed(result) => return Ok(result),
+                TableScanOutcome::Materialized { rel, filter, page } => (rel, filter, page),
+            };
             let rhs_opts = TableScanOpts::default();
 
             for join in &stmt.joins {
@@ -243,9 +243,11 @@ impl RdbEngine {
                     cur = joined;
                     continue;
                 }
-                let rhs = self
-                    .scan_table_ref(&sctx, &join.table, rhs_rel, &rhs_opts, outbox_collected)?
-                    .rel;
+                let TableScanOutcome::Materialized { rel: rhs, .. } =
+                    self.scan_table_ref(&sctx, &join.table, rhs_rel, &rhs_opts, outbox_collected)?
+                else {
+                    unreachable!("unpushed join RHS scan never streams");
+                };
                 let mut jctx = JoinEvalCtx {
                     session,
                     params,
@@ -255,7 +257,7 @@ impl RdbEngine {
                 };
                 cur = apply_join(cur, rhs, join.kind, join.on.as_ref(), &mut jctx)?;
             }
-            cur
+            (cur, filter_state, page_pushdown)
         };
 
         // 2. Apply residual WHERE filter when not already applied inline during streaming scan.
@@ -265,8 +267,10 @@ impl RdbEngine {
             region: &self.config.region,
             outbox: outbox_collected,
         };
-        if !filter_applied && let Some(pred) = &stmt.selection {
-            if !filter_bound {
+        if filter_state != FilterState::Applied
+            && let Some(pred) = &stmt.selection
+        {
+            if filter_state == FilterState::Unbound {
                 bind_expr_columns(pred, &mut ColumnIndex::new(&rel.columns))?;
             }
             let mut write = 0;
@@ -294,12 +298,13 @@ impl RdbEngine {
         }
 
         // 3. GROUP BY / Aggregates + HAVING vs regular projection.
-        let eval_order_by = !order_applied && !stmt.order_by.is_empty();
+        let eval_order_by =
+            page_pushdown != PagePushdown::OrderAndLimit && !stmt.order_by.is_empty();
         let (proj_cols, mut proj_rows, order_keys) =
             eval_select_rows(stmt, &rel, has_aggs, eval_order_by, session, &mut eval_ctx)?;
 
         // 4. ORDER BY, DISTINCT, OFFSET/LIMIT, and row locking over final surviving rows.
-        let (lim, off) = if offset_limit_applied {
+        let (lim, off) = if page_pushdown != PagePushdown::None {
             (None, None)
         } else if can_pushdown_single_table {
             (sql_limit, (sql_offset > 0).then_some(sql_offset))

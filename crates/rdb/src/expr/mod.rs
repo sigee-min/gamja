@@ -7,30 +7,29 @@ pub mod cast;
 pub(crate) mod decimal;
 mod evaluator;
 mod immutable;
-pub mod jsonb;
+pub(crate) mod jsonb;
 mod operators;
 mod probe;
 mod slots;
 
 use crate::sql::ast::{AggCall, Expr};
-pub use binding::EvalRow;
+pub(crate) use binding::EvalRow;
 use binding::RowLookup;
 pub(crate) use binding::{BindScope, bind_expr_columns, bind_expr_in_scope, undefined_column};
 use cast::cast_value;
 use contracts::rdb::{RdbOutboxMessage, RdbResult, RdbSessionContext, RdbValue};
 use evaluator::eval_with;
 pub(crate) use immutable::validate_immutable_expr;
-pub use operators::as_bool;
-pub(crate) use operators::integer_overflow;
+pub(crate) use operators::{as_bool, integer_overflow};
 pub(crate) use probe::probe_slots;
 pub(crate) use slots::{ColumnIndex, resolve_column_index};
 
 /// Evaluation context carrying bound `$N` parameters, session metadata, region, and outbox collector.
-pub struct EvalContext<'a> {
-    pub session: &'a RdbSessionContext,
-    pub params: &'a [RdbValue],
-    pub region: &'a str,
-    pub outbox: &'a mut Vec<RdbOutboxMessage>,
+pub(crate) struct EvalContext<'a> {
+    pub(crate) session: &'a RdbSessionContext,
+    pub(crate) params: &'a [RdbValue],
+    pub(crate) region: &'a str,
+    pub(crate) outbox: &'a mut Vec<RdbOutboxMessage>,
 }
 
 pub(crate) type AggEvalFn<'a> =
@@ -39,7 +38,11 @@ pub(crate) type AggEvalFn<'a> =
 pub(crate) type BoundExprFn<'a> = dyn Fn(&Expr) -> Option<RdbValue> + 'a;
 
 /// Evaluate `expr` against `row` and `ctx`.
-pub fn eval_expr(expr: &Expr, row: &EvalRow<'_>, ctx: &mut EvalContext<'_>) -> RdbResult<RdbValue> {
+pub(crate) fn eval_expr(
+    expr: &Expr,
+    row: &EvalRow<'_>,
+    ctx: &mut EvalContext<'_>,
+) -> RdbResult<RdbValue> {
     eval_expr_joined(expr, row.columns, row.values, &[], ctx)
 }
 

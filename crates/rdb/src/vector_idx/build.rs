@@ -18,7 +18,7 @@ impl VectorIndexRegistry {
     ///
     /// In-memory preparation honors `deadline` at row, posting-list, and pre-publication boundaries.
     /// Once durable persistence starts, publication completes non-interruptibly.
-    pub fn build_index(
+    pub(crate) fn build_index(
         &self,
         meta: &IndexMeta,
         dim: usize,

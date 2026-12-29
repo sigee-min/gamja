@@ -33,7 +33,7 @@ use volume::Store;
 pub type VectorIndexKey = (u32, u32);
 
 /// `(primary_key_bytes, distance)` hit returned from a vector Top-K search.
-pub type VectorSearchHit = (Vec<u8>, f32);
+pub(crate) type VectorSearchHit = (Vec<u8>, f32);
 
 pub(super) fn effective_metric(meta: &IndexMeta) -> DistanceMetric {
     meta.vector_op_class
@@ -42,10 +42,10 @@ pub(super) fn effective_metric(meta: &IndexMeta) -> DistanceMetric {
 }
 
 /// Parameters for Top-K vector search against a durable `pgvector` index.
-pub struct VectorQueryParams<'a> {
-    pub query: &'a [f32],
-    pub metric: DistanceMetric,
-    pub top_k: usize,
+pub(crate) struct VectorQueryParams<'a> {
+    pub(crate) query: &'a [f32],
+    pub(crate) metric: DistanceMetric,
+    pub(crate) top_k: usize,
 }
 
 #[derive(Default)]
@@ -193,7 +193,7 @@ impl VectorIndexRegistry {
     }
 
     /// Drop an index from RAM, purge its durable KV state, and release its `SlabFabric` extent.
-    pub fn drop_index(
+    pub(crate) fn drop_index(
         &self,
         key: VectorIndexKey,
         store: &Store,
@@ -207,7 +207,7 @@ impl VectorIndexRegistry {
 
     /// Search Top-K candidate primary keys via `crates/vector::spfresh::search_spfresh`,
     /// automatically hydrating persisted index state after restart.
-    pub fn search_top_k(
+    pub(crate) fn search_top_k(
         &self,
         key: VectorIndexKey,
         store: &Store,

@@ -5,7 +5,7 @@
 //! module has no dependency on `keys` or transactional mutation state.
 
 use crate::{
-    catalog::{IndexMeta, RdbCatalog, TableConstraint, TableMeta, types::fk_targets_table},
+    catalog::{IndexMeta, RdbCatalog, TableConstraint, TableMeta, fk_targets_table},
     exec::plan::is_pk_or_unique_index_key,
     expr::resolve_column_index,
     sql::{ast::Expr, parse_expr_str},

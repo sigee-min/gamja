@@ -4,7 +4,7 @@ mod fields;
 
 use super::types::{
     ClusterMeta, ColumnDef, DatabaseMeta, ExtensionMeta, IndexMeta, IndexMethod, RoleMeta,
-    SchemaMeta, SnapshotMeta, TableMeta, VectorOpClass,
+    SchemaMeta, TableMeta, VectorOpClass,
 };
 use fields::{
     read_col_type, read_constraint, read_list, read_opt_str, read_str, read_str_vec,
@@ -40,7 +40,6 @@ pub enum CatalogRecord {
     Table(TableMeta),
     Index(IndexMeta),
     Role(RoleMeta),
-    Snapshot(SnapshotMeta),
 }
 
 fn check_pk_col(idx: usize, col_count: usize) -> std::result::Result<u32, String> {
@@ -149,13 +148,6 @@ pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
                     write_opt_str(w, role.scram_verifier.as_deref())?;
                     write_str_vec(w, &role.member_of)?;
                     w.write_u64_be(role.created_at_ms);
-                }
-                CatalogRecord::Snapshot(snap) => {
-                    w.write_u8(7);
-                    write_str(w, &snap.snapshot_id)?;
-                    w.write_u32_be(snap.db_id);
-                    w.write_u64_be(snap.snapshot_seq);
-                    w.write_u64_be(snap.timestamp_ms);
                 }
             }
             Ok(())
@@ -294,12 +286,6 @@ pub fn decode_catalog_record(bytes: &[u8]) -> Result<CatalogRecord> {
                 created_at_ms: r.read_u64_be()?,
             })
         }
-        7 => CatalogRecord::Snapshot(SnapshotMeta {
-            snapshot_id: read_str(&mut r)?,
-            db_id: r.read_u32_be()?,
-            snapshot_seq: r.read_u64_be()?,
-            timestamp_ms: r.read_u64_be()?,
-        }),
         _ => return Err(Error::corruption("unknown rdb catalog record tag")),
     };
     r.finish()?;

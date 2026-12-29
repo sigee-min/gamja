@@ -4,7 +4,7 @@
 mod relations;
 mod rows;
 
-pub use rows::VirtualTableData;
+pub(crate) use rows::VirtualTableData;
 
 use crate::catalog::{DatabaseMeta, RdbCatalog};
 use contracts::rdb::{RdbColumnType as T, RdbResult, RdbValue as V};
@@ -12,7 +12,7 @@ use relations::{build_info_primary_keys, build_pg_class, build_pg_constraint, bu
 use rows::{row, vtable};
 
 /// Resolve a `pg_catalog.*` or `information_schema.*` virtual table if `schema`/`name` matches.
-pub fn scan_virtual_table(
+pub(crate) fn scan_virtual_table(
     catalog: &RdbCatalog,
     cluster_id: &str,
     db: &DatabaseMeta,

@@ -110,7 +110,7 @@ impl TableMeta {
     }
 
     /// Logical storage table key used for deterministic shard routing and KV prefixes.
-    pub fn storage_key(&self) -> (u32, u32) {
+    pub(crate) fn storage_key(&self) -> (u32, u32) {
         (self.db_id, self.table_oid)
     }
 }
@@ -137,7 +137,7 @@ pub enum IndexMethod {
 }
 
 impl IndexMethod {
-    pub fn from_u8(v: u8) -> Option<Self> {
+    pub(crate) fn from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(Self::BTree),
             1 => Some(Self::Hnsw),
@@ -146,7 +146,7 @@ impl IndexMethod {
         }
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::BTree => "btree",
             Self::Hnsw => "hnsw",
@@ -165,7 +165,7 @@ pub enum VectorOpClass {
 }
 
 impl VectorOpClass {
-    pub fn from_u8(v: u8) -> Option<Self> {
+    pub(crate) fn from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(Self::L2),
             1 => Some(Self::Cosine),
@@ -174,7 +174,7 @@ impl VectorOpClass {
         }
     }
 
-    pub const fn to_distance_metric(self) -> vector::DistanceMetric {
+    pub(crate) const fn to_distance_metric(self) -> vector::DistanceMetric {
         match self {
             Self::L2 => vector::DistanceMetric::L2,
             Self::Cosine => vector::DistanceMetric::Cosine,
@@ -213,20 +213,11 @@ pub struct RoleMeta {
 }
 
 impl RoleMeta {
-    pub fn has_rds_iam(&self) -> bool {
+    pub(crate) fn has_rds_iam(&self) -> bool {
         self.member_of
             .iter()
             .any(|r| r.eq_ignore_ascii_case("rds_iam"))
     }
-}
-
-/// Named snapshot metadata persisted in `_gamja.rdb.snapshots`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SnapshotMeta {
-    pub snapshot_id: String,
-    pub db_id: u32,
-    pub snapshot_seq: u64,
-    pub timestamp_ms: u64,
 }
 
 impl ExtensionMeta {

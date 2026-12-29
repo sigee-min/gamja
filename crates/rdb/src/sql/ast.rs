@@ -401,7 +401,7 @@ pub enum AggFunc {
 }
 
 impl AggFunc {
-    pub fn from_name(name: &str) -> Option<Self> {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
         match name {
             "count" => Some(Self::Count),
             "sum" => Some(Self::Sum),
@@ -412,7 +412,7 @@ impl AggFunc {
         }
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Count => "count",
             Self::Sum => "sum",
@@ -434,7 +434,7 @@ pub enum AggCall {
 }
 
 impl AggCall {
-    pub const fn func(&self) -> AggFunc {
+    pub(crate) const fn func(&self) -> AggFunc {
         match self {
             Self::CountStar => AggFunc::Count,
             Self::Expr { func, .. } => *func,

@@ -194,7 +194,7 @@ pub fn collect_toast_acquisitions(
 
 /// Extract all `SlabFabric` TOAST [`ExtentPtr`]s from an encoded `GJRDT1` tuple without
 /// requiring table schema metadata or reading any slab payload (O(toast_count)).
-pub fn collect_toast_ptrs_raw(bytes: &[u8]) -> Result<Vec<ExtentPtr>> {
+pub(crate) fn collect_toast_ptrs_raw(bytes: &[u8]) -> Result<Vec<ExtentPtr>> {
     let (mut r, version) = toast::open(bytes)?;
     let _schema_version = r.read_u64_be()?;
     let _stored_cols = r.read_u16_be()?;

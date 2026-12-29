@@ -69,7 +69,7 @@ impl TxState {
     }
 
     /// Capture a statement-level rollback checkpoint before executing a DML statement.
-    pub fn checkpoint_statement(&self) -> StatementCheckpoint {
+    pub(crate) fn checkpoint_statement(&self) -> StatementCheckpoint {
         StatementCheckpoint {
             outbox_len: self.outbox.len(),
             staged: self.capture_staged(),
@@ -106,7 +106,7 @@ impl TxState {
             })
     }
 
-    pub fn release_savepoint(&mut self, name: &str) -> RdbResult<()> {
+    pub(crate) fn release_savepoint(&mut self, name: &str) -> RdbResult<()> {
         let pos = self.savepoint_index(name)?;
         self.savepoints.truncate(pos);
         Ok(())

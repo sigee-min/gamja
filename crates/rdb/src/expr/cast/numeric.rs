@@ -104,7 +104,7 @@ pub fn to_i64(val: &RdbValue) -> RdbResult<i64> {
     cast_int(val, "bigint", i64::MIN, i64::MAX)
 }
 
-pub fn to_f64(val: &RdbValue) -> RdbResult<f64> {
+pub(crate) fn to_f64(val: &RdbValue) -> RdbResult<f64> {
     match val {
         RdbValue::Float4(v) => Ok(*v as f64),
         RdbValue::Float8(v) => Ok(*v),

@@ -185,7 +185,7 @@ fn compare_arrays(a: &[RdbValue], b: &[RdbValue]) -> Ordering {
 }
 
 /// Compare two SQL values (treating numeric types uniformly; NULL sorts last by default).
-pub fn compare_values(a: &RdbValue, b: &RdbValue) -> Ordering {
+pub(crate) fn compare_values(a: &RdbValue, b: &RdbValue) -> Ordering {
     if let (Some(x), Some(y)) = (as_int_i64(a), as_int_i64(b)) {
         return x.cmp(&y);
     }

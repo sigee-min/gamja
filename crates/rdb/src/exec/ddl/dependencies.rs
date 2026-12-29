@@ -1,7 +1,7 @@
 //! Pure catalog dependency planning and metadata rewrites for DDL operations.
 
 use crate::{
-    catalog::{IndexMeta, TableConstraint, TableMeta, types::fk_targets_table},
+    catalog::{IndexMeta, TableConstraint, TableMeta, fk_targets_table},
     sql::{ast::Expr, parse_expr_str},
 };
 use contracts::rdb::{RdbError, RdbResult};

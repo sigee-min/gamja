@@ -1,11 +1,15 @@
 //! PostgreSQL JSONB `->` / `->>` extractor backed by the canonical `contracts::rdb` JSON grammar.
 
 use contracts::rdb::jsonb_text::{JsonVal, parse_json};
-pub use contracts::rdb::validate_jsonb;
+pub(crate) use contracts::rdb::validate_jsonb;
 use contracts::rdb::{RdbError, RdbResult, RdbValue};
 
 /// Evaluate PostgreSQL JSONB `lhs -> key` (`as_text = false`) or `lhs ->> key` (`as_text = true`).
-pub fn eval_jsonb_arrow(lhs: &RdbValue, rhs: &RdbValue, as_text: bool) -> RdbResult<RdbValue> {
+pub(crate) fn eval_jsonb_arrow(
+    lhs: &RdbValue,
+    rhs: &RdbValue,
+    as_text: bool,
+) -> RdbResult<RdbValue> {
     if lhs.is_null() || rhs.is_null() {
         return Ok(RdbValue::Null);
     }

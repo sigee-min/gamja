@@ -44,15 +44,8 @@ pub enum Token {
 }
 
 impl Token {
-    pub fn is_kw(&self, kw: &str) -> bool {
+    pub(crate) fn is_kw(&self, kw: &str) -> bool {
         matches!(self, Self::Ident(s) if s.eq_ignore_ascii_case(kw))
-    }
-
-    pub fn as_ident(&self) -> Option<&str> {
-        match self {
-            Self::Ident(s) | Self::QuotedIdent(s) => Some(s.as_str()),
-            _ => None,
-        }
     }
 
     /// Format an identifier inside double quotes, escaping embedded `"` as `""`.
@@ -70,7 +63,7 @@ impl Token {
         }
     }
 
-    pub fn to_sql(&self) -> String {
+    pub(crate) fn to_sql(&self) -> String {
         match self {
             Self::Ident(s) => s.clone(),
             Self::QuotedIdent(s) => Self::quote_ident(s),
@@ -110,7 +103,7 @@ impl Token {
 }
 
 /// Tokenize a PostgreSQL SQL string into a flat token stream ending with [`Token::Eof`].
-pub fn tokenize(sql: &str) -> RdbResult<Vec<Token>> {
+pub(crate) fn tokenize(sql: &str) -> RdbResult<Vec<Token>> {
     let mut cursor = SqlCursor::new(sql);
     let mut tokens = Vec::with_capacity(32);
 

@@ -32,19 +32,19 @@ use std::{
 use volume::{KvOp, SCAN_PAGE, Store};
 
 /// Reserved shard KV prefix for durable outbox delivery claims, keyed by the entry key suffix.
-pub const RDB_OUTBOX_CLAIM_PREFIX: &[u8] = b"\x83rdb_oc/";
+const RDB_OUTBOX_CLAIM_PREFIX: &[u8] = b"\x83rdb_oc/";
 /// Default claim lease: a claimer that has not marked its entry `delivered` within this window is
 /// presumed dead and the drain re-claims the entry.
-pub const DEFAULT_OUTBOX_LEASE_MS: u64 = 30_000;
+const DEFAULT_OUTBOX_LEASE_MS: u64 = 30_000;
 /// SQS message attribute carrying the stable outbox entry id (consumer dedupe key).
-pub const OUTBOX_ENTRY_ID_ATTRIBUTE: &str = "GamjaOutboxEntryId";
+const OUTBOX_ENTRY_ID_ATTRIBUTE: &str = "GamjaOutboxEntryId";
 
 const CLAIM_VALUE_BYTES: usize = 16;
 const DRAIN_BATCH: usize = 256;
 
 /// Stable, globally unique id of the outbox entry stored at `entry_key` (hex of its
 /// `commit_seq || tx_id || index` suffix).
-pub fn outbox_entry_id(entry_key: &[u8]) -> Result<String> {
+fn outbox_entry_id(entry_key: &[u8]) -> Result<String> {
     entry_key
         .strip_prefix(RDB_OUTBOX_PREFIX)
         .filter(|suffix| !suffix.is_empty())
@@ -101,11 +101,11 @@ pub struct OutboxDelivery {
 }
 
 impl OutboxDelivery {
-    pub fn new(sqs: Arc<dyn SqsPort>, clock: Arc<dyn Clock>) -> Self {
+    pub(crate) fn new(sqs: Arc<dyn SqsPort>, clock: Arc<dyn Clock>) -> Self {
         Self::with_lease(sqs, clock, DEFAULT_OUTBOX_LEASE_MS)
     }
 
-    pub fn with_lease(sqs: Arc<dyn SqsPort>, clock: Arc<dyn Clock>, lease_ms: u64) -> Self {
+    pub(crate) fn with_lease(sqs: Arc<dyn SqsPort>, clock: Arc<dyn Clock>, lease_ms: u64) -> Self {
         static INSTANCES: AtomicU64 = AtomicU64::new(0);
         let instance = INSTANCES.fetch_add(1, Ordering::Relaxed);
         let mut hasher = blake3::Hasher::new();
@@ -128,7 +128,7 @@ impl OutboxDelivery {
     /// ones, then settle them all in one commit. Entries that are already delivered or hold a live
     /// claim are skipped. Returns the number of entries this call dispatched and marked
     /// `delivered`.
-    pub async fn claim_and_dispatch(
+    pub(crate) async fn claim_and_dispatch(
         &self,
         store: &Store,
         durability: &dyn KvDurabilityPort,
@@ -161,7 +161,7 @@ impl OutboxDelivery {
 
     /// Re-claim and dispatch every pending or lease-expired entry in `store`, scanning the outbox
     /// in bounded batches of `DRAIN_BATCH` keys.
-    pub async fn drain_store(
+    pub(crate) async fn drain_store(
         &self,
         store: &Store,
         durability: &dyn KvDurabilityPort,
@@ -185,7 +185,7 @@ impl OutboxDelivery {
 
     /// Send a non-transactional (autocommit) `aws_sqs.send_message(...)`. It never touches a
     /// persisted outbox entry, so it carries no entry id and needs no claim.
-    pub async fn send_autocommit(&self, msg: &RdbOutboxMessage) -> RdbResult<String> {
+    pub(crate) async fn send_autocommit(&self, msg: &RdbOutboxMessage) -> RdbResult<String> {
         self.send(msg, None).await
     }
 

@@ -8,19 +8,18 @@ mod commit;
 mod conflicts;
 mod ddl;
 mod locking;
-pub mod outbox;
+pub(crate) mod outbox;
 mod sequence;
 mod tx_state;
 
 use conflicts::{CommittedTxRecord, LockEntry};
 pub(crate) use locking::SchemaFenceGuard;
 pub(crate) use outbox::Committed;
-pub use outbox::{
-    DEFAULT_OUTBOX_LEASE_MS, OUTBOX_ENTRY_ID_ATTRIBUTE, OutboxDelivery, outbox_entry_id,
-};
-pub use tx_state::{
-    BeginTxParams, ReservationMode, RowLockMode, StagedVectorOp, StatementCheckpoint, TxState,
-    UniqueConflictPolicy, UniqueReservationKey,
+pub use outbox::OutboxDelivery;
+pub use tx_state::{BeginTxParams, RowLockMode, TxState};
+pub(crate) use tx_state::{
+    ReservationMode, StagedVectorOp, StatementCheckpoint, UniqueConflictPolicy,
+    UniqueReservationKey,
 };
 use tx_state::{RollbackUndo, RowLockUndo};
 
@@ -41,9 +40,9 @@ use std::{
 
 const MAX_COMMIT_HISTORY: usize = 512;
 /// Default maximum concurrent active MVCC transactions per engine.
-pub const MAX_ACTIVE_TXS: usize = 4096;
+pub(crate) const MAX_ACTIVE_TXS: usize = 4096;
 /// Default idle-in-transaction session timeout (5 minutes).
-pub const DEFAULT_IDLE_IN_TX_TIMEOUT_MS: u64 = 5 * 60 * 1000;
+pub(crate) const DEFAULT_IDLE_IN_TX_TIMEOUT_MS: u64 = 5 * 60 * 1000;
 
 impl Committed {
     pub(crate) async fn dispatch(self, outbox: Option<&OutboxDelivery>) {
@@ -114,7 +113,11 @@ impl TxManager {
         )
     }
 
-    pub fn with_limits(max_active_txs: usize, idle_timeout_ms: u64, clock: Arc<dyn Clock>) -> Self {
+    pub(crate) fn with_limits(
+        max_active_txs: usize,
+        idle_timeout_ms: u64,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
             next_tx_id: AtomicU64::new(1),
             commit_seq: AtomicU64::new(1),
@@ -133,7 +136,7 @@ impl TxManager {
         }
     }
 
-    pub fn current_commit_seq(&self) -> u64 {
+    pub(crate) fn current_commit_seq(&self) -> u64 {
         self.commit_seq.load(Ordering::Acquire)
     }
 
@@ -163,7 +166,7 @@ impl TxManager {
 
     /// Roll back all active transactions idle for at least `idle_timeout_ms`, releasing their
     /// row locks and automatically freeing all staged TOAST extents on `Drop`.
-    pub fn reap_idle_transactions(&self) -> usize {
+    pub(crate) fn reap_idle_transactions(&self) -> usize {
         if self.idle_timeout_ms == 0 {
             return 0;
         }
@@ -213,7 +216,12 @@ impl TxManager {
 
     /// Acquire a row-level lock (`FOR UPDATE` or `FOR SHARE`) for `tx_id`, failing closed with
     /// SQLSTATE `40001` (`serialization_failure`) if held incompatibly by another transaction.
-    pub fn acquire_row_lock(&self, tx_id: RdbTxId, key: &[u8], mode: RowLockMode) -> RdbResult<()> {
+    pub(crate) fn acquire_row_lock(
+        &self,
+        tx_id: RdbTxId,
+        key: &[u8],
+        mode: RowLockMode,
+    ) -> RdbResult<()> {
         locking::acquire_row_lock(&self.inner, self.clock.now_ms(), tx_id, key, mode)
     }
 
@@ -221,7 +229,7 @@ impl TxManager {
     /// order (`Exclusive` or `Shared`). Re-entrant for `tx_id`; all-or-nothing fail-closed (no
     /// partial reservations, zero blocking/deadlock) if any key is held incompatibly by another
     /// active or committing transaction.
-    pub fn reserve_unique_keys(
+    pub(crate) fn reserve_unique_keys(
         &self,
         tx_id: RdbTxId,
         keys: &[(Vec<u8>, String)],

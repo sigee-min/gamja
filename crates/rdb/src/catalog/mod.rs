@@ -7,11 +7,12 @@ mod ops;
 pub mod publication;
 pub mod scram;
 mod table_io;
-pub mod types;
+mod types;
 
+pub(crate) use types::fk_targets_table;
 pub use types::{
     ClusterMeta, ColumnDef, DatabaseMeta, ExtensionMeta, IndexMeta, IndexMethod, RoleMeta,
-    SchemaMeta, SnapshotMeta, TableConstraint, TableMeta, VectorOpClass,
+    SchemaMeta, TableConstraint, TableMeta, VectorOpClass,
 };
 
 use codec::{CatalogRecord, decode_catalog_record, encode_catalog_record};
@@ -58,11 +59,7 @@ pub struct RdbCatalog {
 }
 
 impl RdbCatalog {
-    pub fn new(client: PlatformTableClient) -> Self {
-        Self::with_bootstrap_scram_verifier(client, None)
-    }
-
-    pub fn with_bootstrap_scram_verifier(
+    pub(crate) fn with_bootstrap_scram_verifier(
         client: PlatformTableClient,
         bootstrap_scram_verifier: Option<String>,
     ) -> Self {
@@ -78,12 +75,8 @@ impl RdbCatalog {
         }
     }
 
-    pub fn schema_epoch(&self) -> u64 {
-        self.schema_epoch.load(Ordering::Acquire)
-    }
-
     /// Read the authoritative live `schema_epoch` for `cluster_id` from `_gamja.rdb.clusters`.
-    pub fn live_cluster_epoch(&self, cluster_id: &str) -> RdbResult<u64> {
+    pub(crate) fn live_cluster_epoch(&self, cluster_id: &str) -> RdbResult<u64> {
         let cid = normalize_ident(cluster_id, "default");
         let tables = self.ensure_tables()?;
         let resp = self
@@ -159,7 +152,7 @@ impl RdbCatalog {
 
     /// Ensure default cluster, `postgres` database, `public` schema, `postgres` superuser
     /// (with `rds_iam` membership and optional bootstrap SCRAM verifier), and `rds_iam` role exist.
-    pub fn ensure_bootstrap(&self, cluster_id: &str) -> RdbResult<()> {
+    pub(crate) fn ensure_bootstrap(&self, cluster_id: &str) -> RdbResult<()> {
         let cid = normalize_ident(cluster_id, "default");
         if self.bootstrapped.get(&cid).unwrap_or(false) {
             return Ok(());
@@ -211,7 +204,7 @@ impl RdbCatalog {
     }
 
     /// Atomically allocate a strictly unique OID for `cluster_id` using conditional CAS retries.
-    pub fn alloc_oid(&self, cluster_id: &str) -> RdbResult<u32> {
+    pub(crate) fn alloc_oid(&self, cluster_id: &str) -> RdbResult<u32> {
         self.cas_update_cluster(cluster_id, |cluster| {
             let oid = cluster.next_oid.max(FIRST_USER_OID);
             cluster.next_oid = oid.saturating_add(1);
@@ -229,7 +222,7 @@ impl RdbCatalog {
         })
     }
 
-    pub fn clone_database_metadata(
+    pub(crate) fn clone_database_metadata(
         &self,
         cluster_id: &str,
         src: &DatabaseMeta,

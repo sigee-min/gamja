@@ -137,7 +137,7 @@ impl VectorIndexRegistry {
     }
 
     /// Incrementally upsert a vector for `pk` into an existing index and commit durably.
-    pub fn upsert(
+    pub(crate) fn upsert(
         &self,
         key: VectorIndexKey,
         pk: Vec<u8>,
